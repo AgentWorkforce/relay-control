@@ -495,7 +495,7 @@ handoff?: { store: ClaudeHandoffStore; log?: ClaudeHandoffLog } & ClaudeHandoffC
       proof = await handoff.store.take({ ...key, toolUseId });
       // Wait only for a tool Desktop signs or marks, and only for a family
       // that declared it deposits in the background (old Desktops never do).
-      if (proof === null && (toolName === null || !CLAUDE_IDENTITY_FREE_TOOLS.has(toolName)) &&
+      if (proof === null && (toolName !== null && !CLAUDE_IDENTITY_FREE_TOOLS.has(toolName)) &&
           await handoff.store.asyncDeclared(key)) {
         waited = true;
         const sleep = handoff.sleep ?? defaultSleep;
