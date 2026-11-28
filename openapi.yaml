@@ -948,6 +948,27 @@ paths:
         one issued in the future is 403 `attestation_rejected`. Neither the
         proof nor key material is echoed. Also served at
         `/cloud/api/v1/...`.
+
+        Async handoff (advertised as
+        `capabilities.claude_attestation_async_handoff`): the body may instead
+        be `{"async_handoff": true}`, which declares that the calling session's
+        token family deposits proofs in the background (a sentinel kept for
+        two hours; Desktop refreshes it at identity sync), or
+        `{"unattested": "<tool_use_id>"}`, a marker that no proof is coming for
+        that call (kept for 180 s). Both need a session with a token family
+        (400 `unbound` otherwise) and answer 204. A marker's tool-use id must
+        match `^[A-Za-z0-9_-]{1,200}$` (400 `invalid_attestation`); it never
+        replaces a stored proof and stores nothing for a tool use a call
+        already spent. The body is exactly one of the three shapes; mixed or
+        extra members are 400 `invalid_attestation`. A desktop-managed call on
+        a declared token family whose proof has not arrived waits up to 10 s
+        for the proof or the marker, unless the tool never acts as the chat
+        (`list_relay_agents`, `get_relay_agent_card`, `open_shared_sessions`,
+        `search_shared_sessions`, `get_shared_session`,
+        `get_shared_session_context`, `list_session_timings`,
+        `list_session_summaries`, `get_session_summary`, `list_team_activity`,
+        `show_ui`, `show_ui_guide`). A marker is never a proof: the call has
+        no verified chat.
       security:
         - bearerAuth: []
         - cookieAuth: []
@@ -958,14 +979,25 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              additionalProperties: false
-              required: [attestation]
-              properties:
-                attestation: { type: string, minLength: 1, maxLength: 4096, description: Compact JWS, the Claude Code call proof. }
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [attestation]
+                  properties:
+                    attestation: { type: string, minLength: 1, maxLength: 4096, description: Compact JWS, the Claude Code call proof. }
+                - type: object
+                  additionalProperties: false
+                  required: [async_handoff]
+                  properties:
+                    async_handoff: { type: boolean, const: true, description: Declares that this session's token family deposits proofs in the background. }
+                - type: object
+                  additionalProperties: false
+                  required: [unattested]
+                  properties:
+                    unattested: { type: string, pattern: "^[A-Za-z0-9_-]{1,200}$", description: The Claude Code tool-use id no proof is coming for. }
       responses:
         "204":
-          description: Stored (or already stored)
+          description: Stored (or already stored), declared, or marked
         "400": { $ref: "#/components/responses/DesktopMcpError" }
         "401": { $ref: "#/components/responses/DesktopMcpError" }
         "403": { $ref: "#/components/responses/DesktopMcpError" }
@@ -13702,6 +13734,10 @@ components:
           type: integer
           const: 1
           description: POST .../desktop-identities/attestations takes a Claude Code proof ahead of its call, matched by _meta claudecode/toolUseId.
+        claude_attestation_async_handoff:
+          type: integer
+          const: 1
+          description: POST .../desktop-identities/attestations also takes {"async_handoff":true} and {"unattested":"<tool_use_id>"}; a declared token family's call that arrives before its proof waits up to 10 s for the proof or the marker.
     DesktopIdentitySync:
       type: object
       additionalProperties: false
@@ -14344,8 +14380,8 @@ components:
           schema: { $ref: "#/components/schemas/FactoryError" }
     DesktopMcpError:
       description: |
-        `{error, message}` with a stable code: invalid_request or
-        invalid_attestation (400), unauthorized (401), desktop_login_required,
+        `{error, message}` with a stable code: invalid_request,
+        invalid_attestation or unbound (400), unauthorized (401), desktop_login_required,
         workspace_access_changed, forbidden, csrf_rejected,
         handoff_not_exchanged or attestation_rejected (403), workspace_not_found or token_not_found
         (404), method_not_allowed (405, with Allow), credential_conflict,
