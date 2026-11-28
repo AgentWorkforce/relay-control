@@ -35,6 +35,7 @@ const input = () => ({
   tasks: [{ taskId: "T100", fields: ["summary" as const], sessionRef: false }],
   expiresAt: new Date(Date.now() + 30 * 60_000),
 });
+const lease = async (_principal: Principal, _tasks: unknown, commit: () => Promise<boolean>) => commit();
 
 async function seeded() {
   const db = new PGliteDatabase();
@@ -80,7 +81,7 @@ test("replacement and revocation advance the witnessed policy head", async (t) =
   const { db, user } = await seeded();
   t.after(() => db.close());
   const head = witness();
-  const store = new SkipTaskGrantStore(db, head, async (_principal, tasks) => tasks[0]?.taskId === "T100");
+  const store = new SkipTaskGrantStore(db, head, async (_principal, tasks) => tasks[0]?.taskId === "T100", lease);
   assert.equal(await store.replace(user, input()), 1);
   const seen: string[] = [];
   assert.equal(await store.visit(user, async (grant) => {
@@ -108,10 +109,10 @@ test("replacement and revocation advance the witnessed policy head", async (t) =
 test("task access, current membership and Desktop session are required", async (t) => {
   const { db, user } = await seeded();
   t.after(() => db.close());
-  const store = new SkipTaskGrantStore(db, witness(), async () => false);
+  const store = new SkipTaskGrantStore(db, witness(), async () => false, lease);
   await assert.rejects(store.replace(user, input()), (error) =>
     error instanceof SkipTaskGrantError && error.code === "denied");
-  const allowed = new SkipTaskGrantStore(db, witness(), async () => true);
+  const allowed = new SkipTaskGrantStore(db, witness(), async () => true, lease);
   await allowed.replace(user, input());
   await db.query("DELETE FROM organization_memberships WHERE organization_id=$1 AND user_id=$2",
     [user.organizationId, user.userId]);
@@ -120,4 +121,48 @@ test("task access, current membership and Desktop session are required", async (
     error instanceof SkipTaskGrantError && error.code === "denied");
   await assert.rejects(allowed.replace({ ...user, handoff: true }, input()), (error) =>
     error instanceof SkipTaskGrantError && error.code === "denied");
+});
+
+test("credential expiry during canonical verification refuses publication", async (t) => {
+  const { db, user } = await seeded();
+  t.after(() => db.close());
+  const store = new SkipTaskGrantStore(db, witness(), async () => true,
+    async (_principal, _tasks, commit) => {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      return commit();
+    });
+  await store.replace(user, input());
+  await db.query("UPDATE token_sessions SET access_token_expires_at = now() + interval '30 milliseconds' WHERE id=$1",
+    [user.sessionId]);
+  assert.equal(await store.visit(user, async () => { throw new Error("expired token published"); }), false);
+});
+
+test("canonical lease denial and a stalled sink never report a committed grant", async (t) => {
+  const { db, user } = await seeded();
+  t.after(() => db.close());
+  const head = witness();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let revoked = false;
+  const store = new SkipTaskGrantStore(db, head, async () => true,
+    async (_principal, _tasks, commit, signal) => {
+      await gate;
+      if (revoked || signal.aborted) return false;
+      return commit();
+    });
+  await store.replace(user, input());
+  const attempted = store.visit(user, async () => { throw new Error("revoked entitlement published"); });
+  revoked = true;
+  release();
+  assert.equal(await attempted, false);
+
+  const blocked = new SkipTaskGrantStore(db, head, async () => true,
+    async (_principal, _tasks, commit) => commit());
+  const abort = new AbortController();
+  const pending = blocked.visit(user, async (_grant, _deadline, signal) =>
+    new Promise<boolean>((resolve) => {
+      signal.addEventListener("abort", () => resolve(false), { once: true });
+    }), abort.signal);
+  setTimeout(() => abort.abort(), 20);
+  assert.equal(await pending, false);
 });

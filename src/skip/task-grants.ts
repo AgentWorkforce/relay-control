@@ -51,6 +51,13 @@ export type RevisionWitness = {
 export type VerifyTaskScope = (
   principal: Principal, tasks: readonly SkipTaskGrant[],
 ) => Promise<boolean>;
+/** The canonical ledger authority must retain its entitlement fence until commit returns. */
+export type VisitTaskScope = (
+  principal: Principal,
+  tasks: readonly SkipTaskGrant[],
+  commit: () => Promise<boolean>,
+  signal: AbortSignal,
+) => Promise<boolean>;
 
 const TASK_ID = /^[A-Za-z0-9][A-Za-z0-9:._/-]{0,127}$/;
 const MAX_TASKS = 100;
@@ -101,9 +108,9 @@ function admitted(principal: Principal): boolean {
     principal.scopes.includes("desktop:workspaces");
 }
 
-async function currentPrincipal(tx: SqlExecutor, principal: Principal): Promise<boolean> {
-  const result = await tx.query<{ allowed: number }>(
-    `SELECT 1 AS allowed FROM token_sessions s
+async function currentPrincipal(tx: SqlExecutor, principal: Principal): Promise<Date | null> {
+  const result = await tx.query<{ expires_at: Date | string }>(
+    `SELECT s.access_token_expires_at AS expires_at FROM token_sessions s
        JOIN workspaces w ON w.id = s.workspace_id AND w.organization_id = s.organization_id
        JOIN organization_memberships m ON m.organization_id = s.organization_id AND m.user_id = s.user_id
        WHERE s.id = $1 AND s.token_family_id = $2 AND s.user_id = $3
@@ -115,7 +122,10 @@ async function currentPrincipal(tx: SqlExecutor, principal: Principal): Promise<
     [principal.sessionId, principal.tokenFamilyId, principal.userId,
       principal.organizationId, principal.workspaceId],
   );
-  return Number(result.rows[0]?.allowed) === 1;
+  const expiresAt = result.rows[0]?.expires_at;
+  if (!expiresAt) return null;
+  const deadline = new Date(expiresAt);
+  return deadline.getTime() > Date.now() ? deadline : null;
 }
 
 function asHead(principal: Principal, row: Row): SkipTaskGrantHead | null {
@@ -140,6 +150,7 @@ export class SkipTaskGrantStore {
     private readonly database: Database,
     private readonly witness: RevisionWitness,
     private readonly verifyTaskScope: VerifyTaskScope,
+    private readonly visitTaskScope: VisitTaskScope,
   ) {}
 
   /** Replacement always advances policy revision, even when fields stay equal. */
@@ -156,11 +167,15 @@ export class SkipTaskGrantStore {
 
   private async change(principal: Principal, input: SkipTaskGrantInput | null): Promise<number> {
     return this.database.transaction(async (tx) => {
-      if (!await currentPrincipal(tx, principal)) {
+      const credentialExpiry = await currentPrincipal(tx, principal);
+      if (!credentialExpiry) {
         throw new SkipTaskGrantError("denied", "Session or membership is no longer current");
       }
       if (input && !await this.verifyTaskScope(principal, input.tasks)) {
         throw new SkipTaskGrantError("denied", "Task access was not verified");
+      }
+      if (credentialExpiry.getTime() <= Date.now()) {
+        throw new SkipTaskGrantError("denied", "Session expired during task verification");
       }
       await tx.query(
         `INSERT INTO skip_task_grant_heads
@@ -207,10 +222,15 @@ export class SkipTaskGrantStore {
    * this store waits for the callback. A future HTTP source must also fence
    * credential, membership and ledger restore changes before using this.
    */
-  async visit(principal: Principal, publish: (grant: SkipTaskGrantHead) => Promise<boolean>): Promise<boolean> {
+  async visit(
+    principal: Principal,
+    publish: (grant: SkipTaskGrantHead, commitBefore: Date, signal: AbortSignal) => Promise<boolean>,
+    signal?: AbortSignal,
+  ): Promise<boolean> {
     if (!admitted(principal)) return false;
     return this.database.transaction(async (tx) => {
-      if (!await currentPrincipal(tx, principal)) return false;
+      const credentialExpiry = await currentPrincipal(tx, principal);
+      if (!credentialExpiry) return false;
       const result = await tx.query<Row>(
         `SELECT revision, tasks, expires_at, revoked_at FROM skip_task_grant_heads
           WHERE workspace_id = $1 AND user_id = $2 AND token_family_id = $3 FOR UPDATE`,
@@ -222,9 +242,32 @@ export class SkipTaskGrantStore {
       if (!head) return false;
       const floor = await this.witness.floor(keyFor(principal));
       if (floor !== head.revision) return false;
-      const allowed = await this.verifyTaskScope(principal, head.tasks);
-      if (!allowed || !await currentPrincipal(tx, principal) || head.expiresAt.getTime() <= Date.now()) return false;
-      return await publish(head);
+      const commitBefore = new Date(Math.min(credentialExpiry.getTime(), head.expiresAt.getTime()));
+      if (commitBefore.getTime() <= Date.now()) return false;
+      const controller = new AbortController();
+      let active = true;
+      let committed = false;
+      const abort = () => controller.abort();
+      signal?.addEventListener("abort", abort, { once: true });
+      const timer = setTimeout(abort, Math.min(5_000, Math.max(1, commitBefore.getTime() - Date.now())));
+      try {
+        if (signal?.aborted) return false;
+        const lease = this.visitTaskScope(principal, head.tasks, async () => {
+          if (!active || controller.signal.aborted || commitBefore.getTime() <= Date.now()) return false;
+          committed = await publish(head, commitBefore, controller.signal);
+          return committed;
+        }, controller.signal);
+        const cancelled = new Promise<false>((resolve) => {
+          if (controller.signal.aborted) resolve(false);
+          else controller.signal.addEventListener("abort", () => resolve(false), { once: true });
+        });
+        await Promise.race([lease, cancelled]);
+        return committed && !controller.signal.aborted;
+      } finally {
+        active = false;
+        clearTimeout(timer);
+        signal?.removeEventListener("abort", abort);
+      }
     });
   }
 }

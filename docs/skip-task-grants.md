@@ -17,8 +17,11 @@ implementation in this change:
    and workspace membership. Browser, handoff and service credentials do not
    qualify. The store checks those rows again and locks them while publishing.
 2. A canonical ledger scope verifier proving that person may read every named
-   task and selected field. A workspace membership or project-cache hit alone
-   is insufficient.
+   task and selected field, plus a publication lease that holds this authority
+   through the awaited output commit. A workspace membership or project-cache
+   hit alone is insufficient. The lease must respect cancellation within five
+   seconds; the sink receives the earlier of credential and grant expiry and
+   must reject output at or after that wall-clock time.
 3. A monotonic revision witness outside Control's restorable database. It
    must retain the highest committed head across database restore. When its
    floor differs from the stored revision, the store refuses publication and
@@ -35,7 +38,8 @@ enable Cloud #6847's dormant GET/SSE routes by itself. Before wiring a source:
 - Hold credential, membership, grant and ledger-restore revocation fences
   through the source's awaited publication callback. Control's row locks cover
   its own credential, membership and grant writes, but do not fence the Skip
-  ledger or Cloud's own credential store.
+  ledger or Cloud's own credential store. A callback that ignores its abort
+  signal or final wall-clock expiry is unsuitable for live publication.
 - Agree on the cross-reconnect epoch or durable snapshot-revision contract.
   Skip's v1 wire has no epoch; a stale restored snapshot must not reappear.
 - Run a signed-in hosted denial and then an authorized two-person GET/SSE
