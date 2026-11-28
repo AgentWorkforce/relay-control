@@ -1,0 +1,123 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { randomUUID } from "node:crypto";
+import { migrate } from "../src/migrations.js";
+import type { Principal } from "../src/store.js";
+import {
+  parseSkipTaskGrantInput, SkipTaskGrantError, SkipTaskGrantStore,
+  type RevisionWitness,
+} from "../src/skip/task-grants.js";
+import { PGliteDatabase } from "./support/harness.js";
+
+function principal(): Principal {
+  return {
+    sessionId: randomUUID(), tokenFamilyId: randomUUID(), userId: randomUUID(),
+    organizationId: randomUUID(), workspaceId: randomUUID(),
+    email: "person@example.test", name: "Person", organizationName: "Org",
+    workspaceName: "Workspace", role: "owner", scopes: ["desktop:workspaces"],
+  };
+}
+
+function witness(): RevisionWitness & { heads: Map<string, number> } {
+  const heads = new Map<string, number>();
+  return {
+    heads,
+    async floor(key) { return heads.get(key) ?? 0; },
+    async advance(key, revision) {
+      const prior = heads.get(key) ?? 0;
+      if (revision <= prior) throw new Error("nonmonotonic witness");
+      heads.set(key, revision);
+    },
+  };
+}
+
+const input = () => ({
+  tasks: [{ taskId: "T100", fields: ["summary" as const], sessionRef: false }],
+  expiresAt: new Date(Date.now() + 30 * 60_000),
+});
+
+async function seeded() {
+  const db = new PGliteDatabase();
+  await migrate(db);
+  const user = principal();
+  await db.query("INSERT INTO users (id,email,name) VALUES ($1,$2,$3)",
+    [user.userId, user.email, user.name]);
+  await db.query("INSERT INTO organizations (id,name) VALUES ($1,$2)",
+    [user.organizationId, user.organizationName]);
+  await db.query("INSERT INTO organization_memberships (organization_id,user_id,role) VALUES ($1,$2,$3)",
+    [user.organizationId, user.userId, user.role]);
+  await db.query(
+    "INSERT INTO workspaces (id,organization_id,name,relaycast_workspace_id,relaycast_api_key_ciphertext) VALUES ($1,$2,$3,$4,$5)",
+    [user.workspaceId, user.organizationId, user.workspaceName, `ws_${randomUUID()}`, "ciphertext"],
+  );
+  await db.query(
+    `INSERT INTO token_sessions
+      (id,token_family_id,user_id,organization_id,workspace_id,scopes,
+       access_token_hash,refresh_token_hash,access_token_expires_at,refresh_token_expires_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,now() + interval '1 hour',now() + interval '1 day')`,
+    [user.sessionId, user.tokenFamilyId, user.userId, user.organizationId,
+      user.workspaceId, user.scopes, randomUUID(), randomUUID()],
+  );
+  return { db, user };
+}
+
+test("grant input allows only explicit bounded task fields", () => {
+  const valid = input();
+  assert.equal(parseSkipTaskGrantInput({ tasks: valid.tasks, expiresAt: valid.expiresAt.toISOString() }).tasks[0]?.taskId, "T100");
+  for (const tasks of [
+    [{ taskId: "T100", fields: ["private"], sessionRef: false }],
+    [{ taskId: "T100", fields: ["summary", "summary"], sessionRef: false }],
+    [valid.tasks[0], valid.tasks[0]],
+    [{ taskId: "*", fields: [], sessionRef: false }],
+  ]) {
+    assert.throws(() => parseSkipTaskGrantInput({ tasks, expiresAt: valid.expiresAt.toISOString() }), SkipTaskGrantError);
+  }
+  assert.throws(() => parseSkipTaskGrantInput({ tasks: valid.tasks,
+    expiresAt: new Date(Date.now() + 2 * 60 * 60_000).toISOString() }), SkipTaskGrantError);
+});
+
+test("replacement and revocation advance the witnessed policy head", async (t) => {
+  const { db, user } = await seeded();
+  t.after(() => db.close());
+  const head = witness();
+  const store = new SkipTaskGrantStore(db, head, async (_principal, tasks) => tasks[0]?.taskId === "T100");
+  assert.equal(await store.replace(user, input()), 1);
+  const seen: string[] = [];
+  assert.equal(await store.visit(user, async (grant) => {
+    seen.push(`${grant.revision}:${grant.tasks[0]?.fields.join(",")}`);
+    return true;
+  }), true);
+  assert.deepEqual(seen, ["1:summary"]);
+  assert.equal(await store.revoke(user), 2);
+  assert.equal(await store.visit(user, async () => { throw new Error("revoked grant published"); }), false);
+  assert.equal(await store.replace(user, input()), 3);
+  const audit = await db.query<{ action: string }>(
+    "SELECT action FROM admin_audit_events WHERE workspace_id=$1 ORDER BY created_at, id",
+    [user.workspaceId],
+  );
+  assert.deepEqual(audit.rows.map((row) => row.action).sort(), [
+    "skip_task_grants.replaced", "skip_task_grants.replaced", "skip_task_grants.revoked",
+  ]);
+  const key = [...head.heads.keys()][0]!;
+  head.heads.set(key, 4);
+  assert.equal(await store.visit(user, async () => { throw new Error("rolled-back grant published"); }), false);
+  await assert.rejects(store.replace(user, input()), (error) =>
+    error instanceof SkipTaskGrantError && error.code === "unavailable");
+});
+
+test("task access, current membership and Desktop session are required", async (t) => {
+  const { db, user } = await seeded();
+  t.after(() => db.close());
+  const store = new SkipTaskGrantStore(db, witness(), async () => false);
+  await assert.rejects(store.replace(user, input()), (error) =>
+    error instanceof SkipTaskGrantError && error.code === "denied");
+  const allowed = new SkipTaskGrantStore(db, witness(), async () => true);
+  await allowed.replace(user, input());
+  await db.query("DELETE FROM organization_memberships WHERE organization_id=$1 AND user_id=$2",
+    [user.organizationId, user.userId]);
+  assert.equal(await allowed.visit(user, async () => { throw new Error("former member published"); }), false);
+  await assert.rejects(allowed.revoke(user), (error) =>
+    error instanceof SkipTaskGrantError && error.code === "denied");
+  await assert.rejects(allowed.replace({ ...user, handoff: true }, input()), (error) =>
+    error instanceof SkipTaskGrantError && error.code === "denied");
+});
