@@ -501,6 +501,7 @@ export function createMcpHandler(input: {
       // A grant or an agent identity holds no membership in the workspace.
       role: personOnly ? workspace.role : "none",
       origin: citationOrigin,
+      approvalsPageEnabled: config.approvalsPageEnabled === true,
       endpointUrl: `${site}${rawPath}`,
       desktopCall,
       ...(oauth ? { oauth } : {}),
