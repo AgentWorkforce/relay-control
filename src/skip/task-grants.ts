@@ -29,6 +29,7 @@ type Row = {
   tasks: unknown;
   expires_at: Date | string | null;
   revoked_at: Date | string | null;
+  updated_at: Date | string;
 };
 
 export class SkipTaskGrantError extends Error {
@@ -109,9 +110,13 @@ function admitted(principal: Principal): boolean {
     principal.scopes.includes("desktop:workspaces");
 }
 
-async function currentPrincipal(tx: SqlExecutor, principal: Principal): Promise<Date | null> {
-  const result = await tx.query<{ expires_at: Date | string }>(
-    `SELECT s.access_token_expires_at AS expires_at FROM token_sessions s
+async function currentPrincipal(tx: SqlExecutor, principal: Principal): Promise<{
+  expiresAt: Date;
+  membershipSince: Date;
+} | null> {
+  const result = await tx.query<{ expires_at: Date | string; membership_since: Date | string }>(
+    `SELECT s.access_token_expires_at AS expires_at, m.created_at AS membership_since
+       FROM token_sessions s
        JOIN workspaces w ON w.id = s.workspace_id AND w.organization_id = s.organization_id
        JOIN organization_memberships m ON m.organization_id = s.organization_id AND m.user_id = s.user_id
        WHERE s.id = $1 AND s.token_family_id = $2 AND s.user_id = $3
@@ -124,9 +129,12 @@ async function currentPrincipal(tx: SqlExecutor, principal: Principal): Promise<
       principal.organizationId, principal.workspaceId],
   );
   const expiresAt = result.rows[0]?.expires_at;
-  if (!expiresAt) return null;
+  const membershipSince = result.rows[0]?.membership_since;
+  if (!expiresAt || !membershipSince) return null;
   const deadline = new Date(expiresAt);
-  return deadline.getTime() > Date.now() ? deadline : null;
+  const since = new Date(membershipSince);
+  return deadline.getTime() > Date.now() && Number.isFinite(since.getTime())
+    ? { expiresAt: deadline, membershipSince: since } : null;
 }
 
 function asHead(principal: Principal, row: Row): SkipTaskGrantHead | null {
@@ -168,14 +176,14 @@ export class SkipTaskGrantStore {
 
   private async change(principal: Principal, input: SkipTaskGrantInput | null): Promise<number> {
     return this.database.transaction(async (tx) => {
-      const credentialExpiry = await currentPrincipal(tx, principal);
-      if (!credentialExpiry) {
+      const identity = await currentPrincipal(tx, principal);
+      if (!identity) {
         throw new SkipTaskGrantError("denied", "Session or membership is no longer current");
       }
       if (input && !await this.verifyTaskScope(principal, input.tasks)) {
         throw new SkipTaskGrantError("denied", "Task access was not verified");
       }
-      if (credentialExpiry.getTime() <= Date.now()) {
+      if (identity.expiresAt.getTime() <= Date.now()) {
         throw new SkipTaskGrantError("denied", "Session expired during task verification");
       }
       await tx.query(
@@ -235,20 +243,24 @@ export class SkipTaskGrantStore {
   ): Promise<boolean> {
     if (!admitted(principal)) return false;
     return this.database.transaction(async (tx) => {
-      const credentialExpiry = await currentPrincipal(tx, principal);
-      if (!credentialExpiry) return false;
+      const identity = await currentPrincipal(tx, principal);
+      if (!identity) return false;
       const result = await tx.query<Row>(
-        `SELECT revision, tasks, expires_at, revoked_at FROM skip_task_grant_heads
+        `SELECT revision, tasks, expires_at, revoked_at, updated_at FROM skip_task_grant_heads
           WHERE workspace_id = $1 AND user_id = $2 AND token_family_id = $3 FOR UPDATE`,
         [principal.workspaceId, principal.userId, principal.tokenFamilyId],
       );
       const row = result.rows[0];
       if (!row) return false;
+      // A membership can be removed and re-created while its token family
+      // survives. Keep the policy head for revision continuity, but never
+      // resurrect a grant written under the earlier membership generation.
+      if (new Date(row.updated_at).getTime() < identity.membershipSince.getTime()) return false;
       const head = asHead(principal, row);
       if (!head) return false;
       const floor = await this.witness.floor(keyFor(principal));
       if (floor !== head.revision) return false;
-      const commitBefore = new Date(Math.min(credentialExpiry.getTime(), head.expiresAt.getTime()));
+      const commitBefore = new Date(Math.min(identity.expiresAt.getTime(), head.expiresAt.getTime()));
       if (commitBefore.getTime() <= Date.now()) return false;
       const controller = new AbortController();
       let active = true;

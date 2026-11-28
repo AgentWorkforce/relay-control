@@ -123,6 +123,36 @@ test("task access, current membership and Desktop session are required", async (
     error instanceof SkipTaskGrantError && error.code === "denied");
 });
 
+test("membership rejoin retains revision but cannot resurrect the earlier grant", async (t) => {
+  const { db, user } = await seeded();
+  t.after(() => db.close());
+  const head = witness();
+  const store = new SkipTaskGrantStore(db, head, async () => true, lease);
+  assert.equal(await store.replace(user, input()), 1);
+  await db.query("DELETE FROM organization_memberships WHERE organization_id=$1 AND user_id=$2",
+    [user.organizationId, user.userId]);
+  assert.equal(await store.visit(user, async () => { throw new Error("departed member published"); }), false);
+  await new Promise((resolve) => setTimeout(resolve, 10));
+  await db.query("INSERT INTO organization_memberships (organization_id,user_id,role) VALUES ($1,$2,$3)",
+    [user.organizationId, user.userId, user.role]);
+  const rejoined = { ...user, sessionId: randomUUID() };
+  await db.query(
+    `INSERT INTO token_sessions
+      (id,token_family_id,user_id,organization_id,workspace_id,scopes,
+       access_token_hash,refresh_token_hash,access_token_expires_at,refresh_token_expires_at)
+     VALUES ($1,$2,$3,$4,$5,$6,$7,$8,now() + interval '1 hour',now() + interval '1 day')`,
+    [rejoined.sessionId, rejoined.tokenFamilyId, rejoined.userId, rejoined.organizationId,
+      rejoined.workspaceId, rejoined.scopes, randomUUID(), randomUUID()],
+  );
+  assert.equal(await store.visit(rejoined, async () => { throw new Error("old grant resurrected"); }), false);
+  assert.equal(await store.replace(rejoined, input()), 2);
+  let writes = 0;
+  assert.equal(await store.visit(rejoined, async (_grant, _deadline, _signal, commitOutput) => {
+    commitOutput(() => { writes += 1; return undefined; });
+  }), true);
+  assert.equal(writes, 1);
+});
+
 test("credential expiry during canonical verification refuses publication", async (t) => {
   const { db, user } = await seeded();
   t.after(() => db.close());
