@@ -84,9 +84,8 @@ test("replacement and revocation advance the witnessed policy head", async (t) =
   const store = new SkipTaskGrantStore(db, head, async (_principal, tasks) => tasks[0]?.taskId === "T100", lease);
   assert.equal(await store.replace(user, input()), 1);
   const seen: string[] = [];
-  assert.equal(await store.visit(user, async (grant) => {
-    seen.push(`${grant.revision}:${grant.tasks[0]?.fields.join(",")}`);
-    return true;
+  assert.equal(await store.visit(user, async (grant, _deadline, _signal, commitOutput) => {
+    commitOutput(() => { seen.push(`${grant.revision}:${grant.tasks[0]?.fields.join(",")}`); });
   }), true);
   assert.deepEqual(seen, ["1:summary"]);
   assert.equal(await store.revoke(user), 2);
@@ -159,10 +158,89 @@ test("canonical lease denial and a stalled sink never report a committed grant",
   const blocked = new SkipTaskGrantStore(db, head, async () => true,
     async (_principal, _tasks, commit) => commit());
   const abort = new AbortController();
-  const pending = blocked.visit(user, async (_grant, _deadline, signal) =>
-    new Promise<boolean>((resolve) => {
-      signal.addEventListener("abort", () => resolve(false), { once: true });
-    }), abort.signal);
+  const pending = blocked.visit(user, async (_grant, _deadline, signal) => {
+    await new Promise<void>((resolve) => {
+      signal.addEventListener("abort", () => resolve(), { once: true });
+    });
+  }, abort.signal);
   setTimeout(() => abort.abort(), 20);
   assert.equal(await pending, false);
+});
+
+for (const exit of ["return", "throw"] as const) test(`early lease ${exit} aborts an in-flight sink before output`, async (t) => {
+  const { db, user } = await seeded();
+  t.after(() => db.close());
+  const head = witness();
+  let sinkEntered!: () => void;
+  const entered = new Promise<void>((resolve) => { sinkEntered = resolve; });
+  let releaseSink!: () => void;
+  const sinkGate = new Promise<void>((resolve) => { releaseSink = resolve; });
+  const store = new SkipTaskGrantStore(db, head, async () => true,
+    async (_principal, _tasks, commit) => {
+      void commit(); // Faulty canonical lease fails to await publication.
+      await entered;
+      if (exit === "throw") throw new Error("lease failed");
+      return false;
+    });
+  await store.replace(user, input());
+  let outputs = 0;
+  const visit = store.visit(user, async (_grant, _deadline, _signal, commitOutput) => {
+    sinkEntered();
+    await sinkGate;
+    commitOutput(() => { outputs += 1; });
+  });
+  if (exit === "throw") await assert.rejects(visit, /lease failed/);
+  else assert.equal(await visit, false);
+  await store.revoke(user);
+  releaseSink();
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(outputs, 0);
+});
+
+test("an accepted output remains accepted when lease cleanup later aborts", async (t) => {
+  const { db, user } = await seeded();
+  t.after(() => db.close());
+  const head = witness();
+  let outputWritten!: () => void;
+  const written = new Promise<void>((resolve) => { outputWritten = resolve; });
+  const store = new SkipTaskGrantStore(db, head, async () => true,
+    async (_principal, _tasks, commit, signal) => {
+      await commit();
+      await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
+      return false;
+    });
+  await store.replace(user, input());
+  let outputs = 0;
+  const abort = new AbortController();
+  const visited = store.visit(user, async (_grant, _deadline, _signal, commitOutput) => {
+    commitOutput(() => { outputs += 1; outputWritten(); });
+  }, abort.signal);
+  await written;
+  abort.abort();
+  assert.equal(await visited, true);
+  assert.equal(outputs, 1);
+});
+
+test("credential expiry while sink waits closes its synchronous output gate", async (t) => {
+  const { db, user } = await seeded();
+  t.after(() => db.close());
+  const store = new SkipTaskGrantStore(db, witness(), async () => true, lease);
+  await store.replace(user, input());
+  await db.query("UPDATE token_sessions SET access_token_expires_at = now() + interval '250 milliseconds' WHERE id=$1",
+    [user.sessionId]);
+  let sinkEntered!: () => void;
+  const entered = new Promise<void>((resolve) => { sinkEntered = resolve; });
+  let releaseSink!: () => void;
+  const gate = new Promise<void>((resolve) => { releaseSink = resolve; });
+  let outputs = 0;
+  const visited = store.visit(user, async (_grant, _deadline, _signal, commitOutput) => {
+    sinkEntered();
+    await gate;
+    commitOutput(() => { outputs += 1; });
+  });
+  await entered;
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  releaseSink();
+  assert.equal(await visited, false);
+  assert.equal(outputs, 0);
 });

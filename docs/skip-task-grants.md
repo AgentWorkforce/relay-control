@@ -21,7 +21,8 @@ implementation in this change:
    through the awaited output commit. A workspace membership or project-cache
    hit alone is insufficient. The lease must respect cancellation within five
    seconds; the sink receives the earlier of credential and grant expiry and
-   must reject output at or after that wall-clock time.
+   must make its final output write inside the supplied synchronous
+   `commitOutput` gate. An unawaited or late callback cannot reopen it.
 3. A monotonic revision witness outside Control's restorable database. It
    must retain the highest committed head across database restore. When its
    floor differs from the stored revision, the store refuses publication and

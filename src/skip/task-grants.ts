@@ -224,7 +224,12 @@ export class SkipTaskGrantStore {
    */
   async visit(
     principal: Principal,
-    publish: (grant: SkipTaskGrantHead, commitBefore: Date, signal: AbortSignal) => Promise<boolean>,
+    publish: (
+      grant: SkipTaskGrantHead,
+      commitBefore: Date,
+      signal: AbortSignal,
+      commitOutput: (write: () => void) => boolean,
+    ) => Promise<void>,
     signal?: AbortSignal,
   ): Promise<boolean> {
     if (!admitted(principal)) return false;
@@ -247,14 +252,26 @@ export class SkipTaskGrantStore {
       const controller = new AbortController();
       let active = true;
       let committed = false;
+      let commitCalled = false;
       const abort = () => controller.abort();
       signal?.addEventListener("abort", abort, { once: true });
       const timer = setTimeout(abort, Math.min(5_000, Math.max(1, commitBefore.getTime() - Date.now())));
       try {
         if (signal?.aborted) return false;
         const lease = this.visitTaskScope(principal, head.tasks, async () => {
-          if (!active || controller.signal.aborted || commitBefore.getTime() <= Date.now()) return false;
-          committed = await publish(head, commitBefore, controller.signal);
+          if (commitCalled || !active || controller.signal.aborted || commitBefore.getTime() <= Date.now()) return false;
+          commitCalled = true;
+          const commitOutput = (write: () => void): boolean => {
+            if (committed || !active || controller.signal.aborted || commitBefore.getTime() <= Date.now()) return false;
+            write();
+            committed = true;
+            return true;
+          };
+          const work = Promise.resolve().then(() => publish(head, commitBefore, controller.signal, commitOutput));
+          // A faulty lease may return without awaiting commit; absorb its late
+          // rejection while the output gate below stays closed after exit.
+          void work.catch(() => {});
+          await work;
           return committed;
         }, controller.signal);
         const cancelled = new Promise<false>((resolve) => {
@@ -262,9 +279,13 @@ export class SkipTaskGrantStore {
           else controller.signal.addEventListener("abort", () => resolve(false), { once: true });
         });
         await Promise.race([lease, cancelled]);
-        return committed && !controller.signal.aborted;
+        return committed;
+      } catch (error) {
+        if (committed) return true;
+        throw error;
       } finally {
         active = false;
+        controller.abort();
         clearTimeout(timer);
         signal?.removeEventListener("abort", abort);
       }
