@@ -129,12 +129,25 @@ test("membership rejoin retains revision but cannot resurrect the earlier grant"
   const head = witness();
   const store = new SkipTaskGrantStore(db, head, async () => true, lease);
   assert.equal(await store.replace(user, input()), 1);
+  const before = await db.query<{ updated_at: Date | string; generation: string }>(
+    `SELECT h.updated_at, g.generation FROM skip_task_grant_heads h
+       JOIN skip_task_membership_generations g
+         ON g.organization_id = h.organization_id AND g.user_id = h.user_id
+      WHERE h.workspace_id = $1 AND h.user_id = $2`,
+    [user.workspaceId, user.userId],
+  );
   await db.query("DELETE FROM organization_memberships WHERE organization_id=$1 AND user_id=$2",
     [user.organizationId, user.userId]);
   assert.equal(await store.visit(user, async () => { throw new Error("departed member published"); }), false);
-  await new Promise((resolve) => setTimeout(resolve, 10));
-  await db.query("INSERT INTO organization_memberships (organization_id,user_id,role) VALUES ($1,$2,$3)",
-    [user.organizationId, user.userId, user.role]);
+  await db.query("INSERT INTO organization_memberships (organization_id,user_id,role,created_at) VALUES ($1,$2,$3,$4)",
+    [user.organizationId, user.userId, user.role, before.rows[0]!.updated_at]);
+  // Equal timestamps deliberately defeat a timestamp-order generation check.
+  const afterMembership = await db.query<{ created_at: Date | string }>(
+    "SELECT created_at FROM organization_memberships WHERE organization_id=$1 AND user_id=$2",
+    [user.organizationId, user.userId],
+  );
+  assert.equal(new Date(afterMembership.rows[0]!.created_at).getTime(),
+    new Date(before.rows[0]!.updated_at).getTime());
   const rejoined = { ...user, sessionId: randomUUID() };
   await db.query(
     `INSERT INTO token_sessions
@@ -146,6 +159,11 @@ test("membership rejoin retains revision but cannot resurrect the earlier grant"
   );
   assert.equal(await store.visit(rejoined, async () => { throw new Error("old grant resurrected"); }), false);
   assert.equal(await store.replace(rejoined, input()), 2);
+  const after = await db.query<{ generation: string }>(
+    "SELECT generation FROM skip_task_membership_generations WHERE organization_id=$1 AND user_id=$2",
+    [user.organizationId, user.userId],
+  );
+  assert.notEqual(after.rows[0]?.generation, before.rows[0]?.generation);
   let writes = 0;
   assert.equal(await store.visit(rejoined, async (_grant, _deadline, _signal, commitOutput) => {
     commitOutput(() => { writes += 1; return undefined; });

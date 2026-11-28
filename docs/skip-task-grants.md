@@ -11,10 +11,12 @@ be authorized for each task. The base card is allowed only for a task named in
 the grant. A grant expires within one hour.
 
 The head survives membership removal so its revision cannot restart at zero
-for a surviving token family. A rejoined member cannot reuse an earlier grant:
-publication requires the grant update time to be at least the current
-membership's creation time. Replacing the grant after rejoin advances the same
-witnessed policy head.
+for a surviving token family. A separate membership-generation row cascades
+when membership is removed. Publication requires the grant's UUID generation
+to match the current one, so a rejoined member cannot reuse an earlier grant,
+even if timestamps collide or transactions commit out of start order.
+Replacing the grant after rejoin creates a fresh generation and advances the
+same witnessed policy head.
 
 The store requires three supplied authorities, none of which has a production
 implementation in this change:
