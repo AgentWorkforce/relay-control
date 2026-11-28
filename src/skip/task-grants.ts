@@ -55,7 +55,8 @@ export type VerifyTaskScope = (
 export type VisitTaskScope = (
   principal: Principal,
   tasks: readonly SkipTaskGrant[],
-  commit: () => Promise<boolean>,
+  /** The lease invalidates this guard synchronously before releasing authority. */
+  commit: (isCurrent: () => boolean) => Promise<boolean>,
   signal: AbortSignal,
 ) => Promise<boolean>;
 
@@ -228,7 +229,7 @@ export class SkipTaskGrantStore {
       grant: SkipTaskGrantHead,
       commitBefore: Date,
       signal: AbortSignal,
-      commitOutput: (write: () => void) => boolean,
+      commitOutput: (write: () => undefined) => boolean,
     ) => Promise<void>,
     signal?: AbortSignal,
   ): Promise<boolean> {
@@ -253,17 +254,22 @@ export class SkipTaskGrantStore {
       let active = true;
       let committed = false;
       let commitCalled = false;
+      let writeAttempted = false;
       const abort = () => controller.abort();
       signal?.addEventListener("abort", abort, { once: true });
       const timer = setTimeout(abort, Math.min(5_000, Math.max(1, commitBefore.getTime() - Date.now())));
       try {
         if (signal?.aborted) return false;
-        const lease = this.visitTaskScope(principal, head.tasks, async () => {
+        const lease = this.visitTaskScope(principal, head.tasks, async (isCurrent) => {
           if (commitCalled || !active || controller.signal.aborted || commitBefore.getTime() <= Date.now()) return false;
           commitCalled = true;
-          const commitOutput = (write: () => void): boolean => {
-            if (committed || !active || controller.signal.aborted || commitBefore.getTime() <= Date.now()) return false;
-            write();
+          const commitOutput = (write: () => undefined): boolean => {
+            if (writeAttempted || !isCurrent() || !active || controller.signal.aborted ||
+                commitBefore.getTime() <= Date.now()) return false;
+            writeAttempted = true;
+            if (write() !== undefined) {
+              throw new SkipTaskGrantError("invalid", "Output write must be synchronous");
+            }
             committed = true;
             return true;
           };

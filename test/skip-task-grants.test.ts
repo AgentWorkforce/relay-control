@@ -35,7 +35,8 @@ const input = () => ({
   tasks: [{ taskId: "T100", fields: ["summary" as const], sessionRef: false }],
   expiresAt: new Date(Date.now() + 30 * 60_000),
 });
-const lease = async (_principal: Principal, _tasks: unknown, commit: () => Promise<boolean>) => commit();
+const lease = async (_principal: Principal, _tasks: unknown,
+  commit: (isCurrent: () => boolean) => Promise<boolean>) => commit(() => true);
 
 async function seeded() {
   const db = new PGliteDatabase();
@@ -128,7 +129,7 @@ test("credential expiry during canonical verification refuses publication", asyn
   const store = new SkipTaskGrantStore(db, witness(), async () => true,
     async (_principal, _tasks, commit) => {
       await new Promise((resolve) => setTimeout(resolve, 60));
-      return commit();
+      return commit(() => true);
     });
   await store.replace(user, input());
   await db.query("UPDATE token_sessions SET access_token_expires_at = now() + interval '30 milliseconds' WHERE id=$1",
@@ -147,7 +148,7 @@ test("canonical lease denial and a stalled sink never report a committed grant",
     async (_principal, _tasks, commit, signal) => {
       await gate;
       if (revoked || signal.aborted) return false;
-      return commit();
+      return commit(() => true);
     });
   await store.replace(user, input());
   const attempted = store.visit(user, async () => { throw new Error("revoked entitlement published"); });
@@ -156,7 +157,7 @@ test("canonical lease denial and a stalled sink never report a committed grant",
   assert.equal(await attempted, false);
 
   const blocked = new SkipTaskGrantStore(db, head, async () => true,
-    async (_principal, _tasks, commit) => commit());
+    async (_principal, _tasks, commit) => commit(() => true));
   const abort = new AbortController();
   const pending = blocked.visit(user, async (_grant, _deadline, signal) => {
     await new Promise<void>((resolve) => {
@@ -177,8 +178,10 @@ for (const exit of ["return", "throw"] as const) test(`early lease ${exit} abort
   const sinkGate = new Promise<void>((resolve) => { releaseSink = resolve; });
   const store = new SkipTaskGrantStore(db, head, async () => true,
     async (_principal, _tasks, commit) => {
-      void commit(); // Faulty canonical lease fails to await publication.
+      let leaseCurrent = true;
+      void commit(() => leaseCurrent); // Faulty lease fails to await publication.
       await entered;
+      leaseCurrent = false; // The canonical authority closes its guard before exit.
       if (exit === "throw") throw new Error("lease failed");
       return false;
     });
@@ -197,6 +200,47 @@ for (const exit of ["return", "throw"] as const) test(`early lease ${exit} abort
   assert.equal(outputs, 0);
 });
 
+test("an immediately released canonical lease closes its write guard before a queued sink runs", async (t) => {
+  const { db, user } = await seeded();
+  t.after(() => db.close());
+  const store = new SkipTaskGrantStore(db, witness(), async () => true,
+    async (_principal, _tasks, commit) => {
+      let current = true;
+      void commit(() => current);
+      current = false;
+      return false;
+    });
+  await store.replace(user, input());
+  let outputs = 0;
+  assert.equal(await store.visit(user, async (_grant, _deadline, _signal, commitOutput) => {
+    commitOutput(() => { outputs += 1; return undefined; });
+  }), false);
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  assert.equal(outputs, 0);
+});
+
+test("the synchronous output gate is one-shot even under reentry", async (t) => {
+  const { db, user } = await seeded();
+  t.after(() => db.close());
+  const store = new SkipTaskGrantStore(db, witness(), async () => true, lease);
+  await store.replace(user, input());
+  let outputs = 0;
+  let nested = true;
+  assert.equal(await store.visit(user, async (_grant, _deadline, _signal, commitOutput) => {
+    assert.equal(commitOutput(() => {
+      outputs += 1;
+      nested = commitOutput(() => { outputs += 1; return undefined; });
+      return undefined;
+    }), true);
+    if (false) {
+      // @ts-expect-error A Promise-returning writer is not a synchronous output primitive.
+      commitOutput(async () => undefined);
+    }
+  }), true);
+  assert.equal(nested, false);
+  assert.equal(outputs, 1);
+});
+
 test("an accepted output remains accepted when lease cleanup later aborts", async (t) => {
   const { db, user } = await seeded();
   t.after(() => db.close());
@@ -205,7 +249,7 @@ test("an accepted output remains accepted when lease cleanup later aborts", asyn
   const written = new Promise<void>((resolve) => { outputWritten = resolve; });
   const store = new SkipTaskGrantStore(db, head, async () => true,
     async (_principal, _tasks, commit, signal) => {
-      await commit();
+      await commit(() => true);
       await new Promise<void>((resolve) => signal.addEventListener("abort", () => resolve(), { once: true }));
       return false;
     });
