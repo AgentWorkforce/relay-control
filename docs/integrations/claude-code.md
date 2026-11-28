@@ -129,7 +129,10 @@ the body is exactly one of the three shapes, and mixed or extra members are
   this call; don't wait." The id must match `^[A-Za-z0-9_-]{1,200}$` (400
   `invalid_attestation`). It is stored with proof `""` for 180 s. It never
   replaces a stored row (a real proof stays and still verifies), and nothing
-  is stored for a tool use a call already spent. Always 204.
+  is stored for a tool use a call already spent. Always 204. A marker is
+  unsigned, so it never keeps out a proof: a proof deposited later that
+  verifies replaces a stored marker, whichever sign-in of the same person
+  left it (in one statement, and only while the row is still a marker).
 
 Both need a session with a token family, or the answer is 400 `unbound`. No
 migration is involved: `""` satisfies the table's constraints, and the sweep
@@ -149,8 +152,13 @@ Desktop's identity-free tools (`list_relay_agents`, `get_relay_agent_card`,
 relay-app's `IDENTITY_FREE_TOOLS`), which Desktop never signs or marks; and
 the call's token family has an unexpired sentinel, which is read and never
 taken. It then takes again after 100, 150, 250, 400, 500, 500… ms, for up to
-10 s in all since the first miss. A proof or a marker ends the wait as
-above. Still nothing is no verified chat, logged as `miss_after_wait`, so
+10 s in all since the first miss; the sentinel read and every take are
+bounded by the time left, so a stalled store read is abandoned at the
+deadline. A proof or a marker ends the wait as above. A call that waited
+re-checks its credential before it acts: a credential revoked, or a session
+that no longer resolves to the same person, token family and workspace,
+during the wait is refused with JSON-RPC `-32001 Unauthorized` (HTTP 401),
+and nothing is dispatched. Still nothing is no verified chat, logged as `miss_after_wait`, so
 actor tools fail closed as before. A store failure at any point is logged as
 `error` and the call proceeds with no verified chat, never a 500. A Desktop
 that never declares never makes a call wait.

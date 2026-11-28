@@ -283,7 +283,8 @@ export type ClaudeHandoffStore = {
   /**
    * Stores a proof; "exists" when this exact proof is already stored,
    * "conflict" when another one is, "spent" when its tool use was already
-   * spent by a call (nothing is stored then).
+   * spent by a call (nothing is stored then). A marker stored for the tool use,
+   * by any token family, is replaced (the caller has verified the proof).
    */
   put(input: { workspaceId: string; userId: string; toolUseId: string; proof: string; expiresAt: Date;
     /** The depositing session's token family; null is stored but never matches a call. */
@@ -303,7 +304,8 @@ export type ClaudeHandoffStore = {
   /**
    * Stores a marker (proof "") for a call no proof is coming for, to expire
    * CLAUDE_UNATTESTED_MARKER_TTL_SECONDS from now. Never replaces a stored row
-   * ("exists"), and stores nothing for a tool use a call already spent.
+   * ("exists"), and stores nothing for a tool use a call already spent. A
+   * verified proof deposited later replaces it.
    */
   markUnattested(input: { workspaceId: string; userId: string; toolUseId: string; tokenFamilyId: string }):
     Promise<"stored" | "exists" | "spent">;
@@ -338,6 +340,16 @@ export function postgresClaudeHandoffStore(database: SqlExecutor): ClaudeHandoff
           [input.workspaceId, input.userId, input.toolUseId, input.proof, input.expiresAt, input.tokenFamilyId],
         );
         if (inserted.rows.length === 1) return "stored";
+        // A marker (proof "") is unsigned, so it never keeps out a proof that
+        // verified, whichever token family left it: one statement replaces it
+        // only while it is still a marker. A real proof is never replaced.
+        const replaced = await database.query<{ tool_use_id: string }>(
+          `UPDATE mcp_attestation_handoffs SET proof = $4, expires_at = $5, token_family_id = $6
+            WHERE workspace_id = $1 AND user_id = $2 AND tool_use_id = $3 AND proof = ''
+            RETURNING tool_use_id`,
+          [input.workspaceId, input.userId, input.toolUseId, input.proof, input.expiresAt, input.tokenFamilyId],
+        );
+        if (replaced.rows.length === 1) return "stored";
         const existing = await database.query<{ proof: string; token_family_id: string | null }>(
           `SELECT proof, token_family_id FROM mcp_attestation_handoffs
             WHERE workspace_id = $1 AND user_id = $2 AND tool_use_id = $3`,
@@ -426,9 +438,35 @@ export type ClaudeHandoffLog = (message: string, fields: Record<string, unknown>
 export const CLAUDE_HANDOFF_TAKE_LOG = "claude attestation handoff take";
 const defaultHandoffLog: ClaudeHandoffLog = (message, fields) => console.warn(`[selfhost-mcp] ${message}`, fields);
 
-/** The take's optional async-handoff clock; tests inject both so nothing really waits. */
-export type ClaudeHandoffClock = { sleep?: (ms: number) => Promise<void>; now?: () => number };
+/**
+ * The take's optional async-handoff clock; tests inject it so nothing really
+ * waits. `timer` bounds each store read in the wait by the time left: its
+ * promise settles when `ms` have passed, and `cancel` stops it early.
+ */
+export type ClaudeHandoffClock = {
+  sleep?: (ms: number) => Promise<void>;
+  now?: () => number;
+  timer?: (ms: number) => { elapsed: Promise<void>; cancel: () => void };
+};
 const defaultSleep = (ms: number) => new Promise<void>(resolve => setTimeout(resolve, ms));
+const defaultTimer = (ms: number) => {
+  let handle: ReturnType<typeof setTimeout> | undefined;
+  const elapsed = new Promise<void>(resolve => { handle = setTimeout(resolve, ms); });
+  return { elapsed, cancel: () => clearTimeout(handle) };
+};
+const TIMED_OUT: unique symbol = Symbol("timed out");
+
+/**
+ * The handoff options. `onWait` runs once when the call starts waiting for a
+ * late proof (a declared family's miss, or a read the wait budget cut off), so
+ * the caller can re-check its credential before acting on the result: the
+ * credential may have been revoked meanwhile.
+ */
+export type ClaudeHandoffOptions = {
+  store: ClaudeHandoffStore;
+  log?: ClaudeHandoffLog;
+  onWait?: () => void;
+} & ClaudeHandoffClock;
 
 /**
  * Removes the proof from the parsed request in place, so no tool ever sees or
@@ -451,8 +489,10 @@ const defaultSleep = (ms: number) => new Promise<void>(resolve => setTimeout(res
  * call to a tool that acts as the chat (not CLAUDE_IDENTITY_FREE_TOOLS) from a
  * token family that declared async handoff keeps taking, with
  * CLAUDE_ASYNC_HANDOFF_BACKOFF_MS between takes, for up to
- * CLAUDE_ASYNC_HANDOFF_WAIT_MS since the first miss; still nothing is no
- * attestation (`miss_after_wait`). Other misses never wait.
+ * CLAUDE_ASYNC_HANDOFF_WAIT_MS since the first miss, store reads included
+ * (a read still pending at the deadline is abandoned); still nothing is no
+ * attestation (`miss_after_wait`). Other misses never wait. `onWait` tells
+ * the caller the call waited, so it re-checks its credential.
  */
 export async function claudeAttestationFor(body: unknown, headers: Headers, auth: {
   workspaceId: string;
@@ -461,7 +501,7 @@ export async function claudeAttestationFor(body: unknown, headers: Headers, auth
   /** The calling session's token family; a handoff is taken only by the family that deposited it. */
   tokenFamilyId?: string;
 }, store: AttestationStore, nowMs?: number,
-handoff?: { store: ClaudeHandoffStore; log?: ClaudeHandoffLog } & ClaudeHandoffClock): Promise<ClaudeAttestation | undefined> {
+handoff?: ClaudeHandoffOptions): Promise<ClaudeAttestation | undefined> {
   if (Array.isArray(body)) {
     const present = body.map(takeProof).some(result => result.present);
     if (present) return fail("batched proof");
@@ -491,22 +531,46 @@ handoff?: { store: ClaudeHandoffStore; log?: ClaudeHandoffLog } & ClaudeHandoffC
     const key = { workspaceId: auth.workspaceId, userId: auth.userId, tokenFamilyId };
     let proof: string | null;
     let waited = false;
+    const startWaiting = () => {
+      if (waited) return;
+      waited = true;
+      handoff.onWait?.();
+    };
     try {
       proof = await handoff.store.take({ ...key, toolUseId });
       // Wait only for a tool Desktop signs or marks, and only for a family
       // that declared it deposits in the background (old Desktops never do).
-      if (proof === null && (toolName !== null && !CLAUDE_IDENTITY_FREE_TOOLS.has(toolName)) &&
-          await handoff.store.asyncDeclared(key)) {
-        waited = true;
+      if (proof === null && toolName !== null && !CLAUDE_IDENTITY_FREE_TOOLS.has(toolName)) {
         const sleep = handoff.sleep ?? defaultSleep;
         const now = handoff.now ?? Date.now;
+        const timer = handoff.timer ?? defaultTimer;
+        // The whole wait, store reads included, fits in the budget since the first miss.
         const deadline = now() + CLAUDE_ASYNC_HANDOFF_WAIT_MS;
-        for (let attempt = 0; proof === null; attempt++) {
+        const bounded = async <T>(read: Promise<T>): Promise<T | typeof TIMED_OUT> => {
+          // A read abandoned at the deadline may still fail later; that is not this call's error.
+          read.catch(() => undefined);
           const remaining = deadline - now();
-          if (remaining <= 0) break;
-          const delay = CLAUDE_ASYNC_HANDOFF_BACKOFF_MS[Math.min(attempt, CLAUDE_ASYNC_HANDOFF_BACKOFF_MS.length - 1)]!;
-          await sleep(Math.min(delay, remaining));
-          proof = await handoff.store.take({ ...key, toolUseId });
+          if (remaining <= 0) return TIMED_OUT;
+          const limit = timer(remaining);
+          try {
+            return await Promise.race([read, limit.elapsed.then((): typeof TIMED_OUT => TIMED_OUT)]);
+          } finally {
+            limit.cancel();
+          }
+        };
+        const declared = await bounded(handoff.store.asyncDeclared(key));
+        if (declared === TIMED_OUT) startWaiting();
+        else if (declared) {
+          startWaiting();
+          for (let attempt = 0; proof === null; attempt++) {
+            const remaining = deadline - now();
+            if (remaining <= 0) break;
+            const delay = CLAUDE_ASYNC_HANDOFF_BACKOFF_MS[Math.min(attempt, CLAUDE_ASYNC_HANDOFF_BACKOFF_MS.length - 1)]!;
+            await sleep(Math.min(delay, remaining));
+            const taken = await bounded(handoff.store.take({ ...key, toolUseId }));
+            if (taken === TIMED_OUT) break;
+            proof = taken;
+          }
         }
       }
     } catch (error) {
