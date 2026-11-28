@@ -210,6 +210,7 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
       "Ask your owner to approve exact actions (a Tier O approval request). This grants nothing: it returns a request_id and an approve_url to give your owner, who approves or denies in their own signed-in Agent Relay session. Nothing is approved until they do.",
       "Poll the request by its request_id. Once it is approved, send the same actions in owner_approval with approval_ref set to its approval_id; the recipient's Agent Relay then verifies and redeems it as any owner approval.",
       "actions use the owner_approval action shapes: {class, target, conditions?}, one per class and target. The request is made as your own Agent Relay identity, to your own owner.",
+      "On an install whose dashboard has no approvals page, this refuses with approvals_unavailable and requests nothing; ask your owner directly instead.",
     ].join(" "),
     inputSchema: {
       actions: z.array(z.record(z.string(), z.unknown())).min(1).max(20).describe("The exact actions to approve, each {class, target, conditions?}."),

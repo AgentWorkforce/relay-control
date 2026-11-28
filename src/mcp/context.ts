@@ -45,6 +45,8 @@ export type McpContext = {
   role: WorkspaceRole;
   /** Site origin citations link to (the dashboard or public origin the request arrived on). */
   origin: string;
+  /** This install's dashboard serves /dashboard/approvals/<id> (config.approvalsPageEnabled). */
+  approvalsPageEnabled: boolean;
   /** The URL this request was served at. */
   endpointUrl: string;
   desktopCall: DesktopCallContext;
