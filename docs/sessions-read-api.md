@@ -277,7 +277,7 @@ against AWS before an operator sets `SELFHOST_HISTORY_UPLOAD_DIRECT=on`; run
 The read API serves the recall contract that `src/sessions/routes.ts`
 proxies: `GET /v1/sessions`, `/v1/sessions/activity`,
 `/v1/sessions/:id/events`, `/v1/events?session=&q=`, `/v1/sessions/:id/turns`,
-`/timing`, `/metadata`, `/catalog`, `/v1/sessions/titles`,
+`/timing`, `/metadata`, `/catalog`, `/summary`, `/analysis`, `/v1/sessions/titles`,
 `/v1/delivery/records`. Every read is a GET with the read token as `Bearer`
 and `workspace=` set to the authorized workspace; the response must attest the
 workspace through `X-Relayhistory-Workspace-Id`.
@@ -297,10 +297,32 @@ routes (`/cloud/api/v1/workspaces/{ws}/sessions...`):
 | 400 on an agent-filter read | A nested `error.code` beginning with `agent_` is preserved as a 400 refusal; its explanatory reason and message are not forwarded. Other 400s remain upstream failures. |
 | 404 on catalog (unknown session) | 200 empty catalog `{catalog:null,parents:[],children:[],commitLinks:[],truncated:false}` |
 | 404 on timing | 200 `{timing:null}` |
+| 404 on analysis (unknown session) | `404 {"error":"session_not_found"}`, as upstream answers it |
+| no title, an empty summary, or 404 on summary, for `.../sessions/:id/brief` | 200 `{sessionId, sourceProvider, status:"missing", stale:null, generatedAt:null, brief:null}` |
 | 401 | cached token dropped, one new handoff and retry |
 | 410 | `410 {"error":"cursor_expired"}`: the client restarts from the first page |
 | 503 (dormant or refusing) | `503 {"error":"relayhistory_session_failed","stage":"read","upstreamStatus":503}`, retryable; the cached token is kept |
 | other failures | `502 {"error":"relayhistory_session_failed","stage":"read","upstreamStatus":<status>}`; no retry, no upstream body |
+
+### Desktop brief and analysis
+
+Agent Relay Desktop's automatic naming and session overview read
+`GET /cloud/api/v1/workspaces/{ws}/sessions/{id}/brief?source=<harness>` and
+`.../sessions/{id}/analysis`, which answer in the bodies the desktop parsed from
+Cloud's legacy `.../reflex/sessions/{id}/{brief,analysis}`. Neither has a
+`reflex` alias, and Control serves no POST to request an analysis.
+
+- `brief` reads `/v1/sessions/titles?key=<source>:<id>` (read API
+  `READ_API_BRIEF_TITLES_WORKSPACES`) and, when a title exists,
+  `/v1/sessions/:id/summary?kind=short` (`READ_API_BRIEF_SUMMARY_ENABLED` and
+  the `READ_API_DIRECTORY_WORKSPACES` canary). The summary read serves a brief
+  only when it was generated from the session's current revisions, so a
+  `ready` brief is `stale: false`; anything else is `missing` with
+  `stale: null`, and no stale text is served. A summary with
+  `session_summary` provenance (the read API's fallback) is not a brief. Either
+  read answering 501 makes the route 501.
+- `analysis` passes `/v1/sessions/:id/analysis` through (read API
+  `READ_API_ANALYSIS_ENABLED`, default off: 501 `analysis_not_configured`).
 
 Handoff failures report `stage: "exchange"` the same way. Redirects are
 refused and never followed. The MCP shared-sessions tools report a 501 as an

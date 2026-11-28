@@ -1451,6 +1451,287 @@ test("recorded summaries fail closed on missing provenance, tenant attestation a
   }
 });
 
+// The desktop's brief and analysis reads (src/sessions/brief.ts), off the legacy reflex paths.
+
+const TITLES = "/v1/sessions/titles";
+const BRIEF_SUMMARY = "/v1/sessions/alpha-1/summary";
+const ANALYSIS = "/v1/sessions/alpha-1/analysis";
+const briefPath = (workspaceId: string, rest = "alpha-1/brief?source=codex") =>
+  `/api/v1/workspaces/${workspaceId}/sessions/${rest}`;
+const titlePage = (title = "Fix inbox scrolling") => ({
+  body: { titles: [{ source: "codex", sessionId: "alpha-1", title }], correlationId: "c" },
+});
+const readyBrief = {
+  status: "ready", kind: "short", summary: "The agent is fixing inbox scrolling on iPad.",
+  model: "recorded-model", builtAt: "2026-11-02T18:00:00.000Z", state: null,
+};
+const missingBrief = { sessionId: "alpha-1", sourceProvider: "codex", status: "missing", stale: null, generatedAt: null, brief: null };
+const readsOf = (env: Awaited<ReturnType<typeof setup>>, path: string) =>
+  env.history.requests.filter((entry) => entry.path === path).length;
+
+test("session brief: a current brief in the desktop's legacy shape, read for the caller's workspace", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  env.history.overrides.set(TITLES, () => titlePage());
+  env.history.overrides.set(BRIEF_SUMMARY, () => ({ body: { summary: readyBrief } }));
+  const response = await call(env.origin, briefPath(env.alpha), { token });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.deepEqual(response.body, {
+    sessionId: "alpha-1",
+    sourceProvider: "codex",
+    status: "ready",
+    stale: false,
+    generatedAt: "2026-11-02T18:00:00.000Z",
+    model: "recorded-model",
+    brief: { title: "Fix inbox scrolling", description: "The agent is fixing inbox scrolling on iPad." },
+  });
+  const titles = lastRequest(env.history.requests, (entry) => entry.path === TITLES)!;
+  assert.deepEqual(titles.query, { key: "codex:alpha-1", workspace: env.alpha });
+  assert.deepEqual(titles.workspaceParams, [env.alpha]);
+  const summary = lastRequest(env.history.requests, (entry) => entry.path === BRIEF_SUMMARY)!;
+  assert.deepEqual(summary.query, { source: "codex", kind: "short", workspace: env.alpha });
+  assert.match(summary.token ?? "", /^rth_at_read_/);
+  assert.equal(env.history.mints, 1);
+
+  // The /cloud prefix serves it too; the desktop's change is only a path change.
+  const prefixed = await call(env.origin, `/cloud${briefPath(env.alpha)}`, { token });
+  assert.equal(prefixed.status, 200);
+  assert.equal(prefixed.body.brief.title, "Fix inbox scrolling");
+
+  // With the read API's summary fallback on, a brief carries session_brief provenance.
+  env.history.overrides.set(BRIEF_SUMMARY, () => ({
+    body: {
+      summary: readyBrief,
+      provenance: { source: "session_brief", kind: "short", generatedAt: readyBrief.builtAt, revision: null, truncated: false },
+    },
+  }));
+  assert.equal((await call(env.origin, briefPath(env.alpha), { token })).body.status, "ready");
+});
+
+test("session brief: no current brief is missing with unknown staleness, never unconfirmed text", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  // No title: no brief, and the summary is not read.
+  env.history.overrides.set(TITLES, () => ({ body: { titles: [], correlationId: "c" } }));
+  const none = await call(env.origin, briefPath(env.alpha), { token });
+  assert.equal(none.status, 200);
+  assert.deepEqual(none.body, missingBrief);
+  assert.equal(readsOf(env, BRIEF_SUMMARY), 0);
+
+  // A title whose brief is not current (the summary read is empty), an
+  // unknown session (404), or a summary that is not the brief (the read API's
+  // session_summary fallback): missing, and the title is not served.
+  env.history.overrides.set(TITLES, () => titlePage("Old title"));
+  for (const upstream of [
+    { body: { summary: { status: "empty", kind: "short", state: null } } },
+    { body: { summary: { status: "empty", kind: "short", state: null }, provenance: null } },
+    { status: 404, body: { error: { code: "not_found" } } },
+    {
+      body: {
+        summary: { ...readyBrief, summary: "A transcript summary, not the brief." },
+        provenance: { source: "session_summary", kind: "short", generatedAt: readyBrief.builtAt, revision: 4, truncated: false },
+      },
+    },
+  ]) {
+    env.history.overrides.set(BRIEF_SUMMARY, () => upstream);
+    const response = await call(env.origin, briefPath(env.alpha), { token });
+    assert.equal(response.status, 200);
+    assert.deepEqual(response.body, missingBrief);
+    assert(!JSON.stringify(response.body).includes("Old title"));
+    assert(!JSON.stringify(response.body).includes("transcript summary"));
+  }
+});
+
+test("session brief: an upstream 501 on either read is 501 unsupported_by_backend", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  env.history.overrides.set(TITLES, () => ({
+    status: 501, body: { error: { code: "unsupported_by_backend", reason: "brief_titles_workspace_not_enabled" } },
+  }));
+  const titles = await call(env.origin, briefPath(env.alpha), { token });
+  assert.equal(titles.status, 501);
+  assert.deepEqual(titles.body, {
+    error: "unsupported_by_backend", reason: "brief_titles_workspace_not_enabled", message: READ_API_UNSUPPORTED_MESSAGE,
+  });
+  assert.equal(readsOf(env, BRIEF_SUMMARY), 0);
+  // A backend without the titles route at all.
+  env.history.overrides.set(TITLES, () => ({ status: 404, body: {} }));
+  assert.equal((await call(env.origin, briefPath(env.alpha), { token })).body.reason, "brief_titles_not_served");
+
+  env.history.overrides.set(TITLES, () => titlePage());
+  env.history.overrides.set(BRIEF_SUMMARY, () => ({
+    status: 501, body: { error: { code: "unsupported_by_backend", reason: "summary_not_configured" } },
+  }));
+  const summary = await call(env.origin, briefPath(env.alpha), { token });
+  assert.equal(summary.status, 501);
+  assert.equal(summary.body.reason, "summary_not_configured");
+  assert(!JSON.stringify(summary.body).includes("Fix inbox scrolling"));
+  env.history.overrides.set(BRIEF_SUMMARY, () => ({ body: { summary: { status: "unsupported" } } }));
+  const inBand = await call(env.origin, briefPath(env.alpha), { token });
+  assert.equal(inBand.status, 501);
+  assert.equal(inBand.body.reason, "summary_unsupported");
+  // A 501 keeps the cached read token.
+  assert.equal(env.history.mints, 1);
+});
+
+test("session brief: source is a required harness name, checked before any upstream read", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const before = env.history.requests.length;
+  for (const rest of [
+    "alpha-1/brief",
+    "alpha-1/brief?source=",
+    "alpha-1/brief?source=Codex",
+    "alpha-1/brief?source=codex:x",
+    `alpha-1/brief?source=${"a".repeat(65)}`,
+    "alpha-1/brief?source=codex&source=claude",
+    `alpha-1/brief?source=codex&workspace=${env.beta}`,
+    "alpha-1/brief?source=codex&kind=short",
+  ]) {
+    const response = await call(env.origin, briefPath(env.alpha, rest), { token });
+    assert.equal(response.status, 400, rest);
+    assert.equal(response.body.error, "invalid_request", rest);
+  }
+  assert.equal(env.history.requests.length, before, "invalid requests never reach the read API");
+});
+
+test("session brief: workspace scoping, attestation and malformed upstream pages", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const before = env.history.requests.length;
+  const foreign = await call(env.origin, briefPath(env.beta, "beta-1/brief?source=claude"), { token });
+  assert.equal(foreign.status, 404);
+  assert.equal(foreign.body.error, "workspace_not_found");
+  assert.equal((await call(env.origin, briefPath(env.alpha))).status, 401);
+  assert.equal(env.history.requests.length, before);
+
+  env.history.overrides.set(BRIEF_SUMMARY, () => ({ body: { summary: readyBrief } }));
+  for (const attestation of [env.beta, ""]) {
+    env.history.overrides.set(TITLES, () => ({ ...titlePage(), headers: { "x-relayhistory-workspace-id": attestation } }));
+    const refused = await call(env.origin, briefPath(env.alpha), { token });
+    assert.equal(refused.status, 502, `titles attestation=${attestation}`);
+    assert(!JSON.stringify(refused.body).includes("Fix inbox scrolling"));
+    env.history.overrides.set(TITLES, () => titlePage());
+    env.history.overrides.set(BRIEF_SUMMARY, () => ({ body: { summary: readyBrief }, headers: { "x-relayhistory-workspace-id": attestation } }));
+    const unattested = await call(env.origin, briefPath(env.alpha), { token });
+    assert.equal(unattested.status, 502, `summary attestation=${attestation}`);
+    assert(!JSON.stringify(unattested.body).includes("inbox scrolling"));
+    env.history.overrides.set(BRIEF_SUMMARY, () => ({ body: { summary: readyBrief } }));
+  }
+
+  // A title page for another session, a duplicate, or a malformed title is refused.
+  for (const titles of [
+    [{ source: "codex", sessionId: "beta-1", title: "Beta secret" }],
+    [{ source: "claude", sessionId: "alpha-1", title: "Beta secret" }],
+    [{ source: "codex", sessionId: "alpha-1", title: "A" }, { source: "codex", sessionId: "alpha-1", title: "B" }],
+    [{ source: "codex", sessionId: "alpha-1", title: " " }],
+    [{ source: "codex", sessionId: "alpha-1", title: "x".repeat(91) }],
+  ]) {
+    env.history.overrides.set(TITLES, () => ({ body: { titles } }));
+    const result = await call(env.origin, briefPath(env.alpha), { token });
+    assert.equal(result.status, 502, JSON.stringify(titles));
+    assert(!JSON.stringify(result.body).includes("Beta secret"));
+  }
+  env.history.overrides.set(TITLES, () => ({ body: {} }));
+  assert.equal((await call(env.origin, briefPath(env.alpha), { token })).status, 502);
+
+  // A ready summary without its recorded model or time is not a brief.
+  env.history.overrides.set(TITLES, () => titlePage());
+  for (const invalid of [{ ...readyBrief, model: "" }, { ...readyBrief, builtAt: "invalid" }, { ...readyBrief, summary: "x".repeat(321) }]) {
+    env.history.overrides.set(BRIEF_SUMMARY, () => ({ body: { summary: invalid } }));
+    assert.equal((await call(env.origin, briefPath(env.alpha), { token })).status, 502);
+  }
+});
+
+const analysisPage = {
+  sessionId: "alpha-1",
+  requests: [{ status: "queued", analysisId: "next", error: null }],
+  analyses: [{
+    id: "old", sessionId: "alpha-1", sourceProvider: "codex", sourceFingerprint: "f".repeat(64),
+    status: "completed", attempts: 1, error: null, createdAt: "2026-11-02T18:00:00.000Z",
+    updatedAt: "2026-11-02T18:01:00.000Z", completedAt: "2026-11-02T18:01:00.000Z",
+    result: { brief: { title: "Fixing mobile delivery", description: "The agent is validating queued messages." } },
+  }],
+};
+
+test("session analysis: the read API's analysis page, passed through for the caller's workspace", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  env.history.overrides.set(ANALYSIS, () => ({ body: { ...analysisPage, correlationId: "c" } }));
+  const response = await call(env.origin, briefPath(env.alpha, "alpha-1/analysis"), { token });
+  assert.equal(response.status, 200);
+  assert.equal(response.headers.get("cache-control"), "no-store");
+  assert.deepEqual(response.body, analysisPage);
+  const read = lastRequest(env.history.requests, (entry) => entry.path === ANALYSIS)!;
+  assert.deepEqual(read.query, { workspace: env.alpha });
+  assert.match(read.token ?? "", /^rth_at_read_/);
+  const prefixed = await call(env.origin, `/cloud${briefPath(env.alpha, "alpha-1/analysis")}`, { token });
+  assert.deepEqual(prefixed.body, analysisPage);
+
+  // No analysis yet is an empty page, as upstream answers it.
+  const empty = { sessionId: "alpha-1", requests: [], analyses: [] };
+  env.history.overrides.set(ANALYSIS, () => ({ body: empty }));
+  assert.deepEqual((await call(env.origin, briefPath(env.alpha, "alpha-1/analysis"), { token })).body, empty);
+});
+
+test("session analysis: not found is 404, unsupported is 501, and requesting one is not served", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  env.history.overrides.set(ANALYSIS, () => ({ status: 404, body: { error: { code: "not_found", message: "Session not found" } } }));
+  const missing = await call(env.origin, briefPath(env.alpha, "alpha-1/analysis"), { token });
+  assert.equal(missing.status, 404);
+  assert.equal(missing.body.error, "session_not_found");
+
+  env.history.overrides.set(ANALYSIS, () => ({
+    status: 501, body: { error: { code: "unsupported_by_backend", reason: "analysis_not_configured" } },
+  }));
+  const unsupported = await call(env.origin, briefPath(env.alpha, "alpha-1/analysis"), { token });
+  assert.equal(unsupported.status, 501);
+  assert.deepEqual(unsupported.body, {
+    error: "unsupported_by_backend", reason: "analysis_not_configured", message: READ_API_UNSUPPORTED_MESSAGE,
+  });
+  assert.equal(env.history.mints, 1);
+
+  const before = env.history.requests.length;
+  for (const rest of ["alpha-1/analysis?source=codex", `alpha-1/analysis?workspace=${env.beta}`]) {
+    assert.equal((await call(env.origin, briefPath(env.alpha, rest), { token })).status, 400, rest);
+  }
+  const post = await call(env.origin, briefPath(env.alpha, "alpha-1/analysis"), { method: "POST", token, body: {} });
+  assert.equal(post.status, 404, JSON.stringify(post.body));
+  assert.equal(env.history.requests.length, before, "neither reaches the read API");
+});
+
+test("session analysis: workspace scoping, attestation and pages for another session", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const before = env.history.requests.length;
+  const foreign = await call(env.origin, briefPath(env.beta, "beta-1/analysis"), { token });
+  assert.equal(foreign.status, 404);
+  assert.equal(foreign.body.error, "workspace_not_found");
+  assert.equal((await call(env.origin, briefPath(env.alpha, "alpha-1/analysis"))).status, 401);
+  assert.equal(env.history.requests.length, before);
+
+  for (const attestation of [env.beta, ""]) {
+    env.history.overrides.set(ANALYSIS, () => ({ body: analysisPage, headers: { "x-relayhistory-workspace-id": attestation } }));
+    const refused = await call(env.origin, briefPath(env.alpha, "alpha-1/analysis"), { token });
+    assert.equal(refused.status, 502, `attestation=${attestation}`);
+    assert(!JSON.stringify(refused.body).includes("mobile delivery"));
+  }
+  for (const invalid of [
+    { ...analysisPage, sessionId: "beta-1" },
+    { ...analysisPage, analyses: [{ ...analysisPage.analyses[0], sessionId: "beta-1" }] },
+    { ...analysisPage, analyses: [{ ...analysisPage.analyses[0], status: "done" }] },
+    { ...analysisPage, requests: [{ analysisId: "next" }] },
+    { sessionId: "alpha-1", analyses: [] },
+  ]) {
+    env.history.overrides.set(ANALYSIS, () => ({ body: invalid }));
+    const result = await call(env.origin, briefPath(env.alpha, "alpha-1/analysis"), { token });
+    assert.equal(result.status, 502, JSON.stringify(invalid));
+    assert(!JSON.stringify(result.body).includes("mobile delivery"));
+  }
+});
+
 // Usage page (docs/usage.md): owner-only, counts only.
 
 const USAGE_ON: SelectedFeatures = { ...NO_FEATURES, usage: true };

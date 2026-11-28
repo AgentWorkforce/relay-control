@@ -5996,6 +5996,149 @@ paths:
           description: Invalid summary provenance, missing workspace attestation or upstream failure
         "503":
           description: Configured direct read API is unavailable; no fallback
+  /cloud/api/v1/workspaces/{workspaceId}/sessions/{sessionId}/brief:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - $ref: "#/components/parameters/SessionId"
+    get:
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      operationId: getDashboardSessionBrief
+      description: |
+        The session's current model-written brief, in the body Agent Relay
+        Desktop parses from Cloud's legacy `.../reflex/sessions/{id}/brief`.
+        Reads the session backend `GET /v1/sessions/titles?key={source}:{sessionId}`
+        and then, when a title exists, `GET /v1/sessions/{sessionId}/summary?source&kind=short`,
+        both with explicit `workspace={authorized workspace UUID}` and the
+        workspace attested in `X-Relayhistory-Workspace-Id`. The backend serves
+        a brief description only when it was generated from the session's
+        current revisions, so `ready` is always `stale: false`. Without a
+        current brief (none yet, or one later uploads made stale) the answer
+        is `missing` with `stale: null`: staleness is unknown and no
+        unconfirmed text is served. Control never generates text.
+      parameters:
+        - name: source
+          in: query
+          required: true
+          schema: { type: string, pattern: '^[a-z0-9][a-z0-9._-]{0,63}$' }
+      responses:
+        "200":
+          description: The current brief, or missing
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    additionalProperties: false
+                    required: [sessionId, sourceProvider, status, stale, generatedAt, model, brief]
+                    properties:
+                      sessionId: { type: string }
+                      sourceProvider: { type: string }
+                      status: { const: ready }
+                      stale: { const: false }
+                      generatedAt: { type: string, format: date-time }
+                      model: { type: string, minLength: 1 }
+                      brief:
+                        type: object
+                        additionalProperties: false
+                        required: [title, description]
+                        properties:
+                          title: { type: string, minLength: 1, maxLength: 90 }
+                          description: { type: string, minLength: 1, maxLength: 320 }
+                  - type: object
+                    additionalProperties: false
+                    required: [sessionId, sourceProvider, status, stale, generatedAt, brief]
+                    properties:
+                      sessionId: { type: string }
+                      sourceProvider: { type: string }
+                      status: { const: missing }
+                      stale: { type: "null" }
+                      generatedAt: { type: "null" }
+                      brief: { type: "null" }
+        "400":
+          description: Missing or invalid source, or an unknown parameter
+        "401":
+          description: Authentication is missing or invalid
+        "404":
+          description: Workspace is outside the authenticated tenant
+        "501":
+          description: |
+            The session backend serves no brief titles or no brief summaries
+            for this workspace (for example `brief_titles_workspace_not_enabled`,
+            `brief_titles_not_served`, `summary_not_configured`).
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UnsupportedByBackend"
+        "502":
+          description: Invalid titles or summary page, missing workspace attestation or upstream failure
+        "503":
+          description: The session read API is temporarily unavailable (retryable).
+  /cloud/api/v1/workspaces/{workspaceId}/sessions/{sessionId}/analysis:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - $ref: "#/components/parameters/SessionId"
+    get:
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      operationId: getDashboardSessionAnalysis
+      description: |
+        The session backend's `GET /v1/sessions/{sessionId}/analysis`
+        (relayhistory's v1 analysis contract), passed through with explicit
+        `workspace={authorized workspace UUID}`; the response must attest that
+        workspace in `X-Relayhistory-Workspace-Id`. Read only: requesting an
+        analysis is not served by Control.
+      responses:
+        "200":
+          description: The session's analysis requests and analyses (possibly empty)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [sessionId, requests, analyses]
+                properties:
+                  sessionId: { type: string }
+                  requests:
+                    type: array
+                    items:
+                      type: object
+                      required: [status]
+                      properties:
+                        status: { type: string }
+                        analysisId: { type: [string, "null"] }
+                        error: { type: [string, "null"] }
+                  analyses:
+                    type: array
+                    items:
+                      type: object
+                      required: [id, sessionId, status]
+                      properties:
+                        id: { type: string }
+                        sessionId: { type: string }
+                        sourceProvider: { type: [string, "null"] }
+                        status: { type: string, enum: [queued, running, completed, failed] }
+                        result:
+                          description: "The stored result object of a completed analysis, verbatim (for example `{brief: {title, description}}`)"
+                          type: [object, "null"]
+                        error: { type: [string, "null"] }
+        "400":
+          description: An unknown query parameter
+        "401":
+          description: Authentication is missing or invalid
+        "404":
+          description: Workspace is outside the authenticated tenant, or `session_not_found`
+        "501":
+          description: The session backend does not serve analysis (for example `analysis_not_configured`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/UnsupportedByBackend"
+        "502":
+          description: Invalid analysis page, missing workspace attestation or upstream failure
+        "503":
+          description: The session read API is temporarily unavailable (retryable).
   /cloud/api/v1/workspaces/{workspaceId}/sessions/{sessionId}/timing:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
