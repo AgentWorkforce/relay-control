@@ -142,6 +142,10 @@ export const CONTROL_TABLES: readonly string[] = [
   "workflow_runs",
   "workspace_api_tokens",
   "workspace_env_vars",
+  "workspace_directory_assignments",
+  "workspace_directory_groups",
+  "workspace_directory_heads",
+  "workspace_directory_members",
   "workspaces",
 ];
 
