@@ -1,12 +1,12 @@
 # Reviewed target schema and verification scope
 
-`schema-manifest.json` is a committed reference built from all 101 checked-in
-Control migrations (including 0102 Skip task grants), in a fresh disposable local PostgreSQL
+`schema-manifest.json` is a committed reference built from all 102 checked-in
+Control migrations (including Skip task grants and Grok routine receipts), in a fresh disposable local PostgreSQL
 cluster. It is never generated from the target being qualified. Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 142 tables and 2,590 logical catalogue objects.
+The mandatory inventory has 143 tables and 2,605 logical catalogue objects.
 It covers tables/relation kind and RLS flags, column types/positions/nullability/
 defaults/identity/generated/collation, constraints and definitions/validation/
 deferral/FK-trigger state, indexes and definitions/predicates/validity/readiness/
