@@ -62,7 +62,8 @@ and memory) ranks above everything but permission; see [Free memory](#free-memor
    name of exactly one live node; see [Target node input](#target-node-input)),
    `task` (at most
    8,192 UTF-8 bytes), optional `worker_cwd` (literal absolute path) and a
-   stable `idempotency_key`. `accepted` means dispatch receipt, not readiness.
+   stable `idempotency_key`. Optional `approval_profile` accepts `interactive`,
+   `requester`, or `full_access`; omit it to preserve the node default. `accepted` means dispatch receipt, not readiness.
    Refusals (`spawn_target_not_allowed`, `spawn_target_offline`,
    `spawn_target_unavailable`, `spawn_harness_unavailable`,
    `spawn_capacity_exceeded`, `spawn_memory_low` (retryable; under the
@@ -167,10 +168,36 @@ machine.
   Matching is only as complete as the page read: an id or name beyond it is
   not seen.
 
-Native clients must retain `Mcp-Session-Id`: their launches belong to that
-session. OAuth launches belong to the exact grant and remain accessible after
-MCP reconnects within that grant. A new consent grant cannot recover them.
-Release workers before disconnecting. Revocation ends tool access immediately;
+## Who can see and stop a launch
+
+`get_relay_spawn_status`, `release_relay_agent` and a replayed
+`idempotency_key` reach only launches you started:
+
+- **Native connections** (CLI login, dashboard session, Desktop provider
+  credential): a launch belongs to the person, the workspace, its Relaycast
+  workspace and the person's launcher. It stays reachable from a later MCP
+  session of the same person in the same workspace, so a client that restarts
+  (and gets a new `Mcp-Session-Id`) can still check and stop the agents it
+  started. Launches journaled before this rule, when ownership included the
+  MCP session, are reachable the same way; no migration is needed. A client
+  must still initialize MCP and keep `Mcp-Session-Id` within a session before
+  it starts agents. Another person, even an owner or admin of the same
+  workspace, another workspace and an OAuth connection get "This launch was
+  not started by you in the current workspace." (native) or "This launch is
+  not owned by this connection in the current workspace." (OAuth).
+- **OAuth connections**: a launch belongs to the exact grant and its approved
+  agent, and remains accessible after MCP reconnects within that grant. A new
+  consent grant cannot recover it, and a native connection of the same person
+  cannot reach it.
+
+An `idempotency_key` reused from a later native session returns the earlier
+receipt instead of sending a second launch, for launches made after this rule.
+The key of a launch made before it is not recognised from a new session:
+recover such a launch by its `spawn_id`, and do not resend it under the old
+key. Without an `idempotency_key` the default key is per session and request,
+so a new session never replays an earlier launch.
+
+Release workers before disconnecting an OAuth grant. Revocation ends tool access immediately;
 cleanup retains the launcher credentials while its journal has active or
 unconfirmed launches. An operator must drain those workers and reconcile their
 journal rows before the deferred cleanup can finish; it never marks a live
@@ -203,7 +230,12 @@ launch. A node itself enforcing memory at launch is a relay-node follow-up.
 ## Journal and failure handling
 
 Each launch is written to `relay_spawns` before it is sent, bound to the
-workspace, user, MCP session authority, Relaycast workspace and launcher.
+workspace, user, MCP authority, Relaycast workspace and launcher. The
+authority is the OAuth grant on an OAuth connection and one fixed value on a
+native one (it held the auth mode and the MCP session before launches survived
+a restart);
+native lookups do not compare it (see
+[Who can see and stop a launch](#who-can-see-and-stop-a-launch)).
 Repeating the same idempotency key returns the same receipt and never sends a
 second launch; a key reused for a different request is refused. A lost or
 5xx response leaves the row `unknown` rather than guessing. Readiness requires
@@ -218,3 +250,35 @@ Add `launch` to `SELFHOST_FEATURES` (chart: `selectedFeatures`). The install's
 Relaycast must serve the native node and action API (relaycast-self-host
 12.7.0 or later does). Desktops enroll their spawn node against that Relaycast
 when their person signs in to this site.
+
+### Approval profiles
+
+Explicit profiles require a node release containing
+[relay#2226](https://github.com/AgentWorkforce/relay/pull/2226) and the capability
+advertisement from [relay#2270](https://github.com/AgentWorkforce/relay/pull/2270). Update the selected
+nodes before relying on this field. Explicit profiles require the selected node
+to advertise `relay:spawn-approval-profile:v1`; otherwise admission refuses with
+`spawn_approval_profile_unsupported` before journaling or dispatch. Omitted profiles send no new field, preserve
+the existing node default and keep pre-profile idempotency hashes unchanged.
+Explicit profile changes under an existing key are refused as a different launch.
+
+`interactive` excludes the spawning requester; the owner and independently
+authorized workspace leaders retain access. `requester` also permits the
+authenticated spawning agent to answer over Relay, subject to the node's
+requester/native-input controls. `full_access` disables prompts only when the
+machine owner enabled full access for that harness. The node enforces approval
+authorization and competing answers; the control plane does not grant it.
+
+On gate-only installs, an explicit `requester` launch also requires a verified
+Desktop requester identity. Link it with `join_relay` and `desktop_address` first;
+unlinked sessions are refused before reservation or dispatch. Existing receipts
+remain recoverable and omitted profiles preserve the prior path.
+
+The reservation audit and spawn/status receipts include `approval_profile`, or
+`node_default` for omitted profiles and older rows. This records the requested
+policy rather than proving what a node applied. A profile refusal from an older
+or owner-restricted node is terminal for that receipt (`spawn_failed`,
+`retryable: false`), with any allowed alternatives. Retain the original receipt
+for investigation; only a new intentional launch uses a new key.
+
+Hosted counterpart: [cloud#6421](https://github.com/AgentWorkforce/cloud/pull/6421).
