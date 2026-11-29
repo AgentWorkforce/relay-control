@@ -512,6 +512,10 @@ delegates/approvals` would. The requester never mints anything.
 1. The delegate calls the MCP tool `request_owner_approval {actions, note?,
    single_use?, expires_in_minutes?}` and gets `{request_id, approve_url,
    status: "pending", expires_at, ...}`. Nothing is approved yet.
+   On an install without `SELFHOST_APPROVALS_PAGE`, the tool refuses with
+   `approvals_unavailable` and nothing is requested: relay-web has no
+   approvals page yet (relay-web#182), so the owner could not decide it. The
+   owner gives an `owner_approval` directly instead.
 2. It gives its owner the `approve_url`
    (`<origin>/dashboard/approvals/<request_id>?workspace=<workspace_id>`).
 3. The owner approves or denies with `POST
