@@ -1723,6 +1723,8 @@ test("session analysis: workspace scoping, attestation and pages for another ses
     { ...analysisPage, analyses: [{ ...analysisPage.analyses[0], sessionId: "beta-1" }] },
     { ...analysisPage, analyses: [{ ...analysisPage.analyses[0], status: "done" }] },
     { ...analysisPage, requests: [{ analysisId: "next" }] },
+    { ...analysisPage, requests: [{ status: "queued", analysisId: 42, error: null }] },
+    { ...analysisPage, requests: [{ status: "queued", analysisId: null, error: {} }] },
     { sessionId: "alpha-1", analyses: [] },
   ]) {
     env.history.overrides.set(ANALYSIS, () => ({ body: invalid }));
