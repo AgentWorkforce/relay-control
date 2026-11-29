@@ -641,6 +641,8 @@ export class ControlPlaneStore {
           WHERE organization_id=$1 AND workspace_id=$2 AND revoked_at IS NULL
           UNION ALL SELECT 1 FROM mcp_oauth_revocations
           WHERE organization_id=$1 AND workspace_id=$2 AND completed_at IS NULL
+          UNION ALL SELECT 1 FROM hosted_relay_participants
+          WHERE workspace_id=$2 AND chat_grant_id IS NOT NULL
           LIMIT 1`, [input.organizationId,input.workspaceId]);
         if (oauth.rows.length) return "in_use";
         if (!await removeCompletedWorkspaceCapyInTx(tx,input.organizationId,input.workspaceId)) return "in_use";
@@ -727,15 +729,19 @@ export class ControlPlaneStore {
           SET completed_at = now(), outcome = 'operator_abandoned'
           WHERE organization_id = $1 AND workspace_id = $2 AND completed_at IS NULL RETURNING id`,
         [input.organizationId, input.workspaceId]);
+        const abandonedChats = await tx.query(`DELETE FROM hosted_relay_participants p USING mcp_oauth_grants g
+          WHERE p.chat_grant_id = g.id AND g.organization_id = $1 AND g.workspace_id = $2 AND g.revoked_at IS NOT NULL
+          RETURNING p.id`, [input.organizationId, input.workspaceId]);
+        const abandonedCount = abandoned.rows.length + abandonedChats.rows.length;
         await recordAudit(tx, {
           organizationId: input.organizationId,
           actor: input.actor,
           action: "mcp_oauth.cleanup_abandoned",
           target: input.revokeLive
-            ? `${input.workspaceId} (${abandoned.rows.length} pending, ${revoked} live revoked)`
-            : `${input.workspaceId} (${abandoned.rows.length} pending)`,
+            ? `${input.workspaceId} (${abandonedCount} pending, ${revoked} live revoked)`
+            : `${input.workspaceId} (${abandonedCount} pending)`,
         });
-        return { abandoned: abandoned.rows.length, revoked };
+        return { abandoned: abandonedCount, revoked };
       });
       if (result !== "retry") return result;
       if (attempt >= 4) throw new Error("MCP OAuth grants kept changing during operator cleanup; retry");

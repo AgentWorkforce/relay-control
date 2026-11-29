@@ -319,8 +319,12 @@ export function createRelaycastWorld(roster: unknown[]) {
       return ok(rows.slice(-limit).reverse());
     }
     if (method === "GET" && path === "/v1/deliveries" && caller) {
-      return ok(deliveries.filter(row => row.agent === caller.name && !row.acked).map(row => ({
-        id: row.id, conversation_id: row.message.conversation_id, reason: row.reason, channel_id: row.message.channel_id, message: row.message })));
+      const cursor = Number(query.get("after_seq") ?? 0), limit = Number(query.get("limit") ?? 100);
+      return ok(deliveries.map((row, index) => ({ row, seq: index + 1 }))
+        .filter(({ row, seq }) => row.agent === caller.name && !row.acked && seq > cursor).slice(0, limit)
+        .map(({ row, seq }) => ({
+          id: row.id, seq, conversation_id: row.message.conversation_id, reason: row.reason, channel_id: row.message.channel_id, message: row.message,
+        })));
     }
     if ((match = /^\/v1\/deliveries\/by-message\/([^/]+)$/.exec(path)) && method === "GET" && caller) {
       // Relaycast #543: only this token's own pending delivery of the message;

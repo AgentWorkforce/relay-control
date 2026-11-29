@@ -332,9 +332,21 @@ uses the socket peer. Standalone module callers without an address resolver
 also use the socket peer. Account and consent endpoints do not enable public
 credentialed CORS.
 
-Events and its pump have separate default-off settings:
-`SELFHOST_MCP_EVENTS` and `SELFHOST_MCP_EVENTS_PUMP`; the pump requires Events.
-The Events endpoint is a separate module and is not advertised by this module.
+### ChatGPT Relay message wake-ups
+
+`SELFHOST_MCP_EVENTS=on` exposes the OAuth resource
+`/cloud/api/v1/mcp/relay-events` for ChatGPT. `SELFHOST_MCP_EVENTS_PUMP=on`
+starts Relay inbox polling and signed webhook delivery to ChatGPT. Both
+settings default to off. The pump requires the endpoint. Named-agent teardown
+runs independently of the pump while hosted OAuth is active.
+
+ChatGPT uses `relay_events_status` to set up its `relay.message` automation.
+A named Work chat gets a prompt that carries its Relay identity into each
+automation run. ChatGPT can subscribe with the chat's listen key. A keyless
+subscribe can bind when the automation reads an identity check sent to its
+own callback. A refresh follows the same chat identity row, including after
+a rename. Within each grant and inbox, the newest live callback holds the
+wake-ups. A filter that names the inbox itself is ignored.
 
 Existing hosted grants are not carried over. Clients must reconnect unless
 the operator has a separately reviewed import procedure. Legacy hosted tokens

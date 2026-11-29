@@ -1,0 +1,75 @@
+import { createHmac } from "node:crypto";
+import { secureEqual, type EncryptionKeyring } from "../../crypto.js";
+import type { SqlExecutor } from "../../database.js";
+import { ChatEventsError, DAY_MS } from "./protocol.js";
+
+export const MAX_CHAT_NAMES = 10;
+const MAX_IDLE_SESSIONS_PER_NAME = 20;
+
+export type ChatIdentity = {
+  id: string;
+  participant_id: string;
+  agent_name: string;
+  agent_remote_id: string;
+  relaycast_workspace_id: string;
+  session_hash: string;
+};
+
+const IDENTITY_SELECT = `SELECT i.id, i.participant_id, i.session_hash, p.agent_name, p.agent_remote_id, p.relaycast_workspace_id
+  FROM mcp_chat_identities i JOIN hosted_relay_participants p ON p.id = i.participant_id AND p.chat_grant_id = i.grant_id
+  WHERE i.grant_id = $1`;
+
+export async function chatIdentityForSession(tx: SqlExecutor, grant: string, sessionHash: string, relay: string, now: Date) {
+  const identity = (await tx.query<ChatIdentity>(`${IDENTITY_SELECT} AND i.session_hash = $2 AND p.relaycast_workspace_id = $3`,
+    [grant, sessionHash, relay])).rows[0] ?? null;
+  if (identity) {
+    await tx.query("UPDATE mcp_chat_identities SET last_seen_at = GREATEST(last_seen_at, $2) WHERE id = $1", [identity.id, now]);
+  }
+  return identity;
+}
+
+export async function chatIdentityStillBound(tx: SqlExecutor, grant: string, identity: ChatIdentity): Promise<boolean> {
+  return (await tx.query(`${IDENTITY_SELECT} AND i.id = $2 AND i.participant_id = $3 AND p.agent_name = $4
+    AND p.agent_remote_id = $5 AND p.relaycast_workspace_id = $6`,
+    [grant, identity.id, identity.participant_id, identity.agent_name, identity.agent_remote_id, identity.relaycast_workspace_id])).rows.length > 0;
+}
+
+export function chatListenKey(keyring: EncryptionKeyring, sessionHash: string): string {
+  const key = createHmac("sha256", keyring.active.key).update("mcp-chat-listen-key:v1").digest();
+  return `rck1_${createHmac("sha256", key).update(sessionHash).digest("hex").slice(0, 32)}`;
+}
+
+export async function resolveStickyChatIdentity(tx: SqlExecutor, grant: string, relay: string,
+  binding: { chat_identity_id: string | null; agent_name: string } | undefined,
+  session: ChatIdentity | null, sessionHash: string | null, key: string | undefined, keyring: EncryptionKeyring) {
+  // A refresh may omit its key. A stale key (for example after rotation)
+  // falls through to the same row-based resolution.
+  if (!key && session) return session;
+  if (key && sessionHash && secureEqual(key, chatListenKey(keyring, sessionHash))) return session;
+  if (!key && !binding) return null;
+  const rows = (await tx.query<ChatIdentity>(`${IDENTITY_SELECT} AND p.relaycast_workspace_id = $2`,
+    [grant, relay])).rows;
+  const keyed = key ? rows.find(identity => secureEqual(key, chatListenKey(keyring, identity.session_hash))) : undefined;
+  if (session && keyed && session.id !== keyed.id) throw new ChatEventsError("This listen key belongs to another chat.");
+  if (session || keyed) return session ?? keyed ?? null;
+  if (binding?.chat_identity_id) return rows.find(identity => identity.id === binding.chat_identity_id) ?? null;
+  // A legacy row can keep its old name while a chat holds it. Its caller
+  // must preserve the null identity id until it receives an explicit bind.
+  return binding ? rows.find(identity => identity.agent_name === binding.agent_name) ?? null : null;
+}
+
+export async function pruneChatSessions(tx: SqlExecutor, grant: string, participant: string, sessionHash: string, now: Date) {
+  await tx.query(`WITH candidates AS (
+    SELECT i.id, i.last_seen_at, row_number() OVER (ORDER BY i.last_seen_at DESC, i.id DESC) AS rank
+    FROM mcp_chat_identities i
+    WHERE i.grant_id = $1 AND i.participant_id = $2 AND i.session_hash <> $3
+      AND i.last_seen_at < $4
+      AND NOT EXISTS (SELECT 1 FROM mcp_chat_event_subscriptions s WHERE s.chat_identity_id = i.id AND s.refresh_before > $7
+        AND s.status IN ('active', 'superseded'))
+      AND i.id <> (SELECT first.id FROM mcp_chat_identities first WHERE first.grant_id = $1 AND first.participant_id = $2
+        ORDER BY first.created_at, first.id LIMIT 1)
+  )
+  DELETE FROM mcp_chat_identities WHERE id IN (
+    SELECT id FROM candidates WHERE rank > $5 OR last_seen_at < $6)`,
+  [grant, participant, sessionHash, new Date(now.getTime() - 60 * 60_000), MAX_IDLE_SESSIONS_PER_NAME - 1, new Date(now.getTime() - 30 * DAY_MS), now]);
+}

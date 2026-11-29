@@ -1,3 +1,6 @@
+import { ChatEvents } from "./chatgpt-events/service.js";
+import { CHATGPT_EVENTS_PATH } from "./chatgpt-events/protocol.js";
+import { handleChatEventsRpc } from "./chatgpt-events/rpc.js";
 import type { CursorCloudDeps } from "./cursor-cloud.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { randomUUID } from "node:crypto";
@@ -33,7 +36,7 @@ import { auditUnhandledReadCalls } from "./read-audit.js";
 import { buildMcpServer } from "./server.js";
 import { admitMcpOAuthBearer, type McpOAuthConnection } from "./oauth/admission.js";
 import type { McpOAuthSessions } from "./oauth/sessions.js";
-import { MCP_RELAY_SCOPE, type McpOAuthResourcePath } from "./oauth/protocol.js";
+import { MCP_EVENTS_SCOPE, MCP_RELAY_SCOPE, type McpOAuthResourcePath } from "./oauth/protocol.js";
 import { sendCustomerSupport } from "./customer-support.js";
 import { customerSupportDesktop } from "./customer-support-notice.js";
 import { ownerLockFetch } from "./owner-lock-deadline.js";
@@ -213,10 +216,16 @@ export function createMcpHandler(input: {
   const citationOrigin = new URL(config.dashboardUrl).origin;
   const oauthSessions = mcpOAuthActive(config) ? input.oauthSessions : undefined;
   const oauthProtocol = oauthSessions?.options.protocol;
+  const chatEvents = oauthProtocol?.mcpOAuthResourceAvailable(CHATGPT_EVENTS_PATH)
+    ? new ChatEvents(store.database, config.encryptionKeyring, input.now) : null;
+  const matches = (path: string) => path === MCP_FACADE.path
+    || Boolean(oauthSessions && (path === "/mcp" || path === "/cloud/mcp"))
+    || Boolean(chatEvents && (path === CHATGPT_EVENTS_PATH || path === "/cloud" + CHATGPT_EVENTS_PATH));
   function resourceFor(path: string): McpOAuthResourcePath | null {
     const clean = path.replace(/\/+$/u,"");
     if (clean === "/mcp" || clean === "/cloud/mcp") return "/mcp";
     if (clean === MCP_FACADE.path || clean === "/cloud"+MCP_FACADE.path) return "/api/v1/mcp/shared-sessions";
+    if (clean === CHATGPT_EVENTS_PATH || clean === "/cloud" + CHATGPT_EVENTS_PATH) return CHATGPT_EVENTS_PATH;
     return null;
   }
   function challenge(path: string, invalid: boolean, scopes?: string[]): string {
@@ -316,7 +325,7 @@ export function createMcpHandler(input: {
       if (!access?.ok) {
         const status = access?.status ?? 401;
         rpcError(response,status,status===403?-32003:-32001,status===403?"Forbidden":"Unauthorized",null,{
-          "www-authenticate":challenge(rawPath,status!==403,status===403?[MCP_RELAY_SCOPE]:undefined),
+          "www-authenticate":challenge(rawPath,status!==403,status===403?[resourcePath === CHATGPT_EVENTS_PATH ? MCP_EVENTS_SCOPE : MCP_RELAY_SCOPE]:undefined),
         });
         return null;
       }
@@ -377,12 +386,17 @@ export function createMcpHandler(input: {
     path: string,
     method: string,
   ): Promise<boolean> {
-    if (path !== MCP_FACADE.path && !(oauthSessions && (path==="/mcp" || path==="/cloud/mcp"))) return false;
+    if (!matches(path)) return false;
     if (method !== "POST") {
       rpcError(response, 405, -32000, "Method not allowed", null, { allow: "POST" });
       return true;
     }
     const rawPath = new URL(request.url ?? "/", "http://localhost").pathname;
+    const eventsPath = resourceFor(rawPath) === CHATGPT_EVENTS_PATH;
+    if (eventsPath && !bearerToken(request)?.startsWith("mcp_at_")) {
+      rpcError(response, 401, -32001, "Unauthorized", null, { "www-authenticate": challenge(rawPath, false) });
+      return true;
+    }
     const admitted = await admit(request, response, rawPath);
     if (!admitted) return true;
 
@@ -561,6 +575,20 @@ export function createMcpHandler(input: {
     };
     if (oauth && input.cursorCloud) context.cursorCloud = input.cursorCloud;
     if (input.agentRules && !staffGrant) context.agentRules = input.agentRules;
+    if (oauth && eventsPath) {
+      const grant = (await store.database.query<{ chatgpt_events: boolean }>(
+        "SELECT chatgpt_events FROM mcp_oauth_grants WHERE id = $1 AND revoked_at IS NULL", [oauth.access.grantId])).rows[0];
+      if (!grant?.chatgpt_events || !chatEvents) {
+        rpcError(response, 403, -32003, "This endpoint is for ChatGPT connections.");
+        return true;
+      }
+      const result = await handleChatEventsRpc(headers, body, context, chatEvents);
+      const out: Record<string, string> = {};
+      result.headers.forEach((value, name) => { out[name] = value; });
+      response.writeHead(result.status, out);
+      response.end(Buffer.from(await result.arrayBuffer()));
+      return true;
+    }
     if (oauth) {
       const client = (await store.database.query<{ client_name: string | null; redirect_uris: string[] }>(
         "SELECT client_name,redirect_uris FROM mcp_oauth_clients WHERE client_id=$1", [oauth.access.clientId])).rows[0];
@@ -622,7 +650,7 @@ export function createMcpHandler(input: {
   }
 
   return async function handle(request: IncomingMessage, response: ServerResponse, path: string, method: string): Promise<boolean> {
-    if (path !== MCP_FACADE.path && !(oauthSessions && (path === "/mcp" || path === "/cloud/mcp"))) return false;
+    if (!matches(path)) return false;
     response.setHeader("x-correlation-id", randomUUID());
     try {
       return await withMcpDiagnosticContext(response.getHeader("x-correlation-id") as string,

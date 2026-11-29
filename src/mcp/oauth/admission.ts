@@ -1,3 +1,4 @@
+import { chatIdentityStillBound, type ChatIdentity } from "../chatgpt-events/identities.js";
 import { hashSecret } from "../../crypto.js";
 import type { SqlExecutor } from "../../database.js";
 import { lockOrganization, lockUser, type TenancyMode } from "../../tenancy.js";
@@ -24,6 +25,8 @@ export type McpOAuthAgent = { agentName: string; agentRemoteId: string };
 export class McpOAuthConnection {
   readonly access: McpOAuthAccess;
   private readonly tokenHash: string;
+  chatIdentity?: ChatIdentity;
+  requireRelayScope = false;
   private readonly locked = new WeakSet<SqlExecutor>();
 
   constructor(access: McpOAuthAccess, token: string, readonly options: {
@@ -58,13 +61,15 @@ export class McpOAuthConnection {
       principal.userId,principal.organizationId,principal.workspaceId,this.options.tenancyMode])).rows[0];
     if (!row) throw new McpOAuthAccessRefused();
     const scopes = principal.scopes.filter(scope => row.scopes.includes(scope) && row.grant_scopes.includes(scope));
-    if (!scopes.includes(this.options.requiredScope) || principal.pendingHandoff || principal.handoff) {
+    if (!scopes.includes(this.options.requiredScope) || (this.requireRelayScope && !scopes.includes(MCP_RELAY_SCOPE)) || principal.pendingHandoff || principal.handoff) {
       throw new McpOAuthAccessRefused();
     }
     principal.scopes = scopes;
     principal.role = row.role;
-    this.access.agentName = row.agent_name;
-    this.access.agentRemoteId = row.agent_remote_id;
+    const chat = this.chatIdentity;
+    if (chat && !await chatIdentityStillBound(tx, grantId, chat)) throw new McpOAuthActorRefused();
+    this.access.agentName = chat?.agent_name ?? row.agent_name;
+    this.access.agentRemoteId = chat?.agent_remote_id ?? row.agent_remote_id;
     this.locked.add(tx);
   }
 
@@ -80,6 +85,11 @@ export class McpOAuthConnection {
     if (!this.locked.has(tx) || participant.workspaceId !== principal.workspaceId ||
         participant.userId !== principal.userId || (agentRemoteId && agentRemoteId !== participant.agentRemoteId)) {
       throw new McpOAuthAccessRefused();
+    }
+    if (this.chatIdentity) {
+      this.chatIdentity = { ...this.chatIdentity, agent_name: participant.agentName };
+      this.access.agentName = participant.agentName;
+      return;
     }
     // The retirement fence: never pin, or let the same-name branch below
     // adopt, an identity whose remote release may be in flight.

@@ -739,7 +739,7 @@ export function createApp(input: {
     if (apiKey === null) return "free";
     const remote = await oauthRelay.getAgent(apiKey, agentName);
     if (!remote) return "free";
-    return ownerRef !== null && !isBindingOwnedIdentity(remote.metadata) && remote.metadata.source === HOSTED_SOURCE &&
+    return ownerRef !== null && remote.metadata.chat_grant_id === undefined && !isBindingOwnedIdentity(remote.metadata) && remote.metadata.source === HOSTED_SOURCE &&
       remote.metadata.cloud_workspace_id === workspaceId && remote.metadata.owner_hash === ownerHash(ownerRef) ? "free" : "held";
   };
   const oauthTeardown=mcpOAuthActive(config) ? input.mcpOAuthTeardown??new McpOAuthTeardown({
@@ -762,7 +762,7 @@ export function createApp(input: {
     launchEnabled: features.launch,
     grokRoutines,
     ...(cursorCloud ? {cursorCloudLinks:cursorCloud.links} : {}),
-    config,mountedResources:["/mcp","/api/v1/mcp/shared-sessions"],
+    config,mountedResources:["/mcp","/api/v1/mcp/shared-sessions","/api/v1/mcp/relay-events"],
     clientAddress:request=>limiterKey(clientIp(request)),
     createStore:({protocol,issuer})=>new McpOAuthStore(store.database,{
       protocol,tenancyMode:store.tenancy,now:input.now,issueIdToken:issuer?.issueMcpOidcIdToken,
@@ -791,7 +791,7 @@ export function createApp(input: {
       if(await agentIdentityHoldsName(store.database,principal.workspaceId,name)) return "taken";
       const remote=await oauthRelay.getAgent(workspace.relaycastApiKey,name);
       if(!remote) return "available";
-      if(isBindingOwnedIdentity(remote.metadata) || remote.metadata.source!==HOSTED_SOURCE || remote.metadata.cloud_workspace_id!==principal.workspaceId ||
+      if(remote.metadata.chat_grant_id !== undefined || isBindingOwnedIdentity(remote.metadata) || remote.metadata.source!==HOSTED_SOURCE || remote.metadata.cloud_workspace_id!==principal.workspaceId ||
         remote.metadata.owner_hash!==ownerHash(principal.userId)) return "taken";
       // An agent whose release may be in flight cannot be attached to.
       return await retiringIdentity(store.database,{organizationId:principal.organizationId,workspaceId:principal.workspaceId,
