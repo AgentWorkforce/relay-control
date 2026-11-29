@@ -1,0 +1,280 @@
+import { decryptSecret, encryptSecret, hashSecret, type EncryptionKeyring } from "../../crypto.js";
+import type { Database, SqlExecutor } from "../../database.js";
+import { isChannelDelivery, ownerHash, HOSTED_SOURCE } from "../relay-participants.js";
+import { RelaycastCallError, type RelaycastClient } from "../../messaging/relaycast.js";
+import { enrolHostedAtGate } from "../hosted-gate.js";
+import { underOwnerLock } from "../owner-lock-deadline.js";
+import { eventHeaders, hasOtherSenderFilter, senderFilterKey, CHECK_TTL_MS, DAY_MS } from "./protocol.js";
+import { relayEvent, type RelayEvent } from "./service.js";
+
+type InboxRow = {
+  id: string;
+  grant_id: string;
+  organization_id: string;
+  chat_grant_id: string | null;
+  user_id: string;
+  workspace_id: string;
+  agent_name: string;
+  agent_remote_id: string;
+  relaycast_workspace_id: string;
+  relaygate_agent_id: string | null;
+  token_ciphertext: string;
+  updated_at: string | Date;
+};
+type Claim = {
+  event_id: string;
+  subscription_id: string;
+  attempts: number;
+  destination_ciphertext: string;
+  payload: RelayEvent;
+};
+
+const AVAILABLE_INBOX = `
+  JOIN mcp_oauth_grants g ON g.id = s.grant_id AND g.revoked_at IS NULL
+  JOIN workspaces w ON w.id = g.workspace_id AND w.organization_id = g.organization_id
+  JOIN organization_memberships m ON m.user_id = g.user_id AND m.organization_id = g.organization_id
+  JOIN hosted_relay_participants p ON p.id = s.participant_id AND p.workspace_id = w.id AND p.user_id = g.user_id
+    AND p.relaycast_workspace_id = w.relaycast_workspace_id AND p.agent_name = s.agent_name
+    AND (p.chat_grant_id = g.id OR (p.chat_grant_id IS NULL AND p.agent_remote_id = g.agent_remote_id))
+  WHERE s.status = 'active' AND s.refresh_before > $1
+    AND (s.chat_identity_id IS NULL OR EXISTS (
+      SELECT 1 FROM mcp_chat_identities i WHERE i.id = s.chat_identity_id AND i.grant_id = g.id AND i.participant_id = p.id))
+`;
+
+const PAGE = 30;
+const MAX_ATTEMPTS = 8;
+const REQUEST_TIMEOUT_MS = 5_000;
+
+export class ChatEventsWorker {
+  private timer?: ReturnType<typeof setTimeout>;
+  private active?: Promise<void>;
+  private stopping = false;
+  private controller = new AbortController();
+  private afterInbox: string | null = null;
+  private afterRelease: string | null = null;
+  private cleanupAfter = 0;
+
+  constructor(readonly options: { database: Database; keyring: EncryptionKeyring; client: RelaycastClient;
+    gate?: RelaycastClient; fetchImpl?: typeof fetch; now?: () => Date }) {}
+
+  private now(): Date { return this.options.now?.() ?? new Date(); }
+
+  start() {
+    if (this.timer || this.active || this.stopping) return;
+    const cycle = () => {
+      this.timer = undefined;
+      this.active = this.runOnce().catch(() => console.warn("[chatgpt-events] wake worker deferred")).finally(() => {
+        this.active = undefined;
+        if (!this.stopping) this.timer = setTimeout(cycle, 2_000).unref();
+      });
+    };
+    cycle();
+  }
+
+  async stop() {
+    this.stopping = true;
+    clearTimeout(this.timer);
+    this.controller.abort();
+    await this.active;
+  }
+
+  private requestSignal() {
+    return AbortSignal.any([this.controller.signal, AbortSignal.timeout(REQUEST_TIMEOUT_MS)]);
+  }
+
+  async runOnce() {
+    await this.deliver();
+    const now = this.now();
+    const rows = (await this.options.database.query<InboxRow>(`SELECT DISTINCT p.*, w.organization_id
+      FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND ($2::uuid IS NULL OR p.id > $2)
+      ORDER BY p.id LIMIT $3`, [now, this.afterInbox, PAGE])).rows;
+    this.afterInbox = rows.length === PAGE ? rows.at(-1)!.id : null;
+    await this.inBatches(rows, row => this.ingest(row));
+    await this.deliver();
+    if (now.getTime() >= this.cleanupAfter) {
+      await this.retain(now);
+      this.cleanupAfter = now.getTime() + 60 * 60_000;
+    }
+    await this.releaseUnused();
+  }
+
+  private async inBatches<T>(rows: readonly T[], task: (row: T) => Promise<void>) {
+    for (let offset = 0; offset < rows.length && !this.stopping; offset += 5) {
+      const results = await Promise.allSettled(rows.slice(offset, offset + 5).map(task));
+      if (results.some(result => result.status === "rejected")) console.warn("[chatgpt-events] a wake task will retry");
+    }
+  }
+
+  private async retain(now: Date) {
+    const { database } = this.options;
+    await database.query(`DELETE FROM mcp_chat_events WHERE id IN (
+      SELECT id FROM mcp_chat_events WHERE created_at < $1 ORDER BY created_at LIMIT 1000)`,
+    [new Date(now.getTime() - 7 * DAY_MS)]);
+    await database.query(`DELETE FROM mcp_chat_event_subscriptions WHERE id IN (
+      SELECT id FROM mcp_chat_event_subscriptions WHERE refresh_before < $1 ORDER BY refresh_before LIMIT 500)`,
+    [new Date(now.getTime() - DAY_MS)]);
+  }
+
+  private async releaseUnused() {
+    const { database, keyring, gate, client } = this.options;
+    const rows = (await database.query<InboxRow>(`SELECT p.*, g.id AS grant_id FROM hosted_relay_participants p
+      JOIN mcp_oauth_grants g ON g.id = p.chat_grant_id
+      WHERE ($1::uuid IS NULL OR p.id > $1)
+        AND (g.revoked_at IS NOT NULL OR NOT EXISTS (SELECT 1 FROM mcp_chat_identities i WHERE i.participant_id = p.id))
+      ORDER BY p.id LIMIT 15`, [this.afterRelease])).rows;
+    this.afterRelease = rows.length === 15 ? rows.at(-1)!.id : null;
+    await this.inBatches(rows, async row => {
+      await database.transaction(async tx => {
+        await tx.query("SELECT id FROM mcp_oauth_grants WHERE id = $1 FOR UPDATE", [row.grant_id]);
+        await tx.query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))", ["selfhost-hosted-mcp", `${row.workspace_id}:${row.user_id}`]);
+        const current = (await tx.query<{ relaycast_api_key_ciphertext: string; token_ciphertext: string }>(`
+          SELECT w.relaycast_api_key_ciphertext, p.token_ciphertext FROM hosted_relay_participants p
+          JOIN mcp_oauth_grants g ON g.id = p.chat_grant_id
+          JOIN workspaces w ON w.id = p.workspace_id AND w.relaycast_workspace_id = p.relaycast_workspace_id
+          WHERE p.id = $1 AND (g.revoked_at IS NOT NULL OR NOT EXISTS (
+            SELECT 1 FROM mcp_chat_identities i WHERE i.participant_id = p.id))`, [row.id])).rows[0];
+        if (!current) return;
+        const key = decryptSecret(current.relaycast_api_key_ciphertext, keyring);
+        await underOwnerLock(async () => {
+          const remote = await client.getRosterAgent(key, row.agent_name);
+          if (remote?.id === row.agent_remote_id && remote.status !== "released"
+            && remote.metadata.chat_grant_id === row.grant_id) {
+            let released = false;
+            if (row.relaygate_agent_id && gate) {
+              const token = decryptSecret(current.token_ciphertext, keyring);
+              released = await gate.releaseOwnAgent(token).then(() => true, error => {
+                if (error instanceof RelaycastCallError && error.status === 401) return false;
+                throw error;
+              });
+            }
+            if (!released) await client.releaseHosted(key, remote.name, remote.id);
+          }
+        });
+        await tx.query("DELETE FROM hosted_relay_participants WHERE id = $1", [row.id]);
+      });
+    });
+  }
+
+  private async ingest(row: InboxRow) {
+    const { client, gate, database, keyring } = this.options;
+    const via = row.relaygate_agent_id ? gate : client;
+    if (!via) return;
+    const signal = this.requestSignal();
+    let token = decryptSecret(row.token_ciphertext, keyring);
+    let remote: Awaited<ReturnType<RelaycastClient["authenticatedAgent"]>>;
+    try {
+      if (row.relaygate_agent_id && new Date(row.updated_at).getTime() < this.now().getTime() - DAY_MS / 2) {
+        const refreshed = await database.transaction(async tx => {
+          const current = (await tx.query<{ token_ciphertext: string }>(
+            "SELECT token_ciphertext FROM hosted_relay_participants WHERE id = $1 FOR UPDATE", [row.id])).rows[0];
+          if (!current) return null;
+          if (current.token_ciphertext !== row.token_ciphertext) return decryptSecret(current.token_ciphertext, keyring);
+          const fresh = await via.refreshGateToken(token, signal);
+          await tx.query("UPDATE hosted_relay_participants SET token_ciphertext = $2, updated_at = $3 WHERE id = $1",
+            [row.id, encryptSecret(fresh, keyring.active), this.now()]);
+          return fresh;
+        });
+        if (!refreshed) return;
+        token = refreshed;
+      }
+      remote = await via.authenticatedAgent(token, signal);
+    } catch (error) {
+      if (!row.relaygate_agent_id || !gate || !(error instanceof RelaycastCallError) || error.status !== 401) throw error;
+      await this.recoverGateInbox(row, gate);
+      return;
+    }
+    if (remote.id !== row.agent_remote_id || remote.workspaceId !== row.relaycast_workspace_id || remote.name !== row.agent_name
+      || remote.status === "released" || remote.metadata.source !== HOSTED_SOURCE || remote.metadata.owner_hash !== ownerHash(row.user_id)
+      || remote.metadata.cloud_workspace_id !== row.workspace_id
+      || (remote.metadata.chat_grant_id ?? null) !== row.chat_grant_id) return;
+    await via.heartbeat(token, signal);
+    const messages = await via.readHostedInbox(token, signal);
+    if (!messages.length) return;
+    const stored = await database.transaction(async tx => {
+      const now = this.now();
+      // The default inbox can be shared by several grants. Journal each
+      // grant's event before acknowledging the shared Relaycast delivery.
+      const grants = (await tx.query<{ id: string }>(`SELECT id FROM mcp_oauth_grants WHERE id IN (
+        SELECT g.id FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND p.id = $2 AND p.agent_remote_id = $3)
+        ORDER BY id FOR UPDATE`, [now, row.id, row.agent_remote_id])).rows.map(grant => grant.id);
+      if (!grants.length) return [];
+      const subscriptions = (await tx.query<{ id: string; grant_id: string; sender_filter: string | null }>(`SELECT DISTINCT ON (g.id)
+        s.id, g.id AS grant_id, s.sender_filter FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND p.id = $2
+        AND p.agent_remote_id = $3 AND g.id = ANY($4::uuid[]) ORDER BY g.id, s.created_at DESC, s.id DESC`,
+      [now, row.id, row.agent_remote_id, grants])).rows;
+      if (!subscriptions.length) return [];
+      const acknowledged: string[] = [];
+      for (const delivery of messages) {
+        if (isChannelDelivery(delivery)) continue;
+        acknowledged.push(delivery.delivery_id);
+        if (delivery.sender_id === remote.id || (delivery.sender && senderFilterKey(delivery.sender) === senderFilterKey(remote.name))) continue;
+        for (const sub of subscriptions) {
+          const id = `evt_${hashSecret(JSON.stringify([sub.grant_id, row.id, delivery.message_id])).slice(0, 32)}`;
+          const full = relayEvent(id, now, {
+            messageId: delivery.message_id, from: delivery.sender, agent: remote.name, text: delivery.text,
+            summary: delivery.text.slice(0, 200), conversationId: delivery.conversation_id, threadId: delivery.thread_id,
+          });
+          const inserted = await tx.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload)
+            VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING RETURNING id`, [id, sub.grant_id, row.id, remote.name, now, full]);
+          if (inserted.rows.length && (!hasOtherSenderFilter(sub.sender_filter, remote.name)
+            || (delivery.sender && sub.sender_filter && senderFilterKey(delivery.sender) === senderFilterKey(sub.sender_filter)))) {
+            await tx.query("INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at) VALUES ($1, $2, $3)", [id, sub.id, now]);
+          }
+        }
+      }
+      return acknowledged;
+    });
+    const ackSignal = this.requestSignal();
+    for (const id of stored) await via.acknowledgeDelivery(token, id, ackSignal);
+  }
+
+  private async recoverGateInbox(row: InboxRow, gate: RelaycastClient) {
+    const { database, keyring } = this.options;
+    const enrollment = await enrolHostedAtGate({ database, gate }, { workspaceId: row.workspace_id, organizationId: row.organization_id,
+      userId: row.user_id, agentName: row.agent_name, client: "chatgpt" });
+    if (enrollment.relaycastAgentId !== row.agent_remote_id || enrollment.relaygateAgentId !== row.relaygate_agent_id) return;
+    await database.query(`UPDATE hosted_relay_participants SET token_ciphertext = $2, updated_at = $3,
+      admitted_clients = ARRAY['chatgpt']::text[] WHERE id = $1 AND token_ciphertext = $4 AND relaygate_agent_id = $5`,
+    [row.id, encryptSecret(enrollment.token, keyring.active), this.now(), row.token_ciphertext, row.relaygate_agent_id]);
+  }
+
+  private async claim(tx: SqlExecutor, now: Date) {
+    return (await tx.query<Claim>(`WITH due AS (
+      SELECT d.event_id, d.subscription_id, e.payload, s.destination_ciphertext
+      FROM mcp_chat_event_deliveries d JOIN mcp_chat_events e ON e.id = d.event_id
+      JOIN mcp_chat_event_subscriptions s ON s.id = d.subscription_id AND s.grant_id = e.grant_id
+      ${AVAILABLE_INBOX}
+      AND e.participant_id = p.id AND d.status = 'pending' AND d.next_attempt_at <= $1 AND d.attempts < $3
+      AND (e.check_subscription_id IS NULL OR (e.check_subscription_id = s.id AND e.created_at > $4))
+      ORDER BY d.next_attempt_at, d.event_id LIMIT $2 FOR UPDATE OF d SKIP LOCKED
+    )
+    UPDATE mcp_chat_event_deliveries d SET attempts = d.attempts + 1, next_attempt_at = $5
+    FROM due WHERE d.event_id = due.event_id AND d.subscription_id = due.subscription_id
+    RETURNING d.event_id, d.subscription_id, d.attempts, due.payload, due.destination_ciphertext`,
+    [now, PAGE, MAX_ATTEMPTS, new Date(now.getTime() - CHECK_TTL_MS), new Date(now.getTime() + 60_000)])).rows;
+  }
+
+  async deliver() {
+    const { database, keyring } = this.options;
+    const rows = await database.transaction(tx => this.claim(tx, this.now()));
+    await this.inBatches(rows, async row => {
+      let status = row.attempts < MAX_ATTEMPTS ? "pending" : "failed";
+      const now = this.now();
+      try {
+        const destination = JSON.parse(decryptSecret(row.destination_ciphertext, keyring)) as { url: string; secret: string };
+        const { text: _text, ...data } = row.payload.data;
+        const body = JSON.stringify({ ...row.payload, data });
+        const response = await (this.options.fetchImpl ?? fetch)(destination.url, {
+          method: "POST", redirect: "error", signal: this.requestSignal(), body,
+          headers: eventHeaders(destination.secret, row.event_id, Math.floor(now.getTime() / 1000), body),
+        });
+        if (response.ok) status = "delivered";
+        await response.body?.cancel();
+      } finally {
+        await database.query(`UPDATE mcp_chat_event_deliveries SET status = $4, next_attempt_at = $5
+          WHERE event_id = $1 AND subscription_id = $2 AND attempts = $3 AND status = 'pending'`,
+        [row.event_id, row.subscription_id, row.attempts, status, new Date(now.getTime() + 2_000 * 2 ** row.attempts)]);
+      }
+    });
+  }
+}

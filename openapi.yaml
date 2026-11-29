@@ -303,6 +303,49 @@ paths:
         "404":
           description: Module disabled
         "501": {$ref: "#/components/responses/McpOAuthUnavailable"}
+  /cloud/api/v1/mcp/relay-events:
+    post:
+      operationId: mcpChatGptRelayEvents
+      tags: [MCP OAuth]
+      summary: ChatGPT Relay message events and named chat identities
+      description: Enabled by SELFHOST_MCP_EVENTS. Authenticate a ChatGPT OAuth connection for this resource with relay:events. Messaging and naming tools also require relay:mcp. The same endpoint is available at /api/v1/mcp/relay-events.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object}
+      responses:
+        "200":
+          description: JSON-RPC result or error
+          content:
+            application/json:
+              schema: {type: object}
+        "202":
+          description: JSON-RPC notification accepted
+        "400":
+          description: Invalid JSON-RPC request
+        "401":
+          description: Missing or invalid OAuth bearer
+        "403":
+          description: OAuth scope or connector refused
+        "404":
+          description: Events resource disabled
+        "405":
+          description: Method not allowed
+  /.well-known/oauth-protected-resource/cloud/api/v1/mcp/relay-events:
+    get:
+      operationId: mcpChatGptRelayEventsMetadata
+      tags: [MCP OAuth]
+      summary: Discover the ChatGPT Relay Events OAuth resource
+      security: []
+      responses:
+        "200":
+          description: OAuth protected-resource metadata
+          content:
+            application/json:
+              schema: {type: object}
+        "404":
+          description: Events resource disabled
   /cloud/.well-known/jwks.json:
     get:
       operationId: mcpOAuthJwks

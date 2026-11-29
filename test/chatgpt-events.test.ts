@@ -1,0 +1,301 @@
+import assert from "node:assert/strict";
+import { createHmac, randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import test from "node:test";
+import { createApp } from "../src/app.js";
+import type { SelfhostConfig } from "../src/config.js";
+import { encryptSecret } from "../src/crypto.js";
+import { ChatEventsWorker } from "../src/mcp/chatgpt-events/worker.js";
+import { createMcpOAuthProtocol } from "../src/mcp/oauth/protocol.js";
+import { McpOAuthSessions } from "../src/mcp/oauth/sessions.js";
+import { createRelaycastClient } from "../src/messaging/relaycast.js";
+import { migrate } from "../src/migrations.js";
+import { ControlPlaneStore } from "../src/store.js";
+import { close, listen, PGliteDatabase } from "./support/harness.js";
+import { createRelaycastWorld } from "./support/relaycast-world.js";
+
+const ORIGIN = "https://relay.example.test";
+const PATH = "/api/v1/mcp/relay-events";
+const DEFAULT_AGENT = "connection-agent";
+const NAMED = "strategy-advisor";
+const KEYRING = { active: { id: "test-key", key: Buffer.alloc(32, 8) } };
+const WEBHOOK_KEY = Buffer.alloc(32, 9);
+const WEBHOOK_SECRET = "whsec_" + WEBHOOK_KEY.toString("base64");
+
+type Subscription = { id: string; agent_name: string; status: string; chat_identity_id: string | null };
+type Check = { id: string; subscription_id: string; check_trigger: string };
+type Callback = { path: string; eventId: string; data: { identityCheck?: boolean; messageId: string } };
+
+async function fixture(t: test.TestContext) {
+  const database = new PGliteDatabase();
+  t.after(() => database.close());
+  await migrate(database);
+  const owner = { userId: randomUUID(), organizationId: randomUUID(), workspaceId: randomUUID(), grantId: randomUUID(), tokenFamilyId: randomUUID() };
+  const clientId = "mcpc_" + randomUUID();
+  const scopes = ["relay:events", "relay:mcp"];
+  const protocol = createMcpOAuthProtocol({ publicOrigin: ORIGIN, enabledResources: [PATH] });
+  await database.query("INSERT INTO users (id, email, name) VALUES ($1, 'u@example.test', 'User')", [owner.userId]);
+  await database.query("INSERT INTO organizations (id, name) VALUES ($1, 'Org')", [owner.organizationId]);
+  await database.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'member')",
+    [owner.organizationId, owner.userId]);
+  await database.query(`INSERT INTO workspaces (id, organization_id, name, relaycast_workspace_id, relaycast_api_key_ciphertext)
+    VALUES ($1, $2, 'Workspace', 'fake-workspace', $3)`, [owner.workspaceId, owner.organizationId, encryptSecret("rk_fake", KEYRING.active)]);
+  await database.query("INSERT INTO mcp_oauth_clients (client_id, redirect_uris) VALUES ($1, $2)", [clientId, ["https://chatgpt.com/connector_platform_oauth_redirect"]]);
+  await database.query(`INSERT INTO mcp_oauth_grants (id, client_id, user_id, organization_id, workspace_id, agent_name, scopes, resource, token_family_id)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, [owner.grantId, clientId, owner.userId, owner.organizationId, owner.workspaceId,
+    DEFAULT_AGENT, scopes, protocol.mcpResourceUrl(PATH), owner.tokenFamilyId]);
+  let now = new Date();
+  const sessions = new McpOAuthSessions(database, { protocol, tenancyMode: "multi", now: () => now });
+  const pair = await database.transaction(tx => sessions.issue(tx, { ...owner, scopes }));
+  await database.query("UPDATE mcp_oauth_sessions SET access_token_expires_at = $2 WHERE grant_id = $1",
+    [owner.grantId, new Date(now.getTime() + 7 * 24 * 60 * 60_000)]);
+  const world = createRelaycastWorld([]);
+  const relayFetch: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    const headers = new Headers(init?.headers);
+    const result = await world.handle(init?.method ?? "GET", url.pathname, url.searchParams,
+      (headers.get("authorization") ?? "").replace(/^Bearer /, ""), init?.body ? JSON.parse(String(init.body)) : null, headers.get("idempotency-key"));
+    if (url.pathname === "/v1/agent" && result?.status === 200) {
+      (result.body as { data: { workspace_id: string } }).data.workspace_id = "fake-workspace";
+    }
+    return Response.json(result?.body ?? { ok: false, error: { code: "not_found" } }, { status: result?.status ?? 404 });
+  };
+  const cast = createRelaycastClient({ internalOrigin: "http://fake-relay.test", fetchImpl: relayFetch });
+  const callbacks: Callback[] = [];
+  const callback = { onSend: async (_event: Callback) => {} };
+  const worker = new ChatEventsWorker({ database, keyring: KEYRING, client: cast, now: () => now, fetchImpl: async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    const headers = new Headers(init?.headers);
+    const body = String(init?.body);
+    const event = { path, ...JSON.parse(body) } as Callback;
+    assert.equal(headers.get("webhook-id"), event.eventId);
+    const signature = createHmac("sha256", WEBHOOK_KEY)
+      .update(`${event.eventId}.${headers.get("webhook-timestamp")}.${body}`).digest("base64");
+    assert.equal(headers.get("webhook-signature"), `v1,${signature}`);
+    callbacks.push(event);
+    await callback.onSend(event);
+    return new Response(null, { status: 202 });
+  } });
+  const config: SelfhostConfig = {
+    databaseUrl: "unused", publicBaseUrl: ORIGIN, dashboardUrl: ORIGIN,
+    relaycastUrl: "http://fake-relay.test", relaycastPublicUrl: "https://cast.example.test",
+    relayhistoryUrl: "http://unused-history.test", relayhistoryPublicUrl: "https://history.example.test",
+    sessionReadApi: { url: "http://unused-history.test", publicUrl: "https://history.example.test", secret: "session-read-secret-".repeat(2) },
+    internalServiceToken: null, bootstrapToken: "fake-bootstrap-token-at-least-thirty-two-bytes", encryptionKeyring: KEYRING,
+    oauthRedirectUrl: ORIGIN + "/unused", host: "127.0.0.1", port: 3000,
+    mcpOAuth: { enabled: true, unavailable: null, eventsEnabled: true, pumpEnabled: true, oidc: null },
+  };
+  const store = new ControlPlaneStore(database, KEYRING, 0, { tenancy: "multi" });
+  const server = createServer(createApp({ config, store, messagingFetch: relayFetch, now: () => now }));
+  const base = await listen(server);
+  t.after(() => close(server));
+  const rpc = async (method: string, params: Record<string, unknown> = {}, session?: string) => {
+    const response = await fetch(base + "/cloud" + PATH, { method: "POST", headers: {
+      authorization: `Bearer ${pair.accessToken}`, "content-type": "application/json",
+      "mcp-protocol-version": "2026-07-28", "mcp-method": method,
+    }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: { ...params,
+      _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", ...(session ? { "openai/session": session } : {}) },
+    } }) });
+    const payload = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(payload));
+    assert.equal(payload.error, undefined, JSON.stringify(payload));
+    return payload.result;
+  };
+  const tool = async (name: string, args: Record<string, unknown> = {}, session?: string) => {
+    const out = await rpc("tools/call", { name, arguments: args }, session);
+    assert.equal(out.isError, undefined, JSON.stringify(out));
+    return out.structuredContent;
+  };
+  const subscribe = (path: string, args: Record<string, unknown> = {}, session?: string) => rpc("events/subscribe", {
+    name: "relay.message", delivery: { mode: "webhook", url: `https://connectors.api.openai.com/${path}`, secret: WEBHOOK_SECRET },
+    arguments: args,
+  }, session);
+  const status = async (id: string) => (await database.query<Subscription>(
+    "SELECT id, agent_name, status, chat_identity_id FROM mcp_chat_event_subscriptions WHERE id = $1", [id])).rows[0]!;
+  const checks = async () => (await database.query<Check>(`SELECT id, check_subscription_id AS subscription_id, check_trigger
+    FROM mcp_chat_events WHERE check_subscription_id IS NOT NULL ORDER BY created_at, id`)).rows;
+  const name = (session: string, agent = NAMED) => tool("use_relay_identity", { name: agent }, session);
+  const get = (eventId: string, session?: string) => tool("get_event", { eventId }, session);
+  const dm = async (to: string, text: string, from = "sender") => cast.sendDirectMessage({
+    token: (world.agents.get(from) ?? world.addAgent(from, {})).token, to, text, idempotencyKey: randomUUID(),
+  });
+  return { rpc, tool, name, get, dm, subscribe, checks, status, worker, callbacks, callback, database, world,
+    advance: (ms = 1_000) => { now = new Date(now.getTime() + ms); } };
+}
+
+test("Kyle's sequence: one keyless check binds the newest callback and refresh follows its identity row", async t => {
+  const f = await fixture(t);
+  const older = await f.subscribe("older");
+  await f.name("work");
+  assert.equal((await f.checks())[0]?.check_trigger, "naming");
+  f.advance(26_000);
+  const sub = await f.subscribe("work", { from: "@CONNECTION-AGENT@device" });
+  assert.equal((await f.status(older.id)).status, "superseded");
+  assert.equal((await f.status(sub.id)).agent_name, DEFAULT_AGENT);
+  assert.equal((await f.subscribe("work")).id, sub.id);
+  const checks = await f.checks();
+  assert.equal(checks.filter(check => check.subscription_id === sub.id).length, 1);
+  const check = checks.find(row => row.subscription_id === sub.id)!;
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(row => row.path), ["/work"]);
+  assert.equal((await f.tool("get_recent_events")).events.length, 0);
+  assert.equal((await f.get(check.id, "unnamed")).identity_check, "not_this_chat");
+  assert.equal((await f.get(check.id, "work")).identity_check, "bound");
+  const binding = (await f.status(sub.id)).chat_identity_id;
+  assert.ok(binding);
+  assert.equal((await f.status(older.id)).status, "active");
+  assert.equal((await f.get(check.id, "work")).identity_check, "already_bound");
+  await f.name("also-named");
+  await f.name("work", "renamed");
+  await f.subscribe("work", { chat: "rck1_" + "1".repeat(32) });
+  assert.deepEqual(await f.status(sub.id), { id: sub.id, agent_name: "renamed", status: "active", chat_identity_id: binding });
+  await f.dm("renamed", "new named inbox");
+  await f.worker.runOnce();
+  assert.equal((await f.get(f.callbacks.at(-1)!.eventId, "work")).data.text, "new named inbox");
+});
+
+test("never lets an identity check bind if it only reached another subscription or never left the queue", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  const first = await f.subscribe("first");
+  const check = (await f.checks())[0]!;
+  assert.equal((await f.get(check.id, "work")).identity_check, "expired");
+  f.advance();
+  const alternate = await f.name("another-chat", "another-agent");
+  const other = await f.subscribe("other", { chat: alternate.listen_key });
+  assert.equal((await f.status(first.id)).status, "active");
+  await f.database.query(`INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, status, attempts, next_attempt_at)
+    VALUES ($1, $2, 'delivered', 1, now())`, [check.id, other.id]);
+  assert.equal((await f.get(check.id, "work")).identity_check, "expired");
+  await f.database.query(`UPDATE mcp_chat_event_deliveries SET status = 'delivered', attempts = 1
+    WHERE event_id = $1 AND subscription_id = $2`, [check.id, first.id]);
+  assert.equal((await f.get(check.id, "work")).identity_check, "expired");
+  assert.equal((await f.status(first.id)).agent_name, DEFAULT_AGENT);
+  assert.equal((await f.status(other.id)).agent_name, "another-agent");
+});
+
+test("binds when its own check callback is still in flight", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  const sub = await f.subscribe("held");
+  const check = (await f.checks())[0]!;
+  assert.equal((await f.get(check.id, "work")).identity_check, "expired");
+  let finish!: () => void;
+  let reached!: () => void;
+  const entered = new Promise<void>(resolve => { reached = resolve; });
+  const reply = new Promise<void>(resolve => { finish = resolve; });
+  f.callback.onSend = async () => { reached(); await reply; };
+  const delivery = f.worker.deliver();
+  try {
+    await Promise.race([entered, delivery.then(() => assert.fail("webhook did not reach its callback"))]);
+    assert.equal((await f.get(check.id, "work")).identity_check, "bound");
+    assert.equal((await f.status(sub.id)).agent_name, NAMED);
+  } finally {
+    finish();
+    await delivery;
+  }
+});
+
+test("a Work chat passes its identity to the automation it runs, which ignores another agent's event", async t => {
+  const f = await fixture(t);
+  const discovered = await f.rpc("server/discover");
+  assert.deepEqual(discovered.capabilities.extensions, { "io.modelcontextprotocol/events": {} });
+  const named = await f.name("work");
+  assert.doesNotMatch(JSON.stringify(named.next_steps), /subscribe_to_events|subscribe this chat/i);
+  const setup = await f.tool("relay_events_status", { delivery: "events" }, "work");
+  assert.match(JSON.stringify(setup.next_steps), /Use the Relay identity strategy-advisor\..*Never subscribe to events from this automation\./);
+  const sub = await f.subscribe("automation");
+  await f.worker.deliver();
+  const check = f.callbacks[0]!;
+  await f.dm(DEFAULT_AGENT, "for the default agent");
+  await f.worker.runOnce();
+  const forDefault = f.callbacks.at(-1)!;
+  await f.name("automation-run-1");
+  const wrong = await f.get(forDefault.eventId, "automation-run-1");
+  assert.equal(wrong.for_agent, DEFAULT_AGENT);
+  assert.match(JSON.stringify(wrong.next_steps), /Do nothing/);
+  assert.equal((await f.get(check.eventId, "automation-run-1")).identity_check, "bound");
+  assert.equal((await f.status(sub.id)).agent_name, NAMED);
+  f.advance();
+  await f.subscribe("default");
+  const before = (await f.checks()).length;
+  f.advance(11 * 60_000);
+  await f.name("automation-run-2");
+  assert.equal((await f.checks()).length, before);
+  await f.tool("send_relay_message", { to: DEFAULT_AGENT, text: "I am named" }, "automation-run-2");
+  assert.equal([...f.world.messages.values()].find(message => message.text === "I am named")?.agent_name, NAMED);
+  await f.dm(NAMED, "for the named identity");
+  await f.worker.runOnce();
+  const woke = f.callbacks.filter(row => row.path === "/automation").at(-1)!;
+  assert.equal((await f.get(woke.eventId, "automation-run-2")).data.text, "for the named identity");
+});
+
+test("legacy self filters are ignored but other-agent filters still narrow wakes", async t => {
+  const f = await fixture(t);
+  const sub = await f.subscribe("filtered", { from: `@${DEFAULT_AGENT}@device` });
+  const filter = () => f.database.query<{ sender_filter: string | null }>(
+    "SELECT sender_filter FROM mcp_chat_event_subscriptions WHERE id = $1", [sub.id]);
+  assert.equal((await filter()).rows[0]?.sender_filter, null);
+  await f.database.query("UPDATE mcp_chat_event_subscriptions SET sender_filter = $2 WHERE id = $1", [sub.id, DEFAULT_AGENT]);
+  await f.dm(DEFAULT_AGENT, "wake despite legacy filter");
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.length, 1);
+  await f.subscribe("filtered", { from: "approved-sender" });
+  await f.dm(DEFAULT_AGENT, "stay asleep");
+  await f.dm(DEFAULT_AGENT, "wake for this", "approved-sender");
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.length, 2);
+});
+
+test("naming asks at most once per day until its identity is bound", async t => {
+  const f = await fixture(t);
+  const sub = await f.subscribe("default");
+  await f.name("work");
+  f.advance(11 * 60_000);
+  await f.name("automation-1");
+  assert.equal((await f.checks()).length, 1);
+  await f.subscribe("default");
+  assert.equal((await f.checks()).length, 2, "the naming cap does not suppress a subscribe check");
+  f.advance(11 * 60_000);
+  await f.name("automation-2");
+  assert.equal((await f.checks()).length, 2);
+  f.advance(24 * 60 * 60_000);
+  await f.name("automation-3");
+  const fresh = (await f.checks()).at(-1)!;
+  assert.equal(fresh.check_trigger, "naming");
+  assert.equal(fresh.subscription_id, sub.id);
+  assert.equal((await f.checks()).length, 3);
+  await f.worker.deliver();
+  assert.equal((await f.get(fresh.id, "automation-3")).identity_check, "bound");
+});
+
+test("shared-name sessions reuse one inbox, prune idle rows, and repair it after a day", async t => {
+  const f = await fixture(t);
+  await f.name("creator");
+  f.advance();
+  const bound = await f.name("bound");
+  const sub = await f.subscribe("bound", { chat: bound.listen_key });
+  for (let i = 0; i < 23; i++) {
+    f.advance();
+    await f.name(`automation-${i}`);
+  }
+  const rows = () => f.database.query<{ id: string; session_hash: string }>(
+    "SELECT id, session_hash FROM mcp_chat_identities ORDER BY created_at, id");
+  const before = (await rows()).rows;
+  assert.equal(before.length, 25);
+  const firstRemote = f.world.agents.get(NAMED)!.id;
+  f.advance(61 * 60_000);
+  await f.name("another-run");
+  const after = (await rows()).rows;
+  assert.equal(after.length, 22);
+  assert.ok(after.some(row => row.id === before[0]!.id));
+  assert.ok(after.some(row => row.id === before[1]!.id));
+  assert.equal(f.world.agents.get(NAMED)!.id, firstRemote);
+  assert.equal((await f.status(sub.id)).chat_identity_id, before[1]!.id);
+  f.advance(24 * 60 * 60_000);
+  f.world.agents.delete(NAMED);
+  await f.name("after-rejoin");
+  assert.notEqual(f.world.agents.get(NAMED)!.id, firstRemote);
+  assert.equal((await f.subscribe("bound")).id, sub.id);
+  assert.equal((await f.status(sub.id)).chat_identity_id, before[1]!.id);
+});

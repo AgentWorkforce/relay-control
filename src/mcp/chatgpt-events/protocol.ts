@@ -1,0 +1,99 @@
+import { createHmac } from "node:crypto";
+import { hashSecret } from "../../crypto.js";
+
+export const CHATGPT_EVENTS_PATH = "/api/v1/mcp/relay-events";
+export const RELAY_MESSAGE_EVENT = "relay.message";
+export const CHECK_TTL_MS = 10 * 60_000;
+export const DAY_MS = 24 * 60 * 60_000;
+export const LISTEN_KEY_PATTERN = /^rck1_[0-9a-f]{32}$/;
+export const MODERN_PROTOCOL = "2026-07-28";
+
+export class ChatEventsError extends Error {
+  constructor(message: string, readonly code = -32602) { super(message); }
+}
+
+export function record(value: unknown): Record<string, unknown> {
+  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+
+export function chatSessionHash(params: Record<string, unknown>, headers: Headers): string | null {
+  const fromMeta = record(params._meta)["openai/session"];
+  const session = typeof fromMeta === "string" && fromMeta ? fromMeta : headers.get("x-openai-session");
+  return typeof session === "string" && session.length > 0 && session.length <= 512
+    ? hashSecret(`mcp-chat-identity:v1:${session}`) : null;
+}
+
+export function modernProtocol(method: string, params: Record<string, unknown>, headers: Headers): boolean {
+  return method === "server/discover" || headers.get("mcp-protocol-version") === MODERN_PROTOCOL
+    || typeof record(params._meta)["io.modelcontextprotocol/protocolVersion"] === "string";
+}
+
+export function automationPrompt(agentName?: string): string {
+  const identity = agentName ? `Use the Relay identity ${agentName}. ` : "";
+  return `${identity}When an Agent Relay event arrives, call get_event with its eventId and follow its nextSteps; if it says the event is for another agent, do nothing. Never subscribe to events from this automation.`;
+}
+
+export function senderFilterKey(sender: string): string {
+  return sender.trim().replace(/^@/, "").replace(/@[A-Za-z0-9][A-Za-z0-9-]*$/, "").toLowerCase();
+}
+
+export function hasOtherSenderFilter(from: string | null, ownAgentName: string): boolean {
+  return from !== null && senderFilterKey(from) !== senderFilterKey(ownAgentName);
+}
+
+export function withoutSelfSenderFilter(from: string | null, ownAgentName: string): string | null {
+  return hasOtherSenderFilter(from, ownAgentName) ? from : null;
+}
+
+export function parseSubscription(params: Record<string, unknown>, requireSecret: boolean) {
+  if (params.name !== RELAY_MESSAGE_EVENT) throw new ChatEventsError("Unknown event.", -32020);
+  const args = record(params.arguments);
+  if (params.arguments != null && args !== params.arguments) throw new ChatEventsError("arguments must be an object.");
+  if (Object.keys(args).some(key => key !== "from" && key !== "chat")) throw new ChatEventsError("Unknown subscription argument.");
+  const chat = args.chat;
+  if (chat !== undefined && (typeof chat !== "string" || !LISTEN_KEY_PATTERN.test(chat))) {
+    throw new ChatEventsError("arguments.chat must be the listen_key use_relay_identity returned in this chat.");
+  }
+  const from = args.from === undefined ? null : typeof args.from === "string" && args.from.length <= 512
+    ? senderFilterKey(args.from) : "";
+  if (from !== null && (!from || from.includes("@") || from.includes("#released-"))) {
+    throw new ChatEventsError("arguments.from must be an agent name.");
+  }
+  const delivery = record(params.delivery);
+  if (delivery.mode !== undefined && delivery.mode !== "webhook") throw new ChatEventsError("Only webhook delivery is supported.");
+  let url: URL;
+  try {
+    if (typeof delivery.url !== "string" || delivery.url.length > 2048) throw new Error();
+    url = new URL(delivery.url);
+  } catch {
+    throw new ChatEventsError("delivery.url must be a ChatGPT HTTPS callback.");
+  }
+  if (url.protocol !== "https:" || url.username || url.password || url.port
+    || !/(^|\.)(chatgpt|openai)\.com$/i.test(url.hostname)) {
+    throw new ChatEventsError("delivery.url must be a ChatGPT HTTPS callback.");
+  }
+  url.hash = "";
+  const secret = typeof delivery.secret === "string" ? delivery.secret : "";
+  if (requireSecret) {
+    const encoded = secret.slice("whsec_".length);
+    const bytes = Buffer.from(encoded, "base64");
+    if (!secret.startsWith("whsec_") || !/^[A-Za-z0-9+/]{32,88}={0,2}$/.test(encoded)
+      || bytes.length < 24 || bytes.length > 64) {
+      throw new ChatEventsError("delivery.secret must be whsec_ followed by base64 of 24 to 64 bytes.");
+    }
+  }
+  const requested = typeof params.ttlMs === "number" && Number.isFinite(params.ttlMs) ? params.ttlMs
+    : params.ttlMs === null ? 30 * DAY_MS : 7 * DAY_MS;
+  return { url: url.href, secret, from, chat, ttlMs: Math.min(30 * DAY_MS, Math.max(DAY_MS / 24, requested)) };
+}
+
+export function eventHeaders(secret: string, id: string, timestamp: number, body: string) {
+  const signature = createHmac("sha256", Buffer.from(secret.slice(6), "base64"))
+    .update(`${id}.${timestamp}.${body}`).digest("base64");
+  return {
+    "content-type": "application/json",
+    "webhook-id": id,
+    "webhook-timestamp": String(timestamp),
+    "webhook-signature": `v1,${signature}`,
+  };
+}

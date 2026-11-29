@@ -841,8 +841,8 @@ export function createRelaycastClient(input: {
       };
     },
 
-    async heartbeat(token: string): Promise<void> {
-      await labeled("heartbeat", () => call("POST", "/v1/agents/heartbeat", token, {}));
+    async heartbeat(token: string, signal?: AbortSignal): Promise<void> {
+      await labeled("heartbeat", () => call("POST", "/v1/agents/heartbeat", token, {}, undefined, false, signal));
     },
 
     /** Up to 100 unacknowledged deliveries for an agent token. */
