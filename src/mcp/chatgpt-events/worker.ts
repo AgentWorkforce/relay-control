@@ -4,7 +4,7 @@ import { isChannelDelivery, ownerHash, HOSTED_SOURCE } from "../relay-participan
 import { RelaycastCallError, type RelaycastClient } from "../../messaging/relaycast.js";
 import { enrolHostedAtGate } from "../hosted-gate.js";
 import { underOwnerLock } from "../owner-lock-deadline.js";
-import { eventHeaders, hasOtherSenderFilter, senderFilterKey, CHECK_TTL_MS, DAY_MS } from "./protocol.js";
+import { eventHeaders, hasOtherSenderFilter, senderFilterKey, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS } from "./protocol.js";
 import { ChatEvents, relayEvent, type RelayEvent } from "./service.js";
 
 type InboxRow = {
@@ -45,7 +45,6 @@ const AVAILABLE_INBOX = `
 `;
 
 const PAGE = 30;
-const MAX_ATTEMPTS = 8;
 const REQUEST_TIMEOUT_MS = 5_000;
 
 export class ChatEventsWorker {
@@ -255,10 +254,12 @@ export class ChatEventsWorker {
     const { database, keyring } = this.options;
     const enrollment = await enrolHostedAtGate({ database, gate }, { workspaceId: row.workspace_id, organizationId: row.organization_id,
       userId: row.user_id, agentName: row.agent_name, client: "chatgpt" });
-    if (enrollment.relaycastAgentId !== row.agent_remote_id || enrollment.relaygateAgentId !== row.relaygate_agent_id) return;
+    if (enrollment.relaycastAgentId !== row.agent_remote_id) return;
     await database.query(`UPDATE hosted_relay_participants SET token_ciphertext = $2, updated_at = $3,
-      admitted_clients = ARRAY['chatgpt']::text[] WHERE id = $1 AND token_ciphertext = $4 AND relaygate_agent_id = $5`,
-    [row.id, encryptSecret(enrollment.token, keyring.active), this.now(), row.token_ciphertext, row.relaygate_agent_id]);
+      relaygate_agent_id = $6, admitted_clients = ARRAY['chatgpt']::text[]
+      WHERE id = $1 AND token_ciphertext = $4 AND relaygate_agent_id = $5 AND agent_remote_id = $7`,
+    [row.id, encryptSecret(enrollment.token, keyring.active), this.now(), row.token_ciphertext,
+      row.relaygate_agent_id, enrollment.relaygateAgentId, row.agent_remote_id]);
   }
 
   private async claim(tx: SqlExecutor, now: Date) {
@@ -274,15 +275,36 @@ export class ChatEventsWorker {
     UPDATE mcp_chat_event_deliveries d SET status = 'sending', attempts = d.attempts + 1, next_attempt_at = $5
     FROM due WHERE d.event_id = due.event_id AND d.subscription_id = due.subscription_id
     RETURNING d.event_id, d.subscription_id, d.attempts, due.payload, due.grant_id, due.participant_id, due.destination_ciphertext`,
-    [now, PAGE, MAX_ATTEMPTS, new Date(now.getTime() - CHECK_TTL_MS), new Date(now.getTime() + 60_000)])).rows;
+    [now, PAGE, MAX_DELIVERY_ATTEMPTS, new Date(now.getTime() - CHECK_TTL_MS), new Date(now.getTime() + 60_000)])).rows;
+  }
+
+  private async recoverMovedClaims() {
+    const { database } = this.options;
+    const now = this.now();
+    const rows = (await database.query<{ event_id: string; subscription_id: string; grant_id: string; participant_id: string }>(`
+      SELECT d.event_id, d.subscription_id, e.grant_id, e.participant_id FROM mcp_chat_event_deliveries d
+      JOIN mcp_chat_events e ON e.id = d.event_id
+      JOIN mcp_chat_event_subscriptions s ON s.id = d.subscription_id AND s.grant_id = e.grant_id
+      WHERE d.status = 'sending' AND d.next_attempt_at <= $1
+        AND (s.status <> 'active' OR s.participant_id <> e.participant_id OR s.refresh_before <= $1)
+      ORDER BY d.next_attempt_at, d.event_id LIMIT $2`, [now, PAGE])).rows;
+    for (const row of rows) await database.transaction(async tx => {
+      await tx.query("SELECT id FROM mcp_oauth_grants WHERE id = $1 AND revoked_at IS NULL FOR UPDATE", [row.grant_id]);
+      const status = (await tx.query<{ status: string }>(`UPDATE mcp_chat_event_deliveries SET status =
+        CASE WHEN attempts < $4 THEN 'pending' ELSE 'failed' END
+        WHERE event_id = $1 AND subscription_id = $2 AND next_attempt_at <= $3 AND status = 'sending' RETURNING status`,
+      [row.event_id, row.subscription_id, now, MAX_DELIVERY_ATTEMPTS])).rows[0]?.status;
+      if (status === "pending") await this.events.retryReplaced(tx, row.grant_id, row.subscription_id, row.participant_id, now);
+    });
   }
 
   async deliver() {
     const { database, keyring } = this.options;
     await this.events.restoreExpired();
+    await this.recoverMovedClaims();
     const rows = await database.transaction(tx => this.claim(tx, this.now()));
     await this.inBatches(rows, async row => {
-      let status = row.attempts < MAX_ATTEMPTS ? "pending" : "failed";
+      let status = row.attempts < MAX_DELIVERY_ATTEMPTS ? "pending" : "failed";
       const now = this.now();
       try {
         const destination = JSON.parse(decryptSecret(row.destination_ciphertext, keyring)) as { url: string; secret: string };

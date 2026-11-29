@@ -3,7 +3,7 @@ import { encryptSecret, hashSecret, secureEqual, type EncryptionKeyring } from "
 import type { Database, SqlExecutor } from "../../database.js";
 import type { McpOAuthConnection } from "../oauth/admission.js";
 import { chatIdentityForSession, chatIdentityStillBound, chatListenKey, resolveStickyChatIdentity, type ChatIdentity } from "./identities.js";
-import { CHECK_TTL_MS, DAY_MS, RELAY_MESSAGE_EVENT, parseSubscription, senderFilterKey, withoutSelfSenderFilter } from "./protocol.js";
+import { CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_MESSAGE_EVENT, parseSubscription, senderFilterKey, withoutSelfSenderFilter } from "./protocol.js";
 
 export type ChatInbox = { id: string; name: string };
 type Subscription = {
@@ -183,9 +183,10 @@ export class ChatEvents {
     await tx.query(`INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at, attempts)
       SELECT id, $2::text, $3::timestamptz, attempts FROM unnest($1::text[], $4::int[]) AS delivery(id, attempts)
       ON CONFLICT (event_id, subscription_id) DO UPDATE SET status = 'pending',
-        next_attempt_at = EXCLUDED.next_attempt_at, attempts = EXCLUDED.attempts
-      WHERE mcp_chat_event_deliveries.status = 'failed' AND mcp_chat_event_deliveries.attempts = 0`,
-    [[...byEvent.keys()], target.id, now, [...byEvent.values()]]);
+        next_attempt_at = EXCLUDED.next_attempt_at,
+        attempts = GREATEST(mcp_chat_event_deliveries.attempts, EXCLUDED.attempts)
+      WHERE mcp_chat_event_deliveries.status = 'failed' AND mcp_chat_event_deliveries.attempts < $5`,
+    [[...byEvent.keys()], target.id, now, [...byEvent.values()], MAX_DELIVERY_ATTEMPTS]);
   }
 
   async retryReplaced(tx: SqlExecutor, grant: string, subId: string, participant: string, now: Date) {

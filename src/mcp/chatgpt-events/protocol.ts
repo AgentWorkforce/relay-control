@@ -3,6 +3,7 @@ import { hashSecret } from "../../crypto.js";
 
 export const CHATGPT_EVENTS_PATH = "/api/v1/mcp/relay-events";
 export const RELAY_MESSAGE_EVENT = "relay.message";
+export const MAX_DELIVERY_ATTEMPTS = 8;
 export const CHECK_TTL_MS = 10 * 60_000;
 export const DAY_MS = 24 * 60 * 60_000;
 export const LISTEN_KEY_PATTERN = /^rck1_[0-9a-f]{32}$/;

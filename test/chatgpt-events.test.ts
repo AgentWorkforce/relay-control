@@ -376,16 +376,15 @@ test("cancel and resubscribe invalidates old checks without blocking a fresh che
   assert.equal((await f.get(checks[1]!.id, "work")).identity_check, "bound");
 });
 
-test("callback takeover and restoration preserves a queued, sender-filtered delivery", async t => {
+test("callback takeover and restoration preserves a failed, sender-filtered delivery", async t => {
   const f = await fixture(t);
   const older = await f.subscribe("older", { from: "sender" });
   await f.dm(DEFAULT_AGENT, "transfer and restore");
   f.callback.onSend = async () => { throw new Error("test callback unavailable"); };
   await f.worker.runOnce();
   const original = f.callbacks.at(-1)!;
-  // Record the sender as a Relay address and leave it unattempted to model a
-  // queue entry that still owes its first delivery.
-  await f.database.query("UPDATE mcp_chat_event_deliveries SET attempts = 0 WHERE event_id = $1", [original.eventId]);
+  // Store the sender as a Relay address and preserve the first failed
+  // attempt. The restored callback must still owe the same event.
   await f.database.query(`UPDATE mcp_chat_events SET payload = jsonb_set(payload, '{data,from}', '"Sender@host"') WHERE id = $1`,
     [original.eventId]);
   f.advance();
@@ -395,4 +394,26 @@ test("callback takeover and restoration preserves a queued, sender-filtered deli
   f.callback.onSend = async () => {};
   await f.worker.deliver();
   assert.deepEqual(f.callbacks.map(event => event.path), ["/older", "/older"]);
+  const row = (await f.database.query<{ status: string; attempts: number }>(
+    "SELECT status, attempts FROM mcp_chat_event_deliveries WHERE event_id = $1 AND subscription_id = $2",
+    [original.eventId, older.id])).rows[0];
+  assert.deepEqual(row, { status: "delivered", attempts: 2 });
+});
+
+test("a replacement recovers a retry when the first sender loses its delivery lease", async t => {
+  const f = await fixture(t);
+  await f.subscribe("first");
+  await f.dm(DEFAULT_AGENT, "recover the abandoned send");
+  f.callback.onSend = async () => { throw new Error("test callback unavailable"); };
+  await f.worker.runOnce();
+  const original = f.callbacks[0]!;
+  await f.database.query("UPDATE mcp_chat_event_deliveries SET status = 'sending' WHERE event_id = $1", [original.eventId]);
+  f.advance();
+  await f.subscribe("replacement");
+  f.advance(60_000);
+  f.callback.onSend = async () => {};
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(event => [event.path, event.eventId]), [
+    ["/first", original.eventId], ["/replacement", original.eventId],
+  ]);
 });
