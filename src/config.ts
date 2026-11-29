@@ -112,6 +112,14 @@ export type SelfhostConfig = {
   /** admin lane: where the OAuth callback page links back to. */
   dashboardUrl: string;
   /**
+   * Whether this install's dashboard serves the one-tap approvals page
+   * (/dashboard/approvals/<id>) that request_owner_approval links to.
+   * SELFHOST_APPROVALS_PAGE=true|1. Absent means off: relay-web has no
+   * approvals page yet (relay-web#182), so the tool refuses rather than hand
+   * an owner a link that goes nowhere.
+   */
+  approvalsPageEnabled?: boolean;
+  /**
    * Operator-configured integration OAuth apps (installation-wide), from
    * SELFHOST_OAUTH_<PROVIDER>_CLIENT_ID / _CLIENT_SECRET[_FILE] / _SCOPES.
    * They take precedence over per-workspace apps stored through the API.
@@ -1258,6 +1266,7 @@ function loadAdminConfig(env: Env, publicBaseUrl: string): {
   internalServiceToken: string | null;
   oauthRedirectUrl: string;
   dashboardUrl: string;
+  approvalsPageEnabled: boolean;
   operatorOAuthApps: Record<string, OperatorOAuthApp>;
   desktopFeed: DesktopFeedConfig | null;
   desktopReleasesRepo: string | null;
@@ -1279,6 +1288,7 @@ function loadAdminConfig(env: Env, publicBaseUrl: string): {
     githubApp: loadGithubAppConfig(env),
     oauthRedirectUrl,
     dashboardUrl: absoluteHttpUrl(env, "SELFHOST_DASHBOARD_URL", `${publicBaseUrl}/`),
+    approvalsPageEnabled: ["true", "1"].includes(env.SELFHOST_APPROVALS_PAGE?.trim().toLowerCase() ?? ""),
     operatorOAuthApps: loadOperatorOAuthApps(env),
     desktopFeed: loadDesktopFeedConfig(env),
     desktopReleasesRepo: loadDesktopReleasesRepo(env),

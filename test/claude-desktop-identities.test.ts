@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
+import type { IncomingMessage, ServerResponse } from "node:http";
 import test, { type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
@@ -7,6 +8,10 @@ import { request } from "./support/harness.js";
 import { copilotDesktopSetup, desktopSecret, identitiesPath, installationId, MCP_PATH, tokensPath } from "./support/copilot-desktop.js";
 import { claudeSigner, toolUseId } from "./support/claude-signer.js";
 import { postgresClaudeHandoffStore } from "../src/mcp/claude-attestation.js";
+import { handleDesktopIdentityRoutes } from "../src/messaging/desktop-identities.js";
+import { MessagingHttpError } from "../src/messaging/http.js";
+import type { EncryptionKeyring } from "../src/crypto.js";
+import type { Database } from "../src/database.js";
 
 // Claude Code chat identity end to end: Desktop syncs a Claude chat and its
 // attestation key, the site advertises claude_session_attestation, and each
@@ -67,7 +72,7 @@ test("desktop identities advertise claude_session_attestation and MCP initialize
   assert.equal(listed.status, 200);
   assert.deepEqual(listed.body.capabilities, {
     native_session_identity: 1, claude_session_attestation: 1, copilot_session_attestation: 1, cursor_session_attestation: 1,
-    claude_attestation_handoff: 1,
+    claude_attestation_handoff: 1, claude_attestation_async_handoff: 1,
   });
   const stored = await env.database.query<{ native_session_kind: string }>(
     "SELECT native_session_kind FROM desktop_relay_identities WHERE agent_remote_id = $1", [chat.id]);
@@ -552,4 +557,234 @@ test("a synced Claude alias follows the native chat across MCP reconnects and st
 
   await first.close();
   await checkSender(await connect(), sid, alias, "after reconnect without relinking");
+});
+
+// Async handoff: Desktop declares its token family, deposits proofs in the
+// background and posts a marker for each call it will not sign.
+
+const handoffRows = async (env: { database: Database }) => (await env.database.query<{
+  tool_use_id: string; proof: string; token_family_id: string | null; ttl: number;
+}>(`SELECT tool_use_id, proof, token_family_id::text AS token_family_id,
+           EXTRACT(EPOCH FROM (expires_at - now()))::float8 AS ttl
+      FROM mcp_attestation_handoffs ORDER BY created_at, tool_use_id`)).rows;
+
+test("an async declare upserts the token family's sentinel for two hours and answers 204", async (t) => {
+  const { env, hand } = await handoffDesktop(t);
+  const declared = await hand({ async_handoff: true });
+  assert.equal(declared.status, 204, declared.raw);
+  assert.equal(declared.raw, "");
+  const [sentinel, ...rest] = await handoffRows(env);
+  assert.deepEqual(rest, []);
+  assert.ok(sentinel!.token_family_id, "bound to the caller's token family");
+  assert.equal(sentinel!.tool_use_id, `async-handoff:${sentinel!.token_family_id}`);
+  assert.equal(sentinel!.proof, "");
+  assert.ok(sentinel!.ttl > 7_190 && sentinel!.ttl <= 7_200, `ttl ${sentinel!.ttl}`);
+  // A refresh (Desktop re-declares at each identity sync) extends it in place, expired or not.
+  await env.database.query("UPDATE mcp_attestation_handoffs SET expires_at = now() - interval '1 minute'");
+  assert.equal((await hand({ async_handoff: true })).status, 204);
+  const refreshed = await handoffRows(env);
+  assert.equal(refreshed.length, 1);
+  assert.ok(refreshed[0]!.ttl > 7_190, `ttl ${refreshed[0]!.ttl}`);
+});
+
+test("a declare or a marker from a session with no token family is 400 unbound", async () => {
+  const noDatabase = { query: async () => assert.fail("nothing is stored") } as unknown as Database;
+  const logs: Record<string, unknown>[] = [];
+  for (const body of [{ async_handoff: true }, { unattested: toolUseId() }]) {
+    await assert.rejects(handleDesktopIdentityRoutes({} as IncomingMessage, {} as ServerResponse,
+      `/api/v1/workspaces/${randomUUID()}/messaging/desktop-identities/attestations`, "POST", {
+        workspaceAccess: async () => ({
+          principal: { userId: randomUUID(), scopes: ["cli:auth"] },
+          workspace: { id: randomUUID(), organizationId: randomUUID(), relaycastWorkspaceId: "rw", relaycastApiKey: "k" },
+        }),
+        requestObject: async () => body,
+        json: () => assert.fail("no body is written"),
+        database: noDatabase,
+        keyring: {} as EncryptionKeyring,
+        relaycastUrl: "http://relaycast.invalid",
+        csrfAllowed: () => true,
+        log: (message, fields) => logs.push({ message, ...fields }),
+      }), (error: unknown) => error instanceof MessagingHttpError && error.status === 400 && error.code === "unbound",
+    JSON.stringify(body));
+  }
+  assert.deepEqual(logs.map(line => line.outcome), ["unbound", "unbound"]);
+});
+
+test("the handoff body is strict: exactly one of attestation, async_handoff or unattested", async (t) => {
+  const { env, sign, hand } = await handoffDesktop(t);
+  const good = await sign("relay_status", toolUseId());
+  for (const body of [
+    { attestation: good, async_handoff: true },
+    { attestation: good, unattested: toolUseId() },
+    { async_handoff: true, unattested: toolUseId() },
+    { async_handoff: true, extra: 1 },
+    { unattested: toolUseId(), extra: 1 },
+    { async_handoff: false },
+    { async_handoff: "true" },
+    { async_handoff: 1 },
+    { unattested: 5 },
+    { unattested: "" },
+    { unattested: "has:colon" },
+    { unattested: `async-handoff:${randomUUID()}` },
+    { unattested: "a".repeat(201) },
+  ]) {
+    const response = await hand(body);
+    assert.equal(response.status, 400, `${JSON.stringify(body)}: ${response.raw}`);
+    assert.equal(response.body.error, "invalid_attestation", JSON.stringify(body));
+  }
+  assert.deepEqual(await handoffRows(env), []);
+});
+
+test("a marker is stored for 180 s, never replaces a stored proof, is a no-op once spent, and always answers 204", async (t) => {
+  const { env, parent, sign, hand, plain } = await handoffDesktop(t);
+  const marked = toolUseId();
+  const response = await hand({ unattested: marked });
+  assert.equal(response.status, 204, response.raw);
+  assert.equal(response.raw, "");
+  const [row] = await handoffRows(env);
+  assert.equal(row!.tool_use_id, marked);
+  assert.equal(row!.proof, "");
+  assert.ok(row!.token_family_id);
+  assert.ok(row!.ttl > 170 && row!.ttl <= 180, `ttl ${row!.ttl}`);
+  assert.equal((await hand({ unattested: marked })).status, 204, "idempotent");
+  assert.equal((await handoffRows(env)).length, 1);
+
+  // A marker after a real proof leaves the proof in place, and the call verifies.
+  const proven = toolUseId();
+  const proof = await sign("send_relay_message", proven);
+  assert.equal((await hand({ attestation: proof })).status, 204);
+  assert.equal((await hand({ unattested: proven })).status, 204);
+  assert.equal((await handoffRows(env)).find(stored => stored.tool_use_id === proven)!.proof, proof);
+  const sent = await rpc(env.origin, parent.accessToken, plain("send_relay_message", { to: "peer", text: "proven" }, proven));
+  assert.notEqual(sent.body.result.isError, true, JSON.stringify(sent.body.result));
+
+  // The tool use is now spent: a marker for it stores nothing.
+  assert.equal((await hand({ unattested: proven })).status, 204);
+  assert.equal((await handoffRows(env)).some(stored => stored.tool_use_id === proven), false);
+});
+
+test("a marked call gets today's guidance at once and is never verified or spent", async (t) => {
+  const { env, parent, hand, plain } = await handoffDesktop(t);
+  const warn = t.mock.method(console, "warn", () => undefined);
+  assert.equal((await hand({ async_handoff: true })).status, 204);
+  const tuid = toolUseId();
+  assert.equal((await hand({ unattested: tuid })).status, 204);
+  const started = Date.now();
+  const marked = await rpc(env.origin, parent.accessToken, plain("send_relay_message", { to: "peer", text: "x" }, tuid));
+  assert.ok(Date.now() - started < 5_000, "no wait for a marked call");
+  assert.equal(marked.status, 200, JSON.stringify(marked.body));
+  assert.equal(marked.body.result.isError, true);
+  assert.match(marked.body.result.content[0].text, /cannot verify this chat's desktop identity/);
+  assert.equal((await env.database.query("SELECT 1 FROM mcp_attestation_tool_uses")).rows.length, 0, "nothing spent");
+  assert.equal(env.world.bodies.some((row) => row.method === "POST" && row.path === "/v1/dm"), false);
+  const takes = warn.mock.calls.map((call) => call.arguments as [string, Record<string, unknown>])
+    .filter(([message]) => typeof message === "string" && message.endsWith("handoff take")).map(([, fields]) => fields.outcome);
+  assert.deepEqual(takes, ["unattested"]);
+  // The sentinel is untouched by the take.
+  assert.equal((await handoffRows(env)).filter(row => row.tool_use_id.startsWith("async-handoff:")).length, 1);
+});
+
+test("a declared Desktop's call that arrives before its proof waits for it and acts as the chat", async (t) => {
+  const { env, parent, sign, hand, plain } = await handoffDesktop(t);
+  const warn = t.mock.method(console, "warn", () => undefined);
+  assert.equal((await hand({ async_handoff: true })).status, 204);
+  const tuid = toolUseId();
+  const call = rpc(env.origin, parent.accessToken, plain("send_relay_message", { to: "peer", text: "late proof" }, tuid));
+  await new Promise((resolve) => setTimeout(resolve, 300));
+  assert.equal((await hand({ attestation: await sign("send_relay_message", tuid) })).status, 204);
+  const sent = await call;
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  assert.notEqual(sent.body.result.isError, true, JSON.stringify(sent.body.result));
+  assert.deepEqual(env.world.conversations.find((row) => row.participants.includes("peer"))?.participants.slice().sort(),
+    ["claude-chat", "peer"]);
+  // An identity-free tool from the same declared Desktop never waits.
+  await rpc(env.origin, parent.accessToken, plain("list_relay_agents", {}, toolUseId()));
+  const takes = warn.mock.calls.map((call) => call.arguments as [string, Record<string, unknown>])
+    .filter(([message]) => typeof message === "string" && message.endsWith("handoff take")).map(([, fields]) => fields.outcome);
+  assert.deepEqual(takes, ["hit", "miss"]);
+  const serialized = JSON.stringify(warn.mock.calls.map((call) => call.arguments));
+  assert.equal(serialized.includes(tuid), false, "no tool-use id in logs");
+  assert.equal(serialized.includes("async-handoff:"), false, "no sentinel in logs");
+});
+
+test("a Claude credential revoked while its call waits for the proof is refused, and nothing is dispatched", async (t) => {
+  const { env, parent, sign, hand, plain } = await handoffDesktop(t);
+  const secret = desktopSecret();
+  const registered = await request(env.origin, tokensPath(env.workspaceId), {
+    method: "POST", token: parent.accessToken, body: { provider: "claude", installationId: installationId(), accessToken: secret },
+  });
+  assert.equal(registered.status, 201, registered.raw);
+  // The child credential shares its parent's token family, so the parent's declare covers it.
+  assert.equal((await hand({ async_handoff: true })).status, 204);
+  const late = async (tuid: string) => {
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    assert.equal((await hand({ attestation: await sign("send_relay_message", tuid) })).status, 204);
+  };
+
+  // Control: a live child credential's waiting call acts once the proof lands.
+  const live = toolUseId();
+  const [sent] = await Promise.all([
+    rpc(env.origin, secret, plain("send_relay_message", { to: "peer", text: "live" }, live), { desktop: false }),
+    late(live),
+  ]);
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  assert.notEqual(sent.body.result.isError, true, JSON.stringify(sent.body.result));
+  const dms = () => env.world.bodies.filter((row) => row.method === "POST" && row.path === "/v1/dm").length;
+  assert.equal(dms(), 1);
+
+  // The credential is revoked while the call waits; the parent then deposits the proof.
+  const revokedTuid = toolUseId();
+  const call = rpc(env.origin, secret, plain("send_relay_message", { to: "peer", text: "after revoke" }, revokedTuid), { desktop: false });
+  await new Promise((resolve) => setTimeout(resolve, 150));
+  assert.equal((await request(env.origin, tokensPath(env.workspaceId, registered.body.id as string), {
+    method: "DELETE", token: parent.accessToken })).status, 204);
+  await late(revokedTuid);
+  const refused = await call;
+  assert.equal(refused.status, 401, JSON.stringify(refused.body));
+  assert.equal(refused.body.error.message, "Unauthorized");
+  assert.equal(dms(), 1, "nothing was dispatched for the revoked credential");
+  assert.equal(env.world.bodies.some((row) => JSON.stringify(row.body ?? null).includes("after revoke")), false);
+});
+
+test("a verified proof replaces another sign-in's marker for the same tool use and is taken by its own sign-in", async (t) => {
+  const { env, parent, sign, hand, plain } = await handoffDesktop(t);
+  // Sign-in B of the same person marks a tool use that belongs to sign-in A's call.
+  const other = await env.desktopSignIn({ hostName: "other-mac" });
+  const tuid = toolUseId();
+  assert.equal((await hand({ unattested: tuid }, other.accessToken)).status, 204);
+  const [marker] = await handoffRows(env);
+  assert.equal(marker!.proof, "");
+  const markerFamily = marker!.token_family_id;
+  // A's signed proof is stored over the marker, with A's token family.
+  const proof = await sign("send_relay_message", tuid);
+  const stored = await hand({ attestation: proof });
+  assert.equal(stored.status, 204, stored.raw);
+  const [row] = await handoffRows(env);
+  assert.equal(row!.proof, proof);
+  assert.notEqual(row!.token_family_id, markerFamily);
+  // The same proof again is a repeat; a marker never displaces it.
+  assert.equal((await hand({ attestation: proof })).status, 204);
+  assert.equal((await hand({ unattested: tuid }, other.accessToken)).status, 204);
+  assert.equal((await handoffRows(env))[0]!.proof, proof);
+  // A's call takes it and acts as the chat.
+  const sent = await rpc(env.origin, parent.accessToken, plain("send_relay_message", { to: "peer", text: "over a marker" }, tuid));
+  assert.equal(sent.status, 200, JSON.stringify(sent.body));
+  assert.notEqual(sent.body.result.isError, true, JSON.stringify(sent.body.result));
+  assert.deepEqual(await handoffRows(env), []);
+});
+
+test("two different proofs racing over one marker: exactly one is stored, the other conflicts", async (t) => {
+  const { env, sign, hand } = await handoffDesktop(t);
+  const tuid = toolUseId();
+  assert.equal((await hand({ unattested: tuid })).status, 204);
+  const owner = await env.database.query<{ workspace_id: string; user_id: string; token_family_id: string }>(
+    "SELECT workspace_id, user_id, token_family_id::text AS token_family_id FROM mcp_attestation_handoffs");
+  const store = postgresClaudeHandoffStore(env.database);
+  const base = { workspaceId: owner.rows[0]!.workspace_id, userId: owner.rows[0]!.user_id, toolUseId: tuid,
+    tokenFamilyId: owner.rows[0]!.token_family_id, expiresAt: new Date(Date.now() + 120_000) };
+  const proofs = [await sign("relay_status", tuid), await sign("send_relay_message", tuid)];
+  const results = await Promise.all(proofs.map((proof) => store.put({ ...base, proof })));
+  assert.deepEqual(results.slice().sort(), ["conflict", "stored"]);
+  const [row] = await handoffRows(env);
+  assert.equal(row!.proof, proofs[results.indexOf("stored")]);
 });

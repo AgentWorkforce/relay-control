@@ -275,7 +275,7 @@ async function relayFixture(t:test.TestContext) {
     principal:f.connection.access.principal,
     workspace:{id:f.owner.workspaceId,organizationId:f.owner.organizationId,name:"Fake Workspace",
       relaycastWorkspaceId:"fake-workspace",relaycastApiKey:"rk_fake",role:"member"},
-    authMode:"oauth",role:"member",origin:ORIGIN,endpointUrl:RESOURCE,
+    authMode:"oauth",role:"member",origin:ORIGIN,approvalsPageEnabled:false,endpointUrl:RESOURCE,
     desktopCall:desktopCallContext({},new Headers()),
     readHistory:async()=>{throw new Error("No History authority");},
     members:async()=>[{userId:f.owner.userId,email:"fake@example.test",name:"Fake User"}],
