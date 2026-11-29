@@ -602,6 +602,19 @@ test("usage teams: an unreachable read API makes sessions unavailable and still 
   assert.equal(await env.auditCount(), 1);
 });
 
+test("usage teams: a second owner credential needs its own History read", async (t) => {
+  const env = await setup(t);
+  const first = await env.report();
+  assert.equal(first.status, 200, first.raw);
+  const reads = env.readApi.reads.length;
+  assert.ok(reads > 0);
+
+  const otherCredential = await env.tokenFor(env.a.ownerId, env.alpha);
+  const second = await env.report("?days=7", otherCredential);
+  assert.equal(second.status, 200, second.raw);
+  assert.ok(env.readApi.reads.length > reads);
+});
+
 test("usage teams: one audit row per served report, listed by the audit route, People audit unchanged", async (t) => {
   const env = await setup(t);
   const member = await env.addMember(env.a.id, "m1@acme.test");

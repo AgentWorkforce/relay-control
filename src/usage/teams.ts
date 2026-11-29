@@ -2,7 +2,7 @@ import type { Database } from "../database.js";
 import type { SelfhostConfig } from "../config.js";
 import type { ControlPlaneStore } from "../store.js";
 import { recordAudit } from "../admin/audit.js";
-import type { HistoryIdentity } from "../sessions/history.js";
+import { historyReaderCacheKey, type HistoryIdentity } from "../sessions/history.js";
 import type { ReaderKind } from "../session-read.js";
 import {
   BudgetExhausted,
@@ -296,7 +296,7 @@ export async function teamsReport(input: {
   let sample: Sample | null = null;
   try {
     sample = await cachedSample(input.config, identities, range, JSON.stringify([
-      input.organizationId, input.owner.userId, range.days, range.to, identities.map((i) => i.workspaceId),
+      input.organizationId, input.owner.userId, range.days, range.to, identities.map(historyReaderCacheKey),
     ]));
   } catch {
     sample = null;
