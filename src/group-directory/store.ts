@@ -1,13 +1,14 @@
 import type { Database, SqlExecutor } from "../database.js";
 
 const TTL_MS = 60_000;
+const RENEW_AFTER_MS = TTL_MS / 2;
 
 export type WorkspaceDirectory = {
   workspaceId: string;
   directoryVersion: number;
   issuedAt: string;
   validUntil: string;
-  groups: { groupId: string; state: "active" }[];
+  groups: { groupId: string; state: "active" | "tombstoned" }[];
   members: { userId: string; state: "active"; groupRefs: string[] }[];
 };
 
@@ -93,13 +94,13 @@ export class WorkspaceGroupDirectory {
         `UPDATE workspace_directory_heads SET version = version + 1, issued_at = clock_timestamp()
           WHERE workspace_id = $1 AND
             (issued_at IS NULL OR issued_at + ($2 * interval '1 millisecond') <= clock_timestamp())`,
-        [this.workspaceId, TTL_MS],
+        [this.workspaceId, RENEW_AFTER_MS],
       );
       const { rows: [head] } = await tx.query<{ version: string; issued_at: Date | string }>(
         "SELECT version, issued_at FROM workspace_directory_heads WHERE workspace_id = $1", [this.workspaceId],
       );
-      const groups = await tx.query<{ group_id: string }>(
-        "SELECT group_id FROM workspace_directory_groups WHERE workspace_id = $1 AND active ORDER BY group_id", [this.workspaceId],
+      const groups = await tx.query<{ group_id: string; active: boolean }>(
+        "SELECT group_id, active FROM workspace_directory_groups WHERE workspace_id = $1 ORDER BY group_id", [this.workspaceId],
       );
       const members = await tx.query<{ user_id: string; refs: string[] }>(
         `SELECT m.user_id, ARRAY(SELECT a.group_id FROM workspace_directory_assignments a
@@ -112,7 +113,7 @@ export class WorkspaceGroupDirectory {
         directoryVersion: Number(head!.version),
         issuedAt: issued.toISOString(),
         validUntil: new Date(issued.getTime() + TTL_MS).toISOString(),
-        groups: groups.rows.map(row => ({ groupId: row.group_id, state: "active" })),
+        groups: groups.rows.map(row => ({ groupId: row.group_id, state: row.active ? "active" : "tombstoned" })),
         members: members.rows.map(row => ({ userId: row.user_id, state: "active", groupRefs: row.refs })),
       };
     });

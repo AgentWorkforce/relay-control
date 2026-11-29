@@ -43,7 +43,8 @@ test("T98 directory publication, isolation, expiry and removal", async t => {
   await assert.rejects(dir.snapshot(), /unavailable/);
   await dir.enable();
   await other.enable();
-  await dir.removeGroup(await dir.createGroup()); // v1–2: retired fixture group
+  const retired = await dir.createGroup();
+  await dir.removeGroup(retired); // v1–2: retired fixture group
   const founders = await dir.createGroup();
   const siblingGroup = await other.createGroup();
   await dir.setMemberGroups(alice, [founders]);
@@ -52,7 +53,8 @@ test("T98 directory publication, isolation, expiry and removal", async t => {
   await assert.rejects(dir.setMemberGroups(alice, [siblingGroup]), /foreign key/i);
   const first = await dir.snapshot();
   const siblingSnapshot = await other.snapshot();
-  assert.deepEqual(first.groups, [{ groupId: founders, state: "active" }]);
+  assert.deepEqual(first.groups.filter(g => g.state === "active"), [{ groupId: founders, state: "active" }]);
+  assert.deepEqual(first.groups.filter(g => g.state === "tombstoned"), [{ groupId: retired, state: "tombstoned" }]);
   assert.deepEqual(first.members.find(m => m.userId === bob)?.groupRefs, []);
   assert.deepEqual(siblingSnapshot.members, []);
   await dir.setMemberGroups(alice, [founders]);
@@ -91,9 +93,20 @@ test("T98 directory publication, isolation, expiry and removal", async t => {
   const payload = await groupDirectorySource([other, dir]);
   assert.equal(payload.schema, "v1");
   assert.deepEqual(payload.workspaces.map(ws => ws.workspaceId), [workspace, sibling].sort());
-  assert.ok(!last.groups.some(g => g.groupId === founders));
-  await db.query("UPDATE workspace_directory_heads SET issued_at=now()-interval '2 minutes' WHERE workspace_id=$1", [workspace]);
+  assert.deepEqual(last.groups.find(g => g.groupId === founders), { groupId: founders, state: "tombstoned" });
+  // Backdate the synthetic head to exercise both sides of the renewal window.
+  await db.query("UPDATE workspace_directory_heads SET issued_at=now()-interval '15 seconds' WHERE workspace_id=$1", [workspace]);
+  const stable = await dir.snapshot();
+  assert.equal(stable.directoryVersion, last.directoryVersion);
+  assert.equal(JSON.stringify(await dir.snapshot()), JSON.stringify(stable));
+  const prior = await db.query<{ issued_at: Date }>(
+    "UPDATE workspace_directory_heads SET issued_at=now()-interval '35 seconds' WHERE workspace_id=$1 RETURNING issued_at", [workspace],
+  );
+  const previousExpiry = new Date(prior.rows[0]!.issued_at).getTime() + 60_000;
   const renewed = await dir.snapshot();
-  assert.ok(renewed.directoryVersion > last.directoryVersion);
+  assert.equal(renewed.directoryVersion, last.directoryVersion + 1);
+  assert.ok(Date.parse(renewed.issuedAt) < previousExpiry);
+  assert.deepEqual(renewed.groups, last.groups);
+  assert.equal(JSON.stringify(await dir.snapshot()), JSON.stringify(renewed));
   assert.equal(Date.parse(renewed.validUntil) - Date.parse(renewed.issuedAt), 60_000);
 });

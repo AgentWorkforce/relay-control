@@ -29,13 +29,13 @@ Aliases below illustrate the opaque IDs emitted by the Control database.
 - Compare directory versions only within the same workspace. Every effective edit
   advances that workspace's durable counter, including cascaded membership removal.
   The source locks the workspace head while materializing one revision. Repeated
-  reads of a current version yield identical contents and timestamps. A new issue
-  after expiry advances the version. Versions may skip numbers.
+  reads of a current version yield identical contents and timestamps. The first read at or after age 30 seconds renews the 60-second lease and
+  advances the version. Earlier reads of an unchanged directory are byte-stable. Versions may skip numbers.
 - IDs are opaque. Explicit workspace enrollment requires current Control organization
   membership. Group assignment requires a member and a live group in the same
   workspace. Revoking organization membership deletes enrollment and assignments.
   Rejoining requires explicit enrollment. Retiring a group removes its assignments
-  and retains its ID. Creating another group allocates a new ID. Organization
+  and publishes its ID with state `tombstoned` in subsequent snapshots. Creating another group allocates a new ID. Organization
   teams, agent aliases and display names supply no authority.
 - A snapshot is usable only for its workspace and for
   `issuedAt <= now < validUntil` (60 seconds). A never-enabled workspace produces
@@ -53,7 +53,9 @@ Aliases below illustrate the opaque IDs emitted by the Control database.
   the session's workspace. Audit both global and workspace versions.
 - An outer publisher must advance its global signed version when embedding a
   changed directory, including a lease renewal. The integration must authenticate
-  the reader, publish before expiry, and preserve independent workspace expiry.
+  the reader and poll frequently enough for propagation. With a poll interval of
+  at most 10 seconds, a healthy publisher has at least 20 seconds of the prior
+  lease left to deliver the renewal. A missed deadline still expires that workspace.
   Synthetic tests exercise the producer and a small consumer model. Hosted
   publication, real Relaygate enforcement and the Pipeline surfaces need their
   respective integration tests.
