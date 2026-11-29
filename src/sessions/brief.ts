@@ -66,8 +66,8 @@ export function analysisPageOf(body: Record<string, unknown>, sessionId: string)
   if (body.sessionId !== sessionId || !Array.isArray(body.requests) || !Array.isArray(body.analyses)) return null;
   for (const request of body.requests) {
     if (!isRecord(request) || !nonEmptyString(request.status)) return null;
-    if (request.analysisId !== null && typeof request.analysisId !== "string") return null;
-    if (request.error !== null && typeof request.error !== "string") return null;
+    if (request.analysisId != null && typeof request.analysisId !== "string") return null;
+    if (request.error != null && typeof request.error !== "string") return null;
   }
   for (const analysis of body.analyses) {
     if (
