@@ -6,6 +6,17 @@ import { drainBody } from "../drain-body.js";
 import { messageSentAt } from "./relaycast-ids.js";
 import { logAuditWriteFailed, logRefused, logRevokeFailed, logUnavailable } from "./observe.js";
 import {
+  resolveTrustPath,
+  sqlTrustReader,
+  trustPathFingerprint,
+  trustPathProvenAt,
+  trustRelation,
+  trustRelationAllowed,
+  type TrustPath,
+  type TrustProof,
+  type TrustReader,
+} from "./trust.js";
+import {
   actionIsValid,
   actionsCovered,
   APPROVAL_DEFAULT_MS,
@@ -24,6 +35,7 @@ import {
   ownerApprovalSchema,
   ownerDisplay,
   PR_TARGET,
+  releaseTargetSha,
   REPO_TARGET,
   repoPart,
   sameActions,
@@ -35,6 +47,12 @@ import {
   type ReasonCode,
   type Scope,
 } from "./scope.js";
+import { ACTION_CLASSES } from "./scope.js";
+import {
+  PR_OPS_OPS, PRINCIPAL_KINDS, REQUIRED_CONDITION_TYPES, ROLES, coversNothing, decide, grantedTierO, requiredConditionsOf, sameScopes,
+  systemScopes, systemScopesCover, type Authority, type BindingFields, type BindingView, type Decision, type PrOp,
+  type PrincipalKind, type RequiredCondition, type RequiredConditions, type Role,
+} from "./roles.js";
 
 /**
  * Owner-named trusted delegates: grants, claims, attestation and redeem
@@ -97,9 +115,13 @@ export type DelegationDeps = {
   /** Server-held key for quote digests (§8); never exported. */
   quoteKey: Buffer;
   now: () => Date;
+  /** The stored ownership records the trust rule's chain is walked over (default: SQL on `database`). */
+  trustReader?: TrustReader;
 };
 
-export type AgentBinding = { userId: string; agentId: string; name: string; address: string | null };
+export type AgentBinding = { userId: string; agentId: string; name: string; address: string | null;
+  /** Which binding table holds the agent: `hosted` is an MCP connector's hosted participant. */
+  source?: string };
 
 type BindingRow = {
   source: string; user_id: string; agent_id: string; agent_name: string; address: string | null; verified: boolean;
@@ -124,7 +146,181 @@ export type GrantRow = {
   revoked_at: Date | string | null;
   revoked_by: string | null;
   revoked_reason: string | null;
+  /** Set only on a system grant the owner's trust rule created; never on an owner-made grant. */
+  trust_rule_id?: string | null;
+  /** The ownership chain proven when the system grant was created, for audit. */
+  trust_path?: TrustPath | null;
+  /** `approver` for a granted approver (0101); null or `delegate` otherwise. */
+  kind?: string | null;
+  /** A granted approver's pinned Relay address. */
+  delegate_address?: string | null;
+  /** GitHub logins a granted approver acts as (it never approves their PRs). */
+  approver_github_logins?: string[] | null;
 };
+
+/** Whether a grant makes its agent a granted approver (owner-made, pinned to agent id and address), as Cloud's isApproverGrant. */
+export function isApproverGrant(grant: Pick<GrantRow, "kind">): boolean {
+  return grant.kind === "approver";
+}
+
+/**
+ * Who granted an approver and the exact identity it is pinned to, carried by
+ * its claims, audit and redeem response. `granted_by_standing` is whether the
+ * grant's owner is a code owner of the action's target (Cloud's twin,
+ * cloud#6730). Cloud judges it on CODEOWNERS; relay-control reads no
+ * CODEOWNERS, so it is always "none" here, and repository rules never count an
+ * approver redeemed here as a code owner's OK.
+ */
+export type ApproverClaim = { grant_id: string; agent_id: string; address: string; granted_by: string;
+  granted_by_standing: "code_owner" | "none" };
+
+export function approverClaim(grant: GrantRow): ApproverClaim | undefined {
+  return isApproverGrant(grant) && grant.delegate_address ? { grant_id: grant.id, agent_id: grant.delegate_agent_id,
+    address: grant.delegate_address, granted_by: grant.owner_user_id, granted_by_standing: "none" } : undefined;
+}
+
+/**
+ * `owner/repo` split into its two parts, or null for anything else: an extra
+ * segment, an empty part, or a name GitHub never allows (`.`, `..`). As
+ * Cloud's standing.splitRepository (cloud#6730).
+ */
+export function splitRepository(repo: string): [string, string] | null {
+  const parts = repo.split("/");
+  if (parts.length !== 2) return null;
+  const [owner, name] = parts as [string, string];
+  if (!/^[A-Za-z0-9][A-Za-z0-9-]{0,99}$/u.test(owner) || !/^[A-Za-z0-9_.-]{1,100}$/u.test(name) || name === "." || name === "..") return null;
+  return [owner, name];
+}
+
+/**
+ * The repository each scope target of a granted approver names, lowercased,
+ * or null when any target names none concretely (Cloud's twin, cloud#6730).
+ * An approver is granted per repository, by a code owner of each, so every
+ * target must start with an exact `owner/repo` (`owner/repo`, `owner/repo#…`,
+ * `owner/repo:…`); an owner wildcard (`owner/*`, `*`) or a target with no
+ * repository (a deploy environment, a secret) is refused.
+ */
+export function approverScopeRepositories(scopes: ReadonlyArray<{ targets: readonly string[] }>): string[] | null {
+  const repos = new Set<string>();
+  for (const target of scopes.flatMap(scope => scope.targets)) {
+    const match = /^([A-Za-z0-9][A-Za-z0-9_.-]{0,99})\/([A-Za-z0-9_.-]{1,100})(?=$|[#:])/u.exec(target);
+    if (!match) return null;
+    repos.add(`${match[1]}/${match[2]}`.toLowerCase());
+  }
+  return repos.size ? [...repos] : null;
+}
+
+/** An owner's set-once trust rule (docs/owner-delegates.md, "Trust rule"). */
+export type TrustRuleRow = {
+  id: string;
+  workspace_id: string;
+  owner_user_id: string;
+  require_tier_o: ActionClass[];
+  created_at: Date | string;
+  updated_at: Date | string;
+  revoked_at: Date | string | null;
+  revoked_reason: string | null;
+  revoked_by_user_id: string | null;
+  /** `all_agents` (legacy), `relay_agents`, `connector_kind`, `group` or `agent` (migration 0099). */
+  principal_kind?: string;
+  principal_ref?: string | null;
+  /** Null on a legacy rule: every class, spawn tree included. */
+  role?: string | null;
+  classes?: ActionClass[] | null;
+  pr_ops_limit?: string[] | null;
+  required_conditions?: Record<string, Array<{ type: string }>> | null;
+  targets?: string[] | null;
+  expires_at?: Date | string | null;
+};
+
+/** The expiry a rule-backed grant carries: never read as authority, only the live rule is. */
+export const TRUST_RULE_GRANT_EXPIRY = new Date("9999-12-31T00:00:00.000Z");
+/**
+ * The revoke reason of a system grant retired because its delegate now proves
+ * out through other records. Its end is a hand-over to the new chain, not a
+ * gap in coverage, so it does not floor the replacement grant (Cloud's CHAIN_CHANGED).
+ */
+export const CHAIN_CHANGED = "chain_changed";
+/** The revoke reason of a system grant whose bindings no longer cover its delegate. */
+export const BINDING_CHANGED = "binding_changed";
+/** The revoke reason of a system grant a person revoked: the rule does not cover that agent again. */
+export const OWNER_EXCLUDED = "owner_excluded";
+
+/**
+ * Whether `next`'s own records date its start reliably enough that a hand-over
+ * from `previous` leaves no gap before its provenAt (Cloud's handOverDated). A
+ * claim root dates from its completion and a launch from its spawn. A
+ * connector root does not: a grant becomes a root only once pinned to the
+ * agent, and the pin has no time, so an older grant pinned later would date
+ * the new coverage from before the gap. Only the same pinned connector root,
+ * with changed launches, counts.
+ */
+export function handOverDated(previous: TrustPath | null, next: TrustPath): boolean {
+  if (next.root.kind === "claim") return true;
+  return previous?.root.kind === "connector" && next.root.kind === "connector" &&
+    previous.root.oauth_grant_id === next.root.oauth_grant_id;
+}
+
+/**
+ * A person revoking one system grant excludes that agent (Khaliq, answer 8;
+ * Cloud's excludeFromRule): the owner gets an `excluded` binding for the
+ * agent, which beats every group and gives nothing, until someone gives the
+ * agent a direct setting (PATCH that binding). The exclusion is of the agent,
+ * not the row: every active system grant of the owner for that agent is
+ * revoked as owner_excluded, and when none is left the retired one the
+ * person saw is re-recorded as the exclusion. Runs in the caller's
+ * transaction. The owner's binding lock is taken exclusively first, then the
+ * owner's live rules FOR UPDATE, then the grants by id. That serializes with
+ * every materialization for the owner.
+ */
+export async function excludeFromRule(tx: SqlExecutor, input: { workspaceId: string; grant: GrantRow; actorUserId: string;
+  authMethod: string | null }): Promise<boolean> {
+  const { grant } = input;
+  const ownerUserId = grant.owner_user_id;
+  const agentId = grant.delegate_agent_id;
+  await lockOwnerBindings(tx, input.workspaceId, ownerUserId, "exclusive");
+  await lockLiveRules(tx, { workspaceId: input.workspaceId, ownerUserId });
+  const own = (await tx.query<TrustRuleRow>(
+    `SELECT * FROM delegation_trust_rules WHERE workspace_id = $1 AND owner_user_id = $2 AND principal_kind = 'agent'
+        AND principal_ref = $3 AND revoked_at IS NULL`,
+    [input.workspaceId, ownerUserId, agentId],
+  )).rows[0];
+  const excluded = EXCLUDED_FIELDS;
+  let binding: TrustRuleRow | null = null;
+  if (!own) {
+    binding = (await tx.query<TrustRuleRow>(
+      `INSERT INTO delegation_trust_rules (id, workspace_id, owner_user_id, principal_kind, principal_ref, ${BINDING_COLUMNS},
+         created_at, updated_at)
+       VALUES ($1, $2, $3, 'agent', $4, $5, $6, $7, $8, $9, $10, $11, clock_timestamp(), clock_timestamp()) RETURNING *`,
+      [mintId("dtr"), input.workspaceId, ownerUserId, agentId, ...bindingValues(excluded)],
+    )).rows[0]!;
+  } else if (own.role !== "excluded") {
+    binding = (await tx.query<TrustRuleRow>(
+      `UPDATE delegation_trust_rules SET (${BINDING_COLUMNS}) = ($2, $3, $4, $5, $6, $7, $8), updated_at = clock_timestamp()
+        WHERE id = $1 RETURNING *`,
+      [own.id, ...bindingValues(excluded)],
+    )).rows[0]!;
+  }
+  if (binding) {
+    await recordDelegationAudit(tx, { workspaceId: input.workspaceId, event: own ? "binding.updated" : "binding.created",
+      actorUserId: input.actorUserId, authMethod: input.authMethod, ownerUserId, reason: OWNER_EXCLUDED,
+      data: { ...bindingAudit(binding), delegate_agent_id: agentId, grant_id: grant.id } });
+  }
+  const revoked = await reresolveOwnerGrants(tx, { workspaceId: input.workspaceId, ownerUserId,
+    actorUserId: input.actorUserId, authMethod: input.authMethod, onlyAgent: agentId });
+  if (revoked.length) return true;
+  // Nothing active: the grant shown had already ended. Its end is re-recorded as the person's exclusion.
+  const marked = (await tx.query(
+    `UPDATE delegation_grants SET revoked_reason = $3, revoked_by = $4, updated_at = now()
+      WHERE workspace_id = $1 AND id = $2 AND status = 'revoked' AND revoked_reason IS DISTINCT FROM $3 RETURNING id`,
+    [input.workspaceId, grant.id, OWNER_EXCLUDED, input.actorUserId],
+  )).rows.length > 0;
+  if (!marked) return Boolean(binding);
+  await recordDelegationAudit(tx, { workspaceId: input.workspaceId, event: "grant.revoked", actorUserId: input.actorUserId,
+    authMethod: input.authMethod, ownerUserId, grantId: grant.id, reason: OWNER_EXCLUDED,
+    data: { delegate_agent_id: agentId, already_ended: true } });
+  return true;
+}
 
 export type ApprovalRow = {
   id: string;
@@ -160,11 +356,15 @@ export function grantView(row: GrantRow, now = new Date()) {
     updated_at: iso(row.updated_at),
     revoked_at: iso(row.revoked_at),
     revoked_reason: row.revoked_reason,
+    trust_rule_id: row.trust_rule_id ?? null,
+    trust_path: row.trust_path ?? null,
+    ...(isApproverGrant(row) ? { kind: "approver" as const, delegate_address: row.delegate_address ?? null,
+      github_logins: row.approver_github_logins ?? [] } : {}),
   };
 }
 
-/** A fresh opaque id with a type prefix (`grt_`, `apv_`, `clm_`, `gate_`), as Cloud's mintId. */
-export function mintId(prefix: "grt" | "apv" | "clm" | "gate"): string {
+/** A fresh opaque id with a type prefix (`grt_`, `apv_`, `apq_`, `clm_`, `gate_`, `dtr_`), as Cloud's mintId. */
+export function mintId(prefix: "grt" | "apv" | "apq" | "clm" | "gate" | "dtr" | "grp"): string {
   return `${prefix}_${base62(randomBytes(16))}`;
 }
 
@@ -198,8 +398,16 @@ export async function loadPolicy(executor: SqlExecutor, workspaceId: string, loc
 }
 
 /** Whether a grant still fits the workspace policy (§4.1: re-checked at every use), as Cloud. */
-export function grantFitsPolicy(grant: Pick<GrantRow, "scopes" | "expires_at" | "created_at">, policy: DelegationPolicy): boolean {
-  if (policy.allowed_classes && grant.scopes.some(scope => !policy.allowed_classes!.includes(scope.class))) return false;
+export function grantFitsPolicy(grant: Pick<GrantRow, "scopes" | "expires_at" | "created_at" | "trust_rule_id">,
+  policy: DelegationPolicy): boolean {
+  // A system grant follows its binding's preset, which may name classes the
+  // policy does not allow: those are refused per action (scopeRefusal), so the
+  // policy clips the grant instead of refusing all of it (as Cloud).
+  if (!grant.trust_rule_id && policy.allowed_classes &&
+      grant.scopes.some(scope => !policy.allowed_classes!.includes(scope.class))) return false;
+  // The 90-day cap does not apply to the owner's trust rule (#owner-decisions 251238934511685632): the
+  // exemption is keyed on the rule link, never on the far expiry date, and the rule is checked live at every use.
+  if (grant.trust_rule_id) return true;
   return time(grant.expires_at) - time(grant.created_at) <= policy.max_expiry_days * 86_400_000 + 60_000;
 }
 
@@ -238,7 +446,19 @@ export async function resolveBinding(executor: SqlExecutor, workspaceId: string,
   if (rows.length !== 1) return null;
   const row = rows[0]!;
   if (!row.verified) return null;
-  return { userId: row.user_id, agentId: row.agent_id, name: row.agent_name, address: row.address };
+  return { userId: row.user_id, agentId: row.agent_id, name: row.agent_name, address: row.address, source: row.source };
+}
+
+/**
+ * Whether a hosted-participant binding still stands for an owner-made grant:
+ * the agent must prove out as the owner's connector root (a live OAuth grant
+ * and session pinned to its id, exactly one owned participant), as Cloud's
+ * ownedDelegateBinding requires. The participant row alone is not enough: a
+ * revoked connector must end the owner's grant too.
+ */
+export async function connectorRootProven(prove: TrustProver, ownerUserId: string, agentId: string): Promise<TrustProof | null> {
+  const proof = await prove(ownerUserId, agentId);
+  return proof && proof.path.root.kind === "connector" && !proof.path.hops.length ? proof : null;
 }
 
 /** Whether any Control binding (of anyone) names this agent id. */
@@ -779,7 +999,7 @@ export async function revokeGrants(executor: SqlExecutor, input: {
   if (!input.grantIds.length) return [];
   const revoked = (await executor.query<GrantRow>(
     `UPDATE delegation_grants
-        SET status = 'revoked', revoked_at = now(), revoked_by = $3, revoked_reason = $4, updated_at = now()
+        SET status = 'revoked', revoked_at = clock_timestamp(), revoked_by = $3, revoked_reason = $4, updated_at = clock_timestamp()
       WHERE workspace_id = $1 AND id = ANY($2::text[]) AND status = 'active'
       RETURNING *`,
     [input.workspaceId, input.grantIds, input.actorUserId, input.reason],
@@ -908,6 +1128,13 @@ export async function releaseClaim(database: Database, input: { workspaceId: str
 export async function revokeAllGrants(executor: SqlExecutor, input: {
   workspaceId: string; ownerUserId: string | null; actorUserId: string | null; reason: string; authMethod: string | null;
 }): Promise<string[]> {
+  // The scope's live trust rules are locked first, by id, before any grant
+  // (the rule-then-grants order every rule writer uses), so no rule can create
+  // a grant once this has read the grants below. Their system grants are
+  // revoked with every other grant of the scope: all grants are locked by id
+  // before any approval is touched, or a revoke holding a shared approval
+  // could wait on an owner-made grant a decision holds (a deadlock).
+  const rules = await lockLiveRules(executor, { workspaceId: input.workspaceId, ownerUserId: input.ownerUserId });
   const ids = (await executor.query<{ id: string }>(
     `SELECT id FROM delegation_grants
       WHERE workspace_id = $1 AND status = 'active' AND ($2::uuid IS NULL OR owner_user_id = $2)
@@ -929,6 +1156,7 @@ export async function revokeAllGrants(executor: SqlExecutor, input: {
   );
   const revoked = await revokeGrants(executor, { workspaceId: input.workspaceId, grantIds: ids,
     actorUserId: input.actorUserId, reason: input.reason, authMethod: input.authMethod });
+  await stampRulesRevoked(executor, rules, revoked, input);
   const approvals = (await executor.query<{ id: string }>(
     `UPDATE delegation_approvals SET invalidated_at = now()
       WHERE workspace_id = $1 AND invalidated_at IS NULL AND NOT ${revocationSkipsSql(3)}
@@ -993,6 +1221,12 @@ export type AttestationClaims = {
   tier: "D" | "O";
   actions: Action[];
   standing: Standing;
+  /**
+   * Set when the sender is a granted approver. Shipped desktops ignore it; its
+   * standing is always own_owner until the rules text and the desktop line
+   * name approvers (cloud#6709).
+   */
+  approver?: ApproverClaim;
   single_use: boolean;
   /** §16.4: the stored quote, or null once redacted (or never given). */
   quote: string | null;
@@ -1125,6 +1359,70 @@ async function proveRecipient(deps: DelegationDeps, input: RecipientInput): Prom
 }
 
 /**
+ * The ownership-chain reader of one attest, redeem or prompt-delegates call
+ * (`cache`): an agent's chain is walked once per call, shared by the rule
+ * fallback, the binding re-check and the relation; a failed read is not kept.
+ * A gate's last authority check builds an uncached one, so it re-reads on
+ * purpose.
+ */
+export type TrustProver = (ownerUserId: string, agentId: string) => Promise<TrustProof | null>;
+
+export function trustProver(deps: DelegationDeps, workspace: DelegationWorkspace, cache: boolean): TrustProver {
+  const reader = deps.trustReader ?? sqlTrustReader(deps.database);
+  const read: TrustProver = (ownerUserId, agentId) => resolveTrustPath(reader, { workspaceId: workspace.id,
+    relaycastWorkspaceId: workspace.relaycastWorkspaceId, ownerUserId, agentId });
+  if (!cache) return read;
+  const seen = new Map<string, Promise<TrustProof | null>>();
+  return (ownerUserId, agentId) => {
+    const key = `${ownerUserId}\u0000${agentId}`;
+    let hit = seen.get(key);
+    if (!hit) {
+      hit = read(ownerUserId, agentId);
+      seen.set(key, hit);
+      hit.catch(() => seen.delete(key));
+    }
+    return hit;
+  };
+}
+
+/**
+ * The proof a grant stands on, if it stands on one (Cloud's reliedProof): every
+ * rule-backed grant, and an owner-made grant to a connected assistant (a
+ * connector root with no launches).
+ */
+export async function reliedProof(prove: TrustProver, grant: GrantRow): Promise<TrustProof | null> {
+  const proof = await prove(grant.owner_user_id, grant.delegate_agent_id);
+  if (!proof) return null;
+  if (grant.trust_rule_id) return proof;
+  return proof.path.root.kind === "connector" && !proof.path.hops.length ? proof : null;
+}
+
+/**
+ * The deciding transaction's chain re-check for a grant that stands on a proof
+ * (Cloud's chainUnderLock): the chain is read again on the transaction with
+ * every row share-locked (sqlTrustReader `lock`), and must still stand on the
+ * same records (trustPathFingerprint) as the grant's stored path (rule-backed)
+ * or the proof read before the transaction (owner-made to a connected
+ * assistant). A release that commits after the earlier read, or a chain that
+ * re-proved through new records, refuses as `revoked`. Undefined when there
+ * is nothing to check. Never cached: it is the decision's own read.
+ */
+export function chainUnderLock(workspace: DelegationWorkspace, grant: GrantRow, proof: TrustProof | null):
+  ((tx: SqlExecutor) => Promise<ReasonCode | null>) | undefined {
+  const expected = grant.trust_rule_id && grant.trust_path ? trustPathFingerprint(grant.trust_path) :
+    !grant.trust_rule_id && proof ? trustPathFingerprint(proof.path) : null;
+  if (!expected) return undefined;
+  return async tx => {
+    const locked = await resolveTrustPath(sqlTrustReader(tx, true), { workspaceId: workspace.id,
+      relaycastWorkspaceId: workspace.relaycastWorkspaceId, ownerUserId: grant.owner_user_id, agentId: grant.delegate_agent_id });
+    return locked && trustPathFingerprint(locked.path) === expected ? null : "revoked";
+  };
+}
+
+/** The live roster's marker of a Control-hosted participant of this owner (src/mcp/relay-participants.ts ownsRemote). */
+const HOSTED_SOURCE = "cloud-hosted-mcp";
+
+/**
  * Re-proves the delegate (Cloud's delegateStillBound): it still has exactly
  * one Control binding, owned by the grant's owner, Relaycast still names the
  * same live agent, and the owner is still a member. A binding now owned by
@@ -1133,26 +1431,126 @@ async function proveRecipient(deps: DelegationDeps, input: RecipientInput): Prom
  * owner who left (`owner_left`) or a released agent (`agent_released`) also
  * revokes the grant durably here (§7 automatic revocation); the reason code
  * returned is `revoked` either way, as in Cloud.
+ *
+ * A rule-backed grant re-walks the whole ownership chain instead (trust.ts):
+ * a chain that no longer proves out revokes the system grant durably
+ * (`binding_changed`, or `delegate_released` for the live check); the rule
+ * stays, and covers the agent again only if it proves out again.
+ *
+ * `durable: false` (a gate dry run) gives the same answer but writes nothing:
+ * a delegate found unbound is refused, not revoked.
  */
 export async function delegateStillBound(deps: DelegationDeps, workspace: DelegationWorkspace, grant: GrantRow,
-  live: boolean): Promise<ReasonCode | null> {
+  live: boolean, options: { durable?: boolean; prove?: TrustProver } = {}): Promise<ReasonCode | null> {
   const revoke = async (reason: string): Promise<ReasonCode> => {
+    if (options.durable === false) return "revoked";
     // A failed write still refuses this use; it is logged.
     await deps.database.transaction(tx => revokeGrants(tx, {
       workspaceId: workspace.id, grantIds: [grant.id], actorUserId: null, reason, authMethod: "system",
     })).catch((error: unknown) => logRevokeFailed("attest", error, { workspaceId: workspace.id, grantId: grant.id, reason }));
     return "revoked";
   };
+  if (grant.trust_rule_id) {
+    const proof = await (options.prove ?? trustProver(deps, workspace, false))(grant.owner_user_id, grant.delegate_agent_id);
+    if (!proof) return revoke("binding_changed");
+    // A system grant covers the chain it was created on. One that now proves
+    // through other records (a claim released and reclaimed, a connector
+    // revoked and reconnected, a relaunch) is a new coverage: this grant ends,
+    // with its approvals, and the rule creates a fresh one dated from the new
+    // chain's records. CHAIN_CHANGED tells materializeRuleGrant this end is a
+    // hand-over, not a gap (as in Cloud).
+    if (grant.trust_path && trustPathFingerprint(proof.path) !== trustPathFingerprint(grant.trust_path)) {
+      return revoke(CHAIN_CHANGED);
+    }
+    if (live) {
+      const agent = await deps.relaycast.getRosterAgent(workspace.relaycastApiKey, proof.name);
+      // A connector root (not launched) must still carry Control's hosted participant marker for this owner.
+      const ownerMarked = proof.path.root.kind !== "connector" || proof.path.hops.length > 0 ||
+        (agent?.metadata?.source === HOSTED_SOURCE && agent.metadata.owner_hash === sha256Hex(grant.owner_user_id));
+      if (!agent || agent.id !== grant.delegate_agent_id || agent.status === "released" || !ownerMarked) {
+        return revoke("delegate_released");
+      }
+    }
+    if (!await memberRole(deps.database, workspace.id, grant.owner_user_id)) return revoke("owner_left");
+    return null;
+  }
   const binding = await resolveBinding(deps.database, workspace.id, workspace.relaycastWorkspaceId,
     grant.delegate_agent_id, true);
   if (!binding) return "not_delegate";
   if (binding.userId !== grant.owner_user_id) return revoke("binding_changed");
+  // An owner-made grant to a connected assistant re-proves its connector at
+  // every use (live OAuth grant and session, the owner's marker), so revoking
+  // the connector ends the grant (cloud#6635 parity, d5-gate-owner P1).
+  const connector = binding.source === "hosted" ?
+    await connectorRootProven(options.prove ?? trustProver(deps, workspace, false), grant.owner_user_id, grant.delegate_agent_id) : null;
+  if (binding.source === "hosted" && !connector) return revoke("binding_changed");
   if (live) {
     const agent = await deps.relaycast.getRosterAgent(workspace.relaycastApiKey, binding.name);
     if (!agent || agent.id !== binding.agentId || agent.status === "released") return revoke("agent_released");
+    if (connector && !(agent.metadata?.source === HOSTED_SOURCE && agent.metadata.owner_hash === sha256Hex(grant.owner_user_id))) {
+      return revoke("agent_released");
+    }
   }
   if (!await memberRole(deps.database, workspace.id, grant.owner_user_id)) return revoke("owner_left");
   return null;
+}
+
+/**
+ * Whether a rule-backed approval may pass from its sender to this recipient
+ * (trustRelationAllowed, the one isolated predicate). The recipient's own
+ * chain is read only when it belongs to the same owner; otherwise it is
+ * outside the sender's tree. A bot may approve its own requests under an
+ * owner-made grant too (#owner-decisions 251252958218768384).
+ */
+async function ruleRelationRefusal(prove: TrustProver, grant: GrantRow, recipientAgentId: string,
+  recipientOwnerId: string): Promise<ReasonCode | null> {
+  if (!grant.trust_rule_id) return null;
+  const sender = await prove(grant.owner_user_id, grant.delegate_agent_id);
+  if (!sender) return "not_delegate";
+  const recipient = recipientOwnerId === grant.owner_user_id ? await prove(grant.owner_user_id, recipientAgentId) : null;
+  return trustRelationAllowed(trustRelation(sender.path, recipientAgentId, recipient?.path ?? null)) ? null : "not_delegate";
+}
+
+/** Whether a system grant's delegate now proves out through records other than the grant's own (a hand-over, not a break). */
+async function chainChanged(prove: TrustProver, grant: GrantRow): Promise<boolean> {
+  if (!grant.trust_rule_id || !grant.trust_path) return false;
+  const proof = await prove(grant.owner_user_id, grant.delegate_agent_id);
+  return !!proof && trustPathFingerprint(proof.path) !== trustPathFingerprint(grant.trust_path);
+}
+
+/**
+ * The owner's trust rule standing in for a missing grant: when the owner has a
+ * live rule and the sender's ownership chain proves out, the system grant
+ * that carries the rule (created now, or the existing one). Null when no rule
+ * covers the sender. An owner-made grant that is live always wins; this is
+ * reached only without one.
+ */
+async function ruleBackedGrant(deps: DelegationDeps, workspace: DelegationWorkspace, prove: TrustProver,
+  ownerUserId: string, agentId: string): Promise<GrantRow | null> {
+  // Any live binding of the owner may decide (roles.ts decide), under the materialization's locks.
+  if (!await hasLiveBindings(deps.database, workspace.id, ownerUserId)) return null;
+  const proof = await prove(ownerUserId, agentId);
+  if (!proof) return null;
+  const grant = await materializeRuleGrant(deps.database, { workspace, ownerUserId, delegateAgentId: agentId,
+    delegateAgentName: proof.name, trustPath: proof.path, provenAt: trustPathProvenAt(proof.path),
+    ...(proof.path.root.kind === "claim" && !proof.path.hops.length ? { claimId: proof.path.root.claim_id } : {}) });
+  return grant && grant.status === "active" ? grant : null;
+}
+
+/**
+ * A rule-backed grant as the bindings decide now (Cloud's currentSystemGrant,
+ * review of cloud#6674). A system grant is re-resolved when a binding or
+ * group changes, but not when resolution itself changes: a worker's grant
+ * materialized before its spawn default took its root binding's ask-first
+ * list would keep the looser authority. materializeRuleGrant returns the
+ * stored grant when it still matches, and otherwise supersedes it and returns
+ * the replacement, which covers nothing sent before it. An owner-made grant
+ * is returned as is.
+ */
+async function currentSystemGrant(deps: DelegationDeps, workspace: DelegationWorkspace, prove: TrustProver,
+  grant: GrantRow): Promise<GrantRow | ReasonCode> {
+  if (!grant.trust_rule_id) return grant;
+  return await ruleBackedGrant(deps, workspace, prove, grant.owner_user_id, grant.delegate_agent_id) ?? "revoked";
 }
 
 /** The one active, unexpired grant for (owner, delegate), or why there is none (Cloud's liveGrant). */
@@ -1176,6 +1574,16 @@ export function tierOClasses(policy: DelegationPolicy, grant: GrantRow): Set<Act
   return new Set<ActionClass>([...DEFAULT_TIER_O_CLASSES, ...policy.require_tier_o, ...grant.require_tier_o]);
 }
 
+/**
+ * Whether a grant covers one action's class and target. A system grant covers
+ * what its binding's scopes say (roles.ts systemScopesCover). A legacy rule's
+ * grant has no scopes and covers every class. The policy's allowed classes
+ * still apply, in scopeRefusal. An owner-made grant covers what its scopes name.
+ */
+export function grantCovers(grant: Pick<GrantRow, "scopes" | "trust_rule_id">, action: Pick<Action, "class" | "target">): boolean {
+  return grant.trust_rule_id ? systemScopesCover(grant.scopes, action) : actionsCovered(grant.scopes, [action]);
+}
+
 /** Why an action list is outside the grant or the policy, or null (Cloud's scopeRefusal). */
 export function scopeRefusal(actions: readonly Action[], grant: GrantRow, policy: DelegationPolicy,
   recipientAgentId: string): ReasonCode | null {
@@ -1183,7 +1591,7 @@ export function scopeRefusal(actions: readonly Action[], grant: GrantRow, policy
   for (const action of actions) {
     if (!actionIsValid(action)) return "out_of_scope";
     if (policy.allowed_classes && !policy.allowed_classes.includes(action.class)) return "out_of_scope";
-    if (!actionsCovered(grant.scopes, [action])) return "out_of_scope";
+    if (!grantCovers(grant, action)) return "out_of_scope";
     // A prompt_approval or config_change names exactly the session it
     // applies to: this recipient.
     if ((action.class === "prompt_approval" || action.class === "config_change") &&
@@ -1197,7 +1605,13 @@ export function scopeRefusal(actions: readonly Action[], grant: GrantRow, policy
 }
 
 /** What the final decision reads under locks (Cloud's DecisionState). */
-export type DecisionState = { member: boolean; policy: DelegationPolicy; grant: GrantRow | null; approval: ApprovalRow | null };
+export type DecisionState = { member: boolean; policy: DelegationPolicy; grant: GrantRow | null; approval: ApprovalRow | null;
+  /** The trust rule behind a rule-backed grant, share-locked before the grant (absent for owner-made grants). */
+  trustRule?: TrustRuleRow | null;
+  /** Why the delegate's ownership chain, re-read under share locks, no longer stands; null when it does. */
+  chainRefusal?: ReasonCode | null;
+  /** Whether the grant's owner is still a member (share-locked); absent when not asked. */
+  ownerMember?: boolean };
 
 /**
  * The final re-check's transaction, as Cloud's decideUnderLocks: it share-
@@ -1212,18 +1626,67 @@ export type DecisionState = { member: boolean; policy: DelegationPolicy; grant: 
  * rows in the same order, so a change committing meanwhile decides the answer.
  */
 export async function decideUnderLocks<T>(database: Database, input: { workspaceId: string; memberUserIds: string[];
-  grantId: string | null; approvalId: string; consuming?: boolean },
+  grantId: string | null; approvalId: string; consuming?: boolean;
+  /**
+   * The grant's owner (review D1, as Cloud bd7359b4a). Their membership is
+   * share-locked in the same sorted pass as memberUserIds, before the policy:
+   * a path that takes the owner's membership FOR UPDATE and then updates their
+   * OAuth grants, sessions or launches before touching delegation rows queues
+   * behind a decision at its first lock, instead of meeting the decision's
+   * rule, grant and chain locks from the other side.
+   */
+  grantOwnerUserId?: string | null;
+  /**
+   * The trust rule of a rule-backed grant. A grant's rule never changes, so
+   * the caller reads it from the grant before the transaction. Locked after
+   * the policy and before the grant: the one order every rule writer uses
+   * (membership, policy, rule, then grants by id, then approvals), so a
+   * revoke never deadlocks against a decision.
+   */
+  trustRuleId?: string | null;
+  /**
+   * Re-proves the delegate's ownership chain on this transaction, share-locking
+   * every row it stands on (chainUnderLock). It runs after the grant lock and
+   * before the approval lock: a claim release locks grants, then the claim,
+   * then approvals, so taking the chain before the approval closes no cycle.
+   */
+  chain?: (tx: SqlExecutor) => Promise<ReasonCode | null>;
+  /**
+   * The acting agent of a cross-owner decision (Cloud's actingGrants, review
+   * of cloud#6672): its active owner-made grants from its own owner are
+   * share-locked with `grantId` in one pass by grant id. Revoke-all locks
+   * grants by id too, so taking them later, inside `decide`, could close a
+   * cycle with a revoke-all that holds one of them and waits on `grantId`.
+   * actingAuthorityLocked reads them under this lock.
+   */
+  actingGrants?: { ownerUserId: string; agentId: string } | null },
   decide: (state: DecisionState, tx: SqlExecutor) => Promise<T>): Promise<T> {
   return database.transaction(async (tx) => {
+    // The workspace row first (FOR KEY SHARE: policy writers' FOR NO KEY UPDATE
+    // does not conflict): a workspace deletion locks it FOR UPDATE before its
+    // cascade reaches launches, grants and approvals, so it queues behind a
+    // decision instead of deleting rows the decision then waits on.
+    await tx.query("SELECT 1 FROM workspaces WHERE id = $1 FOR KEY SHARE", [input.workspaceId]);
     let member = true;
-    for (const userId of [...new Set(input.memberUserIds)].sort()) {
-      member = Boolean(await memberRole(tx, input.workspaceId, userId, true));
-      if (!member) break;
+    let ownerMember: boolean | undefined;
+    const members = new Set(input.memberUserIds);
+    for (const userId of [...new Set([...input.memberUserIds, ...(input.grantOwnerUserId ? [input.grantOwnerUserId] : [])])].sort()) {
+      const present = Boolean(await memberRole(tx, input.workspaceId, userId, true));
+      if (userId === input.grantOwnerUserId) ownerMember = present;
+      if (!present && members.has(userId)) member = false;
     }
     const policy = await loadPolicy(tx, input.workspaceId, true);
-    const grant = input.grantId ? (await tx.query<GrantRow>(
-      "SELECT * FROM delegation_grants WHERE workspace_id = $1 AND id = $2 FOR SHARE", [input.workspaceId, input.grantId],
-    )).rows[0] ?? null : null;
+    const trustRule = input.trustRuleId ? (await tx.query<TrustRuleRow>(
+      "SELECT * FROM delegation_trust_rules WHERE workspace_id = $1 AND id = $2 FOR SHARE", [input.workspaceId, input.trustRuleId],
+    )).rows[0] ?? null : undefined;
+    // One locking read, sorted by id: Postgres locks the rows in that order, the order revoke-all uses.
+    const grantRows = input.grantId || input.actingGrants ? (await tx.query<GrantRow>(
+      `SELECT * FROM delegation_grants WHERE workspace_id = $1 AND (id = $2 OR (owner_user_id = $3 AND delegate_agent_id = $4
+          AND status = 'active' AND trust_rule_id IS NULL)) ORDER BY id FOR SHARE`,
+      [input.workspaceId, input.grantId, input.actingGrants?.ownerUserId ?? null, input.actingGrants?.agentId ?? null],
+    )).rows : [];
+    const grant = input.grantId ? grantRows.find(row => row.id === input.grantId) ?? null : null;
+    const chainRefusal = input.chain ? await input.chain(tx) : undefined;
     // A consuming call (redeem, gate redeem) takes FOR NO KEY UPDATE, so
     // consumers of one approval serialize: two share holders that each insert
     // a consumption and then stamp consumed_at would deadlock, and each could
@@ -1233,7 +1696,8 @@ export async function decideUnderLocks<T>(database: Database, input: { workspace
       `SELECT * FROM delegation_approvals WHERE workspace_id = $1 AND id = $2 ${input.consuming ? "FOR NO KEY UPDATE" : "FOR SHARE"}`,
       [input.workspaceId, input.approvalId],
     )).rows[0] ?? null;
-    return decide({ member, policy, grant, approval }, tx);
+    return decide({ member, policy, grant, approval, ...(trustRule !== undefined ? { trustRule } : {}),
+      ...(chainRefusal !== undefined ? { chainRefusal } : {}), ...(ownerMember === undefined ? {} : { ownerMember }) }, tx);
   });
 }
 
@@ -1261,6 +1725,13 @@ export function freshRefusal(state: DecisionState, input: { actions: readonly Ac
     return state.policy.code_owner_match !== input.policy.code_owner_match ? "unavailable" : null;
   }
   if (!state.grant || state.grant.status === "revoked") return "revoked";
+  // The grant's owner left (their membership was read under its share lock).
+  if (state.ownerMember === false) return "revoked";
+  // A rule-backed grant lives only while its rule does, read under the rule's share lock.
+  if (state.grant.trust_rule_id && (!state.trustRule || state.trustRule.id !== state.grant.trust_rule_id ||
+      state.trustRule.revoked_at)) return "revoked";
+  // The delegate's ownership chain, re-read with its rows share-locked.
+  if (state.chainRefusal) return state.chainRefusal;
   if (state.grant.status === "expired" || time(state.grant.expires_at) <= input.nowMs) return "expired";
   if (time(state.approval.expires_at) <= input.nowMs) return "expired";
   const outOfScope = scopeRefusal(input.actions, state.grant, state.policy, input.recipientAgentId);
@@ -1278,6 +1749,74 @@ export function freshRefusal(state: DecisionState, input: { actions: readonly Ac
  * Desktop-verified bearer of a current member of `workspace`;
  * `stillAuthorized` re-proves it after the network lookups.
  */
+/**
+ * A granted approver must still be the exact identity it was pinned to: bound
+ * now, to its granter, at the grant's agent id and at the same address, and
+ * Relaycast's live agent for that binding must carry the same id and address
+ * (as Cloud's approverIdentityRefusal, cloud#6709 db101362). A name is never
+ * compared on its own.
+ */
+export async function approverIdentityRefusal(deps: DelegationDeps, workspace: DelegationWorkspace, grant: GrantRow): Promise<ReasonCode | null> {
+  if (!isApproverGrant(grant)) return null;
+  const binding = await resolveBinding(deps.database, workspace.id, workspace.relaycastWorkspaceId, grant.delegate_agent_id, true);
+  if (!binding || binding.agentId !== grant.delegate_agent_id || binding.userId !== grant.owner_user_id) return "identity_mismatch";
+  if (!binding.address || binding.address !== grant.delegate_address) return "identity_mismatch";
+  const live = await deps.relaycast.getRosterAgent(workspace.relaycastApiKey, binding.name);
+  if (!live || live.id !== grant.delegate_agent_id || live.address !== grant.delegate_address || live.status === "released") {
+    return "identity_mismatch";
+  }
+  return null;
+}
+
+/**
+ * The repositories an approver can be granted for, as Cloud's APPROVER_ALLOWED_PATHS keys (lowercased): only
+ * these have an approver allow-list, so a change an approver ships from any other is refused at redeem anyway
+ * (Khaliq, #owner-decisions 252264737111511040, 252273679358218240; tighter, pre-approved under 252219350137679872).
+ */
+export const APPROVER_REPOSITORIES: ReadonlySet<string> = new Set(["agentworkforce/cloud", "agentworkforce/relay-app"]);
+
+/**
+ * Why a granted approver's scopes can never be written, or null, as Cloud's approverScopeRefusal (cloud#6789):
+ * any class but release (a land is a release target), or a repository without an approver allow-list.
+ * `repos` is approverScopeRepositories(scopes).
+ */
+export function approverScopeRefusal(scopes: ReadonlyArray<{ class: string }>, repos: readonly string[]):
+  { code: "approver_class_not_release" | "approver_repo_not_allowed"; error: string } | null {
+  if (scopes.some(scope => scope.class !== "release")) {
+    return { code: "approver_class_not_release", error: "An approver can only be granted the release class (a land is a release target)" };
+  }
+  const unlisted = repos.find(repo => !APPROVER_REPOSITORIES.has(repo));
+  if (unlisted !== undefined) {
+    return { code: "approver_repo_not_allowed", error: `Approvers can't be granted for ${unlisted}: only AgentWorkforce/cloud and AgentWorkforce/relay-app have an approver allow-list` };
+  }
+  return null;
+}
+
+/**
+ * Why a granted approver may not redeem this action here, if it may not (the
+ * twin of Cloud's approver PR and target refusals). Cloud reads GitHub at
+ * redeem: on a PR it refuses a PR a listed login authored or committed to
+ * (self_approval), one with an unattributed commit (unattributed_commit) or one
+ * touching a protected path (protected_path); a release or land target is
+ * checked the same way through compare(default...sha). relay-control reads no
+ * GitHub state for delegation, so none of those checks can run and those
+ * actions fail closed with condition_unavailable: an unchecked exclusion never
+ * counts as passed. Every class but release is refused as unattributable_target,
+ * as in Cloud (its approverActionCause, cloud#6765 and cloud#6789): an approver is
+ * only ever redeemed for a release or land. That includes deploy, secret_change
+ * and destructive, whose targets name no repository and commit, and spend,
+ * external_comms, config_change and prompt_approval, which an approver redeemed
+ * here before (Khaliq, #owner-decisions 252264737111511040, 252273679358218240;
+ * tighter, pre-approved under 252219350137679872). So on relay-control no approver
+ * redeem succeeds: a release would need GitHub reads it does not make.
+ */
+export function approverTargetRefusal(grant: GrantRow, action: Pick<Action, "class" | "target">): ReasonCode | null {
+  if (!isApproverGrant(grant)) return null;
+  if (PR_TARGET.test(repoPart(action))) return "condition_unavailable";
+  if (action.class !== "release") return "unattributable_target";
+  return releaseTargetSha(action.target) ? "condition_unavailable" : "unattributable_target";
+}
+
 export async function attestDelegation(deps: DelegationDeps, input: RecipientInput & {
   messageId: string;
   accept: AcceptMode;
@@ -1319,13 +1858,42 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
     context.claimedOwnerId = approval.owner_id;
     context.quote = approval.quote ?? null;
 
-    const found = liveGrant(await grantsFor(deps.database, workspace.id, approval.owner_id, senderId!), now);
+    const prove = trustProver(deps, workspace, true);
+    let found = liveGrant(await grantsFor(deps.database, workspace.id, approval.owner_id, senderId!), now);
+    // No live grant of the owner's own (an unexpired owner-made grant always
+    // wins): the owner's trust rule may cover the sender by ownership.
+    if (typeof found === "string") found = await ruleBackedGrant(deps, workspace, prove, approval.owner_id, senderId!) ?? found;
     if (typeof found === "string") return refuse(found);
-    const grant = found;
+    let grant = found;
     context.grantId = grant.id;
     context.ownerUserId = approval.owner_id;
-    const unbound = await delegateStillBound(deps, workspace, grant, true);
+    let unbound = await delegateStillBound(deps, workspace, grant, true, { prove });
+    // A system grant whose chain changed was just retired: the rule covers the
+    // sender again through the chain proven now, in this same call (as in Cloud).
+    if (unbound === "revoked" && await chainChanged(prove, grant)) {
+      const replaced = await ruleBackedGrant(deps, workspace, prove, grant.owner_user_id, senderId!);
+      if (replaced && replaced.id !== grant.id) {
+        grant = replaced;
+        context.grantId = grant.id;
+        unbound = await delegateStillBound(deps, workspace, grant, true, { prove });
+      }
+    }
     if (unbound) refuse(unbound);
+    const mismatch = await approverIdentityRefusal(deps, workspace, grant);
+    if (mismatch) refuse(mismatch);
+    const current = await currentSystemGrant(deps, workspace, prove, grant);
+    if (typeof current === "string") refuse(current);
+    if ((current as GrantRow).id !== grant.id) {
+      grant = current as GrantRow;
+      context.grantId = grant.id;
+    }
+    const related = await ruleRelationRefusal(prove, grant, recipient.agentId, input.callerUserId);
+    if (related) refuse(related);
+    // A grant that stands on a proof covers messages only from the proof's
+    // records on: a connector reconnected (a new OAuth grant) or a claim made
+    // again is never retroactive, even under a grant that already existed.
+    const proof = await reliedProof(prove, grant);
+    const coveredFrom = Math.max(time(grant.created_at), proof ? trustPathProvenAt(proof.path).getTime() : 0);
 
     // Notes are sender-chosen text; they never reach a signed claim.
     const messageActions = approval.actions.map(action => canonicalAction(action as Action));
@@ -1367,7 +1935,7 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
       if (!sentDate) return refuse("unavailable");
       // Relaycast's and Control's clocks differ slightly: a message sent within
       // SEND_TIME_SKEW_MS after the grant's creation is not refused for skew.
-      if (sentDate.getTime() < time(grant.created_at) - SEND_TIME_SKEW_MS) refuse("predates_grant");
+      if (sentDate.getTime() < coveredFrom - SEND_TIME_SKEW_MS) refuse("predates_grant");
       const sentAt = sentDate.getTime();
       // Cloud's approvalExpiry: the sender's expires_at, default 1 hour after
       // the send, at most 24 hours after it, never past the grant. The first
@@ -1385,11 +1953,20 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
       const required = tierOClasses(policy, grant);
       if (actions.some(action => required.has(action.class))) refuse("tier_o_required");
     }
+    const acting = await actingRefusal(deps, prove, { workspace, actingOwnerId: input.callerUserId,
+      actingAgentId: recipient.agentId, grant, tier, actions, now });
+    if (acting) refuse(acting);
     // §5.4: the owner needs standing over every action's target.
     const standing = await standingFor(deps.database, workspace.id, {
       approvalOwnerId: approval.owner_id, recipientOwnerId: input.callerUserId, accept: input.accept, actions,
     });
     if (!standing) return refuse("recipient_policy");
+    // A granted approver attests only as its granter's own OK to the granter's
+    // own agents (own_owner). Shipped desktops ignore the approver claim and
+    // would print "(code owner)" for code_owner standing, which today's rules
+    // read as a code owner's OK: that waits for the rules text and a desktop
+    // line that names approvers (cloud#6709).
+    if (isApproverGrant(grant) && standing !== "own_owner") return refuse("recipient_policy");
     if (tier === "D") {
       await deps.database.query(
         `INSERT INTO delegation_approvals
@@ -1421,10 +1998,16 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
     // approval are re-checked under locks, and the attestation is recorded in
     // the same transaction, so a change committing meanwhile decides.
     const { attestation, claims } = await decideUnderLocks(deps.database, { workspaceId: workspace.id,
-      memberUserIds: [input.callerUserId], grantId: grant.id, approvalId: context.approvalId! }, async (state, tx) => {
+      memberUserIds: [input.callerUserId], grantId: grant.id, approvalId: context.approvalId!,
+      trustRuleId: grant.trust_rule_id ?? null, grantOwnerUserId: grant.owner_user_id, chain: chainUnderLock(workspace, grant, proof),
+      actingGrants: actingGrantsLock(input.callerUserId, recipient.agentId, grant, tier) },
+      async (state, tx) => {
       const stale = freshRefusal(state, { actions, tier, policy, recipientAgentId: recipient.agentId,
         nowMs: deps.now().getTime() });
       if (stale) refuse(stale);
+      const actingNow = await actingRefusalLocked(tx, { workspace, actingOwnerId: input.callerUserId,
+        actingAgentId: recipient.agentId, grant, tier, actions, now: deps.now() });
+      if (actingNow) refuse(actingNow);
       if (input.stillAuthorized && !await input.stillAuthorized(tx)) refuse("not_pending");
       // Standing against the target owners as committed now (relay-control
       // reads them locally, so this costs no external call).
@@ -1452,6 +2035,7 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
         tier,
         actions: actions.map(canonicalAction),
         standing,
+        ...(approverClaim(grant) ? { approver: approverClaim(grant) } : {}),
         single_use: singleUse,
         quote: quoteRedacted ? null : approval.quote ?? null,
         iat,
@@ -1472,7 +2056,9 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
         authMethod: input.authMethod, ownerUserId: approval.owner_id, grantId: grant.id, approvalId: claims.approval_id,
         actorAgentId: senderId, messageId: input.messageId, recipientAgentId: input.recipientAgentId,
         data: { actions: claims.actions, tier, standing, single_use: singleUse, jti: claims.jti, kid: deps.signer!.kid,
-          quote_source: approval.quote_source ?? null, quoted_at: approval.quoted_at ?? null },
+          quote_source: approval.quote_source ?? null, quoted_at: approval.quoted_at ?? null,
+          ...(grant.trust_rule_id ? { trust_rule_id: grant.trust_rule_id } : {}),
+          ...(claims.approver ? { approver: claims.approver } : {}) },
         quote: approval.quote ?? null,
         quoteHash: approval.quote ? quoteDigest(deps.quoteKey, workspace.id, approval.quote) : null,
         quoteRedacted,
@@ -1516,7 +2102,7 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
 }
 
 export type RedeemResult =
-  | { ok: true; consumed: boolean }
+  | { ok: true; consumed: boolean; approver?: ApproverClaim }
   | { ok: false; reason: ReasonCode; unmet?: Condition[] };
 
 /**
@@ -1576,22 +2162,47 @@ export async function redeemApproval(deps: DelegationDeps, input: RecipientInput
     )).rows[0];
     if (!grant || grant.status === "revoked") refuse("revoked");
     if (grant!.status === "expired" || time(grant!.expires_at) <= now.getTime()) refuse("expired");
-    const unbound = await delegateStillBound(deps, workspace, grant!, true);
+    const prove = trustProver(deps, workspace, true);
+    const unbound = await delegateStillBound(deps, workspace, grant!, true, { prove });
     if (unbound) refuse(unbound);
+    const mismatch = await approverIdentityRefusal(deps, workspace, grant!);
+    if (mismatch) refuse(mismatch);
+    // The attested grant must still be what the bindings decide now: a superseded one redeems nothing.
+    const current = await currentSystemGrant(deps, workspace, prove, grant!);
+    if (typeof current === "string" || current.id !== grant!.id) refuse("revoked");
+    const related = await ruleRelationRefusal(prove, grant!, input.recipientAgentId, input.callerUserId);
+    if (related) refuse(related);
+    const proof = await reliedProof(prove, grant!);
     if (time(approval!.expires_at) <= now.getTime()) refuse("expired");
     const action = approval!.actions.find(item => item.class === input.action.class && item.target === input.action.target);
     if (!action) refuse("out_of_scope");
     const outOfScope = scopeRefusal([action!], grant!, policy, input.recipientAgentId);
     if (outOfScope) refuse(outOfScope);
     if (approval!.tier === "D" && tierOClasses(policy, grant!).has(action!.class)) refuse("tier_o_required");
+    const acting = await actingRefusal(deps, prove, { workspace, actingOwnerId: input.callerUserId,
+      actingAgentId: input.recipientAgentId, grant: grant!, tier: approval!.tier, actions: [action!], now });
+    if (acting) refuse(acting);
+    // A binding's required conditions (Trusted: ci_green and mergeable on a
+    // merge) are checked with the action's own conditions, whatever the
+    // approval named. relay-control reads no GitHub state, so they answer
+    // condition_unavailable here: a binding that requires them fails closed.
+    const required: RequiredCondition[] = grant!.trust_rule_id ? requiredConditionsOf(grant!.scopes, action!.class) : [];
+    const checkedConditions: Condition[] = [...(action!.conditions ?? []),
+      ...required.filter(condition => !(action!.conditions ?? []).some(own => own.type === condition.type)) as Condition[]];
     const standingInput = {
       approvalOwnerId: approval!.owner_user_id, recipientOwnerId: input.callerUserId,
       accept: attested!.accept === "own_owner" ? "own_owner" as const : "code_owners" as const, actions: [action!],
     };
-    if (!await standingFor(deps.database, workspace.id, standingInput)) refuse("recipient_policy");
+    const standingNow = await standingFor(deps.database, workspace.id, standingInput);
+    if (!standingNow) refuse("recipient_policy");
+    if (isApproverGrant(grant!)) {
+      if (standingNow !== "own_owner") refuse("recipient_policy");
+      const target = approverTargetRefusal(grant!, action!);
+      if (target) refuse(target);
+    }
     const singleUse = approval!.single_use || highRisk(action!);
     if (singleUse && await actionConsumed(deps.database, approval!.id, action!)) refuse("consumed");
-    const conditions = evaluateConditions(action!.conditions ?? [], now);
+    const conditions = evaluateConditions(checkedConditions, now);
     if (conditions.kind === "unavailable") refuse("condition_unavailable");
     if (conditions.kind === "unmet") throw new ConditionUnmet(conditions.unmet);
     if (!await memberRole(deps.database, workspace.id, input.callerUserId) ||
@@ -1600,10 +2211,16 @@ export async function redeemApproval(deps: DelegationDeps, input: RecipientInput
     // are re-checked under locks, and a single-use action is consumed in the
     // same transaction.
     await decideUnderLocks(deps.database, { workspaceId: workspace.id, memberUserIds: [input.callerUserId],
-      grantId: grant!.id, approvalId: input.approvalId, consuming: true }, async (state, tx) => {
+      grantId: grant!.id, approvalId: input.approvalId, consuming: true, trustRuleId: grant!.trust_rule_id ?? null,
+      grantOwnerUserId: grant!.owner_user_id, chain: chainUnderLock(workspace, grant!, proof),
+      actingGrants: actingGrantsLock(input.callerUserId, input.recipientAgentId, grant!, approval!.tier) },
+      async (state, tx) => {
       const stale = freshRefusal(state, { actions: [action!], tier: approval!.tier, policy,
         recipientAgentId: input.recipientAgentId, nowMs: deps.now().getTime() });
       if (stale) refuse(stale);
+      const actingNow = await actingRefusalLocked(tx, { workspace, actingOwnerId: input.callerUserId,
+        actingAgentId: input.recipientAgentId, grant: grant!, tier: approval!.tier, actions: [action!], now: deps.now() });
+      if (actingNow) refuse(actingNow);
       if (input.stillAuthorized && !await input.stillAuthorized(tx)) refuse("not_pending");
       if (!await standingFor(tx, workspace.id, standingInput)) refuse("recipient_policy");
       // The bearer check can itself wait on a session lock (cloud#6603
@@ -1612,6 +2229,11 @@ export async function redeemApproval(deps: DelegationDeps, input: RecipientInput
       const late = freshRefusal(state, { actions: [action!], tier: approval!.tier, policy,
         recipientAgentId: input.recipientAgentId, nowMs: deps.now().getTime() });
       if (late) refuse(late);
+      // The acting agent's own authority again, at the time read by this final check: an explicit grant that
+      // expired, or an ask-first change, while the bearer check waited decides the answer too.
+      const actingLate = await actingRefusalLocked(tx, { workspace, actingOwnerId: input.callerUserId,
+        actingAgentId: input.recipientAgentId, grant: grant!, tier: approval!.tier, actions: [action!], now: deps.now() });
+      if (actingLate) refuse(actingLate);
       // Single use is per action (§5.1): one atomic insert per action.
       if (singleUse && !await consumeAction(tx, { approvalId: input.approvalId, workspaceId: workspace.id, action: action!,
         consumedBy: input.recipientAgentId })) refuse("consumed");
@@ -1622,10 +2244,15 @@ export async function redeemApproval(deps: DelegationDeps, input: RecipientInput
         workspaceId: workspace.id, event: "approval.redeemed", actorUserId: input.callerUserId,
         authMethod: input.authMethod, ownerUserId: approval!.owner_user_id, grantId: grant!.id,
         approvalId: input.approvalId, recipientAgentId: input.recipientAgentId,
-        data: { action: input.action, consumed: singleUse, conditions: action!.conditions ?? [] },
+        data: { action: input.action, consumed: singleUse, conditions: checkedConditions,
+          // Who minted the approval: a delegated (Tier D) approval is traceable to its grant and delegate.
+          tier: approval!.tier, minter: { grant_id: grant!.id, delegate_agent_id: grant!.delegate_agent_id,
+            owner_id: grant!.owner_user_id, ...(grant!.trust_rule_id ? { binding_id: grant!.trust_rule_id } : {}) },
+          ...(approverClaim(grant!) ? { approver: approverClaim(grant!) } : {}) },
       });
     });
-    return { ok: true, consumed: singleUse };
+    const approver = approverClaim(grant!);
+    return { ok: true, consumed: singleUse, ...(approver ? { approver } : {}) };
   } catch (error) {
     const reason: ReasonCode = error instanceof ConditionUnmet ? "condition_unmet"
       : error instanceof Refusal ? error.reason : "unavailable";
@@ -1678,26 +2305,57 @@ export async function promptDelegates(deps: DelegationDeps, input: RecipientInpu
     if (error instanceof Refusal) return null;
     throw error;
   }
+  const prove = trustProver(deps, workspace, true);
+  // The owner's trust rule covers connected assistants that may not have a
+  // system grant yet (it is created at their first attested approval): prove
+  // and create one for each root now, so turning the rule on makes them prompt
+  // delegates at once. Roots only: agents they launch are workers, not
+  // approvers, and are not sent every prompt. One root that cannot be read is
+  // skipped (and logged), not the whole list.
+  if (await hasLiveBindings(deps.database, workspace.id, session.userId)) {
+    for (const agentId of await listTrustRootAgents(deps.database, workspace, session.userId)) {
+      if (agentId === session.agentId) continue;
+      await ruleBackedGrant(deps, workspace, prove, session.userId, agentId).catch((error: unknown) => {
+        logUnavailable("prompt_delegates", error, { workspaceId: workspace.id });
+        return null;
+      });
+    }
+  }
   const grants = (await deps.database.query<GrantRow>(
     `SELECT * FROM delegation_grants
       WHERE workspace_id = $1 AND owner_user_id = $2 AND status = 'active' AND expires_at > now()
       ORDER BY created_at`,
     [workspace.id, session.userId],
-  )).rows.filter(grant => grant.scopes.some(scope => scope.class === "prompt_approval"));
+  )).rows.filter(grant => grant.scopes.some(scope => scope.class === "prompt_approval") ||
+    (grant.trust_rule_id && !grant.scopes.length));
   const delegates: Array<{ agent_id: string; grant_id: string }> = [];
   for (const grant of grants) {
     if (!grantFitsPolicy(grant, policy)) continue;
+    // Under the rule only roots are prompt delegates: a launched worker that
+    // has a system grant (from an approval it carried) is not sent every prompt.
+    if (grant.trust_rule_id && grant.trust_path?.hops.length) continue;
     // Not the session's own agent: a delegate never answers its own prompts.
+    // This holds under the trust rule too, although it allows a bot to approve
+    // its own requests: this list only picks who is sent a session's approval
+    // DM, and a session asking itself would loop.
     if (grant.delegate_agent_id === session.agentId) continue;
-    if (!actionsCovered(grant.scopes, [{ class: "prompt_approval", target: `${session.agentId}:probe:approve` }])) continue;
+    if (!grantCovers(grant, { class: "prompt_approval", target: `${session.agentId}:probe:approve` })) continue;
     // A released or re-bound agent is never offered (its grant is revoked, as
     // at attestation). One grant whose binding cannot be read is skipped (and
     // logged), not the whole list, as Cloud.
-    const unbound = await delegateStillBound(deps, workspace, grant, true).catch((error: unknown) => {
+    const unbound = await delegateStillBound(deps, workspace, grant, true, { prove }).catch((error: unknown) => {
       logUnavailable("prompt_delegates", error, { workspaceId: workspace.id, grantId: grant.id });
       return "unavailable" as const;
     });
     if (unbound) continue;
+    // A granted approver is offered only while it is the exact identity
+    // pinned: one that moved address keeps its agent id and binding, but its
+    // answer would be refused identity_mismatch at attestation.
+    const moved = await approverIdentityRefusal(deps, workspace, grant).catch((error: unknown) => {
+      logUnavailable("prompt_delegates", error, { workspaceId: workspace.id, grantId: grant.id });
+      return "unavailable" as const;
+    });
+    if (moved) continue;
     delegates.push({ agent_id: grant.delegate_agent_id, grant_id: grant.id });
   }
   return { delegates };
@@ -1747,4 +2405,1210 @@ export function relaycastQuoteRedactor(input: { relaycastUrl: string; internalSe
       return { outcome: "retry", status: null };
     }
   };
+}
+
+// ---------------------------------------------------------------- trust rules
+
+/** Most roots one owner can have considered at once (prompt delegate discovery). */
+export const MAX_TRUST_ROOTS = 20;
+
+/**
+ * Candidate roots of an owner's trust rule: agents of the owner's completed,
+ * unreleased claims, and agents the owner's live connector grants are pinned
+ * to that the owner holds as a hosted participant here. Each is still only a
+ * candidate: coverage is decided by resolveTrustPath.
+ */
+export async function listTrustRootAgents(executor: SqlExecutor, workspace: DelegationWorkspace, ownerUserId: string):
+  Promise<string[]> {
+  const rows = (await executor.query<{ agent_id: string }>(
+    `(SELECT b.agent_id FROM delegation_agent_bindings b JOIN delegation_claims c ON c.id = b.claim_id
+       WHERE b.workspace_id = $1 AND b.relaycast_workspace_id = $2 AND b.user_id = $3
+         AND c.consumed_at IS NOT NULL AND c.released_at IS NULL
+       ORDER BY b.agent_id LIMIT $4)
+     UNION
+     (SELECT DISTINCT p.agent_remote_id FROM mcp_oauth_grants g
+        JOIN hosted_relay_participants p ON p.workspace_id = g.workspace_id AND p.user_id = g.user_id
+         AND p.agent_remote_id = g.agent_remote_id AND p.relaycast_workspace_id = $2
+       WHERE g.workspace_id = $1 AND g.user_id = $3 AND g.revoked_at IS NULL AND g.agent_remote_id IS NOT NULL
+       ORDER BY p.agent_remote_id LIMIT $4)`,
+    [workspace.id, workspace.relaycastWorkspaceId, ownerUserId, MAX_TRUST_ROOTS],
+  )).rows;
+  return [...new Set(rows.map(row => row.agent_id))].slice(0, MAX_TRUST_ROOTS);
+}
+
+/** The trust rule's owner is no longer a member of the workspace's organization. */
+export class TrustRuleMembershipGone extends Error {
+  constructor() {
+    super("forbidden");
+  }
+}
+
+/** Delegation is off for the workspace: a rule is never turned on then. */
+export class TrustRuleNotEnabled extends Error {
+  constructor() {
+    super("not_enabled");
+  }
+}
+
+/** A legacy rule: the set-once trust rule from before roles (`all_agents`, no role). */
+const LEGACY_RULE = "principal_kind = 'all_agents' AND role IS NULL";
+
+/** The owner's live legacy trust rule in this workspace, if any (role bindings are listed by listBindings). */
+export async function liveTrustRule(executor: SqlExecutor, workspaceId: string, ownerUserId: string): Promise<TrustRuleRow | null> {
+  return (await executor.query<TrustRuleRow>(
+    `SELECT * FROM delegation_trust_rules WHERE workspace_id = $1 AND owner_user_id = $2 AND revoked_at IS NULL AND ${LEGACY_RULE}`,
+    [workspaceId, ownerUserId],
+  )).rows[0] ?? null;
+}
+
+/** Whether the owner has any live binding, so the trust rule may cover one of their agents. */
+export async function hasLiveBindings(executor: SqlExecutor, workspaceId: string, ownerUserId: string): Promise<boolean> {
+  return (await executor.query(
+    "SELECT 1 FROM delegation_trust_rules WHERE workspace_id = $1 AND owner_user_id = $2 AND revoked_at IS NULL LIMIT 1",
+    [workspaceId, ownerUserId],
+  )).rows.length > 0;
+}
+
+/** One rule by id (live or revoked). */
+export async function getTrustRule(executor: SqlExecutor, workspaceId: string, ruleId: string): Promise<TrustRuleRow | null> {
+  return (await executor.query<TrustRuleRow>(
+    "SELECT * FROM delegation_trust_rules WHERE workspace_id = $1 AND id = $2", [workspaceId, ruleId],
+  )).rows[0] ?? null;
+}
+
+/** The active system grants a rule created: the agents it covers now. */
+export async function ruleGrants(executor: SqlExecutor, workspaceId: string, ruleId: string): Promise<GrantRow[]> {
+  return (await executor.query<GrantRow>(
+    `SELECT * FROM delegation_grants WHERE workspace_id = $1 AND trust_rule_id = $2 AND status = 'active'
+      ORDER BY created_at, id`, [workspaceId, ruleId],
+  )).rows;
+}
+
+const sameClasses = (a: readonly string[], b: readonly string[]) => a.length === b.length && a.every(item => b.includes(item));
+
+/**
+ * Turns the owner's trust rule on, or updates its Tier O list (PUT is
+ * idempotent), as Cloud's putTrustRule. Locks in the one order: the owner's
+ * membership (a departure either commits first and refuses this, or waits),
+ * the policy (delegation turned off meanwhile refuses this), then the rule.
+ * A Tier O change reaches every system grant of the rule in the same
+ * transaction (rule, then grants by id).
+ */
+export async function putTrustRule(database: Database, input: { workspaceId: string; ownerUserId: string;
+  requireTierO: ActionClass[]; authMethod: string }): Promise<{ rule: TrustRuleRow; created: boolean }> {
+  const run = () => database.transaction(async (tx) => {
+    if (!await memberRole(tx, input.workspaceId, input.ownerUserId, true)) throw new TrustRuleMembershipGone();
+    // The owner's binding lock, after membership (as every binding write): serializes with createBinding.
+    await lockOwnerBindings(tx, input.workspaceId, input.ownerUserId, "exclusive");
+    if (!(await loadPolicy(tx, input.workspaceId, true)).delegation_enabled) throw new TrustRuleNotEnabled();
+    // The legacy rule and a Relay agents binding never stand together: the
+    // binding replaced the rule, and a new legacy rule would cover the spawn
+    // tree again at the lowest precedence (as Cloud).
+    const relay = (await tx.query<{ id: string }>(
+      `SELECT id FROM delegation_trust_rules WHERE workspace_id = $1 AND owner_user_id = $2 AND principal_kind = 'relay_agents'
+          AND revoked_at IS NULL LIMIT 1`, [input.workspaceId, input.ownerUserId],
+    )).rows[0];
+    if (relay) throw new BindingExists(relay.id);
+    const locked = (await tx.query<TrustRuleRow>(
+      `SELECT * FROM delegation_trust_rules WHERE workspace_id = $1 AND owner_user_id = $2 AND revoked_at IS NULL AND ${LEGACY_RULE}
+        FOR UPDATE`,
+      [input.workspaceId, input.ownerUserId],
+    )).rows[0];
+    if (!locked) {
+      const row = (await tx.query<TrustRuleRow>(
+        `INSERT INTO delegation_trust_rules (id, workspace_id, owner_user_id, require_tier_o) VALUES ($1, $2, $3, $4) RETURNING *`,
+        [mintId("dtr"), input.workspaceId, input.ownerUserId, input.requireTierO],
+      )).rows[0]!;
+      await recordDelegationAudit(tx, { workspaceId: input.workspaceId, event: "trust_rule.created",
+        actorUserId: input.ownerUserId, authMethod: input.authMethod, ownerUserId: input.ownerUserId,
+        data: { trust_rule_id: row.id, require_tier_o: input.requireTierO } });
+      return { rule: row, created: true };
+    }
+    if (sameClasses(locked.require_tier_o, input.requireTierO)) return { rule: locked, created: false };
+    const row = (await tx.query<TrustRuleRow>(
+      "UPDATE delegation_trust_rules SET require_tier_o = $2, updated_at = now() WHERE id = $1 RETURNING *",
+      [locked.id, input.requireTierO],
+    )).rows[0]!;
+    const grants = (await tx.query<{ id: string }>(
+      `SELECT id FROM delegation_grants WHERE trust_rule_id = $1 AND status = 'active' ORDER BY id FOR UPDATE`, [locked.id],
+    )).rows.map(grant => grant.id);
+    if (grants.length) {
+      await tx.query("UPDATE delegation_grants SET require_tier_o = $2, updated_at = now() WHERE id = ANY($1::text[])",
+        [grants, input.requireTierO]);
+    }
+    await recordDelegationAudit(tx, { workspaceId: input.workspaceId, event: "trust_rule.updated",
+      actorUserId: input.ownerUserId, authMethod: input.authMethod, ownerUserId: input.ownerUserId,
+      data: { trust_rule_id: locked.id, require_tier_o: { before: locked.require_tier_o, after: input.requireTierO },
+        updated_grants: grants } });
+    return { rule: row, created: false };
+  });
+  try {
+    return await run();
+  } catch (error) {
+    // Two concurrent first PUTs: the live-owner index decides, and the loser reads the winner's rule.
+    if ((error as { code?: string })?.code === "23505") return run();
+    throw error;
+  }
+}
+
+/**
+ * Revokes live trust rules (one owner's, or every owner's for an admin
+ * revoke-all) and every active system grant they created, with those grants'
+ * unredeemed and gate-spent approvals (revokeGrants), in the caller's
+ * transaction. Rules are locked FOR UPDATE by id before any grant, so a
+ * decision or a materialize holding a rule share lock finishes first and is
+ * then revoked here, and one that starts later sees the revoked rule. Each
+ * rule carries the ids of the grants revoked here, under its lock.
+ */
+export async function revokeTrustRulesTx(tx: SqlExecutor, input: { workspaceId: string; ownerUserId: string | null;
+  ruleId?: string; actorUserId: string | null; authMethod: string | null; reason: string }):
+  Promise<Array<TrustRuleRow & { revokedGrants: string[] }>> {
+  const rules = await lockLiveRules(tx, input);
+  if (!rules.length) return [];
+  const grantIds = (await tx.query<{ id: string }>(
+    `SELECT id FROM delegation_grants WHERE workspace_id = $1 AND trust_rule_id = ANY($2::text[]) AND status = 'active'
+      ORDER BY id FOR UPDATE`,
+    [input.workspaceId, rules.map(rule => rule.id)],
+  )).rows.map(row => row.id);
+  const revoked = await revokeGrants(tx, { workspaceId: input.workspaceId, grantIds, actorUserId: input.actorUserId,
+    reason: "trust_rule_revoked", authMethod: input.authMethod });
+  return stampRulesRevoked(tx, rules, revoked, input);
+}
+
+/** Locks the live rules of a scope FOR UPDATE, by id: always before any grant. */
+async function lockLiveRules(tx: SqlExecutor, input: { workspaceId: string; ownerUserId: string | null; ruleId?: string }):
+  Promise<TrustRuleRow[]> {
+  return (await tx.query<TrustRuleRow>(
+    `SELECT * FROM delegation_trust_rules
+      WHERE workspace_id = $1 AND revoked_at IS NULL AND ($2::uuid IS NULL OR owner_user_id = $2)
+        AND ($3::text IS NULL OR id = $3)
+      ORDER BY id FOR UPDATE`,
+    [input.workspaceId, input.ownerUserId, input.ruleId ?? null],
+  )).rows;
+}
+
+/**
+ * Stamps locked rules revoked and audits each `trust_rule.revoked` with the
+ * system grants of that rule revoked in this transaction (by id and count).
+ */
+async function stampRulesRevoked(tx: SqlExecutor, rules: TrustRuleRow[], revoked: GrantRow[],
+  input: { workspaceId: string; actorUserId: string | null; authMethod: string | null; reason: string }):
+  Promise<Array<TrustRuleRow & { revokedGrants: string[] }>> {
+  if (!rules.length) return [];
+  const byRule = new Map<string, string[]>();
+  for (const grant of revoked) {
+    if (grant.trust_rule_id) byRule.set(grant.trust_rule_id, [...(byRule.get(grant.trust_rule_id) ?? []), grant.id]);
+  }
+  const updated = (await tx.query<TrustRuleRow>(
+    `UPDATE delegation_trust_rules SET revoked_at = clock_timestamp(), revoked_reason = $2, revoked_by_user_id = $3,
+        updated_at = clock_timestamp()
+      WHERE id = ANY($1::text[]) RETURNING *`,
+    [rules.map(rule => rule.id), input.reason, input.actorUserId && UUID.test(input.actorUserId) ? input.actorUserId : null],
+  )).rows;
+  for (const rule of updated) {
+    const grants = byRule.get(rule.id) ?? [];
+    const legacy = rule.role === null || rule.role === undefined;
+    await recordDelegationAudit(tx, { workspaceId: input.workspaceId, event: legacy ? "trust_rule.revoked" : "binding.revoked",
+      actorUserId: input.actorUserId, authMethod: input.authMethod, ownerUserId: rule.owner_user_id, reason: input.reason,
+      data: { trust_rule_id: rule.id, ...(legacy ? {} : bindingAudit(rule)), revoked_grants: grants, count: grants.length } });
+  }
+  return updated.map(rule => ({ ...rule, revokedGrants: byRule.get(rule.id) ?? [] }));
+}
+
+/**
+ * One-click revoke of an owner's rule (the owner, or an admin for any owner):
+ * the rule, its system grants and their unredeemed and gate-spent approvals,
+ * in one transaction. Null when there is no live rule.
+ */
+export async function revokeTrustRule(database: Database, input: { workspaceId: string; ownerUserId: string;
+  actorUserId: string; authMethod: string; reason: string }): Promise<{ rule: TrustRuleRow; revokedGrants: string[] } | null> {
+  return database.transaction(async (tx) => {
+    // Only the legacy rule: the owner's role bindings are revoked one by one (revokeBinding).
+    const legacy = await liveTrustRule(tx, input.workspaceId, input.ownerUserId);
+    if (!legacy) return null;
+    const [rule] = await revokeTrustRulesTx(tx, { ...input, ruleId: legacy.id });
+    if (!rule) return null;
+    const { revokedGrants, ...record } = rule;
+    return { rule: record, revokedGrants };
+  });
+}
+
+// ---------------------------------------------------------------- role bindings
+
+/** The revoke reason of a system grant whose deciding binding or authority changed: the binding re-resolves it. */
+export const SUPERSEDED_BY_RULE = "superseded_by_rule";
+
+/** An exclusion's fields: nothing. */
+const EXCLUDED_FIELDS: BindingFields = { role: "excluded", classes: [], requireTierO: [], prOpsLimit: null, requiredConditions: {},
+  targets: null, expiresAt: null };
+
+/**
+ * The binding columns a write sets, in bindingValues' order. Every write
+ * that changes authority stamps its time with clock_timestamp(), read after
+ * the owner's binding lock, never now() (the transaction's start): a
+ * message sent while the write waited on the lock is never newer than the
+ * change that first authorized it.
+ */
+const BINDING_COLUMNS = "role, classes, require_tier_o, pr_ops_limit, required_conditions, targets, expires_at";
+
+function bindingValues(fields: BindingFields): unknown[] {
+  return [fields.role, fields.classes, fields.requireTierO, fields.prOpsLimit, JSON.stringify(fields.requiredConditions),
+    fields.targets, fields.expiresAt];
+}
+
+const PRINCIPAL_SET = new Set<string>(PRINCIPAL_KINDS);
+const ROLE_SET = new Set<string>(ROLES);
+const OP_SET = new Set<string>(PR_OPS_OPS);
+const CONDITION_SET = new Set<string>(REQUIRED_CONDITION_TYPES);
+const CLASS_SET = new Set<string>(ACTION_CLASSES);
+
+function requiredConditionsFrom(value: Record<string, Array<{ type: string }>> | null | undefined): RequiredConditions {
+  const result: RequiredConditions = {};
+  for (const [key, list] of Object.entries(value ?? {})) {
+    if (!CLASS_SET.has(key) || !Array.isArray(list)) continue;
+    const kept = list.filter(item => CONDITION_SET.has(item?.type)).map(item => ({ type: item.type })) as RequiredCondition[];
+    if (kept.length) result[key as ActionClass] = kept;
+  }
+  return result;
+}
+
+/**
+ * A stored binding as resolution reads it (Cloud's trustRuleFrom). An unknown
+ * principal kind or role reads as a binding that covers nothing: principal
+ * `agent` with no ref, role `excluded`. A newer build's row never widens an
+ * older build.
+ */
+export function bindingViewOf(row: TrustRuleRow): BindingView {
+  const kind = row.principal_kind ?? "all_agents";
+  const role = row.role ?? null;
+  const known = PRINCIPAL_SET.has(kind) && (role === null || ROLE_SET.has(role));
+  const classes = row.classes === null || row.classes === undefined ? null :
+    row.classes.filter(item => CLASS_SET.has(item)) as ActionClass[];
+  return {
+    id: row.id, principalKind: known ? kind as PrincipalKind : "agent", principalRef: known ? row.principal_ref ?? null : null,
+    role: known ? role as Role | null : "excluded", classes,
+    requireTierO: (row.require_tier_o ?? []).filter(item => CLASS_SET.has(item)) as ActionClass[],
+    prOpsLimit: row.pr_ops_limit === null || row.pr_ops_limit === undefined ? null : row.pr_ops_limit.filter(op => OP_SET.has(op)) as PrOp[],
+    requiredConditions: requiredConditionsFrom(row.required_conditions), targets: row.targets ?? null,
+    expiresAt: row.expires_at ? new Date(row.expires_at) : null,
+  };
+}
+
+/** Audit data for a binding: its principal and what it grants. */
+function bindingAudit(row: TrustRuleRow) {
+  const binding = bindingViewOf(row);
+  return { binding_id: binding.id, principal_kind: binding.principalKind, principal_ref: binding.principalRef, role: binding.role,
+    classes: binding.classes, require_tier_o: binding.requireTierO, pr_ops_limit: binding.prOpsLimit,
+    required_conditions: binding.requiredConditions, targets: binding.targets, expires_at: binding.expiresAt?.toISOString() ?? null };
+}
+
+/**
+ * Serializes one owner's binding writes (exclusive) with every
+ * materialization for that owner (shared), as Cloud's lockOwnerBindings: a
+ * transaction-scoped advisory lock. The lock order is:
+ * 1. the owner's membership (share), when there is one;
+ * 2. this lock;
+ * 3. the policy, the owner's binding rows, the delegate's creation lock
+ *    (lockDelegateAgent), then grant rows by id.
+ * A materialization therefore decides on the bindings and groups as they
+ * stand once every earlier write committed, and a write that starts later
+ * re-resolves the grant it created.
+ */
+async function lockOwnerBindings(tx: SqlExecutor, workspaceId: string, ownerUserId: string, mode: "shared" | "exclusive"):
+  Promise<void> {
+  await tx.query(mode === "shared" ? "SELECT pg_advisory_xact_lock_shared(hashtextextended($1, 0))" :
+    "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`delegation-bindings:${workspaceId}:${ownerUserId}`]);
+}
+
+/** One owner's live bindings and which of their custom groups each agent is a live member of. */
+export type BindingState = { rows: TrustRuleRow[]; bindings: BindingView[]; groupsOf(agentId: string): string[];
+  /** When the agent joined one of the owner's groups (null when it is not a live member). */
+  memberSince(agentId: string, groupId: string): Date | null };
+
+export async function bindingState(executor: SqlExecutor, workspaceId: string, ownerUserId: string,
+  lock?: "share" | "update"): Promise<BindingState> {
+  const rows = (await executor.query<TrustRuleRow>(
+    `SELECT * FROM delegation_trust_rules WHERE workspace_id = $1 AND owner_user_id = $2 AND revoked_at IS NULL
+      ORDER BY id${lock === "share" ? " FOR SHARE" : lock === "update" ? " FOR UPDATE" : ""}`,
+    [workspaceId, ownerUserId],
+  )).rows;
+  const members = (await executor.query<{ group_id: string; agent_id: string; added_at: Date | string }>(
+    `SELECT m.group_id, m.agent_id, m.added_at FROM delegation_group_members m JOIN delegation_groups g ON g.id = m.group_id
+      WHERE g.workspace_id = $1 AND g.owner_user_id = $2 AND g.revoked_at IS NULL AND m.removed_at IS NULL`,
+    [workspaceId, ownerUserId],
+  )).rows;
+  const byAgent = new Map<string, string[]>();
+  const since = new Map<string, Date>();
+  for (const row of members) {
+    byAgent.set(row.agent_id, [...(byAgent.get(row.agent_id) ?? []), row.group_id]);
+    since.set(`${row.agent_id}\u0000${row.group_id}`, new Date(row.added_at));
+  }
+  return { rows, bindings: rows.map(bindingViewOf), groupsOf: agentId => byAgent.get(agentId) ?? [],
+    memberSince: (agentId, groupId) => since.get(`${agentId}\u0000${groupId}`) ?? null };
+}
+
+/**
+ * The acting agent's own authority, read inside a deciding transaction (as
+ * Cloud's actingAuthorityLocked): the owner's binding lock (shared), so a
+ * binding or group write either committed before this read or waits for the
+ * decision. The agent's active owner-made grants from that owner are
+ * already share-locked: decideUnderLocks `actingGrants` takes them in its one
+ * id-ordered grant pass (review of cloud#6672). Waiting for a grant lock here,
+ * after the minter's grant, could deadlock with revoke-all, so this read locks
+ * FOR SHARE NOWAIT (Cloud's, review of cloud#6674): a grant the pass locked is
+ * taken again at once; one created since is locked now, so a Tier O change to
+ * it waits for this decision; one a writer holds fails the read with 55P03,
+ * answered `unavailable`. The owner-made grant's Tier O list when there is
+ * one, else the owner's binding state.
+ */
+export async function actingAuthorityLocked(tx: SqlExecutor, input: { workspaceId: string; ownerUserId: string; agentId: string;
+  now: Date }): Promise<{ own: ActionClass[] | null; state: BindingState }> {
+  await lockOwnerBindings(tx, input.workspaceId, input.ownerUserId, "shared");
+  const rows = (await tx.query<GrantRow>(
+    `SELECT * FROM delegation_grants WHERE workspace_id = $1 AND owner_user_id = $2 AND delegate_agent_id = $3
+        AND status = 'active' AND trust_rule_id IS NULL ORDER BY id FOR SHARE NOWAIT`,
+    [input.workspaceId, input.ownerUserId, input.agentId],
+  )).rows;
+  const own = rows.find(grant => time(grant.expires_at) > input.now.getTime());
+  return { own: own ? own.require_tier_o : null, state: await bindingState(tx, input.workspaceId, input.ownerUserId) };
+}
+
+/**
+ * When a covering decision's authority began (Cloud's decisionSince): the
+ * latest creation or change of every binding that contributed. For a custom
+ * group that also includes the moment the agent joined each deciding group.
+ * A system grant is never dated before it. A legacy rule counts only its
+ * creation: its Tier O PUT updates its grants in place and never re-dated
+ * them before roles, so it does not date a new grant now.
+ */
+/**
+ * The latest change to anything that decides for one owner's agents (Cloud's
+ * ownerChangeFloor): a role binding created, changed, revoked or expired; a
+ * group revoked; a member added or removed. A legacy rule's own Tier O change
+ * is left out, as in decisionSince. A new system grant is never dated before
+ * it. Removing or outliving a more specific, restrictive binding (an
+ * exclusion, a Read-only group) must not cover an approval the agent sent
+ * while that restriction still decided, even when the agent had no grant yet.
+ * Owner-wide on purpose: it never needs to know which binding decided before.
+ */
+async function ownerChangeFloor(tx: SqlExecutor, workspaceId: string, ownerUserId: string, now: Date): Promise<number> {
+  const rules = (await tx.query<{ changed: Date | string | null }>(
+    `SELECT max(greatest(
+        CASE WHEN role IS NULL AND principal_kind = 'all_agents' THEN created_at ELSE updated_at END,
+        revoked_at,
+        CASE WHEN expires_at <= $3::timestamptz THEN expires_at END)) AS changed
+       FROM delegation_trust_rules WHERE workspace_id = $1 AND owner_user_id = $2`,
+    [workspaceId, ownerUserId, now],
+  )).rows[0];
+  const groups = (await tx.query<{ changed: Date | string | null }>(
+    `SELECT max(greatest(g.revoked_at, m.added_at, m.removed_at)) AS changed
+       FROM delegation_groups g LEFT JOIN delegation_group_members m ON m.group_id = g.id
+      WHERE g.workspace_id = $1 AND g.owner_user_id = $2`,
+    [workspaceId, ownerUserId],
+  )).rows[0];
+  const at = (value: Date | string | null | undefined) => value ? new Date(value).getTime() : 0;
+  return Math.max(at(rules?.changed), at(groups?.changed));
+}
+
+function decisionSince(state: BindingState, decision: Decision, agentId: string): number {
+  if (decision.kind !== "covered") return 0;
+  const now = Date.now();
+  const contributing = decision.source === "group" ? state.rows.filter(row => {
+    const view = bindingViewOf(row);
+    return view.principalKind === "group" && view.principalRef !== null && state.groupsOf(agentId).includes(view.principalRef) &&
+      (!view.expiresAt || view.expiresAt.getTime() > now);
+  }) : state.rows.filter(row => row.id === decision.binding.id);
+  return Math.max(0, ...contributing.flatMap(row => [time(row.created_at),
+    ...(decision.binding.role === null ? [] : [time(row.updated_at)]),
+    ...(decision.source === "group" ? [state.memberSince(agentId, row.principal_ref!)?.getTime() ?? Number.MAX_SAFE_INTEGER] : [])]));
+}
+
+/** Which binding decides for one agent of the owner whose chain is `path` (roles.ts decide). */
+export function decideFor(state: BindingState, agentId: string, path: TrustPath, now: Date): Decision {
+  return decide(state.bindings, { agentId, path, groupIds: state.groupsOf(agentId) }, now);
+}
+
+/**
+ * Whether a legacy rule's pre-roles exclusion still stands for one agent. A
+ * pre-roles exclusion lives only on a revoked grant row (OWNER_EXCLUDED).
+ * Once the agent has had an agent binding (any exclusion since roles creates
+ * one, and a conversion carries the old ones), that binding decides: an owner
+ * who removed it lifted the exclusion, also under a legacy rule. Shared by
+ * materializeRuleGrant and the acting agent's ask-first reads, so an agent the
+ * legacy rule excludes never inherits its ask-first list (review of cloud#6672).
+ */
+async function legacyExcludedOn(db: SqlExecutor, input: { workspaceId: string; ownerUserId: string; agentId: string;
+  ruleId: string }): Promise<boolean> {
+  const ownBinding = (await db.query(
+    `SELECT 1 FROM delegation_trust_rules WHERE workspace_id = $1 AND owner_user_id = $2 AND principal_kind = 'agent'
+        AND principal_ref = $3 LIMIT 1`, [input.workspaceId, input.ownerUserId, input.agentId],
+  )).rows.length > 0;
+  if (ownBinding) return false;
+  return (await db.query(
+    `SELECT 1 FROM delegation_grants
+      WHERE workspace_id = $1 AND owner_user_id = $2 AND delegate_agent_id = $3 AND trust_rule_id = $4
+        AND status = 'revoked' AND revoked_reason = $5 LIMIT 1`,
+    [input.workspaceId, input.ownerUserId, input.agentId, input.ruleId, OWNER_EXCLUDED],
+  )).rows.length > 0;
+}
+
+/**
+ * Which binding decides for one agent, with a legacy rule's pre-roles
+ * exclusion applied (Cloud's decideWithLegacyExclusion): an agent the legacy
+ * rule excluded reads as excluded.
+ */
+export async function decideWithLegacyExclusion(db: SqlExecutor, state: BindingState, input: { workspaceId: string;
+  ownerUserId: string; agentId: string; path: TrustPath; now: Date }): Promise<Decision> {
+  const decision = decideFor(state, input.agentId, input.path, input.now);
+  if (decision.kind !== "covered" || decision.source !== "legacy") return decision;
+  return await legacyExcludedOn(db, { workspaceId: input.workspaceId, ownerUserId: input.ownerUserId, agentId: input.agentId,
+    ruleId: decision.binding.id }) ? { kind: "excluded", binding: decision.binding } : decision;
+}
+
+type GrantShape = { binding: BindingView; authority: Authority; scopes: Scope[]; requireTierO: ActionClass[]; expiresAt: Date };
+
+/** The system grant a covering decision stands for. Null when it covers nothing (roles.ts coversNothing, review B1 on cloud#6665). */
+function grantShape(decision: Decision): GrantShape | null {
+  if (decision.kind !== "covered") return null;
+  const { authority } = decision;
+  if (coversNothing(authority)) return null;
+  return { binding: decision.binding, authority, scopes: systemScopes(authority), requireTierO: grantedTierO(authority),
+    expiresAt: authority.expiresAt ?? TRUST_RULE_GRANT_EXPIRY };
+}
+
+/** Whether a system grant is exactly what a decision stands for now (binding, scopes, Tier O and expiry). */
+function grantMatches(grant: GrantRow, shape: GrantShape): boolean {
+  return grant.trust_rule_id === shape.binding.id && sameScopes(grant.scopes, shape.scopes) &&
+    grant.require_tier_o.length === shape.requireTierO.length && shape.requireTierO.every(item => grant.require_tier_o.includes(item)) &&
+    time(grant.expires_at) === shape.expiresAt.getTime();
+}
+
+/**
+ * Re-resolves every active system grant of one owner against the bindings as
+ * they now stand, in the caller's transaction, which already holds the
+ * owner's exclusive binding lock (Cloud's reresolveOwnerGrants). A grant whose
+ * deciding binding, scopes, Tier O list or expiry would change is revoked
+ * with its approvals:
+ * - an agent now excluded ends as owner_excluded;
+ * - any other change ends as superseded_by_rule, and the agent's next use
+ *   materializes the new grant.
+ * Only stored rows are read (each grant keeps its proven chain), so a
+ * narrowing takes effect at once.
+ */
+async function reresolveOwnerGrants(tx: SqlExecutor, input: { workspaceId: string; ownerUserId: string;
+  actorUserId: string | null; authMethod: string | null; onlyAgent?: string }): Promise<string[]> {
+  const now = new Date();
+  const state = await bindingState(tx, input.workspaceId, input.ownerUserId);
+  const grants = (await tx.query<GrantRow>(
+    `SELECT * FROM delegation_grants WHERE workspace_id = $1 AND owner_user_id = $2 AND status = 'active'
+        AND trust_rule_id IS NOT NULL AND ($3::text IS NULL OR delegate_agent_id = $3)
+      ORDER BY id FOR UPDATE`,
+    [input.workspaceId, input.ownerUserId, input.onlyAgent ?? null],
+  )).rows;
+  const byReason = new Map<string, string[]>();
+  for (const grant of grants) {
+    const decision: Decision = grant.trust_path ? decideFor(state, grant.delegate_agent_id, grant.trust_path, now) : { kind: "none" };
+    const shape = grantShape(decision);
+    if (shape && grantMatches(grant, shape)) continue;
+    const reason = decision.kind === "excluded" ? OWNER_EXCLUDED : SUPERSEDED_BY_RULE;
+    byReason.set(reason, [...(byReason.get(reason) ?? []), grant.id]);
+  }
+  const revoked: string[] = [];
+  for (const [reason, grantIds] of byReason) {
+    for (const row of await revokeGrants(tx, { workspaceId: input.workspaceId, grantIds, actorUserId: input.actorUserId,
+      reason, authMethod: input.authMethod })) revoked.push(row.id);
+  }
+  return revoked;
+}
+
+/**
+ * Creates (or returns) the system grant through which one of the owner's
+ * bindings covers one proven agent, in one transaction (Cloud's
+ * materializeRuleGrant).
+ *
+ * The lock order is:
+ * 1. the owner's membership (share);
+ * 2. the owner's binding lock (shared);
+ * 3. the policy;
+ * 4. every live binding of the owner (share);
+ * 5. the agent's creation lock and the pair's grants by id (as an owner-made
+ *    grant and a claim release take them);
+ * 6. a claim root's claim.
+ * Under those locks the deciding binding is chosen (roles.ts decide).
+ * `ruleId`, when given, must be the binding that decides.
+ *
+ * - A live owner-made grant wins and is returned instead.
+ * - An active system grant that no longer matches the decision is retired
+ *   (superseded_by_rule) and replaced.
+ * - Lapsed owner-made grants of the pair expire here first.
+ * - An agent a person excluded from a legacy rule before bindings existed is
+ *   not covered again by that rule.
+ * - Concurrent first materializes converge on one grant through the
+ *   active-pair unique index.
+ *
+ * Null when nothing covers the agent: an `excluded` binding, no binding, or
+ * a binding that covers nothing.
+ */
+export async function materializeRuleGrant(database: Database, input: { workspace: DelegationWorkspace; ruleId?: string;
+  ownerUserId: string; delegateAgentId: string; delegateAgentName: string; trustPath: TrustPath; provenAt: Date;
+  claimId?: string;
+  /** Test hook: runs once the binding and grant locks are held. */
+  onLocked?: () => Promise<void>;
+  /** Test hook: runs after a first decision that covers nothing, before the grant locks. */
+  onUncovered?: () => Promise<void> }): Promise<GrantRow | null> {
+  const { workspace } = input;
+  const pair = [workspace.id, input.ownerUserId, input.delegateAgentId];
+  const run = () => database.transaction(async (tx): Promise<GrantRow | null> => {
+    if (!await memberRole(tx, workspace.id, input.ownerUserId, true)) return null;
+    await lockOwnerBindings(tx, workspace.id, input.ownerUserId, "shared");
+    if (!(await loadPolicy(tx, workspace.id, true)).delegation_enabled) return null;
+    const state = await bindingState(tx, workspace.id, input.ownerUserId, "share");
+    let decision = decideFor(state, input.delegateAgentId, input.trustPath, new Date());
+    let shape = grantShape(decision);
+    if (!shape) {
+      // Nothing covers the agent, yet it may still hold a system grant from
+      // before resolution changed (a worker whose spawn default now leaves it
+      // no usable action): that grant is retired with its approvals, so the
+      // binding no longer lists the agent as covered (Cloud, review of
+      // cloud#6676).
+      await input.onUncovered?.();
+      await lockGrantAndClaims(tx, workspace.id, input.ownerUserId, input.delegateAgentId);
+      const held = (await tx.query<{ id: string; trust_rule_id: string | null; expires_at: Date; trust_path: TrustPath | null }>(
+        `SELECT id, trust_rule_id, expires_at, trust_path FROM delegation_grants
+          WHERE workspace_id = $1 AND owner_user_id = $2 AND delegate_agent_id = $3 AND status = 'active' ORDER BY id`, pair,
+      )).rows;
+      // Decided again once those grants are locked (review of cloud#6681):
+      // every grant read here was committed before this time, and a binding
+      // only ever expires, so a grant another attest made after a restrictive
+      // binding lapsed is covered again here and is kept.
+      const at = new Date();
+      decision = decideFor(state, input.delegateAgentId, input.trustPath, at);
+      shape = grantShape(decision);
+      if (!shape) {
+        // Left alone: an owner-made grant; a lapsed one, which the expiry
+        // sweep ends without cancelling the owner approvals carried under it;
+        // and one standing on another chain, which its own chain check
+        // re-proves (review of relay-control#346).
+        const stale = held.filter(row => row.trust_rule_id && new Date(row.expires_at).getTime() > at.getTime() &&
+          (!row.trust_path || trustPathFingerprint(row.trust_path) === trustPathFingerprint(input.trustPath)));
+        if (stale.length) {
+          await revokeGrants(tx, { workspaceId: workspace.id, grantIds: stale.map(row => row.id), actorUserId: null,
+            reason: BINDING_CHANGED, authMethod: "system" });
+        }
+        return null;
+      }
+    }
+    const covered = shape;
+    if (input.ruleId && covered.binding.id !== input.ruleId) return null;
+    const rule = state.rows.find(row => row.id === covered.binding.id)!;
+    await lockGrantAndClaims(tx, workspace.id, input.ownerUserId, input.delegateAgentId);
+    if (input.claimId) {
+      // A claim root: its claim is re-read under its lock (releaseClaim's order).
+      const claim = (await tx.query<{ released_at: Date | null }>(
+        "SELECT released_at FROM delegation_claims WHERE workspace_id = $1 AND id = $2", [workspace.id, input.claimId],
+      )).rows[0];
+      if (!claim || claim.released_at) return null;
+    }
+    await input.onLocked?.();
+    await expireLapsed(tx, workspace.id, input.ownerUserId, input.delegateAgentId);
+    const active = (await tx.query<GrantRow>(
+      `SELECT * FROM delegation_grants WHERE workspace_id = $1 AND owner_user_id = $2 AND delegate_agent_id = $3
+          AND status = 'active' LIMIT 1`, pair,
+    )).rows[0];
+    if (active) {
+      if (!active.trust_rule_id || grantMatches(active, shape)) return active;
+      await revokeGrants(tx, { workspaceId: workspace.id, grantIds: [active.id], actorUserId: null, reason: SUPERSEDED_BY_RULE,
+        authMethod: "system" });
+    }
+    if (shape.binding.role === null && await legacyExcludedOn(tx, { workspaceId: workspace.id, ownerUserId: input.ownerUserId,
+      agentId: input.delegateAgentId, ruleId: rule.id })) return null;
+    // Created no earlier than the binding (as last changed), every record of
+    // the chain, and the last time any grant of the pair ended:
+    // - owner-made grants count too;
+    // - so does a grant superseded because its binding changed, since new
+    //   authority is never retroactive.
+    // A system grant retired for a changed chain (CHAIN_CHANGED) is the one
+    // exception, when the new chain's own records date the hand-over
+    // (handOverDated, as Cloud).
+    const ended = (await tx.query<{ status: string; revoked_at: Date | string | null; expires_at: Date | string;
+      trust_rule_id: string | null; revoked_reason: string | null; trust_path: TrustPath | null }>(
+      `SELECT status, revoked_at, expires_at, trust_rule_id, revoked_reason, trust_path
+         FROM delegation_grants
+        WHERE workspace_id = $1 AND owner_user_id = $2 AND delegate_agent_id = $3 AND status <> 'active'`,
+      pair,
+    )).rows.filter(row => !(row.trust_rule_id && row.status === "revoked" && row.revoked_reason === CHAIN_CHANGED &&
+      handOverDated(row.trust_path, input.trustPath)));
+    const endedAt = ended.length ? Math.max(...ended.map(row =>
+      time(row.status === "revoked" ? row.revoked_at ?? row.expires_at : row.expires_at))) : 0;
+    // No earlier than every contributing binding's creation and last change,
+    // and a group member's joining (decisionSince): new authority is never retroactive.
+    // Nor before the owner's latest change to anything that decides (ownerChangeFloor): removing or outliving a
+    // restrictive binding never covers an approval sent while it decided, even for an agent with no grant yet.
+    const createdAt = new Date(Math.max(decisionSince(state, decision, input.delegateAgentId),
+      await ownerChangeFloor(tx, workspace.id, input.ownerUserId, new Date()), input.provenAt.getTime(), endedAt));
+    const row = (await tx.query<GrantRow>(
+      `INSERT INTO delegation_grants
+         (id, workspace_id, organization_id, owner_user_id, delegate_agent_id, delegate_agent_name, scopes, require_tier_o,
+          expires_at, created_auth_method, created_at, trust_rule_id, trust_path)
+       VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, $8, $9, 'system', $10, $11, $12::jsonb) RETURNING *`,
+      [mintId("grt"), workspace.id, workspace.organizationId, input.ownerUserId, input.delegateAgentId, input.delegateAgentName,
+        JSON.stringify(shape.scopes), shape.requireTierO, shape.expiresAt, createdAt, rule.id, JSON.stringify(input.trustPath)],
+    )).rows[0]!;
+    await recordDelegationAudit(tx, { workspaceId: workspace.id, event: "grant.created", actorUserId: null,
+      authMethod: "system", ownerUserId: input.ownerUserId, grantId: row.id, reason: "trust_rule",
+      data: { delegate_agent_id: input.delegateAgentId, trust_rule_id: rule.id, trust_path: input.trustPath,
+        require_tier_o: shape.requireTierO, binding_id: rule.id, principal_kind: shape.binding.principalKind,
+        role: shape.binding.role, source: decision.kind === "covered" ? decision.source : null, scopes: shape.scopes } });
+    return row;
+  });
+  try {
+    return await run();
+  } catch (error) {
+    // Two concurrent first attests of one pair: the active-pair index decides; the loser reads the winner's grant.
+    if ((error as { code?: string })?.code === "23505") return run();
+    throw error;
+  }
+}
+
+/** A second live binding for the same (owner, principal); carries the first one's id. */
+export class BindingExists extends Error {
+  constructor(readonly bindingId: string) {
+    super("binding_exists");
+  }
+}
+
+/** The group a `group` principal names is not the owner's live group. */
+export class GroupNotFound extends Error {
+  constructor() {
+    super("group_not_found");
+  }
+}
+
+/** Every live binding (one owner's, or every owner's), oldest first. */
+export async function listBindings(executor: SqlExecutor, workspaceId: string, ownerUserId: string | null): Promise<TrustRuleRow[]> {
+  return (await executor.query<TrustRuleRow>(
+    `SELECT * FROM delegation_trust_rules WHERE workspace_id = $1 AND revoked_at IS NULL AND ($2::uuid IS NULL OR owner_user_id = $2)
+      ORDER BY created_at, id`,
+    [workspaceId, ownerUserId],
+  )).rows;
+}
+
+/** One live binding of one owner. */
+export async function getBinding(executor: SqlExecutor, workspaceId: string, ownerUserId: string, bindingId: string):
+  Promise<TrustRuleRow | null> {
+  return (await executor.query<TrustRuleRow>(
+    "SELECT * FROM delegation_trust_rules WHERE workspace_id = $1 AND owner_user_id = $2 AND id = $3 AND revoked_at IS NULL",
+    [workspaceId, ownerUserId, bindingId],
+  )).rows[0] ?? null;
+}
+
+/** How many active system grants each binding of one owner decides now. */
+export async function bindingCoverage(executor: SqlExecutor, workspaceId: string, ownerUserId: string | null):
+  Promise<Map<string, number>> {
+  const rows = (await executor.query<{ trust_rule_id: string; count: number }>(
+    `SELECT trust_rule_id, count(*)::int AS count FROM delegation_grants
+      WHERE workspace_id = $1 AND status = 'active' AND trust_rule_id IS NOT NULL AND ($2::uuid IS NULL OR owner_user_id = $2)
+      GROUP BY trust_rule_id`,
+    [workspaceId, ownerUserId],
+  )).rows;
+  return new Map(rows.map(row => [row.trust_rule_id, Number(row.count)]));
+}
+
+/**
+ * Creates one binding (Cloud's createBinding). The owner must be a member, and
+ * a `group` principal must be the owner's live group. One live binding exists
+ * per (owner, principal); a second is refused with the first one's id. The
+ * owner's system grants are re-resolved, so a more specific binding takes
+ * over at once.
+ */
+export async function createBinding(database: Database, input: { workspaceId: string; ownerUserId: string; actorUserId: string;
+  authMethod: string; principalKind: Exclude<PrincipalKind, "all_agents">; principalRef: string | null;
+  fields: BindingFields }): Promise<TrustRuleRow> {
+  const existing = (executor: SqlExecutor) => executor.query<{ id: string }>(
+    `SELECT id FROM delegation_trust_rules WHERE workspace_id = $1 AND owner_user_id = $2 AND principal_kind = $3
+        AND coalesce(principal_ref, '') = coalesce($4::text, '') AND revoked_at IS NULL LIMIT 1`,
+    [input.workspaceId, input.ownerUserId, input.principalKind, input.principalRef]);
+  try {
+    return await database.transaction(async (tx) => {
+      if (!await memberRole(tx, input.workspaceId, input.ownerUserId, true)) throw new TrustRuleMembershipGone();
+      await lockOwnerBindings(tx, input.workspaceId, input.ownerUserId, "exclusive");
+      const found = (await existing(tx)).rows[0];
+      if (found) throw new BindingExists(found.id);
+      if (input.principalKind === "relay_agents") {
+        // A live legacy rule is the owner's Relay agents binding until it is converted (PATCH it, or the role seed).
+        const legacy = (await tx.query<{ id: string }>(
+          `SELECT id FROM delegation_trust_rules WHERE workspace_id = $1 AND owner_user_id = $2 AND revoked_at IS NULL AND ${LEGACY_RULE}
+            LIMIT 1`, [input.workspaceId, input.ownerUserId],
+        )).rows[0];
+        if (legacy) throw new BindingExists(legacy.id);
+      }
+      if (input.principalKind === "group") {
+        const group = (await tx.query(
+          `SELECT 1 FROM delegation_groups WHERE workspace_id = $1 AND owner_user_id = $2 AND id = $3 AND revoked_at IS NULL
+            FOR SHARE`,
+          [input.workspaceId, input.ownerUserId, input.principalRef ?? ""],
+        )).rows[0];
+        if (!group) throw new GroupNotFound();
+      }
+      const row = (await tx.query<TrustRuleRow>(
+        `INSERT INTO delegation_trust_rules (id, workspace_id, owner_user_id, principal_kind, principal_ref, ${BINDING_COLUMNS},
+           created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, clock_timestamp(), clock_timestamp()) RETURNING *`,
+        [mintId("dtr"), input.workspaceId, input.ownerUserId, input.principalKind, input.principalRef, ...bindingValues(input.fields)],
+      )).rows[0]!;
+      await recordDelegationAudit(tx, { workspaceId: input.workspaceId, event: "binding.created", actorUserId: input.actorUserId,
+        authMethod: input.authMethod, ownerUserId: input.ownerUserId, data: bindingAudit(row) });
+      await reresolveOwnerGrants(tx, input);
+      return row;
+    });
+  } catch (error) {
+    if ((error as { code?: string })?.code !== "23505") throw error;
+    // A concurrent create of the same principal won the live-principal index.
+    const winner = (await existing(database)).rows[0];
+    if (winner) throw new BindingExists(winner.id);
+    throw error;
+  }
+}
+
+/**
+ * Replaces what one live binding grants (Cloud's updateBinding). Its principal
+ * is fixed, but a legacy rule becomes a Relay agents binding the first time
+ * it is set. Every system grant of the owner is then re-resolved.
+ */
+export async function updateBinding(database: Database, input: { workspaceId: string; ownerUserId: string; bindingId: string;
+  actorUserId: string; authMethod: string;
+  /**
+   * The new fields, from the binding as locked here: fields a PATCH omits keep
+   * their locked values, never an earlier read's, so two concurrent PATCHes
+   * never undo each other's narrowing. A string refuses.
+   */
+  resolve: (current: TrustRuleRow) => BindingFields | string }): Promise<TrustRuleRow | string | null> {
+  return database.transaction(async (tx) => {
+    await lockOwnerBindings(tx, input.workspaceId, input.ownerUserId, "exclusive");
+    const before = (await tx.query<TrustRuleRow>(
+      `SELECT * FROM delegation_trust_rules WHERE workspace_id = $1 AND owner_user_id = $2 AND id = $3 AND revoked_at IS NULL
+        FOR UPDATE`,
+      [input.workspaceId, input.ownerUserId, input.bindingId],
+    )).rows[0];
+    if (!before) return null;
+    const fields = input.resolve(before);
+    if (typeof fields === "string") return fields;
+    const legacy = (before.principal_kind ?? "all_agents") === "all_agents";
+    if (legacy) {
+      // The legacy rule becomes the Relay agents binding: refused while the owner already has one.
+      const existing = (await tx.query<{ id: string }>(
+        `SELECT id FROM delegation_trust_rules WHERE workspace_id = $1 AND owner_user_id = $2 AND principal_kind = 'relay_agents'
+            AND revoked_at IS NULL LIMIT 1`, [input.workspaceId, input.ownerUserId],
+      )).rows[0];
+      if (existing) throw new BindingExists(existing.id);
+      await carryLegacyExclusions(tx, before, input.actorUserId, input.authMethod);
+    }
+    const row = (await tx.query<TrustRuleRow>(
+      `UPDATE delegation_trust_rules SET (${BINDING_COLUMNS}) = ($2, $3, $4, $5, $6, $7, $8),
+          principal_kind = CASE WHEN $9::boolean THEN 'relay_agents' ELSE principal_kind END, updated_at = clock_timestamp()
+        WHERE id = $1 RETURNING *`,
+      [before.id, ...bindingValues(fields), legacy],
+    )).rows[0]!;
+    await recordDelegationAudit(tx, { workspaceId: input.workspaceId, event: "binding.updated", actorUserId: input.actorUserId,
+      authMethod: input.authMethod, ownerUserId: input.ownerUserId,
+      data: { binding_id: row.id, before: bindingAudit(before), after: bindingAudit(row) } });
+    await reresolveOwnerGrants(tx, input);
+    return row;
+  });
+}
+
+/**
+ * Keeps the exclusions a legacy rule recorded when it stops being legacy (as
+ * Cloud's carryLegacyExclusions). Before roles, an exclusion was only a
+ * system grant of the rule revoked as owner_excluded, and only a legacy rule
+ * reads those (materializeRuleGrant). Each such agent gets an `excluded` agent
+ * binding, unless it already has an agent binding of its own. Otherwise
+ * converting the rule (role seed or PATCH) would cover it again. Runs under
+ * the owner's exclusive binding lock.
+ */
+async function carryLegacyExclusions(tx: SqlExecutor, rule: TrustRuleRow, actorUserId: string | null,
+  authMethod: string | null): Promise<string[]> {
+  const agents = [...new Set((await tx.query<{ delegate_agent_id: string }>(
+    `SELECT delegate_agent_id FROM delegation_grants WHERE trust_rule_id = $1 AND status = 'revoked' AND revoked_reason = $2
+      ORDER BY delegate_agent_id`, [rule.id, OWNER_EXCLUDED],
+  )).rows.map(row => row.delegate_agent_id))];
+  const carried: string[] = [];
+  for (const agentId of agents) {
+    // Any agent binding, live or revoked, already decides for it: a removed exclusion is not brought back.
+    const own = (await tx.query(
+      `SELECT 1 FROM delegation_trust_rules WHERE workspace_id = $1 AND owner_user_id = $2 AND principal_kind = 'agent'
+          AND principal_ref = $3 LIMIT 1`, [rule.workspace_id, rule.owner_user_id, agentId],
+    )).rows[0];
+    if (own) continue;
+    const row = (await tx.query<TrustRuleRow>(
+      `INSERT INTO delegation_trust_rules (id, workspace_id, owner_user_id, principal_kind, principal_ref, ${BINDING_COLUMNS},
+         created_at, updated_at)
+       VALUES ($1, $2, $3, 'agent', $4, $5, $6, $7, $8, $9, $10, $11, clock_timestamp(), clock_timestamp()) RETURNING *`,
+      [mintId("dtr"), rule.workspace_id, rule.owner_user_id, agentId, ...bindingValues(EXCLUDED_FIELDS)],
+    )).rows[0]!;
+    await recordDelegationAudit(tx, { workspaceId: rule.workspace_id, event: "binding.created", actorUserId, authMethod,
+      ownerUserId: rule.owner_user_id, reason: OWNER_EXCLUDED,
+      data: { ...bindingAudit(row), delegate_agent_id: agentId, carried_from: rule.id } });
+    carried.push(agentId);
+  }
+  return carried;
+}
+
+/**
+ * Revokes one binding and every system grant it created, with their
+ * approvals (Cloud's revokeBinding). The owner's binding lock is taken first,
+ * then the binding (FOR UPDATE), then its grants by id. The owner's other
+ * system grants are re-resolved after that: an agent the binding decided for
+ * may fall to a less specific binding at its next use. A removed binding
+ * allows that fall-through; an exclusion never does.
+ */
+export async function revokeBinding(database: Database, input: { workspaceId: string; ownerUserId: string; bindingId: string;
+  actorUserId: string; authMethod: string; reason: string }): Promise<{ binding: TrustRuleRow; revokedGrants: string[] } | null> {
+  return database.transaction(async (tx) => {
+    await lockOwnerBindings(tx, input.workspaceId, input.ownerUserId, "exclusive");
+    const [rule] = await revokeTrustRulesTx(tx, { workspaceId: input.workspaceId, ownerUserId: input.ownerUserId,
+      ruleId: input.bindingId, actorUserId: input.actorUserId, authMethod: input.authMethod, reason: input.reason });
+    if (!rule) return null;
+    const more = await reresolveOwnerGrants(tx, input);
+    const { revokedGrants, ...binding } = rule;
+    return { binding, revokedGrants: [...revokedGrants, ...more] };
+  });
+}
+
+// ---------------------------------------------------------------- groups
+
+export type GroupRecord = { id: string; workspace_id: string; owner_user_id: string; name: string;
+  created_at: Date | string; updated_at: Date | string; members: Array<{ agent_id: string; added_at: Date | string }> };
+
+async function readGroups(executor: SqlExecutor, workspaceId: string, ownerUserId: string, groupId?: string): Promise<GroupRecord[]> {
+  const groups = (await executor.query<Omit<GroupRecord, "members">>(
+    `SELECT id, workspace_id, owner_user_id, name, created_at, updated_at FROM delegation_groups
+      WHERE workspace_id = $1 AND owner_user_id = $2 AND revoked_at IS NULL AND ($3::text IS NULL OR id = $3)
+      ORDER BY created_at, id`,
+    [workspaceId, ownerUserId, groupId ?? null],
+  )).rows;
+  if (!groups.length) return [];
+  const members = (await executor.query<{ group_id: string; agent_id: string; added_at: Date | string }>(
+    `SELECT group_id, agent_id, added_at FROM delegation_group_members
+      WHERE group_id = ANY($1::text[]) AND removed_at IS NULL ORDER BY added_at, agent_id`,
+    [groups.map(group => group.id)],
+  )).rows;
+  return groups.map(group => ({ ...group, members: members.filter(member => member.group_id === group.id)
+    .map(member => ({ agent_id: member.agent_id, added_at: member.added_at })) }));
+}
+
+/** One owner's live custom groups with their live members. */
+export function listGroups(executor: SqlExecutor, workspaceId: string, ownerUserId: string): Promise<GroupRecord[]> {
+  return readGroups(executor, workspaceId, ownerUserId);
+}
+
+/** Creates a custom group. Members are agent ids the caller already proved are the owner's; each is re-proved at every use. */
+export async function createGroup(database: Database, input: { workspaceId: string; ownerUserId: string; actorUserId: string;
+  authMethod: string; name: string; agentIds: string[] }): Promise<GroupRecord> {
+  return database.transaction(async (tx) => {
+    if (!await memberRole(tx, input.workspaceId, input.ownerUserId, true)) throw new TrustRuleMembershipGone();
+    await lockOwnerBindings(tx, input.workspaceId, input.ownerUserId, "exclusive");
+    const id = mintId("grp");
+    await tx.query("INSERT INTO delegation_groups (id, workspace_id, owner_user_id, name) VALUES ($1, $2, $3, $4)",
+      [id, input.workspaceId, input.ownerUserId, input.name]);
+    const agentIds = [...new Set(input.agentIds)];
+    if (agentIds.length) {
+      await tx.query("INSERT INTO delegation_group_members (group_id, agent_id, added_at) SELECT $1, unnest($2::text[]), clock_timestamp()", [id, agentIds]);
+    }
+    await recordDelegationAudit(tx, { workspaceId: input.workspaceId, event: "group.created", actorUserId: input.actorUserId,
+      authMethod: input.authMethod, ownerUserId: input.ownerUserId, data: { group_id: id, name: input.name, agent_ids: agentIds } });
+    return (await readGroups(tx, input.workspaceId, input.ownerUserId, id))[0]!;
+  });
+}
+
+/**
+ * Renames a group and adds or removes members (Cloud's updateGroup). A member
+ * change re-resolves the owner's system grants at once.
+ */
+export async function updateGroup(database: Database, input: { workspaceId: string; ownerUserId: string; groupId: string;
+  actorUserId: string; authMethod: string; name?: string; add?: string[]; remove?: string[] }): Promise<GroupRecord | null> {
+  return database.transaction(async (tx) => {
+    await lockOwnerBindings(tx, input.workspaceId, input.ownerUserId, "exclusive");
+    const group = (await tx.query<{ id: string; name: string }>(
+      `SELECT id, name FROM delegation_groups WHERE workspace_id = $1 AND owner_user_id = $2 AND id = $3 AND revoked_at IS NULL
+        FOR UPDATE`,
+      [input.workspaceId, input.ownerUserId, input.groupId],
+    )).rows[0];
+    if (!group) return null;
+    const renamed = input.name !== undefined && input.name !== group.name;
+    if (renamed) {
+      await tx.query("UPDATE delegation_groups SET name = $2, updated_at = now() WHERE id = $1", [group.id, input.name]);
+    }
+    const live = new Set((await tx.query<{ agent_id: string }>(
+      "SELECT agent_id FROM delegation_group_members WHERE group_id = $1 AND removed_at IS NULL", [group.id],
+    )).rows.map(row => row.agent_id));
+    const remove = [...new Set(input.remove ?? [])].filter(agentId => live.has(agentId));
+    const add = [...new Set(input.add ?? [])].filter(agentId => !live.has(agentId) && !remove.includes(agentId));
+    if (remove.length) {
+      await tx.query(
+        "UPDATE delegation_group_members SET removed_at = clock_timestamp() WHERE group_id = $1 AND agent_id = ANY($2::text[]) AND removed_at IS NULL",
+        [group.id, remove]);
+    }
+    if (add.length) {
+      await tx.query("INSERT INTO delegation_group_members (group_id, agent_id, added_at) SELECT $1, unnest($2::text[]), clock_timestamp()", [group.id, add]);
+    }
+    const audit = { workspaceId: input.workspaceId, actorUserId: input.actorUserId, authMethod: input.authMethod,
+      ownerUserId: input.ownerUserId };
+    if (renamed && !add.length && !remove.length) {
+      await recordDelegationAudit(tx, { ...audit, event: "group.updated", data: { group_id: group.id, name: input.name } });
+    }
+    if (add.length) await recordDelegationAudit(tx, { ...audit, event: "group.member_added", data: { group_id: group.id, agent_ids: add } });
+    if (remove.length) {
+      await recordDelegationAudit(tx, { ...audit, event: "group.member_removed", data: { group_id: group.id, agent_ids: remove } });
+    }
+    if (add.length || remove.length) await reresolveOwnerGrants(tx, input);
+    return (await readGroups(tx, input.workspaceId, input.ownerUserId, group.id))[0]!;
+  });
+}
+
+/** Revokes a group and every binding naming it (with their grants), then re-resolves the owner's other grants. */
+export async function revokeGroup(database: Database, input: { workspaceId: string; ownerUserId: string; groupId: string;
+  actorUserId: string; authMethod: string }): Promise<{ revokedBindings: number; revokedGrants: number } | null> {
+  return database.transaction(async (tx) => {
+    await lockOwnerBindings(tx, input.workspaceId, input.ownerUserId, "exclusive");
+    const group = (await tx.query<{ id: string }>(
+      `SELECT id FROM delegation_groups WHERE workspace_id = $1 AND owner_user_id = $2 AND id = $3 AND revoked_at IS NULL
+        FOR UPDATE`,
+      [input.workspaceId, input.ownerUserId, input.groupId],
+    )).rows[0];
+    if (!group) return null;
+    const bindings = (await tx.query<{ id: string }>(
+      `SELECT id FROM delegation_trust_rules WHERE workspace_id = $1 AND owner_user_id = $2 AND principal_kind = 'group'
+          AND principal_ref = $3 AND revoked_at IS NULL ORDER BY id`,
+      [input.workspaceId, input.ownerUserId, group.id],
+    )).rows;
+    let revokedGrants = 0;
+    for (const binding of bindings) {
+      const [rule] = await revokeTrustRulesTx(tx, { workspaceId: input.workspaceId, ownerUserId: input.ownerUserId,
+        ruleId: binding.id, actorUserId: input.actorUserId, authMethod: input.authMethod, reason: "group_revoked" });
+      revokedGrants += rule?.revokedGrants.length ?? 0;
+    }
+    await tx.query("UPDATE delegation_groups SET revoked_at = clock_timestamp(), updated_at = clock_timestamp() WHERE id = $1", [group.id]);
+    await recordDelegationAudit(tx, { workspaceId: input.workspaceId, event: "group.revoked", actorUserId: input.actorUserId,
+      authMethod: input.authMethod, ownerUserId: input.ownerUserId,
+      data: { group_id: group.id, revoked_bindings: bindings.map(binding => binding.id) } });
+    revokedGrants += (await reresolveOwnerGrants(tx, input)).length;
+    return { revokedBindings: bindings.length, revokedGrants };
+  });
+}
+
+// ---------------------------------------------------------------- role seed
+
+export type RoleSeedReport = { dry_run: boolean; scanned: number; converted: number;
+  skipped: { has_relay_agents: number; raced: number };
+  rules: Array<{ workspace_id: string; owner_id: string; trust_rule_id: string }>; next_cursor: string | null };
+
+/**
+ * Seeds Trusted for the agents owners already work with (Khaliq, answer 9;
+ * Cloud's seedTrustedBindings): every live legacy rule becomes a
+ * `relay_agents` binding with the Trusted preset.
+ * - A dry run (the default) reads and writes nothing.
+ * - An apply converts each rule in its own transaction, under the owner's
+ *   exclusive binding lock, and re-resolves that owner's system grants.
+ * - Idempotent: only legacy rules are converted. An owner who already has a
+ *   Relay agents binding is skipped and left for a person to decide.
+ * Pages by rule id.
+ */
+export async function seedTrustedBindings(database: Database, input: { apply: boolean; limit: number; after?: string | null;
+  trusted: BindingFields }): Promise<RoleSeedReport> {
+  const rules = (await database.query<TrustRuleRow>(
+    `SELECT * FROM delegation_trust_rules WHERE revoked_at IS NULL AND ${LEGACY_RULE} AND ($1::text IS NULL OR id > $1)
+      ORDER BY id LIMIT $2`,
+    [input.after ?? null, input.limit],
+  )).rows;
+  const report: RoleSeedReport = { dry_run: !input.apply, scanned: rules.length, converted: 0,
+    skipped: { has_relay_agents: 0, raced: 0 }, rules: [], next_cursor: rules.length === input.limit ? rules.at(-1)!.id : null };
+  for (const rule of rules) {
+    const outcome = await database.transaction(async (tx) => {
+      if (input.apply) await lockOwnerBindings(tx, rule.workspace_id, rule.owner_user_id, "exclusive");
+      const locked = (await tx.query<TrustRuleRow>(
+        `SELECT * FROM delegation_trust_rules WHERE id = $1 AND revoked_at IS NULL AND ${LEGACY_RULE}${input.apply ? " FOR UPDATE" : ""}`,
+        [rule.id],
+      )).rows[0];
+      if (!locked) return "raced" as const;
+      const relay = (await tx.query(
+        `SELECT 1 FROM delegation_trust_rules WHERE workspace_id = $1 AND owner_user_id = $2 AND principal_kind = 'relay_agents'
+            AND revoked_at IS NULL LIMIT 1`,
+        [rule.workspace_id, rule.owner_user_id],
+      )).rows[0];
+      if (relay) return "has_relay_agents" as const;
+      if (!input.apply) return "convertible" as const;
+      await carryLegacyExclusions(tx, locked, null, "system");
+      const row = (await tx.query<TrustRuleRow>(
+        `UPDATE delegation_trust_rules SET principal_kind = 'relay_agents', (${BINDING_COLUMNS}) = ($2, $3, $4, $5, $6, $7, $8),
+            updated_at = clock_timestamp() WHERE id = $1 RETURNING *`,
+        [rule.id, ...bindingValues(input.trusted)],
+      )).rows[0]!;
+      await recordDelegationAudit(tx, { workspaceId: rule.workspace_id, event: "binding.updated", actorUserId: null,
+        authMethod: "system", ownerUserId: rule.owner_user_id, reason: "role_seed",
+        data: { binding_id: rule.id, before: bindingAudit(locked), after: bindingAudit(row) } });
+      await reresolveOwnerGrants(tx, { workspaceId: rule.workspace_id, ownerUserId: rule.owner_user_id, actorUserId: null,
+        authMethod: "system" });
+      return "converted" as const;
+    });
+    if (outcome === "raced" || outcome === "has_relay_agents") {
+      report.skipped[outcome] += 1;
+      continue;
+    }
+    if (outcome === "converted") report.converted += 1;
+    report.rules.push({ workspace_id: rule.workspace_id, owner_id: rule.owner_user_id, trust_rule_id: rule.id });
+  }
+  return report;
+}
+
+/** Most launched agents the agents picker considers for one owner. */
+export const MAX_LISTED_WORKERS = 100;
+
+/**
+ * Candidates for the owner's agents picker (GET /delegates/agents): the roots
+ * (listTrustRootAgents) plus workers the owner launched through Control that
+ * reached `ready`, newest first. Each is still only a candidate: the caller
+ * proves it with resolveTrustPath and drops the ones that do not prove out.
+ */
+export async function listOwnerAgentCandidates(executor: SqlExecutor, workspace: DelegationWorkspace, ownerUserId: string):
+  Promise<string[]> {
+  const roots = await listTrustRootAgents(executor, workspace, ownerUserId);
+  const workers = (await executor.query<{ worker_id: string }>(
+    `SELECT worker_id FROM relay_spawns
+      WHERE relaycast_workspace_id = $1 AND user_id::text = $2 AND state = 'ready' AND worker_id IS NOT NULL
+      ORDER BY created_at DESC LIMIT $3`,
+    [workspace.relaycastWorkspaceId, ownerUserId, MAX_LISTED_WORKERS],
+  )).rows.map(row => row.worker_id);
+  return [...new Set([...roots, ...workers])];
+}
+
+/**
+ * The classes the ACTING agent itself must ask its owner about first (Khaliq,
+ * answer 3; Cloud's actingAskFirst). An agent whose own grant or binding puts
+ * a class under "ask me first" may act on an approval of that class only when
+ * one of these holds:
+ * - its owner minted it (Tier O);
+ * - another delegate minted it (Tier D) under a live, recorded grant of the
+ *   SAME owner, in this workspace, whose own Tier O list does not hold the
+ *   class.
+ * A Tier D approval minted under another owner's grant never satisfies the
+ * acting agent's own ask-first list. The class set comes from:
+ * - the acting agent's live owner-made grant from its owner;
+ * - otherwise the owner's binding that decides for it.
+ * The presets alone never open the delegated path.
+ */
+async function actingAskFirst(deps: DelegationDeps, prove: TrustProver, workspace: DelegationWorkspace, ownerUserId: string,
+  agentId: string, now: Date): Promise<Set<ActionClass>> {
+  const own = (await grantsFor(deps.database, workspace.id, ownerUserId, agentId))
+    .find(grant => grant.status === "active" && time(grant.expires_at) > now.getTime() && !grant.trust_rule_id);
+  if (own) return new Set(own.require_tier_o);
+  const proof = await prove(ownerUserId, agentId);
+  if (!proof) return new Set();
+  const decision = await decideWithLegacyExclusion(deps.database, await bindingState(deps.database, workspace.id, ownerUserId),
+    { workspaceId: workspace.id, ownerUserId, agentId, path: proof.path, now });
+  return new Set(decision.kind === "covered" ? decision.authority.requireTierO : []);
+}
+
+/**
+ * The acting agent's own grants that actingRefusalLocked reads, for
+ * decideUnderLocks to lock with the minter's grant in one id-ordered pass.
+ * Null when the decision never reads them (Tier O, or the same owner).
+ */
+function actingGrantsLock(actingOwnerId: string, actingAgentId: string, grant: GrantRow, tier: "D" | "O"):
+  { ownerUserId: string; agentId: string } | null {
+  return tier === "D" && grant.owner_user_id !== actingOwnerId ? { ownerUserId: actingOwnerId, agentId: actingAgentId } : null;
+}
+
+/** Refuses a Tier D approval from another owner's grant for a class the acting agent must ask its own owner about. */
+async function actingRefusal(deps: DelegationDeps, prove: TrustProver, input: { workspace: DelegationWorkspace;
+  actingOwnerId: string; actingAgentId: string; grant: GrantRow; tier: "D" | "O"; actions: readonly Pick<Action, "class">[];
+  now: Date }): Promise<ReasonCode | null> {
+  if (input.tier !== "D" || input.grant.owner_user_id === input.actingOwnerId) return null;
+  const askFirst = await actingAskFirst(deps, prove, input.workspace, input.actingOwnerId, input.actingAgentId, input.now);
+  return input.actions.some(action => askFirst.has(action.class)) ? "tier_o_required" : null;
+}
+
+/**
+ * actingRefusal again, on the deciding transaction (Cloud's
+ * actingRefusalLocked): under the acting owner's binding lock and a share
+ * lock on the acting agent's own grants, with its chain re-proved on the
+ * transaction. An ask-first change committed while the attest or redeem ran
+ * decides the answer, and one that starts later waits for this decision.
+ */
+async function actingRefusalLocked(tx: SqlExecutor, input: { workspace: DelegationWorkspace; actingOwnerId: string;
+  actingAgentId: string; grant: GrantRow; tier: "D" | "O"; actions: readonly Pick<Action, "class">[]; now: Date }):
+  Promise<ReasonCode | null> {
+  if (input.tier !== "D" || input.grant.owner_user_id === input.actingOwnerId) return null;
+  const { own, state } = await actingAuthorityLocked(tx, { workspaceId: input.workspace.id, ownerUserId: input.actingOwnerId,
+    agentId: input.actingAgentId, now: input.now });
+  let askFirst: readonly ActionClass[] = own ?? [];
+  if (!own) {
+    const proof = await resolveTrustPath(sqlTrustReader(tx, true), { workspaceId: input.workspace.id,
+      relaycastWorkspaceId: input.workspace.relaycastWorkspaceId, ownerUserId: input.actingOwnerId, agentId: input.actingAgentId });
+    const decision = proof ? await decideWithLegacyExclusion(tx, state, { workspaceId: input.workspace.id,
+      ownerUserId: input.actingOwnerId, agentId: input.actingAgentId, path: proof.path, now: input.now }) : null;
+    askFirst = decision?.kind === "covered" ? decision.authority.requireTierO : [];
+  }
+  return input.actions.some(action => askFirst.includes(action.class)) ? "tier_o_required" : null;
+}
+
+
+export type RoleQuiesceReport = { dry_run: boolean; bindings: Array<{ workspace_id: string; owner_id: string; binding_id: string;
+  principal_kind: string; role: string | null }>; revoked_grants: number };
+
+/**
+ * The rollback step for role bindings (Cloud's quiesceRoleBindings). A build
+ * from before roles reads any live row of delegation_trust_rules as an
+ * owner's legacy rule (every class, the whole spawn tree), and any system
+ * grant as covering every class. So before rolling back below the build that
+ * added roles, every owner who has a role binding loses ALL their live
+ * rules, their legacy rule included, with every system grant and its
+ * approvals, in one transaction per owner under the owner's exclusive
+ * binding lock (reason `role_bindings_quiesced`). A legacy rule left live
+ * under a revoked exclusion, Read-only group or connector binding would be
+ * what those agents fall through to: every class. An owner with only a
+ * plain legacy rule is left untouched.
+ *
+ * It fails closed: agents lose authority, never gain it.
+ * - Exclusions made since roles do NOT survive a rollback. The old build
+ *   reads owner_excluded grant rows only for the rule's own id, an exclusion
+ *   may have none, and a re-enabled legacy rule has a new id. An owner who
+ *   re-enables the legacy rule must revoke those agents' grants again.
+ * - An owner whose rule the seed converted turns the legacy rule on again
+ *   after the rollback.
+ * - It pages by owner: at most `limit` owners per call, and the report does
+ *   not say whether more remain. Rerun until a dry run lists nothing.
+ * - A row written after the call survives it. Stop writes first, and
+ *   dry-run again right before cutover.
+ *
+ * A DRY RUN by default: it lists every rule an apply would end, the legacy
+ * rules of affected owners included. See docs/owner-delegates.md, "Rolling
+ * back role bindings".
+ */
+export async function quiesceRoleBindings(database: Database, input: { apply: boolean; limit: number }): Promise<RoleQuiesceReport> {
+  const owners = (await database.query<{ workspace_id: string; owner_user_id: string }>(
+    `SELECT DISTINCT workspace_id::text AS workspace_id, owner_user_id::text AS owner_user_id FROM delegation_trust_rules
+      WHERE revoked_at IS NULL AND NOT (${LEGACY_RULE})
+      ORDER BY workspace_id, owner_user_id LIMIT $1`, [input.limit],
+  )).rows;
+  const report: RoleQuiesceReport = { dry_run: !input.apply, revoked_grants: 0, bindings: [] };
+  const view = (row: TrustRuleRow) => ({ workspace_id: row.workspace_id, owner_id: row.owner_user_id, binding_id: row.id,
+    principal_kind: row.principal_kind ?? "all_agents", role: row.role ?? null });
+  for (const owner of owners) {
+    if (!input.apply) {
+      // Every live rule of this owner, its legacy rule included, is what an apply ends.
+      report.bindings.push(...(await listBindings(database, owner.workspace_id, owner.owner_user_id)).map(view));
+      continue;
+    }
+    const revoked = await database.transaction(async (tx) => {
+      await lockOwnerBindings(tx, owner.workspace_id, owner.owner_user_id, "exclusive");
+      return revokeTrustRulesTx(tx, { workspaceId: owner.workspace_id, ownerUserId: owner.owner_user_id, actorUserId: null,
+        authMethod: "system", reason: "role_bindings_quiesced" });
+    });
+    for (const rule of revoked) {
+      report.bindings.push(view(rule));
+      report.revoked_grants += rule.revokedGrants.length;
+    }
+  }
+  return report;
 }

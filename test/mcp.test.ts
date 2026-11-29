@@ -344,6 +344,7 @@ test("initialize advertises the self-host server and its tools on both paths", a
       "check_relay_inbox",
       "describe_capabilities",
       "get_agent_rules",
+      "get_owner_approval_request",
       "get_relay_agent_card",
       "get_relay_message_status",
       "get_session_summary",
@@ -363,6 +364,7 @@ test("initialize advertises the self-host server and its tools on both paths", a
       "relay_status",
       "relayfacts_get",
       "relayfacts_list",
+      "request_owner_approval",
       "search_shared_sessions",
       "send_relay_message",
       "set_relay_agent_card",
@@ -544,7 +546,7 @@ test("describe_capabilities reports the served groups and the bound workspace", 
   assert.deepEqual(available.sort(), ["agent_rules", "capability_discovery", "relay_messaging", "relayfacts", "shared_session_reads", "team_activity"]);
   const messaging = data.groups.find((group: any) => group.id === "relay_messaging");
   assert.equal(messaging.status, "available");
-  assert.equal(messaging.tools.length, 15);
+  assert.equal(messaging.tools.length, 17);
   assert.deepEqual(messaging.tools.slice(0, 3), ["list_relay_agents", "get_relay_agent_card", "set_relay_agent_card"]);
   assert.equal(messaging.reason, undefined);
   const connectRooms = data.groups.find((group: any) => group.id === "connect");
@@ -638,6 +640,35 @@ test("session reads go to RelayHistory for the bound workspace only", async (t) 
   const foreign = await client.callTool({ name: "search_shared_sessions", arguments: { query: "deploy", workspace_id: env.otherWorkspaceId } });
   assert.equal(foreign.isError, true);
   assert(!env.history.paths.some((path) => path.includes(env.otherWorkspaceId)));
+});
+
+test("transcript searches default to 90 days on first and cursor pages and preserve explicit windows", async (t) => {
+  const env = await setup(t);
+  const client = await connect(t, `${env.origin}${CLOUD_MCP_PATH}`, { authorization: `Bearer ${env.accessToken}` });
+  const duration = 90 * 86_400_000;
+  for (const args of [{ query: "deploy" }, { query: "deploy", cursor: "next-page" }]) {
+    const before = Date.now();
+    structured(await client.callTool({ name: "search_shared_sessions", arguments: args }));
+    const after = Date.now();
+    const path = env.history.paths.filter(path => path.startsWith("/v1/events?")).at(-1)!;
+    const params = new URL(path, "http://fixture").searchParams;
+    const since = Date.parse(params.get("since")!);
+    assert(since >= before - duration && since <= after - duration);
+    assert.equal(params.get("cursor"), "cursor" in args ? args.cursor : null);
+  }
+  for (const args of [
+    { query: "deploy", until: "2025-04-01T00:00:00.000Z" },
+    { query: "deploy", since: "2024-01-01T00:00:00.000Z", until: "2025-04-01T00:00:00.000Z" },
+  ]) {
+    structured(await client.callTool({ name: "search_shared_sessions", arguments: args }));
+    const path = env.history.paths.filter(path => path.startsWith("/v1/events?")).at(-1)!;
+    const params = new URL(path, "http://fixture").searchParams;
+    assert.equal(params.get("since"), args.since ?? new Date(Date.parse(args.until) - duration).toISOString());
+    assert.equal(params.get("until"), args.until);
+  }
+  structured(await client.callTool({ name: "search_shared_sessions", arguments: { agent: "Builder" } }));
+  const listing = env.history.paths.filter(path => path.startsWith("/v1/sessions?")).at(-1)!;
+  assert.equal(new URL(listing, "http://fixture").searchParams.get("since"), null);
 });
 
 test("a failed transcript search is text, so clients do not check it against the success schema", async (t) => {

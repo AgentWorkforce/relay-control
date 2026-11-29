@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { createMcpOAuthConsentHandlers, McpOAuthContinuationError, mcpOAuthSetupHandoff,
+import { createMcpOAuthConsentHandlers, McpOAuthContinuationError,
   type McpConsentSession } from "../src/mcp/oauth/consent.js";
 import { createMcpOAuthProtocol, pkceS256 } from "../src/mcp/oauth/protocol.js";
 
@@ -16,7 +16,7 @@ const params = { client_id: client.clientId, response_type: "code", redirect_uri
 const body = { params, decision: "approve", workspace_id: principal.workspaceId, agent_name: "fake-agent" };
 
 function harness(options: { session?: McpConsentSession | null; access?: boolean; grok?: boolean; connected?: boolean;
-  continuationError?: boolean; nameTakenError?: boolean; setup?: boolean;
+  continuationError?: boolean; nameTakenError?: boolean;
   availability?: "available" | "yours" | "taken" | "unknown" | Error } = {}) {
   const calls: Array<{ operation: string; input?: unknown }> = [];
   const protocol = createMcpOAuthProtocol({ publicOrigin: ORIGIN, enabledResources: [SHARED, EVENTS] });
@@ -41,7 +41,6 @@ function harness(options: { session?: McpConsentSession | null; access?: boolean
       async listConnectedAgentNames(owner) { calls.push({ operation: "connected", input: owner });
         return options.connected ? [{ workspaceId: principal.workspaceId, agentName: "fake-agent" }] : []; },
     },
-    grokSetupEnabled: options.setup,
     now: () => Date.parse("2026-01-01T00:00:00Z"),
   });
   return { handlers, calls };
@@ -142,17 +141,13 @@ test("Grok hint correlation never supplies identity and consumes only the matchi
   const cookie = `relay_grok_name_hint=${encodeURIComponent(JSON.stringify({ id, agentName: "fake-hint", expiresAt: Date.parse("2026-01-01T00:05:00Z") }))}`;
   for (const matches of [true, false]) {
     const { handlers, calls } = harness({ grok: true });
-    const response = await handlers.authorize(request(grokBody({ name_handoff_id: matches ? id : "another-tab" }), { cookie }));
+    const response = await handlers.authorize(request(grokBody({ confirm_name_change: true, name_handoff_id: matches ? id : "another-tab" }), { cookie }));
     assert.equal(Boolean(response.headers.get("set-cookie")), matches);
     const payload = await response.json();
     assert.equal(Object.hasOwn(payload, "setup_url"), false);
     assert.equal((calls.find(call => call.operation === "code")!.input as { owner: { agentName: string } }).owner.agentName, "fake-agent");
   }
-  const setup = harness({ grok: true, setup: true });
-  const response = await setup.handlers.authorize(request(grokBody()));
-  const url = new URL((await response.json()).setup_url, ORIGIN);
-  assert.equal(url.searchParams.get("handoff"), mcpOAuthSetupHandoff("mcpac_fake-code"));
-  assert.equal(url.searchParams.get("workspace"), principal.workspaceId);
+
 });
 
 test("agent-name advisory stays session/workspace/live-member scoped", async () => {
@@ -202,4 +197,15 @@ test("an unknown name check fails closed and an explicit continuation skips it",
   const continued = harness({ availability: "yours" });
   assert.equal((await continued.handlers.authorize(request({ ...body, continue_grant_id: "fake-existing-grant" }))).status, 200);
   assert.equal(continued.calls.some(call => call.operation === "name"), false);
+});
+
+test("a Grok name hint cannot be changed silently", async () => {
+  const { handlers, calls } = harness({grok:true});
+  const hinted = grokBody();
+  const params = {...hinted.params, agent_name:"original-bot"};
+  const declined = await handlers.authorize(request({...hinted, params}));
+  assert.equal(declined.status,400);
+  assert.ok(!calls.some(call=>call.operation==="code"));
+  const approved = await handlers.authorize(request({...hinted, params, confirm_name_change:true}));
+  assert.equal(approved.status,200);
 });

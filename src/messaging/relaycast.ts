@@ -22,6 +22,12 @@ export class RelaycastCallError extends Error {
 
 export type RegisteredAgent = { id: string; name: string; token: string };
 
+/** The device a person agent's device token is stamped with. */
+export type DeviceTokenDevice = { id: string; name: string; kind: "desktop" | "cli" | "web" };
+
+/** `expiresAt` is the upstream ISO expiry, or null when it reported none. */
+export type IssuedDeviceToken = { token: string; agentId: string; device: DeviceTokenDevice; expiresAt: string | null };
+
 export type HostedDelivery = {
   delivery_id: string;
   message_id: string;
@@ -113,7 +119,12 @@ export type RelaySpawnTarget = {
   stale: boolean;
   /** The raw node record, for the allowlisted placement reader. */
   raw: Record<string, unknown>;
+  approvalProfilesSupported?: boolean;
 };
+
+export const RELAY_APPROVAL_PROFILE_CAPABILITY = "relay:spawn-approval-profile:v1";
+export const RELAY_APPROVAL_PROFILES = ["interactive", "requester", "full_access"] as const;
+export type RelayApprovalProfile = typeof RELAY_APPROVAL_PROFILES[number];
 
 /** A native spawn or release action invocation. */
 export type RelaySpawnInvocation = {
@@ -224,6 +235,8 @@ function spawnTargetFrom(value: unknown): RelaySpawnTarget[] {
     maxAgents: node.max_agents as number,
     stale: node.live !== true || node.active_agents_stale === true || !reservedValid,
     raw: node,
+    ...(node.capabilities.some(item => (typeof item === "string" ? item : text(record(item)?.name)) === RELAY_APPROVAL_PROFILE_CAPABILITY)
+      ? { approvalProfilesSupported: true } : {}),
   }];
 }
 
@@ -391,8 +404,8 @@ export function createRelaycastClient(input: {
       return { id, name: registeredName, token };
     },
 
-    async getAgent(workspaceKey: string, name: string): Promise<RemoteAgent | null> {
-      const data = await call("GET", `/v1/agents/${encodeURIComponent(name)}`, workspaceKey, undefined, undefined, true);
+    async getAgent(workspaceKey: string, name: string, signal?: AbortSignal): Promise<RemoteAgent | null> {
+      const data = await call("GET", `/v1/agents/${encodeURIComponent(name)}`, workspaceKey, undefined, undefined, true, signal);
       return data === null ? null : agentFrom(data);
     },
 
@@ -420,6 +433,60 @@ export function createRelaycastClient(input: {
       await call("DELETE", `/v1/agents/${encodeURIComponent(name)}`, workspaceKey, undefined, undefined, true);
     },
 
+    /**
+     * Mints a device-scoped token for a person agent with the workspace key.
+     * The token acts as the agent, and Relaycast stamps what it sends with
+     * the device. `ttlSeconds` is always sent: an omitted TTL means a token
+     * that never expires. The answer must name the agent and the device id and
+     * kind that were asked for. Relaycast cleans the device name, so the
+     * returned device carries the name from the answer when it has one.
+     */
+    async issueDeviceToken(
+      workspaceKey: string,
+      name: string,
+      input: { expectedAgentId: string; device: DeviceTokenDevice; ttlSeconds: number },
+      signal?: AbortSignal,
+    ): Promise<IssuedDeviceToken> {
+      const data = record(await labeled("issue_device_token", () => call(
+        "POST",
+        `/v1/agents/${encodeURIComponent(name)}/device-tokens`,
+        workspaceKey,
+        {
+          agent_id: input.expectedAgentId,
+          device: { id: input.device.id, name: input.device.name, kind: input.device.kind },
+          ttl_seconds: input.ttlSeconds,
+        },
+        undefined,
+        false,
+        signal,
+      )));
+      const token = text(data?.token);
+      const agentId = text(data?.agent_id);
+      const answered = record(data?.device);
+      if (!token || agentId !== input.expectedAgentId
+        || text(answered?.id) !== input.device.id || text(answered?.kind) !== input.device.kind) {
+        throw new RelaycastCallError(502, "", false);
+      }
+      const device: DeviceTokenDevice = { ...input.device, name: text(answered?.name) ?? input.device.name };
+      return { token, agentId, device, expiresAt: text(data?.expires_at) };
+    },
+
+    /**
+     * Revokes one device's token of an agent; a device with no token (404) is
+     * already done. `signal` aborts the request (a caller's deadline).
+     */
+    async revokeDeviceToken(workspaceKey: string, name: string, deviceId: string, signal?: AbortSignal): Promise<void> {
+      await labeled("revoke_device_token", () => call(
+        "DELETE",
+        `/v1/agents/${encodeURIComponent(name)}/device-tokens/${encodeURIComponent(deviceId)}`,
+        workspaceKey,
+        undefined,
+        undefined,
+        true,
+        signal,
+      ));
+    },
+
     async sendDirectMessage(input: {
       token: string;
       to: string;
@@ -431,15 +498,19 @@ export function createRelaycastClient(input: {
       address?: string;
       text: string;
       idempotencyKey: string;
+      /** A delegate's owner_approval, sent beside the text exactly as given; Relaycast validates it. */
+      ownerApproval?: Record<string, unknown>;
     }): Promise<{ conversationId: string; message: DirectMessage }> {
       const data = record(await labeled("send_dm", () => call(
         "POST",
         "/v1/dm",
         input.token,
         // Presence selects the exact-address contract, including invalid/empty addresses.
-        input.address !== undefined
-          ? { address: input.address, text: input.text }
-          : { to: input.to, text: input.text },
+        {
+          ...(input.address !== undefined ? { address: input.address } : { to: input.to }),
+          text: input.text,
+          ...(input.ownerApproval ? { owner_approval: input.ownerApproval } : {}),
+        },
         input.idempotencyKey,
       )));
       const message = record(data?.message);
@@ -597,6 +668,18 @@ export function createRelaycastClient(input: {
       const token = text(data?.token);
       if (!id || registered !== name || !token) throw new RelaycastCallError(502, "", true);
       return { id, name, token };
+    },
+
+    /** A server-operated `agent` identity (not a person), e.g. the Agent Relay Support sender. */
+    async registerSystemAgent(workspaceKey: string, input: { name: string; persona: string; metadata: Record<string, unknown> }): Promise<RegisteredAgent> {
+      const data = record(await labeled("register_system", () => call("POST", "/v1/agents", workspaceKey, {
+        name: input.name, type: "agent", auto_join_general: false, persona: input.persona, metadata: input.metadata,
+      })));
+      const id = text(data?.id);
+      const registered = text(data?.name);
+      const token = text(data?.token);
+      if (!id || registered !== input.name || !token) throw new RelaycastCallError(502, "", true);
+      return { id, name: input.name, token };
     },
 
     /** Re-issues the token of an orphaned hosted participant this owner registered. */
@@ -865,10 +948,13 @@ export function createRelaycastClient(input: {
       await labeled("leave_channel", () => call("POST", `/v1/channels/${encodeURIComponent(name)}/leave`, token, {}));
     },
 
-    async postChannelMessage(input: { token: string; channel: string; text: string; idempotencyKey: string }):
+    async postChannelMessage(input: { token: string; channel: string; text: string; idempotencyKey: string;
+      /** A delegate's owner_approval, sent beside the text exactly as given; Relaycast validates it. */
+      ownerApproval?: Record<string, unknown> }):
       Promise<{ id: string; createdAt: string | null }> {
       const data = record(await labeled("post_channel", () => call(
-        "POST", `/v1/channels/${encodeURIComponent(input.channel)}/messages`, input.token, { text: input.text }, input.idempotencyKey,
+        "POST", `/v1/channels/${encodeURIComponent(input.channel)}/messages`, input.token,
+        { text: input.text, ...(input.ownerApproval ? { owner_approval: input.ownerApproval } : {}) }, input.idempotencyKey,
       )));
       const id = text(data?.id);
       if (!id) throw new RelaycastCallError(200, "", true);
@@ -977,7 +1063,7 @@ export function createRelaycastClient(input: {
      * requester (sent beside `input`, not inside it) is the verified desktop chat behind the
      * launch: Relaycast echoes it next to the caller and the node treats its DMs as native input.
      */
-    async spawnRelayAgent(token: string, input: { name: string; cli: string; task: string; target_node: string; worker_cwd?: string },
+    async spawnRelayAgent(token: string, input: { name: string; cli: string; task: string; target_node: string; worker_cwd?: string; approval_profile?: RelayApprovalProfile },
       idempotencyKey: string, requester?: { agentId: string; name: string }): Promise<RelaySpawnInvocation> {
       const data = await labeled("spawn_agent", () => call("POST", "/v1/actions/spawn/invoke", token,
         { input: { ...input, verify_ready: true },

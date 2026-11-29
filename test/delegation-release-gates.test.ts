@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { generateKeyPairSync, randomBytes, randomUUID, sign, type KeyObject } from "node:crypto";
+import { createHash, generateKeyPairSync, randomBytes, randomUUID, sign, type KeyObject } from "node:crypto";
 import { readFileSync } from "node:fs";
 import test, { type TestContext } from "node:test";
 import { parse as parseYaml } from "yaml";
@@ -99,8 +99,8 @@ async function setup(t: TestContext) {
   assert.equal(grant.status, 201, grant.raw);
 
   /** A delegate's tier D approval for `targets`, attested to the recipient so Control records it. */
-  async function approval(targets: string[]) {
-    const messageId = env.world.sendApprovalAs("assistant", "relay-coder", "ship it", {
+  async function approval(targets: string[], sender = "assistant") {
+    const messageId = env.world.sendApprovalAs(sender, "relay-coder", "ship it", {
       v: 1, owner_id: env.ownerId, actions: targets.map(target => ({ class: "release", target })),
     }).message.id;
     const attested = await request(env.origin, `${base}/messaging/delegation`, {
@@ -784,6 +784,68 @@ test("gate redeem: a gate deleted, an approval revoked or a grant narrowed durin
   env.world.handle = handle;
 });
 
+// Cloud's twin (Devin on cloud train #6652, gates.ts:371): an owner-made grant
+// to a connected assistant stands on its connector. The proof is read before
+// the binding check and re-checked under the deciding locks, so a disconnect
+// committing during the redeem's checks is never skipped.
+test("gate redeem: a connector disconnected during the checks refuses a redeem under an owner-made grant, real or dry run", async (t) => {
+  const env = await setup(t);
+  await env.gate();
+  const sha = (value: string) => createHash("sha256").update(value).digest("hex");
+  // The owner's connected assistant: a live OAuth grant pinned to its id and the owner's hosted participant.
+  const gpt = env.world.addAgent("gpt-assistant", { source: "cloud-hosted-mcp", owner_hash: sha(env.ownerId),
+    cloud_workspace_id: env.workspaceId });
+  const clientId = `client-${randomUUID()}`;
+  const oauthId = randomUUID();
+  const family = randomUUID();
+  await env.database.query("INSERT INTO mcp_oauth_clients (client_id, client_name, redirect_uris) VALUES ($1, 'ChatGPT', $2)",
+    [clientId, ["https://chatgpt.com/connector_platform_oauth_redirect"]]);
+  await env.database.query(
+    `INSERT INTO mcp_oauth_grants (id, client_id, client_name, user_id, organization_id, workspace_id, agent_name, agent_remote_id,
+       scopes, resource, token_family_id) VALUES ($1, $2, 'ChatGPT', $3, $4, $5, 'gpt-assistant', $6, ARRAY['relay:mcp'],
+       'https://control.test/mcp', $7)`, [oauthId, clientId, env.ownerId, env.orgId, env.workspaceId, gpt.id, family]);
+  await env.database.query(
+    `INSERT INTO mcp_oauth_sessions (id, grant_id, token_family_id, user_id, organization_id, workspace_id, scopes,
+       access_token_hash, refresh_token_hash, access_token_expires_at, refresh_token_expires_at, created_at, updated_at)
+     VALUES ($1, $2, $3, $4, $5, $6, ARRAY['relay:mcp'], $7, $8, now() + interval '1 hour', now() + interval '30 days', now(), now())`,
+    [randomUUID(), oauthId, family, env.ownerId, env.orgId, env.workspaceId, sha(randomUUID()), sha(randomUUID())]);
+  await env.database.query(
+    `INSERT INTO hosted_relay_participants (id, workspace_id, user_id, relaycast_workspace_id, agent_name, agent_remote_id, token_ciphertext)
+     VALUES ($1, $2, $3, 'rw_primary', 'gpt-assistant', $4, $5)`,
+    [randomUUID(), env.workspaceId, env.ownerId, gpt.id, encryptSecret(gpt.token, KEYRING.active)]);
+  const owned = await env.browser("/delegates", "POST", {
+    delegate_agent_id: gpt.id, scopes: [{ class: "release", targets: [`${REPO}:*:*:*:*`] }] });
+  assert.equal(owned.status, 201, owned.raw);
+
+  const handle = env.world.handle;
+  let during: (() => Promise<void>) | null = null;
+  env.world.handle = (async (...args: Parameters<typeof handle>) => {
+    if (during && args[0] === "GET" && args[1] === "/v1/agents/gpt-assistant") {
+      const run = during;
+      during = null;
+      await run();
+    }
+    return handle(...args);
+  }) as typeof handle;
+  const disconnect = async () => { await env.database.query("UPDATE mcp_oauth_grants SET revoked_at = now() WHERE id = $1", [oauthId]); };
+  const reconnect = () => env.database.query("UPDATE mcp_oauth_grants SET revoked_at = NULL WHERE id = $1", [oauthId]);
+  const token = (runId: string) => mint(env.github, env.workflowClaims({ run_id: runId }));
+
+  // A dry run: the owner disconnects the connector while the delegate's binding is re-checked.
+  const first = await env.approval([STABLE], "gpt-assistant");
+  during = disconnect;
+  const dry = await env.redeem(token("11"), first, STABLE, { dry_run: true });
+  assert.equal(dry.body.ok, false, dry.raw);
+  // A real redeem, the same way (a fresh grant: the dry run wrote nothing durable, the real one revokes).
+  await reconnect();
+  during = disconnect;
+  const real = await env.redeem(token("12"), first);
+  assert.equal(real.body.ok, false, real.raw);
+  assert.ok(["revoked", "not_delegate"].includes(real.body.reason), real.raw);
+  assert.equal((await env.database.query("SELECT 1 FROM delegation_action_consumptions")).rows.length, 0);
+  env.world.handle = handle;
+});
+
 test("gates: allowed events, one live gate per workflow identity, pinned repository ids, case-insensitive repo", async (t) => {
   const env = await setup(t);
   const body = { repo: REPO, workflow_ref: WORKFLOW, ref: "refs/heads/main", event: "workflow_dispatch", target_prefix: `${REPO}:` };
@@ -1383,4 +1445,89 @@ test("gates: one redeem evaluates at most 10 candidate gates, oldest first", asy
   await env.database.query("UPDATE delegation_gates SET deleted_at = now() WHERE id = $1", [first!.id]);
   assert.deepEqual((await env.redeem(claims(), approvalId, STABLE, { dry_run: true })).body,
     { ok: true, consumed: false, dry_run: true });
+});
+
+test("gate redeem under the owner's trust rule: the rule is locked with the grant; a dry run writes nothing (C1)", async (t) => {
+  const env = await setup(t);
+  // The owner's own grant gives way: the assistant is covered by the rule through a system grant.
+  const [own] = (await env.database.query<{ id: string }>("SELECT id FROM delegation_grants WHERE status = 'active'")).rows;
+  assert.equal((await env.browser(`/delegates/${own!.id}`, "DELETE")).status, 200);
+  assert.equal((await env.browser("/delegates/trust-rule", "PUT", {})).status, 201);
+  const approvalId = await env.approval([STABLE]);
+  const system = (await env.database.query<{ id: string; trust_rule_id: string | null }>(
+    "SELECT id, trust_rule_id FROM delegation_grants WHERE status = 'active'")).rows[0]!;
+  assert.ok(system.trust_rule_id);
+  await env.gate();
+  const token = () => mint(env.github, env.workflowClaims());
+  const dry = await env.redeem(token(), approvalId, STABLE, { dry_run: true });
+  assert.deepEqual(dry.body, { ok: true, consumed: false, dry_run: true }, dry.raw);
+
+  // The chain breaks (a second binding for the assistant's id): a dry run is refused but revokes nothing.
+  const assistant = env.world.agents.get("assistant")!;
+  const shadow = randomUUID();
+  await env.database.query(
+    `INSERT INTO desktop_relay_identities (id, workspace_id, organization_id, user_id, relaycast_workspace_id, source_id, agent_name,
+       agent_remote_id, address, token_ciphertext) VALUES ($1, $2, $3, $4, 'rw_primary', $5, 'shadow', $6, 'shadow@x', $7)`,
+    [shadow, env.workspaceId, env.orgId, env.ownerId, randomUUID(), assistant.id, encryptSecret(assistant.token, KEYRING.active)]);
+  const refused = await env.redeem(token(), approvalId, STABLE, { dry_run: true });
+  assert.deepEqual(refused.body, { ok: false, reason: "revoked", dry_run: true }, refused.raw);
+  const still = (await env.database.query<{ status: string }>("SELECT status FROM delegation_grants WHERE id = $1", [system.id])).rows[0]!;
+  assert.equal(still.status, "active");
+  // A real redeem revokes the system grant durably.
+  assert.equal((await env.redeem(token(), approvalId)).body.reason, "revoked");
+  const gone = (await env.database.query<{ status: string; revoked_reason: string }>(
+    "SELECT status, revoked_reason FROM delegation_grants WHERE id = $1", [system.id])).rows[0]!;
+  assert.deepEqual([gone.status, gone.revoked_reason], ["revoked", "binding_changed"]);
+});
+
+test("gate redeem under the owner's trust rule: a rule revoked after a dry run refuses the redeem; nothing is consumed", async (t) => {
+  const env = await setup(t);
+  const [own] = (await env.database.query<{ id: string }>("SELECT id FROM delegation_grants WHERE status = 'active'")).rows;
+  assert.equal((await env.browser(`/delegates/${own!.id}`, "DELETE")).status, 200);
+  assert.equal((await env.browser("/delegates/trust-rule", "PUT", {})).status, 201);
+  const approvalId = await env.approval([STABLE]);
+  await env.gate();
+  const token = () => mint(env.github, env.workflowClaims());
+  assert.equal((await env.redeem(token(), approvalId, STABLE, { dry_run: true })).body.ok, true);
+  // A rule revoked after the dry run: the fresh re-read refuses it, and the locked decision would too.
+  await env.database.query("UPDATE delegation_trust_rules SET revoked_at = now()");
+  assert.deepEqual((await env.redeem(token(), approvalId)).body, { ok: false, reason: "revoked" });
+  assert.equal((await env.database.query("SELECT 1 FROM delegation_action_consumptions")).rows.length, 0);
+});
+
+test("gate redeem: a granted approver's release is refused before consumption, real or dry run (cloud#6730)", async (t) => {
+  const env = await setup(t);
+  await env.gate();
+  // An approver bound at a pinned desktop address. relay-control's route never grants one (it cannot read
+  // CODEOWNERS), so the row is converted in place, as a pre-existing approver row would be.
+  const agent = env.world.addAgent("release-approver");
+  const address = `release-approver@cloud-${agent.id}`;
+  await env.database.query(
+    `INSERT INTO desktop_relay_identities
+       (id, workspace_id, organization_id, user_id, relaycast_workspace_id, source_id, agent_name,
+        agent_remote_id, address, token_ciphertext)
+     VALUES ($1, $2, $3, $4, 'rw_primary', $5, 'release-approver', $6, $7, $8)`,
+    [randomUUID(), env.workspaceId, env.orgId, env.ownerId, randomUUID(), agent.id, address,
+      encryptSecret(agent.token, KEYRING.active)],
+  );
+  const made = await env.browser("/delegates", "POST", {
+    delegate_agent_id: agent.id, scopes: [{ class: "release", targets: [`${REPO}:*:*:*:*`] }],
+  });
+  assert.equal(made.status, 201, made.raw);
+  const approvalId = await env.approval([STABLE], "release-approver");
+  await env.database.query("UPDATE delegation_grants SET kind = 'approver', delegate_address = $2, approver_github_logins = $3 WHERE id = $1",
+    [made.body.grant_id, address, ["release-bot"]]);
+  const token = (runId: string) => mint(env.github, env.workflowClaims({ run_id: runId }));
+  // The release's commit attribution needs GitHub reads relay-control does not make: it fails closed.
+  assert.deepEqual((await env.redeem(token("60"), approvalId, STABLE, { dry_run: true })).body,
+    { ok: false, reason: "condition_unavailable", dry_run: true });
+  assert.deepEqual((await env.redeem(token("61"), approvalId)).body, { ok: false, reason: "condition_unavailable" });
+  // A moved address is refused first, as identity_mismatch.
+  await env.database.query("UPDATE desktop_relay_identities SET address = $1 WHERE agent_remote_id = $2",
+    ["release-approver@cloud-elsewhere", agent.id]);
+  assert.deepEqual((await env.redeem(token("62"), approvalId)).body, { ok: false, reason: "identity_mismatch" });
+  // Nothing was consumed, so no gate receipt ever answers for an approver without its evidence.
+  assert.equal((await env.database.query("SELECT 1 FROM delegation_gate_redemptions WHERE approval_id = $1", [approvalId])).rows.length, 0);
+  assert.deepEqual(await env.events("gate.redeemed"), []);
+  assert.deepEqual(await env.events("gate.checked"), []);
 });

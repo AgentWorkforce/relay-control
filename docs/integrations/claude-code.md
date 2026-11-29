@@ -109,6 +109,60 @@ family), `error` or `verify_failed` (with a
 fixed `reason`), never the proof, the tool-use id or key material. An
 in-argument proof still works and is checked first.
 
+## Async handoff
+
+Claude Code allows the PreToolUse hook only a few seconds, so a hook that
+waits for the deposit above can time out and deny the call. Identity sync
+therefore also advertises `capabilities.claude_attestation_async_handoff: 1`.
+A Desktop that sees both handoff flags may return from the hook at once and
+deposit the proof in the background. The same route takes two more bodies;
+the body is exactly one of the three shapes, and mixed or extra members are
+400 `invalid_attestation`:
+
+- `{"async_handoff": true}`, the declare: "this Desktop sign-in deposits
+  proofs in the background, and a marker for every call it will not sign."
+  It upserts a sentinel row in `mcp_attestation_handoffs` with tool use
+  `async-handoff:<token family>` (the `:` means no Claude tool-use id can
+  equal it, so no call takes it), proof `""`, the caller's token family and
+  an expiry two hours out. Desktop sends it again at each identity sync. 204.
+- `{"unattested": "<tool_use_id>"}`, the marker: "no proof is coming for
+  this call; don't wait." The id must match `^[A-Za-z0-9_-]{1,200}$` (400
+  `invalid_attestation`). It is stored with proof `""` for 180 s. It never
+  replaces a stored row (a real proof stays and still verifies), and nothing
+  is stored for a tool use a call already spent. Always 204. A marker is
+  unsigned, so it never keeps out a proof: a proof deposited later that
+  verifies replaces a stored marker, whichever sign-in of the same person
+  left it (in one statement, and only while the row is still a marker).
+
+Both need a session with a token family, or the answer is 400 `unbound`. No
+migration is involved: `""` satisfies the table's constraints, and the sweep
+of expired rows removes sentinels and markers too. A marker or sentinel is
+never echoed or logged. The handoff log line adds the outcomes `declared`,
+`unattested` (reason `exists` or `spent` when nothing was stored) and
+`unbound`.
+
+At the call, a taken `""` is a marker: no verified chat, never verified or
+spent, logged as take outcome `unattested`. On a miss, the call waits only
+when both hold: its tool acts as the chat, that is, it is not one of
+Desktop's identity-free tools (`list_relay_agents`, `get_relay_agent_card`,
+`open_shared_sessions`, `search_shared_sessions`, `get_shared_session`,
+`get_shared_session_context`, `list_session_timings`,
+`list_session_summaries`, `get_session_summary`, `list_team_activity`,
+`show_ui`, `show_ui_guide`, kept in `CLAUDE_IDENTITY_FREE_TOOLS` to mirror
+relay-app's `IDENTITY_FREE_TOOLS`), which Desktop never signs or marks; and
+the call's token family has an unexpired sentinel, which is read and never
+taken. It then takes again after 100, 150, 250, 400, 500, 500… ms, for up to
+10 s in all since the first miss; the sentinel read and every take are
+bounded by the time left, so a stalled store read is abandoned at the
+deadline. A proof or a marker ends the wait as above. A call that waited
+re-checks its credential before it acts: a credential revoked, or a session
+that no longer resolves to the same person, token family and workspace,
+during the wait is refused with JSON-RPC `-32001 Unauthorized` (HTTP 401),
+and nothing is dispatched. Still nothing is no verified chat, logged as `miss_after_wait`, so
+actor tools fail closed as before. A store failure at any point is logged as
+`error` and the call proceeds with no verified chat, never a 500. A Desktop
+that never declares never makes a call wait.
+
 What a pending handoff proves: it is bound to the Desktop sign-in that
 deposited it. The row keeps the depositing session's token family, which
 survives access-token refresh and which a desktop provider credential shares

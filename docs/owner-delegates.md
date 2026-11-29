@@ -101,8 +101,8 @@ on in production, check each of these (decided 2026-11-23):
 ## Who may call what
 
 **Human-only routes** (`/delegates`, `/delegates/{grant_id}`, `revoke-all`,
-`claims`, `approvals`, `audit`, `policy`, `target-owners`) take one of two
-credentials:
+`claims`, `approvals`, `approval-requests/{request_id}`, `audit`, `policy`,
+`target-owners`) take one of two credentials:
 
 - the browser account session (the `/cloud` cookie with scope `account`).
   Cookie writes need JSON from an allowed Origin, as on every cookie route.
@@ -198,6 +198,82 @@ name `owner/repo` or `owner/*`. A `config_change` setting is undelegable when
 its name, trimmed, lowercased and with `-` and `.` read as `_`, is
 `delegated_approvals_from` or `spawn_delegate_approvals` (or starts with one of
 them and `_`), or mentions delegation at all.
+
+
+### Granted approvers
+
+The self-hosted twin of Cloud's approver registry (cloud#6709). An approver
+is an owner-made grant with `kind: "approver"`, created through `POST
+/delegates` like any grant (human-only, for the owner's own bound agent):
+
+- `delegate_address` pins it to the exact `name@host` the agent is bound at
+  now, alongside its immutable agent id; any other address is `403
+  identity_mismatch`. A claimed agent has no address, so it cannot be an
+  approver.
+- `github_logins` (at least one, lowercased; an app login may end in
+  `[bot]`) are the logins it acts as on GitHub.
+- **Who may grant one (cloud#6730).** An approver is granted per
+  repository: every scope target must name an exact `owner/repo`
+  (`owner/repo`, `owner/repo#…`, `owner/repo:…`), else `400
+  approver_target_not_repo`, and the granter must be a code owner of all
+  of each repository. Cloud reads CODEOWNERS fresh on every governing
+  branch: the default branch and the repository's configured merge targets
+  (Cloud's `CONFIGURED_MERGE_TARGETS`; PR bases and branch protection are
+  deliberately not discovered). relay-control reads no CODEOWNERS, so it
+  cannot confirm this and refuses every approver with `403 not_code_owner`,
+  after the address pin and the repository check. That is a definite
+  refusal, not an outage: approver grants are unavailable on this install
+  until it can read GitHub. A name that is not exactly `owner/repo` (an
+  owner with `_` or `.`, a `.` or `..` repository name) is never on the
+  approver repository list, so it is `400 approver_repo_not_allowed` before
+  the code-owner check (see the write-time limits below).
+- Every refused approver grant is logged as `delegation.refused` with op
+  `approver_grant` and only ids and a reason: `identity_unpinnable` (a
+  claimed agent, no address), `identity_mismatch`,
+  `approver_target_not_repo`, `unconfigured` (with `repo` and
+  `merge_targets: "unconfigured"`) or `codeowners_unreadable` (with
+  `repo`; relay-control's stand-in for Cloud's `not_owner`,
+  `no_codeowners` and `no_access`). The rest of this section describes how
+  a stored approver row behaves.
+- At attest, at redeem and at a release-gate redeem, the binding is re-read
+  and Relaycast's live agent must still carry the pinned id and address;
+  otherwise `identity_mismatch`.
+- It attests only with own_owner standing (its granter's own OK to the
+  granter's own agents), until the rules text and a desktop line name
+  approvers. Its signed claims, the attestation and redeem audit rows and
+  the redeem response carry `approver: {grant_id, agent_id, address,
+  granted_by, granted_by_standing}`, as does a release gate's
+  `gate.redeemed` row. `granted_by_standing` is whether the granter is a
+  code owner of the action's target; Cloud judges it fresh at redeem, and
+  relay-control, reading no CODEOWNERS, always reports `none`.
+- Hard-limit classes (deploy, secret_change, destructive) are covered only
+  when the grant lists them; high-risk actions stay single use per action.
+- **What an approver can redeem here.** Cloud reads GitHub at redeem: on a
+  PR, and on a release against its previous release, it refuses commits it
+  cannot attribute to someone other than the approver (`self_approval`,
+  `unattributed_commit`) and changes to protected paths (`protected_path`;
+  the list lives in Cloud's `lib/delegation/attest.ts`, `APPROVER_PROTECTED_PATHS`,
+  and covers CODEOWNERS, the approval rules, `.github/`, `.claude/`,
+  migrations, merge-train and delegation code). relay-control reads no
+  GitHub state for delegation, so none of those can be checked: an
+  approver's merge, pr_ops and release redeems answer
+  `condition_unavailable`. Every other class is `unattributable_target`, as
+  in Cloud: an approver is only ever redeemed for a release or land. That
+  includes deploy, secret_change and destructive (their targets name no
+  repository and commit) and spend, external_comms, config_change and
+  prompt_approval, which an approver redeemed here before (#owner-decisions
+  252264737111511040, 252273679358218240). So no approver redeem succeeds on
+  relay-control. These rules also apply at a release-gate redeem.
+- **Write-time limits, as Cloud (cloud#6789).** Before the code-owner check,
+  `POST /delegates` with `kind: "approver"` refuses any scope class but
+  `release` (`400 approver_class_not_release`; a land is a release target)
+  and any repository other than `AgentWorkforce/cloud` and
+  `AgentWorkforce/relay-app` (`400 approver_repo_not_allowed`), both logged
+  as `delegation.refused`. Anything left still gets the `403
+  not_code_owner` above.
+- Migration `0101_delegation_approver_grants.sql` adds `kind` (default
+  `delegate`), `delegate_address` and `approver_github_logins` (default
+  `{}`): nullable, defaulted, no CHECK. A null kind reads as a delegate.
 
 ## Attestation
 
@@ -315,7 +391,8 @@ bound in the target, and it must name the recipient itself. It takes no
 conditions; the node applies it directly, without a redeem. Only
 the machine owner's delegates count. `prompt-delegates` lists the machine
 owner's delegates whose live grants cover the session (excluding the session
-itself). It returns an empty list when delegation is off or the class is not
+itself). A granted approver is listed only while it is bound at its pinned
+address: one that moved would be refused `identity_mismatch`. It returns an empty list when delegation is off or the class is not
 allowed by policy. A session that is not the caller's, or a failed token
 proof, is `403 forbidden`.
 
@@ -424,6 +501,77 @@ approval run one at a time: insert the consumption, stamp `consumed_at`,
 write the event, commit. Attestation keeps `FOR SHARE`. A gate dry run takes
 no lock at all: it answers from plain reads, the last of them just before it
 answers, so a change committing after that is not reflected.
+
+### Approval requests (one-tap tier O)
+
+The self-hosted twin of Cloud's one-tap flow (cloud#6704). A delegate asks
+its own owner to approve exact actions, and only the owner's decision in a
+human session mints the tier O approval, exactly as `POST
+delegates/approvals` would. The requester never mints anything.
+
+1. The delegate calls the MCP tool `request_owner_approval {actions, note?,
+   single_use?, expires_in_minutes?}` and gets `{request_id, approve_url,
+   status: "pending", expires_at, ...}`. Nothing is approved yet.
+   On an install without `SELFHOST_APPROVALS_PAGE`, the tool refuses with
+   `approvals_unavailable` and nothing is requested: relay-web has no
+   approvals page yet (relay-web#182), so the owner could not decide it. The
+   owner gives an `owner_approval` directly instead.
+2. It gives its owner the `approve_url`
+   (`<origin>/dashboard/approvals/<request_id>?workspace=<workspace_id>`).
+3. The owner approves or denies with `POST
+   /delegates/approval-requests/{request_id} {decision: "approve" | "deny"}`
+   (`GET` reads it), from the browser session or a verified Desktop bearer.
+4. On approve, Control mints a tier O approval for exactly the requested
+   actions (default 1-hour window from the approval, `single_use` as
+   requested) and stores its `approval_id` on the request.
+5. The delegate polls `get_owner_approval_request {request_id}`. Once it is
+   approved, the delegate sends the actions with `owner_approval.approval_ref`
+   set to the `approval_id`, and attest and redeem decide as for any tier O
+   approval: that still needs a live grant and the owner's standing, and
+   redeem still runs right before acting.
+
+Rules:
+
+- A request is made as the caller's own Relay identity (the one
+  `set_relay_agent_card` writes: the managed or linked Desktop identity, or
+  the session's hosted participant) to the caller's own user. Cross-user
+  requests are not supported, so no member can push approval prompts at
+  someone else. `as` selects the caller's own participant (for example a
+  joined Cursor cloud agent run), as on `set_relay_agent_card`. A request is
+  read back only by the identity that made it: another of the owner's agents
+  (another OAuth grant's approved agent, say) cannot read its note, actions
+  or approval id. A workspace agent identity token has no person behind it,
+  so it is not offered either tool, as in Cloud (the service also refuses
+  one).
+- Actions are checked before anything is recorded: the mint body's action
+  schema (concrete targets, conditions that fit), one per class and target,
+  at most 20; then `delegation_enabled`, the policy's `allowed_classes` and
+  the undelegable delegation settings. Errors name the field
+  (`invalid_request: actions[0]: …`).
+- A request expires on its own: 60 minutes by default, 1440 at most. A
+  pending request past `expires_at` is marked expired once, when it is next
+  read or decided, and answers `409 expired`.
+- Only the request's owner sees or decides it; anyone else gets 404.
+  Approving re-checks the policy inside the deciding transaction, on the
+  policy row locked `FOR SHARE`, so turning delegation off or narrowing the
+  classes either commits first and refuses the mint (`403`), or waits.
+  Denying always works. The request row is locked `FOR UPDATE` and the
+  owner's membership `FOR SHARE`, so two taps decide it once (the second gets
+  `409 decided`) and a removed owner mints nothing (`403 forbidden`). A
+  request expired by the read just before still answers `409 expired`.
+- Status is polled, not pushed: a Relay notification would need Control to
+  post as some Relay identity.
+- The approve link uses the request's site origin and `/dashboard/...`, the
+  same form as session citations. On an install whose dashboard has its own
+  host, Control redirects a browser GET of that path, but today only to the
+  dashboard root (`src/dashboard-links.ts` maps sessions, settings and
+  downloads, not approvals). The approve page and that mapping belong to the
+  dashboard (relay-webapp) work. Its card should show the note as "Reason from
+  @<requester> (not verified)", and warn when an action is deploy,
+  secret_change or destructive, as Cloud's does. Until that page ships, the
+  owner decides through the route above.
+- The MCP tool calls carry no History record here: relay-control does not
+  record hosted MCP tool calls into shared History.
 
 ### Revoking or withdrawing one approval
 
@@ -679,6 +827,237 @@ the event data, as in Cloud. An exception is logged as
 Migration `0089_delegation_release_gates.sql` adds `delegation_gates` and
 `delegation_gate_redemptions`.
 
+## Trust rule
+
+The owner's set-once trust rule, the self-hosted twin of Cloud's
+(cloud#6635). One live rule per owner per workspace
+(`delegation_trust_rules`) trusts every agent the owner connected, and every
+agent those launch through Control, for every class the workspace policy
+allows, with no expiry and no Tier O by default, until revoked.
+
+Routes (people only, as the other human routes; an org owner or admin may
+read or revoke another owner's rule with `?owner=<user id>`):
+
+| Route | Behavior |
+| --- | --- |
+| `GET /delegates/trust-rule` | `{rule \| null, covered, shadowed}`: the agents covered now (one system grant each, with `root_kind`, `connector`, `root_agent_id`, `launched_by`, `hops`) and the agents an unexpired owner-made grant shadows. |
+| `PUT /delegates/trust-rule` | Body `{require_tier_o?}`. Idempotent: 201 the first time, 200 after. 403 `not_enabled` while delegation is off. A Tier O change reaches every system grant of the rule in the same transaction. |
+| `DELETE /delegates/trust-rule` | One-click revoke of the rule, its system grants and their unredeemed and gate-spent approvals, in one transaction. Allowed while delegation is off. 404 when no rule is on. |
+
+Coverage is proven by stored ownership records, never by a name:
+
+- **Roots:** a completed, unreleased claim of the owner, or a live MCP OAuth
+  grant of the owner (unrevoked, with a live session) pinned to the agent's
+  immutable id (`mcp_oauth_grants.agent_remote_id`) and joined to the owner's
+  hosted participant for that id. The owner's internal launcher is never a
+  root. A connector root is proven no earlier than its OAuth grant.
+- **Hops:** a `relay_spawns` launch of the owner, in state `ready`, whose
+  launching actor is itself covered. relay-control records no owner-verified
+  ready audit like Cloud's; a launch reaches `ready` only after its
+  invocation's caller and node match the journaled actor and node.
+- Every node has exactly one Control binding; the walk is cycle-safe and at
+  most 8 deep. It is walked again at every attest, redeem, gate redeem and
+  gate dry run (once per attest or redeem call). A chain that no longer
+  proves out revokes the system grant durably (`binding_changed` or
+  `delegate_released`); a gate dry run refuses without revoking. The rule stays.
+
+The rule acts through system grants (`delegation_grants.trust_rule_id`,
+`trust_path`, `created_auth_method = 'system'`): attest creates one when the
+sender has no live owner-made grant and its chain proves out
+(`grant.created`, reason `trust_rule`). An unexpired owner-made grant wins; a
+lapsed one is expired first. Creating an owner-made grant supersedes the
+pair's system grant (`superseded_by_grant`). A person revoking one system
+grant records `owner_excluded`, and the same rule never covers that agent
+again. A system grant cannot be PATCHed (409 `trust_rule_grant`). A
+re-created system grant starts no earlier than the end of the rule's
+earlier coverage of the pair, so a message sent in the gap predates it.
+`revoke-all` revokes the scope's live rules first. With the rule live,
+prompt-delegates proves each root (never their workers) and creates its
+system grant before listing.
+
+Any relation between sender and recipient is allowed under the rule,
+including a bot approving its own requests (`TRUST_RELATION_MODE =
+"allow_all"` in `src/delegation/trust.ts`; `down_tree_only` allows only
+ancestor-to-descendant or outside the tree). A bot with its own owner-made
+grant may approve its own requests too. Trusted agents never register, own
+or edit release gates: those routes take a person's credential and an org
+owner or admin.
+
+A system grant covers only the chain it was created on (its fingerprint: the
+root's claim or OAuth grant id, the agent ids and the launch ids). A chain
+that now proves through other records (a claim released and reclaimed, a
+connector revoked and reconnected, a relaunch) revokes the grant
+(`binding_changed`) with its approvals, and the rule creates a fresh one
+dated no earlier than the end of any earlier grant of the pair (owner-made
+included). A grant that stands on a proof (rule-backed, or owner-made to a
+connected assistant) covers messages only from the proof's records on
+(`predates_grant` otherwise). `GET /delegates/trust-rule` reports each
+covered agent's `chain` as `proven`, `broken` or `unknown`, read without
+writing. Launched workers are never prompt delegates.
+
+Lock order, for every writer and decision: the workspace row (decisions take
+FOR KEY SHARE, so a workspace deletion queues behind them), memberships (the
+caller's and the grant owner's, sorted), policy, rule, grants by id, the
+delegate's chain rows (re-read under share locks, after the grant and before
+the approval), approvals. Revoke-all locks the scope's rules, then every grant
+of the scope by id, owner-made included, before any approval.
+
+`POST /internal/v1/delegation/trust-backfill` (SELFHOST_INTERNAL_TOKEN; 404
+without it) pins existing unpinned MCP OAuth grants to their agent ids where
+stored rows prove it (exactly one hosted participant of the same owner holds
+the consented name, no other binding, no retirement in flight, and a live
+session; grants without one are skipped and counted as `no_live_session`). It is a dry
+run unless `{"apply": true}`, idempotent, pages by grant id (`after`,
+`next_cursor`), creates no rule or grant, and audits each pin as
+`trust_root.backfilled` (actor system, reason backfill).
+
+## Role bindings
+
+The self-hosted twin of Cloud's role bindings (cloud#6665; #owner-decisions
+251526750352171008). A trust rule becomes a **binding**. A binding has:
+- a principal: one agent, a custom group, a connector kind, or every Relay agent;
+- a role: Trusted, Standard, Read-only, a custom role, or `excluded`;
+- an optional repo scope (`owner/repo`, `owner/*`);
+- an optional expiry.
+A binding acts through system grants, exactly like the legacy rule did.
+
+| Preset | Classes | Ask me first | Limits |
+|---|---|---|---|
+| Trusted | merge, pr_ops, external_comms, deploy, release, destructive, secret_change, spend | deploy, release, destructive, secret_change, spend | merge requires `ci_green` and `mergeable` |
+| Standard | pr_ops, merge, deploy, destructive, secret_change | merge, deploy, destructive, secret_change | none |
+| Read-only | pr_ops | none | pr_ops `comment` only |
+
+**Required conditions fail closed here.** relay-control reads no GitHub
+state, so `ci_green` and `mergeable` answer `condition_unavailable` at
+redeem. A Trusted merge therefore cannot be redeemed through relay-control.
+
+**Precedence.** The most specific binding wins, and nothing is unioned:
+1. an explicit grant;
+2. an `agent` binding (`excluded` gives nothing and never falls through);
+3. a custom `group` binding (the strictest of two, and nothing when their
+   classes or repos do not overlap);
+4. the root's `connector_kind` binding, then `relay_agents`.
+
+A launched agent never inherits its spawner's role. It gets Read-only within
+its root binding's repos and expiry, unless its own group or binding says
+otherwise. A legacy rule (no role) keeps its old meaning, every class across
+the whole spawn tree, until the role seed or a PATCH converts it. A legacy
+rule and a Relay agents binding never stand together; each refuses the other
+with 409 `binding_exists`.
+
+**Locks.** Every binding, group or exclusion write takes the owner's binding
+lock exclusively. That is a transaction advisory lock, taken after the
+owner's membership lock. The write then re-resolves the owner's active system
+grants from stored rows:
+- a narrowed grant is revoked as `superseded_by_rule`;
+- an excluded agent's grant is revoked as `owner_excluded`.
+
+A materialization takes the same lock shared. Its order is:
+1. membership;
+2. the binding lock;
+3. the policy;
+4. the owner's bindings (share);
+5. the delegate's creation lock;
+6. the pair's grants;
+7. a claim root's claim.
+
+A new system grant is dated no earlier than:
+- every contributing binding's creation and change;
+- a group member's joining;
+- any earlier grant's end.
+
+**Answer 3.** An acting agent whose own grant or binding asks first for a
+class takes a Tier D approval of that class only from a grant of its own
+owner. This is checked before the deciding transaction and again inside it,
+under the acting owner's binding lock. `approval.redeemed` records `tier` and
+`minter {grant_id, delegate_agent_id, owner_id, binding_id?}`.
+
+**Admins.** An admin acting for another owner (`?owner=`) may only:
+- exclude one agent (POST or PATCH with exactly `{"role": "excluded"}`);
+- revoke one grant;
+- revoke all.
+Deleting a binding or a group, and every group change, is refused with 403.
+Removing one can widen an agent's authority through precedence.
+
+Routes are under `/api/v1/workspaces/{workspaceId}/delegates/`:
+- `roles`
+- `bindings`, `bindings/{id}`
+- `groups`, `groups/{id}`
+- `agents`
+
+The service-token `POST /internal/v1/delegation/role-seed` turns each live
+legacy rule into a Relay agents Trusted binding. It is a dry run unless
+`{"apply": true}`, and it is idempotent. It carries each rule's exclusions
+into `excluded` agent bindings, and it skips an owner who already has a Relay
+agents binding.
+
+### Rolling out role bindings
+
+A build from before role bindings reads any live row of
+`delegation_trust_rules` as the owner's legacy every-class rule. Create no
+binding, and do not apply the role seed, until every instance runs a build
+with role bindings. During a rolling deploy, an older instance could serve a
+delegation request from a binding row as if it were a legacy rule. Until a
+person creates a binding, nothing is written: the migration itself changes
+no data.
+
+### Rolling back role bindings
+
+A build from before role bindings reads every live row of
+`delegation_trust_rules` as a legacy every-class rule, and every system grant
+as covering every class. That includes an exclusion or a Read-only binding.
+Never roll back below the build that added roles while a role binding is live.
+The runbook:
+
+1. **Stop writes first.** Turn delegation off for the affected workspaces
+   (`PUT /delegates/policy {"delegation_enabled": false}`), or hold a
+   read-only window. A binding written after the quiesce survives it, and the
+   old build reads it as a legacy every-class rule.
+2. **Apply the quiesce.** `POST /internal/v1/delegation/role-quiesce` with
+   the service token and `{"apply": true}`, with the operator's go. A dry run
+   (`{}`) first lists every rule an apply would end. Every owner who has a
+   live role binding loses ALL their live rules, the legacy rule included,
+   with their system grants and approvals, in one transaction under the
+   owner's binding lock, with reason `role_bindings_quiesced`. A legacy rule
+   left live under a revoked exclusion, Read-only group or connector binding
+   would be what those agents fall through to: every class. An owner with
+   only a plain legacy rule is untouched.
+3. **Rerun until a dry run lists nothing.** One call handles at most `limit`
+   owners (default 1000), and the report does not say whether more remain.
+4. **Dry-run again right before cutover, and require an empty list.** Any row
+   written in between survives and reads as a legacy every-class rule on the
+   old build.
+5. Roll back. Any owner who had a role binding has no rule at all now; their
+   agents lost the authority their bindings and their legacy rule gave them.
+
+**Exclusions do not survive a rollback.** The old build checks
+`owner_excluded` grant rows only for the rule's own id. An exclusion made
+since roles may have no grant row at all. An owner who turns the legacy rule
+on again after the rollback gets a new rule id, so none of those exclusions
+apply to it. That owner must revoke the excluded agents' grants again (`DELETE
+/delegates/{grant_id}`) once they reappear under the new rule.
+
+### Rolling back granted approvers (0101)
+
+A build from before migration 0101 ignores `kind`, `delegate_address` and
+`approver_github_logins`. It reads every active approver row as an ordinary
+delegate grant, with no address pin and no approver target refusals
+(`condition_unavailable` on PR and release targets, `unattributable_target`).
+Never roll back below the build that added approvers while an approver grant is
+active:
+
+1. **List them.** `SELECT id FROM delegation_grants WHERE kind = 'approver' AND
+   status = 'active'` (read only).
+2. **Revoke each one** (`DELETE /delegates/{grant_id}`, the owner or an admin)
+   or the owner's `revoke-all`, then rerun the list and require it to be empty.
+3. Roll back.
+
+The schema stays as it is: 0101 is additive, and the old build reads its
+columns' defaults as a delegate. On relay-control today the list is always
+empty, because the route refuses every approver grant (it cannot read
+CODEOWNERS; see above), so an approver row exists only if one was written to
+the database directly. Check it anyway before any rollback.
+
 ## Revocation
 
 Revocation happens in these cases:
@@ -702,7 +1081,8 @@ Turning `delegation_enabled` off makes every attestation and redeem
 
 - `grant.created`, `grant.updated`, `grant.revoked`
 - `delegate.claimed`
-- `approval.minted`, `approval.attested`, `approval.refused`
+- `approval.minted` (with `request_id` when it decides an approval request), `approval.attested`, `approval.refused`
+- `approval_request.requested`, `approval_request.approved`, `approval_request.denied`, `approval_request.expired`
 - `approval.redeemed`, `redeem.refused`
 - `policy.updated`, `target_owners.updated`
 - `approval.revoked`, `approval.withdrawn`, `quote.redacted`
@@ -815,6 +1195,26 @@ records it (`relaycast_outcome`, `relaycast_status`):
 
 All of them are workspace-scoped and cascade on workspace delete.
 
+`0098_delegation_trust_rules.sql` (additive) adds `delegation_trust_rules`,
+`delegation_grants.trust_rule_id` and `trust_path`, widens
+`delegation_grants_auth_method` to admit `system` for rule-backed rows only,
+and adds `delegation_grants_expiry_cap`: only a row with `trust_rule_id` may
+expire more than 2160 hours (90 days of 24 hours, counted in hours so a DST
+change never refuses a full-length grant) and 60 s after it was created.
+
+`0099_delegation_role_bindings.sql` (additive) adds the binding columns to
+`delegation_trust_rules` (`principal_kind` default `all_agents`, `principal_ref`,
+`role`, `classes`, `pr_ops_limit`, `required_conditions`, `targets`,
+`expires_at`). It adds `delegation_groups` and `delegation_group_members`. It
+replaces the one-live-rule-per-owner index with one live binding per
+(owner, principal), a superset for legacy rows.
+
+`0100_delegation_approval_requests.sql` (additive) adds
+`delegation_approval_requests` (one-tap tier O requests, above): status is
+CHECK-constrained to `pending`, `approved`, `denied` or `expired`, and
+`decided_at` is null exactly while pending. `approval_id` references the
+minted approval (`ON DELETE SET NULL`).
+
 ## Not on relay-control yet
 
 - **Gate-only installs:** attest, redeem and claims answer `unavailable`, and
@@ -828,4 +1228,4 @@ All of them are workspace-scoped and cascade on workspace delete.
   - per-grant attestation rate limits and anomaly-triggered tier O;
   - admin co-approval;
   - SIEM webhooks;
-  - the delegate-requested tier O one-tap flow (`approvals/request`).
+  - the dashboard's approve page for one-tap approval requests (relay-webapp).

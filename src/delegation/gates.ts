@@ -2,12 +2,21 @@ import { drainBody } from "../drain-body.js";
 import type { SqlExecutor } from "../database.js";
 import { GITHUB_ACTIONS_OIDC_ISSUER, OidcKeysUnavailable, type WorkflowClaims, type WorkflowOidcVerifier } from "./oidc.js";
 import { logAuditWriteFailed, logRefused, logRepositoryMismatch, logUnavailable } from "./observe.js";
+import type { TrustProof } from "./trust.js";
 import { actionIsValid, canonicalAction, releaseTargetSha, type Action, type ActionClass, type Condition, type ReasonCode } from "./scope.js";
 import {
   actionConsumed,
   consumeAction,
+  approverIdentityRefusal,
+  approverTargetRefusal,
+  approverClaim,
+  type ApproverClaim,
   delegateStillBound,
   decideUnderLocks,
+  getTrustRule,
+  chainUnderLock,
+  reliedProof,
+  trustProver,
   freshRefusal,
   legacySpentStamp,
   evaluateConditions,
@@ -321,17 +330,43 @@ export async function redeemThroughGate(deps: DelegationDeps, input: {
     }
 
     // Tier D rests on a live grant and a still-bound delegate; both tiers on a current owner.
+    let ruleId: string | null = null;
+    let chain: ReturnType<typeof chainUnderLock>;
+    let grantOwnerUserId: string | null = null;
+    let reliedChain: TrustProof | null = null;
+    // A granted approver's evidence, recorded on gate.redeemed (Cloud's twin, cloud#6730).
+    let approverEvidence: ApproverClaim | undefined;
     if (approval.tier === "D") {
       const grant = approval.grant_id ? (await deps.database.query<GrantRow>(
         "SELECT * FROM delegation_grants WHERE id = $1 AND workspace_id = $2", [approval.grant_id, workspace.id],
       )).rows[0] : undefined;
       if (!grant || grant.status === "revoked") return await refuse("revoked");
       if (grant.status === "expired" || time(grant.expires_at) <= now.getTime()) return await refuse("expired");
-      const unbound = await delegateStillBound(deps, workspace, grant, true);
+      // The chain an owner-made grant to a connected assistant stands on is
+      // read BEFORE the binding check, and that same proof is what the
+      // deciding transaction re-checks under share locks (chainUnderLock). Read
+      // after it, a connector disconnected in between read as "no chain" and
+      // the lock-time check was skipped (Cloud's twin, Devin on cloud train #6652).
+      reliedChain = await reliedProof(trustProver(deps, workspace, false), grant);
+      // A dry run writes nothing: a delegate found unbound is refused, not revoked.
+      const unbound = await delegateStillBound(deps, workspace, grant, true, { durable: !dryRun });
       if (unbound) return await refuse(unbound);
+      // A granted approver's approval redeems only while it is the exact identity pinned (cloud#6709).
+      const mismatch = await approverIdentityRefusal(deps, workspace, grant);
+      if (mismatch) return await refuse(mismatch);
+      // And only for a release it could attribute, which needs GitHub reads relay-control does not make.
+      const unattributed = approverTargetRefusal(grant, action);
+      if (unattributed) return await refuse(unattributed);
       const outOfScope = scopeRefusal([action], grant, policy, "");
       if (outOfScope) return await refuse(outOfScope);
       if (tierOClasses(policy, grant).has(action.class)) return await refuse("tier_o_required");
+      approverEvidence = approverClaim(grant);
+      // The rule behind the grant, locked with it in the deciding transaction.
+      ruleId = grant.trust_rule_id ?? null;
+      grantOwnerUserId = grant.owner_user_id;
+      // The ownership chain the grant (rule-backed, or owner-made to a connected
+      // assistant) stands on, re-read in the deciding transaction under share locks.
+      chain = chainUnderLock(workspace, grant, reliedChain);
     } else {
       if (!await memberRole(deps.database, workspace.id, approval.owner_user_id)) return await refuse("revoked");
       if (policy.allowed_classes && !policy.allowed_classes.includes(action.class)) return await refuse("out_of_scope");
@@ -374,8 +409,8 @@ export async function redeemThroughGate(deps: DelegationDeps, input: {
 
     // The relay and OIDC calls above take time: the policy, approval, grant,
     // memberships and clock as they are now decide, not the ones read before.
-    const fresh = await currentGateAuthority(deps.database, workspace.id, approval.id, action, standingGate.owner_user_id,
-      deps.now().getTime());
+    const fresh = await currentGateAuthority(deps, workspace, approval.id, action, standingGate.owner_user_id,
+      deps.now().getTime(), !dryRun, reliedChain);
     if (fresh) return await refuse(fresh);
 
     if (dryRun) {
@@ -402,7 +437,7 @@ export async function redeemThroughGate(deps: DelegationDeps, input: {
     const oidc = claims;
     const outcome = await decideUnderLocks<{ refused: ReasonCode } | { consumed: "consumed" | "same_run" }>(deps.database, { workspaceId: workspace.id,
       memberUserIds: approval.tier === "O" ? [servingGate.owner_user_id, approval.owner_user_id] : [servingGate.owner_user_id],
-      grantId: approval.tier === "D" ? approval.grant_id : null, approvalId: approval.id, consuming: true },
+      grantId: approval.tier === "D" ? approval.grant_id : null, approvalId: approval.id, consuming: true, trustRuleId: ruleId, chain, grantOwnerUserId },
       async (state, tx) => {
       const stale = freshRefusal(state, { actions: [action], tier: approval.tier, policy, recipientAgentId: "",
         nowMs: deps.now().getTime(), memberGone: approval.tier === "O" ? "revoked" : "recipient_policy",
@@ -429,7 +464,8 @@ export async function redeemThroughGate(deps: DelegationDeps, input: {
       if (result === "expired") return { refused: "expired" as const };
       // Another run consumed the action first: this run is refused (#278 review).
       if (result === "taken") return { refused: "consumed" as const };
-      await audit("gate.redeemed", null, { same_run: result === "same_run" }, tx);
+      await audit("gate.redeemed", null, { same_run: result === "same_run",
+        ...(approverEvidence ? { approver: approverEvidence } : {}) }, tx);
       return { consumed: result } as const;
     });
     if ("refused" in outcome) return await refuse(outcome.refused);
@@ -509,8 +545,10 @@ export async function consumeForGateRun(tx: SqlExecutor, input: { workspaceId: s
  * its tier O owner and the gate's owner still members, and the class still
  * allowed. Null when all hold.
  */
-async function currentGateAuthority(executor: SqlExecutor, workspaceId: string, approvalId: string, action: Action,
-  gateOwnerId: string, atMs: number): Promise<ReasonCode | null> {
+async function currentGateAuthority(deps: DelegationDeps, workspace: DelegationWorkspace, approvalId: string, action: Action,
+  gateOwnerId: string, atMs: number, durable: boolean, reliedChain: TrustProof | null = null): Promise<ReasonCode | null> {
+  const executor = deps.database;
+  const workspaceId = workspace.id;
   const policy = await loadPolicy(executor, workspaceId);
   if (!policy.delegation_enabled) return "not_enabled";
   const approval = (await executor.query<ApprovalRow>(
@@ -527,6 +565,20 @@ async function currentGateAuthority(executor: SqlExecutor, workspaceId: string, 
     const outOfScope = scopeRefusal([action], grant, policy, "");
     if (outOfScope) return outOfScope;
     if (tierOClasses(policy, grant).has(action.class)) return "tier_o_required";
+    // A rule-backed grant stands only while its rule is live and the delegate's
+    // ownership chain still proves out, read now (never from a cached walk): a
+    // dry run (which takes no lock) answers revoked the moment a hop drops,
+    // and writes nothing.
+    // So does an owner-made grant that stood on a connector root (reliedChain):
+    // its connector is re-proved now, so a dry run refuses once it is disconnected.
+    if (grant.trust_rule_id || reliedChain) {
+      if (grant.trust_rule_id) {
+        const rule = await getTrustRule(executor, workspaceId, grant.trust_rule_id);
+        if (!rule || rule.revoked_at) return "revoked";
+      }
+      const unbound = await delegateStillBound(deps, workspace, grant, true, { durable });
+      if (unbound) return unbound;
+    }
   } else {
     if (!await memberRole(executor, workspaceId, approval.owner_user_id)) return "revoked";
     if (policy.allowed_classes && !policy.allowed_classes.includes(action.class)) return "out_of_scope";
