@@ -51,13 +51,13 @@ Control review 252647197311369216 confirms that the exact-upload mapping and dep
 
 ## What the visible count measures
 
-Proposed first-canary label: **confirmed refused uploads**. One upload may contain several calls. A count of lost calls requires independently trusted call cardinality bound to the exact attempt at issuance, including when the body cannot be parsed. The owner must settle which metric fulfills the canary decision. Until then the draft makes no call-loss total claim.
+The connector owner supports the proposed first-canary label (review 252647911132626944): **confirmed refused uploads**. One upload may contain several calls. A count of lost calls requires independently trusted call cardinality bound to the exact attempt at issuance, including when the body cannot be parsed. The owner must settle which metric fulfills the canary decision. Until then the draft makes no call-loss total claim.
 
-Use trusted presign evidence to attribute a refusal even if the object or witness is malformed or gone. An unverifiable refusal contributes to no grant's total. Report this coverage gap separately in qualification evidence without disclosing another grant's activity. An unattributed quantity may itself be unknown.
+Use trusted presign evidence to attribute a refusal even if the object or witness is malformed or gone. An unverifiable refusal contributes to no grant's total. Report observed unattributable refusals only in restricted operational or qualification evidence. Grant callers see only their authorized count. Omit unattributable refusals and global totals from their responses, and label unknown coverage explicitly in the owner report. An unattributed quantity may itself be unknown.
 
 **Completeness test.** Build an independent synthetic manifest of attempts, expected outcomes, grants, generations and call counts. Compare expected and actual per-grant totals after concurrent duplicate delivery, crashes on either side of status/count persistence, retry after status expiry and a delayed update racing reset. A prior-generation event must never repopulate the new total. After losing the upload key, exercise the separate grant-level read, including revoke, erase and origin switch during an awaited lookup. Confirm no result is released after access is withdrawn.
 
-**Deduplication horizon.** Document the maximum replay age, how long deduplication evidence survives, what metadata remains, and what happens to a replay older than that evidence. If it cannot be classified safely, mark coverage unknown rather than incrementing blindly. Any per-upload refusal record proposed for deduplication requires an explicit retention decision before canary use. Control concurs with these evaluation prerequisites (252647703043768320). Completeness, implementation and canary approval remain open.
+**Deduplication horizon.** The connector owner prefers using existing admission-status metadata for deduplication. Document the maximum replay age, how long deduplication evidence survives, what metadata remains, and what happens to a replay older than that evidence. If it cannot be classified safely, mark coverage unknown rather than incrementing blindly. Any per-upload refusal record proposed for deduplication requires an explicit retention decision before canary use. Control concurs with these evaluation prerequisites (252647703043768320). Completeness, implementation and canary approval remain open.
 
 ## Control review of the proposed interfaces
 
@@ -107,3 +107,5 @@ Both durable placements still require idempotent Pipeline accounting and separat
 These are qualitative costs. Per-attempt latency, storage volume, indexed write cost and availability targets have not been measured. An exact dollar estimate needs attempt volume, retention and retry rates.
 
 Before implementation, Khaliq decides (1) where to place durable authority, (2) whether the visible unit is refused uploads or lost calls, and (3) whether a clearly labeled lower bound with documented exclusions is acceptable for the first canary. If complete attribution is required, qualify recovery from object loss before choosing an observation-only design.
+
+If existing status metadata expires within the replay horizon, take the retention shortfall to Khaliq. The decision is whether to approve additional metadata retention or accept a clearly labeled lower bound. A lower bound requires proof that expired or ambiguous replays cannot inflate the count.
