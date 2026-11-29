@@ -58,3 +58,13 @@ Use trusted presign evidence to attribute a refusal even if the object or witnes
 **Completeness test.** Build an independent synthetic manifest of attempts, expected outcomes, grants, generations and call counts. Compare expected and actual per-grant totals after concurrent duplicate delivery, crashes on either side of status/count persistence, retry after status expiry and a delayed update racing reset. A prior-generation event must never repopulate the new total. After losing the upload key, exercise the separate grant-level read, including revoke, erase and origin switch during an awaited lookup. Confirm no result is released after access is withdrawn.
 
 **Deduplication horizon.** Document the maximum replay age, how long deduplication evidence survives, what metadata remains, and what happens to a replay older than that evidence. If it cannot be classified safely, mark coverage unknown rather than incrementing blindly. Any per-upload refusal record proposed for deduplication requires an explicit retention decision before canary use. Control concurs with these evaluation prerequisites (252647703043768320). Completeness, implementation and canary approval remain open.
+
+## Control review of the proposed interfaces
+
+Pipeline authored this draft and reviews the admission contract. Control publishes it and reviews identity. The connector owner reviews the checkpoint and count. The parties concur on the design direction. The concrete authority interfaces, retention and crash guarantees still need qualification.
+
+Before releasing a PUT URL, Cloud would durably commit the exact-attempt binding and make an authenticated assertion of that committed binding available to Control. The assertion covers the canonical key digest, opaque attempt reference, service actor, MCP grant identity and generation, org, workspace, user, privacy generation and permitted History origin. Control must authenticate Cloud as the assertion source and consult current authority when issuing a credential. A copied assertion cannot authorize a later read after revocation.
+
+For the durable connector alternative, demonstrate that advancing the source cursor and enqueuing the pending attempt are atomic or recoverably idempotent. Completion must compare and swap that same pending attempt, advancing progress and counting a refusal in one transaction. Test replay of the source event after completion and checkpoint cleanup: it must neither recreate the attempt nor increment the counter again.
+
+[Amp's background upload](amp.md) requires a workspace-scoped, push-only History credential for a job. That use case needs a separately reviewed job binding and write audience. The proposed admission-status credential serves only the connector read.
