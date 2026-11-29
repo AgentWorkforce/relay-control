@@ -94,7 +94,9 @@ Before choosing: cross-repo vectors for v1 compatibility, valid and swapped-key 
 
 ## Cost and decision brief for the canary owner
 
-The connector owner accepts the checkpoint and count analysis for design review and prefers evaluating the Control-owned write first because Control survives Cloud retirement.
+The connector owner recommends a staged approach. For the first canary, use the signed companion assertion with declared exclusions and a lower-bound count, without adding a durable presign authority. Before wider rollout, evaluate a Control-owned durable write first because Control survives Cloud retirement. Khaliq’s decision on the lower bound and separate canary approval remain open.
+
+From Control’s perspective, loss before observation limits completeness. Disclosure safety still depends on verifying the signed exact-attempt binding, current grant and privacy generation, erasure and origin through response release, and separately authorizing any grant aggregate. Withhold the result if these checks cannot be established.
 
 | Placement | Cost during presign and recovery | Operating and retirement cost |
 | --- | --- | --- |
