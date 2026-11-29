@@ -3,12 +3,15 @@ import { createHash, createPublicKey, generateKeyPairSync, randomBytes, randomUU
 import test, { type TestContext } from "node:test";
 import { loadDelegationSigning } from "../src/config.js";
 import { encryptSecret } from "../src/crypto.js";
+import type { SqlExecutor } from "../src/database.js";
 import { DelegationSigner, verifyDelegationJws } from "../src/delegation/jws.js";
 import {
+  actionIsValid,
   actionsCovered,
   base62,
   highRisk,
   ownerDisplay,
+  REASON_CODES,
   targetCovered,
   tierDApprovalId,
   validTargetPattern,
@@ -18,6 +21,7 @@ import { request } from "./support/harness.js";
 import { RELAYCAST_INTERNAL_SECRET } from "./support/relaycast-world.js";
 import { readFileSync } from "node:fs";
 import { parse as parseYaml } from "yaml";
+import { setDelegationLogSinkForTesting } from "../src/delegation/observe.js";
 
 const KEYRING = { active: { id: "test-key", key: Buffer.alloc(32, 7) } };
 const KID = "dlg-2026q4";
@@ -128,7 +132,7 @@ async function ready(t: TestContext, options: { relaycastInternal?: boolean } = 
   const created = await env.grant(bot.id, [
     { class: "merge", targets: ["AgentWorkforce/*"] },
     { class: "deploy", targets: ["*:staging", "relay:prod"] },
-    { class: "release", targets: ["AgentWorkforce/relay"] },
+    { class: "release", targets: ["AgentWorkforce/relay:*:*:*:*"] },
   ]);
   return { env, recipient, bot, grantId: created.grant_id as string };
 }
@@ -184,6 +188,9 @@ test("scope matching follows §16.1", () => {
   assert.ok(actionsCovered(prOps, [{ class: "pr_ops", target: "owner/a#7:label=bug" }]));
   assert.ok(!actionsCovered(prOps, [{ class: "pr_ops", target: "owner/b#7:close" }]));
   assert.ok(!actionsCovered(prOps, [{ class: "pr_ops", target: "owner/a:close" }]));
+  // No `open` op (as Cloud): a PR's number exists only once it is opened.
+  assert.equal(actionIsValid({ class: "pr_ops", target: "owner/a#7:open" }), false);
+  assert.equal(actionIsValid({ class: "pr_ops", target: "owner/a#7:close" }), true);
 });
 
 test("high-risk classes and approval ids follow §16.1 and §16.4", () => {
@@ -354,7 +361,10 @@ test("grants: create, narrow, refuse widening, revoke, revoke-all, policy limits
   assert.match(created.grant_id, /^grt_/);
   assert.equal(created.status, "active");
   assert.deepEqual(Object.keys(created).sort(), ["created_at", "delegate_agent_id", "expires_at", "grant_id", "owner_id",
-    "require_tier_o", "revoked_at", "revoked_reason", "scopes", "status", "updated_at"]);
+    "require_tier_o", "revoked_at", "revoked_reason", "scopes", "status", "trust_path", "trust_rule_id", "updated_at"]);
+  // An owner-made grant carries no trust rule (as Cloud's grantJson).
+  assert.equal(created.trust_rule_id, null);
+  assert.equal(created.trust_path, null);
   // One active grant per (owner, delegate): widening is a new grant after revoking.
   const twice = await env.browser("/delegates", "POST", { delegate_agent_id: bot.id, scopes: [{ class: "merge", targets: ["a/b"] }] });
   assert.equal(twice.status, 409, twice.raw);
@@ -423,6 +433,60 @@ test("grants: create, narrow, refuse widening, revoke, revoke-all, policy limits
   const lines = (await jsonl.text()).trim().split("\n").map(line => JSON.parse(line) as { grant_id: string });
   assert.ok(lines.length >= 3);
   assert.ok(lines.every(line => line.grant_id === created.grant_id));
+});
+
+test("policy GET: any member reads the stored policy or the defaults; others are refused; PUT is unchanged", async (t) => {
+  const env = await setup(t);
+  const defaults = { delegation_enabled: false, max_expiry_days: 90, allowed_classes: null, require_tier_o: [],
+    code_owner_match: "any_path" };
+  // Unset: the defaults, by bearer and by browser session.
+  const unset = await env.bearer("/delegates/policy");
+  assert.equal(unset.status, 200, unset.raw);
+  assert.deepEqual(unset.body, defaults);
+  const sessionGet = (cookie: string) => request(env.origin, `/cloud${env.base}/delegates/policy`, { cookie });
+  assert.deepEqual((await sessionGet(env.desktop.session)).body, defaults);
+  assert.equal((await env.database.query("SELECT 1 FROM delegation_policies")).rows.length, 0);
+
+  // PUT is unchanged: admin only, and it answers the stored policy with revoked_grants.
+  const memberId = await env.addMember("reader@acme.test");
+  const member = await env.desktopSignIn({ hostName: "reader-box", userId: memberId });
+  const memberPut = await env.browser("/delegates/policy", "PUT", { delegation_enabled: true }, member.session);
+  assert.equal(memberPut.status, 403, memberPut.raw);
+  const stored = { delegation_enabled: true, max_expiry_days: 30, allowed_classes: ["merge", "release"],
+    require_tier_o: ["release"], code_owner_match: "all_paths" };
+  const put = await env.browser("/delegates/policy", "PUT", stored);
+  assert.equal(put.status, 200, put.raw);
+  assert.deepEqual(put.body, { ...stored, revoked_grants: [] });
+
+  // A member who is not an admin reads it (bearer and session); nothing is audited.
+  const audited = (await env.database.query("SELECT 1 FROM delegation_audit_events")).rows.length;
+  const byBearer = await env.bearer("/delegates/policy", "GET", undefined, member.accessToken);
+  assert.equal(byBearer.status, 200, byBearer.raw);
+  assert.deepEqual(byBearer.body, stored);
+  const bySession = await sessionGet(member.session);
+  assert.equal(bySession.status, 200, bySession.raw);
+  assert.deepEqual(bySession.body, stored);
+  assert.equal((await env.database.query("SELECT 1 FROM delegation_audit_events")).rows.length, audited);
+
+  // No credential: 401. A caller of another workspace: 403.
+  assert.equal((await request(env.origin, `${env.base}/delegates/policy`)).status, 401);
+  const other = await request(env.origin, `/api/v1/workspaces/${env.otherWorkspaceId}/delegates/policy`,
+    { token: env.desktop.accessToken });
+  assert.equal(other.status, 403, other.raw);
+  assert.equal(other.body.code, "forbidden");
+  // Other methods stay 405.
+  const post = await env.browser("/delegates/policy", "POST", { delegation_enabled: false });
+  assert.equal(post.status, 405, post.raw);
+
+  // An unbound workspace (no Relaycast binding yet) answers too, and the read provisions nothing.
+  await env.database.query(
+    "UPDATE workspaces SET relaycast_workspace_id = NULL, relaycast_api_key_ciphertext = NULL WHERE id = $1", [env.workspaceId]);
+  const unbound = await env.bearer("/delegates/policy", "GET", undefined, member.accessToken);
+  assert.equal(unbound.status, 200, unbound.raw);
+  assert.deepEqual(unbound.body, stored);
+  const binding = (await env.database.query<{ relaycast_workspace_id: string | null }>(
+    "SELECT relaycast_workspace_id FROM workspaces WHERE id = $1", [env.workspaceId])).rows[0]!;
+  assert.equal(binding.relaycast_workspace_id, null);
 });
 
 test("policy change revokes grants that no longer fit", async (t) => {
@@ -741,7 +805,7 @@ test("redeem: single-use approvals are consumed once; replay and other recipient
 
 test("redeem: revocation invalidates unredeemed approvals at once", async (t) => {
   const { env, recipient, bot, grantId } = await ready(t);
-  const release = { class: "release", target: "AgentWorkforce/relay" };
+  const release = { class: "release", target: `AgentWorkforce/relay:stable:v2026.11.7:${"3f2a1c9e".padEnd(40, "0")}:123456789` };
   const messageId = send(env, bot, recipient, env.approval([release]));
   const attested = await env.attest(recipient, messageId);
   assert.equal(attested.body.verdict, "delegate", attested.raw);
@@ -943,12 +1007,12 @@ test("prompt_approval: grant patterns, this session only, machine owner only, pr
 test("conditions: not_before is checked at redeem without consuming; GitHub conditions are unavailable", async (t) => {
   const { env, recipient, bot } = await ready(t);
   const future = new Date(Date.now() + 20 * 60_000).toISOString();
-  const release = { class: "release", target: "AgentWorkforce/relay", conditions: [{ type: "not_before", at: future }] };
+  const release = { class: "release", target: `AgentWorkforce/relay:stable:v2026.11.7:${"3f2a1c9e".padEnd(40, "0")}:123456789`, conditions: [{ type: "not_before", at: future }] };
   const attested = await env.attest(recipient, send(env, bot, recipient, env.approval([release])));
   assert.equal(attested.body.verdict, "delegate", attested.raw);
   assert.deepEqual(attested.body.claims.actions, [release]);
   const approvalId = attested.body.claims.approval_id as string;
-  const action = { class: "release", target: "AgentWorkforce/relay" };
+  const action = { class: "release", target: release.target };
   const unmet = await env.redeem(recipient, approvalId, action);
   assert.deepEqual(unmet.body, { ok: false, reason: "condition_unmet", unmet: [{ type: "not_before", at: future }] });
   // Not consumed: once the time has come (the clock moves, the approval is
@@ -970,7 +1034,7 @@ test("conditions: not_before is checked at redeem without consuming; GitHub cond
   // Tier O: minted conditions must equal the message's.
   const minted = await env.browser("/delegates/approvals", "POST", { actions: [release] });
   assert.equal(minted.status, 201, minted.raw);
-  const differs = send(env, bot, recipient, env.approval([{ class: "release", target: "AgentWorkforce/relay" }],
+  const differs = send(env, bot, recipient, env.approval([{ class: "release", target: release.target }],
     { approval_ref: minted.body.approval_id }));
   assert.equal((await env.attest(recipient, differs)).body.reason, "out_of_scope");
 });
@@ -982,6 +1046,16 @@ test("every delegation route is documented in openapi.yaml", () => {
     "/api/v1/workspaces/{workspaceId}/delegates": ["get", "post"],
     "/api/v1/workspaces/{workspaceId}/delegates/{grantId}": ["patch", "delete"],
     "/api/v1/workspaces/{workspaceId}/delegates/revoke-all": ["post"],
+    "/api/v1/workspaces/{workspaceId}/delegates/trust-rule": ["get", "put", "delete"],
+    "/internal/v1/delegation/trust-backfill": ["post"],
+    "/internal/v1/delegation/role-seed": ["post"],
+    "/internal/v1/delegation/role-quiesce": ["post"],
+    "/api/v1/workspaces/{workspaceId}/delegates/roles": ["get"],
+    "/api/v1/workspaces/{workspaceId}/delegates/bindings": ["get", "post"],
+    "/api/v1/workspaces/{workspaceId}/delegates/bindings/{bindingId}": ["get", "patch", "delete"],
+    "/api/v1/workspaces/{workspaceId}/delegates/groups": ["get", "post"],
+    "/api/v1/workspaces/{workspaceId}/delegates/groups/{groupId}": ["patch", "delete"],
+    "/api/v1/workspaces/{workspaceId}/delegates/agents": ["get"],
     "/api/v1/workspaces/{workspaceId}/delegates/claims": ["post"],
     "/api/v1/workspaces/{workspaceId}/delegates/claims/complete": ["post"],
     "/api/v1/workspaces/{workspaceId}/delegates/approvals": ["post"],
@@ -2014,6 +2088,16 @@ test("review: single use is per action; a high-risk action never makes the whole
   const stored = (await env.database.query<{ single_use: boolean }>("SELECT single_use FROM delegation_approvals WHERE id = $1",
     [approvalId])).rows[0]!;
   assert.equal(stored.single_use, false);
+  // A mixed approval is never spent (cloud#6603): a re-attest still delegates
+  // it, and a revocation still reaches it.
+  const message = (await env.database.query<{ message_id: string }>("SELECT message_id FROM delegation_approvals WHERE id = $1",
+    [approvalId])).rows[0]!.message_id;
+  assert.equal((await env.attest(recipient, message)).body.verdict, "delegate");
+  assert.equal((await env.database.query<{ consumed_at: Date | null }>("SELECT consumed_at FROM delegation_approvals WHERE id = $1",
+    [approvalId])).rows[0]!.consumed_at, null);
+  await env.bearer("/delegates/revoke-all", "POST", {});
+  assert.notEqual((await env.database.query<{ invalidated_at: Date | null }>(
+    "SELECT invalidated_at FROM delegation_approvals WHERE id = $1", [approvalId])).rows[0]!.invalidated_at, null);
 });
 
 test("review: policy PUT keeps omitted fields; config_change denylist is normalised; a merge names exactly one PR", async (t) => {
@@ -2088,4 +2172,519 @@ test("review: an identical redeem refusal is audited once per 10 minutes", async
   const rows = (await env.database.query("SELECT 1 FROM delegation_audit_events WHERE event = 'redeem.refused' AND approval_id = $1",
     [approvalId])).rows;
   assert.equal(rows.length, 1);
+});
+
+test("review: redeem re-reads the clock after the bearer check, so a wait past expiry consumes nothing", async (t) => {
+  const { env, recipient, bot } = await ready(t);
+  const release = { class: "release", target: `AgentWorkforce/relay:stable:v1.0.0:${"c".repeat(40)}:1` };
+  const attested = await env.attest(recipient, send(env, bot, recipient, env.approval([release])));
+  assert.equal(attested.body.verdict, "delegate", attested.raw);
+  const approvalId = attested.body.claims.approval_id as string;
+  // The bearer check inside the consuming transaction (a share lock on the
+  // session row) "waits" until the approval has expired: the clock moves
+  // two hours as that read returns.
+  const transaction = env.database.transaction.bind(env.database);
+  let moved = false;
+  env.database.transaction = (async (run: (tx: SqlExecutor) => Promise<unknown>) => transaction(tx => run({
+    ...tx,
+    query: async (sql: string, params?: unknown[]) => {
+      const result = await tx.query(sql, params);
+      if (!moved && /FROM token_sessions/u.test(sql) && /FOR SHARE/u.test(sql)) {
+        moved = true;
+        env.clock.offsetMs = 2 * 60 * 60_000;
+      }
+      return result;
+    },
+  } as SqlExecutor))) as typeof env.database.transaction;
+  const redeemed = await env.redeem(recipient, approvalId, release);
+  assert.equal(moved, true);
+  assert.deepEqual(redeemed.body, { ok: false, reason: "expired" });
+  const consumed = (await env.database.query("SELECT 1 FROM delegation_action_consumptions WHERE approval_id = $1",
+    [approvalId])).rows;
+  assert.deepEqual(consumed, []);
+});
+
+test("review: a mixed approval stamped spent by the earlier rule is refused as revoked, even under a new grant", async (t) => {
+  const { env, recipient, bot, grantId } = await ready(t);
+  const merge = { class: "merge", target: "AgentWorkforce/relay#310" };
+  const release = { class: "release", target: `AgentWorkforce/relay:stable:v1.0.0:${"b".repeat(40)}:1` };
+  const minted = await env.browser("/delegates/approvals", "POST", { actions: [merge, release] });
+  assert.equal(minted.status, 201, minted.raw);
+  const approvalId = minted.body.approval_id as string;
+  const messageId = send(env, bot, recipient, env.approval([merge, release], { approval_ref: approvalId }));
+  assert.equal((await env.attest(recipient, messageId)).body.verdict, "delegate");
+  assert.deepEqual((await env.redeem(recipient, approvalId, release)).body, { ok: true, consumed: true });
+  // The current rule never stamps a mixed approval spent.
+  const row = async () => (await env.database.query<{ consumed_at: Date | null; invalidated_at: Date | null }>(
+    "SELECT consumed_at, invalidated_at FROM delegation_approvals WHERE id = $1", [approvalId])).rows[0]!;
+  assert.equal((await row()).consumed_at, null);
+
+  // What the earlier rule left: the release consumed, so the approval stamped
+  // spent; then a revoke-all that skipped it (the grant revoked, the approval
+  // never invalidated). The owner later grants the same delegate again.
+  await env.database.query("UPDATE delegation_approvals SET consumed_at = now() WHERE id = $1", [approvalId]);
+  await env.database.query("UPDATE delegation_grants SET status = 'revoked', revoked_at = now() WHERE id = $1", [grantId]);
+  await env.grant(bot.id, [{ class: "merge", targets: ["AgentWorkforce/*"] }, { class: "release", targets: ["AgentWorkforce/relay:*:*:*:*"] }]);
+  assert.equal((await row()).invalidated_at, null);
+
+  // Neither attest nor redeem trusts that stamp: the approval is refused as revoked.
+  const again = await env.attest(recipient, send(env, bot, recipient, env.approval([merge, release], { approval_ref: approvalId })));
+  assert.deepEqual(again.body, { verdict: "none", reason: "revoked" });
+  assert.deepEqual((await env.redeem(recipient, approvalId, merge)).body, { ok: false, reason: "revoked" });
+  // A revoke-all now invalidates it as well (it is not spent under the current rule).
+  await env.bearer("/delegates/revoke-all", "POST", {});
+  assert.notEqual((await row()).invalidated_at, null);
+});
+
+test("a bot with its own grant may approve its own requests (#owner-decisions 251252958218768384)", async (t) => {
+  const { env, bot, grantId } = await ready(t);
+  const merge = [{ class: "merge", target: "AgentWorkforce/relay#2250" }];
+  // The claimed bot is the owner's agent too, so it proves itself as a recipient
+  // and carries the owner's approval to itself under its own grant.
+  const toItself = send(env, bot, bot, env.approval(merge));
+  const self = await env.attest(bot, toItself);
+  assert.equal(self.status, 200, self.raw);
+  assert.equal(self.body.verdict, "delegate", self.raw);
+  assert.equal(self.body.claims.delegate_agent_id, bot.id);
+  assert.equal(self.body.claims.recipient_agent_id, bot.id);
+  assert.equal(self.body.claims.grant_id, grantId);
+  assert.deepEqual((await env.redeem(bot, self.body.claims.approval_id, merge[0])).body, { ok: true, consumed: false });
+});
+
+// ---------------------------------------------------------------------------
+// Role bindings (cloud#6665 twin; #owner-decisions 251526750352171008)
+
+test("role bindings: roles, bindings, groups and agents answer Cloud's contract", async (t) => {
+  const env = await setup(t);
+  await env.enable();
+  const helper = await env.claim("helper");
+  const roles = await env.bearer("/delegates/roles");
+  assert.equal(roles.status, 200, roles.raw);
+  assert.deepEqual(roles.body.presets.map((preset: { role: string }) => preset.role), ["trusted", "standard", "read_only"]);
+  assert.deepEqual(roles.body.classes[0], { class: "merge", description: "Merge a pull request." });
+  assert.ok(roles.body.classes.every((item: { class: string; description: string }) => item.class && item.description));
+  assert.equal(roles.body.principal_kinds.includes("all_agents"), false);
+
+  const before = await env.bearer("/delegates/bindings");
+  assert.equal(before.status, 200, before.raw);
+  assert.deepEqual(before.body, { bindings: [], recommendation: { principal: { kind: "relay_agents", ref: null }, role: "trusted",
+    label: "Give your Relay agents Trusted", binding_id: null } });
+  const created = await env.browser("/delegates/bindings", "POST", { principal: { kind: "relay_agents" }, role: "trusted" });
+  assert.equal(created.status, 201, created.raw);
+  const binding = created.body.binding;
+  assert.equal(binding.role, "trusted");
+  assert.deepEqual(binding.principal, { kind: "relay_agents", ref: null, name: "Relay agents" });
+  assert.deepEqual(binding.required_conditions, { merge: [{ type: "ci_green" }, { type: "mergeable" }] });
+  const duplicate = await env.browser("/delegates/bindings", "POST", { principal: { kind: "relay_agents" }, role: "standard" });
+  assert.equal(duplicate.status, 409, duplicate.raw);
+  assert.equal(duplicate.body.code, "binding_exists");
+  assert.equal(duplicate.body.binding_id, binding.binding_id);
+  assert.equal((await env.browser("/delegates/bindings", "POST", { principal: { kind: "connector_kind", ref: "grok-bot" },
+    role: "trusted", classes: ["merge"] })).status, 400);
+  const stranger = await env.browser("/delegates/bindings", "POST", { principal: { kind: "agent", ref: "ag_stranger" }, role: "trusted" });
+  assert.equal(stranger.status, 422, stranger.raw);
+  assert.equal(stranger.body.code, "not_owned");
+  assert.equal((await env.bearer("/delegates/bindings")).body.recommendation, null);
+
+  const notMine = await env.browser("/delegates/groups", "POST", { name: "bots", agent_ids: [helper.id, "ag_stranger"] });
+  assert.equal(notMine.status, 422, notMine.raw);
+  assert.deepEqual([notMine.body.code, notMine.body.agent_ids], ["not_owned", ["ag_stranger"]]);
+  const group = await env.browser("/delegates/groups", "POST", { name: "bots", agent_ids: [helper.id] });
+  assert.equal(group.status, 201, group.raw);
+  assert.deepEqual(group.body.group.members.map((member: { agent_id: string; proven: boolean }) => [member.agent_id, member.proven]),
+    [[helper.id, true]]);
+  const groupId = group.body.group.group_id as string;
+  const groupBinding = await env.browser("/delegates/bindings", "POST", { principal: { kind: "group", ref: groupId }, role: "read_only" });
+  assert.equal(groupBinding.status, 201, groupBinding.raw);
+  assert.deepEqual([groupBinding.body.binding.classes, groupBinding.body.binding.pr_ops_limit, groupBinding.body.binding.principal.name],
+    [["pr_ops"], ["comment"], "bots"]);
+  const groups = await env.bearer("/delegates/groups");
+  assert.ok(["relay_agents", "connector:grok-bot", groupId].every(id =>
+    groups.body.groups.some((item: { group_id: string }) => item.group_id === id)), groups.raw);
+  const agents = await env.bearer("/delegates/agents");
+  assert.equal(agents.status, 200, agents.raw);
+  const listed = agents.body.agents.find((agent: { agent_id: string }) => agent.agent_id === helper.id);
+  assert.deepEqual(listed.effective, { binding_id: groupBinding.body.binding.binding_id, role: "read_only", source: "group", grant_id: null });
+
+  const narrowed = await env.browser(`/delegates/bindings/${binding.binding_id}`, "PATCH", { role: "standard", targets: ["acme/*"] });
+  assert.equal(narrowed.status, 200, narrowed.raw);
+  assert.deepEqual([narrowed.body.binding.role, narrowed.body.binding.targets], ["standard", ["acme/*"]]);
+  const one = await env.bearer(`/delegates/bindings/${binding.binding_id}`);
+  assert.equal(one.status, 200, one.raw);
+  assert.deepEqual(one.body.covered, []);
+  const groupGone = await env.browser(`/delegates/groups/${groupId}`, "DELETE");
+  assert.deepEqual(groupGone.body, { revoked: groupId, revoked_bindings: 1, revoked_grants: 0 });
+  const gone = await env.browser(`/delegates/bindings/${binding.binding_id}`, "DELETE");
+  assert.deepEqual(gone.body, { revoked: binding.binding_id, revoked_grants: 0 });
+  assert.equal((await env.browser(`/delegates/bindings/${binding.binding_id}`, "DELETE")).status, 404);
+});
+
+test("role bindings: revoking a rule-backed grant excludes the agent with an `excluded` binding, no fall-through", async (t) => {
+  const env = await setup(t);
+  await env.enable();
+  const recipient = await env.desktopIdentity("relay-coder");
+  const helper = await env.claim("helper");
+  assert.equal((await env.browser("/delegates/bindings", "POST", { principal: { kind: "relay_agents" }, role: "trusted" })).status, 201);
+  const merge = [{ class: "merge", target: "AgentWorkforce/relay#2250" }];
+  const first = await env.attest(recipient, send(env, helper, recipient, env.approval(merge)));
+  assert.equal(first.body.verdict, "delegate", first.raw);
+  const grantId = first.body.claims.grant_id as string;
+  const revoked = await env.browser(`/delegates/${grantId}`, "DELETE");
+  assert.equal(revoked.status, 200, revoked.raw);
+  assert.equal(revoked.body.revoked_reason, "owner_excluded");
+  const bindings = (await env.bearer("/delegates/bindings")).body.bindings as Array<{ principal: { kind: string; ref: string }; role: string }>;
+  assert.ok(bindings.some(item => item.principal.kind === "agent" && item.principal.ref === helper.id && item.role === "excluded"));
+  const again = await env.attest(recipient, send(env, helper, recipient, env.approval(merge)));
+  // Refused (its last grant was revoked) and no new system grant is created for it.
+  assert.equal(again.body.reason, "revoked", again.raw);
+  assert.equal((await env.database.query("SELECT 1 FROM delegation_grants WHERE delegate_agent_id = $1 AND status = 'active'", [helper.id])).rows.length, 0);
+});
+
+test("role bindings: the redeem audit names who minted a delegated approval", async (t) => {
+  const { env, recipient, bot, grantId } = await ready(t);
+  const staging = [{ class: "deploy", target: "web:staging" }];
+  const attested = await env.attest(recipient, send(env, bot, recipient, env.approval(staging)));
+  assert.equal(attested.body.verdict, "delegate", attested.raw);
+  const redeemed = await env.redeem(recipient, attested.body.claims.approval_id, staging[0]);
+  assert.equal(redeemed.body.ok, true, redeemed.raw);
+  const [row] = (await env.database.query<{ data: Record<string, any> }>(
+    "SELECT data FROM delegation_audit_events WHERE event = 'approval.redeemed' ORDER BY id DESC LIMIT 1")).rows;
+  assert.equal(row!.data.tier, "D");
+  assert.deepEqual(row!.data.minter, { grant_id: grantId, delegate_agent_id: bot.id, owner_id: env.ownerId });
+});
+
+test("role bindings (answer 3): a Tier D approval from another owner's grant is refused for a class the acting agent must ask about", async (t) => {
+  const { env, bot } = await ready(t);
+  const bobId = await env.addMember("bob@acme.test");
+  const bobsAgent = await env.desktopIdentity("bob-coder", bobId);
+  const bobDesktop = await env.desktopSignIn({ hostName: "bob-box", userId: bobId });
+  assert.equal((await env.browser("/delegates/target-owners", "PUT", [{ pattern: "*:staging", owner_ids: [env.ownerId] }])).status, 200);
+  const staging = { class: "deploy", target: "web:staging" };
+  const forBob = send(env, bot, bobsAgent, env.approval([staging]));
+  const accepted = await env.attest(bobsAgent, forBob, "code_owners", bobDesktop.accessToken);
+  assert.equal(accepted.body.verdict, "delegate", accepted.raw);
+  // Bob puts deploys under "ask me first" for his own agent: the owner's delegate can no longer stand in for Bob.
+  const bobsGrant = await env.bearer("/delegates", "POST", { delegate_agent_id: bobsAgent.id,
+    scopes: [{ class: "deploy", targets: ["*:staging"] }], require_tier_o: ["deploy"] }, bobDesktop.accessToken);
+  assert.equal(bobsGrant.status, 201, bobsGrant.raw);
+  const redeemed = await env.redeem(bobsAgent, accepted.body.claims.approval_id, staging, bobDesktop.accessToken);
+  assert.deepEqual(redeemed.body, { ok: false, reason: "tier_o_required" });
+  const again = await env.attest(bobsAgent, send(env, bot, bobsAgent, env.approval([staging])), "code_owners", bobDesktop.accessToken);
+  assert.equal(again.body.reason, "tier_o_required", again.raw);
+});
+
+test("role bindings (review B1): an admin acting for another owner may only narrow; every workspace is own-only", async (t) => {
+  const env = await setup(t);
+  await env.enable();
+  const bobId = await env.addMember("bob@acme.test");
+  const bobDesktop = await env.desktopSignIn({ hostName: "bob-box", userId: bobId });
+  const bobsAgent = await env.desktopIdentity("bob-coder", bobId);
+  const as = `?owner=${bobId}`;
+  // A member cannot act for another owner at all.
+  assert.equal((await env.bearer(`/delegates/bindings?owner=${env.ownerId}`, "POST", { principal: { kind: "relay_agents" },
+    role: "trusted" }, bobDesktop.accessToken)).status, 403);
+  // Bob's own binding and group, made by Bob.
+  const bobs = await env.bearer("/delegates/bindings", "POST", { principal: { kind: "relay_agents" }, role: "standard" },
+    bobDesktop.accessToken);
+  assert.equal(bobs.status, 201, bobs.raw);
+  const bobsGroup = await env.bearer("/delegates/groups", "POST", { name: "bob's bots" }, bobDesktop.accessToken);
+  assert.equal(bobsGroup.status, 201, bobsGroup.raw);
+  const groupId = bobsGroup.body.group.group_id as string;
+  // The owner (an org owner) acting for Bob: everything that can grant is refused, before any write.
+  for (const role of ["trusted", "standard", "read_only"]) {
+    assert.equal((await env.browser(`/delegates/bindings${as}`, "POST", { principal: { kind: "connector_kind", ref: "grok-bot" }, role }))
+      .status, 403, role);
+  }
+  assert.equal((await env.browser(`/delegates/bindings${as}`, "POST", { principal: { kind: "agent", ref: "ag_x" }, role: "custom",
+    classes: ["merge"] })).status, 403);
+  const bindingPath = `/delegates/bindings/${bobs.body.binding.binding_id}${as}`;
+  assert.equal((await env.browser(bindingPath, "PATCH", { role: "trusted" })).status, 403);
+  assert.equal((await env.browser(bindingPath, "PATCH", { targets: ["acme/*"] })).status, 403);
+  assert.equal((await env.browser(bindingPath, "PATCH", { role: "excluded", expires_at: null })).status, 403);
+  assert.equal((await env.browser(`/delegates/groups${as}`, "POST", { name: "theirs" })).status, 403);
+  assert.equal((await env.browser(`/delegates/groups/${groupId}${as}`, "PATCH", { add: ["ag_x"] })).status, 403);
+  assert.equal((await env.browser(`/delegates/groups/${groupId}${as}`, "PATCH", { name: "x" })).status, 403);
+  assert.equal((await env.database.query("SELECT 1 FROM delegation_trust_rules WHERE owner_user_id = $1", [bobId])).rows.length, 1);
+  // Narrowing works: excluding one of Bob's agents (proven against Bob), removing a member, revoking.
+  // A Desktop identity is not a chain-proven agent, so excluding one that is not Bob's proves nothing: 422.
+  assert.equal((await env.browser(`/delegates/bindings${as}`, "POST", { principal: { kind: "agent", ref: bobsAgent.id },
+    role: "excluded" })).status, 422);
+  // Removing a member, a group or a binding can widen through precedence: refused too.
+  assert.equal((await env.browser(`/delegates/groups/${groupId}${as}`, "PATCH", { remove: ["ag_x"] })).status, 403);
+  assert.equal((await env.browser(`/delegates/groups/${groupId}${as}`, "DELETE")).status, 403);
+  assert.equal((await env.browser(bindingPath, "DELETE")).status, 403);
+  assert.equal((await env.database.query("SELECT 1 FROM delegation_trust_rules WHERE owner_user_id = $1 AND revoked_at IS NULL", [bobId]))
+    .rows.length, 1);
+  // Reading another owner's bindings stays allowed.
+  assert.equal((await env.bearer(`/delegates/bindings${as}`)).status, 200);
+  // all_workspaces stays own-only, and the bulk response names each workspace.
+  assert.equal((await env.browser(`/delegates/bindings${as}`, "POST", { principal: { kind: "relay_agents" }, role: "excluded",
+    all_workspaces: true })).status, 400);
+  const everywhere = await env.browser("/delegates/bindings", "POST", { principal: { kind: "relay_agents" }, role: "trusted",
+    all_workspaces: true });
+  assert.equal(everywhere.status, 201, everywhere.raw);
+  assert.equal(everywhere.body.bindings[0].workspace_id, env.workspaceId);
+  // required_conditions are a partial record, and only merge and pr_ops take them.
+  assert.equal((await env.browser("/delegates/bindings", "POST", { principal: { kind: "connector_kind", ref: "grok-bot" }, role: "custom",
+    classes: ["merge", "deploy"], required_conditions: { merge: [{ type: "ci_green" }] } })).status, 201);
+  assert.equal((await env.browser("/delegates/bindings", "POST", { principal: { kind: "connector_kind", ref: "chatgpt" }, role: "custom",
+    classes: ["deploy"], required_conditions: { deploy: [{ type: "ci_green" }] } })).status, 400);
+});
+
+test("role bindings: the legacy rule and a Relay agents binding never stand together (409 binding_exists both ways)", async (t) => {
+  const env = await setup(t);
+  await env.enable();
+  const legacy = await env.browser("/delegates/trust-rule", "PUT", {});
+  assert.equal(legacy.status, 201, legacy.raw);
+  const relay = await env.browser("/delegates/bindings", "POST", { principal: { kind: "relay_agents" }, role: "trusted" });
+  assert.equal(relay.status, 409, relay.raw);
+  assert.deepEqual([relay.body.code, relay.body.binding_id], ["binding_exists", legacy.body.rule.trust_rule_id]);
+  // Converting the legacy rule makes it the Relay agents binding; a new legacy PUT is then refused.
+  const converted = await env.browser(`/delegates/bindings/${legacy.body.rule.trust_rule_id}`, "PATCH", { role: "standard" });
+  assert.equal(converted.status, 200, converted.raw);
+  assert.equal(converted.body.binding.principal.kind, "relay_agents");
+  const again = await env.browser("/delegates/trust-rule", "PUT", {});
+  assert.equal(again.status, 409, again.raw);
+  assert.deepEqual([again.body.code, again.body.binding_id], ["binding_exists", legacy.body.rule.trust_rule_id]);
+});
+
+test("role bindings (review): an exclusion is allowed while delegation is off; the recommendation names a legacy rule; every workspace needs a session", async (t) => {
+  const env = await setup(t);
+  await env.enable();
+  const helper = await env.claim("helper");
+  const legacy = await env.browser("/delegates/trust-rule", "PUT", {});
+  assert.equal(legacy.status, 201, legacy.raw);
+  // The one-click recommendation names the legacy rule: the UI PATCHes it instead of POSTing a binding that would conflict.
+  assert.equal((await env.bearer("/delegates/bindings")).body.recommendation.binding_id, legacy.body.rule.trust_rule_id);
+  const upgraded = await env.browser(`/delegates/bindings/${legacy.body.rule.trust_rule_id}`, "PATCH", { role: "trusted" });
+  assert.equal(upgraded.status, 200, upgraded.raw);
+  assert.equal((await env.bearer("/delegates/bindings")).body.recommendation, null);
+  // A bearer is proven for one workspace: never every workspace.
+  const bearerBulk = await env.bearer("/delegates/bindings", "POST", { principal: { kind: "connector_kind", ref: "grok-bot" },
+    role: "standard", all_workspaces: true });
+  assert.equal(bearerBulk.status, 400, bearerBulk.raw);
+  // Delegation off: granting is refused, an exclusion is allowed.
+  assert.equal((await env.browser("/delegates/policy", "PUT", { delegation_enabled: false })).status, 200);
+  assert.equal((await env.browser("/delegates/bindings", "POST", { principal: { kind: "connector_kind", ref: "chatgpt" },
+    role: "trusted" })).status, 403);
+  const excluded = await env.browser("/delegates/bindings", "POST", { principal: { kind: "agent", ref: helper.id }, role: "excluded" });
+  assert.equal(excluded.status, 201, excluded.raw);
+});
+
+// Granted approvers (cloud#6709): an owner-made grant of kind approver, pinned to one agent id and address.
+async function approverReady(t: TestContext) {
+  const env = await setup(t);
+  await env.enable();
+  const recipient = await env.desktopIdentity("relay-coder");
+  const approver = await env.desktopIdentity("release-approver");
+  const address = `release-approver@cloud-${approver.id}`;
+  const scopes = [{ class: "deploy", targets: ["relay:prod"] }, { class: "merge", targets: ["AgentWorkforce/*"] },
+    { class: "external_comms", targets: ["slack:ops"] }, { class: "release", targets: ["AgentWorkforce/relay:*:*:*:*"] }];
+  // relay-control reads no CODEOWNERS, so its route never grants an approver (cloud#6730 needs a
+  // whole-repository code owner). seedApprover stands in for a grant such a check allowed.
+  const seedApprover = async (logins: string[] = ["release-bot"]) => {
+    const made = await env.grant(approver.id, scopes);
+    await env.database.query("UPDATE delegation_grants SET kind = 'approver', delegate_address = $2, approver_github_logins = $3 WHERE id = $1",
+      [made.grant_id, address, logins]);
+    return made.grant_id as string;
+  };
+  return { env, recipient, approver, address, scopes, seedApprover };
+}
+
+test("approvers: refused by the route on relay-control, after the address pin and the exact-repository check", async (t) => {
+  const { env, approver, address, scopes, seedApprover } = await approverReady(t);
+  const lines: string[] = [];
+  setDelegationLogSinkForTesting((_level, line) => { lines.push(line); });
+  t.after(() => setDelegationLogSinkForTesting(null));
+  const refusals = () => lines.map(line => JSON.parse(line) as Record<string, unknown>)
+    .filter(line => line.message === "delegation.refused" && line.op === "approver_grant");
+  const repoScopes = [{ class: "release", targets: ["agentworkforce/CLOUD:land:*:*", "AgentWorkforce/cloud:*:*:*:*"] }];
+  const post = (body: Record<string, unknown>, withScopes: unknown = repoScopes) =>
+    env.browser("/delegates", "POST", { delegate_agent_id: approver.id, scopes: withScopes, ...body });
+  for (const body of [{ kind: "approver", github_logins: ["bot"] }, { kind: "approver", delegate_address: address },
+    { kind: "approver", delegate_address: address, github_logins: [] }, { delegate_address: address },
+    { github_logins: ["bot"] }, { kind: "approver", delegate_address: address, github_logins: ["-bad-"] }]) {
+    assert.equal((await post(body)).status, 400, JSON.stringify(body));
+  }
+  const wrong = await post({ kind: "approver", delegate_address: `release-approver@cloud-other`, github_logins: ["bot"] });
+  assert.equal(wrong.status, 403, wrong.raw);
+  assert.equal(wrong.body.code, "identity_mismatch");
+  // A claimed agent has no Relay address to pin.
+  const claimed = await env.claim("claimed-bot");
+  const unpinned = await env.browser("/delegates", "POST", { delegate_agent_id: claimed.id, scopes: repoScopes, kind: "approver",
+    delegate_address: "claimed-bot@somewhere", github_logins: ["bot"] });
+  assert.equal(unpinned.body.code, "identity_mismatch", unpinned.raw);
+  assert.deepEqual(refusals().map(line => line.reason), ["identity_mismatch", "identity_unpinnable"]);
+  // An agent never grants itself: the route is human-only.
+  assert.equal((await request(env.origin, `${env.base}/delegates`, { method: "POST", token: approver.token,
+    body: { delegate_agent_id: approver.id, scopes: repoScopes, kind: "approver", delegate_address: address, github_logins: ["bot"] } })).status, 401);
+
+  // Every target must name an exact owner/repo: an owner wildcard, a deploy environment or a channel is refused.
+  const pinnedBody = { kind: "approver", delegate_address: address, github_logins: ["release-bot"] };
+  for (const targets of [scopes, [{ class: "merge", targets: ["AgentWorkforce/*"] }], [{ class: "deploy", targets: ["relay:prod"] }],
+    [{ class: "merge", targets: ["AgentWorkforce/relay#7"] }, { class: "external_comms", targets: ["slack:ops"] }]]) {
+    const refused = await post(pinnedBody, targets);
+    assert.equal(refused.status, 400, refused.raw);
+    assert.equal(refused.body.code, "approver_target_not_repo", JSON.stringify(targets));
+  }
+  // Exact repositories: the granter must be a code owner of each, which relay-control cannot read. A
+  // definite 403 (retrying never helps), naming the repositories, lowercased and once each.
+  const notOwner = await post(pinnedBody);
+  assert.equal(notOwner.status, 403, notOwner.raw);
+  assert.equal(notOwner.body.code, "not_code_owner");
+  assert.match(notOwner.raw, /cannot read CODEOWNERS.*agentworkforce\/cloud;/);
+  // Release class only, in a repository with an approver allow-list, as Cloud (cloud#6789; #owner-decisions
+  // 252264737111511040, 252273679358218240): refused before the code-owner check. A repository that is not exactly
+  // owner/repo (an owner with `_`, a `..` name) is never on the list.
+  for (const [targets, code] of [[[{ class: "merge", targets: ["AgentWorkforce/cloud#7"] }], "approver_class_not_release"],
+    [[{ class: "deploy", targets: ["AgentWorkforce/cloud:prod"] }], "approver_class_not_release"],
+    [[{ class: "release", targets: ["AgentWorkforce/cloud:land:*:*"] }, { class: "merge", targets: ["AgentWorkforce/cloud"] }], "approver_class_not_release"],
+    [[{ class: "release", targets: ["AgentWorkforce/relay:land:*:*"] }], "approver_repo_not_allowed"],
+    [[{ class: "release", targets: ["AgentWorkforce/cloud:land:*:*", "AgentWorkforce/skip:land:*:*"] }], "approver_repo_not_allowed"],
+    [[{ class: "release", targets: ["Agent_Workforce/relay:land:*:*"] }], "approver_repo_not_allowed"]] as const) {
+    const scoped = await post(pinnedBody, targets);
+    assert.equal(scoped.status, 400, scoped.raw);
+    assert.equal(scoped.body.code, code, JSON.stringify(targets));
+  }
+  assert.equal((await env.database.query("SELECT 1 FROM delegation_grants")).rows.length, 0);
+  assert.equal((await env.database.query("SELECT 1 FROM delegation_audit_events WHERE event = 'grant.created'")).rows.length, 0);
+  // Every refused approver grant is logged, ids and reasons only (delegation.refused, op approver_grant).
+  const logged = refusals();
+  assert.deepEqual(logged.map(line => line.reason), ["identity_mismatch", "identity_unpinnable",
+    "approver_target_not_repo", "approver_target_not_repo", "approver_target_not_repo", "approver_target_not_repo", "codeowners_unreadable",
+    "approver_class_not_release", "approver_class_not_release", "approver_class_not_release",
+    "approver_repo_not_allowed", "approver_repo_not_allowed", "approver_repo_not_allowed"]);
+  assert.equal(logged[6]!.repo, "agentworkforce/cloud");
+  assert.equal(logged[0]!.agentId, approver.id);
+  assert.doesNotMatch(JSON.stringify(logged), /release-bot|release-approver@/);
+
+  // A stored approver row (as an install that can read CODEOWNERS would grant) reads back with its fields.
+  const grantId = await seedApprover(["release-bot", "khaliq", "agent-relay-code[bot]"]);
+  const approverView = (await env.bearer("/delegates")).body.grants.find((grant: any) => grant.grant_id === grantId);
+  assert.equal(approverView.kind, "approver");
+  assert.equal(approverView.delegate_address, address);
+  assert.deepEqual(approverView.github_logins, ["release-bot", "khaliq", "agent-relay-code[bot]"]);
+  // A delegate grant's view carries none of the approver fields; a pre-0101 row (null kind) reads as a delegate.
+  const other = await env.desktopIdentity("plain-bot");
+  const plain = await env.grant(other.id, scopes);
+  assert.equal("kind" in plain, false);
+  await env.database.query("UPDATE delegation_grants SET kind = NULL WHERE id = $1", [plain.grant_id]);
+  const listed = await env.bearer("/delegates");
+  assert.equal(listed.body.grants.find((grant: any) => grant.grant_id === plain.grant_id).kind, undefined);
+});
+
+test("approvers: GET approver-candidates is a definite 404 approver_grants_unavailable, never the grant-id branch", async (t) => {
+  const { env } = await approverReady(t);
+  const listed = await env.bearer("/delegates/approver-candidates");
+  assert.equal(listed.status, 404, listed.raw);
+  assert.equal(listed.body.code, "approver_grants_unavailable");
+  // Not mistaken for a grant id: another method is 405 here, and no grant row is read or written.
+  const posted = await env.browser("/delegates/approver-candidates", "POST", {});
+  assert.equal(posted.status, 405, posted.raw);
+  // People only, like every route here: an agent's token is refused.
+  const agent = await env.desktopIdentity("candidates-bot");
+  const byAgent = await request(env.origin, `${env.base}/delegates/approver-candidates`, { method: "GET", token: agent.token });
+  assert.equal(byAgent.status, 401, byAgent.raw);
+  // The same refusal as the policy GET for a caller of another workspace, and for no credential.
+  const other = await request(env.origin, `/api/v1/workspaces/${env.otherWorkspaceId}/delegates/approver-candidates`,
+    { token: env.desktop.accessToken });
+  assert.equal(other.status, 403, other.raw);
+  assert.equal(other.body.code, "forbidden");
+  const otherPolicy = await request(env.origin, `/api/v1/workspaces/${env.otherWorkspaceId}/delegates/policy`,
+    { token: env.desktop.accessToken });
+  assert.deepEqual([other.status, other.body.code], [otherPolicy.status, otherPolicy.body.code]);
+  assert.equal((await request(env.origin, `${env.base}/delegates/approver-candidates`)).status, 401);
+});
+
+test("approvers: GET approver-candidates on an unbound workspace is the 404 and provisions nothing", async (t) => {
+  const { env } = await approverReady(t);
+  // An imported workspace starts out unbound; this harness configures no Relaycast provisioner, so a read
+  // that reached workspaceForUser would fail as 403 forbidden, or, with a provisioner, bind the workspace.
+  await env.database.query(
+    "UPDATE workspaces SET relaycast_workspace_id = NULL, relaycast_api_key_ciphertext = NULL, relaycast_binding_claim_id = NULL WHERE id = $1",
+    [env.workspaceId]);
+  const bodies = env.world.bodies.length;
+  for (const listed of [await env.bearer("/delegates/approver-candidates"),
+    await request(env.origin, `/cloud${env.base}/delegates/approver-candidates`, { cookie: env.desktop.session })]) {
+    assert.equal(listed.status, 404, listed.raw);
+    assert.equal(listed.body.code, "approver_grants_unavailable");
+  }
+  assert.equal(env.world.bodies.length, bodies, "no Relaycast call");
+  const row = await env.database.query<{ relaycast_workspace_id: string | null; relaycast_binding_claim_id: string | null }>(
+    "SELECT relaycast_workspace_id, relaycast_binding_claim_id FROM workspaces WHERE id = $1", [env.workspaceId]);
+  assert.deepEqual(row.rows[0], { relaycast_workspace_id: null, relaycast_binding_claim_id: null });
+});
+
+test("approvers: claims and audit name the approver; every class but release, and GitHub-checked targets, refuse at redeem", async (t) => {
+  const { env, recipient, approver, address, seedApprover } = await approverReady(t);
+  const grantId = await seedApprover();
+  // granted_by_standing is always "none": relay-control cannot judge code ownership (cloud#6730).
+  const expected = { grant_id: grantId, agent_id: approver.id, address, granted_by: env.ownerId, granted_by_standing: "none" };
+
+  const comms = { class: "external_comms", target: "slack:ops" };
+  const messageId = send(env, approver, recipient, env.approval([comms]));
+  const attested = await env.attest(recipient, messageId, "own_owner");
+  assert.equal(attested.body.verdict, "delegate", attested.raw);
+  assert.deepEqual(attested.body.claims.approver, expected);
+  assert.equal(attested.body.claims.standing, "own_owner");
+  assert.deepEqual(verifyDelegationJws(attested.body.attestation, await env.jwks()), attested.body.claims);
+  const attestedAudit = (await env.database.query<{ data: Record<string, unknown> }>(
+    "SELECT data FROM delegation_audit_events WHERE event = 'approval.attested'")).rows[0]!;
+  assert.deepEqual(attestedAudit.data.approver, expected);
+
+  // An approver is only ever redeemed for a release or land, as Cloud (cloud#6765, cloud#6789): external_comms, which
+  // redeemed here before, is refused, and nothing is consumed or audited as redeemed.
+  const redeemed = await env.redeem(recipient, attested.body.claims.approval_id, comms);
+  assert.deepEqual(redeemed.body, { ok: false, reason: "unattributable_target" });
+  assert.equal((await env.database.query("SELECT 1 FROM delegation_audit_events WHERE event = 'approval.redeemed'")).rows.length, 0);
+
+  // Every other class but release is unattributable_target too, and a PR or a release would need GitHub reads
+  // (authors, committers, files, compare) relay-control does not make: they fail closed.
+  const sha = "a".repeat(40);
+  for (const [action, reason] of [[{ class: "deploy", target: "relay:prod" }, "unattributable_target"],
+    [{ class: "merge", target: "AgentWorkforce/relay#2250" }, "condition_unavailable"],
+    [{ class: "release", target: `AgentWorkforce/relay:stable:v1.2.3:${sha}:123` }, "condition_unavailable"]] as const) {
+    const sent = send(env, approver, recipient, env.approval([action], { quote: `ok ${action.class}` }));
+    const ok = await env.attest(recipient, sent, "own_owner");
+    assert.equal(ok.body.verdict, "delegate", ok.raw);
+    assert.deepEqual((await env.redeem(recipient, ok.body.claims.approval_id, action)).body, { ok: false, reason }, action.class);
+  }
+});
+
+test("approvers: a moved address is identity_mismatch at attest and at redeem", async (t) => {
+  const { env, recipient, approver, seedApprover } = await approverReady(t);
+  await seedApprover();
+  const prod = { class: "deploy", target: "relay:prod" };
+  const first = send(env, approver, recipient, env.approval([prod]));
+  const attested = await env.attest(recipient, first, "own_owner");
+  assert.equal(attested.body.verdict, "delegate", attested.raw);
+
+  await env.database.query("UPDATE desktop_relay_identities SET address = $1 WHERE agent_remote_id = $2",
+    [`release-approver@cloud-elsewhere`, approver.id]);
+  assert.deepEqual((await env.redeem(recipient, attested.body.claims.approval_id, prod)).body,
+    { ok: false, reason: "identity_mismatch" });
+  const second = send(env, approver, recipient, env.approval([prod], { quote: "deploy again" }));
+  const refused = await env.attest(recipient, second, "own_owner");
+  assert.equal(refused.body.verdict, "none", refused.raw);
+  assert.equal(refused.body.reason, "identity_mismatch");
+});
+
+test("approvers: prompt-delegates omits an approver whose bound address moved", async (t) => {
+  const { env, recipient, approver, address } = await approverReady(t);
+  const made = await env.grant(approver.id, [{ class: "prompt_approval", targets: ["*"] }]);
+  await env.database.query("UPDATE delegation_grants SET kind = 'approver', delegate_address = $2, approver_github_logins = $3 WHERE id = $1",
+    [made.grant_id, address, ["release-bot"]]);
+  const list = () => request(env.origin, `${env.base}/messaging/delegation/prompt-delegates`, {
+    method: "POST", token: env.desktop.accessToken, body: { session_agent_id: recipient.id, session_token: recipient.token } });
+  assert.deepEqual((await list()).body, { delegates: [{ agent_id: approver.id, grant_id: made.grant_id }] });
+  // Same agent id and binding, another address: its answer would be identity_mismatch, so it is not offered.
+  await env.database.query("UPDATE desktop_relay_identities SET address = $1 WHERE agent_remote_id = $2",
+    [`release-approver@cloud-elsewhere`, approver.id]);
+  assert.deepEqual((await list()).body, { delegates: [] });
+});
+
+test("openapi: DelegationReason lists every reason code the service answers", () => {
+  const spec = parseYaml(readFileSync(new URL("../openapi.yaml", import.meta.url), "utf8")) as
+    { components: { schemas: { DelegationReason: { enum: string[] } } } };
+  assert.deepEqual([...spec.components.schemas.DelegationReason.enum].sort(), [...REASON_CODES].sort());
 });

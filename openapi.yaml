@@ -124,6 +124,58 @@ tags:
         ED25519_SHA_512, 4096-byte message cap), one key per profile,
         addressed by alias. A private key stored in Postgres is not a fallback.
 paths:
+  /internal/v1/delegation/trust-backfill:
+    post:
+      operationId: delegationTrustBackfill
+      summary: Pin existing MCP OAuth connections to their agent ids for the trust rule (one-shot, operator)
+      security: [{ factoryInternalToken: [] }]
+      description: |
+        SELFHOST_INTERNAL_TOKEN only (404 when it is unset). A dry run unless
+        `{"apply": true}`. Pins an unpinned, live MCP OAuth grant to its agent id
+        only where stored rows prove it (exactly one hosted participant of the same
+        owner holds the consented name, no other binding, no retirement in flight);
+        creates no rule and no grant; idempotent; each pin is audited
+        `trust_root.backfilled` (actor system, reason backfill). Pages by grant id:
+        pass `next_cursor` as `after`. See docs/owner-delegates.md.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                apply: { type: boolean }
+                limit: { type: integer, minimum: 1, maximum: 2000 }
+                after: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The report (ids only, never tokens)
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [dry_run, scanned, provable, pinned, skipped, pins, next_cursor]
+                properties:
+                  dry_run: { type: boolean }
+                  scanned: { type: integer }
+                  provable: { type: integer }
+                  pinned: { type: integer }
+                  skipped: { type: object, additionalProperties: { type: integer } }
+                  pins:
+                    type: array
+                    items:
+                      type: object
+                      required: [workspace_id, owner_id, oauth_grant_id, agent_id]
+                      properties:
+                        workspace_id: { type: string }
+                        owner_id: { type: string }
+                        oauth_grant_id: { type: string }
+                        agent_id: { type: string }
+                  next_cursor: { type: [string, "null"] }
+        "400": { description: "`invalid_request`" }
+        "401": { description: "`unauthorized`" }
+        "404": { description: "`not_found`: SELFHOST_INTERNAL_TOKEN is not set" }
   /internal/v1/customer-support/reply-notice:
     post:
       operationId: customerSupportReplyNotice
@@ -132,8 +184,10 @@ paths:
       description: |
         Authenticated service callback from relay-agent; never carries reply text.
         Verifies current organization/workspace membership, the exact synced Desktop
-        address and its current Relaycast ownership. Sends an idempotent DM as the
-        member. No Cloud service is required. See docs/customer-support-mcp.md.
+        address and its current Relaycast ownership. Sends an idempotent DM from the
+        workspace's Agent Relay Support identity (`agent-relay-support`, or a stable
+        per-workspace fallback), never as the member, rechecking membership right
+        before the send. No Cloud service is required. See docs/customer-support-mcp.md.
       requestBody:
         required: true
         content:
@@ -868,6 +922,88 @@ paths:
         "403": { $ref: "#/components/responses/DesktopMcpError" }
         "404": { $ref: "#/components/responses/DesktopMcpError" }
         "502": { $ref: "#/components/responses/DesktopMcpError" }
+  /api/v1/workspaces/{workspaceId}/messaging/desktop-identities/attestations:
+    post:
+      operationId: handOffClaudeAttestation
+      summary: Hand a Claude Code call proof over ahead of its call.
+      description: |
+        Claude Code's auto mode refuses a call whose input a hook rewrote, so
+        Desktop posts the PreToolUse hook's proof here and sends the call
+        unchanged. Advertised as `capabilities.claude_attestation_handoff`.
+        Same auth as identity sync (`cli:auth`; cookie requests must pass the
+        origin check); the proof is stored for the authenticated workspace and
+        user, keyed by its `tuid` and bound to the calling session's token
+        family. Format, `kind: "claude"`, lifetime, key and
+        signature are checked here; the tool and tool use are bound, and the
+        tool use spent, only when the desktop-managed `tools/call` whose
+        `_meta["claudecode/toolUseId"]` equals `tuid`, on a session of the same
+        token family, takes it. The same proof again from the same session
+        family is 204; another proof (or the same one from another session
+        family) for a stored tool use, or a proof whose
+        tool use a call already spent, is 409 `conflict`. The Desktop
+        sign-in's redirect token is refused (403 `handoff_not_exchanged`
+        before its exchange, `forbidden` after).
+        A malformed body or proof, or one that is not `kind: "claude"`, is 400
+        `invalid_attestation`; an unknown key, bad signature, expired proof or
+        one issued in the future is 403 `attestation_rejected`. Neither the
+        proof nor key material is echoed. Also served at
+        `/cloud/api/v1/...`.
+
+        Async handoff (advertised as
+        `capabilities.claude_attestation_async_handoff`): the body may instead
+        be `{"async_handoff": true}`, which declares that the calling session's
+        token family deposits proofs in the background (a sentinel kept for
+        two hours; Desktop refreshes it at identity sync), or
+        `{"unattested": "<tool_use_id>"}`, a marker that no proof is coming for
+        that call (kept for 180 s). Both need a session with a token family
+        (400 `unbound` otherwise) and answer 204. A marker's tool-use id must
+        match `^[A-Za-z0-9_-]{1,200}$` (400 `invalid_attestation`); it never
+        replaces a stored proof and stores nothing for a tool use a call
+        already spent. The body is exactly one of the three shapes; mixed or
+        extra members are 400 `invalid_attestation`. A desktop-managed call on
+        a declared token family whose proof has not arrived waits up to 10 s
+        for the proof or the marker, unless the tool never acts as the chat
+        (`list_relay_agents`, `get_relay_agent_card`, `open_shared_sessions`,
+        `search_shared_sessions`, `get_shared_session`,
+        `get_shared_session_context`, `list_session_timings`,
+        `list_session_summaries`, `get_session_summary`, `list_team_activity`,
+        `show_ui`, `show_ui_guide`). A marker is never a proof: the call has
+        no verified chat.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [attestation]
+                  properties:
+                    attestation: { type: string, minLength: 1, maxLength: 4096, description: Compact JWS, the Claude Code call proof. }
+                - type: object
+                  additionalProperties: false
+                  required: [async_handoff]
+                  properties:
+                    async_handoff: { type: boolean, const: true, description: Declares that this session's token family deposits proofs in the background. }
+                - type: object
+                  additionalProperties: false
+                  required: [unattested]
+                  properties:
+                    unattested: { type: string, pattern: "^[A-Za-z0-9_-]{1,200}$", description: The Claude Code tool-use id no proof is coming for. }
+      responses:
+        "204":
+          description: Stored (or already stored), declared, or marked
+        "400": { $ref: "#/components/responses/DesktopMcpError" }
+        "401": { $ref: "#/components/responses/DesktopMcpError" }
+        "403": { $ref: "#/components/responses/DesktopMcpError" }
+        "404": { $ref: "#/components/responses/DesktopMcpError" }
+        "405": { $ref: "#/components/responses/DesktopMcpError" }
+        "409": { $ref: "#/components/responses/DesktopMcpError" }
   /api/v1/workspaces/{workspaceId}/messaging/people:
     get:
       operationId: listMessagingPeople
@@ -882,12 +1018,38 @@ paths:
   /api/v1/workspaces/{workspaceId}/messaging/identity/credential:
     post:
       operationId: issuePersonCredential
-      summary: Mint or recover the caller's human-agent token. Session or cli:auth only.
+      summary: Mint or recover the caller's per-device human-agent token. Session or cli:auth only.
+      description: >-
+        The device is derived from the server-side calling session; body device fields
+        are ignored. The browser's web-device row is not bound to a sign-in, but the
+        session authorizing this request must remain live. Every upstream mint,
+        stored-token probe and legacy-fallback identity lookup has a 15-second
+        deadline; immediate undo of a mint whose authority ended has a 5-second
+        budget. Errors use the hosted {error: human-readable message, code:
+        machine-readable code} envelope. A Relaycast without the device-token route
+        retains the legacy shared-token success shape.
       parameters:
         - $ref: "#/components/parameters/WorkspaceId"
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                refusedTokenSha256:
+                  type: [string, "null"]
+                  pattern: '^[0-9a-f]{64}$'
+                  description: >-
+                    SHA-256 of the token the client saw refused. A match forces a
+                    re-mint at most once per device every 30 seconds; absent or null
+                    changes nothing. Other body keys are ignored.
       responses:
         "200":
-          description: Identity envelope with the human agent name, id, token, and public Relaycast origin
+          description: >-
+            Identity envelope with the human agent name, id, token and public
+            Relaycast origin. Device-token responses also include device and expiresAt;
+            only the legacy missing-route fallback omits them.
           content:
             application/json:
               schema:
@@ -902,15 +1064,88 @@ paths:
                       agentId: { type: string }
                       token: { type: string }
                       relaycastUrl: { type: string, format: uri }
+                      device:
+                        type: object
+                        required: [id, name, kind]
+                        properties:
+                          id: { type: string }
+                          name: { type: string }
+                          kind: { type: string, enum: [desktop, cli, web] }
+                      expiresAt: { type: string, format: date-time }
+        "400":
+          description: invalid_request; malformed JSON, non-object body or invalid refusedTokenSha256
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, code]
+                properties:
+                  error: { type: string, description: Human-readable explanation }
+                  code: { type: string, description: Machine-readable error code }
+        "401":
+          description: Missing or invalid authentication before the credential operation starts
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, code]
+                properties:
+                  error: { type: string, description: Human-readable explanation }
+                  code: { type: string, description: Machine-readable error code }
         "403":
           description: >-
-            Agent, CI, or service credential, or cookie request failed the origin check;
-            or `gate_only` on a gate-only install (SELFHOST_RELAYGATE_PUBLIC_URL): no
-            identity is registered and no token is issued, the body carries
-            `urls.relaycastUrl` and `urls.relaygateUrl`, and the call is audited as
-            `workspace.person_credential.withheld`
+            Agent, CI or service credential, cookie origin-check failure, Desktop
+            handoff_not_exchanged or handoff_not_capable, or device_revoked when
+            a stored device is revoked or the calling session/membership ends while
+            this credential request is in flight (including browser requests).
+            On a gate-only install, gate_only carries urls.relaycastUrl and
+            urls.relaygateUrl; no identity or token is issued, and the call is
+            audited as workspace.person_credential.withheld.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, code]
+                properties:
+                  error: { type: string, description: Human-readable explanation }
+                  code: { type: string, description: Machine-readable error code }
         "409":
           description: register_human admission is full, or the name is held by someone else
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, code]
+                properties:
+                  error: { type: string, description: Human-readable explanation }
+                  code: { type: string, description: Machine-readable error code }
+        "429":
+          description: rate_limited; a forced re-mint is inside the per-device 30-second window
+          headers:
+            Retry-After:
+              description: Seconds until a forced re-mint is allowed again
+              schema: { type: integer, minimum: 1 }
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, code]
+                properties:
+                  error: { type: string, description: Human-readable explanation }
+                  code: { type: string, description: Machine-readable error code }
+        "502":
+          description: >-
+            upstream_unavailable; Relaycast refused the mint or its outcome is
+            unknown after an outage/timeout. A probe outage may serve only an
+            unexpired stored token with live calling authority.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, code]
+                properties:
+                  error: { type: string, description: Human-readable explanation }
+                  code: { type: string, description: Machine-readable error code }
   /api/v1/workspaces/{workspaceId}/messaging/conversations/{agentName}:
     get:
       operationId: readPersonConversation
@@ -3377,7 +3612,28 @@ paths:
         Expiry defaults to 30 days, at most min(90, policy max_expiry_days).
         `prompt_approval` targets are `*` or `<agent id>:*`. One active grant
         per (owner, delegate): widening is a new grant after revoking.
-        Audited `grant.created`.
+        Audited `grant.created`. `kind: approver` makes a granted approver
+        (cloud#6709): pinned to the agent id and to `delegate_address`, which
+        must equal the address the agent is bound at now (`identity_mismatch`
+        otherwise; a claimed agent has none), with at least one
+        `github_logins` entry. Every approver scope target must name an exact
+        `owner/repo` (`approver_target_not_repo` otherwise), every scope must
+        be the `release` class (`approver_class_not_release`; a land is a
+        release target), every repository must be AgentWorkforce/cloud or
+        AgentWorkforce/relay-app (`approver_repo_not_allowed`), as Cloud
+        (cloud#6789), and the granter must be a code owner of all of each
+        repository (cloud#6730).
+        relay-control reads no CODEOWNERS, so it cannot confirm that and
+        refuses every approver with `403 not_code_owner`: approver grants are
+        unavailable on this install (a name that is not exactly `owner/repo`,
+        such as `Agent_Workforce/relay`, is never on the approver repository
+        list, so it is `approver_repo_not_allowed` first). Each refused approver grant is
+        logged as `delegation.refused`, op `approver_grant`, with reason
+        `identity_unpinnable`, `identity_mismatch`, `approver_target_not_repo`,
+        `approver_class_not_release`, `approver_repo_not_allowed`,
+        `unconfigured` or `codeowners_unreadable`. An approver row that exists attests only
+        with own_owner standing; its claims, audit and redeem response carry
+        `approver`, with `granted_by_standing` always `none`.
       security:
         - bearerAuth: []
         - cookieAuth: []
@@ -3392,9 +3648,9 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/DelegateGrant" }
-        "400": { description: "`invalid_request` (unknown field, unknown class, invalid target pattern, duplicate class) or `invalid_expiry`" }
+        "400": { description: "`invalid_request` (unknown field, unknown class, invalid target pattern, duplicate class), `invalid_expiry`, `approver_target_not_repo` (an approver target names no exact owner/repo), `approver_class_not_release` (an approver scope that is not release) or `approver_repo_not_allowed` (an approver repository with no allow-list)" }
         "401": { description: "`unauthorized`" }
-        "403": { description: "`forbidden`, `not_enabled`, `out_of_scope` (class not allowed by policy), `not_delegate` (agent not bound to the caller) or `csrf_rejected`" }
+        "403": { description: "`forbidden`, `not_enabled`, `out_of_scope` (class not allowed by policy), `not_delegate` (agent not bound to the caller), `identity_mismatch` (approver address is not the bound address), `not_code_owner` (every approver on relay-control, which cannot read CODEOWNERS) or `csrf_rejected`" }
         "409": { description: "`grant_exists`" }
         "503": { description: "`unavailable`" }
   /api/v1/workspaces/{workspaceId}/delegates/{grantId}:
@@ -3483,6 +3739,496 @@ paths:
                   revoked: { type: array, items: { type: string } }
         "400": { description: "`invalid_request`" }
         "403": { description: "`forbidden` (including `all` without admin role) or `csrf_rejected`" }
+  /api/v1/workspaces/{workspaceId}/delegates/trust-rule:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - name: owner
+        in: query
+        required: false
+        description: GET and DELETE only. An org owner or admin may act on another owner's rule by user id.
+        schema: { type: string, format: uuid }
+    get:
+      operationId: getDelegationTrustRule
+      tags: [Owner delegates]
+      description: |
+        Human-only. The owner's set-once trust rule (null when off), the agents it
+        covers now (one system grant each, with the root it was proven through),
+        and the agents an unexpired owner-made grant shadows (that grant wins).
+        See docs/owner-delegates.md, "Trust rule".
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: The rule and its coverage
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [rule, covered, shadowed]
+                properties:
+                  rule:
+                    oneOf:
+                      - $ref: "#/components/schemas/DelegationTrustRule"
+                      - type: "null"
+                  covered:
+                    type: array
+                    items:
+                      type: object
+                      required: [grant_id, chain, delegate_agent_id, created_at, root_kind, connector, root_agent_id, launched_by, hops]
+                      properties:
+                        grant_id: { type: string }
+                        chain:
+                          type: string
+                          enum: [proven, broken, unknown]
+                          description: The chain read now, writing nothing. `broken` when it no longer proves out on the records the grant was created on (its next use revokes it).
+                        delegate_agent_id: { type: string }
+                        created_at: { type: string, format: date-time }
+                        root_kind: { type: [string, "null"], enum: [claim, connector, null] }
+                        connector: { type: [string, "null"] }
+                        root_agent_id: { type: [string, "null"] }
+                        launched_by: { type: [string, "null"] }
+                        hops: { type: integer, minimum: 0 }
+                  shadowed:
+                    type: array
+                    items:
+                      type: object
+                      required: [grant_id, delegate_agent_id, expires_at]
+                      properties:
+                        grant_id: { type: string }
+                        delegate_agent_id: { type: string }
+                        expires_at: { type: string, format: date-time }
+        "400": { description: "`invalid_request` (a malformed `owner`)" }
+        "403": { description: "`forbidden` (another owner without admin role)" }
+    put:
+      operationId: putDelegationTrustRule
+      tags: [Owner delegates]
+      description: |
+        Human-only, delegation on. Turns the caller's own trust rule on (201 the
+        first time, 200 after: idempotent), or sets which classes still need an
+        owner-minted (tier O) approval under it (default none; copied to every
+        system grant of the rule in the same transaction). The rule covers every
+        agent the caller connected (a completed claim, or a live MCP OAuth grant
+        pinned to the agent's id) and every agent those launch through Control,
+        for every class the workspace policy allows, with no expiry, until revoked.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                require_tier_o: { type: array, items: { $ref: "#/components/schemas/DelegationActionClass" } }
+      responses:
+        "200":
+          description: The rule was already on
+          content:
+            application/json:
+              schema: { type: object, required: [rule], properties: { rule: { $ref: "#/components/schemas/DelegationTrustRule" } } }
+        "201":
+          description: The rule was turned on
+          content:
+            application/json:
+              schema: { type: object, required: [rule], properties: { rule: { $ref: "#/components/schemas/DelegationTrustRule" } } }
+        "400": { description: "`invalid_request`" }
+        "403": { description: "`not_enabled`, `forbidden` or `csrf_rejected`" }
+    delete:
+      operationId: revokeDelegationTrustRule
+      tags: [Owner delegates]
+      description: |
+        Human-only one-click revoke, allowed while delegation is off: the rule,
+        every system grant it created, and their unredeemed and gate-spent
+        approvals, in one transaction. `revoked_grants` counts the grants this
+        call revoked.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: Revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revoked, revoked_grants, revoked_grant_ids]
+                properties:
+                  revoked: { type: string }
+                  revoked_grants: { type: integer, minimum: 0 }
+                  revoked_grant_ids: { type: array, items: { type: string } }
+        "403": { description: "`forbidden` or `csrf_rejected`" }
+        "404": { description: "`not_found`: no trust rule is on" }
+  /api/v1/workspaces/{workspaceId}/delegates/roles:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    get:
+      operationId: listDelegationRoles
+      tags: [Owner delegates]
+      description: |
+        Human-only. The preset roles (Trusted, Standard, Read-only) with their
+        classes, ask-first list, pr_ops limit and required conditions, plus the
+        building blocks of a custom role: each class with a one-line
+        description, the pr_ops operations, required condition types,
+        principal kinds and connector kinds. Static. See docs/owner-delegates.md,
+        "Role bindings".
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: Presets and building blocks
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [presets, classes, pr_ops_ops, required_condition_types, principal_kinds, connector_kinds]
+                properties:
+                  presets: { type: array, items: { type: object } }
+                  classes:
+                    type: array
+                    items:
+                      type: object
+                      required: [class, description]
+                      properties:
+                        class: { $ref: "#/components/schemas/DelegationActionClass" }
+                        description: { type: string }
+                  pr_ops_ops: { type: array, items: { type: string } }
+                  required_condition_types: { type: array, items: { type: string } }
+                  principal_kinds: { type: array, items: { type: string } }
+                  connector_kinds: { type: array, items: { type: string } }
+  /api/v1/workspaces/{workspaceId}/delegates/bindings:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - name: owner
+        in: query
+        required: false
+        description: GET only. An org owner or admin may read another owner's bindings by user id.
+        schema: { type: string, format: uuid }
+    get:
+      operationId: listDelegationBindings
+      tags: [Owner delegates]
+      description: |
+        Human-only. The owner's role bindings (a legacy trust rule reads as role
+        `legacy`), each with how many agents it decides for now, and a
+        one-click recommendation (Trusted for every Relay agent) while no Relay
+        agents binding exists and delegation is on.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: Bindings
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [bindings, recommendation]
+                properties:
+                  bindings: { type: array, items: { $ref: "#/components/schemas/DelegationBinding" } }
+                  recommendation: { type: [object, "null"] }
+    post:
+      operationId: createDelegationBinding
+      tags: [Owner delegates]
+      description: |
+        Human-only, delegation on. Creates the caller's own binding: a principal
+        (`relay_agents`, `connector_kind`, `group` or `agent`) gets a role
+        (`trusted`, `standard`, `read_only`, `custom` or `excluded`). A preset
+        resolves its classes once, when saved; `custom` names them. `targets`
+        (repo patterns) and `expires_at` are optional; omitted means every target
+        the owner has standing over, with no expiry. `all_workspaces` creates one
+        binding per workspace the caller belongs to (built-in principals only).
+        An agent principal must prove out as the caller's by ownership chain.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [principal, role]
+              properties:
+                principal:
+                  type: object
+                  required: [kind]
+                  properties:
+                    kind: { type: string, enum: [relay_agents, connector_kind, group, agent] }
+                    ref: { type: [string, "null"] }
+                role: { type: string, enum: [trusted, standard, read_only, custom, excluded] }
+                classes: { type: array, items: { $ref: "#/components/schemas/DelegationActionClass" } }
+                require_tier_o: { type: array, items: { $ref: "#/components/schemas/DelegationActionClass" } }
+                pr_ops_limit: { type: [array, "null"], items: { type: string } }
+                required_conditions: { type: object }
+                targets: { type: [array, "null"], items: { type: string } }
+                expires_at: { type: [string, "null"], format: date-time }
+                all_workspaces: { type: boolean }
+      responses:
+        "201":
+          description: Created (`{binding}`, or `{bindings, skipped}` with `all_workspaces`)
+          content:
+            application/json:
+              schema: { type: object }
+        "400": { description: "`invalid_request`" }
+        "403": { description: "`not_enabled`, `forbidden` or `csrf_rejected`" }
+        "404": { description: "`not_found`: the group is not the caller's" }
+        "409": { description: "`binding_exists`, with the existing `binding_id`" }
+        "422": { description: "`not_owned`: the agent is not proven to be the caller's" }
+  /api/v1/workspaces/{workspaceId}/delegates/bindings/{bindingId}:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - name: bindingId
+        in: path
+        required: true
+        schema: { type: string }
+      - name: owner
+        in: query
+        required: false
+        description: An org owner or admin may act on another owner's binding by user id.
+        schema: { type: string, format: uuid }
+    get:
+      operationId: getDelegationBinding
+      tags: [Owner delegates]
+      description: Human-only. One binding and the agents it decides for now, each with its chain read now (writing nothing).
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: The binding
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [binding, covered]
+                properties:
+                  binding: { $ref: "#/components/schemas/DelegationBinding" }
+                  covered: { type: array, items: { type: object } }
+        "404": { description: "`not_found`" }
+    patch:
+      operationId: updateDelegationBinding
+      tags: [Owner delegates]
+      description: |
+        Human-only. Changes what a binding grants; its principal is fixed. Every
+        system grant of the owner is re-resolved in the same transaction, so a
+        narrowing takes effect at once. Anything but `excluded` needs delegation on.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        "200":
+          description: Updated
+          content:
+            application/json:
+              schema: { type: object, required: [binding], properties: { binding: { $ref: "#/components/schemas/DelegationBinding" } } }
+        "400": { description: "`invalid_request`" }
+        "403": { description: "`not_enabled`, `forbidden` or `csrf_rejected`" }
+        "404": { description: "`not_found`" }
+    delete:
+      operationId: revokeDelegationBinding
+      tags: [Owner delegates]
+      description: Human-only, allowed while delegation is off. Removes the binding and every system grant it created, with their approvals.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: Revoked
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [revoked, revoked_grants]
+                properties:
+                  revoked: { type: string }
+                  revoked_grants: { type: integer, minimum: 0 }
+        "404": { description: "`not_found`" }
+  /api/v1/workspaces/{workspaceId}/delegates/groups:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    get:
+      operationId: listDelegationGroups
+      tags: [Owner delegates]
+      description: |
+        Human-only. The built-in groups (members null: proven per agent) and the
+        owner's custom groups, each member re-proven now (`proven` null when the
+        chain cannot be read).
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: Groups
+          content:
+            application/json:
+              schema: { type: object, required: [groups], properties: { groups: { type: array, items: { type: object } } } }
+    post:
+      operationId: createDelegationGroup
+      tags: [Owner delegates]
+      description: Human-only, delegation on. Creates a custom group of the caller's own agents; every member must prove out now.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                agent_ids: { type: array, items: { type: string } }
+      responses:
+        "201": { description: "`{group}`" }
+        "400": { description: "`invalid_request`" }
+        "403": { description: "`not_enabled`, `forbidden` or `csrf_rejected`" }
+        "422": { description: "`not_owned`, with the `agent_ids` that did not prove out" }
+  /api/v1/workspaces/{workspaceId}/delegates/groups/{groupId}:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - name: groupId
+        in: path
+        required: true
+        schema: { type: string }
+    patch:
+      operationId: updateDelegationGroup
+      tags: [Owner delegates]
+      description: |
+        Human-only. Renames a group, or adds and removes members (an added member
+        must prove out now; adding needs delegation on). Re-resolves the owner's
+        system grants at once.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                add: { type: array, items: { type: string } }
+                remove: { type: array, items: { type: string } }
+      responses:
+        "200": { description: "`{group}`" }
+        "404": { description: "`not_found`" }
+        "422": { description: "`not_owned`, with `agent_ids`" }
+    delete:
+      operationId: revokeDelegationGroup
+      tags: [Owner delegates]
+      description: Human-only. Removes a group, every binding naming it and their system grants.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200": { description: "`{revoked, revoked_bindings, revoked_grants}`" }
+        "404": { description: "`not_found`" }
+  /api/v1/workspaces/{workspaceId}/delegates/agents:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    get:
+      operationId: listDelegationAgents
+      tags: [Owner delegates]
+      description: |
+        Human-only. The owner's agents by immutable id (connected roots and the
+        workers they launched), each proven by ownership chain, never by name,
+        with who decides for it now: the owner's own grant, the most specific
+        binding, `excluded`, or nothing.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: Agents
+          content:
+            application/json:
+              schema: { type: object, required: [agents], properties: { agents: { type: array, items: { type: object } } } }
+  /api/v1/workspaces/{workspaceId}/delegates/approver-candidates:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    get:
+      operationId: listApproverCandidates
+      tags: [Owner delegates]
+      description: |
+        Human-only. Cloud's list of the agents an approver grant can be pinned to
+        (cloud#6790, #6810). relay-control grants no approvers (it reads no
+        CODEOWNERS, so `POST /delegates` with `kind: "approver"` always refuses),
+        so this always answers `404 approver_grants_unavailable`. relay-web shows
+        that as "Approver grants aren't available on this install".
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "404": { description: "`approver_grants_unavailable`" }
+  /internal/v1/delegation/role-quiesce:
+    post:
+      operationId: delegationRoleQuiesce
+      tags: [Owner delegates]
+      description: |
+        Operator only (SELFHOST_INTERNAL_TOKEN; 404 without it). The rollback step
+        for role bindings: every owner with a live role binding loses ALL their live
+        rules, the legacy rule included, with their system grants and approvals
+        (reason `role_bindings_quiesced`), one transaction per owner; an owner with
+        only a plain legacy rule is untouched. A build from before roles would read
+        a binding as an every-class rule, and a legacy rule left live would be what
+        restricted agents fall through to. A DRY RUN unless `{"apply": true}` (it
+        lists every rule an apply would end); idempotent. At most `limit` owners per call,
+        and the report does not say whether more remain: stop writes first, rerun
+        until a dry run lists nothing, and dry-run again right before cutover.
+        Exclusions do not survive a rollback. See docs/owner-delegates.md,
+        "Rolling back role bindings".
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                apply: { type: boolean }
+                limit: { type: integer, minimum: 1, maximum: 5000 }
+      responses:
+        "200": { description: "`{dry_run, bindings, revoked_grants}`" }
+        "400": { description: "`invalid_request`" }
+        "401": { description: "`unauthorized`" }
+  /internal/v1/delegation/role-seed:
+    post:
+      operationId: delegationRoleSeed
+      tags: [Owner delegates]
+      description: |
+        Operator only (SELFHOST_INTERNAL_TOKEN; 404 without it). Turns every live
+        legacy trust rule into a Relay agents binding with the Trusted preset. A
+        DRY RUN unless the body says `{"apply": true}`; idempotent; an owner who
+        already has a Relay agents binding is skipped. Pages by rule id.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                apply: { type: boolean }
+                limit: { type: integer, minimum: 1, maximum: 500 }
+                after: { type: string }
+      responses:
+        "200": { description: "`{dry_run, scanned, converted, skipped, rules, next_cursor}`" }
+        "400": { description: "`invalid_request`" }
+        "401": { description: "`unauthorized`" }
   /api/v1/workspaces/{workspaceId}/delegates/claims:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -3627,6 +4373,271 @@ paths:
                   approval_id: { type: string, pattern: "^apv_[A-Za-z0-9]{8,64}$" }
         "400": { description: "`invalid_request` or `invalid_expiry`" }
         "403": { description: "`forbidden`, `not_enabled`, `out_of_scope` (class not allowed by policy) or `csrf_rejected`" }
+  /api/v1/workspaces/{workspaceId}/delegates/approval-requests/{requestId}:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - { name: requestId, in: path, required: true, schema: { type: string, pattern: "^apq_[A-Za-z0-9]{8,64}$" } }
+    get:
+      operationId: getDelegationApprovalRequest
+      tags: [Owner delegates]
+      description: |
+        A one-tap tier O approval request a delegate made to its owner with the
+        `request_owner_approval` MCP tool (Cloud's twin, cloud#6704).
+        Human-only, like `POST delegates/approvals`. Only the request's owner
+        sees it; anyone else gets 404. A pending request past `expires_at` is
+        expired, once, when it is read.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: The request
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DelegationApprovalRequest" }
+        "401": { description: Missing or invalid credential }
+        "403": { description: "`forbidden`: not a human credential, or not a member" }
+        "404": { description: "`not_found`: no such request for this owner" }
+    post:
+      operationId: decideDelegationApprovalRequest
+      tags: [Owner delegates]
+      description: |
+        The owner approves or denies. Approving mints exactly the requested
+        actions as a tier O approval (default 1-hour window from now,
+        `single_use` as requested), audited `approval.minted` with
+        `request_id`, then `approval_request.approved`; the policy is checked
+        again first. Denying always works (`approval_request.denied`). A
+        request is decided once; two racing taps mint once.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [decision]
+              properties:
+                decision: { type: string, enum: [approve, deny] }
+      responses:
+        "200":
+          description: Decided
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DelegationApprovalRequest" }
+        "400": { description: "`invalid_request`: the body is not `{decision}`" }
+        "401": { description: Missing or invalid credential }
+        "403": { description: "`forbidden`, `not_enabled`, `out_of_scope` (policy refuses an action now) or `csrf_rejected`" }
+        "404": { description: "`not_found`: no such request for this owner" }
+        "409":
+          description: "`decided` or `expired`; `request` carries its final state"
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [error, code, request]
+                properties:
+                  error: { type: string }
+                  code: { type: string, enum: [decided, expired] }
+                  request: { $ref: "#/components/schemas/DelegationApprovalRequest" }
+  /api/v1/workspaces/{workspaceId}/delegates/gates:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    get:
+      operationId: listDelegationGates
+      tags: [Owner delegates]
+      description: |
+        Release gates (relay design §11a.3). Human-only (browser session or
+        verified Desktop bearer). The caller's gates; workspace owner/admin may
+        pass `all=1`. Allowed while delegation is off.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - { name: all, in: query, required: false, schema: { type: string, enum: ["1"] } }
+      responses:
+        "200":
+          description: Gates
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [gates]
+                properties:
+                  gates: { type: array, items: { $ref: "#/components/schemas/DelegationGate" } }
+        "401": { description: "`unauthorized`" }
+        "403": { description: "`forbidden`" }
+    post:
+      operationId: registerDelegationGate
+      tags: [Owner delegates]
+      description: |
+        Register exactly which workflow may redeem: `repo`, `workflow_ref`
+        (the workflow the run starts from, in that repo, pinned to a ref),
+        optionally `job_workflow_ref` (when the publishing job runs inside a
+        reusable workflow, which may live in another repo), `event`,
+        and either an exact `ref` (`refs/heads/...` or `refs/tags/...`) or a
+        `ref_pattern` of the form `refs/tags/<literal prefix>*` (one trailing
+        `*`). `target_prefix` must start with `<repo>:` and contain no
+        whitespace or `*`. `event` is one of push, workflow_dispatch, release
+        and schedule. Human-only (browser session or verified Desktop
+        bearer, of a current member), delegation on. The same live gate
+        (owner, repo, workflow_ref, job_workflow_ref, event, target_prefix)
+        cannot be registered twice. Audited `gate.registered`.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DelegationGateInput" }
+      responses:
+        "201":
+          description: Registered gate
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DelegationGate" }
+        "400": { description: "`invalid_request`" }
+        "401": { description: "`unauthorized`" }
+        "403": { description: "`forbidden`, `not_enabled`, `csrf_rejected`, or `gate_owner_unqualified` (only an org owner or admin may own a gate, D5)" }
+        "409": { description: "`gate_exists`: you already registered this gate; `gate_limit`: 10 live gates already share this repository and workflow file (workflow_ref without its @ref)" }
+        "422": { description: "`repository_unresolved`: GitHub knows no repository by that name that this workspace can see (the gate is pinned to its ids at registration)" }
+        "503": { description: "`unavailable`: GitHub could not be reached to resolve the repository" }
+    delete:
+      operationId: deleteDelegationGate
+      tags: [Owner delegates]
+      description: |
+        Remove a gate named by `?gate_id=` or `{"gate_id": ...}`: its owner, or
+        a workspace owner/admin. Allowed while delegation is off. Audited
+        `gate.deleted`.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - { name: gate_id, in: query, required: false, schema: { type: string, pattern: "^gate_[A-Za-z0-9]{8,64}$" } }
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                gate_id: { type: string, pattern: "^gate_[A-Za-z0-9]{8,64}$" }
+      responses:
+        "200":
+          description: Deleted
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [gate_id, deleted]
+                properties:
+                  gate_id: { type: string }
+                  deleted: { const: true }
+        "404": { description: "`not_found`" }
+  /api/v1/workspaces/{workspaceId}/delegates/gates/redeem:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    post:
+      operationId: redeemThroughDelegationGate
+      tags: [Owner delegates]
+      description: |
+        The publishing job redeems the approval itself (§11a.3), with
+        `Authorization: Bearer <workflow OIDC token>`. The token is verified
+        against its issuer's JWKS (GitHub Actions, plus
+        SELFHOST_DELEGATION_OIDC_ISSUERS), its issuer, its audience (this
+        deployment's origin) and its validity window. `repository`,
+        `workflow_ref`, `ref` (or the gate's `ref_pattern`) and
+        `event_name` must match a registered gate exactly, plus
+        `job_workflow_ref` when the gate sets it (`gate_unknown` when
+        the repository has no gate, `gate_mismatch` when no gate's workflow
+        identity matches). The gate's repository ids were resolved and
+        pinned at registration, before its 201, and redeem never pins: a
+        token that matches a gate by name but does not carry those
+        `repository_id` and `repository_owner_id` is `repository_mismatch`,
+        not `gate_mismatch`.
+        and the action's target must start with that gate's `target_prefix`
+        (`target_prefix`). Until a gate matches, nothing is written to the
+        workspace's audit log; a key outage with no cached keys is
+        `unavailable`. Then the normal redeem checks run (approval, grant,
+        delegate binding, scope, policy, tier O, revocation, expiry, the gate
+        owner's standing, conditions). A `release` target must name exactly
+        one release (§11a.2); any other approval is malformed.
+
+        Single use is per action, `(approval_id, class, target)`, not per
+        approval: the first redeem of an action consumes that action and
+        binds it to the token's `run_id`. A later redeem of the same action
+        in the same run (another job, or a later attempt) answers
+        `{ok:true, consumed:true, same_run:true}`; any other run gets
+        `consumed`. Another action of the same approval is redeemed on its
+        own, with its own checks, and is never `same_run` because a sibling
+        was. `dry_run: true` runs every check, never consumes, and answers
+        `{ok:true, consumed:false, dry_run:true}` or
+        `{ok:false, reason, dry_run:true}`; it takes no lock, so a change
+        committing after its last read is not reflected. Audited `gate.redeemed`,
+        `gate.checked` (a passing dry run) or `gate.refused` (with
+        `dry_run: true` in the event data for a dry run), auth method
+        `github_oidc`. A gate serves only while its owner is still an org
+        owner or admin (D5), re-checked under the consuming transaction's
+        locks: an owner demoted to `member` no longer serves, and with no
+        other qualified gate the answer is `gate_owner_unqualified`.
+        Repository names match case-insensitively.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [approval_id, action]
+              properties:
+                approval_id: { type: string, pattern: "^apv_[A-Za-z0-9]{8,64}$" }
+                action:
+                  type: object
+                  additionalProperties: false
+                  required: [class, target]
+                  properties:
+                    class: { $ref: "#/components/schemas/DelegationActionClass" }
+                    target: { type: string, maxLength: 256 }
+                dry_run: { type: boolean }
+      responses:
+        "200":
+          description: >-
+            A redeem (`ok: true`), or any dry run (report-only), with its verdict. Status codes fail closed for a
+            plain `curl -f` step, as Cloud: a refusal is 401 (`oidc_invalid`), 503 (`unavailable`,
+            `condition_unavailable`: retry) or 403 (every other reason: final), with the same body.
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    required: [ok, consumed]
+                    properties:
+                      ok: { const: true }
+                      consumed: { const: true }
+                      same_run: { const: true }
+                  - type: object
+                    required: [ok, consumed, dry_run]
+                    properties:
+                      ok: { const: true }
+                      consumed: { const: false }
+                      dry_run: { const: true }
+                  - type: object
+                    required: [ok, reason]
+                    properties:
+                      ok: { const: false }
+                      reason: { $ref: "#/components/schemas/DelegationReason" }
+                      unmet: { type: array, items: { $ref: "#/components/schemas/DelegationCondition" } }
+                      dry_run: { const: true }
+        "400": { description: "`invalid_request`" }
+        "401": { description: "`unauthorized`: no bearer; or a refusal `{ok:false, reason:\"oidc_invalid\"}`" }
+        "403": { description: "A final refusal `{ok:false, reason}` (not a dry run)" }
+        "429": { description: "`rate_limited`" }
+        "503": { description: "`unavailable`, or a retryable refusal `{ok:false, reason}` (`unavailable`, `condition_unavailable`)" }
   /api/v1/workspaces/{workspaceId}/delegates/audit:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -3682,6 +4693,27 @@ paths:
   /api/v1/workspaces/{workspaceId}/delegates/policy:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
+    get:
+      operationId: getDelegationPolicy
+      tags: [Owner delegates]
+      description: |
+        Human-only, any member of the workspace (a browser session or a
+        Desktop-verified bearer, as the other workspace delegation reads).
+        Read-only: the stored workspace policy, or the defaults when none is
+        stored yet (`delegation_enabled` false, `max_expiry_days` 90,
+        `allowed_classes` null, `require_tier_o` [], `code_owner_match`
+        any_path). Not audited.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "200":
+          description: The workspace delegation policy
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DelegationPolicy" }
+        "401": { description: "`unauthorized`" }
+        "403": { description: "`forbidden`: not a member of this workspace, or not a human caller" }
     put:
       operationId: putDelegationPolicy
       tags: [Owner delegates]
@@ -10363,7 +11395,9 @@ components:
     DelegationReason:
       type: string
       enum: [not_enabled, not_delegate, no_approval, out_of_scope, expired, revoked, recipient_policy, tier_o_required,
-        consumed, not_pending, unavailable, condition_unmet, condition_unavailable, predates_grant]
+        consumed, not_pending, unavailable, condition_unmet, condition_unavailable, predates_grant, gate_unknown, oidc_invalid,
+        gate_mismatch, target_prefix, sha_mismatch, repository_mismatch, gate_owner_unqualified, identity_mismatch,
+        protected_path, self_approval, unattributed_commit, unattributable_target]
     DelegationCondition:
       oneOf:
         - { type: object, additionalProperties: false, required: [type], properties: { type: { const: ci_green } } }
@@ -10387,6 +11421,49 @@ components:
       properties:
         error: { type: string, description: Human-readable message }
         code: { type: string, description: Stable machine-readable code }
+    DelegationGate:
+      type: object
+      required: [gate_id, owner_id, repo, workflow_ref, event, target_prefix, created_at]
+      description: Exactly one of `ref` and `ref_pattern` is present.
+      properties:
+        gate_id: { type: string }
+        repo: { type: string }
+        issuer: { type: string, description: Present only for a gate on a self-host issuer (relay-control) }
+        workflow_ref: { type: string }
+        job_workflow_ref: { type: string, description: Present only for a gate on a reusable workflow }
+        ref: { type: string }
+        ref_pattern: { type: string }
+        event: { type: string }
+        target_prefix: { type: string }
+        repository_id: { type: string, description: "GitHub's repository id, resolved and pinned at registration (before the 201); redeem never pins" }
+        repository_owner_id: { type: string, description: "GitHub's repository owner id, pinned with repository_id at registration" }
+        allow_source_sha_mismatch: { const: true, description: "Present only when true: candidate-run release targets may name a source commit other than the run's sha" }
+        default_branch: { type: string, description: "The repository's default branch, as GitHub reported it at registration" }
+        owner_id: { type: string }
+        created_at: { type: string, format: date-time }
+    DelegationGateInput:
+      type: object
+      additionalProperties: false
+      required: [repo, workflow_ref, event, target_prefix]
+      description: Exactly one of `ref` and `ref_pattern`.
+      oneOf:
+        - required: [ref]
+          not: { required: [ref_pattern] }
+        - required: [ref_pattern]
+          not: { required: [ref] }
+      properties:
+        repo: { type: string, pattern: "^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100}$" }
+        issuer: { type: string, description: "relay-control only: a self-host issuer from SELFHOST_DELEGATION_OIDC_ISSUERS. Default GitHub Actions. A same-named repository on another issuer is another repository." }
+        workflow_ref: { type: string, maxLength: 512, description: "<repo>/.github/workflows/<file>@<the gate's ref, or its ref_pattern for a tag gate>", example: "AgentWorkforce/relay-app/.github/workflows/desktop-promote.yml@refs/heads/main" }
+        job_workflow_ref: { type: string, maxLength: 512, description: "The reusable workflow the publishing job runs in: <owner>/<repo>/.github/workflows/<file>@<full ref, the gate's ref_pattern, or a 40-hex lowercase commit SHA>", example: "AgentWorkforce/release-workflows/.github/workflows/publish.yml@0123456789abcdef0123456789abcdef01234567" }
+        ref: { type: string, pattern: "^refs/(heads|tags)/[^\\s*]{1,250}$", example: "refs/heads/main" }
+        ref_pattern: { type: string, pattern: "^refs/tags/[^\\s*]{1,200}\\*$", example: "refs/tags/v2026.*" }
+        event: { type: string, enum: [push, workflow_dispatch, release, schedule], example: workflow_dispatch }
+        target_prefix: { type: string, maxLength: 256, description: "Starts with <repo>: and ends with : (a segment boundary); no wildcard", example: "AgentWorkforce/relay-app:" }
+        allow_source_sha_mismatch: { type: boolean, description: "Opt out of binding candidate-run release targets to the run's sha claim (land and iOS targets are always bound). Default false. Only on a gate whose ref is refs/heads/<the repository's default branch> (400 otherwise)." }
+        repository_id: { type: string, pattern: "^[1-9][0-9]{0,19}$", description: "relay-control only, for a gate on a self-host issuer (required there, refused for GitHub Actions): the repository's id, pinned as given. A GitHub Actions gate is resolved on GitHub." }
+        repository_owner_id: { type: string, pattern: "^[1-9][0-9]{0,19}$", description: "With repository_id." }
+        default_branch: { type: string, maxLength: 250, description: "relay-control only, with repository_id for a self-host issuer: the repository's default branch." }
     DelegationAction:
       type: object
       description: An action as attested (class, target, conditions); a delegate's `note` never reaches a claim.
@@ -10412,6 +11489,22 @@ components:
       properties:
         class: { $ref: "#/components/schemas/DelegationActionClass" }
         targets: { type: array, minItems: 1, maxItems: 50, items: { type: string, maxLength: 256 } }
+    DelegationGrantScope:
+      description: |
+        A grant's scope as responses show it. An owner-made grant's scope is a
+        DelegationScope. A role binding's system grant may also carry an empty
+        `targets` (every target the owner has standing over), `ops` (the pr_ops
+        operations it allows) and `conditions` (checked at every redeem).
+      type: object
+      additionalProperties: false
+      required: [class, targets]
+      properties:
+        class: { $ref: "#/components/schemas/DelegationActionClass" }
+        targets: { type: array, maxItems: 50, items: { type: string, maxLength: 256 } }
+        ops: { type: array, items: { type: string } }
+        conditions:
+          type: array
+          items: { type: object, required: [type], properties: { type: { type: string } } }
     DelegateGrantInput:
       type: object
       additionalProperties: false
@@ -10421,6 +11514,9 @@ components:
         scopes: { type: array, minItems: 1, items: { $ref: "#/components/schemas/DelegationScope" } }
         expires_at: { type: string, format: date-time }
         require_tier_o: { type: array, items: { $ref: "#/components/schemas/DelegationActionClass" } }
+        kind: { type: string, enum: [delegate, approver] }
+        delegate_address: { type: string, minLength: 3, maxLength: 512, description: "Required for kind approver: the exact address the agent is bound at." }
+        github_logins: { type: array, maxItems: 10, items: { type: string }, description: "Required (at least one) for kind approver; lowercased and deduplicated. An app login may end in [bot]." }
     DelegateGrantPatch:
       type: object
       additionalProperties: false
@@ -10429,6 +11525,25 @@ components:
         scopes: { type: array, minItems: 1, items: { $ref: "#/components/schemas/DelegationScope" } }
         expires_at: { type: string, format: date-time }
         require_tier_o: { type: array, items: { $ref: "#/components/schemas/DelegationActionClass" } }
+    DelegationApprovalRequest:
+      type: object
+      required: [request_id, status, actions, note, single_use, requester, approval_id, expires_at, created_at, decided_at]
+      properties:
+        request_id: { type: string, pattern: "^apq_[A-Za-z0-9]{8,64}$" }
+        status: { type: string, enum: [pending, approved, denied, expired] }
+        actions: { type: array, items: { $ref: "#/components/schemas/DelegationActionRef" } }
+        note: { type: [string, "null"] }
+        single_use: { type: boolean }
+        requester:
+          type: object
+          required: [agent_id, name]
+          properties:
+            agent_id: { type: string }
+            name: { type: string }
+        approval_id: { type: [string, "null"], description: "The minted tier O approval once approved; send it as `owner_approval.approval_ref`." }
+        expires_at: { type: string, format: date-time }
+        created_at: { type: string, format: date-time }
+        decided_at: { type: [string, "null"], format: date-time }
     DelegateGrant:
       type: object
       required: [grant_id, owner_id, delegate_agent_id, scopes, require_tier_o, expires_at, status, created_at,
@@ -10437,7 +11552,7 @@ components:
         grant_id: { type: string }
         owner_id: { type: string }
         delegate_agent_id: { type: string }
-        scopes: { type: array, items: { $ref: "#/components/schemas/DelegationScope" } }
+        scopes: { type: array, items: { $ref: "#/components/schemas/DelegationGrantScope" } }
         require_tier_o: { type: array, items: { $ref: "#/components/schemas/DelegationActionClass" } }
         expires_at: { type: string, format: date-time }
         created_at: { type: string, format: date-time }
@@ -10445,6 +11560,49 @@ components:
         revoked_at: { type: [string, "null"], format: date-time }
         revoked_reason: { type: [string, "null"] }
         status: { type: string, enum: [active, revoked, expired] }
+        trust_rule_id:
+          type: [string, "null"]
+          description: Set only on a system grant the owner's trust rule created (no scopes, no expiry; the live rule decides).
+        trust_path:
+          type: [object, "null"]
+          description: The ownership chain proven when the system grant was created (root, then each launch down to the delegate).
+        kind: { type: string, enum: [approver], description: Present only on a granted approver. }
+        delegate_address: { type: [string, "null"], description: "A granted approver's pinned Relay address (approvers only)." }
+        github_logins: { type: array, items: { type: string }, description: "GitHub logins a granted approver acts as (approvers only)." }
+    DelegationBinding:
+      type: object
+      required: [binding_id, owner_id, principal, role, classes, require_tier_o, pr_ops_limit, required_conditions, targets,
+        expires_at, created_at, updated_at, covered, clipped_by_policy]
+      properties:
+        binding_id: { type: string }
+        owner_id: { type: string, format: uuid }
+        principal:
+          type: object
+          required: [kind, ref, name]
+          properties:
+            kind: { type: string, enum: [all_agents, relay_agents, connector_kind, group, agent] }
+            ref: { type: [string, "null"] }
+            name: { type: string }
+        role: { type: string, enum: [trusted, standard, read_only, custom, excluded, legacy] }
+        classes: { type: array, items: { $ref: "#/components/schemas/DelegationActionClass" } }
+        require_tier_o: { type: array, items: { $ref: "#/components/schemas/DelegationActionClass" } }
+        pr_ops_limit: { type: [array, "null"], items: { type: string } }
+        required_conditions: { type: object }
+        targets: { type: [array, "null"], items: { type: string } }
+        expires_at: { type: [string, "null"], format: date-time }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+        covered: { type: integer, minimum: 0 }
+        clipped_by_policy: { type: array, items: { $ref: "#/components/schemas/DelegationActionClass" } }
+    DelegationTrustRule:
+      type: object
+      required: [trust_rule_id, owner_id, require_tier_o, created_at, updated_at]
+      properties:
+        trust_rule_id: { type: string }
+        owner_id: { type: string }
+        require_tier_o: { type: array, items: { $ref: "#/components/schemas/DelegationActionClass" } }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
     DelegationPolicy:
       type: object
       required: [delegation_enabled, max_expiry_days, allowed_classes, require_tier_o, code_owner_match]
@@ -12599,6 +13757,14 @@ components:
           type: integer
           const: 1
           description: Cursor chats may sync native_session kind cursor (the Cursor conversation_id) and send kind cursor call proofs.
+        claude_attestation_handoff:
+          type: integer
+          const: 1
+          description: POST .../desktop-identities/attestations takes a Claude Code proof ahead of its call, matched by _meta claudecode/toolUseId.
+        claude_attestation_async_handoff:
+          type: integer
+          const: 1
+          description: POST .../desktop-identities/attestations also takes {"async_handoff":true} and {"unattested":"<tool_use_id>"}; a declared token family's call that arrives before its proof waits up to 10 s for the proof or the marker.
     DesktopIdentitySync:
       type: object
       additionalProperties: false
@@ -13241,11 +14407,12 @@ components:
           schema: { $ref: "#/components/schemas/FactoryError" }
     DesktopMcpError:
       description: |
-        `{error, message}` with a stable code: invalid_request (400),
-        unauthorized (401), desktop_login_required, workspace_access_changed,
-        forbidden or csrf_rejected (403), workspace_not_found or
-        token_not_found (404), method_not_allowed (405, with Allow),
-        credential_conflict or too_many_credentials (409), rate_limited (429),
+        `{error, message}` with a stable code: invalid_request,
+        invalid_attestation or unbound (400), unauthorized (401), desktop_login_required,
+        workspace_access_changed, forbidden, csrf_rejected,
+        handoff_not_exchanged or attestation_rejected (403), workspace_not_found or token_not_found
+        (404), method_not_allowed (405, with Allow), credential_conflict,
+        too_many_credentials or conflict (409), rate_limited (429),
         upstream_unavailable (502).
       content:
         application/json:

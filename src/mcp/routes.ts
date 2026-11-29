@@ -25,7 +25,7 @@ import type { ControlPlaneStore, Principal } from "../store.js";
 import { AGENT_IDENTITY_TOOLS, MCP_FACADE, STAFF_READ_GRANT_TOOLS, type McpAuthMode } from "./catalog.js";
 import { historyReadable, historyReader, sessionAccessDeps, type McpContext, type McpMember, type McpWorkspace } from "./context.js";
 import { sessionAccessConfigured } from "../sessions/access.js";
-import { ClaudeAttestationError, claudeAttestationFor, type ClaudeAttestation } from "./claude-attestation.js";
+import { ClaudeAttestationError, claudeAttestationFor, postgresClaudeHandoffStore, type ClaudeAttestation } from "./claude-attestation.js";
 import { CopilotAttestationError, copilotAttestationFor, postgresAttestationStore, type CopilotAttestation } from "./copilot-attestation.js";
 import { desktopCallContext, DesktopCallContextError } from "./desktop-call.js";
 import { nativeContextRefusalReason, responseCorrelationId, type NativeContextStage } from "./native-context-refusal.js";
@@ -188,6 +188,7 @@ export function createMcpHandler(input: {
   const desktopCredentials = new DesktopMcpCredentials(store.database);
   const staffReadGrants = new StaffReadGrants(store.database, store.tenancy);
   const attestations = postgresAttestationStore(store.database);
+  const claudeHandoffs = postgresClaudeHandoffStore(store.database);
   // Calls made under the hosted-MCP owner lock share one time budget; all others are unchanged.
   const relayFetch = ownerLockFetch(input.fetchImpl);
   const relaycast = createRelaycastClient({ internalOrigin: config.relaycastUrl, fetchImpl: relayFetch });
@@ -437,19 +438,28 @@ export function createMcpHandler(input: {
     const personOnly = !staffGrant && !agentToken;
     const headers = webHeaders(request);
     let desktopCall;
+    // Set when the take waited for a late Claude Code proof (up to 10 s); the
+    // credential is then re-admitted below before anything is dispatched.
+    let waitedForProof = false;
     let stage: NativeContextStage = provider === "copilot" ? "copilot_attestation" : "claude_attestation";
     try {
       // Always strips `_agent_relay_attestation` from the arguments; a proof
       // that does not verify refuses the call (no unattested fallback).
       // Copilot credentials carry a Copilot proof; every other call may carry
       // a Claude Code or Cursor proof, which counts only on desktop-managed calls (as Cloud).
-      const auth = { workspaceId: workspace.id, userId: principal.userId, desktopMcpProvider: provider };
+      // A Claude Code proof may instead have been handed off ahead of the call
+      // (keyed by _meta claudecode/toolUseId), so the hook never rewrites input.
+      // The token family binds a handed-off proof to the Desktop session that
+      // deposited it (a provider credential shares its parent's family).
+      const auth = { workspaceId: workspace.id, userId: principal.userId, desktopMcpProvider: provider,
+        tokenFamilyId: principal.tokenFamilyId };
       // An OAuth grant acts only as its approved agent: the Desktop marker
       // never makes it managed, so its proofs are stripped and ignored.
       const callHeaders = oauth || staffGrant || agentToken ? withoutDesktopMarker(headers) : headers;
       const attested: CopilotAttestation | ClaudeAttestation | undefined = provider === "copilot"
         ? await copilotAttestationFor(body, auth, attestations)
-        : await claudeAttestationFor(body, callHeaders, auth, attestations);
+        : await claudeAttestationFor(body, callHeaders, auth, attestations, undefined,
+          { store: claudeHandoffs, onWait: () => { waitedForProof = true; } });
       stage = "desktop_context";
       desktopCall = desktopCallContext(body, callHeaders, provider, attested);
     } catch (error) {
@@ -475,6 +485,21 @@ export function createMcpHandler(input: {
       rpcError(response, 400, -32602, "Invalid native chat context.", parsed.success ? parsed.data.id : null);
       return true;
     }
+    // A credential revoked while the call waited for its proof must not act
+    // on the earlier admission: admit again, which answers any refusal itself,
+    // and require the same person, session family and workspace.
+    if (waitedForProof) {
+      const readmitted = await admit(request, response, rawPath);
+      if (!readmitted) return true;
+      if (readmitted.principal.userId !== principal.userId || readmitted.workspace.id !== workspace.id ||
+          readmitted.principal.tokenFamilyId !== principal.tokenFamilyId || readmitted.provider !== provider) {
+        const parsed = JSONRPCRequestSchema.safeParse(body);
+        rpcError(response, 401, -32001, "Unauthorized", parsed.success ? parsed.data.id : null, {
+          "www-authenticate": challenge(rawPath, true),
+        });
+        return true;
+      }
+    }
 
     const site = input.siteBaseUrl(request);
     const members = async () => (await store.listMemberships(workspace.organizationId)).map((row): McpMember => ({
@@ -495,6 +520,7 @@ export function createMcpHandler(input: {
       // A grant or an agent identity holds no membership in the workspace.
       role: personOnly ? workspace.role : "none",
       origin: citationOrigin,
+      approvalsPageEnabled: config.approvalsPageEnabled === true,
       endpointUrl: `${site}${rawPath}`,
       desktopCall,
       ...(oauth ? { oauth } : {}),
@@ -535,12 +561,13 @@ export function createMcpHandler(input: {
     };
     if (oauth && input.cursorCloud) context.cursorCloud = input.cursorCloud;
     if (input.agentRules && !staffGrant) context.agentRules = input.agentRules;
-    if (oauth && input.grokRoutines) {
+    if (oauth) {
       const client = (await store.database.query<{ client_name: string | null; redirect_uris: string[] }>(
         "SELECT client_name,redirect_uris FROM mcp_oauth_clients WHERE client_id=$1", [oauth.access.clientId])).rows[0];
-      if (client && isGrokRoutineKind(connectorKind({ clientName: client.client_name, redirectUris: client.redirect_uris }))) {
-        context.grokRoutines = input.grokRoutines;
-      }
+      const kind = client ? connectorKind({ clientName: client.client_name, redirectUris: client.redirect_uris }) : "mcp";
+      if (input.grokRoutines && isGrokRoutineKind(kind)) context.grokRoutines = input.grokRoutines;
+      // Slashy's reminder setup and owner-verified inbox senders (docs/slashy.md).
+      if (kind === "slashy") context.slashy = true;
     }
     if (config.customerSupport && personOnly) context.customerSupport = {
       origin: new URL(config.publicBaseUrl).origin,

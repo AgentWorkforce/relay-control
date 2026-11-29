@@ -14,6 +14,20 @@ export const ACTION_CLASSES = [
 ] as const;
 export type ActionClass = typeof ACTION_CLASSES[number];
 
+/** One plain-language line per class, for the Delegates panel (GET delegates/roles), as Cloud's DELEGATION_CLASS_DESCRIPTIONS. */
+export const CLASS_DESCRIPTIONS: Record<ActionClass, string> = {
+  merge: "Merge a pull request.",
+  pr_ops: "Routine pull request work: comment, label, request a review, re-run CI, close or reopen.",
+  deploy: "Deploy to an environment.",
+  release: "Publish a release, or land a branch for one.",
+  secret_change: "Change secrets, credentials or access.",
+  destructive: "Delete, or change something that cannot be undone.",
+  spend: "Spend money or buy resources.",
+  external_comms: "Send messages outside the workspace, such as Slack or email.",
+  prompt_approval: "Answer permission prompts in your own sessions.",
+  config_change: "Change one setting of your own agent session.",
+};
+
 /**
  * §16.1, §15 (Khaliq, 7:43): no class needs an owner-minted (tier O) approval
  * by default. An org can still require it with `require_tier_o`.
@@ -59,6 +73,10 @@ export const REASON_CODES = [
   "not_enabled", "not_delegate", "no_approval", "out_of_scope", "expired", "revoked",
   "recipient_policy", "tier_o_required", "consumed", "not_pending", "unavailable",
   "condition_unmet", "condition_unavailable", "predates_grant",
+  // Release-gate redeem (§11a.3).
+  "gate_unknown", "oidc_invalid", "gate_mismatch", "target_prefix", "sha_mismatch", "repository_mismatch", "gate_owner_unqualified",
+  // Granted approvers (cloud#6709, #owner-decisions 251907114153873408).
+  "identity_mismatch", "protected_path", "self_approval", "unattributed_commit", "unattributable_target",
 ] as const;
 export type ReasonCode = typeof REASON_CODES[number];
 
@@ -98,7 +116,13 @@ export type Condition = z.infer<typeof conditionSchema>;
 export const GITHUB_CONDITIONS: ReadonlySet<string> = new Set(["ci_green", "head_sha", "reviews_approved", "mergeable"]);
 
 export type Action = { class: ActionClass; target: string; conditions?: Condition[]; note?: string | null };
-export type Scope = { class: ActionClass; targets: string[] };
+/**
+ * One class a grant covers. `ops` and `conditions` appear only on system
+ * grants a role binding created (roles.ts): `ops` limits pr_ops operations,
+ * and `conditions` are checked at every redeem. On those grants an empty
+ * `targets` means every target.
+ */
+export type Scope = { class: ActionClass; targets: string[]; ops?: string[]; conditions?: Array<{ type: string }> };
 
 const rfc3339 = z.string().max(64).refine(validRfc3339, { message: "must be RFC 3339 with a real date" });
 export const APPROVAL_REF = /^apv_[A-Za-z0-9]{8,64}$/;
@@ -114,10 +138,12 @@ export const REPO_TARGET = /^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9_.-]{1,1
 const PROMPT_TARGET = /^([^\s:*#/]{1,200}):([^\s:*#/]{1,200}):(approve|deny)$/u;
 /**
  * `owner/repo#N:<op>`: a pr_ops action target names one operation on one PR
- * (§5.1): open, close, reopen, label=<name>, unlabel=<name>,
- * request_review=<login>, rerun_ci or comment.
+ * (§5.1): close, reopen, label=<name>, unlabel=<name>,
+ * request_review=<login>, rerun_ci or comment. No `open`, as Cloud
+ * (cloud#6603 12ae243d6): a PR's number exists only once it is opened, so an
+ * `owner/repo#N:open` target could never be redeemed.
  */
-const PR_OPS_TARGET = /^([A-Za-z0-9][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9_.-]{1,100}#[1-9][0-9]{0,9}):(open|close|reopen|rerun_ci|comment|(?:label|unlabel)=[^\s:*#/]{1,100}|request_review=[A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))$/u;
+const PR_OPS_TARGET = /^([A-Za-z0-9][A-Za-z0-9_.-]{0,99}\/[A-Za-z0-9_.-]{1,100}#[1-9][0-9]{0,9}):(close|reopen|rerun_ci|comment|(?:label|unlabel)=[^\s:*#/]{1,100}|request_review=[A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))$/u;
 
 /** A pr_ops target's PR (`owner/repo#N`) and operation, or null when it is not one. */
 export function prOpsTarget(target: string): { pr: string; op: string } | null {
@@ -150,6 +176,7 @@ export function actionIsValid(action: Pick<Action, "class" | "target" | "conditi
   if (action.class === "prompt_approval" && !PROMPT_TARGET.test(action.target)) return false;
   if (action.class === "config_change" && !configTarget(action.target)) return false;
   if (action.class === "pr_ops" && !prOpsTarget(action.target)) return false;
+  if (action.class === "release" && !validReleaseTarget(action.target)) return false;
   // A merge names exactly one PR (`owner/repo#N`), as Cloud: a bare repo or a
   // branch target would be ambiguous and unpinned to any head. Grants may
   // still name `owner/repo` or `owner/*`, which cover that repo's `#N`.
@@ -329,9 +356,11 @@ export function actionsCovered(scopes: readonly Scope[], actions: readonly Pick<
 }
 
 /** §16.1: high-risk actions are always single-use. */
+/** §16.1: classes that are always single use, per action; `deploy` in every environment. */
+export const HIGH_RISK_CLASSES: readonly string[] = ["release", "deploy", "secret_change", "destructive", "spend", "config_change"];
+
 export function highRisk(action: Pick<Action, "class" | "target">): boolean {
-  // §16.1: always single use, per action; `deploy` in every environment.
-  return ["release", "deploy", "secret_change", "destructive", "spend", "config_change"].includes(action.class);
+  return HIGH_RISK_CLASSES.includes(action.class);
 }
 
 /** The classes in `actions` that need tier O under the defaults, the workspace policy and the grant. */
@@ -389,4 +418,87 @@ export function ownerDisplay(name: string | null | undefined): string {
 
 export function sha256Hex(value: string): string {
   return createHash("sha256").update(value).digest("hex");
+}
+
+// Release targets (§11a.2) --------------------------------------------------
+
+const REPO_PART = "[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9_.-]{1,100}";
+const SHA40 = "[0-9a-f]{40}";
+/**
+ * A land branch: letters, digits, `.`, `_`, `/` and `-`, and only a name
+ * `git check-ref-format --branch` accepts (as the hosted twin): no leading
+ * `-`, `.` or `/`, no `..`, no component starting with `.` or ending in
+ * `.lock`, no `//`, no trailing `/` or `.`, and not `HEAD`. Git refuses every name this
+ * leaves out, so no real branch is lost, and a grant pattern such as
+ * `owner/repo:land:bad..branch:*` names nothing and is refused.
+ */
+const BRANCH = String.raw`(?!HEAD:)(?![-./])(?![^:]*\.\.)(?![^:]*/\.)(?![^:]*\.lock(?:/|:))(?![^:]*//)(?![^:]*[/.]:)[A-Za-z0-9._/-]{1,200}`;
+/**
+ * Release targets (§11a.2), as Cloud's RELEASE_TARGETS. A `release` action
+ * names exactly one release:
+ * - `<repo>:<channel>:v<version>:<source sha>:<candidate run id>[:<profile id>]`
+ * - landing a branch: `<repo>:land:<branch>:<head sha>`
+ * - TestFlight and App Store: `<repo>:ios:<distribution>:<build number>:<sha>`
+ * "Ship everything" names nothing, so it matches none of these.
+ */
+export const RELEASE_TARGETS: readonly RegExp[] = [
+  new RegExp(`^${REPO_PART}:(?!land:|ios:)[a-z][a-z0-9_-]{0,31}:v[0-9][0-9A-Za-z.+-]{0,63}:${SHA40}:[1-9][0-9]{0,19}(?::[A-Za-z0-9_.-]{1,64})?$`, "u"),
+  new RegExp(`^${REPO_PART}:land:${BRANCH}:${SHA40}$`, "u"),
+  // A build number is dot-separated digit groups (`42`, `2026.11.7.3`), at most 32 characters.
+  new RegExp(`^${REPO_PART}:ios:[a-z][a-z0-9_-]{0,31}:(?=[0-9.]{1,32}:)[0-9]+(?:\\.[0-9]+)*:${SHA40}$`, "u"),
+];
+
+export function validReleaseTarget(target: string): boolean {
+  return RELEASE_TARGETS.some(pattern => pattern.test(target));
+}
+
+/**
+ * The commit a release target names, and its form, as Cloud's
+ * releaseTargetSha: `candidate` for `<repo>:<channel>:v<version>:<source
+ * sha>:<run id>[:<profile>]` (the third segment after the repo), `land` and
+ * `ios` for the others (the last segment). Null for anything that is not a
+ * release target.
+ */
+export function releaseTargetSha(target: string): { sha: string; form: "candidate" | "land" | "ios" } | null {
+  if (!validReleaseTarget(target)) return null;
+  const segments = target.slice(target.indexOf(":") + 1).split(":");
+  if (segments[0] === "land" || segments[0] === "ios") return { sha: segments.at(-1)!, form: segments[0] };
+  return { sha: segments[2]!, form: "candidate" };
+}
+
+/**
+ * Release grant patterns match like every other pattern (§16.1): segments
+ * between `/`, `:` and `#`, `*` standing for exactly one non-empty segment.
+ * So `owner/repo:land:*:*` covers `main` but not `feature/x`, and
+ * `owner/repo:land:feature/*:*` covers `feature/x`: a stored grant covers
+ * exactly the targets it covered before, as the hosted twin.
+ */
+
+/** Per release form, a valid value for each field after `owner/repo`, standing in for a whole-field `*`. */
+const RELEASE_FORM_SAMPLES: readonly (readonly string[])[] = [
+  ["land", "x", "0".repeat(40)],
+  ["ios", "x", "1", "0".repeat(40)],
+  ["x", "v0", "0".repeat(40), "1"],
+  ["x", "v0", "0".repeat(40), "1", "x"],
+];
+
+/**
+ * Whether a release grant pattern can cover some release target (§11a.2), as
+ * the hosted twin. It is a valid pattern (`*` a whole segment), and its
+ * literals fit one release form: the pattern with each `*` replaced by a
+ * valid value is itself a release target within the length limit.
+ * `owner/repo`, `owner/*`, `owner/repo:land:bad..branch:*` or a candidate
+ * without a 40-character sha cover nothing, so they are refused at grant
+ * create and PATCH rather than stored as a grant that silently covers nothing.
+ */
+export function validReleasePattern(pattern: string): boolean {
+  if (!validTargetPattern(pattern)) return false;
+  // Git forbids `:` in a branch and the repo has none, so `:` only ever separates fields.
+  const [head, ...fields] = pattern.split(":");
+  const fill = (field: string, sample: string) =>
+    field === "*" ? sample : field.split(/([/#])/u).map(token => token === "*" ? "x" : token).join("");
+  return RELEASE_FORM_SAMPLES.some(samples => samples.length === fields.length && (() => {
+    const target = [fill(head!, "x"), ...fields.map((field, index) => fill(field, samples[index]!))].join(":");
+    return target.length <= MAX_TARGET_CHARS && validReleaseTarget(target);
+  })());
 }

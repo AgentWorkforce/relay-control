@@ -3,14 +3,13 @@
  * The intentional tenancy adaptation: a browser account session consents only
  * for its issue-time workspace; selecting another workspace requires a switch.
  */
-import { createHash } from "node:crypto";
 import { agentNameError } from "./agent-name.js";
 import { connectorKind, isGrokRoutineKind } from "./connector-kind.js";
 import { APP_BASE_PATH, MCP_EVENTS_SCOPE, type AuthorizationRequest, type createMcpOAuthProtocol } from "./protocol.js";
 
 export type McpConsentPrincipal = {
   userId: string; organizationId: string; workspaceId: string;
-  scopes: readonly string[]; pendingHandoff?: boolean; handoff?: boolean;
+  role?: string | null; scopes: readonly string[]; pendingHandoff?: boolean; handoff?: boolean;
 };
 export type McpConsentSession = { transport: "cookie" | "bearer"; principal: McpConsentPrincipal };
 type ConsentClient = { clientId: string; clientName: string | null; redirectUris: string[] };
@@ -26,7 +25,7 @@ export interface McpOAuthConsentStore {
 }
 
 const AUTHORIZATION_PARAMS = ["response_type", "client_id", "redirect_uri", "code_challenge", "code_challenge_method",
-  "state", "scope", "nonce", "resource"] as const;
+  "state", "scope", "nonce", "resource", "agent_name"] as const;
 const GROK_NAME_COOKIE = "relay_grok_name_hint";
 const GROK_NAME_MAX_AGE_MS = 10 * 60 * 1_000;
 
@@ -35,7 +34,7 @@ function oauthJson(body: unknown, status = 200): Response {
 }
 
 /** Source grok-name-handoff validation: correlation only, never a principal. */
-function readNameHint(request: Request, now: number): { id: string } | null {
+function readNameHint(request: Request, now: number): { id: string; agentName: string } | null {
   const raw = (request.headers.get("cookie") ?? "").split(";")
     .map(part => part.trim()).find(part => part.startsWith(`${GROK_NAME_COOKIE}=`))?.slice(GROK_NAME_COOKIE.length + 1);
   if (!raw || raw.length > 3 * 1024) return null;
@@ -46,12 +45,18 @@ function readNameHint(request: Request, now: number): { id: string } | null {
     if (!hint || typeof hint.id !== "string" || !/^[a-f0-9-]{36}$/u.test(hint.id) ||
         typeof hint.agentName !== "string" || hint.agentName !== hint.agentName.trim() || agentNameError(hint.agentName) ||
         !Number.isFinite(hint.expiresAt) || hint.expiresAt <= now || hint.expiresAt > now + GROK_NAME_MAX_AGE_MS) return null;
-    return { id: hint.id };
+    return { id: hint.id, agentName: hint.agentName };
   } catch { return null; }
 }
 
-export function mcpOAuthSetupHandoff(code: string): string {
-  return `mcpos_${createHash("sha256").update(code).digest("hex")}`;
+/** Consent suggestions are never proof of control of an agent. */
+export function grokConsentName(request: Request, authorization: AuthorizationRequest, client: ConsentClient,
+  parameter: string | undefined, now: number) {
+  const kind = connectorKind({ clientName: client.clientName, redirectUris: [authorization.redirectUri] });
+  if (!isGrokRoutineKind(kind)) return null;
+  const hint = readNameHint(request, now);
+  const supplied = parameter && !agentNameError(parameter) ? parameter.trim() : null;
+  return { name: authorization.requestedAgentName ?? supplied ?? hint?.agentName, hintId: hint?.id };
 }
 
 /** Shared account admission for the consent API and its server-rendered page. */
@@ -74,12 +79,9 @@ export function createMcpOAuthConsentHandlers(deps: {
   /** Live org membership plus workspace->org/session binding; store rechecks in its transaction. */
   workspaceAccess(principal: TenantOwner): Promise<boolean>;
   checkAgentNameAvailability(principal: TenantOwner, name: string): Promise<AgentNameAvailability>;
-  /** Only if the matching relay-app setup route exists; default false. */
-  grokSetupEnabled?: boolean;
   now?: () => number;
 }) {
   const origin = deps.protocol.mcpOAuthOrigin();
-  const grokSetupEnabled = deps.grokSetupEnabled === true;
   const now = deps.now ?? Date.now;
 
   const accountSession = (request:Request) => resolveMcpConsentAccount(request,deps.resolveSession);
@@ -120,6 +122,10 @@ export function createMcpOAuthConsentHandlers(deps: {
       return oauthJson({ error: "invalid_workspace", error_description: "Switch to an accessible workspace before granting consent." }, 400);
     }
     const agentName = typeof body.agent_name === "string" ? body.agent_name.trim() : "";
+    const suggestion = grokConsentName(request, authorization, client!, params.agent_name, now());
+    if (suggestion?.name && suggestion.name !== agentName && body.confirm_name_change !== true) {
+      return oauthJson({ error: "invalid_request", error_description: "Confirm that you want to use a different agent name." }, 400);
+    }
     const invalidName = agentNameError(agentName);
     if (invalidName) return oauthJson({ error: "invalid_agent_name", error_description: invalidName }, 400);
     if (body.continue_grant_id !== undefined && typeof body.continue_grant_id !== "string") {
@@ -160,11 +166,8 @@ export function createMcpOAuthConsentHandlers(deps: {
       if (error instanceof McpOAuthContinuationError) return oauthJson({ error: "invalid_request", error_description: error.message }, 400);
       throw error;
     }
-    const setupUrl = grok && grokSetupEnabled ? `${APP_BASE_PATH}/connect/grok/webhook?${new URLSearchParams({
-      workspace: principal.workspaceId, handoff: mcpOAuthSetupHandoff(code),
-    })}` : undefined;
-    return finish({ redirect_to: deps.protocol.authorizationResponseUrl(authorization.redirectUri, { code, state: authorization.state }),
-      ...(setupUrl ? { setup_url: setupUrl } : {}) });
+    // The owner receives the setup page from connect_grok_bot_routine after code exchange.
+    return finish({ redirect_to: deps.protocol.authorizationResponseUrl(authorization.redirectUri, { code, state: authorization.state }) });
   }
 
   async function agentName(request: Request): Promise<Response> {
