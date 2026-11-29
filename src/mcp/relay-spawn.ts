@@ -6,7 +6,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { SqlExecutor } from "../database.js";
 import {
-  RELAY_HARNESS_ID_PATTERN, RELAY_NODE_PAGE_LIMIT, RelaycastCallError, type RelaycastClient, type RelaySpawnInvocation, type RelaySpawnTarget,
+  RELAY_HARNESS_ID_PATTERN, RELAY_APPROVAL_PROFILES, RELAY_NODE_PAGE_LIMIT, RelaycastCallError, type RelayApprovalProfile, type RelaycastClient, type RelaySpawnInvocation, type RelaySpawnTarget,
 } from "../messaging/relaycast.js";
 import { LAUNCH_ROLE_REFUSAL } from "./catalog.js";
 import type { McpContext } from "./context.js";
@@ -27,9 +27,27 @@ import {
  * a node from another workspace or another installation is never listed or
  * reachable. Every call rechecks the owner's current role and OAuth grant
  * when present. A launch is journaled (relay_spawns) before it
- * is sent and is sent at most once per journal row; status and release only
- * reach rows owned by the same workspace, user, MCP authority, Relaycast
- * workspace and launcher actor.
+ * is sent and is sent at most once per journal row.
+ *
+ * Who reaches a journal row (status, release, idempotent replay):
+ * - An OAuth connection: the same workspace, user, grant authority, Relaycast
+ *   workspace and approved actor. Another grant of the same person never
+ *   reaches it.
+ * - Any other (native) connection: the same workspace, user, Relaycast
+ *   workspace and actor, which is the person's own launcher participant. The
+ *   stored authority is not compared, so a launch stays reachable after the
+ *   client restarts with a new Mcp-Session-Id, including rows written while
+ *   the authority still carried the session id. New native rows store one
+ *   fixed authority, the same for every native auth mode, so a key replayed
+ *   from a CLI login and a dashboard session of the same person is one launch.
+ *   An OAuth actor is never a launcher, so a
+ *   native connection never reaches an OAuth row, and an OAuth connection
+ *   never matches a native row's authority.
+ *
+ * The idempotency hash covers the whole owner, authority included, so an
+ * OAuth key never matches another grant's launch; a native key made after the
+ * authority stopped carrying the session id is recognised from a later
+ * session of the same person.
  *
  * On a gate-only install (SELFHOST_RELAYGATE_PUBLIC_URL) each new journal row
  * also gets a one-time `sh_lt_` launch credential
@@ -72,6 +90,7 @@ export const spawnInput = z.object({
   worker_cwd: z.string().max(1024).refine(value => /^(\/|[A-Za-z]:[\\/])/.test(value) && !/[\x00-\x1f\x7f$`]/.test(value)
     && !value.split(/[\\/]/).includes(".."), "Use a literal absolute directory on the selected machine.").optional()
     .describe("worker_cwd (strongly recommended): absolute working directory for the agent on the target machine. If omitted, the node applies the machine default."),
+  approval_profile: z.enum(RELAY_APPROVAL_PROFILES).optional().describe("Optional prompt policy. Omit to preserve the node default. requester lets the authenticated spawning agent and machine owner answer over Relay; interactive excludes spawning-requester approval (owner and independently authorized leaders retain access); full_access disables prompts only when the machine owner enabled it for this harness."),
   idempotency_key: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/).optional()
     .describe("Use a stable key for this launch. Reuse it after a lost response; a new request without a key may describe another launch."),
 }).strict();
@@ -83,7 +102,7 @@ type SpawnInput = z.infer<typeof spawnInput>;
 export type SpawnState = "reserved" | "accepted" | "unknown" | "ready" | "failed" | "releasing" | "released";
 export type SpawnOwner = { workspaceId: string; userId: string; authorityHash: string; relaycastWorkspaceId: string; actorId: string };
 export type SpawnFailure = { code: string; message: string; node: string; harness: string; retryable: boolean; observed_at: string };
-export type SpawnAudit = { event: string; at: string; failure?: SpawnFailure };
+export type SpawnAudit = { event: string; at: string; failure?: SpawnFailure; approval_profile?: RelayApprovalProfile | "node_default" };
 export type SpawnRow = SpawnOwner & {
   id: string; idempotencyHash: string; requestHash: string; agentName: string; cli: string; nodeId: string; state: SpawnState;
   invocationId: string | null; workerId: string | null; workerAddress: string | null; releaseInvocationId: string | null;
@@ -98,6 +117,22 @@ const COLUMNS = `id, workspace_id, user_id, authority_hash, relaycast_workspace_
 const OWNED = `workspace_id = $1 AND user_id = $2 AND authority_hash = $3 AND relaycast_workspace_id = $4 AND actor_id = $5`;
 const ownedParams = (owner: SpawnOwner) =>
   [owner.workspaceId, owner.userId, owner.authorityHash, owner.relaycastWorkspaceId, owner.actorId];
+/** What every native row's authority hashes; never a value an OAuth authority (["oauth", grantId]) can take. */
+const NATIVE_AUTHORITY = ["native"] as const;
+/** A native lookup: the owner without its authority (see the header comment). */
+const NATIVE_OWNED = `workspace_id = $1 AND user_id = $2 AND relaycast_workspace_id = $3 AND actor_id = $4`;
+/**
+ * How a lookup matches the owner. `compareAuthority: false` is for native
+ * connections only; OAuth lookups always compare the grant authority. It is
+ * kept apart from SpawnOwner so the owner hashed into idempotency keys is
+ * unchanged.
+ */
+export type SpawnLookup = { compareAuthority: boolean };
+const COMPARE_AUTHORITY: SpawnLookup = { compareAuthority: true };
+function ownedClause(owner: SpawnOwner, lookup: SpawnLookup): { clause: string; params: unknown[] } {
+  return lookup.compareAuthority ? { clause: OWNED, params: ownedParams(owner) }
+    : { clause: NATIVE_OWNED, params: [owner.workspaceId, owner.userId, owner.relaycastWorkspaceId, owner.actorId] };
+}
 
 function rowFrom(row: Record<string, unknown>): SpawnRow {
   const nullable = (value: unknown) => typeof value === "string" ? value : null;
@@ -131,15 +166,18 @@ function assertSpawnPatch(row: SpawnRow, patch: SpawnPatch): void {
 
 export function spawnStore(database: { query: SqlExecutor["query"]; transaction<T>(run: (tx: SqlExecutor) => Promise<T>): Promise<T> },
   options: { beforeReserve?: (tx: SqlExecutor) => Promise<void> } = {}) {
-  async function find(owner: SpawnOwner, id: string): Promise<SpawnRow | null> {
-    const result = await database.query(`SELECT ${COLUMNS} FROM relay_spawns WHERE ${OWNED} AND id = $6`, [...ownedParams(owner), id]);
+  async function find(owner: SpawnOwner, id: string, lookup: SpawnLookup = COMPARE_AUTHORITY): Promise<SpawnRow | null> {
+    const { clause, params } = ownedClause(owner, lookup);
+    const result = await database.query(`SELECT ${COLUMNS} FROM relay_spawns WHERE ${clause} AND id = $${params.length + 1}`,
+      [...params, id]);
     return result.rows[0] ? rowFrom(result.rows[0]) : null;
   }
   return {
     find,
-    async findKey(owner: SpawnOwner, hash: string): Promise<SpawnRow | null> {
-      const result = await database.query(`SELECT ${COLUMNS} FROM relay_spawns WHERE ${OWNED} AND idempotency_hash = $6`,
-        [...ownedParams(owner), hash]);
+    async findKey(owner: SpawnOwner, hash: string, lookup: SpawnLookup = COMPARE_AUTHORITY): Promise<SpawnRow | null> {
+      const { clause, params } = ownedClause(owner, lookup);
+      const result = await database.query(
+        `SELECT ${COLUMNS} FROM relay_spawns WHERE ${clause} AND idempotency_hash = $${params.length + 1}`, [...params, hash]);
       return result.rows[0] ? rowFrom(result.rows[0]) : null;
     },
     /** One transaction per reservation, never held over a network call. */
@@ -273,6 +311,7 @@ function releaseDispatched(row: SpawnRow): boolean {
 function result(row: SpawnRow) {
   const recorded = [...row.audit].reverse().find(entry => entry.failure)?.failure ?? failure(null, row.nodeId, row.cli);
   return {
+    approval_profile: row.audit.find(entry => entry.event === "reserved")?.approval_profile ?? "node_default",
     spawn_id: row.id, name: row.agentName, cli: row.cli, target_node: row.nodeId, status: row.state,
     ready: row.state === "ready", address: row.state === "ready" ? row.workerAddress : null,
     ...(row.taskUnconfirmed ? { warning: "spawn_task_unconfirmed" } : {}),
@@ -320,19 +359,26 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
   }
   function owner(actor: SpawnActor): SpawnOwner {
     if (!context.oauth && !sessionId) throw new RelayToolError("Initialize MCP and retain Mcp-Session-Id before starting agents.");
+    // Property order is part of the idempotency hash: keep it.
     return { workspaceId: context.workspace.id, userId, relaycastWorkspaceId: actor.relaycastWorkspaceId, actorId: actor.id,
       authorityHash: ownerHash(JSON.stringify(context.oauth
         ? [context.authMode, context.oauth.access.grantId]
-        : [context.authMode, sessionId])) };
+        // Native: no session id and no auth mode, so a later session of the same person derives the same owner.
+        : NATIVE_AUTHORITY)) };
   }
+  /** OAuth compares the grant authority; a native connection is matched by its launcher actor instead. */
+  const ownership: SpawnLookup = { compareAuthority: Boolean(context.oauth) };
   const run = <T>(fn: (actor: SpawnActor, owned: SpawnOwner) => Promise<T>): Promise<T> => {
     if (!context.oauth) authorize();
     return deps.withActor(actor => { authorize(); return fn(actor, owner(actor)); });
   };
   async function lookup(owned: SpawnOwner, id: string): Promise<SpawnRow> {
-    if (!z.string().uuid().safeParse(id).success) throw new RelayToolError("Use a spawn_id returned by this connection.");
-    const row = await deps.store.find(owned, id);
-    if (!row) throw new RelayToolError("This launch is not owned by this connection in the current workspace.");
+    if (!z.string().uuid().safeParse(id).success) throw new RelayToolError("Use a spawn_id returned by spawn_relay_agent.");
+    const row = await deps.store.find(owned, id, ownership);
+    if (!row) {
+      throw new RelayToolError(context.oauth ? "This launch is not owned by this connection in the current workspace."
+        : "This launch was not started by you in the current workspace.");
+    }
     return row;
   }
 
@@ -406,10 +452,11 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
       return run(async (actor, owned) => {
         const key = input.idempotency_key ?? (sessionId ? ownerHash(JSON.stringify([sessionId, requestId])) : randomUUID());
         const launch = { name: input.name, cli: input.cli, task: input.task, target_node: input.target_node,
-          ...(input.worker_cwd ? { worker_cwd: input.worker_cwd } : {}) };
+          ...(input.worker_cwd ? { worker_cwd: input.worker_cwd } : {}),
+          ...(input.approval_profile ? { approval_profile: input.approval_profile } : {}) };
         const idempotencyHash = ownerHash(JSON.stringify(["selfhost-spawn:v1", owned, key]));
         const requestHash = ownerHash(JSON.stringify(launch));
-        const previous = await deps.store.findKey(owned, idempotencyHash);
+        const previous = await deps.store.findKey(owned, idempotencyHash, ownership);
         if (previous) {
           if (previous.requestHash !== requestHash) throw new RelayToolError("This idempotency key already describes a different launch.");
           if (previous.state !== "failed") return result(previous);
@@ -420,10 +467,14 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
             const live = (await deps.client.listSpawnTargets(deps.workspaceKey)).filter(eligible);
             const ranking = rankTargets(live, await deps.owners(live.map(item => item.id)), userId, await placementOptions(input.cli));
             const recorded = ranking.targets.find(item => item.target_node === previous.nodeId);
-            return alternativesFor({ ...ranking, ranked: ranking.ranked.filter(entry => !padded(entry.candidate.placed)) }, input.cli,
+            return alternativesFor({ ...ranking, ranked: ranking.ranked.filter(entry => !padded(entry.candidate.placed) &&
+              (!input.approval_profile || live.find(node => node.id === entry.candidate.id)?.approvalProfilesSupported)) }, input.cli,
               { id: previous.nodeId, repositories: recorded?.repositories }).map(displayPlaced);
           })().catch(() => null);
           return alternatives ? { ...result(previous), alternatives } : result(previous);
+        }
+        if (input.approval_profile === "requester" && context.relay.relaygatePublicUrl && !actor.requester) {
+          throw new RelayToolError("requester approvals need a verified Desktop chat on this gate-only install. Call join_relay with desktop_address to link that chat before starting a new launch; omit approval_profile only to intentionally use the node default.");
         }
         const online = await deps.client.listSpawnTargets(deps.workspaceKey);
         // Ids first. Only an id miss on the live page reads nodes of every state, so offline nodes never displace
@@ -467,7 +518,8 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
         const options = await placementOptions(input.cli);
         const ranking: PlacementRanking = rankTargets(online.filter(eligible), owners, userId, options);
         // A padded name is never offered: it would be refused the same way.
-        const offered: PlacementRanking = { ...ranking, ranked: ranking.ranked.filter(entry => !padded(entry.candidate.placed)) };
+        const offered: PlacementRanking = { ...ranking, ranked: ranking.ranked.filter(entry => !padded(entry.candidate.placed) &&
+          (!input.approval_profile || online.find(node => node.id === entry.candidate.id)?.approvalProfilesSupported)) };
         const alternativesTo = (id: string, repositories?: readonly string[]) =>
           alternativesFor(offered, input.cli, { id, repositories }).map(displayPlaced);
         const refuse = (code: string, refused: RelaySpawnTarget | undefined, placed?: PlacedTarget, memory?: MemoryAssessment,
@@ -545,6 +597,10 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
         if (!target || !target.live) throw refuse("spawn_target_offline", known, placed);
         if (!target.handlersLive || target.stale || target.name === "self") throw refuse("spawn_target_unavailable", target, placed);
         if (!target.capabilities.includes(`spawn:${input.cli}`)) throw refuse("spawn_harness_unavailable", target, placed);
+        if (input.approval_profile && !target.approvalProfilesSupported) {
+          throw refuse("spawn_approval_profile_unsupported", target, placed, undefined, { retryable: false,
+            message: `Node "${displayName(target.name)}" does not advertise approval-profile support. Update the node before requesting an explicit profile; omit approval_profile only to intentionally use its existing default.` });
+        }
         if (!eligible(target)) throw refuse("spawn_capacity_exceeded", target, placed);
         // Memory last: under enforce a fresh sample without room refuses (fail open when unknown); otherwise counted only.
         const assessed = ranking.ranked.find(entry => entry.candidate.id === target!.id);
@@ -563,7 +619,7 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
         const reserved = await deps.store.reserve({ ...owned, id: randomUUID(), idempotencyHash, requestHash,
           agentName: input.name, cli: input.cli, nodeId: target.id, state: "reserved", invocationId: null, workerId: null,
           workerAddress: null, releaseInvocationId: null, taskUnconfirmed: false, revision: 0,
-          audit: [{ event: "reserved", at: now }] });
+          audit: [{ event: "reserved", at: now, approval_profile: input.approval_profile ?? "node_default" }] });
         if (!reserved.created) return result(reserved.row);
         let row = reserved.row;
         // Minted before the launch is sent and kept sealed; the invocation below never carries it.
@@ -720,15 +776,15 @@ export function registerRelaySpawnTools(server: McpServer, context: McpContext, 
     inputSchema: targetsInput.shape, annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   }, input => run(service => service.targets(input)));
   server.registerTool("spawn_relay_agent", {
-    description: "Start an agent on one exact allowed target_node (a node id from list_relay_spawn_targets, or a name that only one node has, live) with a harness that target advertises. Among nodes sharing a name case-insensitively, the exact (case-sensitive) stored name wins when that node is live; otherwise the name is refused, and a value matching nothing is refused with the valid ids and names. The receipt always records the node id. worker_cwd (strongly recommended) is the absolute working directory on that machine. Nothing is selected, queued, retried or rerouted automatically. Permission, capacity, availability and (when the memory policy enforces) free memory are rechecked; a rejection returns a structured failure and allowed alternatives that would take the launch now. spawn_memory_low is retryable. An accepted result includes spawn_id and is not yet a readiness confirmation; poll get_relay_spawn_status.",
+    description: "Start an agent on one exact allowed target_node (a node id from list_relay_spawn_targets, or a name that only one node has, live) with a harness that target advertises. Among nodes sharing a name case-insensitively, the exact (case-sensitive) stored name wins when that node is live; otherwise the name is refused, and a value matching nothing is refused with the valid ids and names. The receipt always records the node id. worker_cwd (strongly recommended) is the absolute working directory on that machine. approval_profile requires node-advertised support when explicit; omit it to preserve the node default; requester lets the authenticated spawning agent and machine owner answer prompts over Relay, interactive excludes requester approval, and full_access requires the machine owner to enable it for this harness. Nothing is selected, queued, retried or rerouted automatically. Permission, capacity, availability and (when the memory policy enforces) free memory are rechecked; a rejection returns a structured failure and allowed alternatives that would take the launch now. spawn_memory_low is retryable. An accepted result includes spawn_id and is not yet a readiness confirmation; poll get_relay_spawn_status.",
     inputSchema: spawnInput.shape, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   }, (input, extra) => run(service => service.spawn(input, extra.requestId)));
   server.registerTool("get_relay_spawn_status", {
-    description: "Refresh and return a launch owned by this connection, including readiness, structured terminal errors and any unconfirmed initial-task warning. Unknown outcomes remain attached to the original spawn_id.",
+    description: "Refresh and return a launch you started, including readiness, structured terminal errors and any unconfirmed initial-task warning. A launch stays reachable from a later session of the same person in the same workspace; on an OAuth connection it must be the same approved connection. Unknown outcomes remain attached to the original spawn_id.",
     inputSchema: { spawn_id: z.string().uuid() }, annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   }, input => run(service => service.status(input.spawn_id)));
   server.registerTool("release_relay_agent", {
-    description: "Stop and remove only a verified agent launched by this connection. Release uses the immutable worker identity and is repeat-safe. It does not delete or provision machines.",
+    description: "Stop and remove only a verified agent you launched. A launch stays reachable from a later session of the same person in the same workspace; on an OAuth connection it must be the same approved connection. Release uses the immutable worker identity and is repeat-safe. It does not delete or provision machines.",
     inputSchema: { spawn_id: z.string().uuid() }, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: true },
   }, input => run(service => service.release(input.spawn_id)));
 }

@@ -157,6 +157,7 @@ is explicit. History is served only by the sessions pipeline: see
 | `SELFHOST_FLOWS_RUNTIME_ENV_URL` | Origin serving that internal route, default `http://127.0.0.1:$PORT` (this process) |
 | `SELFHOST_OAUTH_REDIRECT_URL` | Optional. OAuth redirect URI registered in each provider OAuth app. Default `$SELFHOST_PUBLIC_URL/api/v1/integrations/oauth/callback` |
 | `SELFHOST_DASHBOARD_URL` | Optional dashboard origin. Link shown on the OAuth result page (default `$SELFHOST_PUBLIC_URL/`) and, when https, `runUrl` on mirrored flow runs |
+| `SELFHOST_APPROVALS_PAGE` | Optional, `true` or `1`. Set it only when this install's dashboard serves `/dashboard/approvals/<request_id>`. Absent, `request_owner_approval` refuses with `approvals_unavailable` and requests nothing, because relay-web has no approvals page yet (relay-web#182) and an owner could not decide the request |
 | `SELFHOST_ROUTED_SITE_URL` | Optional https origin of a third site whose edge router forwards `<site>/cloud/...` here and overwrites `x-original-host` with that site's host. When one such header names this origin's host, the Desktop/CLI sign-in answers (`api_url`, `apiUrl`, `verification_uri`) name it instead of the Host-selected origin. Unset: unchanged. See [Desktop sign-in through an edge router](#desktop-sign-in-through-an-edge-router) |
 | `SELFHOST_EXTRA_SITES` | Optional comma-separated list (at most 8) of more public host sets in front of this same deployment, each `<dashboard origin>\|<API origin>` (https origins, may be equal). Browser origin checks accept them, and Host-selected answers name the site a request arrived on. Unset: one site only. See [Several public host sets](#several-public-host-sets) |
 | `SELFHOST_BOOTSTRAP_ORG_NAME` / `SELFHOST_BOOTSTRAP_ADMIN_EMAIL` | Optional, set together (or the org name with `SELFHOST_ADMIN_EMAILS`). First-boot bootstrap: creates the organization with this admin as owner and a default workspace bound to a new Relaycast workspace. Idempotent. See [docs/identity.md](identity.md) |
@@ -185,7 +186,7 @@ is explicit. History is served only by the sessions pipeline: see
 | `SELFHOST_SELF_SERVE_ORGANIZATIONS` | Multi mode only, default `true`: signed-in people may create organizations. Overridable the same way |
 | `SELFHOST_INVITE_TTL_HOURS` | Invite link lifetime, default 168 (7 days), 1-720 |
 | `SELFHOST_DESKTOP_RELEASES_REPO` | Optional `owner/repository` of a public GitHub releases repo the downloads card shows when the signed Desktop feed has nothing. Unset: `GET /api/v1/desktop/releases` is 404. See [docs/desktop-feed.md](desktop-feed.md#github-releases-source) |
-| `SELFHOST_FEATURES` | Comma list of optional components to serve: `flows`, `relayfile`, `chief`, `usage`, `launch`, `usage_people`, `events_shim`. Unset selects `usage,usage_people`; `""` selects nothing. Unselected routes answer 403 `feature_not_enabled` (`events_shim` routes answer 404). See [docs/features.md](features.md) |
+| `SELFHOST_FEATURES` | Comma list of optional components to serve: `flows`, `relayfile`, `chief`, `usage`, `launch`, `usage_people`, `events_shim`, `teams`. Unset selects `usage,usage_people`; `""` selects nothing. Unselected routes answer 403 `feature_not_enabled` (`events_shim` routes answer 404). See [docs/features.md](features.md) |
 | `SELFHOST_SPAWN_MEMORY_POLICY` | With `launch`. Optional `off`/`observe`/`rank`/`enforce`, default `observe`: how free memory on a node affects agent launches. `observe` reports each target's memory and logs what `enforce` would refuse; `rank` also orders targets and alternatives by it; `enforce` also refuses with `spawn_memory_low`. Tune with `SELFHOST_SPAWN_MEMORY_FLOOR` (default `desktop=2GiB/10%,broker=1GiB/5%`), `SELFHOST_SPAWN_HARNESS_MEMORY` (default `claude=1.5GiB,codex=1GiB,opencode=1.5GiB,grok=1GiB,*=1.5GiB`), `SELFHOST_SPAWN_AGENT_MEMORY` (default `1GiB`), `SELFHOST_SPAWN_DENSITY_CAPS_CONFIGURED` (default `false`) and `SELFHOST_SPAWN_MEMORY_FRESH_SECONDS` (default `45`). Any invalid value refuses startup. See [docs/agent-launch.md](agent-launch.md#free-memory) |
 | `SELFHOST_EVENTS_SHIM_RELAY_ORIGINS` | Optional comma list of https origins (no path) an events-shim inbox may forward wake posts to (`link_relay_wake`). Default: the `RELAYCAST_PUBLIC_URL` origin. Set it, e.g. to `https://cast.agentrelay.com`, when your agents' Agent Relay uses another Relaycast. See [docs/events-shim.md](events-shim.md) |
 | `SELFHOST_RELAYGATE_PUBLIC_URL` | Optional public https origin of relaygate on a gate-only install (relaygate is the only public way into Relaycast), e.g. `https://cast.example.com` when that host routes to relaygate. Set: `GET /api/v1/workspaces/{id}/resolve` answers `urls.relaygateUrl` and omits `relaycastApiKey`, so no device receives the workspace-wide Relaycast key; desktops enrol at the gate with their Control token. Clients that need the key fail closed with "no key". The events-shim temporary workspace is not issued either. It also withholds the person credential and relay-node enrol token (both `403 gate_only`; the person credential refusal is audited as `workspace.person_credential.withheld`). Unset: all are unchanged. See [docs/identity.md](identity.md#gate-only-installs-relaygate) |
@@ -226,6 +227,8 @@ is explicit. History is served only by the sessions pipeline: see
 | `SELFHOST_MCP_OAUTH` | Optional, default on. Hosted MCP OAuth connectors; `off`, `false` or `0` disables them (`on`/`true`/`1` enables; other spellings fail start-up). A missing or partial signing-key set, invalid key material or an unreadable MCP OIDC `_FILE` leaves the server running (routes answer 501 `mcp_oauth_unavailable`); a value supplied both directly and via `_FILE` still fails start-up. See [docs/mcp-oauth.md](mcp-oauth.md) |
 | `SELFHOST_MCP_EVENTS` | Optional, default off (`on`/`true`/`1` or `off`/`false`/`0`). Setting for the separate MCP Events module, which this server does not mount. See [docs/mcp-oauth.md](mcp-oauth.md) |
 | `SELFHOST_MCP_EVENTS_PUMP` | Optional, default off, same spellings. Events pump setting; `on` requires `SELFHOST_MCP_EVENTS=on` or start-up fails |
+| `SELFHOST_GROK_ROUTINES_CLOUD_COPY` | Optional, default off, same spellings. Grok Bot routines use Agent Relay Cloud's copied prompt, polling mode, encrypted event log and per-message wakes (migration `0093`). See [docs/grok-bot.md](grok-bot.md#cloud-copy-mode-selfhost_grok_routines_cloud_copy) |
+| `SELFHOST_GROK_DYNAMIC_PROMPT` | Optional, default off, same spellings; `on` requires `SELFHOST_GROK_ROUTINES_CLOUD_COPY=on` or start-up fails. The pasted Grok routine prompt becomes a bootstrap that calls `get_agent_rules` on every run. See [docs/agent-rules.md](agent-rules.md) |
 | `AMP_TRANSPORT_ORIGIN` / `AMP_TRANSPORT_TOKEN[_FILE]` | Optional, set together. Bare https origin of the persistent Amp process service and its bearer (at least 32 bytes); calls go to `POST /v1/internal/amp/operation`. Unset: every Amp operation answers 503 `amp_transport_not_configured` |
 | `SELFHOST_AMP_INTERNAL_SECRET` | Optional (`_FILE` supported), at least 32 bytes. Bearer for `POST /api/v1/internal/amp/job` (scheduler sweeps and inject jobs). Unset: that route answers 404 |
 | `SELFHOST_AMP_WORKER_INTERVAL_MS` / `SELFHOST_AMP_LEASE_MS` | Outbox drain interval, default 5000 (250-600000), and delivery lease, default 120000 (1000-3600000). An expired lease becomes `unknown` and is never resent |
@@ -319,6 +322,14 @@ secret. Control supplies `{ userId, orgId, workspaceId, audience, scopes:
 With `SESSION_READ_MINT_INCLUDE_ROLE=true` (default false) the body also
 carries `role: "owner" | "admin" | "member"`, the caller's live organization
 role ([docs/sessions-read-api.md](sessions-read-api.md#read-credentials)).
+`reader_kind: "browser" | "device" | "mcp"` is added when
+`SESSION_READ_MINT_INCLUDE_READER_KIND=true`; unset, it is sent exactly when
+`SELFHOST_RELAYGATE_PUBLIC_URL` is set, and `false` omits it. A site that
+routes only the internal session read API through relaygate, without a public
+relaygate URL, sets it to `true` so that relaygate policy rules using
+`readerKinds` can match; with `false` (or unset without a relaygate URL) such
+rules match nothing
+([docs/sessions-read-api.md](sessions-read-api.md#read-credentials)).
 The reader returns the bearer response above without `baseUrl`; Control sets
 that from configuration. Keep these internal routes off public ingress.
 
@@ -795,6 +806,16 @@ The dashboard session endpoints are deliberately not a general proxy:
   error, and an absent summary stays `status: empty`. With the direct read API
   configured, this read uses the caller's workspace-bound token without issuing
   a History session or falling back to another backend.
+- `GET|PATCH /cloud/api/v1/workspaces/:id/sessions/:sessionId/access`,
+  `POST .../access/reset` and `GET .../access/history` manage who may read one
+  session when the read API is relaygate's sessions listener and read token
+  mints carry the reader kind (`src/sessions/access-routes.ts`; the public
+  relaygate URL is not required). The policy
+  is relaygate's; `src/sessions/access.ts` validates input, resolves member
+  emails to user ids and maps relaygate's answers, and the MCP tools in
+  `src/mcp/session-access.ts` use the same service. Each call carries the
+  person's own read token to relaygate's per-session access routes, which take
+  no `workspace=` (docs/sessions-read-api.md, "Session access").
 
 These upstream requests add `workspace=` from the tenant-authorized database
 record. Caller-supplied origins, paths, workspace IDs, and credentials are

@@ -6,6 +6,7 @@ import { capturePolicyFromRow, type CapturePolicy } from "./capture-policy.js";
 import { consentAttemptKey, type ConsentAttempt } from "./auth/desktop-login.js";
 import type { Database, SqlExecutor } from "./database.js";
 import { revokeMcpOAuthGrantRows } from "./mcp/oauth/store.js";
+import { closeOpenTeamAssignmentInTx } from "./teams/store.js";
 import { lockRelaycastWorkspace } from "./relaycast-workspace-lock.js";
 import { retireWorkspaceIdentitiesInTx } from "./replicas/service.js";
 import { DASHBOARD_DEVICE_CLIENT, isDeviceReservedClientName } from "./reserved-client-names.js";
@@ -227,6 +228,21 @@ type TokenContextRow = {
   provisioned_by_token_id: string | null;
   desktop_host_name: string | null;
 };
+
+/**
+ * Ends the per-device messaging credentials bound to sign-in sessions that
+ * were just revoked. Call it in the transaction that revokes the sessions;
+ * the messaging sweep sends the upstream revoke later.
+ */
+export async function revokeSessionDeviceCredentials(executor: SqlExecutor, sessionIds: string[]): Promise<void> {
+  if (sessionIds.length === 0) return;
+  await executor.query(
+    `UPDATE person_device_credentials
+        SET revoked_at = now(), upstream_revoked_at = NULL, updated_at = now()
+      WHERE session_id = ANY($1::uuid[]) AND revoked_at IS NULL`,
+    [sessionIds],
+  );
+}
 
 function cleanName(value: string, field: string): string {
   const cleaned = value.replace(/[\p{C}]/gu, " ").trim().slice(0, 120);
@@ -747,15 +763,24 @@ export class ControlPlaneStore {
     }));
   }
 
-  async listMemberships(organizationId: string): Promise<Array<Record<string, unknown>>> {
+  /** `teams` (the teams feature is on): each item also carries its current `teamId` or null. */
+  async listMemberships(organizationId: string, options: { teams?: boolean } = {}): Promise<Array<Record<string, unknown>>> {
     const result = await this.database.query<{
       user_id: string;
       email: string;
       name: string;
       role: Principal["role"];
       created_at: Date | string;
+      team_id?: string | null;
     }>(
-      `SELECT u.id AS user_id, u.email, u.name, m.role, m.created_at
+      options.teams
+        ? `SELECT u.id AS user_id, u.email, u.name, m.role, m.created_at, a.team_id
+             FROM organization_memberships m
+             JOIN users u ON u.id = m.user_id
+             LEFT JOIN organization_team_assignments a
+               ON a.organization_id = m.organization_id AND a.user_id = m.user_id AND a.ends_at IS NULL
+            WHERE m.organization_id = $1 ORDER BY u.email`
+        : `SELECT u.id AS user_id, u.email, u.name, m.role, m.created_at
          FROM organization_memberships m
          JOIN users u ON u.id = m.user_id
         WHERE m.organization_id = $1 ORDER BY u.email`,
@@ -767,6 +792,7 @@ export class ControlPlaneStore {
       name: row.name,
       role: row.role,
       joinedAt: new Date(row.created_at).toISOString(),
+      ...(options.teams ? { teamId: row.team_id ?? null } : {}),
     }));
   }
 
@@ -863,6 +889,8 @@ export class ControlPlaneStore {
       if (deleted || !(await tx.query("SELECT user_id FROM organization_memberships WHERE organization_id=$1 AND user_id=$2",
         [organizationId,userId])).rows.length) {
         await retireCapyBindingsInTx(tx,{organizationId,userId},"capy_member_removed");
+        // Teams: the open window closes with the membership, feature on or off.
+        await closeOpenTeamAssignmentInTx(tx, { organizationId, userId });
         await beforeCommit?.(tx, { organizationId, userId });
       }
       return deleted;
@@ -1225,6 +1253,19 @@ export class ControlPlaneStore {
           AND relaycast_api_key_ciphertext IS NULL`,
       [workspaceId, claimId],
     );
+  }
+
+  /**
+   * The workspace's existing Relaycast binding, or null. Unlike
+   * relaycastBinding, it never provisions one, so routes that run before any
+   * caller is proven (delegation claims/complete, withdraw, gate redeem)
+   * cannot cause a persistent change.
+   */
+  async existingRelaycastBinding(workspaceId: string): Promise<{
+    relaycastWorkspaceId: string;
+    relaycastApiKey: string;
+  } | null> {
+    return this.relaycastBindingRow(workspaceId);
   }
 
   private async relaycastBindingRow(workspaceId: string): Promise<{
@@ -2044,6 +2085,7 @@ export class ControlPlaneStore {
           WHERE id = $1`,
         [input.sessionId],
       );
+      await revokeSessionDeviceCredentials(tx, [input.sessionId]);
       await tx.query(
         "UPDATE users SET last_organization_id = $2, last_workspace_id = $3, updated_at = now() WHERE id = $1",
         [input.userId, organizationId, input.workspaceId],
@@ -2145,14 +2187,17 @@ export class ControlPlaneStore {
 
   async revoke(token: string): Promise<boolean> {
     const hash = hashSecret(token);
-    const result = await this.database.query<{ id: string }>(
-      `UPDATE token_sessions AS s
-          SET revoked_at = now(), revoked_reason = 'user_requested', updated_at = now()
-        WHERE (access_token_hash = $1 OR refresh_token_hash = $1) AND revoked_at IS NULL
-        RETURNING id`,
-      [hash],
-    );
-    return result.rows.length === 1;
+    return this.database.transaction(async (tx) => {
+      const result = await tx.query<{ id: string }>(
+        `UPDATE token_sessions AS s
+            SET revoked_at = now(), revoked_reason = 'user_requested', updated_at = now()
+          WHERE (access_token_hash = $1 OR refresh_token_hash = $1) AND revoked_at IS NULL
+          RETURNING id`,
+        [hash],
+      );
+      await revokeSessionDeviceCredentials(tx, result.rows.map((row) => row.id));
+      return result.rows.length === 1;
+    });
   }
 
   /**
@@ -2179,6 +2224,15 @@ export class ControlPlaneStore {
         WHERE user_id = $1 AND revoked_at IS NULL
         RETURNING id`,
       [userId, reason],
+    );
+    await revokeSessionDeviceCredentials(executor, sessions.rows.map((row) => row.id));
+    // The web device is shared by all of the person's browser sessions, so it
+    // has no session binding; ending every session ends it too.
+    await executor.query(
+      `UPDATE person_device_credentials
+          SET revoked_at = now(), upstream_revoked_at = NULL, updated_at = now()
+        WHERE user_id = $1 AND session_id IS NULL AND revoked_at IS NULL`,
+      [userId],
     );
     // Desktop relay identity tokens let the MCP endpoint act as the person's
     // Desktop agents. They are deleted (the table has no revoked state), so
