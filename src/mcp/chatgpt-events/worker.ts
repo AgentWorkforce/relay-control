@@ -2,7 +2,7 @@ import { decryptSecret, encryptSecret, hashSecret, type EncryptionKeyring } from
 import type { Database, SqlExecutor } from "../../database.js";
 import { isChannelDelivery, ownerHash, HOSTED_SOURCE } from "../relay-participants.js";
 import { RelaycastCallError, type RelaycastClient } from "../../messaging/relaycast.js";
-import { enrolHostedAtGate } from "../hosted-gate.js";
+import { enrolHostedAtGate, freshAtGate } from "../hosted-gate.js";
 import { underOwnerLock } from "../owner-lock-deadline.js";
 import { eventHeaders, hasOtherSenderFilter, senderFilterKey, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS } from "./protocol.js";
 import { ChatEvents, relayEvent, type RelayEvent } from "./service.js";
@@ -251,10 +251,22 @@ export class ChatEventsWorker {
   }
 
   private async recoverGateInbox(row: InboxRow, gate: RelaycastClient) {
-    const { database, keyring } = this.options;
+    const { database, keyring, client } = this.options;
+    const workspace = (await database.query<{ relaycast_api_key_ciphertext: string }>(`SELECT relaycast_api_key_ciphertext FROM workspaces
+      WHERE id = $1 AND organization_id = $2 AND relaycast_workspace_id = $3`,
+    [row.workspace_id, row.organization_id, row.relaycast_workspace_id])).rows[0];
+    if (!workspace) return;
+    const key = decryptSecret(workspace.relaycast_api_key_ciphertext, keyring);
+    const upstream = await client.getRosterAgent(key, row.agent_name);
+    if (!upstream || upstream.status === "released" || upstream.id !== row.agent_remote_id
+      || upstream.metadata.source !== HOSTED_SOURCE || upstream.metadata.owner_hash !== ownerHash(row.user_id)
+      || upstream.metadata.cloud_workspace_id !== row.workspace_id || (upstream.metadata.chat_grant_id ?? null) !== row.chat_grant_id) return;
     const enrollment = await enrolHostedAtGate({ database, gate }, { workspaceId: row.workspace_id, organizationId: row.organization_id,
       userId: row.user_id, agentName: row.agent_name, client: "chatgpt" });
-    if (enrollment.relaycastAgentId !== row.agent_remote_id) return;
+    if (enrollment.relaycastAgentId !== row.agent_remote_id) {
+      if (freshAtGate(enrollment)) await gate.releaseOwnAgent(enrollment.token);
+      return;
+    }
     await database.query(`UPDATE hosted_relay_participants SET token_ciphertext = $2, updated_at = $3,
       relaygate_agent_id = $6, admitted_clients = ARRAY['chatgpt']::text[]
       WHERE id = $1 AND token_ciphertext = $4 AND relaygate_agent_id = $5 AND agent_remote_id = $7`,

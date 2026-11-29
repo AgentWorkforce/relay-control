@@ -496,4 +496,18 @@ test("a named ChatGPT chat renews its relaygate token and wakes without a gate h
   await worker.runOnce();
   assert.deepEqual(wakes, ["wake through gate"]);
   assert.ok(!state.seen.slice(seenBeforePolling).includes("POST /v1/agents/heartbeat"));
+
+  issue("named-chat");
+  const beforeWorkerRecovery = state.credentials.length;
+  await worker.runOnce();
+  assert.equal(state.credentials.length, beforeWorkerRecovery + 1);
+
+  // A name can point to a successor by the time the worker notices a lapsed
+  // credential. The worker must not offer that name for re-enrollment.
+  issue("named-chat");
+  const replacement = env.world.addAgent("named-chat", { owner_hash: "replacement-owner" });
+  const beforeReplacement = state.credentials.length;
+  await worker.runOnce();
+  assert.equal(state.credentials.length, beforeReplacement);
+  assert.equal(env.world.agents.get("named-chat")?.id, replacement.id);
 });
