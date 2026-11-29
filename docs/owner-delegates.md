@@ -223,9 +223,10 @@ is an owner-made grant with `kind: "approver"`, created through `POST
   cannot confirm this and refuses every approver with `403 not_code_owner`,
   after the address pin and the repository check. That is a definite
   refusal, not an outage: approver grants are unavailable on this install
-  until it can read GitHub. As in Cloud, a name that is not exactly
-  `owner/repo` (an owner with `_` or `.`, a `.` or `..` repository name) is
-  `not_code_owner` too, because it has no governing branches.
+  until it can read GitHub. A name that is not exactly `owner/repo` (an
+  owner with `_` or `.`, a `.` or `..` repository name) is never on the
+  approver repository list, so it is `400 approver_repo_not_allowed` before
+  the code-owner check (see the write-time limits below).
 - **The Approvers section.** Cloud's dashboard and relay-web both have an
   Approvers section under Agent permissions › Advanced (#owner-decisions
   252264737111511040). It lists and removes approver grants and adds one
@@ -236,9 +237,7 @@ is an owner-made grant with `kind: "approver"`, created through `POST
   above, and relay-web shows the refusal as the route words it. This is
   deliberate: relay-control's refusal is unchanged, so self-hosted installs
   still can't grant approvers. Listing and removing work as for any grant.
-  Cloud also refuses, at write time, any approver scope class but `release`
-  and any repository without an approver allow-list; relay-control refuses
-  every approver before those would matter.
+  Both implementations enforce the release-class and repository limits before the code-owner check.
 - Every refused approver grant is logged as `delegation.refused` with op
   `approver_grant` and only ids and a reason: `identity_unpinnable` (a
   claimed agent, no address), `identity_mismatch`,
@@ -269,10 +268,20 @@ is an owner-made grant with `kind: "approver"`, created through `POST
   migrations, merge-train and delegation code). relay-control reads no
   GitHub state for delegation, so none of those can be checked: an
   approver's merge, pr_ops and release redeems answer
-  `condition_unavailable`. A deploy, secret_change or destructive target
-  names no repository and commit, so it is `unattributable_target`, as in
-  Cloud. That leaves spend, external_comms, config_change and
-  prompt_approval. These rules also apply at a release-gate redeem.
+  `condition_unavailable`. Every other class is `unattributable_target`, as
+  in Cloud: an approver is only ever redeemed for a release or land. That
+  includes deploy, secret_change and destructive (their targets name no
+  repository and commit) and spend, external_comms, config_change and
+  prompt_approval, which an approver redeemed here before (#owner-decisions
+  252264737111511040, 252273679358218240). So no approver redeem succeeds on
+  relay-control. These rules also apply at a release-gate redeem.
+- **Write-time limits, as Cloud (cloud#6789).** Before the code-owner check,
+  `POST /delegates` with `kind: "approver"` refuses any scope class but
+  `release` (`400 approver_class_not_release`; a land is a release target)
+  and any repository other than `AgentWorkforce/cloud` and
+  `AgentWorkforce/relay-app` (`400 approver_repo_not_allowed`), both logged
+  as `delegation.refused`. Anything left still gets the `403
+  not_code_owner` above.
 - Migration `0101_delegation_approver_grants.sql` adds `kind` (default
   `delegate`), `delegate_address` and `approver_github_logins` (default
   `{}`): nullable, defaulted, no CHECK. A null kind reads as a delegate.
@@ -514,6 +523,10 @@ delegates/approvals` would. The requester never mints anything.
 1. The delegate calls the MCP tool `request_owner_approval {actions, note?,
    single_use?, expires_in_minutes?}` and gets `{request_id, approve_url,
    status: "pending", expires_at, ...}`. Nothing is approved yet.
+   On an install without `SELFHOST_APPROVALS_PAGE`, the tool refuses with
+   `approvals_unavailable` and nothing is requested: relay-web has no
+   approvals page yet (relay-web#182), so the owner could not decide it. The
+   owner gives an `owner_approval` directly instead.
 2. It gives its owner the `approve_url`
    (`<origin>/dashboard/approvals/<request_id>?workspace=<workspace_id>`).
 3. The owner approves or denies with `POST
