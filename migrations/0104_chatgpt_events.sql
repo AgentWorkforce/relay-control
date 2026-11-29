@@ -3,8 +3,8 @@
 ALTER TABLE hosted_relay_participants ADD COLUMN chat_grant_id uuid
   REFERENCES mcp_oauth_grants(id) ON DELETE CASCADE;
 ALTER TABLE hosted_relay_participants ADD COLUMN chat_ensured_at timestamptz;
-CREATE INDEX hosted_relay_chat_grant ON hosted_relay_participants (chat_grant_id)
-  WHERE chat_grant_id IS NOT NULL;
+ALTER TABLE hosted_relay_participants ADD COLUMN chat_event_cursor bigint;
+ALTER TABLE mcp_oauth_grants ADD COLUMN chatgpt_events boolean NOT NULL DEFAULT false;
 
 CREATE TABLE mcp_chat_identities (
   id uuid PRIMARY KEY,
@@ -41,6 +41,7 @@ CREATE TABLE mcp_chat_events (
   created_at timestamptz NOT NULL,
   payload jsonb NOT NULL,
   check_subscription_id text REFERENCES mcp_chat_event_subscriptions(id) ON DELETE CASCADE,
+  check_identity_id uuid,
   check_trigger text CHECK (check_trigger IN ('subscribe', 'naming'))
 );
 CREATE INDEX mcp_chat_events_inbox ON mcp_chat_events (grant_id, participant_id, created_at DESC);
@@ -50,10 +51,10 @@ CREATE INDEX mcp_chat_events_checks ON mcp_chat_events (check_subscription_id, c
 CREATE TABLE mcp_chat_event_deliveries (
   event_id text NOT NULL REFERENCES mcp_chat_events(id) ON DELETE CASCADE,
   subscription_id text NOT NULL REFERENCES mcp_chat_event_subscriptions(id) ON DELETE CASCADE,
-  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'delivered', 'failed')),
+  status text NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'sending', 'delivered', 'failed')),
   attempts integer NOT NULL DEFAULT 0,
   next_attempt_at timestamptz NOT NULL,
   PRIMARY KEY (event_id, subscription_id)
 );
 CREATE INDEX mcp_chat_delivery_queue ON mcp_chat_event_deliveries (next_attempt_at)
-  WHERE status = 'pending';
+  WHERE status IN ('pending', 'sending');

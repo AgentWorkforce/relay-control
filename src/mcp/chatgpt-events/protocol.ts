@@ -56,7 +56,7 @@ export function parseSubscription(params: Record<string, unknown>, requireSecret
   }
   const from = args.from === undefined ? null : typeof args.from === "string" && args.from.length <= 512
     ? senderFilterKey(args.from) : "";
-  if (from !== null && (!from || from.includes("@") || from.includes("#released-"))) {
+  if (from !== null && (!from || from.includes("@") || from.includes("\0") || from.includes("#released-"))) {
     throw new ChatEventsError("arguments.from must be an agent name.");
   }
   const delivery = record(params.delivery);

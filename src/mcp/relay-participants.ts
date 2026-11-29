@@ -791,7 +791,9 @@ function createRelayService(context: McpContext) {
     // record); the row adopts that one with the token, as long as nothing changed the row meanwhile.
     const admittedClients = rejected ? [kind] : [...new Set([...row.admittedClients, kind])];
     await withOwnerLock(async (tx) => {
-      const current = await findParticipant(tx, workspaceId, ownerKey, organizationId, { agentRemoteId: row.agentRemoteId });
+      const current = await findParticipant(tx, workspaceId, ownerKey, organizationId, {
+        agentRemoteId: row.agentRemoteId, chatGrantId: oauth?.chatIdentity ? oauth.access.grantId : undefined,
+      });
       if (!current || current.id !== row.id || current.tokenCiphertext !== row.tokenCiphertext
           || current.relaygateAgentId !== row.relaygateAgentId) return;
       await updateParticipant(tx, row.id, {
@@ -1131,7 +1133,7 @@ function createRelayService(context: McpContext) {
         ...(oauth ? { created_by: "mcp-oauth" } : {}),
       });
     } catch (error) {
-      await gate!.releaseOwnAgent(enrolled.token).catch(() => {});
+      if (!chatGrantId || freshAtGate(enrolled)) await gate!.releaseOwnAgent(enrolled.token).catch(() => {});
       throw error;
     }
     return enrolled;
@@ -1745,6 +1747,9 @@ function createRelayService(context: McpContext) {
     let ciphertext = holder.token_ciphertext;
     if (enrolled) {
       if (enrolled.relaycastAgentId !== remoteId && !freshAtGate(enrolled)) throw new RelayToolError(NAME_TAKEN);
+      const authenticated = await gate!.authenticatedAgent(enrolled.token);
+      if (authenticated.id !== enrolled.relaycastAgentId || authenticated.status === "released"
+        || authenticated.metadata.chat_grant_id !== grant) throw new RelayToolError(GATE_RENEW_FAILED);
       remoteId = enrolled.relaycastAgentId;
       ciphertext = encryptSecret(enrolled.token, keyring.active);
     } else {
@@ -1773,11 +1778,13 @@ function createRelayService(context: McpContext) {
       }
     }
     await tx.query(`UPDATE hosted_relay_participants SET agent_remote_id = $2, token_ciphertext = $3,
-      relaygate_agent_id = COALESCE($4, relaygate_agent_id), chat_ensured_at = $5, updated_at = $5 WHERE id = $1`,
+      relaygate_agent_id = COALESCE($4, relaygate_agent_id), chat_ensured_at = $5, updated_at = $5,
+      chat_event_cursor = CASE WHEN agent_remote_id = $2 THEN chat_event_cursor END WHERE id = $1`,
     [holder.id, remoteId, ciphertext, enrolled?.relaygateAgentId ?? null, now]);
   }
 
-  async function nameChat(sessionHash: string, name: string, now: Date) {
+  async function nameChat(sessionHash: string, name: string, now: Date,
+    moveSubscriptions: (tx: SqlExecutor, grant: string, identity: string, inbox: { id: string; name: string }, now: Date) => Promise<void>) {
     if (!oauth || oauth.chatIdentity) throw new RelayToolError("This connection cannot name a chat.");
     const grant = oauth.access.grantId;
     const objective = "Hosted ChatGPT inbox";
@@ -1807,15 +1814,16 @@ function createRelayService(context: McpContext) {
           const registered = await registerParticipant(tx, name, null, objective, { enrolled, chatGrantId: grant });
           participantId = (await tx.query<{ id: string }>(`UPDATE hosted_relay_participants SET chat_ensured_at = $3
             WHERE chat_grant_id = $1 AND agent_remote_id = $2 RETURNING id`, [grant, registered.id, now])).rows[0]!.id;
-        } else if (holder && (enrolled || (previous !== name && (
-          !holder.chat_ensured_at || new Date(holder.chat_ensured_at).getTime() <= now.getTime() - DAY_MS)))) {
+        } else if (holder && (enrolled || !holder.chat_ensured_at
+          || new Date(holder.chat_ensured_at).getTime() <= now.getTime() - DAY_MS)) {
           if (gate && !enrolled) return NEEDS_GATE_ENROLMENT;
           await ensureChatParticipant(tx, holder, name, objective, grant, now, enrolled);
         }
-        await tx.query(`INSERT INTO mcp_chat_identities (id, grant_id, session_hash, participant_id, created_at, last_seen_at)
+        const identity = (await tx.query<{ id: string }>(`INSERT INTO mcp_chat_identities (id, grant_id, session_hash, participant_id, created_at, last_seen_at)
           VALUES ($1, $2, $3, $4, $5, $5) ON CONFLICT (grant_id, session_hash) DO UPDATE SET
-            participant_id = EXCLUDED.participant_id, last_seen_at = EXCLUDED.last_seen_at`,
-          [randomUUID(), grant, sessionHash, participantId, now]);
+            participant_id = EXCLUDED.participant_id, last_seen_at = EXCLUDED.last_seen_at RETURNING id`,
+          [randomUUID(), grant, sessionHash, participantId, now])).rows[0]!;
+        if (previous && previous !== name) await moveSubscriptions(tx, grant, identity.id, { id: participantId, name }, now);
         await pruneChatSessions(tx, grant, participantId, sessionHash, now);
         return { name, previous, own: true };
       });

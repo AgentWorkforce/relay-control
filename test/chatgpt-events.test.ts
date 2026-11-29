@@ -41,8 +41,8 @@ async function fixture(t: test.TestContext) {
   await database.query(`INSERT INTO workspaces (id, organization_id, name, relaycast_workspace_id, relaycast_api_key_ciphertext)
     VALUES ($1, $2, 'Workspace', 'fake-workspace', $3)`, [owner.workspaceId, owner.organizationId, encryptSecret("rk_fake", KEYRING.active)]);
   await database.query("INSERT INTO mcp_oauth_clients (client_id, redirect_uris) VALUES ($1, $2)", [clientId, ["https://chatgpt.com/connector_platform_oauth_redirect"]]);
-  await database.query(`INSERT INTO mcp_oauth_grants (id, client_id, user_id, organization_id, workspace_id, agent_name, scopes, resource, token_family_id)
-    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`, [owner.grantId, clientId, owner.userId, owner.organizationId, owner.workspaceId,
+  await database.query(`INSERT INTO mcp_oauth_grants (id, client_id, user_id, organization_id, workspace_id, agent_name, scopes, resource, token_family_id, chatgpt_events)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true)`, [owner.grantId, clientId, owner.userId, owner.organizationId, owner.workspaceId,
     DEFAULT_AGENT, scopes, protocol.mcpResourceUrl(PATH), owner.tokenFamilyId]);
   let now = new Date();
   const sessions = new McpOAuthSessions(database, { protocol, tenancyMode: "multi", now: () => now });
@@ -106,10 +106,13 @@ async function fixture(t: test.TestContext) {
     assert.equal(out.isError, undefined, JSON.stringify(out));
     return out.structuredContent;
   };
-  const subscribe = (path: string, args: Record<string, unknown> = {}, session?: string) => rpc("events/subscribe", {
+  const subscribe = (path: string, args: Record<string, unknown> = {}, session?: string, ttlMs?: number) => rpc("events/subscribe", {
     name: "relay.message", delivery: { mode: "webhook", url: `https://connectors.api.openai.com/${path}`, secret: WEBHOOK_SECRET },
-    arguments: args,
+    arguments: args, ttlMs,
   }, session);
+  const unsubscribe = (path: string) => rpc("events/unsubscribe", {
+    name: "relay.message", delivery: { url: `https://connectors.api.openai.com/${path}` },
+  });
   const status = async (id: string) => (await database.query<Subscription>(
     "SELECT id, agent_name, status, chat_identity_id FROM mcp_chat_event_subscriptions WHERE id = $1", [id])).rows[0]!;
   const checks = async () => (await database.query<Check>(`SELECT id, check_subscription_id AS subscription_id, check_trigger
@@ -119,7 +122,7 @@ async function fixture(t: test.TestContext) {
   const dm = async (to: string, text: string, from = "sender") => cast.sendDirectMessage({
     token: (world.agents.get(from) ?? world.addAgent(from, {})).token, to, text, idempotencyKey: randomUUID(),
   });
-  return { rpc, tool, name, get, dm, subscribe, checks, status, worker, callbacks, callback, database, world,
+  return { rpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner,
     advance: (ms = 1_000) => { now = new Date(now.getTime() + ms); } };
 }
 
@@ -146,7 +149,14 @@ test("Kyle's sequence: one keyless check binds the newest callback and refresh f
   assert.equal((await f.status(older.id)).status, "active");
   assert.equal((await f.get(check.id, "work")).identity_check, "already_bound");
   await f.name("also-named");
+  const oldInbox = (await f.database.query<{ participant_id: string }>(
+    "SELECT participant_id FROM mcp_chat_event_subscriptions WHERE id = $1", [sub.id])).rows[0]!.participant_id;
   await f.name("work", "renamed");
+  assert.equal((await f.status(sub.id)).agent_name, "renamed");
+  // A callback saved before the naming reconciliation still follows its row
+  // on a refresh even though another chat now holds the previous name.
+  await f.database.query("UPDATE mcp_chat_event_subscriptions SET participant_id = $2, agent_name = $3 WHERE id = $1",
+    [sub.id, oldInbox, NAMED]);
   await f.subscribe("work", { chat: "rck1_" + "1".repeat(32) });
   assert.deepEqual(await f.status(sub.id), { id: sub.id, agent_name: "renamed", status: "active", chat_identity_id: binding });
   await f.dm("renamed", "new named inbox");
@@ -228,6 +238,15 @@ test("a Work chat passes its identity to the automation it runs, which ignores a
   await f.worker.runOnce();
   const woke = f.callbacks.filter(row => row.path === "/automation").at(-1)!;
   assert.equal((await f.get(woke.eventId, "automation-run-2")).data.text, "for the named identity");
+  // The automation ran under a separate session, but the uniquely matched
+  // Work chat originally named the identity. Renaming it moves the callback.
+  await f.name("work", "new-advisor");
+  assert.equal((await f.status(sub.id)).agent_name, "new-advisor");
+  await f.name("automation-run-3", "new-advisor");
+  await f.dm("new-advisor", "wake after rename");
+  await f.worker.runOnce();
+  const renamed = f.callbacks.filter(row => row.path === "/automation").at(-1)!;
+  assert.equal((await f.get(renamed.eventId, "automation-run-3")).data.text, "wake after rename");
 });
 
 test("legacy self filters are ignored but other-agent filters still narrow wakes", async t => {
@@ -298,4 +317,82 @@ test("shared-name sessions reuse one inbox, prune idle rows, and repair it after
   assert.notEqual(f.world.agents.get(NAMED)!.id, firstRemote);
   assert.equal((await f.subscribe("bound")).id, sub.id);
   assert.equal((await f.status(sub.id)).chat_identity_id, before[1]!.id);
+});
+
+test("a surviving superseded subscription resumes when the newest one expires", async t => {
+  const f = await fixture(t);
+  const older = await f.subscribe("older");
+  f.advance();
+  await f.subscribe("newer", {}, undefined, 60 * 60_000);
+  assert.equal((await f.status(older.id)).status, "superseded");
+  f.advance(61 * 60_000);
+  await f.dm(DEFAULT_AGENT, "wake the surviving subscription");
+  await f.worker.runOnce();
+  assert.equal((await f.status(older.id)).status, "active");
+  assert.deepEqual(f.callbacks.map(row => row.path), ["/older"]);
+});
+
+test("a full channel page cannot block a DM or drain a shared inbox", async t => {
+  const f = await fixture(t);
+  await f.subscribe("chat");
+  await f.dm(DEFAULT_AGENT, "seed for channel deliveries");
+  const example = f.world.deliveries[0]!;
+  for (let index = 0; index < 100; index++) {
+    f.world.deliveries.splice(index, 0, { ...example, id: `channel-${index}`, reason: "message" });
+  }
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.length, 0);
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.length, 1);
+  assert.ok(f.world.deliveries.every(row => !row.acked));
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.length, 1);
+});
+
+test("revocation keeps workspace deletion fenced until named agents are released", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  await f.database.query("UPDATE mcp_oauth_grants SET revoked_at = now() WHERE id = $1", [f.owner.grantId]);
+  const deleteWorkspace = () => f.store.deleteWorkspace({ ...f.owner, allowLast: true, actor: { kind: "bootstrap" } });
+  assert.equal(await deleteWorkspace(), "in_use");
+  await f.worker.runOnce();
+  assert.equal(f.world.agents.has(NAMED), false);
+  assert.equal(await deleteWorkspace(), "deleted");
+});
+
+test("cancel and resubscribe invalidates old checks without blocking a fresh check", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  const subscription = await f.subscribe("work");
+  await f.worker.deliver();
+  const first = (await f.checks())[0]!;
+  f.advance();
+  await f.unsubscribe("work");
+  assert.equal((await f.subscribe("work")).id, subscription.id);
+  assert.equal((await f.get(first.id, "work")).identity_check, "expired");
+  const checks = await f.checks();
+  assert.equal(checks.length, 2);
+  await f.worker.deliver();
+  assert.equal((await f.get(checks[1]!.id, "work")).identity_check, "bound");
+});
+
+test("callback takeover and restoration preserves a queued, sender-filtered delivery", async t => {
+  const f = await fixture(t);
+  const older = await f.subscribe("older", { from: "sender" });
+  await f.dm(DEFAULT_AGENT, "transfer and restore");
+  f.callback.onSend = async () => { throw new Error("test callback unavailable"); };
+  await f.worker.runOnce();
+  const original = f.callbacks.at(-1)!;
+  // Record the sender as a Relay address and leave it unattempted to model a
+  // queue entry that still owes its first delivery.
+  await f.database.query("UPDATE mcp_chat_event_deliveries SET attempts = 0 WHERE event_id = $1", [original.eventId]);
+  await f.database.query(`UPDATE mcp_chat_events SET payload = jsonb_set(payload, '{data,from}', '"Sender@host"') WHERE id = $1`,
+    [original.eventId]);
+  f.advance();
+  await f.subscribe("newer");
+  await f.unsubscribe("newer");
+  assert.equal((await f.status(older.id)).status, "active");
+  f.callback.onSend = async () => {};
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(event => event.path), ["/older", "/older"]);
 });

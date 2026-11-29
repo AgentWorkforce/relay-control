@@ -87,7 +87,8 @@ export class McpOAuthConnection {
       throw new McpOAuthAccessRefused();
     }
     if (this.chatIdentity) {
-      if (participant.agentName !== this.chatIdentity.agent_name) throw new McpOAuthActorRefused();
+      this.chatIdentity = { ...this.chatIdentity, agent_name: participant.agentName };
+      this.access.agentName = participant.agentName;
       return;
     }
     // The retirement fence: never pin, or let the same-name branch below

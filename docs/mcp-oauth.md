@@ -337,7 +337,8 @@ credentialed CORS.
 `SELFHOST_MCP_EVENTS=on` exposes the OAuth resource
 `/cloud/api/v1/mcp/relay-events` for ChatGPT. `SELFHOST_MCP_EVENTS_PUMP=on`
 starts Relay inbox polling and signed webhook delivery to ChatGPT. Both
-settings default to off. The pump requires the endpoint.
+settings default to off. The pump requires the endpoint. Named-agent teardown
+runs independently of the pump while hosted OAuth is active.
 
 ChatGPT uses `relay_events_status` to set up its `relay.message` automation.
 A named Work chat gets a prompt that carries its Relay identity into each

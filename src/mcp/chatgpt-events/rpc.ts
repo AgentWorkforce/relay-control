@@ -134,7 +134,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         return { isError: true, ...toolResult({ message: "This call needs a ChatGPT session and the relay:mcp scope." }) };
       }
       oauth.requireRelayScope = true;
-      const named = await relayService(context).nameChat(session, name, service.clock());
+      const named = await relayService(context).nameChat(session, name, service.clock(), (...args) => service.moveNamedChat(...args));
       if (named.own && !named.previous) {
         // Naming can succeed even if its best-effort wake cannot be queued.
         await service.checkAfterNaming(oauth, named.name).catch(() => console.warn("[chatgpt-events] naming check deferred"));
@@ -143,7 +143,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         `This chat now acts as ${named.name}. If setting up Agent Relay, call relay_events_status and follow its steps. If an event woke this automation, continue with get_event.`,
       ] : [`This chat is back to the connection's Relay identity ${named.name}.`];
       if (named.previous && named.previous !== named.name && named.own) {
-        nextSteps.push(`Update this chat's Agent Relay automation prompt so it begins "Use the Relay identity ${named.name}."`);
+        nextSteps.push(`Update this chat's Agent Relay automation prompt so it begins "Use the Relay identity ${named.name}." If it still uses the old inbox, update its subscription with this result's listen_key, or set it up again with relay_events_status.`);
       }
       return toolResult({ agent: named.name, own_identity: named.own,
         ...(named.own ? { listen_key: chatListenKey(service.keyring, session) } : {}), next_steps: nextSteps });
@@ -183,9 +183,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       inputSchema: { limit: z.number().int().min(1).max(100).default(20) },
       annotations: { readOnlyHint: true },
     }, async ({ limit }) => {
-      const identity = session ? await service.resolveSession(oauth, session, relay) : null;
-      const inbox = identity ? { id: identity.participant_id, name: identity.agent_name } : await openDefault();
-      return toolResult({ events: await service.recent(oauth, inbox, limit) });
+      return toolResult({ events: await service.recent(oauth, session, relay, limit) });
     });
 
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });

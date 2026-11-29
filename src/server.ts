@@ -187,7 +187,8 @@ const mcpOAuthTeardown = new McpOAuthTeardown({
 const grokRoutines = new GrokRoutines(grokRoutinesOptions(config, {
   database, tenancyMode: store.tenancy, client: createRelaycastClient({ internalOrigin: config.relaycastUrl }),
 }));
-const chatEventsWorker = mcpOAuthActive(config) && config.mcpOAuth?.pumpEnabled ? new ChatEventsWorker({
+const chatEventsWorker = mcpOAuthActive(config) ? new ChatEventsWorker({
+  pumpEnabled: config.mcpOAuth?.pumpEnabled === true,
   database, keyring: config.encryptionKeyring,
   client: createRelaycastClient({ internalOrigin: config.relaycastUrl, fetchImpl: ownerLockFetch(mcpOAuthTeardownFetch()) }),
   ...(config.relaygatePublicUrl ? { gate: createRelaycastClient({ internalOrigin: config.relaygatePublicUrl, fetchImpl: ownerLockFetch(mcpOAuthTeardownFetch()) }) } : {}),

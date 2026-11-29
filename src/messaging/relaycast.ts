@@ -29,6 +29,7 @@ export type DeviceTokenDevice = { id: string; name: string; kind: "desktop" | "c
 export type IssuedDeviceToken = { token: string; agentId: string; device: DeviceTokenDevice; expiresAt: string | null };
 
 export type HostedDelivery = {
+  seq?: number;
   delivery_id: string;
   message_id: string;
   sender: string | null;
@@ -846,8 +847,9 @@ export function createRelaycastClient(input: {
     },
 
     /** Up to 100 unacknowledged deliveries for an agent token. */
-    async readHostedInbox(token: string, signal?: AbortSignal): Promise<HostedDelivery[]> {
-      const data = await labeled("read_inbox", () => call("GET", "/v1/deliveries?limit=100", token, undefined, undefined, false, signal));
+    async readHostedInbox(token: string, signal?: AbortSignal, afterSeq?: number): Promise<HostedDelivery[]> {
+      const query = afterSeq === undefined ? "limit=100" : `limit=100&after_seq=${afterSeq}`;
+      const data = await labeled("read_inbox", () => call("GET", `/v1/deliveries?${query}`, token, undefined, undefined, false, signal));
       if (!Array.isArray(data)) throw new RelaycastCallError(200, "", true);
       return data.flatMap((item) => {
         const delivery = record(item);
@@ -856,6 +858,7 @@ export function createRelaycastClient(input: {
         const messageId = text(message?.id);
         if (!id || !messageId) return [];
         return [{
+          ...(afterSeq !== undefined && typeof delivery?.seq === "number" ? { seq: delivery.seq } : {}),
           delivery_id: id,
           message_id: messageId,
           sender: text(message?.agent_name),

@@ -575,22 +575,24 @@ export function createMcpHandler(input: {
     };
     if (oauth && input.cursorCloud) context.cursorCloud = input.cursorCloud;
     if (input.agentRules && !staffGrant) context.agentRules = input.agentRules;
+    if (oauth && eventsPath) {
+      const grant = (await store.database.query<{ chatgpt_events: boolean }>(
+        "SELECT chatgpt_events FROM mcp_oauth_grants WHERE id = $1 AND revoked_at IS NULL", [oauth.access.grantId])).rows[0];
+      if (!grant?.chatgpt_events || !chatEvents) {
+        rpcError(response, 403, -32003, "This endpoint is for ChatGPT connections.");
+        return true;
+      }
+      const result = await handleChatEventsRpc(headers, body, context, chatEvents);
+      const out: Record<string, string> = {};
+      result.headers.forEach((value, name) => { out[name] = value; });
+      response.writeHead(result.status, out);
+      response.end(Buffer.from(await result.arrayBuffer()));
+      return true;
+    }
     if (oauth) {
       const client = (await store.database.query<{ client_name: string | null; redirect_uris: string[] }>(
         "SELECT client_name,redirect_uris FROM mcp_oauth_clients WHERE client_id=$1", [oauth.access.clientId])).rows[0];
       const kind = client ? connectorKind({ clientName: client.client_name, redirectUris: client.redirect_uris }) : "mcp";
-      if (eventsPath) {
-        if (kind !== "chatgpt" || !chatEvents) {
-          rpcError(response, 403, -32003, "This endpoint is for ChatGPT connections.");
-          return true;
-        }
-        const result = await handleChatEventsRpc(headers, body, context, chatEvents);
-        const out: Record<string, string> = {};
-        result.headers.forEach((value, name) => { out[name] = value; });
-        response.writeHead(result.status, out);
-        response.end(Buffer.from(await result.arrayBuffer()));
-        return true;
-      }
       if (input.grokRoutines && isGrokRoutineKind(kind)) context.grokRoutines = input.grokRoutines;
       // Slashy's reminder setup and owner-verified inbox senders (docs/slashy.md).
       if (kind === "slashy") context.slashy = true;

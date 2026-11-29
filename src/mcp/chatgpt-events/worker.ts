@@ -5,13 +5,14 @@ import { RelaycastCallError, type RelaycastClient } from "../../messaging/relayc
 import { enrolHostedAtGate } from "../hosted-gate.js";
 import { underOwnerLock } from "../owner-lock-deadline.js";
 import { eventHeaders, hasOtherSenderFilter, senderFilterKey, CHECK_TTL_MS, DAY_MS } from "./protocol.js";
-import { relayEvent, type RelayEvent } from "./service.js";
+import { ChatEvents, relayEvent, type RelayEvent } from "./service.js";
 
 type InboxRow = {
   id: string;
   grant_id: string;
   organization_id: string;
   chat_grant_id: string | null;
+  chat_event_cursor: string | number | null;
   user_id: string;
   workspace_id: string;
   agent_name: string;
@@ -25,12 +26,14 @@ type Claim = {
   event_id: string;
   subscription_id: string;
   attempts: number;
+  grant_id: string;
+  participant_id: string;
   destination_ciphertext: string;
   payload: RelayEvent;
 };
 
 const AVAILABLE_INBOX = `
-  JOIN mcp_oauth_grants g ON g.id = s.grant_id AND g.revoked_at IS NULL
+  JOIN mcp_oauth_grants g ON g.id = s.grant_id AND g.revoked_at IS NULL AND g.chatgpt_events
   JOIN workspaces w ON w.id = g.workspace_id AND w.organization_id = g.organization_id
   JOIN organization_memberships m ON m.user_id = g.user_id AND m.organization_id = g.organization_id
   JOIN hosted_relay_participants p ON p.id = s.participant_id AND p.workspace_id = w.id AND p.user_id = g.user_id
@@ -53,9 +56,12 @@ export class ChatEventsWorker {
   private afterInbox: string | null = null;
   private afterRelease: string | null = null;
   private cleanupAfter = 0;
+  private readonly events: ChatEvents;
 
   constructor(readonly options: { database: Database; keyring: EncryptionKeyring; client: RelaycastClient;
-    gate?: RelaycastClient; fetchImpl?: typeof fetch; now?: () => Date }) {}
+    gate?: RelaycastClient; fetchImpl?: typeof fetch; now?: () => Date; pumpEnabled?: boolean }) {
+    this.events = new ChatEvents(options.database, options.keyring, options.now);
+  }
 
   private now(): Date { return this.options.now?.() ?? new Date(); }
 
@@ -65,7 +71,7 @@ export class ChatEventsWorker {
       this.timer = undefined;
       this.active = this.runOnce().catch(() => console.warn("[chatgpt-events] wake worker deferred")).finally(() => {
         this.active = undefined;
-        if (!this.stopping) this.timer = setTimeout(cycle, 2_000).unref();
+        if (!this.stopping) this.timer = setTimeout(cycle, this.options.pumpEnabled === false ? 15_000 : 2_000).unref();
       });
     };
     cycle();
@@ -83,6 +89,10 @@ export class ChatEventsWorker {
   }
 
   async runOnce() {
+    if (this.options.pumpEnabled === false) {
+      await this.releaseUnused();
+      return;
+    }
     await this.deliver();
     const now = this.now();
     const rows = (await this.options.database.query<InboxRow>(`SELECT DISTINCT p.*, w.organization_id
@@ -187,9 +197,11 @@ export class ChatEventsWorker {
       || remote.status === "released" || remote.metadata.source !== HOSTED_SOURCE || remote.metadata.owner_hash !== ownerHash(row.user_id)
       || remote.metadata.cloud_workspace_id !== row.workspace_id
       || (remote.metadata.chat_grant_id ?? null) !== row.chat_grant_id) return;
-    await via.heartbeat(token, signal);
-    const messages = await via.readHostedInbox(token, signal);
+    if (via === client) await via.heartbeat(token, signal);
+    const cursor = Number(row.chat_event_cursor ?? 0);
+    const messages = await via.readHostedInbox(token, signal, cursor);
     if (!messages.length) return;
+    const position = messages.at(-1)?.seq ?? cursor;
     const stored = await database.transaction(async tx => {
       const now = this.now();
       // The default inbox can be shared by several grants. Journal each
@@ -197,16 +209,16 @@ export class ChatEventsWorker {
       const grants = (await tx.query<{ id: string }>(`SELECT id FROM mcp_oauth_grants WHERE id IN (
         SELECT g.id FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND p.id = $2 AND p.agent_remote_id = $3)
         ORDER BY id FOR UPDATE`, [now, row.id, row.agent_remote_id])).rows.map(grant => grant.id);
-      if (!grants.length) return [];
+      if (!grants.length) return null;
       const subscriptions = (await tx.query<{ id: string; grant_id: string; sender_filter: string | null }>(`SELECT DISTINCT ON (g.id)
         s.id, g.id AS grant_id, s.sender_filter FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND p.id = $2
         AND p.agent_remote_id = $3 AND g.id = ANY($4::uuid[]) ORDER BY g.id, s.created_at DESC, s.id DESC`,
       [now, row.id, row.agent_remote_id, grants])).rows;
-      if (!subscriptions.length) return [];
+      if (!subscriptions.length) return null;
       const acknowledged: string[] = [];
       for (const delivery of messages) {
         if (isChannelDelivery(delivery)) continue;
-        acknowledged.push(delivery.delivery_id);
+        if (row.chat_grant_id) acknowledged.push(delivery.delivery_id);
         if (delivery.sender_id === remote.id || (delivery.sender && senderFilterKey(delivery.sender) === senderFilterKey(remote.name))) continue;
         for (const sub of subscriptions) {
           const id = `evt_${hashSecret(JSON.stringify([sub.grant_id, row.id, delivery.message_id])).slice(0, 32)}`;
@@ -222,10 +234,21 @@ export class ChatEventsWorker {
           }
         }
       }
+      // The default participant can have a native inbox reader. Keep its
+      // deliveries unread and advance only this worker's independent cursor.
+      if (!row.chat_grant_id) await this.advanceCursor(tx, row, position);
       return acknowledged;
     });
+    if (!stored || !row.chat_grant_id) return;
     const ackSignal = this.requestSignal();
     for (const id of stored) await via.acknowledgeDelivery(token, id, ackSignal);
+    await this.advanceCursor(database, row, position);
+  }
+
+  private async advanceCursor(tx: SqlExecutor, row: InboxRow, position: number) {
+    if (!Number.isSafeInteger(position) || position <= Number(row.chat_event_cursor ?? 0)) return;
+    await tx.query(`UPDATE hosted_relay_participants SET chat_event_cursor = GREATEST(chat_event_cursor, $2)
+      WHERE id = $1 AND agent_remote_id = $3`, [row.id, position, row.agent_remote_id]);
   }
 
   private async recoverGateInbox(row: InboxRow, gate: RelaycastClient) {
@@ -240,22 +263,23 @@ export class ChatEventsWorker {
 
   private async claim(tx: SqlExecutor, now: Date) {
     return (await tx.query<Claim>(`WITH due AS (
-      SELECT d.event_id, d.subscription_id, e.payload, s.destination_ciphertext
+      SELECT d.event_id, d.subscription_id, e.payload, e.grant_id, e.participant_id, s.destination_ciphertext
       FROM mcp_chat_event_deliveries d JOIN mcp_chat_events e ON e.id = d.event_id
       JOIN mcp_chat_event_subscriptions s ON s.id = d.subscription_id AND s.grant_id = e.grant_id
       ${AVAILABLE_INBOX}
-      AND e.participant_id = p.id AND d.status = 'pending' AND d.next_attempt_at <= $1 AND d.attempts < $3
-      AND (e.check_subscription_id IS NULL OR (e.check_subscription_id = s.id AND e.created_at > $4))
+      AND e.participant_id = p.id AND d.status IN ('pending', 'sending') AND d.next_attempt_at <= $1 AND d.attempts < $3
+      AND (e.check_subscription_id IS NULL OR (e.check_subscription_id = s.id AND e.created_at >= s.created_at AND e.created_at > $4))
       ORDER BY d.next_attempt_at, d.event_id LIMIT $2 FOR UPDATE OF d SKIP LOCKED
     )
-    UPDATE mcp_chat_event_deliveries d SET attempts = d.attempts + 1, next_attempt_at = $5
+    UPDATE mcp_chat_event_deliveries d SET status = 'sending', attempts = d.attempts + 1, next_attempt_at = $5
     FROM due WHERE d.event_id = due.event_id AND d.subscription_id = due.subscription_id
-    RETURNING d.event_id, d.subscription_id, d.attempts, due.payload, due.destination_ciphertext`,
+    RETURNING d.event_id, d.subscription_id, d.attempts, due.payload, due.grant_id, due.participant_id, due.destination_ciphertext`,
     [now, PAGE, MAX_ATTEMPTS, new Date(now.getTime() - CHECK_TTL_MS), new Date(now.getTime() + 60_000)])).rows;
   }
 
   async deliver() {
     const { database, keyring } = this.options;
+    await this.events.restoreExpired();
     const rows = await database.transaction(tx => this.claim(tx, this.now()));
     await this.inBatches(rows, async row => {
       let status = row.attempts < MAX_ATTEMPTS ? "pending" : "failed";
@@ -271,9 +295,15 @@ export class ChatEventsWorker {
         if (response.ok) status = "delivered";
         await response.body?.cancel();
       } finally {
-        await database.query(`UPDATE mcp_chat_event_deliveries SET status = $4, next_attempt_at = $5
-          WHERE event_id = $1 AND subscription_id = $2 AND attempts = $3 AND status = 'pending'`,
-        [row.event_id, row.subscription_id, row.attempts, status, new Date(now.getTime() + 2_000 * 2 ** row.attempts)]);
+        await database.transaction(async tx => {
+          await tx.query("SELECT id FROM mcp_oauth_grants WHERE id = $1 AND revoked_at IS NULL FOR UPDATE", [row.grant_id]);
+          const updated = await tx.query(`UPDATE mcp_chat_event_deliveries SET status = $4, next_attempt_at = $5
+            WHERE event_id = $1 AND subscription_id = $2 AND attempts = $3 AND status = 'sending' RETURNING event_id`,
+          [row.event_id, row.subscription_id, row.attempts, status, new Date(now.getTime() + 2_000 * 2 ** row.attempts)]);
+          if (status === "pending" && updated.rows.length) {
+            await this.events.retryReplaced(tx, row.grant_id, row.subscription_id, row.participant_id, this.now());
+          }
+        });
       }
     });
   }
