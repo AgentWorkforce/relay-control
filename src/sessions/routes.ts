@@ -2,8 +2,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { SelfhostConfig } from "../config.js";
 import { UpstreamError } from "../relayhistory.js";
 import { readerKindOf } from "../session-read.js";
-import { recordedSummary } from "./summary.js";
-import { analysisPageOf, briefTitleOf, currentBriefOf, HARNESS } from "./brief.js";
+import { briefTitleOf, HARNESS_NAME, recordedSummary } from "./summary.js";
 import { handleSessionAccessRoutes } from "./access-routes.js";
 import type { ControlPlaneStore, Principal } from "../store.js";
 import { AGENT_VALUE, agentPrefixTooShort, MAX_AGENT_LENGTH, selectAgent } from "./agent-query.js";
@@ -13,13 +12,13 @@ import {
   readWorkspaceHistory as readHistory,
   UNSUPPORTED_BY_BACKEND,
   type HistoryIdentity,
+  type HistoryRead,
 } from "./history.js";
 
 /**
  * Dashboard session reads: hosted-parity list, search, activity, output,
- * transcript (events + turns), timing, subagent catalog, and the desktop's
- * brief and analysis reads. Every route is workspace-scoped: the caller must
- * be a member of the workspace named in the
+ * transcript (events + turns), timing, and subagent catalog. Every route is
+ * workspace-scoped: the caller must be a member of the workspace named in the
  * path (checked by `workspaceAccess`), and RelayHistory is queried with that
  * workspace and must attest it (see ./history.ts).
  */
@@ -183,6 +182,21 @@ function upstreamShape(message: string): UpstreamError {
   return new UpstreamError("read", undefined, message);
 }
 
+/**
+ * The session's cached brief title from a `/v1/sessions/titles` read, for the
+ * summary route. A backend that does not serve titles for this workspace (501,
+ * including a workspace off the read API's titles allowlist) or at all (404)
+ * gives `null`, never a failed summary. A malformed or misattributed page is
+ * an upstream failure, as every other read here.
+ */
+function sessionTitle(read: HistoryRead | null, source: string, sessionId: string): string | null {
+  if (!read || read.status === "not_found" || read.status === "unsupported") return null;
+  if (read.status !== "ok") throw upstreamShape("Session backend returned invalid brief titles");
+  const title = briefTitleOf(read.body, source, sessionId);
+  if (title === undefined) throw upstreamShape("Session backend returned invalid brief titles");
+  return title;
+}
+
 function sessionPathId(ctx: SessionRouteContext, raw: string): string {
   let sessionId: string;
   try {
@@ -342,103 +356,6 @@ async function reflexSessionEvents(ctx: SessionRouteContext, match: RegExpExecAr
     cursor: input.cursor,
   });
   ctx.json(ctx.response, 200, { sessionId, events: page.events, nextCursor: page.nextCursor }, true);
-  return true;
-}
-
-/**
- * `GET .../sessions/:sessionId/brief?source=<harness>`: the session's current
- * model-written brief, in the body the desktop's automatic naming already
- * parses from Cloud's legacy `.../reflex/sessions/:id/brief`
- * (`{sessionId, sourceProvider, status, stale, generatedAt, brief}`).
- *
- * The title comes from `GET /v1/sessions/titles` and the description from
- * `GET /v1/sessions/:id/summary?kind=short`, which serves a brief only when it
- * was generated from the session's current revisions. So `ready` is always
- * `stale: false`, truthfully. With no current brief (none yet, or later
- * uploads made it stale: the read API does not say which, nor serve the stale
- * text) the answer is `status: "missing"` with `stale: null` (unknown) and no
- * text; an unconfirmed brief is never presented as current. A 501 from
- * either read is a 501, as on every sibling route.
- */
-async function sessionBrief(ctx: SessionRouteContext, workspaceId: string, sessionId: string): Promise<boolean> {
-  const input = query(ctx, { source: { max: 64, pattern: HARNESS } }, ["source"]);
-  const source = input.source!;
-  const access = await ctx.workspaceAccess(ctx.request, workspaceId);
-  const identity = identityOf(access, ctx.request);
-  const missing = { sessionId, sourceProvider: source, status: "missing", stale: null, generatedAt: null, brief: null };
-  const send = (body: unknown) => ctx.json(ctx.response, 200, body, true);
-  // Titles first: a brief's title and description are stored together, so
-  // without a title there is no brief and the summary is not read.
-  const titles = await readWorkspaceHistory(
-    ctx.config,
-    identity,
-    "/v1/sessions/titles",
-    params({ key: `${source}:${sessionId}` }),
-    { allowNotFound: true },
-  );
-  if (titles.status === "not_found") throw new UnsupportedView("brief_titles_not_served");
-  if (titles.status !== "ok") throw upstreamShape("Session backend returned invalid brief titles");
-  const title = briefTitleOf(titles.body, source, sessionId);
-  if (title === undefined) throw upstreamShape("Session backend returned invalid brief titles");
-  if (title === null) {
-    send(missing);
-    return true;
-  }
-  const summary = await readWorkspaceHistory(
-    ctx.config,
-    identity,
-    `/v1/sessions/${encodeURIComponent(sessionId)}/summary`,
-    params({ source, kind: "short" }),
-    { allowNotFound: true },
-  );
-  if (summary.status === "not_found") {
-    send(missing);
-    return true;
-  }
-  if (summary.status !== "ok") throw upstreamShape("Session backend returned an invalid recorded summary");
-  const current = currentBriefOf(summary.body);
-  if (current === undefined) throw upstreamShape("Session backend returned an invalid recorded summary");
-  if (current === "unsupported") throw new UnsupportedView("summary_unsupported");
-  if (current === null) {
-    send(missing);
-    return true;
-  }
-  send({
-    sessionId,
-    sourceProvider: source,
-    status: "ready",
-    stale: false,
-    generatedAt: current.generatedAt,
-    model: current.model,
-    brief: { title, description: current.description },
-  });
-  return true;
-}
-
-/**
- * `GET .../sessions/:sessionId/analysis`: the read API's
- * `GET /v1/sessions/:id/analysis` (relayhistory's v1 analysis contract,
- * `{sessionId, requests, analyses}`, which the desktop's session overview
- * already decodes), passed through for the authorized workspace. Read only:
- * requesting an analysis is not served here. An unknown session is a 404
- * `session_not_found`, as upstream answers it; never an empty page, which
- * would claim the session exists.
- */
-async function sessionAnalysis(ctx: SessionRouteContext, workspaceId: string, sessionId: string): Promise<boolean> {
-  query(ctx, {});
-  const access = await ctx.workspaceAccess(ctx.request, workspaceId);
-  const read = await readWorkspaceHistory(
-    ctx.config,
-    identityOf(access, ctx.request),
-    `/v1/sessions/${encodeURIComponent(sessionId)}/analysis`,
-    new URLSearchParams(),
-    { allowNotFound: true },
-  );
-  if (read.status === "not_found") throw ctx.httpError(404, "session_not_found", "Session not found");
-  if (read.status !== "ok") throw upstreamShape("Session backend returned an invalid analysis page");
-  const page = analysisPageOf(read.body, sessionId);
-  if (!page) throw upstreamShape("Session backend returned an invalid analysis page");
-  ctx.json(ctx.response, 200, page, true);
   return true;
 }
 
@@ -667,29 +584,40 @@ async function routeSessions(ctx: SessionRouteContext): Promise<boolean> {
     return true;
   }
 
-  // GET .../sessions/:sessionId/{events|turns|summary|brief|analysis|timing|catalog}?source=
+  // GET .../sessions/:sessionId/{events|turns|summary|timing|catalog}?source=
   if (segments.length === 2) {
     const sessionId = sessionPathId(ctx, segments[0]!);
     const resource = segments[1];
-    if (resource === "brief") return sessionBrief(ctx, workspaceId, sessionId);
-    if (resource === "analysis") return sessionAnalysis(ctx, workspaceId, sessionId);
     if (resource === "summary") {
       const input = query(ctx, { source: { max: 512 }, kind: { values: ["short"] } }, ["source"]);
       const access = await ctx.workspaceAccess(ctx.request, workspaceId);
-      const read = await readWorkspaceHistory(
-        ctx.config,
-        identityOf(access, ctx.request),
-        `/v1/sessions/${encodeURIComponent(sessionId)}/summary`,
-        params({ source: input.source, kind: input.kind ?? "short" }),
-        { allowNotFound: true },
-      );
-      if (read.status === "not_found") {
-        send({ summary: { status: "empty", kind: "short", state: null } });
-        return true;
-      }
-      const summary = recordedSummary(read.body);
+      const identity = identityOf(access, ctx.request);
+      const source = input.source!;
+      // The title read runs beside the summary read; the summary's outcome is
+      // decided first, so a summary answers exactly as it did without a title.
+      const [summaryRead, titleRead] = await Promise.allSettled([
+        readWorkspaceHistory(
+          ctx.config,
+          identity,
+          `/v1/sessions/${encodeURIComponent(sessionId)}/summary`,
+          params({ source, kind: input.kind ?? "short" }),
+          { allowNotFound: true },
+        ),
+        // A source that is not a harness name has no titles key.
+        HARNESS_NAME.test(source)
+          ? readHistory(ctx.config, identity, "/v1/sessions/titles", params({ key: `${source}:${sessionId}` }), {
+            allowNotFound: true,
+          })
+          : Promise.resolve(null),
+      ]);
+      if (summaryRead.status === "rejected") throw summaryRead.reason;
+      const read = summaryRead.value;
+      const summary = read.status === "not_found"
+        ? { status: "empty" as const, kind: "short" as const, state: null }
+        : recordedSummary(read.body);
       if (!summary) throw upstreamShape("Session backend returned an invalid recorded summary");
-      send({ summary });
+      if (titleRead.status === "rejected") throw titleRead.reason;
+      send({ summary, title: sessionTitle(titleRead.value, source, sessionId) });
       return true;
     }
     if (resource === "events") {
