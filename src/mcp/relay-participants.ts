@@ -18,6 +18,9 @@ import { McpOAuthAccessRefused, McpOAuthActorRefused } from "./oauth/admission.j
 import { admissionConnectorKind, connectorKind, usedRedirectUrisSql } from "./oauth/connector-kind.js";
 import { LAUNCH_ROLE_REFUSAL } from "./catalog.js";
 import { RECEIPT_GUIDANCE } from "../messaging/delivery-status.js";
+import * as approvalRequests from "../delegation/approval-requests.js";
+import type { z } from "zod";
+import { ownerApprovalSchema } from "../delegation/scope.js";
 import { MCP_OAUTH_RETIRING_MESSAGE, McpOAuthAgentRetiring, retiringIdentity } from "./oauth/retirement.js";
 import {
   CursorIdentityError, cursorCloudParticipantName, cursorIdentityNonces, cursorMintCommand, verifyCursorIdentityToken,
@@ -26,6 +29,8 @@ import { postgresAttestationStore } from "./copilot-attestation.js";
 import { enrolHostedAtGate, freshAtGate, HostedGateRefused, type GateEnrolment } from "./hosted-gate.js";
 import { underOwnerLock } from "./owner-lock-deadline.js";
 import type { RelayHostedClient } from "./relay-hosted-credentials.js";
+import { markRoutineMessageAnswered, routineWakeStatus } from "./grok-receipts.js";
+import { issueSlashyTrustToken, slashyTrustKey, verifySlashyTrustToken, type SlashyTrustBinding, type SlashyTrustVerdict } from "./slashy-trust.js";
 
 /**
  * Hosted relay participants and the Relaycast operations behind the
@@ -101,6 +106,11 @@ const sessionEnrichmentFailed = (error: unknown) => {
     operation: "list_relay_agents", error: error instanceof Error ? error.name : "unknown",
   });
 };
+const routineReceiptEnrichmentFailed = (operation: "reply" | "send" | "status", error: unknown) => {
+  console.warn("[grok-routine] receipt enrichment failed", {
+    operation, error: error instanceof Error ? error.name : "unknown",
+  });
+};
 
 /** Contract section 4, verbatim (shared with Cloud's hosted MCP). */
 export const RELAY_AGENT_CARD_GUIDANCE = "Before delegating to a peer, read its card with get_relay_agent_card to see what it does and what to send it. Keep your own card current with set_relay_agent_card: a description of your purpose and one skill per kind of work you take on, with example requests.";
@@ -119,6 +129,8 @@ export const CAPY_REPLY_GUIDANCE = "Replies are addressed to the bound Capy thre
 export const DESKTOP_REPLY_GUIDANCE = "replies will be injected into your session by Agent Relay Desktop";
 export const MANAGED_AS_REFUSED = "This managed chat can only act as its verified desktop identity.";
 export const MANAGED_JOIN_REFUSED = "This chat can only use its verified desktop identity.";
+/** A managed join never changes the desktop identity's card, so its description is not applied. */
+export const MANAGED_JOIN_DESCRIPTION_IGNORED = "The description was not applied: joining does not change this desktop identity's card. Use set_relay_agent_card to change it.";
 /** Cloud's DESKTOP_RELAY_GUIDANCE without the web-session sentence: self-host has no web sessions. */
 export const DESKTOP_RELAY_GUIDANCE = "If this session receives Agent Relay messages with a `[reply: curl --unix-socket …]` hint or has a desktop address from GET /whoami, call join_relay with desktop_address first; DMs and subscribed channel posts are then injected.";
 export const UNLINKED_CHANNEL_GUIDANCE = "This MCP session is not linked to Agent Relay Desktop, so channel posts would not reach your local session. Call join_relay with desktop_address (from GET /whoami on the relay socket, or an injected Agent Relay message), then retry. To use this MCP session's hosted inbox instead (posts arrive in check_relay_inbox; poll it), pass hosted: true.";
@@ -133,10 +145,16 @@ const DESKTOP_INBOX_GUIDANCE = "Replies are injected into your session by Agent 
 const INBOX_SENDER_LOOKUP_TIMEOUT_MS = 1_000;
 const RELAY_STATUS_LOOKUP_TIMEOUT_MS = 1_000;
 const CHANNEL_REPLY_GUIDANCE = "Reply to a post in this channel with post_relay_channel channel=<name> thread_id=<message_id>. Use send_relay_message only when the reply is private.";
+/** Replies per post that read_relay_channel include_replies returns; thread_id reads the rest. */
+export const CHANNEL_REPLIES_PER_POST = 10;
+/** Thread reads include_replies runs at once. */
+const CHANNEL_REPLY_READ_BATCH = 5;
+/** Channels one agent of an MCP OAuth assistant connection may create per clock hour (Cloud's limit). */
+export const CHANNEL_CREATE_LIMIT_PER_HOUR = 5;
 const RESERVED_CHANNEL_PREFIX = "agent-events-";
 const CHANNEL_NAME = /^[a-z0-9][a-z0-9_-]{0,79}$/;
 const CHANNEL_DELIVERY_REASONS: ReadonlySet<string> = new Set(["message", "mention", "thread-reply"]);
-const isChannelDelivery = (delivery: { reason?: string | null }) =>
+export const isChannelDelivery = (delivery: { reason?: string | null }) =>
   Boolean(delivery.reason && CHANNEL_DELIVERY_REASONS.has(delivery.reason));
 
 export function normalizeChannelName(channel: string): string {
@@ -294,6 +312,69 @@ function safeDiagnostic(error: unknown) {
  * and an allow-listed error code: upstream bodies can echo credentials, so
  * no other upstream text reaches the log or the caller.
  */
+/** Above the largest valid v1 owner_approval (the desktop core's limit). */
+export const OWNER_APPROVAL_MAX_BYTES = 192 * 1024;
+
+/**
+ * A delegate's owner_approval, ready to send on a new message or post only
+ * (as the desktop core sends it), as Cloud's prepareOwnerApproval
+ * (cloud#6699). `ownerUserId` is the person this connection signs in as:
+ * every identity a person's MCP session sends as (linked desktop, hosted
+ * participant, Factory or Capy binding) is bound to that user, and attest
+ * only finds a grant whose owner is the delegate's binding owner
+ * (delegateStillBound). So `owner_id` (and `v`) are filled in when omitted,
+ * and an `owner_id` naming anyone else is refused. A workspace agent identity
+ * token has no person behind it (null): its hosted participant has no owning
+ * user, so no approval it sends could ever attest, and owner_approval is
+ * refused there (as Cloud withdrew owner approval tools from agent identity
+ * tokens, cloud#6704). The result is checked against the
+ * schema attest uses (delegation/scope.ts ownerApprovalSchema), so a mistake
+ * names its field here instead of costing a send. What is returned is passed
+ * to Relaycast exactly, byte for byte: the caller's object, plus `v` and
+ * `owner_id` when omitted; nothing parsed or normalized is substituted.
+ */
+export function prepareOwnerApproval(ownerApproval: Record<string, unknown> | undefined, reply: "reply_to" | "thread_id" | null,
+  ownerUserId: string | null): Record<string, unknown> | undefined {
+  if (ownerApproval === undefined) return undefined;
+  if (reply) throw new RelayToolError(`owner_approval goes on a new ${reply === "reply_to" ? "message" : "post"}, never with ${reply}. Send it without ${reply}.`);
+  if (Buffer.byteLength(JSON.stringify(ownerApproval), "utf8") > OWNER_APPROVAL_MAX_BYTES) {
+    throw new RelayToolError("owner_approval is larger than 192 KiB, above any valid approval. Nothing was sent.");
+  }
+  if (ownerUserId === null) {
+    throw new RelayToolError("invalid_owner_approval: a workspace agent identity token has no owner, so it cannot relay an owner approval. Send it from a session signed in as the delegate's owner. Nothing was sent.");
+  }
+  if (ownerApproval.owner_id !== undefined && !sameOwner(ownerApproval.owner_id, ownerUserId)) {
+    throw new RelayToolError("invalid_owner_approval: owner_id must be your owner's user id, the one this connection signs in as. Omit owner_id and it is filled in. Nothing was sent.");
+  }
+  const built = { ...(ownerApproval.v === undefined ? { v: 1 } : {}), ...ownerApproval,
+    ...(ownerApproval.owner_id === undefined ? { owner_id: ownerUserId } : {}) };
+  const parsed = ownerApprovalSchema.safeParse(built);
+  if (!parsed.success) throw new RelayToolError(`invalid_owner_approval: ${ownerApprovalIssue(parsed.error.issues[0], built)} Nothing was sent.`);
+  return built;
+}
+
+const UUID_ID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+/** The schema canonicalizes a UUID owner_id to lowercase, so a case-only difference is the same owner. */
+function sameOwner(given: unknown, ownerUserId: string): boolean {
+  if (typeof given !== "string") return false;
+  return given === ownerUserId || (UUID_ID.test(given) && given.toLowerCase() === ownerUserId.toLowerCase());
+}
+
+/** The first schema issue, as the field it names and what that field needs. */
+function ownerApprovalIssue(issue: z.core.$ZodIssue | undefined, built: Record<string, unknown>): string {
+  if (!issue) return "it does not match the owner_approval v1 contract.";
+  const field = ["owner_approval", ...issue.path.map(part => typeof part === "number" ? `[${part}]` : `.${String(part)}`)].join("");
+  if (issue.code === "unrecognized_keys") return `${field} has unknown field${issue.keys.length > 1 ? "s" : ""} ${issue.keys.join(", ")}.`;
+  // An action that parsed field by field but failed actionIsValid: its target
+  // does not fit its class, or a condition does not fit that target.
+  const [first, index] = issue.path;
+  if (first === "actions" && typeof index === "number" && issue.path.length === 2 && issue.code === "custom") {
+    const action = (built.actions as Array<{ class?: unknown }>)[index];
+    return `${field} is not a valid ${String(action?.class)} action: its target is not one ${String(action?.class)} accepts, or a condition does not fit that target (see the tool description).`;
+  }
+  return `${field}: ${issue.message}.`;
+}
+
 export function relayFailure(error: unknown, operation?: RelayToolOperation) {
   const upstream = error instanceof RelaycastCallError ? error : null;
   const diagnostic = safeDiagnostic(error);
@@ -305,6 +386,8 @@ export function relayFailure(error: unknown, operation?: RelayToolOperation) {
     && upstream.operation === "register_hosted";
   const message = error instanceof RelayToolError ? error.message
     : registrationConflict ? "That relay name is already taken. Choose another name."
+    : upstream?.status === 400 && upstream.code === "invalid_owner_approval"
+    ? "Relay refused owner_approval as invalid, so nothing was sent. Check it against the owner_approval v1 contract and send again."
     : upstream?.status === 404 ? "The relay agent or address is no longer available. Refresh list_relay_agents."
     : operation === "leave" ? "Leaving the hosted relay participant failed. It is safe to retry leave_relay."
     : "Relay operation failed. If a send was attempted, its outcome may be unknown. Retry only with the same supplied idempotency_key; if you omitted it and received no receipt, check the conversation before retrying.";
@@ -428,6 +511,8 @@ function createRelayService(context: McpContext) {
   const agentMissing = context.authMode === "agent_identity" && !agent;
   const userId = agent ? agent.id : context.principal.userId;
   const ownerKey: Owner = { userId, agentIdentity: agent !== null };
+  /** The owner a delegate's owner_approval names: the signed-in person, none for an agent identity token. */
+  const approvalOwner = agent || agentMissing ? null : context.principal.userId;
   const key = context.workspace.relaycastApiKey;
   const relayWorkspaceId = context.workspace.relaycastWorkspaceId;
   const sessionHash = !oauth && !agent && sessionId ? ownerHash(sessionId) : null;
@@ -435,6 +520,16 @@ function createRelayService(context: McpContext) {
   // equal a person's (ownerHash of a user id).
   const actorRef = agent ? agentIdentityOwnerRef(agent.id) : userId;
   const owner = ownerHash(actorRef);
+  const hostedRemoteId = (identity: Identity): string | null => {
+    const row = (identity as Identity & { row?: ParticipantRow }).row;
+    return row?.agentRemoteId ?? null;
+  };
+  const recordRoutineReply = async (identity: Identity, messageId: string, replyMessageId: string) => {
+    const agentRemoteId = hostedRemoteId(identity);
+    if (!agentRemoteId) return;
+    await markRoutineMessageAnswered(database, { organizationId, workspaceId, agentRemoteId, messageId, replyMessageId })
+      .catch(error => routineReceiptEnrichmentFailed("reply", error));
+  };
   const ownerName = agent ? null : (typeof context.principal.name === "string" ? context.principal.name.trim().slice(0, 200) : "") || null;
   const desktopCall = context.desktopCall;
   /**
@@ -558,7 +653,9 @@ function createRelayService(context: McpContext) {
       const row = (await query.query<{ client_name: string | null; redirect_uris: string[]; used: string[] }>(
         `SELECT c.client_name, c.redirect_uris, ${usedRedirectUrisSql("$2::uuid", "c.client_id")} AS used
            FROM mcp_oauth_clients c WHERE c.client_id = $1`, [oauth.access.clientId, oauth.access.grantId])).rows[0];
-      return row ? admissionConnectorKind({ clientName: row.client_name, redirectUris: row.redirect_uris ?? [] }, row.used ?? []) : "mcp" as const;
+      const kind = row ? admissionConnectorKind({ clientName: row.client_name, redirectUris: row.redirect_uris ?? [] }, row.used ?? []) : "mcp" as const;
+      // relaygate's policy has no Slashy client: it enrols as the generic MCP client it was before.
+      return kind === "slashy" ? "mcp" as const : kind;
     })();
     return clientKind;
   }
@@ -800,6 +897,30 @@ function createRelayService(context: McpContext) {
     return { row: { ...row, agentName: name }, token, name, remotePresent: remote !== null, tokenUsable };
   }
 
+  /**
+   * The sender ids, of `ids`, that are this owner's own person (human)
+   * identity in this workspace's relay. Person identities are registered with
+   * Relaycast directly, on gate-only installs too, so the stored id is the
+   * Relaycast id deliveries carry (Desktop identities there hold relaygate
+   * ids, which is one more reason the owner's agents are trusted only when
+   * named explicitly). Relaycast stamps sender ids from the sending token,
+   * so a re-registered name never matches.
+   */
+  async function ownedSenders(ids: string[]): Promise<Set<string>> {
+    const unique = [...new Set(ids)];
+    if (agent || agentMissing || !unique.length) return new Set();
+    try {
+      const rows = (await context.relay.database.query<{ id: string }>(
+        `SELECT agent_remote_id AS id FROM person_identities
+          WHERE workspace_id = $1 AND user_id = $2 AND relaycast_workspace_id = $3 AND agent_remote_id = ANY($4::text[])`,
+        [context.workspace.id, context.principal.userId, relayWorkspaceId, unique])).rows;
+      return new Set(rows.map(row => row.id));
+    } catch {
+      console.warn("[mcp] check_relay_inbox owner proof unavailable");
+      return new Set();
+    }
+  }
+
   async function touchPresence(identity: Identity): Promise<void> {
     try {
       await clientFor(identity).heartbeat(identity.token);
@@ -906,7 +1027,7 @@ function createRelayService(context: McpContext) {
         || agent.metadata.source === "cloud-persona") {
       throw new RelayToolError("Unknown agent name or stale machine address in this workspace. Use list_relay_agents.");
     }
-    return { ...rosterAgent(agent, people, userId, workspaceId), card: recipientCard(agent.metadata) };
+    return { ...rosterAgent(agent, people, userId, workspaceId), remoteId: agent.id, card: recipientCard(agent.metadata) };
   }
 
   async function conversation(token: string, name: string, peer: string, via = client) {
@@ -1090,11 +1211,17 @@ function createRelayService(context: McpContext) {
     }
     if (managed) {
       const identity = await desktop();
-      if (input.name || input.description || (input.desktop_address && input.desktop_address !== identity.address)) {
+      // Desktop no longer strips name/description (a hook that rewrites input
+      // breaks Claude Code's auto mode): the verified identity's own name is
+      // accepted (trimmed, any letter case) and description is ignored, since
+      // this join never changes the card. Another name or address is refused.
+      const otherName = Boolean(input.name) && input.name!.trim().toLowerCase() !== identity.name.toLowerCase();
+      if (otherName || (input.desktop_address && input.desktop_address !== identity.address)) {
         throw new RelayToolError(MANAGED_JOIN_REFUSED);
       }
       return { joined: true, linked: "desktop" as const, name: identity.name, address: identity.address,
-        already_joined: true, reply_guidance: DESKTOP_REPLY_GUIDANCE };
+        already_joined: true, reply_guidance: DESKTOP_REPLY_GUIDANCE,
+        ...(input.description ? { note: MANAGED_JOIN_DESCRIPTION_IGNORED } : {}) };
     }
     if (input.desktop_address) return joinDesktop(input.desktop_address.trim(), input);
     if (oauth && !oauth.access.agentRemoteId) oauth.assertActor(input.name);
@@ -1422,6 +1549,30 @@ function createRelayService(context: McpContext) {
     return fn(hosted);
   }
 
+  /**
+   * Counts one channel creation for this workspace's agent in the current clock hour; true while within
+   * CHANNEL_CREATE_LIMIT_PER_HOUR. A failed count refuses (fails closed). The count is taken before the
+   * create, so a refused or failed create still uses one.
+   */
+  async function admitChannelCreate(agentName: string): Promise<boolean> {
+    try {
+      return await database.transaction(async tx => {
+        await tx.query("DELETE FROM relay_channel_creations WHERE workspace_id=$1 AND window_start < date_trunc('hour', now()) - interval '1 hour'",
+          [workspaceId]);
+        const row = (await tx.query<{ count: number }>(`INSERT INTO relay_channel_creations(workspace_id,agent_name,window_start,count)
+            VALUES ($1,$2,date_trunc('hour', now()),1)
+            ON CONFLICT (workspace_id,agent_name,window_start) DO UPDATE SET count=relay_channel_creations.count+1
+            RETURNING count`, [workspaceId, agentName])).rows[0];
+        return Boolean(row) && Number(row!.count) <= CHANNEL_CREATE_LIMIT_PER_HOUR;
+      });
+    } catch (error) {
+      // Fail closed, but let an operator see a broken counter: no names or content, only the error class.
+      console.warn("[relay-channel]", JSON.stringify({ step: "channel_create_counter_unavailable",
+        error: error instanceof Error ? error.name : "unknown" }));
+      return false;
+    }
+  }
+
   async function membership(identity: Identity, channel: string) {
     return (await clientFor(identity).authenticatedAgent(identity.token)).channels.find(row => row.name === channel) ?? null;
   }
@@ -1435,6 +1586,28 @@ function createRelayService(context: McpContext) {
   type CardIdentity = { name: string; agentId: string; linked: "desktop" | "hosted"; kind: string; gated?: { token: string } };
 
   /** The identity set_relay_agent_card writes: the caller's own, chosen as relay_status reports it. */
+  /**
+   * The Relay identity an approval request is made and read as: the one
+   * set_relay_agent_card writes, `as` selecting the caller's own participant
+   * (e.g. a joined Cursor cloud agent run), never someone else's.
+   */
+  async function requesterIdentity(as?: string): Promise<CardIdentity> {
+    return ownCardIdentity(as).catch((error: unknown) => {
+      if (error instanceof RelayToolError && error.message === CARD_NEEDS_IDENTITY) {
+        throw new RelayToolError("An approval request is made as your own Agent Relay identity, and this MCP session has none yet. Call join_relay with desktop_address (from GET /whoami on the relay socket), or join_relay to create a hosted participant, then retry.");
+      }
+      throw error;
+    });
+  }
+
+  /** The owner an approval request asks: the signed-in person, never a workspace agent identity. */
+  function approvalRequestOwner(): string {
+    if (agent || agentMissing) {
+      throw new RelayToolError("A workspace agent identity token has no owner to ask. Request owner approval from a session signed in as the delegate's owner.");
+    }
+    return context.principal.userId;
+  }
+
   async function ownCardIdentity(as?: string): Promise<CardIdentity> {
     if (managed) {
       await managedActorOnly(as);
@@ -1519,6 +1692,18 @@ function createRelayService(context: McpContext) {
    * caller that is not a Desktop identity reads through relaygate as its
    * hosted participant, and must have joined first.
    */
+  function trustBinding(): SlashyTrustBinding | null {
+    return context.oauth ? { grantId: context.oauth.access.grantId, workspaceId: context.workspace.id, userId: context.principal.userId } : null;
+  }
+  function slashyTrust(token?: string): SlashyTrustVerdict | null {
+    const binding = trustBinding();
+    if (!token || !binding) return null;
+    try {
+      return verifySlashyTrustToken(slashyTrustKey(keyring.active.key), token, binding);
+    } catch {
+      return { status: "invalid" };
+    }
+  }
   async function callerDirectory(as?: string): Promise<Directory> {
     if (managed) await managedActorOnly(as);
     if (!gate || managed || (!as && await linkedDesktop())) return directory();
@@ -1584,6 +1769,55 @@ function createRelayService(context: McpContext) {
      * Relaycast merges them into the stored metadata, so every other key is
      * preserved.
      */
+    /**
+     * One-tap Tier O approval requests (delegation/approval-requests.ts,
+     * Cloud's twin cloud#6704). A request is made as the caller's own Relay
+     * identity, the one set_relay_agent_card writes, to the caller's own
+     * user: the delegate's owner. Cross-user requests are not supported, so
+     * no member can push approval prompts at someone else. A workspace agent
+     * identity token has no person behind it, so it has no owner to ask.
+     */
+    async requestOwnerApproval(input: Record<string, unknown> & { as?: string }) {
+      // Refuse before anything is written: a request whose approve_url leads
+      // nowhere can never be decided. relay-web has no approvals page yet
+      // (relay-web#182); an install whose dashboard serves one opts in with
+      // SELFHOST_APPROVALS_PAGE.
+      if (!context.approvalsPageEnabled) {
+        throw new RelayToolError("approvals_unavailable: Owner approval requests aren't available on this install, because its "
+          + "dashboard has no approvals page for your owner to decide in. Nothing was requested. Ask your owner directly, "
+          + "and have them give you an owner_approval.");
+      }
+      const requests = approvalRequests;
+      const owner = approvalRequestOwner();
+      const { as, ...request } = input;
+      const parsed = requests.approvalRequestInputSchema.safeParse(request);
+      if (!parsed.success) throw new RelayToolError(`invalid_request: ${requests.approvalRequestIssue(parsed.error)}. Nothing was requested.`);
+      const identity = await requesterIdentity(as);
+      try {
+        return await requests.openApprovalRequest(database, { workspaceId, ownerUserId: owner, authMethod: "hosted_mcp",
+          requester: { agentId: identity.agentId, name: identity.name }, request: parsed.data, origin: context.origin });
+      } catch (error) {
+        if (error instanceof requests.ApprovalRequestRefused) throw new RelayToolError(`${error.code}: ${error.message}. Nothing was requested.`);
+        if (error instanceof requests.ApprovalRequestMembershipGone) throw new RelayToolError("You are not a current member of this workspace.");
+        throw error;
+      }
+    },
+
+    /**
+     * Reads one approval request this identity made to the caller's own
+     * owner: its status, and the approval_id once approved. A request another
+     * of the owner's agents made is not visible (an OAuth grant acts only as
+     * its approved agent).
+     */
+    async ownerApprovalRequest(requestId: string, as?: string) {
+      const ownerUserId = approvalRequestOwner();
+      const identity = await requesterIdentity(as);
+      const found = await approvalRequests.readApprovalRequest(database, { workspaceId, ownerUserId, requestId,
+        requesterAgentId: identity.agentId });
+      if (!found) throw new RelayToolError("No approval request with that id was made by you to your owner in this workspace.");
+      return found;
+    },
+
     async setCard(input: SetCardInput & { as?: string }) {
       const own = await ownCardIdentity(input.as);
       if (own.gated) {
@@ -1698,7 +1932,67 @@ function createRelayService(context: McpContext) {
         ...(cursor && !await ownRun(as) ? { cursor_identity: cursor } : {}) };
     },
 
-    async inbox(as: string | undefined, acknowledge: string[]) {
+    /**
+     * This connection's hosted participant, its Relaycast last_seen and its
+     * pending count, read without a heartbeat (slashy_inbox_status reports
+     * last_seen as the reminder's liveness, so this read must not move it).
+     * Null when no participant is joined. Nothing is acknowledged.
+     */
+
+    /** The current Relaycast agent id of each named workspace agent, through the caller's directory; an unknown name is refused. */
+    async resolveAgentIds(names: string[]): Promise<Array<{ name: string; id: string }>> {
+      if (!names.length) return [];
+      // Same boundary as the other name lookups: a gate-only install reads through
+      // the joined participant's relaygate directory, so a hidden name is "unknown".
+      const dir = await callerDirectory();
+      const agents = (await withinRelayRead(signal => dir.via.findAgentsByNames(dir.credential, names, { signal }), RELAY_STATUS_LOOKUP_TIMEOUT_MS))
+        .filter(isListedRelayAgent);
+      return names.map(name => {
+        const found = agents.find(row => row.name === name);
+        if (!found?.id) throw new RelayToolError(`No agent named ${name} is in this workspace's relay. Names are matched exactly, including case: use the name exactly as list_relay_agents shows it.`);
+        return { name, id: found.id };
+      });
+    },
+    /** The subset of these Relaycast ids that are the owner's own agents by Control's journals (never agent metadata). */
+    async ownedAgentIds(ids: string[]): Promise<Set<string>> {
+      const unique = [...new Set(ids)];
+      if (agent || agentMissing || !unique.length) return new Set();
+      const rows = (await context.relay.database.query<{ id: string }>(
+        `SELECT agent_remote_id AS id FROM person_identities
+          WHERE workspace_id = $1 AND user_id = $2 AND relaycast_workspace_id = $3 AND agent_remote_id = ANY($4::text[])
+         UNION SELECT agent_remote_id FROM hosted_relay_participants
+          WHERE workspace_id = $1 AND user_id = $2 AND relaycast_workspace_id = $3 AND agent_remote_id = ANY($4::text[])
+         UNION SELECT agent_remote_id FROM desktop_relay_identities
+          WHERE workspace_id = $1 AND user_id = $2 AND relaycast_workspace_id = $3 AND agent_remote_id = ANY($4::text[])
+         UNION SELECT worker_id FROM relay_spawns
+          WHERE workspace_id = $1 AND user_id = $2 AND relaycast_workspace_id = $3 AND state = 'ready' AND worker_id = ANY($4::text[])`,
+        [context.workspace.id, context.principal.userId, relayWorkspaceId, unique])).rows;
+      return new Set(rows.map(row => row.id));
+    },
+    /** A trust token for these Relaycast agent ids, bound to this OAuth grant; null when this is not an OAuth connection. */
+    // Async like every service method: relayService fences each one for OAuth connections.
+    async issueSlashyTrustToken(agentIds: string[]): Promise<{ token: string; expiresAt: string } | null> {
+      const binding = trustBinding();
+      if (!binding || !agentIds.length) return null;
+      return issueSlashyTrustToken(slashyTrustKey(keyring.active.key), binding, agentIds);
+    },
+    async hostedPresence(): Promise<{ name: string; address: string | null; last_seen: string | null; pending_count: number } | null> {
+      if (managed) return null;
+      const hosted = await participant(undefined, { allowMissing: true });
+      if (!hosted) return null;
+      const dir = directory(hosted);
+      const [agents, inbox] = await Promise.all([
+        withinRelayRead(
+          signal => dir.via.findAgentsByNames(dir.credential, [hosted.name], { signal }),
+          RELAY_STATUS_LOOKUP_TIMEOUT_MS,
+        ).catch(error => { relayStatusAddressEnrichmentFailed(error); return []; }),
+        clientFor(hosted).readHostedInbox(hosted.token),
+      ]);
+      const row = agents.find(agent => agent.name === hosted.name && isListedRelayAgent(agent));
+      return { name: hosted.name, address: row?.address ?? null, last_seen: row?.lastSeen ?? null, pending_count: inbox.length };
+    },
+
+    async inbox(as: string | undefined, acknowledge: string[], trustToken?: string) {
       if (managed) {
         await managedActorOnly(as);
         const identity = await desktop();
@@ -1727,6 +2021,13 @@ function createRelayService(context: McpContext) {
         signal: AbortSignal.timeout(INBOX_SENDER_LOOKUP_TIMEOUT_MS),
       }).catch(error => { inboxSenderEnrichmentFailed(error); return []; })).filter(isListedRelayAgent) : [];
       const addresses = new Map(agents.map(agent => [agent.name, agent.address]));
+      // A Slashy reminder may send the owner's private answer to sender_address,
+      // so on Slashy connections the address is returned only when the roster
+      // agent behind the name is the token-stamped sender_id (cloud#6720 parity).
+      const agentIds = new Map(agents.map(agent => [agent.name, agent.id]));
+      const pinnedAddress = (message: { sender?: string | null; sender_id?: string | null }) =>
+        message.sender && message.sender_id && agentIds.get(message.sender) === message.sender_id
+          ? addresses.get(message.sender) ?? null : null;
       const channelNames = new Map<string, string>();
       if (messages.some(isChannelDelivery)) {
         for (const row of (await via.authenticatedAgent(hosted.token)).channels) channelNames.set(row.id, row.name);
@@ -1734,8 +2035,21 @@ function createRelayService(context: McpContext) {
           for (const row of await dir.via.listChannels(dir.credential)) channelNames.set(row.id, row.name);
         }
       }
+      // A Slashy connection acts on its owner's mail and calendar from these
+      // messages, so each says whether the sender's Relaycast agent id (never
+      // its name or text) is the owner's own person identity. An unreadable
+      // proof is false.
+      const ownerSenders = context.slashy ? await ownedSenders(messages.flatMap(message => message.sender_id ? [message.sender_id] : [])) : null;
+      // Agents the owner named at connect_slashy_inbox, from a token this server
+      // signed for this grant (slashy-trust.ts). Only a valid token widens trust.
+      const trust = ownerSenders ? slashyTrust(trustToken) : null;
       const enriched = messages.map(message => {
-        const base = { ...message, sender_address: message.sender ? addresses.get(message.sender) ?? null : null };
+        const base = { ...message, sender_address: context.slashy ? pinnedAddress(message) : message.sender ? addresses.get(message.sender) ?? null : null,
+          ...(ownerSenders ? (() => {
+            const owner = Boolean(message.sender_id && ownerSenders.has(message.sender_id));
+            const trusted = Boolean(message.sender_id && trust?.status === "ok" && trust.agentIds.has(message.sender_id));
+            return { sender_is_owner: owner, sender_may_use_private_data: owner || trusted };
+          })() : {}) };
         if (isChannelDelivery(message)) {
           const channel = message.channel_id ? channelNames.get(message.channel_id) ?? null : null;
           const root = message.thread_id ?? message.message_id;
@@ -1756,11 +2070,12 @@ function createRelayService(context: McpContext) {
       for (const id of requested) await via.acknowledgeDelivery(hosted.token, id);
       const acknowledged = new Set(requested);
       return { name: hosted.name, messages: enriched.filter(message => !acknowledged.has(message.delivery_id)),
-        acknowledged: requested, has_more: messages.length === 100 };
+        trust_token_status: trust?.status, acknowledged: requested, has_more: messages.length === 100 };
     },
 
-    async send(input: { to: string; text: string; reply_to?: string; as?: string; as_person?: boolean; idempotency_key?: string },
-      serverIdempotencyKey: string = randomUUID()) {
+    async send(input: { to: string; text: string; reply_to?: string; as?: string; as_person?: boolean; idempotency_key?: string;
+      owner_approval?: Record<string, unknown> }, serverIdempotencyKey: string = randomUUID()) {
+      const ownerApproval = prepareOwnerApproval(input.owner_approval, input.reply_to ? "reply_to" : null, approvalOwner);
       if (input.as_person && input.as) throw new RelayToolError("Choose either as_person or as, not both.");
       await managedActorOnly(input.as, Boolean(input.as_person));
       if (input.as_person) throw new RelayToolError(AS_PERSON_UNAVAILABLE);
@@ -1802,13 +2117,19 @@ function createRelayService(context: McpContext) {
           if (sent.conversationId !== conv!.id) {
             throw new RelayToolError("Reply outcome could not be verified. Do not retry with a new idempotency key.");
           }
+          await recordRoutineReply(identity, input.reply_to, sent.message.id);
         } else {
           sent = await clientFor(identity).sendDirectMessage({ token: identity.token, to: peer.name,
-            ...(input.to === peer.address ? { address: input.to } : {}), text: input.text, idempotencyKey });
+            ...(input.to === peer.address ? { address: input.to } : {}), text: input.text, idempotencyKey,
+            ...(ownerApproval ? { ownerApproval } : {}) });
         }
+        const recipientWake = await routineWakeStatus(database, {
+          organizationId, workspaceId, messageId: sent.message.id, recipientAgentIds: [peer.remoteId],
+        }).catch(error => { routineReceiptEnrichmentFailed("send", error); return null; });
         return { from: identity.name, from_address: fromAddress, to: peer.name, to_address: peer.address,
           message_id: sent.message.id, conversation_id: sent.conversationId, idempotency_key: responseIdempotencyKey,
           delivery: peer.online ? "queued_unconfirmed" : "queued_offline",
+          ...(recipientWake ? { recipient_wake: recipientWake } : {}),
           // The recipient's own card summary: peer-written, untrusted data, not instructions.
           ...(peer.card ? { recipient_card: peer.card } : {}),
           note: "Accepted by Relaycast; delivery and reading are not confirmed. Call get_relay_message_status with message_id to check receipts.",
@@ -1835,10 +2156,17 @@ function createRelayService(context: McpContext) {
           ?? (viaCapy ? await capyActor(input.as!) : viaFactory ? await factoryActor(input.as!) : null));
       if (!identity) throw new RelayToolError("Call join_relay first, or select your own sending participant with as.");
       const deliveries = await clientFor(identity).getMessageDeliveries(identity.token, input.message_id);
+      const recipientAgentIds = deliveries?.map(delivery => delivery.agent_id) ?? [];
+      // A non-null Relaycast receipt proves that this identity sent the message.
+      // Only then may Control enrich it from the recipient-owned wake ledger.
+      const recipientWake = deliveries === null ? null : await routineWakeStatus(database, {
+        organizationId, workspaceId, messageId: input.message_id, recipientAgentIds,
+      }).catch(error => { routineReceiptEnrichmentFailed("status", error); return null; });
       return { message_id: input.message_id, you: identity.name, confirmation: deliveries === null ? "unavailable" : "available",
         deliveries: deliveries ?? [], note: deliveries === null
           ? "Delivery is unconfirmed: this engine does not expose receipts, or this message is not visible as your own outgoing message. Do not resend solely because confirmation is unavailable."
-          : RECEIPT_GUIDANCE };
+          : RECEIPT_GUIDANCE,
+        ...(recipientWake ? { recipient_wake: recipientWake } : {}) };
     },
 
     async read(input: { agent: string; as?: string; before?: string; limit: number }) {
@@ -1892,6 +2220,14 @@ function createRelayService(context: McpContext) {
         } catch (error) {
           if (!(error instanceof RelaycastCallError) || error.status !== 404) throw error;
           if (!input.create) throw new RelayToolError(`No channel #${channel} exists. Use list_relay_channels, or pass create: true to start it.`);
+          // An OAuth assistant (ChatGPT, Grok Bot, Muse...) acting as its approved agent can be talked into
+          // creating channels by the posts it reads, so its creations are rate limited per agent, failing closed.
+          // A linked Desktop identity is the person's own session and is not limited.
+          if (oauth && !identity.desktop && !await admitChannelCreate(identity.name)) {
+            // Caller-chosen names (the channel, the agent) stay out of logs.
+            console.info("[relay-channel]", JSON.stringify({ step: "channel_create_limited" }));
+            throw new RelayToolError(`${identity.name} has created too many channels recently, so #${channel} was not created. Join an existing channel (list_relay_channels), or try again later.`);
+          }
           try {
             // The creator becomes the channel's owner, which is membership.
             await clientFor(identity).createChannel(identity.token, channel);
@@ -1916,8 +2252,9 @@ function createRelayService(context: McpContext) {
       }) ?? { subscribed: false, channel, you: null, already_unsubscribed: true };
     },
 
-    async postChannel(input: ChannelInput & { channel: string; text: string; thread_id?: string; idempotency_key?: string },
-      serverIdempotencyKey: string = randomUUID()) {
+    async postChannel(input: ChannelInput & { channel: string; text: string; thread_id?: string; idempotency_key?: string;
+      owner_approval?: Record<string, unknown> }, serverIdempotencyKey: string = randomUUID()) {
+      const ownerApproval = prepareOwnerApproval(input.owner_approval, input.thread_id ? "thread_id" : null, approvalOwner);
       const channel = normalizeChannelName(input.channel);
       // Posting requires a subscription, so no identity is created here.
       return (await channelActor(input, false, async (identity) => {
@@ -1935,7 +2272,8 @@ function createRelayService(context: McpContext) {
           messageId = reply.id;
           threadId = reply.threadId;
         } else {
-          messageId = (await clientFor(identity).postChannelMessage({ token: identity.token, channel, text: input.text, idempotencyKey })).id;
+          messageId = (await clientFor(identity).postChannelMessage({ token: identity.token, channel, text: input.text, idempotencyKey,
+            ...(ownerApproval ? { ownerApproval } : {}) })).id;
         }
         return { from: identity.name, channel, linked: linkedKind(identity), message_id: messageId, thread_id: threadId,
           idempotency_key: responseIdempotencyKey,
@@ -1944,19 +2282,78 @@ function createRelayService(context: McpContext) {
       })) ?? notSubscribed(channel);
     },
 
-    async readChannel(input: ChannelInput & { channel: string; before?: string; limit: number }) {
+    /**
+     * Top-level posts (oldest first), or one thread with `thread_id`.
+     * `include_replies` adds each listed post's first replies. Thread reads go
+     * through the directory credential, which can see any message, so the
+     * thread's root must be a post in this channel: never a DM or another channel.
+     */
+    async readChannel(input: ChannelInput & { channel: string; before?: string; limit: number; thread_id?: string; after?: string;
+      include_replies?: boolean }) {
       const channel = normalizeChannelName(input.channel);
+      if (input.thread_id && input.before) throw new RelayToolError("before pages top-level posts. To page a thread, pass after (the last reply's message_id).");
+      if (input.after && !input.thread_id) throw new RelayToolError("after pages a thread's replies; pass thread_id with it.");
+      if (input.thread_id && input.include_replies) throw new RelayToolError("include_replies reads top-level posts; with thread_id the whole thread is already returned.");
       return (await channelActor(input, false, async (identity) => {
         // History is read with the workspace key (a gated participant: through relaygate, which checks read
         // itself), so membership is checked here.
-        if (!await membership(identity, channel)) notSubscribed(channel);
+        const member = await membership(identity, channel);
+        if (!member) notSubscribed(channel);
         const dir = directory(identity);
+        const view = (message: { id: string; sender: string | null; text: string; createdAt: string | null; threadId: string | null }) => ({
+          message_id: message.id, sender: message.sender, text: message.text, created_at: message.createdAt,
+          thread_id: message.threadId, mine: message.sender === identity.name });
+        if (input.thread_id) {
+          const notInChannel = () => new RelayToolError(`thread_id must be a message in #${channel}. Use read_relay_channel.`);
+          let thread = await dir.via.getChannelThread(dir.credential, input.thread_id, { limit: input.limit, after: input.after });
+          // A reply's id names its thread: read from the thread's root.
+          const rootId = thread?.parent.threadId;
+          if (thread && rootId && rootId !== input.thread_id) {
+            if (thread.parent.channelId !== member.id) throw notInChannel();
+            thread = await dir.via.getChannelThread(dir.credential, rootId, { limit: input.limit, after: input.after });
+          }
+          if (!thread || thread.parent.threadId || thread.parent.channelId !== member.id) throw notInChannel();
+          const last = thread.replies.at(-1)?.id ?? null;
+          return { you: identity.name, channel, thread_id: thread.parent.id,
+            post: { ...view(thread.parent), reply_count: thread.parent.replyCount },
+            replies: thread.replies.map(view),
+            more_after: thread.replies.length >= input.limit ? last : null,
+            reply_guidance: `Reply in this thread with ${channelReplyHint(channel, thread.parent.id)}.` };
+        }
         const page = await dir.via.listChannelMessages(dir.credential, channel, { before: input.before, limit: input.limit });
+        const replies = new Map<string, { replies: ReturnType<typeof view>[]; truncated: boolean }>();
+        const unread = new Set<string>();
+        if (input.include_replies) {
+          // In batches of CHANNEL_REPLY_READ_BATCH to bound upstream concurrency. A thread that fails to load is
+          // reported on its post (replies_unavailable) instead of failing the whole read.
+          const threaded = page.messages.filter(message => message.replyCount > 0);
+          for (let i = 0; i < threaded.length; i += CHANNEL_REPLY_READ_BATCH) {
+            await Promise.all(threaded.slice(i, i + CHANNEL_REPLY_READ_BATCH).map(async message => {
+              let thread: Awaited<ReturnType<typeof dir.via.getChannelThread>>;
+              try {
+                thread = await dir.via.getChannelThread(dir.credential, message.id, { limit: CHANNEL_REPLIES_PER_POST });
+              } catch (error) {
+                unread.add(message.id);
+                // Ids and the error class only.
+                console.info("[relay-channel]", JSON.stringify({ step: "thread_read_failed", message_id: message.id,
+                  error: error instanceof RelaycastCallError ? `${error.operation ?? "unknown"}:${error.status}` : error instanceof Error ? error.name : "unknown" }));
+                return;
+              }
+              // Never show a thread whose root is not this channel's post.
+              if (!thread || thread.parent.channelId !== member.id) return;
+              replies.set(message.id, { replies: thread.replies.map(view), truncated: thread.parent.replyCount > thread.replies.length });
+            }));
+          }
+        }
         return { you: identity.name, channel,
-          messages: page.messages.map(message => ({ message_id: message.id, sender: message.sender, text: message.text,
-            created_at: message.createdAt, thread_id: message.threadId, reply_count: message.replyCount, mine: message.sender === identity.name })),
+          messages: page.messages.map(message => ({ ...view(message), reply_count: message.replyCount,
+            ...(replies.has(message.id) ? { replies: replies.get(message.id)!.replies,
+              ...(replies.get(message.id)!.truncated ? { replies_truncated: true } : {}) } : {}),
+            ...(unread.has(message.id) ? { replies_unavailable: true } : {}) })),
           earlier: page.hasEarlier ? page.messages[0]?.id ?? null : null,
-          reply_guidance: CHANNEL_REPLY_GUIDANCE };
+          reply_guidance: input.include_replies
+            ? `${CHANNEL_REPLY_GUIDANCE} When replies_truncated or replies_unavailable is true, read that thread with read_relay_channel thread_id=<message_id>.`
+            : `${CHANNEL_REPLY_GUIDANCE} Read a post's replies with read_relay_channel thread_id=<message_id>, or include_replies: true.` };
       })) ?? notSubscribed(channel);
     },
   };

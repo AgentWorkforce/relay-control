@@ -8,7 +8,10 @@ import { createApp } from "../src/app.js";
 import { loadSpawnMemoryPolicy, type SelfhostConfig } from "../src/config.js";
 import { NO_FEATURES } from "../src/features.js";
 import { migrate } from "../src/migrations.js";
-import { launcherName } from "../src/mcp/relay-participants.js";
+import type { McpContext } from "../src/mcp/context.js";
+import { launcherName, ownerHash } from "../src/mcp/relay-participants.js";
+import { relaySpawnService, spawnStore } from "../src/mcp/relay-spawn.js";
+import type { RelaycastClient } from "../src/messaging/relaycast.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { copilotDesktopSetup, identitiesPath } from "./support/copilot-desktop.js";
 import { createRelaycastWorld } from "./support/relaycast-world.js";
@@ -29,7 +32,7 @@ const FIRST_KEY = "rk_live_first";
 const OTHER_KEY = "rk_live_other";
 
 function node(id: string, name: string, options: { kind?: "desktop" | "broker" | null; teammates?: boolean; live?: boolean;
-  harnesses?: string[]; max?: number; active?: number; memory?: { availableGiB: number; totalGiB: number } } = {}) {
+  harnesses?: string[]; max?: number; active?: number; memory?: { availableGiB: number; totalGiB: number }; profiles?: boolean } = {}) {
   const configured: Record<string, unknown> = {};
   // A fresh relay-node sample (metadata.live) when the test gives one.
   const live = options.memory ? { live: { observed_at: new Date().toISOString(), resources: { cpus: 8, load_1m: 1,
@@ -39,7 +42,8 @@ function node(id: string, name: string, options: { kind?: "desktop" | "broker" |
   return {
     id, name, live: options.live ?? true, handlers_live: options.live ?? true,
     active_agents: options.active ?? 0, max_agents: options.max ?? 0, reserved_agents: 0,
-    capabilities: (options.harnesses ?? ["codex", "claude"]).map(harness => ({ name: `spawn:${harness}`, metadata: { configured, ...live } })),
+    capabilities: [...(options.harnesses ?? ["codex", "claude"]).map(harness => ({ name: `spawn:${harness}`, metadata: { configured, ...live } })),
+      ...(options.profiles ? [{ name: "relay:spawn-approval-profile:v1" }] : [])],
     tags: ["repo:acme/app"],
   };
 }
@@ -103,13 +107,18 @@ async function setup(t: TestContext, options: { launch?: boolean; env?: Record<s
   });
   assert.equal(other.status, 201);
   const ownerId = org.body.owner.id as string;
-  const started = await post("/api/v1/auth/device/start", { client_name: "mcp-test" });
-  const approved = await post("/api/v1/auth/device/approve", {
-    action: "approve", user_code: started.body.user_code, user_id: ownerId, workspace_id: workspace.body.id,
-  });
-  assert.equal(approved.status, 200);
-  const tokens = await post("/api/v1/auth/device/token", { device_code: started.body.device_code });
-  assert.equal(tokens.status, 200);
+  /** A CLI login (authMode cli_login) for one person in one workspace. */
+  const deviceToken = async (userId: string, onWorkspace: string): Promise<string> => {
+    const started = await post("/api/v1/auth/device/start", { client_name: "mcp-test" });
+    const approved = await post("/api/v1/auth/device/approve", {
+      action: "approve", user_code: started.body.user_code, user_id: userId, workspace_id: onWorkspace,
+    });
+    assert.equal(approved.status, 200);
+    const tokens = await post("/api/v1/auth/device/token", { device_code: started.body.device_code });
+    assert.equal(tokens.status, 200);
+    return tokens.body.access_token as string;
+  };
+  const ownerToken = await deviceToken(ownerId, workspace.body.id as string);
   const workspaceId = workspace.body.id as string;
   const orgId = org.body.id as string;
   /** Records a fleet_node_owners claim directly (the claim route is covered by its own tests). */
@@ -120,14 +129,15 @@ async function setup(t: TestContext, options: { launch?: boolean; env?: Record<s
   };
   const setRole = (role: "owner" | "admin" | "member") => database.query(
     "UPDATE organization_memberships SET role = $1 WHERE organization_id = $2 AND user_id = $3", [role, orgId, ownerId]);
-  const connect = async () => {
+  /** Each call is a new MCP session (a new Mcp-Session-Id), as after a client restart. */
+  const connect = async (token = ownerToken) => {
     const client = new Client({ name: "mcp-test", version: "1.0.0" });
     await client.connect(new StreamableHTTPClientTransport(new URL(`${origin}${MCP_PATH}`),
-      { requestInit: { headers: { authorization: `Bearer ${tokens.body.access_token as string}` } } }));
+      { requestInit: { headers: { authorization: `Bearer ${token}` } } }));
     t.after(() => client.close());
     return client;
   };
-  return { world, database, workspaceId, otherWorkspaceId: other.body.id as string, orgId, ownerId, claim, setRole, connect };
+  return { world, database, workspaceId, otherWorkspaceId: other.body.id as string, orgId, ownerId, claim, setRole, connect, deviceToken };
 }
 
 type Env = Awaited<ReturnType<typeof setup>>;
@@ -232,6 +242,85 @@ test("targets: only this workspace's relay nodes and claims; unclaimed desktops 
   assert.equal(env.world.bodies.filter(body => body.path === "/v1/nodes").length, 1);
 });
 
+test("approval profiles: strict discovery, unchanged omission, explicit forwarding, audit and replay isolation", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true })]);
+  await env.claim("node-1");
+  const client = await env.connect();
+  const tool = (await client.listTools()).tools.find(tool => tool.name === "spawn_relay_agent")!;
+  const schema = tool.inputSchema.properties!.approval_profile as { enum: string[] };
+  assert.deepEqual(schema.enum, ["interactive", "requester", "full_access"]);
+  assert.equal(tool.inputSchema.required!.includes("approval_profile"), false);
+  for (const approval_profile of ["always", true]) {
+    assert.match(errorText(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1", { approval_profile }) })), /invalid|enum|expected/i);
+  }
+  assert.equal(spawnInvocations(env), 0);
+  const omitted = data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") }));
+  assert.equal(omitted.approval_profile, "node_default");
+  assert.equal("approval_profile" in env.world.bodies.find(body => body.path === "/v1/actions/spawn/invoke")!.body!.input, false);
+  for (const approval_profile of ["interactive", "requester", "full_access"]) {
+    const args: Record<string, unknown> = launch("node-1", { name: `worker-${approval_profile}`, idempotency_key: `profile-${approval_profile}`, approval_profile });
+    const receipt = data(await client.callTool({ name: "spawn_relay_agent", arguments: args }));
+    assert.equal(receipt.approval_profile, approval_profile);
+    const sent = env.world.bodies.filter(body => body.path === "/v1/actions/spawn/invoke").at(-1)!;
+    assert.equal(sent.body!.input.approval_profile, approval_profile);
+    const rows = await env.database.query<{ audit: Array<{ event: string; approval_profile?: string }> }>(
+      "SELECT audit FROM relay_spawns WHERE id = $1", [receipt.spawn_id]);
+    assert.equal(rows.rows[0]!.audit[0]!.approval_profile, approval_profile);
+    const status = data(await client.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } }));
+    assert.equal(status.approval_profile, approval_profile);
+    assert.match(errorText(await client.callTool({ name: "spawn_relay_agent", arguments: { ...args,
+      approval_profile: approval_profile === "interactive" ? "full_access" : "interactive" } })), /different launch/);
+    const { approval_profile: _, ...withoutProfile } = args;
+    assert.match(errorText(await client.callTool({ name: "spawn_relay_agent", arguments: withoutProfile })), /different launch/);
+    assert.equal(data(await client.callTool({ name: "spawn_relay_agent", arguments: args })).spawn_id, receipt.spawn_id);
+  }
+  assert.equal(spawnInvocations(env), 4);
+});
+
+test("legacy nodes reject explicit policies before journaling while omission and saved receipt recovery remain available", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true })]);
+  await env.claim("node-1");
+  const client = await env.connect();
+  const savedArgs = launch("node-1", { approval_profile: "interactive" });
+  const saved = data(await client.callTool({ name: "spawn_relay_agent", arguments: savedArgs }));
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop")]);
+  assert.equal(data(await client.callTool({ name: "spawn_relay_agent", arguments: savedArgs })).spawn_id, saved.spawn_id);
+  for (const approval_profile of ["interactive", "requester", "full_access"]) {
+    const refused = await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1", { approval_profile, idempotency_key: `unsupported-${approval_profile}` }) });
+    assert.equal(refused.isError, true);
+    assert.equal((refused.structuredContent as Record<string, any>).error.code, "spawn_approval_profile_unsupported");
+    assert.equal((refused.structuredContent as Record<string, any>).error.retryable, false);
+  }
+  assert.equal((await env.database.query("SELECT id FROM relay_spawns")).rows.length, 1);
+  assert.equal(spawnInvocations(env), 1);
+  assert.equal(data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1", { idempotency_key: "old-node-default" }) })).status, "accepted");
+});
+
+test("a node's profile refusal stays terminal and recoverable without another dispatch", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true })]);
+  await env.claim("node-1");
+  const client = await env.connect();
+  for (const code of ["unsupported_profile", "full_access_not_allowed"]) {
+    env.world.failNext("POST", "/v1/actions/spawn/invoke", 400, { code });
+    const args = launch("node-1", { approval_profile: "full_access", idempotency_key: `profile-${code}` });
+    const refused = await client.callTool({ name: "spawn_relay_agent", arguments: args });
+    assert.equal(refused.isError, true);
+    const receipt = refused.structuredContent as Record<string, any>;
+    assert.equal(receipt.approval_profile, "full_access");
+    assert.equal(receipt.status, "failed");
+    assert.equal(receipt.error.code, "spawn_failed");
+    assert.equal(receipt.error.retryable, false);
+    const status = await client.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } });
+    assert.deepEqual((status.structuredContent as Record<string, any>).error, receipt.error);
+    const replay = await client.callTool({ name: "spawn_relay_agent", arguments: args });
+    assert.equal((replay.structuredContent as Record<string, any>).spawn_id, receipt.spawn_id);
+  }
+  assert.equal(spawnInvocations(env), 2);
+});
+
 test("spawn, status and release: journaled before send, ready only when correlated, released by exact identity", async (t) => {
   const env = await setup(t);
   env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop")]);
@@ -293,7 +382,7 @@ test("a desktop-linked chat's launch names it as the requester; the launcher sta
   const synced = await request(env.origin, identitiesPath(env.workspaceId), { method: "PUT", token: parent.accessToken,
     body: { source_id: randomUUID(), identities: [{ name: chat.name, address, agent_id: chat.id, token: chat.token }] } });
   assert.equal(synced.status, 200, synced.raw);
-  env.world.nodes.set("rk_primary", [node("node-1", "studio-desktop")]);
+  env.world.nodes.set("rk_primary", [node("node-1", "studio-desktop", { profiles: true })]);
   await env.database.query(
     `INSERT INTO fleet_node_owners (id, workspace_id, organization_id, relaycast_workspace_id, node_id, node_name, user_id)
      VALUES ($1, $2, $3, 'rw_primary', 'node-1', 'node-1', $4)`, [randomUUID(), env.workspaceId, env.orgId, env.ownerId]);
@@ -303,8 +392,9 @@ test("a desktop-linked chat's launch names it as the requester; the launcher sta
   t.after(() => client.close());
   assert.equal(data(await client.callTool({ name: "join_relay", arguments: { desktop_address: address } })).linked, "desktop");
 
-  assert.equal(data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") })).status, "accepted");
+  assert.equal(data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1", { approval_profile: "requester" }) })).status, "accepted");
   const invocation = [...env.world.invocations.values()][0]!;
+  assert.equal(invocation.input.approval_profile, "requester");
   assert.equal(invocation.requester_agent_id, chat.id);
   assert.equal(invocation.requester_name, "desk-chat");
   assert.equal("requester_agent_id" in invocation.input, false);
@@ -313,16 +403,139 @@ test("a desktop-linked chat's launch names it as the requester; the launcher sta
   assert.notEqual(invocation.caller_id, chat.id);
 });
 
-test("another connection cannot read or release a launch, even for the same user", async (t) => {
+/** The authority every native launch row stores: one fixed value, no session id and no auth mode. */
+const NATIVE_AUTHORITY = ownerHash(JSON.stringify(["native"]));
+const spawnInvocations = (env: Env) => env.world.bodies.filter(body => body.path === "/v1/actions/spawn/invoke").length;
+
+/**
+ * A native launch service for one person in one workspace acting as a given
+ * actor, without Relaycast: the rows it is pointed at are refused before any
+ * upstream call, or are failed and answered from the journal alone.
+ */
+function nativeService(env: Env, owner: { userId: string; workspaceId: string; relaycastWorkspaceId: string; actorId: string }) {
+  const context = { authMode: "cli_login", role: "admin", principal: { userId: owner.userId },
+    workspace: { id: owner.workspaceId, organizationId: env.orgId },
+    relay: { sessionId: randomUUID(), database: env.database } } as unknown as McpContext;
+  return relaySpawnService(context, { client: {} as RelaycastClient, workspaceKey: "rk_unused", store: spawnStore(env.database),
+    owners: async () => new Map(), withActor: fn => fn({ id: owner.actorId, name: launcherName(owner.userId), token: "unused",
+      relaycastWorkspaceId: owner.relaycastWorkspaceId }) });
+}
+
+async function insertSpawn(env: Env, row: { userId?: string; workspaceId?: string; relaycastWorkspaceId?: string; actorId: string;
+  authorityHash: string; state?: string }): Promise<string> {
+  const id = randomUUID();
+  await env.database.query(
+    `INSERT INTO relay_spawns (id, workspace_id, user_id, authority_hash, relaycast_workspace_id, actor_id, idempotency_hash,
+       request_hash, agent_name, cli, node_id, state, audit)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, 'request', 'earlier-worker', 'codex', 'node-1', $8, '[]'::jsonb)`,
+    [id, row.workspaceId ?? env.workspaceId, row.userId ?? env.ownerId, row.authorityHash, row.relaycastWorkspaceId ?? "rc-first",
+      row.actorId, `inserted-${id}`, row.state ?? "failed"]);
+  return id;
+}
+
+test("native: a launch stays reachable from a later session of the same person, which reads and releases it", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop")]);
+  await env.claim("node-1");
+  const first = await env.connect();
+  const receipt = data(await first.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") }));
+  // The stored authority no longer carries the session id.
+  const stored = await env.database.query<{ authority_hash: string }>("SELECT authority_hash FROM relay_spawns WHERE id = $1", [receipt.spawn_id]);
+  assert.equal(stored.rows[0]!.authority_hash, NATIVE_AUTHORITY);
+  // A restarted client: a new MCP session (new Mcp-Session-Id) of the same person in the same workspace.
+  const second = await env.connect();
+  const status = data(await second.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } }));
+  assert.equal(status.status, "ready");
+  const released = data(await second.callTool({ name: "release_relay_agent", arguments: { spawn_id: receipt.spawn_id } }));
+  assert.equal(released.status, "released");
+  assert.equal(env.world.agents.has("reviewer-1"), false);
+});
+
+test("native: a row whose authority carries an old session id is reachable from a new session", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop")]);
+  await env.claim("node-1");
+  const first = await env.connect();
+  const receipt = data(await first.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") }));
+  // As written before this change: the authority hashed the auth mode and the session id.
+  await env.database.query("UPDATE relay_spawns SET authority_hash = $2 WHERE id = $1",
+    [receipt.spawn_id, ownerHash(JSON.stringify(["cli_login", "old-session-id"]))]);
+  const second = await env.connect();
+  assert.equal(data(await second.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } })).status, "ready");
+  assert.equal(data(await second.callTool({ name: "release_relay_agent", arguments: { spawn_id: receipt.spawn_id } })).status, "released");
+  // The row kept its stored authority: update matches the row's own columns.
+  const row = await env.database.query<{ authority_hash: string; state: string }>(
+    "SELECT authority_hash, state FROM relay_spawns WHERE id = $1", [receipt.spawn_id]);
+  assert.deepEqual(row.rows[0], { authority_hash: ownerHash(JSON.stringify(["cli_login", "old-session-id"])), state: "released" });
+});
+
+test("native: another admin of the workspace and the same person in another workspace or Relaycast workspace are refused", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop")]);
+  await env.claim("node-1");
+  const first = await env.connect();
+  const receipt = data(await first.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") }));
+  const launcher = env.world.agents.get(launcherName(env.ownerId))!;
+
+  const admin = randomUUID();
+  await env.database.query("INSERT INTO users (id, email, name) VALUES ($1, 'admin@example.test', 'Admin')", [admin]);
+  await env.database.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'admin')", [env.orgId, admin]);
+  const other = await env.connect(await env.deviceToken(admin, env.workspaceId));
+  assert.match(errorText(await other.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } })),
+    /not started by you in the current workspace/);
+  assert.match(errorText(await other.callTool({ name: "release_relay_agent", arguments: { spawn_id: receipt.spawn_id } })),
+    /not started by you in the current workspace/);
+  assert.equal(env.world.agents.has("reviewer-1"), true);
+
+  // The same person and even the same launcher id, from another workspace or another Relaycast workspace.
+  const elsewhere = nativeService(env, { userId: env.ownerId, workspaceId: env.otherWorkspaceId, relaycastWorkspaceId: "rc-first",
+    actorId: launcher.id });
+  await assert.rejects(elsewhere.status(receipt.spawn_id), /not started by you in the current workspace/);
+  await assert.rejects(elsewhere.release(receipt.spawn_id), /not started by you in the current workspace/);
+  const otherRelay = nativeService(env, { userId: env.ownerId, workspaceId: env.workspaceId, relaycastWorkspaceId: "rc-other",
+    actorId: launcher.id });
+  await assert.rejects(otherRelay.status(receipt.spawn_id), /not started by you in the current workspace/);
+  // The owner's own later session still reaches it.
+  const same = nativeService(env, { userId: env.ownerId, workspaceId: env.workspaceId, relaycastWorkspaceId: "rc-first", actorId: launcher.id });
+  const failedId = await insertSpawn(env, { actorId: launcher.id, authorityHash: NATIVE_AUTHORITY });
+  assert.equal((await same.status(failedId)).status, "failed");
+  const rows = await env.database.query<{ state: string }>("SELECT state FROM relay_spawns WHERE id = $1", [receipt.spawn_id]);
+  assert.equal(rows.rows[0]!.state, "accepted");
+});
+
+test("native: a row of the same person whose actor is not its launcher is refused", async (t) => {
+  const env = await setup(t);
+  const client = await env.connect();
+  // Same workspace, person, Relaycast workspace and native authority; only the actor differs.
+  const id = await insertSpawn(env, { actorId: "another-actor", authorityHash: NATIVE_AUTHORITY });
+  assert.match(errorText(await client.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: id } })),
+    /not started by you in the current workspace/);
+  assert.match(errorText(await client.callTool({ name: "release_relay_agent", arguments: { spawn_id: id } })),
+    /not started by you in the current workspace/);
+  // The launcher itself reaches a row in the same shape.
+  const own = await insertSpawn(env, { actorId: env.world.agents.get(launcherName(env.ownerId))!.id, authorityHash: NATIVE_AUTHORITY });
+  // A failed launch is returned as a tool error that still carries the receipt.
+  const reached = await client.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: own } }) as ToolResult;
+  assert.deepEqual([(reached.structuredContent as Record<string, unknown>).spawn_id, (reached.structuredContent as Record<string, unknown>).status],
+    [own, "failed"]);
+  const service = nativeService(env, { userId: env.ownerId, workspaceId: env.workspaceId, relaycastWorkspaceId: "rc-first",
+    actorId: "another-actor" });
+  await assert.rejects(service.status("not-a-uuid"), /Use a spawn_id returned by spawn_relay_agent\./);
+});
+
+test("native: the same idempotency key from a new session returns the earlier receipt; a different request is refused", async (t) => {
   const env = await setup(t);
   env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop")]);
   await env.claim("node-1");
   const first = await env.connect();
   const receipt = data(await first.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") }));
   const second = await env.connect();
-  assert.match(errorText(await second.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } })), /not owned/);
-  assert.match(errorText(await second.callTool({ name: "release_relay_agent", arguments: { spawn_id: receipt.spawn_id } })), /not owned/);
-  assert.equal(env.world.agents.has("reviewer-1"), true);
+  assert.equal(data(await second.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") })).spawn_id, receipt.spawn_id);
+  assert.equal(spawnInvocations(env), 1);
+  assert.match(errorText(await second.callTool({ name: "spawn_relay_agent", arguments: launch("node-1", { task: "Other" }) })),
+    /different launch/);
+  assert.equal(spawnInvocations(env), 1);
+  assert.equal((await env.database.query("SELECT 1 FROM relay_spawns")).rows.length, 1);
 });
 
 test("admission refusals: not allowed, offline, harness, unknown target; nothing is journaled or sent", async (t) => {
@@ -505,4 +718,413 @@ test("memory off: no memory fields, today's output", async (t) => {
   assert.equal("memory" in listed.targets[0], false);
   assert.equal(listed.targets[0].why, "Your computer.");
   assert.equal(data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("small", { cli: "claude" }) })).status, "accepted");
+});
+
+// ---------------------------------------------------------------------------
+// target_node: id first, then a unique live node name.
+
+type Refusal = Record<string, any>;
+async function refusalOf(client: Client, args: Record<string, unknown>): Promise<Refusal> {
+  const result = await client.callTool({ name: "spawn_relay_agent", arguments: args });
+  assert.equal(result.isError, true, JSON.stringify(result.content));
+  return (result.structuredContent as { error: Refusal }).error;
+}
+const sentTargets = (env: Env) => env.world.bodies.filter(body => body.path === "/v1/actions/spawn/invoke")
+  .map(body => body.body!.input.target_node as string);
+const targetIds = (items: Array<{ target_node: string }>) => items.map(item => item.target_node).sort();
+
+test("target_node: an id selects its node; a unique live name (case and apostrophe variants) resolves to its id", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("mine", "studio-desktop"), node("lab-1", "Lab\u2019s Desktop"), node("alt", "alt-desktop")]);
+  for (const id of ["mine", "lab-1", "alt"]) await env.claim(id);
+  const client = await env.connect();
+  const byId = data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("mine", { name: "by-id", idempotency_key: "target-key-1" }) }));
+  assert.equal(byId.target_node, "mine");
+  const byName = data(await client.callTool({ name: "spawn_relay_agent",
+    arguments: launch("  STUDIO-Desktop ", { name: "by-name", idempotency_key: "target-key-2" }) }));
+  assert.equal(byName.status, "accepted");
+  // The receipt carries the resolved id, never the typed name.
+  assert.equal(byName.target_node, "mine");
+  // A straight apostrophe matches the stored curly one.
+  const apostrophe = data(await client.callTool({ name: "spawn_relay_agent",
+    arguments: launch("lab's desktop", { name: "by-apostrophe", idempotency_key: "target-key-3" }) }));
+  assert.equal(apostrophe.target_node, "lab-1");
+  // Downstream still selects by the stored node name.
+  assert.deepEqual(sentTargets(env), ["studio-desktop", "studio-desktop", "Lab\u2019s Desktop"]);
+  const rows = await env.database.query<{ agent_name: string; node_id: string }>("SELECT agent_name, node_id FROM relay_spawns ORDER BY agent_name");
+  assert.deepEqual(rows.rows.map(row => [row.agent_name, row.node_id]),
+    [["by-apostrophe", "lab-1"], ["by-id", "mine"], ["by-name", "mine"]]);
+  // Readiness is reconciled against the resolved id.
+  assert.equal(data(await client.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: byName.spawn_id } })).status, "ready");
+});
+
+test("target_node: an id always wins over another node's equal name; an offline id keeps its offline refusal", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [
+    node("alt", "alt-desktop"), node("other", "alt"),
+    node("asleep", "asleep-desktop", { live: false }), node("awake", "asleep"),
+  ]);
+  for (const id of ["alt", "other", "asleep", "awake"]) await env.claim(id);
+  const client = await env.connect();
+  assert.equal(data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("alt") })).target_node, "alt");
+  assert.deepEqual(sentTargets(env), ["alt-desktop"]);
+  const offline = await refusalOf(client, launch("asleep", { idempotency_key: "target-key-2" }));
+  assert.equal(offline.code, "spawn_target_offline");
+  assert.equal(offline.node, "asleep-desktop");
+  assert.equal(sentTargets(env).length, 1);
+});
+
+test("target_node: case-variant names are distinct machines; an id launches, the shared key is an ambiguity refusal", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("studio-a", "Studio"), node("studio-b", "studio")]);
+  await env.claim("studio-a");
+  await env.claim("studio-b");
+  const client = await env.connect();
+  const ambiguous = await refusalOf(client, launch("STUDIO"));
+  assert.equal(ambiguous.code, "spawn_target_unavailable");
+  assert.equal(ambiguous.retryable, false);
+  assert.match(ambiguous.message, /matches no node id and the names of 2 nodes; pass one of their ids as target_node: /);
+  assert.match(ambiguous.message, /studio-a \(Studio\)/);
+  assert.match(ambiguous.message, /studio-b \(studio\)/);
+  assert.deepEqual(ambiguous.valid_targets.map((item: { id: string }) => item.id).sort(), ["studio-a", "studio-b"]);
+  // Both remain alternatives: either id reaches exactly one machine.
+  assert.deepEqual(targetIds(ambiguous.alternatives), ["studio-a", "studio-b"]);
+  assert.equal(sentTargets(env).length, 0);
+  assert.equal(data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("studio-b") })).target_node, "studio-b");
+  assert.deepEqual(sentTargets(env), ["studio"]);
+});
+
+test("target_node: ambiguity and no-match lists are capped at 20 and say how many more", async (t) => {
+  const env = await setup(t);
+  // Case variants of one name: all share the normalized key.
+  const variants = Array.from({ length: 22 }, (_, index) =>
+    [..."labnode"].map((char, bit) => (index >> bit) & 1 ? char.toUpperCase() : char).join(""));
+  env.world.nodes.set(FIRST_KEY, variants.map((name, index) => node(`lab-${index}`, name)));
+  const client = await env.connect();
+  // All upper case is not among the 22 stored variants, so no exact name breaks the tie.
+  const ambiguous = await refusalOf(client, launch("LABNODE"));
+  assert.match(ambiguous.message, /the names of 22 nodes/);
+  assert.match(ambiguous.message, /\(and 2 more; call list_relay_spawn_targets\)$/);
+  assert.equal(ambiguous.valid_targets.length, 20);
+  const missing = await refusalOf(client, launch("nowhere", { idempotency_key: "target-key-2" }));
+  assert.equal(missing.retryable, false);
+  assert.match(missing.message, /\(and 2 more; call list_relay_spawn_targets\)$/);
+  assert.equal(missing.valid_targets.length, 20);
+});
+
+test("target_node: no match is non-retryable and lists the live ids and names; nothing is journaled or sent", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("mine", "studio-desktop"), node("asleep", "asleep-desktop", { live: false })]);
+  await env.claim("mine");
+  await env.claim("asleep");
+  const client = await env.connect();
+  const missing = await refusalOf(client, launch("nowhere"));
+  assert.equal(missing.code, "spawn_target_unavailable");
+  assert.equal(missing.retryable, false);
+  assert.equal(missing.message, 'target_node "nowhere" matches no live node id or name; valid ids and names: mine (studio-desktop)');
+  assert.deepEqual(missing.valid_targets, [{ id: "mine", name: "studio-desktop" }]);
+  // An offline node's name is not a launchable match: it keeps the offline refusal.
+  assert.equal((await refusalOf(client, launch("asleep-desktop", { idempotency_key: "target-key-2" }))).code, "spawn_target_offline");
+  assert.equal(sentTargets(env).length, 0);
+  assert.equal((await env.database.query("SELECT 1 FROM relay_spawns")).rows.length, 0);
+});
+
+test("target_node: a failed every-state read never blocks a live id; a miss or a lone name match is retryable", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("mine", "studio-desktop")]);
+  await env.claim("mine");
+  const client = await env.connect();
+  env.world.everyStateNodesFailures.remaining = 1;
+  assert.equal(data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("mine") })).status, "accepted");
+  // A live id is never followed by the every-state read.
+  assert.equal(env.world.everyStateNodesFailures.remaining, 1);
+
+  const missing = await refusalOf(client, launch("nowhere", { idempotency_key: "target-key-2" }));
+  assert.equal(missing.code, "spawn_target_unavailable");
+  assert.equal(missing.retryable, true);
+  assert.match(missing.message, /offline nodes could not be read to check whether it is an offline node's id/);
+  assert.deepEqual(missing.valid_targets, [{ id: "mine", name: "studio-desktop" }]);
+
+  env.world.everyStateNodesFailures.remaining = 1;
+  const lone = await refusalOf(client, launch("studio-desktop", { name: "by-name", idempotency_key: "target-key-3" }));
+  assert.equal(lone.retryable, true);
+  assert.match(lone.message, /matches a live node's name, but offline nodes could not be read/);
+  assert.equal(sentTargets(env).length, 1);
+  // Once the read recovers, the same name launches.
+  assert.equal(data(await client.callTool({ name: "spawn_relay_agent",
+    arguments: launch("studio-desktop", { name: "by-name", idempotency_key: "target-key-3" }) })).target_node, "mine");
+});
+
+test("target_node: a name match onto a node you may not use is refused as not allowed", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("unclaimed", "loose-desktop"), node("alt", "alt-desktop")]);
+  await env.claim("alt");
+  const client = await env.connect();
+  const refused = await refusalOf(client, launch("Loose-Desktop"));
+  assert.equal(refused.code, "spawn_target_not_allowed");
+  assert.equal(refused.retryable, false);
+  assert.equal(refused.node, "loose-desktop");
+  assert.deepEqual(targetIds(refused.alternatives), ["alt"]);
+  assert.equal(sentTargets(env).length, 0);
+});
+
+test("target_node: a node whose stored name is padded is refused by id and by name and is never an alternative", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("pad", " lab "), node("alt", "alt-desktop"), node("unclaimed", "loose-desktop")]);
+  await env.claim("pad");
+  await env.claim("alt");
+  const client = await env.connect();
+  for (const [value, key] of [["pad", "target-key-1"], ["lab", "target-key-2"]] as const) {
+    const refused = await refusalOf(client, launch(value, { idempotency_key: key }));
+    assert.equal(refused.code, "spawn_target_unavailable", value);
+    assert.equal(refused.retryable, false, value);
+    assert.match(refused.message, /Node " lab " \(pad\) has whitespace around its name/);
+    assert.deepEqual(targetIds(refused.alternatives), ["alt"]);
+  }
+  assert.deepEqual(targetIds((await refusalOf(client, launch("unclaimed", { idempotency_key: "target-key-3" }))).alternatives), ["alt"]);
+  assert.equal(sentTargets(env).length, 0);
+});
+
+test("target_node: control and bidi characters are refused in input and escaped in echoed roster text", async (t) => {
+  const env = await setup(t);
+  const mate = randomUUID();
+  await env.database.query("INSERT INTO users (id, email, name) VALUES ($1, 'mate@example.test', $2)", [mate, "Mate\u200bX"]);
+  await env.database.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'member')", [env.orgId, mate]);
+  env.world.nodes.set(FIRST_KEY, [node("bidi", "lab\u202edesktop"), node("mate", "mate-desktop")]);
+  await env.claim("bidi");
+  await env.claim("mate", mate);
+  const client = await env.connect();
+  for (const value of ["lab\u202edesktop", "lab\u200bdesktop", "lab\u2028desktop", "lab\u0007desktop"]) {
+    assert.match(errorText(await client.callTool({ name: "spawn_relay_agent", arguments: launch(value) })),
+      /target_node must not contain control, format or line separator characters/);
+  }
+  const missing = await client.callTool({ name: "spawn_relay_agent", arguments: launch("nowhere") });
+  const text = JSON.stringify(missing);
+  assert.equal(/[\u202e\u200b]/.test(text), false);
+  const error = (missing.structuredContent as { error: Refusal }).error;
+  assert.match(error.message, /bidi \(lab\\u\{202e\}desktop\)/);
+  assert.ok(error.valid_targets.some((item: { name: string }) => item.name === "lab\\u{202e}desktop"));
+  const listed = await client.callTool({ name: "list_relay_spawn_targets", arguments: {} });
+  assert.equal(/[\u202e\u200b]/.test(JSON.stringify(listed)), false);
+  assert.ok(data(listed).targets.some((item: { name: string }) => item.name === "lab\\u{202e}desktop"));
+  const notAllowed = await client.callTool({ name: "spawn_relay_agent", arguments: launch("mate", { idempotency_key: "target-key-2" }) });
+  assert.equal(/[\u202e\u200b]/.test(JSON.stringify(notAllowed)), false);
+  const refusal = (notAllowed.structuredContent as { error: Refusal }).error;
+  assert.equal(refusal.code, "spawn_target_not_allowed");
+  assert.equal(refusal.owner.name, "Mate\\u{200b}X");
+  assert.match(refusal.message, /Mate\\u\{200b\}X/);
+  assert.ok(refusal.alternatives.some((item: { name: string }) => item.name === "lab\\u{202e}desktop"));
+});
+
+test("target_node idempotency: the key covers the trimmed value as given, so switching between name and id is a different launch", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("mine", "studio-desktop")]);
+  await env.claim("mine");
+  const client = await env.connect();
+  const first = data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("studio-desktop") }));
+  assert.equal(first.target_node, "mine");
+  // The same value with surrounding spaces is the same launch.
+  assert.equal(data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("  studio-desktop ") })).spawn_id, first.spawn_id);
+  assert.match(errorText(await client.callTool({ name: "spawn_relay_agent", arguments: launch("mine") })), /different launch/);
+  assert.match(errorText(await client.callTool({ name: "spawn_relay_agent", arguments: launch("Studio-Desktop") })), /different launch/);
+  assert.equal(sentTargets(env).length, 1);
+});
+
+test("target_node: names match over every state; an offline node's own name never launches on a live look-alike", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [
+    node("studio-a", "Studio"), node("studio-b", "studio", { live: false }),
+    node("alt", "alt-desktop"), node("asleep", "lab", { live: false }),
+  ]);
+  for (const id of ["studio-a", "studio-b", "alt", "asleep"]) await env.claim(id);
+  const client = await env.connect();
+  // A live and an offline node share the key: the offline node's exact name, or no exact name, stays ambiguous.
+  for (const [value, key] of [["studio", "target-key-1"], ["STUDIO", "target-key-2"]] as const) {
+    const ambiguous = await refusalOf(client, launch(value, { idempotency_key: key }));
+    assert.equal(ambiguous.code, "spawn_target_unavailable", value);
+    assert.equal(ambiguous.retryable, false, value);
+    assert.match(ambiguous.message, /the names of 2 nodes; pass one of their ids as target_node: /);
+    assert.match(ambiguous.message, /studio-a \(Studio\)/);
+    assert.match(ambiguous.message, /studio-b \(studio\)/);
+  }
+  // A lone offline match keeps its offline refusal.
+  const offline = await refusalOf(client, launch("LAB", { idempotency_key: "target-key-3" }));
+  assert.equal(offline.code, "spawn_target_offline");
+  assert.equal(offline.node, "lab");
+  assert.equal(sentTargets(env).length, 0);
+  // The live node's exact stored name, and its id, launch on exactly that node.
+  assert.equal(data(await client.callTool({ name: "spawn_relay_agent",
+    arguments: launch("Studio", { name: "by-exact", idempotency_key: "target-key-4" }) })).target_node, "studio-a");
+  assert.equal(data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("studio-a", { idempotency_key: "target-key-5" }) })).target_node, "studio-a");
+  assert.deepEqual(sentTargets(env), ["Studio", "Studio"]);
+});
+
+test("target_node: among names sharing a key, an exact case-sensitive stored name that is live wins", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("studio-a", "Studio"), node("studio-b", "studio"), node("studio-c", "STUDIO", { live: false })]);
+  for (const id of ["studio-a", "studio-b", "studio-c"]) await env.claim(id);
+  const client = await env.connect();
+  assert.equal(data(await client.callTool({ name: "spawn_relay_agent",
+    arguments: launch("studio", { name: "lower", idempotency_key: "target-key-1" }) })).target_node, "studio-b");
+  assert.equal(data(await client.callTool({ name: "spawn_relay_agent",
+    arguments: launch(" Studio ", { name: "title", idempotency_key: "target-key-2" }) })).target_node, "studio-a");
+  // The exact match is offline, or there is none: the ambiguity refusal stands.
+  for (const [value, key] of [["STUDIO", "target-key-3"], ["sTUDIO", "target-key-4"]] as const) {
+    const ambiguous = await refusalOf(client, launch(value, { idempotency_key: key }));
+    assert.equal(ambiguous.retryable, false, value);
+    assert.match(ambiguous.message, /the names of 3 nodes/, value);
+  }
+  assert.deepEqual(sentTargets(env), ["studio", "Studio"]);
+});
+
+test("target_node: an every-state read with another page is permanent: a name match or a miss says pass the id", async (t) => {
+  const env = await setup(t);
+  // One more node than Relaycast's maximum history page (500), so it reports a next_cursor.
+  const filler = Array.from({ length: 500 }, (_, index) => node(`asleep-${index}`, `asleep-${index}`, { live: false }));
+  env.world.nodes.set(FIRST_KEY, [node("mine", "studio-desktop"), ...filler]);
+  await env.claim("mine");
+  const client = await env.connect();
+  // A live id never depends on the every-state read.
+  assert.equal(data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("mine") })).status, "accepted");
+  const read = env.world.bodies.filter(body => body.path === "/v1/nodes").length;
+  const lone = await refusalOf(client, launch("studio-desktop", { name: "by-name", idempotency_key: "target-key-2" }));
+  assert.equal(lone.retryable, false);
+  assert.match(lone.message, /matches a live node's name, but this workspace has more nodes than one read returns.*Pass the node's id\.$/);
+  assert.doesNotMatch(lone.message, /Try again/);
+  const missing = await refusalOf(client, launch("nowhere", { idempotency_key: "target-key-3" }));
+  assert.equal(missing.retryable, false);
+  assert.match(missing.message, /among the nodes read; this workspace has more nodes than one read returns\. Pass the node's id/);
+  assert.doesNotMatch(missing.message, /Try again/);
+  assert.deepEqual(missing.valid_targets, [{ id: "mine", name: "studio-desktop" }]);
+  assert.equal(env.world.bodies.filter(body => body.path === "/v1/nodes").length, read + 4);
+  // Exactly one page (no next_cursor): the same name launches.
+  env.world.nodes.set(FIRST_KEY, [node("mine", "studio-desktop"), ...filler.slice(1)]);
+  assert.equal(data(await client.callTool({ name: "spawn_relay_agent",
+    arguments: launch("studio-desktop", { name: "by-name", idempotency_key: "target-key-2" }) })).target_node, "mine");
+});
+
+test("target_node: a bare-array every-state answer, of any length, is a failed read; the live read keeps its array", async (t) => {
+  const env = await setup(t);
+  env.world.nodesHistory.unsupported = true;
+  const client = await env.connect();
+  for (const [index, count] of [0, 99, 100, 601].entries()) {
+    const filler = Array.from({ length: count }, (_, item) => node(`asleep-${item}`, `asleep-${item}`, { live: false }));
+    env.world.nodes.set(FIRST_KEY, [node("mine", "studio-desktop"), ...filler]);
+    if (index === 0) await env.claim("mine");
+    const lone = await refusalOf(client, launch("Studio-Desktop", { idempotency_key: `bare-key-${count}` }));
+    assert.equal(lone.retryable, true, String(count));
+    assert.match(lone.message, /matches a live node's name, but offline nodes could not be read/, String(count));
+    const missing = await refusalOf(client, launch("nowhere", { idempotency_key: `bare-miss-${count}` }));
+    assert.equal(missing.retryable, true, String(count));
+    assert.match(missing.message, /offline nodes could not be read/, String(count));
+  }
+  // The live read is still the bare array: a live id launches.
+  assert.equal(data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("mine") })).target_node, "mine");
+  assert.equal(sentTargets(env).length, 1);
+});
+
+test("target_node: the merged roster has one entry per id, the live view first", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [
+    node("mine", "studio-desktop"), node("mine", "studio-desktop", { live: false }),
+    node("asleep", "lab", { live: false }), node("asleep", "lab", { live: false }),
+  ]);
+  await env.claim("mine");
+  await env.claim("asleep");
+  const client = await env.connect();
+  // A stale offline copy of a live node is not a second match: the live view wins and the name launches.
+  assert.equal(data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("Studio-Desktop") })).target_node, "mine");
+  // Two copies of one offline node are one match: the offline refusal, not ambiguity.
+  const offline = await refusalOf(client, launch("LAB", { idempotency_key: "target-key-2" }));
+  assert.equal(offline.code, "spawn_target_offline");
+  assert.equal(offline.node, "lab");
+});
+
+test("target_node: a live node past the live page is refused as retryable, by id and by name", async (t) => {
+  const env = await setup(t);
+  const first = Array.from({ length: 100 }, (_, index) => node(`live-${index}`, `live-${index}`));
+  env.world.nodes.set(FIRST_KEY, [...first, node("far", "far-desktop")]);
+  await env.claim("far");
+  const client = await env.connect();
+  for (const [value, key] of [["far", "target-key-1"], ["Far-Desktop", "target-key-2"]] as const) {
+    const refused = await refusalOf(client, launch(value, { idempotency_key: key }));
+    assert.equal(refused.code, "spawn_target_unavailable", value);
+    assert.equal(refused.retryable, true, value);
+    assert.match(refused.message, /Node "far-desktop" \(far\) is live but past the first 100 live nodes this server reads/, value);
+    assert.match(refused.message, /Try again, or pass the id of a node from list_relay_spawn_targets\.$/, value);
+  }
+  assert.equal(sentTargets(env).length, 0);
+});
+
+test("target_node: replaying a failed receipt reads only the live roster and excludes the receipt's node by id", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("mine", "studio-desktop"), node("alt", "alt-desktop")]);
+  await env.claim("mine");
+  await env.claim("alt");
+  const client = await env.connect();
+  env.world.spawnOutcome.mode = "rejected";
+  const failed = await client.callTool({ name: "spawn_relay_agent", arguments: launch("Studio-Desktop") });
+  const first = failed.structuredContent as Record<string, any>;
+  assert.equal(first.status, "failed");
+  assert.deepEqual(targetIds(first.alternatives), ["alt"]);
+  const everyStateReads = () => env.world.bodies.filter(body => body.path === "/v1/nodes" && new URLSearchParams(body.query).get("history") === "true").length;
+  const nodeReads = () => env.world.bodies.filter(body => body.path === "/v1/nodes").length;
+  const [reads, allReads] = [nodeReads(), everyStateReads()];
+  const replayed = await client.callTool({ name: "spawn_relay_agent", arguments: launch("Studio-Desktop") });
+  assert.equal(replayed.isError, true);
+  const again = replayed.structuredContent as Record<string, any>;
+  assert.equal(again.spawn_id, first.spawn_id);
+  assert.equal(again.target_node, "mine");
+  assert.deepEqual(targetIds(again.alternatives), ["alt"]);
+  // One live read, no every-state read, and nothing sent again.
+  assert.equal(nodeReads(), reads + 1);
+  assert.equal(everyStateReads(), allReads);
+  assert.equal(sentTargets(env).length, 1);
+  // An unreachable roster never blocks receipt recovery.
+  env.world.failNext("GET", "/v1/nodes", 503);
+  const recovered = await client.callTool({ name: "spawn_relay_agent", arguments: launch("Studio-Desktop") });
+  assert.equal((recovered.structuredContent as Record<string, any>).spawn_id, first.spawn_id);
+  assert.equal("alternatives" in (recovered.structuredContent as Record<string, any>), false);
+});
+
+test("target_node: with an incomplete read, a live exact-name tiebreak gets the could-not-read refusal, retryable by cause", async (t) => {
+  const env = await setup(t);
+  const twins = [node("studio-a", "Studio"), node("studio-b", "studio")];
+  env.world.nodes.set(FIRST_KEY, twins);
+  await env.claim("studio-a");
+  await env.claim("studio-b");
+  const client = await env.connect();
+  env.world.everyStateNodesFailures.remaining = 1;
+  const failed = await refusalOf(client, launch("Studio"));
+  assert.equal(failed.code, "spawn_target_unavailable");
+  assert.equal(failed.retryable, true);
+  assert.match(failed.message, /matches a live node's name, but offline nodes could not be read.*Try again/);
+  assert.doesNotMatch(failed.message, /names of 2 nodes/);
+  // A next page: the same refusal, permanent.
+  env.world.nodes.set(FIRST_KEY, [...twins, ...Array.from({ length: 500 }, (_, index) => node(`asleep-${index}`, `asleep-${index}`, { live: false }))]);
+  const partial = await refusalOf(client, launch("Studio", { idempotency_key: "target-key-2" }));
+  assert.equal(partial.retryable, false);
+  assert.match(partial.message, /more nodes than one read returns.*Pass the node's id/);
+  // Without an exact live match, several matches stay ambiguous either way.
+  assert.match((await refusalOf(client, launch("STUDIO", { idempotency_key: "target-key-3" }))).message, /names of 2 nodes/);
+  assert.equal(sentTargets(env).length, 0);
+});
+
+test("target_node: an offline node with a padded stored name gets the padded-name refusal by name and by id", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("pad", " lab ", { live: false }), node("alt", "alt-desktop")]);
+  await env.claim("pad");
+  await env.claim("alt");
+  const client = await env.connect();
+  const refused = await refusalOf(client, launch("LAB"));
+  assert.equal(refused.code, "spawn_target_unavailable");
+  assert.equal(refused.retryable, false);
+  assert.match(refused.message, /Node " lab " \(pad\) has whitespace around its name/);
+  assert.deepEqual(targetIds(refused.alternatives), ["alt"]);
+  // By id too, even offline: renaming, not waiting, is what helps.
+  const byId = await refusalOf(client, launch("pad", { idempotency_key: "target-key-2" }));
+  assert.equal(byId.code, "spawn_target_unavailable");
+  assert.equal(byId.retryable, false);
+  assert.match(byId.message, /has whitespace around its name/);
+  assert.equal(sentTargets(env).length, 0);
 });

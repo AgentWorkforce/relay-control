@@ -36,7 +36,7 @@ import { buildProviderProbes } from "./providers/probes.js";
 import { McpOAuthTeardown,mcpOAuthTeardownFetch } from "./mcp/oauth/teardown.js";
 import { mcpOAuthActive } from "./mcp/oauth/config.js";
 import { mcpOAuthActiveNotice } from "./mcp/oauth/routes.js";
-import { GrokRoutines } from "./mcp/grok-routines.js";
+import { GrokRoutines, grokRoutinesOptions } from "./mcp/grok-routines.js";
 import { createRelaycastClient } from "./messaging/relaycast.js";
 import { loadAnalyticsConfig } from "./analytics/config.js";
 import {
@@ -45,6 +45,8 @@ import {
   emitServiceStarted,
   emitStopping,
 } from "./analytics/lifecycle.js";
+import { createDelegationRetention } from "./delegation/retention.js";
+import { relaycastQuoteRedactor } from "./delegation/service.js";
 
 const config = loadConfig();
 // An unknown SELFHOST_FEATURES name stops startup.
@@ -180,11 +182,9 @@ const mcpOAuthTeardown = new McpOAuthTeardown({
   database,keyring:config.encryptionKeyring,
   client:createRelaycastClient({internalOrigin:config.relaycastUrl,fetchImpl:mcpOAuthTeardownFetch()}),
 });
-const grokRoutines = new GrokRoutines({
-  database, keyring:config.encryptionKeyring,
-  client:createRelaycastClient({internalOrigin:config.relaycastUrl}),
-  publicOrigin:new URL(config.publicBaseUrl).origin,tenancyMode:store.tenancy,
-});
+const grokRoutines = new GrokRoutines(grokRoutinesOptions(config, {
+  database, tenancyMode: store.tenancy, client: createRelaycastClient({ internalOrigin: config.relaycastUrl }),
+}));
 // Factory sessions: routes 404 and the worker stays off unless SELFHOST_FACTORY_ENABLED.
 const factory = createFactoryModule({
   config,
@@ -205,6 +205,13 @@ emitConfigLoaded(analytics, {
   // Report whether optional Flows is actually selected.
   flowsEnabled: features.flows,
   operatorOAuthApps: Object.keys(config.operatorOAuthApps ?? {}).length,
+});
+// Owner delegates: quote retention and grant expiry, independent of traffic.
+const delegationRetention = createDelegationRetention({
+  database: store.database,
+  relaycastRedact: relaycastQuoteRedactor({ relaycastUrl: config.relaycastUrl,
+    internalSecret: identityConfig.relaycastInternalSecret }),
+  relaycastBinding: (workspaceId) => store.existingRelaycastBinding(workspaceId),
 });
 const app = createApp({
   config,
@@ -239,6 +246,7 @@ async function start(): Promise<void> {
   flowsWorkspaceDeletions?.start();
   replicasSync?.start();
   eventsShimSweeper?.start();
+  delegationRetention.start();
   if(mcpOAuthActive(config)) {
     console.log("[selfhost-api] hosted MCP OAuth active", mcpOAuthActiveNotice());
     mcpOAuthTeardown.start();
@@ -310,6 +318,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   await flowsWorkspaceDeletions?.stop();
   await replicasSync?.stop();
   await eventsShimSweeper?.stop();
+  delegationRetention.stop();
   await mcpOAuthTeardown.stop();
   await grokRoutines.stop();
   await factory.stop();

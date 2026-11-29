@@ -72,6 +72,51 @@ test("OAuth launch journals cannot be recovered through a different grant", asyn
   f.connection.access.grantId = first;
 });
 
+test("an OAuth connection cannot reach a native launch row, even with the same person and actor", async t => {
+  const f = await relayFixture(t);
+  await f.database.query("UPDATE organization_memberships SET role='admin' WHERE user_id=$1", [f.owner.userId]);
+  const actor = await f.service.withSpawnActor(async actor => actor);
+  const store = spawnStore(f.database);
+  const id = randomUUID();
+  // A native row: no grant in its authority. Only the authority tells it apart from this connection's own launches.
+  await store.reserve({ workspaceId: f.context.workspace.id, userId: f.context.principal.userId,
+    authorityHash: ownerHash(JSON.stringify(["native"])), relaycastWorkspaceId: actor.relaycastWorkspaceId, actorId: actor.id,
+    id, idempotencyHash: "c".repeat(64), requestHash: "d".repeat(64), agentName: "worker", cli: "codex", nodeId: "broker",
+    state: "failed", invocationId: null, workerId: null, workerAddress: null, releaseInvocationId: null, taskUnconfirmed: false,
+    revision: 0, audit: [] });
+  const service = relaySpawnService(f.context, { client: f.context.relay.client, workspaceKey: "rk_fake", store,
+    owners: async () => new Map(), withActor: fn => f.service.withSpawnActor(fn) });
+  await assert.rejects(service.status(id), /This launch is not owned by this connection in the current workspace\./);
+  await assert.rejects(service.release(id), /This launch is not owned by this connection in the current workspace\./);
+});
+
+test("OAuth launch idempotency hash is unchanged: the five owner properties in order, with the grant authority", async t => {
+  const f = await relayFixture(t);
+  await f.database.query("UPDATE organization_memberships SET role='admin' WHERE user_id=$1", [f.owner.userId]);
+  const actor = await f.service.withSpawnActor(async actor => actor);
+  const store = spawnStore(f.database);
+  const seen: Array<{ hash: string; compareAuthority: boolean | undefined }> = [];
+  store.findKey = async (_owner, hash, lookup) => {
+    seen.push({ hash, compareAuthority: lookup?.compareAuthority });
+    throw new Error("stop before admission");
+  };
+  const service = relaySpawnService(f.context, { client: f.context.relay.client, workspaceKey: "rk_fake", store,
+    owners: async () => new Map(), withActor: fn => f.service.withSpawnActor(fn) });
+  const key = "fixed-launch-key";
+  await assert.rejects(service.spawn({ name: "worker", cli: "codex", target_node: "broker", task: "test", idempotency_key: key }, 1),
+    /stop before admission/);
+  const workspaceId = f.context.workspace.id;
+  const userId = f.context.principal.userId;
+  const relaycastWorkspaceId = actor.relaycastWorkspaceId;
+  const actorId = actor.id;
+  const grantId = f.connection.access.grantId;
+  const authorityHash = ownerHash(JSON.stringify(["oauth", grantId]));
+  assert.deepEqual(seen, [{
+    hash: ownerHash(JSON.stringify(["selfhost-spawn:v1", { workspaceId, userId, relaycastWorkspaceId, actorId, authorityHash }, key])),
+    compareAuthority: true,
+  }]);
+});
+
 test("OAuth disconnect retains the launcher until its active launch journal is drained", async t => {
   const f = await relayFixture(t);
   await f.service.join({});
@@ -230,7 +275,7 @@ async function relayFixture(t:test.TestContext) {
     principal:f.connection.access.principal,
     workspace:{id:f.owner.workspaceId,organizationId:f.owner.organizationId,name:"Fake Workspace",
       relaycastWorkspaceId:"fake-workspace",relaycastApiKey:"rk_fake",role:"member"},
-    authMode:"oauth",role:"member",origin:ORIGIN,endpointUrl:RESOURCE,
+    authMode:"oauth",role:"member",origin:ORIGIN,approvalsPageEnabled:false,endpointUrl:RESOURCE,
     desktopCall:desktopCallContext({},new Headers()),
     readHistory:async()=>{throw new Error("No History authority");},
     members:async()=>[{userId:f.owner.userId,email:"fake@example.test",name:"Fake User"}],
@@ -1444,4 +1489,84 @@ test("set_relay_agent_card on an OAuth grant writes its approved agent with the 
   assert.equal(metadata.owner_name,"Fake User");
   assert.equal(metadata.source,HOSTED_SOURCE);
   assert.equal(metadata.owner_hash,ownerHash(f.owner.userId));
+});
+
+test("a pinned OAuth assistant creates a channel as its approved agent and reads thread replies there",async t=>{
+  const f=await relayFixture(t);
+  f.world.addAgent("cousin-grok");
+  // Self-host lets a pinned OAuth connection start a channel (it becomes the owner); pin that.
+  await assert.rejects(f.service.subscribeChannel({channel:"thanksgiving"}),/pass create: true/);
+  const created=await f.service.subscribeChannel({channel:"#Thanksgiving",create:true});
+  assert.deepEqual([created.channel,created.created,created.you],["thanksgiving",true,"approved-agent"]);
+  assert.deepEqual([...f.world.channels.get("thanksgiving")!.members],["approved-agent"]);
+  assert.equal((await f.service.subscribeChannel({channel:"thanksgiving",create:true})).already_subscribed,true);
+  await assert.rejects(f.service.subscribeChannel({channel:"thanksgiving",create:true,as:"cousin-grok"}),/only act as/);
+
+  f.world.channelAs("cousin-grok","thanksgiving");
+  const post=await f.service.postChannel({channel:"thanksgiving",text:"@cousin-grok who brings pie?"});
+  await f.world.handle("POST",`/v1/messages/${post.message_id}/replies`,new URLSearchParams(),f.world.agents.get("cousin-grok")!.token,
+    {text:"I will bring pie"},null);
+  const top=await f.service.readChannel({channel:"thanksgiving",limit:20}) as any;
+  assert.deepEqual(top.messages.map((m:any)=>[m.text,m.reply_count]),[["@cousin-grok who brings pie?",1]]);
+  const thread=await f.service.readChannel({channel:"thanksgiving",limit:20,thread_id:post.message_id}) as any;
+  assert.deepEqual(thread.replies.map((m:any)=>[m.sender,m.text]),[["cousin-grok","I will bring pie"]]);
+});
+
+test("an OAuth assistant creates at most 5 channels per agent per clock hour, failing closed; joining is never limited",async t=>{
+  const f=await relayFixture(t);
+  for(let i=1;i<=5;i++) assert.equal((await f.service.subscribeChannel({channel:`family-${i}`,create:true})).created,true);
+  const before=f.world.channels.size;
+  await assert.rejects(f.service.subscribeChannel({channel:"family-6",create:true}),
+    /approved-agent has created too many channels recently, so #family-6 was not created\. Join an existing channel/);
+  assert.equal(f.world.channels.size,before);
+  assert.equal(f.world.channels.has("family-6"),false);
+  // Joining an existing channel, even with create: true, does not count.
+  f.world.addAgent("peer");f.world.channelAs("peer","existing");
+  assert.equal((await f.service.subscribeChannel({channel:"existing",create:true})).created,false);
+  // The next clock hour has a fresh budget; old windows are pruned.
+  await f.database.query("UPDATE relay_channel_creations SET window_start=window_start - interval '3 hours'");
+  assert.equal((await f.service.subscribeChannel({channel:"family-6",create:true})).created,true);
+  assert.deepEqual((await f.database.query("SELECT count FROM relay_channel_creations")).rows.map(r=>Number(r.count)),[1]);
+  // A counter that cannot be read refuses the creation, with a log line an operator can see (no names or content).
+  await f.database.query("DROP TABLE relay_channel_creations");
+  const warned:string[]=[];const warn=console.warn,info=console.info;
+  console.warn=console.info=(...args:unknown[])=>{warned.push(args.map(String).join(" "));};
+  try { await assert.rejects(f.service.subscribeChannel({channel:"family-7",create:true}),/too many channels recently/); } finally { console.warn=warn;console.info=info; }
+  assert.ok(warned.some(line=>line.includes("channel_create_counter_unavailable")));
+  assert.ok(warned.some(line=>line.includes("channel_create_limited")));
+  assert.ok(!warned.some(line=>line.includes("family-7") || line.includes("approved-agent")));
+  assert.equal(f.world.channels.has("family-7"),false);
+});
+
+test("include_replies reports a thread that fails to load on its post and still returns the page",async t=>{
+  const f=await relayFixture(t);
+  f.world.addAgent("cousin-grok");
+  await f.service.subscribeChannel({channel:"family",create:true});
+  f.world.channelAs("cousin-grok","family");
+  const token=f.world.agents.get("cousin-grok")!.token;
+  const reply=(parent:string,text:string)=>f.world.handle("POST",`/v1/messages/${parent}/replies`,new URLSearchParams(),token,{text},null);
+  // Seven threaded posts (more than one batch of five): one with exactly 10 replies, one with 11.
+  const posts:string[]=[];
+  for(let i=0;i<7;i++) posts.push((await f.service.postChannel({channel:"family",text:`post ${i}`})).message_id);
+  for(let i=0;i<7;i++) await reply(posts[i]!,`answer ${i}`);
+  for(let n=1;n<10;n++) await reply(posts[5]!,`more ${n}`);
+  for(let n=1;n<11;n++) await reply(posts[6]!,`more ${n}`);
+  f.world.failNext("GET",`/v1/messages/${posts[2]}/replies`,503);
+  const logged:string[]=[];const info=console.info;console.info=(...args:unknown[])=>{logged.push(args.map(String).join(" "));};
+  let read:any;
+  try { read=await f.service.readChannel({channel:"family",limit:20,include_replies:true}); } finally { console.info=info; }
+  assert.equal(read.messages.length,7);
+  const byText=new Map(read.messages.map((m:any)=>[m.text,m]));
+  const failed=byText.get("post 2") as any;
+  assert.deepEqual([failed.replies_unavailable,failed.replies],[true,undefined]);
+  for(const i of [0,1,3,4]) {
+    const m=byText.get(`post ${i}`) as any;
+    assert.deepEqual([m.replies.map((r:any)=>r.text),m.replies_unavailable,m.replies_truncated],[[`answer ${i}`],undefined,undefined]);
+  }
+  assert.equal((byText.get("post 5") as any).replies.length,10);
+  assert.equal((byText.get("post 5") as any).replies_truncated,undefined);
+  assert.deepEqual([(byText.get("post 6") as any).replies.length,(byText.get("post 6") as any).replies_truncated],[10,true]);
+  assert.match(read.reply_guidance,/replies_unavailable/);
+  assert.ok(logged.some(line=>line.includes("thread_read_failed") && line.includes(posts[2]!) && line.includes("read_thread:503")));
+  assert.ok(!logged.some(line=>line.includes("post 2") || line.includes("family")));
 });
