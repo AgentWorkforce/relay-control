@@ -3,7 +3,7 @@ import type { Database, SqlExecutor } from "../database.js";
 import { normalizeUserCode } from "../crypto.js";
 import { recordAudit } from "../admin/audit.js";
 import { lockOrganization, lockUser } from "../tenancy.js";
-import { PERSON_APPROVALS_PER_WINDOW, WEB_SESSION_APPROVALS_PER_WINDOW } from "./web-session-limits.js";
+import { PERSON_APPROVALS_PER_WINDOW } from "./web-session-limits.js";
 
 /**
  * approve_relay_device: a Claude Code on the web session approves its own
@@ -44,7 +44,7 @@ export const CLAUDE_WEB_SESSION_ID = /^cse_[A-Za-z0-9]{8,64}$/;
 export const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 /** `approved_via` of a request approve_relay_device approved. */
 export const WEB_SESSION_APPROVAL_CHANNEL = "mcp_web_session";
-export { PERSON_APPROVALS_PER_WINDOW, WEB_SESSION_APPROVALS_PER_WINDOW };
+export { PERSON_APPROVALS_PER_WINDOW };
 export const DEVICE_APPROVAL_WINDOW_MS = 24 * 60 * 60 * 1_000;
 
 /** Advisory-lock class for device approval (RFC 8628); the two-key form stays out of other features' keys. */
@@ -53,7 +53,7 @@ const LOCK_CLASS = 8628;
 export type WebSessionApprovalRefusal =
   | "invalid_user_code" | "not_found" | "expired" | "already_decided"
   | "web_session_missing" | "device_not_bound" | "web_session_mismatch"
-  | "web_session_limit" | "person_limit" | "web_session_contested" | "web_session_signed_in"
+  | "person_limit" | "web_session_contested" | "web_session_signed_in"
   | "workspace_mismatch" | "not_member" | "conflict" | "connector_revoked";
 
 export type WebSessionApprovalResult =
@@ -177,10 +177,6 @@ export async function approveDeviceForWebSession(database: Database, input: {
     );
     if (signedIn.rows[0]) return "web_session_signed_in" as const;
     const windowStart = new Date(now.getTime() - DEVICE_APPROVAL_WINDOW_MS);
-    const perSession = await tx.query<{ count: string | number }>(
-      `SELECT count(*) AS count FROM device_authorizations
-        WHERE web_session_id = $1 AND approved_via IS NOT NULL AND approved_at > $2`, [webSessionId, windowStart]);
-    if (Number(perSession.rows[0]?.count ?? 0) >= WEB_SESSION_APPROVALS_PER_WINDOW) return "web_session_limit" as const;
     const perPerson = await tx.query<{ count: string | number }>(
       `SELECT count(*) AS count FROM device_authorizations
         WHERE approved_by_user_id = $1 AND approved_via IS NOT NULL AND approved_at > $2`, [input.userId, windowStart]);
