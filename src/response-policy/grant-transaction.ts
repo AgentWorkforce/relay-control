@@ -19,7 +19,8 @@ async function lockCurrentGrant(tx: SqlExecutor, actor: VerifiedActor, grant: st
   const locked = await tx.query<{ generation: string; closed: boolean }>(
     `SELECT generation, closed FROM rp_grant WHERE workspace=$1 AND grant_ref=$2
      AND kind=$3 AND subject=$4 FOR UPDATE`, scope);
-  if (!locked.rows.length) throw Error("refused");
+  const current = locked.rows[0];
+  if (!current) throw Error("refused");
   // This row represents the authoritative service delegation and current person/agent
   // relation together. Its owner must synchronously retire it when either changes.
   const binding = await tx.query(
@@ -27,8 +28,8 @@ async function lockCurrentGrant(tx: SqlExecutor, actor: VerifiedActor, grant: st
      AND service=$5 AND person=$6 AND capability=$7 AND active FOR SHARE`,
     [...scope, actor.service, actor.person, capability]);
   if (!binding.rows.length) throw Error("refused");
-  if (locked.rows[0].generation !== generation) throw Error("stale_generation");
-  return locked.rows[0];
+  if (current.generation !== generation) throw Error("stale_generation");
+  return current;
 }
 
 export function closeGrant(db: Database, actor: VerifiedActor, grant: string, generation: string, operationId: string) {
