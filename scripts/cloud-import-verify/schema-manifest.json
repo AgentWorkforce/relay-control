@@ -105,6 +105,7 @@
     {"name":"0102_grok_routine_receipts.sql","sha256":"756dd5cd2533a2b072f83e32dfff5b62ba46251c30ec07ae6996835f031a95ac"},
     {"name":"0102_skip_task_grants.sql","sha256":"f4e495e91411b91a1f839f5b45b2528360cc72a85ae65a2f08cc085abcff2778"},
     {"name":"0103_workspace_group_directory.sql","sha256":"088e58ad923c66401f3cb4ecf110edc1e35f1d4d5aa4320123cc84678c8d593b"},
+    {"name":"0104_codex_sender_required.sql","sha256":"7d222a8b194d938719850d7bfb2ab84655dbae6a45b1a1db0560fa49b306a8ef"},
     {"name":"0105_device_web_session_binding.sql","sha256":"0ee521c1b434b3cf3f2380d1308695bab4f581627460718b54916377de48faad"}
   ],
   "required":[
@@ -593,6 +594,7 @@
     {"kind":"column","name":"public.desktop_relay_identities.address","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":9,"type":"text"}},
     {"kind":"column","name":"public.desktop_relay_identities.agent_name","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":7,"type":"text"}},
     {"kind":"column","name":"public.desktop_relay_identities.agent_remote_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":8,"type":"text"}},
+    {"kind":"column","name":"public.desktop_relay_identities.codex_sender_required","definition":{"collation":null,"default":"false","generated":"","identity":"","not_null":true,"position":15,"type":"boolean"}},
     {"kind":"column","name":"public.desktop_relay_identities.created_at","definition":{"collation":null,"default":"now()","generated":"","identity":"","not_null":true,"position":13,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.desktop_relay_identities.id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
     {"kind":"column","name":"public.desktop_relay_identities.native_session_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":12,"type":"text"}},
@@ -2763,5 +2765,5 @@
   "optional":{
 
   },
-  "sha256":"d7e312353dfa7b0f102c499010e6453eb788528d5010208000932c49fd71d1ef"
+  "sha256":"7a79f5651ed7fb73516ab24772ea3b039939dd1eb1dbea8fef28c148ffbeaf42"
 }

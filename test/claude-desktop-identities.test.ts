@@ -69,7 +69,7 @@ test("desktop identities advertise claude_session_attestation and MCP initialize
   const listed = await request(env.origin, `/cloud${identitiesPath(env.workspaceId)}?source_id=${sourceId}`, { token: parent.accessToken });
   assert.equal(listed.status, 200);
   assert.deepEqual(listed.body.capabilities, {
-    native_session_identity: 1, claude_session_attestation: 1, copilot_session_attestation: 1, cursor_session_attestation: 1,
+    native_session_identity: 1, codex_active_sender: 1, claude_session_attestation: 1, copilot_session_attestation: 1, cursor_session_attestation: 1,
     claude_attestation_handoff: 1, claude_attestation_async_handoff: 1,
   });
   const stored = await env.database.query<{ native_session_kind: string }>(

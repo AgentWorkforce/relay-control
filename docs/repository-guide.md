@@ -61,6 +61,33 @@ Included:
   `join_relay name` or `leave_relay` removes the link, and a Desktop re-sync
   that drops the identity removes it too. Launches and person-identity sends
   (`as_person`) are not yet available.
+- Renamed native Codex chats use the separately synced `codex_sender` role
+  for DMs. That role cannot be linked as an ordinary MCP transport identity;
+  cards, channels and native authority stay on the original registration.
+  New DMs require the current sender once the same registered actor has
+  attempted sender-role adoption. A new canonical actor starts its own
+  adoption state. Before adoption, a missing sender permits the verified
+  original registration to send with `legacy_original` guidance.
+  The latch belongs to the persisted canonical row. Transient sync outages
+  preserve it. A definite identity refusal deletes that registration and its
+  links; even the same actor/source/thread must prove its credential again
+  to create a fresh row. An original-only re-admission starts unadopted and
+  can use legacy fallback. A valid rotation on a retained row keeps adoption.
+  That fallback rechecks the same canonical binding and credential, adoption
+  and sender absence in one database snapshot before it authorizes the send.
+  Invalid sender bindings, disagreeing rename markers and unavailable sender
+  verification refuse new DMs, including before adoption. After the original
+  registration verifies, its own history, receipts and replies under an exact
+  parent in its DM with that peer remain available during those failures.
+  Canonical verification failures or a positively contradicted canonical
+  binding require fresh proof for the whole operation. Native status
+  and join explain the unavailable sender and report `dm_sender_ready: false`.
+  After a Desktop downgrade, restore a compatible Desktop on the same
+  installation and workspace, then re-sync the valid original/sender pair.
+  Confirm `relay_status` reports the intended current address and
+  `dm_sender_ready: true` before resuming new DMs.
+  Relaycast deduplicates within the acting identity: after a sender transition,
+  inspect receipts and both histories before retrying an unconfirmed new DM.
 - provider catalog at `GET /api/v1/workspaces/:id/providers` (and in
   `describe_capabilities`): Amp, Factory, Copilot, Capy, Replicas, Dot and Grok
   Bot descriptors with separate `implemented`/`configured`/`enabled` runtime
@@ -91,6 +118,52 @@ Included:
   wake-ups with retries, without Cloud or Desktop. See [docs/grok-bot.md](grok-bot.md).
 
 Explicitly absent: billing, fleet, and Relayfile.
+
+### Renamed Codex DM senders
+
+Identity sync advertises `codex_active_sender: 1`. A supported Desktop sends
+the original `codex` registration and one `codex_sender` for the same native
+thread in the same source snapshot. Control verifies both credentials against
+their immutable agent IDs, owner, workspace and exact native thread/source.
+The authenticated alias markers can veto this pair; they never select an
+identity by name. The sender role is not accepted as MCP native call context.
+Orphaned senders and all senders for an ambiguous registration/sender pair are
+omitted from the snapshot with `skipped: [{ agent_id, reason: "invalid_codex_sender" }]`.
+Each omission logs the failed check without credentials. Other identities and
+their token rotations continue to sync; an omitted role cannot authorize a DM.
+
+Native Codex DM tools use the verified current sender. A reply to an original
+registration's DM uses the original credential only after the exact parent is
+found in its authorized conversation with that peer. Unknown parents, other
+peers and sibling chats are refused before a write. When both identities have
+a DM history with the peer, `read_relay_conversation` returns
+`other_conversation_id`; pass that as `conversation_id` and keep it with the
+`before` cursor when paging. Receipt lookup can check the original sender when
+the current sender has no receipt.
+
+The registration row and existing session links stay stable through sender
+rotation. Launch authority, channel membership/posts, cards and inbox reporting
+continue to use that registration. `relay_status` reports the current DM
+address, the separate `registration_address` and `dm_sender_ready`. Before a
+canonical registration's source attempts the sender role for that native
+thread, new DMs retain the verified original sender with `legacy_original`
+telemetry and update guidance. After adoption, missing or inconsistent senders
+refuse new DMs; authorized original-parent replies remain possible. Adoption
+survives omitted/rejected senders and token rotation, and resets when the
+registration's native thread or kind changes. Migration `0104` adds this state
+with a false default for existing registrations. The request wire format and
+capability stay unchanged. Older binaries ignore the extra column on rollback;
+kind-exact native lookups ignore sender rows until the next source sync removes
+them. A rollback does not itself remove persisted adoption state.
+
+Gate-only installs keep each `rg_` credential on relaygate. A registration's
+missing advisory card retains its identity verification behavior and the
+pre-adoption legacy-original path. After sender adoption it cannot establish
+the current Codex sender, even when its sender row is also absent. Fresh
+Codex DMs then refuse until that state is known; a verified original-parent
+reply remains available. Other providers keep their existing
+registration path. This change neither provisions nor deploys a Desktop or
+Control update.
 
 ### Relay Chief integration
 

@@ -13748,6 +13748,10 @@ components:
       required: [native_session_identity, copilot_session_attestation]
       properties:
         native_session_identity: { type: integer, const: 1 }
+        codex_active_sender:
+          type: integer
+          const: 1
+          description: A renamed Codex chat may sync one codex_sender beside its original codex registration for the same thread and source. The original remains native authority; DM tools verify the current sender separately.
         claude_session_attestation: { type: integer, const: 1 }
         copilot_session_attestation: { type: integer, const: 1 }
         cursor_session_attestation:
@@ -13786,7 +13790,7 @@ components:
                 additionalProperties: false
                 required: [kind, id]
                 properties:
-                  kind: { type: string, enum: [codex, grok, pi, claude, copilot, cursor, opencode] }
+                  kind: { type: string, enum: [codex, codex_sender, grok, pi, claude, copilot, cursor, opencode], description: codex_sender is sync-only and requires exactly one codex registration with the same id in this snapshot. It cannot be selected by MCP call metadata. }
                   id: { type: string, description: A UUID, or `ses_...` for opencode. }
         attestation_key:
           type: object
@@ -13808,7 +13812,7 @@ components:
             required: [agent_id, reason]
             properties:
               agent_id: { type: string }
-              reason: { type: string, enum: [unverified, not_owned] }
+              reason: { type: string, enum: [unverified, not_owned, invalid_codex_sender] }
         identities:
           type: array
           items: { $ref: "#/components/schemas/DesktopIdentityLink" }
