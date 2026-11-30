@@ -38,6 +38,7 @@ import { sendCustomerSupport } from "./customer-support.js";
 import { customerSupportDesktop } from "./customer-support-notice.js";
 import { ownerLockFetch } from "./owner-lock-deadline.js";
 import { controlSessionToken } from "../auth/session-cookie.js";
+import { CLAUDE_WEB_SESSION_ID } from "../auth/web-session-approval.js";
 
 /**
  * `POST /api/v1/mcp/shared-sessions` (also `/cloud/api/v1/...`, the path
@@ -513,7 +514,12 @@ export function createMcpHandler(input: {
     const sessionAccess = !oauth && personOnly && provider === undefined && sessionAccessConfigured(config) &&
       token.startsWith("sh_at_") && principal.scopes.includes("rth:read") && !principal.pendingHandoff
       ? sessionAccessDeps(config, principal, workspace, token, members) : undefined;
+    // A Claude Code on the web session names itself; anything that is not a
+    // session id is ignored, never an error (as Cloud's shared-sessions route).
+    const rawWebSession = request.headers["x-agent-relay-web-session"];
+    const webSession = typeof rawWebSession === "string" ? rawWebSession.trim() : "";
     const context: McpContext = {
+      ...(oauth && CLAUDE_WEB_SESSION_ID.test(webSession) ? { webSessionId: webSession } : {}),
       principal,
       workspace,
       authMode,
