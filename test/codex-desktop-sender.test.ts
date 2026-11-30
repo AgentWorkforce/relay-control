@@ -17,7 +17,7 @@ async function fixture(t: TestContext, provider = false, withSender = true) {
   original.metadata.renamed_to = current.name;
   env.world.addAgent("peer");
   env.world.addAgent("other-peer");
-  const identity = (agent: typeof original, kind: "codex" | "codex_sender", id = sid) => ({
+  const identity = (agent: typeof original, kind: "codex" | "codex_sender" | "copilot", id = sid) => ({
     name: agent.name, address: `${agent.name}@cloud-${agent.id}`, agent_id: agent.id, token: agent.token,
     native_session: { kind, id },
   });
@@ -209,20 +209,9 @@ test("receipt lookup checks the original credential only after the current sende
   assert.deepEqual(credentials, [f.current.token, f.original.token]);
 });
 
-test("sync requires one matching registration and sender and call metadata cannot select the sync-only role", async t => {
+test("call metadata cannot select the sync-only role", async t => {
   const f = await fixture(t);
-  const original = f.identity(f.original, "codex");
   const current = f.identity(f.current, "codex_sender");
-  const extra = f.env.world.addAgent("extra-alias", { ...f.owned });
-  for (const identities of [[current], [{ ...original, native_session: { kind: "codex" as const, id: randomUUID() } }, current]]) {
-    const response = await f.sync(identities);
-    assert.equal(response.status, 400);
-    assert.equal(response.body.error, "invalid_request");
-    assert.match(response.body.message, /exactly one native registration/);
-  }
-  const duplicate = await f.sync([original, current, f.identity(extra, "codex_sender")]);
-  assert.equal(duplicate.status, 400);
-  assert.match(duplicate.body.message, /one current sender/);
   assert.deepEqual(desktopCallContext({ method: "tools/call", params: { _meta: { threadId: f.sid,
     nativeSession: { kind: "codex_sender", id: randomUUID() } } } }, new Headers({ "X-Agent-Relay-Desktop": "1" })),
   { required: true, nativeSession: { kind: "codex", id: f.sid } });
@@ -231,6 +220,61 @@ test("sync requires one matching registration and sender and call metadata canno
   const listed = value(await f.call("list_relay_agents", { status: "all" }));
   assert.equal(listed.agents.find((agent: any) => agent.address === current.address).session_kind, "codex");
 });
+
+for (const scenario of ["orphan", "wrong_thread", "duplicate_senders", "duplicate_registrations"] as const) {
+  test(`sync isolates ${scenario} from healthy chats and an unrelated provider token rotation`, async t => {
+    const f = await fixture(t);
+    const sid = randomUUID();
+    const original = f.env.world.addAgent("bad-original", { ...f.owned });
+    const sender = f.env.world.addAgent("bad-sender", { ...f.owned, alias_of: original.name });
+    original.metadata.renamed_to = sender.name;
+    const extra = f.env.world.addAgent("bad-extra", { ...f.owned });
+    const copilot = f.env.world.addAgent("healthy-copilot", { ...f.owned });
+    const copilotIdentity = () => ({ ...f.identity(copilot, "codex", sid),
+      native_session: { kind: "copilot" as const, id: sid } });
+    const healthy = [f.identity(f.original, "codex"), f.identity(f.current, "codex_sender")];
+    // Persist a valid pair first: a later malformed snapshot must remove the
+    // stale sender as well as preserve unrelated identities and their links.
+    assert.equal((await f.sync([...healthy, copilotIdentity(),
+      f.identity(original, "codex", sid), f.identity(sender, "codex_sender", sid)])).status, 200);
+    const before = (await f.env.database.query<{ id: string; token_ciphertext: string }>(
+      "SELECT id, token_ciphertext FROM desktop_relay_identities WHERE agent_remote_id=$1", [copilot.id])).rows[0]!;
+    f.env.world.rotateToken(copilot.name);
+
+    const registrations = scenario === "orphan" ? [] : [f.identity(original, "codex",
+      scenario === "wrong_thread" ? randomUUID() : sid)];
+    if (scenario === "duplicate_registrations") registrations.push(f.identity(extra, "codex", sid));
+    const senders = [f.identity(sender, "codex_sender", sid)];
+    if (scenario === "duplicate_senders") senders.push(f.identity(extra, "codex_sender", sid));
+    const warn = t.mock.method(console, "warn", () => {});
+    const synced = await f.sync([...healthy, copilotIdentity(), ...registrations, ...senders]);
+    assert.equal(synced.status, 200, synced.raw);
+    assert.equal(synced.body.synced, healthy.length + 1 + registrations.length);
+    assert.deepEqual(synced.body.skipped, senders.map(item => ({ agent_id: item.agent_id, reason: "unverified" })));
+    const after = (await f.env.database.query<{ id: string; token_ciphertext: string; native_session_kind: string }>(
+      "SELECT id, token_ciphertext, native_session_kind FROM desktop_relay_identities WHERE agent_remote_id=$1", [copilot.id])).rows[0]!;
+    assert.equal(after.id, before.id);
+    assert.equal(after.native_session_kind, "copilot");
+    assert.notEqual(after.token_ciphertext, before.token_ciphertext);
+    for (const item of senders) {
+      assert.equal((await f.env.database.query("SELECT 1 FROM desktop_relay_identities WHERE agent_remote_id=$1", [item.agent_id])).rows.length, 0);
+    }
+    assert.equal(value(await f.call("send_relay_message", { to: "peer", text: "healthy chat still works" })).from, f.current.name);
+    const writes = f.env.world.messages.size;
+    assert.match(error(await f.call("send_relay_message", { to: "peer", text: "must not use invalid sender" }, sid)), /not synced|multiple desktops/);
+    assert.equal(f.env.world.messages.size, writes);
+    const logs = warn.mock.calls.filter(call => call.arguments[0] === "[selfhost-api] desktop identity skipped");
+    assert.equal(logs.length, senders.length);
+    for (const call of logs) {
+      const fields = call.arguments[1] as Record<string, unknown>;
+      assert.equal(fields.check, scenario === "duplicate_senders" ? "codex_sender_ambiguous" : "codex_sender_registration");
+      assert.equal(fields.source_id, f.sourceId);
+    }
+    for (const item of [...senders, copilotIdentity()]) {
+      assert.equal(JSON.stringify([synced.body, logs.map(call => call.arguments)]).includes(item.token), false);
+    }
+  });
+}
 
 test("rotating current sender preserves the registration row and legacy session binding; rename-back uses the registration", async t => {
   const f = await fixture(t);

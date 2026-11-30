@@ -230,6 +230,16 @@ async function verify(
   const owner = ownerHash(access.principal.userId);
   const verified: Verified[] = [];
   const skipped: Skipped[] = [];
+  // A full-source snapshot can briefly retain an orphaned or duplicate sender.
+  // Omit those roles without preventing unrelated identities/token rotations.
+  // Never choose an arbitrary winner from ambiguous registrations or senders.
+  const registrations = new Map<string, number>();
+  const senders = new Map<string, number>();
+  for (const item of items) {
+    const native = item.native_session;
+    const counts = native?.kind === "codex" ? registrations : native?.kind === "codex_sender" ? senders : null;
+    if (counts && native) counts.set(native.id, (counts.get(native.id) ?? 0) + 1);
+  }
   const skip = (item: Identity, cause: SkipCause) => {
     skipped.push({ agent_id: item.agent_id, reason: cause.reason });
     log?.(DESKTOP_IDENTITY_SKIPPED, {
@@ -239,6 +249,15 @@ async function verify(
     });
   };
   for (const item of items) {
+    const native = item.native_session;
+    if (native?.kind === "codex_sender") {
+      const check = senders.get(native.id) !== 1 ? "codex_sender_ambiguous"
+        : registrations.get(native.id) !== 1 ? "codex_sender_registration" : null;
+      if (check) {
+        skip(item, { reason: "unverified", check });
+        continue;
+      }
+    }
     if (gate) {
       const cause = await verifyGated(gate, client, access, item);
       if (cause) skip(item, cause);
@@ -377,21 +396,6 @@ export async function syncDesktopIdentities(input: {
   const ids = new Set(input.identities.map(item => item.agent_id));
   if (addresses.size !== input.identities.length || ids.size !== input.identities.length) {
     throw new SyncError(400, "invalid_request", "Desktop identities must have unique addresses and agent IDs.");
-  }
-  const registrations = new Map<string, number>();
-  const senders = new Set<string>();
-  for (const item of input.identities) {
-    const native = item.native_session;
-    if (native?.kind === "codex") registrations.set(native.id, (registrations.get(native.id) ?? 0) + 1);
-    if (native?.kind === "codex_sender") {
-      if (senders.has(native.id)) throw new SyncError(400, "invalid_request", "A Codex chat must have one current sender.");
-      senders.add(native.id);
-    }
-  }
-  for (const id of senders) {
-    if (registrations.get(id) !== 1) {
-      throw new SyncError(400, "invalid_request", "A Codex sender must belong to exactly one native registration in this desktop sync.");
-    }
   }
   const { verified, skipped } = await verify(input.client, access, input.identities, input.gate, input.log, source);
   await replace(input.database, input.keyring, access, source, verified, input.attestationKey);

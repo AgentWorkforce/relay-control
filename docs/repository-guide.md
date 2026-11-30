@@ -100,6 +100,10 @@ thread in the same source snapshot. Control verifies both credentials against
 their immutable agent IDs, owner, workspace and exact native thread/source.
 The authenticated alias markers can veto this pair; they never select an
 identity by name. The sender role is not accepted as MCP native call context.
+Orphaned senders and all senders for an ambiguous registration/sender pair are
+omitted from the snapshot with `skipped: [{ agent_id, reason: "unverified" }]`.
+Each omission logs the failed check without credentials. Other identities and
+their token rotations continue to sync; an omitted role cannot authorize a DM.
 
 Native Codex DM tools use the verified current sender. A reply to an original
 registration's DM uses the original credential only after the exact parent is
