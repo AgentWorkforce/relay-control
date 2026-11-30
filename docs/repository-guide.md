@@ -68,6 +68,8 @@ Included:
   attempted sender-role adoption. A new canonical actor starts its own
   adoption state. Before adoption, a missing sender permits the verified
   original registration to send with `legacy_original` guidance.
+  That fallback rechecks the same canonical binding and credential, adoption
+  and sender absence in one database snapshot before it authorizes the send.
   Invalid sender bindings, disagreeing rename markers and unavailable sender
   verification refuse new DMs, including before adoption. After the original
   registration verifies, its own history, receipts and replies under an exact

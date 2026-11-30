@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
-import { decryptSecret, encryptSecret, type EncryptionKeyring } from "../crypto.js";
+import { decryptSecret, encryptSecret, secureEqual, type EncryptionKeyring } from "../crypto.js";
 import type { Database, SqlExecutor } from "../database.js";
 import { normalizeDesktopSourceId } from "../desktop-source-id.js";
 import {
@@ -837,6 +837,41 @@ export async function unbindDesktopSession(database: SqlExecutor, input: {
 }
 
 /**
+ * Rechecks missing-sender legacy authorization in one database snapshot.
+ * A source sync can adopt (but skip) a sender after the original was proved.
+ * Its absence must never be combined with that earlier adoption flag. Pin
+ * the recheck to the same verified registration and credential as well.
+ */
+export async function codexMissingSenderReason(input: {
+  database: SqlExecutor; keyring: EncryptionKeyring; workspaceId: string; userId: string;
+  relaycastWorkspaceId: string; nativeSessionId: string; original: LinkedDesktopIdentity;
+}): Promise<"legacy_original" | "codex_sender_not_synced" | "codex_sender_unverified"> {
+  const result = await input.database.query(`SELECT ${IDENTITY_COLUMNS}, EXISTS (
+      SELECT 1 FROM desktop_relay_identities sender
+      WHERE sender.workspace_id=$1 AND sender.user_id=$2
+        AND sender.native_session_kind='codex_sender' AND sender.native_session_id=$4
+    ) AS has_sender
+    FROM desktop_relay_identities i
+    WHERE i.workspace_id=$1 AND i.user_id=$2 AND i.id=$3
+      AND i.native_session_kind='codex' AND i.native_session_id=$4`,
+  [input.workspaceId, input.userId, input.original.id, input.nativeSessionId]);
+  const stored = result.rows[0];
+  if (!stored) throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone);
+  const row = identityRow(stored);
+  if (row.relaycastWorkspaceId !== input.relaycastWorkspaceId ||
+      normalizeDesktopSourceId(row.sourceId) !== normalizeDesktopSourceId(input.original.sourceId) ||
+      row.agentRemoteId !== input.original.agentId || row.agentName !== input.original.name || row.address !== input.original.address) {
+    throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone);
+  }
+  let token: string;
+  try { token = decryptSecret(row.tokenCiphertext, input.keyring); }
+  catch { throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone, "unavailable"); }
+  if (!secureEqual(token, input.original.token)) throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone);
+  if (stored.has_sender === true) return "codex_sender_unverified";
+  return row.codexSenderRequired ? "codex_sender_not_synced" : "legacy_original";
+}
+
+/**
  * Re-checks a stored identity with Relaycast: on this workspace's current
  * relay, and its token still controls the same relay-desktop agent owned by
  * this user. With `gate` (gate-only installs) the stored rg_ token is checked
@@ -855,12 +890,15 @@ export async function verifyDesktopIdentity(input: {
   userId: string;
   relaycastWorkspaceId: string;
   row: DesktopIdentityRow;
+  /** Only the internal native Codex DM selector may authenticate this role. */
+  allowCodexSender?: boolean;
   /** Self-host workspace id, logged with a rejected gate identity when known. */
   workspaceId?: string;
   /** Logs each rejected gate identity ("desktop identity skipped"); never given the token. */
   log?: DesktopIdentityLog;
 }): Promise<LinkedDesktopIdentity> {
   const { row } = input;
+  if (row.nativeSessionKind === "codex_sender" && !input.allowCodexSender) throw new CodexSenderLinkError();
   if (row.relaycastWorkspaceId !== input.relaycastWorkspaceId) {
     throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.otherRelay);
   }
@@ -944,6 +982,8 @@ export async function linkedDesktopIdentity(input: {
   relaycastWorkspaceId: string;
   nativeSession: { kind: string; id: string };
   sourceId?: string;
+  /** Opt in only at the internal native Codex DM sender lookup. */
+  allowCodexSender?: boolean;
   /** Logs each rejected gate identity; passed to verifyDesktopIdentity. */
   log?: DesktopIdentityLog;
 }): Promise<LinkedDesktopIdentity> {
@@ -960,6 +1000,7 @@ export async function linkedDesktopIdentity(input: {
     throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.sourceMismatch);
   }
   return verifyDesktopIdentity({ keyring: input.keyring, client: input.client,
+    allowCodexSender: input.nativeSession.kind === "codex_sender" && input.allowCodexSender === true,
     ...(input.gate ? { gate: input.gate } : {}),
     ...(input.relaycastApiKey !== undefined ? { relaycastApiKey: input.relaycastApiKey } : {}),
     ...(input.log ? { log: input.log } : {}),

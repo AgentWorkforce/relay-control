@@ -266,6 +266,46 @@ test("a replacement canonical actor starts separate adoption state", async t => 
   assert.equal(value(await f.call("send_relay_message", { to: "peer", text: "new immutable actor" })).from, replacement.name);
 });
 
+for (const transition of ["adopt", "replace", "foreign_pair"] as const) {
+  test(`a concurrent ${transition} between original proof and missing sender cannot authorize a legacy new DM`, async t => {
+    const f = await fixture(t, false, false);
+    const query = f.env.database.query.bind(f.env.database);
+    let transitioned = false;
+    t.mock.method(f.env.database, "query", async <R extends Record<string, unknown>>(sql: string, params?: unknown[]) => {
+      const result = await query<R>(sql, params);
+      if (!transitioned && sql.includes("i.native_session_kind = $3") && params?.[2] === "codex_sender") {
+        transitioned = true;
+        assert.equal(result.rows.length, 0);
+        if (transition === "adopt") {
+          const synced = await f.sync([f.identity(f.original, "codex"),
+            { ...f.identity(f.current, "codex_sender"), token: "at_rejected_concurrent_sender" }]);
+          assert.equal(synced.status, 200, synced.raw);
+          assert.equal(synced.body.skipped[0].reason, "unverified");
+        } else {
+          const replacement = f.env.world.addAgent("concurrent-registration", { ...f.owned, renamed_to: f.current.name });
+          if (transition === "replace") {
+            assert.equal((await f.sync([f.identity(replacement, "codex")])).status, 200);
+          } else {
+            const alias = f.env.world.addAgent("foreign-source-sender", { ...f.owned, alias_of: replacement.name });
+            replacement.metadata.renamed_to = alias.name;
+            const synced = await request(f.env.origin, identitiesPath(f.env.workspaceId), {
+              method: "PUT", token: f.parent.accessToken, body: { source_id: randomUUID(),
+                identities: [f.identity(replacement, "codex"), f.identity(alias, "codex_sender")] },
+            });
+            assert.equal(synced.status, 200, synced.raw);
+          }
+        }
+      }
+      return result;
+    });
+    const writes = f.env.world.messages.size;
+    const sent = await f.call("send_relay_message", { to: "peer", text: "must not use stale legacy proof" });
+    assert.equal(transitioned, true);
+    assert.match(error(sent), /not synced|could not verify|Retry shortly/);
+    assert.equal(f.env.world.messages.size, writes);
+  });
+}
+
 test("a sender whose registration fails verification is skipped without blocking healthy identities", async t => {
   const f = await fixture(t);
   const sid = randomUUID();

@@ -6,7 +6,7 @@ import { decryptSecret, encryptSecret } from "../crypto.js";
 import type { SqlExecutor } from "../database.js";
 import { RelaycastCallError, type RosterAgent } from "../messaging/relaycast.js";
 import {
-  bindDesktopSession, CodexSenderLinkError, DesktopIdentityUnavailable, DESKTOP_IDENTITY_MESSAGES, findDesktopIdentityByAddress,
+  bindDesktopSession, codexMissingSenderReason, DesktopIdentityUnavailable, DESKTOP_IDENTITY_MESSAGES, findDesktopIdentityByAddress,
   findDesktopIdentityByName, findDesktopIdentityBySession, linkedDesktopIdentity, unbindDesktopSession, verifyDesktopIdentity,
   type DesktopIdentityRow, type LinkedDesktopIdentity,
 } from "../messaging/desktop-identities.js";
@@ -589,7 +589,7 @@ function createRelayService(context: McpContext) {
         sender = { ...await linkedDesktopIdentity({
           database, keyring, client, ...(gate ? { gate } : {}), relaycastApiKey: key,
           workspaceId, userId, relaycastWorkspaceId: relayWorkspaceId,
-          nativeSession: { kind: "codex_sender", id: native.id }, sourceId: original.sourceId,
+          nativeSession: { kind: "codex_sender", id: native.id }, sourceId: original.sourceId, allowCodexSender: true,
         }), desktop: true };
       } catch (error) {
         if (error instanceof DesktopIdentityUnavailable) {
@@ -599,8 +599,14 @@ function createRelayService(context: McpContext) {
           // including gate-only installs whose advisory cards are optional.
           // After adoption, missing card/sender state cannot restore that
           // legacy path; only exact original-parent replies remain available.
-          return { sender: null, original, reason: original.codexSenderRequired
-            ? "codex_sender_not_synced" as const : "legacy_original" as const };
+          if (original.codexSenderRequired) return { sender: null, original, reason: "codex_sender_not_synced" as const };
+          try {
+            return { sender: null, original, reason: await codexMissingSenderReason({ database, keyring,
+              workspaceId, userId, relaycastWorkspaceId: relayWorkspaceId, nativeSessionId: native.id, original }) };
+          } catch (recheckError) {
+            return { sender: null, original, reason: recheckError instanceof DesktopIdentityUnavailable && recheckError.failure === "invalid"
+              ? "codex_sender_invalid" as const : "codex_sender_unverified" as const };
+          }
         }
         // The original's proof succeeded before the optional sender lookup.
         // An outage cannot authorize new DMs or take away its own history.
@@ -619,7 +625,6 @@ function createRelayService(context: McpContext) {
 
   /** Re-checks a stored identity with Relaycast; failures become tool errors. */
   async function verifiedDesktop(row: DesktopIdentityRow): Promise<DesktopActor> {
-    if (row.nativeSessionKind === "codex_sender") throw new RelayToolError(new CodexSenderLinkError().message);
     try {
       return { ...await verifyDesktopIdentity({ keyring, client, ...(gate ? { gate } : {}), relaycastApiKey: key,
         userId, relaycastWorkspaceId: relayWorkspaceId, row }),
