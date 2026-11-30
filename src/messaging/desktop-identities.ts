@@ -682,9 +682,15 @@ async function handOffClaudeAttestation(
 }
 
 export class DesktopIdentityUnavailable extends Error {
-  constructor(message: string) {
+  constructor(message: string, readonly failure: "invalid" | "unavailable" = "invalid") {
     super(message);
     this.name = "DesktopIdentityUnavailable";
+  }
+}
+
+export class CodexSenderLinkError extends DesktopIdentityUnavailable {
+  constructor() {
+    super("This Codex DM sender is reserved for its native chat. Link the original Desktop registration address.");
   }
 }
 
@@ -727,10 +733,11 @@ export type DesktopIdentityRow = {
   agentRemoteId: string;
   address: string;
   tokenCiphertext: string;
+  nativeSessionKind?: string | null;
   codexSenderRequired?: boolean;
 };
 
-const IDENTITY_COLUMNS = `i.id, i.source_id, i.relaycast_workspace_id, i.agent_name, i.agent_remote_id, i.address, i.token_ciphertext, i.codex_sender_required`;
+const IDENTITY_COLUMNS = `i.id, i.source_id, i.relaycast_workspace_id, i.agent_name, i.agent_remote_id, i.address, i.token_ciphertext, i.native_session_kind, i.codex_sender_required`;
 
 function identityRow(row: Record<string, unknown>): DesktopIdentityRow {
   return {
@@ -741,6 +748,7 @@ function identityRow(row: Record<string, unknown>): DesktopIdentityRow {
     agentRemoteId: String(row.agent_remote_id),
     address: String(row.address),
     tokenCiphertext: String(row.token_ciphertext),
+    nativeSessionKind: typeof row.native_session_kind === "string" ? row.native_session_kind : null,
     codexSenderRequired: row.codex_sender_required === true,
   };
 }
@@ -801,10 +809,11 @@ export async function bindDesktopSession(database: Database | SqlExecutor, input
 }): Promise<void> {
   const run = async (tx: SqlExecutor) => {
     const owned = await tx.query(
-      `SELECT id FROM desktop_relay_identities WHERE id = $1 AND workspace_id = $2 AND user_id = $3 FOR UPDATE`,
+      `SELECT native_session_kind FROM desktop_relay_identities WHERE id = $1 AND workspace_id = $2 AND user_id = $3 FOR UPDATE`,
       [input.identityId, input.workspaceId, input.userId],
     );
     if (owned.rows.length === 0) throw new DesktopIdentityUnavailable(DESKTOP_BINDING_GONE);
+    if (owned.rows[0]!.native_session_kind === "codex_sender") throw new CodexSenderLinkError();
     await tx.query(
       `INSERT INTO desktop_relay_session_bindings (id, workspace_id, user_id, session_hash, desktop_identity_id)
        VALUES ($1, $2, $3, $4, $5)
@@ -859,7 +868,7 @@ export async function verifyDesktopIdentity(input: {
   try {
     token = decryptSecret(row.tokenCiphertext, input.keyring);
   } catch {
-    throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone);
+    throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone, "unavailable");
   }
   if (input.gate) {
     const reject = (message: string, cause: SkipCause): never => {
@@ -868,7 +877,8 @@ export async function verifyDesktopIdentity(input: {
         user_id: input.userId, agent_name: row.agentName, agent_id: row.agentRemoteId,
         reason: cause.reason, check: cause.check, ...(cause.status !== undefined ? { status: cause.status } : {}),
       });
-      throw new DesktopIdentityUnavailable(message);
+      throw new DesktopIdentityUnavailable(message,
+        cause.check === "whoami_unavailable" || cause.check === "card_unavailable" ? "unavailable" : "invalid");
     };
     if (!input.relaycastApiKey) {
       return reject(DESKTOP_IDENTITY_MESSAGES.unverified, { reason: "unverified", check: "relaycast_api_key_missing" });
@@ -906,7 +916,7 @@ export async function verifyDesktopIdentity(input: {
     agent = await input.client.authenticatedAgent(token);
   } catch (error) {
     if (refused(error)) throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone);
-    throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.unverified);
+    throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.unverified, "unavailable");
   }
   if (agent.id !== row.agentRemoteId || agent.name !== row.agentName || agent.address !== row.address ||
       agent.metadata.source !== DESKTOP_SOURCE || agent.metadata.owner_hash !== ownerHash(input.userId)) {

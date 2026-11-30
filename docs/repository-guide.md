@@ -61,6 +61,21 @@ Included:
   `join_relay name` or `leave_relay` removes the link, and a Desktop re-sync
   that drops the identity removes it too. Launches and person-identity sends
   (`as_person`) are not yet available.
+- Renamed native Codex chats use the separately synced `codex_sender` role
+  for DMs. That role cannot be linked as an ordinary MCP transport identity;
+  cards, channels and native authority stay on the original registration.
+  New DMs require the current sender once the same registered actor has
+  attempted sender-role adoption. A new canonical actor starts its own
+  adoption state. Before adoption, a missing sender permits the verified
+  original registration to send with `legacy_original` guidance.
+  Invalid sender bindings, disagreeing rename markers and unavailable sender
+  verification refuse new DMs, including before adoption. After the original
+  registration verifies, its own history, receipts and replies under an exact
+  parent in its DM with that peer remain available during those failures.
+  Canonical verification failures still refuse the operation. Native status
+  and join explain the unavailable sender and report `dm_sender_ready: false`.
+  Relaycast deduplicates within the acting identity: after a sender transition,
+  inspect receipts and both histories before retrying an unconfirmed new DM.
 - provider catalog at `GET /api/v1/workspaces/:id/providers` (and in
   `describe_capabilities`): Amp, Factory, Copilot, Capy, Replicas, Dot and Grok
   Bot descriptors with separate `implemented`/`configured`/`enabled` runtime

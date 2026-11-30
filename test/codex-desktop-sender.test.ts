@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { desktopCallContext } from "../src/mcp/desktop-call.js";
 import { bindDesktopSession } from "../src/messaging/desktop-identities.js";
 import { copilotDesktopSetup, desktopSecret, identitiesPath, installationId, MCP_PATH, tokensPath } from "./support/copilot-desktop.js";
@@ -60,6 +62,138 @@ function error(result: Record<string, any>): string {
   return result.content[0].text;
 }
 
+async function ordinaryClient(t: TestContext, f: Awaited<ReturnType<typeof fixture>>) {
+  const accessToken = await f.env.deviceLogin();
+  const client = new Client({ name: "codex-sender-role-test", version: "1.0.0" });
+  const transport = new StreamableHTTPClientTransport(new URL(`${f.env.origin}${MCP_PATH}`),
+    { requestInit: { headers: { authorization: `Bearer ${accessToken}` } } });
+  await client.connect(transport);
+  t.after(() => client.close());
+  return { client, transport };
+}
+
+test("the sender role cannot become an ordinary transport identity or a locked database binding", async t => {
+  const f = await fixture(t);
+  const handle = f.env.world.handle;
+  let senderProofs = 0;
+  f.env.world.handle = async (...args) => {
+    if (args[0] === "GET" && args[1] === "/v1/agents/me" && args[3] === f.current.token) senderProofs++;
+    return handle(...args);
+  };
+  const { client } = await ordinaryClient(t, f);
+  const joined = await client.callTool({ name: "join_relay", arguments: { desktop_address: f.identity(f.current, "codex_sender").address } });
+  assert.match(error(joined), /reserved for its native chat/);
+  assert.equal(senderProofs, 0, "ordinary linking must refuse the role before authenticating its token");
+  assert.equal((await f.env.database.query("SELECT 1 FROM desktop_relay_session_bindings")).rows.length, 0);
+  const row = (await f.env.database.query<{ id: string }>("SELECT id FROM desktop_relay_identities WHERE agent_remote_id=$1", [f.current.id])).rows[0]!;
+  await assert.rejects(bindDesktopSession(f.env.database, { workspaceId: f.env.workspaceId, userId: f.env.ownerId,
+    identityId: row.id, sessionHash: "sender-role-race" }), /reserved for its native chat/);
+  assert.equal((await f.env.database.query("SELECT 1 FROM desktop_relay_session_bindings")).rows.length, 0);
+  const original = await client.callTool({ name: "join_relay", arguments: { desktop_address: f.identity(f.original, "codex").address } });
+  assert.equal(value(original).address, f.identity(f.original, "codex").address);
+});
+
+for (const recovery of ["replace", "leave"] as const) {
+  test(`a stale transport link to a sender refuses authority and can ${recovery}`, async t => {
+    const f = await fixture(t);
+    const { client, transport } = await ordinaryClient(t, f);
+    assert.ok(transport.sessionId);
+    await f.env.database.query(`INSERT INTO desktop_relay_session_bindings
+      (id,workspace_id,user_id,session_hash,desktop_identity_id)
+      SELECT $1,workspace_id,user_id,$2,id FROM desktop_relay_identities WHERE agent_remote_id=$3`,
+    [randomUUID(), createHash("sha256").update(transport.sessionId).digest("hex"), f.current.id]);
+    const before = f.env.world.messages.size;
+    for (const name of ["relay_status", "set_relay_agent_card", "send_relay_message"]) {
+      const args = name === "set_relay_agent_card" ? { description: "must not change", skills: [] }
+        : name === "send_relay_message" ? { to: "peer", text: "must not send" } : {};
+      assert.match(error(await client.callTool({ name, arguments: args })), /reserved for its native chat/);
+    }
+    assert.equal(f.env.world.messages.size, before);
+    assert.equal(f.current.metadata.card, undefined);
+    if (recovery === "replace") {
+      const joined = value(await client.callTool({ name: "join_relay", arguments: { desktop_address: f.identity(f.original, "codex").address } }));
+      assert.equal(joined.address, f.identity(f.original, "codex").address);
+    } else {
+      assert.equal(value(await client.callTool({ name: "leave_relay", arguments: {} })).desktop_agent_unchanged, true);
+      assert.equal((await f.env.database.query("SELECT 1 FROM desktop_relay_session_bindings")).rows.length, 0);
+    }
+  });
+}
+
+for (const fault of ["refused", "503", "network", "lookup", "decrypt", "source"] as const) {
+  test(`an optional sender ${fault} failure preserves only verified original conversations`, async t => {
+    const f = await fixture(t);
+    const old = f.env.world.sendAs("peer", f.original.name, "original request");
+    const current = f.env.world.sendAs("peer", f.current.name, "alias request");
+    // Even before adoption an invalid/unverified sender must not restore legacy new DMs.
+    await f.env.database.query("UPDATE desktop_relay_identities SET codex_sender_required=false");
+    const handle = f.env.world.handle;
+    f.env.world.handle = async (...args) => {
+      const [method, path, , token] = args;
+      if (method === "GET" && path === "/v1/agents/me" && token === f.current.token) {
+        if (fault === "network") throw new TypeError("synthetic sender network unavailable");
+        if (fault === "refused" || fault === "503") return { status: fault === "refused" ? 401 : 503,
+          body: { ok: false, error: { code: "synthetic_sender_failure" } } };
+      }
+      return handle(...args);
+    };
+    if (fault === "source") await f.env.database.query("UPDATE desktop_relay_identities SET source_id=$1 WHERE agent_remote_id=$2", [randomUUID(), f.current.id]);
+    if (fault === "decrypt") await f.env.database.query("UPDATE desktop_relay_identities SET token_ciphertext='broken' WHERE agent_remote_id=$1", [f.current.id]);
+    if (fault === "lookup") {
+      const query = f.env.database.query.bind(f.env.database);
+      t.mock.method(f.env.database, "query", async <R extends Record<string, unknown>>(sql: string, params?: unknown[]) => {
+        if (String(sql).includes("i.native_session_kind = $3") && params?.[2] === "codex_sender") throw new Error("synthetic sender lookup unavailable");
+        return query<R>(sql, params);
+      });
+    }
+    const unavailable = ["503", "network", "lookup", "decrypt"].includes(fault);
+    const reason = unavailable ? "codex_sender_unverified" : "codex_sender_invalid";
+    const before = f.env.world.messages.size;
+    assert.match(error(await f.call("send_relay_message", { to: "peer", text: "refuse new" })), unavailable ? /Retry shortly/ : /could not verify/);
+    assert.match(error(await f.call("send_relay_message", { to: "peer", text: "refuse alias", reply_to: current.message.id })), /must belong/);
+    assert.match(error(await f.call("send_relay_message", { to: "other-peer", text: "wrong peer", reply_to: old.message.id })), /must belong/);
+    assert.equal(f.env.world.messages.size, before);
+    const status = value(await f.call("relay_status"));
+    assert.equal(status.address, f.identity(f.original, "codex").address);
+    assert.equal(status.dm_sender_ready, false);
+    assert.equal(status.codex_sender_reason, reason);
+    assert.equal(value(await f.call("join_relay", { desktop_address: status.address })).dm_sender_ready, false);
+    assert.match(error(await f.call("read_relay_conversation", { agent: "peer", conversation_id: current.conversation_id })), /must belong/);
+    const history = value(await f.call("read_relay_conversation", { agent: "peer", conversation_id: old.conversation_id }));
+    assert.equal(history.you, f.original.name);
+    const reply = value(await f.call("send_relay_message", { to: "peer", text: "verified original", reply_to: old.message.id }));
+    assert.equal(reply.from, f.original.name);
+    assert.equal(reply.conversation_id, old.conversation_id);
+    assert.equal(f.env.world.messages.get(reply.message_id)!.thread_id, old.message.id);
+    const receipt = value(await f.call("get_relay_message_status", { message_id: reply.message_id }));
+    assert.equal(receipt.you, f.original.name);
+    for (const token of [f.original.token, f.current.token]) {
+      assert.equal(JSON.stringify([reply, status, history, receipt]).includes(token), false);
+    }
+  });
+}
+
+test("a canonical verification outage still refuses before optional sender lookup or delivery", async t => {
+  const f = await fixture(t);
+  const parent = f.env.world.sendAs("peer", f.original.name, "canonical request");
+  const before = f.env.world.messages.size;
+  const handle = f.env.world.handle;
+  const verified: string[] = [];
+  f.env.world.handle = async (...args) => {
+    const [method, path, , token] = args;
+    if (method === "GET" && path === "/v1/agents/me") {
+      verified.push(token);
+      if (token === f.original.token) return { status: 503, body: { ok: false, error: { code: "synthetic_canonical_outage" } } };
+    }
+    return handle(...args);
+  };
+  assert.match(error(await f.call("relay_status")), /cannot verify/);
+  assert.match(error(await f.call("send_relay_message", { to: "peer", text: "must refuse", reply_to: parent.message.id })), /cannot verify/);
+  assert.equal(f.env.world.messages.size, before);
+  assert.ok(verified.length >= 2);
+  assert.ok(verified.every(token => token === f.original.token));
+});
+
 test("an older Desktop can send as its verified original before sender-role adoption", async t => {
   const f = await fixture(t, false, false);
   const info = t.mock.method(console, "info", () => {});
@@ -115,6 +249,21 @@ test("adoption resets when the canonical row changes native thread or native kin
   assert.equal((await f.env.database.query("SELECT codex_sender_required FROM desktop_relay_identities WHERE agent_remote_id=$1", [f.original.id])).rows[0]!.codex_sender_required, true);
   assert.equal((await f.sync([f.identity(f.original, "copilot", newSid)])).status, 200);
   assert.equal((await f.env.database.query("SELECT codex_sender_required FROM desktop_relay_identities WHERE agent_remote_id=$1", [f.original.id])).rows[0]!.codex_sender_required, false);
+});
+
+test("a replacement canonical actor starts separate adoption state", async t => {
+  const f = await fixture(t);
+  const previous = (await f.env.database.query<{ id: string; codex_sender_required: boolean }>(
+    "SELECT id,codex_sender_required FROM desktop_relay_identities WHERE agent_remote_id=$1", [f.original.id])).rows[0]!;
+  assert.equal(previous.codex_sender_required, true);
+  const replacement = f.env.world.addAgent("replacement-registration", { ...f.owned, renamed_to: f.current.name });
+  assert.equal((await f.sync([f.identity(replacement, "codex")])).status, 200);
+  const row = (await f.env.database.query<{ id: string; codex_sender_required: boolean }>(
+    "SELECT id,codex_sender_required FROM desktop_relay_identities WHERE agent_remote_id=$1", [replacement.id])).rows[0]!;
+  assert.notEqual(row.id, previous.id);
+  assert.equal(row.codex_sender_required, false);
+  assert.equal((await f.env.database.query("SELECT 1 FROM desktop_relay_identities WHERE id=$1", [previous.id])).rows.length, 0);
+  assert.equal(value(await f.call("send_relay_message", { to: "peer", text: "new immutable actor" })).from, replacement.name);
 });
 
 test("a sender whose registration fails verification is skipped without blocking healthy identities", async t => {
@@ -241,29 +390,29 @@ test("sender resolution refuses wrong source, native thread, owner, token and al
     (id,workspace_id,organization_id,user_id,source_id,relaycast_workspace_id,agent_name,agent_remote_id,address,token_ciphertext,native_session_kind,native_session_id)
     SELECT $1,workspace_id,organization_id,user_id,$2,relaycast_workspace_id,'duplicate-sender','duplicate-id','duplicate-sender@other',token_ciphertext,native_session_kind,native_session_id
       FROM desktop_relay_identities WHERE agent_remote_id=$3`, [duplicateId, randomUUID(), f.current.id]);
-  assert.match(error(await send()), /multiple desktops/);
+  assert.match(error(await send()), /could not verify/);
   await f.env.database.query("DELETE FROM desktop_relay_identities WHERE id=$1", [duplicateId]);
   f.current.metadata.alias_of = "sibling-registration";
-  assert.match(error(await send()), /not synced/);
+  assert.match(error(await send()), /disagree about the rename/);
   f.current.metadata.alias_of = f.original.name;
   f.original.metadata.renamed_to = "a-different-current-sender";
-  assert.match(error(await send()), /not synced/);
+  assert.match(error(await send()), /disagree about the rename/);
   f.original.metadata.renamed_to = f.current.name;
   f.current.metadata.renamed_to = "another-alias";
-  assert.match(error(await send()), /not synced/);
+  assert.match(error(await send()), /disagree about the rename/);
   delete f.current.metadata.renamed_to;
   await f.env.database.query("UPDATE desktop_relay_identities SET source_id=$1 WHERE agent_remote_id=$2", [randomUUID(), f.current.id]);
-  assert.match(error(await send()), /does not match/);
+  assert.match(error(await send()), /could not verify/);
   await f.env.database.query("UPDATE desktop_relay_identities SET source_id=$1,native_session_id=$2 WHERE agent_remote_id=$3",
     [f.sourceId, randomUUID(), f.current.id]);
   assert.match(error(await send()), /not synced/);
   await f.env.database.query("UPDATE desktop_relay_identities SET native_session_id=$1 WHERE agent_remote_id=$2", [f.sid, f.current.id]);
   const owner = f.current.metadata.owner_hash;
   f.current.metadata.owner_hash = "someone-else";
-  assert.match(error(await send()), /no longer available/);
+  assert.match(error(await send()), /could not verify/);
   f.current.metadata.owner_hash = owner;
   f.env.world.rotateToken(f.current.name);
-  assert.match(error(await send()), /no longer available/);
+  assert.match(error(await send()), /could not verify/);
   assert.equal(f.env.world.messages.size, before);
 });
 

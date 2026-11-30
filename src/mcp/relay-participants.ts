@@ -6,7 +6,7 @@ import { decryptSecret, encryptSecret } from "../crypto.js";
 import type { SqlExecutor } from "../database.js";
 import { RelaycastCallError, type RosterAgent } from "../messaging/relaycast.js";
 import {
-  bindDesktopSession, DesktopIdentityUnavailable, DESKTOP_IDENTITY_MESSAGES, findDesktopIdentityByAddress,
+  bindDesktopSession, CodexSenderLinkError, DesktopIdentityUnavailable, DESKTOP_IDENTITY_MESSAGES, findDesktopIdentityByAddress,
   findDesktopIdentityByName, findDesktopIdentityBySession, linkedDesktopIdentity, unbindDesktopSession, verifyDesktopIdentity,
   type DesktopIdentityRow, type LinkedDesktopIdentity,
 } from "../messaging/desktop-identities.js";
@@ -129,6 +129,13 @@ export const CAPY_REPLY_GUIDANCE = "Replies are addressed to the bound Capy thre
 export const DESKTOP_REPLY_GUIDANCE = "replies will be injected into your session by Agent Relay Desktop";
 const CODEX_SENDER_NOT_SYNCED = "The current Codex DM sender is not synced. Update Agent Relay Desktop, check that it is signed in to this workspace, and retry. You can still reply to messages in your original DM conversations.";
 const CODEX_LEGACY_SENDER_GUIDANCE = "This Desktop has not adopted current Codex sender sync. New DMs use the verified original registration. Update Agent Relay Desktop to send as the renamed chat.";
+const CODEX_SENDER_GUIDANCE = {
+  legacy_original: CODEX_LEGACY_SENDER_GUIDANCE,
+  codex_sender_not_synced: CODEX_SENDER_NOT_SYNCED,
+  codex_sender_invalid: "Control could not verify the synced Codex DM sender for this chat. Check for a duplicate registration and re-sync from the Desktop installation that owns this chat. You can still reply to messages in your original DM conversations.",
+  codex_sender_unverified: "The current Codex DM sender could not be verified right now. Retry shortly. You can still reply to messages in your original DM conversations.",
+  codex_sender_marker_mismatch: "The Codex DM sender and original registration disagree about the rename. Let Agent Relay Desktop finish syncing the rename and retry. You can still reply to messages in your original DM conversations.",
+};
 export const MANAGED_AS_REFUSED = "This managed chat can only act as its verified desktop identity.";
 export const MANAGED_JOIN_REFUSED = "This chat can only use its verified desktop identity.";
 /** A managed join never changes the desktop identity's card, so its description is not applied. */
@@ -566,7 +573,8 @@ function createRelayService(context: McpContext) {
     return linked;
   }
 
-  type CodexSenderReason = "legacy_original" | "codex_sender_not_synced" | "codex_sender_marker_mismatch";
+  type CodexSenderReason = keyof typeof CODEX_SENDER_GUIDANCE;
+  const codexSenderGuidance = (reason?: CodexSenderReason) => CODEX_SENDER_GUIDANCE[reason ?? "codex_sender_not_synced"];
   let directLinked: Promise<{ sender: DesktopActor | null; original: DesktopActor | null; reason?: CodexSenderReason }> | undefined;
   /** Only DM tools follow the separately synced sender; native authority stays on desktop(). */
   function directDesktop() {
@@ -585,7 +593,8 @@ function createRelayService(context: McpContext) {
         }), desktop: true };
       } catch (error) {
         if (error instanceof DesktopIdentityUnavailable) {
-          if (error.message !== DESKTOP_IDENTITY_MESSAGES.notSynced) throw new RelayToolError(error.message);
+          if (error.message !== DESKTOP_IDENTITY_MESSAGES.notSynced) return { sender: null, original,
+            reason: error.failure === "unavailable" ? "codex_sender_unverified" as const : "codex_sender_invalid" as const };
           // Before adoption this preserves the original verified credential,
           // including gate-only installs whose advisory cards are optional.
           // After adoption, missing card/sender state cannot restore that
@@ -593,7 +602,9 @@ function createRelayService(context: McpContext) {
           return { sender: null, original, reason: original.codexSenderRequired
             ? "codex_sender_not_synced" as const : "legacy_original" as const };
         }
-        throw error;
+        // The original's proof succeeded before the optional sender lookup.
+        // An outage cannot authorize new DMs or take away its own history.
+        return { sender: null, original, reason: "codex_sender_unverified" as const };
       }
       // Token-backed immutable IDs, owner/workspace, source and thread already
       // match. Markers can veto that pair, never select a different identity.
@@ -608,6 +619,7 @@ function createRelayService(context: McpContext) {
 
   /** Re-checks a stored identity with Relaycast; failures become tool errors. */
   async function verifiedDesktop(row: DesktopIdentityRow): Promise<DesktopActor> {
+    if (row.nativeSessionKind === "codex_sender") throw new RelayToolError(new CodexSenderLinkError().message);
     try {
       return { ...await verifyDesktopIdentity({ keyring, client, ...(gate ? { gate } : {}), relaycastApiKey: key,
         userId, relaycastWorkspaceId: relayWorkspaceId, row }),
@@ -1267,7 +1279,7 @@ function createRelayService(context: McpContext) {
         already_joined: true, reply_guidance: DESKTOP_REPLY_GUIDANCE,
         ...(original ? { registration_address: original.address, dm_sender_ready: Boolean(sender) || reason === "legacy_original" } : {}),
         ...(reason ? { codex_sender_reason: reason } : {}),
-        ...(!sender ? { guidance: reason === "legacy_original" ? CODEX_LEGACY_SENDER_GUIDANCE : CODEX_SENDER_NOT_SYNCED } : {}),
+        ...(!sender ? { guidance: codexSenderGuidance(reason) } : {}),
         ...(input.description ? { note: MANAGED_JOIN_DESCRIPTION_IGNORED } : {}) };
     }
     if (input.desktop_address) return joinDesktop(input.desktop_address.trim(), input);
@@ -1544,7 +1556,7 @@ function createRelayService(context: McpContext) {
       if (options.direct) {
         const { sender, original, reason } = await directDesktop();
         const identity = sender ?? (options.reply || reason === "legacy_original" ? original : null);
-        if (!identity) throw new RelayToolError(CODEX_SENDER_NOT_SYNCED);
+        if (!identity) throw new RelayToolError(codexSenderGuidance(reason));
         if (reason === "legacy_original") console.info("[selfhost-mcp] relay DM sender", {
           codexSender: "legacy_original", workspace_id: workspaceId, agent_id: identity.agentId,
         });
@@ -1964,8 +1976,7 @@ function createRelayService(context: McpContext) {
         const { sender, original, reason } = await directDesktop();
         const identity = (sender ?? original)!;
         return { joined: true, linked: "desktop" as const, name: identity.name, address: identity.address,
-          unread_count: null, guidance: sender ? DESKTOP_REPLY_GUIDANCE
-            : reason === "legacy_original" ? CODEX_LEGACY_SENDER_GUIDANCE : CODEX_SENDER_NOT_SYNCED,
+          unread_count: null, guidance: sender ? DESKTOP_REPLY_GUIDANCE : codexSenderGuidance(reason),
           ...(reason ? { codex_sender_reason: reason } : {}),
           ...(original ? { registration_address: original.address, dm_sender_ready: Boolean(sender) || reason === "legacy_original" } : {}) };
       }

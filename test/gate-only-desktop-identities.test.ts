@@ -28,6 +28,7 @@ function relaygate() {
   const state = {
     tokens: new Map<string, GateAgent>(),
     mode: "ok" as "ok" | "unavailable" | "throw",
+    unavailableTokens: new Set<string>(),
     /** `METHOD path` of every request relaygate received. */
     seen: [] as string[],
     /** rg_ bearers sent straight to Relaycast (always a bug). */
@@ -50,6 +51,7 @@ function relaygate() {
       state.seen.push(`${method} ${url.pathname}`);
       if (state.mode === "throw") throw new TypeError("fetch failed");
       if (state.mode === "unavailable") return json(503, { error: "relaygate_unavailable" });
+      if (state.unavailableTokens.has(bearer)) return json(503, { error: "relaygate_unavailable" });
       const agent = state.tokens.get(bearer);
       if (!agent) return json(401, { error: "relaygate_unauthorized" });
       if (method === "GET" && url.pathname === "/v1/whoami") return json(200, agent);
@@ -185,12 +187,29 @@ test("gate-only native Codex uses each verified DM sender's rg_ token and refuse
   assert.match(refused.content[0].text, /must belong to your DM/);
   assert.equal(f.env.world.messages.size, before);
 
+  const currentProof = f.state.tokens.get(current.token)!;
+  for (const failure of ["refused", "unavailable"] as const) {
+    if (failure === "refused") f.state.tokens.delete(current.token);
+    else f.state.unavailableTokens.add(current.token);
+    const writes = f.env.world.messages.size;
+    const newDm = await call({ to: "peer", text: "no unverified sender" });
+    assert.equal(newDm.isError, true);
+    assert.match(newDm.content[0].text, failure === "refused" ? /could not verify/ : /Retry shortly/);
+    const aliasReply = await call({ to: "peer", text: "no alias history", reply_to: currentParent.message.id });
+    assert.equal(aliasReply.isError, true);
+    assert.match(aliasReply.content[0].text, /must belong/);
+    assert.equal(f.env.world.messages.size, writes);
+    await answer(oldParent.message.id, original.name);
+    f.state.tokens.set(current.token, currentProof);
+    f.state.unavailableTokens.delete(current.token);
+  }
+
   // A missing advisory card still verifies the registration at relaygate,
   // but cannot authorize a current-sender pair through missing markers.
   f.env.world.failNext("GET", `/v1/agents/${original.name}`, 404);
   const missingCard = await call({ to: "peer", text: "no unverifiable pair" });
   assert.equal(missingCard.isError, true);
-  assert.match(missingCard.content[0].text, /not synced/);
+  assert.match(missingCard.content[0].text, /disagree about the rename/);
   f.env.world.failNext("GET", `/v1/agents/${original.name}`, 404);
   await answer(oldParent.message.id, original.name);
 
