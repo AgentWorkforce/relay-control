@@ -5,7 +5,7 @@ import { decryptSecret, encryptSecret, type EncryptionKeyring } from "../crypto.
 import type { Database, SqlExecutor } from "../database.js";
 import { normalizeDesktopSourceId } from "../desktop-source-id.js";
 import {
-  CLAUDE_ATTESTATION_MAX_PROOF_BYTES, ClaudeAttestationError, isClaudeToolUseId, postgresClaudeHandoffStore,
+  type ClaudeSenderBinding, CLAUDE_ATTESTATION_MAX_PROOF_BYTES, ClaudeAttestationError, isClaudeToolUseId, postgresClaudeHandoffStore,
   verifyClaudeHandoff,
 } from "../mcp/claude-attestation.js";
 import { nativeContextRefusalReason } from "../mcp/native-context-refusal.js";
@@ -67,6 +67,8 @@ export const CLAUDE_ATTESTATION_ASYNC_HANDOFF_CAPABILITY_VERSION = 1;
  */
 export const DESKTOP_IDENTITY_CAPABILITIES = {
   native_session_identity: NATIVE_SESSION_IDENTITY_CAPABILITY_VERSION,
+  provider_native_session_identity: 1,
+  claude_active_alias: 1,
   claude_session_attestation: CLAUDE_SESSION_ATTESTATION_CAPABILITY_VERSION,
   copilot_session_attestation: COPILOT_SESSION_ATTESTATION_CAPABILITY_VERSION,
   cursor_session_attestation: CURSOR_SESSION_ATTESTATION_CAPABILITY_VERSION,
@@ -111,6 +113,7 @@ const syncBody = z.object({
   identities: z.array(identity).max(200),
   // Omitted: the registered key is unchanged. null: removed. A key: replaced.
   attestation_key: attestationKey.nullable().optional(),
+  claude_attestation_version: z.literal(2).optional(),
 }).strict();
 
 /** Exactly one of: a proof, an async declare, or a marker for a call no proof is coming for. */
@@ -282,6 +285,7 @@ async function replace(
   sourceId: string,
   rows: Verified[],
   key: AttestationKey | null | undefined,
+  claudeVersion?: 2,
 ): Promise<void> {
   const { workspace, principal } = access;
   await database.transaction(async (tx: SqlExecutor) => {
@@ -322,7 +326,9 @@ async function replace(
         [
           workspace.id, workspace.organizationId, principal.userId, workspace.relaycastWorkspaceId, sourceId,
           row.name, row.remoteId, row.address, encryptSecret(row.token, keyring.active),
-          row.native_session?.kind ?? null, row.native_session?.id ?? null, randomUUID(),
+          // Keep the negotiated proof mode on the same row as its SID and credential.
+          row.native_session?.kind === "claude" && claudeVersion === 2 ? "claude_bound" : row.native_session?.kind ?? null,
+          row.native_session?.id ?? null, randomUUID(),
         ],
       );
     }
@@ -358,9 +364,10 @@ export async function syncDesktopIdentities(input: {
   identities: Identity[];
   /** Omitted: the registered key stays. null: it is removed. A key: it is replaced. Ignored with no identities (cleared). */
   attestationKey?: AttestationKey | null;
+  claudeVersion?: 2;
   /** Logs each skipped identity ("desktop identity skipped"); never given the token. */
   log?: DesktopIdentityLog;
-}): Promise<{ synced: number; skipped?: Skipped[]; identities: DesktopIdentityLink[] }> {
+}): Promise<{ synced: number; claude_attestation_version?: 2; skipped?: Skipped[]; identities: DesktopIdentityLink[] }> {
   const { access } = input;
   const source = normalizeDesktopSourceId(input.sourceId);
   if (input.identities.length === 0) {
@@ -377,10 +384,11 @@ export async function syncDesktopIdentities(input: {
     throw new SyncError(400, "invalid_request", "Desktop identities must have unique addresses and agent IDs.");
   }
   const { verified, skipped } = await verify(input.client, access, input.identities, input.gate, input.log, source);
-  await replace(input.database, input.keyring, access, source, verified, input.attestationKey);
+  await replace(input.database, input.keyring, access, source, verified, input.attestationKey, input.claudeVersion);
   const links = await desktopIdentityLinks(input.database, access.workspace.id, access.principal.userId, source);
   return {
     synced: verified.length,
+    ...(input.claudeVersion && verified.some(row => row.native_session?.kind === "claude") ? { claude_attestation_version: input.claudeVersion } : {}),
     ...(skipped.length > 0 ? { skipped } : {}),
     identities: reportLinks(verified.map(row => row.remoteId), links),
   };
@@ -506,6 +514,7 @@ export async function handleDesktopIdentityRoutes(
       sourceId: parsed.data.source_id,
       identities: parsed.data.identities,
       attestationKey: parsed.data.attestation_key,
+      claudeVersion: parsed.data.claude_attestation_version,
       log: deps.log ?? defaultLog,
     });
     deps.json(response, 200, result, true);
@@ -857,14 +866,16 @@ export async function linkedDesktopIdentity(input: {
   relaycastWorkspaceId: string;
   nativeSession: { kind: string; id: string };
   sourceId?: string;
+  claudeSender?: ClaudeSenderBinding;
   /** Logs each rejected gate identity; passed to verifyDesktopIdentity. */
   log?: DesktopIdentityLog;
 }): Promise<LinkedDesktopIdentity> {
-  const result = await input.database.query(
-    `SELECT ${IDENTITY_COLUMNS} FROM desktop_relay_identities i
-      WHERE i.workspace_id = $1 AND i.user_id = $2 AND i.native_session_kind = $3 AND i.native_session_id = $4`,
-    [input.workspaceId, input.userId, input.nativeSession.kind, input.nativeSession.id],
+  const nativeRows = () => input.database.query(
+    `SELECT ${IDENTITY_COLUMNS}, i.native_session_kind FROM desktop_relay_identities i
+      WHERE i.workspace_id = $1 AND i.user_id = $2 AND i.native_session_kind = ANY($3::text[]) AND i.native_session_id = $4`,
+    [input.workspaceId, input.userId, input.nativeSession.kind === "claude" ? ["claude", "claude_bound"] : [input.nativeSession.kind], input.nativeSession.id],
   );
+  const result = await nativeRows();
   if (result.rows.length > 1) throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.duplicate);
   const row = result.rows[0] ? identityRow(result.rows[0]) : null;
   if (!row) throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.notSynced);
@@ -872,11 +883,43 @@ export async function linkedDesktopIdentity(input: {
       normalizeDesktopSourceId(row.sourceId) !== normalizeDesktopSourceId(input.sourceId)) {
     throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.sourceMismatch);
   }
-  return verifyDesktopIdentity({ keyring: input.keyring, client: input.client,
+  const binding = input.claudeSender;
+  const refuse = () => new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.unverified);
+  if ((result.rows[0]?.native_session_kind === "claude_bound") !== Boolean(binding)) throw refuse();
+  const actor = await verifyDesktopIdentity({ keyring: input.keyring, client: input.client,
     ...(input.gate ? { gate: input.gate } : {}),
     ...(input.relaycastApiKey !== undefined ? { relaycastApiKey: input.relaycastApiKey } : {}),
     ...(input.log ? { log: input.log } : {}),
     userId: input.userId, workspaceId: input.workspaceId, relaycastWorkspaceId: input.relaycastWorkspaceId, row });
+  if (!binding) {
+    if (input.nativeSession.kind === "claude") {
+      const latest = await nativeRows();
+      if (latest.rows.length !== 1 || latest.rows[0]?.id !== row.id || latest.rows[0]?.native_session_kind !== "claude" ||
+          latest.rows[0]?.token_ciphertext !== row.tokenCiphertext) throw refuse();
+    }
+    return actor;
+  }
+  const digest = createHash("sha256").update(binding.toolUseId).update(Buffer.from([0])).update(actor.token).digest("base64url");
+  if (binding.agentId !== actor.agentId || digest !== binding.credentialDigest || !input.relaycastApiKey) throw refuse();
+  const current = await input.client.getAgent(input.relaycastApiKey, actor.name);
+  if (!current || current.metadata.renamed_to) throw refuse();
+  if (binding.linkAddress === actor.address) {
+    if (current.metadata.alias_of) throw refuse();
+  } else {
+    const original = await findDesktopIdentityByAddress(input.database, input.workspaceId, input.userId, binding.linkAddress);
+    if (!original || original.sourceId !== row.sourceId || original.relaycastWorkspaceId !== row.relaycastWorkspaceId ||
+        current.metadata.alias_of !== original.agentName) throw refuse();
+    const card = await input.client.getAgent(input.relaycastApiKey, original.agentName);
+    if (!card || card.metadata.renamed_to !== actor.name) throw refuse();
+    await verifyDesktopIdentity({ ...input, row: original });
+  }
+  // A snapshot may change while the external identity checks are in flight.
+  const latest = await nativeRows();
+  if (latest.rows.length !== 1 || latest.rows[0]?.id !== row.id || latest.rows[0]?.native_session_kind !== "claude_bound" ||
+      latest.rows[0]?.token_ciphertext !== row.tokenCiphertext) {
+    throw refuse();
+  }
+  return actor;
 }
 
 export { COPILOT_ATTESTATION_CAPABILITY };
