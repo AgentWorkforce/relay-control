@@ -101,7 +101,7 @@ their immutable agent IDs, owner, workspace and exact native thread/source.
 The authenticated alias markers can veto this pair; they never select an
 identity by name. The sender role is not accepted as MCP native call context.
 Orphaned senders and all senders for an ambiguous registration/sender pair are
-omitted from the snapshot with `skipped: [{ agent_id, reason: "unverified" }]`.
+omitted from the snapshot with `skipped: [{ agent_id, reason: "invalid_codex_sender" }]`.
 Each omission logs the failed check without credentials. Other identities and
 their token rotations continue to sync; an omitted role cannot authorize a DM.
 
@@ -117,10 +117,17 @@ the current sender has no receipt.
 The registration row and existing session links stay stable through sender
 rotation. Launch authority, channel membership/posts, cards and inbox reporting
 continue to use that registration. `relay_status` reports the current DM
-address, the separate `registration_address` and `dm_sender_ready`. Until the
-sender sync arrives, status and join remain available with update guidance;
-new DMs are refused, while authorized original-parent replies remain possible.
-Old Desktop snapshots continue to use the existing wire format.
+address, the separate `registration_address` and `dm_sender_ready`. Before a
+canonical registration's source attempts the sender role for that native
+thread, new DMs retain the verified original sender with `legacy_original`
+telemetry and update guidance. After adoption, missing or inconsistent senders
+refuse new DMs; authorized original-parent replies remain possible. Adoption
+survives omitted/rejected senders and token rotation, and resets when the
+registration's native thread or kind changes. Migration `0104` adds this state
+with a false default for existing registrations. The request wire format and
+capability stay unchanged. Older binaries ignore the extra column on rollback;
+kind-exact native lookups ignore sender rows until the next source sync removes
+them. A rollback does not itself remove persisted adoption state.
 
 Gate-only installs keep each `rg_` credential on relaygate. A registration's
 missing advisory card retains its identity verification behavior, but cannot

@@ -104,7 +104,8 @@
     {"name":"0101_delegation_approver_grants.sql","sha256":"79e8633ff0b8e43b103fc419a25cd5c4de17bb33fe168dba085e9fd71b7287d8"},
     {"name":"0102_grok_routine_receipts.sql","sha256":"756dd5cd2533a2b072f83e32dfff5b62ba46251c30ec07ae6996835f031a95ac"},
     {"name":"0102_skip_task_grants.sql","sha256":"f4e495e91411b91a1f839f5b45b2528360cc72a85ae65a2f08cc085abcff2778"},
-    {"name":"0103_workspace_group_directory.sql","sha256":"088e58ad923c66401f3cb4ecf110edc1e35f1d4d5aa4320123cc84678c8d593b"}
+    {"name":"0103_workspace_group_directory.sql","sha256":"088e58ad923c66401f3cb4ecf110edc1e35f1d4d5aa4320123cc84678c8d593b"},
+    {"name":"0104_codex_sender_required.sql","sha256":"7d222a8b194d938719850d7bfb2ab84655dbae6a45b1a1db0560fa49b306a8ef"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -592,6 +593,7 @@
     {"kind":"column","name":"public.desktop_relay_identities.address","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":9,"type":"text"}},
     {"kind":"column","name":"public.desktop_relay_identities.agent_name","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":7,"type":"text"}},
     {"kind":"column","name":"public.desktop_relay_identities.agent_remote_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":8,"type":"text"}},
+    {"kind":"column","name":"public.desktop_relay_identities.codex_sender_required","definition":{"collation":null,"default":"false","generated":"","identity":"","not_null":true,"position":15,"type":"boolean"}},
     {"kind":"column","name":"public.desktop_relay_identities.created_at","definition":{"collation":null,"default":"now()","generated":"","identity":"","not_null":true,"position":13,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.desktop_relay_identities.id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
     {"kind":"column","name":"public.desktop_relay_identities.native_session_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":12,"type":"text"}},
@@ -2757,5 +2759,5 @@
   "optional":{
 
   },
-  "sha256":"7621a46db3fe8e04490e571e7c05fb546cef4431594949453f60caecbb34b94b"
+  "sha256":"a53453e786913cac5c7401e5a3e8d7ed91d542dee6ae16e6d3bc3c877912ed55"
 }

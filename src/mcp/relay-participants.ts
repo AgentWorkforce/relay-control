@@ -128,6 +128,7 @@ export const FACTORY_REPLY_GUIDANCE = "Replies to this Factory agent are deliver
 export const CAPY_REPLY_GUIDANCE = "Replies are addressed to the bound Capy thread. This receipt does not confirm delivery or reading.";
 export const DESKTOP_REPLY_GUIDANCE = "replies will be injected into your session by Agent Relay Desktop";
 const CODEX_SENDER_NOT_SYNCED = "The current Codex DM sender is not synced. Update Agent Relay Desktop, check that it is signed in to this workspace, and retry. You can still reply to messages in your original DM conversations.";
+const CODEX_LEGACY_SENDER_GUIDANCE = "This Desktop has not adopted current Codex sender sync. New DMs use the verified original registration. Update Agent Relay Desktop to send as the renamed chat.";
 export const MANAGED_AS_REFUSED = "This managed chat can only act as its verified desktop identity.";
 export const MANAGED_JOIN_REFUSED = "This chat can only use its verified desktop identity.";
 /** A managed join never changes the desktop identity's card, so its description is not applied. */
@@ -565,7 +566,8 @@ function createRelayService(context: McpContext) {
     return linked;
   }
 
-  let directLinked: Promise<{ sender: DesktopActor | null; original: DesktopActor | null }> | undefined;
+  type CodexSenderReason = "legacy_original" | "codex_sender_not_synced" | "codex_sender_marker_mismatch" | "codex_sender_state_unknown";
+  let directLinked: Promise<{ sender: DesktopActor | null; original: DesktopActor | null; reason?: CodexSenderReason }> | undefined;
   /** Only DM tools follow the separately synced sender; native authority stays on desktop(). */
   function directDesktop() {
     directLinked ??= (async () => {
@@ -587,7 +589,8 @@ function createRelayService(context: McpContext) {
           // A missing gate-only advisory card does not prove that this
           // registration is still the current sender. Keep it available only
           // for authorized original-parent replies until that state is known.
-          return { sender: null, original };
+          return { sender: null, original, reason: !original.markersKnown ? "codex_sender_state_unknown" as const
+            : original.codexSenderRequired ? "codex_sender_not_synced" as const : "legacy_original" as const };
         }
         throw error;
       }
@@ -595,7 +598,7 @@ function createRelayService(context: McpContext) {
       // match. Markers can veto that pair, never select a different identity.
       if (!original.markersKnown || !sender.markersKnown || sender.forwardingTo ||
           sender.aliasOf !== original.name || original.forwardingTo !== sender.name) {
-        return { sender: null, original };
+        return { sender: null, original, reason: "codex_sender_marker_mismatch" as const };
       }
       return { sender, original };
     })();
@@ -1248,20 +1251,22 @@ function createRelayService(context: McpContext) {
       return joinCursorRun(input.cursor_identity_token, input.description);
     }
     if (managed) {
-      const { sender, original } = await directDesktop();
+      const { sender, original, reason } = await directDesktop();
       const identity = (sender ?? original)!;
       // Desktop no longer strips name/description (a hook that rewrites input
       // breaks Claude Code's auto mode): the verified identity's own name is
       // accepted (trimmed, any letter case) and description is ignored, since
       // this join never changes the card. Another name or address is refused.
-      const otherName = Boolean(input.name) && input.name!.trim().toLowerCase() !== identity.name.toLowerCase();
-      if (otherName || (input.desktop_address && input.desktop_address !== identity.address)) {
+      const otherName = Boolean(input.name) && input.name!.trim().toLowerCase() !== identity.name.toLowerCase()
+        && input.name!.trim().toLowerCase() !== original?.name.toLowerCase();
+      if (otherName || (input.desktop_address && input.desktop_address !== identity.address && input.desktop_address !== original?.address)) {
         throw new RelayToolError(MANAGED_JOIN_REFUSED);
       }
       return { joined: true, linked: "desktop" as const, name: identity.name, address: identity.address,
         already_joined: true, reply_guidance: DESKTOP_REPLY_GUIDANCE,
-        ...(original ? { registration_address: original.address, dm_sender_ready: Boolean(sender) } : {}),
-        ...(!sender ? { guidance: CODEX_SENDER_NOT_SYNCED } : {}),
+        ...(original ? { registration_address: original.address, dm_sender_ready: Boolean(sender) || reason === "legacy_original" } : {}),
+        ...(reason ? { codex_sender_reason: reason } : {}),
+        ...(!sender ? { guidance: reason === "legacy_original" ? CODEX_LEGACY_SENDER_GUIDANCE : CODEX_SENDER_NOT_SYNCED } : {}),
         ...(input.description ? { note: MANAGED_JOIN_DESCRIPTION_IGNORED } : {}) };
     }
     if (input.desktop_address) return joinDesktop(input.desktop_address.trim(), input);
@@ -1536,9 +1541,12 @@ function createRelayService(context: McpContext) {
     if (managed) {
       await managedActorOnly(as);
       if (options.direct) {
-        const { sender, original } = await directDesktop();
-        const identity = sender ?? (options.reply ? original : null);
+        const { sender, original, reason } = await directDesktop();
+        const identity = sender ?? (options.reply || reason === "legacy_original" ? original : null);
         if (!identity) throw new RelayToolError(CODEX_SENDER_NOT_SYNCED);
+        if (reason === "legacy_original") console.info("[selfhost-mcp] relay DM sender", {
+          codexSender: "legacy_original", workspace_id: workspaceId, agent_id: identity.agentId,
+        });
         return fn(identity, sender ? original ?? undefined : undefined);
       }
       return fn(await desktop());
@@ -1952,11 +1960,13 @@ function createRelayService(context: McpContext) {
     async status(as?: string) {
       if (managed) {
         await managedActorOnly(as);
-        const { sender, original } = await directDesktop();
+        const { sender, original, reason } = await directDesktop();
         const identity = (sender ?? original)!;
         return { joined: true, linked: "desktop" as const, name: identity.name, address: identity.address,
-          unread_count: null, guidance: sender ? DESKTOP_REPLY_GUIDANCE : CODEX_SENDER_NOT_SYNCED,
-          ...(original ? { registration_address: original.address, dm_sender_ready: Boolean(sender) } : {}) };
+          unread_count: null, guidance: sender ? DESKTOP_REPLY_GUIDANCE
+            : reason === "legacy_original" ? CODEX_LEGACY_SENDER_GUIDANCE : CODEX_SENDER_NOT_SYNCED,
+          ...(reason ? { codex_sender_reason: reason } : {}),
+          ...(original ? { registration_address: original.address, dm_sender_ready: Boolean(sender) || reason === "legacy_original" } : {}) };
       }
       const linkedIdentity = as ? null : await linkedDesktop();
       if (linkedIdentity) {

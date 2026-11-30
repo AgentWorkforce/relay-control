@@ -60,11 +60,91 @@ function error(result: Record<string, any>): string {
   return result.content[0].text;
 }
 
-test("a forwarding Codex registration cannot send a new DM before its current sender is synced", async t => {
+test("an older Desktop can send as its verified original before sender-role adoption", async t => {
   const f = await fixture(t, false, false);
-  const before = f.env.world.messages.size;
-  assert.match(error(await f.call("send_relay_message", { to: "peer", text: "never send as stale registration" })), /not synced/);
-  assert.equal(f.env.world.messages.size, before);
+  const info = t.mock.method(console, "info", () => {});
+  const sent = value(await f.call("send_relay_message", { to: "peer", text: "legacy compatible" }));
+  assert.equal(sent.from, f.original.name);
+  const status = value(await f.call("relay_status"));
+  assert.equal(status.dm_sender_ready, true);
+  assert.equal(status.codex_sender_reason, "legacy_original");
+  const trace = info.mock.calls.find(call => call.arguments[0] === "[selfhost-mcp] relay DM sender");
+  assert.equal((trace?.arguments[1] as Record<string, unknown>)?.codexSender, "legacy_original");
+  assert.equal((await f.env.database.query("SELECT 1 FROM hosted_relay_participants")).rows.length, 0);
+});
+
+test("sender adoption survives omission and token rotation on the canonical registration", async t => {
+  const f = await fixture(t);
+  const stored = () => f.env.database.query<{ id: string; codex_sender_required: boolean }>(
+    "SELECT id, codex_sender_required FROM desktop_relay_identities WHERE agent_remote_id=$1", [f.original.id]);
+  const adopted = (await stored()).rows[0]!;
+  assert.equal(adopted.codex_sender_required, true);
+  f.env.world.rotateToken(f.original.name);
+  assert.equal((await f.sync([f.identity(f.original, "codex")])).status, 200);
+  assert.deepEqual((await stored()).rows[0], adopted);
+  const parent = f.env.world.sendAs("peer", f.original.name, "original parent");
+  const writes = f.env.world.messages.size;
+  assert.match(error(await f.call("send_relay_message", { to: "peer", text: "no downgrade" })), /not synced/);
+  assert.equal(f.env.world.messages.size, writes);
+  assert.equal(value(await f.call("send_relay_message", { to: "peer", text: "authorized", reply_to: parent.message.id })).from, f.original.name);
+});
+
+test("a rejected sender attempt adopts only its admitted canonical native thread", async t => {
+  const f = await fixture(t, false, false);
+  const otherSid = randomUUID();
+  const other = f.env.world.addAgent("other-original", { ...f.owned, renamed_to: "future-alias" });
+  const response = await f.sync([f.identity(f.original, "codex"), f.identity(other, "codex", otherSid),
+    { ...f.identity(f.current, "codex_sender"), token: "at_refused_sender_token" }]);
+  assert.equal(response.status, 200, response.raw);
+  assert.equal(response.body.synced, 2);
+  assert.deepEqual(response.body.skipped, [{ agent_id: f.current.id, reason: "unverified" }]);
+  const rows = await f.env.database.query<{ agent_remote_id: string; codex_sender_required: boolean }>(
+    "SELECT agent_remote_id, codex_sender_required FROM desktop_relay_identities ORDER BY agent_remote_id");
+  assert.equal(rows.rows.find(row => row.agent_remote_id === f.original.id)!.codex_sender_required, true);
+  assert.equal(rows.rows.find(row => row.agent_remote_id === other.id)!.codex_sender_required, false);
+  assert.match(error(await f.call("send_relay_message", { to: "peer", text: "attempt adopted" })), /not synced/);
+  assert.equal(value(await f.call("send_relay_message", { to: "peer", text: "other remains legacy" }, otherSid)).from, other.name);
+});
+
+test("adoption resets when the canonical row changes native thread or native kind", async t => {
+  const f = await fixture(t);
+  const newSid = randomUUID();
+  assert.equal((await f.sync([f.identity(f.original, "codex", newSid)])).status, 200);
+  assert.equal(value(await f.call("send_relay_message", { to: "peer", text: "new thread legacy" }, newSid)).from, f.original.name);
+  assert.equal((await f.sync([f.identity(f.original, "codex", newSid), f.identity(f.current, "codex_sender", newSid)])).status, 200);
+  assert.equal((await f.env.database.query("SELECT codex_sender_required FROM desktop_relay_identities WHERE agent_remote_id=$1", [f.original.id])).rows[0]!.codex_sender_required, true);
+  assert.equal((await f.sync([f.identity(f.original, "copilot", newSid)])).status, 200);
+  assert.equal((await f.env.database.query("SELECT codex_sender_required FROM desktop_relay_identities WHERE agent_remote_id=$1", [f.original.id])).rows[0]!.codex_sender_required, false);
+});
+
+test("a sender whose registration fails verification is skipped without blocking healthy identities", async t => {
+  const f = await fixture(t);
+  const sid = randomUUID();
+  const original = f.env.world.addAgent("refused-original", { ...f.owned });
+  const sender = f.env.world.addAgent("otherwise-valid-sender", { ...f.owned });
+  const response = await f.sync([f.identity(f.original, "codex"), f.identity(f.current, "codex_sender"),
+    { ...f.identity(original, "codex", sid), token: "at_refused_registration" }, f.identity(sender, "codex_sender", sid)]);
+  assert.equal(response.status, 200, response.raw);
+  assert.equal(response.body.synced, 2);
+  assert.deepEqual(response.body.skipped, [
+    { agent_id: original.id, reason: "unverified" }, { agent_id: sender.id, reason: "invalid_codex_sender" },
+  ]);
+  assert.equal((await f.env.database.query("SELECT 1 FROM desktop_relay_identities WHERE agent_remote_id=$1", [sender.id])).rows.length, 0);
+});
+
+test("duplicate sender IDs cannot reject healthy registrations or report a synced ID as skipped", async t => {
+  const f = await fixture(t);
+  const original = f.identity(f.original, "codex");
+  const sender = f.identity(f.current, "codex_sender");
+  const response = await f.sync([original, sender, sender]);
+  assert.equal(response.status, 200, response.raw);
+  assert.deepEqual(response.body.skipped, [{ agent_id: f.current.id, reason: "invalid_codex_sender" }]);
+  assert.equal(response.body.synced, 1);
+  assert.match(error(await f.call("send_relay_message", { to: "peer", text: "no duplicate downgrade" })), /not synced/);
+  const collision = await f.sync([original, { ...original, native_session: sender.native_session }]);
+  assert.equal(collision.status, 200, collision.raw);
+  assert.equal(collision.body.synced, 1);
+  assert.equal(collision.body.skipped, undefined);
 });
 
 for (const provider of [false, true]) {
@@ -93,6 +173,7 @@ for (const provider of [false, true]) {
     assert.equal(status.registration_address, f.identity(f.original, "codex").address);
     assert.equal(status.dm_sender_ready, true);
     assert.equal(value(await f.call("join_relay", { desktop_address: status.address })).address, status.address);
+    assert.equal(value(await f.call("join_relay", { desktop_address: status.registration_address })).address, status.address);
     assert.equal(value(await f.call("check_relay_inbox")).address, status.registration_address);
     const card = value(await f.call("set_relay_agent_card", { description: "canonical registration", skills: [] }));
     assert.equal(card.name, f.original.name);
@@ -250,7 +331,7 @@ for (const scenario of ["orphan", "wrong_thread", "duplicate_senders", "duplicat
     const synced = await f.sync([...healthy, copilotIdentity(), ...registrations, ...senders]);
     assert.equal(synced.status, 200, synced.raw);
     assert.equal(synced.body.synced, healthy.length + 1 + registrations.length);
-    assert.deepEqual(synced.body.skipped, senders.map(item => ({ agent_id: item.agent_id, reason: "unverified" })));
+    assert.deepEqual(synced.body.skipped, senders.map(item => ({ agent_id: item.agent_id, reason: "invalid_codex_sender" })));
     const after = (await f.env.database.query<{ id: string; token_ciphertext: string; native_session_kind: string }>(
       "SELECT id, token_ciphertext, native_session_kind FROM desktop_relay_identities WHERE agent_remote_id=$1", [copilot.id])).rows[0]!;
     assert.equal(after.id, before.id);

@@ -155,7 +155,7 @@ class SyncError extends Error {
 }
 
 type Verified = Identity & { remoteId: string };
-type Skipped = { agent_id: string; reason: "unverified" | "not_owned" };
+type Skipped = { agent_id: string; reason: "unverified" | "not_owned" | "invalid_codex_sender" };
 /** Why one identity was skipped: the public reason plus the failed check (logged only, never returned). */
 type SkipCause = { reason: Skipped["reason"]; check: string; status?: number };
 
@@ -235,10 +235,25 @@ async function verify(
   // Never choose an arbitrary winner from ambiguous registrations or senders.
   const registrations = new Map<string, number>();
   const senders = new Map<string, number>();
+  const senderAddresses = new Map<string, number>();
+  const senderAgents = new Map<string, number>();
+  const addresses = new Set<string>();
+  const agents = new Set<string>();
+  const count = (counts: Map<string, number>, id: string) => counts.set(id, (counts.get(id) ?? 0) + 1);
   for (const item of items) {
     const native = item.native_session;
-    const counts = native?.kind === "codex" ? registrations : native?.kind === "codex_sender" ? senders : null;
-    if (counts && native) counts.set(native.id, (counts.get(native.id) ?? 0) + 1);
+    if (native?.kind === "codex_sender") {
+      count(senders, native.id);
+      count(senderAddresses, item.address);
+      count(senderAgents, item.agent_id);
+    } else {
+      if (addresses.has(item.address) || agents.has(item.agent_id)) {
+        throw new SyncError(400, "invalid_request", "Desktop identities must have unique addresses and agent IDs.");
+      }
+      addresses.add(item.address);
+      agents.add(item.agent_id);
+      if (native?.kind === "codex") count(registrations, native.id);
+    }
   }
   const skip = (item: Identity, cause: SkipCause) => {
     skipped.push({ agent_id: item.agent_id, reason: cause.reason });
@@ -252,9 +267,11 @@ async function verify(
     const native = item.native_session;
     if (native?.kind === "codex_sender") {
       const check = senders.get(native.id) !== 1 ? "codex_sender_ambiguous"
-        : registrations.get(native.id) !== 1 ? "codex_sender_registration" : null;
+        : registrations.get(native.id) !== 1 ? "codex_sender_registration"
+        : addresses.has(item.address) || agents.has(item.agent_id) ||
+          senderAddresses.get(item.address) !== 1 || senderAgents.get(item.agent_id) !== 1 ? "codex_sender_collision" : null;
       if (check) {
-        skip(item, { reason: "unverified", check });
+        skip(item, { reason: "invalid_codex_sender", check });
         continue;
       }
     }
@@ -293,6 +310,16 @@ async function verify(
     }
     verified.push({ ...item, remoteId: auth.id });
   }
+  // The registration can fail credential verification even for a structurally
+  // valid pair. Never store a sender with no admitted canonical registration.
+  const admitted = new Set(verified.flatMap(item => item.native_session?.kind === "codex" ? [item.native_session.id] : []));
+  for (let index = verified.length - 1; index >= 0; index--) {
+    const item = verified[index]!;
+    if (item.native_session?.kind === "codex_sender" && !admitted.has(item.native_session.id)) {
+      skip(item, { reason: "invalid_codex_sender", check: "codex_sender_registration_unverified" });
+      verified.splice(index, 1);
+    }
+  }
   return { verified, skipped };
 }
 
@@ -303,6 +330,7 @@ async function replace(
   sourceId: string,
   rows: Verified[],
   key: AttestationKey | null | undefined,
+  codexSenderThreads: string[] = [],
 ): Promise<void> {
   const { workspace, principal } = access;
   await database.transaction(async (tx: SqlExecutor) => {
@@ -337,6 +365,12 @@ async function replace(
                agent_name = EXCLUDED.agent_name,
                address = EXCLUDED.address,
                token_ciphertext = EXCLUDED.token_ciphertext,
+               codex_sender_required = CASE
+                 WHEN EXCLUDED.native_session_kind = 'codex'
+                   AND desktop_relay_identities.native_session_kind = 'codex'
+                   AND desktop_relay_identities.native_session_id IS NOT DISTINCT FROM EXCLUDED.native_session_id
+                   AND desktop_relay_identities.relaycast_workspace_id = EXCLUDED.relaycast_workspace_id
+                 THEN desktop_relay_identities.codex_sender_required ELSE false END,
                native_session_kind = EXCLUDED.native_session_kind,
                native_session_id = EXCLUDED.native_session_id,
                updated_at = now()`,
@@ -346,6 +380,15 @@ async function replace(
           row.native_session?.kind ?? null, row.native_session?.id ?? null, randomUUID(),
         ],
       );
+    }
+    if (codexSenderThreads.length) {
+      // Even a rejected sender role demonstrates this exact source/thread has
+      // adopted the protocol. Missing or malformed later snapshots cannot
+      // silently restore legacy-original sends for its admitted registration.
+      await tx.query(`UPDATE desktop_relay_identities SET codex_sender_required = true
+        WHERE workspace_id = $1 AND user_id = $2 AND source_id = $3 AND relaycast_workspace_id = $4
+          AND native_session_kind = 'codex' AND native_session_id = ANY($5::text[])`,
+      [workspace.id, principal.userId, sourceId, workspace.relaycastWorkspaceId, codexSenderThreads]);
     }
     // The attestation key is the installation's, not the sync's: only an
     // explicit key (rotation), an explicit null (removal) or an empty identity
@@ -392,17 +435,16 @@ export async function syncDesktopIdentities(input: {
   if (!access.workspace.relaycastWorkspaceId || !access.workspace.relaycastApiKey) {
     throw new SyncError(409, "relay_not_connected", "This workspace is not connected to Agent Relay.");
   }
-  const addresses = new Set(input.identities.map(item => item.address));
-  const ids = new Set(input.identities.map(item => item.agent_id));
-  if (addresses.size !== input.identities.length || ids.size !== input.identities.length) {
-    throw new SyncError(400, "invalid_request", "Desktop identities must have unique addresses and agent IDs.");
-  }
   const { verified, skipped } = await verify(input.client, access, input.identities, input.gate, input.log, source);
-  await replace(input.database, input.keyring, access, source, verified, input.attestationKey);
+  const senderThreads = [...new Set(input.identities.flatMap(item =>
+    item.native_session?.kind === "codex_sender" ? [item.native_session.id] : []))];
+  await replace(input.database, input.keyring, access, source, verified, input.attestationKey, senderThreads);
+  const syncedIds = new Set(verified.map(item => item.remoteId));
+  const skippedById = new Map(skipped.filter(item => !syncedIds.has(item.agent_id)).map(item => [item.agent_id, item]));
   const links = await desktopIdentityLinks(input.database, access.workspace.id, access.principal.userId, source);
   return {
     synced: verified.length,
-    ...(skipped.length > 0 ? { skipped } : {}),
+    ...(skippedById.size > 0 ? { skipped: [...skippedById.values()] } : {}),
     identities: reportLinks(verified.map(row => row.remoteId), links),
   };
 }
@@ -666,13 +708,14 @@ export type LinkedDesktopIdentity = {
   id: string; name: string; address: string; agentId: string; token: string; sourceId: string;
   /** Authenticated markers can veto an already verified pair, never select an identity. */
   forwardingTo: string | null; aliasOf: string | null; markersKnown: boolean;
+  codexSenderRequired: boolean;
 };
 
 function verifiedLink(row: DesktopIdentityRow, token: string, metadata?: Record<string, unknown>): LinkedDesktopIdentity {
   const marker = (value: unknown) => typeof value === "string" ? value.trim() || null : null;
   return { id: row.id, name: row.agentName, address: row.address, agentId: row.agentRemoteId, token,
     sourceId: row.sourceId, forwardingTo: marker(metadata?.renamed_to), aliasOf: marker(metadata?.alias_of),
-    markersKnown: metadata !== undefined };
+    markersKnown: metadata !== undefined, codexSenderRequired: row.codexSenderRequired === true };
 }
 
 /** One owner's stored desktop identity row; the token stays encrypted until verified. */
@@ -684,9 +727,10 @@ export type DesktopIdentityRow = {
   agentRemoteId: string;
   address: string;
   tokenCiphertext: string;
+  codexSenderRequired?: boolean;
 };
 
-const IDENTITY_COLUMNS = `i.id, i.source_id, i.relaycast_workspace_id, i.agent_name, i.agent_remote_id, i.address, i.token_ciphertext`;
+const IDENTITY_COLUMNS = `i.id, i.source_id, i.relaycast_workspace_id, i.agent_name, i.agent_remote_id, i.address, i.token_ciphertext, i.codex_sender_required`;
 
 function identityRow(row: Record<string, unknown>): DesktopIdentityRow {
   return {
@@ -697,6 +741,7 @@ function identityRow(row: Record<string, unknown>): DesktopIdentityRow {
     agentRemoteId: String(row.agent_remote_id),
     address: String(row.address),
     tokenCiphertext: String(row.token_ciphertext),
+    codexSenderRequired: row.codex_sender_required === true,
   };
 }
 
