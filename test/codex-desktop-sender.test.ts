@@ -77,7 +77,7 @@ test("the sender role cannot become an ordinary transport identity or a locked d
   const handle = f.env.world.handle;
   let senderProofs = 0;
   f.env.world.handle = async (...args) => {
-    if (args[0] === "GET" && args[1] === "/v1/agents/me" && args[3] === f.current.token) senderProofs++;
+    if (args[0] === "GET" && args[1] === "/v1/agent" && args[3] === f.current.token) senderProofs++;
     return handle(...args);
   };
   const { client } = await ordinaryClient(t, f);
@@ -130,7 +130,7 @@ for (const fault of ["refused", "503", "network", "lookup", "decrypt", "source"]
     const handle = f.env.world.handle;
     f.env.world.handle = async (...args) => {
       const [method, path, , token] = args;
-      if (method === "GET" && path === "/v1/agents/me" && token === f.current.token) {
+      if (method === "GET" && path === "/v1/agent" && token === f.current.token) {
         if (fault === "network") throw new TypeError("synthetic sender network unavailable");
         if (fault === "refused" || fault === "503") return { status: fault === "refused" ? 401 : 503,
           body: { ok: false, error: { code: "synthetic_sender_failure" } } };
@@ -181,7 +181,7 @@ test("a canonical verification outage still refuses before optional sender looku
   const verified: string[] = [];
   f.env.world.handle = async (...args) => {
     const [method, path, , token] = args;
-    if (method === "GET" && path === "/v1/agents/me") {
+    if (method === "GET" && path === "/v1/agent") {
       verified.push(token);
       if (token === f.original.token) return { status: 503, body: { ok: false, error: { code: "synthetic_canonical_outage" } } };
     }
