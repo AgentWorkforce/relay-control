@@ -694,6 +694,13 @@ export class CodexSenderLinkError extends DesktopIdentityUnavailable {
   }
 }
 
+/** Positive storage evidence contradicts the canonical proof held by this call. */
+export class CanonicalDesktopIdentityChanged extends DesktopIdentityUnavailable {
+  constructor() {
+    super("This desktop identity changed. Retry after Agent Relay Desktop re-syncs it.");
+  }
+}
+
 export const DESKTOP_IDENTITY_MESSAGES = {
   unverified: "Agent Relay cannot verify this chat's desktop identity. This call does not say which registered chat made it. "
     + "Relay tools act as a chat only after Agent Relay Desktop has registered that chat on this computer and the chat calls "
@@ -861,18 +868,17 @@ export async function codexMissingSenderReason(input: {
       AND i.native_session_kind='codex' AND i.native_session_id=$4`,
   [input.workspaceId, input.userId, input.original.id, input.nativeSessionId]);
   const stored = result.rows[0];
-  if (!stored) throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone);
-  if (stored.competing_canonical === true) throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.duplicate);
+  if (!stored || stored.competing_canonical === true) throw new CanonicalDesktopIdentityChanged();
   const row = identityRow(stored);
   if (row.relaycastWorkspaceId !== input.relaycastWorkspaceId ||
       normalizeDesktopSourceId(row.sourceId) !== normalizeDesktopSourceId(input.original.sourceId) ||
       row.agentRemoteId !== input.original.agentId || row.agentName !== input.original.name || row.address !== input.original.address) {
-    throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone);
+    throw new CanonicalDesktopIdentityChanged();
   }
   let token: string;
   try { token = decryptSecret(row.tokenCiphertext, input.keyring); }
   catch { throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone, "unavailable"); }
-  if (!secureEqual(token, input.original.token)) throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone);
+  if (!secureEqual(token, input.original.token)) throw new CanonicalDesktopIdentityChanged();
   if (stored.has_sender === true) return "codex_sender_unverified";
   return row.codexSenderRequired ? "codex_sender_not_synced" : "legacy_original";
 }

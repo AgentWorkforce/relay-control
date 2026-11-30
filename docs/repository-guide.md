@@ -74,7 +74,8 @@ Included:
   verification refuse new DMs, including before adoption. After the original
   registration verifies, its own history, receipts and replies under an exact
   parent in its DM with that peer remain available during those failures.
-  Canonical verification failures still refuse the operation. Native status
+  Canonical verification failures or a positively contradicted canonical
+  binding require fresh proof for the whole operation. Native status
   and join explain the unavailable sender and report `dm_sender_ready: false`.
   Relaycast deduplicates within the acting identity: after a sender transition,
   inspect receipts and both histories before retrying an unconfirmed new DM.

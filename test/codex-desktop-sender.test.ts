@@ -266,48 +266,98 @@ test("a replacement canonical actor starts separate adoption state", async t => 
   assert.equal(value(await f.call("send_relay_message", { to: "peer", text: "new immutable actor" })).from, replacement.name);
 });
 
-for (const transition of ["adopt", "replace", "foreign_pair", "foreign_canonical"] as const) {
-  test(`a concurrent ${transition} between original proof and missing sender cannot authorize a legacy new DM`, async t => {
-    const f = await fixture(t, false, false);
-    const query = f.env.database.query.bind(f.env.database);
-    let transitioned = false;
-    t.mock.method(f.env.database, "query", async <R extends Record<string, unknown>>(sql: string, params?: unknown[]) => {
-      const result = await query<R>(sql, params);
-      if (!transitioned && sql.includes("i.native_session_kind = $3") && params?.[2] === "codex_sender") {
-        transitioned = true;
-        assert.equal(result.rows.length, 0);
-        if (transition === "adopt") {
-          const synced = await f.sync([f.identity(f.original, "codex"),
-            { ...f.identity(f.current, "codex_sender"), token: "at_rejected_concurrent_sender" }]);
-          assert.equal(synced.status, 200, synced.raw);
-          assert.equal(synced.body.skipped[0].reason, "unverified");
+type ConcurrentTransition = "adopt" | "sender" | "replace" | "rotate" | "foreign_pair" | "foreign_canonical" | "recheck_outage";
+async function concurrentFixture(t: TestContext, transition: ConcurrentTransition) {
+  const f = await fixture(t, false, false);
+  const parent = f.env.world.sendAs("peer", f.original.name, "original proof must remain scoped");
+  const query = f.env.database.query.bind(f.env.database);
+  let transitioned = false;
+  t.mock.method(f.env.database, "query", async <R extends Record<string, unknown>>(sql: string, params?: unknown[]) => {
+    if (transition === "recheck_outage" && sql.includes("AS has_sender")) throw new Error("synthetic recheck unavailable");
+    const result = await query<R>(sql, params);
+    if (!transitioned && sql.includes("i.native_session_kind = $3") && params?.[2] === "codex_sender") {
+      transitioned = true;
+      assert.equal(result.rows.length, 0);
+      if (transition === "adopt" || transition === "sender") {
+        const synced = await f.sync([f.identity(f.original, "codex"), { ...f.identity(f.current, "codex_sender"),
+          ...(transition === "adopt" ? { token: "at_rejected_concurrent_sender" } : {}) }]);
+        assert.equal(synced.status, 200, synced.raw);
+        if (transition === "adopt") assert.equal(synced.body.skipped[0].reason, "unverified");
+      } else if (transition === "rotate") {
+        f.env.world.rotateToken(f.original.name);
+        assert.equal((await f.sync([f.identity(f.original, "codex")])).status, 200);
+      } else if (transition !== "recheck_outage") {
+        const replacement = f.env.world.addAgent("concurrent-registration", { ...f.owned, renamed_to: f.current.name });
+        if (transition === "replace") {
+          assert.equal((await f.sync([f.identity(replacement, "codex")])).status, 200);
         } else {
-          const replacement = f.env.world.addAgent("concurrent-registration", { ...f.owned, renamed_to: f.current.name });
-          if (transition === "replace") {
-            assert.equal((await f.sync([f.identity(replacement, "codex")])).status, 200);
-          } else {
-            const identities = [f.identity(replacement, "codex")];
-            if (transition === "foreign_pair") {
-              const alias = f.env.world.addAgent("foreign-source-sender", { ...f.owned, alias_of: replacement.name });
-              replacement.metadata.renamed_to = alias.name;
-              identities.push(f.identity(alias, "codex_sender"));
-            }
-            const synced = await request(f.env.origin, identitiesPath(f.env.workspaceId), {
-              method: "PUT", token: f.parent.accessToken, body: { source_id: randomUUID(),
-                identities },
-            });
-            assert.equal(synced.status, 200, synced.raw);
+          const identities = [f.identity(replacement, "codex")];
+          if (transition === "foreign_pair") {
+            const alias = f.env.world.addAgent("foreign-source-sender", { ...f.owned, alias_of: replacement.name });
+            replacement.metadata.renamed_to = alias.name;
+            identities.push(f.identity(alias, "codex_sender"));
           }
+          const synced = await request(f.env.origin, identitiesPath(f.env.workspaceId), {
+            method: "PUT", token: f.parent.accessToken, body: { source_id: randomUUID(), identities },
+          });
+          assert.equal(synced.status, 200, synced.raw);
         }
       }
-      return result;
-    });
+    }
+    return result;
+  });
+  return { ...f, parent, didTransition: () => transitioned };
+}
+
+for (const transition of ["adopt", "sender", "replace", "rotate", "foreign_pair", "foreign_canonical", "recheck_outage"] as const) {
+  test(`a concurrent ${transition} between original proof and missing sender cannot authorize a legacy new DM`, async t => {
+    const f = await concurrentFixture(t, transition);
     const writes = f.env.world.messages.size;
     const sent = await f.call("send_relay_message", { to: "peer", text: "must not use stale legacy proof" });
-    assert.equal(transitioned, true);
-    assert.match(error(sent), /not synced|could not verify|Retry shortly/);
+    assert.equal(f.didTransition(), true);
+    assert.match(error(sent), transition === "adopt" ? /not synced/
+      : transition === "sender" || transition === "recheck_outage" ? /Retry shortly/ : /desktop identity changed/);
     assert.equal(f.env.world.messages.size, writes);
   });
+}
+
+for (const transition of ["replace", "rotate", "foreign_canonical"] as const) {
+  for (const operation of ["reply", "history"] as const) {
+    test(`a concurrent canonical ${transition} requires fresh proof for ${operation}`, async t => {
+      const f = await concurrentFixture(t, transition);
+      const writes = f.env.world.messages.size;
+      const result = operation === "reply"
+        ? await f.call("send_relay_message", { to: "peer", text: "must not reuse contradicted proof", reply_to: f.parent.message.id })
+        : await f.call("read_relay_conversation", { agent: "peer", conversation_id: f.parent.conversation_id });
+      assert.equal(f.didTransition(), true);
+      assert.match(error(result), /desktop identity changed/);
+      assert.equal(f.env.world.messages.size, writes);
+    });
+  }
+}
+
+for (const transition of ["sender", "recheck_outage"] as const) {
+  for (const operation of ["reply", "history", "status"] as const) {
+    test(`a concurrent optional ${transition} preserves verified original ${operation}`, async t => {
+      const f = await concurrentFixture(t, transition);
+      if (operation === "reply") {
+        const sent = value(await f.call("send_relay_message", { to: "peer", text: "original still verified", reply_to: f.parent.message.id }));
+        assert.equal(sent.from, f.original.name);
+        assert.equal(sent.conversation_id, f.parent.conversation_id);
+        assert.equal(f.env.world.messages.get(sent.message_id)!.thread_id, f.parent.message.id);
+      } else if (operation === "history") {
+        const history = value(await f.call("read_relay_conversation", { agent: "peer", conversation_id: f.parent.conversation_id }));
+        assert.equal(history.you, f.original.name);
+        assert.equal(history.messages[0].message_id, f.parent.message.id);
+      } else {
+        const status = value(await f.call("relay_status"));
+        assert.equal(status.address, f.identity(f.original, "codex").address);
+        assert.equal(status.dm_sender_ready, false);
+        assert.equal(status.codex_sender_reason, "codex_sender_unverified");
+      }
+      assert.equal(f.didTransition(), true);
+    });
+  }
 }
 
 test("a sender whose registration fails verification is skipped without blocking healthy identities", async t => {

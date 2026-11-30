@@ -6,7 +6,7 @@ import { decryptSecret, encryptSecret } from "../crypto.js";
 import type { SqlExecutor } from "../database.js";
 import { RelaycastCallError, type RosterAgent } from "../messaging/relaycast.js";
 import {
-  bindDesktopSession, codexMissingSenderReason, DesktopIdentityUnavailable, DESKTOP_IDENTITY_MESSAGES, findDesktopIdentityByAddress,
+  bindDesktopSession, CanonicalDesktopIdentityChanged, codexMissingSenderReason, DesktopIdentityUnavailable, DESKTOP_IDENTITY_MESSAGES, findDesktopIdentityByAddress,
   findDesktopIdentityByName, findDesktopIdentityBySession, linkedDesktopIdentity, unbindDesktopSession, verifyDesktopIdentity,
   type DesktopIdentityRow, type LinkedDesktopIdentity,
 } from "../messaging/desktop-identities.js";
@@ -604,6 +604,7 @@ function createRelayService(context: McpContext) {
             return { sender: null, original, reason: await codexMissingSenderReason({ database, keyring,
               workspaceId, userId, relaycastWorkspaceId: relayWorkspaceId, nativeSessionId: native.id, original }) };
           } catch (recheckError) {
+            if (recheckError instanceof CanonicalDesktopIdentityChanged) throw new RelayToolError(recheckError.message);
             return { sender: null, original, reason: recheckError instanceof DesktopIdentityUnavailable && recheckError.failure === "invalid"
               ? "codex_sender_invalid" as const : "codex_sender_unverified" as const };
           }
