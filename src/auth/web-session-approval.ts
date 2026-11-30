@@ -2,6 +2,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import type { Database, SqlExecutor } from "../database.js";
 import { normalizeUserCode } from "../crypto.js";
 import { recordAudit } from "../admin/audit.js";
+import { lockOrganization, lockUser } from "../tenancy.js";
 import { PERSON_APPROVALS_PER_WINDOW, WEB_SESSION_APPROVALS_PER_WINDOW } from "./web-session-limits.js";
 
 /**
@@ -153,6 +154,12 @@ export async function approveDeviceForWebSession(database: Database, input: {
   const outcome = await database.transaction(async (tx) => {
     // The OAuth grant must still be live (user and organization locks), then
     // session, then person: serializes starts, approvals and both caps.
+    // Tenancy locks first (user, then organization), as organization
+    // departure and the OAuth fence take them, so a departure that deleted
+    // the membership row and waits on this grant cannot deadlock with us.
+    // The fence takes them too; advisory locks are reentrant in a session.
+    await lockUser(tx, input.userId);
+    await lockOrganization(tx, input.organizationId);
     if (input.fence) await input.fence(tx);
     if (!await lockLiveOauthGrant(tx, input.oauthGrantId)) return "connector_revoked" as const;
     await lockWebSession(tx, webSessionId);
