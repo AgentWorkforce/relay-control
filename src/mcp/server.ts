@@ -23,6 +23,7 @@ import { registerGrokEventTools, registerGrokRoutineTools } from "./grok-routine
 import { registerSlashyInboxTools, SLASHY_SERVER_INSTRUCTIONS } from "./slashy.js";
 import { registerAgentRulesTools } from "./agent-rules-tools.js";
 import { registerSessionAccessTools } from "./session-access.js";
+import { registerDeviceApprovalTool } from "./device-approval.js";
 import { MCP_HISTORY_SCOPE } from "./oauth/protocol.js";
 
 export const SELFHOST_MCP_INSTRUCTIONS =
@@ -87,7 +88,8 @@ export function buildMcpServer(context: McpContext): McpServer {
   const sessionAccess = context.sessionAccess;
   registerToolPlan(planToolGroups({ amp: Boolean(amp), factory: Boolean(factory), replicas: Boolean(replicas), webhookInbox: Boolean(webhookInbox), launch,capyPermits, grokRoutines: Boolean(context.grokRoutines), grokEvents: Boolean(context.grokRoutines?.cloudCopy), agentRules: Boolean(context.agentRules),
     sessionAccess: Boolean(sessionAccess), staffReadGrant: context.authMode === "staff_read_grant", agentIdentity: context.authMode === "agent_identity",
-    slashy: Boolean(context.oauth && context.slashy) }), {
+    slashy: Boolean(context.oauth && context.slashy),
+    deviceApproval: Boolean(context.oauth && context.webSessionId) }), {
     shared_session_reads: () => registerSharedSessionReads(server, context),
     team_activity: () => registerTeamActivity(server, context),
     relayfacts: () => registerRelayfactsTools(server, context),
@@ -98,6 +100,7 @@ export function buildMcpServer(context: McpContext): McpServer {
     grok_events: () => registerGrokEventTools(server, context),
     agent_rules: () => registerAgentRulesTools(server, context),
     slashy_inbox: () => registerSlashyInboxTools(server, context),
+    device_approval: () => registerDeviceApprovalTool(server, context),
     ...(launch ? { hosted_launch: () => registerRelaySpawnTools(server, context) } : {}),
     ...(amp ? { amp: () => registerAmpTools(server, context, amp) } : {}),
     ...(factory ? { factory: () => registerFactoryTools(server, context, factory) } : {}),

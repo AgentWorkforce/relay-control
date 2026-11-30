@@ -27,6 +27,7 @@ import type { SqlExecutor } from "./database.js";
 import { adminErrorResponse, type AdminModule } from "./admin/routes.js";
 import { ApiTokenStore, ENROLLMENT_KEY_PREFIX, type AgentIdentityRosterCheck } from "./admin/api-tokens.js";
 import { recordAudit } from "./admin/audit.js";
+import { CLAUDE_WEB_SESSION_ID, UUID_PATTERN } from "./auth/web-session-approval.js";
 import { ReadCursorExpiredError, UpstreamError } from "./relayhistory.js";
 import { handleChiefRelay } from "./chief-relay.js";
 import { handleRelayNode, RELAY_NODE_RATE_LIMIT } from "./relay-node/broker.js";
@@ -2094,9 +2095,28 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       if (clientName && isDeviceReservedClientName(clientName.trim())) {
         throw new HttpError(400, "invalid_request", "client_name is reserved");
       }
+      // A device in a Claude Code on the web container names its session
+      // (CLAUDE_CODE_REMOTE_SESSION_ID), and optionally the workspace it
+      // wants, so approve_relay_device from that same session can approve it.
+      // Neither grants anything by itself. A malformed value is refused rather
+      // than dropped, so the client knows its binding did not take.
+      const rawWebSession = body.web_session_id;
+      const webSessionId = typeof rawWebSession === "string" ? rawWebSession.trim() : null;
+      if (rawWebSession !== undefined && rawWebSession !== null && (!webSessionId || !CLAUDE_WEB_SESSION_ID.test(webSessionId))) {
+        throw new HttpError(400, "invalid_request", "web_session_id must be a Claude Code on the web session id (cse_...)");
+      }
+      const rawWorkspace = body.workspace_id;
+      const requestedWorkspaceId = typeof rawWorkspace === "string" ? rawWorkspace.trim() : null;
+      if (rawWorkspace !== undefined && rawWorkspace !== null && (!requestedWorkspaceId || !UUID_PATTERN.test(requestedWorkspaceId))) {
+        throw new HttpError(400, "invalid_request", "workspace_id must be a workspace id");
+      }
       const started = await store.startDeviceAuthorization(
         clientName,
         sanitizeDesktopHostName(body.desktop_host_name),
+        {
+          ...(webSessionId ? { webSessionId, clientIp: clientIp(request) } : {}),
+          ...(requestedWorkspaceId ? { requestedWorkspaceId } : {}),
+        },
       );
       // Under /cloud/api so it reaches this service on a shared dashboard
       // origin too (the ingress sends only /cloud/api and /login here). A GET
@@ -2167,6 +2187,9 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
           user_code: found.userCode,
           client_name: found.clientName,
           desktop_host_name: found.desktopHostName,
+          // One of several requests started for the same Claude Code on the web
+          // session at once: the dashboard warns before the person approves.
+          contested: found.contested,
           status: found.status,
           expires_at: found.expiresAt,
           current_workspace_id: auth.kind === "user" ? auth.principal.workspaceId : null,

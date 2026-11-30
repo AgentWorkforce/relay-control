@@ -1389,6 +1389,23 @@ paths:
                     Agent Relay Desktop's machine name, shown on the approval
                     page. Display data only. Desktop's PKCE fields
                     (`desktop_code_challenge*`) are accepted and ignored.
+                web_session_id:
+                  type: string
+                  pattern: "^cse_[A-Za-z0-9]{8,64}$"
+                  description: |
+                    The Claude Code on the web session this device runs in
+                    (CLAUDE_CODE_REMOTE_SESSION_ID). Only approve_relay_device
+                    reads it: it approves the request from that same session's
+                    OAuth MCP connection. Grants nothing by itself; a second
+                    pending request for the same session marks them all
+                    contested (approval page only). A malformed value is a 400.
+                workspace_id:
+                  type: string
+                  format: uuid
+                  description: |
+                    The workspace the device asks to join. approve_relay_device
+                    refuses when it differs from the OAuth connection's
+                    workspace; the approval page keeps its own picker.
           application/x-www-form-urlencoded:
             schema:
               type: object
@@ -12563,7 +12580,7 @@ components:
           description: "`<site>/cloud`, as hosted Cloud returns; Desktop requires it. <site> is SELFHOST_ROUTED_SITE_URL when set and the request carries one x-original-host header naming its host, else SELFHOST_DASHBOARD_URL's origin when the request arrived on the dashboard host, otherwise SELFHOST_PUBLIC_URL."
     DeviceLookup:
       type: object
-      required: [user_code, client_name, desktop_host_name, status, expires_at, current_workspace_id, workspaces]
+      required: [user_code, client_name, desktop_host_name, contested, status, expires_at, current_workspace_id, workspaces]
       properties:
         user_code:
           type: string
@@ -12571,6 +12588,13 @@ components:
           type: [string, "null"]
         desktop_host_name:
           type: [string, "null"]
+        contested:
+          type: boolean
+          description: |
+            True when a second request was started for the same Claude Code on
+            the web session while this one was pending, so one of them may be
+            someone else's. The approval page warns the person to approve only
+            the code their own setup printed.
         status:
           enum: [pending, approved, denied, expired, consumed]
         expires_at:
