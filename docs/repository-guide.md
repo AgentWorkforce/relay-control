@@ -119,10 +119,12 @@ new DMs are refused, while authorized original-parent replies remain possible.
 Old Desktop snapshots continue to use the existing wire format.
 
 Gate-only installs keep each `rg_` credential on relaygate. A registration's
-missing advisory card retains its previous verification behavior, but an alias
-pair with missing markers cannot authorize a current sender. A verified
-original-parent reply remains available. This change neither provisions nor
-deploys a Desktop or Control update.
+missing advisory card retains its identity verification behavior, but cannot
+establish the current Codex sender, even when its sender row is also absent.
+Fresh Codex DMs are refused until that state is known; a verified
+original-parent reply remains available. Other providers keep their existing
+registration path. This change neither provisions nor deploys a Desktop or
+Control update.
 
 ### Relay Chief integration
 

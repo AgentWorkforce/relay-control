@@ -158,6 +158,20 @@ test("gate-only native Codex uses each verified DM sender's rg_ token and refuse
   assert.match(missingCard.content[0].text, /not synced/);
   f.env.world.failNext("GET", `/v1/agents/${original.name}`, 404);
   await answer(oldParent.message.id, original.name);
+
+  const originalOnly = await request(f.env.origin, identitiesPath(f.env.workspaceId), {
+    method: "PUT", token: f.parent.accessToken, body: { source_id: f.sourceId,
+      identities: [{ ...original, native_session: { kind: "codex", id: sid } }] },
+  });
+  assert.equal(originalOnly.status, 200, originalOnly.raw);
+  const writesBeforeMissingBoth = f.env.world.messages.size;
+  f.env.world.failNext("GET", `/v1/agents/${original.name}`, 404);
+  const missingBoth = await call({ to: "peer", text: "no sender or authoritative forwarding state" });
+  assert.equal(missingBoth.isError, true, JSON.stringify(missingBoth));
+  assert.match(missingBoth.content[0].text, /not synced/);
+  assert.equal(f.env.world.messages.size, writesBeforeMissingBoth, "missing card plus sender row must not write");
+  f.env.world.failNext("GET", `/v1/agents/${original.name}`, 404);
+  await answer(oldParent.message.id, original.name);
   assert.deepEqual(f.state.leaked, [], "neither rg_ sender credential reached Relaycast");
   assert(f.state.seen.includes(`POST /v1/messages/${currentParent.message.id}/replies`));
   assert(f.state.seen.includes(`POST /v1/messages/${oldParent.message.id}/replies`));

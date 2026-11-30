@@ -584,9 +584,9 @@ function createRelayService(context: McpContext) {
       } catch (error) {
         if (error instanceof DesktopIdentityUnavailable) {
           if (error.message !== DESKTOP_IDENTITY_MESSAGES.notSynced) throw new RelayToolError(error.message);
-          // Gate-only registration verification permits an absent advisory card.
-          // Preserve that existing path when there is no separately synced sender.
-          if (!original.markersKnown && !original.forwardingTo) return { sender: original, original: null };
+          // A missing gate-only advisory card does not prove that this
+          // registration is still the current sender. Keep it available only
+          // for authorized original-parent replies until that state is known.
           return { sender: null, original };
         }
         throw error;
