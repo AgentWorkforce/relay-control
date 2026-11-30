@@ -16,8 +16,10 @@ CREATE TABLE claims(workspace TEXT NOT NULL, id TEXT NOT NULL, logical TEXT NOT 
  closed INTEGER DEFAULT 0, closure TEXT, PRIMARY KEY(workspace,id));
 CREATE TABLE receipts(logical TEXT PRIMARY KEY, publication TEXT UNIQUE NOT NULL, workspace TEXT NOT NULL, claim TEXT NOT NULL,
  generation INTEGER NOT NULL, proof TEXT NOT NULL, notice TEXT NOT NULL, UNIQUE(workspace,claim));
-CREATE TABLE outbox(stream TEXT, position INTEGER, cursor TEXT UNIQUE NOT NULL, logical TEXT UNIQUE NOT NULL,
- PRIMARY KEY(stream,position), FOREIGN KEY(logical) REFERENCES receipts(logical));
+CREATE TABLE history(logical TEXT PRIMARY KEY, notice TEXT NOT NULL);
+CREATE TABLE outbox(logical TEXT PRIMARY KEY REFERENCES receipts(logical));
+CREATE TABLE stream_positions(stream TEXT, position INTEGER, cursor TEXT UNIQUE NOT NULL, logical TEXT UNIQUE NOT NULL,
+ PRIMARY KEY(stream,position));
 `;
 const key = (...parts) => JSON.stringify(parts);
 export const streamOf = c => key(c.workspace_id,c.audience_role,c.audience_subject_id);
@@ -60,10 +62,10 @@ export class SyntheticLedger {
   one(sql,...args) { return this.db.prepare(sql).get(...args); }
   run(sql,...args) { return this.db.prepare(sql).run(...args); }
 
-  async transaction(work, write = true) {
+  async transaction(work) {
     // Independent fixture connections can make progress while the winner is paused.
     for (let i = 0; ; i++) {
-      try { this.db.exec(write ? 'BEGIN IMMEDIATE' : 'BEGIN'); break; }
+      try { this.db.exec('BEGIN IMMEDIATE'); break; }
       catch (err) {
         if (err.errcode !== 5 || i >= 1000) throw err;
         await this.hooks.busy?.();
@@ -119,6 +121,26 @@ export class SyntheticLedger {
       return {};
     });
   }
+  appendPosition(stream,logical) {
+    this.run(`INSERT INTO stream_positions SELECT ?,COALESCE(MAX(position),0)+1,?,?
+      FROM stream_positions WHERE stream=?`,stream,randomUUID(),logical,stream);
+  }
+  // Trusted fixture import of an immutable local observation. It occupies an
+  // examined position but has neither a publication receipt nor an outbox item.
+  async retainLegacyNotice(notice) {
+    const bytes = canonical(notice);
+    requireBinding(notice.decision === null && ['sender','owner'].includes(notice.audience) &&
+      notice.audience_id === notice[notice.audience + '_id']);
+    const scope = {...notice,audience_role:notice.audience,audience_subject_id:notice.audience_id};
+    const logical = logicalOf(scope);
+    return this.transaction(() => {
+      requireBinding(this.one('SELECT id FROM enrollments WHERE id=?',fencesOf(scope).enrollment));
+      requireBinding(!this.one('SELECT id FROM claims WHERE logical=?',logical));
+      this.run('INSERT INTO history VALUES(?,?)',logical,bytes);
+      this.appendPosition(streamOf(scope),logical);
+      return {};
+    });
+  }
   async enroll(c, notice, generation, expires) {
     c = structuredClone(c);
     notice = structuredClone(notice);
@@ -136,6 +158,7 @@ export class SyntheticLedger {
         requireBinding(row.active);
         revisions[id] = row.revision;
       }
+      requireBinding(!this.one('SELECT logical FROM history WHERE logical=?',logicalOf(c)));
       const prior = this.one('SELECT * FROM claims WHERE logical=? ORDER BY generation DESC LIMIT 1',logicalOf(c));
       requireBinding(!prior || (prior.closure === 'not_sent' && generation > prior.generation &&
         prior.notice === canonical(notice)));
@@ -210,8 +233,8 @@ export class SyntheticLedger {
       requireBinding(!row.closed);
       const publication = randomUUID();
       this.run('INSERT INTO receipts VALUES(?,?,?,?,?,?,?)',row.logical,publication,p.workspace,claim,generation,token,row.notice);
-      this.run(`INSERT INTO outbox SELECT ?,COALESCE(MAX(position),0)+1,?,? FROM outbox WHERE stream=?`,
-        row.stream,randomUUID(),row.logical,row.stream);
+      this.run('INSERT INTO outbox VALUES(?)',row.logical);
+      this.appendPosition(row.stream,row.logical);
       return {value:{outcome:'committed',publication},guard};
     });
   }
@@ -225,28 +248,29 @@ export class SyntheticLedger {
       const receipt = this.one('SELECT publication FROM receipts WHERE workspace=? AND claim=?',p.workspace,claim);
       return {value:receipt ? {outcome:'committed', publication:receipt.publication} :
         {outcome:row.closure === 'not_sent' ? 'not_sent' : 'unknown'}};
-    },false);
+    });
   }
   async page(handle, {cursor = null, limit = 50}) {
     return this.transaction(() => {
       const p = this.authorize(handle,'read');
-      const stream = key(p.workspace,p.role,p.actor);
+      requireBinding(typeof p.subject === 'string' && p.subject.length && p.subject === p.actor);
+      const stream = key(p.workspace,p.role,p.subject);
       requireBinding(this.one('SELECT active FROM fences WHERE id=?',key('audience',stream))?.active);
       requireBinding(cursor === null || typeof cursor === 'string');
       requireBinding(Number.isSafeInteger(limit) && limit >= 1 && limit <= 100);
       let position = 0;
       if (cursor !== null) {
-        const previous = this.one('SELECT position FROM outbox WHERE stream=? AND cursor=?',stream,cursor);
+        const previous = this.one('SELECT position FROM stream_positions WHERE stream=? AND cursor=?',stream,cursor);
         requireBinding(previous);
         position = previous.position;
       }
-      const rows = this.db.prepare(`SELECT o.cursor,r.publication,c.* FROM outbox o
-        JOIN receipts r USING(logical) JOIN claims c ON c.workspace=r.workspace AND c.id=r.claim
+      const rows = this.db.prepare(`SELECT o.cursor,r.publication,c.* FROM stream_positions o
+        LEFT JOIN receipts r USING(logical) LEFT JOIN claims c ON c.workspace=r.workspace AND c.id=r.claim
         WHERE o.stream=? AND o.position>? ORDER BY o.position LIMIT ?`).all(stream,position,limit);
-      const records = rows.filter(row => this.readGrant(row)).map(row =>
+      const records = rows.filter(row => row.publication && this.readGrant(row)).map(row =>
         ({publication:row.publication,notice:JSON.parse(row.notice)}));
       return {value:{records,cursor:rows.at(-1)?.cursor ?? cursor}};
-    },false);
+    });
   }
 }
 

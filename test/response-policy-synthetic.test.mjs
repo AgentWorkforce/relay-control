@@ -4,7 +4,7 @@ import { mkdtempSync, readFileSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { generateKeyPairSync, sign } from 'node:crypto';
-import { canonical, digest } from './fixtures/response-policy/contracts.mjs';
+import { canonical, digest, Refusal, validateOriginal } from './fixtures/response-policy/contracts.mjs';
 import { SyntheticLedger, SyntheticClock, fencesOf, syntheticHandler } from './fixtures/response-policy/ledger.mjs';
 
 const v = JSON.parse(readFileSync(new URL('./fixtures/response-policy/vector.json',import.meta.url)));
@@ -192,9 +192,14 @@ test('paused publisher, concurrent reader and second publisher preserve stream o
   await enroll(first);
   await enroll(second);
   const pages = () => call(reader,'replay','sender',{limit:1});
+  const busy = Promise.withResolvers();
+  reader.hooks.busy = busy.resolve;
+  let pendingPage;
   const [one,two] = await contend(a,b,()=>publish(a,first),()=>publish(b,second),async () => {
-    assert.deepEqual(await pages(),{status:200,records:[],cursor:null});
+    pendingPage = pages();
+    await busy.promise;
   });
+  assert.deepEqual((await pendingPage).records,[{publication:one.publication,notice:first.n}]);
   assert.deepEqual(counts(),[2,2]);
   assert.equal((await pages()).records[0].publication,one.publication);
   await b.transition(fencesOf(first.c).grant);
@@ -312,4 +317,95 @@ test('recovered notice keeps its historical decision and evidence, null historic
   assert.equal(record.notice.decision.revision,1);
   assert.deepEqual(record.notice.evidence,n.evidence);
   assert.deepEqual(counts(),[1,1]);
+});
+
+for (const op of ['replay','reconcile']) {
+  for (const fence of ['grant','audience']) {
+    for (const readFirst of [false,true]) test(op+' release versus '+fence+' revoke, read first='+readFirst,async t => {
+      const {a,b,enroll} = await setup(t);
+      await enroll(proposed);
+      const receipt = await publish(a);
+      assert.equal(receipt.outcome,'committed');
+      const read = db => op === 'reconcile' ? inspect(db) : call(db,'replay','sender',{limit:1});
+      const revoke = db => db.transition(fencesOf(v.claims)[fence]);
+      const expected = await read(a);
+      const [first,second] = readFirst
+        ? await contend(a,b,()=>read(a),()=>revoke(b))
+        : await contend(a,b,()=>revoke(a),()=>read(b));
+      const revoked = op === 'replay' && fence === 'grant'
+        ? {status:200,records:[],cursor:expected.cursor}
+        : {status:403,outcome:'refused'};
+      assert.deepEqual(readFirst ? first : second,readFirst ? expected : revoked);
+      assert.deepEqual(await read(b),revoked);
+    });
+  }
+}
+
+test('replay requires a present self-subject for the authenticated reader',async t => {
+  const {a,enroll,principal} = await setup(t);
+  await enroll(proposed);
+  await publish(a);
+  for (const subject of [null,'different']) {
+    principal('bad-'+subject,'w','s','sender',subject,'read');
+    assert.deepEqual(await call(a,'replay','bad-'+subject,{}),{status:403,outcome:'refused'});
+  }
+});
+
+test('canonical strings exclude noncharacters and isolated surrogates in keys and values',() => {
+  for (const value of ['\uFDD0','\uFDEF','\uFFFF','\u{1FFFE}','\u{10FFFF}','\uD800',
+    JSON.parse('"\\uFDD1"'),JSON.parse('"\\uD83F\\uDFFF"')]) {
+    assert.throws(()=>canonical({field:value}),Refusal);
+    assert.throws(()=>canonical({[value]:true}),Refusal);
+  }
+  assert.equal(canonical({'🙂':'é水'}),'{"🙂":"é水"}');
+});
+
+test('original notice validates Gregorian UTC and preserves producer fractional precision',() => {
+  const paths = [['observed_at'],['decision','evaluated_at'],['evidence','due_at'],['evidence','deadline_observed_at']];
+  for (const path of paths) {
+    for (const time of ['2024-02-29T23:59:59.1Z','0001-01-01T00:00:00.123456Z',
+      '2025-02-29T00:00:00Z','2024-04-31T00:00:00Z','0000-01-01T00:00:00Z','2024-01-01T24:00:00Z',
+      '2024-01-01T00:00:60Z','2024-01-01T00:00:00.1234567Z','2024-01-01T00:00:00+00:00','2024-01-01']) {
+      const n = structuredClone(v.notice);
+      const target = path.length === 2 ? n[path[0]] : n;
+      target[path.at(-1)] = time;
+      const c = {...v.claims,notice_sha256:digest(canonical(n))};
+      if (time.endsWith('.1Z') || time.endsWith('.123456Z')) validateOriginal(c,n);
+      else assert.throws(()=>validateOriginal(c,n),Refusal,time);
+    }
+  }
+  assert.throws(()=>validateOriginal({...v.claims,issued_at:'2026-11-30T00:02:00.1Z'},v.notice),Refusal);
+});
+
+test('retained null history after a durable revision is ineligible for export and advances only its scoped cursor',async t => {
+  const {a,connect,enroll,counts} = await setup(t);
+  const f = variant('original');
+  const legacy = {...f.n,decision:null};
+  await a.recordEpoch(f.c);
+  await a.recordIntent(f.c,{replyRequired:true,epochRevision:1});
+  await a.grantAudience(f.c);
+  await a.retainLegacyNotice(legacy);
+
+  const n = {...f.n,notice_id:'later',revision:2,decision:{...f.n.decision,revision:2}};
+  const c = {...f.c,notice_id:'later',action_id:'later',claim_id:'later-claim',revision:2,notice_sha256:digest(canonical(n))};
+  const later = {...f,n,c,token:signed(c)};
+  await enroll(later);
+  const receipt = await publish(a,later);
+  assert.equal(receipt.outcome,'committed');
+
+  const reopened = connect();
+  const retained = JSON.parse(reopened.one('SELECT notice FROM history').notice);
+  assert.deepEqual(retained,legacy);
+  await assert.rejects(reopened.enroll({...f.c,notice_sha256:digest(canonical(retained))},retained,1,end),Refusal);
+  const rebuilt = {...retained,decision:n.decision,revision:2};
+  await assert.rejects(reopened.enroll({...f.c,revision:2,notice_sha256:digest(canonical(rebuilt))},rebuilt,1,end),Refusal);
+  assert.equal((await publish(reopened,f)).status,403);
+  assert.equal((await inspect(reopened,f)).outcome,'unknown');
+  assert.deepEqual(counts(),[1,1]);
+  const empty = await call(reopened,'replay','sender',{limit:1});
+  assert.match(empty.cursor,/^[a-f0-9-]{36}$/);
+  assert.deepEqual(empty,{status:200,records:[],cursor:empty.cursor});
+  const page = await call(reopened,'replay','sender',{limit:1,cursor:empty.cursor});
+  assert.deepEqual(page.records,[{publication:receipt.publication,notice:n}]);
+  assert.equal(JSON.parse(reopened.one('SELECT notice FROM history').notice).decision,null);
 });

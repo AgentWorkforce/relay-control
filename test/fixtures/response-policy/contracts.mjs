@@ -12,7 +12,7 @@ export function canonical(value) {
       canonical(key) + ':' + canonical(value[key])).join(',') + '}';
   }
   requireBinding(value === null || typeof value === 'boolean' ||
-    Number.isSafeInteger(value) || (typeof value === 'string' && value.isWellFormed()));
+    Number.isSafeInteger(value) || (typeof value === 'string' && value.isWellFormed() && !/\p{Noncharacter_Code_Point}/u.test(value)));
   return JSON.stringify(value);
 }
 export function digest(value) {
@@ -25,9 +25,19 @@ function fields(value, names) {
 }
 export function utc(value) {
   requireBinding(typeof value === 'string' && /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$/.test(value));
+  requireBinding(!value.startsWith('0000'));
   const time = Date.parse(value);
   requireBinding(Number.isFinite(time) && new Date(time).toISOString() === value.replace('Z', '.000Z'));
   return time;
+}
+
+// Producer utc_timestamp accepts zero or one to six fractional digits. Check
+// the whole-second calendar without rounding or rewriting the original bytes.
+function noticeTime(value) {
+  requireBinding(typeof value === 'string');
+  const match = /^(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.\d{1,6})?Z$/.exec(value);
+  requireBinding(match && match[0] === value);
+  utc(match[1] + 'Z');
 }
 
 const tuple = 'policy_version workspace_id message_id delivery_id sender_id recipient_id session_id owner_id';
@@ -56,13 +66,13 @@ export function validateOriginal(c, n) {
       ['ack','response','checkpoint'].includes(e.stage) && typeof e.ingress_qualified === 'boolean' &&
       ['relay.ingress.v1','relaycast.ingress.v1','unknown'].includes(e.ingress_authority) &&
       typeof e.ingress_event_id === 'string' && e.ingress_event_id);
-    for (const time of [e.due_at,e.deadline_observed_at]) requireBinding(typeof time === 'string' && Number.isFinite(Date.parse(time)));
+    for (const time of [e.due_at,e.deadline_observed_at]) noticeTime(time);
   } else {
     fields(e, 'recovery_id readiness_id disposition_id');
     requireBinding(n.event === 'recovered' && c.breach_id === null && c.recovery_id === e.recovery_id &&
       Object.values(e).every(v => typeof v === 'string' && v.length));
   }
-  for (const time of [n.observed_at,n.decision.evaluated_at]) requireBinding(typeof time === 'string' && Number.isFinite(Date.parse(time)));
+  for (const time of [n.observed_at,n.decision.evaluated_at]) noticeTime(time);
   requireBinding(utc(c.issued_at) < utc(c.expires_at));
 }
 
