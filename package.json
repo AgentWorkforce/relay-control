@@ -25,6 +25,7 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "node --import tsx --test --test-concurrency=2 test/*.test.ts",
+    "test:postgres": "bash scripts/test-postgres-suites.sh",
     "start": "node dist/server.js",
     "migrate": "node dist/migrate-cli.js",
     "relaycast-rekey": "node dist/relaycast-rekey-cli.js"
