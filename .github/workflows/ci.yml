@@ -33,6 +33,8 @@ jobs:
 
       - name: Test
         run: npm test
+      - name: Test Core observation enrollment contract
+        run: node --test --test-concurrency=1 test/core-observation-enrollment.test.mjs
 
   postgres-suites:
     # Every real-PostgreSQL suite (test files that read TEST_DATABASE_URL: lock
