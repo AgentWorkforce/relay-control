@@ -41,7 +41,7 @@ test("fresh challenges, restart ordering, half-open expiry and durable rollback 
       await refused(sample(5n, 50n, 70n), "clock_rollback");
       await db.close(); db = connect();
       await refused(sample(6n, 201n, 202n), "clock_unavailable");
-      assert.equal((await db.query("SELECT count(*)::int AS n FROM decision_stub")).rows[0].n, 2);
+      assert.equal((await db.query("SELECT count(*)::int AS n FROM decision_stub")).rows[0]?.n, 2);
     } finally {
       try { await db.exec("DROP SCHEMA IF EXISTS " + schema + " CASCADE"); } finally { await db.close(); }
     }
