@@ -850,13 +850,19 @@ export async function codexMissingSenderReason(input: {
       SELECT 1 FROM desktop_relay_identities sender
       WHERE sender.workspace_id=$1 AND sender.user_id=$2
         AND sender.native_session_kind='codex_sender' AND sender.native_session_id=$4
-    ) AS has_sender
+    ) AS has_sender, EXISTS (
+      SELECT 1 FROM desktop_relay_identities canonical
+      WHERE canonical.workspace_id=$1 AND canonical.user_id=$2
+        AND canonical.native_session_kind='codex' AND canonical.native_session_id=$4
+        AND canonical.id<>i.id
+    ) AS competing_canonical
     FROM desktop_relay_identities i
     WHERE i.workspace_id=$1 AND i.user_id=$2 AND i.id=$3
       AND i.native_session_kind='codex' AND i.native_session_id=$4`,
   [input.workspaceId, input.userId, input.original.id, input.nativeSessionId]);
   const stored = result.rows[0];
   if (!stored) throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone);
+  if (stored.competing_canonical === true) throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.duplicate);
   const row = identityRow(stored);
   if (row.relaycastWorkspaceId !== input.relaycastWorkspaceId ||
       normalizeDesktopSourceId(row.sourceId) !== normalizeDesktopSourceId(input.original.sourceId) ||

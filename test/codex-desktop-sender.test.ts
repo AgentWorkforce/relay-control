@@ -266,7 +266,7 @@ test("a replacement canonical actor starts separate adoption state", async t => 
   assert.equal(value(await f.call("send_relay_message", { to: "peer", text: "new immutable actor" })).from, replacement.name);
 });
 
-for (const transition of ["adopt", "replace", "foreign_pair"] as const) {
+for (const transition of ["adopt", "replace", "foreign_pair", "foreign_canonical"] as const) {
   test(`a concurrent ${transition} between original proof and missing sender cannot authorize a legacy new DM`, async t => {
     const f = await fixture(t, false, false);
     const query = f.env.database.query.bind(f.env.database);
@@ -286,11 +286,15 @@ for (const transition of ["adopt", "replace", "foreign_pair"] as const) {
           if (transition === "replace") {
             assert.equal((await f.sync([f.identity(replacement, "codex")])).status, 200);
           } else {
-            const alias = f.env.world.addAgent("foreign-source-sender", { ...f.owned, alias_of: replacement.name });
-            replacement.metadata.renamed_to = alias.name;
+            const identities = [f.identity(replacement, "codex")];
+            if (transition === "foreign_pair") {
+              const alias = f.env.world.addAgent("foreign-source-sender", { ...f.owned, alias_of: replacement.name });
+              replacement.metadata.renamed_to = alias.name;
+              identities.push(f.identity(alias, "codex_sender"));
+            }
             const synced = await request(f.env.origin, identitiesPath(f.env.workspaceId), {
               method: "PUT", token: f.parent.accessToken, body: { source_id: randomUUID(),
-                identities: [f.identity(replacement, "codex"), f.identity(alias, "codex_sender")] },
+                identities },
             });
             assert.equal(synced.status, 200, synced.raw);
           }
