@@ -92,6 +92,38 @@ Included:
 
 Explicitly absent: billing, fleet, and Relayfile.
 
+### Renamed Codex DM senders
+
+Identity sync advertises `codex_active_sender: 1`. A supported Desktop sends
+the original `codex` registration and one `codex_sender` for the same native
+thread in the same source snapshot. Control verifies both credentials against
+their immutable agent IDs, owner, workspace and exact native thread/source.
+The authenticated alias markers can veto this pair; they never select an
+identity by name. The sender role is not accepted as MCP native call context.
+
+Native Codex DM tools use the verified current sender. A reply to an original
+registration's DM uses the original credential only after the exact parent is
+found in its authorized conversation with that peer. Unknown parents, other
+peers and sibling chats are refused before a write. When both identities have
+a DM history with the peer, `read_relay_conversation` returns
+`other_conversation_id`; pass that as `conversation_id` and keep it with the
+`before` cursor when paging. Receipt lookup can check the original sender when
+the current sender has no receipt.
+
+The registration row and existing session links stay stable through sender
+rotation. Launch authority, channel membership/posts, cards and inbox reporting
+continue to use that registration. `relay_status` reports the current DM
+address, the separate `registration_address` and `dm_sender_ready`. Until the
+sender sync arrives, status and join remain available with update guidance;
+new DMs are refused, while authorized original-parent replies remain possible.
+Old Desktop snapshots continue to use the existing wire format.
+
+Gate-only installs keep each `rg_` credential on relaygate. A registration's
+missing advisory card retains its previous verification behavior, but an alias
+pair with missing markers cannot authorize a current sender. A verified
+original-parent reply remains available. This change neither provisions nor
+deploys a Desktop or Control update.
+
 ### Relay Chief integration
 
 `createApp` accepts an optional `chief` backend implemented by `relay-chief`.

@@ -67,6 +67,7 @@ export const CLAUDE_ATTESTATION_ASYNC_HANDOFF_CAPABILITY_VERSION = 1;
  */
 export const DESKTOP_IDENTITY_CAPABILITIES = {
   native_session_identity: NATIVE_SESSION_IDENTITY_CAPABILITY_VERSION,
+  codex_active_sender: 1,
   claude_session_attestation: CLAUDE_SESSION_ATTESTATION_CAPABILITY_VERSION,
   copilot_session_attestation: COPILOT_SESSION_ATTESTATION_CAPABILITY_VERSION,
   cursor_session_attestation: CURSOR_SESSION_ATTESTATION_CAPABILITY_VERSION,
@@ -83,7 +84,8 @@ const uuid = z.string().regex(UUID).transform(value => value.toLowerCase());
 const sourceId = z.string().min(1).max(200).transform(normalizeDesktopSourceId);
 
 const nativeSession = z.union([
-  z.object({ kind: z.enum(["codex", "grok", "pi", "claude", "copilot", "cursor"]), id: uuid }).strict(),
+  // codex_sender is a sync-only role, never an MCP native call kind.
+  z.object({ kind: z.enum(["codex", "codex_sender", "grok", "pi", "claude", "copilot", "cursor"]), id: uuid }).strict(),
   z.object({ kind: z.literal("opencode"), id: z.string().regex(/^ses_[A-Za-z0-9]{4,128}$/) }).strict(),
 ]);
 
@@ -376,6 +378,21 @@ export async function syncDesktopIdentities(input: {
   if (addresses.size !== input.identities.length || ids.size !== input.identities.length) {
     throw new SyncError(400, "invalid_request", "Desktop identities must have unique addresses and agent IDs.");
   }
+  const registrations = new Map<string, number>();
+  const senders = new Set<string>();
+  for (const item of input.identities) {
+    const native = item.native_session;
+    if (native?.kind === "codex") registrations.set(native.id, (registrations.get(native.id) ?? 0) + 1);
+    if (native?.kind === "codex_sender") {
+      if (senders.has(native.id)) throw new SyncError(400, "invalid_request", "A Codex chat must have one current sender.");
+      senders.add(native.id);
+    }
+  }
+  for (const id of senders) {
+    if (registrations.get(id) !== 1) {
+      throw new SyncError(400, "invalid_request", "A Codex sender must belong to exactly one native registration in this desktop sync.");
+    }
+  }
   const { verified, skipped } = await verify(input.client, access, input.identities, input.gate, input.log, source);
   await replace(input.database, input.keyring, access, source, verified, input.attestationKey);
   const links = await desktopIdentityLinks(input.database, access.workspace.id, access.principal.userId, source);
@@ -641,7 +658,18 @@ export const DESKTOP_IDENTITY_MESSAGES = {
     + "when the chat starts through its integration; check the app is signed in to this workspace, then retry.",
 } as const;
 
-export type LinkedDesktopIdentity = { id: string; name: string; address: string; agentId: string; token: string };
+export type LinkedDesktopIdentity = {
+  id: string; name: string; address: string; agentId: string; token: string; sourceId: string;
+  /** Authenticated markers can veto an already verified pair, never select an identity. */
+  forwardingTo: string | null; aliasOf: string | null; markersKnown: boolean;
+};
+
+function verifiedLink(row: DesktopIdentityRow, token: string, metadata?: Record<string, unknown>): LinkedDesktopIdentity {
+  const marker = (value: unknown) => typeof value === "string" ? value.trim() || null : null;
+  return { id: row.id, name: row.agentName, address: row.address, agentId: row.agentRemoteId, token,
+    sourceId: row.sourceId, forwardingTo: marker(metadata?.renamed_to), aliasOf: marker(metadata?.alias_of),
+    markersKnown: metadata !== undefined };
+}
 
 /** One owner's stored desktop identity row; the token stays encrypted until verified. */
 export type DesktopIdentityRow = {
@@ -822,7 +850,7 @@ export async function verifyDesktopIdentity(input: {
     if (failed) {
       return reject(DESKTOP_IDENTITY_MESSAGES.gone, { reason: failed === "whoami_user_id" ? "not_owned" : "unverified", check: failed });
     }
-    return { id: row.id, name: row.agentName, address: row.address, agentId: row.agentRemoteId, token };
+    return verifiedLink(row, token, remote.value?.metadata);
   }
   let agent;
   try {
@@ -835,7 +863,7 @@ export async function verifyDesktopIdentity(input: {
       agent.metadata.source !== DESKTOP_SOURCE || agent.metadata.owner_hash !== ownerHash(input.userId)) {
     throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone);
   }
-  return { id: row.id, name: row.agentName, address: row.address, agentId: row.agentRemoteId, token };
+  return verifiedLink(row, token, agent.metadata);
 }
 
 /**

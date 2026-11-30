@@ -106,6 +106,63 @@ async function gateDesktop(t: TestContext) {
   return { env, parent, signer, sourceId, state, enrol, sync, stored, keys };
 }
 
+test("gate-only native Codex uses each verified DM sender's rg_ token and refuses unrelated parents", async t => {
+  const f = await gateDesktop(t);
+  const sid = randomUUID();
+  const original = f.enrol("codex-original");
+  const current = f.enrol("codex-current");
+  f.env.world.agents.get(original.name)!.metadata.renamed_to = current.name;
+  f.env.world.agents.get(current.name)!.metadata.alias_of = original.name;
+  const synced = await request(f.env.origin, identitiesPath(f.env.workspaceId), {
+    method: "PUT", token: f.parent.accessToken, body: { source_id: f.sourceId, identities: [
+      { ...original, native_session: { kind: "codex", id: sid } },
+      { ...current, native_session: { kind: "codex_sender", id: sid } },
+    ] },
+  });
+  assert.equal(synced.status, 200, synced.raw);
+  assert.equal(synced.body.synced, 2);
+  f.env.world.addAgent("other-peer");
+  const oldParent = f.env.world.sendAs("peer", original.name, "original request");
+  const currentParent = f.env.world.sendAs("peer", current.name, "current request");
+  const call = async (args: Record<string, unknown>) => {
+    const response = await fetch(`${f.env.origin}${MCP_PATH}`, {
+      method: "POST", headers: { authorization: `Bearer ${f.parent.accessToken}`, "X-Agent-Relay-Desktop": "1",
+        accept: "application/json, text/event-stream", "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name: "send_relay_message", arguments: args, _meta: { threadId: sid } } }),
+    });
+    assert.equal(response.status, 200);
+    return (await response.json() as Record<string, any>).result;
+  };
+  const answer = async (parentId: string, sender: string) => {
+    const result = await call({ to: "peer", text: "answer", reply_to: parentId });
+    assert.notEqual(result.isError, true, JSON.stringify(result));
+    const sent = result.structuredContent;
+    assert.equal(sent.from, sender);
+    assert.equal(f.env.world.messages.get(sent.message_id)!.thread_id, parentId);
+    assert.equal(f.env.world.pending("peer").filter(row => row.message.id === sent.message_id).length, 1);
+  };
+  await answer(currentParent.message.id, current.name);
+  await answer(oldParent.message.id, original.name);
+  const before = f.env.world.messages.size;
+  const refused = await call({ to: "other-peer", text: "wrong peer", reply_to: oldParent.message.id });
+  assert.equal(refused.isError, true);
+  assert.match(refused.content[0].text, /must belong to your DM/);
+  assert.equal(f.env.world.messages.size, before);
+
+  // A missing advisory card still verifies the registration at relaygate,
+  // but cannot authorize a current-sender pair through missing markers.
+  f.env.world.failNext("GET", `/v1/agents/${original.name}`, 404);
+  const missingCard = await call({ to: "peer", text: "no unverifiable pair" });
+  assert.equal(missingCard.isError, true);
+  assert.match(missingCard.content[0].text, /not synced/);
+  f.env.world.failNext("GET", `/v1/agents/${original.name}`, 404);
+  await answer(oldParent.message.id, original.name);
+  assert.deepEqual(f.state.leaked, [], "neither rg_ sender credential reached Relaycast");
+  assert(f.state.seen.includes(`POST /v1/messages/${currentParent.message.id}/replies`));
+  assert(f.state.seen.includes(`POST /v1/messages/${oldParent.message.id}/replies`));
+});
+
 test("gate-only sync verifies rg_ identities through relaygate whoami and the upstream card, storing relaygate's agent id and the attestation key", async (t) => {
   const { state, enrol, sync, stored, keys, signer } = await gateDesktop(t);
   const cursor = enrol("cursor-chat");

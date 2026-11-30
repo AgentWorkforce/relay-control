@@ -1,0 +1,250 @@
+import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
+import test, { type TestContext } from "node:test";
+import { desktopCallContext } from "../src/mcp/desktop-call.js";
+import { bindDesktopSession } from "../src/messaging/desktop-identities.js";
+import { copilotDesktopSetup, desktopSecret, identitiesPath, installationId, MCP_PATH, tokensPath } from "./support/copilot-desktop.js";
+import { request } from "./support/harness.js";
+
+async function fixture(t: TestContext, provider = false, withSender = true) {
+  const env = await copilotDesktopSetup(t);
+  const parent = await env.desktopSignIn({ hostName: "sf-mini" });
+  const sourceId = randomUUID();
+  const sid = randomUUID();
+  const owned = { source: "relay-desktop", owner_hash: createHash("sha256").update(env.ownerId).digest("hex") };
+  const original = env.world.addAgent("codex-original", { ...owned });
+  const current = env.world.addAgent("codex-current", { ...owned, alias_of: original.name });
+  original.metadata.renamed_to = current.name;
+  env.world.addAgent("peer");
+  env.world.addAgent("other-peer");
+  const identity = (agent: typeof original, kind: "codex" | "codex_sender", id = sid) => ({
+    name: agent.name, address: `${agent.name}@cloud-${agent.id}`, agent_id: agent.id, token: agent.token,
+    native_session: { kind, id },
+  });
+  const sync = (identities = [identity(original, "codex"), identity(current, "codex_sender")]) =>
+    request(env.origin, identitiesPath(env.workspaceId), {
+      method: "PUT", token: parent.accessToken, body: { source_id: sourceId, identities },
+    });
+  const synced = await sync(withSender ? undefined : [identity(original, "codex")]);
+  assert.equal(synced.status, 200, synced.raw);
+  assert.equal(synced.body.synced, withSender ? 2 : 1);
+  let bearer = parent.accessToken;
+  if (provider) {
+    bearer = desktopSecret();
+    const registered = await request(env.origin, tokensPath(env.workspaceId), {
+      method: "POST", token: parent.accessToken,
+      body: { provider: "codex", installationId: installationId(), accessToken: bearer },
+    });
+    assert.equal(registered.status, 201, registered.raw);
+  }
+  const call = async (name: string, args: Record<string, unknown> = {}, threadId = sid, token = bearer) => {
+    const response = await fetch(`${env.origin}${MCP_PATH}`, {
+      method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json",
+        accept: "application/json, text/event-stream", ...(provider ? {} : { "X-Agent-Relay-Desktop": "1" }) },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name, arguments: args, _meta: { threadId } } }),
+    });
+    const body = await response.json() as Record<string, any>;
+    assert.equal(response.status, 200, JSON.stringify(body));
+    return body.result as Record<string, any>;
+  };
+  return { env, parent, sourceId, sid, original, current, identity, sync, call, owned };
+}
+
+function value(result: Record<string, any>): Record<string, any> {
+  assert.notEqual(result.isError, true, JSON.stringify(result));
+  return result.structuredContent;
+}
+function error(result: Record<string, any>): string {
+  assert.equal(result.isError, true, JSON.stringify(result));
+  return result.content[0].text;
+}
+
+test("a forwarding Codex registration cannot send a new DM before its current sender is synced", async t => {
+  const f = await fixture(t, false, false);
+  const before = f.env.world.messages.size;
+  assert.match(error(await f.call("send_relay_message", { to: "peer", text: "never send as stale registration" })), /not synced/);
+  assert.equal(f.env.world.messages.size, before);
+});
+
+for (const provider of [false, true]) {
+  test(`native Codex DMs choose the current sender and exact original parent (${provider ? "provider credential" : "Desktop marker"})`, async t => {
+    const f = await fixture(t, provider);
+    const currentParent = f.env.world.sendAs("peer", f.current.name, "current request");
+    const originalParent = f.env.world.sendAs("peer", f.original.name, "original request");
+    const current = value(await f.call("send_relay_message", {
+      to: "peer", text: "current answer", reply_to: currentParent.message.id,
+    }));
+    assert.equal(current.from, f.current.name);
+    assert.equal(current.from_address, f.identity(f.current, "codex_sender").address);
+    assert.equal(current.conversation_id, currentParent.conversation_id);
+    assert.equal(f.env.world.messages.get(current.message_id)!.thread_id, currentParent.message.id);
+    const original = value(await f.call("send_relay_message", {
+      to: "peer", text: "old answer", reply_to: originalParent.message.id,
+    }));
+    assert.equal(original.from, f.original.name);
+    assert.equal(original.from_address, f.identity(f.original, "codex").address);
+    assert.equal(original.conversation_id, originalParent.conversation_id);
+    assert.equal(f.env.world.messages.get(original.message_id)!.thread_id, originalParent.message.id);
+    assert.equal(f.env.world.pending("peer").filter(row => row.message.id === original.message_id).length, 1);
+    assert.equal(value(await f.call("send_relay_message", { to: "peer", text: "new DM" })).from, f.current.name);
+    const status = value(await f.call("relay_status"));
+    assert.equal(status.address, f.identity(f.current, "codex_sender").address);
+    assert.equal(status.registration_address, f.identity(f.original, "codex").address);
+    assert.equal(status.dm_sender_ready, true);
+    assert.equal(value(await f.call("join_relay", { desktop_address: status.address })).address, status.address);
+    assert.equal(value(await f.call("check_relay_inbox")).address, status.registration_address);
+    const card = value(await f.call("set_relay_agent_card", { description: "canonical registration", skills: [] }));
+    assert.equal(card.name, f.original.name);
+    assert.equal(f.current.metadata.card, undefined);
+    assert.equal((await f.env.database.query("SELECT 1 FROM hosted_relay_participants")).rows.length, 0);
+    assert.equal(JSON.stringify([current, original, status]).includes(f.current.token), false);
+    assert.equal(JSON.stringify([current, original, status]).includes(f.original.token), false);
+  });
+}
+
+test("missing-sender rollout keeps original-parent replies and informative status without sending new DMs as the forwarding actor", async t => {
+  const f = await fixture(t);
+  assert.equal((await f.sync([f.identity(f.original, "codex")])).status, 200);
+  const originalParent = f.env.world.sendAs("peer", f.original.name, "old request");
+  const currentParent = f.env.world.sendAs("peer", f.current.name, "new request");
+  const before = f.env.world.messages.size;
+  assert.match(error(await f.call("send_relay_message", { to: "peer", text: "must refuse" })), /Update Agent Relay Desktop/);
+  assert.match(error(await f.call("send_relay_message", { to: "peer", text: "must refuse", reply_to: currentParent.message.id })), /must belong to your DM/);
+  assert.equal(f.env.world.messages.size, before);
+  const status = value(await f.call("relay_status"));
+  assert.equal(status.address, f.identity(f.original, "codex").address);
+  assert.equal(status.dm_sender_ready, false);
+  assert.match(status.guidance, /Update Agent Relay Desktop/);
+  assert.equal(value(await f.call("join_relay")).dm_sender_ready, false);
+  const reply = value(await f.call("send_relay_message", { to: "peer", text: "allowed", reply_to: originalParent.message.id }));
+  assert.equal(reply.from, f.original.name);
+  assert.equal(reply.conversation_id, originalParent.conversation_id);
+});
+
+test("both DM histories stay participant-authorized and paging pins the conversation selector", async t => {
+  const f = await fixture(t);
+  const old = f.env.world.sendAs("peer", f.original.name, "older original");
+  const recent = f.env.world.sendAs("peer", f.original.name, "newer original");
+  const current = f.env.world.sendAs("peer", f.current.name, "current");
+  const history = value(await f.call("read_relay_conversation", { agent: "peer" }));
+  assert.equal(history.you, f.current.name);
+  assert.equal(history.conversation_id, current.conversation_id);
+  assert.equal(history.other_conversation_id, old.conversation_id);
+  const historical = value(await f.call("read_relay_conversation", {
+    agent: "peer", conversation_id: history.other_conversation_id, before: recent.message.id,
+  }));
+  assert.equal(historical.you, f.original.name);
+  assert.deepEqual(historical.messages.map((message: any) => message.message_id), [old.message.id]);
+  assert.equal(historical.other_conversation_id, current.conversation_id);
+  const sibling = f.env.world.addAgent("unrelated-chat", { ...f.owned });
+  const unrelated = f.env.world.sendAs("peer", sibling.name, "private sibling");
+  const writes = f.env.world.messages.size;
+  for (const args of [
+    { to: "other-peer", reply_to: old.message.id },
+    { to: "peer", reply_to: unrelated.message.id },
+    { to: "peer", reply_to: "999999999999" },
+  ]) assert.match(error(await f.call("send_relay_message", { ...args, text: "refused" })), /must belong to your DM/);
+  assert.match(error(await f.call("read_relay_conversation", { agent: "peer", conversation_id: unrelated.conversation_id })), /must belong to your DM/);
+  assert.match(error(await f.call("read_relay_conversation", { agent: "other-peer", conversation_id: old.conversation_id })), /must belong to your DM/);
+  assert.equal(f.env.world.messages.size, writes);
+});
+
+test("sender resolution refuses wrong source, native thread, owner, token and alias markers before a write", async t => {
+  const f = await fixture(t);
+  const send = () => f.call("send_relay_message", { to: "peer", text: "must not write" });
+  const before = f.env.world.messages.size;
+  assert.match(error(await f.call("send_relay_message", { to: "peer", text: "wrong native thread" }, randomUUID())), /not synced/);
+  const duplicateId = randomUUID();
+  await f.env.database.query(`INSERT INTO desktop_relay_identities
+    (id,workspace_id,organization_id,user_id,source_id,relaycast_workspace_id,agent_name,agent_remote_id,address,token_ciphertext,native_session_kind,native_session_id)
+    SELECT $1,workspace_id,organization_id,user_id,$2,relaycast_workspace_id,'duplicate-sender','duplicate-id','duplicate-sender@other',token_ciphertext,native_session_kind,native_session_id
+      FROM desktop_relay_identities WHERE agent_remote_id=$3`, [duplicateId, randomUUID(), f.current.id]);
+  assert.match(error(await send()), /multiple desktops/);
+  await f.env.database.query("DELETE FROM desktop_relay_identities WHERE id=$1", [duplicateId]);
+  f.current.metadata.alias_of = "sibling-registration";
+  assert.match(error(await send()), /not synced/);
+  f.current.metadata.alias_of = f.original.name;
+  f.original.metadata.renamed_to = "a-different-current-sender";
+  assert.match(error(await send()), /not synced/);
+  f.original.metadata.renamed_to = f.current.name;
+  f.current.metadata.renamed_to = "another-alias";
+  assert.match(error(await send()), /not synced/);
+  delete f.current.metadata.renamed_to;
+  await f.env.database.query("UPDATE desktop_relay_identities SET source_id=$1 WHERE agent_remote_id=$2", [randomUUID(), f.current.id]);
+  assert.match(error(await send()), /does not match/);
+  await f.env.database.query("UPDATE desktop_relay_identities SET source_id=$1,native_session_id=$2 WHERE agent_remote_id=$3",
+    [f.sourceId, randomUUID(), f.current.id]);
+  assert.match(error(await send()), /not synced/);
+  await f.env.database.query("UPDATE desktop_relay_identities SET native_session_id=$1 WHERE agent_remote_id=$2", [f.sid, f.current.id]);
+  const owner = f.current.metadata.owner_hash;
+  f.current.metadata.owner_hash = "someone-else";
+  assert.match(error(await send()), /no longer available/);
+  f.current.metadata.owner_hash = owner;
+  f.env.world.rotateToken(f.current.name);
+  assert.match(error(await send()), /no longer available/);
+  assert.equal(f.env.world.messages.size, before);
+});
+
+test("receipt lookup checks the original credential only after the current sender cannot see that outgoing message", async t => {
+  const f = await fixture(t);
+  const parent = f.env.world.sendAs("peer", f.original.name, "old conversation");
+  const reply = value(await f.call("send_relay_message", { to: "peer", text: "original reply", reply_to: parent.message.id }));
+  const handle = f.env.world.handle;
+  const credentials: string[] = [];
+  f.env.world.handle = async (...args) => {
+    const [method, path, , token] = args;
+    if (method === "GET" && path === `/v1/messages/${reply.message_id}/deliveries`) {
+      credentials.push(token);
+      if (token !== f.original.token) return { status: 404, body: { ok: false, error: { code: "not_found" } } };
+      return { status: 200, body: { ok: true, data: { message_id: reply.message_id, deliveries: [
+        { id: "receipt-fixture", agent_id: f.env.world.agents.get("peer")!.id, status: "delivered", state: "delivered" },
+      ] } } };
+    }
+    return handle(...args);
+  };
+  const receipt = value(await f.call("get_relay_message_status", { message_id: reply.message_id }));
+  assert.equal(receipt.you, f.original.name);
+  assert.equal(receipt.confirmation, "available");
+  assert.deepEqual(credentials, [f.current.token, f.original.token]);
+});
+
+test("sync requires one matching registration and sender and call metadata cannot select the sync-only role", async t => {
+  const f = await fixture(t);
+  const original = f.identity(f.original, "codex");
+  const current = f.identity(f.current, "codex_sender");
+  const extra = f.env.world.addAgent("extra-alias", { ...f.owned });
+  for (const identities of [[current], [{ ...original, native_session: { kind: "codex" as const, id: randomUUID() } }, current]]) {
+    const response = await f.sync(identities);
+    assert.equal(response.status, 400);
+    assert.equal(response.body.error, "invalid_request");
+    assert.match(response.body.message, /exactly one native registration/);
+  }
+  const duplicate = await f.sync([original, current, f.identity(extra, "codex_sender")]);
+  assert.equal(duplicate.status, 400);
+  assert.match(duplicate.body.message, /one current sender/);
+  assert.deepEqual(desktopCallContext({ method: "tools/call", params: { _meta: { threadId: f.sid,
+    nativeSession: { kind: "codex_sender", id: randomUUID() } } } }, new Headers({ "X-Agent-Relay-Desktop": "1" })),
+  { required: true, nativeSession: { kind: "codex", id: f.sid } });
+  const offered = await request(f.env.origin, `${identitiesPath(f.env.workspaceId)}?source_id=${f.sourceId}`, { token: f.parent.accessToken });
+  assert.equal(offered.body.capabilities.codex_active_sender, 1);
+  const listed = value(await f.call("list_relay_agents", { status: "all" }));
+  assert.equal(listed.agents.find((agent: any) => agent.address === current.address).session_kind, "codex");
+});
+
+test("rotating current sender preserves the registration row and legacy session binding; rename-back uses the registration", async t => {
+  const f = await fixture(t);
+  const row = (await f.env.database.query<{ id: string }>("SELECT id FROM desktop_relay_identities WHERE agent_remote_id=$1", [f.original.id])).rows[0]!;
+  await bindDesktopSession(f.env.database, { workspaceId: f.env.workspaceId, userId: f.env.ownerId,
+    identityId: row.id, sessionHash: "legacy-fixture" });
+  const next = f.env.world.addAgent("newest-alias", { ...f.owned, alias_of: f.original.name });
+  f.original.metadata.renamed_to = next.name;
+  const updated = await f.sync([f.identity(f.original, "codex"), f.identity(next, "codex_sender")]);
+  assert.equal(updated.status, 200, updated.raw);
+  assert.equal(value(await f.call("send_relay_message", { to: "peer", text: "rotated" })).from, next.name);
+  assert.equal((await f.env.database.query("SELECT id FROM desktop_relay_identities WHERE agent_remote_id=$1", [f.original.id])).rows[0]!.id, row.id);
+  assert.equal((await f.env.database.query("SELECT desktop_identity_id FROM desktop_relay_session_bindings WHERE session_hash=$1", ["legacy-fixture"])).rows[0]!.desktop_identity_id, row.id);
+  assert.equal((await f.env.database.query("SELECT 1 FROM desktop_relay_identities WHERE agent_remote_id=$1", [f.current.id])).rows.length, 0);
+  delete f.original.metadata.renamed_to;
+  assert.equal(value(await f.call("send_relay_message", { to: "peer", text: "renamed back" })).from, f.original.name);
+});
