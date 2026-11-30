@@ -45,7 +45,25 @@ test("fresh challenges, restart ordering, half-open expiry and durable rollback 
       await db.close(); db = connect();
       await refused(sample(2n, 105n, 115n), "clock_order_unproven");
       assert.deepEqual(await decide(sample(3n, 115n, 199n)), { allowed: true });
-      await refused(sample(4n, 199n, 200n), "outside_validity");
+      const mutable = { sequence: 4n, earliestNs: 199n, latestNs: 200n };
+      await db.transaction(async tx => {
+        let release!: () => void;
+        const updating = new Promise<void>(r => { release = r; });
+        let resume!: () => void;
+        const resumed = new Promise<void>(r => { resume = r; });
+        const mutableSample = { ...mutable, domain: "policy", authority: "synthetic", epoch: "epoch-a", nonce: "" };
+        const decision = checkClockAtDecision({
+          ...tx,
+          async query(sql, params) {
+            if (sql.startsWith("UPDATE rp_clock")) { release(); await resumed; }
+            return tx.query(sql, params);
+          },
+        }, "policy", bounds, async challenge => Object.assign(mutableSample, challenge));
+        await Promise.race([updating, decision.then(() => { throw Error("expected clock update"); })]);
+        mutableSample.latestNs = 199n;
+        resume();
+        assert.deepEqual(await decision, { allowed: false, reason: "outside_validity" });
+      });
       await refused(sample(5n, 50n, 70n), "clock_rollback");
       await db.close(); db = connect();
       await refused(sample(6n, 201n, 202n), "clock_unavailable");

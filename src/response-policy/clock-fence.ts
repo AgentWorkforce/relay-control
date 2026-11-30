@@ -32,25 +32,27 @@ export async function checkClockAtDecision(tx: SqlExecutor, domain: string,
   if (!row || row.uncertain) return deny("clock_unavailable");
   const challenge = { domain, authority: row.authority, epoch: row.epoch, nonce: randomUUID() };
   const sample = await verify({ ...challenge });
-  if (!sample || sample.domain !== domain || sample.authority !== row.authority || sample.epoch !== row.epoch ||
-      sample.nonce !== challenge.nonce || !counter(sample.sequence) || !counter(sample.earliestNs) ||
-      !counter(sample.latestNs) || sample.earliestNs > sample.latestNs)
+  if (!sample) return deny("clock_unavailable");
+  const { sequence, earliestNs, latestNs } = sample;
+  if (sample.domain !== domain || sample.authority !== row.authority || sample.epoch !== row.epoch ||
+      sample.nonce !== challenge.nonce || !counter(sequence) || !counter(earliestNs) ||
+      !counter(latestNs) || earliestNs > latestNs)
     return deny("clock_unavailable");
 
   // A fresh challenge carrying a non-advancing sequence or a strictly earlier
   // interval contradicts the authority's ordering contract. Persist quarantine.
-  if (sample.sequence <= BigInt(row.sequence) || sample.latestNs < BigInt(row.earliest_ns)) {
+  if (sequence <= BigInt(row.sequence) || latestNs < BigInt(row.earliest_ns)) {
     await tx.query("UPDATE rp_clock SET uncertain=true WHERE domain=$1", [domain]);
     return deny("clock_rollback");
   }
-  if (sample.earliestNs < BigInt(row.latest_ns)) {
+  if (earliestNs < BigInt(row.latest_ns)) {
     await tx.query(`UPDATE rp_clock SET sequence=$2, earliest_ns=GREATEST(earliest_ns,$3),
-      latest_ns=GREATEST(latest_ns,$4) WHERE domain=$1`, [domain, sample.sequence.toString(),
-      sample.earliestNs.toString(), sample.latestNs.toString()]);
+      latest_ns=GREATEST(latest_ns,$4) WHERE domain=$1`, [domain, sequence.toString(),
+      earliestNs.toString(), latestNs.toString()]);
     return deny("clock_order_unproven");
   }
   await tx.query("UPDATE rp_clock SET sequence=$2, earliest_ns=$3, latest_ns=$4 WHERE domain=$1",
-    [domain, sample.sequence.toString(), sample.earliestNs.toString(), sample.latestNs.toString()]);
-  if (sample.earliestNs < fromNs || sample.latestNs >= untilNs) return deny("outside_validity");
+    [domain, sequence.toString(), earliestNs.toString(), latestNs.toString()]);
+  if (earliestNs < fromNs || latestNs >= untilNs) return deny("outside_validity");
   return { allowed: true as const };
 }
