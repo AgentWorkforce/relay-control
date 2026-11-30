@@ -16,9 +16,9 @@ test("fresh challenges, restart ordering, half-open expiry and durable rollback 
     const schema = "clock_" + randomUUID().replaceAll("-", "");
     const connect = () => new PostgresDatabase(new pg.Pool({ connectionString: url, max: 1, options: "-c search_path=" + schema }));
     let db = connect();
-    const decide = (verify: VerifiedClock) => db.transaction(async tx => {
+    const decide = (verify: VerifiedClock, validity = bounds) => db.transaction(async tx => {
       await tx.query("SELECT id FROM grant_stub WHERE id=1 FOR UPDATE");
-      const decision = await checkClockAtDecision(tx, "policy", bounds, verify);
+      const decision = await checkClockAtDecision(tx, "policy", validity, verify);
       if (decision.allowed) await tx.query("INSERT INTO decision_stub DEFAULT VALUES");
       return decision;
     });
@@ -33,7 +33,15 @@ test("fresh challenges, restart ordering, half-open expiry and durable rollback 
       await refused(async () => null, "clock_unavailable");
       await refused(async challenge => ({ ...challenge, nonce: "old", sequence: 1n, earliestNs: 100n, latestNs: 110n }), "clock_unavailable");
       await refused(async challenge => ({ ...challenge, epoch: "other", sequence: 1n, earliestNs: 100n, latestNs: 110n }), "clock_unavailable");
-      assert.deepEqual(await decide(sample(1n, 100n, 110n)), { allowed: true });
+      const shortLifetime = { fromNs: 100n, untilNs: 105n };
+      const mutateAfterVerificationStarts: VerifiedClock = async challenge => {
+        await Promise.resolve();
+        shortLifetime.untilNs = 200n;
+        return { ...challenge, sequence: 0n, earliestNs: 100n, latestNs: 105n };
+      };
+      assert.deepEqual(await decide(mutateAfterVerificationStarts, shortLifetime),
+        { allowed: false, reason: "outside_validity" });
+      assert.deepEqual(await decide(sample(1n, 105n, 110n)), { allowed: true });
       await db.close(); db = connect();
       await refused(sample(2n, 105n, 115n), "clock_order_unproven");
       assert.deepEqual(await decide(sample(3n, 115n, 199n)), { allowed: true });

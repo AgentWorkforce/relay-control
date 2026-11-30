@@ -23,7 +23,8 @@ function counter(value: unknown): value is bigint {
 export async function checkClockAtDecision(tx: SqlExecutor, domain: string,
   validity: { fromNs: bigint; untilNs: bigint }, verify: VerifiedClock) {
   const deny = (reason: string) => ({ allowed: false as const, reason });
-  if (!counter(validity.fromNs) || !counter(validity.untilNs) || validity.fromNs >= validity.untilNs)
+  const { fromNs, untilNs } = validity;
+  if (!counter(fromNs) || !counter(untilNs) || fromNs >= untilNs)
     return deny("invalid_validity");
   const result = await tx.query<{authority: string; epoch: string; sequence: string; earliest_ns: string; latest_ns: string; uncertain: boolean}>(
     "SELECT authority, epoch, sequence, earliest_ns, latest_ns, uncertain FROM rp_clock WHERE domain=$1 FOR UPDATE", [domain]);
@@ -50,6 +51,6 @@ export async function checkClockAtDecision(tx: SqlExecutor, domain: string,
   }
   await tx.query("UPDATE rp_clock SET sequence=$2, earliest_ns=$3, latest_ns=$4 WHERE domain=$1",
     [domain, sample.sequence.toString(), sample.earliestNs.toString(), sample.latestNs.toString()]);
-  if (sample.earliestNs < validity.fromNs || sample.latestNs >= validity.untilNs) return deny("outside_validity");
+  if (sample.earliestNs < fromNs || sample.latestNs >= untilNs) return deny("outside_validity");
   return { allowed: true as const };
 }
