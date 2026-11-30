@@ -223,6 +223,57 @@ test("sender adoption survives omission and token rotation on the canonical regi
   assert.equal(value(await f.call("send_relay_message", { to: "peer", text: "authorized", reply_to: parent.message.id })).from, f.original.name);
 });
 
+test("a transient canonical verification outage preserves the adopted registration and latch", async t => {
+  const f = await fixture(t);
+  const before = (await f.env.database.query<{ id: string; codex_sender_required: boolean }>(
+    "SELECT id,codex_sender_required FROM desktop_relay_identities WHERE agent_remote_id=$1", [f.original.id])).rows[0]!;
+  assert.equal(before.codex_sender_required, true);
+  f.env.world.failNext("GET", "/v1/agent", 503);
+  assert.equal((await f.sync()).status, 503);
+  assert.deepEqual((await f.env.database.query(
+    "SELECT id,codex_sender_required FROM desktop_relay_identities WHERE agent_remote_id=$1", [f.original.id])).rows[0], before);
+  assert.equal((await f.env.database.query("SELECT 1 FROM desktop_relay_identities WHERE agent_remote_id=$1", [f.current.id])).rows.length, 1);
+  assert.equal((await f.sync([f.identity(f.original, "codex")])).status, 200);
+  const writes = f.env.world.messages.size;
+  assert.match(error(await f.call("send_relay_message", { to: "peer", text: "outage must not reset adoption" })), /not synced/);
+  assert.equal(f.env.world.messages.size, writes);
+});
+
+test("definite canonical refusal ends the persisted registration; same-actor legacy re-admission needs fresh credential proof", async t => {
+  const f = await fixture(t);
+  const before = (await f.env.database.query<{ id: string; codex_sender_required: boolean }>(
+    "SELECT id,codex_sender_required FROM desktop_relay_identities WHERE agent_remote_id=$1", [f.original.id])).rows[0]!;
+  assert.equal(before.codex_sender_required, true);
+  await bindDesktopSession(f.env.database, { workspaceId: f.env.workspaceId, userId: f.env.ownerId,
+    identityId: before.id, sessionHash: "adopted-before-refusal" });
+  const stale = f.identity(f.original, "codex");
+  f.env.world.rotateToken(f.original.name);
+  const refused = await f.sync([stale, f.identity(f.current, "codex_sender")]);
+  assert.equal(refused.status, 200, refused.raw);
+  assert.equal(refused.body.synced, 0);
+  assert.deepEqual(refused.body.skipped.map((row: { reason: string }) => row.reason), ["unverified", "invalid_codex_sender"]);
+  assert.equal((await f.env.database.query("SELECT 1 FROM desktop_relay_identities")).rows.length, 0);
+  assert.equal((await f.env.database.query("SELECT 1 FROM desktop_relay_session_bindings")).rows.length, 0);
+  const writes = f.env.world.messages.size;
+  assert.match(error(await f.call("send_relay_message", { to: "peer", text: "no registration" })), /not synced/);
+  assert.equal((await f.sync([stale])).body.synced, 0, "a rejected credential cannot recreate the row");
+  assert.match(error(await f.call("send_relay_message", { to: "peer", text: "stale proof still refused" })), /not synced/);
+  assert.equal(f.env.world.messages.size, writes);
+  const readmitted = await f.sync([f.identity(f.original, "codex")]);
+  assert.equal(readmitted.status, 200, readmitted.raw);
+  assert.equal(readmitted.body.synced, 1);
+  const after = (await f.env.database.query<{ id: string; codex_sender_required: boolean; agent_remote_id: string; source_id: string; native_session_id: string }>(
+    "SELECT id,codex_sender_required,agent_remote_id,source_id,native_session_id FROM desktop_relay_identities")).rows[0]!;
+  assert.notEqual(after.id, before.id);
+  assert.equal(after.agent_remote_id, f.original.id);
+  assert.equal(after.source_id, f.sourceId);
+  assert.equal(after.native_session_id, f.sid);
+  assert.equal(after.codex_sender_required, false);
+  assert.equal((await f.env.database.query("SELECT 1 FROM desktop_relay_session_bindings")).rows.length, 0);
+  assert.equal(value(await f.call("relay_status")).codex_sender_reason, "legacy_original");
+  assert.equal(value(await f.call("send_relay_message", { to: "peer", text: "freshly verified registration" })).from, f.original.name);
+});
+
 test("a rejected sender attempt adopts only its admitted canonical native thread", async t => {
   const f = await fixture(t, false, false);
   const otherSid = randomUUID();

@@ -68,6 +68,11 @@ Included:
   attempted sender-role adoption. A new canonical actor starts its own
   adoption state. Before adoption, a missing sender permits the verified
   original registration to send with `legacy_original` guidance.
+  The latch belongs to the persisted canonical row. Transient sync outages
+  preserve it. A definite identity refusal deletes that registration and its
+  links; even the same actor/source/thread must prove its credential again
+  to create a fresh row. An original-only re-admission starts unadopted and
+  can use legacy fallback. A valid rotation on a retained row keeps adoption.
   That fallback rechecks the same canonical binding and credential, adoption
   and sender absence in one database snapshot before it authorizes the send.
   Invalid sender bindings, disagreeing rename markers and unavailable sender
@@ -77,6 +82,10 @@ Included:
   Canonical verification failures or a positively contradicted canonical
   binding require fresh proof for the whole operation. Native status
   and join explain the unavailable sender and report `dm_sender_ready: false`.
+  After a Desktop downgrade, restore a compatible Desktop on the same
+  installation and workspace, then re-sync the valid original/sender pair.
+  Confirm `relay_status` reports the intended current address and
+  `dm_sender_ready: true` before resuming new DMs.
   Relaycast deduplicates within the acting identity: after a sender transition,
   inspect receipts and both histories before retrying an unconfirmed new DM.
 - provider catalog at `GET /api/v1/workspaces/:id/providers` (and in
