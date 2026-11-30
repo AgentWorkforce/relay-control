@@ -1562,6 +1562,17 @@ export class ControlPlaneStore {
     | { kind: "error"; error: string; intervalSeconds: number }
   > {
     return this.database.transaction(async (tx) => {
+      // Lock order is grant, then device row, as connector revocation takes
+      // them (revokeMcpOAuthGrantRows locks the grant, then updates device
+      // rows). Read which grant approved this request without a lock, share-
+      // lock it first, then lock the row and check the grant is unchanged.
+      // The opposite order deadlocks a poll against a concurrent revocation.
+      const link = await tx.query<{ grant_id: string | null }>(
+        "SELECT approved_by_oauth_grant_id AS grant_id FROM device_authorizations WHERE device_code_hash = $1",
+        [hashSecret(deviceCode)],
+      );
+      const linkedGrant = link.rows[0]?.grant_id ?? null;
+      const grantLive = linkedGrant ? await lockLiveOauthGrant(tx, linkedGrant) : true;
       const found = await tx.query<{
         id: string;
         status: string;
@@ -1615,8 +1626,11 @@ export class ControlPlaneStore {
         return fail("invalid_grant");
       }
       // A device approve_relay_device approved is collected only while its
-      // connector is live, serialized with that connector's revocation.
-      if (row.approved_by_oauth_grant_id && !await lockLiveOauthGrant(tx, row.approved_by_oauth_grant_id)) {
+      // connector is live, serialized with that connector's revocation. An
+      // approval that landed between the unlocked read and the row lock has a
+      // grant this transaction did not lock: refuse rather than mint past it.
+      if (row.approved_by_oauth_grant_id !== linkedGrant) return fail("authorization_pending");
+      if (row.approved_by_oauth_grant_id && !grantLive) {
         await tx.query("UPDATE device_authorizations SET status = 'denied', updated_at = now() WHERE id = $1 AND status = 'approved'", [row.id]);
         return fail("access_denied");
       }
