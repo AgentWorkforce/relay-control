@@ -25,3 +25,9 @@ Serialize closure with receipt commit, retirement and generation replacement und
 ## Acceptance gates
 
 Review wire compatibility with Cloud before adopting this proposal. Require authenticated self-person and owned-agent positive cases, swapped kinds and lost ownership refusal, cross-tenant indistinguishable refusal, same-key/different-request conflict, duplicate/lost-ACK recovery, and both PostgreSQL lock orders on independent connections. Storage implementation, physical expiry semantics and the HTTP release boundary remain unverified. Production stays unmounted.
+
+## Unmounted PostgreSQL source checkpoint
+
+`src/response-policy/grant-transaction.ts` implements the closure/receipt ordering slice. Both operations lock the same grant row and read a current, purpose-specific service/person/typed-subject delegation under a shared row lock. The caller supplies the actor only after authentication; the adapter never parses an actor from HTTP. Self-person must equal the authenticated person. Owned-agent requires the exact current owner/agent binding. The binding authority must retire the stored relation synchronously on ownership or delegation loss and use the same grant-first lock order. An asynchronously refreshed Cloud snapshot cannot populate this authority. Credential authentication, mapping population/retirement and actual HTTP release remain integration dependencies.
+
+The disposable schema is in `test/fixtures/response-policy-pg/schema.sql`. No production migration installs it. Independent PostgreSQL connections exercise closure-first (zero receipts/outbox) and receipt-first (one historical receipt/outbox); both preserve one durable closure and refuse a retry after authorization loss. This slice accepts an already verified publication key and digest. Native epoch/claim retirement, enrollment, proof verification, physical commit-time expiry, scoped replay and production lifecycle fencing beyond this grant remain outside its evidence.
