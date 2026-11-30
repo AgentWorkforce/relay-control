@@ -566,7 +566,7 @@ function createRelayService(context: McpContext) {
     return linked;
   }
 
-  type CodexSenderReason = "legacy_original" | "codex_sender_not_synced" | "codex_sender_marker_mismatch" | "codex_sender_state_unknown";
+  type CodexSenderReason = "legacy_original" | "codex_sender_not_synced" | "codex_sender_marker_mismatch";
   let directLinked: Promise<{ sender: DesktopActor | null; original: DesktopActor | null; reason?: CodexSenderReason }> | undefined;
   /** Only DM tools follow the separately synced sender; native authority stays on desktop(). */
   function directDesktop() {
@@ -586,11 +586,12 @@ function createRelayService(context: McpContext) {
       } catch (error) {
         if (error instanceof DesktopIdentityUnavailable) {
           if (error.message !== DESKTOP_IDENTITY_MESSAGES.notSynced) throw new RelayToolError(error.message);
-          // A missing gate-only advisory card does not prove that this
-          // registration is still the current sender. Keep it available only
-          // for authorized original-parent replies until that state is known.
-          return { sender: null, original, reason: !original.markersKnown ? "codex_sender_state_unknown" as const
-            : original.codexSenderRequired ? "codex_sender_not_synced" as const : "legacy_original" as const };
+          // Before adoption this preserves the original verified credential,
+          // including gate-only installs whose advisory cards are optional.
+          // After adoption, missing card/sender state cannot restore that
+          // legacy path; only exact original-parent replies remain available.
+          return { sender: null, original, reason: original.codexSenderRequired
+            ? "codex_sender_not_synced" as const : "legacy_original" as const };
         }
         throw error;
       }

@@ -106,6 +106,41 @@ async function gateDesktop(t: TestContext) {
   return { env, parent, signer, sourceId, state, enrol, sync, stored, keys };
 }
 
+test("gate-only legacy Codex compatibility ends at sender adoption even with a missing card", async t => {
+  const f = await gateDesktop(t);
+  const sid = randomUUID();
+  const original = f.enrol("legacy-codex-original");
+  const current = f.enrol("legacy-codex-current");
+  f.env.world.agents.get(original.name)!.metadata.renamed_to = current.name;
+  f.env.world.agents.get(current.name)!.metadata.alias_of = original.name;
+  const registration = { ...original, native_session: { kind: "codex", id: sid } };
+  const sync = (includeSender: boolean) => request(f.env.origin, identitiesPath(f.env.workspaceId), {
+    method: "PUT", token: f.parent.accessToken, body: { source_id: f.sourceId, identities: [registration,
+      ...(includeSender ? [{ ...current, native_session: { kind: "codex_sender", id: sid } }] : [])] },
+  });
+  const call = async () => {
+    f.env.world.failNext("GET", `/v1/agents/${original.name}`, 404);
+    const response = await fetch(`${f.env.origin}${MCP_PATH}`, {
+      method: "POST", headers: { authorization: `Bearer ${f.parent.accessToken}`, "X-Agent-Relay-Desktop": "1",
+        accept: "application/json, text/event-stream", "content-type": "application/json" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "send_relay_message",
+        arguments: { to: "peer", text: "compatibility check" }, _meta: { threadId: sid } } }),
+    });
+    assert.equal(response.status, 200);
+    return (await response.json() as Record<string, any>).result;
+  };
+  assert.equal((await sync(false)).status, 200);
+  const legacy = await call();
+  assert.notEqual(legacy.isError, true, JSON.stringify(legacy));
+  assert.equal(legacy.structuredContent.from, original.name);
+  assert.equal((await sync(true)).status, 200);
+  assert.equal((await sync(false)).status, 200);
+  const writes = f.env.world.messages.size;
+  assert.equal((await call()).isError, true);
+  assert.equal(f.env.world.messages.size, writes);
+  assert.deepEqual(f.state.leaked, []);
+});
+
 test("gate-only native Codex uses each verified DM sender's rg_ token and refuses unrelated parents", async t => {
   const f = await gateDesktop(t);
   const sid = randomUUID();

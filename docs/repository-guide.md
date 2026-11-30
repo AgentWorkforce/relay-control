@@ -130,10 +130,11 @@ kind-exact native lookups ignore sender rows until the next source sync removes
 them. A rollback does not itself remove persisted adoption state.
 
 Gate-only installs keep each `rg_` credential on relaygate. A registration's
-missing advisory card retains its identity verification behavior, but cannot
-establish the current Codex sender, even when its sender row is also absent.
-Fresh Codex DMs are refused until that state is known; a verified
-original-parent reply remains available. Other providers keep their existing
+missing advisory card retains its identity verification behavior and the
+pre-adoption legacy-original path. After sender adoption it cannot establish
+the current Codex sender, even when its sender row is also absent. Fresh
+Codex DMs then refuse until that state is known; a verified original-parent
+reply remains available. Other providers keep their existing
 registration path. This change neither provisions nor deploys a Desktop or
 Control update.
 
