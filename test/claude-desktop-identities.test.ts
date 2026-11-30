@@ -18,12 +18,12 @@ import type { Database } from "../src/database.js";
 const ownerHash = (userId: string) => createHash("sha256").update(userId).digest("hex");
 const PROOF = "_agent_relay_attestation";
 
-async function rpc(origin: string, token: string, body: unknown, options: { desktop?: boolean; path?: string } = {}) {
+async function rpc(origin: string, token: string, body: unknown, options: { desktop?: boolean; path?: string; headers?: Record<string, string> } = {}) {
   const response = await fetch(`${origin}${options.path ?? MCP_PATH}`, {
     method: "POST",
     headers: {
       authorization: `Bearer ${token}`, accept: "application/json, text/event-stream", "content-type": "application/json",
-      ...(options.desktop === false ? {} : { "x-agent-relay-desktop": "1" }),
+      ...(options.desktop === false ? {} : { "x-agent-relay-desktop": "1" }), ...options.headers,
     },
     body: JSON.stringify(body),
   });
@@ -69,7 +69,7 @@ test("desktop identities advertise claude_session_attestation and MCP initialize
   const listed = await request(env.origin, `/cloud${identitiesPath(env.workspaceId)}?source_id=${sourceId}`, { token: parent.accessToken });
   assert.equal(listed.status, 200);
   assert.deepEqual(listed.body.capabilities, {
-    native_session_identity: 1, claude_session_attestation: 1, copilot_session_attestation: 1, cursor_session_attestation: 1,
+    native_session_identity: 1, provider_native_session_identity: 1, claude_active_alias: 1, claude_session_attestation: 1, copilot_session_attestation: 1, cursor_session_attestation: 1,
     claude_attestation_handoff: 1, claude_attestation_async_handoff: 1,
   });
   const stored = await env.database.query<{ native_session_kind: string }>(
@@ -729,4 +729,89 @@ test("two different proofs racing over one marker: exactly one is stored, the ot
   assert.deepEqual(results.slice().sort(), ["conflict", "stored"]);
   const [row] = await handoffRows(env);
   assert.equal(row!.proof, proofs[results.indexOf("stored")]);
+});
+
+test("Desktop v2 snapshot binds argument and handed-off Claude calls to the current alias credential", async t => {
+  const { env, parent, sourceId, chat, identity, attestationKey, hand, sign, plain, call } = await handoffDesktop(t);
+  const alias = env.world.addAgent("current-claude", { ...chat.metadata, alias_of: chat.name });
+  chat.metadata.renamed_to = alias.name;
+  const sibling = env.world.addAgent("sibling-claude", { ...chat.metadata, renamed_to: null });
+  const siblingAddress = `${sibling.name}@cloud-${sibling.id}`;
+  const siblingSid = randomUUID();
+  const sync = () => request(env.origin, identitiesPath(env.workspaceId), { method: "PUT", token: parent.accessToken,
+    body: { source_id: sourceId, attestation_key: attestationKey, claude_attestation_version: 2,
+      identities: [{ name: chat.name, address: identity.address, agent_id: chat.id, token: chat.token },
+        { ...identity, name: alias.name, address: `${alias.name}@cloud-${alias.id}`, agent_id: alias.id, token: alias.token },
+        { name: sibling.name, address: siblingAddress, agent_id: sibling.id, token: sibling.token,
+          native_session: { kind: "claude", id: siblingSid } }] } });
+  const legacy = await call("send_relay_message", { to: "peer", text: "stale" });
+  const receipt = await sync();
+  assert.equal(receipt.status, 200, receipt.raw);
+  assert.equal(receipt.body.synced, 3);
+  assert.equal(receipt.body.claude_attestation_version, 2);
+  const claims = (id: string) => ({ v: 2, workspace_id: env.workspaceId, user_id: env.ownerId, agent_id: alias.id,
+    link_address: identity.address, credential_sha256: createHash("sha256").update(id).update(Buffer.from([0])).update(alias.token).digest("base64url") });
+  const args = { to: "peer", text: "bound" };
+  for (const transport of ["argument", "handoff"]) {
+    const id = toolUseId();
+    const proof = await sign("send_relay_message", id, { extra: claims(id) });
+    const body = plain("send_relay_message", transport === "argument" ? { ...args, [PROOF]: proof } : args, id);
+    if (transport === "handoff") assert.equal((await hand({ attestation: proof })).status, 204);
+    const sent = await rpc(env.origin, parent.accessToken, body);
+    assert.equal(sent.body.result?.structuredContent?.from, alias.name, JSON.stringify(sent.body));
+  }
+  for (const address of [identity.address, `${alias.name}@cloud-${alias.id}`, "unrelated@cloud-1"]) {
+    const id = toolUseId();
+    const joined = await rpc(env.origin, parent.accessToken, await call("join_relay", { desktop_address: address },
+      { tuid: id, extra: claims(id) }));
+    if (address.startsWith("unrelated")) assert.equal(joined.body.result?.isError, true);
+    else assert.equal(joined.body.result?.structuredContent?.name, alias.name);
+  }
+  const writes = env.world.messages.size;
+  assert.equal((await rpc(env.origin, parent.accessToken, legacy)).body.result?.isError, true);
+  for (const invalid of [{ agent_id: chat.id }, { link_address: siblingAddress }, { workspace_id: randomUUID() },
+    { user_id: randomUUID() }, { credential_sha256: "A".repeat(43) }]) {
+    const id = toolUseId();
+    const result = await rpc(env.origin, parent.accessToken, await call("send_relay_message", args,
+      { tuid: id, extra: { ...claims(id), ...invalid } }));
+    assert(result.body.error || result.body.result?.isError, JSON.stringify(result.body));
+  }
+  const staleId = toolUseId();
+  assert.equal((await hand({ attestation: await sign("send_relay_message", staleId, { extra: claims(staleId) }) })).status, 204);
+  env.world.rotateToken(alias.name);
+  assert.equal((await sync()).status, 200);
+  assert.equal((await rpc(env.origin, parent.accessToken, plain("send_relay_message", args, staleId))).body.result?.isError, true);
+  assert.equal(env.world.messages.size, writes);
+});
+
+test("negotiated provider snapshots dispatch only with the matching provider credential and native identifier", async t => {
+  const { env, parent, sourceId, chat } = await claudeDesktop(t);
+  const advertised = await request(env.origin, identitiesPath(env.workspaceId) + "?source_id=" + sourceId, { token: parent.accessToken });
+  assert.equal(advertised.body.capabilities.provider_native_session_identity, 1);
+  for (const kind of ["pi", "grok", "opencode"]) {
+    const actor = env.world.addAgent("native-" + kind, { ...chat.metadata });
+    const id = kind === "opencode" ? "ses_abcd1234" : randomUUID();
+    const synced = await request(env.origin, identitiesPath(env.workspaceId), { method: "PUT", token: parent.accessToken,
+      body: { source_id: sourceId, identities: [{ name: actor.name, address: `${actor.name}@cloud-${actor.id}`, token: actor.token,
+        agent_id: actor.id, native_session: { kind, id } }] } });
+    assert.equal(synced.body.synced, 1, synced.raw);
+    const token = desktopSecret();
+    const registered = await request(env.origin, tokensPath(env.workspaceId), { method: "POST", token: parent.accessToken,
+      body: { provider: kind, installationId: installationId(), accessToken: token } });
+    assert.equal(registered.status, 201, registered.raw);
+    const send = (native: string, bearer = token) => rpc(env.origin, bearer, { jsonrpc: "2.0", id: 1, method: "tools/call",
+      params: { name: "send_relay_message", arguments: { to: "peer", text: kind },
+        ...(kind === "opencode" ? { _meta: { "ai.opencode/sessionID": native } } : {}) } },
+      { desktop: false, headers: kind === "opencode" ? {} : { "x-agent-relay-native-session-id": native } });
+    assert.equal((await send(id)).body.result?.structuredContent?.from, actor.name);
+    const writes = env.world.messages.size;
+    assert.equal((await send(kind === "opencode" ? "ses_other5678" : randomUUID())).body.result?.isError, true);
+    const otherToken = desktopSecret();
+    const wrongProvider = await request(env.origin, tokensPath(env.workspaceId), { method: "POST", token: parent.accessToken,
+      body: { provider: kind === "pi" ? "grok" : "pi", installationId: installationId(), accessToken: otherToken } });
+    assert.equal(wrongProvider.status, 201, wrongProvider.raw);
+    const denied = await send(id, otherToken);
+    assert(denied.body.error || denied.body.result?.isError, JSON.stringify(denied.body));
+    assert.equal(env.world.messages.size, writes);
+  }
 });

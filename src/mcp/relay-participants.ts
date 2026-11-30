@@ -554,7 +554,7 @@ function createRelayService(context: McpContext) {
         return { ...await linkedDesktopIdentity({
           database, keyring, client, ...(gate ? { gate } : {}), relaycastApiKey: key,
           workspaceId, userId, relaycastWorkspaceId: relayWorkspaceId,
-          nativeSession: desktopCall.nativeSession, sourceId: desktopCall.nativeSourceId,
+          nativeSession: desktopCall.nativeSession, sourceId: desktopCall.nativeSourceId, claudeSender: desktopCall.claudeSender,
         }), desktop: true as const };
       } catch (error) {
         if (error instanceof DesktopIdentityUnavailable) throw new RelayToolError(error.message);
@@ -967,7 +967,7 @@ function createRelayService(context: McpContext) {
         continue;
       }
       matched.add(agent.id);
-      const kind = row.native_session_kind.trim();
+      const kind = row.native_session_kind === "claude_bound" ? "claude" : row.native_session_kind.trim();
       if (syncedSessionKinds.has(kind) && syncedSessionId.test(row.native_session_id)) {
         sessions.set(agent.id, { sessionId: row.native_session_id, sessionKind: kind });
       }
@@ -1216,7 +1216,7 @@ function createRelayService(context: McpContext) {
       // accepted (trimmed, any letter case) and description is ignored, since
       // this join never changes the card. Another name or address is refused.
       const otherName = Boolean(input.name) && input.name!.trim().toLowerCase() !== identity.name.toLowerCase();
-      if (otherName || (input.desktop_address && input.desktop_address !== identity.address)) {
+      if (otherName || (input.desktop_address && input.desktop_address !== identity.address && input.desktop_address !== desktopCall.claudeSender?.linkAddress)) {
         throw new RelayToolError(MANAGED_JOIN_REFUSED);
       }
       return { joined: true, linked: "desktop" as const, name: identity.name, address: identity.address,

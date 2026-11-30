@@ -23,8 +23,23 @@ and sends the installation's Ed25519 key as
 `kid` must be base64url (no padding) of the first 16 bytes of SHA-256 over the
 raw key; any other `kid` is refused with 400. The key is stored per owner,
 workspace and source in `desktop_attestation_keys` (migration 0020, shared
-with Copilot): each sync replaces it, a sync without it removes it, and
-clearing the source's identities removes it.
+with Copilot). Omitting the key preserves it. An explicit null or an empty identity snapshot removes it.
+
+### Active aliases
+
+When the capability response includes `claude_active_alias: 1`, Desktop can send
+`claude_attestation_version: 2` with its snapshot. It includes the stable
+original registration and assigns the native Claude SID only to the current
+sender. Control stores the proof mode with the native row in the snapshot
+transaction and echoes version 2 when a Claude row was accepted.
+
+Both direct and handed-off version 2 proofs sign the workspace, user, current
+agent ID, original link address and an unpadded base64url SHA-256 digest of
+the UTF-8 tool-use ID, a zero byte and the current sender token. Actor resolution
+checks the signed binding against the synced credential. A verified original
+address can identify the chat on join while the current sender handles its DM.
+A legacy version 1 proof continues to work for a legacy snapshot. Once the
+native row requires version 2, an outstanding version 1 proof cannot act as it.
 
 ## The proof
 

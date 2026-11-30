@@ -13748,6 +13748,8 @@ components:
       required: [native_session_identity, copilot_session_attestation]
       properties:
         native_session_identity: { type: integer, const: 1 }
+        provider_native_session_identity: { type: integer, const: 1 }
+        claude_active_alias: { type: integer, const: 1 }
         claude_session_attestation: { type: integer, const: 1 }
         copilot_session_attestation: { type: integer, const: 1 }
         cursor_session_attestation:
@@ -13788,6 +13790,7 @@ components:
                 properties:
                   kind: { type: string, enum: [codex, grok, pi, claude, copilot, cursor, opencode] }
                   id: { type: string, description: A UUID, or `ses_...` for opencode. }
+        claude_attestation_version: { type: integer, const: 2 }
         attestation_key:
           type: object
           additionalProperties: false
@@ -13801,6 +13804,7 @@ components:
       required: [synced, identities]
       properties:
         synced: { type: integer }
+        claude_attestation_version: { type: integer, const: 2 }
         skipped:
           type: array
           items:
