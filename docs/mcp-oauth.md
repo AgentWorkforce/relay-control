@@ -339,3 +339,70 @@ The Events endpoint is a separate module and is not advertised by this module.
 Existing hosted grants are not carried over. Clients must reconnect unless
 the operator has a separately reviewed import procedure. Legacy hosted tokens
 are not accepted by this issuer or MCP resolver.
+
+## Device sign-in approval from Claude Code on the web
+
+`approve_relay_device` lets a Claude Code on the web session approve its own
+Agent Relay device sign-in through its OAuth MCP connection, so the
+container's probe joins the relay without a manual approval. It is ported
+from Agent Relay Cloud (AgentWorkforce/cloud#6898 and its review follow-up
+#6902) and is listed only for an OAuth connection whose request carries a
+valid `X-Agent-Relay-Web-Session` (the container's
+`CLAUDE_CODE_REMOTE_SESSION_ID`, `cse_…`, sent by the agent-relay-sessions
+plugin's `.mcp.json`).
+
+How a code is approved:
+
+1. The device calls `POST /api/v1/auth/device/start` with
+   `web_session_id` set to its session id, and optionally `workspace_id`.
+   A malformed value gets a 400. Neither field grants anything by itself.
+2. The agent in that container calls the tool with the `user_code` its own
+   setup printed.
+3. The server approves only a pending, unexpired code whose `web_session_id`
+   equals the call's header, as the OAuth person, in the connection's
+   workspace, while they are a member there. The connection's grant must
+   still be live (`McpOAuthConnection.lock`). Every refusal leaves the code
+   pending for the approval page.
+
+Web session ids are effectively public, because the claude.ai/code session
+URL carries the same id. So the following rules also apply:
+
+- **One request per session.** A second pending request for the same session
+  marks every pending one contested (`web_session_contested_at`). None of
+  them can then be approved from the session, and `lookup` returns
+  `contested: true` so the approval page can warn.
+- **Already signed in.** A session this person already approved a bound
+  request for, within the device session's refresh lifetime, is refused with
+  `web_session_signed_in`. This holds whatever happened to that request
+  afterwards: collected, lapsed, or voided by a connector revocation. Only the
+  caller's own approvals count.
+- **Workspace.** A device that named a different `workspace_id` is refused.
+- **Caps.** At most 3 approvals per session and 5 per person in 24 hours,
+  counted durably under advisory locks. Calls are also limited in-process to
+  10 per person and 5 per session per 10 minutes.
+
+A refusal never returns an approval link pre-filled with a code. For a code
+that is not this session's (`web_session_mismatch`, `device_not_bound`,
+`not_found`) it returns no link at all.
+
+The grant is exactly what the approval page grants a device: `DEVICE_SCOPES`
+at poll. A device session has no `desktop:workspaces`, so it cannot pick
+another workspace.
+
+Every approval is recorded twice: `approved_via = 'mcp_web_session'` and
+`approved_by_oauth_grant_id` on the request, and a
+`device.approve_from_web_session` admin audit event in the same transaction.
+The audit target carries ids and a session hash only. Every call also logs a
+`device_approval.mcp_web_session` line, and a contested start logs
+`device_approval.web_session_contested`.
+
+Revoking the approving OAuth grant revokes the device session's whole token
+family and voids an approval the device has not collected yet. Approval and
+collection (the device's poll) each share-lock that grant row and refuse if it
+is revoked. Revocation locks the row first, so neither can slip past a
+disconnect. The lock order is grant, then session, then device row.
+
+`MCP_DEVICE_APPROVAL=off` (or `false`, `0`, `disabled`) is the kill switch.
+It refuses every call. The tool stays registered, so a client that cached it
+gets that refusal, and `describe_capabilities` reports it as restricted. The
+switch is read on every request and is on when unset.
