@@ -25,6 +25,8 @@ function fixture(t) {
     CREATE TABLE enrollment (producer TEXT PRIMARY KEY, origin TEXT, source TEXT,
       org TEXT, workspace TEXT, generation INTEGER, key_revision INTEGER, active INTEGER,
       UNIQUE(origin, source));
+    CREATE TABLE capture (producer TEXT, body_digest TEXT, origin TEXT, source TEXT,
+      org TEXT, workspace TEXT, generation INTEGER, PRIMARY KEY(producer, body_digest));
     CREATE TABLE receipt (org TEXT, workspace TEXT, invocation TEXT, revision INTEGER,
       body_digest TEXT, PRIMARY KEY(org, workspace, invocation, revision));
     CREATE TABLE erased (org TEXT, workspace TEXT, session TEXT, PRIMARY KEY(org, workspace, session));
@@ -33,6 +35,14 @@ function fixture(t) {
   const proof = { issuer: 'fixture-issuer', audience: 'observation-ingest', capability: 'core-observation',
     producer: 'core', origin, source: 'source', generation: 1, keyRevision: 1, expires: 10, digest: digest(bytes) };
   const destination = { org: 'org', workspace: 'dest' };
+
+  // Trusted capture-time fixture setup. Upload and proof issuance cannot populate this table.
+  function observe(producer, body) {
+    db.prepare(`INSERT INTO capture
+      SELECT producer, ?, origin, source, org, workspace, generation FROM enrollment
+      WHERE producer=? AND active=1`).run(digest(body), producer);
+  }
+  observe('core', bytes);
 
   function admit({ verified = proof, body = bytes, upload = destination, now = 1, beforeCommit } = {}) {
     db.exec('BEGIN IMMEDIATE');
@@ -46,6 +56,11 @@ function fixture(t) {
           || event.serviceOrigin !== row.origin || event.relaycastWorkspaceId !== row.source
           || verified.digest !== digest(body) || upload.org !== row.org || upload.workspace !== row.workspace
           || 'org' in event || 'workspace' in event) throw Error('refused');
+      const captured = db.prepare(`SELECT 1 FROM capture
+        WHERE producer=? AND body_digest=? AND origin=? AND source=? AND generation=?
+          AND org=? AND workspace=?`).get(row.producer, verified.digest, row.origin, row.source,
+          row.generation, row.org, row.workspace);
+      if (!captured) throw Error('unproven capture');
       if (db.prepare('SELECT 1 FROM erased WHERE org=? AND workspace=? AND session=?')
           .get(row.org, row.workspace, event.harnessSessionId)) throw Error('refused');
       const key = [row.org, row.workspace, event.invocationId, event.revision];
@@ -60,7 +75,7 @@ function fixture(t) {
       throw error;
     }
   }
-  return { db, lifecycle, proof, admit, count: () => db.prepare('SELECT count(*) AS n FROM receipt').get().n };
+  return { db, lifecycle, proof, admit, observe, count: () => db.prepare('SELECT count(*) AS n FROM receipt').get().n };
 }
 
 for (const [field, value] of Object.entries({
@@ -108,6 +123,7 @@ test('rollover deduplicates under fresh proof; conflicting content refuses', t =
   const verified = { ...f.proof, keyRevision: 2 };
   assert.equal(f.admit({ verified }), 'identical');
   const body = bytes.replace('exact-session', 'other-session');
+  f.observe('core', body);
   assert.throws(() => f.admit({ body, verified: { ...verified, digest: digest(body) } }), /conflict/);
   assert.equal(f.count(), 1);
 });
@@ -158,9 +174,35 @@ test('two service origins can reuse a workspace string without crossing destinat
   const f = fixture(t);
   f.lifecycle.exec("INSERT INTO enrollment VALUES ('second','https://second.invalid','source','org2','dest2',1,1,1)");
   const body = bytes.replace(origin, 'https://second.invalid');
+  f.observe('second', body);
   const verified = issueModelProof(f, body, { mode: 'hosted', authenticatedCore: 'second', platformEnrollment: true }, 'second');
   assert.throws(() => f.admit({ body, verified }), /refused/);
   assert.equal(f.admit({ body, verified, upload: { org: 'org2', workspace: 'dest2' } }), 'accepted');
   assert.equal(f.admit(), 'accepted');
   assert.equal(f.count(), 2);
+});
+
+test('fresh upload proof cannot reassign an old pending capture after remap', t => {
+  const f = fixture(t);
+  f.lifecycle.exec("UPDATE enrollment SET generation=2, workspace='new'");
+  const bootstrap = { mode: 'hosted', authenticatedCore: 'core', platformEnrollment: true };
+  const upload = { org: 'org', workspace: 'new' };
+  const verified = issueModelProof(f, bytes, bootstrap);
+  assert.equal(verified.generation, 2);
+  assert.throws(() => f.admit({ verified, upload }), /unproven capture/);
+  assert.equal(f.count(), 0);
+
+  const body = bytes.replace('"revision":1', '"revision":2');
+  f.observe('core', body);
+  assert.equal(f.admit({ verified: issueModelProof(f, body, bootstrap), body, upload }), 'accepted');
+});
+
+test('pre-enrollment capture remains unavailable after enrollment and fresh issuance', t => {
+  const f = fixture(t);
+  const body = bytes.replace('exact-session', 'pre-enrollment-session');
+  f.observe('new-core', body);
+  f.lifecycle.exec("DELETE FROM enrollment; INSERT INTO enrollment VALUES ('new-core','https://core.example.invalid','source','org','dest',2,1,1)");
+  const verified = issueModelProof(f, body, { mode: 'hosted', authenticatedCore: 'new-core', platformEnrollment: true }, 'new-core');
+  assert.throws(() => f.admit({ body, verified }), /unproven capture/);
+  assert.equal(f.count(), 0);
 });

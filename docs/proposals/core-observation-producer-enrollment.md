@@ -23,3 +23,11 @@ Core facts retain the immutable registered agent ID, exact harness/native sessio
 ## Executable model
 
 `test/core-observation-enrollment.test.mjs` uses two disposable SQLite connections and synthetic verifier output. It checks admission ordering against committed lifecycle changes and a simulated failure before commit. It models authenticated bytes with a SHA-256 digest and models signing revisions with integers. It does not authenticate a real producer or sign tokens. Production still requires an issuer, proof verification, an authoritative clock and an agreed atomic admission boundary.
+
+## Capture-time evidence for pending facts
+
+At the trusted observation of an immutable revision, bind its digest, producer, canonical source tuple, destination and non-reusable enrollment/mapping generation together. Keep this evidence as authenticated transport metadata or an immutable server-verifiable capture record, outside the closed event. Only the trusted capture path can establish it, while that enrollment is valid. Upload credential issuance, replay and backlog scanning cannot create or refresh it. A client timestamp or a later signature over old bytes does not establish when Core observed them.
+
+At admission verify both this historical evidence and the current upload proof within the existing mapping and erase fence. Require the captured generation and destination to match the current enrollment even if the source tuple stayed constant or the destination later changed back. Key rollover within one generation preserves the capture evidence. A missing capture record, an unenrolled capture or a retired generation leaves the pending fact local and unavailable. Core egress remains disabled until a real capture authority and admission verifier implement this boundary.
+
+The synthetic model represents trusted capture evidence with a separate database table. It exercises fresh credential issuance over the original pending bytes after remap, a genuinely new observation after remap, and a pre-enrollment observation presented after enrollment.
