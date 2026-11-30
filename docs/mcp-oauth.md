@@ -400,7 +400,14 @@ Revoking the approving OAuth grant revokes the device session's whole token
 family and voids an approval the device has not collected yet. Approval and
 collection (the device's poll) each share-lock that grant row and refuse if it
 is revoked. Revocation locks the row first, so neither can slip past a
-disconnect. The lock order is grant, then session, then device row.
+disconnect. The lock order is grant, then session, then device row. The poll
+reads which grant approved a request without a lock, locks that grant, and
+only then locks the request row, so it cannot deadlock against a revocation.
+`test/web-session-device-approval-postgres.test.ts` runs each race in both
+orders against real PostgreSQL (`TEST_DATABASE_URL`).
+
+No new OAuth scope is added. This is a product decision (Khaliq, 2026-11-30):
+`relay:mcp` alone may approve the session's own device sign-in.
 
 `MCP_DEVICE_APPROVAL=off` (or `false`, `0`, `disabled`) is the kill switch.
 It refuses every call. The tool stays registered, so a client that cached it
