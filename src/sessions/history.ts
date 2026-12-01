@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { z } from "zod";
 import type { SelfhostConfig } from "../config.js";
 import type { Principal } from "../store.js";
 import { ReadCursorExpiredError, UpstreamError } from "../relayhistory.js";
@@ -135,8 +136,26 @@ export function forgetHistoryTokens(config: SelfhostConfig): void {
 /** Which agent matching the backend applied; absent on a backend without prefix support. */
 export const AGENT_MATCH_HEADER = "x-sessions-read-agent-match";
 
+export const SEARCH_INCOMPLETE_HEADER = "x-sessions-read-incomplete";
+// Project only the reason, including when older readers return excluded session IDs or counts.
+export const SearchIncompleteSchema = z.object({
+  reason: z.enum(["session_partial", "session_partial_unbounded"]),
+});
+
+/** Only consume the partial-search contract on an attested workspace search page. */
+export function searchIncomplete(path: string, params: URLSearchParams, body: Record<string, unknown>, headers: Headers) {
+  if (path !== "/v1/events" || !params.has("q") || params.has("session")) return undefined;
+  const reason = headers.get(SEARCH_INCOMPLETE_HEADER);
+  if (reason === null && body.incomplete === undefined) return undefined;
+  const metadata = SearchIncompleteSchema.safeParse(body.incomplete);
+  if (!metadata.success || metadata.data.reason !== reason) {
+    throw new UpstreamError("read", 200, "RelayHistory returned inconsistent search completeness metadata");
+  }
+  return metadata.data;
+}
+
 export type HistoryRead =
-  | { status: "ok"; body: Record<string, unknown>; agentMatch?: string | null }
+  | { status: "ok"; body: Record<string, unknown>; agentMatch?: string | null; incomplete?: z.infer<typeof SearchIncompleteSchema> }
   | { status: "not_found" }
   /** The backend refused this agent filter (400 with an `agent_*` code). */
   | { status: "agent_rejected"; code: string }
@@ -236,7 +255,12 @@ export async function readWorkspaceHistory(
     if (!isRecord(body)) {
       throw new UpstreamError("read", response.status, "RelayHistory returned invalid JSON");
     }
-    return { status: "ok", body, agentMatch: response.headers.get(AGENT_MATCH_HEADER) };
+    return {
+      status: "ok",
+      body,
+      agentMatch: response.headers.get(AGENT_MATCH_HEADER),
+      incomplete: searchIncomplete(path, query, body, response.headers),
+    };
   }
   throw new UpstreamError("read", 401);
 }

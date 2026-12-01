@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { SelfhostConfig } from "../config.js";
 import { ReadCursorExpiredError, UpstreamError } from "../relayhistory.js";
 import { MCP_READER_HEADER } from "../session-read.js";
-import { isRecord, unsupportedReason, WORKSPACE_ATTESTATION_HEADER, type HistoryIdentity, type HistoryRead } from "../sessions/history.js";
+import { isRecord, searchIncomplete, unsupportedReason, WORKSPACE_ATTESTATION_HEADER, type HistoryIdentity, type HistoryRead } from "../sessions/history.js";
 import type { AccessReply, AccessRequest } from "../sessions/access.js";
 
 /**
@@ -157,7 +157,7 @@ export async function readViaSessionRead(config:ReaderConfig,identity:HistoryIde
     }
     const body:unknown=await response.json().catch(()=>null);
     if(!isRecord(body)) throw new UpstreamError("read",response.status);
-    return {status:"ok",body};
+    return { status: "ok", body, incomplete: searchIncomplete(path, query, body, response.headers) };
   }
   throw new UpstreamError("read",401);
 }

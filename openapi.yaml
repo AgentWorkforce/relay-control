@@ -5878,7 +5878,8 @@ paths:
       description: |
         Event-level search across the workspace's sessions via RelayHistory
         `GET /v1/events` (newest first, content capped at 600 characters).
-        Each match carries a hosted-style `citationPath`.
+        Each match carries a hosted-style `citationPath`. A partial page includes
+        `incomplete` and the matching `X-Sessions-Read-Incomplete` reason header.
       parameters:
         - name: q
           in: query
@@ -5909,6 +5910,10 @@ paths:
       responses:
         "200":
           description: OK
+          headers:
+            X-Sessions-Read-Incomplete:
+              description: Present on partial pages and matches incomplete.reason in the body.
+              schema: { type: string, enum: [session_partial, session_partial_unbounded] }
           content:
             application/json:
               schema:
@@ -12908,6 +12913,12 @@ components:
       type: object
       required: [matches, members, nextCursor]
       properties:
+        incomplete:
+          type: object
+          additionalProperties: false
+          required: [reason]
+          properties:
+            reason: { type: string, enum: [session_partial, session_partial_unbounded] }
         matches:
           type: array
           items:

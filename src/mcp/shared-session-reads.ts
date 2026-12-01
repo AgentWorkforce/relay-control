@@ -1,4 +1,5 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { SearchIncompleteSchema } from "../sessions/history.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import { SHARED_SESSION_READ_TOOLS } from "./catalog.js";
@@ -95,6 +96,7 @@ export const EventSchema = z.object({
 });
 
 const EventsPageSchema = z.object({
+  incomplete: SearchIncompleteSchema.optional(),
   events: z.array(EventSchema).max(100),
   nextCursor: z.string().max(MAX_CURSOR_LENGTH).nullable(),
   correlationId: z.string().max(256),
@@ -136,6 +138,7 @@ const ToolEventSchema = z.object({
 });
 
 const SearchOutputSchema = z.object({
+  incomplete: SearchIncompleteSchema.optional(),
   workspace_id: z.string(),
   matches: z.array(ToolEventSchema),
   /** Present for an agent search, which lists sessions rather than transcript excerpts. */
@@ -411,7 +414,7 @@ export function registerSharedSessionReads(mcpServer: McpServer, context: McpCon
   server.registerTool("search_shared_sessions", {
     title: "Search shared session transcripts",
     description:
-      "Search the actual transcript event content shared in an authorized workspace. Returns bounded matching excerpts and source-session citation links, not merely session metadata. Set agent to instead list one agent's sessions, newest first, returned in sessions. Transcript searches default to the last 90 days before until (or now); pass an earlier since to search older transcripts. Narrowing with since makes searches markedly faster.",
+      "Search the actual transcript event content shared in an authorized workspace. Returns bounded matching excerpts and source-session citation links, not merely session metadata. Set agent to instead list one agent's sessions, newest first, returned in sessions. Transcript searches default to the last 90 days before until (or now); pass an earlier since to search older transcripts. Narrowing with since makes searches markedly faster. An incomplete page cannot establish that the workspace has no other matches.",
     inputSchema: {
       query: z.string().trim().min(1).max(500).optional().describe("Case-insensitive transcript text to find. Required unless agent is set."),
       agent: z.string().trim().min(1).max(MAX_AGENT_LENGTH).regex(AGENT_VALUE).optional().describe("One agent's Relay name, without a leading @, to list that agent's sessions. Exact and case-insensitive. Cannot be combined with query text."),
@@ -482,6 +485,7 @@ export function registerSharedSessionReads(mcpServer: McpServer, context: McpCon
       const page = parsePage(EventsPageSchema, searchBody);
       return toolSuccess({
         workspace_id: workspaceId,
+        ...(page.incomplete && { incomplete: page.incomplete }),
         matches: groupTwinEvents(page.events).map((event) => toToolEvent(event, origin, input.max_content)),
         next_cursor: page.nextCursor,
         correlation_id: page.correlationId,

@@ -24,6 +24,7 @@ type Options = {
   readStatus?: (url: URL, bearer: string | null) => number;
   attest?: (workspace: string) => string | null;
   readBody?: unknown;
+  incompleteHeader?: string;
   errorReason?: string;
   issueStatus?: (path:string) => number;
   reply?: (pair:Record<string,unknown>,path:string)=>Record<string,unknown>;
@@ -96,17 +97,31 @@ function fake(t: TestContext, options: Options = {}) {
       history.push({ url, bearer });
       const status = options.historyStatus?.(url) ?? 200;
       if (status !== 200) return Response.json({error:{code:"unsupported_by_backend",reason:options.errorReason??"unavailable"}},{status});
-      return Response.json({ from: "history" }, { headers: { [WORKSPACE_HEADER]: url.searchParams.get("workspace") ?? "" } });
+      return Response.json(options.readBody ?? { from: "history" }, { headers: { [WORKSPACE_HEADER]: url.searchParams.get("workspace") ?? "",
+        ...(options.incompleteHeader && { "x-sessions-read-incomplete": options.incompleteHeader }) } });
     }
     reads.push({ url, bearer });
     const status = options.readStatus?.(url, bearer) ?? 200;
     if (status !== 200) return Response.json({error:{code:"unsupported_by_backend",reason:options.errorReason??"unavailable"}},{status});
     const ws=url.searchParams.get("workspace")??"";
     const attested=options.attest?options.attest(ws):ws;
-    return Response.json(options.readBody??{ from:"read-api" },{headers:attested===null?{}:{[WORKSPACE_HEADER]:attested}});
+    return Response.json(options.readBody??{ from:"read-api" },{headers:{ ...(attested === null ? {} : { [WORKSPACE_HEADER]: attested }),
+      ...(options.incompleteHeader && { "x-sessions-read-incomplete": options.incompleteHeader }) }});
   }) as typeof fetch;
   return { issues, reads, history, handoffs };
 }
+
+test("both MCP readers require matching completeness signals on workspace search", async t => {
+  const incomplete = { reason: "session_partial", sessions: ["fake/session"] };
+  for (const on of [false, true]) {
+    const read = historyReader(config(on), principal("user-a"), workspace("ws-a", "org-a"), "sh_at_user_a");
+    const options = { readBody: { events: [], incomplete }, incompleteHeader: incomplete.reason };
+    fake(t, options);
+    assert.deepEqual(await read("/v1/events?q=query"), options.readBody);
+    options.incompleteHeader = "session_partial_unbounded";
+    await assert.rejects(read("/v1/events?q=query"));
+  }
+});
 
 test("the setting off leaves MCP reads on the existing History path", async (t) => {
   const seen = fake(t);
