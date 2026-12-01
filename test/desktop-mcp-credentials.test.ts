@@ -1,10 +1,10 @@
 import assert from "node:assert/strict";
-import { randomBytes } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import test from "node:test";
 import { introspect } from "../src/auth/introspect.js";
 import { hashSecret } from "../src/crypto.js";
 import { request } from "./support/harness.js";
-import { copilotDesktopSetup, desktopSecret, installationId, MCP_PATH, tokensPath } from "./support/copilot-desktop.js";
+import { BOOTSTRAP, copilotDesktopSetup, desktopSecret, installationId, MCP_PATH, tokensPath } from "./support/copilot-desktop.js";
 
 // Requirement (1): desktop-provider MCP credentials.
 
@@ -62,6 +62,40 @@ test("only a verified Desktop parent registers a credential; it is a 15-minute c
   assert.equal(listed.status, 200);
   assert.deepEqual(listed.body.tokens.map((row: { id: string }) => row.id), [response.body.id]);
   assert.equal(listed.raw.includes(secret), false);
+});
+
+test("multi-tenant Cursor grants stay scoped to the verified workspace and live membership", async t => {
+  const env = await copilotDesktopSetup(t, {}, undefined, {}, "multi");
+  const memberId = await env.addMember("member@acme.test");
+  const parent = await env.desktopSignIn({ hostName: "member-laptop", userId: memberId });
+  const other = await request(env.origin, "/api/v1/organizations", {
+    method: "POST", token: BOOTSTRAP, body: { name: "Second org", ownerEmail: "owner@second.test", ownerName: "Owner" },
+  });
+  assert.equal(other.status, 201, other.raw);
+  const workspace = await request(env.origin, `/api/v1/organizations/${other.body.id}/workspaces`, {
+    method: "POST", token: BOOTSTRAP, body: { name: "Secondary", relaycastApiKey: "rk_secondary", relaycastWorkspaceId: "rw_secondary" },
+  });
+  assert.equal(workspace.status, 201, workspace.raw);
+  const grant = await register(env.origin, env.workspaceId, parent.accessToken, { provider: "cursor" });
+  assert.equal(grant.response.status, 201, grant.response.raw);
+  assert.equal((await mcp(env.origin, grant.secret)).status, 200);
+  const renewed = await request(env.origin, tokensPath(env.workspaceId, grant.response.body.id), { method: "PUT", token: parent.accessToken });
+  assert.equal(renewed.status, 200, renewed.raw);
+  // Even membership in both organizations cannot retarget the parent session.
+  await env.database.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'member')",
+    [other.body.id, memberId]);
+  assert.equal((await register(env.origin, workspace.body.id, parent.accessToken)).response.status, 404);
+  await env.database.query("DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [env.orgId, memberId]);
+  assert.equal((await mcp(env.origin, grant.secret)).status, 401);
+});
+
+test("single-tenant MCP refuses an existing credential when a second organization appears", async t => {
+  const env = await copilotDesktopSetup(t);
+  const parent = await env.desktopSignIn({ hostName: "member-laptop" });
+  const grant = await register(env.origin, env.workspaceId, parent.accessToken);
+  assert.equal(grant.response.status, 201);
+  await env.database.query("INSERT INTO organizations (id, name) VALUES ($1, $2)", [randomUUID(), "Unexpected organization"]);
+  assert.equal((await mcp(env.origin, grant.secret)).status, 401);
 });
 
 test("Desktop's cld_at_ grant mints with the fields Desktop validates and authenticates at the shared-sessions MCP", async (t) => {
