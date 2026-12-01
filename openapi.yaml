@@ -12914,16 +12914,11 @@ components:
       required: [matches, members, nextCursor]
       properties:
         incomplete:
-          oneOf:
-            - type: object
-              required: [reason, sessions]
-              properties:
-                reason: { const: session_partial }
-                sessions: { type: array, maxItems: 1000, items: { type: string } }
-            - type: object
-              required: [reason]
-              properties:
-                reason: { const: session_partial_unbounded }
+          type: object
+          additionalProperties: false
+          required: [reason]
+          properties:
+            reason: { type: string, enum: [session_partial, session_partial_unbounded] }
         matches:
           type: array
           items:

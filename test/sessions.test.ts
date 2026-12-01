@@ -1145,8 +1145,10 @@ test("workspace search preserves attested partial metadata per page", async (t) 
   const token = await env.login(env.ownerId, env.alpha);
   const url = `/cloud/api/v1/workspaces/${env.alpha}/sessions/search?q=work`;
   for (const incomplete of [
-    { reason: "session_partial", sessions: ["alpha-1"] },
+    { reason: "session_partial" },
+    { reason: "session_partial", sessions: ["legacy-private-session"], count: 918273 },
     { reason: "session_partial_unbounded" },
+    { reason: "session_partial_unbounded", sessions: ["legacy-private-session"], count: 918273 },
   ]) {
     env.history.overrides.set("/v1/events", () => ({
       headers: { "x-sessions-read-incomplete": incomplete.reason },
@@ -1155,7 +1157,8 @@ test("workspace search preserves attested partial metadata per page", async (t) 
     const page = await call(env.origin, url + "&cursor=prior", { token });
     assert.equal(page.status, 200);
     assert.equal(page.headers.get("x-sessions-read-incomplete"), incomplete.reason);
-    assert.deepEqual(page.body.incomplete, incomplete);
+    assert.deepEqual(page.body.incomplete, { reason: incomplete.reason });
+    assert.doesNotMatch(JSON.stringify(page.body), /legacy-private-session|918273/);
     assert.equal(page.body.nextCursor, "next");
   }
   env.history.overrides.set("/v1/events", () => ({

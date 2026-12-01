@@ -137,10 +137,10 @@ export function forgetHistoryTokens(config: SelfhostConfig): void {
 export const AGENT_MATCH_HEADER = "x-sessions-read-agent-match";
 
 export const SEARCH_INCOMPLETE_HEADER = "x-sessions-read-incomplete";
-export const SearchIncompleteSchema = z.discriminatedUnion("reason", [
-  z.object({ reason: z.literal("session_partial"), sessions: z.array(z.string()).max(1000) }),
-  z.object({ reason: z.literal("session_partial_unbounded") }),
-]);
+// Project only the reason, including when older readers return excluded session IDs or counts.
+export const SearchIncompleteSchema = z.object({
+  reason: z.enum(["session_partial", "session_partial_unbounded"]),
+});
 
 /** Only consume the partial-search contract on an attested workspace search page. */
 export function searchIncomplete(path: string, params: URLSearchParams, body: Record<string, unknown>, headers: Headers) {

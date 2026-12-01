@@ -50,12 +50,15 @@ test("text search sends projectContains, not project, and reports history_ms", a
 
 test("MCP workspace search exposes both partial reasons in structured and text results", async t => {
   for (const incomplete of [
-    { reason: "session_partial", sessions: ["fake/session"] },
+    { reason: "session_partial" },
+    { reason: "session_partial", sessions: ["legacy-private-session"], count: 918273 },
     { reason: "session_partial_unbounded" },
+    { reason: "session_partial_unbounded", sessions: ["legacy-private-session"], count: 918273 },
   ]) {
     const f = await fixture(t, () => ({ ...eventsPage([]), incomplete }));
     const result = await call(f.client, "search_shared_sessions", { query: "build" });
-    assert.deepEqual(data(result).incomplete, incomplete);
+    assert.deepEqual(data(result).incomplete, { reason: incomplete.reason });
+    assert.doesNotMatch(JSON.stringify(result.content), /legacy-private-session|918273/);
     assert.match(JSON.stringify(result.content), new RegExp(incomplete.reason));
   }
 });
