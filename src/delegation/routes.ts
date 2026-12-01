@@ -206,6 +206,7 @@ const scopesSchema = z.array(scopeSchema).min(1).max(ACTION_CLASSES.length)
 /** A GitHub login: 1 to 39 letters, digits or single hyphens, not starting or ending with one; an app's bot login ends in `[bot]`. */
 const GITHUB_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9]|-(?=[A-Za-z0-9])){0,38}(?:\[bot\])?$/u;
 const createGrantBody = z.object({
+  delegate_principal_id: z.string().regex(/^prn_[0-9]{1,20}$/u).optional(),
   delegate_agent_id: z.string().min(1).max(200),
   scopes: scopesSchema,
   expires_at: rfc3339.optional(),
@@ -221,12 +222,12 @@ const createGrantBody = z.object({
   github_logins: z.array(z.string().regex(GITHUB_LOGIN)).max(10).optional(),
 }).strict().superRefine((body, ctx) => {
   if (body.kind === "approver") {
-    if (!body.delegate_address) ctx.addIssue({ code: "custom", path: ["delegate_address"], message: "an approver is pinned to its exact address" });
+    if (!body.delegate_principal_id && !body.delegate_address) ctx.addIssue({ code: "custom", path: ["delegate_address"], message: "an approver requires a principal or legacy address pin" });
     if (!body.github_logins?.length) {
       ctx.addIssue({ code: "custom", path: ["github_logins"], message: "an approver needs at least one GitHub login, so it never approves its own PRs" });
     }
-  } else if (body.delegate_address !== undefined || body.github_logins !== undefined) {
-    ctx.addIssue({ code: "custom", path: ["kind"], message: "delegate_address and github_logins are for kind approver only" });
+  } else if (body.delegate_principal_id !== undefined || body.delegate_address !== undefined || body.github_logins !== undefined) {
+    ctx.addIssue({ code: "custom", path: ["kind"], message: "principal, address and GitHub login pins are for kind approver only" });
   }
 });
 const patchGrantBody = z.object({
@@ -979,12 +980,19 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       // Every refused approver grant is logged (delegation.refused, op approver_grant): ids and reasons only, as Cloud.
       const refuseApprover = (reason: string, extra: Record<string, string> = {}) =>
         logRefused("approver_grant", { workspaceId: workspace.id, reason, agentId: binding!.agentId, ...extra });
-      if (approver && !binding!.address) {
+      if (approver && body.delegate_principal_id) {
+        const live = await input.relaycast.getRosterAgent(workspace.relaycastApiKey, binding!.name);
+        if (!live || live.id !== binding!.agentId || live.name !== binding!.name || live.status === "released" ||
+            live.principalId !== body.delegate_principal_id) {
+          refuseApprover("identity_mismatch");
+          fail("identity_mismatch", "The owner-bound agent does not have the selected Relay principal", 403);
+        }
+      } else if (approver && !binding!.address) {
         // A claimed agent carries no address, so it cannot be pinned.
         refuseApprover("identity_unpinnable");
         fail("identity_mismatch", "An approver must be an agent Control knows the exact address of (a desktop or hosted identity); a claimed agent has none", 403);
       }
-      if (approver && binding!.address !== approver.address) {
+      if (approver && !body.delegate_principal_id && binding!.address !== approver.address) {
         refuseApprover("identity_mismatch");
         fail("identity_mismatch", "delegate_address is not the address this agent is bound at", 403);
       }
