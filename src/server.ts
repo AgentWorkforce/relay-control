@@ -1,4 +1,6 @@
 #!/usr/bin/env node
+import { DesktopSkip } from "./skip/desktop.js";
+import { skipProvider } from "./skip/provider.js";
 import { createServer } from "node:http";
 import { browserOriginsFor, createApp } from "./app.js";
 import { createFactoryModule } from "./factory/routes.js";
@@ -213,7 +215,20 @@ const delegationRetention = createDelegationRetention({
     internalSecret: identityConfig.relaycastInternalSecret }),
   relaycastBinding: (workspaceId) => store.existingRelaycastBinding(workspaceId),
 });
+const skip = skipProvider();
+if (skip.close) {
+  const voiceCalls = new DesktopSkip(database, skip);
+  let sweeping = false;
+  setInterval(async () => {
+    if (sweeping) return;
+    sweeping = true;
+    try { await voiceCalls.closeOverdue(); }
+    catch { console.error("[skip] overdue voice close sweep failed"); }
+    finally { sweeping = false; }
+  }, 60_000).unref();
+}
 const app = createApp({
+  skipProvider: skip,
   config,
   store,
   relaycastInternalSecret: identityConfig.relaycastInternalSecret,

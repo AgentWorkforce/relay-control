@@ -124,6 +124,69 @@ tags:
         ED25519_SHA_512, 4096-byte message cap), one key per profile,
         addressed by alias. A private key stored in Postgres is not a fallback.
 paths:
+  /api/v1/workspaces/{workspaceId}/skip/chat:
+    parameters:
+      - {$ref: "#/components/parameters/WorkspaceId"}
+    post:
+      operationId: workspaceSkipChat
+      summary: Ask Skip using the signed-in person's current workspace
+      security: [{bearerAuth: []}, {cookieAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [messages]
+              properties:
+                messages: {type: array, minItems: 1, maxItems: 40, items: {type: object, required: [role, content], properties: {role: {enum: [user, assistant]}, content: {type: string, maxLength: 12000}}}}
+                agents: {type: array, maxItems: 100, items: {type: object, required: [id, name, status]}}
+                timezone: {type: string}
+                projects: {type: array, maxItems: 40, items: {type: object}}
+      responses:
+        "200": {description: JSON answer with message, proposed actions, references and toolCalls}
+        "400": {description: Invalid request}
+        "403": {description: Interactive person credential required}
+        "503": {description: Chat provider unavailable}
+  /api/v1/workspaces/{workspaceId}/voice/live-sessions:
+    parameters:
+      - {$ref: "#/components/parameters/WorkspaceId"}
+    post:
+      operationId: workspaceSkipVoiceStart
+      summary: Exchange a WebRTC offer for a Skip voice session
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [sdp, agent]
+              properties:
+                sdp: {type: string, maxLength: 65536}
+                agent: {enum: [skip]}
+                history: {type: array, maxItems: 20, items: {type: object, required: [role, text], properties: {role: {enum: [user, assistant]}, text: {type: string, maxLength: 2000}}}}
+      responses:
+        "201": {description: JSON sessionId, SDP answer and remainingSeconds}
+        "429": {description: Concurrent call or monthly voice limit reached}
+        "503": {description: Voice provider unavailable}
+  /api/v1/workspaces/{workspaceId}/voice/live-sessions/{sessionId}/usage:
+    parameters:
+      - {$ref: "#/components/parameters/WorkspaceId"}
+      - {name: sessionId, in: path, required: true, schema: {type: string}}
+    post:
+      operationId: workspaceSkipVoiceUsage
+      summary: End the caller's session and record the largest reported seconds
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object, required: [seconds], properties: {seconds: {type: number, minimum: 0}}}
+      responses:
+        "200": {description: JSON remainingSeconds}
+        "404": {description: Session unknown to this person and workspace}
+        "503": {description: Retry the report when code is voice_close_unconfirmed}
   /internal/v1/delegation/trust-backfill:
     post:
       operationId: delegationTrustBackfill
