@@ -29,6 +29,7 @@ import { ApiTokenStore, ENROLLMENT_KEY_PREFIX, type AgentIdentityRosterCheck } f
 import { recordAudit } from "./admin/audit.js";
 import { CLAUDE_WEB_SESSION_ID, UUID_PATTERN } from "./auth/web-session-approval.js";
 import { ReadCursorExpiredError, UpstreamError } from "./relayhistory.js";
+import { DesktopSkip, SkipError, type SkipProvider } from "./skip/desktop.js";
 import { handleChiefRelay } from "./chief-relay.js";
 import { handleRelayNode, RELAY_NODE_RATE_LIMIT } from "./relay-node/broker.js";
 import { relayNodeCredentials, type RelayNodeCredentials } from "./relay-node/credentials.js";
@@ -436,6 +437,7 @@ export function createApp(input: {
   /** bootstrap-signup lane: OIDC / email sign-in, invites (src/identity). */
   identity?: IdentityModule;
   chief?: ChiefBackend;
+  skipProvider?: SkipProvider;
   /** SELFHOST_FEATURES selection (src/features.ts). Unset = core only. */
   features?: SelectedFeatures;
   /** Amp control (src/amp). Absent or disabled: every Amp route answers 404 before auth. */
@@ -505,6 +507,7 @@ export function createApp(input: {
     | "deviceRequestTimeoutMs" | "signOutRevokeTimeoutMs" | "warn">;
 }): AppHandler {
   const { config, store, admin, telemetry, identity } = input;
+  const desktopSkip = new DesktopSkip(store.database, input.skipProvider ?? {});
   const features = input.features ?? NO_FEATURES;
   const workspaceHistoryOrigin = (
     workspace: { relayhistoryOrigin: string | null },
@@ -3671,6 +3674,50 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       workspaceAccess, requestObject, json,
       csrfAllowed: incoming => Boolean(bearer(incoming)) || cookieRequestAllowed(incoming, browserOrigins),
     })) return;
+    const skipRoute = /^\/api\/v1\/workspaces\/([^/]+)\/(skip\/chat|voice\/live-sessions(?:\/([^/]+)\/usage)?)$/.exec(path);
+    if (skipRoute) {
+      const { principal, token, workspace } = await workspaceAccess(request, skipRoute[1]!);
+      const chat = skipRoute[2] === "skip/chat";
+      const personal = principal.scopes.includes("cli:auth") && !principal.pendingHandoff &&
+        !principal.handoff && !principal.provisionedByTokenId;
+      if (!personal || (!bearer(request) && (!chat || !cookieRequestAllowed(request, browserOrigins)))) {
+        json(response, 403, { error: "Interactive person credential required", code: "forbidden" }, true);
+        return;
+      }
+      if (method !== "POST") {
+        json(response, 405, { error: "POST required", code: "method_not_allowed" }, true);
+        return;
+      }
+      const usageId = skipRoute[3];
+      let body: unknown;
+      try {
+        body = JSON.parse(await bodyText(request, chat ? 128 * 1024 : usageId ? 1024 : 256 * 1024));
+      } catch (error) {
+        if (!(error instanceof SyntaxError || error instanceof HttpError)) throw error;
+        json(response, 400, { error: "Invalid request", code: "invalid_request" }, true);
+        return;
+      }
+      try {
+        if (chat) json(response, 200, await desktopSkip.chat(body, async (historyPath, params) => {
+          if (!principal.scopes.includes("rth:read") || !config.relayhistoryUrl) throw new Error("History unavailable");
+          const result = await readWorkspaceHistory(config, {
+            userId: principal.userId, organizationId: workspace.organizationId, workspaceId: workspace.id,
+            role: workspace.role, callerToken: token, readerKind: readerKindOf(request),
+          }, historyPath, params);
+          if (result.status !== "ok") throw new Error("History unavailable");
+          return result.body;
+        }), true);
+        else if (usageId) json(response, 200, await desktopSkip.report(principal, usageId, body), true);
+        else json(response, 201, await desktopSkip.start(principal, body), true);
+      } catch (error) {
+        if (!(error instanceof SkipError)) throw error;
+        json(response, error.status, {
+          error: error.message, code: error.code, ...(error.sessionId ? { sessionId: error.sessionId } : {}),
+          ...(error.code === "voice_quota_exceeded" ? { remainingSeconds: 0 } : {}),
+        }, true);
+      }
+      return;
+    }
     if (await handleChiefRoutes(request, response, path, {
       backend: input.chief, workspaceAccess, requestObject, json,
       requireFeature: () => requireFeature("chief"),
