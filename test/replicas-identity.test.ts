@@ -88,7 +88,9 @@ test("signature, algorithm, issuer, audience and claim checks fail closed", asyn
   await rejects(verifier.verify("a.b"));
   await rejects(verifier.verify("x".repeat(9000)));
   const token = jwt(first.privateKey, claims());
-  await rejects(verifier.verify(`${token.slice(0, -2)}AA`));
+  const signatureStart = token.lastIndexOf(".") + 1;
+  const replacement = token[signatureStart] === "A" ? "B" : "A";
+  await rejects(verifier.verify(token.slice(0, signatureStart) + replacement + token.slice(signatureStart + 1)));
 });
 
 test("exp and nbf allow thirty seconds of skew", async () => {
