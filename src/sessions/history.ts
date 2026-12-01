@@ -1,3 +1,4 @@
+import { normalizeReadIncomplete, READ_INCOMPLETE_HEADER } from "./read-incomplete.js";
 import { createHash } from "node:crypto";
 import type { SelfhostConfig } from "../config.js";
 import type { Principal } from "../store.js";
@@ -236,7 +237,7 @@ export async function readWorkspaceHistory(
     if (!isRecord(body)) {
       throw new UpstreamError("read", response.status, "RelayHistory returned invalid JSON");
     }
-    return { status: "ok", body, agentMatch: response.headers.get(AGENT_MATCH_HEADER) };
+    return { status: "ok", body: normalizeReadIncomplete(body, response.headers.get(READ_INCOMPLETE_HEADER)), agentMatch: response.headers.get(AGENT_MATCH_HEADER) };
   }
   throw new UpstreamError("read", 401);
 }
