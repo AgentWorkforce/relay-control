@@ -10,6 +10,7 @@ import {
   isRecord,
   nonEmptyString,
   readWorkspaceHistory as readHistory,
+  SEARCH_INCOMPLETE_HEADER,
   UNSUPPORTED_BY_BACKEND,
   type HistoryIdentity,
 } from "./history.js";
@@ -560,9 +561,12 @@ async function routeSessions(ctx: SessionRouteContext): Promise<boolean> {
         ? citationPath(event.sessionId, event.source)
         : null,
     }));
+    const members = await workspaceMembers(ctx, access.workspace.organizationId);
+    if (read.incomplete) ctx.response.setHeader(SEARCH_INCOMPLETE_HEADER, read.incomplete.reason);
     send({
       matches,
-      members: await workspaceMembers(ctx, access.workspace.organizationId),
+      members,
+      ...(read.incomplete && { incomplete: read.incomplete }),
       nextCursor: cursorOf(read.body),
     });
     return true;

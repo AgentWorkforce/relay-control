@@ -640,6 +640,8 @@ test("list, search, transcript, timing, and subagent catalog for the dashboard",
 
   const search = await call(env.origin, `${base}/sessions/search?q=work&source=codex&limit=10`, { token });
   assert.equal(search.status, 200);
+  assert.equal(search.headers.get("x-sessions-read-incomplete"), null);
+  assert.equal("incomplete" in search.body, false);
   assert.equal(search.body.nextCursor, "search-next");
   assert.equal(search.body.matches[0].citationPath, "/dashboard/sessions/alpha-1?source=codex");
   const searchRead = lastRequest(env.history.requests, (entry) => entry.path === "/v1/events");
@@ -1136,6 +1138,32 @@ test("read API: a downstream refusal is never echoed or retried", async (t) => {
     assert.deepEqual(env.history.requests.slice(before).map((entry) => entry.path), ["/v1/sessions"]);
   }
   assert.equal(env.history.mints, 1, "a refusal never asks for another handoff");
+});
+
+test("workspace search preserves attested partial metadata per page", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const url = `/cloud/api/v1/workspaces/${env.alpha}/sessions/search?q=work`;
+  for (const incomplete of [
+    { reason: "session_partial", sessions: ["alpha-1"] },
+    { reason: "session_partial_unbounded" },
+  ]) {
+    env.history.overrides.set("/v1/events", () => ({
+      headers: { "x-sessions-read-incomplete": incomplete.reason },
+      body: { events: [], nextCursor: "next", incomplete },
+    }));
+    const page = await call(env.origin, url + "&cursor=prior", { token });
+    assert.equal(page.status, 200);
+    assert.equal(page.headers.get("x-sessions-read-incomplete"), incomplete.reason);
+    assert.deepEqual(page.body.incomplete, incomplete);
+    assert.equal(page.body.nextCursor, "next");
+  }
+  env.history.overrides.set("/v1/events", () => ({
+    headers: { "x-sessions-read-incomplete": "session_partial" }, body: { events: [] },
+  }));
+  const invalid = await call(env.origin, url, { token });
+  assert.equal(invalid.status, 502);
+  assert.equal(invalid.headers.get("x-sessions-read-incomplete"), null);
 });
 
 test("recorded agent list opt-in forwards exactly once with scoped auth and preserves legacy defaults", async (t) => {

@@ -41,10 +41,23 @@ test("text search sends projectContains, not project, and reports history_ms", a
   const f = await fixture(t, () => eventsPage([ev("e1")]));
   const value = data(await call(f.client, "search_shared_sessions", { query: "build", project: "relay-control" }));
   const url = new URL(f.paths[0]!, "https://reader.test");
+  assert.equal("incomplete" in value, false);
   assert.equal(url.pathname, "/v1/events");
   assert.equal(url.searchParams.get("projectContains"), "relay-control");
   assert.equal(url.searchParams.has("project"), false);
   assert.ok(Number.isInteger(value.history_ms) && value.history_ms >= 0, String(value.history_ms));
+});
+
+test("MCP workspace search exposes both partial reasons in structured and text results", async t => {
+  for (const incomplete of [
+    { reason: "session_partial", sessions: ["fake/session"] },
+    { reason: "session_partial_unbounded" },
+  ]) {
+    const f = await fixture(t, () => ({ ...eventsPage([]), incomplete }));
+    const result = await call(f.client, "search_shared_sessions", { query: "build" });
+    assert.deepEqual(data(result).incomplete, incomplete);
+    assert.match(JSON.stringify(result.content), new RegExp(incomplete.reason));
+  }
 });
 
 test("agent listing sends projectContains, not project, and reports history_ms", async t => {
