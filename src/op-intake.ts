@@ -133,6 +133,43 @@ export async function decideOpRequest(path: string, body: unknown, authority: Op
     acceptedTextSha256: accepted, validUntil: new Date(end).toISOString() } };
 }
 
+// Observer metadata is small; the separate DM envelope has a larger, still bounded
+// budget for UTF-8 request text. These are byte limits on the decoded HTTP body,
+// independent of Content-Length (which may be missing or describe compressed bytes).
+const observerBodyLimit = 64 * 1024;
+const messageBodyLimit = 256 * 1024;
+
+async function readEvidenceJson(response: Response, limit: number): Promise<unknown> {
+  if (Number(response.headers.get("content-length")) > limit) {
+    await response.body?.cancel().catch(() => {});
+    throw new Error("OP observer unavailable");
+  }
+  const reader = response.body?.getReader();
+  if (!reader) throw new Error("OP observer unavailable");
+  try {
+    // One fixed-size buffer also bounds bookkeeping for very small/empty chunks.
+    const body = Buffer.alloc(limit);
+    let bytes = 0;
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      // Refuse before retaining the chunk or decoding/parsing any JSON.
+      if (value.byteLength > limit - bytes) {
+        await reader.cancel().catch(() => {});
+        throw new Error("OP observer unavailable");
+      }
+      body.set(value, bytes);
+      bytes += value.byteLength;
+    }
+    return JSON.parse(body.subarray(0, bytes).toString("utf8"));
+  } catch {
+    // Parse and stream errors can contain upstream data; never propagate them.
+    throw new Error("OP observer unavailable");
+  } finally {
+    reader.releaseLock();
+  }
+}
+
 // Each client is pinned to one Engine origin, workspace and broker actor. The original
 // message API exposes the workspace-bound DM channel, not a workspace_id on the row.
 export function engineEvidenceClient(config: {
@@ -149,9 +186,15 @@ export function engineEvidenceClient(config: {
       headers: { Authorization: "Bearer " + config.observerToken, Accept: "application/json" },
       redirect: "error", signal: AbortSignal.timeout(5000),
     });
-    if ([403, 404, 410].includes(res.status)) return null;
-    if (res.status !== 200) throw new Error("OP observer unavailable");
-    const body: unknown = await res.json();
+    if ([403, 404, 410].includes(res.status)) {
+      await res.body?.cancel().catch(() => {});
+      return null;
+    }
+    if (res.status !== 200) {
+      await res.body?.cancel().catch(() => {});
+      throw new Error("OP observer unavailable");
+    }
+    const body = await readEvidenceJson(res, suffix ? observerBodyLimit : messageBodyLimit);
     if (body === null) throw new Error("OP observer unavailable");
     return body;
   }

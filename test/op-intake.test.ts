@@ -28,6 +28,128 @@ const auth: OpAuthority = { callers: [], enrollment: async () => binding, observ
 function verify(overrides: Partial<OpAuthority> = {}) {
   return decideOpRequest(verifierPath, { messageId }, { ...auth, ...overrides }, () => now);
 }
+
+const engineConfig = { origin: "https://engine.test", workspaceId: binding.workspaceId,
+  brokerAgentId: "300000000000000003", observerToken: "fixture" };
+const channel = "dmch_" + createHash("sha256").update([binding.workspaceId, binding.agentId,
+  engineConfig.brokerAgentId].join(":")).digest("hex").slice(0, 24);
+const messageEnvelope = { ok: true, data: { id: messageId, agent_id: binding.agentId, channel_id: channel, text } };
+
+// Real byte streams, with no eager buffering by the fixture. A trailing chunk
+// proves an overflow stops reading rather than buffering everything then refusing.
+function streamedResponse(raw: unknown, options: { length?: string; status?: number; chunkSize?: number } = {}) {
+  const bytes = new TextEncoder().encode(JSON.stringify(raw));
+  let offset = 0, pulls = 0, cancelled = 0;
+  const body = new ReadableStream<Uint8Array>({
+    pull(controller) {
+      pulls++;
+      if (offset === bytes.length) { controller.close(); return; }
+      const end = Math.min(bytes.length, offset + (options.chunkSize ?? 1024));
+      controller.enqueue(bytes.slice(offset, end));
+      offset = end;
+    },
+    cancel() { cancelled++; },
+  }, { highWaterMark: 0 });
+  return { response: new Response(body, { status: options.status ?? 200,
+    headers: options.length === undefined ? {} : { "content-length": options.length } }),
+    stats: () => ({ pulls, cancelled, bytesRead: offset, totalBytes: bytes.length }) };
+}
+
+test("bounded Engine streams retain wrapped UTF-8 evidence with absent and exact Content-Length", async () => {
+  for (const declared of [false, true]) {
+    const streams: ReturnType<typeof streamedResponse>[] = [];
+    const client = engineEvidenceClient(engineConfig, async url => {
+      const raw = String(url).endsWith("/sender-incarnation") ? { ok: true, data: observed } : messageEnvelope;
+      const stream = streamedResponse(raw, { chunkSize: 1,
+        length: declared ? String(Buffer.byteLength(JSON.stringify(raw))) : undefined });
+      streams.push(stream);
+      return stream.response;
+    });
+    assert.equal((await verify(client)).status, 200);
+    assert.equal(streams.length, 2);
+    for (const stream of streams) {
+      assert.equal(stream.stats().cancelled, 0);
+      assert.equal(stream.stats().bytesRead, stream.stats().totalBytes);
+      assert.equal(stream.response.body!.locked, false);
+    }
+  }
+});
+
+test("each Engine endpoint cancels oversized streams without trusting missing or lying lengths", async () => {
+  for (const endpoint of ["observer", "message"] as const) {
+    const budget = endpoint === "observer" ? 64 * 1024 : 256 * 1024;
+    for (const length of [undefined, "1", "not-a-length"]) {
+      // Multibyte padding catches character-count limits as well as post-JSON checks.
+      const raw = { ...(endpoint === "observer" ? { ok: true, data: observed } : messageEnvelope),
+        padding: "🧪".repeat(budget / 2) };
+      const stream = streamedResponse(raw, { length, chunkSize: budget / 2 });
+      const client = engineEvidenceClient(engineConfig, async url =>
+        (String(url).endsWith("/sender-incarnation") === (endpoint === "observer"))
+          ? stream.response : Response.json(endpoint === "observer" ? messageEnvelope : { ok: true, data: observed }));
+      await assert.rejects(verify(client), { message: "OP observer unavailable" });
+      assert.deepEqual(stream.stats(), { pulls: 3, cancelled: 1,
+        bytesRead: budget * 1.5, totalBytes: Buffer.byteLength(JSON.stringify(raw)) });
+      assert.equal(stream.response.body!.locked, false);
+    }
+  }
+});
+
+test("declared oversize cancels before reading, and refusal/outage bodies are released", async () => {
+  for (const endpoint of ["observer", "message"] as const) {
+    const budget = endpoint === "observer" ? 64 * 1024 : 256 * 1024;
+    const stream = streamedResponse({}, { length: String(budget + 1) });
+    const client = engineEvidenceClient(engineConfig, async () => stream.response);
+    await assert.rejects(endpoint === "observer" ? client.observeMessage(messageId) : client.readMessage(messageId),
+      { message: "OP observer unavailable" });
+    assert.equal(stream.stats().pulls, 0);
+    assert.equal(stream.stats().cancelled, 1);
+  }
+  for (const status of [403, 404, 410, 500, 302]) {
+    const stream = streamedResponse({ private: "never exposed" }, { status });
+    const client = engineEvidenceClient(engineConfig, async () => stream.response);
+    if ([403, 404, 410].includes(status)) assert.equal(await client.observeMessage(messageId), null);
+    else await assert.rejects(client.observeMessage(messageId), { message: "OP observer unavailable" });
+    assert.equal(stream.stats().pulls, 0);
+    assert.equal(stream.stats().cancelled, 1);
+  }
+});
+
+test("both byte budgets accept the exact limit and refuse one byte more", async () => {
+  for (const endpoint of ["observer", "message"] as const) {
+    const budget = endpoint === "observer" ? 64 * 1024 : 256 * 1024;
+    const base = { ...(endpoint === "observer" ? { ok: true, data: observed } : messageEnvelope), padding: "" };
+    const paddingLength = budget - Buffer.byteLength(JSON.stringify(base));
+    for (const extra of [0, 1]) {
+      const raw = { ...base, padding: "x".repeat(paddingLength + extra) };
+      const stream = streamedResponse(raw, { chunkSize: budget });
+      const client = engineEvidenceClient(engineConfig, async url =>
+        (String(url).endsWith("/sender-incarnation") === (endpoint === "observer"))
+          ? stream.response : Response.json(endpoint === "observer" ? messageEnvelope : { ok: true, data: observed }));
+      if (extra) {
+        await assert.rejects(verify(client), { message: "OP observer unavailable" });
+        assert.equal(stream.stats().cancelled, 1);
+      } else {
+        assert.equal((await verify(client)).status, 200);
+        assert.equal(stream.stats().cancelled, 0);
+      }
+    }
+  }
+});
+
+test("malformed JSON and stream errors never expose upstream contents", async () => {
+  for (const mode of ["json", "stream"] as const) {
+    const stream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        if (mode === "stream") controller.error(new Error("private upstream proof"));
+        else { controller.enqueue(new TextEncoder().encode("private upstream proof")); controller.close(); }
+      },
+    });
+    const response = new Response(stream);
+    const client = engineEvidenceClient(engineConfig, async () => response);
+    await assert.rejects(client.observeMessage(messageId), { message: "OP observer unavailable" });
+    assert.equal(response.body!.locked, false);
+  }
+});
 test("service identity binds one configured caller, purpose and HTTPS audience", () => {
   const token = "x".repeat(32);
   const audience = "https://control.test";
@@ -126,6 +248,20 @@ test("both mounted internal routes refuse absent authority and preserve outage v
         const result = await post(base, verifierPath, { method: "POST", token, body: { messageId } });
         assert.equal(result.status, 503);
         assert.deepEqual(result.body, { error: "op_authority_unavailable" });
+        let authorizations = 0;
+        opAuthority!.authorizeMessage = async () => { authorizations++; return grant; };
+        for (const endpoint of ["observer", "message"] as const) {
+          const overflow = streamedResponse({ ...(endpoint === "observer" ? { ok: true, data: observed } : messageEnvelope),
+            private: "private upstream proof must not escape ".repeat(16000) }, { length: "1", chunkSize: 32768 });
+          Object.assign(opAuthority!, engineEvidenceClient(engineConfig, async url =>
+            (String(url).endsWith("/sender-incarnation") === (endpoint === "observer"))
+              ? overflow.response : Response.json({ ok: true, data: observed })));
+          const refused = await post(base, verifierPath, { method: "POST", token, body: { messageId } });
+          assert.equal(refused.status, 503);
+          assert.deepEqual(refused.body, { error: "op_authority_unavailable" });
+          assert.equal(overflow.stats().cancelled, 1);
+          assert.equal(authorizations, 0);
+        }
       }
     } finally { await close(server); }
   }
