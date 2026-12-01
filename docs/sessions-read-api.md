@@ -284,8 +284,19 @@ workspace through `X-Relayhistory-Workspace-Id`.
 
 Views the backend does not serve (for example `/v1/sessions/output` and
 `/v1/digest/daily`) answer `501 unsupported_by_backend` with a reason. Any
-first page the backend cannot answer exactly is also a 501, never an
-approximation.
+first page the backend cannot answer exactly is also a 501 in refusal mode.
+Explicit incomplete search pages are described below.
+
+Workspace transcript search may return a bounded page while excluding partial
+sessions. Control preserves `incomplete: {reason: "session_partial"}` (or
+`"session_partial_unbounded"`) on dashboard search and MCP search results,
+including empty and cursor pages. HTTP search also derives
+`X-Sessions-Read-Incomplete` from that reason. Excluded session IDs/counts and
+arbitrary upstream headers are never forwarded as coverage metadata. A valid
+header-only reason is retained; conflicting, unknown or malformed indicators
+fail through the normal backend-error path instead of appearing complete.
+Complete pages have no added field or header. MCP focus/context reads refuse
+partial pages rather than claiming a complete transcript window.
 
 How relaycontrol answers each upstream outcome on the dashboard session
 routes (`/cloud/api/v1/workspaces/{ws}/sessions...`):

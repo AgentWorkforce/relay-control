@@ -5908,7 +5908,13 @@ paths:
             default: 25
       responses:
         "200":
-          description: OK
+          description: OK (may explicitly report incomplete coverage)
+          headers:
+            X-Sessions-Read-Incomplete:
+              description: Controlled incomplete reason; no excluded session IDs or counts.
+              schema:
+                type: string
+                enum: [session_partial, session_partial_unbounded]
           content:
             application/json:
               schema:
@@ -12908,6 +12914,15 @@ components:
       type: object
       required: [matches, members, nextCursor]
       properties:
+        incomplete:
+          type: object
+          additionalProperties: false
+          required: [reason]
+          description: Present when some sessions were excluded; an empty page is still incomplete.
+          properties:
+            reason:
+              type: string
+              enum: [session_partial, session_partial_unbounded]
         matches:
           type: array
           items:

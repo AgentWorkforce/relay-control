@@ -1,3 +1,4 @@
+import { READ_INCOMPLETE_HEADER } from "./read-incomplete.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { SelfhostConfig } from "../config.js";
 import { UpstreamError } from "../relayhistory.js";
@@ -560,10 +561,15 @@ async function routeSessions(ctx: SessionRouteContext): Promise<boolean> {
         ? citationPath(event.sessionId, event.source)
         : null,
     }));
+    // readWorkspaceHistory validates and redacts coverage before any response shaping.
+    const incomplete = read.body.incomplete as { reason: string } | undefined;
+    const members = await workspaceMembers(ctx, access.workspace.organizationId);
+    if (incomplete) ctx.response.setHeader(READ_INCOMPLETE_HEADER, incomplete.reason);
     send({
       matches,
-      members: await workspaceMembers(ctx, access.workspace.organizationId),
+      members,
       nextCursor: cursorOf(read.body),
+      ...(incomplete ? { incomplete } : {}),
     });
     return true;
   }

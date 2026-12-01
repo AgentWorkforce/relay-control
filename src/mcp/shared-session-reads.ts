@@ -1,3 +1,4 @@
+import { normalizeReadIncomplete, ReadIncompleteSchema } from "../sessions/read-incomplete.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -95,6 +96,7 @@ export const EventSchema = z.object({
 });
 
 const EventsPageSchema = z.object({
+  incomplete: ReadIncompleteSchema.optional(),
   events: z.array(EventSchema).max(100),
   nextCursor: z.string().max(MAX_CURSOR_LENGTH).nullable(),
   correlationId: z.string().max(256),
@@ -136,6 +138,7 @@ const ToolEventSchema = z.object({
 });
 
 const SearchOutputSchema = z.object({
+  incomplete: ReadIncompleteSchema.optional(),
   workspace_id: z.string(),
   matches: z.array(ToolEventSchema),
   /** Present for an agent search, which lists sessions rather than transcript excerpts. */
@@ -153,6 +156,7 @@ const SearchOutputSchema = z.object({
 });
 
 const AgentSessionsPageSchema = z.object({
+  incomplete: ReadIncompleteSchema.optional(),
   sessions: z.array(z.object({
     sessionId: z.string().min(1),
     source: z.string().nullish(),
@@ -366,8 +370,15 @@ export function resolveWorkspace(requestedWorkspaceId: string | undefined, conte
   return context.workspace.id;
 }
 
-function parsePage<T extends z.ZodType>(schema: T, body: unknown): z.infer<T> {
-  const parsed = schema.safeParse(body);
+function parsePage<T extends z.ZodType>(schema: T, body: unknown, allowIncomplete = false): z.infer<T> {
+  // This also covers injected readers: validate before Zod can strip unknown fields.
+  const normalized = body && typeof body === "object" && !Array.isArray(body)
+    ? normalizeReadIncomplete(body as Record<string, unknown>) : body;
+  if (!allowIncomplete && normalized && typeof normalized === "object" && "incomplete" in normalized) {
+    // Transcript/context pages cannot claim a complete window from a partial read.
+    throw new SharedSessionsToolError(UNSUPPORTED_MESSAGE);
+  }
+  const parsed = schema.safeParse(normalized);
   if (!parsed.success) throw new SharedSessionsToolError(UNSUPPORTED_MESSAGE);
   return parsed.data;
 }
@@ -445,7 +456,7 @@ export function registerSharedSessionReads(mcpServer: McpServer, context: McpCon
         const listStarted = performance.now();
         const listBody = await context.readHistory(`/v1/sessions?${list.toString()}`, { timeoutMessage: SEARCH_TIMEOUT_MESSAGE });
         const listMs = elapsedMs(listStarted);
-        const sessions = parsePage(AgentSessionsPageSchema, listBody);
+        const sessions = parsePage(AgentSessionsPageSchema, listBody, true);
         const listed = toolSuccess({
           workspace_id: workspaceId,
           matches: [],
@@ -459,6 +470,7 @@ export function registerSharedSessionReads(mcpServer: McpServer, context: McpCon
           next_cursor: sessions.nextCursor ?? null,
           correlation_id: correlationId,
           history_ms: listMs,
+          ...(sessions.incomplete ? { incomplete: sessions.incomplete } : {}),
         });
         noteResultOwners(listed, sessions.sessions.map((row) => ({
           sessionId: row.sessionId, source: row.source ?? null, userIds: row.userIds ?? [],
@@ -479,13 +491,14 @@ export function registerSharedSessionReads(mcpServer: McpServer, context: McpCon
       const searchStarted = performance.now();
       const searchBody = await context.readHistory(`/v1/events?${params.toString()}`, { timeoutMessage: SEARCH_TIMEOUT_MESSAGE });
       const searchMs = elapsedMs(searchStarted);
-      const page = parsePage(EventsPageSchema, searchBody);
+      const page = parsePage(EventsPageSchema, searchBody, true);
       return toolSuccess({
         workspace_id: workspaceId,
         matches: groupTwinEvents(page.events).map((event) => toToolEvent(event, origin, input.max_content)),
         next_cursor: page.nextCursor,
         correlation_id: page.correlationId,
         history_ms: searchMs,
+        ...(page.incomplete ? { incomplete: page.incomplete } : {}),
       });
     } catch (error) {
       console.error("[selfhost-mcp] Search failed", { correlationId });
