@@ -6,7 +6,7 @@ export const enrollmentPath = "/internal/v1/op-runtime-enrollments/resolve";
 export const verifierPath = "/internal/v1/credential-intake/verify";
 const ref = z.string().regex(/^[!-~]{1,255}$/);
 const actor = z.string().regex(/^[0-9]{6,32}$/);
-const workspace = z.string().regex(/^rw_[A-Za-z0-9_-]{1,252}$/);
+const workspace = ref;
 const digest = z.string().regex(/^[0-9a-f]{64}$/);
 const key = z.string().regex(/^[A-Za-z0-9_-]{43}$/).refine(v => Buffer.from(v, "base64url").toString("base64url") === v);
 const timestamp = z.iso.datetime();
@@ -26,8 +26,8 @@ const observation = z.object({
   status: z.literal("bound"), purpose: z.literal("op-credential-intake.v3"), message_id: actor,
   workspace_id: workspace, agent_id: actor, registration_epoch: ref, approved_enrollment_ref: ref,
   logical_runtime_id: ref, accepted_at: timestamp, original_proof_sha256: digest, accepted_request_sha256: digest,
-  content: z.object({ accepted_text_sha256: digest, current_text_sha256: digest, unchanged: z.literal(true) }),
-  current: z.object({ local_observed_at: timestamp, local_epoch_active: z.literal(true), retired_at: z.null(),
+  content: z.object({ accepted_text_sha256: digest, current_text_sha256: digest, unchanged: z.boolean() }),
+  current: z.object({ local_observed_at: timestamp, local_epoch_active: z.boolean(), retired_at: timestamp.nullable(),
     enrollment_revision: ref, observed_at: timestamp, valid_until: timestamp }),
 });
 
@@ -47,12 +47,12 @@ export interface OpAuthority {
   // Dedicated service credentials only. Each secret identifies one caller and purpose.
   callers: readonly { caller: "engine" | "gate" | "broker"; purpose: Purpose; audience: string; token: string }[];
   // Return current operator-approved records including canonical person/app-to-Relay mapping.
-  enrollment(ref: string): Promise<unknown>;
+  enrollment(ref: string, operation: "enroll" | "renew" | "send"): Promise<unknown>;
   observeMessage(id: string): Promise<unknown>;
   readMessage(id: string): Promise<{ id: string; actor: string; workspace: string; text: string } | null>;
   // Re-read canonical enrollment and grant together, including ordering and exact profile scope
   // derived from the independently read text. Return null if that ordering cannot be qualified.
-  authorizeMessage(input: { messageId: string; enrollmentRef: string; workspaceId: string; agentId: string; epoch: string; revision: string; acceptedAt: string; text: string }): Promise<{
+  authorizeMessage(input: { messageId: string; enrollmentRef: string; workspaceId: string; agentId: string; epoch: string; revision: string; acceptedAt: string; observedAt: string; localObservedAt: string; profile: string }): Promise<{
     enrollment: unknown; grant: unknown;
   } | null>;
 }
@@ -75,7 +75,7 @@ export async function decideOpRequest(path: string, body: unknown, authority: Op
     const parsed = enrollmentRequest.safeParse(body);
     if (!parsed.success) return invalid;
     const q = parsed.data;
-    const record = binding.safeParse(await authority.enrollment(q.approved_enrollment_ref));
+    const record = binding.safeParse(await authority.enrollment(q.approved_enrollment_ref, q.operation));
     if (!record.success) return denied;
     const b = record.data;
     const now = clock();
@@ -95,7 +95,7 @@ export async function decideOpRequest(path: string, body: unknown, authority: Op
   if (!obs.success || obs.data.message_id !== messageId) return denied;
   const o = obs.data;
   const accepted = o.content.accepted_text_sha256;
-  if (accepted !== o.content.current_text_sha256) return denied;
+  if (!o.current.local_epoch_active || o.current.retired_at !== null || !o.content.unchanged || accepted !== o.content.current_text_sha256) return denied;
   const m = await authority.readMessage(messageId);
   if (!m || m.id !== messageId || m.actor !== o.agent_id || m.workspace !== o.workspace_id ||
       createHash("sha256").update(m.text, "utf8").digest("hex") !== accepted) return denied;
@@ -106,7 +106,7 @@ export async function decideOpRequest(path: string, body: unknown, authority: Op
   const profile = profileRequest.safeParse(intent);
   if (!profile.success) return denied;
   const grant = await authority.authorizeMessage({ messageId, enrollmentRef: o.approved_enrollment_ref, workspaceId: o.workspace_id,
-    agentId: o.agent_id, epoch: o.registration_epoch, revision: o.current.enrollment_revision, acceptedAt: o.accepted_at, text: m.text });
+    agentId: o.agent_id, epoch: o.registration_epoch, revision: o.current.enrollment_revision, acceptedAt: o.accepted_at, observedAt: o.current.observed_at, localObservedAt: o.current.local_observed_at, profile: profile.data.profile });
   if (!grant) return denied;
   const scoped = scope.safeParse(grant.grant);
   if (!scoped.success) return denied;
@@ -151,15 +151,26 @@ export function engineEvidenceClient(config: {
     });
     if ([403, 404, 410].includes(res.status)) return null;
     if (res.status !== 200) throw new Error("OP observer unavailable");
-    return res.json() as Promise<unknown>;
+    const body: unknown = await res.json();
+    if (body === null) throw new Error("OP observer unavailable");
+    return body;
   }
   return {
-    observeMessage(id) { return get(id, "/sender-incarnation"); },
+    async observeMessage(id) {
+      const raw = await get(id, "/sender-incarnation");
+      if (raw === null) return null;
+      const result = z.object({ ok: z.literal(true), data: z.union([observation, z.object({ status: z.literal("unknown") })]) }).safeParse(raw);
+      if (!result.success) throw new Error("OP observer unavailable");
+      if (result.data.data.status === "bound" && result.data.data.workspace_id !== config.workspaceId) return null;
+      return result.data.data;
+    },
     async readMessage(id) {
-      const result = z.object({ data: z.object({
+      const raw = await get(id, "");
+      if (raw === null) return null;
+      const result = z.object({ ok: z.literal(true), data: z.object({
         id: actor, agent_id: actor, channel_id: ref, text: z.string(),
-      }) }).safeParse(await get(id, ""));
-      if (!result.success) return null;
+      }) }).safeParse(raw);
+      if (!result.success) throw new Error("OP message read unavailable");
       const row = result.data.data;
       const pair = [row.agent_id, config.brokerAgentId].sort().join(":");
       const channel = "dmch_" + createHash("sha256").update(config.workspaceId + ":" + pair).digest("hex").slice(0, 24);

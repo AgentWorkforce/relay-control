@@ -8,7 +8,7 @@ const time = (delta: number) => new Date(now + delta).toISOString();
 const text = JSON.stringify({ provider: "onepassword", profile: "dev", targetHostId: "host-1", grantMinutes: 5, purpose: "dev request 🧪" }) + "\r\n";
 const hash = createHash("sha256").update(text).digest("hex");
 const binding = { active: true, principalType: "person", enrollmentFamily: "approved-family", ownerId: "owner-1", appWorkspaceId: "2d8bb678-8c4c-455a-b757-d377c97bd1be",
-  workspaceId: "rw_test", agentId: "300000000000000001", runtimeKey: "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
+  workspaceId: "300000000000000000", agentId: "300000000000000001", runtimeKey: "A6EHv_POEL4dcN0Y50vAmWfk1jCbpQ1fHdyGZBJVMbg",
   enrollmentRef: "ref-1", revision: "rev-1", logicalRuntimeId: "host-1", translatorId: "gate", epoch: "si_test",
   validFrom: time(-1000), validUntil: time(90000) };
 const request = { purpose: "op-runtime-enrollment:resolve", operation: "send", approved_enrollment_ref: binding.enrollmentRef,
@@ -82,8 +82,8 @@ test("protected observer and separate DM read pin origin, workspace and broker r
     assert.equal(init?.redirect, "error");
     assert.equal(new Headers(init?.headers).get("Authorization"), "Bearer fixture");
     calls.push(String(url));
-    return Response.json(String(url).endsWith("/sender-incarnation") ? observed :
-      { data: { id: messageId, agent_id: binding.agentId, channel_id: channelId, text } });
+    return Response.json(String(url).endsWith("/sender-incarnation") ? { ok: true, data: observed } :
+      { ok: true, data: { id: messageId, agent_id: binding.agentId, channel_id: channelId, text } });
   });
   assert.equal((await verify(client)).status, 200);
   assert.deepEqual(calls, ["https://engine.test/v1/messages/" + messageId + "/sender-incarnation",
@@ -129,4 +129,19 @@ test("both mounted internal routes refuse absent authority and preserve outage v
       }
     } finally { await close(server); }
   }
+});
+
+test("Engine envelope failures, explicit refusal and wrong numeric workspace stay distinct", async () => {
+  const configured = { origin: "https://engine.test", workspaceId: binding.workspaceId, brokerAgentId: "300000000000000003", observerToken: "fixture" };
+  for (const malformed of [observed, {ok:false,data:observed}, {ok:true}, {ok:true,data:{status:"bound"}}]) {
+    const client = engineEvidenceClient(configured, async () => Response.json(malformed));
+    await assert.rejects(verify(client), /OP observer unavailable/);
+  }
+  for (const reply of [new Response(null,{status:403}), Response.json({ok:true,data:{status:"unknown"}}),
+    Response.json({ok:true,data:{...observed,workspace_id:"300000000000000099"}})]) {
+    const client = engineEvidenceClient(configured, async () => reply);
+    assert.equal((await verify(client)).status,403);
+  }
+  assert.equal((await decideOpRequest(enrollmentPath,{...request,workspace_id:"300000000000000099"},auth,()=>now)).status,403);
+  assert.equal((await verify({authorizeMessage:async()=>({...grant,grant:{...grant.grant,workspaceId:"300000000000000099"}})})).status,403);
 });
