@@ -1,3 +1,4 @@
+import { authenticatedCaller, decideOpRequest, enrollmentPath, verifierPath, unavailable as opUnavailable, type OpAuthority } from "./op-intake.js";
 import { page } from "./identity/pages.js";
 import { revokeOrganizationMcpOAuthGrants } from "./mcp/oauth/revocations.js";
 import { createMcpOAuthHttpModule } from "./mcp/oauth/routes.js";
@@ -423,6 +424,7 @@ export type AppHandler = ((request: IncomingMessage, response: ServerResponse) =
 };
 
 export function createApp(input: {
+  opAuthority?: OpAuthority;
   config: SelfhostConfig;
   store: ControlPlaneStore;
   flows?: FlowsStore | (() => FlowsStore);
@@ -1477,6 +1479,29 @@ export function createApp(input: {
     const publicPath = url.pathname.replace(/\/+$/, "") || "/";
     const path = normalizeRoutePath(publicPath);
 
+    if (request.url === enrollmentPath || request.url === verifierPath) {
+      const route = request.url;
+      if (method !== "POST") return json(response, 405, { error: "method_not_allowed" }, true);
+      const authority = input.opAuthority;
+      if (!authority) return json(response, 503, opUnavailable.body, true);
+      const origin = new URL(config.publicBaseUrl);
+      if (request.headers.host !== origin.host ||
+          !authenticatedCaller(authority, route, origin.origin, request.headers.authorization)) {
+        return json(response, 403, { error: "op_authority_denied" }, true);
+      }
+      if (request.headers["content-type"]?.split(";")[0]?.trim() !== "application/json") {
+        return json(response, 415, { error: "unsupported_media_type" }, true);
+      }
+      const raw = await bodyText(request, 4096);
+      let body: unknown;
+      try { body = JSON.parse(raw); } catch { return json(response, 400, { error: "invalid_request" }, true); }
+      try {
+        const result = await decideOpRequest(route, body, authority);
+        return json(response, result.status, result.body, true);
+      } catch {
+        return json(response, 503, opUnavailable.body, true);
+      }
+    }
     if (method === "GET" && path === "/healthz") {
       json(response, 200, { status: "ok" });
       return;
