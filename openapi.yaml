@@ -5679,7 +5679,13 @@ paths:
             maximum: 25
       responses:
         "200":
-          description: Dashboard session page
+          description: Dashboard session page (may explicitly report incomplete coverage)
+          headers:
+            X-Sessions-Read-Incomplete:
+              description: Controlled incomplete reason; no excluded session IDs or counts.
+              schema:
+                type: string
+                enum: [session_partial, session_partial_unbounded]
           content:
             application/json:
               schema:
@@ -12781,6 +12787,15 @@ components:
       type: object
       required: [items, nextCursor, error]
       properties:
+        incomplete:
+          type: object
+          additionalProperties: false
+          required: [reason]
+          description: Present when some sessions were excluded; an empty list is still incomplete.
+          properties:
+            reason:
+              type: string
+              enum: [session_partial, session_partial_unbounded]
         items:
           type: array
           items:

@@ -25,6 +25,7 @@ const SEARCH_TIMEOUT_MESSAGE =
   "This search took too long. Narrow it with a shorter `since` range, a `source` filter, or a more specific query, then try again.";
 const SEARCH_DEFAULT_SINCE_DAYS = 90;
 const UNSUPPORTED_MESSAGE = "Shared session history returned an unsupported response. Please try again later.";
+const INCOMPLETE_COVERAGE_MESSAGE = "This shared session has incomplete history coverage. A complete transcript window is not available yet. Please try again later.";
 const SCOPE_MESSAGE = "Shared session history scope could not be verified. Please try again later.";
 const NOT_FOUND_MESSAGE = "No shared session was found with that session ID and source in this workspace.";
 
@@ -376,7 +377,7 @@ function parsePage<T extends z.ZodType>(schema: T, body: unknown, allowIncomplet
     ? normalizeReadIncomplete(body as Record<string, unknown>) : body;
   if (!allowIncomplete && normalized && typeof normalized === "object" && "incomplete" in normalized) {
     // Transcript/context pages cannot claim a complete window from a partial read.
-    throw new SharedSessionsToolError(UNSUPPORTED_MESSAGE);
+    throw new SharedSessionsToolError(INCOMPLETE_COVERAGE_MESSAGE);
   }
   const parsed = schema.safeParse(normalized);
   if (!parsed.success) throw new SharedSessionsToolError(UNSUPPORTED_MESSAGE);

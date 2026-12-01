@@ -283,20 +283,23 @@ and `workspace=` set to the authorized workspace; the response must attest the
 workspace through `X-Relayhistory-Workspace-Id`.
 
 Views the backend does not serve (for example `/v1/sessions/output` and
-`/v1/digest/daily`) answer `501 unsupported_by_backend` with a reason. Any
-first page the backend cannot answer exactly is also a 501 in refusal mode.
-Explicit incomplete search pages are described below.
+`/v1/digest/daily`) answer `501 unsupported_by_backend` with a reason. A backend
+may also refuse a page it cannot answer completely with 501; Control preserves
+that refusal instead of converting it into results.
 
-Workspace transcript search may return a bounded page while excluding partial
-sessions. Control preserves `incomplete: {reason: "session_partial"}` (or
-`"session_partial_unbounded"`) on dashboard search and MCP search results,
-including empty and cursor pages. HTTP search also derives
+A successful 200 may instead explicitly report incomplete coverage. Workspace
+session lists (including agent lists) and transcript search preserve
+`incomplete: {reason: "session_partial"}` (or
+`"session_partial_unbounded"`) on dashboard lists/search and MCP search results,
+including empty and cursor pages. HTTP lists/search also derive
 `X-Sessions-Read-Incomplete` from that reason. Excluded session IDs/counts and
 arbitrary upstream headers are never forwarded as coverage metadata. A valid
 header-only reason is retained; conflicting, unknown or malformed indicators
 fail through the normal backend-error path instead of appearing complete.
 Complete pages have no added field or header. MCP focus/context reads refuse
-partial pages rather than claiming a complete transcript window.
+partial pages with an explicit incomplete-coverage message rather than claiming
+a complete transcript window. A 200 without a coverage indicator keeps the
+existing response shape; Control does not add an inferred completeness claim.
 
 How relaycontrol answers each upstream outcome on the dashboard session
 routes (`/cloud/api/v1/workspaces/{ws}/sessions...`):

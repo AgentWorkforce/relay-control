@@ -429,14 +429,18 @@ async function routeSessions(ctx: SessionRouteContext): Promise<boolean> {
     }
     const items = read.body.sessions.map(sessionItem).map((item) =>
       input.ranking ? { ...item, sessionURL: citationPath(String(item.sessionId), String(item.source)) } : item);
+    const incomplete = read.body.incomplete as { reason: string } | undefined;
+    const members = await workspaceMembers(ctx, access.workspace.organizationId);
+    if (incomplete) ctx.response.setHeader(READ_INCOMPLETE_HEADER, incomplete.reason);
     send({
       items,
-      members: await workspaceMembers(ctx, access.workspace.organizationId),
+      members,
       nextCursor: cursorOf(read.body),
       error: false,
       now: now.toISOString(),
       ...(input.ranking ? { ranking: "hybrid" } : {}),
       ...(agent ? { agent, ignoredAgents: ignored, agentMatch: read.agentMatch } : {}),
+      ...(incomplete ? { incomplete } : {}),
     });
     return true;
   }
