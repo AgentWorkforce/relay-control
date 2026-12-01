@@ -108,20 +108,22 @@ test("both mounted internal routes refuse absent authority and preserve outage v
     internalServiceToken: null, bootstrapToken: "unused".repeat(8), encryptionKeyring: { active: { id: "test", key: Buffer.alloc(32) } },
     oauthRedirectUrl: audience + "/unused", host: "127.0.0.1", port: 3000 };
   const store = new ControlPlaneStore(database, config.encryptionKeyring, 0);
-  const headers = { host: "control.test" };
+
   for (const configured of [false, true]) {
-    const opAuthority: OpAuthority | undefined = configured ? { ...auth,
-      callers: [{ caller: "broker", audience, purpose: "credential-intake:verify", token }],
-      observeMessage: async () => { throw new Error("private provider error"); } } : undefined;
-    const server = createServer(createApp({ config, store, opAuthority }));
+    const server = createServer();
     const base = await listen(server);
+    const pinnedOrigin = base.replace("http:", "https:");
+    const opAuthority: OpAuthority | undefined = configured ? { ...auth,
+      callers: [{ caller: "broker", audience: pinnedOrigin, purpose: "credential-intake:verify", token }],
+      observeMessage: async () => { throw new Error("private provider error"); } } : undefined;
+    server.on("request", createApp({ config: { ...config, publicBaseUrl: pinnedOrigin }, store, opAuthority }));
     try {
       for (const path of [verifierPath, enrollmentPath]) {
-        const result = await post(base, path, { method: "POST", headers, body: { messageId } });
+        const result = await post(base, path, { method: "POST", body: { messageId } });
         assert.equal(result.status, configured ? 403 : 503);
       }
       if (configured) {
-        const result = await post(base, verifierPath, { method: "POST", headers, token, body: { messageId } });
+        const result = await post(base, verifierPath, { method: "POST", token, body: { messageId } });
         assert.equal(result.status, 503);
         assert.deepEqual(result.body, { error: "op_authority_unavailable" });
       }
