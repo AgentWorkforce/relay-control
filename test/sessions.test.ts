@@ -1402,11 +1402,11 @@ test("recorded summaries preserve provenance and workspace isolation through the
   env.history.overrides.set(upstream, () => ({ body: { summary: ready } }));
   const response = await call(env.origin, path, { token });
   assert.equal(response.status, 200);
-  assert.deepEqual(response.body, { summary: ready });
+  // No titles route on this backend (404): the summary is unchanged, with no title.
+  assert.deepEqual(response.body, { summary: ready, title: null });
   assert.ok(ready.summary.length > 320);
   assert.equal(response.headers.get("cache-control"), "no-store");
-  const request = env.history.requests.at(-1)!;
-  assert.equal(request.path, upstream);
+  const request = lastRequest(env.history.requests, (entry) => entry.path === upstream)!;
   assert.deepEqual(request.query, { source: "codex", kind: "short", workspace: env.alpha });
   // The read uses the internal issuer's read token, never the caller's own token.
   assert.match(request.token ?? "", /^rth_at_read_/);
@@ -1437,9 +1437,9 @@ test("recorded summaries fail closed on missing provenance, tenant attestation a
     assert.equal((await call(env.origin, path, { token })).status, 502);
   }
   env.history.overrides.set(upstream, () => ({ body: { summary: { status: "empty", kind: "short", state: null } } }));
-  assert.deepEqual((await call(env.origin, path, { token })).body, { summary: { status: "empty", kind: "short", state: null } });
+  assert.deepEqual((await call(env.origin, path, { token })).body, { summary: { status: "empty", kind: "short", state: null }, title: null });
   env.history.overrides.set(upstream, () => ({ status: 404, body: { error: "missing" } }));
-  assert.deepEqual((await call(env.origin, path, { token })).body, { summary: { status: "empty", kind: "short", state: null } });
+  assert.deepEqual((await call(env.origin, path, { token })).body, { summary: { status: "empty", kind: "short", state: null }, title: null });
   const reads = () => env.history.requests.filter((entry) => entry.path === upstream).length;
   for (const status of [401, 403, 501, 503]) {
     env.history.overrides.set(upstream, () => ({ status, body: { error: { code: "unsupported_by_backend", reason: "summary_unqualified" } } }));
@@ -1449,6 +1449,119 @@ test("recorded summaries fail closed on missing provenance, tenant attestation a
     // A 401 evicts the cached read token and retries once with a fresh handoff.
     assert.equal(reads(), before + (status === 401 ? 2 : 1));
   }
+});
+
+// The summary's brief title, from the read API's /v1/sessions/titles.
+
+const TITLES = "/v1/sessions/titles";
+const titlePage = (title = "Fix inbox scrolling") => ({
+  body: { titles: [{ source: "codex", sessionId: "alpha-1", title }], correlationId: "c" },
+});
+const readySummary = {
+  status: "ready", kind: "short", summary: "The agent is fixing inbox scrolling.",
+  model: "recorded-model", builtAt: "2026-11-02T18:00:00Z", state: null,
+};
+const emptySummary = { status: "empty", kind: "short", state: null };
+
+test("summary title: read beside the summary for the caller's workspace, with one read token", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const path = `/api/v1/workspaces/${env.alpha}/sessions/alpha-1/summary?source=codex&kind=short`;
+  env.history.overrides.set("/v1/sessions/alpha-1/summary", () => ({ body: { summary: readySummary } }));
+  env.history.overrides.set(TITLES, () => titlePage());
+  const response = await call(env.origin, path, { token });
+  assert.equal(response.status, 200);
+  assert.deepEqual(response.body, { summary: readySummary, title: "Fix inbox scrolling" });
+  const titles = lastRequest(env.history.requests, (entry) => entry.path === TITLES)!;
+  assert.deepEqual(titles.query, { key: "codex:alpha-1", workspace: env.alpha });
+  assert.deepEqual(titles.workspaceParams, [env.alpha]);
+  const summary = lastRequest(env.history.requests, (entry) => entry.path === "/v1/sessions/alpha-1/summary")!;
+  // The two reads run together on one minted read session.
+  assert.equal(env.history.mints, 1);
+  assert.equal(titles.token, summary.token);
+  assert.match(titles.token ?? "", /^rth_at_read_/);
+
+  // The stored title is served while the summary is empty (a brief later
+  // uploads made stale, which the summary read does not serve), or 404.
+  env.history.overrides.set(TITLES, () => titlePage("Older title"));
+  env.history.overrides.set("/v1/sessions/alpha-1/summary", () => ({ body: { summary: emptySummary } }));
+  assert.deepEqual((await call(env.origin, path, { token })).body, { summary: emptySummary, title: "Older title" });
+  env.history.overrides.set("/v1/sessions/alpha-1/summary", () => ({ status: 404, body: {} }));
+  assert.deepEqual((await call(env.origin, path, { token })).body, { summary: emptySummary, title: "Older title" });
+  // An in-band unsupported summary keeps its shape; the title stays beside it.
+  env.history.overrides.set("/v1/sessions/alpha-1/summary", () => ({ body: { summary: { status: "unsupported" } } }));
+  assert.deepEqual((await call(env.origin, path, { token })).body, { summary: { status: "unsupported" }, title: "Older title" });
+
+  // Another workspace's path is refused before either read.
+  const before = env.history.requests.length;
+  const foreign = await call(env.origin, `/api/v1/workspaces/${env.beta}/sessions/beta-1/summary?source=claude`, { token });
+  assert.equal(foreign.status, 404);
+  assert.equal(env.history.requests.length, before);
+});
+
+test("summary title: null when titles are not served, never a worse summary", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const path = `/api/v1/workspaces/${env.alpha}/sessions/alpha-1/summary?source=codex`;
+  env.history.overrides.set("/v1/sessions/alpha-1/summary", () => ({ body: { summary: readySummary } }));
+  for (const upstream of [
+    { status: 501, body: { error: { code: "unsupported_by_backend", reason: "brief_titles_workspace_not_enabled" } } },
+    { status: 501, body: { error: { code: "unsupported_by_backend", reason: "brief_titles_not_migrated" } } },
+    { status: 404, body: { error: { code: "not_found" } } },
+    { body: { titles: [], correlationId: "c" } },
+  ]) {
+    env.history.overrides.set(TITLES, () => upstream);
+    const response = await call(env.origin, path, { token });
+    assert.equal(response.status, 200, JSON.stringify(upstream));
+    assert.deepEqual(response.body, { summary: readySummary, title: null });
+  }
+  // A 501 keeps the cached read token.
+  assert.equal(env.history.mints, 1);
+
+  // A source that is no harness name has no titles key: no titles read.
+  const titleReads = env.history.requests.filter((entry) => entry.path === TITLES).length;
+  const odd = await call(env.origin, `/api/v1/workspaces/${env.alpha}/sessions/alpha-1/summary?source=Codex`, { token });
+  assert.deepEqual(odd.body, { summary: readySummary, title: null });
+  assert.equal(env.history.requests.filter((entry) => entry.path === TITLES).length, titleReads);
+
+  // The summary's own outcome comes first: a 501 summary is a 501 whatever the title read says.
+  env.history.overrides.set(TITLES, () => ({ body: { titles: "malformed" } }));
+  env.history.overrides.set("/v1/sessions/alpha-1/summary", () => ({
+    status: 501, body: { error: { code: "unsupported_by_backend", reason: "summary_not_configured" } },
+  }));
+  const unsupported = await call(env.origin, path, { token });
+  assert.equal(unsupported.status, 501);
+  assert.equal(unsupported.body.reason, "summary_not_configured");
+});
+
+test("summary title: a malformed, misattributed or failed titles read fails closed", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const path = `/api/v1/workspaces/${env.alpha}/sessions/alpha-1/summary?source=codex`;
+  env.history.overrides.set("/v1/sessions/alpha-1/summary", () => ({ body: { summary: readySummary } }));
+  for (const titles of [
+    [{ source: "codex", sessionId: "beta-1", title: "Beta secret" }],
+    [{ source: "claude", sessionId: "alpha-1", title: "Beta secret" }],
+    [{ source: "codex", sessionId: "alpha-1", title: "A" }, { source: "codex", sessionId: "alpha-1", title: "B" }],
+    [{ source: "codex", sessionId: "alpha-1", title: " " }],
+    [{ source: "codex", sessionId: "alpha-1", title: "x".repeat(91) }],
+    "not-a-list",
+  ]) {
+    env.history.overrides.set(TITLES, () => ({ body: { titles } }));
+    const result = await call(env.origin, path, { token });
+    assert.equal(result.status, 502, JSON.stringify(titles));
+    assert(!JSON.stringify(result.body).includes("Beta secret"));
+    assert(!JSON.stringify(result.body).includes("inbox scrolling"));
+  }
+  for (const attestation of [env.beta, ""]) {
+    env.history.overrides.set(TITLES, () => ({ ...titlePage(), headers: { "x-relayhistory-workspace-id": attestation } }));
+    assert.equal((await call(env.origin, path, { token })).status, 502, `attestation=${attestation}`);
+  }
+  // The same read API refusing or unavailable answers as the summary would.
+  env.history.overrides.set(TITLES, () => ({ status: 503, body: {} }));
+  assert.equal((await call(env.origin, path, { token })).status, 503);
+  env.history.overrides.set(TITLES, () => ({ status: 400, body: { error: { code: "bad_request" } } }));
+  assert.equal((await call(env.origin, path, { token })).status, 502);
 });
 
 // Usage page (docs/usage.md): owner-only, counts only.

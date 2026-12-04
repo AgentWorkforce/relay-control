@@ -3,7 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { SelfhostConfig } from "../config.js";
 import { UpstreamError } from "../relayhistory.js";
 import { readerKindOf } from "../session-read.js";
-import { recordedSummary } from "./summary.js";
+import { briefTitleOf, HARNESS_NAME, recordedSummary } from "./summary.js";
 import { handleSessionAccessRoutes } from "./access-routes.js";
 import type { ControlPlaneStore, Principal } from "../store.js";
 import { AGENT_VALUE, agentPrefixTooShort, MAX_AGENT_LENGTH, selectAgent } from "./agent-query.js";
@@ -13,6 +13,7 @@ import {
   readWorkspaceHistory as readHistory,
   UNSUPPORTED_BY_BACKEND,
   type HistoryIdentity,
+  type HistoryRead,
 } from "./history.js";
 
 /**
@@ -180,6 +181,21 @@ async function readWorkspaceHistory(...args: Parameters<typeof readHistory>) {
 
 function upstreamShape(message: string): UpstreamError {
   return new UpstreamError("read", undefined, message);
+}
+
+/**
+ * The session's cached brief title from a `/v1/sessions/titles` read, for the
+ * summary route. A backend that does not serve titles for this workspace (501,
+ * including a workspace off the read API's titles allowlist) or at all (404)
+ * gives `null`, never a failed summary. A malformed or misattributed page is
+ * an upstream failure, as every other read here.
+ */
+function sessionTitle(read: HistoryRead | null, source: string, sessionId: string): string | null {
+  if (!read || read.status === "not_found" || read.status === "unsupported") return null;
+  if (read.status !== "ok") throw upstreamShape("Session backend returned invalid brief titles");
+  const title = briefTitleOf(read.body, source, sessionId);
+  if (title === undefined) throw upstreamShape("Session backend returned invalid brief titles");
+  return title;
 }
 
 function sessionPathId(ctx: SessionRouteContext, raw: string): string {
@@ -585,20 +601,33 @@ async function routeSessions(ctx: SessionRouteContext): Promise<boolean> {
     if (resource === "summary") {
       const input = query(ctx, { source: { max: 512 }, kind: { values: ["short"] } }, ["source"]);
       const access = await ctx.workspaceAccess(ctx.request, workspaceId);
-      const read = await readWorkspaceHistory(
-        ctx.config,
-        identityOf(access, ctx.request),
-        `/v1/sessions/${encodeURIComponent(sessionId)}/summary`,
-        params({ source: input.source, kind: input.kind ?? "short" }),
-        { allowNotFound: true },
-      );
-      if (read.status === "not_found") {
-        send({ summary: { status: "empty", kind: "short", state: null } });
-        return true;
-      }
-      const summary = recordedSummary(read.body);
+      const identity = identityOf(access, ctx.request);
+      const source = input.source!;
+      // The title read runs beside the summary read; the summary's outcome is
+      // decided first, so a summary answers exactly as it did without a title.
+      const [summaryRead, titleRead] = await Promise.allSettled([
+        readWorkspaceHistory(
+          ctx.config,
+          identity,
+          `/v1/sessions/${encodeURIComponent(sessionId)}/summary`,
+          params({ source, kind: input.kind ?? "short" }),
+          { allowNotFound: true },
+        ),
+        // A source that is not a harness name has no titles key.
+        HARNESS_NAME.test(source)
+          ? readHistory(ctx.config, identity, "/v1/sessions/titles", params({ key: `${source}:${sessionId}` }), {
+            allowNotFound: true,
+          })
+          : Promise.resolve(null),
+      ]);
+      if (summaryRead.status === "rejected") throw summaryRead.reason;
+      const read = summaryRead.value;
+      const summary = read.status === "not_found"
+        ? { status: "empty" as const, kind: "short" as const, state: null }
+        : recordedSummary(read.body);
       if (!summary) throw upstreamShape("Session backend returned an invalid recorded summary");
-      send({ summary });
+      if (titleRead.status === "rejected") throw titleRead.reason;
+      send({ summary, title: sessionTitle(titleRead.value, source, sessionId) });
       return true;
     }
     if (resource === "events") {

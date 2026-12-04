@@ -6004,6 +6004,18 @@ paths:
         generation timestamp; Control never generates text or supplies defaults.
         The direct read API uses the caller token without login or fallback and
         must attest the authorized workspace in X-Relayhistory-Workspace-Id.
+
+        `title` is the session's cached brief title, read beside the summary
+        from the backend's `GET /v1/sessions/titles?key={source}:{sessionId}`.
+        It is the latest stored brief title whatever that brief's freshness,
+        so it can accompany an `empty` summary and is not guaranteed to
+        reflect the session's latest revisions (it may also be a migrated
+        legacy title). No generation time is available for it. It is `null`
+        when the backend has no title, or does not serve titles for this
+        workspace (501, for example off its titles allowlist) or at all
+        (404); the summary is unaffected. A malformed or unattested titles
+        page fails the request (502), and an unavailable one answers as the
+        summary would (503).
       parameters:
         - name: source
           in: query
@@ -6014,13 +6026,17 @@ paths:
           schema: { type: string, enum: [short], default: short }
       responses:
         "200":
-          description: Recorded summary or explicit empty/unsupported state
+          description: Recorded summary or explicit empty/unsupported state, and the brief title
           content:
             application/json:
               schema:
                 type: object
-                required: [summary]
+                required: [summary, title]
                 properties:
+                  title:
+                    description: Cached brief title (1-90 characters, trimmed); not guaranteed current. Null when none or not served.
+                    type: [string, "null"]
+                    maxLength: 90
                   summary:
                     oneOf:
                       - type: object

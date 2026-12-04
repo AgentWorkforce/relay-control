@@ -277,7 +277,7 @@ against AWS before an operator sets `SELFHOST_HISTORY_UPLOAD_DIRECT=on`; run
 The read API serves the recall contract that `src/sessions/routes.ts`
 proxies: `GET /v1/sessions`, `/v1/sessions/activity`,
 `/v1/sessions/:id/events`, `/v1/events?session=&q=`, `/v1/sessions/:id/turns`,
-`/timing`, `/metadata`, `/catalog`, `/v1/sessions/titles`,
+`/timing`, `/metadata`, `/catalog`, `/summary`, `/v1/sessions/titles`,
 `/v1/delivery/records`. Every read is a GET with the read token as `Bearer`
 and `workspace=` set to the authorized workspace; the response must attest the
 workspace through `X-Relayhistory-Workspace-Id`.
@@ -311,10 +311,29 @@ routes (`/cloud/api/v1/workspaces/{ws}/sessions...`):
 | 400 on an agent-filter read | A nested `error.code` beginning with `agent_` is preserved as a 400 refusal; its explanatory reason and message are not forwarded. Other 400s remain upstream failures. |
 | 404 on catalog (unknown session) | 200 empty catalog `{catalog:null,parents:[],children:[],commitLinks:[],truncated:false}` |
 | 404 on timing | 200 `{timing:null}` |
+| 404 on summary | 200 `{summary:{status:"empty",kind:"short",state:null}, title}` |
+| 501 or 404 on the summary route's titles read | the summary as without it, with `title: null` |
 | 401 | cached token dropped, one new handoff and retry |
 | 410 | `410 {"error":"cursor_expired"}`: the client restarts from the first page |
 | 503 (dormant or refusing) | `503 {"error":"relayhistory_session_failed","stage":"read","upstreamStatus":503}`, retryable; the cached token is kept |
 | other failures | `502 {"error":"relayhistory_session_failed","stage":"read","upstreamStatus":<status>}`; no retry, no upstream body |
+
+### Summary title
+
+`GET .../sessions/{id}/summary?source&kind=short` answers
+`{summary, title}`. `summary` is unchanged. `title` is the session's cached
+brief title from `/v1/sessions/titles?key=<source>:<id>` (read API
+`READ_API_BRIEF_TITLES_WORKSPACES`, migration 20261105043000), read at the
+same time as the summary on the same read token. The read API serves the latest stored
+title whatever the brief's status or freshness, so it can come with an
+`empty` summary, it is not guaranteed to reflect the latest revisions, and it
+may be a migrated legacy title; no generation time comes with it. It is
+`null` when there is none, when the titles read answers 501 (including a
+workspace off the titles allowlist) or 404, or when `source` is not a harness
+name. The summary's own outcome is decided first. A malformed or unattested
+titles page is a 502, and other titles failures answer as the summary's
+would (503 retryable, otherwise 502). The MCP `get_session_summary` tool is
+unchanged.
 
 Handoff failures report `stage: "exchange"` the same way. Redirects are
 refused and never followed. The MCP shared-sessions tools report a 501 as an
