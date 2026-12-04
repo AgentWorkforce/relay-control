@@ -54,7 +54,7 @@ function cacheFor(config: SelfhostConfig): Map<string, CachedToken> {
   return cache;
 }
 
-function cacheKey(identity: HistoryIdentity): string {
+export function historyReaderCacheKey(identity: HistoryIdentity): string {
   // Keyed per token session too, so a History token minted for one access
   // token is never reused for another (revoked, rotated, or other session),
   // nor a pair minted for one reader kind for another.
@@ -122,7 +122,7 @@ async function readToken(
   now = Date.now(),
 ): Promise<string> {
   const cache = cacheFor(config);
-  const key = cacheKey(identity);
+  const key = historyReaderCacheKey(identity);
   const cached = cache.get(key);
   if (cached && cached.expiresAt > now) return cached.accessToken;
   // The expired pair is kept for its refresh token.
@@ -206,7 +206,7 @@ export async function readWorkspaceHistory(
     if (response.status === 401 && attempt === 0) {
       // A revoked or rotated read session: mint a fresh one once.
       await response.body?.cancel().catch(() => {});
-      cacheFor(config).delete(cacheKey(identity));
+      cacheFor(config).delete(historyReaderCacheKey(identity));
       continue;
     }
     if (response.status === 404 && options.allowNotFound) {
@@ -301,10 +301,10 @@ export async function accessViaDashboardReader(
     }
     if (response.status === 401 && attempt === 0 && !write) {
       await response.body?.cancel().catch(() => {});
-      cacheFor(config).delete(cacheKey(identity));
+      cacheFor(config).delete(historyReaderCacheKey(identity));
       continue;
     }
-    if (response.status === 401) cacheFor(config).delete(cacheKey(identity));
+    if (response.status === 401) cacheFor(config).delete(historyReaderCacheKey(identity));
     let body: unknown = null;
     try {
       body = await response.json();
