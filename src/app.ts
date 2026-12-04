@@ -149,6 +149,7 @@ import {
   parseCaptureSettings,
   parseIfMatch,
   readCapturePolicy,
+  readOrganizationCapturePolicy,
   CAPTURE_POLICY_REVISION_HEADER,
   sharingDeployment,
   uploadPolicyVerdict,
@@ -3175,7 +3176,7 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       const organizationId = capturePolicy[0]!;
       const auth = await organizationAccess(request, organizationId, true);
       if (method === "GET") {
-        json(response, 200, await readCapturePolicy(store.database, organizationId), true);
+        json(response, 200, await readOrganizationCapturePolicy(store.database, organizationId), true);
         return;
       }
       if (!operatorControlsEntitled()) {

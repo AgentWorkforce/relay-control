@@ -865,8 +865,11 @@ test("introspection carries the organization's served capture policy, read live"
   });
   assert.equal(set.status, 200);
   const enforced = await env.introspect({ token: accessToken, aud: HISTORY_PUBLIC });
-  // The served projection, as GET .../capture-policy answers it (the default oops window included).
-  assert.deepEqual(enforced.body.capture_policy, (await request(env.origin, policyPath, { token: BOOTSTRAP })).body);
+  // The served projection, as GET .../capture-policy answers it (the default oops window included),
+  // without the organization route's `defaulted` list.
+  const { defaulted, ...served } = (await request(env.origin, policyPath, { token: BOOTSTRAP })).body;
+  assert.deepEqual(defaulted, ["oops_window_seconds"]);
+  assert.deepEqual(enforced.body.capture_policy, served);
   assert.deepEqual(enforced.body.capture_policy, {
     version: 1,
     revision: 2,

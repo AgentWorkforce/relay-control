@@ -16,7 +16,10 @@ Storage: `capture_policies` (migration 0019), one row per organization.
   default is a deployment default sharing mode, served only when `SELFHOST_DEFAULT_SHARING_MODE` is set (see
   "Deployment default and override roles" below). Unknown keys, bad enums and out-of-range values: 400 `invalid_policy`.
 - Served projection: when stored settings have `upload_control: operator` and no `oops_window_seconds`, responses
-  carry `oops_window_seconds: 900` (15 min). Storage keeps exactly what was written.
+  carry `oops_window_seconds: 900` (15 min). Storage keeps exactly what was written. The organization routes
+  (`GET|PUT|DELETE .../capture-policy`) then also carry `defaulted: ["oops_window_seconds"]`, so the admin page
+  shows the window as not set; `defaulted` is absent when nothing was defaulted and never appears in per-caller
+  answers (access/me, introspection).
 - `revision` is monotonic per organization. The first write is revision 2. `DELETE` keeps the row with empty
   settings and revision + 1 (it does not delete the row), so a client never sees a revision go backwards.
 
