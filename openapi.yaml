@@ -12303,6 +12303,14 @@ components:
           type: string
           format: date-time
           description: When `sharing_mode` last became `new`; present only while it is `new`. The sessions pipeline refuses a session that started earlier (when enforcing).
+        defaulted:
+          type: array
+          items: { type: string, enum: [oops_window_seconds] }
+          description: >-
+            Organization routes only, and only when non-empty: keys of `settings` that are a
+            served default rather than stored (today `oops_window_seconds` 900 while
+            `upload_control` is `operator` and no window was saved), so an admin UI can show
+            them as not set. Per-caller responses never carry it.
     WorkspacePolicyTier:
       type: object
       description: Key/value pairs from the allowlist in docs/workspace-policy.md.
