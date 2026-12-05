@@ -173,6 +173,7 @@ import {
   readSessionErasure,
   requireErasureApi,
   SessionErasureError,
+  SessionErasureProbe,
 } from "./session-erasure.js";
 import {
   FeatureRefusedError,
@@ -525,11 +526,19 @@ export function createApp(input: {
     }
     return imported ?? canonicalRelayhistoryOrigin(fallback) ?? fallback;
   };
+  // Is the pipeline's erase route live for Control's secret? Probed only while
+  // erase is configured and the operator gate permits writes (docs/session-erasure.md).
+  const erasureProbe = config.sessionErasureApi
+    ? new SessionErasureProbe(config.sessionErasureApi, {
+        log: (message, fields) => console.warn(`[selfhost-api] ${message}`, fields),
+      })
+    : null;
   // Installation wiring, not an opt-in SELFHOST_FEATURES name or a grant to
   // the caller. DELETE still checks organization role and the operator gate.
-  const capabilities = () => ({
+  // `wait` false (readiness) never waits on the erase probe.
+  const capabilities = async (wait = true) => ({
     ...features,
-    session_delete: Boolean(config.sessionErasureApi) && operatorControlsEntitled(),
+    session_delete: erasureProbe !== null && operatorControlsEntitled() && await erasureProbe.live(wait),
     // Session reads follow per-session access (docs/sessions-read-api.md#session-access).
     session_access: sessionAccessConfigured(config) && Boolean(config.relayhistoryUrl),
     // Desktop enrollment keys (docs/identity.md): always served.
@@ -1534,9 +1543,11 @@ export function createApp(input: {
         audiences: acceptedAudiences(config),
         outageHoldMs: config.introspectOutageHoldMs ?? 0,
       };
+      // Readiness never waits on the session pipeline: it reports the last known erase verdict.
+      const current = await capabilities(false);
       json(response, readiness.ready ? 200 : 503, readiness.ready
-        ? { status: "ready", introspection, capabilities: capabilities() }
-        : { status: "not_ready", reason: readiness.reason, message: readiness.message, introspection, capabilities: capabilities() });
+        ? { status: "ready", introspection, capabilities: current }
+        : { status: "not_ready", reason: readiness.reason, message: readiness.message, introspection, capabilities: current });
       return;
     }
     if (method === "GET" && path === "/openapi.yaml") {
@@ -2497,7 +2508,7 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
     if (method === "GET" && path === "/api/v1/capabilities") {
       const auth = await authenticate(request);
       if (auth.kind !== "user") throw new HttpError(401, "unauthorized", "User token required");
-      json(response, 200, { capabilities: capabilities() }, true);
+      json(response, 200, { capabilities: await capabilities() }, true);
       return;
     }
 

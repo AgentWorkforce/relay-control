@@ -18,11 +18,38 @@ While unset, both routes answer 501 `not_implemented`. `SELFHOST_OPERATOR_CONTRO
 
 `GET /api/v1/capabilities` (including the `/cloud` alias) and `/readyz` report
 `capabilities.session_delete`: true only when the erase URL/secret pair is
-configured and the operator-controls gate permits writes. This is deployment
-configuration discovery, not a per-user grant, upstream health check or
-per-session storage verdict. No erase request or audit is created by discovery.
+configured, the operator-controls gate permits writes, **and** the pipeline's
+erase route is live for Control's secret. A half-configured install (Control has
+the URL/secret but the pipeline's `SESSION_ERASE_API_ENABLED` is off, its secret
+differs, or it is unreachable) reports false, so the dashboard does not offer a
+delete that would fail with 501.
+
+Liveness is a side-effect-free probe: a `GET` of the pipeline's erase route for a
+fixed sentinel key no real session can have (`relay-control:capability-probe` in
+every segment), with the real bearer. Under the pipeline contract
+(relayhistory-pipeline `docs/operator-session-erase-contract.md`, sections 2, 3 and
+5) a GET only reads a receipt, and:
+
+| Pipeline answer | Meaning | `session_delete` |
+| --- | --- | --- |
+| 404 `erasure_not_found` | Flag on, bearer accepted, path valid, erase service bound | true |
+| 200 receipt | Same, and a receipt exists for the key | true |
+| 501 `not_implemented` | Flag off, pipeline secret unset, or hosted/unbound runtime | false |
+| 401 `invalid_token` | Flag on but Control's secret is wrong: every DELETE would fail | false |
+| 400, 404 `not_found` or a generic 404, 405 | Not the erase route as Control calls it | false |
+| 5xx, timeout, network error | Pipeline unavailable | false |
+
+The verdict is cached per Control process: 60 seconds when live, 10 seconds when
+not. Concurrent reads share one probe, bounded at 2 seconds. After the first
+verdict an expired one is served while a refresh runs in the background, so only
+the first capabilities read after start waits. `/readyz` never waits: before the
+first probe completes it reports false. The probe runs only while erase is
+configured and the operator gate permits writes, logs only the verdict and status
+code when the verdict changes (never the URL or secret), and creates no erase
+request or audit. It is not a per-user grant or a per-session storage verdict.
 The dashboard hides the delete control while this capability is false or absent;
-the DELETE route retains all authorization and pipeline checks.
+the DELETE route retains all authorization and pipeline checks and its own error
+handling (a pipeline that is switched off after a live verdict still answers 501).
 
 ## Delete a session
 
