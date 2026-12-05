@@ -161,8 +161,8 @@ that no longer resolves to the same person, token family and workspace,
 during the wait is refused with JSON-RPC `-32001 Unauthorized` (HTTP 401),
 and nothing is dispatched. Still nothing is no verified chat, logged as `miss_after_wait`, so
 actor tools fail closed as before. If the actor tool's token family has no
-sentinel, it makes one immediate recheck, bounded to 100 ms, for a deposit
-that arrived during the sentinel read. A recovered handoff also triggers
+sentinel, it makes one immediate atomic take for a deposit that arrived
+during the sentinel read and awaits its result. A recovered handoff also triggers
 credential revalidation. A take or sentinel read failure is logged as
 `error` and the call proceeds with no verified chat.
 

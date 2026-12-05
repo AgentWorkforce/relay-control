@@ -247,7 +247,6 @@ export const CLAUDE_UNATTESTED_MARKER_TTL_SECONDS = 180;
 export const CLAUDE_ASYNC_HANDOFF_WAIT_MS = 10_000;
 /** Delays between takes while waiting; the last one repeats until the wait ends. */
 export const CLAUDE_ASYNC_HANDOFF_BACKOFF_MS = [100, 150, 250, 400, 500] as const;
-const CLAUDE_HANDOFF_RECHECK_MS = 100;
 /**
  * The sentinel's tool_use_id. The `:` means it can never equal a Claude
  * tool-use id, so no call can take it and no proof can be stored under it.
@@ -550,10 +549,10 @@ handoff?: ClaudeHandoffOptions): Promise<ClaudeAttestation | undefined> {
         const timer = handoff.timer ?? defaultTimer;
         // The whole wait, store reads included, fits in the budget since the first miss.
         const deadline = now() + CLAUDE_ASYNC_HANDOFF_WAIT_MS;
-        const bounded = async <T>(read: Promise<T>, budgetMs = Infinity): Promise<T | typeof TIMED_OUT> => {
+        const bounded = async <T>(read: Promise<T>): Promise<T | typeof TIMED_OUT> => {
           // A read abandoned at the deadline may still fail later; that is not this call's error.
           read.catch(() => undefined);
-          const remaining = Math.min(deadline - now(), budgetMs);
+          const remaining = deadline - now();
           if (remaining <= 0) return TIMED_OUT;
           const limit = timer(remaining);
           try {
@@ -576,12 +575,10 @@ handoff?: ClaudeHandoffOptions): Promise<ClaudeAttestation | undefined> {
             proof = taken;
           }
         } else if (now() < deadline) {
-          // A synchronous deposit can commit while the declaration read is in flight.
-          const rechecked = await bounded(take(), CLAUDE_HANDOFF_RECHECK_MS);
-          if (rechecked !== TIMED_OUT && rechecked !== null) {
-            proof = rechecked;
-            startWaiting();
-          }
+          // A deposit can commit during the declaration read. Await the atomic
+          // take so the call sees any proof that the recheck consumes.
+          proof = await take();
+          if (proof !== null) startWaiting();
         }
       }
     } catch (error) {

@@ -416,7 +416,7 @@ test("a miss with no async declare never waits", async () => {
   assert.equal(handoffs.logs.at(-1)!.outcome, "miss");
 });
 
-test("a call recovers a proof deposited while checking for an absent declaration", async () => {
+test("a call awaits a slow take of the proof deposited while checking for an absent declaration", async () => {
   const value = await fixture();
   const handoffs = memoryHandoffs();
   const tuid = toolUseId();
@@ -427,6 +427,11 @@ test("a call recovers a proof deposited while checking for an absent declaration
     asyncDeclared: async () => {
       await handoffs.put({ ...auth, toolUseId: tuid, proof, expiresAt: new Date(Date.now() + 60_000) });
       return false;
+    },
+    async take(input: Parameters<ClaudeHandoffStore["take"]>[0]) {
+      const taken = await handoffs.take(input);
+      if (taken !== null) await new Promise<void>(resolve => setImmediate(() => setImmediate(resolve)));
+      return taken;
     },
   };
   let waits = 0;
