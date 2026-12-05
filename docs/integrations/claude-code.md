@@ -161,10 +161,11 @@ re-checks its credential before it acts: a credential revoked, or a session
 that no longer resolves to the same person, token family and workspace,
 during the wait is refused with JSON-RPC `-32001 Unauthorized` (HTTP 401),
 and nothing is dispatched. Still nothing is no verified chat, logged as `miss_after_wait`, so
-actor tools fail closed as before. If the actor tool's token family has no
-sentinel, it makes one immediate atomic take for a deposit that arrived
-during the sentinel read and awaits its result. A recovered handoff also triggers
-credential revalidation. A take or sentinel read failure is logged as
+actor tools fail closed as before. If the sentinel read confirms before the
+deadline that the actor tool's token family has no sentinel, the call makes
+one immediate atomic take for a deposit that arrived during the read and
+awaits its result. A recovered handoff also triggers credential revalidation.
+A take or sentinel read failure is logged as
 `error` and the call proceeds with no verified chat.
 
 What a pending handoff proves: it is bound to the Desktop sign-in that
