@@ -358,7 +358,7 @@ export function grantView(row: GrantRow, now = new Date()) {
     revoked_reason: row.revoked_reason,
     trust_rule_id: row.trust_rule_id ?? null,
     trust_path: row.trust_path ?? null,
-    ...(isApproverGrant(row) ? { kind: "approver" as const, delegate_address: row.delegate_address ?? null,
+    ...(isApproverGrant(row) ? { kind: "approver" as const, delegate_principal_id: null, delegate_address: row.delegate_address ?? null,
       github_logins: row.approver_github_logins ?? [] } : {}),
   };
 }
