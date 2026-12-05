@@ -78,7 +78,7 @@ async function setup(t: TestContext) {
     request(origin, `/api/v1/workspaces/${ws}/session-intel/work-groups${query}`, { token: token ?? undefined });
   const readerCalls = () => calls.filter((call) => call.path === "/v1/session-intel/work-groups");
   return {
-    calls, readerCalls, config, database, org, alpha, beta, pair, pending, noRead, origin, path, get,
+    calls, readerCalls, config, database, store, org, alpha, beta, pair, pending, noRead, origin, path, get,
     reply: (next: ReaderReply) => { reply = next; },
     failMint: (status: number) => { mintStatus = status; },
   };
@@ -308,4 +308,109 @@ test("a database outage answers 502 upstream_failed in the contract's body, neve
   }
   assert.equal(env.readerCalls().length, 0);
   assert.equal(JSON.stringify(errors).includes(env.pair.accessToken), false, "the log never carries the token");
+});
+
+/** The Reader's page, sent only after `during` ran: a change made while the read is in flight. */
+function pageAfter(during: () => Promise<unknown>): ReaderReply {
+  return (call, workspaceId, response) => {
+    void during().then(() => page("page-one")(call, workspaceId, response),
+      (error: unknown) => { response.writeHead(599); response.end(String(error)); });
+  };
+}
+
+test("a member removed while the read is in flight gets the usual 403 and none of the page", async (t) => {
+  const env = await setup(t);
+  env.reply(pageAfter(() => env.database.query(
+    "DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [env.org.id, env.org.owner.id])));
+  const answer = await env.get();
+  assertError(answer, 403, "forbidden");
+  assert.equal(env.readerCalls().length, 1, "the Reader did answer with a page");
+  // The verdict comes before any byte of the response: the body is exactly the error envelope.
+  assert.equal(answer.raw, JSON.stringify({ error: answer.body.error }));
+  assert.equal(answer.raw.includes("example-"), false, "zero page data");
+  assert.equal(answer.raw.includes("session-intel-work-groups/1"), false);
+});
+
+test("a cursor request is rechecked the same way, for the same person and workspace", async (t) => {
+  const env = await setup(t);
+  env.reply(pageAfter(() => env.database.query(
+    "DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [env.org.id, env.org.owner.id])));
+  const answer = await env.get("?cursor=synthetic-continuation");
+  assertError(answer, 403, "forbidden");
+  assert.equal(answer.raw, JSON.stringify({ error: answer.body.error }), "the body is the error envelope and nothing else");
+  assert.equal(answer.raw.includes("example-"), false, "zero page data");
+  const [call] = env.readerCalls();
+  assert.deepEqual(query(call!), { cursor: "synthetic-continuation", workspace: env.alpha.id });
+});
+
+test("a sign-in revoked or a role changed while the read is in flight drops the page", async (t) => {
+  const revoked = await setup(t);
+  revoked.reply(pageAfter(() => revoked.store.revoke(revoked.pair.accessToken)));
+  const first = await revoked.get();
+  assertError(first, 403, "forbidden");
+  assert.equal(first.raw.includes("example-a"), false);
+
+  const demoted = await setup(t);
+  demoted.reply(pageAfter(() => demoted.database.query(
+    "UPDATE organization_memberships SET role = 'member' WHERE organization_id = $1 AND user_id = $2",
+    [demoted.org.id, demoted.org.owner.id])));
+  const second = await demoted.get();
+  assertError(second, 403, "forbidden");
+  assert.equal(second.raw.includes("example-a"), false);
+});
+
+test("the re-check is one snapshot: a sign-in revoked as it starts still drops the page", async (t) => {
+  // Review on #414: a re-check split into a token lookup and a separate
+  // membership lookup could pass a sign-in revoked between the two. The
+  // re-check is one statement (token session joined to the live membership),
+  // so the membership is never looked up apart from the token.
+  const env = await setup(t);
+  env.reply(page("page-one"));
+  let authentications = 0;
+  let membershipLookups = 0;
+  const authenticate = env.store.authenticateAccessToken.bind(env.store);
+  const membership = env.store.workspaceForUser.bind(env.store);
+  env.store.authenticateAccessToken = async (token) => {
+    authentications += 1;
+    // The second authentication is the re-check: revoke right as it starts.
+    if (authentications === 2) await env.store.revoke(env.pair.accessToken);
+    return authenticate(token);
+  };
+  env.store.workspaceForUser = async (...args) => {
+    membershipLookups += 1;
+    return membership(...args);
+  };
+  const answer = await env.get();
+  assertError(answer, 403, "forbidden");
+  assert.equal(answer.raw, JSON.stringify({ error: answer.body.error }));
+  assert.equal(authentications, 2);
+  assert.equal(membershipLookups, 1, "only the first authorization looks membership up on its own");
+});
+
+test("a member who stays gets the page unchanged after the re-check", async (t) => {
+  const env = await setup(t);
+  // Something unrelated changes in flight; the membership does not.
+  env.reply(pageAfter(() => env.database.query(
+    "DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [env.org.id, "00000000-0000-4000-8000-000000000000"])));
+  const answer = await env.get();
+  assert.equal(answer.status, 200, answer.raw);
+  assert.equal(answer.headers.get("cache-control"), "private, no-store");
+  assert.deepEqual(answer.body, { ...fixture("page-one"), workspace: env.alpha.id });
+});
+
+test("an outage during the re-check answers 502 and drops the page", async (t) => {
+  const env = await setup(t);
+  env.reply(pageAfter(() => env.database.close()));
+  const original = console.error;
+  console.error = () => {};
+  try {
+    const answer = await env.get();
+    // Fails closed: a recheck lookup that errors releases no page.
+    assertError(answer, 502, "upstream_failed");
+    assert.equal(answer.raw, JSON.stringify({ error: answer.body.error }));
+    assert.equal(answer.raw.includes("example-"), false);
+  } finally {
+    console.error = original;
+  }
+  assert.equal(env.readerCalls().length, 1);
 });
