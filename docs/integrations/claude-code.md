@@ -75,7 +75,8 @@ hands the same proof over first and sends the call unchanged:
 
 The route uses the identity sync's auth (`cli:auth`, also under `/cloud`)
 and requires a session with a token family (400 `unbound` otherwise).
-The body has exactly that member. The proof's
+Cookie requests still undergo the same-origin check before the token-family
+check. The body has exactly that member. The proof's
 format, `kind: "claude"`, lifetime, key and signature are checked as above
 (not its tool or tool use: there is no call yet, and nothing is spent), then
 it is stored for the authenticated workspace and user under its `tuid`, with

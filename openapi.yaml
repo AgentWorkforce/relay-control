@@ -931,8 +931,9 @@ paths:
         Desktop posts the PreToolUse hook's proof here and sends the call
         unchanged. Advertised as `capabilities.claude_attestation_handoff`.
         Requires `cli:auth` and a session with a token family (400 `unbound`
-        otherwise). The proof is stored for the authenticated workspace and
-        user, keyed by its `tuid` and bound to the calling session's token
+        otherwise). Cookie requests still undergo the same-origin check first.
+        The proof is stored for the authenticated workspace and user, keyed
+        by its `tuid` and bound to the calling session's token
         family. Format, `kind: "claude"`, lifetime, key and
         signature are checked here; the tool and tool use are bound, and the
         tool use spent, only when the desktop-managed `tools/call` whose
