@@ -569,7 +569,14 @@ test("erase probe caches live verdicts longer than dead ones and serves the last
 test("erase probe: only erasure_not_found and a receipt prove the route is live", async () => {
   const cases: Array<[string, () => Promise<Response>, boolean]> = [
     ["404 erasure_not_found", notFound, true],
-    ["200 receipt", answer(200, { status: "completed" }), true],
+    ["200 receipt for the sentinel", answer(200, {
+      ...receipt("relay-control:capability-probe", { sessionId: "relay-control:capability-probe", requestId: "r1" }),
+      workspaceId: "relay-control:capability-probe",
+      source: "relay-control:capability-probe",
+    }), true],
+    ["200 receipt for another key", answer(200, { ...receipt("org-1", { requestId: "r1" }), workspaceId: "w1", source: SOURCE }), false],
+    ["200 malformed receipt", answer(200, { status: "completed" }), false],
+    ["200 HTML fallback", async () => new Response("<!doctype html><title>app</title>", { status: 200 }), false],
     ["501 off", off, false],
     ["401 wrong secret", answer(401, { error: "invalid_token", feature: "session_erase" }), false],
     ["400 invalid id", answer(400, { error: "invalid_request", feature: "session_erase" }), false],

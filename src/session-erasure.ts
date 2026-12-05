@@ -403,15 +403,16 @@ export type ErasureProbeOptions = {
  * the pipeline contract (flag off or secret unset: 501 before auth; flag on:
  * bearer, then path validation, then the receipt read), only two answers
  * prove the route is enabled, accepts this secret and has a service bound:
- * 404 `erasure_not_found` (the expected one) and 200 (a receipt). Everything
+ * 404 `erasure_not_found` (the expected one) and 200 with a valid receipt for
+ * the sentinel key. Everything
  * else is not live: 501 (off, or hosted/unbound), 401 (wrong secret, so every
  * DELETE would fail), 400/404 `not_found`/405 (not the erase route as Control
  * calls it), 5xx, timeouts and network errors.
  *
  * Results are cached (`liveTtlMs`/`deadTtlMs`) and concurrent reads share one
  * probe. Once any verdict exists, an expired one is served while a refresh
- * runs in the background, so only the very first read waits, for at most
- * `timeoutMs`.
+ * runs in the background, so only reads made before the first verdict wait,
+ * for at most `timeoutMs`.
  */
 export class SessionErasureProbe {
   readonly #api: ErasureApi;
@@ -480,10 +481,16 @@ export class SessionErasureProbe {
         const value = await readJson(response, MAX_ERROR_BYTES).catch(() => null);
         return upstreamError(value) === "erasure_not_found";
       }
+      if (response.status === 200) {
+        // Only a valid receipt for the sentinel key, never an HTML or other fallback page.
+        const value = await readJson(response, MAX_RECEIPT_BYTES).catch(() => null);
+        parseReceipt(value, ERASE_PROBE_TARGET);
+        return true;
+      }
       await response.body?.cancel();
     } catch {
       return false;
     }
-    return response.status === 200;
+    return false;
   }
 }

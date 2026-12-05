@@ -12507,7 +12507,7 @@ components:
         teams: { type: boolean }
         session_delete:
           type: boolean
-          description: True when the erase API URL and dedicated secret are configured, operator controls permit writes, and a cached probe shows the pipeline's erase route is enabled and accepts Control's secret (a GET for a sentinel key answers 404 erasure_not_found or 200). False when the pipeline answers 501, 401, any other status, or is unreachable. Not a per-session storage verdict; owner/admin authorization is still required for DELETE.
+          description: True when the erase API URL and dedicated secret are configured, operator controls permit writes, and a cached probe shows the pipeline's erase route is enabled and accepts Control's secret (a GET for a sentinel key answers 404 erasure_not_found, or 200 with a valid receipt for that key). False when the pipeline answers 501, 401, any other status, or is unreachable. Not a per-session storage verdict; owner/admin authorization is still required for DELETE.
         session_access:
           type: boolean
           description: True when the session access routes are configured (SESSION_READ_MINT_INCLUDE_READER_KIND and SESSION_READ_API_MCP_READS on, and a History URL configured), so the dashboard may offer per-session access management. Configuration availability only; it grants nothing, and the routes still check rth:read and relaygate still decides who administers each session.

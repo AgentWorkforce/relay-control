@@ -33,7 +33,7 @@ every segment), with the real bearer. Under the pipeline contract
 | Pipeline answer | Meaning | `session_delete` |
 | --- | --- | --- |
 | 404 `erasure_not_found` | Flag on, bearer accepted, path valid, erase service bound | true |
-| 200 receipt | Same, and a receipt exists for the key | true |
+| 200 with a valid receipt for the sentinel key | Same, and a receipt exists for the key (any other 200 body is false) | true |
 | 501 `not_implemented` | Flag off, pipeline secret unset, or hosted/unbound runtime | false |
 | 401 `invalid_token` | Flag on but Control's secret is wrong: every DELETE would fail | false |
 | 400, 404 `not_found` or a generic 404, 405 | Not the erase route as Control calls it | false |
@@ -42,7 +42,7 @@ every segment), with the real bearer. Under the pipeline contract
 The verdict is cached per Control process: 60 seconds when live, 10 seconds when
 not. Concurrent reads share one probe, bounded at 2 seconds. After the first
 verdict an expired one is served while a refresh runs in the background, so only
-the first capabilities read after start waits. `/readyz` never waits: before the
+capabilities reads made before the first verdict wait, at most 2 seconds. `/readyz` never waits: before the
 first probe completes it reports false. The probe runs only while erase is
 configured and the operator gate permits writes, logs only the verdict and status
 code when the verdict changes (never the URL or secret), and creates no erase
