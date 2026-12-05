@@ -930,8 +930,8 @@ paths:
         Claude Code's auto mode refuses a call whose input a hook rewrote, so
         Desktop posts the PreToolUse hook's proof here and sends the call
         unchanged. Advertised as `capabilities.claude_attestation_handoff`.
-        Same auth as identity sync (`cli:auth`; cookie requests must pass the
-        origin check); the proof is stored for the authenticated workspace and
+        Requires `cli:auth` and a session with a token family (400 `unbound`
+        otherwise). The proof is stored for the authenticated workspace and
         user, keyed by its `tuid` and bound to the calling session's token
         family. Format, `kind: "claude"`, lifetime, key and
         signature are checked here; the tool and tool use are bound, and the
@@ -955,8 +955,8 @@ paths:
         token family deposits proofs in the background (a sentinel kept for
         two hours; Desktop refreshes it at identity sync), or
         `{"unattested": "<tool_use_id>"}`, a marker that no proof is coming for
-        that call (kept for 180 s). Both need a session with a token family
-        (400 `unbound` otherwise) and answer 204. A marker's tool-use id must
+        that call (kept for 180 s). Both also require a session with a token
+        family and answer 204. A marker's tool-use id must
         match `^[A-Za-z0-9_-]{1,200}$` (400 `invalid_attestation`); it never
         replaces a stored proof and stores nothing for a tool use a call
         already spent. The body is exactly one of the three shapes; mixed or
@@ -967,11 +967,11 @@ paths:
         `search_shared_sessions`, `get_shared_session`,
         `get_shared_session_context`, `list_session_timings`,
         `list_session_summaries`, `get_session_summary`, `list_team_activity`,
-        `show_ui`, `show_ui_guide`). A marker is never a proof: the call has
-        no verified chat.
+        `show_ui`, `show_ui_guide`). An actor call without a declaration makes
+        one immediate recheck bounded to 100 ms. A marker ends the lookup
+        without a verified chat.
       security:
         - bearerAuth: []
-        - cookieAuth: []
       parameters:
         - $ref: "#/components/parameters/WorkspaceId"
       requestBody:

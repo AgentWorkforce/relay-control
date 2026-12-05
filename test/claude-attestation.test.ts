@@ -416,6 +416,29 @@ test("a miss with no async declare never waits", async () => {
   assert.equal(handoffs.logs.at(-1)!.outcome, "miss");
 });
 
+test("a call recovers a proof deposited while checking for an absent declaration", async () => {
+  const value = await fixture();
+  const handoffs = memoryHandoffs();
+  const tuid = toolUseId();
+  const proof = await value.signer.sign({ tool: "send_relay_message", src: value.src, sid: value.sid, tuid });
+  const clock = fakeClock();
+  const store = {
+    ...handoffs.use.store,
+    asyncDeclared: async () => {
+      await handoffs.put({ ...auth, toolUseId: tuid, proof, expiresAt: new Date(Date.now() + 60_000) });
+      return false;
+    },
+  };
+  let waits = 0;
+  const result = await claudeAttestationFor(plainCall("send_relay_message", tuid), desktopHeaders, auth, value.store, undefined,
+    { ...handoffs.use, ...clock, store, onWait: () => { waits++; } });
+  assert.deepEqual(result, { nativeSession: { kind: "claude", id: value.sid }, sourceId: value.src });
+  assert.equal(handoffs.rows.size, 0);
+  assert.equal(value.store.spent.size, 1);
+  assert.deepEqual(clock.sleeps, []);
+  assert.equal(waits, 1);
+});
+
 test("a miss on an identity-free tool never waits, even for a declared family", async () => {
   const value = await fixture();
   const handoffs = memoryHandoffs();

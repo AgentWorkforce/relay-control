@@ -247,6 +247,7 @@ export const CLAUDE_UNATTESTED_MARKER_TTL_SECONDS = 180;
 export const CLAUDE_ASYNC_HANDOFF_WAIT_MS = 10_000;
 /** Delays between takes while waiting; the last one repeats until the wait ends. */
 export const CLAUDE_ASYNC_HANDOFF_BACKOFF_MS = [100, 150, 250, 400, 500] as const;
+const CLAUDE_HANDOFF_RECHECK_MS = 100;
 /**
  * The sentinel's tool_use_id. The `:` means it can never equal a Claude
  * tool-use id, so no call can take it and no proof can be stored under it.
@@ -491,8 +492,10 @@ export type ClaudeHandoffOptions = {
  * CLAUDE_ASYNC_HANDOFF_BACKOFF_MS between takes, for up to
  * CLAUDE_ASYNC_HANDOFF_WAIT_MS since the first miss, store reads included
  * (a read still pending at the deadline is abandoned); still nothing is no
- * attestation (`miss_after_wait`). Other misses never wait. `onWait` tells
- * the caller the call waited, so it re-checks its credential.
+ * attestation (`miss_after_wait`). An actor call without a declaration
+ * takes once more without sleeping to catch a deposit during the declaration
+ * read. `onWait` requests credential revalidation after waiting or recovering
+ * a handoff on the recheck.
  */
 export async function claudeAttestationFor(body: unknown, headers: Headers, auth: {
   workspaceId: string;
@@ -529,6 +532,7 @@ handoff?: ClaudeHandoffOptions): Promise<ClaudeAttestation | undefined> {
       return undefined;
     }
     const key = { workspaceId: auth.workspaceId, userId: auth.userId, tokenFamilyId };
+    const take = () => handoff.store.take({ ...key, toolUseId });
     let proof: string | null;
     let waited = false;
     const startWaiting = () => {
@@ -537,7 +541,7 @@ handoff?: ClaudeHandoffOptions): Promise<ClaudeAttestation | undefined> {
       handoff.onWait?.();
     };
     try {
-      proof = await handoff.store.take({ ...key, toolUseId });
+      proof = await take();
       // Wait only for a tool Desktop signs or marks, and only for a family
       // that declared it deposits in the background (old Desktops never do).
       if (proof === null && toolName !== null && !CLAUDE_IDENTITY_FREE_TOOLS.has(toolName)) {
@@ -546,10 +550,10 @@ handoff?: ClaudeHandoffOptions): Promise<ClaudeAttestation | undefined> {
         const timer = handoff.timer ?? defaultTimer;
         // The whole wait, store reads included, fits in the budget since the first miss.
         const deadline = now() + CLAUDE_ASYNC_HANDOFF_WAIT_MS;
-        const bounded = async <T>(read: Promise<T>): Promise<T | typeof TIMED_OUT> => {
+        const bounded = async <T>(read: Promise<T>, budgetMs = Infinity): Promise<T | typeof TIMED_OUT> => {
           // A read abandoned at the deadline may still fail later; that is not this call's error.
           read.catch(() => undefined);
-          const remaining = deadline - now();
+          const remaining = Math.min(deadline - now(), budgetMs);
           if (remaining <= 0) return TIMED_OUT;
           const limit = timer(remaining);
           try {
@@ -567,9 +571,16 @@ handoff?: ClaudeHandoffOptions): Promise<ClaudeAttestation | undefined> {
             if (remaining <= 0) break;
             const delay = CLAUDE_ASYNC_HANDOFF_BACKOFF_MS[Math.min(attempt, CLAUDE_ASYNC_HANDOFF_BACKOFF_MS.length - 1)]!;
             await sleep(Math.min(delay, remaining));
-            const taken = await bounded(handoff.store.take({ ...key, toolUseId }));
+            const taken = await bounded(take());
             if (taken === TIMED_OUT) break;
             proof = taken;
+          }
+        } else if (now() < deadline) {
+          // A synchronous deposit can commit while the declaration read is in flight.
+          const rechecked = await bounded(take(), CLAUDE_HANDOFF_RECHECK_MS);
+          if (rechecked !== TIMED_OUT && rechecked !== null) {
+            proof = rechecked;
+            startWaiting();
           }
         }
       }
