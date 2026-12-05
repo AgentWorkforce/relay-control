@@ -6623,6 +6623,93 @@ paths:
         "429": { description: Credential request rate limit exceeded. }
         "502": { description: Reader unavailable or invalid credential response. }
         "503": { description: Reader credential backend unavailable; no credentials returned. }
+  /api/v1/workspaces/{workspaceId}/session-intel/work-groups:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    get:
+      operationId: listSessionIntelWorkGroups
+      summary: The sessions pipeline's work groups, read server-side as the signed-in person.
+      description: |
+        Also served under /cloud. Agent Relay Desktop's Topics list; the same
+        contract as Cloud's route of this path (AgentWorkforce/cloud#6920),
+        plus a self-host 429. Requires a current user token
+        bound to this workspace, live membership and rth:read; an unexchanged
+        Desktop sign-in handoff is refused. Bearer (Desktop) and `/cloud`
+        browser-cookie callers are accepted; a cookie caller needs an allowed
+        Origin or same-origin fetch metadata.
+
+        Control mints a person-bound rth:read token for exactly this {user,
+        organization, workspace} (the session-read handoff, cached per caller
+        session) and calls the Reader with
+        `GET /v1/session-intel/work-groups?workspace=<resolved id>[&cursor=]`.
+        The caller's own bearer never reaches the Reader, and the caller
+        never receives a Reader token. Tenancy comes from the resolved
+        workspace only: a `workspace` query parameter is ignored. A reply
+        without `X-Relayhistory-Workspace-Id` equal to the workspace, or a page
+        that is not contract `session-intel-work-groups/1` for this workspace,
+        is refused as 502, as is one missing `snapshotId`, `asOf`,
+        `sourceCoverage`, `groups` or `nextCursor`. There is no fallback to a
+        broader read.
+
+        Not configured means the `session_access` capability is off: session
+        access (read-token mints carrying the reader kind, and
+        SESSION_READ_API_MCP_READS) or the read API URL is not configured.
+
+        A 200 is the Reader's page as sent. Every error uses
+        `{"error":{"code","message","reason"?}}` (WorkGroupsError); only a 501
+        carries a reason. Replies carry Cache-Control: private, no-store.
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          description: The previous page's opaque `nextCursor`. A malformed or repeated cursor is 409 stale_cursor.
+          schema: { type: string, minLength: 1, maxLength: 2048 }
+      responses:
+        "200":
+          description: One page of work groups, contract `session-intel-work-groups/1`, exactly as the Reader sent it.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SessionIntelWorkGroupsPage" }
+        "401":
+          description: "`unauthenticated`: the caller's own token is missing, expired, revoked or not a user token. A Reader 401 is 502."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkGroupsError" }
+        "403":
+          description: |
+            `forbidden`, with no reason: an unknown or foreign workspace,
+            missing rth:read, an unexchanged Desktop handoff, a failed cookie
+            CSRF check, or the Reader refused this viewer.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkGroupsError" }
+        "409":
+          description: "`stale_cursor`: the cursor can no longer be used (Reader 409 or 410, or malformed). Restart from the first page."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkGroupsError" }
+        "429":
+          description: "`rate_limited`: more than 30 requests per user and workspace per minute."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkGroupsError" }
+        "501":
+          description: |
+            `unsupported_by_backend`. `reason` is the Reader's own when it is
+            a snake_case token of at most 64 characters
+            (`work_group_viewer_scope_unavailable`,
+            `work_group_cursor_unavailable`, ...); otherwise it is
+            `work_groups_not_configured`, which also answers when session
+            access or the Reader is not configured here or the Reader answers
+            404.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkGroupsError" }
+        "502":
+          description: "`upstream_failed`: any other failure, including a Reader 401 (Control's read token refused after one fresh retry), a failed read-token handoff, a missing or mismatched workspace attestation, a page that is not this contract, and an outage of Control's own database."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkGroupsError" }
   # --- Relayflows (src/flows). Dashboard calls use the caller's current workspace.
   /api/v1/workers/enrollment-tokens:
     get:
@@ -12046,6 +12133,36 @@ components:
               key: { type: string }
               url: { type: string, format: uri }
               expiresAt: { type: string, format: date-time }
+    SessionIntelWorkGroupsPage:
+      type: object
+      description: |
+        The sessions pipeline's work-groups page, owned by relayhistory-pipeline
+        (`src/shared/work-groups/work-groups-v1.schema.json`). Control checks
+        only `contract` and `workspace` and passes the rest through unchanged.
+      required: [contract, workspace, snapshotId, asOf, sourceCoverage, groups, nextCursor]
+      properties:
+        contract: { type: string, enum: ["session-intel-work-groups/1"] }
+        workspace: { type: string, description: The resolved workspace id. }
+        snapshotId: { type: string }
+        asOf: { type: string, format: date-time }
+        sourceCoverage: { type: array, items: { type: object } }
+        groups: { type: array, items: { type: object } }
+        nextCursor: { type: [string, "null"] }
+    WorkGroupsError:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum: [unsupported_by_backend, forbidden, unauthenticated, stale_cursor, rate_limited, upstream_failed]
+            message: { type: string }
+            reason: { type: string, pattern: '^[a-z][a-z0-9_]{0,63}$', description: Present on 501 only. }
     SessionReadCredentials:
       type: object
       additionalProperties: false
