@@ -2041,3 +2041,44 @@ test("desktop releases: 404 unless a repo is configured; any signed-in member re
   });
   assert.deepEqual(calls, ["https://api.github.com/repos/AgentWorkforce/relay-desktop-kind-releases/releases?per_page=10"]);
 });
+
+test("the dashboard exact project filter survives pagination, dates, text and upstream refusal", async t => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const project = "example/tools";
+  const filters = new URLSearchParams({ metadata: "deferred", project, q: "review", since: "2026-10-01", until: "2026-11-01" });
+  const list = () => call(env.origin, `/cloud/api/v1/workspaces/${env.alpha}/sessions?${filters}`, { token });
+  const pageRequests: Array<Record<string, string>> = [];
+  env.history.overrides.set("/v1/sessions", (_request, url) => {
+    pageRequests.push(Object.fromEntries(url.searchParams));
+    const secondPage = url.searchParams.get("cursor") === "opaque/+==";
+    return { body: { sessions: [{ sessionId: secondPage ? "session-2" : "session-1", source: "codex", projectId: project }],
+      nextCursor: secondPage ? null : "opaque/+==" } };
+  });
+  const first = await list();
+  assert.equal(first.status, 200);
+  filters.set("cursor", first.body.nextCursor);
+  const next = await list();
+  assert.equal(next.status, 200);
+  assert.equal(next.body.items[0].sessionId, "session-2");
+  assert.equal(next.body.nextCursor, null);
+  const expected = { limit: "50", workspace: env.alpha, project, q: "review", since: "2026-10-01T00:00:00.000Z",
+    until: "2026-11-01T00:00:00.000Z" };
+  assert.deepEqual(pageRequests, [expected, { ...expected, cursor: "opaque/+==" }]);
+
+  filters.delete("cursor");
+  for (const reason of ["param_project", "param_q", "q_with_buffered"]) {
+    env.history.overrides.set("/v1/sessions", () => ({ status: 501, body: { error: { code: "unsupported_by_backend", reason } } }));
+    const response = await list();
+    assert.equal(response.status, 501);
+    assert.equal(response.body.reason, reason);
+  }
+  env.history.overrides.set("/v1/sessions", () => ({ body: { sessions: [
+    { sessionId: "allowed", source: "codex", projectId: project },
+    { sessionId: "wrong-project", source: "codex", projectId: project + "-extra" },
+  ], nextCursor: "bad-page" } }));
+  const drift = await list();
+  assert.equal(drift.status, 502);
+  assert.equal(drift.body.items, undefined);
+  assert.equal(drift.body.nextCursor, undefined);
+});
