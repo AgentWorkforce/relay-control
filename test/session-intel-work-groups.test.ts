@@ -57,7 +57,9 @@ async function setup(t: TestContext) {
     encryptionKeyring: { active: { id: "test", key: Buffer.alloc(32, 5) } },
     internalServiceToken: "service-secret-".repeat(3), port: 3000, host: "127.0.0.1",
     oauthRedirectUrl: "https://control.selfhosted.company/callback", dashboardUrl: "https://app.selfhosted.company",
-    sessionReadApi: { url: upstreamUrl, publicUrl: upstreamUrl, secret },
+    // Session access is configured: the `session_access` capability's condition.
+    sessionReadApi: { url: upstreamUrl, publicUrl: upstreamUrl, secret, mintReaderKind: true },
+    sessionReadMcpReads: true,
   };
   const store = new ControlPlaneStore(database, config.encryptionKeyring, 0, { tenancy: "multi" });
   const org = await store.createOrganization({ name: "Tenant", ownerEmail: "owner@example.test", ownerName: "Owner" });
@@ -76,7 +78,7 @@ async function setup(t: TestContext) {
     request(origin, `/api/v1/workspaces/${ws}/session-intel/work-groups${query}`, { token: token ?? undefined });
   const readerCalls = () => calls.filter((call) => call.path === "/v1/session-intel/work-groups");
   return {
-    calls, readerCalls, config, org, alpha, beta, pair, pending, noRead, origin, path, get,
+    calls, readerCalls, config, database, org, alpha, beta, pair, pending, noRead, origin, path, get,
     reply: (next: ReaderReply) => { reply = next; },
     failMint: (status: number) => { mintStatus = status; },
   };
@@ -109,7 +111,7 @@ function status(code: number, body: unknown = { error: { code: "x", message: "up
 
 function assertError(answer: Awaited<ReturnType<typeof request>>, httpStatus: number, code: string, reason?: string) {
   assert.equal(answer.status, httpStatus, answer.raw);
-  assert.equal(answer.headers.get("cache-control"), "no-store");
+  assert.equal(answer.headers.get("cache-control"), "private, no-store");
   assert.deepEqual(Object.keys(answer.body), ["error"]);
   assert.equal(answer.body.error.code, code);
   assert.equal(typeof answer.body.error.message, "string");
@@ -122,7 +124,7 @@ test("passes the Reader's page through, read as the person for the resolved work
   env.reply(page("page-one"));
   const first = await env.get();
   assert.equal(first.status, 200, first.raw);
-  assert.equal(first.headers.get("cache-control"), "no-store");
+  assert.equal(first.headers.get("cache-control"), "private, no-store");
   const { contract, nextCursor } = first.body as Record<string, any>;
   assert.equal(contract, "session-intel-work-groups/1");
   assert.deepEqual(first.body, { ...fixture("page-one"), workspace: env.alpha.id });
@@ -180,6 +182,13 @@ test("refuses a reply whose workspace attestation or page is not the resolved wo
     page("page-one", { workspace: env.beta.id }),
     page("page-one", { contract: "session-intel-work-groups/2" }),
     page("page-one", { groups: "nope" }),
+    page("page-one", { snapshotId: undefined }),
+    page("page-one", { asOf: "not a time" }),
+    page("page-one", { sourceCoverage: undefined }),
+    page("page-one", { nextCursor: undefined }),
+    page("page-one", { nextCursor: "" }),
+    // Contract v1 has no `incomplete` member.
+    page("page-one", { incomplete: { reason: "partial" } }),
     (_call, workspaceId, response) => {
       response.writeHead(200, { "content-type": "application/json", "x-relayhistory-workspace-id": workspaceId });
       response.end("not json");
@@ -188,7 +197,7 @@ test("refuses a reply whose workspace attestation or page is not the resolved wo
   for (const reply of cases) {
     env.reply(reply);
     const answer = await env.get();
-    assertError(answer, 502, "upstream_unavailable");
+    assertError(answer, 502, "upstream_failed");
     assert.equal(answer.raw.includes("example-a"), false, "no page content leaks");
   }
 });
@@ -200,16 +209,21 @@ test("maps each Reader answer to the contract's error, with no broader fallback"
       501, "unsupported_by_backend", "work_group_viewer_scope_unavailable"],
     [status(501, { error: { code: "unsupported_by_backend", message: "m", reason: "work_group_cursor_unavailable" } }),
       501, "unsupported_by_backend", "work_group_cursor_unavailable"],
-    [status(501, { error: { code: "unsupported_by_backend", message: "m", reason: "Not <a> token" } }), 501, "unsupported_by_backend"],
-    [status(501, {}), 501, "unsupported_by_backend"],
+    // Top-level reason, as the Reader's error body may also carry it.
+    [status(501, { reason: "work_group_cursor_unavailable" }), 501, "unsupported_by_backend", "work_group_cursor_unavailable"],
+    // A 501 without a usable reason is not configured, as in Cloud.
+    [status(501, { error: { code: "unsupported_by_backend", message: "m", reason: "Not <a> token" } }),
+      501, "unsupported_by_backend", "work_groups_not_configured"],
+    [status(501, {}), 501, "unsupported_by_backend", "work_groups_not_configured"],
     [status(404), 501, "unsupported_by_backend", "work_groups_not_configured"],
     [status(403), 403, "forbidden"],
-    [status(401), 401, "unauthenticated"],
+    // The Reader refusing Control's read token is not the caller's sign-in.
+    [status(401), 502, "upstream_failed"],
     [status(409), 409, "stale_cursor"],
     [status(410), 409, "stale_cursor"],
-    [status(500), 502, "upstream_unavailable"],
-    [status(503), 502, "upstream_unavailable"],
-    [status(400), 502, "upstream_unavailable"],
+    [status(500), 502, "upstream_failed"],
+    [status(503), 502, "upstream_failed"],
+    [status(400), 502, "upstream_failed"],
   ];
   for (const [reply, httpStatus, code, reason] of cases) {
     const before = env.readerCalls().length;
@@ -218,14 +232,14 @@ test("maps each Reader answer to the contract's error, with no broader fallback"
     assertError(answer, httpStatus, code, reason);
     assert.equal(answer.raw.includes("upstream detail"), false, "upstream text is never echoed");
     const made = env.readerCalls().slice(before);
-    // Only a 401 is retried (once, with a fresh read token); nothing else is re-asked or widened.
-    assert.equal(made.length, httpStatus === 401 ? 2 : 1);
+    // Only a Reader 401 is retried (once, with a fresh read token); nothing else is re-asked or widened.
+    assert.equal(made.length, reply === cases[7]![0] ? 2 : 1);
     for (const call of made) assert.deepEqual(query(call), { cursor: "abc", workspace: env.alpha.id });
   }
   // A failed read-token handoff is an upstream failure; the Reader is not called.
   const fresh = await setup(t);
   fresh.failMint(500);
-  assertError(await fresh.get(), 502, "upstream_unavailable");
+  assertError(await fresh.get(), 502, "upstream_failed");
   assert.equal(fresh.readerCalls().length, 0);
 });
 
@@ -236,13 +250,13 @@ test("refuses callers by the contract's codes before anything is read", async (t
   assertError(await env.get("", "sh_at_not-a-token"), 401, "unauthenticated");
   assertError(await env.get("", env.pair.accessToken, env.beta.id), 403, "forbidden");
   assertError(await env.get("", env.pair.accessToken, "00000000-0000-4000-8000-000000000000"), 403, "forbidden");
-  assertError(await env.get("", env.pending.accessToken), 403, "forbidden", "handoff_not_exchanged");
-  assertError(await env.get("", env.noRead.accessToken), 403, "forbidden", "missing_rth_read");
+  assertError(await env.get("", env.pending.accessToken), 403, "forbidden");
+  assertError(await env.get("", env.noRead.accessToken), 403, "forbidden");
   // Cookie callers need an allowed Origin or same-origin fetch metadata.
   const cookie = `agent_relay_session=${env.pair.accessToken}`;
   assertError(await request(env.origin, `/cloud${env.path}`, { cookie, headers: { origin: "https://evil.example" } }),
-    403, "forbidden", "csrf_rejected");
-  assertError(await request(env.origin, `/cloud${env.path}`, { cookie }), 403, "forbidden", "csrf_rejected");
+    403, "forbidden");
+  assertError(await request(env.origin, `/cloud${env.path}`, { cookie }), 403, "forbidden");
   assert.equal((await request(env.origin, `/cloud${env.path}`, { cookie, headers: { "sec-fetch-site": "same-origin" } })).status, 200);
   // A malformed or repeated cursor is stale; the Reader is not asked.
   const before = env.readerCalls().length;
@@ -265,11 +279,33 @@ test("is rate limited per user and workspace", async (t) => {
 });
 
 test("answers 501 work_groups_not_configured when session access or the Reader is not configured", async (t) => {
-  for (const unset of ["sessionReadApi", "relayhistoryUrl"] as const) {
+  const unsetters: Record<string, (config: SelfhostConfig) => void> = {
+    sessionReadApi: (config) => { (config as Record<string, unknown>).sessionReadApi = undefined; },
+    relayhistoryUrl: (config) => { (config as Record<string, unknown>).relayhistoryUrl = undefined; },
+    mintReaderKind: (config) => { config.sessionReadApi.mintReaderKind = false; },
+    sessionReadMcpReads: (config) => { config.sessionReadMcpReads = false; },
+  };
+  for (const [name, unset] of Object.entries(unsetters)) {
     const env = await setup(t);
     env.reply(page("page-one"));
-    (env.config as Record<string, unknown>)[unset] = undefined;
+    unset(env.config);
     assertError(await env.get(), 501, "unsupported_by_backend", "work_groups_not_configured");
-    assert.equal(env.calls.length, 0, `nothing is called without ${unset}`);
+    assert.equal(env.calls.length, 0, `nothing is called without ${name}`);
   }
+});
+
+test("a database outage answers 502 upstream_failed in the contract's body, never a refusal", async (t) => {
+  const env = await setup(t);
+  env.reply(page("page-one"));
+  await env.database.close();
+  const errors: unknown[] = [];
+  const original = console.error;
+  console.error = (...args: unknown[]) => { errors.push(args); };
+  try {
+    assertError(await env.get(), 502, "upstream_failed");
+  } finally {
+    console.error = original;
+  }
+  assert.equal(env.readerCalls().length, 0);
+  assert.equal(JSON.stringify(errors).includes(env.pair.accessToken), false, "the log never carries the token");
 });

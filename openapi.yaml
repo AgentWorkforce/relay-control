@@ -6631,7 +6631,8 @@ paths:
       summary: The sessions pipeline's work groups, read server-side as the signed-in person.
       description: |
         Also served under /cloud. Agent Relay Desktop's Topics list; the same
-        contract as Cloud's route of this path. Requires a current user token
+        contract as Cloud's route of this path (AgentWorkforce/cloud#6920),
+        plus a self-host 429. Requires a current user token
         bound to this workspace, live membership and rth:read; an unexchanged
         Desktop sign-in handoff is refused. Bearer (Desktop) and `/cloud`
         browser-cookie callers are accepted; a cookie caller needs an allowed
@@ -6646,11 +6647,17 @@ paths:
         workspace only: a `workspace` query parameter is ignored. A reply
         without `X-Relayhistory-Workspace-Id` equal to the workspace, or a page
         that is not contract `session-intel-work-groups/1` for this workspace,
-        is refused as 502. There is no fallback to a broader read.
+        is refused as 502, as is one missing `snapshotId`, `asOf`,
+        `sourceCoverage`, `groups` or `nextCursor`. There is no fallback to a
+        broader read.
+
+        Not configured means the `session_access` capability is off: session
+        access (read-token mints carrying the reader kind, and
+        SESSION_READ_API_MCP_READS) or the read API URL is not configured.
 
         A 200 is the Reader's page as sent. Every error uses
-        `{"error":{"code","message","reason"?}}` (WorkGroupsError). Replies
-        carry Cache-Control: no-store.
+        `{"error":{"code","message","reason"?}}` (WorkGroupsError); only a 501
+        carries a reason. Replies carry Cache-Control: private, no-store.
       parameters:
         - name: cursor
           in: query
@@ -6664,15 +6671,15 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/SessionIntelWorkGroupsPage" }
         "401":
-          description: "`unauthenticated`: missing, expired, revoked or non-user token, or the Reader refused the person's read token after one fresh retry."
+          description: "`unauthenticated`: the caller's own token is missing, expired, revoked or not a user token. A Reader 401 is 502."
           content:
             application/json:
               schema: { $ref: "#/components/schemas/WorkGroupsError" }
         "403":
           description: |
-            `forbidden`: unknown or foreign workspace, or reason
-            `missing_rth_read`, `handoff_not_exchanged` or `csrf_rejected`, or
-            the Reader refused this viewer.
+            `forbidden`, with no reason: an unknown or foreign workspace,
+            missing rth:read, an unexchanged Desktop handoff, a failed cookie
+            CSRF check, or the Reader refused this viewer.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/WorkGroupsError" }
@@ -6688,16 +6695,18 @@ paths:
               schema: { $ref: "#/components/schemas/WorkGroupsError" }
         "501":
           description: |
-            `unsupported_by_backend`. `reason` passes the Reader's through
+            `unsupported_by_backend`. `reason` is the Reader's own when it is
+            a snake_case token of at most 64 characters
             (`work_group_viewer_scope_unavailable`,
-            `work_group_cursor_unavailable`, ...), or is
-            `work_groups_not_configured` when session access or the Reader is
-            not configured here or the Reader answers 404.
+            `work_group_cursor_unavailable`, ...); otherwise it is
+            `work_groups_not_configured`, which also answers when session
+            access or the Reader is not configured here or the Reader answers
+            404.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/WorkGroupsError" }
         "502":
-          description: "`upstream_unavailable`: any other upstream failure, including a failed read-token handoff, a missing or mismatched workspace attestation and a page that is not this contract."
+          description: "`upstream_failed`: any other failure, including a Reader 401 (Control's read token refused after one fresh retry), a failed read-token handoff, a missing or mismatched workspace attestation, a page that is not this contract, and an outage of Control's own database."
           content:
             application/json:
               schema: { $ref: "#/components/schemas/WorkGroupsError" }
@@ -12151,9 +12160,9 @@ components:
           properties:
             code:
               type: string
-              enum: [unsupported_by_backend, forbidden, unauthenticated, stale_cursor, rate_limited, upstream_unavailable]
+              enum: [unsupported_by_backend, forbidden, unauthenticated, stale_cursor, rate_limited, upstream_failed]
             message: { type: string }
-            reason: { type: string, pattern: '^[a-z][a-z0-9_]{0,63}$' }
+            reason: { type: string, pattern: '^[a-z][a-z0-9_]{0,63}$', description: Present on 501 only. }
     SessionReadCredentials:
       type: object
       additionalProperties: false

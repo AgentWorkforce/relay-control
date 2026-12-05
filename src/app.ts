@@ -3497,9 +3497,10 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
           const access = await workspaceAccess(request, workGroups[0]!);
           const { principal, workspace } = access;
           // Bodiless: an allowed Origin, or same-origin fetch metadata.
-          if (browser && !cookieDeleteAllowed(request, browserOrigins)) return workGroupsError(403, "forbidden", "csrf_rejected");
-          if (principal.pendingHandoff) return workGroupsError(403, "forbidden", "handoff_not_exchanged");
-          if (!principal.scopes.includes("rth:read")) return workGroupsError(403, "forbidden", "missing_rth_read");
+          // Cloud's contract gives a 403 no reason, whatever the refusal.
+          if (browser && !cookieDeleteAllowed(request, browserOrigins)) return workGroupsError(403, "forbidden");
+          if (principal.pendingHandoff) return workGroupsError(403, "forbidden");
+          if (!principal.scopes.includes("rth:read")) return workGroupsError(403, "forbidden");
           const cursor = workGroupsCursor(url.searchParams);
           if (cursor === null) return workGroupsError(409, "stale_cursor");
           rateLimit(response, `work-groups:${principal.userId}:${workspace.id}`,
@@ -3511,14 +3512,26 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
             role: workspace.role, callerToken: access.token, readerKind: readerKindOf(request),
           }, cursor);
         } catch (error) {
-          if (!(error instanceof HttpError)) throw error;
-          if (error.status === 401) return workGroupsError(401, "unauthenticated");
-          if (error.status === 429) return workGroupsError(429, "rate_limited");
-          // workspace_not_found is the same refusal: no existence oracle.
-          return workGroupsError(403, "forbidden");
+          if (error instanceof HttpError) {
+            if (error.status === 401) return workGroupsError(401, "unauthenticated");
+            if (error.status === 429) return workGroupsError(429, "rate_limited");
+            // workspace_not_found is the same refusal: no existence oracle.
+            return workGroupsError(403, "forbidden");
+          }
+          // An outage (the database, say) is never reported as a refusal, and
+          // still answers in the contract's body.
+          telemetry?.observeError(error, { path, status: 502 });
+          console.error("[selfhost-api] work groups read failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return workGroupsError(502, "upstream_failed");
         }
       })();
-      json(response, outcome.status, outcome.status === 200 ? outcome.body : { error: outcome.error }, true);
+      response.writeHead(outcome.status, {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "private, no-store",
+      });
+      response.end(JSON.stringify(outcome.status === 200 ? outcome.body : { error: outcome.error }));
       return;
     }
 
