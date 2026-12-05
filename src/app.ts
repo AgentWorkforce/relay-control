@@ -54,6 +54,7 @@ import {
   PeopleInputError, PersonNotFoundError, peopleAudit, peopleReport, personSessions, recordPeopleView, UsagePeopleStore,
 } from "./usage/people.js";
 import { mcpReaderMarker, readerKindOf, readSessionRequest, readRefreshRequest, requestReadSession, SessionReadError } from "./session-read.js";
+import { readWorkGroups, workGroupsCursor, workGroupsError, type WorkGroupsOutcome } from "./session-intel-work-groups.js";
 import { bearer } from "./auth/bearer.js";
 import { z } from "zod";
 import {
@@ -3482,6 +3483,42 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       // a new session through the cookie path, which rechecks live membership.
       const { refreshToken: _refresh, refreshTokenExpiresAt: _expiry, ...accessOnly } = session;
       json(response, 200, browser ? accessOnly : session, true);
+      return;
+    }
+
+    // Agent Relay Desktop's Topics: the sessions pipeline's work groups, read
+    // server-side as the signed-in person (src/session-intel-work-groups.ts).
+    // Errors use the contract's nested body, not this file's flat one.
+    const workGroups = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/session-intel\/work-groups$/);
+    if (workGroups && method === "GET") {
+      const outcome = await (async (): Promise<WorkGroupsOutcome> => {
+        try {
+          const browser = !bearer(request);
+          const access = await workspaceAccess(request, workGroups[0]!);
+          const { principal, workspace } = access;
+          // Bodiless: an allowed Origin, or same-origin fetch metadata.
+          if (browser && !cookieDeleteAllowed(request, browserOrigins)) return workGroupsError(403, "forbidden", "csrf_rejected");
+          if (principal.pendingHandoff) return workGroupsError(403, "forbidden", "handoff_not_exchanged");
+          if (!principal.scopes.includes("rth:read")) return workGroupsError(403, "forbidden", "missing_rth_read");
+          const cursor = workGroupsCursor(url.searchParams);
+          if (cursor === null) return workGroupsError(409, "stale_cursor");
+          rateLimit(response, `work-groups:${principal.userId}:${workspace.id}`,
+            { limit: 30, windowMs: 60_000 }, "rate_limited", "Too many work groups requests");
+          // access.token is only the read-token cache key (its SHA-256); the
+          // Reader gets the person-bound read token, never this bearer.
+          return await readWorkGroups(config, {
+            userId: principal.userId, organizationId: workspace.organizationId, workspaceId: workspace.id,
+            role: workspace.role, callerToken: access.token, readerKind: readerKindOf(request),
+          }, cursor);
+        } catch (error) {
+          if (!(error instanceof HttpError)) throw error;
+          if (error.status === 401) return workGroupsError(401, "unauthenticated");
+          if (error.status === 429) return workGroupsError(429, "rate_limited");
+          // workspace_not_found is the same refusal: no existence oracle.
+          return workGroupsError(403, "forbidden");
+        }
+      })();
+      json(response, outcome.status, outcome.status === 200 ? outcome.body : { error: outcome.error }, true);
       return;
     }
 
