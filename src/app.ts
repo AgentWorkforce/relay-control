@@ -3507,10 +3507,32 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
             { limit: 30, windowMs: 60_000 }, "rate_limited", "Too many work groups requests");
           // access.token is only the read-token cache key (its SHA-256); the
           // Reader gets the person-bound read token, never this bearer.
-          return await readWorkGroups(config, {
+          const read = await readWorkGroups(config, {
             userId: principal.userId, organizationId: workspace.organizationId, workspaceId: workspace.id,
             role: workspace.role, callerToken: access.token, readerKind: readerKindOf(request),
           }, cursor);
+          if (read.status !== 200) return read;
+          // The Reader cannot see a member removed (or a sign-in revoked)
+          // while the read was in flight, so authorize again at the response
+          // boundary, as Cloud does. A caller no longer allowed gets the
+          // usual 403 and none of the page. A changed role also drops the
+          // page: the read was made with the old one. An outage here throws
+          // to the 502 below, which also drops the page.
+          let again: Awaited<ReturnType<typeof workspaceAccess>>;
+          try {
+            again = await workspaceAccess(request, workspace.id);
+          } catch (error) {
+            if (error instanceof HttpError) return workGroupsError(403, "forbidden");
+            throw error;
+          }
+          if (
+            again.principal.userId !== principal.userId || again.workspace.id !== workspace.id ||
+            again.workspace.organizationId !== workspace.organizationId || again.workspace.role !== workspace.role ||
+            again.principal.pendingHandoff || !again.principal.scopes.includes("rth:read")
+          ) {
+            return workGroupsError(403, "forbidden");
+          }
+          return read;
         } catch (error) {
           if (error instanceof HttpError) {
             if (error.status === 401) return workGroupsError(401, "unauthenticated");
@@ -3527,6 +3549,8 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
           return workGroupsError(502, "upstream_failed");
         }
       })();
+      // Nothing is written before this point: the Reader's page is buffered
+      // whole (never streamed) and leaves only after the re-check's verdict.
       response.writeHead(outcome.status, {
         "content-type": "application/json; charset=utf-8",
         "cache-control": "private, no-store",

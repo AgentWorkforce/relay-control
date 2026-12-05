@@ -6651,6 +6651,12 @@ paths:
         `sourceCoverage`, `groups` or `nextCursor`. There is no fallback to a
         broader read.
 
+        After the Reader returns a page, Control authorizes the caller again
+        (token, membership, role and rth:read): the Reader cannot see a member
+        removed while the read was in flight. A caller no longer allowed, or
+        whose role changed, gets 403 `forbidden` and none of the page; an
+        outage during that check is 502 and also drops the page.
+
         Not configured means the `session_access` capability is off: session
         access (read-token mints carrying the reader kind, and
         SESSION_READ_API_MCP_READS) or the read API URL is not configured.
@@ -6679,7 +6685,8 @@ paths:
           description: |
             `forbidden`, with no reason: an unknown or foreign workspace,
             missing rth:read, an unexchanged Desktop handoff, a failed cookie
-            CSRF check, or the Reader refused this viewer.
+            CSRF check, the Reader refused this viewer, or the caller was no
+            longer authorized (or their role changed) when the page came back.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/WorkGroupsError" }
