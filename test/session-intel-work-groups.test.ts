@@ -359,6 +359,34 @@ test("a sign-in revoked or a role changed while the read is in flight drops the 
   assert.equal(second.raw.includes("example-a"), false);
 });
 
+test("the re-check is one snapshot: a sign-in revoked as it starts still drops the page", async (t) => {
+  // Review on #414: a re-check split into a token lookup and a separate
+  // membership lookup could pass a sign-in revoked between the two. The
+  // re-check is one statement (token session joined to the live membership),
+  // so the membership is never looked up apart from the token.
+  const env = await setup(t);
+  env.reply(page("page-one"));
+  let authentications = 0;
+  let membershipLookups = 0;
+  const authenticate = env.store.authenticateAccessToken.bind(env.store);
+  const membership = env.store.workspaceForUser.bind(env.store);
+  env.store.authenticateAccessToken = async (token) => {
+    authentications += 1;
+    // The second authentication is the re-check: revoke right as it starts.
+    if (authentications === 2) await env.store.revoke(env.pair.accessToken);
+    return authenticate(token);
+  };
+  env.store.workspaceForUser = async (...args) => {
+    membershipLookups += 1;
+    return membership(...args);
+  };
+  const answer = await env.get();
+  assertError(answer, 403, "forbidden");
+  assert.equal(answer.raw, JSON.stringify({ error: answer.body.error }));
+  assert.equal(authentications, 2);
+  assert.equal(membershipLookups, 1, "only the first authorization looks membership up on its own");
+});
+
 test("a member who stays gets the page unchanged after the re-check", async (t) => {
   const env = await setup(t);
   // Something unrelated changes in flight; the membership does not.

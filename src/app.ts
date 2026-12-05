@@ -3514,21 +3514,18 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
           if (read.status !== 200) return read;
           // The Reader cannot see a member removed (or a sign-in revoked)
           // while the read was in flight, so authorize again at the response
-          // boundary, as Cloud does. A caller no longer allowed gets the
-          // usual 403 and none of the page. A changed role also drops the
+          // boundary, as Cloud does. One statement answers it from a single
+          // snapshot: the caller's token session, not revoked or expired,
+          // bound to this workspace, joined to the live membership and its
+          // role (authenticateAccessToken). A caller no longer allowed gets
+          // the usual 403 and none of the page. A changed role also drops the
           // page: the read was made with the old one. An outage here throws
           // to the 502 below, which also drops the page.
-          let again: Awaited<ReturnType<typeof workspaceAccess>>;
-          try {
-            again = await workspaceAccess(request, workspace.id);
-          } catch (error) {
-            if (error instanceof HttpError) return workGroupsError(403, "forbidden");
-            throw error;
-          }
+          const again = await store.authenticateAccessToken(access.token);
           if (
-            again.principal.userId !== principal.userId || again.workspace.id !== workspace.id ||
-            again.workspace.organizationId !== workspace.organizationId || again.workspace.role !== workspace.role ||
-            again.principal.pendingHandoff || !again.principal.scopes.includes("rth:read")
+            !again || again.sessionId !== principal.sessionId || again.userId !== principal.userId ||
+            again.organizationId !== workspace.organizationId || again.workspaceId !== workspace.id ||
+            again.role !== workspace.role || again.pendingHandoff || !again.scopes.includes("rth:read")
           ) {
             return workGroupsError(403, "forbidden");
           }
