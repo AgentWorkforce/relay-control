@@ -1681,9 +1681,8 @@ function createRelayService(context: McpContext) {
   }
 
   /**
-   * The identity get_owner_approval_request reads as, found only if it
-   * already exists (Cloud's twin cloud#6735). It is the identity
-   * requesterIdentity would make a request as: a managed chat's verified
+   * Look up the existing identity that requesterIdentity would make a request
+   * as: a managed chat's verified
    * desktop identity, this session's desktop link, or the hosted participant
    * participant() would select. Unlike requesterIdentity it writes nothing:
    * no relaygate renewal or enrolment, no rename, no OAuth pin. `as` names
@@ -1692,7 +1691,7 @@ function createRelayService(context: McpContext) {
    * old one) finds the identity its request was made as. Null when there is
    * none, so every not-found case answers the same.
    */
-  async function existingApprovalRequester(as?: string): Promise<{ agentId: string; name: string } | null> {
+  async function existingRequesterIdentity(as?: string): Promise<{ agentId: string; name: string } | null> {
     const none = (error: unknown) => {
       if (error instanceof RelayToolError) return null;
       throw error;
@@ -1945,7 +1944,7 @@ function createRelayService(context: McpContext) {
      */
     async ownerApprovalRequest(requestId: string, as?: string) {
       const ownerUserId = approvalRequestOwner();
-      const identity = await existingApprovalRequester(as);
+      const identity = await existingRequesterIdentity(as);
       // One answer for a missing id, another identity's request, or no identity yet (no existence oracle).
       const found = identity ? await approvalRequests.readApprovalRequest(database, { workspaceId, ownerUserId, requestId,
         requesterAgentId: identity.agentId }) : null;
@@ -1954,6 +1953,10 @@ function createRelayService(context: McpContext) {
     },
 
     async askOwnerQuestion(input: Parameters<typeof humanInbox.openQuestion>[3] & { as?: string }) {
+      if (!context.approvalsPageEnabled) {
+        throw new RelayToolError("owner_inbox_unavailable: The owner decision inbox is disabled on this install. "
+          + "Report the blocker and continue any independent work.");
+      }
       const ownerUserId = approvalRequestOwner();
       const { as, ...question } = input;
       const requester = await requesterIdentity(as);
@@ -1968,10 +1971,10 @@ function createRelayService(context: McpContext) {
 
     async ownerQuestion(requestId: string, as?: string) {
       const ownerUserId = approvalRequestOwner();
-      const requester = await requesterIdentity(as);
+      const requester = await existingRequesterIdentity(as);
       let question;
       try {
-        question = await humanInbox.readQuestion(database, { workspaceId, ownerUserId }, requester.agentId, requestId);
+        question = requester ? await humanInbox.readQuestion(database, { workspaceId, ownerUserId }, requester.agentId, requestId) : null;
       } catch (error) {
         if (error instanceof humanInbox.InboxMembershipGone) throw new RelayToolError("You are not a current member of this workspace.");
         throw error;

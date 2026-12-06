@@ -23,8 +23,7 @@ function toolError(result: CallResult): string {
 
 const MERGE = { class: "merge", target: "acme/web#7", conditions: [{ type: "ci_green" }] };
 
-// approvalsPage: whether the install's dashboard serves /dashboard/approvals/<id>
-// (SELFHOST_APPROVALS_PAGE). These tests exercise the request flow, so it is on.
+// approvalsPage enables owner approval requests and inbox questions on this install.
 async function setup(t: TestContext, approvalsPage = true) {
   const clock = { offsetMs: 0 };
   const env = await copilotDesktopSetup(t, { now: () => new Date(Date.now() + clock.offsetMs) }, undefined,
@@ -62,6 +61,17 @@ test("with no approvals page on this install, a request is refused before anythi
   assert.equal(stored.rows[0]!.n, "0");
   assert.deepEqual(await f.events(), []);
   assert.deepEqual(await f.approvals(), []);
+});
+
+test("a disabled owner inbox refuses blocking questions without storing them", async (t) => {
+  const f = await setup(t, false);
+  structured(await f.call("join_relay", { name: "owner-bot" }));
+  const refused = toolError(await f.call("ask_owner_question", {
+    question: "Which branch should I verify?", severity: "blocking", idempotency_key: "choose-branch",
+  }));
+  assert.match(refused, /^owner_inbox_unavailable: /);
+  const stored = await f.env.database.query<{ n: string }>("SELECT count(*)::text AS n FROM human_inbox_questions");
+  assert.equal(stored.rows[0]!.n, "0");
 });
 
 test("a delegate's request mints nothing; the owner's approve mints exactly its actions as Tier O, once", async (t) => {
@@ -308,6 +318,9 @@ test("a reconnected agent polls read-only with as; every not-found case answers 
   const f = await setup(t);
   await f.call("join_relay", { name: "owner-bot" });
   const asked = await f.ask({ actions: [MERGE], note: "private reason" });
+  const question = structured(await f.call("ask_owner_question", {
+    question: "Which branch should I verify?", severity: "normal", idempotency_key: "poll-question",
+  }));
   const participants = async () => (await f.env.database.query(
     "SELECT id, agent_name, agent_remote_id, session_hash, token_ciphertext, relaygate_agent_id, admitted_clients FROM hosted_relay_participants ORDER BY id")).rows;
   const before = await participants();
@@ -327,6 +340,11 @@ test("a reconnected agent polls read-only with as; every not-found case answers 
   assert.match(APPROVAL_REQUEST_NOT_FOUND, /poll again with as set to the hosted name/);
   // Naming the participant the request was made as finds it, and writes nothing.
   assert.equal(structured(await poll({ request_id: asked.request_id, as: "owner-bot" })).status, "pending");
+  const pollQuestion = (args: Record<string, unknown>) => reconnected.callTool({ name: "get_owner_question", arguments: args });
+  const questionWithoutIdentity = toolError(await pollQuestion({ request_id: question.request_id }));
+  const questionMissing = toolError(await pollQuestion({ request_id: "huq_doesnotexist1", as: "owner-bot" }));
+  assert.equal(questionWithoutIdentity, questionMissing);
+  assert.equal(structured(await pollQuestion({ request_id: question.request_id, as: "owner-bot" })).status, "pending");
   assert.deepEqual(await participants(), before);
   assert.equal(lines.length, 0, lines.join("\n"));
   // Another of the owner's agents reading it is denied with the same text, logged with ids only.
