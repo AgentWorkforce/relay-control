@@ -33,6 +33,8 @@ jobs:
 
       - name: Test
         run: npm test
+      - name: Test Core observation enrollment contract
+        run: node --test --test-concurrency=1 test/core-observation-enrollment.test.mjs
 
       - name: Test synthetic response-policy ledger
         run: node --test --test-concurrency=1 test/response-policy-synthetic.test.mjs
