@@ -629,13 +629,14 @@ export function createRelaycastClient(input: {
     },
 
     /** One agent by name with roster fields (address, status), or null. */
-    async getRosterAgent(workspaceKey: string, name: string): Promise<RosterAgent | null> {
+    async getRosterAgent(workspaceKey: string, name: string): Promise<(RosterAgent & { principalId?: string }) | null> {
       const data = await labeled("get_agent", () =>
         call("GET", `/v1/agents/${encodeURIComponent(name)}`, workspaceKey, undefined, undefined, true));
       if (data === null) return null;
       const agent = rosterFrom(data);
       if (!agent) throw new RelaycastCallError(502, "", true);
-      return agent;
+      const principal = record(data)?.principal_id;
+      return typeof principal === "string" ? { ...agent, principalId: principal } : agent;
     },
 
     /**
