@@ -102,8 +102,11 @@ posixTest("marked HTTP-created tenants survive restart with the same configurati
     prepareDevDataDirectory(directory, config);
     writeFileSync(join(directory, "actual-tenant-data"), "retained");
     assert.doesNotThrow(() => prepareDevDataDirectory(directory, config));
+    assert.doesNotThrow(() => prepareDevDataDirectory(`${directory}/`, config));
+    assert.doesNotThrow(() => prepareDevDataDirectory(`${directory}/../${directory.split("/").at(-1)}`, config));
     assert.throws(() => prepareDevDataDirectory(directory, { ...config, relaycastOrigin: "http://127.0.0.1:55812" }), /different configuration/);
     assert.throws(() => prepareDevDataDirectory(directory, null), /requires its explicit real-Engine configuration/);
+    assert.throws(() => prepareDevDataDirectory(`${directory}/`, null), /requires its explicit real-Engine configuration/);
   });
 });
 

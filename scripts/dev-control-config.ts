@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { isAbsolute } from "node:path";
+import { isAbsolute, normalize } from "node:path";
 
 /** Explicit local composition for the development server, never production config. */
 export interface DevControlConfig {
@@ -70,6 +70,7 @@ export function readDevControlConfig(file: string): DevControlConfig {
 
 /** Prevent a fixture DB or a different Engine/key configuration entering this mode. */
 export function prepareDevDataDirectory(directory: string, config: DevControlConfig | null): void {
+  directory = normalize(directory).replace(/\/+$/, "") || "/";
   const marker = `${directory}.real-engine.json`;
   if (!config) {
     if (existsSync(marker)) throw new Error("This development database requires its explicit real-Engine configuration");
