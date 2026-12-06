@@ -266,16 +266,18 @@ is an owner-made grant with `kind: "approver"`, created through `POST
   protected paths include CODEOWNERS, the approval rules, `.github/`,
   `.claude/`, migrations, merge-train and delegation code. relay-control
   reads no GitHub state for delegation, so none of those can be checked:
-  an approver's merge, pr_ops and release redeems answer
-  `condition_unavailable` (Cloud refuses the first two, which are PR
-  targets, as `unattributable_target`). Every other class is
-  `unattributable_target`, as in Cloud: an approver is only ever redeemed
-  for a release or land. That includes deploy, secret_change and
-  destructive (their targets name no repository and commit) and spend,
-  external_comms, config_change and prompt_approval, which an approver
-  redeemed here before (#owner-decisions 252264737111511040,
-  252273679358218240). So no approver redeem succeeds on relay-control.
-  These rules also apply at a release-gate redeem.
+  an approver's redeem of a PR target (merge, pr_ops) or of a release
+  whose target names a commit answers `condition_unavailable` (Cloud
+  refuses the PR targets as `unattributable_target`). Any other action,
+  including a release whose target names no commit, is
+  `unattributable_target`, as Cloud refuses every class but release: an
+  approver is only ever redeemed for a release or land. That includes
+  deploy, secret_change and destructive (their targets name no repository
+  and commit) and spend, external_comms, config_change and
+  prompt_approval, which an approver redeemed here before
+  (#owner-decisions 252264737111511040, 252273679358218240). So no
+  approver redeem succeeds on relay-control. These rules also apply at a
+  release-gate redeem.
 - **Write-time limits, as Cloud (cloud#6789).** Before the code-owner check,
   `POST /delegates` with `kind: "approver"` refuses any scope class but
   `release` (`400 approver_class_not_release`; a land is a release target)

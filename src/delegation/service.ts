@@ -1801,11 +1801,13 @@ export function approverScopeRefusal(scopes: ReadonlyArray<{ class: string }>, r
  * (self_approval), one it cannot attribute (unattributed_commit), one GitHub
  * itself made (github_made_commit) or a file off the allow-list or on a
  * protected path (protected_path). relay-control reads no GitHub state for
- * delegation, so none of those checks can run and its merge, pr_ops and release
- * redeems fail closed with condition_unavailable: an unchecked exclusion never
- * counts as passed. Every class but release is refused as unattributable_target,
- * as in Cloud (its approverActionCause, cloud#6765 and cloud#6789): an approver is
- * only ever redeemed for a release or land. That includes deploy, secret_change
+ * delegation, so none of those checks can run. Here a PR target (merge, pr_ops)
+ * and a release whose target names a commit fail closed with
+ * condition_unavailable: an unchecked exclusion never counts as passed. Any
+ * other action, including a release whose target names no commit, is refused
+ * as unattributable_target, as Cloud refuses every class but release (its
+ * approverActionCause, cloud#6765 and cloud#6789): an approver is only ever
+ * redeemed for a release or land. That includes deploy, secret_change
  * and destructive, whose targets name no repository and commit, and spend,
  * external_comms, config_change and prompt_approval, which an approver redeemed
  * here before (Khaliq, #owner-decisions 252264737111511040, 252273679358218240;
