@@ -319,7 +319,7 @@ test("a reconnected agent polls read-only with as; every not-found case answers 
   await f.call("join_relay", { name: "owner-bot" });
   const asked = await f.ask({ actions: [MERGE], note: "private reason" });
   const question = structured(await f.call("ask_owner_question", {
-    question: "Which branch should I verify?", idempotency_key: "poll-question",
+    question: "Which branch should I verify?", severity: "normal", idempotency_key: "poll-question",
   }));
   const participants = async () => (await f.env.database.query(
     "SELECT id, agent_name, agent_remote_id, session_hash, token_ciphertext, relaygate_agent_id, admitted_clients FROM hosted_relay_participants ORDER BY id")).rows;
