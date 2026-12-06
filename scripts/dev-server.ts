@@ -21,7 +21,7 @@ import { migrate } from "../src/migrations.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { pathToFileURL } from 'node:url';
 import type { ChiefBackend } from '../src/chief/routes.js';
-import { readDevControlConfig } from './dev-control-config.js';
+import { prepareDevDataDirectory, readDevControlConfig } from './dev-control-config.js';
 
 class PGliteDatabase implements Database {
   constructor(readonly client: PGlite) {}
@@ -59,6 +59,7 @@ const explicit = process.env.DEV_CONTROL_CONFIG_FILE
 if (explicit && !process.env.DEV_PGLITE_DIR) {
   throw new Error("The real-Engine development composition requires DEV_PGLITE_DIR");
 }
+if (process.env.DEV_PGLITE_DIR) prepareDevDataDirectory(process.env.DEV_PGLITE_DIR, explicit);
 const bootstrapToken = explicit?.bootstrapToken ?? "dev-bootstrap-token-0123456789abcdef";
 const database = new PGliteDatabase(new PGlite(process.env.DEV_PGLITE_DIR));
 await migrate(database);

@@ -446,12 +446,13 @@ The image runs as an unprivileged user. In production, run
 
 ### Isolated real-Engine development
 
-The local `scripts/dev-server.ts` harness can exercise the real device-auth and
+On POSIX hosts, the local `scripts/dev-server.ts` harness can exercise the real device-auth and
 node-claim handlers against a separately owned loopback Engine. Set
 `DEV_CONTROL_CONFIG_FILE` to an owner-only regular JSON file (mode 0600) with
 `relaycastOrigin` (a bare loopback HTTP origin), `bootstrapToken` (32-64 random
 bytes encoded as hex), and `encryptionKeyHex` (32 random bytes encoded as hex).
-Generate these credentials separately for this test environment; keep the file
+Generate these credentials separately with a secure random generator; repeated-byte
+placeholders are refused, but format checks do not prove randomness. Keep the file
 outside Git. Start with a fresh private `DEV_PGLITE_DIR` and an unused `PORT`:
 
 ```sh
@@ -460,7 +461,12 @@ DEV_PGLITE_DIR=/absolute/private/control-db PORT=3101 \
 npx tsx scripts/dev-server.ts
 ```
 
-This mode creates no fixture organization, owner or workspace. Use the normal
+This mode refuses unmarked nonempty databases, including fixture databases. A
+private sibling marker binds a new database to its Engine origin and credential
+configuration; matching normal HTTP-created tenants survive restarts. A different
+configuration requires a fresh database, and fixture mode cannot open a marked one.
+Windows is refused because this harness does not implement its ACL/reparse-point
+protections. This mode creates no fixture organization, owner or workspace. Use the normal
 HTTP bootstrap endpoints below with the private bootstrap bearer and the real
 Engine-issued workspace credential, then the normal device start/approve/token
 flow. Claims still verify the actual node token against that Engine and check
