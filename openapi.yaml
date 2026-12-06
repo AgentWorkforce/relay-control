@@ -5289,7 +5289,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/WorkspacePolicy" }
         "400": { description: "`invalid_policy` (unknown field, section, tier or key; bad type or range; key in both tiers; capture key in defaults; `admin_senders`; non person-only consent key) or malformed If-Match" }
-        "403": { description: "Owner/admin role required, cross-origin cookie request, or `operator_controls_not_entitled`" }
+        "403": { description: "Owner/admin role required, cross-origin cookie request, `operator_controls_not_entitled`, or `operator_organization_only` (periodic_publish_seconds outside the operator organization)" }
         "404": { description: Organization not found }
         "409": { description: "`revision_mismatch`: If-Match is not the current workspace revision" }
     delete:
@@ -5309,7 +5309,7 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/WorkspacePolicy" }
-        "403": { description: "Owner/admin role required, cross-origin cookie request, or `operator_controls_not_entitled`" }
+        "403": { description: "Owner/admin role required, cross-origin cookie request, `operator_controls_not_entitled`, or `operator_organization_only` (periodic_publish_seconds outside the operator organization)" }
         "404": { description: Organization not found }
         "409": { description: "`revision_mismatch`" }
   /api/v1/organizations/{organizationId}/sessions/{sessionId}:
@@ -12453,12 +12453,34 @@ components:
       properties:
         locked: { $ref: "#/components/schemas/WorkspacePolicyTier" }
         defaults: { $ref: "#/components/schemas/WorkspacePolicyTier" }
+    WorkspacePolicyCaptureLocked:
+      type: object
+      additionalProperties: false
+      description: >-
+        The capture settings (CaptureSettings) plus the v2-only capture keys. A v2-only
+        key is stored in workspace_settings and never appears in the v1 capture policy,
+        its revision or the upload revision check.
+      properties:
+        sharing_mode: { type: string, enum: [all, new, selected] }
+        upload_control: { type: string, enum: [operator, user] }
+        oops_window_seconds: { type: integer, minimum: 0, maximum: 86400 }
+        user_retroactive_delete: { type: boolean }
+        periodic_publish_seconds:
+          type: integer
+          minimum: 1
+          maximum: 3600
+          description: >-
+            v2 only. Seconds Agent Relay Desktop waits between collector passes once
+            active sessions are caught up. Absent is the only "off"; 0 is refused.
+            Writable only in the operator organization (else 403 operator_organization_only);
+            shown on the organization route for it, and not yet served on access/me or the
+            enrollment key exchange (docs/workspace-policy.md, "v2-only capture keys").
     WorkspacePolicyCaptureSection:
       type: object
       additionalProperties: false
       required: [locked, defaults]
       properties:
-        locked: { $ref: "#/components/schemas/CaptureSettings" }
+        locked: { $ref: "#/components/schemas/WorkspacePolicyCaptureLocked" }
         defaults:
           type: object
           additionalProperties: false
@@ -12541,7 +12563,7 @@ components:
               type: object
               additionalProperties: false
               properties:
-                locked: { $ref: "#/components/schemas/CaptureSettings" }
+                locked: { $ref: "#/components/schemas/WorkspacePolicyCaptureLocked" }
                 defaults: { type: object, maxProperties: 0 }
             spawn: { $ref: "#/components/schemas/WorkspacePolicyInputSection" }
             join: { $ref: "#/components/schemas/WorkspacePolicyInputSection" }
