@@ -488,7 +488,8 @@ npx tsx scripts/verify-dev-workspace.ts
 ```
 
 The proof file must be an owned regular file with no group/other permissions
-(for example, mode 0600), containing all seven fields: `controlOrigin`, `engineOrigin`, `engineWorkspaceId`,
+(for example, mode 0600), containing exactly these seven fields and no extra fields:
+`controlOrigin`, `engineOrigin`, `engineWorkspaceId`,
 `engineWorkspaceKey`, `controlBootstrapToken`, `organizationId`, and
 `controlWorkspaceId`. Use the isolated Engine owner's issued workspace ID/key
 and the IDs returned by normal Control bootstrap; keep this file outside Git.
