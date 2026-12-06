@@ -518,6 +518,64 @@ The image runs as an unprivileged user. In production, run
 
 ## Bootstrap
 
+### Isolated real-Engine development
+
+On POSIX hosts, the local `scripts/dev-server.ts` harness can exercise the real device-auth and
+node-claim handlers against a separately owned loopback Engine. Set
+`DEV_CONTROL_CONFIG_FILE` to an owner-only regular JSON file (for example, mode 0600) with
+`relaycastOrigin` (a bare loopback HTTP origin), `bootstrapToken` (32-64 random
+bytes encoded as hex), and `encryptionKeyHex` (32 random bytes encoded as hex).
+Generate these credentials separately with a secure random generator; repeated-byte
+placeholders are refused, but format checks do not prove randomness. Keep the file
+outside Git. Start with a fresh private `DEV_PGLITE_DIR` and an unused `PORT`:
+
+```sh
+DEV_CONTROL_CONFIG_FILE=/absolute/private/control.json \
+DEV_PGLITE_DIR=/absolute/private/control-db PORT=3101 \
+npx tsx scripts/dev-server.ts
+```
+
+This mode refuses unmarked nonempty databases, including fixture databases. A
+private sibling marker binds a new database to its Engine origin and credential
+configuration; matching normal HTTP-created tenants survive restarts. A different
+configuration requires a fresh database, and fixture mode cannot open a marked one.
+Windows is refused because this harness does not implement its ACL/reparse-point
+protections. This mode creates no fixture organization, owner or workspace. Use the normal
+HTTP bootstrap endpoints below with the private bootstrap bearer and the real
+Engine-issued workspace credential, then the normal device start/approve/token
+flow. Claims still verify the actual node token against that Engine and check
+workspace membership. Claim response logs contain only status and UTC time,
+without headers, bodies, credentials or tenant/node identifiers. The harness
+binds only to loopback and refuses
+`NODE_ENV=production`. Hosted configuration validation and claim handlers are
+unchanged. History remains unconfigured in this harness; this composition does
+not qualify session-history ingestion or reads. Without the explicit file, the
+existing fixture-backed development mode is retained.
+
+Before the native consume check tracked in [Relay #2344](https://github.com/AgentWorkforce/relay/issues/2344),
+verify the separately supplied Engine fixture and Control workspace through their
+normal read-only HTTP seams:
+
+```sh
+DEV_WORKSPACE_PROOF_FILE=/absolute/private/workspace-proof.json \
+npx tsx scripts/verify-dev-workspace.ts
+```
+
+The proof file must be an owned regular file with no group/other permissions
+(for example, mode 0600), containing exactly these seven fields and no extra fields:
+`controlOrigin`, `engineOrigin`, `engineWorkspaceId`,
+`engineWorkspaceKey`, `controlBootstrapToken`, `organizationId`, and
+`controlWorkspaceId`. Use the isolated Engine owner's issued workspace ID/key
+and the IDs returned by normal Control bootstrap; keep this file outside Git.
+Private files keep credentials out of command arguments and environment dumps.
+Both origins must be bare loopback HTTP origins; never point this command at
+shared Cloud. The command authenticates `GET /v1/workspace` with the supplied
+Engine key, requires its issued ID to match, then authenticates Control's normal
+workspace-list endpoint and requires the same binding. It follows no redirects,
+creates no tenants or agents, changes no configuration, and prints only the
+binding outcome. This is a configuration seam check, not node acceptance,
+native consumption, sender reconnect, or live device proof.
+
 Set `SELFHOST_BOOTSTRAP_ORG_NAME`, `SELFHOST_BOOTSTRAP_ADMIN_EMAIL` and
 `RELAYCAST_INTERNAL_SECRET`, and configure a sign-in method (OIDC or email
 links): on first start the API creates the organization, its owner and a
