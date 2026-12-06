@@ -45,6 +45,8 @@ export type McpContext = {
   role: WorkspaceRole;
   /** Site origin citations link to (the dashboard or public origin the request arrived on). */
   origin: string;
+  /** This install's dashboard serves /dashboard/approvals/<id> (config.approvalsPageEnabled). */
+  approvalsPageEnabled: boolean;
   /** The URL this request was served at. */
   endpointUrl: string;
   desktopCall: DesktopCallContext;
@@ -57,6 +59,14 @@ export type McpContext = {
    */
   agentIdentity?: { id: string; name: string };
   grokRoutines?: GrokRoutines;
+  /**
+   * The claude.ai/code session the client named (X-Agent-Relay-Web-Session,
+   * set by the agent-relay-sessions plugin's .mcp.json), validated against
+   * CLAUDE_WEB_SESSION_ID. Only approve_relay_device reads it.
+   */
+  webSessionId?: string;
+  /** True for an OAuth grant whose registered callback is Slashy's (connector-kind.ts): slashy_inbox tools and sender_is_owner. */
+  slashy?: boolean;
   /** The rules source for get_agent_rules (docs/agent-rules.md); absent for staff read grants. */
   agentRules?: AgentRules;
   /** Cursor cloud agent runs (./cursor-cloud.ts); present only for OAuth contexts when the feature is on. */

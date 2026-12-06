@@ -1,0 +1,58 @@
+// Unmounted. Call in the grant transaction after all potentially blocking scope locks.
+import { randomUUID } from "node:crypto";
+import type { SqlExecutor } from "../database.js";
+
+export interface ClockChallenge {
+  domain: string;
+  authority: string;
+  epoch: string;
+  nonce: string;
+}
+
+// An independent verifier authenticates provenance, challenge, source sequence
+// and interval. Bounds must cover the decision instant, including transport delay.
+export type VerifiedClock = (challenge: ClockChallenge) => Promise<(ClockChallenge & {
+  sequence: bigint; earliestNs: bigint; latestNs: bigint;
+}) | null>;
+
+const maxInt64 = (1n << 63n) - 1n;
+function counter(value: unknown): value is bigint {
+  return typeof value === "bigint" && value >= 0n && value <= maxInt64;
+}
+
+export async function checkClockAtDecision(tx: SqlExecutor, domain: string,
+  validity: { fromNs: bigint; untilNs: bigint }, verify: VerifiedClock) {
+  const deny = (reason: string) => ({ allowed: false as const, reason });
+  const { fromNs, untilNs } = validity;
+  if (!counter(fromNs) || !counter(untilNs) || fromNs >= untilNs)
+    return deny("invalid_validity");
+  const result = await tx.query<{authority: string; epoch: string; sequence: string; earliest_ns: string; latest_ns: string; uncertain: boolean}>(
+    "SELECT authority, epoch, sequence, earliest_ns, latest_ns, uncertain FROM rp_clock WHERE domain=$1 FOR UPDATE", [domain]);
+  const row = result.rows[0];
+  if (!row || row.uncertain) return deny("clock_unavailable");
+  const challenge = { domain, authority: row.authority, epoch: row.epoch, nonce: randomUUID() };
+  const sample = await verify({ ...challenge });
+  if (!sample) return deny("clock_unavailable");
+  const { sequence, earliestNs, latestNs } = sample;
+  if (sample.domain !== domain || sample.authority !== row.authority || sample.epoch !== row.epoch ||
+      sample.nonce !== challenge.nonce || !counter(sequence) || !counter(earliestNs) ||
+      !counter(latestNs) || earliestNs > latestNs)
+    return deny("clock_unavailable");
+
+  // A fresh challenge carrying a non-advancing sequence or a strictly earlier
+  // interval contradicts the authority's ordering contract. Persist quarantine.
+  if (sequence <= BigInt(row.sequence) || latestNs < BigInt(row.earliest_ns)) {
+    await tx.query("UPDATE rp_clock SET uncertain=true WHERE domain=$1", [domain]);
+    return deny("clock_rollback");
+  }
+  if (earliestNs < BigInt(row.latest_ns)) {
+    await tx.query(`UPDATE rp_clock SET sequence=$2, earliest_ns=GREATEST(earliest_ns,$3),
+      latest_ns=GREATEST(latest_ns,$4) WHERE domain=$1`, [domain, sequence.toString(),
+      earliestNs.toString(), latestNs.toString()]);
+    return deny("clock_order_unproven");
+  }
+  await tx.query("UPDATE rp_clock SET sequence=$2, earliest_ns=$3, latest_ns=$4 WHERE domain=$1",
+    [domain, sequence.toString(), earliestNs.toString(), latestNs.toString()]);
+  if (earliestNs < fromNs || latestNs >= untilNs) return deny("outside_validity");
+  return { allowed: true as const };
+}

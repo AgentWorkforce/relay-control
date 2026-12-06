@@ -24,6 +24,12 @@ export type CapturePolicy = {
    * is `new`; the sessions pipeline refuses a session that started earlier.
    */
   sharing_mode_since?: string;
+  /**
+   * Organization routes only: keys of `settings` the server filled in with a
+   * default (projectSettings) rather than read from storage, so the admin UI can
+   * show them as not set. Absent when nothing was defaulted.
+   */
+  defaulted?: (keyof CaptureSettings)[];
 };
 
 type CapturePolicyRow = { revision: number | string; settings: unknown; sharing_mode_since?: Date | string | null };
@@ -92,9 +98,7 @@ export function parseIfMatch(header: string | string[] | undefined): number | un
  */
 export function capturePolicyFromRow(row: CapturePolicyRow | null | undefined): CapturePolicy {
   if (!row || row.revision === null || row.revision === undefined) return { ...UNSET_CAPTURE_POLICY, settings: {} };
-  const settings = row.settings && typeof row.settings === "object" && !Array.isArray(row.settings)
-    ? row.settings as CaptureSettings
-    : {};
+  const settings = storedSettings(row);
   const since = settings.sharing_mode === "new" && row.sharing_mode_since
     ? new Date(row.sharing_mode_since).toISOString()
     : undefined;
@@ -106,6 +110,12 @@ export function capturePolicyFromRow(row: CapturePolicyRow | null | undefined): 
   };
 }
 
+function storedSettings(row: CapturePolicyRow | null | undefined): CaptureSettings {
+  return row?.settings && typeof row.settings === "object" && !Array.isArray(row.settings)
+    ? row.settings as CaptureSettings
+    : {};
+}
+
 /** Default oops window (15 min) served when the operator mandates upload. */
 export const DEFAULT_OOPS_WINDOW_SECONDS = 900;
 
@@ -114,10 +124,23 @@ export const DEFAULT_OOPS_WINDOW_SECONDS = 900;
  * `upload_control` is `operator` and no window was set. Storage is untouched.
  */
 export function projectSettings(settings: CaptureSettings): CaptureSettings {
-  if (settings.upload_control === "operator" && settings.oops_window_seconds === undefined) {
+  if (defaultedKeys(settings).length > 0) {
     return { ...settings, oops_window_seconds: DEFAULT_OOPS_WINDOW_SECONDS };
   }
   return settings;
+}
+
+/** The keys projectSettings fills in for these stored settings. */
+export function defaultedKeys(settings: CaptureSettings): (keyof CaptureSettings)[] {
+  return settings.upload_control === "operator" && settings.oops_window_seconds === undefined
+    ? ["oops_window_seconds"]
+    : [];
+}
+
+/** An organization-route answer: the served policy plus `defaulted` when any key was defaulted. */
+function withDefaulted(policy: CapturePolicy, stored: CaptureSettings): CapturePolicy {
+  const keys = defaultedKeys(stored);
+  return keys.length > 0 ? { ...policy, defaulted: keys } : policy;
 }
 
 /** An organization role as served (`owner`, `admin`, `member`). */
@@ -179,6 +202,18 @@ export async function readCapturePolicy(database: Database, organizationId: stri
 }
 
 /**
+ * GET /api/v1/organizations/{org}/capture-policy: the served policy, plus
+ * `defaulted` naming any key that is a served default rather than stored.
+ */
+export async function readOrganizationCapturePolicy(database: Database, organizationId: string): Promise<CapturePolicy> {
+  const result = await database.query<CapturePolicyRow>(
+    "SELECT revision, settings, sharing_mode_since FROM capture_policies WHERE organization_id = $1",
+    [organizationId],
+  );
+  return withDefaulted(capturePolicyFromRow(result.rows[0]), storedSettings(result.rows[0]));
+}
+
+/**
  * Replaces (or, with `settings` empty and action cleared, resets) the policy
  * in one transaction. Revision is previous + 1; an absent row counts as the
  * unset revision 1, so the first write is revision 2.
@@ -234,7 +269,10 @@ export async function writeCapturePolicy(database: Database, input: {
       action: input.action,
       target: `${input.organizationId} revision=${revision}${keys.length ? ` keys=${keys.join(",")}` : ""}`,
     });
-    return capturePolicyFromRow({ revision, settings: input.settings, sharing_mode_since: written.rows[0]?.sharing_mode_since ?? null });
+    return withDefaulted(
+      capturePolicyFromRow({ revision, settings: input.settings, sharing_mode_since: written.rows[0]?.sharing_mode_since ?? null }),
+      input.settings,
+    );
   });
 }
 

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import test, { type TestContext } from "node:test";
+import { SessionErasureProbe } from "../src/session-erasure.js";
 import { BOOTSTRAP, close, listen, seedTenant, startControlPlane } from "./flows-helpers.js";
 
 const SECRET = "session-erase-secret-that-is-at-least-32-bytes";
@@ -119,25 +120,34 @@ test("session hard delete stays 501 until the pipeline erase is configured", asy
   assert.equal(rows.rows.length, 0);
 });
 
-test("session_delete advertises configuration and the write gate, without probing or erasing", async (t) => {
+const PROBE_PATH = "/internal/v1/session-erase/organizations/relay-control%3Acapability-probe/workspaces/relay-control%3Acapability-probe/sources/relay-control%3Acapability-probe/sessions/relay-control%3Acapability-probe";
+
+/** The pipeline contract's answer to a GET for a key with no erase. */
+const NOT_FOUND: Reply = { status: 404, body: { error: "erasure_not_found", feature: "session_erase" } };
+
+function operatorControls(t: TestContext, mode: string) {
   const previous = process.env.SELFHOST_OPERATOR_CONTROLS;
-  process.env.SELFHOST_OPERATOR_CONTROLS = "always";
+  process.env.SELFHOST_OPERATOR_CONTROLS = mode;
   t.after(() => {
     if (previous === undefined) delete process.env.SELFHOST_OPERATOR_CONTROLS;
     else process.env.SELFHOST_OPERATOR_CONTROLS = previous;
   });
+}
+
+test("session_delete is advertised once the pipeline erase route answers, without erasing", async (t) => {
+  operatorControls(t, "always");
   const { app, tenant, pipeline, audits } = await setup(t);
-  // The pipeline defaults to 503: discovery reports wiring, not health,
-  // and never contacts the upstream or creates an erase/audit record.
+  pipeline.state.reply = (call) => call.method === "GET" && call.path === PROBE_PATH ? NOT_FOUND : { status: 500, body: {} };
   for (const token of [tenant.ownerToken, tenant.memberToken]) {
-    for (const endpoint of ["/api/v1/capabilities", "/readyz"]) {
-      const read = await app.api(endpoint, { token });
-      assert.equal(read.status, 200);
-      assert.equal(read.body.capabilities.session_delete, true, endpoint);
-      assert.equal(JSON.stringify(read.body).includes(SECRET), false);
-      assert.equal(JSON.stringify(read.body.capabilities).includes(pipeline.url), false);
-    }
+    const read = await app.api("/api/v1/capabilities", { token });
+    assert.equal(read.status, 200);
+    assert.equal(read.body.capabilities.session_delete, true);
+    assert.equal(JSON.stringify(read.body).includes(SECRET), false);
+    assert.equal(JSON.stringify(read.body.capabilities).includes(pipeline.url), false);
   }
+  // Readiness reports the last known verdict.
+  const ready = await app.api("/readyz", { token: tenant.ownerToken });
+  assert.equal(ready.body.capabilities.session_delete, true);
   const cookie = await app.api("/cloud/api/v1/capabilities", {
     headers: { cookie: `agent_relay_session=${tenant.ownerToken}` },
   });
@@ -145,6 +155,8 @@ test("session_delete advertises configuration and the write gate, without probin
   assert.equal(cookie.body.capabilities.session_delete, true);
   assert.equal(cookie.headers.get("cache-control"), "no-store");
   assert.equal((await app.api("/api/v1/capabilities")).status, 401);
+  // One cached probe: a side-effect-free GET for the sentinel key, with the real bearer.
+  assert.deepEqual(pipeline.calls.map((call) => [call.method, call.path, call.authorization]), [["GET", PROBE_PATH, `Bearer ${SECRET}`]]);
 
   for (const mode of ["off", "invalid"]) {
     process.env.SELFHOST_OPERATOR_CONTROLS = mode;
@@ -153,8 +165,46 @@ test("session_delete advertises configuration and the write gate, without probin
       assert.equal(read.body.capabilities.session_delete, false, mode);
     }
   }
-  assert.equal(pipeline.calls.length, 0);
+  assert.equal(pipeline.calls.length, 1);
   assert.equal((await audits()).length, 0);
+});
+
+test("session_delete stays false while the pipeline erase route is off, unauthenticated or unhealthy", async (t) => {
+  operatorControls(t, "always");
+  const replies: Array<[string, Reply]> = [
+    ["flag off or secret unset", { status: 501, body: { error: "not_implemented", feature: "session_erase" } }],
+    ["wrong secret", { status: 401, body: { error: "invalid_token", feature: "session_erase" } }],
+    ["not the erase route", { status: 404, body: { error: "not_found", feature: "session_erase" } }],
+    ["generic 404 envelope", { status: 404, body: { error: { code: "not_found", message: "Not found" } } }],
+    ["config invalid", { status: 503, body: { error: "unavailable", feature: "session_erase" }, headers: { "retry-after": "30" } }],
+    ["invalid id", { status: 400, body: { error: "invalid_request", feature: "session_erase" } }],
+  ];
+  for (const [label, reply] of replies) {
+    const { app, tenant, pipeline, path } = await setup(t);
+    pipeline.state.reply = () => reply;
+    const read = await app.api("/api/v1/capabilities", { token: tenant.ownerToken });
+    assert.equal(read.status, 200, label);
+    assert.equal(read.body.capabilities.session_delete, false, label);
+    // The DELETE keeps its own error handling: a 501 is still a 501.
+    if (reply.status === 501) {
+      const result = await app.api(path, { method: "DELETE", token: tenant.ownerToken });
+      assert.equal(result.status, 501, label);
+      assert.equal(result.body.error, "not_implemented");
+    }
+  }
+});
+
+test("session_delete is false when the pipeline cannot be reached, and capabilities still answer", async (t) => {
+  operatorControls(t, "always");
+  const app = await startControlPlane({}, undefined, { sessionErasureApi: { url: "http://127.0.0.1:1", secret: SECRET } });
+  t.after(() => app.stop());
+  const tenant = await seedTenant(app.api);
+  const ready = await app.api("/readyz", { token: tenant.ownerToken });
+  assert.equal(ready.status, 200);
+  assert.equal(ready.body.capabilities.session_delete, false);
+  const read = await app.api("/api/v1/capabilities", { token: tenant.ownerToken });
+  assert.equal(read.status, 200);
+  assert.equal(read.body.capabilities.session_delete, false);
 });
 
 test("session hard delete: owner erases, audits once, repeat is idempotent, membership kept", async (t) => {
@@ -456,4 +506,103 @@ test("session hard delete is served under the cloud prefix with cookie CSRF prot
   const allowed = await app.api(`/cloud${path}`, { method: "DELETE", headers: { cookie, origin: ORIGIN } });
   assert.equal(allowed.status, 200);
   assert.equal(pipeline.calls.length, calls + 1);
+});
+
+/** A scripted pipeline for the probe: each call takes the next answer. */
+function scriptedFetch(answers: Array<() => Promise<Response>>) {
+  const calls: Array<{ url: string; init: RequestInit | undefined }> = [];
+  const impl = (async (input: string | URL | Request, init?: RequestInit) => {
+    calls.push({ url: String(input), init });
+    const next = answers.shift();
+    if (!next) throw new Error("unexpected probe");
+    return next();
+  }) as typeof fetch;
+  return { impl, calls };
+}
+
+const answer = (status: number, body: unknown) => async () => new Response(JSON.stringify(body), { status });
+const notFound = answer(404, { error: "erasure_not_found", feature: "session_erase" });
+const off = answer(501, { error: "not_implemented", feature: "session_erase" });
+const API = { url: "http://ingest.internal:8080", secret: SECRET };
+
+test("erase probe caches live verdicts longer than dead ones and serves the last verdict while refreshing", async () => {
+  let now = 0;
+  let release!: () => void;
+  const held = new Promise<void>((resolve) => { release = resolve; });
+  const pipeline = scriptedFetch([off, notFound, async () => { await held; return off(); }]);
+  const logs: Array<Record<string, unknown>> = [];
+  const probe = new SessionErasureProbe(API, {
+    fetch: pipeline.impl, now: () => now, liveTtlMs: 60_000, deadTtlMs: 5_000,
+    log: (_message, fields) => logs.push(fields),
+  });
+
+  assert.equal(await probe.live(), false); // first read waits for the probe: 501 is off
+  now = 4_999;
+  assert.equal(await probe.live(), false); // dead verdict still cached
+  assert.equal(pipeline.calls.length, 1);
+  now = 5_000;
+  assert.equal(await probe.live(), false); // expired: last verdict served, refresh started
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(await probe.live(), true); // refresh found the route live
+  assert.equal(pipeline.calls.length, 2);
+  now = 64_999;
+  assert.equal(await probe.live(), true); // live verdict cached for 60 s
+  assert.equal(pipeline.calls.length, 2);
+  now = 65_000;
+  // Expired while the pipeline hangs: concurrent reads share one probe and do not wait for it.
+  assert.deepEqual(await Promise.all([probe.live(), probe.live(), probe.live(false)]), [true, true, true]);
+  assert.equal(pipeline.calls.length, 3);
+  release();
+  await new Promise((resolve) => setImmediate(resolve));
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.equal(await probe.live(), false);
+
+  const call = pipeline.calls[0]!;
+  assert.equal(call.url, `${API.url}${PROBE_PATH}`);
+  assert.equal(call.init?.method, "GET");
+  assert.equal(call.init?.body, undefined);
+  assert.equal((call.init?.headers as Record<string, string>).authorization, `Bearer ${SECRET}`);
+  assert.deepEqual(logs, [{ live: false, result: 501 }, { live: true, result: 404 }, { live: false, result: 501 }]);
+  assert.equal(JSON.stringify(logs).includes(SECRET), false);
+});
+
+test("erase probe: only erasure_not_found and a receipt prove the route is live", async () => {
+  const cases: Array<[string, () => Promise<Response>, boolean]> = [
+    ["404 erasure_not_found", notFound, true],
+    ["200 receipt for the sentinel", answer(200, {
+      ...receipt("relay-control:capability-probe", { sessionId: "relay-control:capability-probe", requestId: "r1" }),
+      workspaceId: "relay-control:capability-probe",
+      source: "relay-control:capability-probe",
+    }), true],
+    ["200 receipt for another key", answer(200, { ...receipt("org-1", { requestId: "r1" }), workspaceId: "w1", source: SOURCE }), false],
+    ["200 malformed receipt", answer(200, { status: "completed" }), false],
+    ["200 HTML fallback", async () => new Response("<!doctype html><title>app</title>", { status: 200 }), false],
+    ["501 off", off, false],
+    ["401 wrong secret", answer(401, { error: "invalid_token", feature: "session_erase" }), false],
+    ["400 invalid id", answer(400, { error: "invalid_request", feature: "session_erase" }), false],
+    ["404 not the route", answer(404, { error: "not_found", feature: "session_erase" }), false],
+    ["404 not JSON", async () => new Response("<html>nope</html>", { status: 404 }), false],
+    ["405", answer(405, { error: "method_not_allowed", feature: "session_erase" }), false],
+    ["503", answer(503, { error: "unavailable", feature: "session_erase" }), false],
+    ["network error", async () => { throw new TypeError("fetch failed"); }, false],
+  ];
+  for (const [label, reply, live] of cases) {
+    const probe = new SessionErasureProbe(API, { fetch: scriptedFetch([reply]).impl });
+    assert.equal(await probe.live(), live, label);
+  }
+});
+
+test("erase probe bounds a hanging pipeline by its timeout", async () => {
+  const hanging = (async (_input: string | URL | Request, init?: RequestInit) => new Promise<Response>((_resolve, reject) => {
+    init?.signal?.addEventListener("abort", () => reject(init.signal!.reason));
+  })) as typeof fetch;
+  const logs: Array<Record<string, unknown>> = [];
+  const probe = new SessionErasureProbe(API, { fetch: hanging, timeoutMs: 50, log: (_message, fields) => logs.push(fields) });
+  // AbortSignal.timeout's timer is unref'd; a server keeps the loop alive, so the test must too.
+  const keepAlive = setTimeout(() => {}, 5_000);
+  const started = Date.now();
+  assert.equal(await probe.live(), false);
+  clearTimeout(keepAlive);
+  assert.ok(Date.now() - started < 2_000);
+  assert.deepEqual(logs, [{ live: false, result: "timeout" }]);
 });

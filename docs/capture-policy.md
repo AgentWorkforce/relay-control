@@ -12,11 +12,15 @@ Storage: `capture_policies` (migration 0019), one row per organization.
 | `oops_window_seconds` | integer 0..86400 | no window (upload immediately) |
 | `user_retroactive_delete` | boolean | user chooses |
 
-- Unset policy is `{version:1, revision:1, settings:{}}`. Nothing is defaulted in storage. The only server-side
-  default is a deployment default sharing mode, served only when `SELFHOST_DEFAULT_SHARING_MODE` is set (see
-  "Deployment default and override roles" below). Unknown keys, bad enums and out-of-range values: 400 `invalid_policy`.
+- Unset policy is `{version:1, revision:1, settings:{}}`. Nothing is defaulted in storage. The server serves two
+  defaults: the 900 s Oops window below (named in `defaulted` on the organization routes), and a deployment default
+  sharing mode, served only when `SELFHOST_DEFAULT_SHARING_MODE` is set (see "Deployment default and override
+  roles" below). Unknown keys, bad enums and out-of-range values: 400 `invalid_policy`.
 - Served projection: when stored settings have `upload_control: operator` and no `oops_window_seconds`, responses
-  carry `oops_window_seconds: 900` (15 min). Storage keeps exactly what was written.
+  carry `oops_window_seconds: 900` (15 min). Storage keeps exactly what was written. The organization routes
+  (`GET|PUT|DELETE .../capture-policy`) then also carry `defaulted: ["oops_window_seconds"]`, so the admin page
+  shows the window as not set; `defaulted` is absent when nothing was defaulted and never appears in per-caller
+  answers (access/me, introspection).
 - `revision` is monotonic per organization. The first write is revision 2. `DELETE` keeps the row with empty
   settings and revision + 1 (it does not delete the row), so a client never sees a revision go backwards.
 
@@ -87,6 +91,33 @@ response is exactly the stored policy.
 - An invalid value in either variable stops Control at start. The upload check (`SELFHOST_CAPTURE_POLICY_UPLOADS`)
   treats a served deployment default like any other setting: a locked caller must name a revision (1 when the
   organization never saved a policy).
+
+**Sharing only new sessions (`sharing_mode: new`): what each layer checks.** Desktop and the server judge "new"
+against different times, and the server check is a backstop that is off by default:
+
+- Agent Relay Desktop does not read `sharing_mode_since`. It withholds every session already on the computer when
+  `new` takes effect there: at setup, or when it switches an install to `new` (the policy arriving after sign-in, or
+  replacing the person's own mode). A session counts as existing by when it started, so one that started earlier and
+  is still active stays local. This is usually stricter than `sharing_mode_since` (an install made after the
+  organization saved `new` withholds everything older than the install), never looser for sessions Desktop knew of.
+- Desktop releases without the fix below could, when switching an install to `new`, upload existing sessions that its
+  session list had not catalogued yet when the switch happened, notably right after a first sign-in whose policy read
+  failed, or for someone with more than about a thousand local sessions. The fix ships in the first Desktop release
+  whose changelog lists "An organization's 'Automatically upload new sessions' no longer uploads your existing
+  sessions". Until every member runs it, the server check below is what stops those uploads.
+- The server check needs all of these: the organization **saved** `new` (a deployment default `new` has no
+  `sharing_mode_since`, see above); the sessions pipeline runs `RELAYHISTORY_SELFHOST_CAPTURE_POLICY_UPLOADS=enforce`
+  (the default `report` only logs `capture_policy_upload_violation` and stores the upload); and the uploader is a
+  locked caller. By default every role is locked, owners and admins included. Roles listed in
+  `SELFHOST_SHARING_MODE_OVERRIDE_ROLES` are served no `sharing_mode` (introspection projects the policy the same
+  way), so neither their Desktop nor the ingest edge holds them to `new`.
+- Control's own `SELFHOST_CAPTURE_POLICY_UPLOADS` checks only the policy revision on the direct-upload credentials
+  ask. It cannot see session start times; set it to `enforce` as well so a Desktop that has not read the current
+  policy is refused credentials.
+- Re-saving the organization's `new` does not move `sharing_mode_since` (it is kept while the mode stays `new`).
+  Saving another mode and then `new` again starts it over at that moment.
+- Sessions that already reached Cloud are not removed by any of these; an owner or admin removes them with the
+  per-session hard delete ([session-erasure.md](session-erasure.md)).
 
 **Workspace policy (v2)**: [workspace-policy.md](workspace-policy.md) serves this policy as the `capture` section of a
 larger document (spawn, join, delivery, analytics) on `access/me` as `workspace_policy` and on

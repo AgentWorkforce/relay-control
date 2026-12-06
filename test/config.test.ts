@@ -533,3 +533,14 @@ test("the Flows broker secret is optional and must be long enough", () => {
   assert.equal(loadConfig({ ...completeEnv, RELAYFILE_CONTROL_BROKER_SECRET: secret }).relayfileControlBrokerSecret, secret);
   assert.throws(() => loadConfig({ ...completeEnv, RELAYFILE_CONTROL_BROKER_SECRET: "short" }), /at least 32 bytes/);
 });
+
+test("the approvals page is off unless SELFHOST_APPROVALS_PAGE opts in", () => {
+  // relay-web has no /dashboard/approvals page yet (relay-web#182), so request_owner_approval refuses by default.
+  assert.equal(loadConfig(completeEnv).approvalsPageEnabled, false);
+  for (const value of ["true", "1", " TRUE "]) {
+    assert.equal(loadConfig({ ...completeEnv, SELFHOST_APPROVALS_PAGE: value }).approvalsPageEnabled, true, value);
+  }
+  for (const value of ["", "false", "0", "yes"]) {
+    assert.equal(loadConfig({ ...completeEnv, SELFHOST_APPROVALS_PAGE: value }).approvalsPageEnabled, false, value);
+  }
+});

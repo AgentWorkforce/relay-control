@@ -34,6 +34,49 @@ jobs:
       - name: Test
         run: npm test
 
+      - name: Test synthetic response-policy ledger
+        run: node --test --test-concurrency=1 test/response-policy-synthetic.test.mjs
+
+  postgres-suites:
+    # Every real-PostgreSQL suite (test files that read TEST_DATABASE_URL: lock
+    # order, multi-connection races, OAuth sessions, delegation, the copier and
+    # approve_relay_device). `npm test` skips them without a server, so they never ran in
+    # CI. A GitHub-hosted runner, because service containers need Docker; PostgreSQL
+    # 15 like the import verifier. scripts/test-postgres-suites.sh gives each suite its
+    # own fresh database, since some migrate into the public schema and require it empty.
+    name: PostgreSQL suites
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: postgres:15
+        env:
+          POSTGRES_PASSWORD: postgres
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    env:
+      POSTGRES_ADMIN_URL: postgres://postgres:postgres@127.0.0.1:5432/postgres
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci --ignore-scripts --no-audit --no-fund
+
+      - name: Run the PostgreSQL suites
+        run: npm run test:postgres
+
   cloud-import-harness:
     # The cloud-import verifier's real-Postgres harness (scripts/cloud-import-verify/dry-run.ts).
     # `npm test` skips those suites without it, so importer, copier and verifier drift would go

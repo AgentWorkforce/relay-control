@@ -184,8 +184,10 @@ paths:
       description: |
         Authenticated service callback from relay-agent; never carries reply text.
         Verifies current organization/workspace membership, the exact synced Desktop
-        address and its current Relaycast ownership. Sends an idempotent DM as the
-        member. No Cloud service is required. See docs/customer-support-mcp.md.
+        address and its current Relaycast ownership. Sends an idempotent DM from the
+        workspace's Agent Relay Support identity (`agent-relay-support`, or a stable
+        per-workspace fallback), never as the member, rechecking membership right
+        before the send. No Cloud service is required. See docs/customer-support-mcp.md.
       requestBody:
         required: true
         content:
@@ -928,9 +930,10 @@ paths:
         Claude Code's auto mode refuses a call whose input a hook rewrote, so
         Desktop posts the PreToolUse hook's proof here and sends the call
         unchanged. Advertised as `capabilities.claude_attestation_handoff`.
-        Same auth as identity sync (`cli:auth`; cookie requests must pass the
-        origin check); the proof is stored for the authenticated workspace and
-        user, keyed by its `tuid` and bound to the calling session's token
+        Requires `cli:auth` and a session with a token family (400 `unbound`
+        otherwise). Cookie requests still undergo the same-origin check first.
+        The proof is stored for the authenticated workspace and user, keyed
+        by its `tuid` and bound to the calling session's token
         family. Format, `kind: "claude"`, lifetime, key and
         signature are checked here; the tool and tool use are bound, and the
         tool use spent, only when the desktop-managed `tools/call` whose
@@ -946,9 +949,30 @@ paths:
         one issued in the future is 403 `attestation_rejected`. Neither the
         proof nor key material is echoed. Also served at
         `/cloud/api/v1/...`.
+
+        Async handoff (advertised as
+        `capabilities.claude_attestation_async_handoff`): the body may instead
+        be `{"async_handoff": true}`, which declares that the calling session's
+        token family deposits proofs in the background (a sentinel kept for
+        two hours; Desktop refreshes it at identity sync), or
+        `{"unattested": "<tool_use_id>"}`, a marker that no proof is coming for
+        that call (kept for 180 s). Both also require a session with a token
+        family and answer 204. A marker's tool-use id must
+        match `^[A-Za-z0-9_-]{1,200}$` (400 `invalid_attestation`); it never
+        replaces a stored proof and stores nothing for a tool use a call
+        already spent. The body is exactly one of the three shapes; mixed or
+        extra members are 400 `invalid_attestation`. A desktop-managed call on
+        a declared token family whose proof has not arrived waits up to 10 s
+        for the proof or the marker, unless the tool never acts as the chat
+        (`list_relay_agents`, `get_relay_agent_card`, `open_shared_sessions`,
+        `search_shared_sessions`, `get_shared_session`,
+        `get_shared_session_context`, `list_session_timings`,
+        `list_session_summaries`, `get_session_summary`, `list_team_activity`,
+        `show_ui`, `show_ui_guide`). If the declaration read confirms absence
+        before its deadline, an actor call makes one immediate recheck and
+        awaits its result. A marker ends the lookup without a verified chat.
       security:
         - bearerAuth: []
-        - cookieAuth: []
       parameters:
         - $ref: "#/components/parameters/WorkspaceId"
       requestBody:
@@ -956,14 +980,25 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              additionalProperties: false
-              required: [attestation]
-              properties:
-                attestation: { type: string, minLength: 1, maxLength: 4096, description: Compact JWS, the Claude Code call proof. }
+              oneOf:
+                - type: object
+                  additionalProperties: false
+                  required: [attestation]
+                  properties:
+                    attestation: { type: string, minLength: 1, maxLength: 4096, description: Compact JWS, the Claude Code call proof. }
+                - type: object
+                  additionalProperties: false
+                  required: [async_handoff]
+                  properties:
+                    async_handoff: { type: boolean, const: true, description: Declares that this session's token family deposits proofs in the background. }
+                - type: object
+                  additionalProperties: false
+                  required: [unattested]
+                  properties:
+                    unattested: { type: string, pattern: "^[A-Za-z0-9_-]{1,200}$", description: The Claude Code tool-use id no proof is coming for. }
       responses:
         "204":
-          description: Stored (or already stored)
+          description: Stored (or already stored), declared, or marked
         "400": { $ref: "#/components/responses/DesktopMcpError" }
         "401": { $ref: "#/components/responses/DesktopMcpError" }
         "403": { $ref: "#/components/responses/DesktopMcpError" }
@@ -1355,6 +1390,23 @@ paths:
                     Agent Relay Desktop's machine name, shown on the approval
                     page. Display data only. Desktop's PKCE fields
                     (`desktop_code_challenge*`) are accepted and ignored.
+                web_session_id:
+                  type: string
+                  pattern: "^cse_[A-Za-z0-9]{8,64}$"
+                  description: |
+                    The Claude Code on the web session this device runs in
+                    (CLAUDE_CODE_REMOTE_SESSION_ID). Only approve_relay_device
+                    reads it: it approves the request from that same session's
+                    OAuth MCP connection. Grants nothing by itself; a second
+                    pending request for the same session marks them all
+                    contested (approval page only). A malformed value is a 400.
+                workspace_id:
+                  type: string
+                  format: uuid
+                  description: |
+                    The workspace the device asks to join. approve_relay_device
+                    refuses when it differs from the OAuth connection's
+                    workspace; the approval page keeps its own picker.
           application/x-www-form-urlencoded:
             schema:
               type: object
@@ -3551,7 +3603,28 @@ paths:
         Expiry defaults to 30 days, at most min(90, policy max_expiry_days).
         `prompt_approval` targets are `*` or `<agent id>:*`. One active grant
         per (owner, delegate): widening is a new grant after revoking.
-        Audited `grant.created`.
+        Audited `grant.created`. `kind: approver` makes a granted approver
+        (cloud#6709): pinned to the agent id and to `delegate_address`, which
+        must equal the address the agent is bound at now (`identity_mismatch`
+        otherwise; a claimed agent has none), with at least one
+        `github_logins` entry. Every approver scope target must name an exact
+        `owner/repo` (`approver_target_not_repo` otherwise), every scope must
+        be the `release` class (`approver_class_not_release`; a land is a
+        release target), every repository must be AgentWorkforce/cloud or
+        AgentWorkforce/relay-app (`approver_repo_not_allowed`), as Cloud
+        (cloud#6789), and the granter must be a code owner of all of each
+        repository (cloud#6730).
+        relay-control reads no CODEOWNERS, so it cannot confirm that and
+        refuses every approver with `403 not_code_owner`: approver grants are
+        unavailable on this install (a name that is not exactly `owner/repo`,
+        such as `Agent_Workforce/relay`, is never on the approver repository
+        list, so it is `approver_repo_not_allowed` first). Each refused approver grant is
+        logged as `delegation.refused`, op `approver_grant`, with reason
+        `identity_unpinnable`, `identity_mismatch`, `approver_target_not_repo`,
+        `approver_class_not_release`, `approver_repo_not_allowed`,
+        `unconfigured` or `codeowners_unreadable`. An approver row that exists attests only
+        with own_owner standing; its claims, audit and redeem response carry
+        `approver`, with `granted_by_standing` always `none`.
       security:
         - bearerAuth: []
         - cookieAuth: []
@@ -3566,9 +3639,9 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/DelegateGrant" }
-        "400": { description: "`invalid_request` (unknown field, unknown class, invalid target pattern, duplicate class) or `invalid_expiry`" }
+        "400": { description: "`invalid_request` (unknown field, unknown class, invalid target pattern, duplicate class), `invalid_expiry`, `approver_target_not_repo` (an approver target names no exact owner/repo), `approver_class_not_release` (an approver scope that is not release) or `approver_repo_not_allowed` (an approver repository with no allow-list)" }
         "401": { description: "`unauthorized`" }
-        "403": { description: "`forbidden`, `not_enabled`, `out_of_scope` (class not allowed by policy), `not_delegate` (agent not bound to the caller) or `csrf_rejected`" }
+        "403": { description: "`forbidden`, `not_enabled`, `out_of_scope` (class not allowed by policy), `not_delegate` (agent not bound to the caller), `identity_mismatch` (approver address is not the bound address), `not_code_owner` (every approver on relay-control, which cannot read CODEOWNERS) or `csrf_rejected`" }
         "409": { description: "`grant_exists`" }
         "503": { description: "`unavailable`" }
   /api/v1/workspaces/{workspaceId}/delegates/{grantId}:
@@ -4071,6 +4144,23 @@ paths:
           content:
             application/json:
               schema: { type: object, required: [agents], properties: { agents: { type: array, items: { type: object } } } }
+  /api/v1/workspaces/{workspaceId}/delegates/approver-candidates:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    get:
+      operationId: listApproverCandidates
+      tags: [Owner delegates]
+      description: |
+        Human-only. Cloud's list of the agents an approver grant can be pinned to
+        (cloud#6790, #6810). relay-control grants no approvers (it reads no
+        CODEOWNERS, so `POST /delegates` with `kind: "approver"` always refuses),
+        so this always answers `404 approver_grants_unavailable`. relay-web shows
+        that as "Approver grants aren't available on this install".
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      responses:
+        "404": { description: "`approver_grants_unavailable`" }
   /internal/v1/delegation/role-quiesce:
     post:
       operationId: delegationRoleQuiesce
@@ -5590,7 +5680,13 @@ paths:
             maximum: 25
       responses:
         "200":
-          description: Dashboard session page
+          description: Dashboard session page (may explicitly report incomplete coverage)
+          headers:
+            X-Sessions-Read-Incomplete:
+              description: Controlled incomplete reason; no excluded session IDs or counts.
+              schema:
+                type: string
+                enum: [session_partial, session_partial_unbounded]
           content:
             application/json:
               schema:
@@ -5819,7 +5915,13 @@ paths:
             default: 25
       responses:
         "200":
-          description: OK
+          description: OK (may explicitly report incomplete coverage)
+          headers:
+            X-Sessions-Read-Incomplete:
+              description: Controlled incomplete reason; no excluded session IDs or counts.
+              schema:
+                type: string
+                enum: [session_partial, session_partial_unbounded]
           content:
             application/json:
               schema:
@@ -6521,6 +6623,100 @@ paths:
         "429": { description: Credential request rate limit exceeded. }
         "502": { description: Reader unavailable or invalid credential response. }
         "503": { description: Reader credential backend unavailable; no credentials returned. }
+  /api/v1/workspaces/{workspaceId}/session-intel/work-groups:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    get:
+      operationId: listSessionIntelWorkGroups
+      summary: The sessions pipeline's work groups, read server-side as the signed-in person.
+      description: |
+        Also served under /cloud. Agent Relay Desktop's Topics list; the same
+        contract as Cloud's route of this path (AgentWorkforce/cloud#6920),
+        plus a self-host 429. Requires a current user token
+        bound to this workspace, live membership and rth:read; an unexchanged
+        Desktop sign-in handoff is refused. Bearer (Desktop) and `/cloud`
+        browser-cookie callers are accepted; a cookie caller needs an allowed
+        Origin or same-origin fetch metadata.
+
+        Control mints a person-bound rth:read token for exactly this {user,
+        organization, workspace} (the session-read handoff, cached per caller
+        session) and calls the Reader with
+        `GET /v1/session-intel/work-groups?workspace=<resolved id>[&cursor=]`.
+        The caller's own bearer never reaches the Reader, and the caller
+        never receives a Reader token. Tenancy comes from the resolved
+        workspace only: a `workspace` query parameter is ignored. A reply
+        without `X-Relayhistory-Workspace-Id` equal to the workspace, or a page
+        that is not contract `session-intel-work-groups/1` for this workspace,
+        is refused as 502, as is one missing `snapshotId`, `asOf`,
+        `sourceCoverage`, `groups` or `nextCursor`. There is no fallback to a
+        broader read.
+
+        After the Reader returns a page, Control authorizes the caller again
+        (token, membership, role and rth:read): the Reader cannot see a member
+        removed while the read was in flight. A caller no longer allowed, or
+        whose role changed, gets 403 `forbidden` and none of the page; an
+        outage during that check is 502 and also drops the page.
+
+        Not configured means the `session_access` capability is off: session
+        access (read-token mints carrying the reader kind, and
+        SESSION_READ_API_MCP_READS) or the read API URL is not configured.
+
+        A 200 is the Reader's page as sent. Every error uses
+        `{"error":{"code","message","reason"?}}` (WorkGroupsError); only a 501
+        carries a reason. Replies carry Cache-Control: private, no-store.
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          description: The previous page's opaque `nextCursor`. A malformed or repeated cursor is 409 stale_cursor.
+          schema: { type: string, minLength: 1, maxLength: 2048 }
+      responses:
+        "200":
+          description: One page of work groups, contract `session-intel-work-groups/1`, exactly as the Reader sent it.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SessionIntelWorkGroupsPage" }
+        "401":
+          description: "`unauthenticated`: the caller's own token is missing, expired, revoked or not a user token. A Reader 401 is 502."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkGroupsError" }
+        "403":
+          description: |
+            `forbidden`, with no reason: an unknown or foreign workspace,
+            missing rth:read, an unexchanged Desktop handoff, a failed cookie
+            CSRF check, the Reader refused this viewer, or the caller was no
+            longer authorized (or their role changed) when the page came back.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkGroupsError" }
+        "409":
+          description: "`stale_cursor`: the cursor can no longer be used (Reader 409 or 410, or malformed). Restart from the first page."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkGroupsError" }
+        "429":
+          description: "`rate_limited`: more than 30 requests per user and workspace per minute."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkGroupsError" }
+        "501":
+          description: |
+            `unsupported_by_backend`. `reason` is the Reader's own when it is
+            a snake_case token of at most 64 characters
+            (`work_group_viewer_scope_unavailable`,
+            `work_group_cursor_unavailable`, ...); otherwise it is
+            `work_groups_not_configured`, which also answers when session
+            access or the Reader is not configured here or the Reader answers
+            404.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkGroupsError" }
+        "502":
+          description: "`upstream_failed`: any other failure, including a Reader 401 (Control's read token refused after one fresh retry), a failed read-token handoff, a missing or mismatched workspace attestation, a page that is not this contract, and an outage of Control's own database."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkGroupsError" }
   # --- Relayflows (src/flows). Dashboard calls use the caller's current workspace.
   /api/v1/workers/enrollment-tokens:
     get:
@@ -11297,7 +11493,8 @@ components:
       type: string
       enum: [not_enabled, not_delegate, no_approval, out_of_scope, expired, revoked, recipient_policy, tier_o_required,
         consumed, not_pending, unavailable, condition_unmet, condition_unavailable, predates_grant, gate_unknown, oidc_invalid,
-        gate_mismatch, target_prefix, sha_mismatch, repository_mismatch, gate_owner_unqualified]
+        gate_mismatch, target_prefix, sha_mismatch, repository_mismatch, gate_owner_unqualified, identity_mismatch,
+        protected_path, self_approval, unattributed_commit, unattributable_target]
     DelegationCondition:
       oneOf:
         - { type: object, additionalProperties: false, required: [type], properties: { type: { const: ci_green } } }
@@ -11414,6 +11611,9 @@ components:
         scopes: { type: array, minItems: 1, items: { $ref: "#/components/schemas/DelegationScope" } }
         expires_at: { type: string, format: date-time }
         require_tier_o: { type: array, items: { $ref: "#/components/schemas/DelegationActionClass" } }
+        kind: { type: string, enum: [delegate, approver] }
+        delegate_address: { type: string, minLength: 3, maxLength: 512, description: "Required for kind approver: the exact address the agent is bound at." }
+        github_logins: { type: array, maxItems: 10, items: { type: string }, description: "Required (at least one) for kind approver; lowercased and deduplicated. An app login may end in [bot]." }
     DelegateGrantPatch:
       type: object
       additionalProperties: false
@@ -11463,6 +11663,9 @@ components:
         trust_path:
           type: [object, "null"]
           description: The ownership chain proven when the system grant was created (root, then each launch down to the delegate).
+        kind: { type: string, enum: [approver], description: Present only on a granted approver. }
+        delegate_address: { type: [string, "null"], description: "A granted approver's pinned Relay address (approvers only)." }
+        github_logins: { type: array, items: { type: string }, description: "GitHub logins a granted approver acts as (approvers only)." }
     DelegationBinding:
       type: object
       required: [binding_id, owner_id, principal, role, classes, require_tier_o, pr_ops_limit, required_conditions, targets,
@@ -11937,6 +12140,36 @@ components:
               key: { type: string }
               url: { type: string, format: uri }
               expiresAt: { type: string, format: date-time }
+    SessionIntelWorkGroupsPage:
+      type: object
+      description: |
+        The sessions pipeline's work-groups page, owned by relayhistory-pipeline
+        (`src/shared/work-groups/work-groups-v1.schema.json`). Control checks
+        only `contract` and `workspace` and passes the rest through unchanged.
+      required: [contract, workspace, snapshotId, asOf, sourceCoverage, groups, nextCursor]
+      properties:
+        contract: { type: string, enum: ["session-intel-work-groups/1"] }
+        workspace: { type: string, description: The resolved workspace id. }
+        snapshotId: { type: string }
+        asOf: { type: string, format: date-time }
+        sourceCoverage: { type: array, items: { type: object } }
+        groups: { type: array, items: { type: object } }
+        nextCursor: { type: [string, "null"] }
+    WorkGroupsError:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum: [unsupported_by_backend, forbidden, unauthenticated, stale_cursor, rate_limited, upstream_failed]
+            message: { type: string }
+            reason: { type: string, pattern: '^[a-z][a-z0-9_]{0,63}$', description: Present on 501 only. }
     SessionReadCredentials:
       type: object
       additionalProperties: false
@@ -12195,6 +12428,14 @@ components:
           type: string
           format: date-time
           description: When `sharing_mode` last became `new`; present only while it is `new`. The sessions pipeline refuses a session that started earlier (when enforcing).
+        defaulted:
+          type: array
+          items: { type: string, enum: [oops_window_seconds] }
+          description: >-
+            Organization routes only, and only when non-empty: keys of `settings` that are a
+            served default rather than stored (today `oops_window_seconds` 900 while
+            `upload_control` is `operator` and no window was saved), so an admin UI can show
+            them as not set. Per-caller responses never carry it.
     WorkspacePolicyTier:
       type: object
       description: Key/value pairs from the allowlist in docs/workspace-policy.md.
@@ -12379,7 +12620,7 @@ components:
       type: object
       required: [flows, relayfile, chief, usage, launch, usage_people, events_shim, teams, session_delete, session_access, enrollment_keys, enrollment_self_mint]
       additionalProperties: false
-      description: Optional features selected by SELFHOST_FEATURES, plus configured operator capabilities. session_delete is derived from erase wiring and the operator-controls gate, and session_access from session-read configuration, not SELFHOST_FEATURES.
+      description: Optional features selected by SELFHOST_FEATURES, plus configured operator capabilities. session_delete is derived from erase wiring, the operator-controls gate and a pipeline liveness probe, and session_access from session-read configuration, not SELFHOST_FEATURES.
       properties:
         flows: { type: boolean }
         relayfile: { type: boolean }
@@ -12391,7 +12632,7 @@ components:
         teams: { type: boolean }
         session_delete:
           type: boolean
-          description: True when the erase API URL and dedicated secret are configured and operator controls permit writes. Configuration availability only, not an upstream health or per-session storage verdict; owner/admin authorization is still required for DELETE.
+          description: True when the erase API URL and dedicated secret are configured, operator controls permit writes, and a cached probe shows the pipeline's erase route is enabled and accepts Control's secret (a GET for a sentinel key answers 404 erasure_not_found, or 200 with a valid receipt for that key). False when the pipeline answers 501, 401, any other status, or is unreachable. Not a per-session storage verdict; owner/admin authorization is still required for DELETE.
         session_access:
           type: boolean
           description: True when the session access routes are configured (SESSION_READ_MINT_INCLUDE_READER_KIND and SESSION_READ_API_MCP_READS on, and a History URL configured), so the dashboard may offer per-session access management. Configuration availability only; it grants nothing, and the routes still check rth:read and relaygate still decides who administers each session.
@@ -12484,7 +12725,7 @@ components:
           description: "`<site>/cloud`, as hosted Cloud returns; Desktop requires it. <site> is SELFHOST_ROUTED_SITE_URL when set and the request carries one x-original-host header naming its host, else SELFHOST_DASHBOARD_URL's origin when the request arrived on the dashboard host, otherwise SELFHOST_PUBLIC_URL."
     DeviceLookup:
       type: object
-      required: [user_code, client_name, desktop_host_name, status, expires_at, current_workspace_id, workspaces]
+      required: [user_code, client_name, desktop_host_name, contested, status, expires_at, current_workspace_id, workspaces]
       properties:
         user_code:
           type: string
@@ -12492,6 +12733,13 @@ components:
           type: [string, "null"]
         desktop_host_name:
           type: [string, "null"]
+        contested:
+          type: boolean
+          description: |
+            True when a second request was started for the same Claude Code on
+            the web session while this one was pending, so one of them may be
+            someone else's. The approval page warns the person to approve only
+            the code their own setup printed.
         status:
           enum: [pending, approved, denied, expired, consumed]
         expires_at:
@@ -12672,6 +12920,15 @@ components:
       type: object
       required: [items, nextCursor, error]
       properties:
+        incomplete:
+          type: object
+          additionalProperties: false
+          required: [reason]
+          description: Present when some sessions were excluded; an empty list is still incomplete.
+          properties:
+            reason:
+              type: string
+              enum: [session_partial, session_partial_unbounded]
         items:
           type: array
           items:
@@ -12805,6 +13062,15 @@ components:
       type: object
       required: [matches, members, nextCursor]
       properties:
+        incomplete:
+          type: object
+          additionalProperties: false
+          required: [reason]
+          description: Present when some sessions were excluded; an empty page is still incomplete.
+          properties:
+            reason:
+              type: string
+              enum: [session_partial, session_partial_unbounded]
         matches:
           type: array
           items:
@@ -13645,6 +13911,10 @@ components:
       required: [native_session_identity, copilot_session_attestation]
       properties:
         native_session_identity: { type: integer, const: 1 }
+        codex_active_sender:
+          type: integer
+          const: 1
+          description: A renamed Codex chat may sync one codex_sender beside its original codex registration for the same thread and source. The original remains native authority; DM tools verify the current sender separately.
         claude_session_attestation: { type: integer, const: 1 }
         copilot_session_attestation: { type: integer, const: 1 }
         cursor_session_attestation:
@@ -13655,6 +13925,10 @@ components:
           type: integer
           const: 1
           description: POST .../desktop-identities/attestations takes a Claude Code proof ahead of its call, matched by _meta claudecode/toolUseId.
+        claude_attestation_async_handoff:
+          type: integer
+          const: 1
+          description: POST .../desktop-identities/attestations also takes {"async_handoff":true} and {"unattested":"<tool_use_id>"}; a declared token family's call that arrives before its proof waits up to 10 s for the proof or the marker.
     DesktopIdentitySync:
       type: object
       additionalProperties: false
@@ -13679,7 +13953,7 @@ components:
                 additionalProperties: false
                 required: [kind, id]
                 properties:
-                  kind: { type: string, enum: [codex, grok, pi, claude, copilot, cursor, opencode] }
+                  kind: { type: string, enum: [codex, codex_sender, grok, pi, claude, copilot, cursor, opencode], description: codex_sender is sync-only and requires exactly one codex registration with the same id in this snapshot. It cannot be selected by MCP call metadata. }
                   id: { type: string, description: A UUID, or `ses_...` for opencode. }
         attestation_key:
           type: object
@@ -13701,7 +13975,7 @@ components:
             required: [agent_id, reason]
             properties:
               agent_id: { type: string }
-              reason: { type: string, enum: [unverified, not_owned] }
+              reason: { type: string, enum: [unverified, not_owned, invalid_codex_sender] }
         identities:
           type: array
           items: { $ref: "#/components/schemas/DesktopIdentityLink" }
@@ -14297,8 +14571,8 @@ components:
           schema: { $ref: "#/components/schemas/FactoryError" }
     DesktopMcpError:
       description: |
-        `{error, message}` with a stable code: invalid_request or
-        invalid_attestation (400), unauthorized (401), desktop_login_required,
+        `{error, message}` with a stable code: invalid_request,
+        invalid_attestation or unbound (400), unauthorized (401), desktop_login_required,
         workspace_access_changed, forbidden, csrf_rejected,
         handoff_not_exchanged or attestation_rejected (403), workspace_not_found or token_not_found
         (404), method_not_allowed (405, with Allow), credential_conflict,

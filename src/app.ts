@@ -1,3 +1,4 @@
+import { authenticatedCaller, decideOpRequest, enrollmentPath, verifierPath, unavailable as opUnavailable, type OpAuthority } from "./op-intake.js";
 import { page } from "./identity/pages.js";
 import { revokeOrganizationMcpOAuthGrants } from "./mcp/oauth/revocations.js";
 import { createMcpOAuthHttpModule } from "./mcp/oauth/routes.js";
@@ -27,6 +28,7 @@ import type { SqlExecutor } from "./database.js";
 import { adminErrorResponse, type AdminModule } from "./admin/routes.js";
 import { ApiTokenStore, ENROLLMENT_KEY_PREFIX, type AgentIdentityRosterCheck } from "./admin/api-tokens.js";
 import { recordAudit } from "./admin/audit.js";
+import { CLAUDE_WEB_SESSION_ID, UUID_PATTERN } from "./auth/web-session-approval.js";
 import { ReadCursorExpiredError, UpstreamError } from "./relayhistory.js";
 import { handleChiefRelay } from "./chief-relay.js";
 import { handleRelayNode, RELAY_NODE_RATE_LIMIT } from "./relay-node/broker.js";
@@ -52,6 +54,7 @@ import {
   PeopleInputError, PersonNotFoundError, peopleAudit, peopleReport, personSessions, recordPeopleView, UsagePeopleStore,
 } from "./usage/people.js";
 import { mcpReaderMarker, readerKindOf, readSessionRequest, readRefreshRequest, requestReadSession, SessionReadError } from "./session-read.js";
+import { readWorkGroups, workGroupsCursor, workGroupsError, type WorkGroupsOutcome } from "./session-intel-work-groups.js";
 import { bearer } from "./auth/bearer.js";
 import { z } from "zod";
 import {
@@ -147,6 +150,7 @@ import {
   parseCaptureSettings,
   parseIfMatch,
   readCapturePolicy,
+  readOrganizationCapturePolicy,
   CAPTURE_POLICY_REVISION_HEADER,
   sharingDeployment,
   uploadPolicyVerdict,
@@ -170,6 +174,7 @@ import {
   readSessionErasure,
   requireErasureApi,
   SessionErasureError,
+  SessionErasureProbe,
 } from "./session-erasure.js";
 import {
   FeatureRefusedError,
@@ -422,6 +427,7 @@ export type AppHandler = ((request: IncomingMessage, response: ServerResponse) =
 };
 
 export function createApp(input: {
+  opAuthority?: OpAuthority;
   config: SelfhostConfig;
   store: ControlPlaneStore;
   flows?: FlowsStore | (() => FlowsStore);
@@ -521,11 +527,19 @@ export function createApp(input: {
     }
     return imported ?? canonicalRelayhistoryOrigin(fallback) ?? fallback;
   };
+  // Is the pipeline's erase route live for Control's secret? Probed only while
+  // erase is configured and the operator gate permits writes (docs/session-erasure.md).
+  const erasureProbe = config.sessionErasureApi
+    ? new SessionErasureProbe(config.sessionErasureApi, {
+        log: (message, fields) => console.warn(`[selfhost-api] ${message}`, fields),
+      })
+    : null;
   // Installation wiring, not an opt-in SELFHOST_FEATURES name or a grant to
   // the caller. DELETE still checks organization role and the operator gate.
-  const capabilities = () => ({
+  // `wait` false (readiness) never waits on the erase probe.
+  const capabilities = async (wait = true) => ({
     ...features,
-    session_delete: Boolean(config.sessionErasureApi) && operatorControlsEntitled(),
+    session_delete: erasureProbe !== null && operatorControlsEntitled() && await erasureProbe.live(wait),
     // Session reads follow per-session access (docs/sessions-read-api.md#session-access).
     session_access: sessionAccessConfigured(config) && Boolean(config.relayhistoryUrl),
     // Desktop enrollment keys (docs/identity.md): always served.
@@ -759,6 +773,7 @@ export function createApp(input: {
     ...(input.cursorJwks ? {jwks:input.cursorJwks} : {}),
   }) : undefined;
   const mcpOAuth = createMcpOAuthHttpModule({
+    launchEnabled: features.launch,
     grokRoutines,
     ...(cursorCloud ? {cursorCloudLinks:cursorCloud.links} : {}),
     config,mountedResources:["/mcp","/api/v1/mcp/shared-sessions"],
@@ -1475,6 +1490,29 @@ export function createApp(input: {
     const publicPath = url.pathname.replace(/\/+$/, "") || "/";
     const path = normalizeRoutePath(publicPath);
 
+    if (request.url === enrollmentPath || request.url === verifierPath) {
+      const route = request.url;
+      if (method !== "POST") return json(response, 405, { error: "method_not_allowed" }, true);
+      const authority = input.opAuthority;
+      if (!authority) return json(response, 503, opUnavailable.body, true);
+      const origin = new URL(config.publicBaseUrl);
+      if (request.headers.host !== origin.host ||
+          !authenticatedCaller(authority, route, origin.origin, request.headers.authorization)) {
+        return json(response, 403, { error: "op_authority_denied" }, true);
+      }
+      if (request.headers["content-type"]?.split(";")[0]?.trim() !== "application/json") {
+        return json(response, 415, { error: "unsupported_media_type" }, true);
+      }
+      const raw = await bodyText(request, 4096);
+      let body: unknown;
+      try { body = JSON.parse(raw); } catch { return json(response, 400, { error: "invalid_request" }, true); }
+      try {
+        const result = await decideOpRequest(route, body, authority);
+        return json(response, result.status, result.body, true);
+      } catch {
+        return json(response, 503, opUnavailable.body, true);
+      }
+    }
     if (method === "GET" && path === "/healthz") {
       json(response, 200, { status: "ok" });
       return;
@@ -1506,9 +1544,11 @@ export function createApp(input: {
         audiences: acceptedAudiences(config),
         outageHoldMs: config.introspectOutageHoldMs ?? 0,
       };
+      // Readiness never waits on the session pipeline: it reports the last known erase verdict.
+      const current = await capabilities(false);
       json(response, readiness.ready ? 200 : 503, readiness.ready
-        ? { status: "ready", introspection, capabilities: capabilities() }
-        : { status: "not_ready", reason: readiness.reason, message: readiness.message, introspection, capabilities: capabilities() });
+        ? { status: "ready", introspection, capabilities: current }
+        : { status: "not_ready", reason: readiness.reason, message: readiness.message, introspection, capabilities: current });
       return;
     }
     if (method === "GET" && path === "/openapi.yaml") {
@@ -2093,9 +2133,28 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       if (clientName && isDeviceReservedClientName(clientName.trim())) {
         throw new HttpError(400, "invalid_request", "client_name is reserved");
       }
+      // A device in a Claude Code on the web container names its session
+      // (CLAUDE_CODE_REMOTE_SESSION_ID), and optionally the workspace it
+      // wants, so approve_relay_device from that same session can approve it.
+      // Neither grants anything by itself. A malformed value is refused rather
+      // than dropped, so the client knows its binding did not take.
+      const rawWebSession = body.web_session_id;
+      const webSessionId = typeof rawWebSession === "string" ? rawWebSession.trim() : null;
+      if (rawWebSession !== undefined && rawWebSession !== null && (!webSessionId || !CLAUDE_WEB_SESSION_ID.test(webSessionId))) {
+        throw new HttpError(400, "invalid_request", "web_session_id must be a Claude Code on the web session id (cse_...)");
+      }
+      const rawWorkspace = body.workspace_id;
+      const requestedWorkspaceId = typeof rawWorkspace === "string" ? rawWorkspace.trim() : null;
+      if (rawWorkspace !== undefined && rawWorkspace !== null && (!requestedWorkspaceId || !UUID_PATTERN.test(requestedWorkspaceId))) {
+        throw new HttpError(400, "invalid_request", "workspace_id must be a workspace id");
+      }
       const started = await store.startDeviceAuthorization(
         clientName,
         sanitizeDesktopHostName(body.desktop_host_name),
+        {
+          ...(webSessionId ? { webSessionId, clientIp: clientIp(request) } : {}),
+          ...(requestedWorkspaceId ? { requestedWorkspaceId } : {}),
+        },
       );
       // Under /cloud/api so it reaches this service on a shared dashboard
       // origin too (the ingress sends only /cloud/api and /login here). A GET
@@ -2166,6 +2225,9 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
           user_code: found.userCode,
           client_name: found.clientName,
           desktop_host_name: found.desktopHostName,
+          // One of several requests started for the same Claude Code on the web
+          // session at once: the dashboard warns before the person approves.
+          contested: found.contested,
           status: found.status,
           expires_at: found.expiresAt,
           current_workspace_id: auth.kind === "user" ? auth.principal.workspaceId : null,
@@ -2447,7 +2509,7 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
     if (method === "GET" && path === "/api/v1/capabilities") {
       const auth = await authenticate(request);
       if (auth.kind !== "user") throw new HttpError(401, "unauthorized", "User token required");
-      json(response, 200, { capabilities: capabilities() }, true);
+      json(response, 200, { capabilities: await capabilities() }, true);
       return;
     }
 
@@ -3126,7 +3188,7 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       const organizationId = capturePolicy[0]!;
       const auth = await organizationAccess(request, organizationId, true);
       if (method === "GET") {
-        json(response, 200, await readCapturePolicy(store.database, organizationId), true);
+        json(response, 200, await readOrganizationCapturePolicy(store.database, organizationId), true);
         return;
       }
       if (!operatorControlsEntitled()) {
@@ -3421,6 +3483,76 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       // a new session through the cookie path, which rechecks live membership.
       const { refreshToken: _refresh, refreshTokenExpiresAt: _expiry, ...accessOnly } = session;
       json(response, 200, browser ? accessOnly : session, true);
+      return;
+    }
+
+    // Agent Relay Desktop's Topics: the sessions pipeline's work groups, read
+    // server-side as the signed-in person (src/session-intel-work-groups.ts).
+    // Errors use the contract's nested body, not this file's flat one.
+    const workGroups = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/session-intel\/work-groups$/);
+    if (workGroups && method === "GET") {
+      const outcome = await (async (): Promise<WorkGroupsOutcome> => {
+        try {
+          const browser = !bearer(request);
+          const access = await workspaceAccess(request, workGroups[0]!);
+          const { principal, workspace } = access;
+          // Bodiless: an allowed Origin, or same-origin fetch metadata.
+          // Cloud's contract gives a 403 no reason, whatever the refusal.
+          if (browser && !cookieDeleteAllowed(request, browserOrigins)) return workGroupsError(403, "forbidden");
+          if (principal.pendingHandoff) return workGroupsError(403, "forbidden");
+          if (!principal.scopes.includes("rth:read")) return workGroupsError(403, "forbidden");
+          const cursor = workGroupsCursor(url.searchParams);
+          if (cursor === null) return workGroupsError(409, "stale_cursor");
+          rateLimit(response, `work-groups:${principal.userId}:${workspace.id}`,
+            { limit: 30, windowMs: 60_000 }, "rate_limited", "Too many work groups requests");
+          // access.token is only the read-token cache key (its SHA-256); the
+          // Reader gets the person-bound read token, never this bearer.
+          const read = await readWorkGroups(config, {
+            userId: principal.userId, organizationId: workspace.organizationId, workspaceId: workspace.id,
+            role: workspace.role, callerToken: access.token, readerKind: readerKindOf(request),
+          }, cursor);
+          if (read.status !== 200) return read;
+          // The Reader cannot see a member removed (or a sign-in revoked)
+          // while the read was in flight, so authorize again at the response
+          // boundary, as Cloud does. One statement answers it from a single
+          // snapshot: the caller's token session, not revoked or expired,
+          // bound to this workspace, joined to the live membership and its
+          // role (authenticateAccessToken). A caller no longer allowed gets
+          // the usual 403 and none of the page. A changed role also drops the
+          // page: the read was made with the old one. An outage here throws
+          // to the 502 below, which also drops the page.
+          const again = await store.authenticateAccessToken(access.token);
+          if (
+            !again || again.sessionId !== principal.sessionId || again.userId !== principal.userId ||
+            again.organizationId !== workspace.organizationId || again.workspaceId !== workspace.id ||
+            again.role !== workspace.role || again.pendingHandoff || !again.scopes.includes("rth:read")
+          ) {
+            return workGroupsError(403, "forbidden");
+          }
+          return read;
+        } catch (error) {
+          if (error instanceof HttpError) {
+            if (error.status === 401) return workGroupsError(401, "unauthenticated");
+            if (error.status === 429) return workGroupsError(429, "rate_limited");
+            // workspace_not_found is the same refusal: no existence oracle.
+            return workGroupsError(403, "forbidden");
+          }
+          // An outage (the database, say) is never reported as a refusal, and
+          // still answers in the contract's body.
+          telemetry?.observeError(error, { path, status: 502 });
+          console.error("[selfhost-api] work groups read failed", {
+            error: error instanceof Error ? error.message : String(error),
+          });
+          return workGroupsError(502, "upstream_failed");
+        }
+      })();
+      // Nothing is written before this point: the Reader's page is buffered
+      // whole (never streamed) and leaves only after the re-check's verdict.
+      response.writeHead(outcome.status, {
+        "content-type": "application/json; charset=utf-8",
+        "cache-control": "private, no-store",
+      });
+      response.end(JSON.stringify(outcome.status === 200 ? outcome.body : { error: outcome.error }));
       return;
     }
 

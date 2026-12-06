@@ -23,10 +23,12 @@ else is core and always on.
 - `/readyz` includes the same `capabilities` object.
 
 `session_delete` is derived from configuration, not selected by `SELFHOST_FEATURES`:
-it is true only when `SESSION_ERASE_API_URL` and its dedicated secret are configured
-and `SELFHOST_OPERATOR_CONTROLS` permits writes. It tells the dashboard whether to
-offer hard delete; it does not grant authorization, probe upstream health, or
-promise that a particular session's storage can be erased. The owner/admin,
+it is true only when `SESSION_ERASE_API_URL` and its dedicated secret are configured,
+`SELFHOST_OPERATOR_CONTROLS` permits writes, and a cached, side-effect-free probe
+shows the pipeline's erase route is live for Control's secret
+([session-erasure.md](session-erasure.md#enable-it)). It tells the dashboard whether to
+offer hard delete; it does not grant authorization or promise that a particular
+session's storage can be erased. The owner/admin,
 CSRF, operator-gate and pipeline checks still apply. Older servers omit this key;
 clients must treat absence as false. See [session-erasure.md](session-erasure.md).
 
