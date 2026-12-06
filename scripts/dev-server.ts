@@ -93,7 +93,17 @@ const chief: ChiefBackend | undefined = process.env.DEV_CHIEF_MODULE
       dataDir: process.env.DEV_CHIEF_DATA_DIR,
     })
   : undefined;
-const server = createServer(createApp({ config, store, flows, admin, chief }));
+const app = createApp({ config, store, flows, admin, chief });
+const server = createServer((request, response) => {
+  const path = request.url?.split("?")[0];
+  if (explicit && request.method === "POST" &&
+      ["/api/v1/fleet/nodes/claim", "/cloud/api/v1/fleet/nodes/claim"].includes(path ?? "")) {
+    response.once("finish", () => console.log(JSON.stringify({
+      event: "node_claim_response", status: response.statusCode, at: new Date().toISOString(),
+    })));
+  }
+  return app(request, response);
+});
 server.requestTimeout = 0;
 
 if (explicit) {

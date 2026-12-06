@@ -464,7 +464,9 @@ This mode creates no fixture organization, owner or workspace. Use the normal
 HTTP bootstrap endpoints below with the private bootstrap bearer and the real
 Engine-issued workspace credential, then the normal device start/approve/token
 flow. Claims still verify the actual node token against that Engine and check
-workspace membership. The harness binds only to loopback and refuses
+workspace membership. Claim response logs contain only status and UTC time,
+without headers, bodies, credentials or tenant/node identifiers. The harness
+binds only to loopback and refuses
 `NODE_ENV=production`. Hosted configuration validation and claim handlers are
 unchanged. History remains unconfigured in this harness; this composition does
 not qualify session-history ingestion or reads. Without the explicit file, the

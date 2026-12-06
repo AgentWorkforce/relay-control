@@ -1,4 +1,4 @@
-import { lstatSync, readFileSync } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
 
 /** Explicit local composition for the development server, never production config. */
 export interface DevControlConfig {
@@ -8,15 +8,22 @@ export interface DevControlConfig {
 }
 
 export function readDevControlConfig(file: string): DevControlConfig {
-  const metadata = lstatSync(file);
-  if (!metadata.isFile() || metadata.isSymbolicLink() ||
-      (process.getuid && metadata.uid !== process.getuid()) ||
-      (process.platform !== "win32" && (metadata.mode & 0o077) !== 0)) {
+  if (!lstatSync(file).isFile()) {
     throw new Error("DEV_CONTROL_CONFIG_FILE must be an owned private regular file");
   }
   let value: unknown;
-  try { value = JSON.parse(readFileSync(file, "utf8")); }
-  catch { throw new Error("DEV_CONTROL_CONFIG_FILE must contain valid JSON"); }
+  // Check and read the opened object, not a path another process can replace.
+  const descriptor = openSync(file, constants.O_RDONLY | (constants.O_NOFOLLOW ?? 0));
+  try {
+    const metadata = fstatSync(descriptor);
+    if (!metadata.isFile() ||
+        (typeof process.getuid === "function" && metadata.uid !== process.getuid()) ||
+        (process.platform !== "win32" && (metadata.mode & 0o077) !== 0)) {
+      throw new Error("DEV_CONTROL_CONFIG_FILE must be an owned private regular file");
+    }
+    try { value = JSON.parse(readFileSync(descriptor, "utf8")); }
+    catch { throw new Error("DEV_CONTROL_CONFIG_FILE must contain valid JSON"); }
+  } finally { closeSync(descriptor); }
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("DEV_CONTROL_CONFIG_FILE must contain a configuration object");
   }
