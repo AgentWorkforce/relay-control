@@ -1,3 +1,4 @@
+import { inboxKeySchema, questionIdSchema, questionInputSchema, severitySchema } from "../human-inbox/questions.js";
 import { randomUUID } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -217,6 +218,8 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
       actions: z.array(z.record(z.string(), z.unknown())).min(1).max(20).describe("The exact actions to approve, each {class, target, conditions?}."),
       note: z.string().optional().describe("Why you need it, shown to your owner (at most 500 characters). Never put your owner's words here."),
       single_use: z.boolean().optional().describe("Make every action usable once. High-risk actions are single use anyway."),
+      severity: severitySchema.optional().describe("Inbox priority. Use blocking if dependent work is stopped, urgent for a time-sensitive decision, or normal."),
+      idempotency_key: inboxKeySchema.optional().describe("Reuse for retries of this exact request."),
       expires_in_minutes: z.number().int().optional().describe("How long your owner has to decide: 1 to 1440 minutes, default 60. An approval, once given, has its own 1-hour window."),
       as: as.describe("Request as your own hosted participant by name (e.g. a Cursor cloud agent run); omitted, your session's own identity."),
     },
@@ -229,4 +232,16 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
       as: as.describe("Read as the hosted participant that made the request; omitted, your session's own identity.") },
     annotations,
   }, input => run(service => service.ownerApprovalRequest(input.request_id, input.as)));
+
+  server.registerTool("ask_owner_question", {
+    description: "Put a question in your owner's private Agent Relay inbox when their input is needed. Blocking means dependent work is stopped. Urgent means an answer is time-sensitive. Normal is for other requests. Returns the stored request ID and status.",
+    inputSchema: { ...questionInputSchema.shape, as },
+    annotations: { ...annotations, readOnlyHint: false },
+  }, input => run(service => service.askOwnerQuestion(input)));
+
+  server.registerTool("get_owner_question", {
+    description: "Check the status of a private inbox question you sent to your owner. Returns their answer when available.",
+    inputSchema: { request_id: questionIdSchema, as },
+    annotations,
+  }, input => run(service => service.ownerQuestion(input.request_id, input.as)));
 }

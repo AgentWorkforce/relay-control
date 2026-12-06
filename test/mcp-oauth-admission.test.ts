@@ -1,3 +1,5 @@
+import { ownerInboxReview } from "../src/mcp/human-inbox.js";
+import { openQuestion } from "../src/human-inbox/questions.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
@@ -346,6 +348,25 @@ test("relay:history follows the live grant: losing the scope or revoking the gra
   await f.database.query("UPDATE mcp_oauth_grants SET revoked_at=now() WHERE id=$1",[f.owner.grantId]);
   assert.deepEqual(await admit(),{ok:false,status:401});
   await assert.rejects(f.database.transaction(tx=>first.connection.lock(tx)),McpOAuthAccessRefused);
+});
+
+test("owner inbox review is read-only and needs live, explicitly granted scope", async t => {
+  const f = await relayFixture(t);
+  const owner = { workspaceId: f.owner.workspaceId, ownerUserId: f.owner.userId };
+  const question = await openQuestion(f.database, owner, { agentId: "requester-id", name: "requester" },
+    { question: "Which branch?", severity: "blocking", idempotency_key: "select-branch" });
+  assert.throws(() => ownerInboxReview(f.context, 100), /read-only inbox consent/);
+  await f.database.query("UPDATE mcp_oauth_grants SET owner_inbox_read = true WHERE id = $1", [f.owner.grantId]);
+  const pair = f.pair;
+  const admitted = await admitMcpOAuthBearer({ sessions: f.sessions, token: pair.accessToken, resourcePath: SHARED });
+  assert.ok(admitted.ok);
+  const context = { ...f.context, oauth: admitted.connection, principal: admitted.connection.access.principal };
+  const inbox = await ownerInboxReview(context, 100);
+  assert.deepEqual(inbox.items.map(item => item.request_id), [question.request_id]);
+  await assert.rejects(ownerInboxReview({ ...context, workspace: { ...context.workspace, id: randomUUID() } }, 100),
+    /read-only inbox consent/);
+  await f.database.query("UPDATE mcp_oauth_grants SET owner_inbox_read = false WHERE id = $1", [f.owner.grantId]);
+  await assert.rejects(ownerInboxReview(context, 100), /read-only inbox consent/);
 });
 
 test("a pin accepts only its owner's participant and never switches immutable ids, including after a rename",async t=>{

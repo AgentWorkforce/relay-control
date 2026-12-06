@@ -72,6 +72,7 @@ export const CONTROL_TABLES: readonly string[] = [
   "flow_run_relayfile_credentials",
   "flows_workspace_deletions",
   "hosted_relay_participants",
+  "human_inbox_questions",
   "grok_bot_answered_messages",
   "grok_bot_events",
   "grok_bot_routines",

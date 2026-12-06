@@ -4364,6 +4364,110 @@ paths:
                   approval_id: { type: string, pattern: "^apv_[A-Za-z0-9]{8,64}$" }
         "400": { description: "`invalid_request` or `invalid_expiry`" }
         "403": { description: "`forbidden`, `not_enabled`, `out_of_scope` (class not allowed by policy) or `csrf_rejected`" }
+  /api/v1/workspaces/{workspaceId}/delegates/inbox:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    get:
+      operationId: listHumanInbox
+      tags: [Owner delegates]
+      description: Lists the signed-in owner's pending questions and unexpired approval requests. Returns blocking first, then urgent, then normal, oldest first within each severity.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
+      responses:
+        "200":
+          description: Pending items
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, truncated]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      oneOf:
+                        - $ref: "#/components/schemas/HumanInboxQuestion"
+                        - allOf:
+                            - $ref: "#/components/schemas/DelegationApprovalRequest"
+                            - type: object
+                              required: [kind]
+                              properties:
+                                kind: { type: string, enum: [approval] }
+                  truncated: { type: boolean }
+        "400": { description: Invalid limit }
+        "401": { description: Missing or invalid credential }
+        "403": { description: Human credential or workspace membership required }
+  /api/v1/workspaces/{workspaceId}/delegates/inbox/reviewers/{grantId}:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - { name: grantId, in: path, required: true, schema: { type: string, format: uuid } }
+    put:
+      operationId: setHumanInboxReviewer
+      tags: [Owner delegates]
+      description: Enables or revokes read-only inbox access for the signed-in owner's exact OAuth connection in this workspace.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [enabled]
+              properties:
+                enabled: { type: boolean }
+      responses:
+        "200":
+          description: Consent updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [grant_id, enabled]
+                properties:
+                  grant_id: { type: string, format: uuid }
+                  enabled: { type: boolean }
+        "400": { description: Invalid consent body }
+        "401": { description: Missing or invalid credential }
+        "403": { description: Human credential, workspace membership or browser origin check refused }
+        "404": { description: No eligible connection for this owner }
+  /api/v1/workspaces/{workspaceId}/delegates/inbox/questions/{requestId}:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - { name: requestId, in: path, required: true, schema: { type: string, pattern: "^huq_[A-Za-z0-9]{8,64}$" } }
+    post:
+      operationId: answerHumanInboxQuestion
+      tags: [Owner delegates]
+      description: Records the inbox owner's answer. Repeating the same answer returns the stored result.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [answer]
+              properties:
+                answer: { type: string, minLength: 1, maxLength: 4000 }
+      responses:
+        "200":
+          description: Answer saved
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HumanInboxQuestion" }
+        "400": { description: Invalid answer }
+        "401": { description: Missing or invalid credential }
+        "403": { description: Human credential, workspace membership or browser origin check refused }
+        "404": { description: Question unavailable to this owner }
+        "409": { description: This question already has a different answer }
   /api/v1/workspaces/{workspaceId}/delegates/approval-requests/{requestId}:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -11622,14 +11726,33 @@ components:
         scopes: { type: array, minItems: 1, items: { $ref: "#/components/schemas/DelegationScope" } }
         expires_at: { type: string, format: date-time }
         require_tier_o: { type: array, items: { $ref: "#/components/schemas/DelegationActionClass" } }
+    HumanInboxQuestion:
+      type: object
+      required: [kind, request_id, requester, question, severity, status, answer, created_at, answered_at]
+      properties:
+        kind: { type: string, enum: [question] }
+        request_id: { type: string, pattern: "^huq_[A-Za-z0-9]{8,64}$" }
+        requester:
+          type: object
+          required: [agent_id, name]
+          properties:
+            agent_id: { type: string }
+            name: { type: string }
+        question: { type: string }
+        severity: { type: string, enum: [blocking, urgent, normal] }
+        status: { type: string, enum: [pending, answered] }
+        answer: { type: [string, "null"] }
+        created_at: { type: string, format: date-time }
+        answered_at: { type: [string, "null"], format: date-time }
     DelegationApprovalRequest:
       type: object
-      required: [request_id, status, actions, note, single_use, requester, approval_id, expires_at, created_at, decided_at]
+      required: [request_id, status, actions, note, severity, single_use, requester, approval_id, expires_at, created_at, decided_at]
       properties:
         request_id: { type: string, pattern: "^apq_[A-Za-z0-9]{8,64}$" }
         status: { type: string, enum: [pending, approved, denied, expired] }
         actions: { type: array, items: { $ref: "#/components/schemas/DelegationActionRef" } }
         note: { type: [string, "null"] }
+        severity: { type: string, enum: [blocking, urgent, normal] }
         single_use: { type: boolean }
         requester:
           type: object

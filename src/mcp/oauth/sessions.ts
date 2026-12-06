@@ -33,7 +33,7 @@ export type McpOAuthSessionRecord = McpOAuthSessionOwner & {
 };
 export type McpOAuthAccess = {
   principal: Principal;
-  grantId: string; clientId: string; resource: string; agentName: string; agentRemoteId: string | null;
+  grantId: string; clientId: string; resource: string; agentName: string; agentRemoteId: string | null; ownerInboxRead?: boolean;
 };
 
 type SessionRow = {
@@ -217,9 +217,9 @@ export class McpOAuthSessions {
     const now = this.now();
     const result = await this.database.query<SessionRow & {
       email: string; user_name: string; organization_name: string; workspace_name: string; role: Principal["role"];
-      agent_name: string; agent_remote_id: string | null; current_pair_used_at: Date | string | null;
+      agent_name: string; agent_remote_id: string | null; owner_inbox_read: boolean; current_pair_used_at: Date | string | null;
     }>(`SELECT s.*,g.scopes AS grant_scopes,g.resource,g.client_id,g.revoked_at AS grant_revoked_at,
-        g.agent_name,g.agent_remote_id,u.email,u.name AS user_name,o.name AS organization_name,w.name AS workspace_name,m.role
+        g.agent_name,g.agent_remote_id,g.owner_inbox_read,u.email,u.name AS user_name,o.name AS organization_name,w.name AS workspace_name,m.role
       FROM mcp_oauth_sessions s JOIN mcp_oauth_grants g ON g.id=s.grant_id
       JOIN users u ON u.id=s.user_id JOIN organizations o ON o.id=s.organization_id
       JOIN workspaces w ON w.id=s.workspace_id AND w.organization_id=s.organization_id
@@ -242,7 +242,7 @@ export class McpOAuthSessions {
       organizationId:row.organization_id,organizationName:row.organization_name,workspaceId:row.workspace_id,
       workspaceName:row.workspace_name,role:row.role,scopes,
       pendingHandoff:false,handoff:false,
-    },grantId:row.grant_id,clientId:row.client_id,resource:row.resource,agentName:row.agent_name,agentRemoteId:row.agent_remote_id };
+    },grantId:row.grant_id,clientId:row.client_id,resource:row.resource,agentName:row.agent_name,agentRemoteId:row.agent_remote_id, ...(row.owner_inbox_read ? { ownerInboxRead: true } : {}) };
   }
 }
 
