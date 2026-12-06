@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { ChatEventsWorker } from "./mcp/chatgpt-events/worker.js";
 import { ownerLockFetch } from "./mcp/owner-lock-deadline.js";
+import { composeOpAuthority } from "./op-authority.js";
 import { createServer } from "node:http";
 import { browserOriginsFor, createApp } from "./app.js";
 import { createFactoryModule } from "./factory/routes.js";
@@ -222,6 +223,7 @@ const delegationRetention = createDelegationRetention({
   relaycastBinding: (workspaceId) => store.existingRelaycastBinding(workspaceId),
 });
 const app = createApp({
+  opAuthority: composeOpAuthority(process.env, config.publicBaseUrl, database),
   config,
   store,
   relaycastInternalSecret: identityConfig.relaycastInternalSecret,

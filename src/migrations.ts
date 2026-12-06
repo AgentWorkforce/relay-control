@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { readdir, readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, join, resolve } from "node:path";
-import { CONTROL_SEQUENCES, CONTROL_TABLES } from "./control-tables.js";
+import { CONTROL_READ_ONLY_TABLES, CONTROL_SEQUENCES, CONTROL_TABLES } from "./control-tables.js";
 import type { Database, SqlExecutor } from "./database.js";
 
 const LEGACY_MIGRATION_LEDGER = "selfhost_schema_migrations";
@@ -76,8 +76,21 @@ export async function grantRuntimeDatabaseRole(
       [CONTROL_TABLES],
     );
     for (const { tablename } of tables.rows) {
+      const readOnly = CONTROL_READ_ONLY_TABLES.includes(tablename);
+      if (readOnly) {
+        const table = "public." + quoteIdentifier(tablename);
+        await transaction.exec(`REVOKE ALL PRIVILEGES ON TABLE ${table} FROM ${role}`);
+        const inherited = await transaction.query<{ writable: boolean }>(
+          "SELECT has_table_privilege($1, $2, 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER') AS writable",
+          [runtimeRole, table],
+        );
+        if (inherited.rows[0]?.writable !== false) {
+          throw new Error("Runtime database role must not control OP authority records");
+        }
+      }
+      const privileges = readOnly ? "SELECT" : "SELECT, INSERT, UPDATE, DELETE";
       await transaction.exec(
-        `GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE public.${quoteIdentifier(tablename)} TO ${role}`,
+        `GRANT ${privileges} ON TABLE public.${quoteIdentifier(tablename)} TO ${role}`,
       );
     }
     const sequences = await transaction.query<{ sequencename: string }>(

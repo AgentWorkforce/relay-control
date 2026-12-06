@@ -69,7 +69,7 @@ test("desktop identities advertise claude_session_attestation and MCP initialize
   const listed = await request(env.origin, `/cloud${identitiesPath(env.workspaceId)}?source_id=${sourceId}`, { token: parent.accessToken });
   assert.equal(listed.status, 200);
   assert.deepEqual(listed.body.capabilities, {
-    native_session_identity: 1, claude_session_attestation: 1, copilot_session_attestation: 1, cursor_session_attestation: 1,
+    native_session_identity: 1, codex_active_sender: 1, claude_session_attestation: 1, copilot_session_attestation: 1, cursor_session_attestation: 1,
     claude_attestation_handoff: 1, claude_attestation_async_handoff: 1,
   });
   const stored = await env.database.query<{ native_session_kind: string }>(
@@ -438,7 +438,7 @@ test("a handoff belongs to the Desktop sign-in that deposited it: another sign-i
   assert.equal((await env.database.query("SELECT 1 FROM mcp_attestation_handoffs")).rows.length, 0, "taken");
 });
 
-test("a handoff stored with no token family is never taken", async (t) => {
+test("a legacy handoff row with no token family is never taken", async (t) => {
   const { env, sign, hand } = await handoffDesktop(t);
   const tuid = toolUseId();
   assert.equal((await hand({ attestation: await sign("relay_status", tuid) })).status, 204);
@@ -529,10 +529,12 @@ test("an async declare upserts the token family's sentinel for two hours and ans
   assert.ok(refreshed[0]!.ttl > 7_190, `ttl ${refreshed[0]!.ttl}`);
 });
 
-test("a declare or a marker from a session with no token family is 400 unbound", async () => {
+test("a proof, declare or marker from a session with no token family is 400 unbound", async () => {
+  const signer = await claudeSigner();
+  const attestation = await signer.sign({ tool: "relay_status", src: "desktop-source-claude", sid: randomUUID(), tuid: toolUseId() });
   const noDatabase = { query: async () => assert.fail("nothing is stored") } as unknown as Database;
   const logs: Record<string, unknown>[] = [];
-  for (const body of [{ async_handoff: true }, { unattested: toolUseId() }]) {
+  for (const body of [{ attestation }, { async_handoff: true }, { unattested: toolUseId() }]) {
     await assert.rejects(handleDesktopIdentityRoutes({} as IncomingMessage, {} as ServerResponse,
       `/api/v1/workspaces/${randomUUID()}/messaging/desktop-identities/attestations`, "POST", {
         workspaceAccess: async () => ({
@@ -547,9 +549,9 @@ test("a declare or a marker from a session with no token family is 400 unbound",
         csrfAllowed: () => true,
         log: (message, fields) => logs.push({ message, ...fields }),
       }), (error: unknown) => error instanceof MessagingHttpError && error.status === 400 && error.code === "unbound",
-    JSON.stringify(body));
+    Object.keys(body)[0]);
   }
-  assert.deepEqual(logs.map(line => line.outcome), ["unbound", "unbound"]);
+  assert.deepEqual(logs.map(line => line.outcome), ["unbound", "unbound", "unbound"]);
 });
 
 test("the handoff body is strict: exactly one of attestation, async_handoff or unattested", async (t) => {

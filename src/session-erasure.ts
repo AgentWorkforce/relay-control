@@ -135,17 +135,20 @@ function invalid(): SessionErasureError {
   return new SessionErasureError(502, "invalid_session_erasure_response", "The session pipeline returned an invalid response");
 }
 
+function erasePath(target: ErasureTarget): string {
+  const enc = encodeURIComponent;
+  return `/internal/v1/session-erase/organizations/${enc(target.organizationId)}/workspaces/${enc(target.workspaceId)}/sources/${enc(target.source)}/sessions/${enc(target.sessionId)}`;
+}
+
 async function callPipeline(
   api: ErasureApi,
   method: "GET" | "POST",
   target: ErasureTarget,
   body?: unknown,
 ): Promise<{ status: number; value: unknown }> {
-  const enc = encodeURIComponent;
-  const path = `/internal/v1/session-erase/organizations/${enc(target.organizationId)}/workspaces/${enc(target.workspaceId)}/sources/${enc(target.source)}/sessions/${enc(target.sessionId)}`;
   let response: Response;
   try {
-    response = await fetch(new URL(path, api.url), {
+    response = await fetch(new URL(erasePath(target), api.url), {
       method,
       redirect: "error",
       signal: AbortSignal.timeout(30_000),
@@ -364,4 +367,130 @@ export async function readSessionErasure(
   }
   if (status !== 200) throw invalid();
   return withAudit(database, target, parseReceipt(value, target));
+}
+
+/**
+ * A key no real session can have: no Control organization id contains a colon.
+ * The pipeline's GET only reads a receipt, so probing it never fences, erases
+ * or records anything.
+ */
+export const ERASE_PROBE_TARGET: Readonly<ErasureTarget> = Object.freeze({
+  organizationId: "relay-control:capability-probe",
+  workspaceId: "relay-control:capability-probe",
+  source: "relay-control:capability-probe",
+  sessionId: "relay-control:capability-probe",
+});
+
+export type ErasureProbeOptions = {
+  fetch?: typeof fetch;
+  /** Milliseconds since the epoch; tests inject a clock. */
+  now?: () => number;
+  /** How long a live answer is trusted. */
+  liveTtlMs?: number;
+  /** How long a not-live answer is trusted; shorter, so turning erase on shows up quickly. */
+  deadTtlMs?: number;
+  /** Upper bound on one probe, and so on how long a capabilities read can wait. */
+  timeoutMs?: number;
+  /** Called when the verdict changes: the status code or failure kind only, never the URL or secret. */
+  log?: (message: string, fields: Record<string, unknown>) => void;
+};
+
+/**
+ * Whether the pipeline's erase endpoint is live for Control's credential, so
+ * `capabilities.session_delete` is only advertised when a DELETE can succeed.
+ *
+ * The probe is a GET for {@link ERASE_PROBE_TARGET} with the real bearer. Per
+ * the pipeline contract (flag off or secret unset: 501 before auth; flag on:
+ * bearer, then path validation, then the receipt read), only two answers
+ * prove the route is enabled, accepts this secret and has a service bound:
+ * 404 `erasure_not_found` (the expected one) and 200 with a valid receipt for
+ * the sentinel key. Everything
+ * else is not live: 501 (off, or hosted/unbound), 401 (wrong secret, so every
+ * DELETE would fail), 400/404 `not_found`/405 (not the erase route as Control
+ * calls it), 5xx, timeouts and network errors.
+ *
+ * Results are cached (`liveTtlMs`/`deadTtlMs`) and concurrent reads share one
+ * probe. Once any verdict exists, an expired one is served while a refresh
+ * runs in the background, so only reads made before the first verdict wait,
+ * for at most `timeoutMs`.
+ */
+export class SessionErasureProbe {
+  readonly #api: ErasureApi;
+  readonly #fetch: typeof fetch;
+  readonly #now: () => number;
+  readonly #liveTtlMs: number;
+  readonly #deadTtlMs: number;
+  readonly #timeoutMs: number;
+  readonly #log: (message: string, fields: Record<string, unknown>) => void;
+  #value: boolean | null = null;
+  #expiresAt = 0;
+  #inflight: Promise<boolean> | null = null;
+  /** The last probe's status code, or `timeout`/`unreachable`; logged on a verdict change. */
+  #lastResult: number | "timeout" | "unreachable" | "none" = "none";
+
+  constructor(api: ErasureApi, options: ErasureProbeOptions = {}) {
+    this.#api = api;
+    this.#fetch = options.fetch ?? ((input, init) => fetch(input, init));
+    this.#now = options.now ?? Date.now;
+    this.#liveTtlMs = options.liveTtlMs ?? 60_000;
+    this.#deadTtlMs = options.deadTtlMs ?? 10_000;
+    this.#timeoutMs = options.timeoutMs ?? 2_000;
+    this.#log = options.log ?? (() => {});
+  }
+
+  /**
+   * The current verdict. With `wait` false (readiness checks) nothing ever
+   * waits: before the first probe finishes the answer is false.
+   */
+  async live(wait = true): Promise<boolean> {
+    if (this.#value !== null && this.#now() < this.#expiresAt) return this.#value;
+    const refresh = this.#refresh();
+    if (this.#value !== null || !wait) return this.#value ?? false;
+    return refresh;
+  }
+
+  #refresh(): Promise<boolean> {
+    this.#inflight ??= this.#probe().then((live) => {
+      if (live !== this.#value) this.#log("session erase probe", { live, result: this.#lastResult });
+      this.#value = live;
+      this.#expiresAt = this.#now() + (live ? this.#liveTtlMs : this.#deadTtlMs);
+      return live;
+    }).finally(() => {
+      this.#inflight = null;
+    });
+    return this.#inflight;
+  }
+
+  /** Never throws: any failure is "not live". */
+  async #probe(): Promise<boolean> {
+    let response: Response;
+    try {
+      response = await this.#fetch(new URL(erasePath(ERASE_PROBE_TARGET), this.#api.url), {
+        method: "GET",
+        redirect: "error",
+        signal: AbortSignal.timeout(this.#timeoutMs),
+        headers: { authorization: `Bearer ${this.#api.secret}`, accept: "application/json" },
+      });
+    } catch (error) {
+      this.#lastResult = error instanceof Error && (error.name === "TimeoutError" || error.name === "AbortError") ? "timeout" : "unreachable";
+      return false;
+    }
+    this.#lastResult = response.status;
+    try {
+      if (response.status === 404) {
+        const value = await readJson(response, MAX_ERROR_BYTES).catch(() => null);
+        return upstreamError(value) === "erasure_not_found";
+      }
+      if (response.status === 200) {
+        // Only a valid receipt for the sentinel key, never an HTML or other fallback page.
+        const value = await readJson(response, MAX_RECEIPT_BYTES).catch(() => null);
+        parseReceipt(value, ERASE_PROBE_TARGET);
+        return true;
+      }
+      await response.body?.cancel();
+    } catch {
+      return false;
+    }
+    return false;
+  }
 }

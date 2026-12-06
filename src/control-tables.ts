@@ -1,7 +1,9 @@
 // Runtime grants are limited to these names so that a shared database never
 // hands the Control runtime role another service's tables. test/migrations.test.ts
 // fails if a migration adds a table or sequence that is missing here.
+export const CONTROL_READ_ONLY_TABLES: readonly string[] = ["op_runtime_enrollments", "op_runtime_profile_grants"];
 export const CONTROL_TABLES: readonly string[] = [
+  ...CONTROL_READ_ONLY_TABLES,
   "admin_audit_events",
   "admin_email_grants",
   "agent_identities",

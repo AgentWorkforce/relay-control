@@ -42,7 +42,7 @@ export async function deliverCustomerSupportNotice(store: ControlPlaneStore, dep
   const workspace = await store.workspaceForUser(notice.workspaceId, notice.userId);
   if (!workspace || workspace.organizationId !== notice.organizationId) return "not_authorized";
   const row = await findDesktopIdentityByAddress(store.database, notice.workspaceId, notice.userId, notice.desktopAddress);
-  if (!row || row.relaycastWorkspaceId !== workspace.relaycastWorkspaceId) return "no_desktop";
+  if (!row || row.relaycastWorkspaceId !== workspace.relaycastWorkspaceId || row.nativeSessionKind === "codex_sender") return "no_desktop";
   const client = createRelaycastClient({ internalOrigin: deps.relaycastUrl, fetchImpl: deps.fetchImpl });
   // Gate-only installs: desktop identities hold rg_ tokens that only relaygate accepts.
   const gate = deps.relaygatePublicUrl

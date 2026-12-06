@@ -223,6 +223,7 @@ test("a Desktop device sign-in is approved from the dashboard and returns hosted
     user_code: userCode,
     client_name: "Agent Relay for macOS",
     desktop_host_name: "studio mini",
+    contested: false,
     status: "pending",
     expires_at: lookup.body.expires_at,
     current_workspace_id: workspaceId,
@@ -484,4 +485,28 @@ test("limiterKey: IPv6 is bucketed by /64, IPv4 stays whole", () => {
   assert.equal(limiterKey("198.51.100.7"), "198.51.100.7");
   assert.equal(limiterKey("::ffff:198.51.100.7"), "198.51.100.7", "an IPv4-mapped address is its IPv4 bucket");
   assert.equal(limiterKey("unknown"), "unknown", "a value that is not an IP is kept as is");
+});
+
+test("device start binds a Claude Code on the web session and flags a collision on the lookup (approve_relay_device)", async (t) => {
+  const { origin, database } = await setup(t);
+  const bound = await request(origin, "/api/v1/auth/device/start", { method: "POST",
+    body: { client_name: "agent-relay-probe", web_session_id: "  cse_01D7PTH7QDexample  " } });
+  assert.equal(bound.status, 201);
+  // The binding stays server-side; the response is unchanged.
+  assert.doesNotMatch(JSON.stringify(bound.body), /cse_/);
+  const stored = await database.query<{ web_session_id: string | null }>(
+    "SELECT web_session_id FROM device_authorizations WHERE user_code = $1", [bound.body.user_code]);
+  assert.equal(stored.rows[0]?.web_session_id, "cse_01D7PTH7QDexample");
+  const lookup = (code: string) => request(origin, "/api/v1/auth/device/approve", { method: "POST", token: BOOTSTRAP,
+    body: { action: "lookup", user_code: code } });
+  assert.equal((await lookup(bound.body.user_code)).body.contested, false);
+  const collided = await request(origin, "/api/v1/auth/device/start", { method: "POST",
+    body: { client_name: "agent-relay-probe", web_session_id: "cse_01D7PTH7QDexample" } });
+  assert.equal((await lookup(bound.body.user_code)).body.contested, true);
+  assert.equal((await lookup(collided.body.user_code)).body.contested, true);
+  for (const bad of [{ web_session_id: "session_123" }, { web_session_id: "" }, { web_session_id: 42 }, { workspace_id: "ws-1" }]) {
+    const refused = await request(origin, "/api/v1/auth/device/start", { method: "POST", body: { client_name: "agent-relay-probe", ...bad } });
+    assert.equal(refused.status, 400, JSON.stringify(bad));
+    assert.equal(refused.body.error, "invalid_request");
+  }
 });
