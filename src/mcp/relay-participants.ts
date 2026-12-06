@@ -1954,6 +1954,10 @@ function createRelayService(context: McpContext) {
     },
 
     async askOwnerQuestion(input: Parameters<typeof humanInbox.openQuestion>[3] & { as?: string }) {
+      if (!context.approvalsPageEnabled) {
+        throw new RelayToolError("owner_inbox_unavailable: The owner decision inbox is disabled on this install. "
+          + "Report the blocker and continue any independent work.");
+      }
       const ownerUserId = approvalRequestOwner();
       const { as, ...question } = input;
       const requester = await requesterIdentity(as);

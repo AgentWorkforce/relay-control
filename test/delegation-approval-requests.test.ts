@@ -23,8 +23,7 @@ function toolError(result: CallResult): string {
 
 const MERGE = { class: "merge", target: "acme/web#7", conditions: [{ type: "ci_green" }] };
 
-// approvalsPage: whether the install's dashboard serves /dashboard/approvals/<id>
-// (SELFHOST_APPROVALS_PAGE). These tests exercise the request flow, so it is on.
+// approvalsPage enables owner approval requests and inbox questions on this install.
 async function setup(t: TestContext, approvalsPage = true) {
   const clock = { offsetMs: 0 };
   const env = await copilotDesktopSetup(t, { now: () => new Date(Date.now() + clock.offsetMs) }, undefined,
@@ -62,6 +61,17 @@ test("with no approvals page on this install, a request is refused before anythi
   assert.equal(stored.rows[0]!.n, "0");
   assert.deepEqual(await f.events(), []);
   assert.deepEqual(await f.approvals(), []);
+});
+
+test("a disabled owner inbox refuses blocking questions without storing them", async (t) => {
+  const f = await setup(t, false);
+  structured(await f.call("join_relay", { name: "owner-bot" }));
+  const refused = toolError(await f.call("ask_owner_question", {
+    question: "Which branch should I verify?", severity: "blocking", idempotency_key: "choose-branch",
+  }));
+  assert.match(refused, /^owner_inbox_unavailable: /);
+  const stored = await f.env.database.query<{ n: string }>("SELECT count(*)::text AS n FROM human_inbox_questions");
+  assert.equal(stored.rows[0]!.n, "0");
 });
 
 test("a delegate's request mints nothing; the owner's approve mints exactly its actions as Tier O, once", async (t) => {
