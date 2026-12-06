@@ -448,7 +448,7 @@ The image runs as an unprivileged user. In production, run
 
 On POSIX hosts, the local `scripts/dev-server.ts` harness can exercise the real device-auth and
 node-claim handlers against a separately owned loopback Engine. Set
-`DEV_CONTROL_CONFIG_FILE` to an owner-only regular JSON file (mode 0600) with
+`DEV_CONTROL_CONFIG_FILE` to an owner-only regular JSON file (for example, mode 0600) with
 `relaycastOrigin` (a bare loopback HTTP origin), `bootstrapToken` (32-64 random
 bytes encoded as hex), and `encryptionKeyHex` (32 random bytes encoded as hex).
 Generate these credentials separately with a secure random generator; repeated-byte
@@ -478,16 +478,17 @@ unchanged. History remains unconfigured in this harness; this composition does
 not qualify session-history ingestion or reads. Without the explicit file, the
 existing fixture-backed development mode is retained.
 
-Before the native receipt run, verify the separately supplied Engine fixture and
-Control workspace through their normal read-only HTTP seams:
+Before the native consume check tracked in [Relay #2344](https://github.com/AgentWorkforce/relay/issues/2344),
+verify the separately supplied Engine fixture and Control workspace through their
+normal read-only HTTP seams:
 
 ```sh
 DEV_WORKSPACE_PROOF_FILE=/absolute/private/workspace-proof.json \
 npx tsx scripts/verify-dev-workspace.ts
 ```
 
-The proof file must be an owned regular mode-0600 file containing all seven
-fields: `controlOrigin`, `engineOrigin`, `engineWorkspaceId`,
+The proof file must be an owned regular file with no group/other permissions
+(for example, mode 0600), containing all seven fields: `controlOrigin`, `engineOrigin`, `engineWorkspaceId`,
 `engineWorkspaceKey`, `controlBootstrapToken`, `organizationId`, and
 `controlWorkspaceId`. Use the isolated Engine owner's issued workspace ID/key
 and the IDs returned by normal Control bootstrap; keep this file outside Git.
