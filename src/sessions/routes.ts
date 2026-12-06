@@ -427,6 +427,11 @@ async function routeSessions(ctx: SessionRouteContext): Promise<boolean> {
     if (read.status !== "ok" || !Array.isArray(read.body.sessions)) {
       throw upstreamShape("RelayHistory returned an invalid session page");
     }
+    // A structured project is an exact directory ID. A reader that ignores it
+    // cannot supply a valid page or continuation for this request.
+    if (input.project && read.body.sessions.some(row => !isRecord(row) || row.projectId !== input.project)) {
+      throw upstreamShape("RelayHistory returned a session outside the requested project");
+    }
     const items = read.body.sessions.map(sessionItem).map((item) =>
       input.ranking ? { ...item, sessionURL: citationPath(String(item.sessionId), String(item.source)) } : item);
     const incomplete = read.body.incomplete as { reason: string } | undefined;

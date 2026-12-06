@@ -5661,6 +5661,10 @@ paths:
         - $ref: "#/components/parameters/SessionSource"
         - name: project
           in: query
+          description: |
+            Exact directory project ID. The reader must apply this predicate together
+            with the other filters before pagination. An unsupported predicate returns
+            501; a successful page containing a different project is an upstream error.
           schema:
             type: string
             maxLength: 512
