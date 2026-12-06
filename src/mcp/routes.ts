@@ -186,7 +186,7 @@ export function createMcpHandler(input: {
 }) {
   const { config, store } = input;
   const apiTokens = new ApiTokenStore(store.database);
-  const desktopCredentials = new DesktopMcpCredentials(store.database);
+  const desktopCredentials = new DesktopMcpCredentials(store.database, store.tenancy);
   const staffReadGrants = new StaffReadGrants(store.database, store.tenancy);
   const attestations = postgresAttestationStore(store.database);
   const claudeHandoffs = postgresClaudeHandoffStore(store.database);

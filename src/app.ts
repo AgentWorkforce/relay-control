@@ -836,7 +836,7 @@ export function createApp(input: {
     ...(cursorCloud ? { cursorCloud } : {}),
     ...(input.now ? { now: input.now } : {}),
   });
-  const desktopMcpCredentials = new DesktopMcpCredentials(store.database);
+  const desktopMcpCredentials = new DesktopMcpCredentials(store.database, store.tenancy);
   // Events shim (docs/events-shim.md): webhook inboxes that wake an agent.
   // Off unless the events_shim feature is selected; then every route but
   // create is capability-based (the token in the URL or the manage bearer).
