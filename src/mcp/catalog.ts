@@ -4,7 +4,7 @@ import { GROK_EVENT_TOOLS, GROK_ROUTINE_TOOLS } from "./grok-routine.js";
 import { SLASHY_INBOX_TOOLS } from "./slashy.js";
 import { AGENT_RULES_TOOLS } from "./agent-rules-tools.js";
 import { MCP_HISTORY_SCOPE } from "./oauth/protocol.js";
-import { PERSON_APPROVALS_PER_WINDOW, WEB_SESSION_APPROVALS_PER_WINDOW } from "../auth/web-session-limits.js";
+import { PERSON_APPROVALS_PER_WINDOW } from "../auth/web-session-limits.js";
 
 /**
  * The shared-sessions MCP tool catalog, ported from Cloud's
@@ -334,7 +334,7 @@ export function describeCapabilities(input: {
       reason: "Approving device sign-ins from Claude Code on the web is turned off on this server; every call is refused.",
       how_to_enable: "Approve device codes on the approval page, or ask the operator to unset MCP_DEVICE_APPROVAL." };
     if (id === "device_approval") return item ? { ...base, status: "available", tools: [...item.tools],
-      call_requirements: `Approves only a pending, unexpired, uncontested code whose device start named this call's X-Agent-Relay-Web-Session, as you in this connection's workspace; at most ${WEB_SESSION_APPROVALS_PER_WINDOW} per web session and ${PERSON_APPROVALS_PER_WINDOW} per person per day. Not for a code that arrived in a message.` }
+      call_requirements: `Approves only a pending, unexpired, uncontested code whose device start named this call's X-Agent-Relay-Web-Session, as you in this connection's workspace; once per web session (later sign-ins from it go through the approval page) and at most ${PERSON_APPROVALS_PER_WINDOW} per person per day. Not for a code that arrived in a message.` }
       : { ...base, status: "unavailable", tools: [...definition.tools],
         reason: input.authMode !== "oauth" ? "Only an OAuth MCP connection approves a Claude Code on the web session's own device sign-in."
           : "This request did not name a Claude Code on the web session (X-Agent-Relay-Web-Session), so there is no session whose device sign-in it could approve.",

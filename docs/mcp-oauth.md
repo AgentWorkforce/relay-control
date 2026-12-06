@@ -377,9 +377,14 @@ URL carries the same id. So the following rules also apply:
   afterwards: collected, lapsed, or voided by a connector revocation. Only the
   caller's own approvals count.
 - **Workspace.** A device that named a different `workspace_id` is refused.
-- **Caps.** At most 3 approvals per session and 5 per person in 24 hours,
-  counted durably under advisory locks. Calls are also limited in-process to
-  10 per person and 5 per session per 10 minutes.
+- **Once per session.** The tool approves once per web session per person
+  (the signed-in rule above); later sign-ins from that session go through the
+  approval page. There is deliberately no count of all approvals per session:
+  session ids are public, so a count that included other people's approvals
+  would let an outsider exhaust it.
+- **Caps.** At most 5 approvals per person in 24 hours, counted durably under
+  an advisory lock. Calls are also limited in-process to 10 per person and 5
+  per session per 10 minutes.
 
 A refusal never returns an approval link pre-filled with a code. For a code
 that is not this session's (`web_session_mismatch`, `device_not_bound`,
