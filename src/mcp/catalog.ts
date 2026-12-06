@@ -47,14 +47,15 @@ export function ensureToolTitles(server: McpServer): void {
 
 export const RELAY_TOOLS = ["list_relay_agents", "get_relay_agent_card", "set_relay_agent_card", "send_relay_message", "get_relay_message_status", "read_relay_conversation", "join_relay", "leave_relay",
   "relay_status", "check_relay_inbox", "list_relay_channels", "subscribe_relay_channel", "unsubscribe_relay_channel",
-  "post_relay_channel", "read_relay_channel", "request_owner_approval", "get_owner_approval_request"] as const;
+  "post_relay_channel", "read_relay_channel", "request_owner_approval", "get_owner_approval_request", "ask_owner_question", "get_owner_question"] as const;
 /**
  * One-tap Tier O approval requests ask the caller's own person. A workspace
  * agent identity token has none, so it is not offered them (as Cloud,
  * cloud#6704 c2ddd8ed).
  */
 export const APPROVAL_REQUEST_TOOLS: readonly string[] = ["request_owner_approval", "get_owner_approval_request"];
-const AGENT_IDENTITY_RELAY_TOOLS: readonly string[] = RELAY_TOOLS.filter(tool => !APPROVAL_REQUEST_TOOLS.includes(tool));
+const PERSON_ONLY_RELAY_TOOLS = [...APPROVAL_REQUEST_TOOLS, "ask_owner_question", "get_owner_question"];
+const AGENT_IDENTITY_RELAY_TOOLS: readonly string[] = RELAY_TOOLS.filter(tool => !PERSON_ONLY_RELAY_TOOLS.includes(tool));
 /** Directory reads do not act as the managed chat, so they survive a missing synced Desktop identity. */
 const RELAY_DIRECTORY_TOOLS = ["list_relay_agents", "get_relay_agent_card"] as const;
 const RELAY_SPAWN_TOOLS = ["list_relay_spawn_targets", "spawn_relay_agent", "get_relay_spawn_status", "release_relay_agent"] as const;
@@ -77,6 +78,7 @@ const INBOX_APP_TOOLS = ["relay_inbox", "relay_inbox_tab", "relay_inbox_refresh"
 const EVENTS_SETTINGS_TOOLS = ["settings.read", "settings.update"] as const;
 const CONNECT_TOOLS = ["create_connect", "host_connect_agent", "join_connect", "connect_send", "connect_inbox", "connect_status",
   "extend_connect", "create_connect_observer", "list_connect_observers", "revoke_connect_observer", "end_connect"] as const;
+export const OWNER_INBOX_REVIEW_TOOLS = ["list_owner_requests"] as const;
 export const CAPABILITY_DISCOVERY_TOOL = "describe_capabilities";
 /** A Claude Code on the web session approving its own device sign-in (Cloud #6898/#6902). */
 export const DEVICE_APPROVAL_TOOL = "approve_relay_device";
@@ -98,7 +100,7 @@ export const SESSION_ACCESS_TOOLS = ["get_session_access", "set_session_access",
 export type ToolGroupId =
   | "shared_session_reads" | "team_activity" | "relayfacts" | "relay_messaging" | "hosted_launch" | "replicas" | "amp" | "factory" | "webhook_inbox" | "capy_binding"
   | "customer_support" | "capy_launch" | "connect" | "events" | "grok_routines" | "grok_events" | "agent_rules" | "slashy_inbox" | "relay_inbox_app" | "screens" | "events_settings"
-  | "session_access" | "device_approval" | "capability_discovery";
+  | "session_access" | "device_approval" | "owner_inbox_review" | "capability_discovery";
 
 type GroupDefinition = {
   title: string;
@@ -133,6 +135,7 @@ export const TOOL_GROUPS: Readonly<Record<ToolGroupId, GroupDefinition>> = {
   events_settings: { title: "Event handling settings", tools: EVENTS_SETTINGS_TOOLS, relayEventsOnly: true },
   session_access: { title: "Session access management", tools: SESSION_ACCESS_TOOLS },
   device_approval: { title: "Agent Relay device sign-in approval (Claude Code on the web)", tools: DEVICE_APPROVAL_TOOLS },
+  owner_inbox_review: { title: "Private owner inbox review", tools: OWNER_INBOX_REVIEW_TOOLS },
   capability_discovery: { title: "Capability discovery", tools: [CAPABILITY_DISCOVERY_TOOL] },
 };
 
@@ -141,7 +144,7 @@ export type ToolPlanEntry = { group: ToolGroupId; tools: readonly string[] };
 /** The self-host shared-sessions plan, in registration order. */
 export function planToolGroups(options: { amp?: boolean; factory?: boolean; replicas?: boolean; webhookInbox?: boolean; launch?: boolean; capyPermits?: boolean; grokRoutines?: boolean; grokEvents?: boolean; agentRules?: boolean; sessionAccess?: boolean; staffReadGrant?: boolean; agentIdentity?: boolean; slashy?: boolean;
   /** An OAuth connection whose request named a valid Claude Code on the web session (X-Agent-Relay-Web-Session). */
-  deviceApproval?: boolean } = {}): ToolPlanEntry[] {
+  deviceApproval?: boolean; ownerInboxReview?: boolean } = {}): ToolPlanEntry[] {
   // A staff read grant (docs/staff-read-grants.md) reaches the shared-session
   // reads and capability discovery only, whatever else the server enables.
   if (options.staffReadGrant) {
@@ -178,6 +181,7 @@ export function planToolGroups(options: { amp?: boolean; factory?: boolean; repl
   // Registered even while the kill switch is off, so a cached client gets the
   // handler's disabled refusal rather than an unknown-tool error.
   if (options.deviceApproval) groups.push("device_approval");
+  if (options.ownerInboxReview) groups.push("owner_inbox_review");
   groups.push("capability_discovery");
   return groups.map(group => ({ group, tools: TOOL_GROUPS[group].tools }));
 }
@@ -273,6 +277,8 @@ export function describeCapabilities(input: {
   webSession?: boolean;
   /** Whether this connection was given the session access tools (see planToolGroups). */
   sessionAccess?: boolean;
+  /** The owner's explicit read-only inbox consent for this OAuth connection. */
+  ownerInboxReview?: boolean;
   /** Whether a managed native call resolves to its synced Desktop identity. */
   nativeAuthorityAvailable?: boolean;
   /** Safe reason and remedy when the managed native identity cannot be used. */
@@ -286,7 +292,8 @@ export function describeCapabilities(input: {
     capyPermits: input.capyPermits && input.authMode === "oauth", grokRoutines: input.grokRoutines, grokEvents: input.grokEvents, agentRules: input.agentRules, sessionAccess: input.sessionAccess,
     staffReadGrant: input.authMode === "staff_read_grant", agentIdentity: input.authMode === "agent_identity",
     slashy: input.slashy && input.authMode === "oauth",
-    deviceApproval: input.authMode === "oauth" && Boolean(input.webSession) })
+    deviceApproval: input.authMode === "oauth" && Boolean(input.webSession),
+    ownerInboxReview: input.authMode === "oauth" && input.ownerInboxReview })
     .map(item => [item.group, item]));
   const groups = (Object.keys(TOOL_GROUPS) as ToolGroupId[]).map((id): CapabilityGroup => {
     const definition = TOOL_GROUPS[id];
@@ -330,6 +337,11 @@ export function describeCapabilities(input: {
         reason: "Only current workspace owners and admins with a person connection can link webhook inboxes.",
         how_to_enable: "Ask a workspace owner to make you an owner or admin." };
     }
+    if (id === "owner_inbox_review" && !item) return { ...base, status: "unavailable", tools: [...definition.tools],
+      reason: input.authMode === "oauth" ? "This connection has no consent to read the owner's private inbox."
+        : "Private inbox review requires an OAuth connection with owner consent.",
+      how_to_enable: input.authMode === "oauth" ? "Ask the owner to enable private inbox review for this OAuth connection, then refresh the tool list."
+        : "Connect to shared sessions with OAuth and ask the owner to enable private inbox review for that connection." };
     if (id === "device_approval" && item && !deviceApprovalEnabled()) return { ...base, status: "restricted", tools: [...item.tools],
       reason: "Approving device sign-ins from Claude Code on the web is turned off on this server; every call is refused.",
       how_to_enable: "Approve device codes on the approval page, or ask the operator to unset MCP_DEVICE_APPROVAL." };

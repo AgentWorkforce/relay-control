@@ -1,3 +1,4 @@
+import * as humanInbox from "../human-inbox/questions.js";
 import { isBindingOwnedIdentity } from "../messaging/binding-identities.js";
 import { createHash, randomUUID } from "node:crypto";
 import { agentIdentityOwnerRef } from "../admin/api-tokens.js";
@@ -1673,7 +1674,7 @@ function createRelayService(context: McpContext) {
   async function requesterIdentity(as?: string): Promise<CardIdentity> {
     return ownCardIdentity(as).catch((error: unknown) => {
       if (error instanceof RelayToolError && error.message === CARD_NEEDS_IDENTITY) {
-        throw new RelayToolError("An approval request is made as your own Agent Relay identity, and this MCP session has none yet. Call join_relay with desktop_address (from GET /whoami on the relay socket), or join_relay to create a hosted participant, then retry.");
+        throw new RelayToolError("An owner request is made as your own Agent Relay identity, and this MCP session has none yet. Call join_relay with desktop_address (from GET /whoami on the relay socket), or join_relay to create a hosted participant, then retry.");
       }
       throw error;
     });
@@ -1950,6 +1951,33 @@ function createRelayService(context: McpContext) {
         requesterAgentId: identity.agentId }) : null;
       if (!found) throw new RelayToolError(APPROVAL_REQUEST_NOT_FOUND);
       return found;
+    },
+
+    async askOwnerQuestion(input: Parameters<typeof humanInbox.openQuestion>[3] & { as?: string }) {
+      const ownerUserId = approvalRequestOwner();
+      const { as, ...question } = input;
+      const requester = await requesterIdentity(as);
+      try {
+        return await humanInbox.openQuestion(database, { workspaceId, ownerUserId }, requester, question);
+      } catch (error) {
+        if (error instanceof humanInbox.InboxKeyConflict) throw new RelayToolError("idempotency_conflict: This request key was used for a different question.");
+        if (error instanceof humanInbox.InboxMembershipGone) throw new RelayToolError("You are not a current member of this workspace.");
+        throw error;
+      }
+    },
+
+    async ownerQuestion(requestId: string, as?: string) {
+      const ownerUserId = approvalRequestOwner();
+      const requester = await requesterIdentity(as);
+      let question;
+      try {
+        question = await humanInbox.readQuestion(database, { workspaceId, ownerUserId }, requester.agentId, requestId);
+      } catch (error) {
+        if (error instanceof humanInbox.InboxMembershipGone) throw new RelayToolError("You are not a current member of this workspace.");
+        throw error;
+      }
+      if (!question) throw new RelayToolError("No question with that id was made by you to your owner in this workspace.");
+      return question;
     },
 
     async setCard(input: SetCardInput & { as?: string }) {

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -214,6 +215,93 @@ test("a request is read only by the identity that made it; as selects the caller
   assert.match(toolError(await f.call("get_owner_approval_request", { request_id: mine.request_id })), /made by you/);
   // Another person's participant is never selectable.
   assert.equal((await other.callTool({ name: "request_owner_approval", arguments: { actions: [MERGE], as: "nobody-else" } })).isError, true);
+});
+
+test("the owner inbox prioritizes open questions and approvals and isolates owners and agents", async (t) => {
+  const f = await setup(t);
+  await f.call("join_relay", { name: "owner-bot" });
+  const normal = await f.ask({ actions: [MERGE], idempotency_key: "merge-review" });
+  const urgent = await f.ask({ actions: [MERGE], severity: "urgent", idempotency_key: "urgent-review" });
+  assert.equal((await f.ask({ actions: [MERGE], severity: "urgent", idempotency_key: "urgent-review" })).request_id, urgent.request_id);
+  assert.match(toolError(await f.call("request_owner_approval", {
+    actions: [MERGE], severity: "blocking", idempotency_key: "urgent-review",
+  })), /idempotency_conflict/);
+
+  const args = { question: "Which branch should I verify?", severity: "blocking", idempotency_key: "choose-branch" };
+  const item = structured(await f.call("ask_owner_question", args));
+  assert.equal(structured(await f.call("ask_owner_question", args)).request_id, item.request_id);
+  assert.match(toolError(await f.call("ask_owner_question", { ...args, question: "Which reviewer?" })), /idempotency_conflict/);
+  assert.deepEqual(await f.approvals(), [], "opening an inbox item grants nothing");
+
+  const list = await f.browser("/delegates/inbox?limit=2", "GET");
+  assert.equal(list.status, 200, list.raw);
+  assert.equal(list.body.truncated, true);
+  assert.deepEqual(list.body.items.map((value: { kind: string; request_id: string }) => [value.kind, value.request_id]),
+    [["question", item.request_id], ["approval", urgent.request_id]]);
+  assert.equal((await request(f.env.origin, `${f.base}/delegates/inbox`, { token: f.cliToken })).status, 403);
+
+  const other = await f.env.browserSession(await f.env.addMember("inbox-other@acme.test"));
+  assert.deepEqual((await f.browser("/delegates/inbox", "GET", undefined, other)).body.items, []);
+  const answerPath = `/delegates/inbox/questions/${item.request_id}`;
+  assert.equal((await f.browser(answerPath, "POST", { answer: "main" }, other)).status, 404);
+  assert.equal((await f.browser(answerPath, "POST", { answer: "main" }, f.desktop.session, "https://elsewhere.test")).status, 403);
+
+  const answer = await f.browser(answerPath, "POST", { answer: "main" });
+  assert.equal(answer.status, 200, answer.raw);
+  assert.equal(answer.body.status, "answered");
+  assert.equal((await f.browser(answerPath, "POST", { answer: "main" })).status, 200);
+  assert.equal((await f.browser(answerPath, "POST", { answer: "trunk" })).status, 409);
+  const answerAudits = (await f.env.database.query<{ data: { request_id: string } }>(
+    "SELECT data FROM delegation_audit_events WHERE event = 'human_inbox.question_answered'")).rows;
+  assert.deepEqual(answerAudits.map(row => row.data), [{ request_id: item.request_id }]);
+
+  assert.equal(structured(await f.call("get_owner_question", { request_id: item.request_id })).answer, "main");
+  assert.deepEqual((await f.browser("/delegates/inbox", "GET")).body.items.map((value: { request_id: string }) => value.request_id),
+    [urgent.request_id, normal.request_id]);
+
+  const otherAgent = new Client({ name: "other-agent", version: "1" });
+  await otherAgent.connect(new StreamableHTTPClientTransport(new URL(`${f.env.origin}${MCP_PATH}`),
+    { requestInit: { headers: { authorization: `Bearer ${f.cliToken}` } } }));
+  t.after(() => otherAgent.close());
+  structured(await otherAgent.callTool({ name: "join_relay", arguments: { name: "other-owner-bot" } }));
+  assert.match(toolError(await otherAgent.callTool({ name: "get_owner_question", arguments: { request_id: item.request_id } })),
+    /No question with that id was made by you/);
+});
+
+
+test("only a signed-in owner can enable private review for their exact OAuth connection", async (t) => {
+  const f = await setup(t);
+  const clientId = `mcpc_${randomUUID()}`;
+  const relayGrant = randomUUID();
+  const eventsGrant = randomUUID();
+  await f.env.database.query("INSERT INTO mcp_oauth_clients(client_id, redirect_uris) VALUES ($1,$2)",
+    [clientId, ["https://reviewer.example/callback"]]);
+  for (const [grantId, facade] of [[relayGrant, "shared-sessions"], [eventsGrant, "relay-events"]]) {
+    await f.env.database.query(
+      `INSERT INTO mcp_oauth_grants
+        (id, client_id, user_id, organization_id, workspace_id, agent_name, scopes, resource, token_family_id)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+      [grantId, clientId, f.env.ownerId, f.env.orgId, f.env.workspaceId, `reviewer-${facade}`,
+        [facade === "shared-sessions" ? "relay:mcp" : "relay:events"], `${f.env.origin}/cloud/api/v1/mcp/${facade}`, randomUUID()],
+    );
+  }
+  const path = `/delegates/inbox/reviewers/${relayGrant}`;
+  const other = await f.env.browserSession(await f.env.addMember("not-review-owner@acme.test"));
+  assert.equal((await f.browser(path, "PUT", { enabled: true }, other)).status, 404);
+  assert.equal((await f.browser(`/delegates/inbox/reviewers/${eventsGrant}`, "PUT", { enabled: true })).status, 404);
+  assert.deepEqual((await f.browser(path, "PUT", { enabled: true })).body, { grant_id: relayGrant, enabled: true });
+  const stored = () => f.env.database.query<{ owner_inbox_read: boolean }>(
+    "SELECT owner_inbox_read FROM mcp_oauth_grants WHERE id = $1", [relayGrant]);
+  assert.equal((await stored()).rows[0]!.owner_inbox_read, true);
+  assert.deepEqual((await f.browser(path, "PUT", { enabled: false })).body, { grant_id: relayGrant, enabled: false });
+  assert.equal((await stored()).rows[0]!.owner_inbox_read, false);
+  assert.deepEqual((await f.browser(path, "PUT", { enabled: false })).body, { grant_id: relayGrant, enabled: false });
+  const consentAudits = (await f.env.database.query<{ data: { oauth_grant_id: string; enabled: boolean } }>(
+    "SELECT data FROM delegation_audit_events WHERE event = 'human_inbox.reviewer_changed' ORDER BY id")).rows;
+  assert.deepEqual(consentAudits.map(row => row.data), [
+    { oauth_grant_id: relayGrant, enabled: true }, { oauth_grant_id: relayGrant, enabled: false },
+  ]);
+
 });
 
 test("a reconnected agent polls read-only with as; every not-found case answers the same, and a denied read logs ids only", async (t) => {

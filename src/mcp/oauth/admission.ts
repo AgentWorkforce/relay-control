@@ -41,9 +41,9 @@ export class McpOAuthConnection {
     await lockUser(tx, principal.userId);
     await lockOrganization(tx, principal.organizationId);
     const row = (await tx.query<{
-      agent_name: string; agent_remote_id: string | null;
+      agent_name: string; agent_remote_id: string | null; owner_inbox_read: boolean;
       scopes: string[]; grant_scopes: string[]; role: typeof principal.role;
-    }>(`SELECT g.agent_name,g.agent_remote_id,s.scopes,g.scopes AS grant_scopes,m.role
+    }>(`SELECT g.agent_name,g.agent_remote_id,g.owner_inbox_read,s.scopes,g.scopes AS grant_scopes,m.role
       FROM mcp_oauth_grants g
       JOIN mcp_oauth_sessions s ON s.grant_id=g.id AND s.token_family_id=g.token_family_id
         AND s.user_id=g.user_id AND s.organization_id=g.organization_id AND s.workspace_id=g.workspace_id
@@ -65,6 +65,7 @@ export class McpOAuthConnection {
     principal.role = row.role;
     this.access.agentName = row.agent_name;
     this.access.agentRemoteId = row.agent_remote_id;
+    this.access.ownerInboxRead = row.owner_inbox_read;
     this.locked.add(tx);
   }
 
