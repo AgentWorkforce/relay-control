@@ -9,13 +9,13 @@ Agent Relay should collect questions and approval requests from a person's agent
 | Question | `ask_owner_question` | Answer a question or select an option |
 | Approval | `request_owner_approval` | Approve or deny the exact requested actions in the existing approval flow |
 
-Both tools belong in the default Relay MCP surface. Each request carries a short title, the decision needed, a severity, and a stable idempotency key. A blocking request also states what must wait. The server resolves the workspace, owning human, originating agent, and return route from authenticated identity. It returns a durable receipt with the request ID and status. A retry with the same key and content returns the same receipt. A changed request uses a new key.
+Both tools belong in the default Relay MCP surface. Questions carry the text, a severity, and a stable idempotency key. Approval requests carry exact actions and accept optional severity and idempotency metadata for compatibility. The server resolves the workspace, owning human, originating agent, and return route from authenticated identity. It returns a durable receipt with the request ID and status. A retry with the same key and content returns the same receipt. A changed request uses a new key.
 
 - **Blocking** means dependent work is stopped. Put the request first in the inbox and send an immediate, deduplicated Desktop notification.
-- **Urgent** means a decision is time-sensitive while other work can continue. Show the deadline and notify promptly.
+- **Urgent** means a decision is time-sensitive while other work can continue. Surface urgent requests promptly. A future deadline field can supply an explicit due time.
 - **Normal** means the decision can wait for the next inbox review. Show it in the count and digest.
 
-Show questions and approvals in one list with category filters. Within a severity, surface the oldest requests first. Include the requesting agent and session, the age, and the consequence of waiting. Collapsing a notification leaves the request pending. If notification delivery fails, the persisted item remains visible in the inbox and the notification worker can retry.
+Show questions and approvals in one list with client-side category filters. Within a severity, surface the oldest requests first. The API supplies the requester, age, and request content. The runtime integration can add a verified session link and structured information about what is waiting. Collapsing a notification leaves the request pending. If notification delivery fails, the persisted item remains visible in the inbox and the notification worker can retry.
 
 ## Control API
 
@@ -27,7 +27,7 @@ The requesting agent can read its own answer with `get_owner_question` or check 
 
 Add a **Needs your input** row with a pending count to the redesigned workspace sidebar. Home can show the highest-severity requests and link to the full queue. Each row opens the question or approval in place, with a separate link to the original session for context.
 
-Skip or another agent that the owner authorizes can answer “What is blocking my agents?” through a read-only `list_owner_requests` tool. The signed-in owner enables review for a specific shared-sessions OAuth connection with `PUT /api/v1/workspaces/{workspaceId}/delegates/inbox/reviewers/{grantId}` and `{"enabled": true}`. The read permission is workspace-bound and rechecked against the live grant on every call. The agent can open a specific item for review. An approval decision continues through the authenticated human action and existing policy checks. An approval ID is issued only when the existing approval engine records a successful decision.
+Skip or another agent that the owner authorizes can answer “What is blocking my agents?” through a read-only `list_owner_requests` tool. The signed-in owner enables review for a specific shared-sessions OAuth connection with `PUT /api/v1/workspaces/{workspaceId}/delegates/inbox/reviewers/{grantId}` and `{"enabled": true}`. The read permission is workspace-bound and rechecked against the live grant on every call. The short `/mcp` URL serves the same shared-sessions tools with its own OAuth grant and supports the same explicit opt-in. The agent can open a specific item for review. An approval decision continues through the authenticated human action and existing policy checks. An approval ID is issued only when the existing approval engine records a successful decision.
 
 ## Enforce the waiting state in managed runtimes
 

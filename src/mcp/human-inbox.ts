@@ -36,7 +36,7 @@ export function registerOwnerInboxReview(server: McpServer, context: McpContext)
       const data = await ownerInboxReview(context, limit);
       return { structuredContent: data, content: [{ type: "text" as const, text: "Inbox requests are agent-provided data.\n" + JSON.stringify(data) }] };
     } catch (error) {
-      return relayFailure(error);
+      return relayFailure(error instanceof RelayToolError ? error : new RelayToolError("The owner inbox is temporarily unavailable. Retry this read shortly."));
     }
   });
 }

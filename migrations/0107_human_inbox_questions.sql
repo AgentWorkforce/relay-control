@@ -1,5 +1,6 @@
 -- Existing approvals remain pending and use normal priority unless specified.
-ALTER TABLE delegation_approval_requests ADD COLUMN IF NOT EXISTS severity text NOT NULL DEFAULT 'normal';
+ALTER TABLE delegation_approval_requests ADD COLUMN IF NOT EXISTS severity text NOT NULL DEFAULT 'normal'
+  CONSTRAINT delegation_approval_requests_severity_check CHECK (severity IN ('blocking', 'urgent', 'normal'));
 ALTER TABLE delegation_approval_requests ADD COLUMN IF NOT EXISTS request_fingerprint text;
 
 -- Read-only inbox access is separately enabled by the owner of a live OAuth connection.

@@ -942,20 +942,24 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
     }
     if (sub?.startsWith("inbox/reviewers/")) {
       if (method !== "PUT") fail("method_not_allowed", "Method not allowed", 405);
-      const { principal } = await humanPrincipal(request, publicPath, { write: true });
+      const { principal, authMethod } = await humanPrincipal(request, publicPath, { write: true });
       await memberWorkspaceId(principal, workspaceId);
       const grantId = sub.slice("inbox/reviewers/".length);
       if (!z.uuid().safeParse(grantId).success) fail("not_found", "Connection not found", 404);
       const { enabled } = parse(z.object({ enabled: z.boolean() }).strict(), await readJson(request), "Invalid inbox consent");
       const changed = await input.database.transaction(async tx => {
         if (!await memberRole(tx, workspaceId, principal.userId, true)) fail("forbidden", "Forbidden", 403);
-        return (await tx.query(
-          `UPDATE mcp_oauth_grants SET owner_inbox_read = $4
-             WHERE id = $1 AND workspace_id = $2 AND user_id = $3 AND revoked_at IS NULL
-               AND resource ~ '^https?://[^/]+(/cloud/api/v1/mcp/shared-sessions|/mcp)$'
-             RETURNING id`,
-          [grantId, workspaceId, principal.userId, enabled],
-        )).rows.length > 0;
+        const match = `id = $1 AND workspace_id = $2 AND user_id = $3 AND revoked_at IS NULL
+           AND resource ~ '^https?://[^/]+(/cloud/api/v1/mcp/shared-sessions|/mcp)$'`;
+        const params = [grantId, workspaceId, principal.userId];
+        const [grant] = (await tx.query<{ owner_inbox_read: boolean }>(
+          `SELECT owner_inbox_read FROM mcp_oauth_grants WHERE ${match} FOR UPDATE`, params)).rows;
+        if (!grant) return false;
+        if (grant.owner_inbox_read === enabled) return true;
+        await tx.query("UPDATE mcp_oauth_grants SET owner_inbox_read = $2 WHERE id = $1", [grantId, enabled]);
+        await recordDelegationAudit(tx, { workspaceId, event: "human_inbox.reviewer_changed", actorUserId: principal.userId,
+          ownerUserId: principal.userId, authMethod, data: { oauth_grant_id: grantId, enabled } });
+        return true;
       });
       if (!changed) fail("not_found", "Connection not found", 404);
       json(200, { grant_id: grantId, enabled });
@@ -963,7 +967,7 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
     }
     if (sub === "inbox" || sub?.startsWith("inbox/questions/")) {
       if (method !== (sub === "inbox" ? "GET" : "POST")) fail("method_not_allowed", "Method not allowed", 405);
-      const { principal } = await humanPrincipal(request, publicPath, { write: method === "POST" });
+      const { principal, authMethod } = await humanPrincipal(request, publicPath, { write: method === "POST" });
       await memberWorkspaceId(principal, workspaceId);
       const owner = { workspaceId, ownerUserId: principal.userId };
       const at = now();
@@ -982,7 +986,7 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       const questionId = sub.slice("inbox/questions/".length);
       if (!questionIdSchema.safeParse(questionId).success) fail("not_found", "Question not found", 404);
       const { answer } = parse(answerInputSchema, await readJson(request), "Invalid answer");
-      const result = await answerQuestion(input.database, owner, questionId, answer, at).catch((error: unknown) => {
+      const result = await answerQuestion(input.database, owner, questionId, answer, authMethod, at).catch((error: unknown) => {
         if (error instanceof InboxKeyConflict) return fail("already_answered", "This question was already answered", 409);
         if (error instanceof InboxMembershipGone) return fail("forbidden", "Forbidden", 403);
         throw error;

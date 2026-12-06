@@ -277,8 +277,9 @@ export function describeCapabilities(input: {
   webSession?: boolean;
   /** Whether this connection was given the session access tools (see planToolGroups). */
   sessionAccess?: boolean;
-  /** Whether a managed native call resolves to its synced Desktop identity. */
+  /** The owner's explicit read-only inbox consent for this OAuth connection. */
   ownerInboxReview?: boolean;
+  /** Whether a managed native call resolves to its synced Desktop identity. */
   nativeAuthorityAvailable?: boolean;
   /** Safe reason and remedy when the managed native identity cannot be used. */
   nativeAuthorityReason?: string;
@@ -337,8 +338,10 @@ export function describeCapabilities(input: {
         how_to_enable: "Ask a workspace owner to make you an owner or admin." };
     }
     if (id === "owner_inbox_review" && !item) return { ...base, status: "unavailable", tools: [...definition.tools],
-      reason: "This connection has no consent to read the owner's private inbox.",
-      how_to_enable: "Ask the owner to enable private inbox review for this OAuth connection, then refresh the tool list." };
+      reason: input.authMode === "oauth" ? "This connection has no consent to read the owner's private inbox."
+        : "Private inbox review requires an OAuth connection with owner consent.",
+      how_to_enable: input.authMode === "oauth" ? "Ask the owner to enable private inbox review for this OAuth connection, then refresh the tool list."
+        : "Connect to shared sessions with OAuth and ask the owner to enable private inbox review for that connection." };
     if (id === "device_approval" && item && !deviceApprovalEnabled()) return { ...base, status: "restricted", tools: [...item.tools],
       reason: "Approving device sign-ins from Claude Code on the web is turned off on this server; every call is refused.",
       how_to_enable: "Approve device codes on the approval page, or ask the operator to unset MCP_DEVICE_APPROVAL." };

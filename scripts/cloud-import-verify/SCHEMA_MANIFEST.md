@@ -9,7 +9,7 @@ Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 150 tables and 2,733 logical catalogue objects.
+The mandatory inventory has 150 tables and 2,734 logical catalogue objects.
 It covers tables/relation kind and RLS flags, column types/positions/nullability/
 defaults/identity/generated/collation, constraints and definitions/validation/
 deferral/FK-trigger state, indexes and definitions/predicates/validity/readiness/
@@ -94,6 +94,6 @@ definitions and all 105 prior migration hashes remain unchanged. This inventory
 update records the additive migration; it does not seed authority records or
 enable the optional OP service composition.
 
-0107 adds 24 catalogue objects for the human inbox table, approval request
+0107 adds 25 catalogue objects for the human inbox table, approval request
 metadata, and read-only inbox consent on OAuth grants. The prior 2,709 definitions
 and 106 migration hashes remain unchanged.

@@ -1,10 +1,10 @@
 import { z } from "zod";
 import type { Database, SqlExecutor } from "../database.js";
-import { memberRole, mintId } from "../delegation/service.js";
+import { memberRole, mintId, recordDelegationAudit } from "../delegation/service.js";
 
 export const severitySchema = z.enum(["blocking", "urgent", "normal"]);
 export type Severity = z.infer<typeof severitySchema>;
-export const inboxKeySchema = z.string().trim().min(1).max(128);
+export const inboxKeySchema = z.string().trim().min(1).max(128).describe("Stable key for this request. Reuse it when retrying the same request.");
 export const questionIdSchema = z.string().regex(/^huq_[A-Za-z0-9]{8,64}$/u);
 export const questionInputSchema = z.object({
   question: z.string().trim().min(1).max(4_000),
@@ -88,7 +88,7 @@ export async function pendingQuestions(executor: SqlExecutor, owner: Owner, limi
   )).rows.map(view);
 }
 
-export async function answerQuestion(database: Database, owner: Owner, questionId: string, answer: string, now: Date) {
+export async function answerQuestion(database: Database, owner: Owner, questionId: string, answer: string, authMethod: string, now: Date) {
   return database.transaction(async tx => {
     if (!await memberRole(tx, owner.workspaceId, owner.ownerUserId, true)) throw new InboxMembershipGone();
     const params = [owner.workspaceId, owner.ownerUserId, questionId];
@@ -97,7 +97,11 @@ export async function answerQuestion(database: Database, owner: Owner, questionI
          WHERE workspace_id = $1 AND owner_user_id = $2 AND id = $3 AND answered_at IS NULL RETURNING ${COLUMNS}`,
       [...params, answer, now],
     )).rows[0];
-    if (updated) return view(updated);
+    if (updated) {
+      await recordDelegationAudit(tx, { workspaceId: owner.workspaceId, event: "human_inbox.question_answered",
+        actorUserId: owner.ownerUserId, ownerUserId: owner.ownerUserId, authMethod, data: { request_id: questionId } });
+      return view(updated);
+    }
     const existing = (await tx.query<QuestionRow>(
       `SELECT ${COLUMNS} FROM human_inbox_questions WHERE workspace_id = $1 AND owner_user_id = $2 AND id = $3`, params,
     )).rows[0];

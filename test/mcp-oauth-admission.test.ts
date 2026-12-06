@@ -1,3 +1,4 @@
+import { describeCapabilities } from "../src/mcp/catalog.js";
 import { ownerInboxReview } from "../src/mcp/human-inbox.js";
 import { openQuestion } from "../src/human-inbox/questions.js";
 import assert from "node:assert/strict";
@@ -361,6 +362,13 @@ test("owner inbox review is read-only and needs live, explicitly granted scope",
   const admitted = await admitMcpOAuthBearer({ sessions: f.sessions, token: pair.accessToken, resourcePath: SHARED });
   assert.ok(admitted.ok);
   const context = { ...f.context, oauth: admitted.connection, principal: admitted.connection.access.principal };
+  const capability = (ownerInboxReview: boolean) => describeCapabilities({
+    endpointUrl: RESOURCE, authMode: "oauth", scopes: ["relay:mcp"], workspaceId: owner.workspaceId,
+    role: "member", providers: [], ownerInboxReview,
+  }).groups.find(group => group.id === "owner_inbox_review");
+  assert.equal(capability(false)?.status, "unavailable");
+  assert.match(capability(false)?.reason ?? "", /no consent/);
+  assert.equal(capability(Boolean(admitted.connection.access.ownerInboxRead))?.status, "available");
   const inbox = await ownerInboxReview(context, 100);
   assert.deepEqual(inbox.items.map(item => item.request_id), [question.request_id]);
   await assert.rejects(ownerInboxReview({ ...context, workspace: { ...context.workspace, id: randomUUID() } }, 100),
