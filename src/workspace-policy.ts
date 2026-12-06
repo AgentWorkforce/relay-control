@@ -228,8 +228,8 @@ export function v2CaptureNotPermitted(key: string): CapturePolicyError {
 
 /** Splits a capture `locked` tier into its v1 settings and its v2-only keys. */
 function splitCapture(locked: CaptureSettings & V2CaptureSettings): { v1: CaptureSettings; v2: V2CaptureSettings } {
-  const v1: Record<string, unknown> = {};
-  const v2: Record<string, unknown> = {};
+  const v1: Record<string, unknown> = Object.create(null);
+  const v2: Record<string, unknown> = Object.create(null);
   for (const [key, value] of Object.entries(locked)) (isV2CaptureKey(key) ? v2 : v1)[key] = value;
   return { v1: v1 as CaptureSettings, v2: v2 as V2CaptureSettings };
 }
@@ -298,9 +298,10 @@ export function parseWorkspacePolicyInput(body: Record<string, unknown>): Worksp
       if (key !== undefined) throw invalid(`${name64(key)}: capture keys are always locked`);
     }
     if (tiers.locked !== undefined) {
-      // A non-object goes to parseCaptureSettings, which refuses it as before.
-      const v1: Record<string, unknown> = {};
-      const v2: V2CaptureSettings = {};
+      // A non-object goes to parseCaptureSettings, which refuses it as before. Null-prototype
+      // accumulators: a `__proto__` key stays an own key, so parseCaptureSettings refuses it.
+      const v1: Record<string, unknown> = Object.create(null);
+      const v2: V2CaptureSettings = Object.create(null);
       if (isObject(tiers.locked)) {
         for (const [key, value] of Object.entries(tiers.locked)) {
           if (isV2CaptureKey(key)) v2[key] = V2_CAPTURE_KEYS[key](key, value) as number;

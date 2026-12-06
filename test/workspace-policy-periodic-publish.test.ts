@@ -192,6 +192,14 @@ test("periodic_publish_seconds: validation, omission versus zero, locked only", 
   // Unset storage keeps its exact shape: no capture entry in workspace_settings.
   assert.equal(Object.hasOwn((await org.storedWorkspaceSettings())!, "capture"), false);
 
+  // A `__proto__` key in capture.locked is refused, and the stored capture is untouched.
+  const before = (await org.get()).body;
+  const proto = await org.put(JSON.parse('{"sections":{"capture":{"locked":{"__proto__":{}}}}}'));
+  assert.equal(proto.status, 400, proto.raw);
+  assert.equal(proto.body.error, "invalid_policy");
+  assert.match(proto.body.message, /Unknown capture policy key: __proto__/);
+  assert.deepEqual((await org.get()).body, before);
+
   // Bounds accepted.
   for (const value of [1, 3600]) {
     const response = await org.put(lockedCapture({ [KEY]: value }));
@@ -265,13 +273,12 @@ test("periodic_publish_seconds: stored apart from the v1 capture policy, served 
   assert.deepEqual(cleared.body.sections.capture, { locked: {}, defaults: {} });
 
   // Audit names the key, never the value.
-  const audit = (await env.database.query<{ target: string }>(
-    `SELECT target FROM admin_audit_events WHERE organization_id = $1 AND action = 'workspace_policy.set'
-      ORDER BY created_at LIMIT 1`,
+  const targets = (await env.database.query<{ target: string }>(
+    `SELECT target FROM admin_audit_events WHERE organization_id = $1 AND action = 'workspace_policy.set'`,
     [org.organizationId],
-  )).rows[0]!;
-  assert.match(audit.target, /keys=capture\.periodic_publish_seconds$/);
-  assert.doesNotMatch(audit.target, /30/);
+  )).rows.map((row) => row.target);
+  assert.ok(targets.includes(`${org.organizationId} revision=2 keys=capture.periodic_publish_seconds`), targets.join("\n"));
+  for (const target of targets) assert.doesNotMatch(target.slice(org.organizationId.length), /=30\b|:30\b/);
 });
 
 test("periodic_publish_seconds: operator organization only; a planted value is never served", async (t) => {

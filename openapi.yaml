@@ -12563,7 +12563,7 @@ components:
               type: object
               additionalProperties: false
               properties:
-                locked: { $ref: "#/components/schemas/CaptureSettings" }
+                locked: { $ref: "#/components/schemas/WorkspacePolicyCaptureLocked" }
                 defaults: { type: object, maxProperties: 0 }
             spawn: { $ref: "#/components/schemas/WorkspacePolicyInputSection" }
             join: { $ref: "#/components/schemas/WorkspacePolicyInputSection" }
