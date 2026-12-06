@@ -251,6 +251,10 @@ test("the owner inbox prioritizes open questions and approvals and isolates owne
   assert.equal(answer.body.status, "answered");
   assert.equal((await f.browser(answerPath, "POST", { answer: "main" })).status, 200);
   assert.equal((await f.browser(answerPath, "POST", { answer: "trunk" })).status, 409);
+  const answerAudits = (await f.env.database.query<{ data: { request_id: string } }>(
+    "SELECT data FROM delegation_audit_events WHERE event = 'human_inbox.question_answered'")).rows;
+  assert.deepEqual(answerAudits.map(row => row.data), [{ request_id: item.request_id }]);
+
   assert.equal(structured(await f.call("get_owner_question", { request_id: item.request_id })).answer, "main");
   assert.deepEqual((await f.browser("/delegates/inbox", "GET")).body.items.map((value: { request_id: string }) => value.request_id),
     [urgent.request_id, normal.request_id]);
@@ -291,6 +295,13 @@ test("only a signed-in owner can enable private review for their exact OAuth con
   assert.equal((await stored()).rows[0]!.owner_inbox_read, true);
   assert.deepEqual((await f.browser(path, "PUT", { enabled: false })).body, { grant_id: relayGrant, enabled: false });
   assert.equal((await stored()).rows[0]!.owner_inbox_read, false);
+  assert.deepEqual((await f.browser(path, "PUT", { enabled: false })).body, { grant_id: relayGrant, enabled: false });
+  const consentAudits = (await f.env.database.query<{ data: { oauth_grant_id: string; enabled: boolean } }>(
+    "SELECT data FROM delegation_audit_events WHERE event = 'human_inbox.reviewer_changed' ORDER BY id")).rows;
+  assert.deepEqual(consentAudits.map(row => row.data), [
+    { oauth_grant_id: relayGrant, enabled: true }, { oauth_grant_id: relayGrant, enabled: false },
+  ]);
+
 });
 
 test("a reconnected agent polls read-only with as; every not-found case answers the same, and a denied read logs ids only", async (t) => {
