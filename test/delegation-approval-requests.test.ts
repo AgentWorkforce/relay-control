@@ -22,9 +22,12 @@ function toolError(result: CallResult): string {
 
 const MERGE = { class: "merge", target: "acme/web#7", conditions: [{ type: "ci_green" }] };
 
-async function setup(t: TestContext) {
+// approvalsPage: whether the install's dashboard serves /dashboard/approvals/<id>
+// (SELFHOST_APPROVALS_PAGE). These tests exercise the request flow, so it is on.
+async function setup(t: TestContext, approvalsPage = true) {
   const clock = { offsetMs: 0 };
-  const env = await copilotDesktopSetup(t, { now: () => new Date(Date.now() + clock.offsetMs) });
+  const env = await copilotDesktopSetup(t, { now: () => new Date(Date.now() + clock.offsetMs) }, undefined,
+    { approvalsPageEnabled: approvalsPage });
   const desktop = await env.desktopSignIn({ hostName: "owner-box" });
   const base = `/api/v1/workspaces/${env.workspaceId}`;
   const browser = (path: string, method: string, body?: unknown, cookie = desktop.session, origin = env.origin) =>
@@ -45,6 +48,20 @@ async function setup(t: TestContext) {
       WHERE event LIKE 'approval%' ORDER BY id`)).rows;
   return { env, clock, desktop, base, browser, cliToken, client, call, ask, approvals, events };
 }
+
+test("with no approvals page on this install, a request is refused before anything is written", async (t) => {
+  const f = await setup(t, false);
+  structured(await f.call("join_relay", { name: "owner-bot" }));
+  const refused = toolError(await f.call("request_owner_approval", { actions: [MERGE], note: "CI is green on #7" }));
+  assert.match(refused, /^approvals_unavailable: /);
+  assert.match(refused, /Nothing was requested/);
+  // No dead approve_url is handed out, and nothing is stored or audited.
+  assert.doesNotMatch(refused, /dashboard\/approvals/);
+  const stored = await f.env.database.query<{ n: string }>("SELECT count(*)::text AS n FROM delegation_approval_requests");
+  assert.equal(stored.rows[0]!.n, "0");
+  assert.deepEqual(await f.events(), []);
+  assert.deepEqual(await f.approvals(), []);
+});
 
 test("a delegate's request mints nothing; the owner's approve mints exactly its actions as Tier O, once", async (t) => {
   const f = await setup(t);

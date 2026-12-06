@@ -1,0 +1,61 @@
+# Workspace group-directory source (T98 / T173)
+
+Control owns the workspace, its human member IDs, group IDs and assignments.
+The offline source is `groupDirectorySource` in `src/group-directory/store.ts`.
+A trusted Control caller supplies capabilities for the workspaces its policy reader
+is authorized to read. The store constructor takes an internal Control workspace
+UUID. Never construct capabilities from unverified request parameters. The write
+methods are internal administration operations. This PR exposes no HTTP routes.
+
+## Policy contract
+
+Embed the following object as `policy.groupDirectory` inside the existing
+authenticated policy pull. The outer version and ETag remain global. Sign the
+raw policy response using the existing `X-Relaycontrol-Signature` scheme.
+Aliases below illustrate the opaque IDs emitted by the Control database.
+
+```json
+{"schema":"v1","workspaces":[{
+  "workspaceId":"ws_fixture","directoryVersion":7,
+  "issuedAt":"2026-11-28T20:00:00.000Z","validUntil":"2026-11-28T20:01:00.000Z",
+  "groups":[{"groupId":"grp_founders","state":"active"}],
+  "members":[
+    {"userId":"usr_alice","state":"active","groupRefs":["grp_founders"]},
+    {"userId":"usr_bob","state":"active","groupRefs":[]}
+  ]
+}]}
+```
+
+- Compare directory versions only within the same workspace. Every effective edit
+  advances that workspace's durable counter, including cascaded membership removal.
+  The source locks the workspace head while materializing one revision. Repeated
+  reads of a current version yield identical contents and timestamps. The first read at or after age 30 seconds renews the 60-second lease and
+  advances the version. Earlier reads of an unchanged directory are byte-stable. Versions may skip numbers.
+- IDs are opaque. Explicit workspace enrollment requires current Control organization
+  membership. Group assignment requires a member and a live group in the same
+  workspace. Revoking organization membership deletes enrollment and assignments.
+  Rejoining requires explicit enrollment. Retiring a group removes its assignments
+  and publishes its ID with state `tombstoned` in subsequent snapshots. Creating another group allocates a new ID. Organization
+  teams, agent aliases and display names supply no authority.
+- A snapshot is usable only for its workspace and for
+  `issuedAt <= now < validUntil` (60 seconds). A never-enabled workspace produces
+  an unavailable error. An enabled, empty directory produces a versioned empty list.
+  Treat missing or disabled members as denied, including agents acting for them.
+  Reject version rollback, changed content at the same version and invalid references.
+  After restoring an older database, reconcile with the consumer's durable version
+  floor before publishing. A stale store cannot reset a consumer's floor.
+- Relaygate owns the never-reused mapping from (workspaceId, groupId) to internal
+  numeric gid. For the T99 fixture it maps grp_founders to 7101 and grants group
+  read on sess_sensitive. After Alice's group removal, her next directory has
+  no founders reference. Both Alice and her existing agent lose that inherited
+  read when the new version is enforced. Cached older authorization must expire
+  by its own deadline. Restriction writes compare expectedDirectoryVersion in
+  the session's workspace. Audit both global and workspace versions.
+- An outer publisher must advance its global signed version when embedding a
+  changed directory, including a lease renewal. The integration must authenticate
+  the reader and poll frequently enough for propagation. With a poll interval of
+  at most 10 seconds, a healthy publisher has at least 20 seconds of the prior
+  lease left to deliver the renewal. A missed deadline still expires that workspace.
+  Synthetic tests exercise the producer and a small consumer model. Hosted
+  publication, real Relaygate enforcement and the Pipeline surfaces need their
+  respective integration tests.

@@ -6,6 +6,13 @@ import { capturePolicyFromRow, type CapturePolicy } from "./capture-policy.js";
 import { consentAttemptKey, type ConsentAttempt } from "./auth/desktop-login.js";
 import type { Database, SqlExecutor } from "./database.js";
 import { revokeMcpOAuthGrantRows } from "./mcp/oauth/store.js";
+import {
+  approveDeviceForWebSession,
+  contestPendingForWebSession,
+  lockLiveOauthGrant,
+  shortHash,
+  type WebSessionApprovalResult,
+} from "./auth/web-session-approval.js";
 import { closeOpenTeamAssignmentInTx } from "./teams/store.js";
 import { lockRelaycastWorkspace } from "./relaycast-workspace-lock.js";
 import { retireWorkspaceIdentitiesInTx } from "./replicas/service.js";
@@ -30,7 +37,7 @@ import {
 } from "./crypto.js";
 
 const ACCESS_TOKEN_TTL_MS = 24 * 60 * 60 * 1_000;
-const REFRESH_TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1_000;
+export const REFRESH_TOKEN_TTL_MS = 90 * 24 * 60 * 60 * 1_000;
 const DEVICE_CODE_TTL_MS = 10 * 60 * 1_000;
 /**
  * Dashboard browser sessions (/login device page, OIDC / email sign-in) start
@@ -1380,7 +1387,15 @@ export class ControlPlaneStore {
    * stored name gets, so invisible characters and padding don't slip past)
    * gets ReservedClientNameError.
    */
-  async startDeviceAuthorization(clientName?: string, desktopHostName?: string | null, options: { reserved?: boolean } = {}): Promise<{
+  async startDeviceAuthorization(clientName?: string, desktopHostName?: string | null, options: {
+    reserved?: boolean;
+    /** The claude.ai/code session this device runs in (validated by the route), for approve_relay_device. */
+    webSessionId?: string | null;
+    /** The workspace the device asks to join; only approve_relay_device reads it. */
+    requestedWorkspaceId?: string | null;
+    /** The caller's IP, only hashed into the contest log line. */
+    clientIp?: string | null;
+  } = {}): Promise<{
     deviceCode: string;
     userCode: string;
     expiresAt: string;
@@ -1395,21 +1410,37 @@ export class ControlPlaneStore {
     for (let attempt = 0; attempt < 5; attempt += 1) {
       const userCode = generateUserCode();
       try {
-        await this.database.query(
-          `INSERT INTO device_authorizations
-            (id, device_code_hash, user_code, client_name, interval_seconds, expires_at,
-             desktop_host_name)
-           VALUES ($1, $2, $3, $4, $5, $6, $7)`,
-          [
-            randomUUID(),
-            hashSecret(deviceCode),
-            userCode,
-            client,
-            this.devicePollIntervalSeconds,
-            expiresAt,
-            desktopHostName ?? null,
-          ],
-        );
+        const webSessionId = options.webSessionId ?? null;
+        const contested = await this.database.transaction(async (tx) => {
+          // At most one request per web session is approvable from the session
+          // (web-session-approval.ts): a collision contests them all.
+          const collided = webSessionId ? await contestPendingForWebSession(tx, webSessionId) : 0;
+          await tx.query(
+            `INSERT INTO device_authorizations
+              (id, device_code_hash, user_code, client_name, interval_seconds, expires_at,
+               desktop_host_name, web_session_id, requested_workspace_id, web_session_contested_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $10::boolean THEN now() END)`,
+            [
+              randomUUID(),
+              hashSecret(deviceCode),
+              userCode,
+              client,
+              this.devicePollIntervalSeconds,
+              expiresAt,
+              desktopHostName ?? null,
+              webSessionId,
+              options.requestedWorkspaceId ?? null,
+              collided > 0,
+            ],
+          );
+          return collided;
+        });
+        if (contested > 0 && webSessionId) {
+          // The strongest attack signal this design produces. Hashes only.
+          console.warn(JSON.stringify({ event: "device_approval.web_session_contested",
+            webSessionHash: shortHash(webSessionId), contestedRequests: contested + 1,
+            clientIpHash: options.clientIp ? shortHash(options.clientIp) : null }));
+        }
         return {
           deviceCode,
           userCode,
@@ -1432,6 +1463,8 @@ export class ControlPlaneStore {
     userCode: string;
     clientName: string | null;
     desktopHostName: string | null;
+    /** A second request was started for the same Claude Code on the web session while this one was pending. */
+    contested: boolean;
     status: "pending" | "approved" | "denied" | "expired" | "consumed";
     expiresAt: string;
   } | null> {
@@ -1443,8 +1476,9 @@ export class ControlPlaneStore {
       desktop_host_name: string | null;
       status: "pending" | "approved" | "denied" | "expired" | "consumed";
       expires_at: Date | string;
+      web_session_contested_at: Date | string | null;
     }>(
-      `SELECT user_code, client_name, desktop_host_name, status, expires_at
+      `SELECT user_code, client_name, desktop_host_name, status, expires_at, web_session_contested_at
          FROM device_authorizations WHERE user_code = $1`,
       [userCode],
     );
@@ -1457,9 +1491,27 @@ export class ControlPlaneStore {
       userCode: row.user_code,
       clientName: row.client_name,
       desktopHostName: row.desktop_host_name,
+      contested: !lapsed && row.status === "pending" && Boolean(row.web_session_contested_at),
       status: lapsed ? "expired" : row.status,
       expiresAt: expiresAt.toISOString(),
     };
+  }
+
+  /**
+   * approve_relay_device (src/auth/web-session-approval.ts): approve this
+   * Claude Code on the web session's own pending device request as the OAuth
+   * person, in the connection's workspace.
+   */
+  async approveDeviceFromWebSession(input: {
+    userCode: string;
+    webSessionId: string | null | undefined;
+    userId: string;
+    organizationId: string;
+    workspaceId: string;
+    oauthGrantId: string;
+    fence?: (tx: SqlExecutor) => Promise<void>;
+  }): Promise<WebSessionApprovalResult> {
+    return approveDeviceForWebSession(this.database, { ...input, signedInWindowMs: REFRESH_TOKEN_TTL_MS });
   }
 
   async decideDeviceAuthorization(input: {
@@ -1510,6 +1562,17 @@ export class ControlPlaneStore {
     | { kind: "error"; error: string; intervalSeconds: number }
   > {
     return this.database.transaction(async (tx) => {
+      // Lock order is grant, then device row, as connector revocation takes
+      // them (revokeMcpOAuthGrantRows locks the grant, then updates device
+      // rows). Read which grant approved this request without a lock, share-
+      // lock it first, then lock the row and check the grant is unchanged.
+      // The opposite order deadlocks a poll against a concurrent revocation.
+      const link = await tx.query<{ grant_id: string | null }>(
+        "SELECT approved_by_oauth_grant_id AS grant_id FROM device_authorizations WHERE device_code_hash = $1",
+        [hashSecret(deviceCode)],
+      );
+      const linkedGrant = link.rows[0]?.grant_id ?? null;
+      const grantLive = linkedGrant ? await lockLiveOauthGrant(tx, linkedGrant) : true;
       const found = await tx.query<{
         id: string;
         status: string;
@@ -1520,9 +1583,10 @@ export class ControlPlaneStore {
         approved_by_user_id: string | null;
         organization_id: string | null;
         workspace_id: string | null;
+        approved_by_oauth_grant_id: string | null;
       }>(
         `SELECT id, status, client_name, interval_seconds, last_polled_at, expires_at,
-                approved_by_user_id, organization_id, workspace_id
+                approved_by_user_id, organization_id, workspace_id, approved_by_oauth_grant_id
            FROM device_authorizations
           WHERE device_code_hash = $1 FOR UPDATE`,
         [hashSecret(deviceCode)],
@@ -1560,6 +1624,15 @@ export class ControlPlaneStore {
       if (row.status !== "approved") return fail("authorization_pending");
       if (!row.approved_by_user_id || !row.organization_id || !row.workspace_id) {
         return fail("invalid_grant");
+      }
+      // A device approve_relay_device approved is collected only while its
+      // connector is live, serialized with that connector's revocation. An
+      // approval that landed between the unlocked read and the row lock has a
+      // grant this transaction did not lock: refuse rather than mint past it.
+      if (row.approved_by_oauth_grant_id !== linkedGrant) return fail("authorization_pending");
+      if (row.approved_by_oauth_grant_id && !grantLive) {
+        await tx.query("UPDATE device_authorizations SET status = 'denied', updated_at = now() WHERE id = $1 AND status = 'approved'", [row.id]);
+        return fail("access_denied");
       }
       const tokens = await this.issueTokens(tx, {
         userId: row.approved_by_user_id,

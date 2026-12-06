@@ -417,6 +417,8 @@ test("on a gate-only install a lapsed participant whose name now belongs to anot
 
 test("on a gate-only install polling an approval request renews nothing, even when the relaygate token is rejected", async (t) => {
   const { env, state, issue, connect, rows } = await gateHosted(t);
+  // The install's dashboard serves the approvals page, so a request can be made (SELFHOST_APPROVALS_PAGE).
+  env.config.approvalsPageEnabled = true;
   const desktop = await env.desktopSignIn({ hostName: "owner-box" });
   const enabled = await request(env.origin, `/cloud/api/v1/workspaces/${env.workspaceId}/delegates/policy`,
     { method: "PUT", cookie: desktop.session, body: { delegation_enabled: true }, headers: { origin: env.origin } });

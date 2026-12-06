@@ -275,7 +275,7 @@ async function relayFixture(t:test.TestContext) {
     principal:f.connection.access.principal,
     workspace:{id:f.owner.workspaceId,organizationId:f.owner.organizationId,name:"Fake Workspace",
       relaycastWorkspaceId:"fake-workspace",relaycastApiKey:"rk_fake",role:"member"},
-    authMode:"oauth",role:"member",origin:ORIGIN,endpointUrl:RESOURCE,
+    authMode:"oauth",role:"member",origin:ORIGIN,approvalsPageEnabled:false,endpointUrl:RESOURCE,
     desktopCall:desktopCallContext({},new Headers()),
     readHistory:async()=>{throw new Error("No History authority");},
     members:async()=>[{userId:f.owner.userId,email:"fake@example.test",name:"Fake User"}],
@@ -1574,7 +1574,8 @@ test("include_replies reports a thread that fails to load on its post and still 
 test("an approval request poll never reads as a retiring identity through a name-only grant, and writes nothing",async t=>{
   const f=await relayFixture(t);await f.service.join({});
   await f.database.query("INSERT INTO delegation_policies (workspace_id, delegation_enabled) VALUES ($1, true)",[f.owner.workspaceId]);
-  const asked=await f.service.requestOwnerApproval({actions:[{class:"merge",target:"acme/web#7",conditions:[{type:"ci_green"}]}]});
+  // The install's dashboard serves the approvals page, so a request can be made (SELFHOST_APPROVALS_PAGE).
+  const asked=await relayService({...f.context,approvalsPageEnabled:true}).requestOwnerApproval({actions:[{class:"merge",target:"acme/web#7",conditions:[{type:"ci_green"}]}]});
   assert.equal((await f.service.ownerApprovalRequest(asked.request_id)).status,"pending");
   await f.oauth.revokeMcpOAuthGrant(f.owner.grantId,"fake-disconnect");
   // The participant row stays until teardown; a later unpinned grant of the same name must not adopt it.

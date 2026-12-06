@@ -1,3 +1,4 @@
+import { normalizeReadIncomplete, READ_INCOMPLETE_HEADER } from "../sessions/read-incomplete.js";
 import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { SelfhostConfig } from "../config.js";
@@ -157,7 +158,7 @@ export async function readViaSessionRead(config:ReaderConfig,identity:HistoryIde
     }
     const body:unknown=await response.json().catch(()=>null);
     if(!isRecord(body)) throw new UpstreamError("read",response.status);
-    return {status:"ok",body};
+    return {status:"ok",body:normalizeReadIncomplete(body,response.headers.get(READ_INCOMPLETE_HEADER))};
   }
   throw new UpstreamError("read",401);
 }
