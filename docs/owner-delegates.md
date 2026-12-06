@@ -243,38 +243,39 @@ is an owner-made grant with `kind: "approver"`, created through `POST
   approvers. Its signed claims, the attestation and redeem audit rows and
   the redeem response carry `approver: {grant_id, agent_id, address,
   granted_by, granted_by_standing}`, as does a release gate's
-  `gate.redeemed` row. In Cloud, `granted_by_standing` is whether the
-  granter owns the whole repository in CODEOWNERS on every governing
-  branch (the default branch and its configured merge targets), judged
-  fresh at redeem. relay-control reads no CODEOWNERS and always reports
-  `none`, so repository rules never count an approver redeemed here as a
-  code owner's OK.
+  `gate.redeemed` row. In Cloud, `granted_by_standing` is `code_owner`
+  when the granter owns the whole repository in CODEOWNERS on every
+  governing branch (the default branch and its configured merge targets),
+  judged fresh at redeem, and `none` otherwise. relay-control reads no
+  CODEOWNERS and always reports `none`, so repository rules never count an
+  approver redeemed here as a code owner's OK.
 - An approver grant holds only the `release` class (the write-time limits
   below), so it never covers deploy, secret_change or destructive.
   High-risk actions stay single use per action.
 - **What an approver can redeem here.** Cloud refuses a PR target outright
-  (`unattributable_target`: GitHub records no pusher a redeem could
-  check). On a release it reads GitHub against the previous shipped
-  release, and on a land against the default branch. It refuses commits
-  the approver authored or committed (`self_approval`), commits it cannot
-  attribute to a verified signer (`unattributed_commit`), commits GitHub
-  itself made (`github_made_commit`), and changes off the repository's
-  approver allow-list or on its protected paths (`protected_path`). Both
-  lists live in Cloud's `lib/delegation/protected-paths.ts`
+  (`unattributable_target`, logged with cause `pusher_unprovable`: GitHub
+  records no pusher a redeem could check). On a release it reads GitHub
+  against the previous shipped release, and on a land against the default
+  branch. It refuses commits the approver authored or committed
+  (`self_approval`), commits it cannot attribute to a verified signer
+  (`unattributed_commit`), commits GitHub itself made
+  (`github_made_commit`), and changes off the repository's approver
+  allow-list or on its protected paths (`protected_path`). Both lists live
+  in Cloud's `lib/delegation/protected-paths.ts`
   (`APPROVER_ALLOWED_PATHS`, `APPROVER_PROTECTED_PATHS`), and the
   protected paths include CODEOWNERS, the approval rules, `.github/`,
   `.claude/`, migrations, merge-train and delegation code. relay-control
   reads no GitHub state for delegation, so none of those can be checked:
   an approver's merge, pr_ops and release redeems answer
-  `condition_unavailable` (Cloud refuses the first two as
-  `unattributable_target`). Every other class is `unattributable_target`,
-  as in Cloud: an approver is only ever redeemed for a release or land.
-  That includes deploy, secret_change and destructive (their targets name
-  no repository and commit) and spend, external_comms, config_change and
-  prompt_approval, which an approver redeemed here before
-  (#owner-decisions 252264737111511040, 252273679358218240). So no
-  approver redeem succeeds on relay-control. These rules also apply at a
-  release-gate redeem.
+  `condition_unavailable` (Cloud refuses the first two, which are PR
+  targets, as `unattributable_target`). Every other class is
+  `unattributable_target`, as in Cloud: an approver is only ever redeemed
+  for a release or land. That includes deploy, secret_change and
+  destructive (their targets name no repository and commit) and spend,
+  external_comms, config_change and prompt_approval, which an approver
+  redeemed here before (#owner-decisions 252264737111511040,
+  252273679358218240). So no approver redeem succeeds on relay-control.
+  These rules also apply at a release-gate redeem.
 - **Write-time limits, as Cloud (cloud#6789).** Before the code-owner check,
   `POST /delegates` with `kind: "approver"` refuses any scope class but
   `release` (`400 approver_class_not_release`; a land is a release target)

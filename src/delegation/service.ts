@@ -1794,13 +1794,15 @@ export function approverScopeRefusal(scopes: ReadonlyArray<{ class: string }>, r
 
 /**
  * Why a granted approver may not redeem this action here, if it may not (the
- * twin of Cloud's approver PR and target refusals). Cloud reads GitHub at
- * redeem: on a PR it refuses a PR a listed login authored or committed to
- * (self_approval), one with an unattributed commit (unattributed_commit) or one
- * touching a protected path (protected_path); a release or land target is
- * checked the same way through compare(default...sha). relay-control reads no
- * GitHub state for delegation, so none of those checks can run and those
- * actions fail closed with condition_unavailable: an unchecked exclusion never
+ * twin of Cloud's approver target refusals). Cloud refuses a PR target
+ * outright (unattributable_target, cause pusher_unprovable). For a release it
+ * compares against the previous shipped release, and for a land against the
+ * default branch, refusing a commit a listed login authored or committed
+ * (self_approval), one it cannot attribute (unattributed_commit), one GitHub
+ * itself made (github_made_commit) or a file off the allow-list or on a
+ * protected path (protected_path). relay-control reads no GitHub state for
+ * delegation, so none of those checks can run and its merge, pr_ops and release
+ * redeems fail closed with condition_unavailable: an unchecked exclusion never
  * counts as passed. Every class but release is refused as unattributable_target,
  * as in Cloud (its approverActionCause, cloud#6765 and cloud#6789): an approver is
  * only ever redeemed for a release or land. That includes deploy, secret_change
