@@ -444,6 +444,32 @@ The image runs as an unprivileged user. In production, run
 
 ## Bootstrap
 
+### Isolated real-Engine development
+
+The local `scripts/dev-server.ts` harness can exercise the real device-auth and
+node-claim handlers against a separately owned loopback Engine. Set
+`DEV_CONTROL_CONFIG_FILE` to an owner-only regular JSON file (mode 0600) with
+`relaycastOrigin` (a bare loopback HTTP origin), `bootstrapToken` (32-64 random
+bytes encoded as hex), and `encryptionKeyHex` (32 random bytes encoded as hex).
+Generate these credentials separately for this test environment; keep the file
+outside Git. Start with a fresh private `DEV_PGLITE_DIR` and an unused `PORT`:
+
+```sh
+DEV_CONTROL_CONFIG_FILE=/absolute/private/control.json \
+DEV_PGLITE_DIR=/absolute/private/control-db PORT=3101 \
+npx tsx scripts/dev-server.ts
+```
+
+This mode creates no fixture organization, owner or workspace. Use the normal
+HTTP bootstrap endpoints below with the private bootstrap bearer and the real
+Engine-issued workspace credential, then the normal device start/approve/token
+flow. Claims still verify the actual node token against that Engine and check
+workspace membership. The harness binds only to loopback and refuses
+`NODE_ENV=production`. Hosted configuration validation and claim handlers are
+unchanged. History remains unconfigured in this harness; this composition does
+not qualify session-history ingestion or reads. Without the explicit file, the
+existing fixture-backed development mode is retained.
+
 Set `SELFHOST_BOOTSTRAP_ORG_NAME`, `SELFHOST_BOOTSTRAP_ADMIN_EMAIL` and
 `RELAYCAST_INTERNAL_SECRET`, and configure a sign-in method (OIDC or email
 links): on first start the API creates the organization, its owner and a
