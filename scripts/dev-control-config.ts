@@ -15,7 +15,7 @@ function requireSupportedHost(): void {
   }
 }
 
-function readPrivateJson(file: string, label: string): unknown {
+export function readPrivateDevJson(file: string, label: string): unknown {
   requireSupportedHost();
   if (!lstatSync(file).isFile()) {
     throw new Error(`${label} must be an owned private regular file`);
@@ -38,7 +38,7 @@ function readPrivateJson(file: string, label: string): unknown {
 const repeatedByte = (hex: string) => new Set(Buffer.from(hex, "hex")).size < 2;
 
 export function readDevControlConfig(file: string): DevControlConfig {
-  const value = readPrivateJson(file, "DEV_CONTROL_CONFIG_FILE");
+  const value = readPrivateDevJson(file, "DEV_CONTROL_CONFIG_FILE");
   if (!value || typeof value !== "object" || Array.isArray(value)) {
     throw new Error("DEV_CONTROL_CONFIG_FILE must contain a configuration object");
   }
@@ -87,7 +87,7 @@ export function prepareDevDataDirectory(directory: string, config: DevControlCon
     config.relaycastOrigin, config.bootstrapToken, config.encryptionKey.toString("hex"),
   ])).digest("hex");
   if (existsSync(marker)) {
-    const stored = readPrivateJson(marker, "Development database mode marker");
+    const stored = readPrivateDevJson(marker, "Development database mode marker");
     if (!stored || typeof stored !== "object" || Array.isArray(stored) ||
         (stored as Record<string, unknown>).version !== 1 ||
         (stored as Record<string, unknown>).configSha256 !== fingerprint) {

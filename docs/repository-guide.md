@@ -478,6 +478,28 @@ unchanged. History remains unconfigured in this harness; this composition does
 not qualify session-history ingestion or reads. Without the explicit file, the
 existing fixture-backed development mode is retained.
 
+Before the native receipt run, verify the separately supplied Engine fixture and
+Control workspace through their normal read-only HTTP seams:
+
+```sh
+DEV_WORKSPACE_PROOF_FILE=/absolute/private/workspace-proof.json \
+npx tsx scripts/verify-dev-workspace.ts
+```
+
+The proof file must be an owned regular mode-0600 file containing all seven
+fields: `controlOrigin`, `engineOrigin`, `engineWorkspaceId`,
+`engineWorkspaceKey`, `controlBootstrapToken`, `organizationId`, and
+`controlWorkspaceId`. Use the isolated Engine owner's issued workspace ID/key
+and the IDs returned by normal Control bootstrap; keep this file outside Git.
+Private files keep credentials out of command arguments and environment dumps.
+Both origins must be bare loopback HTTP origins; never point this command at
+shared Cloud. The command authenticates `GET /v1/workspace` with the supplied
+Engine key, requires its issued ID to match, then authenticates Control's normal
+workspace-list endpoint and requires the same binding. It follows no redirects,
+creates no tenants or agents, changes no configuration, and prints only the
+binding outcome. This is a configuration seam check, not node acceptance,
+native consumption, sender reconnect, or live device proof.
+
 Set `SELFHOST_BOOTSTRAP_ORG_NAME`, `SELFHOST_BOOTSTRAP_ADMIN_EMAIL` and
 `RELAYCAST_INTERNAL_SECRET`, and configure a sign-in method (OIDC or email
 links): on first start the API creates the organization, its owner and a
