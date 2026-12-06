@@ -318,6 +318,9 @@ test("a reconnected agent polls read-only with as; every not-found case answers 
   const f = await setup(t);
   await f.call("join_relay", { name: "owner-bot" });
   const asked = await f.ask({ actions: [MERGE], note: "private reason" });
+  const question = structured(await f.call("ask_owner_question", {
+    question: "Which branch should I verify?", idempotency_key: "poll-question",
+  }));
   const participants = async () => (await f.env.database.query(
     "SELECT id, agent_name, agent_remote_id, session_hash, token_ciphertext, relaygate_agent_id, admitted_clients FROM hosted_relay_participants ORDER BY id")).rows;
   const before = await participants();
@@ -337,6 +340,11 @@ test("a reconnected agent polls read-only with as; every not-found case answers 
   assert.match(APPROVAL_REQUEST_NOT_FOUND, /poll again with as set to the hosted name/);
   // Naming the participant the request was made as finds it, and writes nothing.
   assert.equal(structured(await poll({ request_id: asked.request_id, as: "owner-bot" })).status, "pending");
+  const pollQuestion = (args: Record<string, unknown>) => reconnected.callTool({ name: "get_owner_question", arguments: args });
+  const questionWithoutIdentity = toolError(await pollQuestion({ request_id: question.request_id }));
+  const questionMissing = toolError(await pollQuestion({ request_id: "huq_doesnotexist1", as: "owner-bot" }));
+  assert.equal(questionWithoutIdentity, questionMissing);
+  assert.equal(structured(await pollQuestion({ request_id: question.request_id, as: "owner-bot" })).status, "pending");
   assert.deepEqual(await participants(), before);
   assert.equal(lines.length, 0, lines.join("\n"));
   // Another of the owner's agents reading it is denied with the same text, logged with ids only.
