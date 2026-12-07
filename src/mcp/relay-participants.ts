@@ -1569,7 +1569,7 @@ function createRelayService(context: McpContext) {
 
   /** Native provider identities never become participant rows. Only send opts into Capy. */
   async function hostedActor<T>(as: string | undefined, fn: (identity: Identity, original?: DesktopActor) => Promise<T>,
-    options: { factory?: boolean; capy?: boolean; direct?: boolean; reply?: boolean } = {}): Promise<T> {
+    options: { factory?: boolean; capy?: boolean; direct?: boolean; reply?: boolean; create?: boolean } = {}): Promise<T> {
     const viaCapy = options.capy === true && capyFallback(as);
     const viaFactory = !viaCapy && options.factory === true && factoryFallback(as);
     if (managed) {
@@ -1597,6 +1597,7 @@ function createRelayService(context: McpContext) {
     if (!hosted && viaCapy) return fn((await capyActor(as))!);
     if (!hosted && viaFactory) return fn(await factoryActor(as));
     if (!hosted) {
+      if (options.create === false) throw new RelayToolError("Workspace leadership requires an existing Relay identity. Call join_relay first, then retry.");
       await join({});
       hosted = await participant();
     }
@@ -2130,13 +2131,16 @@ function createRelayService(context: McpContext) {
     async workspaceLeader(action: "add" | "remove") {
       // Both Desktop and hosted identities carry relaygate-only tokens on these installs.
       if (gate) throw new RelayToolError("Workspace leader self membership requires a direct Relaycast agent identity on this install.");
+      if (oauth && context.cursorCloud && await hostedClient() === "cursor-cloud") {
+        throw new RelayToolError("Workspace leadership requires one authenticated agent identity. This shared Cursor cloud connection cannot identify a run on an empty-input call; no leader membership was changed.");
+      }
       return hostedActor(undefined, async identity => {
         const current = await client.authenticatedAgent(identity.token);
         const expectedId = "agentId" in identity ? identity.agentId
           : "row" in identity ? (identity as Hosted).row.agentRemoteId : null;
         if (!expectedId || current.id !== expectedId || current.status === "released") throw new RelayToolError(CARD_IDENTITY_CHANGED);
         return client.changeOwnWorkspaceLeader(identity.token, action, expectedId as string);
-      });
+      }, { direct: true, create: false });
     },
     async setCard(input: SetCardInput & { as?: string }) {
       const own = await ownCardIdentity(input.as);

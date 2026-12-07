@@ -404,3 +404,17 @@ test("required run identity: an existing Grok routine can still be read and disc
   assert.match(f.failed(await f.call("connect_grok_bot_routine", { mode: "webhook" })), /SELFHOST_CURSOR_CLOUD_RUN_IDENTITY=optional/);
   assert.equal(f.ok(await f.call("disconnect_grok_bot_routine")).removed, 1);
 });
+
+
+for (const runIdentity of ["optional", "required"] as const) {
+  test(`workspace leadership refuses ambiguous Cursor run identity (${runIdentity})`, async t => {
+    const f = await fixture(t, { cursorCloud: { runIdentity, trustedTeams: ["77"] } });
+    f.ok(await f.call("join_relay", { cursor_identity_token: f.issuer.mint(await f.nonce()) }));
+    const before = f.world.agents.size;
+    for (const name of ["become_workspace_leader", "leave_workspace_leader"]) {
+      assert.match(f.failed(await f.call(name)), /shared Cursor cloud connection cannot identify a run/);
+    }
+    assert.equal(f.world.agents.size, before);
+    assert.equal(f.world.leaderAudit.length, 0);
+  });
+}

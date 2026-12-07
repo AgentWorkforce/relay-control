@@ -667,3 +667,19 @@ test("rotating current sender preserves the registration row and legacy session 
   delete f.original.metadata.renamed_to;
   assert.equal(value(await f.call("send_relay_message", { to: "peer", text: "renamed back" })).from, f.original.name);
 });
+
+
+for (const provider of [false, true]) {
+  test(`workspace leadership uses the current verified Codex DM sender (provider=${provider})`, async t => {
+    const f = await fixture(t, provider);
+    for (const tool of ["become_workspace_leader", "leave_workspace_leader"]) {
+      const receipt = value(await f.call(tool));
+      assert.equal(receipt.agent_id, f.current.id);
+      assert.notEqual(receipt.agent_id, f.original.id);
+    }
+    assert.ok(f.env.world.leaderAudit.every(event => event.agent_id === f.current.id));
+    await f.sync([f.identity(f.original, "codex")]);
+    assert.match(error(await f.call("become_workspace_leader")), /sender|sync/i);
+    assert.equal(f.env.world.leaderAudit.length, 2);
+  });
+}

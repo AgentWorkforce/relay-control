@@ -64,4 +64,9 @@ cached list on their normal schedule. This requires an engine version providing
 the self endpoints before the Control code is deployed. Gate-only identities
 are refused on this install because their tokens are scoped to relaygate;
 Control never forwards a gate token to Relaycast or uses the workspace key in
-its place. These code PRs authorize no deployment or live membership changes.
+its place. Shared Cursor cloud connections also refuse: their run identity
+currently requires an `as` selector, and these tools accept no identity
+arguments. A trusted per-call run binding is required to support them. An
+unjoined session is told to join first; leaving never creates a new agent.
+Native Codex chats act as their current verified DM sender, including after
+a rename. These code PRs authorize no deployment or live membership changes.

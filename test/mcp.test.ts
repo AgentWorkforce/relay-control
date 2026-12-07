@@ -2201,3 +2201,16 @@ test("workspace leader MCP tools mutate only caller membership and preserve audi
   assert.equal(writes.length, 5);
   assert.ok(writes.every(c => c.body === null));
 });
+
+
+test("leaving workspace leadership before joining neither registers nor binds an agent", async t => {
+  const env = await setup(t);
+  const client = await relayClient(t, env);
+  const before = env.relay.world.agents.size;
+  const result = await client.callTool({ name: "leave_workspace_leader", arguments: {} });
+  assert.match(toolError(result), /existing Relay identity/);
+  assert.equal(env.relay.world.agents.size, before);
+  assert.equal((await env.database.query("SELECT 1 FROM hosted_relay_participants")).rows.length, 0);
+  assert.equal(env.relay.world.leaderAudit.length, 0);
+  structured(await client.callTool({ name: "join_relay", arguments: { name: "intended-name" } }));
+});
