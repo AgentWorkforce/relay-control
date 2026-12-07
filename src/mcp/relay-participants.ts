@@ -613,7 +613,7 @@ function createRelayService(context: McpContext) {
         }), desktop: true as const };
       } catch (error) {
         if (error instanceof DesktopIdentityUnavailable) {
-          if (error.identityReason) throw new WorkspaceLeaderRefusalError(error.message, error.identityReason);
+          if (error.identityReason) throw new WorkspaceLeaderRefusalError(error.message, error.identityReason, error.expectedActor);
           throw new RelayToolError(error.message);
         }
         throw error;
@@ -653,7 +653,7 @@ function createRelayService(context: McpContext) {
             return { sender: null, original, reason: await codexMissingSenderReason({ database, keyring,
               workspaceId, userId, relaycastWorkspaceId: relayWorkspaceId, nativeSessionId: native.id, original }) };
           } catch (recheckError) {
-            if (recheckError instanceof CanonicalDesktopIdentityChanged) throw new WorkspaceLeaderRefusalError(recheckError.message, "identity_changed");
+            if (recheckError instanceof CanonicalDesktopIdentityChanged) throw new WorkspaceLeaderRefusalError(recheckError.message, "identity_changed", recheckError.expectedActor);
             return { sender: null, original, reason: recheckError instanceof DesktopIdentityUnavailable && recheckError.failure === "invalid"
               ? "codex_sender_invalid" as const : "codex_sender_unverified" as const };
           }

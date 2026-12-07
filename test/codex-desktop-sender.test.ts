@@ -687,3 +687,36 @@ for (const provider of [false, true]) {
     assert.equal(f.env.world.leaderAudit.length, 2);
   });
 }
+
+
+for (const provider of [false, true]) {
+  test(`workspace leader audit retains the native stored actor on initial refusal (provider=${provider})`, async t => {
+    enableWorkspaceLeaderSelf(t);
+    const f = await fixture(t, provider);
+    Object.assign(f.original, { workspaceKey: "rk_primary" });
+    const original = f.env.world.handle;
+    let reason: "identity_changed" | "released" = "identity_changed";
+    t.mock.method(f.env.world, "handle", async (...args: Parameters<typeof original>) => {
+      const result = await original(...args);
+      if (args[0] !== "GET" || args[1] !== "/v1/agent" || args[3] !== f.original.token || !result) return result;
+      const body = result.body as { ok: boolean; data: Record<string, unknown> };
+      return { ...result, body: { ...body, data: { ...body.data,
+        ...(reason === "released" ? { status: "released" } : { id: "replacement", name: "UNTRUSTED_OBSERVED_NAME" }),
+      } } };
+    });
+    const warning = t.mock.method(console, "warn", () => {});
+    for (const value of ["identity_changed", "released"] as const) {
+      reason = value;
+      for (const tool of ["become_workspace_leader", "leave_workspace_leader"]) {
+        assert.match(error(await f.call(tool)), /Nothing was sent/);
+        const event = warning.mock.calls.filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership").at(-1)!.arguments[1] as Record<string, unknown>;
+        assert.equal(event.refusal_reason, reason);
+        assert.equal(event.agent_id, f.original.id);
+        assert.equal(event.agent_name, f.original.name);
+        assert.equal(event.mutation_attempted, false);
+      }
+    }
+    assert.equal(f.env.world.leaderAudit.length, 0);
+    assert.doesNotMatch(JSON.stringify(warning.mock.calls), /UNTRUSTED_OBSERVED_NAME/);
+  });
+}
