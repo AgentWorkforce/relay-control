@@ -1,4 +1,5 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { workspaceLeaderSelfEnabled } from "./workspace-leader-rollout.js";
 import type { ProviderStatus } from "../providers/registry.js";
 import { PROVIDER_MANAGEMENT_PROFILE } from "./provider-management-profile.js";
 import { GROK_EVENT_TOOLS, GROK_ROUTINE_TOOLS } from "./grok-routine.js";
@@ -48,7 +49,7 @@ export function ensureToolTitles(server: McpServer): void {
 
 export const RELAY_TOOLS = ["list_relay_agents", "get_relay_agent_card", "set_relay_agent_card", "send_relay_message", "get_relay_message_status", "read_relay_conversation", "join_relay", "leave_relay",
   "relay_status", "check_relay_inbox", "list_relay_channels", "subscribe_relay_channel", "unsubscribe_relay_channel",
-  "post_relay_channel", "read_relay_channel", "request_owner_approval", "get_owner_approval_request", "ask_owner_question", "get_owner_question"] as const;
+  "post_relay_channel", "read_relay_channel", "become_workspace_leader", "leave_workspace_leader", "request_owner_approval", "get_owner_approval_request", "ask_owner_question", "get_owner_question"] as const;
 /**
  * One-tap Tier O approval requests ask the caller's own person. A workspace
  * agent identity token has none, so it is not offered them (as Cloud,
@@ -141,6 +142,10 @@ export const TOOL_GROUPS: Readonly<Record<ToolGroupId, GroupDefinition>> = {
 
 export type ToolPlanEntry = { group: ToolGroupId; tools: readonly string[] };
 
+function enabledRelayTools(tools: readonly string[]): readonly string[] {
+  return workspaceLeaderSelfEnabled() ? tools : tools.filter(tool => tool !== "become_workspace_leader" && tool !== "leave_workspace_leader");
+}
+
 /** The self-host shared-sessions plan, in registration order. */
 export function planToolGroups(options: { providerManagement?: boolean; amp?: boolean; factory?: boolean; replicas?: boolean; webhookInbox?: boolean; launch?: boolean; capyPermits?: boolean; grokRoutines?: boolean; grokEvents?: boolean; agentRules?: boolean; sessionAccess?: boolean; staffReadGrant?: boolean; agentIdentity?: boolean; slashy?: boolean;
   /** An OAuth connection whose request named a valid Claude Code on the web session (X-Agent-Relay-Web-Session). */
@@ -153,7 +158,7 @@ export function planToolGroups(options: { providerManagement?: boolean; amp?: bo
   // A workspace agent identity token (docs/identity.md) reaches Relay
   // messaging and capability discovery only, whatever else the server enables.
   if (options.agentIdentity) {
-    return [{ group: "relay_messaging", tools: AGENT_IDENTITY_RELAY_TOOLS }, { group: "capability_discovery", tools: TOOL_GROUPS.capability_discovery.tools }];
+    return [{ group: "relay_messaging", tools: enabledRelayTools(AGENT_IDENTITY_RELAY_TOOLS) }, { group: "capability_discovery", tools: TOOL_GROUPS.capability_discovery.tools }];
   }
   const groups: ToolGroupId[] = ["shared_session_reads", "team_activity", "relayfacts", "relay_messaging", "customer_support"];
   // Launch tools exist only when SELFHOST_FEATURES selects launch; role and
@@ -183,7 +188,7 @@ export function planToolGroups(options: { providerManagement?: boolean; amp?: bo
   if (options.deviceApproval) groups.push("device_approval");
   if (options.ownerInboxReview) groups.push("owner_inbox_review");
   groups.push("capability_discovery");
-  return groups.map(group => ({ group, tools: TOOL_GROUPS[group].tools }));
+  return groups.map(group => ({ group, tools: group === "relay_messaging" ? enabledRelayTools(TOOL_GROUPS[group].tools) : TOOL_GROUPS[group].tools }));
 }
 
 export type ToolPlanRegistrars = { [G in ToolGroupId]?: (entry: ToolPlanEntry) => void };

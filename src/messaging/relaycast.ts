@@ -20,6 +20,15 @@ export class RelaycastCallError extends Error {
   operation: string | null = null;
 }
 
+/** Never retain an echoed id: malformed upstream data can contain credentials. */
+export class WorkspaceLeaderIdentityMismatchError extends RelaycastCallError {
+  constructor() {
+    super(502, "", true);
+    this.name = "WorkspaceLeaderIdentityMismatchError";
+    this.operation = "workspace_leader_self";
+  }
+}
+
 export type RegisteredAgent = { id: string; name: string; token: string };
 
 /** The device a person agent's device token is stamped with. */
@@ -1107,6 +1116,20 @@ export function createRelaycastClient(input: {
       return { ...agent, originNodeId: text(record(data)?.origin_node_id) };
     },
 
+    /** Atomic membership of the authenticated agent only; no workspace-key fallback. */
+    async changeOwnWorkspaceLeader(token: string, action: "add" | "remove", expectedAgentId: string) {
+      const data = record(await labeled("workspace_leader_self", () =>
+        call(action === "add" ? "POST" : "DELETE", "/v1/workspace/leaders/self", token)));
+      if (data && data.agent_id !== undefined && data.agent_id !== expectedAgentId) throw new WorkspaceLeaderIdentityMismatchError();
+      if (data?.agent_id !== expectedAgentId || !text(data.agent_name) || data.action !== action
+        || typeof data.no_op !== "boolean" || !text(data.timestamp)) {
+        const error = new RelaycastCallError(502, "", true);
+        error.operation = "workspace_leader_self";
+        throw error;
+      }
+      return { agent_id: expectedAgentId, agent_name: data.agent_name as string, action,
+        no_op: data.no_op as boolean, timestamp: data.timestamp as string };
+    },
     /** The workspace leaders setting (workspace key); never 404, empty lists when unset. */
     async getWorkspaceLeaders(workspaceKey: string): Promise<WorkspaceLeaders> {
       return leadersFrom(await labeled("get_workspace_leaders", () => call("GET", "/v1/workspace/leaders", workspaceKey)));

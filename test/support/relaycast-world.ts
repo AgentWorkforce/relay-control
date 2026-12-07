@@ -66,6 +66,8 @@ export function createRelaycastWorld(roster: unknown[]) {
   const releaseOutcome = { mode: "completed" as "completed" | "failed" };
   /** Workspace leaders patterns per workspace key (PUT/GET /v1/workspace/leaders). */
   const leaderPatterns = new Map<string, string[]>();
+  const leaderIds = new Map<string, Set<string>>();
+  const leaderAudit: Array<{ agent_id: string; agent_name: string; action: string; no_op: boolean; timestamp: string }> = [];
   /** The Relaycast workspace id the by-message proof reports. */
   const deliveryWorkspace = { id: "rw_primary" };
 
@@ -159,6 +161,18 @@ export function createRelaycastWorld(roster: unknown[]) {
       agent.type = body!.type;
       agent.workspaceKey = bearer;
       return ok({ id: agent.id, name: agent.name, token: agent.token }, 201);
+    }
+    if ((method === "POST" || method === "DELETE") && path === "/v1/workspace/leaders/self") {
+      if (!caller || workspace || !caller.workspaceKey) return fail(403, "agent_token_required");
+      const key = caller.workspaceKey!;
+      const ids = leaderIds.get(key) ?? new Set<string>();
+      const action = method === "POST" ? "add" : "remove";
+      const no_op = action === "add" ? ids.has(caller.id) : !ids.has(caller.id);
+      if (action === "add") ids.add(caller.id); else ids.delete(caller.id);
+      leaderIds.set(key, ids);
+      const event = { agent_id: caller.id, agent_name: caller.name, action, no_op, timestamp: new Date().toISOString() };
+      leaderAudit.push(event);
+      return ok(event);
     }
     if (method === "PUT" && path === "/v1/workspace/leaders" && workspace) {
       const given = body?.patterns;
@@ -420,7 +434,7 @@ export function createRelaycastWorld(roster: unknown[]) {
 
   return {
     quoteRedactions, agents, conversations, messages, deliveries, channels, subscriptions, bodies, handle, addAgent,
-    nodes, everyStateNodesFailures, nodesHistory, invocations, spawnOutcome, releaseOutcome, leaderPatterns, deliveryWorkspace,
+    nodes, everyStateNodesFailures, nodesHistory, invocations, spawnOutcome, releaseOutcome, leaderPatterns, leaderIds, leaderAudit, deliveryWorkspace,
     /** An agent's unacknowledged deliveries. */
     pending(agent: string) {
       return deliveries.filter(row => row.agent === agent && !row.acked);

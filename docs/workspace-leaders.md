@@ -45,3 +45,85 @@ Checked by relay-control before the engine is called, and again by the engine (`
 - `*` (any run of characters) and `?` (one character) are the only wildcards; every other character is literal;
 - a pattern matches the whole agent name, case-sensitively, so `lead` is an exact name and `Grok*` does not match
   `grokbot`.
+
+
+## Self membership through MCP
+
+The tools are dormant unless `MCP_WORKSPACE_LEADER_SELF_ENABLED=true` (exactly).
+Catalogs, tool registration and the call path all use the same default-off
+flag. Set it only in a separately authorized rollout after the engine self
+endpoints are live. Removing it or setting `false` stops new and cached calls;
+it does not revoke leadership already recorded in the engine. This PR ships
+no enabled deployment setting.
+
+`become_workspace_leader` and `leave_workspace_leader` accept `{}` and change
+only the calling MCP identity's explicit immutable agent id. They need no
+approval or owner/admin role. The engine's atomic agent-token
+`POST /v1/workspace/leaders/self` and `DELETE /v1/workspace/leaders/self`
+endpoints own the mutation and audit event; Control never replaces the list.
+Each result includes `agent_id`, `agent_name`, `action`, `no_op`, and `timestamp`.
+Repeated adds and absent removes succeed with `no_op: true` and are audited.
+Administrator patterns and other explicit leaders are preserved. A name pattern
+may still confer leadership after explicit self membership is removed.
+
+The setting is effective immediately at the engine; hosts still refresh their
+cached list on their normal schedule. This requires an engine version providing
+the self endpoints before the Control code is deployed. Gate-only identities
+are refused on this install because their tokens are scoped to relaygate;
+Control never forwards a gate token to Relaycast or uses the workspace key in
+its place. Shared Cursor cloud connections also refuse: their run identity
+currently requires an `as` selector, and these tools accept no identity
+arguments. A trusted per-call run binding is required to support them. An
+unjoined session is told to join first; leaving never creates a new agent.
+Native Codex chats act as their current verified DM sender, including after
+a rename. These code PRs authorize no deployment or live membership changes.
+
+Leadership permits relay-node native stdio input and, only on machines with
+`spawn_leader_approvals` enabled by their owner, answering spawn approval
+prompts. This change does not enable that machine setting. Self-service
+intentionally loosens an auth or security check, with scope recorded in
+`#owner-decisions` 255518314205384704 and the subsequent merge lane in
+255524808954089472.
+
+Control also emits a structured `workspace_leader.self` event on success and
+failure. It records the authenticated human when present,
+credential kind, OAuth grant/client identifiers, identity-selection path,
+workspace, resolved agent id/name, action, time and whether a mutation was
+attempted. Confirmed receipts include `no_op`; refused, uncertain and mismatch
+attempts use `no_op: null`. Outcomes are `confirmed`, `refused`, `failed`
+(uncertain), or `mismatch`. Mismatches are logged at error level without
+retaining the echoed id. No tokens or upstream bodies are logged. The engine
+retains its transactional, durable mutation audit.
+
+Definitive 4xx refusals stop retries until resolved. Network, 5xx and invalid
+receipts have uncertain outcomes and may be repeated safely. An identity
+mismatch requires operator investigation before another call. Identity lookup
+can validate/refresh an existing binding or presence; it does not provision a
+leadership identity. Disabled tools are omitted from both registration and
+capability discovery.
+
+## Operator rollback and membership reconciliation
+
+1. Disable the rollout flag through the authorized deployment pipeline. This
+   stops MCP calls, including cached registrations; it does not remove existing
+   memberships or disable the engine's direct self endpoint.
+2. Read `GET /v1/workspace/leaders` through the existing authorized administrative
+   connection. Compare immutable ids with workspace-scoped `workspace_leader.self`
+   events and the engine's durable `workspace_leader.add`/`workspace_leader.remove`
+   identity audit records using existing authorized audit access. This change adds
+   no engine audit-read endpoint; if no approved reader exists, obtain one from
+   the operator instead of querying production SQL by hand. Reconcile uncertain
+   and mismatch attempts too. GET returns a union with admin patterns, not just
+   explicit self membership.
+3. Have each affected agent call `DELETE /v1/workspace/leaders/self` directly with
+   its own token, empty body and no target. Do not collect or borrow agent tokens.
+   Check its removal receipt/audit, re-read leaders and allow the node cache to
+   refresh. Administrator patterns may still confer leadership.
+4. For an uncooperative agent or lost token, stop and obtain the code owner's
+   approved containment/eviction plan. This change provides no admin explicit-id
+   eviction endpoint. Pattern reset preserves explicit ids, and token revocation
+   does not remove them. No ad hoc SQL deletion, takeover or machine approval
+   changes are authorized by this runbook.
+
+Per-workspace opt-out and administrator eviction remain policy decisions outside
+this PR. Flipping the rollout flag is not complete revocation of existing authority.

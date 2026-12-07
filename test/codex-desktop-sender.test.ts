@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { enableWorkspaceLeaderSelf } from "./support/workspace-leader-rollout.js";
 import { createHash, randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -667,3 +668,22 @@ test("rotating current sender preserves the registration row and legacy session 
   delete f.original.metadata.renamed_to;
   assert.equal(value(await f.call("send_relay_message", { to: "peer", text: "renamed back" })).from, f.original.name);
 });
+
+
+for (const provider of [false, true]) {
+  test(`workspace leadership uses the current verified Codex DM sender (provider=${provider})`, async t => {
+    enableWorkspaceLeaderSelf(t);
+    const f = await fixture(t, provider);
+    Object.assign(f.original, { workspaceKey: "rk_primary" });
+    Object.assign(f.current, { workspaceKey: "rk_primary" });
+    for (const tool of ["become_workspace_leader", "leave_workspace_leader"]) {
+      const receipt = value(await f.call(tool));
+      assert.equal(receipt.agent_id, f.current.id);
+      assert.notEqual(receipt.agent_id, f.original.id);
+    }
+    assert.ok(f.env.world.leaderAudit.every(event => event.agent_id === f.current.id));
+    await f.sync([f.identity(f.original, "codex")]);
+    assert.match(error(await f.call("become_workspace_leader")), /sender|sync/i);
+    assert.equal(f.env.world.leaderAudit.length, 2);
+  });
+}
