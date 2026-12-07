@@ -39,3 +39,19 @@ test("rate-limited leader writes preserve numeric backoff without unknown-outcom
     }
   }
 });
+
+
+test("rate-limit backoff survives an unreadable response body on both leader writes", async () => {
+  for (const action of ["add", "remove"] as const) {
+    const response = new Response(null, { status: 429, headers: { "Retry-After": "7" } });
+    response.text = async () => { throw new TypeError("unreadable body"); };
+    const client = createRelaycastClient({ internalOrigin: "https://cast.test", fetchImpl: async () => response });
+    await assert.rejects(client.changeOwnWorkspaceLeader("CALLER_TOKEN", action, "ag_self"), error => {
+      assert.ok(error instanceof RelaycastCallError);
+      assert.equal(error.retryAfterSeconds, 7);
+      assert.equal(error.outcomeUnknown, false);
+      assert.match(relayFailure(error, "leadership").content[0]!.text, /rate limited.*wait 7s/);
+      return true;
+    });
+  }
+});

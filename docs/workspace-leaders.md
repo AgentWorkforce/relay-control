@@ -131,7 +131,12 @@ this PR. Flipping the rollout flag is not complete revocation of existing author
 The MCP flag gates exposure only. Deploying a hosted engine with the self
 endpoint activates direct agent-token self-election in every workspace,
 independent of this flag; that engine rollout is the security activation event.
-Control audit events include `principal_id` and `agent_identity_id` when
-available. Query structured logs for `event="workspace_leader.self"` and
-`workspace_id`; retention follows the deployment's log sink, not a new durable
-Control audit table. Verify that window before reconciliation.
+Control audit events always include `principal_id`, the authenticated principal.
+For agent-token callers it equals `agent_identity_id`; it is not a human id.
+`agent_identity_id` is null for person credentials; use `human_user_id` to
+reconcile a human actor. The default container logs the event object as plain,
+potentially multiline stdout/stderr. Search for `workspace_leader.self` and the
+workspace id, then inspect the adjacent event fields. If your log sink parses
+those fields, filter by `event` and `workspace_id` there. Retention follows that
+sink, not a new durable Control audit table; verify the retained window before
+reconciliation.

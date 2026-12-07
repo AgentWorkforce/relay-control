@@ -283,20 +283,20 @@ export function createRelaycastClient(input: {
     } catch {
       throw new RelaycastCallError(0, "", true);
     }
+    const retryAfter = response.headers.get("retry-after");
+    const seconds = retryAfter && /^\d+$/.test(retryAfter) ? Number(retryAfter) : undefined;
+    const retryAfterSeconds = seconds !== undefined && Number.isSafeInteger(seconds) ? seconds : undefined;
     let raw: string;
     try {
       raw = await response.text();
     } catch {
       // A body lost after the status (an abort mid-read) leaves the outcome unknown under the same rule as below.
-      throw new RelaycastCallError(response.status, "", response.ok || response.status >= 500);
+      throw new RelaycastCallError(response.status, "", response.ok || response.status >= 500, retryAfterSeconds);
     }
     if (allowNotFound && response.status === 404) return null;
     if (!response.ok) {
       const unknown = response.status === 0 || response.status >= 500;
-      const retryAfter = response.headers.get("retry-after");
-      const seconds = retryAfter && /^\d+$/.test(retryAfter) ? Number(retryAfter) : undefined;
-      throw new RelaycastCallError(response.status, raw, unknown,
-        seconds !== undefined && Number.isSafeInteger(seconds) ? seconds : undefined);
+      throw new RelaycastCallError(response.status, raw, unknown, retryAfterSeconds);
     }
     if (!raw) return null;
     try {
