@@ -312,7 +312,7 @@ const SAFE_DIAGNOSTIC_CODES: ReadonlySet<string> = new Set([
   "invalid_request", "invalid_json",
 ]);
 
-export type RelayToolOperation = "send" | "join" | "leave";
+export type RelayToolOperation = "send" | "join" | "leave" | "leadership";
 
 /** The allow-listed diagnostic for an upstream failure; null for anything else. */
 function safeDiagnostic(error: unknown) {
@@ -408,6 +408,7 @@ export function relayFailure(error: unknown, operation?: RelayToolOperation) {
     ? "Relay refused owner_approval as invalid, so nothing was sent. Check it against the owner_approval v1 contract and send again."
     : upstream?.status === 404 ? "The relay agent or address is no longer available. Refresh list_relay_agents."
     : operation === "leave" ? "Leaving the hosted relay participant failed. It is safe to retry leave_relay."
+    : operation === "leadership" ? "Workspace leader membership change failed; its outcome may be unknown. It is safe to repeat the same workspace leader call."
     : "Relay operation failed. If a send was attempted, its outcome may be unknown. Retry only with the same supplied idempotency_key; if you omitted it and received no receipt, check the conversation before retrying.";
   const diagnosticText = diagnostic
     ? ` Upstream diagnostic: operation=${diagnostic.operation} status=${diagnostic.status ?? "none"} code=${diagnostic.code}.`
@@ -2131,7 +2132,7 @@ function createRelayService(context: McpContext) {
     async workspaceLeader(action: "add" | "remove") {
       // Both Desktop and hosted identities carry relaygate-only tokens on these installs.
       if (gate) throw new RelayToolError("Workspace leader self membership requires a direct Relaycast agent identity on this install.");
-      if (oauth && context.cursorCloud && await hostedClient() === "cursor-cloud") {
+      if (oauth && await hostedClient() === "cursor-cloud") {
         throw new RelayToolError("Workspace leadership requires one authenticated agent identity. This shared Cursor cloud connection cannot identify a run on an empty-input call; no leader membership was changed.");
       }
       return hostedActor(undefined, async identity => {

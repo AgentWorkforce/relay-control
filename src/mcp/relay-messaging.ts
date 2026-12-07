@@ -208,7 +208,7 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
         : "Remove your own explicit immutable Agent Relay leader membership without approval. Changes no other entries or administrator name patterns. Repeat-safe; no_op reports an absent membership. Each call is audited. An administrator name pattern may still designate you as a leader.",
       inputSchema: z.object({}).strict(),
       annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
-    }, () => run(service => service.workspaceLeader(action)));
+    }, () => run(service => service.workspaceLeader(action), "leadership"));
   }
 
   /**

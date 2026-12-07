@@ -2205,6 +2205,20 @@ test("workspace leader MCP tools mutate only caller membership and preserve audi
 });
 
 
+test("workspace leader failures give safe membership retry guidance for both tools", async t => {
+  const env = await setup(t);
+  const client = await relayClient(t, env);
+  structured(await client.callTool({ name: "join_relay", arguments: { name: "leader-retry" } }));
+  for (const [name, method] of [["become_workspace_leader", "POST"], ["leave_workspace_leader", "DELETE"]] as const) {
+    env.relay.world.failNext(method, "/v1/workspace/leaders/self", 502, { code: "internal_error", after: true });
+    const message = toolError(await client.callTool({ name, arguments: {} }));
+    assert.match(message, /membership.*outcome may be unknown/i);
+    assert.match(message, /safe to repeat the same/i);
+    assert.doesNotMatch(message, /idempotency_key|conversation|leave_relay/);
+    assert.equal(structured(await client.callTool({ name, arguments: {} })).no_op, true);
+  }
+});
+
 test("leaving workspace leadership before joining neither registers nor binds an agent", async t => {
   const env = await setup(t);
   const client = await relayClient(t, env);
