@@ -468,6 +468,8 @@ type DesktopActor = LinkedDesktopIdentity & { desktop: true };
  */
 type Hosted = Identity & { row: ParticipantRow; remotePresent: boolean; tokenUsable: boolean };
 type ParticipantOptions = {
+  /** Leadership refuses a released roster fallback; join must retain token recovery. */
+  leadership?: boolean;
   /** A missing `as` participant returns null instead of throwing. */
   allowMissing?: boolean;
   /** A participant whose remote agent is gone is returned (for leave). */
@@ -994,7 +996,7 @@ function createRelayService(context: McpContext) {
     }
     const token = decryptSecret(row.tokenCiphertext, keyring);
     const { remote, tokenUsable, released } = await hostedRemote(row, token);
-    if (((!remote || released) && !allowGone) || (remote && (remote.id !== row.agentRemoteId || !ownsRemote(remote)))) {
+    if (((!remote || (released && options.leadership)) && !allowGone) || (remote && (remote.id !== row.agentRemoteId || !ownsRemote(remote)))) {
       throw new WorkspaceLeaderRefusalError("The hosted participant is no longer available. Its relay identity changed.",
         released ? "released" : "identity_changed", { id: row.agentRemoteId, name: row.agentName });
     }
@@ -1612,7 +1614,7 @@ function createRelayService(context: McpContext) {
 
   /** Native provider identities never become participant rows. Only send opts into Capy. */
   async function hostedActor<T>(as: string | undefined, fn: (identity: Identity, original?: DesktopActor) => Promise<T>,
-    options: { factory?: boolean; capy?: boolean; direct?: boolean; reply?: boolean; create?: boolean } = {}): Promise<T> {
+    options: { factory?: boolean; capy?: boolean; direct?: boolean; reply?: boolean; create?: boolean; leadership?: boolean } = {}): Promise<T> {
     const viaCapy = options.capy === true && capyFallback(as);
     const viaFactory = !viaCapy && options.factory === true && factoryFallback(as);
     if (managed) {
@@ -1638,7 +1640,7 @@ function createRelayService(context: McpContext) {
       const linkedIdentity = await linkedDesktop();
       if (linkedIdentity) return fn(linkedIdentity);
     }
-    let hosted = await participant(as, { allowMissing: Boolean(oauth) || viaFactory || viaCapy });
+    let hosted = await participant(as, { allowMissing: Boolean(oauth) || viaFactory || viaCapy, leadership: options.leadership });
     if (!hosted && viaCapy) return fn((await capyActor(as))!);
     if (!hosted && viaFactory) return fn(await factoryActor(as));
     if (!hosted) {
@@ -2207,7 +2209,7 @@ function createRelayService(context: McpContext) {
             ...audit, outcome: "confirmed", refusal_reason: null, timestamp: receipt.timestamp, no_op: receipt.no_op,
           });
           return receipt;
-        }, { direct: true, create: false });
+        }, { direct: true, create: false, leadership: true });
       } catch (error) {
         if (error instanceof WorkspaceLeaderRefusalError && error.expectedActor) {
           audit.agent_id = error.expectedActor.id;

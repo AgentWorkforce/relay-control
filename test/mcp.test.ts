@@ -1554,6 +1554,27 @@ test("join_relay recovers a participant whose token Relaycast rejects, and later
   assert.equal(takeovers(env, "owner-rotated").length, 1);
 });
 
+test("leadership refuses a released rejected-token fallback without blocking join recovery", async t => {
+  enableWorkspaceLeaderSelf(t);
+  const env = await setup(t);
+  const client = await relayClient(t, env);
+  structured(await client.callTool({ name: "join_relay", arguments: { name: "leader-recover" } }));
+  const remote = env.relay.world.agents.get("leader-recover")!;
+  env.relay.world.rotateToken(remote.name);
+  remote.status = "released";
+  const warning = t.mock.method(console, "warn", () => {});
+  for (const name of ["become_workspace_leader", "leave_workspace_leader"]) {
+    assert.match(toolError(await client.callTool({ name, arguments: {} })), /was released.*Nothing was sent/);
+    const event = warning.mock.calls.filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership").at(-1)!.arguments[1] as Record<string, unknown>;
+    assert.equal(event.refusal_reason, "released");
+    assert.equal(event.mutation_attempted, false);
+  }
+  assert.equal(env.relay.world.leaderAudit.length, 0);
+  const recovered = structured(await client.callTool({ name: "join_relay", arguments: { name: remote.name } }));
+  assert.equal(recovered.recovered, true);
+  assert.equal(takeovers(env, remote.name).length, 1);
+});
+
 test("a rejected token fails every other relay tool explicitly, and leave_relay still removes it", async (t) => {
   const env = await setup(t);
   env.relay.world.addAgent("peer-bot");
