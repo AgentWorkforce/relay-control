@@ -522,6 +522,22 @@ test("oidc: the admin email signs in as owner through the full code + PKCE flow"
   assert.equal(google.headers.get("location"), `/login?next=${encodeURIComponent("/cloud/api/v1/cli/login")}`);
 });
 
+test("oidc: a start on another host of the install restarts on the redirect URI's host", async (t) => {
+  // Split API/dashboard installs: MCP OAuth sends the browser to /login on the
+  // API host, but the provider returns to the dashboard host. The attempt
+  // cookie must be set on the host the callback reaches.
+  const ctx = await setup(t, { env: { SELFHOST_OIDC_REDIRECT_URL: "https://dash.acme.test/login/oidc/callback" } });
+  const next = "/cloud/oauth/authorize?client_id=c&state=s";
+  const invite = `sh_inv_${"a".repeat(24)}`;
+  const start = await call(ctx.origin, `/login/oidc/start?next=${encodeURIComponent(next)}&invite=${invite}`);
+  assert.equal(start.status, 302);
+  const location = new URL(start.headers.get("location")!);
+  assert.equal(location.origin + location.pathname, "https://dash.acme.test/login/oidc/start");
+  assert.equal(location.searchParams.get("next"), next);
+  assert.equal(location.searchParams.get("invite"), invite);
+  assert.equal(start.cookies.agent_relay_oidc, undefined, "no attempt cookie on the wrong host");
+});
+
 test("oidc: refuses strangers, other domains, unverified email, forged state and bad tokens", async (t) => {
   const ctx = await setup(t, { env: { SELFHOST_OIDC_ALLOWED_DOMAINS: "acme.test" } });
   let result = await oidcSignIn(ctx, { email: "stranger@acme.test" });
