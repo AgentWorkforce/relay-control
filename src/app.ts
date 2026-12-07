@@ -1498,7 +1498,7 @@ export function createApp(input: {
         return json(response, 404, { error: "not_found" }, true);
       }
       if (method !== "POST") return json(response, 405, { error: "method_not_allowed" }, true);
-      if (!secureEqual(request.headers.authorization ?? "", `Bearer ${token}`)) {
+      if (!secureEqual(bearer(request) ?? "", token)) {
         return json(response, 401, { error: "unauthorized" }, true);
       }
       const result = await acceptProviderEnvelope(store.database, await bodyText(request), input.now?.() ?? new Date());

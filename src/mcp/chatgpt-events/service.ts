@@ -161,7 +161,7 @@ export class ChatEvents {
         } else if (!prior || (relayWake && prior.chat_identity_id)) {
           const count = (await tx.query<{ count: number }>(`SELECT count(*)::int AS count FROM mcp_chat_event_subscriptions
             WHERE grant_id = $1 AND (event_name <> 'relay.message' OR chat_identity_id IS NULL)
-            AND NOT retired AND id <> $2`, [grant, id])).rows[0]!.count;
+            AND status <> 'cancelled' AND NOT retired AND id <> $2`, [grant, id])).rows[0]!.count;
           if (count >= MAX_CALLBACKS_PER_GRANT) return { full: true, limit: MAX_CALLBACKS_PER_GRANT } as const;
         }
         const refreshBefore = new Date(now.getTime() + args.ttlMs);

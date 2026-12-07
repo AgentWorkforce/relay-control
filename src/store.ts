@@ -745,14 +745,15 @@ export class ControlPlaneStore {
         const abandonedChats = await tx.query(`DELETE FROM hosted_relay_participants p USING mcp_oauth_grants g
           WHERE p.chat_grant_id = g.id AND g.organization_id = $1 AND g.workspace_id = $2 AND g.revoked_at IS NOT NULL
           RETURNING p.id`, [input.organizationId, input.workspaceId]);
-        const abandonedCount = abandoned.rows.length + abandonedChats.rows.length;
+        const abandonedCount = abandoned.rows.length;
+        const counts = [`${abandonedCount} pending`];
+        if (input.revokeLive) counts.push(`${revoked} live revoked`);
+        if (abandonedChats.rows.length) counts.push(`${abandonedChats.rows.length} named actors abandoned`);
         await recordAudit(tx, {
           organizationId: input.organizationId,
           actor: input.actor,
           action: "mcp_oauth.cleanup_abandoned",
-          target: input.revokeLive
-            ? `${input.workspaceId} (${abandonedCount} pending, ${revoked} live revoked)`
-            : `${input.workspaceId} (${abandonedCount} pending)`,
+          target: `${input.workspaceId} (${counts.join(", ")})`,
         });
         return { abandoned: abandonedCount, revoked };
       });

@@ -146,7 +146,8 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       if (named instanceof Error) return identityError(named.message);
       if (named.own && !named.previous) {
         // Naming can succeed even if its best-effort wake cannot be queued.
-        await service.checkAfterNaming(oauth, named.name).catch(() => console.warn("[chatgpt-events] naming check deferred"));
+        await service.checkAfterNaming(oauth, named.name).catch((error: unknown) =>
+          console.warn("[chatgpt-events] naming check deferred", { error: error instanceof Error ? error.name : "unknown" }));
       }
       const nextSteps = named.own ? [
         `This chat now acts as ${named.name}. If setting up Agent Relay, call relay_events_status and follow its steps. If an event woke this automation, continue with get_event.`,
@@ -206,7 +207,12 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       inputSchema: { eventId: z.string().regex(/^evt_[a-f0-9]{32}$/) },
       annotations: { readOnlyHint: true },
     }, async ({ eventId }) => {
-      const event = await service.getEvent(oauth, session, relay, eventId);
+      let event: Awaited<ReturnType<ChatEvents["getEvent"]>>;
+      try {
+        event = await service.getEvent(oauth, session, relay, eventId);
+      } catch {
+        return identityError("Couldn't read this event. Try again.");
+      }
       if (!event) return { isError: true, ...toolResult({ message: "This event is unavailable." }) };
       if (!("data" in event)) return toolResult(event);
       return { structuredContent: event, content: [

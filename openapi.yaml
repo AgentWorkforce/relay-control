@@ -356,7 +356,13 @@ paths:
                     workspaceId: { type: string, format: uuid }
                     name: { type: string, enum: [slack.message.created] }
                     connectionId: { type: string }
-                    record: { type: object }
+                    record:
+                      type: object
+                      required: [channel, ts]
+                      properties:
+                        channel: { type: string }
+                        ts: { type: string }
+                        channelName: { type: string }
                     deliveryId: { type: string }
       responses:
         "202":

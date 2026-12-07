@@ -47,17 +47,19 @@ class OidcUnavailable extends Error {}
 /**
  * Loads operator inputs only; it does not mount routes or start a scheduler.
  * Missing or invalid inputs do not fail start-up: they mark the flow unavailable.
- * Flag typos and the pump-without-events combination still throw.
+ * Flag typos, the pump-without-events combination and an invalid dedicated
+ * publisher credential when MCP Events is enabled still throw.
  */
 export function loadMcpOAuthConfig(env: Env, readSecret: (name:string)=>string|undefined, publicBaseUrl?: string): McpOAuthConfig {
   const enabled=flag(env,"SELFHOST_MCP_OAUTH",true);
   const eventsEnabled=flag(env,"SELFHOST_MCP_EVENTS",false);
   const pumpEnabled=flag(env,"SELFHOST_MCP_EVENTS_PUMP",false);
   if(pumpEnabled && !eventsEnabled) throw new Error("SELFHOST_MCP_EVENTS_PUMP requires SELFHOST_MCP_EVENTS=on");
-  const providerEventsToken=readSecret("SELFHOST_MCP_PROVIDER_EVENTS_TOKEN");
+  const providerEventsToken=enabled && eventsEnabled ? readSecret("SELFHOST_MCP_PROVIDER_EVENTS_TOKEN") : undefined;
   if(providerEventsToken && (Buffer.byteLength(providerEventsToken)<32 || [
     "SELFHOST_INTERNAL_TOKEN", "SELFHOST_BOOTSTRAP_TOKEN", "RELAYCONTROL_INTROSPECT_SECRET",
-    "RELAYFILE_CONTROL_BROKER_SECRET", "RELAYFILE_CONTROL_WORKSPACE_DELETE_SECRET",
+    "RELAYFILE_CONTROL_BROKER_SECRET", "RELAYFILE_CONTROL_WORKSPACE_DELETE_SECRET", "RELAYCHIEF_CONTROL_RELAY_SECRET",
+    "SESSION_ERASE_API_SECRET", "SESSION_READ_API_SECRET", "SELFHOST_CUSTOMER_SUPPORT_TOKEN",
   ].some(name=>readSecret(name)===providerEventsToken))) {
     throw new Error("SELFHOST_MCP_PROVIDER_EVENTS_TOKEN must be a dedicated credential of at least 32 bytes");
   }

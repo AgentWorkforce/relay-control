@@ -35,6 +35,7 @@ CREATE TABLE mcp_chat_event_subscriptions (
 );
 CREATE INDEX mcp_chat_subscription_grant ON mcp_chat_event_subscriptions (grant_id, participant_id, created_at);
 CREATE INDEX mcp_chat_subscription_binding ON mcp_chat_event_subscriptions (chat_identity_id);
+CREATE INDEX mcp_chat_subscription_retention ON mcp_chat_event_subscriptions (refresh_before) WHERE NOT retired;
 
 CREATE TABLE mcp_chat_events (
   id text PRIMARY KEY,
@@ -50,6 +51,7 @@ CREATE TABLE mcp_chat_events (
 CREATE INDEX mcp_chat_events_inbox ON mcp_chat_events (grant_id, participant_id, created_at DESC);
 CREATE INDEX mcp_chat_events_checks ON mcp_chat_events (check_subscription_id, created_at DESC)
   WHERE check_subscription_id IS NOT NULL;
+CREATE INDEX mcp_chat_events_retention ON mcp_chat_events (created_at);
 
 CREATE TABLE mcp_chat_event_deliveries (
   event_id text NOT NULL REFERENCES mcp_chat_events(id) ON DELETE CASCADE,
@@ -61,3 +63,4 @@ CREATE TABLE mcp_chat_event_deliveries (
 );
 CREATE INDEX mcp_chat_delivery_queue ON mcp_chat_event_deliveries (next_attempt_at)
   WHERE status IN ('pending', 'sending');
+CREATE INDEX mcp_chat_delivery_subscription ON mcp_chat_event_deliveries (subscription_id);

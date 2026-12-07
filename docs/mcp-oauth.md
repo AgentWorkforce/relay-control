@@ -307,6 +307,10 @@ In one transaction this revokes every live connection of the workspace (reason
 authorization codes), then completes all of the workspace's cleanup records,
 including the new ones, without releasing any Relaycast agent. The response
 is `{"abandoned": n, "revoked": m}` and the audit target records both counts.
+In either mode the operator also abandons pending named Relaycast actors on the
+workspace's revoked grants, including actors whose base-agent cleanup already
+finished. The audit target counts these actors separately. The abandonment
+operation clears Control's records without making a remote release.
 The workspace can then be deleted. The route works whether the module is on,
 `off` or unavailable.
 
@@ -372,7 +376,8 @@ message or app-mention records, applies each active subscription's filter,
 and deduplicates retries before sending signed callbacks.
 
 Set a dedicated `SELFHOST_MCP_PROVIDER_EVENTS_TOKEN` (or its `_FILE`) on
-Control and the authorized publisher. Never give this credential to a chat,
+Control and the authorized publisher. Use at least 32 bytes. This requires
+working hosted OAuth and `SELFHOST_MCP_EVENTS=on`. Never give this credential to a chat,
 provider installation, or end user. The publisher sends an HTTPS POST to
 `/internal/v1/mcp/events/provider` with `Authorization: Bearer <token>`.
 The endpoint remains absent without the credential. This contract requires
@@ -382,8 +387,9 @@ GitHub or Slack webhook subscriptions.
 - GitHub sends `{ workspaceId, name: "github.pull_request", eventType, payload, deliveryId? }`.
 - Slack sends `{ workspaceId, name: "slack.message.created", connectionId, record, deliveryId? }`.
   Supply the verified Slack connection ID and a normalized record with
-  `_webhook.eventType` set to `message.created` or `app_mention`. Include
-  the channel name when available for name-based subscription filters.
+  `channel` (the Slack conversation ID), `ts` (the message timestamp), and
+  `_webhook.eventType` set to `message.created` or `app_mention`. The
+  publisher must also supply `channelName` for subscriptions by name.
 
 Existing hosted grants are not carried over. Clients must reconnect unless
 the operator has a separately reviewed import procedure. Legacy hosted tokens

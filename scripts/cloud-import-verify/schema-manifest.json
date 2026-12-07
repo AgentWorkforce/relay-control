@@ -109,7 +109,7 @@
     {"name":"0105_device_web_session_binding.sql","sha256":"0ee521c1b434b3cf3f2380d1308695bab4f581627460718b54916377de48faad"},
     {"name":"0106_op_runtime_authority.sql","sha256":"b7e7711a87a8e36e02767e3dd558c55044750245a0337b2d3c69daf9916aa762"},
     {"name":"0107_human_inbox_questions.sql","sha256":"a87e3cfcebcb6c9076c7c9e4a52d9333e9bd85aecd2293249288a743a79bf177"},
-    {"name":"0108_chatgpt_events.sql","sha256":"c8f7cdf8f53ad7147fb2c27c19479ddf4c847682c23495e3f06fbfa90eadd891"}
+    {"name":"0108_chatgpt_events.sql","sha256":"1e4d92ba788af8780a23bdc5d36625fe418f509f65526dd25398af81647943f2"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -2570,13 +2570,16 @@
     {"kind":"index","name":"public.mcp_attestation_tool_uses.mcp_attestation_tool_uses_expiry_idx","definition":{"definition":"CREATE INDEX mcp_attestation_tool_uses_expiry_idx ON public.mcp_attestation_tool_uses USING btree (expires_at)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.mcp_attestation_tool_uses.mcp_attestation_tool_uses_pkey","definition":{"definition":"CREATE UNIQUE INDEX mcp_attestation_tool_uses_pkey ON public.mcp_attestation_tool_uses USING btree (workspace_id, user_id, tool_use_id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.mcp_chat_event_deliveries.mcp_chat_delivery_queue","definition":{"definition":"CREATE INDEX mcp_chat_delivery_queue ON public.mcp_chat_event_deliveries USING btree (next_attempt_at) WHERE (status = ANY (ARRAY['pending'::text, 'sending'::text]))","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
+    {"kind":"index","name":"public.mcp_chat_event_deliveries.mcp_chat_delivery_subscription","definition":{"definition":"CREATE INDEX mcp_chat_delivery_subscription ON public.mcp_chat_event_deliveries USING btree (subscription_id)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.mcp_chat_event_deliveries.mcp_chat_event_deliveries_pkey","definition":{"definition":"CREATE UNIQUE INDEX mcp_chat_event_deliveries_pkey ON public.mcp_chat_event_deliveries USING btree (event_id, subscription_id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.mcp_chat_event_subscriptions.mcp_chat_event_subscriptions_pkey","definition":{"definition":"CREATE UNIQUE INDEX mcp_chat_event_subscriptions_pkey ON public.mcp_chat_event_subscriptions USING btree (id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.mcp_chat_event_subscriptions.mcp_chat_subscription_binding","definition":{"definition":"CREATE INDEX mcp_chat_subscription_binding ON public.mcp_chat_event_subscriptions USING btree (chat_identity_id)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.mcp_chat_event_subscriptions.mcp_chat_subscription_grant","definition":{"definition":"CREATE INDEX mcp_chat_subscription_grant ON public.mcp_chat_event_subscriptions USING btree (grant_id, participant_id, created_at)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
+    {"kind":"index","name":"public.mcp_chat_event_subscriptions.mcp_chat_subscription_retention","definition":{"definition":"CREATE INDEX mcp_chat_subscription_retention ON public.mcp_chat_event_subscriptions USING btree (refresh_before) WHERE (NOT retired)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.mcp_chat_events.mcp_chat_events_checks","definition":{"definition":"CREATE INDEX mcp_chat_events_checks ON public.mcp_chat_events USING btree (check_subscription_id, created_at DESC) WHERE (check_subscription_id IS NOT NULL)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.mcp_chat_events.mcp_chat_events_inbox","definition":{"definition":"CREATE INDEX mcp_chat_events_inbox ON public.mcp_chat_events USING btree (grant_id, participant_id, created_at DESC)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.mcp_chat_events.mcp_chat_events_pkey","definition":{"definition":"CREATE UNIQUE INDEX mcp_chat_events_pkey ON public.mcp_chat_events USING btree (id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
+    {"kind":"index","name":"public.mcp_chat_events.mcp_chat_events_retention","definition":{"definition":"CREATE INDEX mcp_chat_events_retention ON public.mcp_chat_events USING btree (created_at)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.mcp_chat_identities.mcp_chat_identities_grant_id_session_hash_key","definition":{"definition":"CREATE UNIQUE INDEX mcp_chat_identities_grant_id_session_hash_key ON public.mcp_chat_identities USING btree (grant_id, session_hash)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.mcp_chat_identities.mcp_chat_identities_pkey","definition":{"definition":"CREATE UNIQUE INDEX mcp_chat_identities_pkey ON public.mcp_chat_identities USING btree (id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.mcp_chat_identities.mcp_chat_identity_participant","definition":{"definition":"CREATE INDEX mcp_chat_identity_participant ON public.mcp_chat_identities USING btree (participant_id)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
@@ -2919,5 +2922,5 @@
   "optional":{
 
   },
-  "sha256":"9154cd9e6d9b1a60aa4acfcaf67db85c32a5295f9e6fe732921a8c4b98e0ae4f"
+  "sha256":"9ac71c2318d9daba3a9802e75f4968ee26c6a07b3256e61bc936874cc4b0fce4"
 }

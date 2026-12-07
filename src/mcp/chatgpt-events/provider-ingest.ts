@@ -14,7 +14,8 @@ const envelope = z.discriminatedUnion("name", [
   }),
   z.strictObject({
     workspaceId: z.string().uuid(), name: z.literal(SLACK_MESSAGE_CREATED_EVENT),
-    connectionId: z.string().min(1).max(256), record: z.record(z.string(), z.unknown()),
+    connectionId: z.string().min(1).max(256),
+    record: z.looseObject({ channel: z.string().trim().min(1), ts: z.string().trim().min(1) }),
     deliveryId: z.string().min(1).max(256).optional(),
   }),
 ]);

@@ -1878,11 +1878,14 @@ function createRelayService(context: McpContext) {
     name: string, objective: string, grant: string, now: Date, enrolled?: GateEnrolment) {
     let remoteId = holder.agent_remote_id;
     let ciphertext = holder.token_ciphertext;
+    let releaseFreshActor: (() => Promise<unknown>) | undefined;
     if (enrolled) {
       if (enrolled.relaycastAgentId !== remoteId && !freshAtGate(enrolled)) throw new RelayToolError(NAME_TAKEN);
       const authenticated = await gate!.authenticatedAgent(enrolled.token);
-      if (authenticated.id !== enrolled.relaycastAgentId || authenticated.status === "released"
-        || authenticated.metadata.chat_grant_id !== grant) throw new RelayToolError(GATE_RENEW_FAILED);
+      if (authenticated.id !== enrolled.relaycastAgentId || authenticated.workspaceId !== relayWorkspaceId
+        || authenticated.name !== name || authenticated.status === "released" || authenticated.metadata.chat_grant_id !== grant
+        || !ownsRemote(authenticated)) throw new RelayToolError(GATE_RENEW_FAILED);
+      if (freshAtGate(enrolled) && remoteId !== enrolled.relaycastAgentId) releaseFreshActor = () => gate!.releaseOwnAgent(enrolled.token);
       remoteId = enrolled.relaycastAgentId;
       ciphertext = encryptSecret(enrolled.token, keyring.active);
     } else {
@@ -1906,14 +1909,20 @@ function createRelayService(context: McpContext) {
           source: HOSTED_SOURCE, cloud_workspace_id: workspaceId, owner_hash: owner, objective,
           chat_grant_id: grant, kind: HOSTED_KIND, created_by: "mcp-oauth",
         });
+        if (remoteId !== registered.id) releaseFreshActor = () => client.releaseHosted(key, name, registered.id);
         remoteId = registered.id;
         ciphertext = encryptSecret(registered.token, keyring.active);
       }
     }
-    await tx.query(`UPDATE hosted_relay_participants SET agent_remote_id = $2, token_ciphertext = $3,
-      relaygate_agent_id = COALESCE($4, relaygate_agent_id), chat_ensured_at = $5, updated_at = $5,
-      chat_event_cursor = CASE WHEN agent_remote_id = $2 THEN chat_event_cursor END WHERE id = $1`,
-    [holder.id, remoteId, ciphertext, enrolled?.relaygateAgentId ?? null, now]);
+    try {
+      await tx.query(`UPDATE hosted_relay_participants SET agent_remote_id = $2, token_ciphertext = $3,
+        relaygate_agent_id = COALESCE($4, relaygate_agent_id), chat_ensured_at = $5, updated_at = $5,
+        chat_event_cursor = CASE WHEN agent_remote_id = $2 THEN chat_event_cursor END WHERE id = $1`,
+      [holder.id, remoteId, ciphertext, enrolled?.relaygateAgentId ?? null, now]);
+    } catch (error) {
+      await releaseFreshActor?.().catch(() => {});
+      throw error;
+    }
   }
 
   async function chatInbox() {

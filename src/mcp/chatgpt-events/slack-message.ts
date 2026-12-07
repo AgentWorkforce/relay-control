@@ -49,7 +49,7 @@ export function parseSlackMessageCreatedArguments(raw: Record<string, unknown>):
   const unknown = Object.keys(raw).filter((key) => key !== "channel");
   if (unknown.length) throw new SlackMessageArgumentError(`Unknown argument: ${unknown[0]}.`);
   const channel = text(raw.channel);
-  if (!channel || channel.length > 128 || !/^[#A-Za-z0-9._-]+$/.test(channel) || !channelKey(channel)) {
+  if (!channel || channel.length > 128 || !/^#?[A-Za-z0-9._-]+$/.test(channel)) {
     throw new SlackMessageArgumentError("arguments.channel must be a Slack channel ID or name.");
   }
   return { channel: channelKey(channel) };
