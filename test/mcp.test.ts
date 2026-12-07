@@ -2214,7 +2214,10 @@ test("leaving workspace leadership before joining neither registers nor binds an
   assert.equal(env.relay.world.agents.size, before);
   assert.equal((await env.database.query("SELECT 1 FROM hosted_relay_participants")).rows.length, 0);
   assert.equal(env.relay.world.leaderAudit.length, 0);
-  structured(await client.callTool({ name: "join_relay", arguments: { name: "intended-name" } }));
+  const joined = structured(await client.callTool({ name: "join_relay", arguments: { name: "intended-name" } }));
+  assert.equal(joined.name, "intended-name");
+  const rows = (await env.database.query<{ agent_name: string }>("SELECT agent_name FROM hosted_relay_participants")).rows;
+  assert.deepEqual(rows.map(row => row.agent_name), ["intended-name"]);
 });
 
 
