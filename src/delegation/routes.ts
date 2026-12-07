@@ -2112,10 +2112,19 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       // Only a human's redeemed Desktop sign-in: no browser cookie,
       // provisioned machine session, plain CLI, MCP credential or agent token.
       const { principal } = await humanPrincipal(request, publicPath, {write:false});
-      await memberWorkspaceId(principal,workspaceId);
       stage="rate_limit";
-      input.rateLimit(response,`owner-input:${hashSecret(JSON.stringify([workspaceId,principal.userId]))}`,
-        {limit:1200,windowMs:60_000});
+      // One bucket per verified owner, before arbitrary workspace paths can
+      // cause membership queries or create separate rate-limit buckets.
+      try {
+        input.rateLimit(response,`owner-input:${hashSecret(principal.userId)}`,AGENT_ROUTE_RATE);
+      } catch (error) {
+        const limited = error as {status?:unknown;code?:unknown};
+        if (limited?.status===429 && limited.code==="rate_limited") fail("rate_limited","Too many owner input requests",429);
+        throw error;
+      }
+      if (!z.string().uuid().safeParse(workspaceId).success) fail("invalid_request","Invalid request",400);
+      stage="membership";
+      await memberWorkspaceId(principal,workspaceId);
       stage="request_validation";
       const body = parse(ownerInputBody,await readJson(request),"Invalid request");
       if (body.owner_user_id !== principal.userId) { reason="owner_mismatch";return reply(403,{verdict:"refused"},"refused"); }
@@ -2146,9 +2155,10 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       else if (verdict.verdict==="not_owner_bot") reason="ordinary_peer";
       return reply(200,verdict,verdict.verdict);
     } catch (error) {
-      const known = error as {status?:unknown;code?:unknown};
-      const status = typeof known?.status === "number" && [400,401,403,405,413,429].includes(known.status) ? known.status : 503;
-      const code = error instanceof DelegationHttpError ? error.code : status===429 ? "rate_limited" : "unavailable";
+      // Only this route's refusals are terminal. A Relaycast 401/403/429
+      // describes a dependency fault, not the Desktop caller's authority.
+      const status = error instanceof DelegationHttpError && [400,401,403,405,413,429].includes(error.status) ? error.status : 503;
+      const code = error instanceof DelegationHttpError ? error.code : "unavailable";
       signal("verdict",{count:1,status,verdict:status===503?"unavailable":code,reason:code});
       if (status===503) {
         const name = error instanceof Error && ["TypeError","SyntaxError","RelaycastCallError"].includes(error.name) ? error.name : "OtherError";

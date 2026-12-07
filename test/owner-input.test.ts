@@ -69,15 +69,37 @@ test("owner input: bearer authority, strict body and immutable bindings fail clo
   }
 });
 
-test("owner input: names and metadata cannot elevate an ordinary peer; inactive participants refuse",async t=>{
+test("owner input: names and metadata cannot elevate a peer; unregistered participants refuse",async t=>{
   const e=await setup(t);
   const forged=e.world.addAgent("khaliq-gant-grok",{owner:true,provider:"grok"});forged.status="active";
   assert.equal((await e.attest({sender_agent_id:forged.id,message_id:e.send(forged.name)})).body.verdict,"not_owner_bot");
-  for(const status of ["released","suspended","idle","offline","unknown"]) {
+  for(const status of ["released","suspended","unknown",""]) {
     e.sender.status=status;for(const row of e.roster as Array<{id:string;status:string}>) if(row.id===e.sender.id) row.status=status;assert.equal((await e.attest()).body.verdict,"refused",status);
   }
   e.sender.status="active";for(const row of e.roster as Array<{id:string;status:string}>) if(row.id===e.sender.id) row.status="active";e.receiver.metadata.owner_hash="wrong";
   assert.equal((await e.attest()).body.verdict,"refused");
+});
+
+test("owner input: every registered sender and recipient work state can prove the same identity",async t=>{
+  const e=await setup(t);
+  for(const status of ["active","idle","waiting","blocked","offline"]) {
+    e.sender.status=status;e.receiver.status=status;
+    for(const row of e.roster as Array<{id:string;status:string}>) if(row.id===e.sender.id) row.status=status;
+    assert.equal((await e.attest()).body.verdict,"owner_bot",status);
+  }
+  for(const status of ["released","suspended","unknown",""]) {
+    e.receiver.status=status;
+    assert.equal((await e.attest()).body.verdict,"refused",status);
+  }
+});
+
+test("owner input: the proof-time lower bound refuses 999ms and accepts exactly 1000ms",async t=>{
+  const e=await setup(t), proofAt=new Date(Date.now()-10_000);
+  await e.database.query("UPDATE delegation_claims SET consumed_at=$1 WHERE id=$2",[proofAt,e.claimId]);
+  for(const [elapsed,verdict] of [[999,"refused"],[1000,"owner_bot"]] as const) {
+    const message_id=e.send(e.sender.name,new Date(proofAt.getTime()+elapsed).toISOString());
+    assert.equal((await e.attest({message_id})).body.verdict,verdict,String(elapsed));
+  }
 });
 
 test("owner input: released roots stay refused and message times never predate authority",async t=>{
@@ -108,12 +130,34 @@ test("owner input: late sign-out, recipient remap and membership removal invalid
   });
 });
 
-test("owner input: dependency outages are opaque retryable 503s",async t=>{
+test("owner input: dependency auth, rate-limit and availability errors are opaque retryable 503s",async t=>{
   const e=await setup(t),handle=e.world.handle;
-  e.world.handle=async(...args:Parameters<typeof handle>)=>args[1]==="/v1/agent"
-    ? {status:503,body:{ok:false,error:{code:"unavailable",message:"private upstream error"}}}:handle(...args);
-  const r=await e.attest();assert.equal(r.status,503,r.raw);assert.equal(r.body.code,"owner_input_unavailable");
-  assert.doesNotMatch(r.raw,/private upstream|at_native|instruction/);assert.equal(r.headers.get("cache-control"),"no-store");
+  for(const status of [401,403,429,503]) {
+    e.world.handle=async(...args:Parameters<typeof handle>)=>args[1]==="/v1/agent"
+      ? {status,body:{ok:false,error:{code:"private_upstream_code",message:"private upstream error"}}}:handle(...args);
+    const r=await e.attest();assert.equal(r.status,503,r.raw);assert.equal(r.body.code,"owner_input_unavailable");
+    assert.doesNotMatch(r.raw,/private_upstream|private upstream|at_native|instruction/);assert.equal(r.headers.get("cache-control"),"no-store");
+  }
+});
+
+test("owner input: admission is 120 per verified owner across workspace paths and Desktop tokens, before membership IO",async t=>{
+  const e=await setup(t), second=await e.desktopSignIn({hostName:"other-owner-box"});
+  const query=e.database.query.bind(e.database);
+  let membershipQueries=0;
+  e.database.query=async(...args:Parameters<typeof query>)=>{
+    if(/SELECT w.organization_id FROM workspaces w/.test(args[0])) membershipQueries++;
+    return query(...args);
+  };
+  assert.equal((await request(e.origin,e.path,{method:"POST",body:e.body})).status,401);
+  for(let i=0;i<120;i++) {
+    const path=`/api/v1/workspaces/${randomUUID()}/messaging/owner-input/attest`;
+    assert.equal((await request(e.origin,path,{method:"POST",token:i%2?second.accessToken:e.desktop.accessToken,body:e.body})).status,403);
+  }
+  const limited=await e.attest({},second.accessToken);
+  assert.equal(limited.status,429,limited.raw);assert.equal(limited.body.code,"rate_limited");
+  assert.ok(Number(limited.headers.get("retry-after"))>0);
+  assert.equal(limited.headers.get("cache-control"),"no-store");
+  assert.equal(membershipQueries,0,"a limited request must not reach membership or Relaycast queries");
 });
 
 test("owner input: OAuth pin time is database-owned, legacy evidence renews only for the authenticated grant",async t=>{
@@ -135,16 +179,22 @@ test("owner input: OAuth pin time is database-owned, legacy evidence renews only
   const pair=await e.database.transaction(tx=>sessions.issue(tx,{userId:e.ownerId,organizationId:e.orgId,workspaceId:e.workspaceId,
     grantId,tokenFamilyId:family,scopes:["relay:mcp"]}));
   const pin=async()=> (await e.database.query<{at:Date}>("SELECT agent_remote_id_pinned_at AS at FROM mcp_oauth_grants WHERE id=$1",[grantId])).rows[0]!.at;
+  const messageAfterPin=async()=> {
+    const row=(await e.database.query<{at:Date|null}>(`SELECT max(GREATEST(created_at,agent_remote_id_pinned_at)) AS at
+      FROM mcp_oauth_grants WHERE workspace_id=$1 AND user_id=$2 AND agent_remote_id=$3
+      AND agent_remote_id_pinned_at IS NOT NULL AND revoked_at IS NULL`,[e.workspaceId,e.ownerId,e.sender.id])).rows[0]!;
+    return e.send(e.sender.name,new Date((row.at?new Date(row.at).getTime():Date.now())+1000).toISOString());
+  };
   const original=await pin();assert.ok(new Date(original).getTime()>Date.now()-60_000);
   await e.database.query("UPDATE mcp_oauth_grants SET agent_remote_id_pinned_at='1999-01-01' WHERE id=$1",[grantId]);
   assert.equal(new Date(await pin()).getTime(),new Date(original).getTime());
-  assert.equal((await e.attest({message_id:e.send()})).body.verdict,"owner_bot");
+  assert.equal((await e.attest({message_id:await messageAfterPin()})).body.verdict,"owner_bot");
   await e.database.exec("ALTER TABLE mcp_oauth_grants DISABLE TRIGGER mcp_oauth_grant_pin_time_trigger");
   await e.database.query("UPDATE mcp_oauth_grants SET agent_remote_id_pinned_at=NULL WHERE id=$1",[grantId]);
   await e.database.exec("ALTER TABLE mcp_oauth_grants ENABLE TRIGGER mcp_oauth_grant_pin_time_trigger");
   await e.database.query("UPDATE mcp_oauth_grants SET agent_remote_id=agent_remote_id WHERE id=$1",[grantId]);
   assert.equal(await pin(),null,"a compatibility writer repeating an id must not renew legacy evidence");
-  assert.equal((await e.attest({message_id:e.send()})).body.verdict,"refused");
+  assert.equal((await e.attest({message_id:await messageAfterPin()})).body.verdict,"refused");
   const siblings: string[]=[];
   for(let i=0;i<21;i++) {
     const id=randomUUID(),tokenFamilyId=randomUUID();siblings.push(id);
@@ -159,19 +209,19 @@ test("owner input: OAuth pin time is database-owned, legacy evidence renews only
   await e.database.exec("ALTER TABLE mcp_oauth_grants DISABLE TRIGGER mcp_oauth_grant_pin_time_trigger");
   await e.database.query("UPDATE mcp_oauth_grants SET agent_remote_id_pinned_at=NULL WHERE id=ANY($1::uuid[])",[siblings.slice(0,20)]);
   await e.database.exec("ALTER TABLE mcp_oauth_grants ENABLE TRIGGER mcp_oauth_grant_pin_time_trigger");
-  assert.equal((await e.attest({message_id:e.send()})).body.verdict,"owner_bot",
+  assert.equal((await e.attest({message_id:await messageAfterPin()})).body.verdict,"owner_bot",
     "legacy siblings cannot hide the dated grant behind the reader limit");
   await e.database.query("UPDATE mcp_oauth_grants SET revoked_at=now() WHERE id=$1",[siblings[20]]);
-  assert.equal((await e.attest({message_id:e.send()})).body.verdict,"refused");
+  assert.equal((await e.attest({message_id:await messageAfterPin()})).body.verdict,"refused");
   const admitted=await admitMcpOAuthBearer({sessions,token:pair.accessToken,resourcePath:"/api/v1/mcp/shared-sessions"});
   assert.ok(admitted.ok);
   await e.database.transaction(async tx=>{await admitted.connection.lock(tx);await admitted.connection.pin(tx,
     {workspaceId:e.workspaceId,userId:e.ownerId,agentName:e.sender.name,agentRemoteId:e.sender.id});});
-  assert.ok(await pin());assert.equal((await e.attest({message_id:e.send()})).body.verdict,"owner_bot");
+  assert.ok(await pin());assert.equal((await e.attest({message_id:await messageAfterPin()})).body.verdict,"owner_bot");
   assert.equal((await e.database.query("SELECT id FROM mcp_oauth_grants WHERE id=ANY($1::uuid[]) AND agent_remote_id_pinned_at IS NOT NULL",
     [siblings.slice(0,20)])).rows.length,0,"authenticated renewal does not renew sibling legacy grants");
   await e.database.query("DELETE FROM mcp_oauth_grants WHERE id=$1",[grantId]);
-  assert.equal((await e.attest({message_id:e.send()})).body.verdict,"refused");
+  assert.equal((await e.attest({message_id:await messageAfterPin()})).body.verdict,"refused");
 });
 
 test("owner input: historical sender evidence is purged with its user or workspace",async t=>{

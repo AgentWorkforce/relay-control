@@ -16,7 +16,9 @@ token or a caller's description of the sender as proof.
 message and expires in 30 seconds. It requires a direct completed claim or a
 live OAuth connector pinned to the sender's immutable id. Workers reached by a
 launch chain do not qualify. Existing sender names only find the current agent;
-the live immutable id and active status must still match. The request rechecks
+the live immutable id and registered identity status must still match. Active,
+idle, waiting, blocked and offline are registered work states; released and
+unknown states refuse. The request rechecks
 membership, bearer, relay binding, recipient and sender proof after network IO.
 This is provenance only, never an action approval, publication go or permission
 answer. It sends and acknowledges no message.
@@ -26,6 +28,9 @@ return `refused`, including after a grant is deleted. Unknown dependencies and
 gate-only installs return retryable HTTP 503. Desktop must keep input waiting on
 an outage; it must not downgrade it to peer input. All replies are uncached and
 include `X-Request-ID`; stage/reason counters contain no message or identity data.
+Admission allows 120 requests per minute per verified owner across workspace
+paths, before membership or Relaycast lookups. A dependency's 401, 403 or 429
+is an opaque retryable 503 here; it is not a refusal of the Desktop caller.
 
 ## Binding time and migration
 
@@ -45,7 +50,7 @@ the grant count and migration execution time through the normal deploy pipeline;
 this source change performs no live migration. Trigger replacement requires
 PostgreSQL 14 or newer.
 
-The message timestamp must be at least the latest creation/pin time in its proof
+The message timestamp must be at least one second after the latest creation/pin time in its proof
 and no more than one second ahead of the API clock. Database, Relaycast and API
 clocks must be synchronized. There is no lower-bound skew grace: a message just
 before authority was established must not be accepted. Monitor `message_time`

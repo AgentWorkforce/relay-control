@@ -22,6 +22,9 @@ export type OwnerInputDeps = {
   now: () => Date;
   observe?: (stage: string, reason?: string) => void;
 };
+// Work state is separate from registration: an idle, waiting, blocked or
+// offline participant still owns its immutable identity (Cloud #6965).
+const registeredStatus = (status: string | null) => status !== null && ["active", "idle", "waiting", "blocked", "offline"].includes(status);
 
 export async function attestOwnerInput(deps: OwnerInputDeps, workspace: DelegationWorkspace,
   binding: OwnerInputBinding): Promise<OwnerInputVerdict> {
@@ -57,7 +60,7 @@ export async function attestOwnerInput(deps: OwnerInputDeps, workspace: Delegati
   at("recipient_agent");
   const live = await deps.relaycast.authenticatedAgent(token);
   const ownerHash = createHash("sha256").update(binding.owner_user_id).digest("hex");
-  if (live.id !== binding.recipient_agent_id || live.status !== "active" ||
+  if (live.id !== binding.recipient_agent_id || !registeredStatus(live.status) ||
       live.metadata?.source !== "relay-desktop" || live.metadata?.owner_hash !== ownerHash ||
       (live.workspaceId && live.workspaceId !== workspace.relaycastWorkspaceId)) return refuse("recipient_identity");
   at("delivery");
@@ -74,11 +77,11 @@ export async function attestOwnerInput(deps: OwnerInputDeps, workspace: Delegati
     if (originalSender.path.root.agent_id !== binding.sender_agent_id) return refuse("sender_binding");
     at("message_time");
     const sentAt = messageSentAt(binding.message_id, message.created_at, deps.now());
-    if (!sentAt || sentAt.getTime() < trustPathProvenAt(originalSender.path).getTime() ||
+    if (!sentAt || sentAt.getTime() < trustPathProvenAt(originalSender.path).getTime() + 1_000 ||
         sentAt.getTime() > deps.now().getTime() + 1_000) return refuse("message_time");
     at("sender_agent");
     const agent = await deps.relaycast.findAgentByName(workspace.relaycastApiKey, originalSender.name);
-    if (!agent || agent.id !== binding.sender_agent_id || agent.status !== "active") return refuse("sender_identity");
+    if (!agent || agent.id !== binding.sender_agent_id || !registeredStatus(agent.status)) return refuse("sender_identity");
     verdict = { verdict:"owner_bot", binding:{...binding}, expires_at:"" };
   }
   at("recheck");
