@@ -81,8 +81,13 @@ test("a timed owner question expires without being recreated or accepting a late
   f.clock.fixedMs = Date.now();
   const asked = structured(await f.call("ask_owner_question", args));
   const answered = structured(await f.call("ask_owner_question", { ...args, idempotency_key: "answered-before-deadline" }));
+  const untimed = structured(await f.call("ask_owner_question", {
+    question: "Keep this open", severity: "normal", idempotency_key: "untimed",
+  }));
+  assert.equal(untimed.expires_at, null);
   assert.equal(Date.parse(asked.expires_at) - Date.parse(asked.created_at), 60_000);
   assert.match(toolError(await f.call("ask_owner_question", { ...args, expires_in_minutes: 2 })), /idempotency_conflict/);
+  assert.match(toolError(await f.call("ask_owner_question", { ...args, expires_in_minutes: undefined })), /idempotency_conflict/);
   f.clock.offsetMs = 59_999;
   const accepted = await f.browser(`/delegates/inbox/questions/${answered.request_id}`, "POST", { answer: "main" });
   assert.equal(accepted.status, 200, accepted.raw);
@@ -102,7 +107,13 @@ test("a timed owner question expires without being recreated or accepting a late
   assert.equal(polled.status, "expired");
   assert.equal(polled.answer, null);
   assert.equal(structured(await f.call("get_owner_question", { request_id: answered.request_id })).status, "answered");
-  assert.deepEqual((await f.browser("/delegates/inbox", "GET")).body.items, []);
+  assert.deepEqual((await f.browser("/delegates/inbox", "GET")).body.items, [untimed]);
+  const repeatedAnswer = await f.browser(`/delegates/inbox/questions/${answered.request_id}`, "POST", { answer: "main" });
+  assert.equal(repeatedAnswer.status, 200, repeatedAnswer.raw);
+  const { rows } = await f.env.database.query(
+    "SELECT event, data FROM delegation_audit_events WHERE event = 'human_inbox.question_answered'",
+  );
+  assert.deepEqual(rows, [{ event: "human_inbox.question_answered", data: { request_id: answered.request_id } }]);
 });
 
 test("a delegate's request mints nothing; the owner's approve mints exactly its actions as Tier O, once", async (t) => {
@@ -350,7 +361,7 @@ test("a reconnected agent polls read-only with as; every not-found case answers 
   await f.call("join_relay", { name: "owner-bot" });
   const asked = await f.ask({ actions: [MERGE], note: "private reason" });
   const question = structured(await f.call("ask_owner_question", {
-    question: "Which branch should I verify?", severity: "normal", idempotency_key: "poll-question",
+    question: "Which branch should I verify?", severity: "normal", idempotency_key: "poll-question", expires_in_minutes: 1,
   }));
   const participants = async () => (await f.env.database.query(
     "SELECT id, agent_name, agent_remote_id, session_hash, token_ciphertext, relaygate_agent_id, admitted_clients FROM hosted_relay_participants ORDER BY id")).rows;
@@ -376,10 +387,13 @@ test("a reconnected agent polls read-only with as; every not-found case answers 
   const questionMissing = toolError(await pollQuestion({ request_id: "huq_doesnotexist1", as: "owner-bot" }));
   assert.equal(questionWithoutIdentity, questionMissing);
   assert.equal(structured(await pollQuestion({ request_id: question.request_id, as: "owner-bot" })).status, "pending");
+  f.clock.offsetMs = 60_000;
+  assert.equal(structured(await pollQuestion({ request_id: question.request_id, as: "owner-bot" })).status, "expired");
   assert.deepEqual(await participants(), before);
   assert.equal(lines.length, 0, lines.join("\n"));
   // Another of the owner's agents reading it is denied with the same text, logged with ids only.
   structured(await reconnected.callTool({ name: "join_relay", arguments: { name: "second-bot" } }));
+  assert.equal(toolError(await pollQuestion({ request_id: question.request_id })), questionMissing);
   assert.equal(toolError(await poll({ request_id: asked.request_id })), APPROVAL_REQUEST_NOT_FOUND);
   const denied = lines.filter(line => line.includes("approval_request_read_denied"));
   assert.equal(denied.length, 1, lines.join("\n"));

@@ -1,4 +1,6 @@
 import * as humanInbox from "../human-inbox/questions.js";
+import { DAY_MS } from "./chatgpt-events/protocol.js";
+import { MAX_CHAT_NAMES, pruneChatSessions } from "./chatgpt-events/identities.js";
 import { isBindingOwnedIdentity } from "../messaging/binding-identities.js";
 import { createHash, randomUUID } from "node:crypto";
 import { agentIdentityOwnerRef } from "../admin/api-tokens.js";
@@ -221,7 +223,7 @@ export type ParticipantRow = {
 };
 
 /** `owned`: an agent identity's one participant (unique per workspace, migration 0086). */
-type Selector = { name: string } | { sessionHash: string } | { agentRemoteId: string } | { owned: true };
+type Selector = { name: string } | { sessionHash: string } | { agentRemoteId: string; chatGrantId?: string } | { owned: true };
 
 /**
  * Who owns a participant row: a person (user_id) or a workspace agent
@@ -261,21 +263,22 @@ async function findParticipant(executor: SqlExecutor, workspaceId: string, owner
   const result = await executor.query(
     `SELECT ${COLUMNS} FROM hosted_relay_participants p
       JOIN workspaces w ON w.id=p.workspace_id
-      WHERE p.workspace_id = $1 AND p.${ownerColumn} = $2 AND w.organization_id=$3 AND p.${column} = $4`,
-    [workspaceId, owner.userId, organizationId, value],
+      WHERE p.workspace_id = $1 AND p.${ownerColumn} = $2 AND w.organization_id=$3 AND p.${column} = $4
+        AND p.chat_grant_id IS NOT DISTINCT FROM $5::uuid`,
+    [workspaceId, owner.userId, organizationId, value, "chatGrantId" in selector ? selector.chatGrantId : null],
   );
   return result.rows[0] ? rowFrom(result.rows[0]) : null;
 }
 
-async function insertParticipant(executor: SqlExecutor, row: Omit<ParticipantRow, "id">): Promise<void> {
+async function insertParticipant(executor: SqlExecutor, row: Omit<ParticipantRow, "id">, chatGrantId?: string): Promise<void> {
   await executor.query(
     `INSERT INTO hosted_relay_participants
        (id, workspace_id, user_id, agent_identity_id, relaycast_workspace_id, session_hash, agent_name, agent_remote_id, token_ciphertext,
-        relaygate_agent_id, admitted_clients)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::text[])`,
+        relaygate_agent_id, admitted_clients, chat_grant_id)
+     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::text[], $12)`,
     [randomUUID(), row.workspaceId, row.agentIdentity ? null : row.userId, row.agentIdentity ? row.userId : null,
       row.relayWorkspaceId, row.sessionHash, row.agentName, row.agentRemoteId, row.tokenCiphertext,
-      row.relaygateAgentId, row.admittedClients],
+      row.relaygateAgentId, row.admittedClients, chatGrantId ?? null],
   );
 }
 
@@ -804,7 +807,7 @@ function createRelayService(context: McpContext) {
     if (await ownRun(as)) return findParticipant(executor, workspaceId, ownerKey, organizationId, { name: as! });
     const approvedId = oauth?.access.agentRemoteId;
     const name = oauth && !approvedId ? oauth.access.agentName : as;
-    const selector: Selector | null = approvedId ? { agentRemoteId: approvedId }
+    const selector: Selector | null = approvedId ? { agentRemoteId: approvedId, chatGrantId: oauth?.chatIdentity ? oauth.access.grantId : undefined }
       : name ? { name } : sessionHash ? { sessionHash } : null;
     return selector ? findParticipant(executor, workspaceId, ownerKey, organizationId, selector) : null;
   }
@@ -854,7 +857,9 @@ function createRelayService(context: McpContext) {
     // record); the row adopts that one with the token, as long as nothing changed the row meanwhile.
     const admittedClients = rejected ? [kind] : [...new Set([...row.admittedClients, kind])];
     await withOwnerLock(async (tx) => {
-      const current = await findParticipant(tx, workspaceId, ownerKey, organizationId, { agentRemoteId: row.agentRemoteId });
+      const current = await findParticipant(tx, workspaceId, ownerKey, organizationId, {
+        agentRemoteId: row.agentRemoteId, chatGrantId: oauth?.chatIdentity ? oauth.access.grantId : undefined,
+      });
       if (!current || current.id !== row.id || current.tokenCiphertext !== row.tokenCiphertext
           || current.relaygateAgentId !== row.relaygateAgentId) return;
       await updateParticipant(tx, row.id, {
@@ -923,7 +928,7 @@ function createRelayService(context: McpContext) {
     if (oauth && !run && await runRequired(query)) throw await cursorRunRequiredError(query);
     const approvedId = run ? undefined : oauth?.access.agentRemoteId;
     if (oauth && !run && !approvedId) { oauth.assertActor(as); as = oauth.access.agentName; }
-    const selector: Selector | null = agent ? { owned: true } : approvedId ? { agentRemoteId: approvedId }
+    const selector: Selector | null = agent ? { owned: true } : approvedId ? { agentRemoteId: approvedId, chatGrantId: oauth?.chatIdentity ? oauth.access.grantId : undefined }
       : as ? { name: as } : sessionHash ? { sessionHash } : null;
     const row = selector ? await findParticipant(query, workspaceId, ownerKey, organizationId, selector) : null;
     if (!row) {
@@ -1117,15 +1122,15 @@ function createRelayService(context: McpContext) {
    * the owner's launcher (`internal`) enrols through relaygate.
    */
   async function registerParticipant(tx: SqlExecutor, name: string, boundSession: string | null, objective: string,
-    options: { internal?: boolean; enrolled?: GateEnrolment; run?: boolean } = {}) {
+    options: { internal?: boolean; enrolled?: GateEnrolment; run?: boolean; chatGrantId?: string } = {}) {
     if (gate && !options.internal) {
       // Gate-only installs enrol at relaygate before the owner lock (prepareGateRegistration).
       if (!options.enrolled || options.enrolled.name !== name) throw new Error("gate registration needs a prepared enrolment");
-      return registerAtGate(tx, options.enrolled, boundSession, options.run);
+      return registerAtGate(tx, options.enrolled, boundSession, options.run, options.chatGrantId);
     }
     await refuseAgentIdentityName(tx, name, options);
     const remote = await client.getAgent(key, name);
-    if (remote && !ownsRemote(remote)) throw new RelayToolError(NAME_TAKEN);
+    if (remote && ((remote.metadata.chat_grant_id ?? undefined) !== options.chatGrantId || !ownsRemote(remote))) throw new RelayToolError(NAME_TAKEN);
     // Recovering an owned agent binds it again; its release may be in flight.
     if (remote) await refuseRetiring(tx, remote.id, remote.name);
     // An owned agent without a row is an interrupted join: recover its token.
@@ -1135,6 +1140,7 @@ function createRelayService(context: McpContext) {
         source: HOSTED_SOURCE, cloud_workspace_id: workspaceId, owner_hash: owner, objective,
         // Agent card fields (x-agent-relay kind and owner).
         kind: HOSTED_KIND, ...(ownerName ? { owner_name: ownerName } : {}),
+        ...(options.chatGrantId ? { chat_grant_id: options.chatGrantId } : {}),
         ...(oauth ? { created_by: "mcp-oauth" } : agent ? { created_by: "agent-identity" } : {}),
       });
     try {
@@ -1142,8 +1148,8 @@ function createRelayService(context: McpContext) {
         workspaceId, userId, agentIdentity: ownerKey.agentIdentity, relayWorkspaceId, sessionHash: boundSession,
         agentName: registered.name, agentRemoteId: registered.id,
         tokenCiphertext: encryptSecret(registered.token, keyring.active), relaygateAgentId: null, admittedClients: [],
-      });
-      if (oauth && !options.run) await oauth.pin(tx, { workspaceId, userId, agentName: registered.name, agentRemoteId: registered.id });
+      }, options.chatGrantId);
+      if (oauth && !options.run && !options.chatGrantId) await oauth.pin(tx, { workspaceId, userId, agentName: registered.name, agentRemoteId: registered.id });
     } catch (error) {
       if (!remote) await client.releaseHosted(key, registered.name, registered.id).catch(() => {});
       throw error;
@@ -1169,35 +1175,38 @@ function createRelayService(context: McpContext) {
    * enrolment. Anything else is refused and never released (that would
    * delete the other owner's agent).
    */
-  async function prepareGateRegistration(name: string, objective: string): Promise<GateEnrolment> {
+  async function prepareGateRegistration(name: string, objective: string, chatGrantId?: string): Promise<GateEnrolment> {
     // Early refusal before relaygate mints anything; registerAtGate checks again in the row's transaction.
     await refuseAgentIdentityName(executor, name);
     const checked = await client.getRosterAgent(key, name);
     const held = checked && checked.status !== "released" ? checked : null;
-    if (held && !ownsRemote(held)) throw new RelayToolError(NAME_TAKEN);
+    if (held && (!ownsRemote(held) || (held.metadata.chat_grant_id ?? undefined) !== chatGrantId)) {
+      throw new RelayToolError(NAME_TAKEN);
+    }
     // An owned agent without a row is an interrupted join: relaygate enrols the same agent again.
     const enrolled = await enrolAtGate(name);
     const ours = held ? enrolled.relaycastAgentId === held.id
       : !isBindingOwnedIdentity(enrolled.metadata) && (ownsRemote(enrolled) || freshAtGate(enrolled));
-    if (!ours) {
+    if (!ours || (chatGrantId && !held && !freshAtGate(enrolled))) {
       if (freshAtGate(enrolled)) await gate!.releaseOwnAgent(enrolled.token).catch(() => {});
       throw new RelayToolError(NAME_TAKEN);
     }
     try {
       await gate!.mergeOwnAgentMetadata(enrolled.token, {
         source: HOSTED_SOURCE, cloud_workspace_id: workspaceId, owner_hash: owner, objective,
+        ...(chatGrantId ? { chat_grant_id: chatGrantId } : {}),
         kind: await hostedKind(), hosted_client: await hostedClient(), ...(ownerName ? { owner_name: ownerName } : {}),
         ...(oauth ? { created_by: "mcp-oauth" } : {}),
       });
     } catch (error) {
-      await gate!.releaseOwnAgent(enrolled.token).catch(() => {});
+      if (!chatGrantId || freshAtGate(enrolled)) await gate!.releaseOwnAgent(enrolled.token).catch(() => {});
       throw error;
     }
     return enrolled;
   }
 
   /** registerParticipant on a gate-only install, under the owner lock: the row keeps relaygate's rg_ token. */
-  async function registerAtGate(tx: SqlExecutor, enrolled: GateEnrolment, boundSession: string | null, run = false) {
+  async function registerAtGate(tx: SqlExecutor, enrolled: GateEnrolment, boundSession: string | null, run = false, chatGrantId?: string) {
     try {
       await refuseAgentIdentityName(tx, enrolled.name);
       // The same owner may get an agent back whose release is in flight.
@@ -1207,8 +1216,8 @@ function createRelayService(context: McpContext) {
         agentName: enrolled.name, agentRemoteId: enrolled.relaycastAgentId,
         tokenCiphertext: encryptSecret(enrolled.token, keyring.active), relaygateAgentId: enrolled.relaygateAgentId,
         admittedClients: [await hostedClient(tx)],
-      });
-      if (oauth && !run) await oauth.pin(tx, { workspaceId, userId, agentName: enrolled.name, agentRemoteId: enrolled.relaycastAgentId });
+      }, chatGrantId);
+      if (oauth && !run && !chatGrantId) await oauth.pin(tx, { workspaceId, userId, agentName: enrolled.name, agentRemoteId: enrolled.relaycastAgentId });
     } catch (error) {
       // Never leave a retiring agent's release to race a new binding: only a fresh one is released here.
       if (!(error instanceof RelayToolError && error.message === MCP_OAUTH_RETIRING_MESSAGE)) {
@@ -1865,7 +1874,142 @@ function createRelayService(context: McpContext) {
       ...(otherId ? { other_conversation_id: otherId } : {}) };
   }
 
+  async function ensureChatParticipant(tx: SqlExecutor, holder: { id: string; agent_remote_id: string; token_ciphertext: string },
+    name: string, objective: string, grant: string, now: Date, enrolled?: GateEnrolment) {
+    let remoteId = holder.agent_remote_id;
+    let ciphertext = holder.token_ciphertext;
+    let releaseFreshActor: (() => Promise<unknown>) | undefined;
+    if (enrolled) {
+      if (enrolled.relaycastAgentId !== remoteId && !freshAtGate(enrolled)) throw new RelayToolError(NAME_TAKEN);
+      const authenticated = await gate!.authenticatedAgent(enrolled.token);
+      if (authenticated.id !== enrolled.relaycastAgentId || authenticated.workspaceId !== relayWorkspaceId
+        || authenticated.name !== name || authenticated.status === "released" || authenticated.metadata.chat_grant_id !== grant
+        || !ownsRemote(authenticated)) throw new RelayToolError(GATE_RENEW_FAILED);
+      if (freshAtGate(enrolled) && remoteId !== enrolled.relaycastAgentId) releaseFreshActor = () => gate!.releaseOwnAgent(enrolled.token);
+      remoteId = enrolled.relaycastAgentId;
+      ciphertext = encryptSecret(enrolled.token, keyring.active);
+    } else {
+      const remote = await client.getAgent(key, name);
+      if (remote && (remote.id !== remoteId || !ownsRemote(remote) || remote.metadata.chat_grant_id !== grant)) {
+        throw new RelayToolError(NAME_TAKEN);
+      }
+      if (remote) {
+        try {
+          const self = await client.authenticatedAgent(decryptSecret(ciphertext, keyring));
+          if (self.id !== remoteId || self.workspaceId !== relayWorkspaceId || self.status === "released") {
+            throw new RelayToolError(NAME_TAKEN);
+          }
+        } catch (error) {
+          if (!(error instanceof RelaycastCallError) || error.status !== 401) throw error;
+          const recovered = await client.recoverHosted(key, name, remoteId, actorRef);
+          ciphertext = encryptSecret(recovered.token, keyring.active);
+        }
+      } else {
+        const registered = await client.registerHosted(key, name, {
+          source: HOSTED_SOURCE, cloud_workspace_id: workspaceId, owner_hash: owner, objective,
+          chat_grant_id: grant, kind: HOSTED_KIND, created_by: "mcp-oauth",
+        });
+        if (remoteId !== registered.id) releaseFreshActor = () => client.releaseHosted(key, name, registered.id);
+        remoteId = registered.id;
+        ciphertext = encryptSecret(registered.token, keyring.active);
+      }
+    }
+    try {
+      await tx.query(`UPDATE hosted_relay_participants SET agent_remote_id = $2, token_ciphertext = $3,
+        relaygate_agent_id = COALESCE($4, relaygate_agent_id), chat_ensured_at = $5, updated_at = $5,
+        chat_event_cursor = CASE WHEN agent_remote_id = $2 THEN chat_event_cursor END WHERE id = $1`,
+      [holder.id, remoteId, ciphertext, enrolled?.relaygateAgentId ?? null, now]);
+    } catch (error) {
+      await releaseFreshActor?.().catch(() => {});
+      throw error;
+    }
+  }
+
+  async function chatInbox() {
+    return hostedActor(undefined, async identity => ({ id: (identity as Hosted).row.id, name: identity.name }));
+  }
+
+  async function nameChat(sessionHash: string, name: string, now: Date,
+    moveSubscriptions: (tx: SqlExecutor, grant: string, identity: string, inbox: { id: string; name: string }, now: Date, useDefault?: boolean) => Promise<void>) {
+    if (!oauth || oauth.chatIdentity) throw new RelayToolError("This connection cannot name a chat.");
+    const grant = oauth.access.grantId;
+    const objective = "Hosted ChatGPT inbox";
+    let enrolled: GateEnrolment | undefined;
+    const needsDefaultInbox = Symbol();
+    let defaultInbox: Awaited<ReturnType<typeof chatInbox>> | undefined;
+    for (;;) {
+      const named = await withOwnerLock(async tx => {
+        const binding = await tx.query(`SELECT 1 FROM workspaces WHERE id = $1 AND relaycast_workspace_id = $2 FOR SHARE`,
+          [workspaceId, relayWorkspaceId]);
+        if (!binding.rows.length) {
+          // Gate enrollment is prepared before the owner lock. A rebind in
+          // that interval must not strand a newly minted, unrecorded actor.
+          if (gate && enrolled && freshAtGate(enrolled)) await gate.releaseOwnAgent(enrolled.token).catch(() => {});
+          throw new RelayToolError("The workspace Relaycast binding changed. Retry the request.");
+        }
+        const previous = (await tx.query<{ id: string; agent_name: string }>(`SELECT i.id, p.agent_name FROM mcp_chat_identities i
+          JOIN hosted_relay_participants p ON p.id = i.participant_id WHERE i.grant_id = $1 AND i.session_hash = $2`,
+          [grant, sessionHash])).rows[0];
+        if (name === oauth.access.agentName) {
+          if (previous) {
+            if (!defaultInbox) return needsDefaultInbox;
+            const current = await tx.query(`SELECT 1 FROM hosted_relay_participants
+              WHERE id = $1 AND workspace_id = $2 AND user_id = $3
+                AND relaycast_workspace_id = $4 AND agent_remote_id = $5 AND agent_name = $6 AND chat_grant_id IS NULL`,
+            [defaultInbox.id, workspaceId, userId, relayWorkspaceId, oauth.access.agentRemoteId, name]);
+            if (!current.rows.length) throw new RelayToolError("The connection inbox changed. Retry the request.");
+            await moveSubscriptions(tx, grant, previous.id, defaultInbox, now, true);
+          }
+          await tx.query("DELETE FROM mcp_chat_identities WHERE grant_id = $1 AND session_hash = $2", [grant, sessionHash]);
+          return { name, previous: previous?.agent_name, own: false };
+        }
+        const rows = (await tx.query<{ id: string; agent_name: string; agent_remote_id: string; token_ciphertext: string; chat_ensured_at: Date | string | null }>(
+          `SELECT id, agent_name, agent_remote_id, token_ciphertext, chat_ensured_at FROM hosted_relay_participants
+          WHERE chat_grant_id = $1 AND relaycast_workspace_id = $2`, [grant, relayWorkspaceId])).rows;
+        const holder = rows.find(row => row.agent_name === name);
+        const names = (await tx.query<{ agent_name: string }>(`SELECT DISTINCT p.agent_name
+          FROM mcp_chat_identities i JOIN hosted_relay_participants p ON p.id = i.participant_id AND p.chat_grant_id = i.grant_id
+          WHERE i.grant_id = $1 AND i.session_hash <> $2 AND p.relaycast_workspace_id = $3`,
+        [grant, sessionHash, relayWorkspaceId])).rows.map(row => row.agent_name).sort();
+        if (!names.includes(name) && names.length >= MAX_CHAT_NAMES) {
+          throw new RelayToolError(`This connection already has ${MAX_CHAT_NAMES} chat identities. Reuse one of them or free a name with release_relay_identity: ${names.join(", ")}.`);
+        }
+        let participantId = holder?.id;
+        if (!participantId) {
+          const taken = await tx.query(`SELECT 1 FROM hosted_relay_participants
+            WHERE relaycast_workspace_id = $1 AND lower(agent_name) = lower($2)
+            UNION ALL SELECT 1 FROM mcp_oauth_grants WHERE workspace_id = $3 AND lower(agent_name) = lower($2)
+              AND revoked_at IS NULL LIMIT 1`, [relayWorkspaceId, name, workspaceId]);
+          if (taken.rows.length) throw new RelayToolError(`${name} is already one of your agents or another connection's agent. Choose a new name for this chat.`);
+          if (gate && !enrolled) return NEEDS_GATE_ENROLMENT;
+          const registered = await registerParticipant(tx, name, null, objective, { enrolled, chatGrantId: grant });
+          participantId = (await tx.query<{ id: string }>(`UPDATE hosted_relay_participants SET chat_ensured_at = $3
+            WHERE chat_grant_id = $1 AND agent_remote_id = $2 RETURNING id`, [grant, registered.id, now])).rows[0]!.id;
+        } else if (holder && (enrolled || !holder.chat_ensured_at
+          || new Date(holder.chat_ensured_at).getTime() <= now.getTime() - DAY_MS)) {
+          if (gate && !enrolled) return NEEDS_GATE_ENROLMENT;
+          await ensureChatParticipant(tx, holder, name, objective, grant, now, enrolled);
+        }
+        const identity = (await tx.query<{ id: string }>(`INSERT INTO mcp_chat_identities (id, grant_id, session_hash, participant_id, created_at, last_seen_at)
+          VALUES ($1, $2, $3, $4, $5, $5) ON CONFLICT (grant_id, session_hash) DO UPDATE SET
+            participant_id = EXCLUDED.participant_id, last_seen_at = EXCLUDED.last_seen_at RETURNING id`,
+          [randomUUID(), grant, sessionHash, participantId, now])).rows[0]!;
+        if (previous && previous.agent_name !== name) await moveSubscriptions(tx, grant, identity.id, { id: participantId, name }, now);
+        await pruneChatSessions(tx, grant, participantId, sessionHash, now);
+        return { name, previous: previous?.agent_name, own: true };
+      });
+      if (named === needsDefaultInbox) {
+        defaultInbox = await chatInbox();
+        continue;
+      }
+      if (named !== NEEDS_GATE_ENROLMENT) return named;
+      enrolled = await prepareGateRegistration(name, objective, grant);
+    }
+  }
+
   return {
+    nameChat,
+    chatInbox,
     withSpawnActor,
 
     async list(input: { status: "live" | "all" | "offline"; person?: string; query?: string; include_stale?: boolean; limit?: number; as?: string }) {
@@ -2012,6 +2156,7 @@ function createRelayService(context: McpContext) {
     },
 
     async leave(as?: string) {
+      if (oauth?.chatIdentity) throw new RelayToolError("Use use_relay_identity with the connection's name to release this chat's identity.");
       if (managed) {
         await managedActorOnly(as);
         await desktop();
