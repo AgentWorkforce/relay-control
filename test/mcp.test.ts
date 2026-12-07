@@ -342,6 +342,7 @@ test("initialize advertises the self-host server and its tools on both paths", a
     assert.deepEqual(tools.map((tool) => tool.name).sort(), [
       "ask_customer_support",
       "ask_owner_question",
+      "become_workspace_leader",
       "check_relay_inbox",
       "describe_capabilities",
       "get_agent_rules",
@@ -354,6 +355,7 @@ test("initialize advertises the self-host server and its tools on both paths", a
       "get_shared_session_context",
       "join_relay",
       "leave_relay",
+      "leave_workspace_leader",
       "list_relay_agents",
       "list_relay_channels",
       "list_session_summaries",
@@ -548,7 +550,7 @@ test("describe_capabilities reports the served groups and the bound workspace", 
   assert.deepEqual(available.sort(), ["agent_rules", "capability_discovery", "relay_messaging", "relayfacts", "shared_session_reads", "team_activity"]);
   const messaging = data.groups.find((group: any) => group.id === "relay_messaging");
   assert.equal(messaging.status, "available");
-  assert.equal(messaging.tools.length, 19);
+  assert.equal(messaging.tools.length, 21);
   assert.ok(messaging.tools.includes("ask_owner_question"));
   assert.ok(messaging.tools.includes("get_owner_question"));
   assert.deepEqual(messaging.tools.slice(0, 3), ["list_relay_agents", "get_relay_agent_card", "set_relay_agent_card"]);
@@ -2165,4 +2167,37 @@ test("read audit: a call refused by input validation is recorded once", async (t
   ]);
   assert.equal(rows[0]!.error_message, "Input validation error.");
   assert.equal(rows[1]!.query_text.length, 500);
+});
+
+
+test("workspace leader MCP tools mutate only caller membership and preserve audit no-op receipts", async (t) => {
+  const env = await setup(t);
+  const member = await memberToken(env, "member");
+  const client = await connect(t, `${env.origin}${MCP_PATH}`, { authorization: `Bearer ${member.token}` });
+  structured(await client.callTool({ name: "join_relay", arguments: { name: "leader-self" } }));
+  const otherClient = await relayClient(t, env);
+  structured(await otherClient.callTool({ name: "join_relay", arguments: { name: "leader-other" } }));
+  const self = env.relay.world.agents.get("leader-self")!;
+  const other = env.relay.world.agents.get("leader-other")!;
+  env.relay.world.leaderPatterns.set("rk_live_first", ["admin-*"]);
+  await Promise.all([client, otherClient].map(c => c.callTool({ name: "become_workspace_leader", arguments: {} })));
+  assert.deepEqual([...env.relay.world.leaderIds.get("rk_live_first")!].sort(), [self.id, other.id].sort());
+  for (const [name, noOp] of [["become_workspace_leader", true], ["leave_workspace_leader", false], ["leave_workspace_leader", true]] as const) {
+    const receipt = structured(await client.callTool({ name, arguments: {} }));
+    assert.equal(receipt.agent_id, self.id);
+    assert.equal(receipt.no_op, noOp);
+    assert.ok(receipt.timestamp);
+  }
+  assert.deepEqual([...env.relay.world.leaderIds.get("rk_live_first")!], [other.id]);
+  assert.deepEqual(env.relay.world.leaderPatterns.get("rk_live_first"), ["admin-*"]);
+  assert.equal(env.relay.world.leaderAudit.length, 5);
+  assert.ok(env.relay.world.leaderAudit.every(e => e.agent_id === self.id || e.agent_id === other.id));
+  const before = env.relay.world.leaderAudit.length;
+  for (const field of ["agent_id", "name", "as", "patterns"]) {
+    assert.equal((await client.callTool({ name: "become_workspace_leader", arguments: { [field]: "leader-other" } })).isError, true);
+  }
+  assert.equal(env.relay.world.leaderAudit.length, before);
+  const writes = env.relay.world.bodies.filter(c => c.path.endsWith("/leaders/self"));
+  assert.equal(writes.length, 5);
+  assert.ok(writes.every(c => c.body === null));
 });

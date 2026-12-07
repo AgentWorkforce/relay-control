@@ -2127,6 +2127,17 @@ function createRelayService(context: McpContext) {
       return question;
     },
 
+    async workspaceLeader(action: "add" | "remove") {
+      // Both Desktop and hosted identities carry relaygate-only tokens on these installs.
+      if (gate) throw new RelayToolError("Workspace leader self membership requires a direct Relaycast agent identity on this install.");
+      return hostedActor(undefined, async identity => {
+        const current = await client.authenticatedAgent(identity.token);
+        const expectedId = "agentId" in identity ? identity.agentId
+          : "row" in identity ? (identity as Hosted).row.agentRemoteId : null;
+        if (!expectedId || current.id !== expectedId || current.status === "released") throw new RelayToolError(CARD_IDENTITY_CHANGED);
+        return client.changeOwnWorkspaceLeader(identity.token, action, expectedId as string);
+      });
+    },
     async setCard(input: SetCardInput & { as?: string }) {
       const own = await ownCardIdentity(input.as);
       if (own.gated) {

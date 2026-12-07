@@ -853,3 +853,18 @@ test("schema: an agent token always expires, binds one identity, and a participa
     "INSERT INTO agent_identities (id, workspace_id, organization_id, agent_name) VALUES ($1, $2, $3, 'SCHEMA-BOT')",
     [randomUUID(), env.workspaceId, env.organizationId]));
 });
+
+
+test("an agent identity immediately changes only its own workspace leader membership without a person", async (t) => {
+  const env = await setup(t);
+  const { accessToken } = await env.mintAgent("leader-token-bot");
+  const client = await env.connect(accessToken);
+  for (const [name, noOp] of [["become_workspace_leader", false], ["become_workspace_leader", true],
+    ["leave_workspace_leader", false], ["leave_workspace_leader", true]] as const) {
+    const result = await client.callTool({ name, arguments: {} });
+    assert.notEqual(result.isError, true, JSON.stringify(result.content));
+    assert.equal((result.structuredContent as Record<string, unknown>).no_op, noOp);
+    assert.equal((result.structuredContent as Record<string, unknown>).agent_id, env.world.agents.get("leader-token-bot")!.id);
+  }
+  assert.equal(env.world.leaderAudit.length, 4);
+});

@@ -1107,6 +1107,15 @@ export function createRelaycastClient(input: {
       return { ...agent, originNodeId: text(record(data)?.origin_node_id) };
     },
 
+    /** Atomic membership of the authenticated agent only; no workspace-key fallback. */
+    async changeOwnWorkspaceLeader(token: string, action: "add" | "remove", expectedAgentId: string) {
+      const data = record(await labeled("workspace_leader_self", () =>
+        call(action === "add" ? "POST" : "DELETE", "/v1/workspace/leaders/self", token)));
+      if (data?.agent_id !== expectedAgentId || !text(data.agent_name) || data.action !== action
+        || typeof data.no_op !== "boolean" || !text(data.timestamp)) throw new RelaycastCallError(502, "", true);
+      return { agent_id: expectedAgentId, agent_name: data.agent_name as string, action,
+        no_op: data.no_op as boolean, timestamp: data.timestamp as string };
+    },
     /** The workspace leaders setting (workspace key); never 404, empty lists when unset. */
     async getWorkspaceLeaders(workspaceKey: string): Promise<WorkspaceLeaders> {
       return leadersFrom(await labeled("get_workspace_leaders", () => call("GET", "/v1/workspace/leaders", workspaceKey)));

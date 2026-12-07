@@ -45,3 +45,23 @@ Checked by relay-control before the engine is called, and again by the engine (`
 - `*` (any run of characters) and `?` (one character) are the only wildcards; every other character is literal;
 - a pattern matches the whole agent name, case-sensitively, so `lead` is an exact name and `Grok*` does not match
   `grokbot`.
+
+
+## Self membership through MCP
+
+`become_workspace_leader` and `leave_workspace_leader` accept `{}` and change
+only the calling MCP identity's explicit immutable agent id. They need no
+approval or owner/admin role. The engine's atomic agent-token
+`POST /v1/workspace/leaders/self` and `DELETE /v1/workspace/leaders/self`
+endpoints own the mutation and audit event; Control never replaces the list.
+Each result includes `agent_id`, `agent_name`, `action`, `no_op`, and `timestamp`.
+Repeated adds and absent removes succeed with `no_op: true` and are audited.
+Administrator patterns and other explicit leaders are preserved. A name pattern
+may still confer leadership after explicit self membership is removed.
+
+The setting is effective immediately at the engine; hosts still refresh their
+cached list on their normal schedule. This requires an engine version providing
+the self endpoints before the Control code is deployed. Gate-only identities
+are refused on this install because their tokens are scoped to relaygate;
+Control never forwards a gate token to Relaycast or uses the workspace key in
+its place. These code PRs authorize no deployment or live membership changes.
