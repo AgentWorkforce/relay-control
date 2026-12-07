@@ -16,6 +16,15 @@ const load=(env:Record<string,string|undefined>={})=>loadMcpOAuthConfig(env,name
 
 const ON=["on","ON"," On ","true","TRUE","1"],OFF=["off","OFF"," Off ","false","False","0"];
 
+test("provider event publisher requires a dedicated token only when the OAuth Events resource is enabled", () => {
+  const credential = "x".repeat(32);
+  const enabled = { SELFHOST_MCP_EVENTS: "on", SELFHOST_MCP_PROVIDER_EVENTS_TOKEN: credential };
+  assert.equal(load(enabled).providerEventsToken, credential);
+  assert.throws(() => load({ ...enabled, SELFHOST_MCP_PROVIDER_EVENTS_TOKEN: "short" }), /dedicated credential/);
+  assert.throws(() => load({ ...enabled, SESSION_ERASE_API_SECRET: credential }), /dedicated credential/);
+  assert.equal(load({ SELFHOST_MCP_PROVIDER_EVENTS_TOKEN: "unused" }).providerEventsToken, undefined);
+});
+
 test("connectors default on in both tenancy modes; events stay off and every flag accepts the same spellings",()=>{
   for(const tenancy of ["single","multi"]) {
     const enabled={enabled:true,unavailable:null,eventsEnabled:false,pumpEnabled:false,grokCloudCopy:false,grokDynamicPrompt:false,oidc:null};

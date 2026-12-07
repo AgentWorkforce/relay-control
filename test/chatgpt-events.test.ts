@@ -1,0 +1,689 @@
+import assert from "node:assert/strict";
+import { createHmac, randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import test from "node:test";
+import { createApp } from "../src/app.js";
+import type { SelfhostConfig } from "../src/config.js";
+import { encryptSecret } from "../src/crypto.js";
+import { ChatEventsWorker } from "../src/mcp/chatgpt-events/worker.js";
+import { PROVIDER_EVENTS_PATH } from "../src/mcp/chatgpt-events/provider-ingest.js";
+import { createMcpOAuthProtocol } from "../src/mcp/oauth/protocol.js";
+import { describeCapabilities } from "../src/mcp/catalog.js";
+import { McpOAuthSessions } from "../src/mcp/oauth/sessions.js";
+import { createRelaycastClient } from "../src/messaging/relaycast.js";
+import { migrate } from "../src/migrations.js";
+import { ControlPlaneStore } from "../src/store.js";
+import { close, listen, PGliteDatabase } from "./support/harness.js";
+import { createRelaycastWorld } from "./support/relaycast-world.js";
+
+const ORIGIN = "https://relay.example.test";
+const PATH = "/api/v1/mcp/relay-events";
+const DEFAULT_AGENT = "connection-agent";
+const NAMED = "strategy-advisor";
+const KEYRING = { active: { id: "test-key", key: Buffer.alloc(32, 8) } };
+const WEBHOOK_KEY = Buffer.alloc(32, 9);
+const WEBHOOK_SECRET = "whsec_" + WEBHOOK_KEY.toString("base64");
+const PROVIDER_TOKEN = "provider-event-publisher-test-only";
+const BOOTSTRAP_TOKEN = "fake-bootstrap-token-at-least-thirty-two-bytes";
+
+type Subscription = { id: string; agent_name: string; status: string; chat_identity_id: string | null };
+type Check = { id: string; subscription_id: string; check_trigger: string };
+type Callback = { path: string; eventId: string; name: string; data: { identityCheck?: boolean; messageId: string } };
+
+async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp"]) {
+  const database = new PGliteDatabase();
+  t.after(() => database.close());
+  await migrate(database);
+  const owner = { userId: randomUUID(), organizationId: randomUUID(), workspaceId: randomUUID(), grantId: randomUUID(), tokenFamilyId: randomUUID() };
+  const clientId = "mcpc_" + randomUUID();
+  const protocol = createMcpOAuthProtocol({ publicOrigin: ORIGIN, enabledResources: [PATH] });
+  await database.query("INSERT INTO users (id, email, name) VALUES ($1, 'u@example.test', 'User')", [owner.userId]);
+  await database.query("INSERT INTO organizations (id, name) VALUES ($1, 'Org')", [owner.organizationId]);
+  await database.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'member')",
+    [owner.organizationId, owner.userId]);
+  await database.query(`INSERT INTO workspaces (id, organization_id, name, relaycast_workspace_id, relaycast_api_key_ciphertext)
+    VALUES ($1, $2, 'Workspace', 'fake-workspace', $3)`, [owner.workspaceId, owner.organizationId, encryptSecret("rk_fake", KEYRING.active)]);
+  await database.query("INSERT INTO mcp_oauth_clients (client_id, redirect_uris) VALUES ($1, $2)", [clientId, ["https://chatgpt.com/connector_platform_oauth_redirect"]]);
+  await database.query(`INSERT INTO mcp_oauth_grants (id, client_id, user_id, organization_id, workspace_id, agent_name, scopes, resource, token_family_id, chatgpt_events)
+    VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true)`, [owner.grantId, clientId, owner.userId, owner.organizationId, owner.workspaceId,
+    DEFAULT_AGENT, scopes, protocol.mcpResourceUrl(PATH), owner.tokenFamilyId]);
+  let now = new Date();
+  const sessions = new McpOAuthSessions(database, { protocol, tenancyMode: "multi", now: () => now });
+  const pair = await database.transaction(tx => sessions.issue(tx, { ...owner, scopes }));
+  await database.query("UPDATE mcp_oauth_sessions SET access_token_expires_at = $2 WHERE grant_id = $1",
+    [owner.grantId, new Date(now.getTime() + 7 * 24 * 60 * 60_000)]);
+  const world = createRelaycastWorld([]);
+  const relayFetch: typeof fetch = async (input, init) => {
+    const url = new URL(String(input));
+    const headers = new Headers(init?.headers);
+    const result = await world.handle(init?.method ?? "GET", url.pathname, url.searchParams,
+      (headers.get("authorization") ?? "").replace(/^Bearer /, ""), init?.body ? JSON.parse(String(init.body)) : null, headers.get("idempotency-key"));
+    if (url.pathname === "/v1/agent" && result?.status === 200) {
+      (result.body as { data: { workspace_id: string } }).data.workspace_id = "fake-workspace";
+    }
+    return Response.json(result?.body ?? { ok: false, error: { code: "not_found" } }, { status: result?.status ?? 404 });
+  };
+  const cast = createRelaycastClient({ internalOrigin: "http://fake-relay.test", fetchImpl: relayFetch });
+  const callbacks: Callback[] = [];
+  const callback = { onSend: async (_event: Callback) => {} };
+  const worker = new ChatEventsWorker({ database, keyring: KEYRING, client: cast, now: () => now, fetchImpl: async (input, init) => {
+    const path = new URL(String(input)).pathname;
+    const headers = new Headers(init?.headers);
+    const body = String(init?.body);
+    const event = { path, ...JSON.parse(body) } as Callback;
+    assert.equal(headers.get("webhook-id"), event.eventId);
+    const signature = createHmac("sha256", WEBHOOK_KEY)
+      .update(`${event.eventId}.${headers.get("webhook-timestamp")}.${body}`).digest("base64");
+    assert.equal(headers.get("webhook-signature"), `v1,${signature}`);
+    callbacks.push(event);
+    await callback.onSend(event);
+    return new Response(null, { status: 202 });
+  } });
+  const config: SelfhostConfig = {
+    databaseUrl: "unused", publicBaseUrl: ORIGIN, dashboardUrl: ORIGIN,
+    relaycastUrl: "http://fake-relay.test", relaycastPublicUrl: "https://cast.example.test",
+    relayhistoryUrl: "http://unused-history.test", relayhistoryPublicUrl: "https://history.example.test",
+    sessionReadApi: { url: "http://unused-history.test", publicUrl: "https://history.example.test", secret: "session-read-secret-".repeat(2) },
+    internalServiceToken: null, bootstrapToken: BOOTSTRAP_TOKEN, encryptionKeyring: KEYRING,
+    oauthRedirectUrl: ORIGIN + "/unused", host: "127.0.0.1", port: 3000,
+    mcpOAuth: { enabled: true, unavailable: null, eventsEnabled: true, pumpEnabled: true, providerEventsToken: PROVIDER_TOKEN, oidc: null },
+  };
+  const store = new ControlPlaneStore(database, KEYRING, 0, { tenancy: "multi" });
+  const server = createServer(createApp({ config, store, messagingFetch: relayFetch, now: () => now }));
+  const base = await listen(server);
+  t.after(() => close(server));
+  const requestRpc = async (method: string, params: Record<string, unknown> = {}, session?: string) => {
+    const response = await fetch(base + "/cloud" + PATH, { method: "POST", headers: {
+      authorization: `Bearer ${pair.accessToken}`, "content-type": "application/json",
+      "mcp-protocol-version": "2026-07-28", "mcp-method": method,
+    }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params: { ...params,
+      _meta: { "io.modelcontextprotocol/protocolVersion": "2026-07-28", ...(session ? { "openai/session": session } : {}) },
+    } }) });
+    const payload = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(payload));
+    return payload;
+  };
+  const rpc = async (method: string, params: Record<string, unknown> = {}, session?: string) => {
+    const payload = await requestRpc(method, params, session);
+    assert.equal(payload.error, undefined, JSON.stringify(payload));
+    return payload.result;
+  };
+  const tool = async (name: string, args: Record<string, unknown> = {}, session?: string) => {
+    const out = await rpc("tools/call", { name, arguments: args }, session);
+    assert.equal(out.isError, undefined, JSON.stringify(out));
+    return out.structuredContent;
+  };
+  const subscribe = (path: string, args: Record<string, unknown> = {}, session?: string, ttlMs?: number) => rpc("events/subscribe", {
+    name: "relay.message", delivery: { mode: "webhook", url: `https://connectors.api.openai.com/${path}`, secret: WEBHOOK_SECRET },
+    arguments: args, ttlMs,
+  }, session);
+  const unsubscribe = (path: string) => rpc("events/unsubscribe", {
+    name: "relay.message", delivery: { url: `https://connectors.api.openai.com/${path}` },
+  });
+  const status = async (id: string) => (await database.query<Subscription>(
+    "SELECT id, agent_name, status, chat_identity_id FROM mcp_chat_event_subscriptions WHERE id = $1", [id])).rows[0]!;
+  const checks = async () => (await database.query<Check>(`SELECT id, check_subscription_id AS subscription_id, check_trigger
+    FROM mcp_chat_events WHERE check_subscription_id IS NOT NULL ORDER BY created_at, id`)).rows;
+  const name = (session: string, agent = NAMED) => tool("use_relay_identity", { name: agent }, session);
+  const get = (eventId: string, session?: string) => tool("get_event", { eventId }, session);
+  const dm = async (to: string, text: string, from = "sender") => cast.sendDirectMessage({
+    token: (world.agents.get(from) ?? world.addAgent(from, {})).token, to, text, idempotencyKey: randomUUID(),
+  });
+  return { rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base,
+    clock: () => now, advance: (ms = 1_000) => { now = new Date(now.getTime() + ms); } };
+}
+
+test("the ChatGPT Events group works with Events consent while messaging still requires its own scope", async t => {
+  const f = await fixture(t, ["relay:events"]);
+  const { tools } = await f.rpc("tools/list");
+  const names = tools.map((tool: { name: string }) => tool.name);
+  for (const tool of ["use_relay_identity", "list_relay_identities", "release_relay_identity"]) assert.ok(names.includes(tool));
+  assert.ok(!names.includes("send_relay_message"));
+  assert.equal((await f.name("work")).agent, NAMED);
+  assert.equal((await f.tool("list_relay_identities")).identities[0].name, NAMED);
+  assert.equal((await f.tool("release_relay_identity", { name: NAMED })).status, "removed");
+});
+
+test("the shared capability report directs ChatGPT to the enabled Events endpoint", () => {
+  const chatEventsEndpoint = ORIGIN + "/cloud" + PATH;
+  const report = describeCapabilities({
+    endpointUrl: ORIGIN + "/cloud/api/v1/mcp/shared-sessions", authMode: "cli_login", scopes: [],
+    workspaceId: "test", role: "owner", chatEventsEndpoint, providers: [],
+  });
+  const events = report.groups.find(group => group.id === "events");
+  assert.equal(events?.other_endpoint, chatEventsEndpoint);
+  assert.equal(events?.how_to_enable, "Connect from ChatGPT to the Events endpoint with relay:events.");
+  assert.ok(events?.tools.includes("release_relay_identity"));
+});
+
+test("cursor inbox reads reject an invalid sequence rather than silently reread the page", async () => {
+  const relay = createRelaycastClient({ internalOrigin: "https://fixture.invalid", fetchImpl: async () =>
+    Response.json({ ok: true, data: [{ id: "delivery-1", message: { id: "message-1", text: "hello" } }] }) });
+  assert.equal((await relay.readHostedInbox("fixture"))[0]?.message_id, "message-1");
+  await assert.rejects(relay.readHostedInbox("fixture", undefined, 0));
+});
+
+test("list and release manage the whole grant, retire callbacks and retry only the pinned actor", async t => {
+  const f = await fixture(t);
+  await f.subscribe("base");
+  await f.name("first");
+  await f.name("second");
+  const named = await f.subscribe("named", {}, "first");
+  await f.dm(NAMED, "event to keep");
+  await f.worker.runOnce();
+  assert.deepEqual(await f.tool("list_relay_identities", {}, "manager"), {
+    limit: 100, identities: [{ name: NAMED, status: "active" }],
+  });
+  const pin = f.world.agents.get(NAMED)!.id;
+  f.world.failNext("POST", "/v1/agents/release-exact", 503);
+  assert.deepEqual(await f.tool("release_relay_identity", { name: NAMED }, "manager"), { name: NAMED, status: "release_pending" });
+  assert.deepEqual((await f.tool("list_relay_identities")).identities, [{ name: NAMED, status: "release_pending" }]);
+  assert.equal((await f.database.query("SELECT 1 FROM mcp_chat_identities WHERE grant_id = $1", [f.owner.grantId])).rows.length, 0);
+  const retired = (await f.database.query(`SELECT retired, destination_ciphertext, agent_name
+    FROM mcp_chat_event_subscriptions WHERE id = $1`, [named.id])).rows;
+  assert.deepEqual(retired, [{ retired: true, destination_ciphertext: "", agent_name: "" }]);
+  assert.equal((await f.database.query("SELECT 1 FROM mcp_chat_event_deliveries WHERE subscription_id = $1", [named.id])).rows.length, 0);
+  assert.equal((await f.database.query("SELECT 1 FROM mcp_chat_events WHERE payload->'data'->>'text' = 'event to keep'")).rows.length, 1);
+  await f.unsubscribe("named");
+  const refresh = await f.requestRpc("events/subscribe", {
+    name: "relay.message", delivery: { url: "https://connectors.api.openai.com/named", secret: WEBHOOK_SECRET },
+  });
+  assert.match(refresh.error.message, /chat identity was removed/);
+  assert.equal(f.world.agents.get(NAMED)?.id, pin);
+  assert.deepEqual(await f.tool("release_relay_identity", { name: NAMED }), { name: NAMED, status: "removed" });
+  assert.ok(f.world.agents.has(DEFAULT_AGENT));
+  assert.equal(f.world.agents.has(NAMED), false);
+  assert.deepEqual((await f.tool("list_relay_identities")).identities, []);
+  assert.match((await f.requestRpc("tools/call", {
+    name: "release_relay_identity", arguments: { name: DEFAULT_AGENT },
+  })).result.content[0].text, /connection's own agent/);
+});
+
+test("the cap counts distinct active names, allows reuse, and returns a sorted list", async t => {
+  const f = await fixture(t);
+  await f.database.query(`WITH added AS (
+    INSERT INTO hosted_relay_participants (id, workspace_id, user_id, relaycast_workspace_id, agent_name,
+      agent_remote_id, token_ciphertext, chat_grant_id, chat_ensured_at)
+    SELECT gen_random_uuid(), $1, $2, 'fake-workspace', 'agent-' || lpad(n::text, 3, '0'),
+      'existing-' || n, $4, $3, now() FROM generate_series(1, 100) n RETURNING id, agent_name
+  )
+  INSERT INTO mcp_chat_identities (id, grant_id, session_hash, participant_id, created_at, last_seen_at)
+    SELECT gen_random_uuid(), $3, agent_name, id, now(), now() FROM added`,
+  [f.owner.workspaceId, f.owner.userId, f.owner.grantId, encryptSecret("unused", KEYRING.active)]);
+  const tool = (name: string) => f.requestRpc("tools/call", {
+    name: "use_relay_identity", arguments: { name },
+  }, "new-chat");
+  const limitError = (await tool("outside")).result.content[0].text;
+  const names = Array.from({ length: 100 }, (_, i) => `agent-${String(i + 1).padStart(3, "0")}`);
+  assert.equal(limitError, `This connection already has 100 chat identities. Reuse one of them or free a name with release_relay_identity: ${names.join(", ")}.`);
+  assert.equal((await tool("agent-001")).result.structuredContent.agent, "agent-001");
+  assert.equal((await f.tool("list_relay_identities")).identities.length, 100);
+  assert.deepEqual(await f.tool("release_relay_identity", { name: "agent-100" }), { name: "agent-100", status: "removed" });
+  assert.equal((await tool("outside")).result.structuredContent.agent, "outside");
+});
+
+test("a chat returning to the base name moves only its own callback", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  const prior = await f.subscribe("work", {}, "work");
+  await f.name("other");
+  f.advance();
+  const other = await f.subscribe("other", {}, "other");
+  assert.equal((await f.name("work", DEFAULT_AGENT)).own_identity, false);
+  assert.deepEqual(await f.status(prior.id), {
+    id: prior.id, agent_name: DEFAULT_AGENT, status: "active", chat_identity_id: null,
+  });
+  assert.equal((await f.status(other.id)).agent_name, NAMED);
+  await f.dm(DEFAULT_AGENT, "base again");
+  await f.worker.runOnce();
+  assert.deepEqual(f.callbacks.map(row => row.path), ["/work"]);
+});
+
+test("a split emoji and NUL do not poison a Relaycast page", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  await f.subscribe("work", {}, "work");
+  await f.dm(NAMED, "a".repeat(199) + "🙂\u0000!");
+  await f.dm(NAMED, "another event");
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.length, 2);
+  const recent = (await f.tool("get_recent_events", {}, "work")).events;
+  assert.ok(recent.some((event: { data: { text: string; summary: string } }) =>
+    event.data.summary === "a".repeat(199) + "🙂" && event.data.text.endsWith("🙂�!")));
+  assert.equal(f.world.pending(NAMED).length, 0);
+});
+
+test("workspace rebind waits for named actor cleanup on the old Relaycast", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  const update = { organizationId: f.owner.organizationId, workspaceId: f.owner.workspaceId,
+    relaycastWorkspaceId: "new-relay", relaycastApiKey: "rk_new" };
+  await assert.rejects(f.store.updateWorkspace(update), /Release this workspace's named chat identities/);
+  assert.equal((await f.tool("release_relay_identity", { name: NAMED })).status, "removed");
+  assert.equal((await f.store.updateWorkspace(update))?.relaycastWorkspaceId, "new-relay");
+});
+
+test("background cleanup on a revoked grant also erases named callback credentials", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  const { id } = await f.subscribe("work", {}, "work");
+  await f.database.query("UPDATE mcp_oauth_grants SET revoked_at = now() WHERE id = $1", [f.owner.grantId]);
+  await f.worker.runOnce();
+  assert.equal(f.world.agents.has(NAMED), false);
+  const { rows } = await f.database.query("SELECT retired, destination_ciphertext FROM mcp_chat_event_subscriptions WHERE id = $1", [id]);
+  assert.deepEqual(rows, [{ retired: true, destination_ciphertext: "" }]);
+});
+
+test("operator abandonment retires revoked chat callbacks and audits the actor separately", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  const { id } = await f.subscribe("work", {}, "work");
+  await f.database.query("UPDATE mcp_oauth_grants SET revoked_at = now() WHERE id = $1", [f.owner.grantId]);
+  const { organizationId, workspaceId } = f.owner;
+  const result = await fetch(`${f.base}/api/v1/organizations/${organizationId}/workspaces/${workspaceId}/mcp-oauth/abandon-cleanup`, {
+    method: "POST", headers: { authorization: `Bearer ${BOOTSTRAP_TOKEN}` },
+  });
+  assert.equal(result.status, 200);
+  assert.deepEqual(await result.json(), { abandoned: 0 });
+  assert.ok(f.world.agents.has(NAMED), "abandonment leaves Relaycast alone");
+  assert.equal((await f.database.query("SELECT id FROM hosted_relay_participants WHERE chat_grant_id = $1", [f.owner.grantId])).rows.length, 0);
+  const { rows } = await f.database.query("SELECT retired, destination_ciphertext FROM mcp_chat_event_subscriptions WHERE id = $1", [id]);
+  assert.deepEqual(rows, [{ retired: true, destination_ciphertext: "" }]);
+  assert.deepEqual((await f.database.query("SELECT target FROM admin_audit_events WHERE action = 'mcp_oauth.cleanup_abandoned'")).rows, [
+    { target: `${workspaceId} (0 pending, 1 named actors abandoned)` },
+  ]);
+});
+
+test("named chat callbacks receive addressed Relay channel events but not ordinary channel posts", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  await f.subscribe("channel", {}, "work");
+  const named = f.world.agents.get(NAMED)!;
+  const human = f.world.addAgent("human-sender");
+  human.type = "human";
+  await f.cast.createChannel(named.token, "support");
+  await f.cast.joinChannel(human.token, "support");
+  const post = (token: string, text: string) => f.cast.postChannelMessage({ token, text, channel: "support", idempotencyKey: randomUUID() });
+  const parent = await post(named.token, "root");
+  await post(human.token, "plain");
+  await post(human.token, "addressed");
+  f.world.deliveries.at(-1)!.reason = "mention";
+  await f.cast.replyInChannelThread({ token: human.token, parentId: parent.id, text: "thread reply", idempotencyKey: randomUUID() });
+  await f.worker.runOnce();
+  const channelEvents = f.callbacks.filter(row => row.name === "relay.channel_message");
+  assert.equal(channelEvents.length, 2);
+  assert.deepEqual(channelEvents.map(row => row.path), ["/channel", "/channel"]);
+  const summaries = await Promise.all(channelEvents.map(item => f.get(item.eventId, "work")));
+  assert.deepEqual(summaries.map(result => result.data.addressed).sort(), ["bot-thread", "mention"]);
+});
+
+test("verified provider envelopes deliver filtered GitHub and Slack events to the named inbox", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  const names = (await f.rpc("events/list")).events.map((event: { name: string }) => event.name);
+  assert.deepEqual(names, ["relay.message", "github.pull_request", "slack.message.created"]);
+  const delivery = { url: "https://connectors.api.openai.com/providers", secret: WEBHOOK_SECRET };
+  const github = "github.pull_request";
+  const slack = "slack.message.created";
+  await f.rpc("events/subscribe", { name: github, arguments: { repo: "ACME/Repo", actions: ["opened", "dismissed"] }, delivery }, "work");
+  await f.rpc("events/subscribe", { name: slack, arguments: { channel: "#support" }, delivery }, "work");
+  const githubEnvelope = { name: github, workspaceId: f.owner.workspaceId, eventType: "pull_request", deliveryId: "github-1",
+    payload: { action: "opened", repository: { full_name: "acme/repo" }, number: 10,
+      pull_request: { number: 10, title: "Change", body: "full PR body" }, sender: { login: "developer" } } };
+  const slackEnvelope = { name: slack, workspaceId: f.owner.workspaceId, connectionId: "slack-A",
+    record: { _webhook: { eventType: "message.created" }, channel: "C0123456789", channelName: "support",
+      ts: (f.clock().getTime() / 1000 + 2).toFixed(6), text: "full Slack text " + "s".repeat(183) + "🙂 is intact", user: "U123" } };
+  const post = (body: object, token = PROVIDER_TOKEN) => fetch(f.base + PROVIDER_EVENTS_PATH, {
+    method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify(body),
+  });
+  assert.equal((await post(githubEnvelope, "untrusted")).status, 401);
+  assert.deepEqual(await (await post({ ...githubEnvelope, workspaceId: randomUUID() })).json(), { queued: 0 });
+  assert.deepEqual(await (await post({ ...githubEnvelope, payload: { ...githubEnvelope.payload, action: "closed" } })).json(), { queued: 0 });
+  assert.deepEqual(await (await post(githubEnvelope)).json(), { queued: 1 });
+  assert.deepEqual(await (await post(githubEnvelope)).json(), { queued: 0 });
+  const dismissed = { ...githubEnvelope, eventType: "pull_request_review", deliveryId: "github-2",
+    payload: { ...githubEnvelope.payload, action: "dismissed",
+      review: { submitted_at: "2020-01-01T00:00:00Z", body: "old review dismissed" } } };
+  assert.deepEqual(await (await post(dismissed)).json(), { queued: 1 });
+  assert.deepEqual(await (await post(slackEnvelope)).json(), { queued: 1 });
+  await f.worker.runOnce();
+  assert.deepEqual(f.callbacks.map(row => row.name).sort(), [github, github, slack]);
+  const githubDetails = new Map<string, string>();
+  for (const wake of f.callbacks) {
+    assert.equal("detail" in wake, false);
+    const detail = await f.get(wake.eventId, "work");
+    assert.equal(detail.data.agent, NAMED);
+    if (wake.name === github) githubDetails.set(detail.data.action, detail.detail.text);
+    else assert.equal(detail.detail.text, slackEnvelope.record.text);
+  }
+  assert.deepEqual(Object.fromEntries(githubDetails), { opened: "full PR body", dismissed: "old review dismissed" });
+});
+
+test("the newest provider subscription cannot intercept Relay identity checks or provider retries", async t => {
+  const f = await fixture(t);
+  const relay = await f.subscribe("relay");
+  const provider = (path: string) => ({
+    url: `https://connectors.api.openai.com/${path}`, secret: WEBHOOK_SECRET,
+  });
+  const github = await f.rpc("events/subscribe", {
+    name: "github.pull_request", arguments: { repo: "acme/repo" }, delivery: provider("github"),
+  });
+  f.advance();
+  const slack = await f.rpc("events/subscribe", {
+    name: "slack.message.created", arguments: { channel: "support" }, delivery: provider("slack"),
+  });
+  await f.name("work");
+  assert.deepEqual((await f.checks()).map(row => row.subscription_id), [relay.id]);
+  const post = await fetch(f.base + PROVIDER_EVENTS_PATH, {
+    method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${PROVIDER_TOKEN}` },
+    body: JSON.stringify({ name: "github.pull_request", workspaceId: f.owner.workspaceId, eventType: "pull_request",
+      payload: { action: "opened", repository: { full_name: "acme/repo" }, number: 10, pull_request: { number: 10 } } }),
+  });
+  assert.deepEqual(await post.json(), { queued: 1 });
+  let fail = true;
+  f.callback.onSend = async event => {
+    if (event.path === "/github" && fail) throw new Error("transient callback outage");
+  };
+  await f.worker.deliver();
+  const retry = (await f.database.query(`SELECT subscription_id, status FROM mcp_chat_event_deliveries d
+    JOIN mcp_chat_events e ON e.id = d.event_id WHERE e.payload->>'name' = 'github.pull_request'`)).rows;
+  assert.deepEqual(retry, [{ subscription_id: github.id, status: "pending" }]);
+  fail = false;
+  f.advance(5_000);
+  await f.worker.deliver();
+  assert.equal(f.callbacks.filter(row => row.path === "/github").length, 2);
+  assert.ok(!f.callbacks.some(row => row.path === "/slack"));
+  assert.equal((await f.status(slack.id)).status, "active");
+});
+
+test("Kyle's sequence: one keyless check binds the newest callback and refresh follows its identity row", async t => {
+  const f = await fixture(t);
+  const older = await f.subscribe("older");
+  await f.name("work");
+  assert.equal((await f.checks())[0]?.check_trigger, "naming");
+  f.advance(26_000);
+  const sub = await f.subscribe("work", { from: "@CONNECTION-AGENT@device" });
+  assert.equal((await f.status(older.id)).status, "superseded");
+  assert.equal((await f.status(sub.id)).agent_name, DEFAULT_AGENT);
+  assert.equal((await f.subscribe("work")).id, sub.id);
+  const checks = await f.checks();
+  assert.equal(checks.filter(check => check.subscription_id === sub.id).length, 1);
+  const check = checks.find(row => row.subscription_id === sub.id)!;
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(row => row.path), ["/work"]);
+  assert.equal((await f.tool("get_recent_events")).events.length, 0);
+  assert.equal((await f.get(check.id, "unnamed")).identity_check, "not_this_chat");
+  assert.equal((await f.get(check.id, "work")).identity_check, "bound");
+  const binding = (await f.status(sub.id)).chat_identity_id;
+  assert.ok(binding);
+  assert.equal((await f.status(older.id)).status, "active");
+  assert.equal((await f.get(check.id, "work")).identity_check, "already_bound");
+  await f.name("also-named");
+  const oldInbox = (await f.database.query<{ participant_id: string }>(
+    "SELECT participant_id FROM mcp_chat_event_subscriptions WHERE id = $1", [sub.id])).rows[0]!.participant_id;
+  await f.name("work", "renamed");
+  assert.equal((await f.status(sub.id)).agent_name, "renamed");
+  // A callback saved before the naming reconciliation still follows its row
+  // on a refresh even though another chat now holds the previous name.
+  await f.database.query("UPDATE mcp_chat_event_subscriptions SET participant_id = $2, agent_name = $3 WHERE id = $1",
+    [sub.id, oldInbox, NAMED]);
+  await f.subscribe("work", { chat: "rck1_" + "1".repeat(32) });
+  assert.deepEqual(await f.status(sub.id), { id: sub.id, agent_name: "renamed", status: "active", chat_identity_id: binding });
+  await f.dm("renamed", "new named inbox");
+  await f.worker.runOnce();
+  assert.equal((await f.get(f.callbacks.at(-1)!.eventId, "work")).data.text, "new named inbox");
+});
+
+test("never lets an identity check bind if it only reached another subscription or never left the queue", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  const first = await f.subscribe("first");
+  const check = (await f.checks())[0]!;
+  assert.equal((await f.get(check.id, "work")).identity_check, "expired");
+  f.advance();
+  const alternate = await f.name("another-chat", "another-agent");
+  const other = await f.subscribe("other", { chat: alternate.listen_key });
+  assert.equal((await f.status(first.id)).status, "active");
+  await f.database.query(`INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, status, attempts, next_attempt_at)
+    VALUES ($1, $2, 'delivered', 1, now())`, [check.id, other.id]);
+  assert.equal((await f.get(check.id, "work")).identity_check, "expired");
+  await f.database.query(`UPDATE mcp_chat_event_deliveries SET status = 'delivered', attempts = 1
+    WHERE event_id = $1 AND subscription_id = $2`, [check.id, first.id]);
+  assert.equal((await f.get(check.id, "work")).identity_check, "expired");
+  assert.equal((await f.status(first.id)).agent_name, DEFAULT_AGENT);
+  assert.equal((await f.status(other.id)).agent_name, "another-agent");
+});
+
+test("binds when its own check callback is still in flight", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  const sub = await f.subscribe("held");
+  const check = (await f.checks())[0]!;
+  assert.equal((await f.get(check.id, "work")).identity_check, "expired");
+  let finish!: () => void;
+  let reached!: () => void;
+  const entered = new Promise<void>(resolve => { reached = resolve; });
+  const reply = new Promise<void>(resolve => { finish = resolve; });
+  f.callback.onSend = async () => { reached(); await reply; };
+  const delivery = f.worker.deliver();
+  try {
+    await Promise.race([entered, delivery.then(() => assert.fail("webhook did not reach its callback"))]);
+    assert.equal((await f.get(check.id, "work")).identity_check, "bound");
+    assert.equal((await f.status(sub.id)).agent_name, NAMED);
+  } finally {
+    finish();
+    await delivery;
+  }
+});
+
+test("a Work chat passes its identity to the automation it runs, which ignores another agent's event", async t => {
+  const f = await fixture(t);
+  const discovered = await f.rpc("server/discover");
+  assert.deepEqual(discovered.capabilities.extensions, { "io.modelcontextprotocol/events": {} });
+  const named = await f.name("work");
+  assert.doesNotMatch(JSON.stringify(named.next_steps), /subscribe_to_events|subscribe this chat/i);
+  const setup = await f.tool("relay_events_status", { delivery: "events" }, "work");
+  assert.match(JSON.stringify(setup.next_steps), /Use the Relay identity strategy-advisor\..*Never subscribe to events from this automation\./);
+  const sub = await f.subscribe("automation");
+  await f.worker.deliver();
+  const check = f.callbacks[0]!;
+  await f.dm(DEFAULT_AGENT, "for the default agent");
+  await f.worker.runOnce();
+  const forDefault = f.callbacks.at(-1)!;
+  await f.name("automation-run-1");
+  const wrong = await f.get(forDefault.eventId, "automation-run-1");
+  assert.equal(wrong.for_agent, DEFAULT_AGENT);
+  assert.match(JSON.stringify(wrong.next_steps), /Do nothing/);
+  assert.equal((await f.get(check.eventId, "automation-run-1")).identity_check, "bound");
+  assert.equal((await f.status(sub.id)).agent_name, NAMED);
+  f.advance();
+  await f.subscribe("default");
+  const before = (await f.checks()).length;
+  f.advance(11 * 60_000);
+  await f.name("automation-run-2");
+  assert.equal((await f.checks()).length, before);
+  await f.tool("send_relay_message", { to: DEFAULT_AGENT, text: "I am named" }, "automation-run-2");
+  assert.equal([...f.world.messages.values()].find(message => message.text === "I am named")?.agent_name, NAMED);
+  await f.dm(NAMED, "for the named identity");
+  await f.worker.runOnce();
+  const woke = f.callbacks.filter(row => row.path === "/automation").at(-1)!;
+  assert.equal((await f.get(woke.eventId, "automation-run-2")).data.text, "for the named identity");
+  // The automation ran under a separate session, but the uniquely matched
+  // Work chat originally named the identity. Renaming it moves the callback.
+  await f.name("work", "new-advisor");
+  assert.equal((await f.status(sub.id)).agent_name, "new-advisor");
+  await f.name("automation-run-3", "new-advisor");
+  await f.dm("new-advisor", "wake after rename");
+  await f.worker.runOnce();
+  const renamed = f.callbacks.filter(row => row.path === "/automation").at(-1)!;
+  assert.equal((await f.get(renamed.eventId, "automation-run-3")).data.text, "wake after rename");
+});
+
+test("legacy self filters are ignored but other-agent filters still narrow wakes", async t => {
+  const f = await fixture(t);
+  const sub = await f.subscribe("filtered", { from: `@${DEFAULT_AGENT}@device` });
+  const filter = () => f.database.query<{ sender_filter: string | null }>(
+    "SELECT sender_filter FROM mcp_chat_event_subscriptions WHERE id = $1", [sub.id]);
+  assert.equal((await filter()).rows[0]?.sender_filter, null);
+  await f.database.query("UPDATE mcp_chat_event_subscriptions SET sender_filter = $2 WHERE id = $1", [sub.id, DEFAULT_AGENT]);
+  await f.dm(DEFAULT_AGENT, "wake despite legacy filter");
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.length, 1);
+  await f.subscribe("filtered", { from: "approved-sender" });
+  await f.dm(DEFAULT_AGENT, "stay asleep");
+  await f.dm(DEFAULT_AGENT, "wake for this", "approved-sender");
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.length, 2);
+});
+
+test("naming asks at most once per day until its identity is bound", async t => {
+  const f = await fixture(t);
+  const sub = await f.subscribe("default");
+  await f.name("work");
+  f.advance(11 * 60_000);
+  await f.name("automation-1");
+  assert.equal((await f.checks()).length, 1);
+  await f.subscribe("default");
+  assert.equal((await f.checks()).length, 2, "the naming cap does not suppress a subscribe check");
+  f.advance(11 * 60_000);
+  await f.name("automation-2");
+  assert.equal((await f.checks()).length, 2);
+  f.advance(24 * 60 * 60_000);
+  await f.name("automation-3");
+  const fresh = (await f.checks()).at(-1)!;
+  assert.equal(fresh.check_trigger, "naming");
+  assert.equal(fresh.subscription_id, sub.id);
+  assert.equal((await f.checks()).length, 3);
+  await f.worker.deliver();
+  assert.equal((await f.get(fresh.id, "automation-3")).identity_check, "bound");
+});
+
+test("shared-name sessions reuse one inbox, prune idle rows, and repair it after a day", async t => {
+  const f = await fixture(t);
+  await f.name("creator");
+  f.advance();
+  const bound = await f.name("bound");
+  const sub = await f.subscribe("bound", { chat: bound.listen_key });
+  for (let i = 0; i < 23; i++) {
+    f.advance();
+    await f.name(`automation-${i}`);
+  }
+  const rows = () => f.database.query<{ id: string; session_hash: string }>(
+    "SELECT id, session_hash FROM mcp_chat_identities ORDER BY created_at, id");
+  const before = (await rows()).rows;
+  assert.equal(before.length, 25);
+  const firstRemote = f.world.agents.get(NAMED)!.id;
+  f.advance(61 * 60_000);
+  await f.name("another-run");
+  const after = (await rows()).rows;
+  assert.equal(after.length, 22);
+  assert.ok(after.some(row => row.id === before[0]!.id));
+  assert.ok(after.some(row => row.id === before[1]!.id));
+  assert.equal(f.world.agents.get(NAMED)!.id, firstRemote);
+  assert.equal((await f.status(sub.id)).chat_identity_id, before[1]!.id);
+  f.advance(24 * 60 * 60_000);
+  f.world.agents.delete(NAMED);
+  await f.name("after-rejoin");
+  assert.notEqual(f.world.agents.get(NAMED)!.id, firstRemote);
+  assert.equal((await f.subscribe("bound")).id, sub.id);
+  assert.equal((await f.status(sub.id)).chat_identity_id, before[1]!.id);
+});
+
+test("a surviving superseded subscription resumes when the newest one expires", async t => {
+  const f = await fixture(t);
+  const older = await f.subscribe("older");
+  f.advance();
+  await f.subscribe("newer", {}, undefined, 60 * 60_000);
+  assert.equal((await f.status(older.id)).status, "superseded");
+  f.advance(61 * 60_000);
+  await f.dm(DEFAULT_AGENT, "wake the surviving subscription");
+  await f.worker.runOnce();
+  assert.equal((await f.status(older.id)).status, "active");
+  assert.deepEqual(f.callbacks.map(row => row.path), ["/older"]);
+});
+
+test("a full channel page cannot block a DM or drain a shared inbox", async t => {
+  const f = await fixture(t);
+  await f.subscribe("chat");
+  await f.dm(DEFAULT_AGENT, "seed for channel deliveries");
+  const example = f.world.deliveries[0]!;
+  for (let index = 0; index < 100; index++) {
+    f.world.deliveries.splice(index, 0, { ...example, id: `channel-${index}`, reason: "message" });
+  }
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.length, 0);
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.length, 1);
+  assert.ok(f.world.deliveries.every(row => !row.acked));
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.length, 1);
+});
+
+test("revocation keeps workspace deletion fenced until named agents are released", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  await f.database.query("UPDATE mcp_oauth_grants SET revoked_at = now() WHERE id = $1", [f.owner.grantId]);
+  const deleteWorkspace = () => f.store.deleteWorkspace({ ...f.owner, allowLast: true, actor: { kind: "bootstrap" } });
+  assert.equal(await deleteWorkspace(), "in_use");
+  await f.worker.runOnce();
+  assert.equal(f.world.agents.has(NAMED), false);
+  assert.equal(await deleteWorkspace(), "deleted");
+});
+
+test("cancel and resubscribe invalidates old checks without blocking a fresh check", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  const subscription = await f.subscribe("work");
+  await f.worker.deliver();
+  const first = (await f.checks())[0]!;
+  f.advance();
+  await f.unsubscribe("work");
+  assert.equal((await f.subscribe("work")).id, subscription.id);
+  assert.equal((await f.get(first.id, "work")).identity_check, "expired");
+  const checks = await f.checks();
+  assert.equal(checks.length, 2);
+  await f.worker.deliver();
+  assert.equal((await f.get(checks[1]!.id, "work")).identity_check, "bound");
+});
+
+test("callback takeover and restoration preserves a failed, sender-filtered delivery", async t => {
+  const f = await fixture(t);
+  const older = await f.subscribe("older", { from: "sender" });
+  await f.dm(DEFAULT_AGENT, "transfer and restore");
+  f.callback.onSend = async () => { throw new Error("test callback unavailable"); };
+  await f.worker.runOnce();
+  const original = f.callbacks.at(-1)!;
+  // Store the sender as a Relay address and preserve the first failed
+  // attempt. The restored callback must still owe the same event.
+  await f.database.query(`UPDATE mcp_chat_events SET payload = jsonb_set(payload, '{data,from}', '"Sender@host"') WHERE id = $1`,
+    [original.eventId]);
+  f.advance();
+  await f.subscribe("newer");
+  await f.unsubscribe("newer");
+  assert.equal((await f.status(older.id)).status, "active");
+  f.callback.onSend = async () => {};
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(event => event.path), ["/older", "/older"]);
+  const row = (await f.database.query<{ status: string; attempts: number }>(
+    "SELECT status, attempts FROM mcp_chat_event_deliveries WHERE event_id = $1 AND subscription_id = $2",
+    [original.eventId, older.id])).rows[0];
+  assert.deepEqual(row, { status: "delivered", attempts: 2 });
+});
+
+test("a replacement recovers a retry when the first sender loses its delivery lease", async t => {
+  const f = await fixture(t);
+  await f.subscribe("first");
+  await f.dm(DEFAULT_AGENT, "recover the abandoned send");
+  f.callback.onSend = async () => { throw new Error("test callback unavailable"); };
+  await f.worker.runOnce();
+  const original = f.callbacks[0]!;
+  await f.database.query("UPDATE mcp_chat_event_deliveries SET status = 'sending' WHERE event_id = $1", [original.eventId]);
+  f.advance();
+  await f.subscribe("replacement");
+  f.advance(60_000);
+  f.callback.onSend = async () => {};
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(event => [event.path, event.eventId]), [
+    ["/first", original.eventId], ["/replacement", original.eventId],
+  ]);
+});

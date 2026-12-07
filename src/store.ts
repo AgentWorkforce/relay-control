@@ -6,6 +6,7 @@ import { capturePolicyFromRow, type CapturePolicy } from "./capture-policy.js";
 import { consentAttemptKey, type ConsentAttempt } from "./auth/desktop-login.js";
 import type { Database, SqlExecutor } from "./database.js";
 import { revokeMcpOAuthGrantRows } from "./mcp/oauth/store.js";
+import { retireChatCallbacks } from "./mcp/chatgpt-events/retire.js";
 import {
   approveDeviceForWebSession,
   contestPendingForWebSession,
@@ -80,6 +81,7 @@ const DESKTOP_HANDOFF_TTL_MS = 15 * 60 * 1_000;
 const RELAYCAST_BINDING_CLAIM_TTL_SQL = "interval '6 minutes'";
 
 class RelaycastBindingMoved extends Error {}
+export class NamedChatBindingInUse extends Error {}
 /** The Desktop consent screen's single-use token lives as long as the screen. */
 const DESKTOP_CONSENT_TOKEN_TTL_MS = 10 * 60 * 1_000;
 const DESKTOP_SESSION_LABEL = "Agent Relay Desktop";
@@ -558,6 +560,11 @@ export class ControlPlaneStore {
           if (!locked) return null;
           if (locked.relaycast_workspace_id !== before.relaycast_workspace_id) throw new RelaycastBindingMoved();
 
+          if (targetRelaycastWorkspaceId !== locked.relaycast_workspace_id) {
+            const held = await tx.query(`SELECT 1 FROM hosted_relay_participants
+              WHERE workspace_id = $1 AND chat_grant_id IS NOT NULL LIMIT 1`, [input.workspaceId]);
+            if (held.rows.length) throw new NamedChatBindingInUse("Release this workspace's named chat identities before changing its Relaycast binding.");
+          }
           const effectiveKey = apiKey ?? decryptSecret(locked.ciphertext, this.encryptionKeyring);
           // A same-binding key replacement that waited behind rekey must not
           // put its stale input back after rotation. A deliberate reset made
@@ -648,6 +655,8 @@ export class ControlPlaneStore {
           WHERE organization_id=$1 AND workspace_id=$2 AND revoked_at IS NULL
           UNION ALL SELECT 1 FROM mcp_oauth_revocations
           WHERE organization_id=$1 AND workspace_id=$2 AND completed_at IS NULL
+          UNION ALL SELECT 1 FROM hosted_relay_participants
+          WHERE workspace_id=$2 AND chat_grant_id IS NOT NULL
           LIMIT 1`, [input.organizationId,input.workspaceId]);
         if (oauth.rows.length) return "in_use";
         if (!await removeCompletedWorkspaceCapyInTx(tx,input.organizationId,input.workspaceId)) return "in_use";
@@ -734,15 +743,21 @@ export class ControlPlaneStore {
           SET completed_at = now(), outcome = 'operator_abandoned'
           WHERE organization_id = $1 AND workspace_id = $2 AND completed_at IS NULL RETURNING id`,
         [input.organizationId, input.workspaceId]);
+        const abandonedChats = await tx.query<{ id: string; chat_grant_id: string }>(`DELETE FROM hosted_relay_participants p USING mcp_oauth_grants g
+          WHERE p.chat_grant_id = g.id AND g.organization_id = $1 AND g.workspace_id = $2 AND g.revoked_at IS NOT NULL
+          RETURNING p.id, p.chat_grant_id`, [input.organizationId, input.workspaceId]);
+        for (const chat of abandonedChats.rows) await retireChatCallbacks(tx, chat.chat_grant_id, chat.id);
+        const abandonedCount = abandoned.rows.length;
+        const counts = [`${abandonedCount} pending`];
+        if (input.revokeLive) counts.push(`${revoked} live revoked`);
+        if (abandonedChats.rows.length) counts.push(`${abandonedChats.rows.length} named actors abandoned`);
         await recordAudit(tx, {
           organizationId: input.organizationId,
           actor: input.actor,
           action: "mcp_oauth.cleanup_abandoned",
-          target: input.revokeLive
-            ? `${input.workspaceId} (${abandoned.rows.length} pending, ${revoked} live revoked)`
-            : `${input.workspaceId} (${abandoned.rows.length} pending)`,
+          target: `${input.workspaceId} (${counts.join(", ")})`,
         });
-        return { abandoned: abandoned.rows.length, revoked };
+        return { abandoned: abandonedCount, revoked };
       });
       if (result !== "retry") return result;
       if (attempt >= 4) throw new Error("MCP OAuth grants kept changing during operator cleanup; retry");
