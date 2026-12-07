@@ -989,7 +989,7 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       const result = await answerQuestion(input.database, owner, questionId, answer, authMethod, input.now).catch((error: unknown) => {
         if (error instanceof InboxKeyConflict) return fail("already_answered", "This question was already answered", 409);
         if (error instanceof InboxQuestionExpired) {
-          console.info("[human-inbox] question_answer_refused_expired", { requestId: questionId });
+          logRefused("owner_question", { reason: "expired", requestId: questionId });
           return fail("expired", "This question has expired", 409);
         }
         if (error instanceof InboxMembershipGone) return fail("forbidden", "Forbidden", 403);

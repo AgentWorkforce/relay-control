@@ -23,7 +23,7 @@ Control exposes `GET /api/v1/workspaces/{workspaceId}/delegates/inbox` to a sign
 
 The requesting agent can read its own answer with `get_owner_question` or check its approval with `get_owner_approval_request`. Existing approval callers can omit the new `severity` and `idempotency_key` fields. Those requests appear at normal priority.
 
-Callers can set `expires_in_minutes` (1–10,080) when opening a question. The receipt includes `expires_at` from the database clock. An unanswered question expires at that time, leaves the pending inbox, and reports `expired` to the requester. A late answer returns HTTP 409 with code `expired`. Retrying the same submission keeps its original deadline. Use a new key to ask again after expiry. Questions without a lifetime remain open until answered.
+Callers can set `expires_in_minutes` (1–10,080) when opening a question. The receipt includes `expires_at` from the database clock. An unanswered question expires at that time, leaves the pending inbox, and reports `expired` to the requester. A late answer returns HTTP 409 with code `expired`. Retrying the same submission keeps its original deadline. Adding, removing or changing the lifetime with the same key returns `idempotency_conflict`. Use a new key to ask again after expiry. Questions without a lifetime remain open until answered.
 
 ## Relay Desktop and Skip
 

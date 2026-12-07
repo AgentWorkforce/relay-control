@@ -234,13 +234,13 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
   }, input => run(service => service.ownerApprovalRequest(input.request_id, input.as)));
 
   server.registerTool("ask_owner_question", {
-    description: "Put a question in your owner's private Agent Relay inbox when their input is needed. Blocking means dependent work is stopped. Urgent means an answer is time-sensitive. Normal is for other requests. Set expires_in_minutes for a deadline returned as expires_at. Retrying the same key preserves the deadline. Use a new key to ask again after expiry.",
+    description: "Put a question in your owner's private Agent Relay inbox. Blocking means dependent work is stopped. Urgent means an answer is time-sensitive. Normal is for other requests. Returns request_id and status. Set expires_in_minutes for a deadline returned as expires_at. A retry with the same key and lifetime preserves the deadline. A different lifetime conflicts, including adding or removing one. Use a new key to ask again after expiry.",
     inputSchema: { ...questionInputSchema.shape, as },
     annotations: { ...annotations, readOnlyHint: false },
   }, input => run(service => service.askOwnerQuestion(input)));
 
   server.registerTool("get_owner_question", {
-    description: "Read a private inbox question you sent to your owner. Status is pending, answered, or expired. An expired question can no longer be answered.",
+    description: "Read a private inbox question you sent to your owner. Status is pending, answered, or expired. The result includes the answer when answered. An expired question can no longer be answered.",
     inputSchema: { request_id: questionIdSchema, as },
     annotations,
   }, input => run(service => service.ownerQuestion(input.request_id, input.as)));
