@@ -30,6 +30,12 @@ type QuestionRow = {
 };
 const COLUMNS = "id, requester_agent_id, requester_agent_name, question, severity, answer, created_at, answered_at, expires_at";
 
+async function questionTime(executor: SqlExecutor, clock?: () => Date): Promise<Date> {
+  if (clock) return clock();
+  const { rows } = await executor.query<{ now: Date | string }>("SELECT clock_timestamp() AS now");
+  return new Date(rows[0]!.now);
+}
+
 function view(row: QuestionRow, now: Date) {
   const expiresAt = row.expires_at === null ? null : new Date(row.expires_at);
   const status = row.answer !== null ? "answered" : expiresAt && expiresAt <= now ? "expired" : "pending";
@@ -52,11 +58,11 @@ export class InboxMembershipGone extends Error {}
 export class InboxQuestionExpired extends Error {}
 
 export async function openQuestion(database: Database, owner: Owner, requester: Requester,
-  input: z.infer<typeof questionInputSchema>, clock = () => new Date()) {
+  input: z.infer<typeof questionInputSchema>, clock?: () => Date) {
   const lifetime = input.expires_in_minutes === undefined ? null : input.expires_in_minutes * 60_000;
   return database.transaction(async tx => {
     if (!await memberRole(tx, owner.workspaceId, owner.ownerUserId, true)) throw new InboxMembershipGone();
-    const now = clock();
+    const now = await questionTime(tx, clock);
     const expiresAt = lifetime === null ? null : new Date(now.getTime() + lifetime);
     const inserted = (await tx.query<QuestionRow>(
       `INSERT INTO human_inbox_questions
@@ -77,11 +83,11 @@ export async function openQuestion(database: Database, owner: Owner, requester: 
     const existingLifetime = existing.expires_at === null ? null
       : new Date(existing.expires_at).getTime() - new Date(existing.created_at).getTime();
     if (existingLifetime !== lifetime) throw new InboxKeyConflict();
-    return view(existing, clock());
+    return view(existing, await questionTime(tx, clock));
   });
 }
 
-export async function readQuestion(database: Database, owner: Owner, requesterAgentId: string, questionId: string, clock = () => new Date()) {
+export async function readQuestion(database: Database, owner: Owner, requesterAgentId: string, questionId: string, clock?: () => Date) {
   return database.transaction(async tx => {
     if (!await memberRole(tx, owner.workspaceId, owner.ownerUserId, true)) throw new InboxMembershipGone();
     const row = (await tx.query<QuestionRow>(
@@ -89,11 +95,12 @@ export async function readQuestion(database: Database, owner: Owner, requesterAg
          WHERE workspace_id = $1 AND owner_user_id = $2 AND requester_agent_id = $3 AND id = $4 FOR SHARE`,
       [owner.workspaceId, owner.ownerUserId, requesterAgentId, questionId],
     )).rows[0];
-    return row ? view(row, clock()) : null;
+    return row ? view(row, await questionTime(tx, clock)) : null;
   });
 }
 
-export async function pendingQuestions(executor: SqlExecutor, owner: Owner, limit: number, now: Date) {
+export async function pendingQuestions(executor: SqlExecutor, owner: Owner, limit: number, clock?: () => Date) {
+  const now = await questionTime(executor, clock);
   return (await executor.query<QuestionRow>(
     `SELECT ${COLUMNS} FROM human_inbox_questions
        WHERE workspace_id = $1 AND owner_user_id = $2 AND answered_at IS NULL
@@ -103,7 +110,7 @@ export async function pendingQuestions(executor: SqlExecutor, owner: Owner, limi
   )).rows.map(row => view(row, now));
 }
 
-export async function answerQuestion(database: Database, owner: Owner, questionId: string, answer: string, authMethod: string, clock = () => new Date()) {
+export async function answerQuestion(database: Database, owner: Owner, questionId: string, answer: string, authMethod: string, clock?: () => Date) {
   return database.transaction(async tx => {
     if (!await memberRole(tx, owner.workspaceId, owner.ownerUserId, true)) throw new InboxMembershipGone();
     const params = [owner.workspaceId, owner.ownerUserId, questionId];
@@ -113,7 +120,7 @@ export async function answerQuestion(database: Database, owner: Owner, questionI
       `SELECT ${COLUMNS} FROM human_inbox_questions WHERE workspace_id = $1 AND owner_user_id = $2 AND id = $3 FOR UPDATE`, params,
     )).rows[0];
     if (!existing) return null;
-    const now = clock();
+    const now = await questionTime(tx, clock);
     const question = view(existing, now);
     if (question.status === "expired") throw new InboxQuestionExpired();
     if (question.status === "answered") {

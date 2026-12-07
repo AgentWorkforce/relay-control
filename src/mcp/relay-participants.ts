@@ -1963,7 +1963,7 @@ function createRelayService(context: McpContext) {
       try {
         return await humanInbox.openQuestion(database, { workspaceId, ownerUserId }, requester, question, context.now);
       } catch (error) {
-        if (error instanceof humanInbox.InboxKeyConflict) throw new RelayToolError("idempotency_conflict: This request key was used for a different question.");
+        if (error instanceof humanInbox.InboxKeyConflict) throw new RelayToolError("idempotency_conflict: This request key was used for a different question, severity or lifetime.");
         if (error instanceof humanInbox.InboxMembershipGone) throw new RelayToolError("You are not a current member of this workspace.");
         throw error;
       }
