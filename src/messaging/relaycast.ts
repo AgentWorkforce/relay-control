@@ -857,8 +857,12 @@ export function createRelaycastClient(input: {
         const id = text(delivery?.id);
         const messageId = text(message?.id);
         if (!id || !messageId) return [];
+        const seq = delivery?.seq;
+        if (afterSeq !== undefined && (typeof seq !== "number" || !Number.isSafeInteger(seq) || seq <= afterSeq)) {
+          throw new RelaycastCallError(200, "", true);
+        }
         return [{
-          ...(afterSeq !== undefined && typeof delivery?.seq === "number" ? { seq: delivery.seq } : {}),
+          ...(afterSeq !== undefined && typeof seq === "number" ? { seq } : {}),
           delivery_id: id,
           message_id: messageId,
           sender: text(message?.agent_name),
@@ -889,10 +893,10 @@ export function createRelaycastClient(input: {
     },
 
     /** A message's author, thread and channel, read with an agent's token; null when unknown. */
-    async getMessage(token: string, messageId: string):
+    async getMessage(token: string, messageId: string, signal?: AbortSignal):
       Promise<{ id: string; agentName: string | null; agentId?: string | null; threadId: string | null; channelId: string | null } | null> {
       const data = record(await labeled("get_message", () =>
-        call("GET", `/v1/messages/${encodeURIComponent(messageId)}`, token, undefined, undefined, true)));
+        call("GET", `/v1/messages/${encodeURIComponent(messageId)}`, token, undefined, undefined, true, signal)));
       if (!data) return null;
       if (text(data.id) !== messageId) throw new RelaycastCallError(200, "", true);
       const agentId = text(data.agent_id);

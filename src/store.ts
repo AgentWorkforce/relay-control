@@ -6,6 +6,7 @@ import { capturePolicyFromRow, type CapturePolicy } from "./capture-policy.js";
 import { consentAttemptKey, type ConsentAttempt } from "./auth/desktop-login.js";
 import type { Database, SqlExecutor } from "./database.js";
 import { revokeMcpOAuthGrantRows } from "./mcp/oauth/store.js";
+import { retireChatCallbacks } from "./mcp/chatgpt-events/retire.js";
 import {
   approveDeviceForWebSession,
   contestPendingForWebSession,
@@ -742,9 +743,10 @@ export class ControlPlaneStore {
           SET completed_at = now(), outcome = 'operator_abandoned'
           WHERE organization_id = $1 AND workspace_id = $2 AND completed_at IS NULL RETURNING id`,
         [input.organizationId, input.workspaceId]);
-        const abandonedChats = await tx.query(`DELETE FROM hosted_relay_participants p USING mcp_oauth_grants g
+        const abandonedChats = await tx.query<{ id: string; chat_grant_id: string }>(`DELETE FROM hosted_relay_participants p USING mcp_oauth_grants g
           WHERE p.chat_grant_id = g.id AND g.organization_id = $1 AND g.workspace_id = $2 AND g.revoked_at IS NOT NULL
-          RETURNING p.id`, [input.organizationId, input.workspaceId]);
+          RETURNING p.id, p.chat_grant_id`, [input.organizationId, input.workspaceId]);
+        for (const chat of abandonedChats.rows) await retireChatCallbacks(tx, chat.chat_grant_id, chat.id);
         const abandonedCount = abandoned.rows.length;
         const counts = [`${abandonedCount} pending`];
         if (input.revokeLive) counts.push(`${revoked} live revoked`);

@@ -131,11 +131,6 @@ export function slackMessageCreatedEventFrom(input: SlackMessageInput): SlackMes
 }
 
 /**
- * Whether a (lowercased) filter value is shaped like a Slack conversation id
- * (C…/G…/D… with at least one digit). Such filters already match on the id,
- * so subscribe skips the name lookup for them.
- */
-/**
  * A filter matches the channel id, the channel name, or the channel id that
  * subscribe resolved for a name filter (`channelId`). The last one keeps a
  * name-filter subscriber matching a message whose name lookup failed.

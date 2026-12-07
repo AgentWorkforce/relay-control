@@ -8,6 +8,7 @@ import { encryptSecret } from "../src/crypto.js";
 import { ChatEventsWorker } from "../src/mcp/chatgpt-events/worker.js";
 import { PROVIDER_EVENTS_PATH } from "../src/mcp/chatgpt-events/provider-ingest.js";
 import { createMcpOAuthProtocol } from "../src/mcp/oauth/protocol.js";
+import { describeCapabilities } from "../src/mcp/catalog.js";
 import { McpOAuthSessions } from "../src/mcp/oauth/sessions.js";
 import { createRelaycastClient } from "../src/messaging/relaycast.js";
 import { migrate } from "../src/migrations.js";
@@ -142,6 +143,25 @@ test("the ChatGPT Events group works with Events consent while messaging still r
   assert.equal((await f.tool("release_relay_identity", { name: NAMED })).status, "removed");
 });
 
+test("the shared capability report directs ChatGPT to the enabled Events endpoint", () => {
+  const chatEventsEndpoint = ORIGIN + "/cloud" + PATH;
+  const report = describeCapabilities({
+    endpointUrl: ORIGIN + "/cloud/api/v1/mcp/shared-sessions", authMode: "cli_login", scopes: [],
+    workspaceId: "test", role: "owner", chatEventsEndpoint, providers: [],
+  });
+  const events = report.groups.find(group => group.id === "events");
+  assert.equal(events?.other_endpoint, chatEventsEndpoint);
+  assert.equal(events?.how_to_enable, "Connect from ChatGPT to the Events endpoint with relay:events.");
+  assert.ok(events?.tools.includes("release_relay_identity"));
+});
+
+test("cursor inbox reads reject an invalid sequence rather than silently reread the page", async () => {
+  const relay = createRelaycastClient({ internalOrigin: "https://fixture.invalid", fetchImpl: async () =>
+    Response.json({ ok: true, data: [{ id: "delivery-1", message: { id: "message-1", text: "hello" } }] }) });
+  assert.equal((await relay.readHostedInbox("fixture"))[0]?.message_id, "message-1");
+  await assert.rejects(relay.readHostedInbox("fixture", undefined, 0));
+});
+
 test("list and release manage the whole grant, retire callbacks and retry only the pinned actor", async t => {
   const f = await fixture(t);
   await f.subscribe("base");
@@ -242,6 +262,17 @@ test("workspace rebind waits for named actor cleanup on the old Relaycast", asyn
   assert.equal((await f.store.updateWorkspace(update))?.relaycastWorkspaceId, "new-relay");
 });
 
+test("background cleanup on a revoked grant also erases named callback credentials", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  const { id } = await f.subscribe("work", {}, "work");
+  await f.database.query("UPDATE mcp_oauth_grants SET revoked_at = now() WHERE id = $1", [f.owner.grantId]);
+  await f.worker.runOnce();
+  assert.equal(f.world.agents.has(NAMED), false);
+  const { rows } = await f.database.query("SELECT retired, destination_ciphertext FROM mcp_chat_event_subscriptions WHERE id = $1", [id]);
+  assert.deepEqual(rows, [{ retired: true, destination_ciphertext: "" }]);
+});
+
 test("named chat callbacks receive addressed Relay channel events but not ordinary channel posts", async t => {
   const f = await fixture(t);
   await f.name("work");
@@ -296,12 +327,15 @@ test("verified provider envelopes deliver filtered GitHub and Slack events to th
   assert.deepEqual(await (await post(slackEnvelope)).json(), { queued: 1 });
   await f.worker.runOnce();
   assert.deepEqual(f.callbacks.map(row => row.name).sort(), [github, github, slack]);
+  const githubDetails = new Map<string, string>();
   for (const wake of f.callbacks) {
     assert.equal("detail" in wake, false);
     const detail = await f.get(wake.eventId, "work");
     assert.equal(detail.data.agent, NAMED);
-    assert.match(JSON.stringify(detail.detail), wake.name === github ? /full PR body|old review dismissed/ : /full Slack text.*🙂/);
+    if (wake.name === github) githubDetails.set(detail.data.action, detail.detail.text);
+    else assert.equal(detail.detail.text, slackEnvelope.record.text);
   }
+  assert.deepEqual(Object.fromEntries(githubDetails), { opened: "full PR body", dismissed: "old review dismissed" });
 });
 
 test("the newest provider subscription cannot intercept Relay identity checks or provider retries", async t => {

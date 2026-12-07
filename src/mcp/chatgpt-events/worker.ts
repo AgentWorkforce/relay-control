@@ -9,6 +9,7 @@ import { ChatEvents, relayEvent, type RelayEvent } from "./service.js";
 import { GITHUB_PULL_REQUEST_EVENT, matchesGitHubPullRequestFilter, type GitHubPullRequestEvent } from "./github-pull-request.js";
 import { SLACK_MESSAGE_CREATED_EVENT, matchesSlackMessageCreatedFilter, type SlackMessageCreatedEvent } from "./slack-message.js";
 import { truncateEventText } from "./event-text.js";
+import { retireChatCallbacks } from "./retire.js";
 
 type InboxRow = {
   id: string;
@@ -179,7 +180,8 @@ export class ChatEventsWorker {
             AND g.agent_remote_id IS DISTINCT FROM p.agent_remote_id AND g.agent_name <> p.agent_name
             AND (g.revoked_at IS NOT NULL OR NOT EXISTS (SELECT 1 FROM mcp_chat_identities i WHERE i.participant_id = p.id))
             AND NOT EXISTS (SELECT 1 FROM hosted_relay_participants other WHERE other.id <> p.id
-              AND other.relaycast_workspace_id = p.relaycast_workspace_id AND other.agent_remote_id = p.agent_remote_id)`,
+              AND other.relaycast_workspace_id = p.relaycast_workspace_id AND other.agent_remote_id = p.agent_remote_id)
+          FOR UPDATE OF p`,
         [row.id, row.grant_id, row.agent_remote_id, row.agent_name])).rows[0];
         if (!current) return;
         const key = decryptSecret(current.relaycast_api_key_ciphertext, keyring);
@@ -203,6 +205,7 @@ export class ChatEventsWorker {
             if (!released) await client.releaseHosted(key, remote.name, remote.id);
           }
         });
+        await retireChatCallbacks(tx, row.grant_id, row.id);
         await tx.query("DELETE FROM hosted_relay_participants WHERE id = $1", [row.id]);
       });
     };
@@ -274,8 +277,9 @@ export class ChatEventsWorker {
       }
       if (delivery.reason === "thread-reply") {
         if (senderKind !== "human" || !delivery.thread_id) continue;
-        if (!parents.has(delivery.thread_id)) parents.set(delivery.thread_id, await via.getMessage(token, delivery.thread_id));
+        if (!parents.has(delivery.thread_id)) parents.set(delivery.thread_id, await via.getMessage(token, delivery.thread_id, signal));
         const parent = parents.get(delivery.thread_id);
+        if (parent && !parent.agentId) console.warn("[chatgpt-events] channel reply skipped without immutable parent author");
         if (parent?.agentId !== remote.id || parent.channelId !== delivery.channel_id) continue;
       }
       channelData.set(delivery.message_id, { channel, channelId: delivery.channel_id,

@@ -7,6 +7,7 @@ import { ChatEventsError, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_MES
 import { GITHUB_PULL_REQUEST_EVENT, GITHUB_PULL_REQUEST_NEXT_STEPS } from "./github-pull-request.js";
 import { SLACK_MESSAGE_CREATED_EVENT, SLACK_MESSAGE_CREATED_NEXT_STEPS } from "./slack-message.js";
 import { jsonbEventFields } from "./event-text.js";
+import { retireChatCallbacks } from "./retire.js";
 
 export type ChatInbox = { id: string; name: string };
 type Subscription = {
@@ -98,12 +99,7 @@ export class ChatEvents {
       [grant, oauth.access.principal.workspaceId, oauth.access.principal.userId, relay, name])).rows[0];
       if (!participant) throw new ChatEventsError("This connection has no chat identity with that name.", -32004);
       if (participant.agent_remote_id === oauth.access.agentRemoteId) throw new ChatEventsError(baseAgent, -32003);
-      const retired = await tx.query<{ id: string }>(`UPDATE mcp_chat_event_subscriptions
-        SET retired = true, status = 'cancelled', destination_ciphertext = '', agent_name = '', chat_identity_id = NULL,
-          sender_filter = NULL, arguments = '{}'
-        WHERE grant_id = $1 AND participant_id = $2 AND NOT retired RETURNING id`, [grant, participant.id]);
-      if (retired.rows.length) await tx.query("DELETE FROM mcp_chat_event_deliveries WHERE subscription_id = ANY($1::text[])",
-        [retired.rows.map(row => row.id)]);
+      await retireChatCallbacks(tx, grant, participant.id);
       await tx.query("DELETE FROM mcp_chat_identities WHERE grant_id = $1 AND participant_id = $2", [grant, participant.id]);
       return participant.id;
     });

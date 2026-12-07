@@ -357,6 +357,10 @@ Each connection holds up to 100 different named chat identities. Use
 `release_relay_identity` detaches all chats sharing the exact name, retires
 their callbacks and clears their delivery queue while retaining event history.
 If Relaycast is unavailable, retry the same name until it is removed.
+Control prunes idle sessions that share one name and keeps recently active
+sessions so separate chats and automation runs can still use that inbox.
+Retired callbacks keep their hashed identity and events keep their history.
+Control erases the destination and credential when retiring a callback.
 Release named identities before changing the workspace's Relaycast binding,
 while Control still has the credentials for the old binding.
 
