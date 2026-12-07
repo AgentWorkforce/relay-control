@@ -10,6 +10,8 @@ export type McpOAuthConfig = {
   unavailable: null | {reason: McpOAuthUnavailableReason; detail: string};
   eventsEnabled: boolean;
   pumpEnabled: boolean;
+  /** Dedicated credential for the verified provider-to-Events publisher. */
+  providerEventsToken?: string;
   /**
    * SELFHOST_GROK_ROUTINES_CLOUD_COPY (default off): Grok Bot routines use
    * Cloud's copied prompt, polling mode, event log and per-message wakes
@@ -52,6 +54,13 @@ export function loadMcpOAuthConfig(env: Env, readSecret: (name:string)=>string|u
   const eventsEnabled=flag(env,"SELFHOST_MCP_EVENTS",false);
   const pumpEnabled=flag(env,"SELFHOST_MCP_EVENTS_PUMP",false);
   if(pumpEnabled && !eventsEnabled) throw new Error("SELFHOST_MCP_EVENTS_PUMP requires SELFHOST_MCP_EVENTS=on");
+  const providerEventsToken=readSecret("SELFHOST_MCP_PROVIDER_EVENTS_TOKEN");
+  if(providerEventsToken && (Buffer.byteLength(providerEventsToken)<32 || [
+    "SELFHOST_INTERNAL_TOKEN", "SELFHOST_BOOTSTRAP_TOKEN", "RELAYCONTROL_INTROSPECT_SECRET",
+    "RELAYFILE_CONTROL_BROKER_SECRET", "RELAYFILE_CONTROL_WORKSPACE_DELETE_SECRET",
+  ].some(name=>readSecret(name)===providerEventsToken))) {
+    throw new Error("SELFHOST_MCP_PROVIDER_EVENTS_TOKEN must be a dedicated credential of at least 32 bytes");
+  }
   const grokCloudCopy=flag(env,"SELFHOST_GROK_ROUTINES_CLOUD_COPY",false);
   const grokDynamicPrompt=flag(env,"SELFHOST_GROK_DYNAMIC_PROMPT",false);
   if(grokDynamicPrompt && !grokCloudCopy) throw new Error("SELFHOST_GROK_DYNAMIC_PROMPT requires SELFHOST_GROK_ROUTINES_CLOUD_COPY=on");
@@ -62,7 +71,8 @@ export function loadMcpOAuthConfig(env: Env, readSecret: (name:string)=>string|u
     reason="oidc_signing_key";detail=error.message;
   }
   if(publicBaseUrl!==undefined && !mcpOAuthPublicOriginAllowed(publicBaseUrl)) reason="public_url",detail="SELFHOST_PUBLIC_URL must be an HTTPS origin (or loopback HTTP) to serve OAuth";
-  return {enabled,unavailable:enabled && reason?{reason,detail}:null,eventsEnabled,pumpEnabled,grokCloudCopy,grokDynamicPrompt,oidc:reason?null:oidc};
+  return {enabled,unavailable:enabled && reason?{reason,detail}:null,eventsEnabled,pumpEnabled,grokCloudCopy,grokDynamicPrompt,
+    ...(providerEventsToken ? {providerEventsToken} : {}),oidc:reason?null:oidc};
 }
 
 function loadOidc(env: Env, readSecret: (name:string)=>string|undefined): McpOidcConfiguration|null {

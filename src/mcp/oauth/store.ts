@@ -1,3 +1,4 @@
+import { admissionConnectorKind } from "./connector-kind.js";
 import { revokeMcpOAuthGrantRows, revokeOrganizationMcpOAuthGrants } from "./revocations.js";
 /**
  * Cloud 1776499a mcp-oauth-store.ts: SQL/tenant-lock/token-class adaptation.
@@ -32,7 +33,7 @@ type GrantRow = {
   id: string; client_id: string; client_name: string | null; user_id: string; organization_id: string; workspace_id: string;
   agent_name: string; agent_remote_id: string | null; scopes: string[]; resource: string; token_family_id: string;
   setup_handoff_id: string | null; continued_at: Date | string | null; created_at: Date | string;
-  revoked_at: Date | string | null; revoked_reason: string | null;
+  revoked_at: Date | string | null; revoked_reason: string | null; chatgpt_events: boolean;
 };
 type CodeRow = {
   code_hash: string; client_id: string; user_id: string; organization_id: string; workspace_id: string;
@@ -260,16 +261,21 @@ export class McpOAuthStore {
       if(!row.grant_id && continuation && matches.length) return invalidGrant("An existing connection appeared. Repeat consent and select it to retain its wake subscriptions and settings.");
       if(row.scopes.includes("openid") && !this.options.issueIdToken) throw new Error("MCP OIDC signing is not configured");
       const previous=row.grant_id?await this.grant(tx,row.grant_id):null;
+      const chatgptEvents=resourcePath==="/api/v1/mcp/relay-events"
+        && admissionConnectorKind(client,[row.redirect_uri])==="chatgpt";
+      if (previous && previous.chatgpt_events !== chatgptEvents) {
+        return invalidGrant("The continuation must use the original connector's callback.");
+      }
       const grantId=previous?.id??randomUUID(),tokenFamilyId=previous?.token_family_id??randomUUID();
       if(previous) {
         await tx.query(`UPDATE mcp_oauth_grants SET scopes=$2,setup_handoff_id=$3,continued_at=COALESCE(continued_at,$4) WHERE id=$1`,
           [grantId,row.scopes,setupHandoff(input.code),now]);
       } else {
         await tx.query(`INSERT INTO mcp_oauth_grants
-          (id,client_id,client_name,user_id,organization_id,workspace_id,agent_name,scopes,resource,setup_handoff_id,token_family_id,created_at)
-          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+          (id,client_id,client_name,user_id,organization_id,workspace_id,agent_name,scopes,resource,setup_handoff_id,token_family_id,created_at,chatgpt_events)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
         [grantId,row.client_id,client.clientName,row.user_id,row.organization_id,row.workspace_id,row.agent_name,row.scopes,row.resource,
-          setupHandoff(input.code),tokenFamilyId,now]);
+          setupHandoff(input.code),tokenFamilyId,now,chatgptEvents]);
       }
       const tokens=await this.sessions.issue(tx,{ ...context,grantId,tokenFamilyId,scopes:row.scopes });
       await tx.query(`UPDATE mcp_oauth_authorization_codes SET consumed_at=$2,grant_id=$3,issued_session_id=$4 WHERE code_hash=$1`,

@@ -10,6 +10,7 @@ import { relayHostedCredentials } from "./mcp/relay-hosted-credentials.js";
 import { agentIdentityHoldsName, ownerHash, HOSTED_SOURCE } from "./mcp/relay-participants.js";
 import { McpOAuthTeardown,mcpOAuthTeardownFetch } from "./mcp/oauth/teardown.js";
 import { mcpOAuthActive } from "./mcp/oauth/config.js";
+import { acceptProviderEnvelope, PROVIDER_EVENTS_PATH } from "./mcp/chatgpt-events/provider-ingest.js";
 import { GrokRoutines, grokRoutinesOptions } from "./mcp/grok-routines.js";
 import { AgentRules, isAgentRulesAudience } from "./agent-rules/service.js";
 import { AgentRulesInputError } from "./agent-rules/overlays.js";
@@ -753,7 +754,7 @@ export function createApp(input: {
     if (apiKey === null) return "free";
     const remote = await oauthRelay.getAgent(apiKey, agentName);
     if (!remote) return "free";
-    return ownerRef !== null && !isBindingOwnedIdentity(remote.metadata) && remote.metadata.source === HOSTED_SOURCE &&
+    return ownerRef !== null && remote.metadata.chat_grant_id === undefined && !isBindingOwnedIdentity(remote.metadata) && remote.metadata.source === HOSTED_SOURCE &&
       remote.metadata.cloud_workspace_id === workspaceId && remote.metadata.owner_hash === ownerHash(ownerRef) ? "free" : "held";
   };
   const oauthTeardown=mcpOAuthActive(config) ? input.mcpOAuthTeardown??new McpOAuthTeardown({
@@ -776,7 +777,7 @@ export function createApp(input: {
     launchEnabled: features.launch,
     grokRoutines,
     ...(cursorCloud ? {cursorCloudLinks:cursorCloud.links} : {}),
-    config,mountedResources:["/mcp","/api/v1/mcp/shared-sessions"],
+    config,mountedResources:["/mcp","/api/v1/mcp/shared-sessions","/api/v1/mcp/relay-events"],
     clientAddress:request=>limiterKey(clientIp(request)),
     createStore:({protocol,issuer})=>new McpOAuthStore(store.database,{
       protocol,tenancyMode:store.tenancy,now:input.now,issueIdToken:issuer?.issueMcpOidcIdToken,
@@ -805,7 +806,7 @@ export function createApp(input: {
       if(await agentIdentityHoldsName(store.database,principal.workspaceId,name)) return "taken";
       const remote=await oauthRelay.getAgent(workspace.relaycastApiKey,name);
       if(!remote) return "available";
-      if(isBindingOwnedIdentity(remote.metadata) || remote.metadata.source!==HOSTED_SOURCE || remote.metadata.cloud_workspace_id!==principal.workspaceId ||
+      if(remote.metadata.chat_grant_id !== undefined || isBindingOwnedIdentity(remote.metadata) || remote.metadata.source!==HOSTED_SOURCE || remote.metadata.cloud_workspace_id!==principal.workspaceId ||
         remote.metadata.owner_hash!==ownerHash(principal.userId)) return "taken";
       // An agent whose release may be in flight cannot be attached to.
       return await retiringIdentity(store.database,{organizationId:principal.organizationId,workspaceId:principal.workspaceId,
@@ -1489,6 +1490,21 @@ export function createApp(input: {
     const url = new URL(request.url ?? "/", config.publicBaseUrl);
     const publicPath = url.pathname.replace(/\/+$/, "") || "/";
     const path = normalizeRoutePath(publicPath);
+
+    if (path === PROVIDER_EVENTS_PATH) {
+      const token = config.mcpOAuth?.providerEventsToken;
+      if (!mcpOAuthActive(config) || !config.mcpOAuth?.eventsEnabled || !token) {
+        return json(response, 404, { error: "not_found" }, true);
+      }
+      if (method !== "POST") return json(response, 405, { error: "method_not_allowed" }, true);
+      if (!secureEqual(request.headers.authorization ?? "", `Bearer ${token}`)) {
+        return json(response, 401, { error: "unauthorized" }, true);
+      }
+      const result = await acceptProviderEnvelope(store.database, await bodyText(request), input.now?.() ?? new Date());
+      return result === null
+        ? json(response, 400, { error: "invalid_request" }, true)
+        : json(response, 202, result, true);
+    }
 
     if (request.url === enrollmentPath || request.url === verifierPath) {
       const route = request.url;

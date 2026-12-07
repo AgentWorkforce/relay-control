@@ -112,7 +112,10 @@ Included:
   session webhook, so Agent Relay Desktop injects it and wakes an idle
   session (without Desktop the agent long-polls `wait_for_webhook`). Served by
   `@agent-relay/events-shim`; see [docs/events-shim.md](events-shim.md).
-  Not the separate `SELFHOST_MCP_EVENTS` module
+- ChatGPT Relay message wake-ups on the hosted OAuth Events resource
+  (`SELFHOST_MCP_EVENTS` and `SELFHOST_MCP_EVENTS_PUMP`, both off by default).
+  Named Work chats share their identity with their automation runs. See
+  [docs/mcp-oauth.md](mcp-oauth.md#chatgpt-relay-message-wake-ups).
 - Grok Bot webhook wake-ups: an existing Grok OAuth MCP connection can return
   a browser setup link for its routine URL and key. Control delivers inbox
   wake-ups with retries, without Cloud or Desktop. See [docs/grok-bot.md](grok-bot.md).
@@ -298,8 +301,9 @@ is explicit. History is served only by the sessions pipeline: see
 | `SELFHOST_REPLICAS_IDENTITY_ISSUER` | Optional https issuer for Replicas `workspace_identity` tokens accepted by `POST /api/v1/replicas/mcp` (default `https://api.replicas.dev`, no trailing slash, query or credentials). Keys come from its discovery document on the same origin. See [docs/replicas.md](replicas.md) |
 | `SELFHOST_REPLICAS_SYNC_INTERVAL_SECONDS` | Optional seconds between periodic Replicas environment syncs (default `60`, minimum `30`, lower values are raised to 30, `0` turns it off). Runs at startup and then on the interval for every Replicas connection whose all-environments default is on. See [docs/replicas.md](replicas.md) |
 | `SELFHOST_MCP_OAUTH` | Optional, default on. Hosted MCP OAuth connectors; `off`, `false` or `0` disables them (`on`/`true`/`1` enables; other spellings fail start-up). A missing or partial signing-key set, invalid key material or an unreadable MCP OIDC `_FILE` leaves the server running (routes answer 501 `mcp_oauth_unavailable`); a value supplied both directly and via `_FILE` still fails start-up. See [docs/mcp-oauth.md](mcp-oauth.md) |
-| `SELFHOST_MCP_EVENTS` | Optional, default off (`on`/`true`/`1` or `off`/`false`/`0`). Setting for the separate MCP Events module, which this server does not mount. See [docs/mcp-oauth.md](mcp-oauth.md) |
-| `SELFHOST_MCP_EVENTS_PUMP` | Optional, default off, same spellings. Events pump setting; `on` requires `SELFHOST_MCP_EVENTS=on` or start-up fails |
+| `SELFHOST_MCP_EVENTS` | Optional, default off (`on`/`true`/`1` or `off`/`false`/`0`). Mounts the ChatGPT Relay Events OAuth resource. See [docs/mcp-oauth.md](mcp-oauth.md) |
+| `SELFHOST_MCP_EVENTS_PUMP` | Optional, default off, same spellings. Starts the ChatGPT Relay wake worker. `on` requires `SELFHOST_MCP_EVENTS=on` |
+| `SELFHOST_MCP_PROVIDER_EVENTS_TOKEN` | Optional dedicated internal publisher credential, at least 32 bytes and supports `_FILE`. Enables GitHub PR and Slack message envelopes from a verified publisher when MCP Events is enabled. |
 | `SELFHOST_GROK_ROUTINES_CLOUD_COPY` | Optional, default off, same spellings. Grok Bot routines use Agent Relay Cloud's copied prompt, polling mode, encrypted event log and per-message wakes (migration `0093`). See [docs/grok-bot.md](grok-bot.md#cloud-copy-mode-selfhost_grok_routines_cloud_copy) |
 | `SELFHOST_GROK_DYNAMIC_PROMPT` | Optional, default off, same spellings; `on` requires `SELFHOST_GROK_ROUTINES_CLOUD_COPY=on` or start-up fails. The pasted Grok routine prompt becomes a bootstrap that calls `get_agent_rules` on every run. See [docs/agent-rules.md](agent-rules.md) |
 | `AMP_TRANSPORT_ORIGIN` / `AMP_TRANSPORT_TOKEN[_FILE]` | Optional, set together. Bare https origin of the persistent Amp process service and its bearer (at least 32 bytes); calls go to `POST /v1/internal/amp/operation`. Unset: every Amp operation answers 503 `amp_transport_not_configured` |
