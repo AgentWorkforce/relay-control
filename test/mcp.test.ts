@@ -1617,6 +1617,41 @@ test("leadership prioritizes drift over a released replacement in the 401 fallba
   assert.equal(env.relay.world.leaderAudit.length, 0);
 });
 
+test("leadership keeps released token-proof drift visible before marking the agent gone", async t => {
+  enableWorkspaceLeaderSelf(t);
+  const env = await setup(t);
+  const client = await relayClient(t, env);
+  structured(await client.callTool({ name: "join_relay", arguments: { name: "leader-raw-proof" } }));
+  const expected = env.relay.world.agents.get("leader-raw-proof")!;
+  const handle = env.relay.world.handle;
+  let fault: "id" | "source" | "workspace" | "owner" = "id";
+  t.mock.method(env.relay.world, "handle", async (...args: Parameters<typeof handle>) => {
+    const result = await handle(...args);
+    if (args[0] !== "GET" || args[1] !== "/v1/agent" || args[3] !== expected.token || !result) return result;
+    const body = result.body as { ok: boolean; data: Record<string, unknown> };
+    const metadata = { ...(body.data.metadata as Record<string, unknown>) };
+    if (fault === "source") metadata.source = "other-source";
+    if (fault === "workspace") metadata.cloud_workspace_id = "other-workspace";
+    if (fault === "owner") metadata.owner_hash = "other-owner";
+    return { ...result, body: { ...body, data: { ...body.data, metadata, status: "released",
+      ...(fault === "id" ? { id: "replacement" } : {}),
+    } } };
+  });
+  const warning = t.mock.method(console, "warn", () => {});
+  for (const value of ["id", "source", "workspace", "owner"] as const) {
+    fault = value;
+    for (const name of ["become_workspace_leader", "leave_workspace_leader"]) {
+      assert.match(toolError(await client.callTool({ name, arguments: {} })), /identity changed/);
+      const event = warning.mock.calls.filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership").at(-1)!.arguments[1] as Record<string, unknown>;
+      assert.equal(event.refusal_reason, "identity_changed");
+      assert.equal(event.agent_id, expected.id);
+      assert.equal(event.agent_name, expected.name);
+      assert.equal(event.mutation_attempted, false);
+    }
+  }
+  assert.equal(env.relay.world.leaderAudit.length, 0);
+});
+
 test("a rejected token fails every other relay tool explicitly, and leave_relay still removes it", async (t) => {
   const env = await setup(t);
   env.relay.world.addAgent("peer-bot");

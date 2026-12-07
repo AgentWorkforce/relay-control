@@ -746,7 +746,7 @@ function createRelayService(context: McpContext) {
   async function hostedRemote(row: ParticipantRow, token: string): Promise<{ remote: RosterAgent | null; tokenUsable: boolean; released: boolean }> {
     try {
       const remote = await client.authenticatedAgent(token);
-      return { remote: remote.status === "released" ? null : remote, tokenUsable: true, released: remote.status === "released" };
+      return { remote, tokenUsable: true, released: remote.status === "released" };
     } catch (error) {
       if (!(error instanceof RelaycastCallError) || error.status !== 401) throw error;
       const remote = oauth
@@ -999,8 +999,11 @@ function createRelayService(context: McpContext) {
       if (row.agentName !== launcherName(userId)) return gatedParticipant(row, requested, { ...options, run });
     }
     const token = decryptSecret(row.tokenCiphertext, keyring);
-    const { remote, tokenUsable, released } = await hostedRemote(row, token);
-    const identityChanged = remote && (remote.id !== row.agentRemoteId || !ownsRemote(remote));
+    const { remote: proof, tokenUsable, released } = await hostedRemote(row, token);
+    // Compare the raw proof before mapping a released token identity to gone.
+    // A 401 roster fallback remains available for existing join/cleanup recovery.
+    const identityChanged = proof && (proof.id !== row.agentRemoteId || !ownsRemote(proof));
+    const remote = released && tokenUsable ? null : proof;
     if (((!remote || (released && options.leadership)) && !allowGone) || identityChanged) {
       const reason = released && !identityChanged ? "released" : "identity_changed";
       throw new RelayRefusalError(reason === "released" && options.leadership ? leaderReleasedGuidance(false) : "The hosted participant is no longer available. Its relay identity changed.",
