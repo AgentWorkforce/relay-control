@@ -50,6 +50,7 @@ export type McpContext = {
   /** The URL this request was served at. */
   endpointUrl: string;
   providerManagement?: boolean;
+  now?: () => Date;
   chatEventsEndpoint?: string;
   desktopCall: DesktopCallContext;
   /** Present only after the MCP-only OAuth resolver admits its exact resource. */

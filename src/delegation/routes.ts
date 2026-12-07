@@ -1,5 +1,5 @@
 import { listPendingOwnerRequests } from "../human-inbox/inbox.js";
-import { answerInputSchema, answerQuestion, InboxKeyConflict, InboxMembershipGone, questionIdSchema } from "../human-inbox/questions.js";
+import { answerInputSchema, answerQuestion, InboxKeyConflict, InboxMembershipGone, InboxQuestionExpired, questionIdSchema } from "../human-inbox/questions.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
 import { cookieRequestAllowed } from "../auth/device-approval.js";
@@ -977,7 +977,7 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
           parameters.get("limit") ?? 100, "Invalid inbox limit");
         const inbox = await input.database.transaction(async tx => {
           if (!await memberRole(tx, workspaceId, principal.userId, true)) fail("forbidden", "Forbidden", 403);
-          return listPendingOwnerRequests(tx, owner, limit, at);
+          return listPendingOwnerRequests(tx, owner, limit, at, input.now);
         });
         json(200, inbox);
         return true;
@@ -986,8 +986,12 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       const questionId = sub.slice("inbox/questions/".length);
       if (!questionIdSchema.safeParse(questionId).success) fail("not_found", "Question not found", 404);
       const { answer } = parse(answerInputSchema, await readJson(request), "Invalid answer");
-      const result = await answerQuestion(input.database, owner, questionId, answer, authMethod, at).catch((error: unknown) => {
+      const result = await answerQuestion(input.database, owner, questionId, answer, authMethod, input.now).catch((error: unknown) => {
         if (error instanceof InboxKeyConflict) return fail("already_answered", "This question was already answered", 409);
+        if (error instanceof InboxQuestionExpired) {
+          logRefused("owner_question", { reason: "expired", requestId: questionId });
+          return fail("expired", "This question has expired", 409);
+        }
         if (error instanceof InboxMembershipGone) return fail("forbidden", "Forbidden", 403);
         throw error;
       });
