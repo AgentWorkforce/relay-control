@@ -406,6 +406,8 @@ export function relayFailure(error: unknown, operation?: RelayToolOperation) {
   const leadershipOutcome = operation === "leadership" ? leaderFailureOutcome(error) : null;
   const message = operation === "leadership" ? error instanceof RelayToolError ? error.message
     : leadershipOutcome === "mismatch" ? "Workspace leader response identity mismatch. The outcome is unknown. Do not retry; ask the operator to investigate."
+    : error instanceof RelaycastCallError && error.status === 429 && !error.outcomeUnknown
+      ? "Workspace leader membership call was rate limited. Nothing changed. Wait for the rate limit to clear, then repeat the same call."
     : leadershipOutcome === "refused" ? "Workspace leader membership change was refused. Nothing changed. Do not retry this call until the refusal is resolved."
     : "Workspace leader membership change failed; its outcome may be unknown. It is safe to repeat the same workspace leader call."
     : error instanceof RelayToolError ? error.message
@@ -416,7 +418,9 @@ export function relayFailure(error: unknown, operation?: RelayToolOperation) {
     : operation === "leave" ? "Leaving the hosted relay participant failed. It is safe to retry leave_relay."
     : "Relay operation failed. If a send was attempted, its outcome may be unknown. Retry only with the same supplied idempotency_key; if you omitted it and received no receipt, check the conversation before retrying.";
   const diagnosticText = diagnostic
-    ? ` Upstream diagnostic: operation=${diagnostic.operation} status=${diagnostic.status ?? "none"} code=${diagnostic.code}.`
+    ? ` Upstream diagnostic: operation=${diagnostic.operation} status=${diagnostic.status ?? "none"} code=${diagnostic.code}.` +
+      (operation === "leadership" && error instanceof RelaycastCallError && error.status === 429
+        && error.retryAfterSeconds !== undefined ? ` Relay asked to wait ${error.retryAfterSeconds}s before retrying.` : "")
     : "";
   return { isError: true as const, content: [{ type: "text" as const, text: message + diagnosticText }] };
 }
@@ -2147,6 +2151,7 @@ function createRelayService(context: McpContext) {
           event: "workspace_leader.self", action, agent_id: null as string | null,
           agent_name: null as string | null, workspace_id: workspaceId,
           human_user_id: agent ? null : context.principal.userId,
+          principal_id: context.principal.userId, agent_identity_id: context.agentIdentity?.id ?? null,
           credential_kind: context.authMode,
           oauth_grant_id: oauth?.access.grantId ?? null, oauth_client_id: oauth?.access.clientId ?? null,
           identity_selection: managed ? "verified_native_dm_sender" : oauth ? "oauth_pinned_agent"
@@ -2167,7 +2172,7 @@ function createRelayService(context: McpContext) {
           audit.agent_name = identity.name;
           const current = await client.authenticatedAgent(identity.token);
           if (!expectedId || current.status === "released") throw new RelayToolError(CARD_IDENTITY_CHANGED);
-          if (current.id !== expectedId) throw new WorkspaceLeaderIdentityMismatchError();
+          if (current.id !== expectedId) throw new RelayToolError(CARD_IDENTITY_CHANGED);
           audit.mutation_attempted = true;
           const receipt = await client.changeOwnWorkspaceLeader(identity.token, action, expectedId as string);
           console.info("[selfhost-mcp] workspace leader membership", {

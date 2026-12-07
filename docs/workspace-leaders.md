@@ -127,3 +127,11 @@ capability discovery.
 
 Per-workspace opt-out and administrator eviction remain policy decisions outside
 this PR. Flipping the rollout flag is not complete revocation of existing authority.
+
+The MCP flag gates exposure only. Deploying a hosted engine with the self
+endpoint activates direct agent-token self-election in every workspace,
+independent of this flag; that engine rollout is the security activation event.
+Control audit events include `principal_id` and `agent_identity_id` when
+available. Query structured logs for `event="workspace_leader.self"` and
+`workspace_id`; retention follows the deployment's log sink, not a new durable
+Control audit table. Verify that window before reconciliation.

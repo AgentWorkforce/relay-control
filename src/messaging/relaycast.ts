@@ -5,7 +5,7 @@ export class RelaycastCallError extends Error {
   /** True when the request may have been accepted and the outcome was not confirmed. */
   readonly outcomeUnknown: boolean;
 
-  constructor(status: number, body: string, outcomeUnknown = false) {
+  constructor(status: number, body: string, outcomeUnknown = false, readonly retryAfterSeconds?: number) {
     super(`Relaycast answered ${status}`);
     this.name = "RelaycastCallError";
     this.status = status;
@@ -293,7 +293,10 @@ export function createRelaycastClient(input: {
     if (allowNotFound && response.status === 404) return null;
     if (!response.ok) {
       const unknown = response.status === 0 || response.status >= 500;
-      throw new RelaycastCallError(response.status, raw, unknown);
+      const retryAfter = response.headers.get("retry-after");
+      const seconds = retryAfter && /^\d+$/.test(retryAfter) ? Number(retryAfter) : undefined;
+      throw new RelaycastCallError(response.status, raw, unknown,
+        seconds !== undefined && Number.isSafeInteger(seconds) ? seconds : undefined);
     }
     if (!raw) return null;
     try {

@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { relayFailure } from "../src/mcp/relay-participants.js";
 import { createRelaycastClient, RelaycastCallError, WorkspaceLeaderIdentityMismatchError } from "../src/messaging/relaycast.js";
 
 test("self membership client distinguishes definitive refusals, invalid receipts and identity mismatches", async () => {
@@ -17,5 +18,24 @@ test("self membership client distinguishes definitive refusals, invalid receipts
     const invalid = createRelaycastClient({ internalOrigin: "https://cast.test", fetchImpl: async () => Response.json({ ok: true, data: {} }) });
     await assert.rejects(invalid.changeOwnWorkspaceLeader("CALLER_TOKEN", action, "ag_self"), error =>
       error instanceof RelaycastCallError && error.operation === "workspace_leader_self" && error.outcomeUnknown);
+  }
+});
+
+
+test("rate-limited leader writes preserve numeric backoff without unknown-outcome or permanent-refusal guidance", async () => {
+  for (const action of ["add", "remove"] as const) {
+    const client = createRelaycastClient({ internalOrigin: "https://cast.test", fetchImpl: async () =>
+      Response.json({ ok: false, error: { code: "rate_limited" } }, { status: 429, headers: { "Retry-After": "7" } }) });
+    try {
+      await client.changeOwnWorkspaceLeader("CALLER_TOKEN", action, "ag_self");
+      assert.fail("expected refusal");
+    } catch (error) {
+      assert.ok(error instanceof RelaycastCallError);
+      assert.equal(error.retryAfterSeconds, 7);
+      const message = relayFailure(error, "leadership").content[0]!.text;
+      assert.match(message, /rate limited.*Nothing changed.*Wait.*repeat/);
+      assert.match(message, /wait 7s/);
+      assert.doesNotMatch(message, /Do not retry|outcome may be unknown/);
+    }
   }
 });
