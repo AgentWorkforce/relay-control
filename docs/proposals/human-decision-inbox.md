@@ -12,7 +12,7 @@ Agent Relay should collect questions and approval requests from a person's agent
 Both tools belong in the default Relay MCP surface. Questions carry the text, a severity, and a stable idempotency key. Approval requests carry exact actions and accept optional severity and idempotency metadata for compatibility. The server resolves the workspace, owning human, originating agent, and return route from authenticated identity. It returns a durable receipt with the request ID and status. A retry with the same key and content returns the same receipt. A changed request uses a new key.
 
 - **Blocking** means dependent work is stopped. Put the request first in the inbox and send an immediate, deduplicated Desktop notification.
-- **Urgent** means a decision is time-sensitive while other work can continue. Surface urgent requests promptly. A future deadline field can supply an explicit due time.
+- **Urgent** means a decision is time-sensitive while other work can continue. Surface urgent requests promptly. A question can include an expiry regardless of severity.
 - **Normal** means the decision can wait for the next inbox review. Show it in the count and digest.
 
 Show questions and approvals in one list with client-side category filters. Within a severity, surface the oldest requests first. The API supplies the requester, age, and request content. The runtime integration can add a verified session link and structured information about what is waiting. Collapsing a notification leaves the request pending. If notification delivery fails, the persisted item remains visible in the inbox and the notification worker can retry.
