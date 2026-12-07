@@ -72,6 +72,10 @@ export class RelayToolError extends Error {
     this.name = "RelayToolError";
   }
 }
+type LeaderRefusalReason = "disabled" | "no_identity" | "sender_unavailable" | "identity_changed" | "released" | "unsupported_install" | "shared_identity";
+class WorkspaceLeaderRefusalError extends RelayToolError {
+  constructor(message: string, readonly refusalReason: LeaderRefusalReason) { super(message); }
+}
 
 export const ownerHash = (id: string) => createHash("sha256").update(id).digest("hex");
 
@@ -403,10 +407,11 @@ export function relayFailure(error: unknown, operation?: RelayToolOperation) {
   }
   const registrationConflict = upstream?.status === 409 && upstream.code === "agent_already_exists"
     && upstream.operation === "register_hosted";
-  const leadershipOutcome = operation === "leadership" ? leaderFailureOutcome(error) : null;
+  const leadership = operation === "leadership" ? leaderFailureDetails(error) : null;
+  const leadershipOutcome = leadership?.outcome ?? null;
   const message = operation === "leadership" ? error instanceof RelayToolError ? error.message
     : leadershipOutcome === "mismatch" ? "Workspace leader response identity mismatch. The outcome is unknown. Do not retry; ask the operator to investigate."
-    : error instanceof RelaycastCallError && error.status === 429 && !error.outcomeUnknown
+    : leadership?.refusal_reason === "rate_limited"
       ? "Workspace leader membership call was rate limited. Nothing changed. Wait for the rate limit to clear, then repeat the same call."
     : leadershipOutcome === "refused" ? "Workspace leader membership change was refused. Nothing changed. Do not retry this call until the refusal is resolved."
     : "Workspace leader membership change failed; its outcome may be unknown. It is safe to repeat the same workspace leader call."
@@ -425,12 +430,18 @@ export function relayFailure(error: unknown, operation?: RelayToolOperation) {
   return { isError: true as const, content: [{ type: "text" as const, text: message + diagnosticText }] };
 }
 
-function leaderFailureOutcome(error: unknown): "refused" | "failed" | "mismatch" {
-  if (error instanceof WorkspaceLeaderIdentityMismatchError) return "mismatch";
-  if (error instanceof RelayToolError) return "refused";
+function leaderFailureDetails(error: unknown): {
+  outcome: "refused" | "failed" | "mismatch";
+  refusal_reason: LeaderRefusalReason | "rate_limited" | "upstream_refusal" | "local_refusal" | null;
+} {
+  if (error instanceof WorkspaceLeaderIdentityMismatchError) return { outcome: "mismatch", refusal_reason: null };
+  if (error instanceof WorkspaceLeaderRefusalError) return { outcome: "refused", refusal_reason: error.refusalReason };
+  if (error instanceof RelayToolError) return { outcome: "refused", refusal_reason: "local_refusal" };
   if (error instanceof RelaycastCallError && !error.outcomeUnknown && error.status >= 400
-    && error.status < 500 && error.status !== 408) return "refused";
-  return "failed";
+    && error.status < 500 && error.status !== 408) {
+    return { outcome: "refused", refusal_reason: error.status === 429 ? "rate_limited" : "upstream_refusal" };
+  }
+  return { outcome: "failed", refusal_reason: null };
 }
 
 // ---------------------------------------------------------------------------
@@ -1595,7 +1606,9 @@ function createRelayService(context: McpContext) {
       if (options.direct) {
         const { sender, original, reason } = await directDesktop();
         const identity = sender ?? (options.reply || reason === "legacy_original" ? original : null);
-        if (!identity) throw new RelayToolError(codexSenderGuidance(reason));
+        if (!identity) throw options.create === false
+          ? new WorkspaceLeaderRefusalError(codexSenderGuidance(reason), "sender_unavailable")
+          : new RelayToolError(codexSenderGuidance(reason));
         if (reason === "legacy_original") console.info("[selfhost-mcp] relay DM sender", {
           codexSender: "legacy_original", workspace_id: workspaceId, agent_id: identity.agentId,
         });
@@ -1615,7 +1628,7 @@ function createRelayService(context: McpContext) {
     if (!hosted && viaCapy) return fn((await capyActor(as))!);
     if (!hosted && viaFactory) return fn(await factoryActor(as));
     if (!hosted) {
-      if (options.create === false) throw new RelayToolError("Workspace leadership requires an existing Relay identity. Call join_relay first, then retry.");
+      if (options.create === false) throw new WorkspaceLeaderRefusalError("Workspace leadership requires an existing Relay identity. Call join_relay first, then retry.", "no_identity");
       await join({});
       hosted = await participant();
     }
@@ -2159,11 +2172,11 @@ function createRelayService(context: McpContext) {
           mutation_attempted: false,
       };
       try {
-        if (!workspaceLeaderSelfEnabled()) throw new RelayToolError("Workspace leader self-service is disabled on this deployment.");
+        if (!workspaceLeaderSelfEnabled()) throw new WorkspaceLeaderRefusalError("Workspace leader self-service is disabled on this deployment.", "disabled");
         // Both Desktop and hosted identities carry relaygate-only tokens on these installs.
-        if (gate) throw new RelayToolError("Workspace leader self membership requires a direct Relaycast agent identity on this install.");
+        if (gate) throw new WorkspaceLeaderRefusalError("Workspace leader self membership requires a direct Relaycast agent identity on this install.", "unsupported_install");
         if (oauth && await hostedClient() === "cursor-cloud") {
-          throw new RelayToolError("Workspace leadership requires one authenticated agent identity. This shared Cursor cloud connection cannot identify a run on an empty-input call; no leader membership was changed.");
+          throw new WorkspaceLeaderRefusalError("Workspace leadership requires one authenticated agent identity. This shared Cursor cloud connection cannot identify a run on an empty-input call; no leader membership was changed.", "shared_identity");
         }
         return await hostedActor(undefined, async identity => {
           const expectedId = "agentId" in identity ? identity.agentId
@@ -2171,21 +2184,21 @@ function createRelayService(context: McpContext) {
           audit.agent_id = expectedId as string | null;
           audit.agent_name = identity.name;
           const current = await client.authenticatedAgent(identity.token);
-          if (!expectedId || current.status === "released") throw new RelayToolError(CARD_IDENTITY_CHANGED);
-          if (current.id !== expectedId) throw new RelayToolError(CARD_IDENTITY_CHANGED);
+          if (!expectedId || current.id !== expectedId) throw new WorkspaceLeaderRefusalError(CARD_IDENTITY_CHANGED, "identity_changed");
+          if (current.status === "released") throw new WorkspaceLeaderRefusalError(CARD_IDENTITY_CHANGED, "released");
           audit.agent_name = current.name;
           audit.mutation_attempted = true;
           const receipt = await client.changeOwnWorkspaceLeader(identity.token, action, expectedId as string);
           console.info("[selfhost-mcp] workspace leader membership", {
-            ...audit, outcome: "confirmed", timestamp: receipt.timestamp, no_op: receipt.no_op,
+            ...audit, outcome: "confirmed", refusal_reason: null, timestamp: receipt.timestamp, no_op: receipt.no_op,
           });
           return receipt;
         }, { direct: true, create: false });
       } catch (error) {
-        const outcome = leaderFailureOutcome(error);
-        const event = { ...audit, outcome, no_op: null, timestamp: new Date().toISOString(),
+        const failure = leaderFailureDetails(error);
+        const event = { ...audit, ...failure, no_op: null, timestamp: new Date().toISOString(),
           upstream_status: error instanceof RelaycastCallError ? error.status : null };
-        if (outcome === "mismatch") console.error("[selfhost-mcp] workspace leader membership", event);
+        if (failure.outcome === "mismatch") console.error("[selfhost-mcp] workspace leader membership", event);
         else console.warn("[selfhost-mcp] workspace leader membership", event);
         throw error;
       }

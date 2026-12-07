@@ -2280,6 +2280,44 @@ test("workspace leader tools and capability plans default off, and cached calls 
   assert.equal(env.relay.world.leaderAudit.length, 0);
 });
 
+test("workspace leader audit separates typed identity refusals from lookup rate limits", async t => {
+  enableWorkspaceLeaderSelf(t);
+  const env = await setup(t);
+  const client = await relayClient(t, env);
+  structured(await client.callTool({ name: "join_relay", arguments: { name: "leader-reason" } }));
+  const self = env.relay.world.agents.get("leader-reason")!;
+  const original = env.relay.world.handle;
+  let lookups = 0;
+  let reason: "identity_changed" | "released" | "rate_limited" = "identity_changed";
+  t.mock.method(env.relay.world, "handle", async (...args: Parameters<typeof original>) => {
+    const result = await original(...args);
+    if (args[0] !== "GET" || args[1] !== "/v1/agent" || args[3] !== self.token || ++lookups !== 2 || !result) return result;
+    if (reason === "rate_limited") return { status: 429, body: { ok: false, error: { code: "rate_limited" } } };
+    const body = result.body as { ok: boolean; data: Record<string, unknown> };
+    return { ...result, body: { ...body, data: { ...body.data,
+      ...(reason === "released" ? { status: "released" } : { id: "replacement", name: "UNTRUSTED_OBSERVED_NAME" }),
+    } } };
+  });
+  const warning = t.mock.method(console, "warn", () => {});
+  for (const next of ["identity_changed", "released", "rate_limited"] as const) {
+    reason = next;
+    for (const name of ["become_workspace_leader", "leave_workspace_leader"]) {
+      lookups = 0;
+      const text = toolError(await client.callTool({ name, arguments: {} }));
+      assert.ok(lookups >= 2);
+      assert.match(text, reason === "rate_limited" ? /rate limited.*Nothing changed.*Wait/ : /identity is no longer available or changed/);
+      const event = warning.mock.calls.filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership").at(-1)!.arguments[1] as Record<string, unknown>;
+      assert.equal(event.outcome, "refused");
+      assert.equal(event.refusal_reason, reason);
+      assert.equal(event.mutation_attempted, false);
+      assert.equal(event.agent_id, self.id);
+      assert.equal(event.agent_name, self.name);
+    }
+  }
+  assert.equal(env.relay.world.leaderAudit.length, 0);
+  assert.doesNotMatch(JSON.stringify(warning.mock.calls), /UNTRUSTED_OBSERVED_NAME/);
+});
+
 
 test("workspace leader failures give safe membership retry guidance for both tools", async t => {
   enableWorkspaceLeaderSelf(t);
@@ -2310,6 +2348,7 @@ test("workspace leader 403 and 404 refusals do not invite retries and are contex
       assert.doesNotMatch(text, /Refresh list_relay_agents|outcome may be unknown|safe to repeat|idempotency_key/);
       const event = warning.mock.calls.at(-1)!.arguments[1] as Record<string, unknown>;
       assert.equal(event.outcome, "refused");
+      assert.equal(event.refusal_reason, "upstream_refusal");
       assert.equal(event.action, action);
       assert.equal(event.no_op, null);
       assert.equal(event.upstream_status, status);
@@ -2350,6 +2389,7 @@ test("workspace leader unknown outcomes and mutating mismatches are audited with
         .filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership");
       const event = records.at(-1)!.arguments[1] as Record<string, unknown>;
       assert.equal(event.outcome, outcome === "mismatch" ? "mismatch" : "failed");
+      assert.equal(event.refusal_reason, null);
       assert.equal(event.action, action);
       assert.equal(event.no_op, null);
       assert.equal(event.mutation_attempted, true);
@@ -2366,8 +2406,11 @@ test("leaving workspace leadership before joining neither registers nor binds an
   const env = await setup(t);
   const client = await relayClient(t, env);
   const before = env.relay.world.agents.size;
+  const warning = t.mock.method(console, "warn", () => {});
   const result = await client.callTool({ name: "leave_workspace_leader", arguments: {} });
   assert.match(toolError(result), /existing Relay identity/);
+  const event = warning.mock.calls.at(-1)!.arguments[1] as Record<string, unknown>;
+  assert.equal(event.refusal_reason, "no_identity");
   assert.equal(env.relay.world.agents.size, before);
   assert.equal((await env.database.query("SELECT 1 FROM hosted_relay_participants")).rows.length, 0);
   assert.equal(env.relay.world.leaderAudit.length, 0);

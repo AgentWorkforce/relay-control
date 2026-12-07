@@ -141,8 +141,17 @@ those fields, filter by `event` and `workspace_id` there. Retention follows that
 sink, not a new durable Control audit table; verify the retained window before
 reconciliation.
 
-In the event fields, `upstream_status: 429` distinguishes rate limits from
-other refusals. `mutation_attempted: false` with a resolved `agent_id` means
-processing stopped before a membership write was sent. Use `outcome` and
-`upstream_status` to distinguish an identity mismatch from a lookup refusal or
-lookup failure.
+Every event includes `refusal_reason`, null for confirmed, failed or
+post-mutation mismatch outcomes. Refused calls use `disabled`, `no_identity`,
+`sender_unavailable`, `identity_changed`, `released`, `unsupported_install`,
+`shared_identity`, `rate_limited`, `upstream_refusal` or `local_refusal`.
+The last value covers other local guards without inferring an identity change
+from the audit phase. Alert on `identity_changed`: it remains a definitive
+refusal with `mutation_attempted: false`, distinct from an unknown
+post-mutation `outcome: mismatch`.
+
+The audit and retry guidance share this classification. A definitive 429 has
+reason `rate_limited`; an uncertain 429 remains `failed` with a null reason.
+No membership write was sent when `mutation_attempted` is false. When true,
+`outcome: failed` or `outcome: mismatch` requires reconciliation with the engine
+audit.
