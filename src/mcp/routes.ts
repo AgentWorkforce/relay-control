@@ -528,6 +528,7 @@ export function createMcpHandler(input: {
       origin: citationOrigin,
       approvalsPageEnabled: config.approvalsPageEnabled === true,
       endpointUrl: `${site}${rawPath}`,
+      now: input.now,
       desktopCall,
       ...(oauth ? { oauth } : {}),
       ...(agentIdentity ? { agentIdentity } : {}),

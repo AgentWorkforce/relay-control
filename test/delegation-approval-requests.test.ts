@@ -74,6 +74,27 @@ test("a disabled owner inbox refuses blocking questions without storing them", a
   assert.equal(stored.rows[0]!.n, "0");
 });
 
+test("a timed owner question expires without being recreated or accepting a late answer", async (t) => {
+  const f = await setup(t);
+  await f.call("join_relay", { name: "owner-bot" });
+  const args = { question: "Which branch?", severity: "blocking", idempotency_key: "timed-wait", expires_in_minutes: 1 };
+  const asked = structured(await f.call("ask_owner_question", args));
+  assert.equal(Date.parse(asked.expires_at) - Date.parse(asked.created_at), 60_000);
+  assert.match(toolError(await f.call("ask_owner_question", { ...args, expires_in_minutes: 2 })), /idempotency_conflict/);
+  f.clock.offsetMs = 61_000;
+
+  const replay = structured(await f.call("ask_owner_question", args));
+  assert.equal(replay.request_id, asked.request_id);
+  assert.equal(replay.expires_at, asked.expires_at);
+  assert.equal(replay.status, "expired");
+  const polled = structured(await f.call("get_owner_question", { request_id: asked.request_id }));
+  assert.equal(polled.status, "expired");
+  assert.deepEqual((await f.browser("/delegates/inbox", "GET")).body.items, []);
+  const late = await f.browser(`/delegates/inbox/questions/${asked.request_id}`, "POST", { answer: "main" });
+  assert.equal(late.status, 409);
+  assert.equal(late.body.code, "expired");
+});
+
 test("a delegate's request mints nothing; the owner's approve mints exactly its actions as Tier O, once", async (t) => {
   const f = await setup(t);
   // No identity yet: the request names the way to get one.

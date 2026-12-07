@@ -1,5 +1,5 @@
 import { listPendingOwnerRequests } from "../human-inbox/inbox.js";
-import { answerInputSchema, answerQuestion, InboxKeyConflict, InboxMembershipGone, questionIdSchema } from "../human-inbox/questions.js";
+import { answerInputSchema, answerQuestion, InboxKeyConflict, InboxMembershipGone, InboxQuestionExpired, questionIdSchema } from "../human-inbox/questions.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
 import { cookieRequestAllowed } from "../auth/device-approval.js";
@@ -988,6 +988,7 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       const { answer } = parse(answerInputSchema, await readJson(request), "Invalid answer");
       const result = await answerQuestion(input.database, owner, questionId, answer, authMethod, at).catch((error: unknown) => {
         if (error instanceof InboxKeyConflict) return fail("already_answered", "This question was already answered", 409);
+        if (error instanceof InboxQuestionExpired) return fail("expired", "This question has expired", 409);
         if (error instanceof InboxMembershipGone) return fail("forbidden", "Forbidden", 403);
         throw error;
       });
