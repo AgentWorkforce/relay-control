@@ -335,9 +335,10 @@ export function describeCapabilities(input: {
         reason: LAUNCH_ROLE_REFUSAL,
         how_to_enable: "Ask a workspace owner to make you an owner or admin." };
     }
-    if (item && id === "replicas" && !launchRole) {
+    if (item && (id === "amp" || id === "factory" || id === "replicas") && !launchRole) {
+      const provider = id === "amp" ? "Amp" : id === "factory" ? "Factory" : "Replicas";
       return { ...base, status: "restricted", tools: [...item.tools],
-        reason: "Only current workspace owners and admins with a person connection can manage Replicas.",
+        reason: `Only current workspace owners and admins with a person connection can manage ${provider}.`,
         how_to_enable: "Ask a workspace owner to make you an owner or admin." };
     }
     if (item && id === "webhook_inbox" && !launchRole) {

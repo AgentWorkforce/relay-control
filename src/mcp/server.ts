@@ -68,7 +68,7 @@ export function buildMcpServer(context: McpContext): McpServer {
     { name: "agent-relay-selfhost", title: MCP_FACADE.name, version: SELFHOST_API_VERSION },
     { instructions: context.authMode === "staff_read_grant" ? STAFF_READ_GRANT_INSTRUCTIONS
       : context.authMode === "agent_identity" ? AGENT_IDENTITY_INSTRUCTIONS : context.oauth ? oauthMcpInstructions(context.principal.scopes) + (context.grokRoutines
-      ? " This self-hosted server supports Grok Bot webhook wake-ups: after the person chooses them, call connect_grok_bot_routine for a secure setup link and routine prompt. Check grok_bot_routine_status; confirm a real message appeared in Grok before reporting success." : "") + (context.capyPermits
+      ? " This self-hosted server supports Grok Bot webhook wake-ups: after the person chooses them, call connect_grok_bot_routine for a secure setup link and routine prompt. Check grok_bot_routine_status; confirm a real message appeared in Grok before reporting success." : "") + (context.providerManagement && context.capyPermits
       ? " Explicit bind_capy_thread may additionally permit send_relay_message as that existing Capy binding. This never grants inbox, channel, history or launch access as Capy." : "")
       + (context.slashy ? ` ${SLASHY_SERVER_INSTRUCTIONS}` : "") : SELFHOST_MCP_INSTRUCTIONS,
       capabilities: context.oauth || context.authMode === "staff_read_grant" || context.authMode === "agent_identity" ? {} : { experimental: {

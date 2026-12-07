@@ -71,6 +71,7 @@ test("the MCP connection opt-in adds Factory tools to the standard list", async 
   const management = await connect(t, env, "?tool_profile=provider-management");
   const on = (await management.listTools()).tools.map(tool => tool.name);
   assert.deepEqual(on.filter(name => !off.includes(name)), FACTORY_TOOL_NAMES);
+  assert.deepEqual(on.filter(name => !FACTORY_TOOL_NAMES.some(tool => tool === name)), off);
 });
 
 test("factory MCP tools refuse members and let the connecting owner list, bind and unbind", async (t) => {

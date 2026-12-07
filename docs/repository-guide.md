@@ -1261,9 +1261,9 @@ Authorization checks cache completed proofs for 30 seconds, keyed by workspace a
 
 ## MCP provider management
 
-The standard shared-sessions connection includes messaging and owner inbox
-requests. To manage Amp, Factory, Replicas, or Capy, append
+The standard connection includes shared-session reads, Relay messaging and
+owner inbox requests. To manage Amp, Factory, Replicas, or Capy, append
 `?tool_profile=provider-management` to the MCP URL in the client and reconnect
 with the same sign-in. Availability follows the installation's enabled
-providers and the caller's existing permissions. Use `describe_capabilities`
-to see what the connection can use.
+providers and the caller's existing permissions. Capy binding requires an
+OAuth connection. Use `describe_capabilities` to see what the connection can use.

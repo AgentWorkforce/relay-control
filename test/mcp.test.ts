@@ -562,6 +562,27 @@ test("describe_capabilities reports the served groups and the bound workspace", 
   assert(!connectRooms.reason.includes("edition"));
 });
 
+test("describe_capabilities reports provider opt-in and owner or admin restrictions", () => {
+  const configuration = {
+    endpointUrl: "https://relay.example.test/mcp", authMode: "cli_login" as const, scopes: ["cli:auth"],
+    workspaceId: "workspace", role: "member" as const, providers: [], amp: true, factory: true, replicas: true,
+  };
+  const standard = describeCapabilities(configuration);
+  const optedIn = describeCapabilities({ ...configuration, providerManagement: true });
+  for (const id of ["amp", "factory", "replicas"]) {
+    const standardGroup = standard.groups.find(group => group.id === id);
+    assert.equal(standardGroup?.status, "unavailable", id);
+    assert.match(standardGroup.how_to_enable ?? "", /\?tool_profile=provider-management/, id);
+    const optedInGroup = optedIn.groups.find(group => group.id === id);
+    assert.equal(optedInGroup?.status, "restricted", id);
+    assert.match(optedInGroup.reason ?? "", /workspace owners and admins/, id);
+  }
+  const oauth = describeCapabilities({ ...configuration, authMode: "oauth", scopes: ["relay:mcp"], capyPermits: true });
+  const capy = oauth.groups.find(group => group.id === "capy_binding");
+  assert.equal(capy?.status, "unavailable");
+  assert.match(capy.how_to_enable ?? "", /\?tool_profile=provider-management/);
+});
+
 test("describe_capabilities does not advertise managed relay tools without a synced native identity", () => {
   const report = describeCapabilities({ endpointUrl: "https://relay.example.test/mcp", authMode: "cli_login", scopes: ["cli:auth"],
     workspaceId: "workspace", role: "owner", providers: [], nativeAuthorityAvailable: false,
