@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { enableWorkspaceLeaderSelf } from "./support/workspace-leader-rollout.js";
 import { createHash } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import test, { type TestContext } from "node:test";
@@ -342,7 +343,6 @@ test("initialize advertises the self-host server and its tools on both paths", a
     assert.deepEqual(tools.map((tool) => tool.name).sort(), [
       "ask_customer_support",
       "ask_owner_question",
-      "become_workspace_leader",
       "check_relay_inbox",
       "describe_capabilities",
       "get_agent_rules",
@@ -355,7 +355,6 @@ test("initialize advertises the self-host server and its tools on both paths", a
       "get_shared_session_context",
       "join_relay",
       "leave_relay",
-      "leave_workspace_leader",
       "list_relay_agents",
       "list_relay_channels",
       "list_session_summaries",
@@ -550,7 +549,9 @@ test("describe_capabilities reports the served groups and the bound workspace", 
   assert.deepEqual(available.sort(), ["agent_rules", "capability_discovery", "relay_messaging", "relayfacts", "shared_session_reads", "team_activity"]);
   const messaging = data.groups.find((group: any) => group.id === "relay_messaging");
   assert.equal(messaging.status, "available");
-  assert.equal(messaging.tools.length, 21);
+  assert.equal(messaging.tools.length, 19);
+  assert.ok(!messaging.tools.includes("become_workspace_leader"));
+  assert.ok(!messaging.tools.includes("leave_workspace_leader"));
   assert.ok(messaging.tools.includes("ask_owner_question"));
   assert.ok(messaging.tools.includes("get_owner_question"));
   assert.deepEqual(messaging.tools.slice(0, 3), ["list_relay_agents", "get_relay_agent_card", "set_relay_agent_card"]);
@@ -2171,6 +2172,7 @@ test("read audit: a call refused by input validation is recorded once", async (t
 
 
 test("workspace leader MCP tools mutate only caller membership and preserve audit no-op receipts", async (t) => {
+  enableWorkspaceLeaderSelf(t);
   const env = await setup(t);
   const member = await memberToken(env, "member");
   const client = await connect(t, `${env.origin}${MCP_PATH}`, { authorization: `Bearer ${member.token}` });
@@ -2180,6 +2182,7 @@ test("workspace leader MCP tools mutate only caller membership and preserve audi
   const self = env.relay.world.agents.get("leader-self")!;
   const other = env.relay.world.agents.get("leader-other")!;
   env.relay.world.leaderPatterns.set("rk_live_first", ["admin-*"]);
+  const audit = t.mock.method(console, "info", () => {});
   await Promise.all([client, otherClient].map(c => c.callTool({ name: "become_workspace_leader", arguments: {} })));
   assert.deepEqual([...env.relay.world.leaderIds.get("rk_live_first")!].sort(), [self.id, other.id].sort());
   for (const [name, noOp] of [["become_workspace_leader", true], ["leave_workspace_leader", false], ["leave_workspace_leader", true]] as const) {
@@ -2202,10 +2205,35 @@ test("workspace leader MCP tools mutate only caller membership and preserve audi
   const writes = env.relay.world.bodies.filter(c => c.path.endsWith("/leaders/self"));
   assert.equal(writes.length, 5);
   assert.ok(writes.every(c => c.body === null));
+  const events = audit.mock.calls.filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership")
+    .map(call => call.arguments[1] as unknown as Record<string, unknown>);
+  assert.equal(events.length, 5);
+  assert.ok(events.some(event => event.agent_id === self.id && event.human_user_id === member.userId && event.no_op === true));
+  assert.ok(events.every(event => event.event === "workspace_leader.self" && event.workspace_id && event.credential_kind
+    && event.identity_selection && event.timestamp && event.oauth_grant_id === null && event.oauth_client_id === null));
+  assert.ok(!JSON.stringify(events).includes(member.token));
+});
+
+test("workspace leader tools and capability plans default off, and cached calls cannot mutate after disable", async t => {
+  const env = await setup(t);
+  const client = await relayClient(t, env);
+  const names = (await client.listTools()).tools.map(tool => tool.name);
+  assert.ok(!names.includes("become_workspace_leader") && !names.includes("leave_workspace_leader"));
+  const report = structured(await client.callTool({ name: "describe_capabilities", arguments: {} }));
+  assert.ok(!JSON.stringify(report).includes('"become_workspace_leader"'));
+  enableWorkspaceLeaderSelf(t);
+  structured(await client.callTool({ name: "join_relay", arguments: { name: "leader-disabled" } }));
+  assert.ok((await client.listTools()).tools.some(tool => tool.name === "become_workspace_leader"));
+  delete process.env.MCP_WORKSPACE_LEADER_SELF_ENABLED;
+  for (const name of ["become_workspace_leader", "leave_workspace_leader"]) {
+    assert.equal((await client.callTool({ name, arguments: {} })).isError, true);
+  }
+  assert.equal(env.relay.world.leaderAudit.length, 0);
 });
 
 
 test("workspace leader failures give safe membership retry guidance for both tools", async t => {
+  enableWorkspaceLeaderSelf(t);
   const env = await setup(t);
   const client = await relayClient(t, env);
   structured(await client.callTool({ name: "join_relay", arguments: { name: "leader-retry" } }));
@@ -2220,6 +2248,7 @@ test("workspace leader failures give safe membership retry guidance for both too
 });
 
 test("leaving workspace leadership before joining neither registers nor binds an agent", async t => {
+  enableWorkspaceLeaderSelf(t);
   const env = await setup(t);
   const client = await relayClient(t, env);
   const before = env.relay.world.agents.size;

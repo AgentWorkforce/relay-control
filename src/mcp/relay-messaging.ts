@@ -5,6 +5,7 @@ import { z } from "zod";
 import type { McpContext } from "./context.js";
 import { setCardInputSchema } from "./relay-agent-cards.js";
 import { CHANNEL_REPLIES_PER_POST, ownerHash, relayFailure, relayService, type RelayToolOperation } from "./relay-participants.js";
+import { workspaceLeaderSelfEnabled } from "./workspace-leader-rollout.js";
 
 /**
  * The relay_messaging tool group, ported from Cloud's `lib/mcp/relay-tools.ts`
@@ -201,7 +202,7 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
     annotations,
   }, input => run(service => service.readChannel(input)));
 
-  for (const [tool, action] of [["become_workspace_leader", "add"], ["leave_workspace_leader", "remove"]] as const) {
+  for (const [tool, action] of workspaceLeaderSelfEnabled() ? [["become_workspace_leader", "add"], ["leave_workspace_leader", "remove"]] as const : []) {
     server.registerTool(tool, {
       description: action === "add"
         ? "Immediately add your own immutable Agent Relay identity to this workspace's leaders without approval. Changes only your own explicit membership. Repeat-safe; no_op reports an existing membership. Each call is audited. Agent hosts refresh their cached leader list separately."

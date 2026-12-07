@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { enableWorkspaceLeaderSelf } from "./support/workspace-leader-rollout.js";
 import test from "node:test";
 import { generateKeyPairSync, randomUUID, sign } from "node:crypto";
 import { createServer } from "node:http";
@@ -407,6 +408,7 @@ test("required run identity: an existing Grok routine can still be read and disc
 
 
 test("workspace leadership refuses shared Cursor connections with Cursor support disabled", async t => {
+  enableWorkspaceLeaderSelf(t);
   const f = await fixture(t, { cursorCloud: { enabled: false } });
   f.ok(await f.call("join_relay"));
   const before = f.world.agents.size;
@@ -419,6 +421,7 @@ test("workspace leadership refuses shared Cursor connections with Cursor support
 
 for (const runIdentity of ["optional", "required"] as const) {
   test(`workspace leadership refuses ambiguous Cursor run identity (${runIdentity})`, async t => {
+    enableWorkspaceLeaderSelf(t);
     const f = await fixture(t, { cursorCloud: { runIdentity, trustedTeams: ["77"] } });
     f.ok(await f.call("join_relay", { cursor_identity_token: f.issuer.mint(await f.nonce()) }));
     const before = f.world.agents.size;

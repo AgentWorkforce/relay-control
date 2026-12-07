@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { enableWorkspaceLeaderSelf } from "./support/workspace-leader-rollout.js";
 import { createHash, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import test, { type TestContext } from "node:test";
@@ -602,7 +603,7 @@ test("the fence: tools/list is the allowlist and an unlisted call is refused bef
 
   const client = await env.connect(token);
   const tools = (await client.listTools()).tools.map(tool => tool.name).sort();
-  assert.deepEqual(tools, [...AGENT_IDENTITY_TOOLS].sort());
+  assert.deepEqual(tools, AGENT_IDENTITY_TOOLS.filter(tool => !["become_workspace_leader", "leave_workspace_leader"].includes(tool)).sort());
 
   const report = (await client.callTool({ name: "describe_capabilities", arguments: {} })).structuredContent as Record<string, any>;
   assert.equal(report.connection.auth_mode, "agent_identity");
@@ -855,10 +856,12 @@ test("schema: an agent token always expires, binds one identity, and a participa
 });
 
 
-test("an agent identity immediately changes only its own workspace leader membership without a person", async (t) => {
+test("a joined agent identity immediately changes only its own workspace leader membership without a person", async (t) => {
+  enableWorkspaceLeaderSelf(t);
   const env = await setup(t);
   const { accessToken } = await env.mintAgent("leader-token-bot");
   const client = await env.connect(accessToken);
+  assert.notEqual((await client.callTool({ name: "join_relay", arguments: {} })).isError, true);
   for (const [name, noOp] of [["become_workspace_leader", false], ["become_workspace_leader", true],
     ["leave_workspace_leader", false], ["leave_workspace_leader", true]] as const) {
     const result = await client.callTool({ name, arguments: {} });

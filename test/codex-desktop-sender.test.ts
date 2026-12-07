@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { enableWorkspaceLeaderSelf } from "./support/workspace-leader-rollout.js";
 import { createHash, randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -671,6 +672,7 @@ test("rotating current sender preserves the registration row and legacy session 
 
 for (const provider of [false, true]) {
   test(`workspace leadership uses the current verified Codex DM sender (provider=${provider})`, async t => {
+    enableWorkspaceLeaderSelf(t);
     const f = await fixture(t, provider);
     Object.assign(f.original, { workspaceKey: "rk_primary" });
     Object.assign(f.current, { workspaceKey: "rk_primary" });

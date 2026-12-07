@@ -49,6 +49,13 @@ Checked by relay-control before the engine is called, and again by the engine (`
 
 ## Self membership through MCP
 
+The tools are dormant unless `MCP_WORKSPACE_LEADER_SELF_ENABLED=true` (exactly).
+Catalogs, tool registration and the call path all use the same default-off
+flag. Set it only in a separately authorized rollout after the engine self
+endpoints are live. Removing it or setting `false` stops new and cached calls;
+it does not revoke leadership already recorded in the engine. This PR ships
+no enabled deployment setting.
+
 `become_workspace_leader` and `leave_workspace_leader` accept `{}` and change
 only the calling MCP identity's explicit immutable agent id. They need no
 approval or owner/admin role. The engine's atomic agent-token
@@ -70,3 +77,16 @@ arguments. A trusted per-call run binding is required to support them. An
 unjoined session is told to join first; leaving never creates a new agent.
 Native Codex chats act as their current verified DM sender, including after
 a rename. These code PRs authorize no deployment or live membership changes.
+
+Leadership permits relay-node native stdio input and, only on machines with
+`spawn_leader_approvals` enabled by their owner, answering spawn approval
+prompts. This change does not enable that machine setting. Self-service
+intentionally loosens an auth or security check, with scope recorded in
+`#owner-decisions` 255518314205384704 and the subsequent merge lane in
+255524808954089472.
+
+Control also emits a structured `workspace_leader.self` event for each successful
+call, including no-ops. It records the authenticated human when present,
+credential kind, OAuth grant/client identifiers, identity-selection path,
+workspace, agent id/name, action and receipt timestamp. It logs no tokens; the
+engine retains the transactional, durable mutation audit.

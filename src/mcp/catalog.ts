@@ -1,4 +1,5 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { workspaceLeaderSelfEnabled } from "./workspace-leader-rollout.js";
 import type { ProviderStatus } from "../providers/registry.js";
 import { GROK_EVENT_TOOLS, GROK_ROUTINE_TOOLS } from "./grok-routine.js";
 import { SLASHY_INBOX_TOOLS } from "./slashy.js";
@@ -140,6 +141,10 @@ export const TOOL_GROUPS: Readonly<Record<ToolGroupId, GroupDefinition>> = {
 
 export type ToolPlanEntry = { group: ToolGroupId; tools: readonly string[] };
 
+function enabledRelayTools(tools: readonly string[]): readonly string[] {
+  return workspaceLeaderSelfEnabled() ? tools : tools.filter(tool => tool !== "become_workspace_leader" && tool !== "leave_workspace_leader");
+}
+
 /** The self-host shared-sessions plan, in registration order. */
 export function planToolGroups(options: { amp?: boolean; factory?: boolean; replicas?: boolean; webhookInbox?: boolean; launch?: boolean; capyPermits?: boolean; grokRoutines?: boolean; grokEvents?: boolean; agentRules?: boolean; sessionAccess?: boolean; staffReadGrant?: boolean; agentIdentity?: boolean; slashy?: boolean;
   /** An OAuth connection whose request named a valid Claude Code on the web session (X-Agent-Relay-Web-Session). */
@@ -152,7 +157,7 @@ export function planToolGroups(options: { amp?: boolean; factory?: boolean; repl
   // A workspace agent identity token (docs/identity.md) reaches Relay
   // messaging and capability discovery only, whatever else the server enables.
   if (options.agentIdentity) {
-    return [{ group: "relay_messaging", tools: AGENT_IDENTITY_RELAY_TOOLS }, { group: "capability_discovery", tools: TOOL_GROUPS.capability_discovery.tools }];
+    return [{ group: "relay_messaging", tools: enabledRelayTools(AGENT_IDENTITY_RELAY_TOOLS) }, { group: "capability_discovery", tools: TOOL_GROUPS.capability_discovery.tools }];
   }
   const groups: ToolGroupId[] = ["shared_session_reads", "team_activity", "relayfacts", "relay_messaging", "customer_support"];
   // Launch tools exist only when SELFHOST_FEATURES selects launch; role and
@@ -182,7 +187,7 @@ export function planToolGroups(options: { amp?: boolean; factory?: boolean; repl
   if (options.deviceApproval) groups.push("device_approval");
   if (options.ownerInboxReview) groups.push("owner_inbox_review");
   groups.push("capability_discovery");
-  return groups.map(group => ({ group, tools: TOOL_GROUPS[group].tools }));
+  return groups.map(group => ({ group, tools: group === "relay_messaging" ? enabledRelayTools(TOOL_GROUPS[group].tools) : TOOL_GROUPS[group].tools }));
 }
 
 export type ToolPlanRegistrars = { [G in ToolGroupId]?: (entry: ToolPlanEntry) => void };

@@ -5,6 +5,7 @@ import { isBindingOwnedIdentity } from "../messaging/binding-identities.js";
 import { createHash, randomUUID } from "node:crypto";
 import { agentIdentityOwnerRef } from "../admin/api-tokens.js";
 import { recordAudit } from "../admin/audit.js";
+import { workspaceLeaderSelfEnabled } from "./workspace-leader-rollout.js";
 import { decryptSecret, encryptSecret } from "../crypto.js";
 import type { SqlExecutor } from "../database.js";
 import { RelaycastCallError, type RosterAgent } from "../messaging/relaycast.js";
@@ -2130,6 +2131,7 @@ function createRelayService(context: McpContext) {
     },
 
     async workspaceLeader(action: "add" | "remove") {
+      if (!workspaceLeaderSelfEnabled()) throw new RelayToolError("Workspace leader self-service is disabled on this deployment.");
       // Both Desktop and hosted identities carry relaygate-only tokens on these installs.
       if (gate) throw new RelayToolError("Workspace leader self membership requires a direct Relaycast agent identity on this install.");
       if (oauth && await hostedClient() === "cursor-cloud") {
@@ -2140,7 +2142,17 @@ function createRelayService(context: McpContext) {
         const expectedId = "agentId" in identity ? identity.agentId
           : "row" in identity ? (identity as Hosted).row.agentRemoteId : null;
         if (!expectedId || current.id !== expectedId || current.status === "released") throw new RelayToolError(CARD_IDENTITY_CHANGED);
-        return client.changeOwnWorkspaceLeader(identity.token, action, expectedId as string);
+        const receipt = await client.changeOwnWorkspaceLeader(identity.token, action, expectedId as string);
+        console.info("[selfhost-mcp] workspace leader membership", {
+          event: "workspace_leader.self", timestamp: receipt.timestamp, action, no_op: receipt.no_op,
+          agent_id: current.id, agent_name: current.name, workspace_id: workspaceId,
+          human_user_id: agent ? null : context.principal.userId,
+          credential_kind: context.authMode,
+          oauth_grant_id: oauth?.access.grantId ?? null, oauth_client_id: oauth?.access.clientId ?? null,
+          identity_selection: managed ? "verified_native_dm_sender" : oauth ? "oauth_pinned_agent"
+            : agent ? "workspace_agent" : "hosted_participant",
+        });
+        return receipt;
       }, { direct: true, create: false });
     },
     async setCard(input: SetCardInput & { as?: string }) {
