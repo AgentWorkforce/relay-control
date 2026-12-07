@@ -535,7 +535,7 @@ test("durable remote teardown retries failure, serializes workers and follows on
   assert.ok(completed.completed_at);
 });
 
-test("first pin covers an unused same-name grant, whose final disconnect releases the agent before workspace deletion",async t=>{
+test("first pin leaves an unused same-name grant unproven until verified teardown transfer, then its final disconnect releases the agent",async t=>{
   const f=await relayFixture(t);
   const other=randomUUID();
   await f.database.query(`INSERT INTO mcp_oauth_grants
@@ -544,9 +544,12 @@ test("first pin covers an unused same-name grant, whose final disconnect release
     FROM mcp_oauth_grants WHERE id=$1`,[f.owner.grantId,other,randomUUID()]);
   await f.service.join({});
   const original=f.world.agents.get("approved-agent")!;
-  assert.equal((await f.database.query("SELECT agent_remote_id FROM mcp_oauth_grants WHERE id=$1",[other])).rows[0]!.agent_remote_id,original.id);
+  const unused=(await f.database.query("SELECT agent_remote_id,agent_remote_id_pinned_at FROM mcp_oauth_grants WHERE id=$1",[other])).rows[0]!;
+  assert.equal(unused.agent_remote_id,null);
+  assert.equal(unused.agent_remote_id_pinned_at,null,"a different grant's authenticated pin does not prove this unused connection");
   await f.oauth.revokeMcpOAuthGrant(f.owner.grantId,"fake-disconnect");
   assert.deepEqual(await f.teardown.drain(),{completed:0,kept:1,pending:0});
+  assert.equal((await f.database.query("SELECT agent_remote_id FROM mcp_oauth_grants WHERE id=$1",[other])).rows[0]!.agent_remote_id,original.id);
   assert.ok(f.world.agents.has("approved-agent"));
   const store=new ControlPlaneStore(f.database,KEYRING,0,{tenancy:"multi"});
   const remove=()=>store.deleteWorkspace({...f.owner,allowLast:true,actor:{kind:"bootstrap"}});

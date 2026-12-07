@@ -90,6 +90,7 @@ export const CONTROL_TABLES: readonly string[] = [
   "mcp_chat_identities",
   "mcp_oauth_authorization_codes",
   "mcp_oauth_clients",
+  "mcp_oauth_owner_input_senders",
   "mcp_oauth_grants",
   "mcp_oauth_retired_refresh_tokens",
   "mcp_oauth_revocations",
