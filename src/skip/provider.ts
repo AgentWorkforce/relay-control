@@ -80,7 +80,7 @@ export function skipProvider(env = process.env): SkipProvider {
         headers: { authorization: `Bearer ${voiceKey}`, "content-type": "application/json" },
         body: JSON.stringify({
           session: {
-            model: "gpt-live-1", store: false, delegation: { type: "client" },
+            model: "gpt-live-1.1", store: false, delegation: { type: "client" },
             instructions: "You are Skip. Delegate work and factual questions to the client. Voice alone never approves an action.",
             input: history.map(({ role, text }) => ({ type: "message", role, content: [{ type: role === "user" ? "input_text" : "output_text", text }] })),
           },
