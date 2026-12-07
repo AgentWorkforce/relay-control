@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { enableWorkspaceLeaderSelf } from "./support/workspace-leader-rollout.js";
 import { createHash, randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -286,4 +287,35 @@ test("set_relay_agent_card on a linked session writes the Desktop identity's car
   // After leaving the link, the session has no identity to write.
   structured(await f.client.callTool({ name: "leave_relay", arguments: {} }));
   assert.match(toolError(await f.client.callTool({ name: "set_relay_agent_card", arguments: card })), /no relay identity/);
+});
+
+
+test("workspace leader audit classifies the first linked Desktop identity proof", async t => {
+  enableWorkspaceLeaderSelf(t);
+  const f = await linkedDesktop(t);
+  structured(await f.client.callTool({ name: "join_relay", arguments: { desktop_address: f.address } }));
+  const original = f.env.world.handle;
+  let reason: "identity_changed" | "released" = "identity_changed";
+  t.mock.method(f.env.world, "handle", async (...args: Parameters<typeof original>) => {
+    const result = await original(...args);
+    if (args[0] !== "GET" || args[1] !== "/v1/agent" || args[3] !== f.chat.token || !result) return result;
+    const body = result.body as { ok: boolean; data: Record<string, unknown> };
+    return { ...result, body: { ...body, data: { ...body.data,
+      ...(reason === "released" ? { status: "released" } : { id: "replacement", name: "UNTRUSTED_OBSERVED_NAME" }),
+    } } };
+  });
+  const warning = t.mock.method(console, "warn", () => {});
+  for (const value of ["identity_changed", "released"] as const) {
+    reason = value;
+    for (const name of ["become_workspace_leader", "leave_workspace_leader"]) {
+      assert.match(toolError(await f.client.callTool({ name, arguments: {} })), /Nothing was sent/);
+      const event = warning.mock.calls.filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership").at(-1)!.arguments[1] as Record<string, unknown>;
+      assert.equal(event.refusal_reason, reason);
+      assert.equal(event.agent_id, f.chat.id);
+      assert.equal(event.agent_name, f.chat.name);
+      assert.equal(event.mutation_attempted, false);
+    }
+  }
+  assert.equal(f.env.world.leaderAudit.length, 0);
+  assert.doesNotMatch(JSON.stringify(warning.mock.calls), /UNTRUSTED_OBSERVED_NAME/);
 });

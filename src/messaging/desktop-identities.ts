@@ -681,7 +681,8 @@ async function handOffClaudeAttestation(
 }
 
 export class DesktopIdentityUnavailable extends Error {
-  constructor(message: string, readonly failure: "invalid" | "unavailable" = "invalid") {
+  constructor(message: string, readonly failure: "invalid" | "unavailable" = "invalid",
+    readonly identityReason?: "identity_changed" | "released") {
     super(message);
     this.name = "DesktopIdentityUnavailable";
   }
@@ -696,7 +697,7 @@ export class CodexSenderLinkError extends DesktopIdentityUnavailable {
 /** Positive storage evidence contradicts the canonical proof held by this call. */
 export class CanonicalDesktopIdentityChanged extends DesktopIdentityUnavailable {
   constructor() {
-    super("This desktop identity changed. Retry after Agent Relay Desktop re-syncs it.");
+    super("This desktop identity changed. Retry after Agent Relay Desktop re-syncs it.", "invalid", "identity_changed");
   }
 }
 
@@ -969,9 +970,10 @@ export async function verifyDesktopIdentity(input: {
     if (refused(error)) throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone);
     throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.unverified, "unavailable");
   }
+  if (agent.status === "released") throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone, "invalid", "released");
   if (agent.id !== row.agentRemoteId || agent.name !== row.agentName || agent.address !== row.address ||
       agent.metadata.source !== DESKTOP_SOURCE || agent.metadata.owner_hash !== ownerHash(input.userId)) {
-    throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone);
+    throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone, "invalid", "identity_changed");
   }
   return verifiedLink(row, token, agent.metadata);
 }

@@ -610,7 +610,10 @@ function createRelayService(context: McpContext) {
           nativeSession: desktopCall.nativeSession, sourceId: desktopCall.nativeSourceId,
         }), desktop: true as const };
       } catch (error) {
-        if (error instanceof DesktopIdentityUnavailable) throw new RelayToolError(error.message);
+        if (error instanceof DesktopIdentityUnavailable) {
+          if (error.identityReason) throw new WorkspaceLeaderRefusalError(error.message, error.identityReason);
+          throw new RelayToolError(error.message);
+        }
         throw error;
       }
     })();
@@ -675,7 +678,11 @@ function createRelayService(context: McpContext) {
         userId, relaycastWorkspaceId: relayWorkspaceId, row }),
         desktop: true as const };
     } catch (error) {
-      if (error instanceof DesktopIdentityUnavailable) throw new RelayToolError(error.message);
+      if (error instanceof DesktopIdentityUnavailable) {
+        if (error.identityReason) throw new WorkspaceLeaderRefusalError(error.message, error.identityReason,
+          { id: row.agentRemoteId, name: row.agentName });
+        throw new RelayToolError(error.message);
+      }
       throw error;
     }
   }
