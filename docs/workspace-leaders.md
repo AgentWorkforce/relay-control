@@ -85,8 +85,45 @@ intentionally loosens an auth or security check, with scope recorded in
 `#owner-decisions` 255518314205384704 and the subsequent merge lane in
 255524808954089472.
 
-Control also emits a structured `workspace_leader.self` event for each successful
-call, including no-ops. It records the authenticated human when present,
+Control also emits a structured `workspace_leader.self` event on success and
+failure. It records the authenticated human when present,
 credential kind, OAuth grant/client identifiers, identity-selection path,
-workspace, agent id/name, action and receipt timestamp. It logs no tokens; the
-engine retains the transactional, durable mutation audit.
+workspace, resolved agent id/name, action, time and whether a mutation was
+attempted. Confirmed receipts include `no_op`; refused, uncertain and mismatch
+attempts use `no_op: null`. Outcomes are `confirmed`, `refused`, `failed`
+(uncertain), or `mismatch`. Mismatches are logged at error level without
+retaining the echoed id. No tokens or upstream bodies are logged. The engine
+retains its transactional, durable mutation audit.
+
+Definitive 4xx refusals stop retries until resolved. Network, 5xx and invalid
+receipts have uncertain outcomes and may be repeated safely. An identity
+mismatch requires operator investigation before another call. Identity lookup
+can validate/refresh an existing binding or presence; it does not provision a
+leadership identity. Disabled tools are omitted from both registration and
+capability discovery.
+
+## Operator rollback and membership reconciliation
+
+1. Disable the rollout flag through the authorized deployment pipeline. This
+   stops MCP calls, including cached registrations; it does not remove existing
+   memberships or disable the engine's direct self endpoint.
+2. Read `GET /v1/workspace/leaders` through the existing authorized administrative
+   connection. Compare immutable ids with workspace-scoped `workspace_leader.self`
+   events and the engine's durable `workspace_leader.add`/`workspace_leader.remove`
+   identity audit records using existing authorized audit access. This change adds
+   no engine audit-read endpoint; if no approved reader exists, obtain one from
+   the operator instead of querying production SQL by hand. Reconcile uncertain
+   and mismatch attempts too. GET returns a union with admin patterns, not just
+   explicit self membership.
+3. Have each affected agent call `DELETE /v1/workspace/leaders/self` directly with
+   its own token, empty body and no target. Do not collect or borrow agent tokens.
+   Check its removal receipt/audit, re-read leaders and allow the node cache to
+   refresh. Administrator patterns may still confer leadership.
+4. For an uncooperative agent or lost token, stop and obtain the code owner's
+   approved containment/eviction plan. This change provides no admin explicit-id
+   eviction endpoint. Pattern reset preserves explicit ids, and token revocation
+   does not remove them. No ad hoc SQL deletion, takeover or machine approval
+   changes are authorized by this runbook.
+
+Per-workspace opt-out and administrator eviction remain policy decisions outside
+this PR. Flipping the rollout flag is not complete revocation of existing authority.

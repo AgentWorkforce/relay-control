@@ -2247,6 +2247,71 @@ test("workspace leader failures give safe membership retry guidance for both too
   }
 });
 
+test("workspace leader 403 and 404 refusals do not invite retries and are contextually audited", async t => {
+  enableWorkspaceLeaderSelf(t);
+  const env = await setup(t);
+  const client = await relayClient(t, env);
+  structured(await client.callTool({ name: "join_relay", arguments: { name: "leader-refusal" } }));
+  const warning = t.mock.method(console, "warn", () => {});
+  for (const [name, method, action] of [["become_workspace_leader", "POST", "add"], ["leave_workspace_leader", "DELETE", "remove"]] as const) {
+    for (const status of [403, 404]) {
+      env.relay.world.failNext(method, "/v1/workspace/leaders/self", status, { code: "forbidden" });
+      const text = toolError(await client.callTool({ name, arguments: {} }));
+      assert.match(text, /refused.*Nothing changed.*Do not retry/);
+      assert.doesNotMatch(text, /Refresh list_relay_agents|outcome may be unknown|safe to repeat|idempotency_key/);
+      const event = warning.mock.calls.at(-1)!.arguments[1] as Record<string, unknown>;
+      assert.equal(event.outcome, "refused");
+      assert.equal(event.action, action);
+      assert.equal(event.no_op, null);
+      assert.equal(event.upstream_status, status);
+      assert.equal(event.agent_id, env.relay.world.agents.get("leader-refusal")!.id);
+      assert.ok(event.workspace_id && event.human_user_id && event.credential_kind && event.identity_selection);
+    }
+  }
+  assert.equal(env.relay.world.leaderAudit.length, 0);
+});
+
+test("workspace leader unknown outcomes and mutating mismatches are audited without echoing credentials", async t => {
+  enableWorkspaceLeaderSelf(t);
+  const env = await setup(t);
+  const client = await relayClient(t, env);
+  structured(await client.callTool({ name: "join_relay", arguments: { name: "leader-mismatch" } }));
+  const original = env.relay.world.handle;
+  let mode: "mismatch" | "invalid" | "network" = "mismatch";
+  t.mock.method(env.relay.world, "handle", async (...args: Parameters<typeof original>) => {
+    if (args[1] === "/v1/workspace/leaders/self" && mode === "network") throw new TypeError("SECRET_NETWORK");
+    const result = await original(...args);
+    if (args[1] !== "/v1/workspace/leaders/self" || !result) return result;
+    if (mode === "invalid") return { status: 200, body: { ok: true, data: {} } };
+    const body = result.body as { ok: boolean; data: Record<string, unknown> };
+    return { ...result, body: { ...body, data: { ...body.data, agent_id: "SECRET_ECHOED_ID" } } };
+  });
+  const warning = t.mock.method(console, "warn", () => {});
+  const failure = t.mock.method(console, "error", () => {});
+  for (const outcome of ["mismatch", "invalid", "network"] as const) {
+    mode = outcome;
+    for (const [name, action] of [["become_workspace_leader", "add"], ["leave_workspace_leader", "remove"]] as const) {
+      const text = toolError(await client.callTool({ name, arguments: {} }));
+      if (outcome === "mismatch") {
+        assert.match(text, /identity mismatch.*Do not retry.*operator/);
+        assert.doesNotMatch(text, /safe to repeat/);
+      } else assert.match(text, /outcome may be unknown.*safe to repeat/);
+      assert.doesNotMatch(text, /SECRET/);
+      const records = (outcome === "mismatch" ? failure : warning).mock.calls
+        .filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership");
+      const event = records.at(-1)!.arguments[1] as Record<string, unknown>;
+      assert.equal(event.outcome, outcome === "mismatch" ? "mismatch" : "failed");
+      assert.equal(event.action, action);
+      assert.equal(event.no_op, null);
+      assert.equal(event.mutation_attempted, true);
+      assert.equal(event.agent_id, env.relay.world.agents.get("leader-mismatch")!.id);
+      assert.ok(event.workspace_id && event.credential_kind && event.identity_selection);
+    }
+  }
+  assert.equal(env.relay.world.leaderAudit.length, 4);
+  assert.doesNotMatch(JSON.stringify([...warning.mock.calls, ...failure.mock.calls]), /SECRET/);
+});
+
 test("leaving workspace leadership before joining neither registers nor binds an agent", async t => {
   enableWorkspaceLeaderSelf(t);
   const env = await setup(t);
