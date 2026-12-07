@@ -441,13 +441,33 @@ export function createIdentityModule(input: {
       sendHtml(response, 404, messagePage(provider.notConfigured));
       return;
     }
+    const next = safeNextPath(url.searchParams.get("next"));
+    const invite = inviteParam(url.searchParams.get("invite"));
+    const redirectUri = client.config.redirectUrl ?? `${helpers.siteBaseUrl(request)}/login/${provider.slug}/callback`;
+    // The attempt cookie is host-only, and the provider returns to the
+    // redirect URI's host. A start on another host of this install (an API
+    // host serving MCP OAuth, say) would set the cookie where the callback
+    // never sees it and fail as "Sign-in expired". Restart on the callback's
+    // host; `next` is a same-site path, so the flow resumes there.
+    // Only a request on one of this install's own public hosts is moved, and
+    // the restart lands on the callback's host, so this never loops (a proxy
+    // that rewrites Host keeps the old behaviour).
+    const callback = new URL(redirectUri);
+    const requestHost = typeof request.headers.host === "string" ? request.headers.host.trim().toLowerCase() : "";
+    const knownHost = requestHost !== "" && new URL(helpers.siteBaseUrl(request)).host.toLowerCase() === requestHost;
+    if (knownHost && requestHost !== callback.host.toLowerCase()) {
+      const callbackOrigin = callback.origin;
+      const restart = new URLSearchParams({ next });
+      if (invite) restart.set("invite", invite);
+      redirect(response, 302, `${callbackOrigin}/login/${provider.slug}/start?${restart}`);
+      return;
+    }
+    // Charged only here, where a provider attempt is created, so a cross-host
+    // restart above does not count twice against the per-IP limit.
     if (limited(`${provider.slug}-start:${limiterKey(clientIp(request))}`, RATE.oidcStart)) {
       sendHtml(response, 429, messagePage({ title: "Too many attempts", message: "Too many sign-in attempts. Try again in a few minutes." }));
       return;
     }
-    const next = safeNextPath(url.searchParams.get("next"));
-    const invite = inviteParam(url.searchParams.get("invite"));
-    const redirectUri = client.config.redirectUrl ?? `${helpers.siteBaseUrl(request)}/login/${provider.slug}/callback`;
     const pkce = pkcePair();
     const attempt = {
       p: `${provider.slug}-attempt`,
