@@ -611,6 +611,7 @@ export function createApp(input: {
   // workspace until an admin turns delegation_enabled on.
   const delegation = createDelegationHandler({
     database: store.database,
+    credentialKeyring: messagingDeps.keyring,
     quoteKey: delegationQuoteSecret(config),
     relaycastRedact: relaycastQuoteRedactor({ relaycastUrl: config.relaycastUrl,
       internalSecret: input.relaycastInternalSecret ?? null, fetchImpl: input.messagingFetch }),

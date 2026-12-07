@@ -98,12 +98,16 @@ export class McpOAuthConnection {
       userId: principal.userId, agentRemoteId: participant.agentRemoteId, agentName: participant.agentName })) {
       throw new McpOAuthAgentRetiring();
     }
-    // Grants that approved this name before first use share its established
-    // immutable identity. Already-pinned grants may learn only their own rename.
+    // Sync names for already-pinned siblings, without renewing their legacy
+    // pin-time evidence. Only this authenticated connection establishes a pin.
+    await tx.query(`UPDATE mcp_oauth_grants SET agent_name=$5
+      WHERE organization_id=$1 AND workspace_id=$2 AND user_id=$3 AND revoked_at IS NULL AND agent_remote_id=$4`,
+    [principal.organizationId,principal.workspaceId,principal.userId,participant.agentRemoteId,participant.agentName]);
     const updated = await tx.query<{ id: string }>(`UPDATE mcp_oauth_grants
-      SET agent_remote_id=$5,agent_name=$6
+      SET agent_remote_id=$5,agent_name=$6,
+        agent_remote_id_pinned_at=COALESCE(agent_remote_id_pinned_at,clock_timestamp())
       WHERE organization_id=$1 AND workspace_id=$2 AND user_id=$3 AND revoked_at IS NULL
-        AND (id=$4 OR agent_remote_id=$5 OR (agent_remote_id IS NULL AND agent_name=$6))
+        AND id=$4
         AND (agent_remote_id IS NULL OR agent_remote_id=$5)
       RETURNING id`,
     [principal.organizationId,principal.workspaceId,principal.userId,grantId,participant.agentRemoteId,participant.agentName]);

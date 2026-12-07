@@ -5,7 +5,9 @@ import { z } from "zod";
 import { cookieRequestAllowed } from "../auth/device-approval.js";
 import { bearer } from "../auth/bearer.js";
 import { controlSessionToken } from "../auth/session-cookie.js";
-import { hashSecret } from "../crypto.js";
+import { hashSecret, type EncryptionKeyring } from "../crypto.js";
+import { randomUUID } from "node:crypto";
+import { attestOwnerInput } from "../messaging/owner-input.js";
 import type { Database, SqlExecutor } from "../database.js";
 import { RelaycastCallError, type RelaycastClient } from "../messaging/relaycast.js";
 import { ACCOUNT_SCOPE, type Principal } from "../store.js";
@@ -127,6 +129,7 @@ type JsonWriter = (response: ServerResponse, status: number, body: unknown, noSt
 
 export type DelegationRoutesInput = {
   database: Database;
+  credentialKeyring: EncryptionKeyring;
   /** Server-held key for keyed quote digests (§8). */
   quoteKey: Buffer;
   relaycast: RelaycastClient;
@@ -474,6 +477,7 @@ function policyRefusal(classes: readonly ActionClass[], policy: DelegationPolicy
 
 export function isDelegationPath(path: string): boolean {
   return path === DELEGATION_JWKS_PATH || path === `/cloud${DELEGATION_JWKS_PATH}` || ORG_POLICY_PATH.test(path)
+    || /^\/api\/v1\/workspaces\/[^/]+\/messaging\/owner-input\/attest$/.test(path)
     || path === TRUST_BACKFILL_PATH || path === ROLE_SEED_PATH || path === ROLE_QUIESCE_PATH
     || /^\/api\/v1\/workspaces\/[^/]+\/(delegates(\/.*)?|messaging\/delegation(\/redeem|\/prompt-delegates|\/withdraw)?)$/.test(path);
 }
@@ -2083,10 +2087,93 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
     return reader;
   }
 
+  const ownerInputBody = z.object({ owner_user_id:z.string().min(1).max(200), sender_agent_id:z.string().min(1).max(200),
+    recipient_agent_id:z.string().min(1).max(200), recipient_session_id:z.string().min(1).max(200),
+    message_id:z.string().min(1).max(200) }).strict();
+
+  async function ownerInputRoute(request: IncomingMessage, response: ServerResponse, path: string,
+    publicPath: string, method: string): Promise<boolean> {
+    const requestId = randomUUID();
+    response.setHeader("X-Request-ID",requestId);
+    let stage = "authentication", reason = "authentication";
+    const signal = (event: string, extra: Record<string, string | number>) => {
+      try { console.info("[owner-input-attest]",{event,requestId,stage,...extra}); } catch { /* No routing effect. */ }
+    };
+    const reply = (status:number, body: unknown, verdict:string) => {
+      signal("verdict",{count:1,status,verdict,reason}); input.json(response,status,body,true); return true;
+    };
+    try {
+      if (method !== "POST") fail("method_not_allowed","Method not allowed",405);
+      const encoded = /^\/api\/v1\/workspaces\/([^/]+)\/messaging\/owner-input\/attest$/.exec(path)![1]!;
+      let workspaceId: string;
+      try { workspaceId=decodeURIComponent(encoded); } catch { return fail("invalid_request","Malformed path",400); }
+      const token = bearer(request);
+      if (!token) fail("unauthorized","Unauthorized",401);
+      // Only a human's redeemed Desktop sign-in: no browser cookie,
+      // provisioned machine session, plain CLI, MCP credential or agent token.
+      const { principal } = await humanPrincipal(request, publicPath, {write:false});
+      stage="rate_limit";
+      // One bucket per verified owner, before arbitrary workspace paths can
+      // cause membership queries or create separate rate-limit buckets.
+      try {
+        input.rateLimit(response,`owner-input:${hashSecret(principal.userId)}`,AGENT_ROUTE_RATE);
+      } catch (error) {
+        const limited = error as {status?:unknown;code?:unknown};
+        if (limited?.status===429 && limited.code==="rate_limited") fail("rate_limited","Too many owner input requests",429);
+        throw error;
+      }
+      if (!z.string().uuid().safeParse(workspaceId).success) fail("invalid_request","Invalid request",400);
+      stage="membership";
+      await memberWorkspaceId(principal,workspaceId);
+      stage="request_validation";
+      const body = parse(ownerInputBody,await readJson(request),"Invalid request");
+      if (body.owner_user_id !== principal.userId) { reason="owner_mismatch";return reply(403,{verdict:"refused"},"refused"); }
+      stage="relay";
+      if (input.gateOnly) fail("owner_input_unavailable","Owner input verification is unavailable",503);
+      const relay = await input.relaycastBinding(workspaceId);
+      if (!relay) fail("owner_input_unavailable","Owner input verification is unavailable",503);
+      const workspace = {id:workspaceId,organizationId:principal.organizationId,
+        relaycastWorkspaceId:relay!.relaycastWorkspaceId,relaycastApiKey:relay!.relaycastApiKey};
+      const verdict = await attestOwnerInput({database:input.database,keyring:input.credentialKeyring,
+        relaycast:input.relaycast,now,observe:(next,why)=>{stage=next;if(why)reason=why;}},workspace,
+      {workspace_id:workspaceId,owner_user_id:principal.userId,sender_agent_id:body.sender_agent_id,
+        recipient_agent_id:body.recipient_agent_id,session_id:body.recipient_session_id,message_id:body.message_id});
+      stage="authorization_recheck";
+      const fresh = await input.authenticateAccessToken(token!);
+      if (!fresh || fresh.userId!==principal.userId || fresh.tokenFamilyId!==principal.tokenFamilyId ||
+          fresh.workspaceId!==principal.workspaceId || fresh.organizationId!==principal.organizationId ||
+          !desktopVerified(await sessionFacts(token!),false)) {
+        reason="authorization_changed";return reply(403,{verdict:"refused"},"refused");
+      }
+      await memberWorkspaceId(fresh,workspaceId);
+      const currentRelay = await input.relaycastBinding(workspaceId);
+      if (!currentRelay || currentRelay.relaycastWorkspaceId!==relay!.relaycastWorkspaceId ||
+          currentRelay.relaycastApiKey!==relay!.relaycastApiKey) {
+        reason="relay_changed";return reply(403,{verdict:"refused"},"refused");
+      }
+      if (verdict.verdict==="owner_bot") reason="verified";
+      else if (verdict.verdict==="not_owner_bot") reason="ordinary_peer";
+      return reply(200,verdict,verdict.verdict);
+    } catch (error) {
+      // Only this route's refusals are terminal. A Relaycast 401/403/429
+      // describes a dependency fault, not the Desktop caller's authority.
+      const status = error instanceof DelegationHttpError && [400,401,403,405,413,429].includes(error.status) ? error.status : 503;
+      const code = error instanceof DelegationHttpError ? error.code : "unavailable";
+      signal("verdict",{count:1,status,verdict:status===503?"unavailable":code,reason:code});
+      if (status===503) {
+        const name = error instanceof Error && ["TypeError","SyntaxError","RelaycastCallError"].includes(error.name) ? error.name : "OtherError";
+        signal("unavailable",{errorName:name});
+        fail("owner_input_unavailable","Owner input verification is unavailable",503);
+      }
+      throw error;
+    }
+  }
+
   return async function handleDelegation(request: IncomingMessage, response: ServerResponse,
     path: string, publicPath: string, method: string): Promise<boolean> {
     if (!isDelegationPath(path)) return false;
     try {
+      if (/\/messaging\/owner-input\/attest$/.test(path)) return await ownerInputRoute(request,response,path,publicPath,method);
       return await route(request, response, path, publicPath, method);
     } catch (error) {
       if (response.headersSent) throw error;

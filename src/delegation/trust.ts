@@ -62,7 +62,8 @@ export type TrustReader = {
     grantId: string; clientName: string | null; redirectUris: string[]; participantName: string;
     /** When the hosted participant was created. */
     createdAt: Date;
-    /** When the OAuth grant was created: a reconnect makes a new grant, so coverage never predates it. */
+    /** Proof lower bound: creation time, or the later creation/pin time for
+     * requireDatedConnectorPin readers. Coverage never predates this evidence. */
     grantCreatedAt: Date }>>;
   /** Hosted participants holding this agent id (any owner, at most 2), for uniqueness. */
   participants(workspaceId: string, relaycastWorkspaceId: string, agentId: string): Promise<Array<{ userId: string | null;
@@ -87,8 +88,13 @@ const at = (value: Date | string) => value instanceof Date ? value : new Date(va
  * commits after the read waits for that transaction; one that committed
  * before it is seen.
  */
-export function sqlTrustReader(executor: SqlExecutor, lock = false): TrustReader {
+export function sqlTrustReader(executor: SqlExecutor, lock = false,
+  options: { requireDatedConnectorPin?: boolean } = {}): TrustReader {
   const share = (of?: string) => lock ? ` FOR SHARE${of ? ` OF ${of}` : ""}` : "";
+  // Owner-input routing requires the immutable binding's own timestamp. Other
+  // trust consumers retain their established grant-creation semantics.
+  const grantProvenAt = options.requireDatedConnectorPin
+    ? "greatest(g.created_at,g.agent_remote_id_pinned_at)" : "g.created_at";
   return {
     claims: async (_workspaceId, relaycastWorkspaceId, agentId) => (await executor.query<{ id: string; user_id: string;
       workspace_id: string; consumed_at: Date | string; agent_name: string }>(
@@ -102,16 +108,17 @@ export function sqlTrustReader(executor: SqlExecutor, lock = false): TrustReader
       client_name: string | null; redirect_uris: string[] | null; agent_name: string; created_at: Date | string;
       grant_created_at: Date | string }>(
       `SELECT g.id::text, COALESCE(c.client_name, g.client_name) AS client_name, c.redirect_uris, p.agent_name, p.created_at,
-              g.created_at AS grant_created_at
+              ${grantProvenAt} AS grant_created_at
          FROM mcp_oauth_grants g
          JOIN hosted_relay_participants p ON p.workspace_id = g.workspace_id AND p.user_id = g.user_id
           AND p.relaycast_workspace_id = $2 AND p.agent_remote_id = $4
          LEFT JOIN mcp_oauth_clients c ON c.client_id = g.client_id
         WHERE g.workspace_id = $1 AND g.user_id = $3 AND g.agent_remote_id = $4 AND g.revoked_at IS NULL
+          ${options.requireDatedConnectorPin ? "AND g.agent_remote_id_pinned_at IS NOT NULL" : ""}
           -- A live grant has a live session: unrevoked and still refreshable.
           AND EXISTS (SELECT 1 FROM mcp_oauth_sessions s WHERE s.grant_id = g.id AND s.revoked_at IS NULL
                         AND s.refresh_token_expires_at > now())
-        ORDER BY g.created_at, g.id LIMIT 20${share("g, p")}`, [workspaceId, relaycastWorkspaceId, ownerUserId, agentId])).rows;
+        ORDER BY ${grantProvenAt}, g.id LIMIT 20${share("g, p")}`, [workspaceId, relaycastWorkspaceId, ownerUserId, agentId])).rows;
       // The live sessions the grants stand on, share-locked too (a revoke updates them).
       if (lock && rows.length) {
         await executor.query(

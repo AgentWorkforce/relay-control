@@ -9,7 +9,7 @@ import {
   formatMasterLoginWarning,
   formatMissingRoleError,
 } from "./migrate-diagnostics.js";
-import { grantRuntimeDatabaseRole, migrate } from "./migrations.js";
+import { migrate } from "./migrations.js";
 
 const databaseUrl = loadMigrationsDatabaseUrl();
 const runtimeRole = loadRuntimeDatabaseRole();
@@ -21,8 +21,7 @@ try {
   const master = await connectedAsDatabaseMaster(database).catch(() => false);
   if (master) console.error(formatMasterLoginWarning());
 
-  const applied = await migrate(database);
-  await grantRuntimeDatabaseRole(database, runtimeRole);
+  const applied = await migrate(database, undefined, { runtimeRole });
   console.log(JSON.stringify({ applied }));
 } catch (error) {
   const lines = formatMissingRoleError(error);

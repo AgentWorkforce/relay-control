@@ -5098,6 +5098,75 @@ paths:
               schema: { type: array, items: { $ref: "#/components/schemas/DelegationTargetOwner" } }
         "400": { description: "`invalid_request`: invalid pattern or repo, or an entry naming neither a repo nor people" }
         "403": { description: "`forbidden`, `not_enabled` or `csrf_rejected`" }
+  /api/v1/workspaces/{workspaceId}/messaging/owner-input/attest:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    post:
+      operationId: attestOwnerInput
+      tags: [Owner delegates]
+      description: |
+        Read-only provenance check for a recipient's native owner-input route.
+        Requires the person's current verified Desktop bearer, not a browser
+        cookie, plain device credential, provisioned machine or MCP token.
+        Control verifies the exact stored pending delivery, recipient identity
+        and native session, and the sender's direct owner binding. Names,
+        metadata and caller-supplied tokens cannot establish ownership.
+        This never grants an action approval or consumes a delivery. A positive
+        verdict binds the six identifiers and expires after 30 seconds. Historical
+        or revoked roots are refused; dependency outages are retryable 503s,
+        never an ordinary-peer verdict. Also mounted under /cloud. Never cached.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [owner_user_id, sender_agent_id, recipient_agent_id, recipient_session_id, message_id]
+              properties:
+                owner_user_id: { type: string, minLength: 1, maxLength: 200 }
+                sender_agent_id: { type: string, minLength: 1, maxLength: 200 }
+                recipient_agent_id: { type: string, minLength: 1, maxLength: 200 }
+                recipient_session_id: { type: string, minLength: 1, maxLength: 200 }
+                message_id: { type: string, minLength: 1, maxLength: 200 }
+      responses:
+        "200":
+          description: Exact owner-input provenance, an ordinary peer, or a refusal
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - type: object
+                    additionalProperties: false
+                    required: [verdict, binding, expires_at]
+                    properties:
+                      verdict: { type: string, const: owner_bot }
+                      expires_at: { type: string, format: date-time }
+                      binding:
+                        type: object
+                        additionalProperties: false
+                        required: [workspace_id, owner_user_id, sender_agent_id, recipient_agent_id, session_id, message_id]
+                        properties:
+                          workspace_id: { type: string }
+                          owner_user_id: { type: string }
+                          sender_agent_id: { type: string }
+                          recipient_agent_id: { type: string }
+                          session_id: { type: string }
+                          message_id: { type: string }
+                  - type: object
+                    additionalProperties: false
+                    required: [verdict]
+                    properties:
+                      verdict: { type: string, enum: [not_owner_bot, refused] }
+        "400": { description: Invalid request }
+        "401": { description: Missing or invalid bearer }
+        "403": { description: Invalid Desktop authority, workspace membership or owner binding }
+        "405": { description: Method not allowed }
+        "413": { description: Request too large }
+        "429": { description: Rate limited }
+        "503": { description: Owner input verification unavailable; retry without downgrading to peer input }
   /api/v1/workspaces/{workspaceId}/messaging/delegation:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
