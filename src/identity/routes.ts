@@ -441,10 +441,6 @@ export function createIdentityModule(input: {
       sendHtml(response, 404, messagePage(provider.notConfigured));
       return;
     }
-    if (limited(`${provider.slug}-start:${limiterKey(clientIp(request))}`, RATE.oidcStart)) {
-      sendHtml(response, 429, messagePage({ title: "Too many attempts", message: "Too many sign-in attempts. Try again in a few minutes." }));
-      return;
-    }
     const next = safeNextPath(url.searchParams.get("next"));
     const invite = inviteParam(url.searchParams.get("invite"));
     const redirectUri = client.config.redirectUrl ?? `${helpers.siteBaseUrl(request)}/login/${provider.slug}/callback`;
@@ -464,6 +460,12 @@ export function createIdentityModule(input: {
       const restart = new URLSearchParams({ next });
       if (invite) restart.set("invite", invite);
       redirect(response, 302, `${callbackOrigin}/login/${provider.slug}/start?${restart}`);
+      return;
+    }
+    // Charged only here, where a provider attempt is created, so a cross-host
+    // restart above does not count twice against the per-IP limit.
+    if (limited(`${provider.slug}-start:${limiterKey(clientIp(request))}`, RATE.oidcStart)) {
+      sendHtml(response, 429, messagePage({ title: "Too many attempts", message: "Too many sign-in attempts. Try again in a few minutes." }));
       return;
     }
     const pkce = pkcePair();
