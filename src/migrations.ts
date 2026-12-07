@@ -32,80 +32,84 @@ export async function grantRuntimeDatabaseRole(
   runtimeRole: string,
 ): Promise<void> {
   const role = quoteIdentifier(runtimeRole);
-  await database.transaction(async (transaction) => {
-    const current = await transaction.query<{ current_user: string }>(
-      "SELECT current_user AS current_user",
-    );
-    if (current.rows[0]?.current_user === runtimeRole) {
-      throw new Error("Migration and runtime database roles must be distinct");
-    }
+  await database.transaction(transaction => grantRuntimePrivileges(transaction, runtimeRole, role));
+}
 
-    const schemaPrivileges = await transaction.query<{ can_create: boolean }>(
-      "SELECT has_schema_privilege($1, 'public', 'CREATE') AS can_create",
-      [runtimeRole],
-    );
-    if (schemaPrivileges.rows[0]?.can_create === true) {
-      throw new Error("Runtime database role must not have schema CREATE privilege");
-    }
+/** Runs inside the migration transaction when deploying a restricted runtime.
+ * No trigger/schema change becomes visible before its runtime grants commit. */
+async function grantRuntimePrivileges(transaction: SqlExecutor, runtimeRole: string, role: string): Promise<void> {
+  const current = await transaction.query<{ current_user: string }>(
+    "SELECT current_user AS current_user",
+  );
+  if (current.rows[0]?.current_user === runtimeRole) {
+    throw new Error("Migration and runtime database roles must be distinct");
+  }
 
-    await transaction.exec(`GRANT USAGE ON SCHEMA public TO ${role}`);
-    await transaction.exec(
-      `REVOKE ALL PRIVILEGES ON TABLE public.control_schema_migrations FROM ${role}`,
-    );
-    const migrationPrivileges = await transaction.query<{ can_migrate: boolean }>(
-      `SELECT
-         has_table_privilege($1, 'public.control_schema_migrations', 'SELECT')
-         OR has_table_privilege($1, 'public.control_schema_migrations', 'INSERT')
-         OR has_table_privilege($1, 'public.control_schema_migrations', 'UPDATE')
-         OR has_table_privilege($1, 'public.control_schema_migrations', 'DELETE')
-         OR has_table_privilege($1, 'public.control_schema_migrations', 'TRUNCATE')
-         OR has_table_privilege($1, 'public.control_schema_migrations', 'REFERENCES')
-         OR has_table_privilege($1, 'public.control_schema_migrations', 'TRIGGER')
-         AS can_migrate`,
-      [runtimeRole],
-    );
-    if (migrationPrivileges.rows[0]?.can_migrate === true) {
-      throw new Error("Runtime database role must not inherit migration table privileges");
-    }
+  const schemaPrivileges = await transaction.query<{ can_create: boolean }>(
+    "SELECT has_schema_privilege($1, 'public', 'CREATE') AS can_create",
+    [runtimeRole],
+  );
+  if (schemaPrivileges.rows[0]?.can_create === true) {
+    throw new Error("Runtime database role must not have schema CREATE privilege");
+  }
 
-    const tables = await transaction.query<{ tablename: string }>(
-      `SELECT tablename
-         FROM pg_tables
-        WHERE schemaname = 'public'
-          AND tablename = ANY($1::text[])`,
-      [CONTROL_TABLES],
-    );
-    for (const { tablename } of tables.rows) {
-      const readOnly = CONTROL_READ_ONLY_TABLES.includes(tablename);
-      if (readOnly) {
-        const table = "public." + quoteIdentifier(tablename);
-        await transaction.exec(`REVOKE ALL PRIVILEGES ON TABLE ${table} FROM ${role}`);
-        const inherited = await transaction.query<{ writable: boolean }>(
-          "SELECT has_table_privilege($1, $2, 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER') AS writable",
-          [runtimeRole, table],
-        );
-        if (inherited.rows[0]?.writable !== false) {
-          throw new Error("Runtime database role must not control OP authority records");
-        }
+  await transaction.exec(`GRANT USAGE ON SCHEMA public TO ${role}`);
+  await transaction.exec(
+    `REVOKE ALL PRIVILEGES ON TABLE public.control_schema_migrations FROM ${role}`,
+  );
+  const migrationPrivileges = await transaction.query<{ can_migrate: boolean }>(
+    `SELECT
+       has_table_privilege($1, 'public.control_schema_migrations', 'SELECT')
+       OR has_table_privilege($1, 'public.control_schema_migrations', 'INSERT')
+       OR has_table_privilege($1, 'public.control_schema_migrations', 'UPDATE')
+       OR has_table_privilege($1, 'public.control_schema_migrations', 'DELETE')
+       OR has_table_privilege($1, 'public.control_schema_migrations', 'TRUNCATE')
+       OR has_table_privilege($1, 'public.control_schema_migrations', 'REFERENCES')
+       OR has_table_privilege($1, 'public.control_schema_migrations', 'TRIGGER')
+       AS can_migrate`,
+    [runtimeRole],
+  );
+  if (migrationPrivileges.rows[0]?.can_migrate === true) {
+    throw new Error("Runtime database role must not inherit migration table privileges");
+  }
+
+  const tables = await transaction.query<{ tablename: string }>(
+    `SELECT tablename
+       FROM pg_tables
+      WHERE schemaname = 'public'
+        AND tablename = ANY($1::text[])`,
+    [CONTROL_TABLES],
+  );
+  for (const { tablename } of tables.rows) {
+    const readOnly = CONTROL_READ_ONLY_TABLES.includes(tablename);
+    if (readOnly) {
+      const table = "public." + quoteIdentifier(tablename);
+      await transaction.exec(`REVOKE ALL PRIVILEGES ON TABLE ${table} FROM ${role}`);
+      const inherited = await transaction.query<{ writable: boolean }>(
+        "SELECT has_table_privilege($1, $2, 'INSERT,UPDATE,DELETE,TRUNCATE,TRIGGER') AS writable",
+        [runtimeRole, table],
+      );
+      if (inherited.rows[0]?.writable !== false) {
+        throw new Error("Runtime database role must not control OP authority records");
       }
-      const privileges = readOnly ? "SELECT" : "SELECT, INSERT, UPDATE, DELETE";
-      await transaction.exec(
-        `GRANT ${privileges} ON TABLE public.${quoteIdentifier(tablename)} TO ${role}`,
-      );
     }
-    const sequences = await transaction.query<{ sequencename: string }>(
-      `SELECT sequencename
-         FROM pg_sequences
-        WHERE schemaname = 'public'
-          AND sequencename = ANY($1::text[])`,
-      [CONTROL_SEQUENCES],
+    const privileges = readOnly ? "SELECT" : "SELECT, INSERT, UPDATE, DELETE";
+    await transaction.exec(
+      `GRANT ${privileges} ON TABLE public.${quoteIdentifier(tablename)} TO ${role}`,
     );
-    for (const { sequencename } of sequences.rows) {
-      await transaction.exec(
-        `GRANT USAGE, SELECT, UPDATE ON SEQUENCE public.${quoteIdentifier(sequencename)} TO ${role}`,
-      );
-    }
-  });
+  }
+  const sequences = await transaction.query<{ sequencename: string }>(
+    `SELECT sequencename
+       FROM pg_sequences
+      WHERE schemaname = 'public'
+        AND sequencename = ANY($1::text[])`,
+    [CONTROL_SEQUENCES],
+  );
+  for (const { sequencename } of sequences.rows) {
+    await transaction.exec(
+      `GRANT USAGE, SELECT, UPDATE ON SEQUENCE public.${quoteIdentifier(sequencename)} TO ${role}`,
+    );
+  }
 }
 
 // An install from before migration 0033 records its history under the old
@@ -135,7 +139,9 @@ async function adoptLegacyMigrationLedger(transaction: SqlExecutor): Promise<voi
 export async function migrate(
   database: Database,
   directory = defaultMigrationsDirectory(),
+  options: { runtimeRole?: string } = {},
 ): Promise<string[]> {
+  const quotedRuntimeRole = options.runtimeRole === undefined ? undefined : quoteIdentifier(options.runtimeRole);
   const files = (await readdir(directory))
     .filter((name) => /^\d+.*\.sql$/.test(name))
     .sort();
@@ -179,6 +185,9 @@ export async function migrate(
         [migration.name, migration.checksum],
       );
       applied.push(migration.name);
+    }
+    if (options.runtimeRole !== undefined) {
+      await grantRuntimePrivileges(transaction, options.runtimeRole, quotedRuntimeRole!);
     }
   });
 

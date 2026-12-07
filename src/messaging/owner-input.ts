@@ -24,7 +24,7 @@ export type OwnerInputDeps = {
 };
 // Work state is separate from registration: an idle, waiting, blocked or
 // offline participant still owns its immutable identity (Cloud #6965).
-const registeredStatus = (status: string | null) => status !== null && ["active", "idle", "waiting", "blocked", "offline"].includes(status);
+const registeredStatus = (status: string | null) => status !== null && ["active", "idle", "waiting", "blocked", "offline", "online", "away"].includes(status);
 
 export async function attestOwnerInput(deps: OwnerInputDeps, workspace: DelegationWorkspace,
   binding: OwnerInputBinding): Promise<OwnerInputVerdict> {

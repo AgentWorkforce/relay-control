@@ -82,7 +82,7 @@ test("owner input: names and metadata cannot elevate a peer; unregistered partic
 
 test("owner input: every registered sender and recipient work state can prove the same identity",async t=>{
   const e=await setup(t);
-  for(const status of ["active","idle","waiting","blocked","offline"]) {
+  for(const status of ["active","idle","waiting","blocked","offline","online","away"]) {
     e.sender.status=status;e.receiver.status=status;
     for(const row of e.roster as Array<{id:string;status:string}>) if(row.id===e.sender.id) row.status=status;
     assert.equal((await e.attest()).body.verdict,"owner_bot",status);

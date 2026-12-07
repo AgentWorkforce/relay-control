@@ -17,7 +17,7 @@ message and expires in 30 seconds. It requires a direct completed claim or a
 live OAuth connector pinned to the sender's immutable id. Workers reached by a
 launch chain do not qualify. Existing sender names only find the current agent;
 the live immutable id and registered identity status must still match. Active,
-idle, waiting, blocked and offline are registered work states; released and
+idle, waiting, blocked and offline, plus legacy online and away, are registered work states; released and
 unknown states refuse. The request rechecks
 membership, bearer, relay binding, recipient and sender proof after network IO.
 This is provenance only, never an action approval, publication go or permission
@@ -49,6 +49,12 @@ The backfill writes only this new table. Production deployment must account for
 the grant count and migration execution time through the normal deploy pipeline;
 this source change performs no live migration. Trigger replacement requires
 PostgreSQL 14 or newer.
+
+The migration CLI commits schema changes and restricted-runtime grants in the
+same advisory-locked transaction. Old runtime writers cannot see the new
+sender-history trigger before the role can use its table. A grants failure
+rolls back the schema and migration ledger too; it cannot leave the previous
+runtime permanently unable to write OAuth grants during a rolling upgrade.
 
 The message timestamp must be at least one second after the latest creation/pin time in its proof
 and no more than one second ahead of the API clock. Database, Relaycast and API

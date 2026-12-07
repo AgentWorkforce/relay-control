@@ -62,7 +62,8 @@ export type TrustReader = {
     grantId: string; clientName: string | null; redirectUris: string[]; participantName: string;
     /** When the hosted participant was created. */
     createdAt: Date;
-    /** When the OAuth grant was created: a reconnect makes a new grant, so coverage never predates it. */
+    /** Proof lower bound: creation time, or the later creation/pin time for
+     * requireDatedConnectorPin readers. Coverage never predates this evidence. */
     grantCreatedAt: Date }>>;
   /** Hosted participants holding this agent id (any owner, at most 2), for uniqueness. */
   participants(workspaceId: string, relaycastWorkspaceId: string, agentId: string): Promise<Array<{ userId: string | null;
