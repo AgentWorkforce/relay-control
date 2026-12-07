@@ -129,6 +129,7 @@ export const CONTROL_TABLES: readonly string[] = [
   "setup_keys",
   "skip_task_grant_heads",
   "skip_task_membership_generations",
+  "skip_voice_calls",
   "shared_session_read_audit",
   "staff_read_grants",
   "telemetry_counters",
