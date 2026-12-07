@@ -78,10 +78,10 @@ unjoined session is told to join first; leaving never creates a new agent.
 Native Codex chats act as their current verified DM sender, including after
 a rename. These code PRs authorize no deployment or live membership changes.
 
-Leadership permits relay-node native stdio input and, only on machines with
-`spawn_leader_approvals` enabled by their owner, answering spawn approval
-prompts. This change does not enable that machine setting. Self-service
-intentionally loosens an auth or security check, with scope recorded in
+Leadership permits relay-node native stdio input only when the machine has
+`spawn_native_input` enabled. Answering spawn approval prompts also requires
+`spawn_leader_approvals` enabled by the machine owner. Self-service enables
+neither machine setting. Self-service intentionally loosens an auth or security check, with scope recorded in
 `#owner-decisions` 255518314205384704 and the subsequent merge lane in
 255524808954089472.
 
@@ -127,3 +127,22 @@ capability discovery.
 
 Per-workspace opt-out and administrator eviction remain policy decisions outside
 this PR. Flipping the rollout flag is not complete revocation of existing authority.
+
+The MCP flag gates exposure only. Deploying a hosted engine with the self
+endpoint activates direct agent-token self-election in every workspace,
+independent of this flag; that engine rollout is the security activation event.
+Control audit events always include `principal_id`, the authenticated principal.
+For agent-token callers it equals `agent_identity_id`; it is not a human id.
+`agent_identity_id` is null for person credentials; use `human_user_id` to
+reconcile a human actor. The default container logs the event object as plain,
+potentially multiline stdout/stderr. Search for `workspace_leader.self` and the
+workspace id, then inspect the adjacent event fields. If your log sink parses
+those fields, filter by `event` and `workspace_id` there. Retention follows that
+sink, not a new durable Control audit table; verify the retained window before
+reconciliation.
+
+In the event fields, `upstream_status: 429` distinguishes rate limits from
+other refusals. `mutation_attempted: false` with a resolved `agent_id` means
+processing stopped before a membership write was sent. Use `outcome` and
+`upstream_status` to distinguish an identity mismatch from a lookup refusal or
+lookup failure.
