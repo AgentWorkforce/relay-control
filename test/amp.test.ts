@@ -417,7 +417,7 @@ test("amp reconcileDelivery settles every outcome from the marker alone and neve
 
 test("amp MCP tools exist only when enabled and authorize the connection's person (req 7)", async (t) => {
   assert.equal(planToolGroups().some((entry) => entry.group === "amp"), false);
-  assert.deepEqual(planToolGroups({ amp: true }).find((entry) => entry.group === "amp")?.tools,
+  assert.deepEqual(planToolGroups({ providerManagement: true, amp: true }).find((entry) => entry.group === "amp")?.tools,
     ["list_amp_threads", "bind_amp_thread", "unbind_amp_thread"]);
 
   const h = await startAmp(t);

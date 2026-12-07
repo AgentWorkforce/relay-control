@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { registerFactoryTools } from "../src/factory/mcp-tools.js";
 import { planToolGroups } from "../src/mcp/catalog.js";
 import type { McpContext } from "../src/mcp/context.js";
 import { createRelaycastClient } from "../src/messaging/relaycast.js";
 import { FACTORY_REPLY_GUIDANCE, relayService } from "../src/mcp/relay-participants.js";
-import { buildMcpServer } from "../src/mcp/server.js";
 import { assertNoSecrets, bindingRow, connectAndBind, removeMember, startFactoryEnv, type FactoryEnv } from "./factory-helpers.js";
 
 const FACTORY_TOOL_NAMES = ["list_factory_sessions", "bind_factory_session", "unbind_factory_session"];
@@ -40,39 +39,38 @@ const json = (result: any) => {
   return JSON.parse(result.content[0].text);
 };
 
-async function listedToolNames(context: McpContext): Promise<string[]> {
-  const server = buildMcpServer(context);
-  const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-  await server.connect(serverTransport);
+async function connect(t: Parameters<typeof startFactoryEnv>[0], env: FactoryEnv, query = "") {
   const client = new Client({ name: "factory-mcp-test", version: "1.0.0" });
-  await client.connect(clientTransport);
-  try {
-    return (await client.listTools()).tools.map((tool) => tool.name);
-  } finally {
-    await client.close();
-    await server.close();
-  }
+  const url = new URL(`/api/v1/mcp/shared-sessions${query}`, env.origin);
+  await client.connect(new StreamableHTTPClientTransport(url, {
+    requestInit: { headers: { authorization: `Bearer ${env.ownerToken}` } },
+  }));
+  t.after(() => client.close());
+  return client;
 }
 
 test("the factory group is planned only when enabled, right after amp", () => {
   assert.equal(planToolGroups().some((entry) => entry.group === "factory"), false);
-  assert.equal(planToolGroups({ amp: true }).some((entry) => entry.group === "factory"), false);
-  assert.deepEqual(planToolGroups({ factory: true }).find((entry) => entry.group === "factory")?.tools, FACTORY_TOOL_NAMES);
-  const groups = planToolGroups({ amp: true, factory: true }).map((entry) => entry.group);
+  assert.equal(planToolGroups({ factory: true }).some((entry) => entry.group === "factory"), false);
+  assert.deepEqual(planToolGroups({ providerManagement: true, factory: true }).find((entry) => entry.group === "factory")?.tools, FACTORY_TOOL_NAMES);
+  const groups = planToolGroups({ providerManagement: true, amp: true, factory: true }).map((entry) => entry.group);
   assert.equal(groups.indexOf("factory"), groups.indexOf("amp") + 1);
   assert.ok(groups.indexOf("factory") < groups.indexOf("capability_discovery"));
-  const alone = planToolGroups({ factory: true }).map((entry) => entry.group);
+  const alone = planToolGroups({ providerManagement: true, factory: true }).map((entry) => entry.group);
   assert.ok(alone.indexOf("factory") < alone.indexOf("capability_discovery"));
 });
 
-test("tools/list carries the factory tools only when the module is present", async (t) => {
+test("the MCP connection opt-in adds Factory tools to the standard list", async (t) => {
   const env = await startFactoryEnv(t);
-  const base = { ...mcpContext(env, env.ownerId), relay: { database: env.database, keyring: env.config.encryptionKeyring, client: {}, sessionId: undefined } } as unknown as McpContext;
-  const off = await listedToolNames({ ...base, factory: undefined });
-  for (const name of FACTORY_TOOL_NAMES) assert.equal(off.includes(name), false, `${name} listed while disabled`);
+  const standard = await connect(t, env);
+  const off = (await standard.listTools()).tools.map(tool => tool.name);
+  const concealed = await standard.callTool({ name: "list_factory_sessions", arguments: {} });
+  assert.equal(concealed.isError, true);
   assert.ok(off.includes("send_relay_message"));
-  const on = await listedToolNames(base);
-  for (const name of FACTORY_TOOL_NAMES) assert.ok(on.includes(name), `${name} missing while enabled`);
+  assert.ok(off.includes("ask_owner_question"));
+  const management = await connect(t, env, "?tool_profile=provider-management");
+  const on = (await management.listTools()).tools.map(tool => tool.name);
+  assert.deepEqual(on.filter(name => !off.includes(name)), FACTORY_TOOL_NAMES);
 });
 
 test("factory MCP tools refuse members and let the connecting owner list, bind and unbind", async (t) => {

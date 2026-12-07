@@ -367,7 +367,7 @@ test("Replicas off: every bridge route is 404 before auth and the connection has
 
 test("Replicas MCP tools exist only when enabled and re-read the person's role", async (t) => {
   assert.equal(planToolGroups().some((entry) => entry.group === "replicas"), false);
-  assert.deepEqual(planToolGroups({ replicas: true }).find((entry) => entry.group === "replicas")?.tools, [
+  assert.deepEqual(planToolGroups({ providerManagement: true, replicas: true }).find((entry) => entry.group === "replicas")?.tools, [
     "list_replicas_environments", "spawn_replica", "get_replica_spawn", "recover_replica_spawn", "bind_replica", "release_replica"]);
   const env = await start(t);
   assert.equal((await env.api(`/api/v1/workspaces/${env.workspaceId}/remote-agent-connections/replicas`, {

@@ -78,7 +78,7 @@ async function fixture(t:TestContext) {
     return {connection,pair,grantId,owner,tokenFamilyId};
   };
   const context=(connection:McpOAuthConnection,extra:Partial<McpContext>={}):McpContext=>({
-    principal:connection.access.principal,oauth:connection,authMode:"oauth",role:"owner",origin:ORIGIN,endpointUrl:RESOURCE,
+    principal:connection.access.principal,oauth:connection,authMode:"oauth",role:"owner",origin:ORIGIN,endpointUrl:RESOURCE,providerManagement:true,
     workspace:{id:actor.workspaceId,organizationId:actor.organizationId,name:"Workspace",role:"owner",relaycastWorkspaceId:"rc-primary",relaycastApiKey:"rk-primary"},
     desktopCall:{},members:async()=>[],providers:async()=>[],readHistory:async()=>{assert.fail("no history");},
     relaycast:{listAgents:async()=>[],listPresence:async()=>[]},

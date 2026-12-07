@@ -49,6 +49,7 @@ export type McpContext = {
   approvalsPageEnabled: boolean;
   /** The URL this request was served at. */
   endpointUrl: string;
+  providerManagement?: boolean;
   desktopCall: DesktopCallContext;
   /** Present only after the MCP-only OAuth resolver admits its exact resource. */
   oauth?: McpOAuthConnection;

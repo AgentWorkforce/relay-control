@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import type { ProviderStatus } from "../providers/registry.js";
+import { PROVIDER_MANAGEMENT_PROFILE } from "./provider-management-profile.js";
 import { GROK_EVENT_TOOLS, GROK_ROUTINE_TOOLS } from "./grok-routine.js";
 import { SLASHY_INBOX_TOOLS } from "./slashy.js";
 import { AGENT_RULES_TOOLS } from "./agent-rules-tools.js";
@@ -142,7 +143,7 @@ export const TOOL_GROUPS: Readonly<Record<ToolGroupId, GroupDefinition>> = {
 export type ToolPlanEntry = { group: ToolGroupId; tools: readonly string[] };
 
 /** The self-host shared-sessions plan, in registration order. */
-export function planToolGroups(options: { amp?: boolean; factory?: boolean; replicas?: boolean; webhookInbox?: boolean; launch?: boolean; capyPermits?: boolean; grokRoutines?: boolean; grokEvents?: boolean; agentRules?: boolean; sessionAccess?: boolean; staffReadGrant?: boolean; agentIdentity?: boolean; slashy?: boolean;
+export function planToolGroups(options: { providerManagement?: boolean; amp?: boolean; factory?: boolean; replicas?: boolean; webhookInbox?: boolean; launch?: boolean; capyPermits?: boolean; grokRoutines?: boolean; grokEvents?: boolean; agentRules?: boolean; sessionAccess?: boolean; staffReadGrant?: boolean; agentIdentity?: boolean; slashy?: boolean;
   /** An OAuth connection whose request named a valid Claude Code on the web session (X-Agent-Relay-Web-Session). */
   deviceApproval?: boolean; ownerInboxReview?: boolean } = {}): ToolPlanEntry[] {
   // A staff read grant (docs/staff-read-grants.md) reaches the shared-session
@@ -160,14 +161,14 @@ export function planToolGroups(options: { amp?: boolean; factory?: boolean; repl
   // connection kind are checked on every call.
   if (options.launch) groups.push("hosted_launch");
   // Amp tools exist only when SELFHOST_AMP_ENABLED is on.
-  if (options.amp) groups.push("amp");
+  if (options.providerManagement && options.amp) groups.push("amp");
   // Factory tools exist only when SELFHOST_FACTORY_ENABLED is on.
-  if (options.factory) groups.push("factory");
+  if (options.providerManagement && options.factory) groups.push("factory");
   // Replicas tools exist only when SELFHOST_REPLICAS_ENABLED is on.
-  if (options.replicas) groups.push("replicas");
+  if (options.providerManagement && options.replicas) groups.push("replicas");
   // Webhook inbox links exist only while the events_shim feature is selected.
   if (options.webhookInbox) groups.push("webhook_inbox");
-  if (options.capyPermits) groups.push("capy_binding");
+  if (options.providerManagement && options.capyPermits) groups.push("capy_binding");
   if (options.grokRoutines) groups.push("grok_routines");
   if (options.grokRoutines && options.grokEvents) groups.push("grok_events");
   if (options.agentRules) groups.push("agent_rules");
@@ -261,6 +262,7 @@ export function describeCapabilities(input: {
   scopes: readonly string[];
   workspaceId: string;
   role: WorkspaceRole;
+  providerManagement?: boolean;
   amp?: boolean;
   factory?: boolean;
   replicas?: boolean;
@@ -288,7 +290,7 @@ export function describeCapabilities(input: {
 }): CapabilityReport {
   const launchRole = input.role === "owner" || input.role === "admin";
   const canLaunch = Boolean(input.launch) && launchRole;
-  const planned = new Map(planToolGroups({ amp: input.amp, factory: input.factory, replicas: input.replicas, webhookInbox: input.webhookInbox, launch: input.launch,
+  const planned = new Map(planToolGroups({ providerManagement: input.providerManagement, amp: input.amp, factory: input.factory, replicas: input.replicas, webhookInbox: input.webhookInbox, launch: input.launch,
     capyPermits: input.capyPermits && input.authMode === "oauth", grokRoutines: input.grokRoutines, grokEvents: input.grokEvents, agentRules: input.agentRules, sessionAccess: input.sessionAccess,
     staffReadGrant: input.authMode === "staff_read_grant", agentIdentity: input.authMode === "agent_identity",
     slashy: input.slashy && input.authMode === "oauth",
@@ -311,6 +313,12 @@ export function describeCapabilities(input: {
       return { ...base, status: "unavailable", tools: [...definition.tools],
         reason: "This connection is a workspace agent identity token: Relay messaging as one named agent and capability discovery, nothing else.",
         how_to_enable: "Use a person's Agent Relay sign-in for these tools." };
+    }
+    if (!input.providerManagement && ((id === "amp" && input.amp) || (id === "factory" && input.factory) ||
+        (id === "replicas" && input.replicas) || (id === "capy_binding" && input.capyPermits && input.authMode === "oauth"))) {
+      return { ...base, status: "unavailable", tools: [...definition.tools],
+        reason: "This connection uses the standard tool list.",
+        how_to_enable: `Reconnect using ${input.endpointUrl}?${PROVIDER_MANAGEMENT_PROFILE}. Workspace permissions still apply.` };
     }
     if (id === "customer_support" && !input.customerSupport) return { ...base, status: "unavailable", tools: [...definition.tools],
       reason: "The customer support backend is not configured on this installation.",
