@@ -210,7 +210,11 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       let event: Awaited<ReturnType<ChatEvents["getEvent"]>>;
       try {
         event = await service.getEvent(oauth, session, relay, eventId);
-      } catch {
+      } catch (error) {
+        if (error instanceof ChatEventsError || error instanceof McpOAuthAccessRefused || error instanceof McpOAuthActorRefused) {
+          return identityError(error.message);
+        }
+        console.warn("[chatgpt-events] event read failed", { error: error instanceof Error ? error.name : "unknown" });
         return identityError("Couldn't read this event. Try again.");
       }
       if (!event) return { isError: true, ...toolResult({ message: "This event is unavailable." }) };

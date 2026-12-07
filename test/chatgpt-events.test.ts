@@ -24,6 +24,7 @@ const KEYRING = { active: { id: "test-key", key: Buffer.alloc(32, 8) } };
 const WEBHOOK_KEY = Buffer.alloc(32, 9);
 const WEBHOOK_SECRET = "whsec_" + WEBHOOK_KEY.toString("base64");
 const PROVIDER_TOKEN = "provider-event-publisher-test-only";
+const BOOTSTRAP_TOKEN = "fake-bootstrap-token-at-least-thirty-two-bytes";
 
 type Subscription = { id: string; agent_name: string; status: string; chat_identity_id: string | null };
 type Check = { id: string; subscription_id: string; check_trigger: string };
@@ -83,7 +84,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
     relaycastUrl: "http://fake-relay.test", relaycastPublicUrl: "https://cast.example.test",
     relayhistoryUrl: "http://unused-history.test", relayhistoryPublicUrl: "https://history.example.test",
     sessionReadApi: { url: "http://unused-history.test", publicUrl: "https://history.example.test", secret: "session-read-secret-".repeat(2) },
-    internalServiceToken: null, bootstrapToken: "fake-bootstrap-token-at-least-thirty-two-bytes", encryptionKeyring: KEYRING,
+    internalServiceToken: null, bootstrapToken: BOOTSTRAP_TOKEN, encryptionKeyring: KEYRING,
     oauthRedirectUrl: ORIGIN + "/unused", host: "127.0.0.1", port: 3000,
     mcpOAuth: { enabled: true, unavailable: null, eventsEnabled: true, pumpEnabled: true, providerEventsToken: PROVIDER_TOKEN, oidc: null },
   };
@@ -271,6 +272,26 @@ test("background cleanup on a revoked grant also erases named callback credentia
   assert.equal(f.world.agents.has(NAMED), false);
   const { rows } = await f.database.query("SELECT retired, destination_ciphertext FROM mcp_chat_event_subscriptions WHERE id = $1", [id]);
   assert.deepEqual(rows, [{ retired: true, destination_ciphertext: "" }]);
+});
+
+test("operator abandonment retires revoked chat callbacks and audits the actor separately", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  const { id } = await f.subscribe("work", {}, "work");
+  await f.database.query("UPDATE mcp_oauth_grants SET revoked_at = now() WHERE id = $1", [f.owner.grantId]);
+  const { organizationId, workspaceId } = f.owner;
+  const result = await fetch(`${f.base}/api/v1/organizations/${organizationId}/workspaces/${workspaceId}/mcp-oauth/abandon-cleanup`, {
+    method: "POST", headers: { authorization: `Bearer ${BOOTSTRAP_TOKEN}` },
+  });
+  assert.equal(result.status, 200);
+  assert.deepEqual(await result.json(), { abandoned: 0 });
+  assert.ok(f.world.agents.has(NAMED), "abandonment leaves Relaycast alone");
+  assert.equal((await f.database.query("SELECT id FROM hosted_relay_participants WHERE chat_grant_id = $1", [f.owner.grantId])).rows.length, 0);
+  const { rows } = await f.database.query("SELECT retired, destination_ciphertext FROM mcp_chat_event_subscriptions WHERE id = $1", [id]);
+  assert.deepEqual(rows, [{ retired: true, destination_ciphertext: "" }]);
+  assert.deepEqual((await f.database.query("SELECT target FROM admin_audit_events WHERE action = 'mcp_oauth.cleanup_abandoned'")).rows, [
+    { target: `${workspaceId} (0 pending, 1 named actors abandoned)` },
+  ]);
 });
 
 test("named chat callbacks receive addressed Relay channel events but not ordinary channel posts", async t => {

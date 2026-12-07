@@ -171,6 +171,8 @@ export class ChatEventsWorker {
       await database.transaction(async tx => {
         await tx.query("SELECT id FROM mcp_oauth_grants WHERE id = $1 FOR UPDATE", [row.grant_id]);
         await tx.query("SELECT pg_advisory_xact_lock(hashtext($1), hashtext($2))", ["selfhost-hosted-mcp", `${row.workspace_id}:${row.user_id}`]);
+        // Operator abandonment deletes the participant without taking the
+        // owner advisory lock. Fence that deletion before attempting release.
         const current = (await tx.query<{ relaycast_api_key_ciphertext: string; token_ciphertext: string }>(`
           SELECT w.relaycast_api_key_ciphertext, p.token_ciphertext FROM hosted_relay_participants p
           JOIN mcp_oauth_grants g ON g.id = p.chat_grant_id
@@ -181,7 +183,7 @@ export class ChatEventsWorker {
             AND (g.revoked_at IS NOT NULL OR NOT EXISTS (SELECT 1 FROM mcp_chat_identities i WHERE i.participant_id = p.id))
             AND NOT EXISTS (SELECT 1 FROM hosted_relay_participants other WHERE other.id <> p.id
               AND other.relaycast_workspace_id = p.relaycast_workspace_id AND other.agent_remote_id = p.agent_remote_id)
-          FOR UPDATE OF p`,
+          FOR NO KEY UPDATE OF p`,
         [row.id, row.grant_id, row.agent_remote_id, row.agent_name])).rows[0];
         if (!current) return;
         const key = decryptSecret(current.relaycast_api_key_ciphertext, keyring);
