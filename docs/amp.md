@@ -419,7 +419,8 @@ any of these values. The summary shows only `sgamp_…<last 4>`.
 ## MCP tools
 
 With Amp enabled, append `?tool_profile=provider-management` to your
-shared-sessions MCP URL and reconnect to use these tools:
+shared-sessions MCP URL and reconnect with your own Agent Relay sign-in to use
+these tools. MCP OAuth connections do not receive them.
 
 - `list_amp_threads`
 - `bind_amp_thread {thread_id}`
