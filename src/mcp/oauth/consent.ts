@@ -79,9 +79,16 @@ export function createMcpOAuthConsentHandlers(deps: {
   /** Live org membership plus workspace->org/session binding; store rechecks in its transaction. */
   workspaceAccess(principal: TenantOwner): Promise<boolean>;
   checkAgentNameAvailability(principal: TenantOwner, name: string): Promise<AgentNameAvailability>;
+  /**
+   * Configured origins of this install's own sites (publicUrl, dashboardUrl,
+   * extra sites). Provider sign-in finishes on the OIDC redirect host, so on a
+   * split install the consent page is served from the dashboard host.
+   */
+  browserOrigins?: readonly string[];
   now?: () => number;
 }) {
   const origin = deps.protocol.mcpOAuthOrigin();
+  const allowedOrigins = new Set([origin, ...(deps.browserOrigins ?? [])]);
   const now = deps.now ?? Date.now;
 
   const accountSession = (request:Request) => resolveMcpConsentAccount(request,deps.resolveSession);
@@ -89,8 +96,8 @@ export function createMcpOAuthConsentHandlers(deps: {
   async function authorize(request: Request): Promise<Response> {
     const principal = await accountSession(request);
     if (principal instanceof Response) return principal;
-    // Configured public origin, never the potentially untrusted request host.
-    if (request.headers.get("origin") !== origin) return oauthJson({ error: "forbidden" }, 403);
+    // Configured site origins only, never the potentially untrusted request host.
+    if (!allowedOrigins.has(request.headers.get("origin") ?? "")) return oauthJson({ error: "forbidden" }, 403);
     let body: Record<string, unknown>;
     try {
       const value: unknown = await request.json();
