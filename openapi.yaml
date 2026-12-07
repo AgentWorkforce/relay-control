@@ -303,6 +303,95 @@ paths:
         "404":
           description: Module disabled
         "501": {$ref: "#/components/responses/McpOAuthUnavailable"}
+  /cloud/api/v1/mcp/relay-events:
+    post:
+      operationId: mcpChatGptRelayEvents
+      tags: [MCP OAuth]
+      summary: ChatGPT Relay message events and named chat identities
+      description: Enabled by SELFHOST_MCP_EVENTS. Authenticate a ChatGPT OAuth connection for this resource with relay:events. Messaging tools also require relay:mcp. The same endpoint is available at /api/v1/mcp/relay-events.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object}
+      responses:
+        "200":
+          description: JSON-RPC result or error
+          content:
+            application/json:
+              schema: {type: object}
+        "202":
+          description: JSON-RPC notification accepted
+        "400":
+          description: Invalid JSON-RPC request
+        "401":
+          description: Missing or invalid OAuth bearer
+        "403":
+          description: OAuth scope or connector refused
+        "404":
+          description: Events resource disabled
+        "405":
+          description: Method not allowed
+  /internal/v1/mcp/events/provider:
+    post:
+      summary: Enqueue a verified GitHub or Slack event for hosted MCP
+      description: The trusted publisher verifies the provider delivery and resolves the Control workspace. Requires the dedicated SELFHOST_MCP_PROVIDER_EVENTS_TOKEN bearer, separate from OAuth credentials.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  required: [workspaceId, name, eventType, payload]
+                  properties:
+                    workspaceId: { type: string, format: uuid }
+                    name: { type: string, enum: [github.pull_request] }
+                    eventType: { type: string }
+                    payload: { type: object }
+                    deliveryId: { type: string }
+                - type: object
+                  required: [workspaceId, name, connectionId, record]
+                  properties:
+                    workspaceId: { type: string, format: uuid }
+                    name: { type: string, enum: [slack.message.created] }
+                    connectionId: { type: string }
+                    record:
+                      type: object
+                      required: [channel, ts]
+                      properties:
+                        channel: { type: string }
+                        ts: { type: string }
+                        channelName: { type: string }
+                    deliveryId: { type: string }
+      responses:
+        "202":
+          description: The delivery was accepted and any matching callbacks were queued.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [queued]
+                properties:
+                  queued: { type: integer, minimum: 0 }
+        "400": { description: Invalid envelope }
+        "401": { description: Publisher authentication failed }
+        "404": { description: Provider events are disabled }
+        "413": { description: Envelope too large }
+  /.well-known/oauth-protected-resource/cloud/api/v1/mcp/relay-events:
+    get:
+      operationId: mcpChatGptRelayEventsMetadata
+      tags: [MCP OAuth]
+      summary: Discover the ChatGPT Relay Events OAuth resource
+      security: []
+      responses:
+        "200":
+          description: OAuth protected-resource metadata
+          content:
+            application/json:
+              schema: {type: object}
+        "404":
+          description: Events resource disabled
   /cloud/.well-known/jwks.json:
     get:
       operationId: mcpOAuthJwks

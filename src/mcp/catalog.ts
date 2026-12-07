@@ -72,9 +72,8 @@ export const SHARED_SESSION_READ_TOOLS = ["open_shared_sessions", "search_shared
 /** Read-only proxies for the read API's /v1/relayfacts routes (relayfacts.ts). */
 export const RELAYFACTS_TOOLS = ["relayfacts_list", "relayfacts_get"] as const;
 const SCREEN_TOOLS = ["show_ui", "show_ui_guide"] as const;
-const EVENT_TOOLS = ["get_event", "get_recent_events",
-  "connect_muse_polling", "disconnect_muse_polling",
-  "answer_reply_question", "relay_events_status", "use_relay_identity"] as const;
+const EVENT_TOOLS = ["get_event", "get_recent_events", "relay_events_status",
+  "use_relay_identity", "list_relay_identities", "release_relay_identity"] as const;
 const INBOX_APP_TOOLS = ["relay_inbox", "relay_inbox_tab", "relay_inbox_refresh", "relay_inbox_conversation"] as const;
 const EVENTS_SETTINGS_TOOLS = ["settings.read", "settings.update"] as const;
 const CONNECT_TOOLS = ["create_connect", "host_connect_agent", "join_connect", "connect_send", "connect_inbox", "connect_status",
@@ -106,7 +105,7 @@ export type ToolGroupId =
 type GroupDefinition = {
   title: string;
   tools: readonly string[];
-  /** Cloud serves the group only on its relay-events endpoint, which self-host does not run. */
+  /** The shared sessions facade does not register this group. */
   relayEventsOnly?: boolean;
 };
 
@@ -232,6 +231,7 @@ export type CapabilityGroup = {
   restricted_tools?: Array<{ name: string; reason: string }>;
   reason?: string;
   how_to_enable?: string;
+  other_endpoint?: string;
   call_requirements?: string;
 };
 
@@ -250,9 +250,8 @@ export type CapabilityReport = {
 
 /**
  * What this connection can use and, for everything else, why not. Derived
- * from the same plan the server registered. Cloud's report also names its
- * relay-events endpoint (`other_endpoint`); self-host does not serve one, so
- * the field is omitted. `can_launch` is true only when the launch feature is
+ * from the same plan the server registered. The separate ChatGPT Events
+ * endpoint is listed when enabled. `can_launch` is true only when the launch feature is
  * selected and the consenting person's role read at
  * admission is owner or admin; each launch call checks again.
  */
@@ -272,6 +271,7 @@ export function describeCapabilities(input: {
   customerSupport?: boolean;
   grokRoutines?: boolean;
   grokEvents?: boolean;
+  chatEventsEndpoint?: string;
   agentRules?: boolean;
   /** An OAuth connection classified as Slashy (context.slashy). */
   slashy?: boolean;
@@ -387,8 +387,11 @@ export function describeCapabilities(input: {
       reason: "Webhook wake-ups require a Grok Bot OAuth connection on this self-hosted server.",
       how_to_enable: "Connect Grok Bot to this server's /cloud/api/v1/mcp/shared-sessions endpoint, then call connect_grok_bot_routine." };
     if (id === "events") return { ...base, status: "unavailable", tools: [...definition.tools],
-      reason: "The MCP Events endpoint is not available here. Self-hosted Grok Bot webhook wake-ups use the grok_routines group on this connection.",
-      how_to_enable: "Use connect_grok_bot_routine from a Grok Bot OAuth connection to this server's /cloud/api/v1/mcp/shared-sessions endpoint." };
+      ...(input.chatEventsEndpoint ? { other_endpoint: input.chatEventsEndpoint } : {}),
+      reason: "ChatGPT Relay Events uses a separate OAuth resource.",
+      how_to_enable: input.chatEventsEndpoint
+        ? "Connect from ChatGPT to the Events endpoint with relay:events."
+        : "Ask the operator to enable SELFHOST_MCP_EVENTS, then connect from ChatGPT with relay:events." };
     if (id === "replicas") return { ...base, status: "unavailable", tools: [...definition.tools],
       reason: "Replicas agents are not enabled on this self-hosted installation.",
       how_to_enable: "An operator sets SELFHOST_REPLICAS_ENABLED=true and an owner or admin connects Replicas in Settings → Connections." };

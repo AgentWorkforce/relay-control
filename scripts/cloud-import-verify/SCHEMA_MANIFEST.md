@@ -1,15 +1,16 @@
 # Reviewed target schema and verification scope
 
-`schema-manifest.json` is a committed reference built from all 107 checked-in
+`schema-manifest.json` is a committed reference built from all 108 checked-in
 Control migrations (including Codex sender adoption, Skip task grants, Grok
 routine receipts, the workspace group directory and the device web-session
-binding, operator-approved OP runtime authority and human inbox requests), in a fresh disposable
+binding, operator-approved OP runtime authority, human inbox requests and
+ChatGPT Relay Events), in a fresh disposable
 local PostgreSQL cluster. It is never generated from the target being qualified.
 Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 150 tables and 2,734 logical catalogue objects.
+The mandatory inventory has 154 tables and 2,806 logical catalogue objects.
 It covers tables/relation kind and RLS flags, column types/positions/nullability/
 defaults/identity/generated/collation, constraints and definitions/validation/
 deferral/FK-trigger state, indexes and definitions/predicates/validity/readiness/
@@ -97,3 +98,7 @@ enable the optional OP service composition.
 0107 adds 25 catalogue objects for the human inbox table, approval request
 metadata, and read-only inbox consent on OAuth grants. The prior 2,709 definitions
 and 106 migration hashes remain unchanged.
+
+0108 adds 72 catalogue objects for named ChatGPT identities and Events delivery.
+It adds four tables, 38 columns, 16 constraints and 14 indexes. The prior
+2,734 definitions and all 107 migration hashes remain unchanged.
