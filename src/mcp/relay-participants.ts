@@ -1916,20 +1916,43 @@ function createRelayService(context: McpContext) {
     [holder.id, remoteId, ciphertext, enrolled?.relaygateAgentId ?? null, now]);
   }
 
+  async function chatInbox() {
+    return hostedActor(undefined, async identity => ({ id: (identity as Hosted).row.id, name: identity.name }));
+  }
+
   async function nameChat(sessionHash: string, name: string, now: Date,
-    moveSubscriptions: (tx: SqlExecutor, grant: string, identity: string, inbox: { id: string; name: string }, now: Date) => Promise<void>) {
+    moveSubscriptions: (tx: SqlExecutor, grant: string, identity: string, inbox: { id: string; name: string }, now: Date, useDefault?: boolean) => Promise<void>) {
     if (!oauth || oauth.chatIdentity) throw new RelayToolError("This connection cannot name a chat.");
     const grant = oauth.access.grantId;
     const objective = "Hosted ChatGPT inbox";
     let enrolled: GateEnrolment | undefined;
+    const needsDefaultInbox = Symbol();
+    let defaultInbox: Awaited<ReturnType<typeof chatInbox>> | undefined;
     for (;;) {
       const named = await withOwnerLock(async tx => {
-        const previous = (await tx.query<{ agent_name: string }>(`SELECT p.agent_name FROM mcp_chat_identities i
+        const binding = await tx.query(`SELECT 1 FROM workspaces WHERE id = $1 AND relaycast_workspace_id = $2 FOR SHARE`,
+          [workspaceId, relayWorkspaceId]);
+        if (!binding.rows.length) {
+          // Gate enrollment is prepared before the owner lock. A rebind in
+          // that interval must not strand a newly minted, unrecorded actor.
+          if (gate && enrolled && freshAtGate(enrolled)) await gate.releaseOwnAgent(enrolled.token).catch(() => {});
+          throw new RelayToolError("The workspace Relaycast binding changed. Retry the request.");
+        }
+        const previous = (await tx.query<{ id: string; agent_name: string }>(`SELECT i.id, p.agent_name FROM mcp_chat_identities i
           JOIN hosted_relay_participants p ON p.id = i.participant_id WHERE i.grant_id = $1 AND i.session_hash = $2`,
-          [grant, sessionHash])).rows[0]?.agent_name;
+          [grant, sessionHash])).rows[0];
         if (name === oauth.access.agentName) {
+          if (previous) {
+            if (!defaultInbox) return needsDefaultInbox;
+            const current = await tx.query(`SELECT 1 FROM hosted_relay_participants
+              WHERE id = $1 AND workspace_id = $2 AND user_id = $3
+                AND relaycast_workspace_id = $4 AND agent_remote_id = $5 AND agent_name = $6 AND chat_grant_id IS NULL`,
+            [defaultInbox.id, workspaceId, userId, relayWorkspaceId, oauth.access.agentRemoteId, name]);
+            if (!current.rows.length) throw new RelayToolError("The connection inbox changed. Retry the request.");
+            await moveSubscriptions(tx, grant, previous.id, defaultInbox, now, true);
+          }
           await tx.query("DELETE FROM mcp_chat_identities WHERE grant_id = $1 AND session_hash = $2", [grant, sessionHash]);
-          return { name, previous, own: false };
+          return { name, previous: previous?.agent_name, own: false };
         }
         const rows = (await tx.query<{ id: string; agent_name: string; agent_remote_id: string; token_ciphertext: string; chat_ensured_at: Date | string | null }>(
           `SELECT id, agent_name, agent_remote_id, token_ciphertext, chat_ensured_at FROM hosted_relay_participants
@@ -1962,10 +1985,14 @@ function createRelayService(context: McpContext) {
           VALUES ($1, $2, $3, $4, $5, $5) ON CONFLICT (grant_id, session_hash) DO UPDATE SET
             participant_id = EXCLUDED.participant_id, last_seen_at = EXCLUDED.last_seen_at RETURNING id`,
           [randomUUID(), grant, sessionHash, participantId, now])).rows[0]!;
-        if (previous && previous !== name) await moveSubscriptions(tx, grant, identity.id, { id: participantId, name }, now);
+        if (previous && previous.agent_name !== name) await moveSubscriptions(tx, grant, identity.id, { id: participantId, name }, now);
         await pruneChatSessions(tx, grant, participantId, sessionHash, now);
-        return { name, previous, own: true };
+        return { name, previous: previous?.agent_name, own: true };
       });
+      if (named === needsDefaultInbox) {
+        defaultInbox = await chatInbox();
+        continue;
+      }
       if (named !== NEEDS_GATE_ENROLMENT) return named;
       enrolled = await prepareGateRegistration(name, objective, grant);
     }
@@ -1973,12 +2000,7 @@ function createRelayService(context: McpContext) {
 
   return {
     nameChat,
-    async chatInbox() {
-      return hostedActor(undefined, async identity => {
-        const rowId = (identity as Hosted).row.id;
-        return { id: rowId, name: identity.name };
-      });
-    },
+    chatInbox,
     withSpawnActor,
 
     async list(input: { status: "live" | "all" | "offline"; person?: string; query?: string; include_stale?: boolean; limit?: number; as?: string }) {

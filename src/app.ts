@@ -87,6 +87,7 @@ import {
   DESKTOP_WORKSPACES_SCOPE,
   InvitationRequiredError,
   MembershipConflictError,
+  NamedChatBindingInUse,
   NODE_ID_PATTERN,
   NodeClaimError,
   OrganizationBoundaryError,
@@ -2859,6 +2860,9 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
         name: stringField(body, "name", false),
         relaycastWorkspaceId: stringField(body, "relaycastWorkspaceId", false),
         relaycastApiKey: stringField(body, "relaycastApiKey", false),
+      }).catch((error: unknown) => {
+        if (error instanceof NamedChatBindingInUse) throw new HttpError(409, "workspace_in_use", error.message);
+        throw error;
       });
       if (!updated) throw new HttpError(404, "workspace_not_found", "Workspace not found");
       json(response, 200, updated);

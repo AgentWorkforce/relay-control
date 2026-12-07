@@ -128,7 +128,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
     token: (world.agents.get(from) ?? world.addAgent(from, {})).token, to, text, idempotencyKey: randomUUID(),
   });
   return { rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base,
-    advance: (ms = 1_000) => { now = new Date(now.getTime() + ms); } };
+    clock: () => now, advance: (ms = 1_000) => { now = new Date(now.getTime() + ms); } };
 }
 
 test("the ChatGPT Events group works with Events consent while messaging still requires its own scope", async t => {
@@ -201,6 +201,47 @@ test("the cap counts distinct active names, allows reuse, and returns a sorted l
   assert.equal((await tool("outside")).result.structuredContent.agent, "outside");
 });
 
+test("a chat returning to the base name moves only its own callback", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  const prior = await f.subscribe("work", {}, "work");
+  await f.name("other");
+  f.advance();
+  const other = await f.subscribe("other", {}, "other");
+  assert.equal((await f.name("work", DEFAULT_AGENT)).own_identity, false);
+  assert.deepEqual(await f.status(prior.id), {
+    id: prior.id, agent_name: DEFAULT_AGENT, status: "active", chat_identity_id: null,
+  });
+  assert.equal((await f.status(other.id)).agent_name, NAMED);
+  await f.dm(DEFAULT_AGENT, "base again");
+  await f.worker.runOnce();
+  assert.deepEqual(f.callbacks.map(row => row.path), ["/work"]);
+});
+
+test("a split emoji and NUL do not poison a Relaycast page", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  await f.subscribe("work", {}, "work");
+  await f.dm(NAMED, "a".repeat(199) + "🙂\u0000!");
+  await f.dm(NAMED, "another event");
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.length, 2);
+  const recent = (await f.tool("get_recent_events", {}, "work")).events;
+  assert.ok(recent.some((event: { data: { text: string; summary: string } }) =>
+    event.data.summary === "a".repeat(199) + "🙂" && event.data.text.endsWith("🙂�!")));
+  assert.equal(f.world.pending(NAMED).length, 0);
+});
+
+test("workspace rebind waits for named actor cleanup on the old Relaycast", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  const update = { organizationId: f.owner.organizationId, workspaceId: f.owner.workspaceId,
+    relaycastWorkspaceId: "new-relay", relaycastApiKey: "rk_new" };
+  await assert.rejects(f.store.updateWorkspace(update), /Release this workspace's named chat identities/);
+  assert.equal((await f.tool("release_relay_identity", { name: NAMED })).status, "removed");
+  assert.equal((await f.store.updateWorkspace(update))?.relaycastWorkspaceId, "new-relay");
+});
+
 test("named chat callbacks receive addressed Relay channel events but not ordinary channel posts", async t => {
   const f = await fixture(t);
   await f.name("work");
@@ -232,14 +273,14 @@ test("verified provider envelopes deliver filtered GitHub and Slack events to th
   const delivery = { url: "https://connectors.api.openai.com/providers", secret: WEBHOOK_SECRET };
   const github = "github.pull_request";
   const slack = "slack.message.created";
-  await f.rpc("events/subscribe", { name: github, arguments: { repo: "ACME/Repo", actions: ["opened"] }, delivery }, "work");
+  await f.rpc("events/subscribe", { name: github, arguments: { repo: "ACME/Repo", actions: ["opened", "dismissed"] }, delivery }, "work");
   await f.rpc("events/subscribe", { name: slack, arguments: { channel: "#support" }, delivery }, "work");
   const githubEnvelope = { name: github, workspaceId: f.owner.workspaceId, eventType: "pull_request", deliveryId: "github-1",
     payload: { action: "opened", repository: { full_name: "acme/repo" }, number: 10,
       pull_request: { number: 10, title: "Change", body: "full PR body" }, sender: { login: "developer" } } };
   const slackEnvelope = { name: slack, workspaceId: f.owner.workspaceId, connectionId: "slack-A",
     record: { _webhook: { eventType: "message.created" }, channel: "C0123456789", channelName: "support",
-      ts: (Date.now() / 1000 + 2).toFixed(6), text: "full Slack text", user: "U123" } };
+      ts: (f.clock().getTime() / 1000 + 2).toFixed(6), text: "full Slack text " + "s".repeat(183) + "🙂 is intact", user: "U123" } };
   const post = (body: object, token = PROVIDER_TOKEN) => fetch(f.base + PROVIDER_EVENTS_PATH, {
     method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${token}` }, body: JSON.stringify(body),
   });
@@ -248,15 +289,56 @@ test("verified provider envelopes deliver filtered GitHub and Slack events to th
   assert.deepEqual(await (await post({ ...githubEnvelope, payload: { ...githubEnvelope.payload, action: "closed" } })).json(), { queued: 0 });
   assert.deepEqual(await (await post(githubEnvelope)).json(), { queued: 1 });
   assert.deepEqual(await (await post(githubEnvelope)).json(), { queued: 0 });
+  const dismissed = { ...githubEnvelope, eventType: "pull_request_review", deliveryId: "github-2",
+    payload: { ...githubEnvelope.payload, action: "dismissed",
+      review: { submitted_at: "2020-01-01T00:00:00Z", body: "old review dismissed" } } };
+  assert.deepEqual(await (await post(dismissed)).json(), { queued: 1 });
   assert.deepEqual(await (await post(slackEnvelope)).json(), { queued: 1 });
   await f.worker.runOnce();
-  assert.deepEqual(f.callbacks.map(row => row.name).sort(), [github, slack]);
+  assert.deepEqual(f.callbacks.map(row => row.name).sort(), [github, github, slack]);
   for (const wake of f.callbacks) {
     assert.equal("detail" in wake, false);
     const detail = await f.get(wake.eventId, "work");
     assert.equal(detail.data.agent, NAMED);
-    assert.ok(JSON.stringify(detail.detail).includes(wake.name === github ? "full PR body" : "full Slack text"));
+    assert.match(JSON.stringify(detail.detail), wake.name === github ? /full PR body|old review dismissed/ : /full Slack text.*🙂/);
   }
+});
+
+test("the newest provider subscription cannot intercept Relay identity checks or provider retries", async t => {
+  const f = await fixture(t);
+  const relay = await f.subscribe("relay");
+  const provider = (path: string) => ({
+    url: `https://connectors.api.openai.com/${path}`, secret: WEBHOOK_SECRET,
+  });
+  const github = await f.rpc("events/subscribe", {
+    name: "github.pull_request", arguments: { repo: "acme/repo" }, delivery: provider("github"),
+  });
+  f.advance();
+  const slack = await f.rpc("events/subscribe", {
+    name: "slack.message.created", arguments: { channel: "support" }, delivery: provider("slack"),
+  });
+  await f.name("work");
+  assert.deepEqual((await f.checks()).map(row => row.subscription_id), [relay.id]);
+  const post = await fetch(f.base + PROVIDER_EVENTS_PATH, {
+    method: "POST", headers: { "content-type": "application/json", authorization: `Bearer ${PROVIDER_TOKEN}` },
+    body: JSON.stringify({ name: "github.pull_request", workspaceId: f.owner.workspaceId, eventType: "pull_request",
+      payload: { action: "opened", repository: { full_name: "acme/repo" }, number: 10, pull_request: { number: 10 } } }),
+  });
+  assert.deepEqual(await post.json(), { queued: 1 });
+  let fail = true;
+  f.callback.onSend = async event => {
+    if (event.path === "/github" && fail) throw new Error("transient callback outage");
+  };
+  await f.worker.deliver();
+  const retry = (await f.database.query(`SELECT subscription_id, status FROM mcp_chat_event_deliveries d
+    JOIN mcp_chat_events e ON e.id = d.event_id WHERE e.payload->>'name' = 'github.pull_request'`)).rows;
+  assert.deepEqual(retry, [{ subscription_id: github.id, status: "pending" }]);
+  fail = false;
+  f.advance(5_000);
+  await f.worker.deliver();
+  assert.equal(f.callbacks.filter(row => row.path === "/github").length, 2);
+  assert.ok(!f.callbacks.some(row => row.path === "/slack"));
+  assert.equal((await f.status(slack.id)).status, "active");
 });
 
 test("Kyle's sequence: one keyless check binds the newest callback and refresh follows its identity row", async t => {

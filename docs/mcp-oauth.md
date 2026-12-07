@@ -353,6 +353,8 @@ Each connection holds up to 100 different named chat identities. Use
 `release_relay_identity` detaches all chats sharing the exact name, retires
 their callbacks and clears their delivery queue while retaining event history.
 If Relaycast is unavailable, retry the same name until it is removed.
+Release named identities before changing the workspace's Relaycast binding,
+while Control still has the credentials for the old binding.
 
 The `relay.message` subscription also receives addressed
 `relay.channel_message` events for the same inbox. A plain channel post

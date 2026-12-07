@@ -6,6 +6,7 @@ import { chatIdentityForSession, chatIdentityStillBound, chatListenKey, MAX_CHAT
 import { ChatEventsError, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_MESSAGE_EVENT, parseSubscription, senderFilterKey, withoutSelfSenderFilter, type ChatEventName } from "./protocol.js";
 import { GITHUB_PULL_REQUEST_EVENT, GITHUB_PULL_REQUEST_NEXT_STEPS } from "./github-pull-request.js";
 import { SLACK_MESSAGE_CREATED_EVENT, SLACK_MESSAGE_CREATED_NEXT_STEPS } from "./slack-message.js";
+import { jsonbEventFields } from "./event-text.js";
 
 export type ChatInbox = { id: string; name: string };
 type Subscription = {
@@ -48,7 +49,8 @@ const CHECK_TEXT = "Agent Relay identity check. Fetch this event so Agent Relay 
 
 export function relayEvent(id: string, now: Date, data: Record<string, unknown>, name: ChatEventName = RELAY_MESSAGE_EVENT,
   detail?: Record<string, unknown>): RelayEvent {
-  return { eventId: id, name, timestamp: now.toISOString(), cursor: id, data, ...(detail ? { detail } : {}) };
+  return { eventId: id, name, timestamp: now.toISOString(), cursor: id, data: jsonbEventFields(data),
+    ...(detail ? { detail: jsonbEventFields(detail) } : {}) };
 }
 
 function subscriptionKey(grant: string, args: ReturnType<typeof parseSubscription>) {
@@ -259,8 +261,17 @@ export class ChatEvents {
   }
 
   async retryReplaced(tx: SqlExecutor, grant: string, subId: string, participant: string, now: Date) {
+    const original = (await tx.query<Subscription>(
+      "SELECT * FROM mcp_chat_event_subscriptions WHERE grant_id = $1 AND id = $2", [grant, subId])).rows[0];
+    if (original?.event_name !== RELAY_MESSAGE_EVENT) {
+      if (!original || original.participant_id !== participant || original.status !== "active" || new Date(original.refresh_before) <= now) {
+        await this.handover(tx, [subId], null, now, participant);
+      }
+      return;
+    }
     const active = (await tx.query<Subscription>(`SELECT * FROM mcp_chat_event_subscriptions
       WHERE grant_id = $1 AND participant_id = $2 AND status = 'active' AND refresh_before > $3
+        AND event_name = 'relay.message'
       ORDER BY created_at DESC, id DESC LIMIT 1`, [grant, participant, now])).rows[0];
     if (active?.id !== subId) await this.handover(tx, [subId], active ?? null, now, participant);
   }
@@ -270,7 +281,7 @@ export class ChatEvents {
       WHERE i.grant_id = $1 AND p.relaycast_workspace_id = $2 AND i.last_seen_at > $3 AND NOT EXISTS (
         SELECT 1 FROM mcp_chat_event_subscriptions s WHERE s.grant_id = i.grant_id AND s.participant_id = p.id
           AND (s.chat_identity_id = i.id OR s.chat_identity_id IS NULL)
-          AND s.status = 'active' AND s.refresh_before > $4) LIMIT 1`,
+          AND s.event_name = 'relay.message' AND s.status = 'active' AND s.refresh_before > $4) LIMIT 1`,
     [grant, relay, new Date(now.getTime() - RECENT_IDENTITY_MS), now])).rows.length > 0;
   }
 
@@ -278,6 +289,7 @@ export class ChatEvents {
     await this.withGrant(oauth, async (tx, grant, now) => {
       const bound = await tx.query(`SELECT 1 FROM mcp_chat_event_subscriptions
         WHERE grant_id = $1 AND agent_name = $2 AND chat_identity_id IS NOT NULL AND status = 'active' AND refresh_before > $3
+          AND event_name = 'relay.message'
           AND EXISTS (SELECT 1 FROM mcp_chat_identities i JOIN hosted_relay_participants p ON p.id = i.participant_id
             WHERE i.id = mcp_chat_event_subscriptions.chat_identity_id AND i.grant_id = $1
               AND i.participant_id = mcp_chat_event_subscriptions.participant_id AND p.agent_name = $2) LIMIT 1`,
@@ -287,6 +299,7 @@ export class ChatEvents {
         JOIN hosted_relay_participants p ON p.id = s.participant_id
         JOIN mcp_oauth_grants g ON g.id = s.grant_id AND g.agent_remote_id = p.agent_remote_id
         WHERE s.grant_id = $1 AND s.status = 'active' AND s.refresh_before > $2 AND p.chat_grant_id IS NULL
+          AND s.event_name = 'relay.message'
         ORDER BY s.created_at DESC, s.id DESC LIMIT 1`, [grant, now])).rows[0];
       if (newest) await this.sendIdentityCheck(tx, grant, newest.id, "naming", now);
     });
@@ -294,7 +307,8 @@ export class ChatEvents {
 
   async sendIdentityCheck(tx: SqlExecutor, grant: string, id: string, trigger: "naming" | "subscribe", now: Date) {
     const sub = (await tx.query<Subscription>(`SELECT * FROM mcp_chat_event_subscriptions WHERE id = $1
-      AND grant_id = $2 AND status = 'active' AND refresh_before > $3 AND chat_identity_id IS NULL`, [id, grant, now])).rows[0];
+      AND grant_id = $2 AND status = 'active' AND refresh_before > $3 AND chat_identity_id IS NULL
+      AND event_name = 'relay.message'`, [id, grant, now])).rows[0];
     if (!sub) return;
     const recent = await tx.query(`SELECT 1 FROM mcp_chat_events WHERE check_subscription_id = $1 AND created_at >= $5 AND (
       created_at > $2 OR ($3 = 'naming' AND check_trigger = 'naming' AND created_at > $4)) LIMIT 1`,
@@ -306,6 +320,7 @@ export class ChatEvents {
       WHERE i.grant_id = $1 AND i.last_seen_at > $3
         AND NOT EXISTS (SELECT 1 FROM mcp_chat_event_subscriptions bound WHERE bound.grant_id = $1
           AND bound.participant_id = i.participant_id AND bound.status = 'active' AND bound.refresh_before > $4
+          AND bound.event_name = 'relay.message'
           AND (bound.chat_identity_id = i.id OR bound.chat_identity_id IS NULL))
       LIMIT 2`, [grant, sub.participant_id, new Date(now.getTime() - RECENT_IDENTITY_MS), now])).rows;
     // A check fetched through a separate automation can confirm a uniquely
@@ -345,7 +360,7 @@ export class ChatEvents {
     return "bound";
   }
 
-  private async moveSubscription(tx: SqlExecutor, prior: Subscription, identityId: string, inbox: ChatInbox, now: Date) {
+  private async moveSubscription(tx: SqlExecutor, prior: Subscription, identityId: string | null, inbox: ChatInbox, now: Date) {
     await tx.query(`UPDATE mcp_chat_event_subscriptions SET participant_id = $2, agent_name = $3, chat_identity_id = $4, sender_filter = $5
       WHERE id = $1 AND grant_id = $6`, [prior.id, inbox.id, inbox.name, identityId,
       withoutSelfSenderFilter(prior.sender_filter, inbox.name), prior.grant_id]);
@@ -357,11 +372,11 @@ export class ChatEvents {
     await this.selectNewest(tx, prior.grant_id, inbox.id, now);
   }
 
-  async moveNamedChat(tx: SqlExecutor, grant: string, identityId: string, inbox: ChatInbox, now: Date) {
+  async moveNamedChat(tx: SqlExecutor, grant: string, identityId: string, inbox: ChatInbox, now: Date, useDefault = false) {
     const rows = (await tx.query<Subscription>(`SELECT * FROM mcp_chat_event_subscriptions WHERE grant_id = $1
       AND chat_identity_id = $2 AND participant_id <> $3 AND status <> 'cancelled' AND refresh_before > $4`,
     [grant, identityId, inbox.id, now])).rows;
-    for (const row of rows) await this.moveSubscription(tx, row, identityId, inbox, now);
+    for (const row of rows) await this.moveSubscription(tx, row, useDefault ? null : identityId, inbox, now);
   }
 
   async restoreExpired() {

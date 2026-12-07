@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { truncateEventText } from "./event-text.js";
 
 // Normalization and discovery contract from Cloud at 233ab290.
 export const SLACK_MESSAGE_CREATED_EVENT = "slack.message.created";
@@ -72,7 +73,7 @@ export type SlackMessageCreatedEvent = {
 
 function summarize(value: string): string {
   const flat = value.replace(/\s+/g, " ").trim();
-  return flat.length <= 200 ? flat : `${flat.slice(0, 199)}…`;
+  return truncateEventText(flat, 200, "…");
 }
 
 function slackTimestamp(value: string | null): Date | null {

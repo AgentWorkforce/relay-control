@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { truncateEventText } from "./event-text.js";
 
 // Normalization and discovery contract from Cloud at 233ab290.
 export const GITHUB_PULL_REQUEST_EVENT = "github.pull_request";
@@ -136,7 +137,7 @@ const record = (value: unknown): Record<string, unknown> | null =>
 const text = (value: unknown): string | null => typeof value === "string" ? value : null;
 const integer = (value: unknown): number | null => typeof value === "number" && Number.isSafeInteger(value) ? value : null;
 const id = (value: unknown): string | number | null => typeof value === "string" || integer(value) !== null ? value as string | number : null;
-const body = (value: unknown): string | null => typeof value === "string" ? value.length > BODY_CHARS ? `${value.slice(0, BODY_CHARS - 1)}…` : value : null;
+const body = (value: unknown): string | null => typeof value === "string" ? truncateEventText(value, BODY_CHARS, "…") : null;
 const login = (value: unknown) => text(record(value)?.login);
 
 /** JSON with object keys sorted, so equal payloads hash equally whatever their key order. */
@@ -149,7 +150,7 @@ function canonicalJson(value: unknown): string {
 
 function summarize(value: string): string {
   const flat = value.replace(/\s+/g, " ").trim();
-  return flat.length <= SUMMARY_CHARS ? flat : `${flat.slice(0, SUMMARY_CHARS - 1)}…`;
+  return truncateEventText(flat, SUMMARY_CHARS, "…");
 }
 
 function timestamp(...values: unknown[]): Date | null {
@@ -220,7 +221,10 @@ export function githubPullRequestEventFrom(input: GitHubWebhookInput): GitHubPul
   const base = record(pullRequest?.base);
   return {
     sourceId,
-    occurredAt: timestamp(subject?.updated_at, review?.submitted_at, subject?.created_at, pull?.updated_at),
+    // A deletion or dismissal does not carry the action timestamp on the
+    // old object. Use the trusted publisher delivery's arrival time instead.
+    occurredAt: action === "dismissed" || action === "deleted" ? null
+      : timestamp(subject?.updated_at, review?.submitted_at, subject?.created_at, pull?.updated_at),
     match: { repo, pullNumber, event: kind, action },
     data: { repo, pullNumber, event: kind, action, actor, title, url, summary },
     detail: {

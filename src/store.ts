@@ -80,6 +80,7 @@ const DESKTOP_HANDOFF_TTL_MS = 15 * 60 * 1_000;
 const RELAYCAST_BINDING_CLAIM_TTL_SQL = "interval '6 minutes'";
 
 class RelaycastBindingMoved extends Error {}
+export class NamedChatBindingInUse extends Error {}
 /** The Desktop consent screen's single-use token lives as long as the screen. */
 const DESKTOP_CONSENT_TOKEN_TTL_MS = 10 * 60 * 1_000;
 const DESKTOP_SESSION_LABEL = "Agent Relay Desktop";
@@ -558,6 +559,11 @@ export class ControlPlaneStore {
           if (!locked) return null;
           if (locked.relaycast_workspace_id !== before.relaycast_workspace_id) throw new RelaycastBindingMoved();
 
+          if (targetRelaycastWorkspaceId !== locked.relaycast_workspace_id) {
+            const held = await tx.query(`SELECT 1 FROM hosted_relay_participants
+              WHERE workspace_id = $1 AND chat_grant_id IS NOT NULL LIMIT 1`, [input.workspaceId]);
+            if (held.rows.length) throw new NamedChatBindingInUse("Release this workspace's named chat identities before changing its Relaycast binding.");
+          }
           const effectiveKey = apiKey ?? decryptSecret(locked.ciphertext, this.encryptionKeyring);
           // A same-binding key replacement that waited behind rekey must not
           // put its stale input back after rotation. A deliberate reset made

@@ -8,6 +8,7 @@ import { eventHeaders, hasOtherSenderFilter, senderFilterKey, CHECK_TTL_MS, DAY_
 import { ChatEvents, relayEvent, type RelayEvent } from "./service.js";
 import { GITHUB_PULL_REQUEST_EVENT, matchesGitHubPullRequestFilter, type GitHubPullRequestEvent } from "./github-pull-request.js";
 import { SLACK_MESSAGE_CREATED_EVENT, matchesSlackMessageCreatedFilter, type SlackMessageCreatedEvent } from "./slack-message.js";
+import { truncateEventText } from "./event-text.js";
 
 type InboxRow = {
   id: string;
@@ -306,7 +307,7 @@ export class ChatEventsWorker {
           const id = `evt_${hashSecret(JSON.stringify([sub.grant_id, row.id, delivery.message_id])).slice(0, 32)}`;
           const full = relayEvent(id, now, {
             messageId: delivery.message_id, from: delivery.sender, agent: remote.name, text: delivery.text,
-            summary: delivery.text.slice(0, 200), conversationId: delivery.conversation_id, threadId: delivery.thread_id,
+            summary: truncateEventText(delivery.text, 200), conversationId: delivery.conversation_id, threadId: delivery.thread_id,
             ...channel,
           }, channel ? RELAY_CHANNEL_MESSAGE_EVENT : undefined);
           const inserted = await tx.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload)
