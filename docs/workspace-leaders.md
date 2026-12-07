@@ -156,13 +156,26 @@ No membership write was sent when `mutation_attempted` is false. When true,
 `outcome: failed` or `outcome: mismatch` requires reconciliation with the engine
 audit.
 
-
 Identity-change refusals are emitted at warning level with
-`refusal_reason=identity_changed`; the field-based alert replaces the former
-pre-mutation mismatch/error signal. Alert on the field rather than relying only
-on log severity. Missing pinned-agent records are identity drift, while an
-unjoined caller has `no_identity`. A non-null reason can accompany
+`refusal_reason=identity_changed`. Pre-mutation identity changes were previously
+indistinguishable `refused` warnings. Alert on
+`event=workspace_leader.self AND refusal_reason=identity_changed` (any occurrence
+should trigger investigation), rather than relying only on log severity. Missing
+pinned-agent records are identity drift, while an unjoined caller has `no_identity`. A non-null reason can accompany
 `mutation_attempted=true` when the engine definitively refuses the attempted
 request (for example a 4xx). These fields are operational identifiers, not
 bearer credentials. A 401 without positive identity-drift evidence remains an
 `upstream_refusal`; operators should include it in credential health monitoring.
+
+For renamed Codex chats, the verified current DM sender is the acting identity;
+a released pre-rename original does not veto that sender. When no sender is
+synced, `sender_unavailable` takes precedence over the original's released
+status and retains the original's stored actor for diagnosis. Typed drift in
+the sender proof retains `identity_changed` and the stored sender actor.
+Identity or ownership drift takes precedence over a replacement roster row's
+released status. Ordinary conversation fallback remains unchanged.
+
+First-lookup rate limits or outages can still lack actor fields; correlate them
+by workspace and principal. Monitor `local_refusal` volume as a catch-all for
+untyped setup guards. The shared refusal error subclasses the existing tool
+error; only leadership consumes its reason for audit and retry classification.

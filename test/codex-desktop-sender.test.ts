@@ -674,6 +674,7 @@ for (const provider of [false, true]) {
   test(`workspace leadership uses the current verified Codex DM sender (provider=${provider})`, async t => {
     enableWorkspaceLeaderSelf(t);
     const f = await fixture(t, provider);
+    f.original.status = "released";
     Object.assign(f.original, { workspaceKey: "rk_primary" });
     Object.assign(f.current, { workspaceKey: "rk_primary" });
     for (const tool of ["become_workspace_leader", "leave_workspace_leader"]) {
@@ -683,7 +684,15 @@ for (const provider of [false, true]) {
     }
     assert.ok(f.env.world.leaderAudit.every(event => event.agent_id === f.current.id));
     await f.sync([f.identity(f.original, "codex")]);
-    assert.match(error(await f.call("become_workspace_leader")), /sender|sync/i);
+    const warning = t.mock.method(console, "warn", () => {});
+    for (const tool of ["become_workspace_leader", "leave_workspace_leader"]) {
+      assert.match(error(await f.call(tool)), /sender|sync/i);
+      const event = warning.mock.calls.filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership").at(-1)!.arguments[1] as Record<string, unknown>;
+      assert.equal(event.refusal_reason, "sender_unavailable");
+      assert.equal(event.agent_id, f.original.id);
+      assert.equal(event.agent_name, f.original.name);
+      assert.equal(event.mutation_attempted, false);
+    }
     assert.equal(f.env.world.leaderAudit.length, 2);
   });
 }
@@ -694,11 +703,13 @@ for (const provider of [false, true]) {
     enableWorkspaceLeaderSelf(t);
     const f = await fixture(t, provider);
     Object.assign(f.original, { workspaceKey: "rk_primary" });
+    Object.assign(f.current, { workspaceKey: "rk_primary" });
     const original = f.env.world.handle;
     let reason: "identity_changed" | "released" = "identity_changed";
+    let actingSender = false;
     t.mock.method(f.env.world, "handle", async (...args: Parameters<typeof original>) => {
       const result = await original(...args);
-      if (args[0] !== "GET" || args[1] !== "/v1/agent" || args[3] !== f.original.token || !result) return result;
+      if (args[0] !== "GET" || args[1] !== "/v1/agent" || args[3] !== (actingSender ? f.current.token : f.original.token) || !result) return result;
       const body = result.body as { ok: boolean; data: Record<string, unknown> };
       return { ...result, body: { ...body, data: { ...body.data,
         ...(reason === "released" ? { status: "released" } : { id: "replacement", name: "UNTRUSTED_OBSERVED_NAME" }),
@@ -707,14 +718,40 @@ for (const provider of [false, true]) {
     const warning = t.mock.method(console, "warn", () => {});
     for (const value of ["identity_changed", "released"] as const) {
       reason = value;
+      actingSender = value === "released";
       for (const tool of ["become_workspace_leader", "leave_workspace_leader"]) {
         assert.match(error(await f.call(tool)), /Nothing was sent/);
         const event = warning.mock.calls.filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership").at(-1)!.arguments[1] as Record<string, unknown>;
         assert.equal(event.refusal_reason, reason);
-        assert.equal(event.agent_id, f.original.id);
-        assert.equal(event.agent_name, f.original.name);
+        assert.equal(event.agent_id, actingSender ? f.current.id : f.original.id);
+        assert.equal(event.agent_name, actingSender ? f.current.name : f.original.name);
         assert.equal(event.mutation_attempted, false);
       }
+    }
+    assert.equal(f.env.world.leaderAudit.length, 0);
+    assert.doesNotMatch(JSON.stringify(warning.mock.calls), /UNTRUSTED_OBSERVED_NAME/);
+  });
+}
+
+for (const provider of [false, true]) {
+  test(`leadership keeps typed drift from the current Codex sender proof (provider=${provider})`, async t => {
+    enableWorkspaceLeaderSelf(t);
+    const f = await fixture(t, provider);
+    const handle = f.env.world.handle;
+    t.mock.method(f.env.world, "handle", async (...args: Parameters<typeof handle>) => {
+      const result = await handle(...args);
+      if (args[0] !== "GET" || args[1] !== "/v1/agent" || args[3] !== f.current.token || !result) return result;
+      const body = result.body as { ok: boolean; data: Record<string, unknown> };
+      return { ...result, body: { ...body, data: { ...body.data, id: "replacement", name: "UNTRUSTED_OBSERVED_NAME" } } };
+    });
+    const warning = t.mock.method(console, "warn", () => {});
+    for (const tool of ["become_workspace_leader", "leave_workspace_leader"]) {
+      assert.match(error(await f.call(tool)), /Nothing was sent/);
+      const event = warning.mock.calls.filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership").at(-1)!.arguments[1] as Record<string, unknown>;
+      assert.equal(event.refusal_reason, "identity_changed");
+      assert.equal(event.agent_id, f.current.id);
+      assert.equal(event.agent_name, f.current.name);
+      assert.equal(event.mutation_attempted, false);
     }
     assert.equal(f.env.world.leaderAudit.length, 0);
     assert.doesNotMatch(JSON.stringify(warning.mock.calls), /UNTRUSTED_OBSERVED_NAME/);

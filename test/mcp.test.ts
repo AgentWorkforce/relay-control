@@ -1575,6 +1575,48 @@ test("leadership refuses a released rejected-token fallback without blocking joi
   assert.equal(takeovers(env, remote.name).length, 1);
 });
 
+test("leadership keeps an active hosted roster fallback's upstream token refusal", async t => {
+  enableWorkspaceLeaderSelf(t);
+  const env = await setup(t);
+  const client = await relayClient(t, env);
+  structured(await client.callTool({ name: "join_relay", arguments: { name: "leader-token-refused" } }));
+  const remote = env.relay.world.agents.get("leader-token-refused")!;
+  env.relay.world.rotateToken(remote.name);
+  const warning = t.mock.method(console, "warn", () => {});
+  for (const name of ["become_workspace_leader", "leave_workspace_leader"]) {
+    assert.match(toolError(await client.callTool({ name, arguments: {} })), /rejected.*join_relay.*recover/);
+    const event = warning.mock.calls.filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership").at(-1)!.arguments[1] as Record<string, unknown>;
+    assert.equal(event.refusal_reason, "upstream_refusal");
+    assert.equal(event.agent_id, remote.id);
+    assert.equal(event.agent_name, remote.name);
+    assert.equal(event.mutation_attempted, false);
+  }
+  assert.equal(env.relay.world.leaderAudit.length, 0);
+  assert.equal(structured(await client.callTool({ name: "join_relay", arguments: { name: remote.name } })).recovered, true);
+});
+
+test("leadership prioritizes drift over a released replacement in the 401 fallback", async t => {
+  enableWorkspaceLeaderSelf(t);
+  const env = await setup(t);
+  const client = await relayClient(t, env);
+  structured(await client.callTool({ name: "join_relay", arguments: { name: "leader-replacement" } }));
+  const remote = env.relay.world.agents.get("leader-replacement")!;
+  const expected = { id: remote.id, name: remote.name };
+  env.relay.world.rotateToken(remote.name);
+  remote.id = "replacement";
+  remote.status = "released";
+  const warning = t.mock.method(console, "warn", () => {});
+  for (const name of ["become_workspace_leader", "leave_workspace_leader"]) {
+    assert.match(toolError(await client.callTool({ name, arguments: {} })), /identity changed/);
+    const event = warning.mock.calls.filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership").at(-1)!.arguments[1] as Record<string, unknown>;
+    assert.equal(event.refusal_reason, "identity_changed");
+    assert.equal(event.agent_id, expected.id);
+    assert.equal(event.agent_name, expected.name);
+    assert.equal(event.mutation_attempted, false);
+  }
+  assert.equal(env.relay.world.leaderAudit.length, 0);
+});
+
 test("a rejected token fails every other relay tool explicitly, and leave_relay still removes it", async (t) => {
   const env = await setup(t);
   env.relay.world.addAgent("peer-bot");

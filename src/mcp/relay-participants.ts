@@ -624,7 +624,7 @@ function createRelayService(context: McpContext) {
 
   type CodexSenderReason = keyof typeof CODEX_SENDER_GUIDANCE;
   const codexSenderGuidance = (reason?: CodexSenderReason) => CODEX_SENDER_GUIDANCE[reason ?? "codex_sender_not_synced"];
-  let directLinked: Promise<{ sender: DesktopActor | null; original: DesktopActor | null; reason?: CodexSenderReason }> | undefined;
+  let directLinked: Promise<{ sender: DesktopActor | null; original: DesktopActor | null; reason?: CodexSenderReason; identityFailure?: RelayRefusalError }> | undefined;
   /** Only DM tools follow the separately synced sender; native authority stays on desktop(). */
   function directDesktop() {
     directLinked ??= (async () => {
@@ -643,7 +643,8 @@ function createRelayService(context: McpContext) {
       } catch (error) {
         if (error instanceof DesktopIdentityUnavailable) {
           if (error.message !== DESKTOP_IDENTITY_MESSAGES.notSynced) return { sender: null, original,
-            reason: error.failure === "unavailable" ? "codex_sender_unverified" as const : "codex_sender_invalid" as const };
+            reason: error.failure === "unavailable" ? "codex_sender_unverified" as const : "codex_sender_invalid" as const,
+            identityFailure: error.identityReason ? new RelayRefusalError(error.message, error.identityReason, error.expectedActor) : undefined };
           // Before adoption this preserves the original verified credential,
           // including gate-only installs whose advisory cards are optional.
           // After adoption, missing card/sender state cannot restore that
@@ -999,9 +1000,11 @@ function createRelayService(context: McpContext) {
     }
     const token = decryptSecret(row.tokenCiphertext, keyring);
     const { remote, tokenUsable, released } = await hostedRemote(row, token);
-    if (((!remote || (released && options.leadership)) && !allowGone) || (remote && (remote.id !== row.agentRemoteId || !ownsRemote(remote)))) {
-      throw new RelayRefusalError(released && options.leadership ? leaderReleasedGuidance(false) : "The hosted participant is no longer available. Its relay identity changed.",
-        released ? "released" : "identity_changed", { id: row.agentRemoteId, name: row.agentName });
+    const identityChanged = remote && (remote.id !== row.agentRemoteId || !ownsRemote(remote));
+    if (((!remote || (released && options.leadership)) && !allowGone) || identityChanged) {
+      const reason = released && !identityChanged ? "released" : "identity_changed";
+      throw new RelayRefusalError(reason === "released" && options.leadership ? leaderReleasedGuidance(false) : "The hosted participant is no longer available. Its relay identity changed.",
+        reason, { id: row.agentRemoteId, name: row.agentName });
     }
     let name = row.agentName;
     if (remote && remote.name !== row.agentName) {
@@ -1012,7 +1015,12 @@ function createRelayService(context: McpContext) {
       oauth.assertActor(requested, name);
       if (remote) await oauth.pin(query, { workspaceId, userId, agentName: name, agentRemoteId: row.agentRemoteId });
     }
-    if (!tokenUsable && !allowRejected) throw rejectedToken(name);
+    if (!tokenUsable && !allowRejected) {
+      const refusal = rejectedToken(name);
+      if (options.leadership) throw new RelayRefusalError(refusal.message, "upstream_refusal",
+        { id: row.agentRemoteId, name });
+      throw refusal;
+    }
     return { row: { ...row, agentName: name }, token, name, remotePresent: remote !== null, tokenUsable };
   }
 
@@ -1623,10 +1631,12 @@ function createRelayService(context: McpContext) {
     if (managed) {
       await managedActorOnly(as);
       if (options.direct) {
-        const { sender, original, reason } = await directDesktop();
+        const { sender, original, reason, identityFailure } = await directDesktop();
+        if (options.leadership && identityFailure) throw identityFailure;
         const identity = sender ?? (options.reply || reason === "legacy_original" ? original : null);
         if (!identity) throw options.create === false
-          ? new RelayRefusalError(codexSenderGuidance(reason), "sender_unavailable")
+          ? new RelayRefusalError(codexSenderGuidance(reason), "sender_unavailable",
+            original ? { id: original.agentId, name: original.name } : undefined)
           : new RelayToolError(codexSenderGuidance(reason));
         if (reason === "legacy_original") console.info("[selfhost-mcp] relay DM sender", {
           codexSender: "legacy_original", workspace_id: workspaceId, agent_id: identity.agentId,
@@ -2197,9 +2207,7 @@ function createRelayService(context: McpContext) {
         if (oauth && await hostedClient() === "cursor-cloud") {
           throw new RelayRefusalError("Workspace leadership requires one authenticated agent identity. This shared Cursor cloud connection cannot identify a run on an empty-input call; no leader membership was changed.", "shared_identity");
         }
-        return await hostedActor(undefined, async (identity, original) => {
-          if (original?.released) throw new RelayRefusalError(leaderReleasedGuidance(true), "released",
-            { id: original.agentId, name: original.name });
+        return await hostedActor(undefined, async identity => {
           const expectedId = "agentId" in identity ? identity.agentId
             : "row" in identity ? (identity as Hosted).row.agentRemoteId : null;
           audit.agent_id = expectedId as string | null;
