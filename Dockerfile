@@ -1,5 +1,5 @@
 # syntax=docker/dockerfile:1.7
-ARG NODE_IMAGE=node:22.22.2-bookworm-slim
+ARG NODE_IMAGE=node:24.23.0-bookworm-slim
 
 FROM ${NODE_IMAGE} AS build
 WORKDIR /app
