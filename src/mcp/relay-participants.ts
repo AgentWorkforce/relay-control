@@ -2173,6 +2173,7 @@ function createRelayService(context: McpContext) {
           const current = await client.authenticatedAgent(identity.token);
           if (!expectedId || current.status === "released") throw new RelayToolError(CARD_IDENTITY_CHANGED);
           if (current.id !== expectedId) throw new RelayToolError(CARD_IDENTITY_CHANGED);
+          audit.agent_name = current.name;
           audit.mutation_attempted = true;
           const receipt = await client.changeOwnWorkspaceLeader(identity.token, action, expectedId as string);
           console.info("[selfhost-mcp] workspace leader membership", {

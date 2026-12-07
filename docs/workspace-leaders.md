@@ -78,10 +78,10 @@ unjoined session is told to join first; leaving never creates a new agent.
 Native Codex chats act as their current verified DM sender, including after
 a rename. These code PRs authorize no deployment or live membership changes.
 
-Leadership permits relay-node native stdio input and, only on machines with
-`spawn_leader_approvals` enabled by their owner, answering spawn approval
-prompts. This change does not enable that machine setting. Self-service
-intentionally loosens an auth or security check, with scope recorded in
+Leadership permits relay-node native stdio input only when the machine has
+`spawn_native_input` enabled. Answering spawn approval prompts also requires
+`spawn_leader_approvals` enabled by the machine owner. Self-service enables
+neither machine setting. Self-service intentionally loosens an auth or security check, with scope recorded in
 `#owner-decisions` 255518314205384704 and the subsequent merge lane in
 255524808954089472.
 

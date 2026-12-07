@@ -2235,6 +2235,34 @@ test("workspace leader MCP tools mutate only caller membership and preserve audi
   assert.ok(!JSON.stringify(events).includes(member.token));
 });
 
+test("workspace leader audit uses the verified current name after a binding-name race", async t => {
+  enableWorkspaceLeaderSelf(t);
+  const env = await setup(t);
+  const client = await relayClient(t, env);
+  const originalName = "leader-audit-original";
+  structured(await client.callTool({ name: "join_relay", arguments: { name: originalName } }));
+  const self = env.relay.world.agents.get(originalName)!;
+  const original = env.relay.world.handle;
+  let lookups = 0;
+  t.mock.method(env.relay.world, "handle", async (...args: Parameters<typeof original>) => {
+    if (args[0] === "GET" && args[1] === "/v1/agent" && args[3] === self.token && ++lookups === 2) {
+      self.name = "leader-audit-renamed";
+    }
+    return original(...args);
+  });
+  const audit = t.mock.method(console, "info", () => {});
+  for (const name of ["become_workspace_leader", "leave_workspace_leader"]) {
+    self.name = originalName;
+    lookups = 0;
+    const receipt = structured(await client.callTool({ name, arguments: {} }));
+    assert.ok(lookups >= 2, "rename must occur after initial identity proof");
+    assert.equal(receipt.agent_name, "leader-audit-renamed");
+    const event = audit.mock.calls.filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership").at(-1)!.arguments[1] as Record<string, unknown>;
+    assert.equal(event.agent_id, self.id);
+    assert.equal(event.agent_name, "leader-audit-renamed");
+  }
+});
+
 test("workspace leader tools and capability plans default off, and cached calls cannot mutate after disable", async t => {
   const env = await setup(t);
   const client = await relayClient(t, env);
