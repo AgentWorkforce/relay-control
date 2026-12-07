@@ -542,6 +542,7 @@ export function createMcpHandler(input: {
       origin: citationOrigin,
       approvalsPageEnabled: config.approvalsPageEnabled === true,
       endpointUrl: `${site}${rawPath}`,
+      now: input.now,
       ...(chatEvents ? { chatEventsEndpoint: new URL(`/cloud${CHATGPT_EVENTS_PATH}`, config.publicBaseUrl).href } : {}),
       desktopCall,
       ...(oauth ? { oauth } : {}),
