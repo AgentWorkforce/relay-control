@@ -1,0 +1,139 @@
+import { z } from "zod";
+import type { Database, SqlExecutor } from "../database.js";
+import { memberRole, mintId, recordDelegationAudit } from "../delegation/service.js";
+
+export const severitySchema = z.enum(["blocking", "urgent", "normal"]);
+export type Severity = z.infer<typeof severitySchema>;
+export const inboxKeySchema = z.string().trim().min(1).max(128).describe("Stable key for this request. Reuse it when retrying the same request.");
+export const questionIdSchema = z.string().regex(/^huq_[A-Za-z0-9]{8,64}$/u);
+export const questionInputSchema = z.object({
+  question: z.string().trim().min(1).max(4_000),
+  severity: severitySchema,
+  idempotency_key: inboxKeySchema,
+  expires_in_minutes: z.number().int().min(1).max(10_080).optional()
+    .describe("Optional question lifetime in minutes. Omit for a question that stays open until answered."),
+});
+export const answerInputSchema = z.object({ answer: z.string().trim().min(1).max(4_000) }).strict();
+
+type Owner = { workspaceId: string; ownerUserId: string };
+type Requester = { agentId: string; name: string };
+type QuestionRow = {
+  id: string;
+  requester_agent_id: string;
+  requester_agent_name: string;
+  question: string;
+  severity: Severity;
+  answer: string | null;
+  created_at: Date | string;
+  answered_at: Date | string | null;
+  expires_at: Date | string | null;
+};
+const COLUMNS = "id, requester_agent_id, requester_agent_name, question, severity, answer, created_at, answered_at, expires_at";
+
+async function questionTime(executor: SqlExecutor, clock?: () => Date): Promise<Date> {
+  if (clock) return clock();
+  const { rows } = await executor.query<{ now: Date | string }>("SELECT clock_timestamp() AS now");
+  return new Date(rows[0]!.now);
+}
+
+function view(row: QuestionRow, now: Date) {
+  const expiresAt = row.expires_at === null ? null : new Date(row.expires_at);
+  const status = row.answer !== null ? "answered" : expiresAt && expiresAt <= now ? "expired" : "pending";
+  return {
+    kind: "question" as const,
+    request_id: row.id,
+    requester: { agent_id: row.requester_agent_id, name: row.requester_agent_name },
+    question: row.question,
+    severity: row.severity,
+    status,
+    answer: row.answer,
+    created_at: new Date(row.created_at).toISOString(),
+    answered_at: row.answered_at && new Date(row.answered_at).toISOString(),
+    expires_at: expiresAt?.toISOString() ?? null,
+  };
+}
+
+export class InboxKeyConflict extends Error {}
+export class InboxMembershipGone extends Error {}
+export class InboxQuestionExpired extends Error {}
+
+export async function openQuestion(database: Database, owner: Owner, requester: Requester,
+  input: z.infer<typeof questionInputSchema>, clock?: () => Date) {
+  const lifetime = input.expires_in_minutes === undefined ? null : input.expires_in_minutes * 60_000;
+  return database.transaction(async tx => {
+    if (!await memberRole(tx, owner.workspaceId, owner.ownerUserId, true)) throw new InboxMembershipGone();
+    const now = await questionTime(tx, clock);
+    const expiresAt = lifetime === null ? null : new Date(now.getTime() + lifetime);
+    const inserted = (await tx.query<QuestionRow>(
+      `INSERT INTO human_inbox_questions
+        (id, workspace_id, owner_user_id, requester_agent_id, requester_agent_name, question, severity, idempotency_key, created_at, expires_at)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+       ON CONFLICT (workspace_id, owner_user_id, requester_agent_id, idempotency_key) DO NOTHING
+       RETURNING ${COLUMNS}`,
+      [mintId("huq"), owner.workspaceId, owner.ownerUserId, requester.agentId, requester.name,
+        input.question, input.severity, input.idempotency_key, now, expiresAt],
+    )).rows[0];
+    if (inserted) return view(inserted, now);
+    const existing = (await tx.query<QuestionRow>(
+      `SELECT ${COLUMNS} FROM human_inbox_questions
+         WHERE workspace_id = $1 AND owner_user_id = $2 AND requester_agent_id = $3 AND idempotency_key = $4 FOR SHARE`,
+      [owner.workspaceId, owner.ownerUserId, requester.agentId, input.idempotency_key],
+    )).rows[0];
+    if (!existing || existing.question !== input.question || existing.severity !== input.severity) throw new InboxKeyConflict();
+    const existingLifetime = existing.expires_at === null ? null
+      : new Date(existing.expires_at).getTime() - new Date(existing.created_at).getTime();
+    if (existingLifetime !== lifetime) throw new InboxKeyConflict();
+    return view(existing, await questionTime(tx, clock));
+  });
+}
+
+export async function readQuestion(database: Database, owner: Owner, requesterAgentId: string, questionId: string, clock?: () => Date) {
+  return database.transaction(async tx => {
+    if (!await memberRole(tx, owner.workspaceId, owner.ownerUserId, true)) throw new InboxMembershipGone();
+    const row = (await tx.query<QuestionRow>(
+      `SELECT ${COLUMNS} FROM human_inbox_questions
+         WHERE workspace_id = $1 AND owner_user_id = $2 AND requester_agent_id = $3 AND id = $4 FOR SHARE`,
+      [owner.workspaceId, owner.ownerUserId, requesterAgentId, questionId],
+    )).rows[0];
+    return row ? view(row, await questionTime(tx, clock)) : null;
+  });
+}
+
+export async function pendingQuestions(executor: SqlExecutor, owner: Owner, limit: number, clock?: () => Date) {
+  const now = await questionTime(executor, clock);
+  return (await executor.query<QuestionRow>(
+    `SELECT ${COLUMNS} FROM human_inbox_questions
+       WHERE workspace_id = $1 AND owner_user_id = $2 AND answered_at IS NULL
+         AND (expires_at IS NULL OR expires_at > $4)
+       ORDER BY CASE severity WHEN 'blocking' THEN 0 WHEN 'urgent' THEN 1 ELSE 2 END, created_at, id LIMIT $3`,
+    [owner.workspaceId, owner.ownerUserId, limit, now],
+  )).rows.map(row => view(row, now));
+}
+
+export async function answerQuestion(database: Database, owner: Owner, questionId: string, answer: string, authMethod: string, clock?: () => Date) {
+  return database.transaction(async tx => {
+    if (!await memberRole(tx, owner.workspaceId, owner.ownerUserId, true)) throw new InboxMembershipGone();
+    const params = [owner.workspaceId, owner.ownerUserId, questionId];
+    // Polls wait for an in-flight answer. Sample time under the row lock so a
+    // request delayed before taking this lock cannot answer an expired question.
+    const existing = (await tx.query<QuestionRow>(
+      `SELECT ${COLUMNS} FROM human_inbox_questions WHERE workspace_id = $1 AND owner_user_id = $2 AND id = $3 FOR UPDATE`, params,
+    )).rows[0];
+    if (!existing) return null;
+    const now = await questionTime(tx, clock);
+    const question = view(existing, now);
+    if (question.status === "expired") throw new InboxQuestionExpired();
+    if (question.status === "answered") {
+      if (existing.answer !== answer) throw new InboxKeyConflict();
+      return question;
+    }
+    const updated = (await tx.query<QuestionRow>(
+      `UPDATE human_inbox_questions SET answer = $4, answered_at = $5
+         WHERE workspace_id = $1 AND owner_user_id = $2 AND id = $3 RETURNING ${COLUMNS}`,
+      [...params, answer, now],
+    )).rows[0];
+    await recordDelegationAudit(tx, { workspaceId: owner.workspaceId, event: "human_inbox.question_answered",
+      actorUserId: owner.ownerUserId, ownerUserId: owner.ownerUserId, authMethod, data: { request_id: questionId } });
+    return view(updated!, now);
+  });
+}

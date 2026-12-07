@@ -112,7 +112,10 @@ Included:
   session webhook, so Agent Relay Desktop injects it and wakes an idle
   session (without Desktop the agent long-polls `wait_for_webhook`). Served by
   `@agent-relay/events-shim`; see [docs/events-shim.md](events-shim.md).
-  Not the separate `SELFHOST_MCP_EVENTS` module
+- ChatGPT Relay message wake-ups on the hosted OAuth Events resource
+  (`SELFHOST_MCP_EVENTS` and `SELFHOST_MCP_EVENTS_PUMP`, both off by default).
+  Named Work chats share their identity with their automation runs. See
+  [docs/mcp-oauth.md](mcp-oauth.md#chatgpt-relay-message-wake-ups).
 - Grok Bot webhook wake-ups: an existing Grok OAuth MCP connection can return
   a browser setup link for its routine URL and key. Control delivers inbox
   wake-ups with retries, without Cloud or Desktop. See [docs/grok-bot.md](grok-bot.md).
@@ -230,7 +233,7 @@ is explicit. History is served only by the sessions pipeline: see
 | `SELFHOST_FLOWS_RUNTIME_ENV_URL` | Origin serving that internal route, default `http://127.0.0.1:$PORT` (this process) |
 | `SELFHOST_OAUTH_REDIRECT_URL` | Optional. OAuth redirect URI registered in each provider OAuth app. Default `$SELFHOST_PUBLIC_URL/api/v1/integrations/oauth/callback` |
 | `SELFHOST_DASHBOARD_URL` | Optional dashboard origin. Link shown on the OAuth result page (default `$SELFHOST_PUBLIC_URL/`) and, when https, `runUrl` on mirrored flow runs |
-| `SELFHOST_APPROVALS_PAGE` | Optional, `true` or `1`. Set it only when this install's dashboard serves `/dashboard/approvals/<request_id>`. Absent, `request_owner_approval` refuses with `approvals_unavailable` and requests nothing, because relay-web has no approvals page yet (relay-web#182) and an owner could not decide the request |
+| `SELFHOST_APPROVALS_PAGE` | Optional, `true` or `1`. Enable when owners can decide requests at `/dashboard/approvals/<request_id>` and answer inbox questions. When unset, `request_owner_approval` returns `approvals_unavailable` and `ask_owner_question` returns `owner_inbox_unavailable` |
 | `SELFHOST_ROUTED_SITE_URL` | Optional https origin of a third site whose edge router forwards `<site>/cloud/...` here and overwrites `x-original-host` with that site's host. When one such header names this origin's host, the Desktop/CLI sign-in answers (`api_url`, `apiUrl`, `verification_uri`) name it instead of the Host-selected origin. Unset: unchanged. See [Desktop sign-in through an edge router](#desktop-sign-in-through-an-edge-router) |
 | `SELFHOST_EXTRA_SITES` | Optional comma-separated list (at most 8) of more public host sets in front of this same deployment, each `<dashboard origin>\|<API origin>` (https origins, may be equal). Browser origin checks accept them, and Host-selected answers name the site a request arrived on. Unset: one site only. See [Several public host sets](#several-public-host-sets) |
 | `SELFHOST_BOOTSTRAP_ORG_NAME` / `SELFHOST_BOOTSTRAP_ADMIN_EMAIL` | Optional, set together (or the org name with `SELFHOST_ADMIN_EMAILS`). First-boot bootstrap: creates the organization with this admin as owner and a default workspace bound to a new Relaycast workspace. Idempotent. See [docs/identity.md](identity.md) |
@@ -298,8 +301,9 @@ is explicit. History is served only by the sessions pipeline: see
 | `SELFHOST_REPLICAS_IDENTITY_ISSUER` | Optional https issuer for Replicas `workspace_identity` tokens accepted by `POST /api/v1/replicas/mcp` (default `https://api.replicas.dev`, no trailing slash, query or credentials). Keys come from its discovery document on the same origin. See [docs/replicas.md](replicas.md) |
 | `SELFHOST_REPLICAS_SYNC_INTERVAL_SECONDS` | Optional seconds between periodic Replicas environment syncs (default `60`, minimum `30`, lower values are raised to 30, `0` turns it off). Runs at startup and then on the interval for every Replicas connection whose all-environments default is on. See [docs/replicas.md](replicas.md) |
 | `SELFHOST_MCP_OAUTH` | Optional, default on. Hosted MCP OAuth connectors; `off`, `false` or `0` disables them (`on`/`true`/`1` enables; other spellings fail start-up). A missing or partial signing-key set, invalid key material or an unreadable MCP OIDC `_FILE` leaves the server running (routes answer 501 `mcp_oauth_unavailable`); a value supplied both directly and via `_FILE` still fails start-up. See [docs/mcp-oauth.md](mcp-oauth.md) |
-| `SELFHOST_MCP_EVENTS` | Optional, default off (`on`/`true`/`1` or `off`/`false`/`0`). Setting for the separate MCP Events module, which this server does not mount. See [docs/mcp-oauth.md](mcp-oauth.md) |
-| `SELFHOST_MCP_EVENTS_PUMP` | Optional, default off, same spellings. Events pump setting; `on` requires `SELFHOST_MCP_EVENTS=on` or start-up fails |
+| `SELFHOST_MCP_EVENTS` | Optional, default off (`on`/`true`/`1` or `off`/`false`/`0`). Mounts the ChatGPT Relay Events OAuth resource. See [docs/mcp-oauth.md](mcp-oauth.md) |
+| `SELFHOST_MCP_EVENTS_PUMP` | Optional, default off, same spellings. Starts the ChatGPT Relay wake worker. `on` requires `SELFHOST_MCP_EVENTS=on` |
+| `SELFHOST_MCP_PROVIDER_EVENTS_TOKEN` | Optional dedicated internal publisher credential for GitHub and Slack events. Requires working hosted OAuth and `SELFHOST_MCP_EVENTS=on`. Supports `_FILE`. With OAuth and Events on, a configured token shorter than 32 bytes or reused from another service fails startup. |
 | `SELFHOST_GROK_ROUTINES_CLOUD_COPY` | Optional, default off, same spellings. Grok Bot routines use Agent Relay Cloud's copied prompt, polling mode, encrypted event log and per-message wakes (migration `0093`). See [docs/grok-bot.md](grok-bot.md#cloud-copy-mode-selfhost_grok_routines_cloud_copy) |
 | `SELFHOST_GROK_DYNAMIC_PROMPT` | Optional, default off, same spellings; `on` requires `SELFHOST_GROK_ROUTINES_CLOUD_COPY=on` or start-up fails. The pasted Grok routine prompt becomes a bootstrap that calls `get_agent_rules` on every run. See [docs/agent-rules.md](agent-rules.md) |
 | `AMP_TRANSPORT_ORIGIN` / `AMP_TRANSPORT_TOKEN[_FILE]` | Optional, set together. Bare https origin of the persistent Amp process service and its bearer (at least 32 bytes); calls go to `POST /v1/internal/amp/operation`. Unset: every Amp operation answers 503 `amp_transport_not_configured` |
@@ -517,6 +521,64 @@ The image runs as an unprivileged user. In production, run
 `DATABASE_URL_FILE`.
 
 ## Bootstrap
+
+### Isolated real-Engine development
+
+On POSIX hosts, the local `scripts/dev-server.ts` harness can exercise the real device-auth and
+node-claim handlers against a separately owned loopback Engine. Set
+`DEV_CONTROL_CONFIG_FILE` to an owner-only regular JSON file (for example, mode 0600) with
+`relaycastOrigin` (a bare loopback HTTP origin), `bootstrapToken` (32-64 random
+bytes encoded as hex), and `encryptionKeyHex` (32 random bytes encoded as hex).
+Generate these credentials separately with a secure random generator; repeated-byte
+placeholders are refused, but format checks do not prove randomness. Keep the file
+outside Git. Start with a fresh private `DEV_PGLITE_DIR` and an unused `PORT`:
+
+```sh
+DEV_CONTROL_CONFIG_FILE=/absolute/private/control.json \
+DEV_PGLITE_DIR=/absolute/private/control-db PORT=3101 \
+npx tsx scripts/dev-server.ts
+```
+
+This mode refuses unmarked nonempty databases, including fixture databases. A
+private sibling marker binds a new database to its Engine origin and credential
+configuration; matching normal HTTP-created tenants survive restarts. A different
+configuration requires a fresh database, and fixture mode cannot open a marked one.
+Windows is refused because this harness does not implement its ACL/reparse-point
+protections. This mode creates no fixture organization, owner or workspace. Use the normal
+HTTP bootstrap endpoints below with the private bootstrap bearer and the real
+Engine-issued workspace credential, then the normal device start/approve/token
+flow. Claims still verify the actual node token against that Engine and check
+workspace membership. Claim response logs contain only status and UTC time,
+without headers, bodies, credentials or tenant/node identifiers. The harness
+binds only to loopback and refuses
+`NODE_ENV=production`. Hosted configuration validation and claim handlers are
+unchanged. History remains unconfigured in this harness; this composition does
+not qualify session-history ingestion or reads. Without the explicit file, the
+existing fixture-backed development mode is retained.
+
+Before the native consume check tracked in [Relay #2344](https://github.com/AgentWorkforce/relay/issues/2344),
+verify the separately supplied Engine fixture and Control workspace through their
+normal read-only HTTP seams:
+
+```sh
+DEV_WORKSPACE_PROOF_FILE=/absolute/private/workspace-proof.json \
+npx tsx scripts/verify-dev-workspace.ts
+```
+
+The proof file must be an owned regular file with no group/other permissions
+(for example, mode 0600), containing exactly these seven fields and no extra fields:
+`controlOrigin`, `engineOrigin`, `engineWorkspaceId`,
+`engineWorkspaceKey`, `controlBootstrapToken`, `organizationId`, and
+`controlWorkspaceId`. Use the isolated Engine owner's issued workspace ID/key
+and the IDs returned by normal Control bootstrap; keep this file outside Git.
+Private files keep credentials out of command arguments and environment dumps.
+Both origins must be bare loopback HTTP origins; never point this command at
+shared Cloud. The command authenticates `GET /v1/workspace` with the supplied
+Engine key, requires its issued ID to match, then authenticates Control's normal
+workspace-list endpoint and requires the same binding. It follows no redirects,
+creates no tenants or agents, changes no configuration, and prints only the
+binding outcome. This is a configuration seam check, not node acceptance,
+native consumption, sender reconnect, or live device proof.
 
 Set `SELFHOST_BOOTSTRAP_ORG_NAME`, `SELFHOST_BOOTSTRAP_ADMIN_EMAIL` and
 `RELAYCAST_INTERNAL_SECRET`, and configure a sign-in method (OIDC or email

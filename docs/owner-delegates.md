@@ -243,27 +243,41 @@ is an owner-made grant with `kind: "approver"`, created through `POST
   approvers. Its signed claims, the attestation and redeem audit rows and
   the redeem response carry `approver: {grant_id, agent_id, address,
   granted_by, granted_by_standing}`, as does a release gate's
-  `gate.redeemed` row. `granted_by_standing` is whether the granter is a
-  code owner of the action's target; Cloud judges it fresh at redeem, and
-  relay-control, reading no CODEOWNERS, always reports `none`.
-- Hard-limit classes (deploy, secret_change, destructive) are covered only
-  when the grant lists them; high-risk actions stay single use per action.
-- **What an approver can redeem here.** Cloud reads GitHub at redeem: on a
-  PR, and on a release against its previous release, it refuses commits it
-  cannot attribute to someone other than the approver (`self_approval`,
-  `unattributed_commit`) and changes to protected paths (`protected_path`;
-  the list lives in Cloud's `lib/delegation/attest.ts`, `APPROVER_PROTECTED_PATHS`,
-  and covers CODEOWNERS, the approval rules, `.github/`, `.claude/`,
-  migrations, merge-train and delegation code). relay-control reads no
-  GitHub state for delegation, so none of those can be checked: an
-  approver's merge, pr_ops and release redeems answer
-  `condition_unavailable`. Every other class is `unattributable_target`, as
-  in Cloud: an approver is only ever redeemed for a release or land. That
-  includes deploy, secret_change and destructive (their targets name no
-  repository and commit) and spend, external_comms, config_change and
-  prompt_approval, which an approver redeemed here before (#owner-decisions
-  252264737111511040, 252273679358218240). So no approver redeem succeeds on
-  relay-control. These rules also apply at a release-gate redeem.
+  `gate.redeemed` row. In Cloud, `granted_by_standing` is `code_owner`
+  when the granter owns the whole repository in CODEOWNERS on every
+  governing branch (the default branch and its configured merge targets),
+  judged fresh at redeem, and `none` otherwise. relay-control reads no
+  CODEOWNERS and always reports `none`, so repository rules never count an
+  approver redeemed here as a code owner's OK.
+- An approver grant holds only the `release` class (the write-time limits
+  below), so it never covers deploy, secret_change or destructive.
+  High-risk actions stay single use per action.
+- **What an approver can redeem here.** Cloud refuses a PR target outright
+  (`unattributable_target`, logged with cause `pusher_unprovable`: GitHub
+  records no pusher a redeem could check). On a release it reads GitHub
+  against the previous shipped release, and on a land against the default
+  branch. It refuses commits the approver authored or committed
+  (`self_approval`), commits it cannot attribute to a verified signer
+  (`unattributed_commit`), commits GitHub itself made
+  (`github_made_commit`), and changes off the repository's approver
+  allow-list or on its protected paths (`protected_path`). Both lists live
+  in Cloud's `lib/delegation/protected-paths.ts`
+  (`APPROVER_ALLOWED_PATHS`, `APPROVER_PROTECTED_PATHS`), and the
+  protected paths include CODEOWNERS, the approval rules, `.github/`,
+  `.claude/`, migrations, merge-train and delegation code. relay-control
+  reads no GitHub state for delegation, so none of those can be checked:
+  an approver's redeem of a PR target (merge, pr_ops) or of a release
+  whose target names a commit answers `condition_unavailable` (Cloud
+  refuses the PR targets as `unattributable_target`). Any other action,
+  including a release whose target names no commit, is
+  `unattributable_target`, as Cloud refuses every class but release: an
+  approver is only ever redeemed for a release or land. That includes
+  deploy, secret_change and destructive (their targets name no repository
+  and commit) and spend, external_comms, config_change and
+  prompt_approval, which an approver redeemed here before
+  (#owner-decisions 252264737111511040, 252273679358218240). So no
+  approver redeem succeeds on relay-control. These rules also apply at a
+  release-gate redeem.
 - **Write-time limits, as Cloud (cloud#6789).** Before the code-owner check,
   `POST /delegates` with `kind: "approver"` refuses any scope class but
   `release` (`400 approver_class_not_release`; a land is a release target)
@@ -540,7 +554,19 @@ Rules:
   joined Cursor cloud agent run), as on `set_relay_agent_card`. A request is
   read back only by the identity that made it: another of the owner's agents
   (another OAuth grant's approved agent, say) cannot read its note, actions
-  or approval id. A workspace agent identity token has no person behind it,
+  or approval id. The poll is a read: it finds that identity only if it
+  already exists, and it renews, re-enrols, renames or pins nothing. A
+  hosted agent that reconnected to a new MCP session (its participant still
+  bound to the old one) polls with `as` set to the hosted name it made the
+  request as. On a gate-only install the poll reads only as a participant
+  relaygate already admitted this hosted client for, and an OAuth grant not
+  yet pinned to an agent never reads as one being retired after a
+  disconnect, as for every other call. A missing id, another identity's
+  request and a session with no identity all get the same answer, with that
+  reconnect hint. A read denied
+  for another identity is logged as `approval_request_read_denied` with ids
+  only, never the note, the actions or the approval id.
+  A workspace agent identity token has no person behind it,
   so it is not offered either tool, as in Cloud (the service also refuses
   one).
 - Actions are checked before anything is recorded: the mint body's action

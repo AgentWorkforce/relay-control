@@ -1,3 +1,7 @@
+import { ChatEventsWorker } from "../src/mcp/chatgpt-events/worker.js";
+import { createMcpOAuthProtocol, pkceS256 } from "../src/mcp/oauth/protocol.js";
+import { McpOAuthStore } from "../src/mcp/oauth/store.js";
+import { createRelaycastClient } from "../src/messaging/relaycast.js";
 import assert from "node:assert/strict";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
@@ -8,6 +12,7 @@ import { launcherName } from "../src/mcp/relay-participants.js";
 /** The keyring test/support/copilot-desktop.ts configures. */
 const KEYRING = { active: { id: "test-key", key: Buffer.alloc(32, 7) } };
 import { copilotDesktopSetup, MCP_PATH, type DesktopGate } from "./support/copilot-desktop.js";
+import { request } from "./support/harness.js";
 
 // Gate-only installs (relaygatePublicUrl set): every hosted MCP participant
 // enrols at relaygate with a one-time hosted credential (sh_ht_) that
@@ -135,6 +140,12 @@ function relaygate(control: { origin: () => string }) {
       }
       const own = world.agents.get(name);
       if (!own) return json(401, { error: "relaygate_unauthenticated" });
+      if (method === "GET" && url.pathname === "/v1/agent") {
+        const response = await upstream(url.pathname, own.token);
+        const body = await response.json();
+        return json(response.status, { ...body, data: { ...body.data, workspace_id: "rw_primary" } });
+      }
+      if (method === "POST" && url.pathname === "/v1/agents/heartbeat") return json(404, { error: "not_found" });
       return upstream(`${url.pathname}${url.search}`, own.token);
     }) as typeof fetch,
   };
@@ -412,4 +423,127 @@ test("on a gate-only install a lapsed participant whose name now belongs to anot
   assert.equal(env.world.agents.get("notes-agent"), foreign, "the other owner's agent is untouched");
   const after = (await rows())[0];
   if (after) assert.equal(after.token, before.token, "the row adopted nothing");
+});
+
+test("on a gate-only install polling an approval request renews nothing, even when the relaygate token is rejected", async (t) => {
+  const { env, state, issue, connect, rows } = await gateHosted(t);
+  // The install's dashboard serves the approvals page, so a request can be made (SELFHOST_APPROVALS_PAGE).
+  env.config.approvalsPageEnabled = true;
+  const desktop = await env.desktopSignIn({ hostName: "owner-box" });
+  const enabled = await request(env.origin, `/cloud/api/v1/workspaces/${env.workspaceId}/delegates/policy`,
+    { method: "PUT", cookie: desktop.session, body: { delegation_enabled: true }, headers: { origin: env.origin } });
+  assert.equal(enabled.status, 200, enabled.raw);
+  const client = await connect();
+  structured(await client.callTool({ name: "join_relay", arguments: { name: "notes-agent" } }));
+  const asked = structured(await client.callTool({ name: "request_owner_approval",
+    arguments: { actions: [{ class: "merge", target: "acme/web#7", conditions: [{ type: "ci_green" }] }] } }));
+  // The stored relaygate token stops working: any acting call would enrol again.
+  issue("notes-agent");
+  const before = await rows();
+  const credentials = state.credentials.length;
+  const read = structured(await client.callTool({ name: "get_owner_approval_request", arguments: { request_id: asked.request_id } }));
+  assert.equal(read.status, "pending");
+  // A reconnected session naming it with `as` reads it the same way.
+  const other = await connect();
+  assert.equal(structured(await other.callTool({ name: "get_owner_approval_request",
+    arguments: { request_id: asked.request_id, as: "notes-agent" } })).status, "pending");
+  assert.deepEqual(await rows(), before, "the poll wrote nothing");
+  assert.equal(state.credentials.length, credentials, "no hosted credential was minted to renew it");
+  // A row relaygate never admitted this hosted client for is not read as, either way.
+  await env.database.query("UPDATE hosted_relay_participants SET admitted_clients = '{chatgpt}'");
+  const notAdmitted = await rows();
+  for (const args of [{ request_id: asked.request_id }, { request_id: asked.request_id, as: "notes-agent" }]) {
+    assert.match(toolError(await (args.as ? other : client).callTool({ name: "get_owner_approval_request", arguments: args })),
+      /No approval request with that id was made by you/);
+  }
+  assert.deepEqual(await rows(), notAdmitted, "the refused poll wrote nothing");
+  assert.equal(state.credentials.length, credentials, "and enrolled nothing to obtain an admission");
+});
+
+test("a named ChatGPT chat renews its relaygate token and wakes without a gate heartbeat", async t => {
+  let origin = "";
+  const { gate, state, issue } = relaygate({ origin: () => origin });
+  state.allowed.add("chatgpt");
+  const env = await copilotDesktopSetup(t, {}, gate, {
+    introspectSecret: INTROSPECT_SECRET,
+    mcpOAuth: { enabled: true, unavailable: null, eventsEnabled: true, pumpEnabled: false, oidc: null },
+  });
+  origin = env.origin;
+  const path = "/api/v1/mcp/relay-events";
+  const protocol = createMcpOAuthProtocol({ publicOrigin: origin, enabledResources: [path] });
+  const store = new McpOAuthStore(env.database, { protocol, tenancyMode: "single", isGrokRoutine: () => false });
+  const redirect = "https://chatgpt.com/connector_platform_oauth_redirect";
+  const other = "https://client.example.test/callback";
+  const client = await store.registerMcpOAuthClient({ clientName: "ChatGPT", redirectUris: [redirect, other] });
+  const verifier = "v".repeat(43);
+  async function authorize(callback: string, agentName: string) {
+    const authorization = protocol.validateAuthorizationRequest({
+      client_id: client.clientId, response_type: "code", redirect_uri: callback, code_challenge: pkceS256(verifier),
+      code_challenge_method: "S256", resource: protocol.mcpResourceUrl(path), scope: "relay:events relay:mcp",
+    }, client);
+    assert.ok(authorization.ok);
+    const code = await store.createMcpOAuthAuthorizationCode(authorization.value, {
+      userId: env.ownerId, organizationId: env.orgId, workspaceId: env.workspaceId, agentName,
+    });
+    const tokens = await store.exchangeMcpOAuthAuthorizationCode({
+      code, clientId: client.clientId, redirectUri: callback, codeVerifier: verifier, resource: protocol.mcpResourceUrl(path),
+    });
+    assert.ok(tokens.ok, JSON.stringify(tokens));
+    return tokens.body.access_token;
+  }
+  const rpc = (token: string, method: string, params: Record<string, unknown>) => fetch(origin + "/cloud" + path, {
+    method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "x-openai-session": "work" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: 1, method, params }),
+  });
+  const otherToken = await authorize(other, "other-client");
+  assert.equal((await rpc(otherToken, "events/list", {})).status, 403);
+  const token = await authorize(redirect, "default-chat");
+  const tool = async (name: string, args: Record<string, unknown>) => {
+    const response = await rpc(token, "tools/call", { name, arguments: args });
+    const data = await response.json();
+    assert.equal(response.status, 200, JSON.stringify(data));
+    assert.equal(data.result.isError, undefined, JSON.stringify(data));
+    return data.result.structuredContent;
+  };
+  const named = await tool("use_relay_identity", { name: "named-chat" });
+  const peer = env.world.addAgent("peer");
+  // Rotate relaygate's token behind Control's back, then send without a worker.
+  issue("named-chat");
+  const before = state.credentials.length;
+  await tool("send_relay_message", { to: "peer", text: "with renewed token" });
+  assert.equal(state.credentials.length, before + 1);
+  assert.equal([...env.world.messages.values()][0]?.agent_name, "named-chat");
+  const subscription = await rpc(token, "events/subscribe", {
+    name: "relay.message", arguments: { chat: named.listen_key },
+    delivery: { url: "https://connectors.api.openai.com/callback", secret: "whsec_" + Buffer.alloc(32, 9).toString("base64") },
+  });
+  assert.equal(subscription.status, 200);
+  const body = await subscription.json();
+  assert.ok(body.result?.id, JSON.stringify(body));
+  const cast = createRelaycastClient({ internalOrigin: env.config.relaycastUrl, fetchImpl: env.messagingFetch });
+  const via = createRelaycastClient({ internalOrigin: gate.url, fetchImpl: env.messagingFetch });
+  await cast.sendDirectMessage({ token: peer.token, to: "named-chat", text: "wake through gate", idempotencyKey: randomUUID() });
+  const wakes: string[] = [];
+  const worker = new ChatEventsWorker({ database: env.database, keyring: KEYRING, client: cast, gate: via, fetchImpl: async (_url, init) => {
+    wakes.push(JSON.parse(String(init?.body)).data.summary);
+    return new Response(null, { status: 202 });
+  } });
+  const seenBeforePolling = state.seen.length;
+  await worker.runOnce();
+  assert.deepEqual(wakes, ["wake through gate"]);
+  assert.ok(!state.seen.slice(seenBeforePolling).includes("POST /v1/agents/heartbeat"));
+
+  issue("named-chat");
+  const beforeWorkerRecovery = state.credentials.length;
+  await worker.runOnce();
+  assert.equal(state.credentials.length, beforeWorkerRecovery + 1);
+
+  // A name can point to a successor by the time the worker notices a lapsed
+  // credential. The worker must not offer that name for re-enrollment.
+  issue("named-chat");
+  const replacement = env.world.addAgent("named-chat", { owner_hash: "replacement-owner" });
+  const beforeReplacement = state.credentials.length;
+  await worker.runOnce();
+  assert.equal(state.credentials.length, beforeReplacement);
+  assert.equal(env.world.agents.get("named-chat")?.id, replacement.id);
 });

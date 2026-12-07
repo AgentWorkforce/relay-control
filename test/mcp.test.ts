@@ -341,10 +341,12 @@ test("initialize advertises the self-host server and its tools on both paths", a
     const { tools } = await client.listTools();
     assert.deepEqual(tools.map((tool) => tool.name).sort(), [
       "ask_customer_support",
+      "ask_owner_question",
       "check_relay_inbox",
       "describe_capabilities",
       "get_agent_rules",
       "get_owner_approval_request",
+      "get_owner_question",
       "get_relay_agent_card",
       "get_relay_message_status",
       "get_session_summary",
@@ -546,7 +548,9 @@ test("describe_capabilities reports the served groups and the bound workspace", 
   assert.deepEqual(available.sort(), ["agent_rules", "capability_discovery", "relay_messaging", "relayfacts", "shared_session_reads", "team_activity"]);
   const messaging = data.groups.find((group: any) => group.id === "relay_messaging");
   assert.equal(messaging.status, "available");
-  assert.equal(messaging.tools.length, 17);
+  assert.equal(messaging.tools.length, 19);
+  assert.ok(messaging.tools.includes("ask_owner_question"));
+  assert.ok(messaging.tools.includes("get_owner_question"));
   assert.deepEqual(messaging.tools.slice(0, 3), ["list_relay_agents", "get_relay_agent_card", "set_relay_agent_card"]);
   assert.equal(messaging.reason, undefined);
   const connectRooms = data.groups.find((group: any) => group.id === "connect");

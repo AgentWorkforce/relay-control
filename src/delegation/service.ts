@@ -364,7 +364,7 @@ export function grantView(row: GrantRow, now = new Date()) {
 }
 
 /** A fresh opaque id with a type prefix (`grt_`, `apv_`, `apq_`, `clm_`, `gate_`, `dtr_`), as Cloud's mintId. */
-export function mintId(prefix: "grt" | "apv" | "apq" | "clm" | "gate" | "dtr" | "grp"): string {
+export function mintId(prefix: "grt" | "apv" | "apq" | "huq" | "clm" | "gate" | "dtr" | "grp"): string {
   return `${prefix}_${base62(randomBytes(16))}`;
 }
 
@@ -1794,16 +1794,20 @@ export function approverScopeRefusal(scopes: ReadonlyArray<{ class: string }>, r
 
 /**
  * Why a granted approver may not redeem this action here, if it may not (the
- * twin of Cloud's approver PR and target refusals). Cloud reads GitHub at
- * redeem: on a PR it refuses a PR a listed login authored or committed to
- * (self_approval), one with an unattributed commit (unattributed_commit) or one
- * touching a protected path (protected_path); a release or land target is
- * checked the same way through compare(default...sha). relay-control reads no
- * GitHub state for delegation, so none of those checks can run and those
- * actions fail closed with condition_unavailable: an unchecked exclusion never
- * counts as passed. Every class but release is refused as unattributable_target,
- * as in Cloud (its approverActionCause, cloud#6765 and cloud#6789): an approver is
- * only ever redeemed for a release or land. That includes deploy, secret_change
+ * twin of Cloud's approver target refusals). Cloud refuses a PR target
+ * outright (unattributable_target, cause pusher_unprovable). For a release it
+ * compares against the previous shipped release, and for a land against the
+ * default branch, refusing a commit a listed login authored or committed
+ * (self_approval), one it cannot attribute (unattributed_commit), one GitHub
+ * itself made (github_made_commit) or a file off the allow-list or on a
+ * protected path (protected_path). relay-control reads no GitHub state for
+ * delegation, so none of those checks can run. Here a PR target (merge, pr_ops)
+ * and a release whose target names a commit fail closed with
+ * condition_unavailable: an unchecked exclusion never counts as passed. Any
+ * other action, including a release whose target names no commit, is refused
+ * as unattributable_target, as Cloud refuses every class but release (its
+ * approverActionCause, cloud#6765 and cloud#6789): an approver is only ever
+ * redeemed for a release or land. That includes deploy, secret_change
  * and destructive, whose targets name no repository and commit, and spend,
  * external_comms, config_change and prompt_approval, which an approver redeemed
  * here before (Khaliq, #owner-decisions 252264737111511040, 252273679358218240;

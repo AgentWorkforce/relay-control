@@ -1,3 +1,4 @@
+import { inboxKeySchema, questionIdSchema, questionInputSchema, severitySchema } from "../human-inbox/questions.js";
 import { randomUUID } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -217,6 +218,8 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
       actions: z.array(z.record(z.string(), z.unknown())).min(1).max(20).describe("The exact actions to approve, each {class, target, conditions?}."),
       note: z.string().optional().describe("Why you need it, shown to your owner (at most 500 characters). Never put your owner's words here."),
       single_use: z.boolean().optional().describe("Make every action usable once. High-risk actions are single use anyway."),
+      severity: severitySchema.optional().describe("Inbox priority. Use blocking if dependent work is stopped, urgent for a time-sensitive decision, or normal."),
+      idempotency_key: inboxKeySchema.optional().describe("Reuse for retries of this exact request."),
       expires_in_minutes: z.number().int().optional().describe("How long your owner has to decide: 1 to 1440 minutes, default 60. An approval, once given, has its own 1-hour window."),
       as: as.describe("Request as your own hosted participant by name (e.g. a Cursor cloud agent run); omitted, your session's own identity."),
     },
@@ -226,7 +229,19 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
   server.registerTool("get_owner_approval_request", {
     description: "Read one of your approval requests: status pending, approved, denied or expired, and the approval_id once your owner approved. Only requests this identity made to your own owner are visible. Poll it; Agent Relay does not message you when it changes.",
     inputSchema: { request_id: z.string().regex(/^apq_[A-Za-z0-9]{8,64}$/u),
-      as: as.describe("Read as the hosted participant that made the request; omitted, your session's own identity.") },
+      as: as.describe("Optional. The hosted participant name you made the request as, e.g. after reconnecting to a new session; omitted, your session's own identity. Read-only: it joins, renews or changes nothing.") },
     annotations,
   }, input => run(service => service.ownerApprovalRequest(input.request_id, input.as)));
+
+  server.registerTool("ask_owner_question", {
+    description: "Put a question in your owner's private Agent Relay inbox. Blocking means dependent work is stopped. Urgent means an answer is time-sensitive. Normal is for other requests. Returns request_id and status. Set expires_in_minutes for a deadline returned as expires_at. A retry with the same key and lifetime preserves the deadline. A different lifetime conflicts, including adding or removing one. Use a new key to ask again after expiry.",
+    inputSchema: { ...questionInputSchema.shape, as },
+    annotations: { ...annotations, readOnlyHint: false },
+  }, input => run(service => service.askOwnerQuestion(input)));
+
+  server.registerTool("get_owner_question", {
+    description: "Read a private inbox question you sent to your owner. Status is pending, answered, or expired. The result includes the answer when answered. An expired question can no longer be answered.",
+    inputSchema: { request_id: questionIdSchema, as },
+    annotations,
+  }, input => run(service => service.ownerQuestion(input.request_id, input.as)));
 }

@@ -1,3 +1,6 @@
+import { describeCapabilities } from "../src/mcp/catalog.js";
+import { ownerInboxReview } from "../src/mcp/human-inbox.js";
+import { openQuestion } from "../src/human-inbox/questions.js";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
@@ -346,6 +349,32 @@ test("relay:history follows the live grant: losing the scope or revoking the gra
   await f.database.query("UPDATE mcp_oauth_grants SET revoked_at=now() WHERE id=$1",[f.owner.grantId]);
   assert.deepEqual(await admit(),{ok:false,status:401});
   await assert.rejects(f.database.transaction(tx=>first.connection.lock(tx)),McpOAuthAccessRefused);
+});
+
+test("owner inbox review is read-only and needs live, explicitly granted scope", async t => {
+  const f = await relayFixture(t);
+  const owner = { workspaceId: f.owner.workspaceId, ownerUserId: f.owner.userId };
+  const question = await openQuestion(f.database, owner, { agentId: "requester-id", name: "requester" },
+    { question: "Which branch?", severity: "blocking", idempotency_key: "select-branch" });
+  assert.throws(() => ownerInboxReview(f.context, 100), /read-only inbox consent/);
+  await f.database.query("UPDATE mcp_oauth_grants SET owner_inbox_read = true WHERE id = $1", [f.owner.grantId]);
+  const pair = f.pair;
+  const admitted = await admitMcpOAuthBearer({ sessions: f.sessions, token: pair.accessToken, resourcePath: SHARED });
+  assert.ok(admitted.ok);
+  const context = { ...f.context, oauth: admitted.connection, principal: admitted.connection.access.principal };
+  const capability = (ownerInboxReview: boolean) => describeCapabilities({
+    endpointUrl: RESOURCE, authMode: "oauth", scopes: ["relay:mcp"], workspaceId: owner.workspaceId,
+    role: "member", providers: [], ownerInboxReview,
+  }).groups.find(group => group.id === "owner_inbox_review");
+  assert.equal(capability(false)?.status, "unavailable");
+  assert.match(capability(false)?.reason ?? "", /no consent/);
+  assert.equal(capability(Boolean(admitted.connection.access.ownerInboxRead))?.status, "available");
+  const inbox = await ownerInboxReview(context, 100);
+  assert.deepEqual(inbox.items.map(item => item.request_id), [question.request_id]);
+  await assert.rejects(ownerInboxReview({ ...context, workspace: { ...context.workspace, id: randomUUID() } }, 100),
+    /read-only inbox consent/);
+  await f.database.query("UPDATE mcp_oauth_grants SET owner_inbox_read = false WHERE id = $1", [f.owner.grantId]);
+  await assert.rejects(ownerInboxReview(context, 100), /read-only inbox consent/);
 });
 
 test("a pin accepts only its owner's participant and never switches immutable ids, including after a rename",async t=>{
@@ -1569,4 +1598,20 @@ test("include_replies reports a thread that fails to load on its post and still 
   assert.match(read.reply_guidance,/replies_unavailable/);
   assert.ok(logged.some(line=>line.includes("thread_read_failed") && line.includes(posts[2]!) && line.includes("read_thread:503")));
   assert.ok(!logged.some(line=>line.includes("post 2") || line.includes("family")));
+});
+
+test("an approval request poll never reads as a retiring identity through a name-only grant, and writes nothing",async t=>{
+  const f=await relayFixture(t);await f.service.join({});
+  await f.database.query("INSERT INTO delegation_policies (workspace_id, delegation_enabled) VALUES ($1, true)",[f.owner.workspaceId]);
+  // The install's dashboard serves the approvals page, so a request can be made (SELFHOST_APPROVALS_PAGE).
+  const asked=await relayService({...f.context,approvalsPageEnabled:true}).requestOwnerApproval({actions:[{class:"merge",target:"acme/web#7",conditions:[{type:"ci_green"}]}]});
+  assert.equal((await f.service.ownerApprovalRequest(asked.request_id)).status,"pending");
+  await f.oauth.revokeMcpOAuthGrant(f.owner.grantId,"fake-disconnect");
+  // The participant row stays until teardown; a later unpinned grant of the same name must not adopt it.
+  const later=await laterConnection(f,null,true);
+  const before=(await f.database.query("SELECT * FROM hosted_relay_participants ORDER BY id")).rows;
+  await assert.rejects(later.service.ownerApprovalRequest(asked.request_id),/No approval request with that id was made by you/);
+  assert.equal(later.connection.access.agentRemoteId??null,null,"the poll pinned nothing");
+  assert.deepEqual((await f.database.query("SELECT * FROM hosted_relay_participants ORDER BY id")).rows,before);
+  assert.equal((await f.database.query("SELECT agent_remote_id FROM mcp_oauth_grants WHERE id=$1",[later.grantId])).rows[0]?.agent_remote_id,null);
 });

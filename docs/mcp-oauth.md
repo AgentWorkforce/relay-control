@@ -307,6 +307,10 @@ In one transaction this revokes every live connection of the workspace (reason
 authorization codes), then completes all of the workspace's cleanup records,
 including the new ones, without releasing any Relaycast agent. The response
 is `{"abandoned": n, "revoked": m}` and the audit target records both counts.
+In either mode the operator also abandons pending named Relaycast actors on the
+workspace's revoked grants, including actors whose base-agent cleanup already
+finished. The audit target counts these actors separately. The abandonment
+operation clears Control's records without making a remote release.
 The workspace can then be deleted. The route works whether the module is on,
 `off` or unavailable.
 
@@ -332,9 +336,64 @@ uses the socket peer. Standalone module callers without an address resolver
 also use the socket peer. Account and consent endpoints do not enable public
 credentialed CORS.
 
-Events and its pump have separate default-off settings:
-`SELFHOST_MCP_EVENTS` and `SELFHOST_MCP_EVENTS_PUMP`; the pump requires Events.
-The Events endpoint is a separate module and is not advertised by this module.
+### ChatGPT Relay message wake-ups
+
+`SELFHOST_MCP_EVENTS=on` exposes the OAuth resource
+`/cloud/api/v1/mcp/relay-events` for ChatGPT. `SELFHOST_MCP_EVENTS_PUMP=on`
+starts Relay inbox polling and signed webhook delivery to ChatGPT. Both
+settings default to off. The pump requires the endpoint. Named-agent teardown
+runs independently of the pump while hosted OAuth is active.
+
+ChatGPT uses `relay_events_status` to set up its `relay.message` automation.
+A named Work chat gets a prompt that carries its Relay identity into each
+automation run. ChatGPT can subscribe with the chat's listen key. A keyless
+subscribe can bind when the automation reads an identity check sent to its
+own callback. A refresh follows the same chat identity row, including after
+a rename. Within each grant and inbox, the newest live callback holds the
+wake-ups. A filter that names the inbox itself is ignored.
+
+Each connection holds up to 100 different named chat identities. Use
+`list_relay_identities` to see those names and pending releases.
+`release_relay_identity` detaches all chats sharing the exact name, retires
+their callbacks and clears their delivery queue while retaining event history.
+If Relaycast is unavailable, retry the same name until it is removed.
+Control prunes idle sessions that share one name and keeps recently active
+sessions so separate chats and automation runs can still use that inbox.
+Retired callbacks keep their hashed identity and events keep their history.
+Control erases the destination and credential when retiring a callback.
+Release named identities before changing the workspace's Relaycast binding,
+while Control still has the credentials for the old binding.
+
+The `relay.message` subscription also receives addressed
+`relay.channel_message` events for the same inbox. A plain channel post
+does not wake the chat. An @mention or a verified human reply to the inbox
+agent's own thread can wake it, subject to channel and thread caps.
+
+#### GitHub and Slack events
+
+An installation with a verified provider publisher can also deliver
+`github.pull_request` and `slack.message.created`. Keep provider signature
+verification and connected-workspace routing at the producer. The Control
+endpoint consumes envelopes after those checks, using the Control workspace
+UUID resolved by the producer. It accepts GitHub PR activity and new Slack
+message or app-mention records, applies each active subscription's filter,
+and deduplicates retries before sending signed callbacks.
+
+Set a dedicated `SELFHOST_MCP_PROVIDER_EVENTS_TOKEN` (or its `_FILE`) on
+Control and the authorized publisher. Use at least 32 bytes. This requires
+working hosted OAuth and `SELFHOST_MCP_EVENTS=on`. Never give this credential to a chat,
+provider installation, or end user. The publisher sends an HTTPS POST to
+`/internal/v1/mcp/events/provider` with `Authorization: Bearer <token>`.
+The endpoint remains absent without the credential. This contract requires
+an upstream publisher. Enabling the credential does not create or configure
+GitHub or Slack webhook subscriptions.
+
+- GitHub sends `{ workspaceId, name: "github.pull_request", eventType, payload, deliveryId? }`.
+- Slack sends `{ workspaceId, name: "slack.message.created", connectionId, record, deliveryId? }`.
+  Supply the verified Slack connection ID and a normalized record with
+  `channel` (the Slack conversation ID), `ts` (the message timestamp), and
+  `_webhook.eventType` set to `message.created` or `app_mention`. The
+  publisher must also supply `channelName` for subscriptions by name.
 
 Existing hosted grants are not carried over. Clients must reconnect unless
 the operator has a separately reviewed import procedure. Legacy hosted tokens

@@ -1,9 +1,12 @@
+import { randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { copilotDesktopSetup, MCP_PATH } from "./support/copilot-desktop.js";
 import { request } from "./support/harness.js";
+import { setDelegationLogSinkForTesting } from "../src/delegation/observe.js";
+import { APPROVAL_REQUEST_NOT_FOUND } from "../src/mcp/relay-participants.js";
 
 // One-tap Tier O approval requests (Cloud's twin, cloud#6704): a delegate asks
 // its own owner; only the owner's decision in a human session mints.
@@ -20,11 +23,10 @@ function toolError(result: CallResult): string {
 
 const MERGE = { class: "merge", target: "acme/web#7", conditions: [{ type: "ci_green" }] };
 
-// approvalsPage: whether the install's dashboard serves /dashboard/approvals/<id>
-// (SELFHOST_APPROVALS_PAGE). These tests exercise the request flow, so it is on.
+// approvalsPage enables owner approval requests and inbox questions on this install.
 async function setup(t: TestContext, approvalsPage = true) {
-  const clock = { offsetMs: 0 };
-  const env = await copilotDesktopSetup(t, { now: () => new Date(Date.now() + clock.offsetMs) }, undefined,
+  const clock: { offsetMs: number; fixedMs?: number } = { offsetMs: 0 };
+  const env = await copilotDesktopSetup(t, { now: () => new Date((clock.fixedMs ?? Date.now()) + clock.offsetMs) }, undefined,
     { approvalsPageEnabled: approvalsPage });
   const desktop = await env.desktopSignIn({ hostName: "owner-box" });
   const base = `/api/v1/workspaces/${env.workspaceId}`;
@@ -59,6 +61,59 @@ test("with no approvals page on this install, a request is refused before anythi
   assert.equal(stored.rows[0]!.n, "0");
   assert.deepEqual(await f.events(), []);
   assert.deepEqual(await f.approvals(), []);
+});
+
+test("a disabled owner inbox refuses blocking questions without storing them", async (t) => {
+  const f = await setup(t, false);
+  structured(await f.call("join_relay", { name: "owner-bot" }));
+  const refused = toolError(await f.call("ask_owner_question", {
+    question: "Which branch should I verify?", severity: "blocking", idempotency_key: "choose-branch",
+  }));
+  assert.match(refused, /^owner_inbox_unavailable: /);
+  const stored = await f.env.database.query<{ n: string }>("SELECT count(*)::text AS n FROM human_inbox_questions");
+  assert.equal(stored.rows[0]!.n, "0");
+});
+
+test("a timed owner question expires without being recreated or accepting a late answer", async (t) => {
+  const f = await setup(t);
+  await f.call("join_relay", { name: "owner-bot" });
+  const args = { question: "Which branch?", severity: "blocking", idempotency_key: "timed-wait", expires_in_minutes: 1 };
+  f.clock.fixedMs = Date.now();
+  const asked = structured(await f.call("ask_owner_question", args));
+  const answered = structured(await f.call("ask_owner_question", { ...args, idempotency_key: "answered-before-deadline" }));
+  const untimed = structured(await f.call("ask_owner_question", {
+    question: "Keep this open", severity: "normal", idempotency_key: "untimed",
+  }));
+  assert.equal(untimed.expires_at, null);
+  assert.equal(Date.parse(asked.expires_at) - Date.parse(asked.created_at), 60_000);
+  assert.match(toolError(await f.call("ask_owner_question", { ...args, expires_in_minutes: 2 })), /idempotency_conflict/);
+  assert.match(toolError(await f.call("ask_owner_question", { ...args, expires_in_minutes: undefined })), /idempotency_conflict/);
+  f.clock.offsetMs = 59_999;
+  const accepted = await f.browser(`/delegates/inbox/questions/${answered.request_id}`, "POST", { answer: "main" });
+  assert.equal(accepted.status, 200, accepted.raw);
+  assert.equal(Date.parse(accepted.body.answered_at), Date.parse(answered.expires_at) - 1);
+
+  f.clock.offsetMs = 60_000;
+  const late = await f.browser(`/delegates/inbox/questions/${asked.request_id}`, "POST", { answer: "main" });
+  assert.equal(late.status, 409);
+  assert.equal(late.body.code, "expired");
+
+  f.clock.offsetMs = 600_000;
+  const replay = structured(await f.call("ask_owner_question", args));
+  assert.equal(replay.request_id, asked.request_id);
+  assert.equal(replay.expires_at, asked.expires_at);
+  assert.equal(replay.status, "expired");
+  const polled = structured(await f.call("get_owner_question", { request_id: asked.request_id }));
+  assert.equal(polled.status, "expired");
+  assert.equal(polled.answer, null);
+  assert.equal(structured(await f.call("get_owner_question", { request_id: answered.request_id })).status, "answered");
+  assert.deepEqual((await f.browser("/delegates/inbox", "GET")).body.items, [untimed]);
+  const repeatedAnswer = await f.browser(`/delegates/inbox/questions/${answered.request_id}`, "POST", { answer: "main" });
+  assert.equal(repeatedAnswer.status, 200, repeatedAnswer.raw);
+  const { rows } = await f.env.database.query(
+    "SELECT event, data FROM delegation_audit_events WHERE event = 'human_inbox.question_answered'",
+  );
+  assert.deepEqual(rows, [{ event: "human_inbox.question_answered", data: { request_id: answered.request_id } }]);
 });
 
 test("a delegate's request mints nothing; the owner's approve mints exactly its actions as Tier O, once", async (t) => {
@@ -212,4 +267,137 @@ test("a request is read only by the identity that made it; as selects the caller
   assert.match(toolError(await f.call("get_owner_approval_request", { request_id: mine.request_id })), /made by you/);
   // Another person's participant is never selectable.
   assert.equal((await other.callTool({ name: "request_owner_approval", arguments: { actions: [MERGE], as: "nobody-else" } })).isError, true);
+});
+
+test("the owner inbox prioritizes open questions and approvals and isolates owners and agents", async (t) => {
+  const f = await setup(t);
+  await f.call("join_relay", { name: "owner-bot" });
+  const normal = await f.ask({ actions: [MERGE], idempotency_key: "merge-review" });
+  const urgent = await f.ask({ actions: [MERGE], severity: "urgent", idempotency_key: "urgent-review" });
+  assert.equal((await f.ask({ actions: [MERGE], severity: "urgent", idempotency_key: "urgent-review" })).request_id, urgent.request_id);
+  assert.match(toolError(await f.call("request_owner_approval", {
+    actions: [MERGE], severity: "blocking", idempotency_key: "urgent-review",
+  })), /idempotency_conflict/);
+
+  const args = { question: "Which branch should I verify?", severity: "blocking", idempotency_key: "choose-branch" };
+  const item = structured(await f.call("ask_owner_question", args));
+  assert.equal(structured(await f.call("ask_owner_question", args)).request_id, item.request_id);
+  assert.match(toolError(await f.call("ask_owner_question", { ...args, question: "Which reviewer?" })), /idempotency_conflict/);
+  assert.deepEqual(await f.approvals(), [], "opening an inbox item grants nothing");
+
+  const list = await f.browser("/delegates/inbox?limit=2", "GET");
+  assert.equal(list.status, 200, list.raw);
+  assert.equal(list.body.truncated, true);
+  assert.deepEqual(list.body.items.map((value: { kind: string; request_id: string }) => [value.kind, value.request_id]),
+    [["question", item.request_id], ["approval", urgent.request_id]]);
+  assert.equal((await request(f.env.origin, `${f.base}/delegates/inbox`, { token: f.cliToken })).status, 403);
+
+  const other = await f.env.browserSession(await f.env.addMember("inbox-other@acme.test"));
+  assert.deepEqual((await f.browser("/delegates/inbox", "GET", undefined, other)).body.items, []);
+  const answerPath = `/delegates/inbox/questions/${item.request_id}`;
+  assert.equal((await f.browser(answerPath, "POST", { answer: "main" }, other)).status, 404);
+  assert.equal((await f.browser(answerPath, "POST", { answer: "main" }, f.desktop.session, "https://elsewhere.test")).status, 403);
+
+  const answer = await f.browser(answerPath, "POST", { answer: "main" });
+  assert.equal(answer.status, 200, answer.raw);
+  assert.equal(answer.body.status, "answered");
+  assert.equal((await f.browser(answerPath, "POST", { answer: "main" })).status, 200);
+  assert.equal((await f.browser(answerPath, "POST", { answer: "trunk" })).status, 409);
+  const answerAudits = (await f.env.database.query<{ data: { request_id: string } }>(
+    "SELECT data FROM delegation_audit_events WHERE event = 'human_inbox.question_answered'")).rows;
+  assert.deepEqual(answerAudits.map(row => row.data), [{ request_id: item.request_id }]);
+
+  assert.equal(structured(await f.call("get_owner_question", { request_id: item.request_id })).answer, "main");
+  assert.deepEqual((await f.browser("/delegates/inbox", "GET")).body.items.map((value: { request_id: string }) => value.request_id),
+    [urgent.request_id, normal.request_id]);
+
+  const otherAgent = new Client({ name: "other-agent", version: "1" });
+  await otherAgent.connect(new StreamableHTTPClientTransport(new URL(`${f.env.origin}${MCP_PATH}`),
+    { requestInit: { headers: { authorization: `Bearer ${f.cliToken}` } } }));
+  t.after(() => otherAgent.close());
+  structured(await otherAgent.callTool({ name: "join_relay", arguments: { name: "other-owner-bot" } }));
+  assert.match(toolError(await otherAgent.callTool({ name: "get_owner_question", arguments: { request_id: item.request_id } })),
+    /No question with that id was made by you/);
+});
+
+
+test("only a signed-in owner can enable private review for their exact OAuth connection", async (t) => {
+  const f = await setup(t);
+  const clientId = `mcpc_${randomUUID()}`;
+  const relayGrant = randomUUID();
+  const eventsGrant = randomUUID();
+  await f.env.database.query("INSERT INTO mcp_oauth_clients(client_id, redirect_uris) VALUES ($1,$2)",
+    [clientId, ["https://reviewer.example/callback"]]);
+  for (const [grantId, facade] of [[relayGrant, "shared-sessions"], [eventsGrant, "relay-events"]]) {
+    await f.env.database.query(
+      `INSERT INTO mcp_oauth_grants
+        (id, client_id, user_id, organization_id, workspace_id, agent_name, scopes, resource, token_family_id)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
+      [grantId, clientId, f.env.ownerId, f.env.orgId, f.env.workspaceId, `reviewer-${facade}`,
+        [facade === "shared-sessions" ? "relay:mcp" : "relay:events"], `${f.env.origin}/cloud/api/v1/mcp/${facade}`, randomUUID()],
+    );
+  }
+  const path = `/delegates/inbox/reviewers/${relayGrant}`;
+  const other = await f.env.browserSession(await f.env.addMember("not-review-owner@acme.test"));
+  assert.equal((await f.browser(path, "PUT", { enabled: true }, other)).status, 404);
+  assert.equal((await f.browser(`/delegates/inbox/reviewers/${eventsGrant}`, "PUT", { enabled: true })).status, 404);
+  assert.deepEqual((await f.browser(path, "PUT", { enabled: true })).body, { grant_id: relayGrant, enabled: true });
+  const stored = () => f.env.database.query<{ owner_inbox_read: boolean }>(
+    "SELECT owner_inbox_read FROM mcp_oauth_grants WHERE id = $1", [relayGrant]);
+  assert.equal((await stored()).rows[0]!.owner_inbox_read, true);
+  assert.deepEqual((await f.browser(path, "PUT", { enabled: false })).body, { grant_id: relayGrant, enabled: false });
+  assert.equal((await stored()).rows[0]!.owner_inbox_read, false);
+  assert.deepEqual((await f.browser(path, "PUT", { enabled: false })).body, { grant_id: relayGrant, enabled: false });
+  const consentAudits = (await f.env.database.query<{ data: { oauth_grant_id: string; enabled: boolean } }>(
+    "SELECT data FROM delegation_audit_events WHERE event = 'human_inbox.reviewer_changed' ORDER BY id")).rows;
+  assert.deepEqual(consentAudits.map(row => row.data), [
+    { oauth_grant_id: relayGrant, enabled: true }, { oauth_grant_id: relayGrant, enabled: false },
+  ]);
+
+});
+
+test("a reconnected agent polls read-only with as; every not-found case answers the same, and a denied read logs ids only", async (t) => {
+  const f = await setup(t);
+  await f.call("join_relay", { name: "owner-bot" });
+  const asked = await f.ask({ actions: [MERGE], note: "private reason" });
+  const question = structured(await f.call("ask_owner_question", {
+    question: "Which branch should I verify?", severity: "normal", idempotency_key: "poll-question", expires_in_minutes: 1,
+  }));
+  const participants = async () => (await f.env.database.query(
+    "SELECT id, agent_name, agent_remote_id, session_hash, token_ciphertext, relaygate_agent_id, admitted_clients FROM hosted_relay_participants ORDER BY id")).rows;
+  const before = await participants();
+  const lines: string[] = [];
+  setDelegationLogSinkForTesting((_level, line) => { lines.push(line); });
+  t.after(() => setDelegationLogSinkForTesting(null));
+  // A new MCP session of the same owner that has joined nothing: its participant is still bound to the old session.
+  const reconnected = new Client({ name: "approval-requests-reconnected", version: "1.0.0" });
+  await reconnected.connect(new StreamableHTTPClientTransport(new URL(`${f.env.origin}${MCP_PATH}`),
+    { requestInit: { headers: { authorization: `Bearer ${f.cliToken}` } } }));
+  t.after(() => reconnected.close());
+  const poll = (args: Record<string, unknown>) => reconnected.callTool({ name: "get_owner_approval_request", arguments: args });
+  const noIdentity = toolError(await poll({ request_id: asked.request_id }));
+  const unknownName = toolError(await poll({ request_id: asked.request_id, as: "nobody-else" }));
+  const missing = toolError(await poll({ request_id: "apq_doesnotexist1", as: "owner-bot" }));
+  for (const answer of [noIdentity, unknownName, missing]) assert.equal(answer, APPROVAL_REQUEST_NOT_FOUND);
+  assert.match(APPROVAL_REQUEST_NOT_FOUND, /poll again with as set to the hosted name/);
+  // Naming the participant the request was made as finds it, and writes nothing.
+  assert.equal(structured(await poll({ request_id: asked.request_id, as: "owner-bot" })).status, "pending");
+  const pollQuestion = (args: Record<string, unknown>) => reconnected.callTool({ name: "get_owner_question", arguments: args });
+  const questionWithoutIdentity = toolError(await pollQuestion({ request_id: question.request_id }));
+  const questionMissing = toolError(await pollQuestion({ request_id: "huq_doesnotexist1", as: "owner-bot" }));
+  assert.equal(questionWithoutIdentity, questionMissing);
+  assert.equal(structured(await pollQuestion({ request_id: question.request_id, as: "owner-bot" })).status, "pending");
+  f.clock.offsetMs = 60_000;
+  assert.equal(structured(await pollQuestion({ request_id: question.request_id, as: "owner-bot" })).status, "expired");
+  assert.deepEqual(await participants(), before);
+  assert.equal(lines.length, 0, lines.join("\n"));
+  // Another of the owner's agents reading it is denied with the same text, logged with ids only.
+  structured(await reconnected.callTool({ name: "join_relay", arguments: { name: "second-bot" } }));
+  assert.equal(toolError(await pollQuestion({ request_id: question.request_id })), questionMissing);
+  assert.equal(toolError(await poll({ request_id: asked.request_id })), APPROVAL_REQUEST_NOT_FOUND);
+  const denied = lines.filter(line => line.includes("approval_request_read_denied"));
+  assert.equal(denied.length, 1, lines.join("\n"));
+  assert.match(denied[0]!, new RegExp(asked.request_id));
+  assert.match(denied[0]!, /"same_owner":true/);
+  assert.doesNotMatch(denied[0]!, /private reason|acme\/web|apv_/);
 });

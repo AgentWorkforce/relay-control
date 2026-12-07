@@ -34,6 +34,9 @@ jobs:
       - name: Test
         run: npm test
 
+      - name: Test synthetic response-policy ledger
+        run: node --test --test-concurrency=1 test/response-policy-synthetic.test.mjs
+
   postgres-suites:
     # Every real-PostgreSQL suite (test files that read TEST_DATABASE_URL: lock
     # order, multi-connection races, OAuth sessions, delegation, the copier and

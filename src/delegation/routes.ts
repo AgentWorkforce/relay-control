@@ -1,3 +1,5 @@
+import { listPendingOwnerRequests } from "../human-inbox/inbox.js";
+import { answerInputSchema, answerQuestion, InboxKeyConflict, InboxMembershipGone, InboxQuestionExpired, questionIdSchema } from "../human-inbox/questions.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
 import { cookieRequestAllowed } from "../auth/device-approval.js";
@@ -937,6 +939,65 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       const { principal } = await humanPrincipal(request, publicPath, { write: false });
       await memberWorkspaceId(principal, workspaceId);
       return fail("approver_grants_unavailable", "Approver grants aren't available on this install", 404);
+    }
+    if (sub?.startsWith("inbox/reviewers/")) {
+      if (method !== "PUT") fail("method_not_allowed", "Method not allowed", 405);
+      const { principal, authMethod } = await humanPrincipal(request, publicPath, { write: true });
+      await memberWorkspaceId(principal, workspaceId);
+      const grantId = sub.slice("inbox/reviewers/".length);
+      if (!z.uuid().safeParse(grantId).success) fail("not_found", "Connection not found", 404);
+      const { enabled } = parse(z.object({ enabled: z.boolean() }).strict(), await readJson(request), "Invalid inbox consent");
+      const changed = await input.database.transaction(async tx => {
+        if (!await memberRole(tx, workspaceId, principal.userId, true)) fail("forbidden", "Forbidden", 403);
+        const match = `id = $1 AND workspace_id = $2 AND user_id = $3 AND revoked_at IS NULL
+           AND resource ~ '^https?://[^/]+(/cloud/api/v1/mcp/shared-sessions|/mcp)$'`;
+        const params = [grantId, workspaceId, principal.userId];
+        const [grant] = (await tx.query<{ owner_inbox_read: boolean }>(
+          `SELECT owner_inbox_read FROM mcp_oauth_grants WHERE ${match} FOR UPDATE`, params)).rows;
+        if (!grant) return false;
+        if (grant.owner_inbox_read === enabled) return true;
+        await tx.query("UPDATE mcp_oauth_grants SET owner_inbox_read = $2 WHERE id = $1", [grantId, enabled]);
+        await recordDelegationAudit(tx, { workspaceId, event: "human_inbox.reviewer_changed", actorUserId: principal.userId,
+          ownerUserId: principal.userId, authMethod, data: { oauth_grant_id: grantId, enabled } });
+        return true;
+      });
+      if (!changed) fail("not_found", "Connection not found", 404);
+      json(200, { grant_id: grantId, enabled });
+      return true;
+    }
+    if (sub === "inbox" || sub?.startsWith("inbox/questions/")) {
+      if (method !== (sub === "inbox" ? "GET" : "POST")) fail("method_not_allowed", "Method not allowed", 405);
+      const { principal, authMethod } = await humanPrincipal(request, publicPath, { write: method === "POST" });
+      await memberWorkspaceId(principal, workspaceId);
+      const owner = { workspaceId, ownerUserId: principal.userId };
+      const at = now();
+      if (sub === "inbox") {
+        const parameters = new URL(request.url ?? "/", "http://localhost").searchParams;
+        const limit = parse(z.coerce.number().int().min(1).max(200),
+          parameters.get("limit") ?? 100, "Invalid inbox limit");
+        const inbox = await input.database.transaction(async tx => {
+          if (!await memberRole(tx, workspaceId, principal.userId, true)) fail("forbidden", "Forbidden", 403);
+          return listPendingOwnerRequests(tx, owner, limit, at, input.now);
+        });
+        json(200, inbox);
+        return true;
+      }
+
+      const questionId = sub.slice("inbox/questions/".length);
+      if (!questionIdSchema.safeParse(questionId).success) fail("not_found", "Question not found", 404);
+      const { answer } = parse(answerInputSchema, await readJson(request), "Invalid answer");
+      const result = await answerQuestion(input.database, owner, questionId, answer, authMethod, input.now).catch((error: unknown) => {
+        if (error instanceof InboxKeyConflict) return fail("already_answered", "This question was already answered", 409);
+        if (error instanceof InboxQuestionExpired) {
+          logRefused("owner_question", { reason: "expired", requestId: questionId });
+          return fail("expired", "This question has expired", 409);
+        }
+        if (error instanceof InboxMembershipGone) return fail("forbidden", "Forbidden", 403);
+        throw error;
+      });
+      if (!result) fail("not_found", "Question not found", 404);
+      json(200, result);
+      return true;
     }
     const caller = await human(request, publicPath, workspaceId, { write: method !== "GET" });
     const { principal, workspace } = caller;

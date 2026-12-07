@@ -1,6 +1,9 @@
+import { createHash } from "node:crypto";
+import { inboxKeySchema, severitySchema, type Severity } from "../human-inbox/questions.js";
 import { z } from "zod";
 import type { Database, SqlExecutor } from "../database.js";
 import { loadPolicy, memberRole, mintId, recordDelegationAudit, type DelegationPolicy } from "./service.js";
+import { logRefused } from "./observe.js";
 import {
   APPROVAL_DEFAULT_MS, APPROVAL_MAX_MS, MAX_ACTIONS, actionSchema, canonicalAction, configTarget, isUndelegableSetting,
   type Action,
@@ -29,6 +32,8 @@ export const approvalRequestInputSchema = z.object({
       "one entry per class and target"),
   note: z.string().trim().min(1).max(APPROVAL_REQUEST_NOTE_MAX).optional(),
   single_use: z.boolean().optional(),
+  severity: severitySchema.optional(),
+  idempotency_key: inboxKeySchema.optional(),
   expires_in_minutes: z.number().int().min(1).max(APPROVAL_REQUEST_MAX_MINUTES).optional(),
 }).strict();
 export type ApprovalRequestInput = z.infer<typeof approvalRequestInputSchema>;
@@ -41,7 +46,7 @@ export function approvalRequestIssue(error: z.ZodError): string {
   return `${field || "request"}: ${issue.message}`;
 }
 
-export type ApprovalRequestRefusal = { code: "not_enabled" | "out_of_scope"; error: string };
+export type ApprovalRequestRefusal = { code: "not_enabled" | "out_of_scope" | "idempotency_conflict"; error: string };
 
 /**
  * Why the workspace policy refuses these actions now, if it does: the same
@@ -74,6 +79,8 @@ type ApprovalRequestRow = {
   actions: Action[];
   note: string | null;
   single_use: boolean;
+  severity: Severity;
+  request_fingerprint: string | null;
   status: ApprovalRequestStatus;
   approval_id: string | null;
   expires_at: Date | string;
@@ -89,6 +96,7 @@ export type ApprovalRequestRecord = {
   actions: Action[];
   note: string | null;
   singleUse: boolean;
+  severity: Severity;
   status: ApprovalRequestStatus;
   approvalId: string | null;
   expiresAt: Date;
@@ -97,11 +105,11 @@ export type ApprovalRequestRecord = {
 };
 
 const COLUMNS = `id, workspace_id, owner_user_id::text AS owner_user_id, requester_agent_id, requester_agent_name, actions, note,
-  single_use, status, approval_id, expires_at, created_at, decided_at`;
+  single_use, severity, request_fingerprint, status, approval_id, expires_at, created_at, decided_at`;
 
 function recordFrom(row: ApprovalRequestRow): ApprovalRequestRecord {
   return { id: row.id, workspaceId: row.workspace_id, ownerUserId: row.owner_user_id, requesterAgentId: row.requester_agent_id,
-    requesterAgentName: row.requester_agent_name, actions: row.actions, note: row.note, singleUse: row.single_use,
+    requesterAgentName: row.requester_agent_name, actions: row.actions, note: row.note, singleUse: row.single_use, severity: row.severity,
     status: row.status, approvalId: row.approval_id, expiresAt: new Date(row.expires_at), createdAt: new Date(row.created_at),
     decidedAt: row.decided_at === null ? null : new Date(row.decided_at) };
 }
@@ -109,7 +117,7 @@ function recordFrom(row: ApprovalRequestRow): ApprovalRequestRecord {
 /** A request as its owner and its requester read it. Carries no secret: an approval id grants nothing alone. */
 export function approvalRequestView(request: ApprovalRequestRecord) {
   return { request_id: request.id, status: request.status, actions: request.actions, note: request.note,
-    single_use: request.singleUse, requester: { agent_id: request.requesterAgentId, name: request.requesterAgentName },
+    single_use: request.singleUse, severity: request.severity, requester: { agent_id: request.requesterAgentId, name: request.requesterAgentName },
     approval_id: request.approvalId, expires_at: request.expiresAt.toISOString(), created_at: request.createdAt.toISOString(),
     decided_at: request.decidedAt?.toISOString() ?? null };
 }
@@ -160,21 +168,41 @@ export async function openApprovalRequest(database: Database, input: { workspace
   const expiresAt = new Date(now.getTime() + minutes * 60_000);
   const singleUse = Boolean(input.request.single_use);
   const note = input.request.note ?? null;
+  const severity = input.request.severity ?? "normal";
+  const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
+  const key = input.request.idempotency_key;
+  const id = key ? `apq_${digest(["approval-inbox-v1", input.workspaceId, input.ownerUserId, input.requester.agentId, key]).slice(0, 48)}` : mintId("apq");
+  const fingerprint = key ? digest([actions, note, singleUse, minutes, severity]) : null;
   const request = await database.transaction(async (tx) => {
     if (!await memberRole(tx, input.workspaceId, input.ownerUserId, true)) throw new ApprovalRequestMembershipGone();
     const row = (await tx.query<ApprovalRequestRow>(
       `INSERT INTO delegation_approval_requests
-         (id, workspace_id, owner_user_id, requester_agent_id, requester_agent_name, actions, note, single_use, expires_at)
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9)
+         (id, workspace_id, owner_user_id, requester_agent_id, requester_agent_name, actions, note, single_use, expires_at, severity, request_fingerprint)
+       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8, $9, $10, $11)
+       ON CONFLICT (id) DO NOTHING
        RETURNING ${COLUMNS}`,
-      [mintId("apq"), input.workspaceId, input.ownerUserId, input.requester.agentId, input.requester.name,
-        JSON.stringify(actions), note, singleUse, expiresAt],
-    )).rows[0]!;
+      [id, input.workspaceId, input.ownerUserId, input.requester.agentId, input.requester.name,
+        JSON.stringify(actions), note, singleUse, expiresAt, severity, fingerprint],
+    )).rows[0];
+    if (!row) {
+      const existing = (await tx.query<ApprovalRequestRow>(
+        `SELECT ${COLUMNS} FROM delegation_approval_requests
+           WHERE id = $1 AND workspace_id = $2 AND owner_user_id = $3 AND requester_agent_id = $4 FOR UPDATE`,
+        [id, input.workspaceId, input.ownerUserId, input.requester.agentId],
+      )).rows[0];
+      if (!key || !existing || existing.request_fingerprint !== fingerprint) {
+        throw new ApprovalRequestRefused("idempotency_conflict", "This request key was used for a different approval request");
+      }
+      if (existing.status === "pending" && new Date(existing.expires_at) <= now) {
+        return recordFrom(await expireRequestRow(tx, existing, now) ?? existing);
+      }
+      return recordFrom(existing);
+    }
     await recordDelegationAudit(tx, {
       workspaceId: input.workspaceId, event: "approval_request.requested", actorUserId: input.ownerUserId,
       actorAgentId: input.requester.agentId, authMethod: input.authMethod, ownerUserId: input.ownerUserId,
       data: { request_id: row.id, requester_agent_name: input.requester.name, actions, single_use: singleUse,
-        expires_at: expiresAt.toISOString() },
+        expires_at: expiresAt.toISOString(), severity },
     });
     return recordFrom(row);
   });
@@ -213,8 +241,25 @@ export async function getApprovalRequest(database: Database, workspaceId: string
 export async function readApprovalRequest(database: Database, input: { workspaceId: string; ownerUserId: string; requestId: string;
   requesterAgentId: string }) {
   const request = await getApprovalRequest(database, input.workspaceId, input.requestId);
-  if (!request || request.ownerUserId !== input.ownerUserId || request.requesterAgentId !== input.requesterAgentId) return null;
+  if (!request) return null;
+  if (request.ownerUserId !== input.ownerUserId || request.requesterAgentId !== input.requesterAgentId) {
+    // Ids only: never the note, the actions or the approval id.
+    logRefused("approval_request", { workspaceId: input.workspaceId, reason: "approval_request_read_denied",
+      request_id: request.id, requester_agent_id: request.requesterAgentId, caller_agent_id: input.requesterAgentId,
+      same_owner: request.ownerUserId === input.ownerUserId });
+    return null;
+  }
   return approvalRequestView(request);
+}
+
+export async function pendingApprovalRequests(executor: SqlExecutor, owner: { workspaceId: string; ownerUserId: string },
+  limit: number, now: Date) {
+  return (await executor.query<ApprovalRequestRow>(
+    `SELECT ${COLUMNS} FROM delegation_approval_requests
+       WHERE workspace_id = $1 AND owner_user_id = $2 AND status = 'pending' AND expires_at > $3
+       ORDER BY CASE severity WHEN 'blocking' THEN 0 WHEN 'urgent' THEN 1 ELSE 2 END, created_at, id LIMIT $4`,
+    [owner.workspaceId, owner.ownerUserId, now, limit],
+  )).rows.map(row => ({ kind: "approval" as const, ...approvalRequestView(recordFrom(row)) }));
 }
 
 export type ApprovalRequestDecision =

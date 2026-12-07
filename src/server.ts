@@ -1,6 +1,9 @@
 #!/usr/bin/env node
 import { DesktopSkip } from "./skip/desktop.js";
 import { skipProvider } from "./skip/provider.js";
+import { ChatEventsWorker } from "./mcp/chatgpt-events/worker.js";
+import { ownerLockFetch } from "./mcp/owner-lock-deadline.js";
+import { composeOpAuthority } from "./op-authority.js";
 import { createServer } from "node:http";
 import { browserOriginsFor, createApp } from "./app.js";
 import { createFactoryModule } from "./factory/routes.js";
@@ -187,6 +190,12 @@ const mcpOAuthTeardown = new McpOAuthTeardown({
 const grokRoutines = new GrokRoutines(grokRoutinesOptions(config, {
   database, tenancyMode: store.tenancy, client: createRelaycastClient({ internalOrigin: config.relaycastUrl }),
 }));
+const chatEventsWorker = mcpOAuthActive(config) ? new ChatEventsWorker({
+  pumpEnabled: config.mcpOAuth?.pumpEnabled === true,
+  database, keyring: config.encryptionKeyring,
+  client: createRelaycastClient({ internalOrigin: config.relaycastUrl, fetchImpl: ownerLockFetch(mcpOAuthTeardownFetch()) }),
+  ...(config.relaygatePublicUrl ? { gate: createRelaycastClient({ internalOrigin: config.relaygatePublicUrl, fetchImpl: ownerLockFetch(mcpOAuthTeardownFetch()) }) } : {}),
+}) : null;
 // Factory sessions: routes 404 and the worker stays off unless SELFHOST_FACTORY_ENABLED.
 const factory = createFactoryModule({
   config,
@@ -229,6 +238,7 @@ if (skip.close) {
 }
 const app = createApp({
   skipProvider: skip,
+  opAuthority: composeOpAuthority(process.env, config.publicBaseUrl, database),
   config,
   store,
   relaycastInternalSecret: identityConfig.relaycastInternalSecret,
@@ -266,6 +276,7 @@ async function start(): Promise<void> {
     console.log("[selfhost-api] hosted MCP OAuth active", mcpOAuthActiveNotice());
     mcpOAuthTeardown.start();
     grokRoutines.start();
+    chatEventsWorker?.start();
   }
   else if(config.mcpOAuth?.unavailable) console.warn("[selfhost-api] hosted MCP OAuth unavailable", { reason: config.mcpOAuth.unavailable.reason, detail: config.mcpOAuth.unavailable.detail });
   factory.start();
@@ -336,6 +347,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   delegationRetention.stop();
   await mcpOAuthTeardown.stop();
   await grokRoutines.stop();
+  await chatEventsWorker?.stop();
   await factory.stop();
   identity.stop();
   await emitStopping(analytics, signal, analyticsConfig.shutdownDeadlineMs);

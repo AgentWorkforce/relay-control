@@ -112,11 +112,9 @@ export type SelfhostConfig = {
   /** admin lane: where the OAuth callback page links back to. */
   dashboardUrl: string;
   /**
-   * Whether this install's dashboard serves the one-tap approvals page
-   * (/dashboard/approvals/<id>) that request_owner_approval links to.
-   * SELFHOST_APPROVALS_PAGE=true|1. Absent means off: relay-web has no
-   * approvals page yet (relay-web#182), so the tool refuses rather than hand
-   * an owner a link that goes nowhere.
+   * Whether owners on this install can answer inbox questions and decide
+   * approval requests at /dashboard/approvals/<id>.
+   * SELFHOST_APPROVALS_PAGE=true|1. When unset, both tools refuse submissions.
    */
   approvalsPageEnabled?: boolean;
   /**

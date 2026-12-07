@@ -1,13 +1,16 @@
 # Reviewed target schema and verification scope
 
-`schema-manifest.json` is a committed reference built from all 105 checked-in
+`schema-manifest.json` is a committed reference built from all 109 checked-in
 Control migrations (including Codex sender adoption, Skip task grants, Grok
 routine receipts, the workspace group directory and the device web-session
-binding), in a fresh disposable local PostgreSQL cluster. It is never generated from the target being qualified. Its seal covers
+binding, operator-approved OP runtime authority, human inbox requests,
+ChatGPT Relay Events and owner question expiry), in a fresh disposable
+local PostgreSQL cluster. It is never generated from the target being qualified.
+Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 147 tables and 2,652 logical catalogue objects.
+The mandatory inventory has 154 tables and 2,807 logical catalogue objects.
 It covers tables/relation kind and RLS flags, column types/positions/nullability/
 defaults/identity/generated/collation, constraints and definitions/validation/
 deferral/FK-trigger state, indexes and definitions/predicates/validity/readiness/
@@ -84,3 +87,21 @@ credentials; the earlier 1,777 required definitions remain identical. 0068
 (users.signup_source) adds exactly 2 more: the nullable text column and the
 validated `users_signup_source_known` CHECK; the 1,820 prior definitions are
 unchanged.
+
+0106 adds exactly 57 catalogue objects for `op_runtime_enrollments`,
+`op_runtime_profile_grants` and their two guard functions: 2 tables, 27 columns,
+13 constraints, 10 indexes, 3 triggers and 2 functions. The 2,652 prior object
+definitions and all 105 prior migration hashes remain unchanged. This inventory
+update records the additive migration; it does not seed authority records or
+enable the optional OP service composition.
+
+0107 adds 25 catalogue objects for the human inbox table, approval request
+metadata, and read-only inbox consent on OAuth grants. The prior 2,709 definitions
+and 106 migration hashes remain unchanged.
+
+0108 adds 72 catalogue objects for named ChatGPT identities and Events delivery.
+It adds four tables, 38 columns, 16 constraints and 14 indexes. The prior
+2,734 definitions and all 107 migration hashes remain unchanged.
+
+0109 adds the nullable `human_inbox_questions.expires_at` timestamp. The prior
+2,806 definitions and all 108 migration hashes remain unchanged.

@@ -97,7 +97,8 @@ import {
  *   same query as the token, projected by the member role from that query
  *   and the deployment sharing-mode values in config. With
  *   SELFHOST_DEFAULT_SHARING_MODE and SELFHOST_SHARING_MODE_OVERRIDE_ROLES
- *   unset that is exactly GET .../capture-policy. The sessions pipeline
+ *   unset that is exactly GET .../capture-policy without its `defaulted`
+ *   list (organization routes only). The sessions pipeline
  *   enforces it from here (e.g. `user_retroactive_delete: false` refuses a
  *   member's own session delete) instead of keeping a copy. A held answer
  *   carries the stored policy and role as they were when the held verdict was

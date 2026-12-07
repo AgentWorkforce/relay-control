@@ -366,6 +366,95 @@ paths:
         "404":
           description: Module disabled
         "501": {$ref: "#/components/responses/McpOAuthUnavailable"}
+  /cloud/api/v1/mcp/relay-events:
+    post:
+      operationId: mcpChatGptRelayEvents
+      tags: [MCP OAuth]
+      summary: ChatGPT Relay message events and named chat identities
+      description: Enabled by SELFHOST_MCP_EVENTS. Authenticate a ChatGPT OAuth connection for this resource with relay:events. Messaging tools also require relay:mcp. The same endpoint is available at /api/v1/mcp/relay-events.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: {type: object}
+      responses:
+        "200":
+          description: JSON-RPC result or error
+          content:
+            application/json:
+              schema: {type: object}
+        "202":
+          description: JSON-RPC notification accepted
+        "400":
+          description: Invalid JSON-RPC request
+        "401":
+          description: Missing or invalid OAuth bearer
+        "403":
+          description: OAuth scope or connector refused
+        "404":
+          description: Events resource disabled
+        "405":
+          description: Method not allowed
+  /internal/v1/mcp/events/provider:
+    post:
+      summary: Enqueue a verified GitHub or Slack event for hosted MCP
+      description: The trusted publisher verifies the provider delivery and resolves the Control workspace. Requires the dedicated SELFHOST_MCP_PROVIDER_EVENTS_TOKEN bearer, separate from OAuth credentials.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  required: [workspaceId, name, eventType, payload]
+                  properties:
+                    workspaceId: { type: string, format: uuid }
+                    name: { type: string, enum: [github.pull_request] }
+                    eventType: { type: string }
+                    payload: { type: object }
+                    deliveryId: { type: string }
+                - type: object
+                  required: [workspaceId, name, connectionId, record]
+                  properties:
+                    workspaceId: { type: string, format: uuid }
+                    name: { type: string, enum: [slack.message.created] }
+                    connectionId: { type: string }
+                    record:
+                      type: object
+                      required: [channel, ts]
+                      properties:
+                        channel: { type: string }
+                        ts: { type: string }
+                        channelName: { type: string }
+                    deliveryId: { type: string }
+      responses:
+        "202":
+          description: The delivery was accepted and any matching callbacks were queued.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [queued]
+                properties:
+                  queued: { type: integer, minimum: 0 }
+        "400": { description: Invalid envelope }
+        "401": { description: Publisher authentication failed }
+        "404": { description: Provider events are disabled }
+        "413": { description: Envelope too large }
+  /.well-known/oauth-protected-resource/cloud/api/v1/mcp/relay-events:
+    get:
+      operationId: mcpChatGptRelayEventsMetadata
+      tags: [MCP OAuth]
+      summary: Discover the ChatGPT Relay Events OAuth resource
+      security: []
+      responses:
+        "200":
+          description: OAuth protected-resource metadata
+          content:
+            application/json:
+              schema: {type: object}
+        "404":
+          description: Events resource disabled
   /cloud/.well-known/jwks.json:
     get:
       operationId: mcpOAuthJwks
@@ -993,9 +1082,10 @@ paths:
         Claude Code's auto mode refuses a call whose input a hook rewrote, so
         Desktop posts the PreToolUse hook's proof here and sends the call
         unchanged. Advertised as `capabilities.claude_attestation_handoff`.
-        Same auth as identity sync (`cli:auth`; cookie requests must pass the
-        origin check); the proof is stored for the authenticated workspace and
-        user, keyed by its `tuid` and bound to the calling session's token
+        Requires `cli:auth` and a session with a token family (400 `unbound`
+        otherwise). Cookie requests still undergo the same-origin check first.
+        The proof is stored for the authenticated workspace and user, keyed
+        by its `tuid` and bound to the calling session's token
         family. Format, `kind: "claude"`, lifetime, key and
         signature are checked here; the tool and tool use are bound, and the
         tool use spent, only when the desktop-managed `tools/call` whose
@@ -1018,8 +1108,8 @@ paths:
         token family deposits proofs in the background (a sentinel kept for
         two hours; Desktop refreshes it at identity sync), or
         `{"unattested": "<tool_use_id>"}`, a marker that no proof is coming for
-        that call (kept for 180 s). Both need a session with a token family
-        (400 `unbound` otherwise) and answer 204. A marker's tool-use id must
+        that call (kept for 180 s). Both also require a session with a token
+        family and answer 204. A marker's tool-use id must
         match `^[A-Za-z0-9_-]{1,200}$` (400 `invalid_attestation`); it never
         replaces a stored proof and stores nothing for a tool use a call
         already spent. The body is exactly one of the three shapes; mixed or
@@ -1030,11 +1120,11 @@ paths:
         `search_shared_sessions`, `get_shared_session`,
         `get_shared_session_context`, `list_session_timings`,
         `list_session_summaries`, `get_session_summary`, `list_team_activity`,
-        `show_ui`, `show_ui_guide`). A marker is never a proof: the call has
-        no verified chat.
+        `show_ui`, `show_ui_guide`). If the declaration read confirms absence
+        before its deadline, an actor call makes one immediate recheck and
+        awaits its result. A marker ends the lookup without a verified chat.
       security:
         - bearerAuth: []
-        - cookieAuth: []
       parameters:
         - $ref: "#/components/parameters/WorkspaceId"
       requestBody:
@@ -4426,6 +4516,110 @@ paths:
                   approval_id: { type: string, pattern: "^apv_[A-Za-z0-9]{8,64}$" }
         "400": { description: "`invalid_request` or `invalid_expiry`" }
         "403": { description: "`forbidden`, `not_enabled`, `out_of_scope` (class not allowed by policy) or `csrf_rejected`" }
+  /api/v1/workspaces/{workspaceId}/delegates/inbox:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    get:
+      operationId: listHumanInbox
+      tags: [Owner delegates]
+      description: Lists the signed-in owner's pending questions and unexpired approval requests. Returns blocking first, then urgent, then normal, oldest first within each severity.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      parameters:
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
+      responses:
+        "200":
+          description: Pending items
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, truncated]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      oneOf:
+                        - $ref: "#/components/schemas/HumanInboxQuestion"
+                        - allOf:
+                            - $ref: "#/components/schemas/DelegationApprovalRequest"
+                            - type: object
+                              required: [kind]
+                              properties:
+                                kind: { type: string, enum: [approval] }
+                  truncated: { type: boolean }
+        "400": { description: Invalid limit }
+        "401": { description: Missing or invalid credential }
+        "403": { description: Human credential or workspace membership required }
+  /api/v1/workspaces/{workspaceId}/delegates/inbox/reviewers/{grantId}:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - { name: grantId, in: path, required: true, schema: { type: string, format: uuid } }
+    put:
+      operationId: setHumanInboxReviewer
+      tags: [Owner delegates]
+      description: Enables or revokes read-only inbox access for the signed-in owner's exact OAuth connection in this workspace.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [enabled]
+              properties:
+                enabled: { type: boolean }
+      responses:
+        "200":
+          description: Consent updated
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [grant_id, enabled]
+                properties:
+                  grant_id: { type: string, format: uuid }
+                  enabled: { type: boolean }
+        "400": { description: Invalid consent body }
+        "401": { description: Missing or invalid credential }
+        "403": { description: Human credential, workspace membership or browser origin check refused }
+        "404": { description: No eligible connection for this owner }
+  /api/v1/workspaces/{workspaceId}/delegates/inbox/questions/{requestId}:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - { name: requestId, in: path, required: true, schema: { type: string, pattern: "^huq_[A-Za-z0-9]{8,64}$" } }
+    post:
+      operationId: answerHumanInboxQuestion
+      tags: [Owner delegates]
+      description: Records the inbox owner's answer. Repeating the same answer returns the stored result.
+      security:
+        - bearerAuth: []
+        - cookieAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [answer]
+              properties:
+                answer: { type: string, minLength: 1, maxLength: 4000 }
+      responses:
+        "200":
+          description: Answer saved
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/HumanInboxQuestion" }
+        "400": { description: Invalid answer }
+        "401": { description: Missing or invalid credential }
+        "403": { description: Human credential, workspace membership or browser origin check refused }
+        "404": { description: Question unavailable to this owner }
+        "409": { description: This question already has a different answer }
   /api/v1/workspaces/{workspaceId}/delegates/approval-requests/{requestId}:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -6685,6 +6879,100 @@ paths:
         "429": { description: Credential request rate limit exceeded. }
         "502": { description: Reader unavailable or invalid credential response. }
         "503": { description: Reader credential backend unavailable; no credentials returned. }
+  /api/v1/workspaces/{workspaceId}/session-intel/work-groups:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    get:
+      operationId: listSessionIntelWorkGroups
+      summary: The sessions pipeline's work groups, read server-side as the signed-in person.
+      description: |
+        Also served under /cloud. Agent Relay Desktop's Topics list; the same
+        contract as Cloud's route of this path (AgentWorkforce/cloud#6920),
+        plus a self-host 429. Requires a current user token
+        bound to this workspace, live membership and rth:read; an unexchanged
+        Desktop sign-in handoff is refused. Bearer (Desktop) and `/cloud`
+        browser-cookie callers are accepted; a cookie caller needs an allowed
+        Origin or same-origin fetch metadata.
+
+        Control mints a person-bound rth:read token for exactly this {user,
+        organization, workspace} (the session-read handoff, cached per caller
+        session) and calls the Reader with
+        `GET /v1/session-intel/work-groups?workspace=<resolved id>[&cursor=]`.
+        The caller's own bearer never reaches the Reader, and the caller
+        never receives a Reader token. Tenancy comes from the resolved
+        workspace only: a `workspace` query parameter is ignored. A reply
+        without `X-Relayhistory-Workspace-Id` equal to the workspace, or a page
+        that is not contract `session-intel-work-groups/1` for this workspace,
+        is refused as 502, as is one missing `snapshotId`, `asOf`,
+        `sourceCoverage`, `groups` or `nextCursor`. There is no fallback to a
+        broader read.
+
+        After the Reader returns a page, Control authorizes the caller again
+        (token, membership, role and rth:read): the Reader cannot see a member
+        removed while the read was in flight. A caller no longer allowed, or
+        whose role changed, gets 403 `forbidden` and none of the page; an
+        outage during that check is 502 and also drops the page.
+
+        Not configured means the `session_access` capability is off: session
+        access (read-token mints carrying the reader kind, and
+        SESSION_READ_API_MCP_READS) or the read API URL is not configured.
+
+        A 200 is the Reader's page as sent. Every error uses
+        `{"error":{"code","message","reason"?}}` (WorkGroupsError); only a 501
+        carries a reason. Replies carry Cache-Control: private, no-store.
+      parameters:
+        - name: cursor
+          in: query
+          required: false
+          description: The previous page's opaque `nextCursor`. A malformed or repeated cursor is 409 stale_cursor.
+          schema: { type: string, minLength: 1, maxLength: 2048 }
+      responses:
+        "200":
+          description: One page of work groups, contract `session-intel-work-groups/1`, exactly as the Reader sent it.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SessionIntelWorkGroupsPage" }
+        "401":
+          description: "`unauthenticated`: the caller's own token is missing, expired, revoked or not a user token. A Reader 401 is 502."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkGroupsError" }
+        "403":
+          description: |
+            `forbidden`, with no reason: an unknown or foreign workspace,
+            missing rth:read, an unexchanged Desktop handoff, a failed cookie
+            CSRF check, the Reader refused this viewer, or the caller was no
+            longer authorized (or their role changed) when the page came back.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkGroupsError" }
+        "409":
+          description: "`stale_cursor`: the cursor can no longer be used (Reader 409 or 410, or malformed). Restart from the first page."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkGroupsError" }
+        "429":
+          description: "`rate_limited`: more than 30 requests per user and workspace per minute."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkGroupsError" }
+        "501":
+          description: |
+            `unsupported_by_backend`. `reason` is the Reader's own when it is
+            a snake_case token of at most 64 characters
+            (`work_group_viewer_scope_unavailable`,
+            `work_group_cursor_unavailable`, ...); otherwise it is
+            `work_groups_not_configured`, which also answers when session
+            access or the Reader is not configured here or the Reader answers
+            404.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkGroupsError" }
+        "502":
+          description: "`upstream_failed`: any other failure, including a Reader 401 (Control's read token refused after one fresh retry), a failed read-token handoff, a missing or mismatched workspace attestation, a page that is not this contract, and an outage of Control's own database."
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/WorkGroupsError" }
   # --- Relayflows (src/flows). Dashboard calls use the caller's current workspace.
   /api/v1/workers/enrollment-tokens:
     get:
@@ -11590,14 +11878,33 @@ components:
         scopes: { type: array, minItems: 1, items: { $ref: "#/components/schemas/DelegationScope" } }
         expires_at: { type: string, format: date-time }
         require_tier_o: { type: array, items: { $ref: "#/components/schemas/DelegationActionClass" } }
+    HumanInboxQuestion:
+      type: object
+      required: [kind, request_id, requester, question, severity, status, answer, created_at, answered_at]
+      properties:
+        kind: { type: string, enum: [question] }
+        request_id: { type: string, pattern: "^huq_[A-Za-z0-9]{8,64}$" }
+        requester:
+          type: object
+          required: [agent_id, name]
+          properties:
+            agent_id: { type: string }
+            name: { type: string }
+        question: { type: string }
+        severity: { type: string, enum: [blocking, urgent, normal] }
+        status: { type: string, enum: [pending, answered] }
+        answer: { type: [string, "null"] }
+        created_at: { type: string, format: date-time }
+        answered_at: { type: [string, "null"], format: date-time }
     DelegationApprovalRequest:
       type: object
-      required: [request_id, status, actions, note, single_use, requester, approval_id, expires_at, created_at, decided_at]
+      required: [request_id, status, actions, note, severity, single_use, requester, approval_id, expires_at, created_at, decided_at]
       properties:
         request_id: { type: string, pattern: "^apq_[A-Za-z0-9]{8,64}$" }
         status: { type: string, enum: [pending, approved, denied, expired] }
         actions: { type: array, items: { $ref: "#/components/schemas/DelegationActionRef" } }
         note: { type: [string, "null"] }
+        severity: { type: string, enum: [blocking, urgent, normal] }
         single_use: { type: boolean }
         requester:
           type: object
@@ -12108,6 +12415,36 @@ components:
               key: { type: string }
               url: { type: string, format: uri }
               expiresAt: { type: string, format: date-time }
+    SessionIntelWorkGroupsPage:
+      type: object
+      description: |
+        The sessions pipeline's work-groups page, owned by relayhistory-pipeline
+        (`src/shared/work-groups/work-groups-v1.schema.json`). Control checks
+        only `contract` and `workspace` and passes the rest through unchanged.
+      required: [contract, workspace, snapshotId, asOf, sourceCoverage, groups, nextCursor]
+      properties:
+        contract: { type: string, enum: ["session-intel-work-groups/1"] }
+        workspace: { type: string, description: The resolved workspace id. }
+        snapshotId: { type: string }
+        asOf: { type: string, format: date-time }
+        sourceCoverage: { type: array, items: { type: object } }
+        groups: { type: array, items: { type: object } }
+        nextCursor: { type: [string, "null"] }
+    WorkGroupsError:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          type: object
+          additionalProperties: false
+          required: [code, message]
+          properties:
+            code:
+              type: string
+              enum: [unsupported_by_backend, forbidden, unauthenticated, stale_cursor, rate_limited, upstream_failed]
+            message: { type: string }
+            reason: { type: string, pattern: '^[a-z][a-z0-9_]{0,63}$', description: Present on 501 only. }
     SessionReadCredentials:
       type: object
       additionalProperties: false
@@ -12366,6 +12703,14 @@ components:
           type: string
           format: date-time
           description: When `sharing_mode` last became `new`; present only while it is `new`. The sessions pipeline refuses a session that started earlier (when enforcing).
+        defaulted:
+          type: array
+          items: { type: string, enum: [oops_window_seconds] }
+          description: >-
+            Organization routes only, and only when non-empty: keys of `settings` that are a
+            served default rather than stored (today `oops_window_seconds` 900 while
+            `upload_control` is `operator` and no window was saved), so an admin UI can show
+            them as not set. Per-caller responses never carry it.
     WorkspacePolicyTier:
       type: object
       description: Key/value pairs from the allowlist in docs/workspace-policy.md.
@@ -12550,7 +12895,7 @@ components:
       type: object
       required: [flows, relayfile, chief, usage, launch, usage_people, events_shim, teams, session_delete, session_access, enrollment_keys, enrollment_self_mint]
       additionalProperties: false
-      description: Optional features selected by SELFHOST_FEATURES, plus configured operator capabilities. session_delete is derived from erase wiring and the operator-controls gate, and session_access from session-read configuration, not SELFHOST_FEATURES.
+      description: Optional features selected by SELFHOST_FEATURES, plus configured operator capabilities. session_delete is derived from erase wiring, the operator-controls gate and a pipeline liveness probe, and session_access from session-read configuration, not SELFHOST_FEATURES.
       properties:
         flows: { type: boolean }
         relayfile: { type: boolean }
@@ -12562,7 +12907,7 @@ components:
         teams: { type: boolean }
         session_delete:
           type: boolean
-          description: True when the erase API URL and dedicated secret are configured and operator controls permit writes. Configuration availability only, not an upstream health or per-session storage verdict; owner/admin authorization is still required for DELETE.
+          description: True when the erase API URL and dedicated secret are configured, operator controls permit writes, and a cached probe shows the pipeline's erase route is enabled and accepts Control's secret (a GET for a sentinel key answers 404 erasure_not_found, or 200 with a valid receipt for that key). False when the pipeline answers 501, 401, any other status, or is unreachable. Not a per-session storage verdict; owner/admin authorization is still required for DELETE.
         session_access:
           type: boolean
           description: True when the session access routes are configured (SESSION_READ_MINT_INCLUDE_READER_KIND and SESSION_READ_API_MCP_READS on, and a History URL configured), so the dashboard may offer per-session access management. Configuration availability only; it grants nothing, and the routes still check rth:read and relaygate still decides who administers each session.

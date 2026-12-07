@@ -593,9 +593,9 @@ export async function handleDesktopIdentityRoutes(
  * session's token family deposits proofs in the background (its sentinel row
  * lives two hours; Desktop refreshes it at identity sync), or
  * `{"unattested": "<tool_use_id>"}`, a marker that no proof is coming for that
- * call, so it does not wait. Both need a token family (400 `unbound`) and
- * answer 204; a marker never replaces a stored row and is a no-op for a spent
- * tool use.
+ * call, so it does not wait. All three handoff forms need a token family
+ * (400 `unbound`) and answer 204 on success. A marker never replaces a
+ * stored row and is a no-op for a spent tool use.
  * Neither the proof, a marker's tool-use id nor key material is ever echoed or logged.
  */
 async function handOffClaudeAttestation(
@@ -634,15 +634,15 @@ async function handOffClaudeAttestation(
   const parsed = handoffBody.safeParse(body);
   if (!parsed.success) throw invalid("malformed_body");
   const data = parsed.data;
+  if ("unattested" in data && !isClaudeToolUseId(data.unattested)) throw invalid("malformed_tool_use_id");
+  // No MCP call can redeem a handoff deposited without a token family.
+  const tokenFamilyId = access.principal.tokenFamilyId;
+  if (!tokenFamilyId) {
+    log("unbound");
+    throw new MessagingHttpError(400, "unbound", "This session cannot hand off attestations");
+  }
+  const handoffs = postgresClaudeHandoffStore(deps.database);
   if (!("attestation" in data)) {
-    if ("unattested" in data && !isClaudeToolUseId(data.unattested)) throw invalid("malformed_tool_use_id");
-    // Only a call on this session's token family can see a declare or a marker.
-    const tokenFamilyId = access.principal.tokenFamilyId;
-    if (!tokenFamilyId) {
-      log("unbound");
-      throw new MessagingHttpError(400, "unbound", "This session cannot hand off attestations in the background");
-    }
-    const handoffs = postgresClaudeHandoffStore(deps.database);
     if ("async_handoff" in data) {
       await handoffs.declareAsync({ ...owner, tokenFamilyId });
       log("declared");
@@ -666,10 +666,9 @@ async function handOffClaudeAttestation(
     }
     throw invalid(reason);
   }
-  const stored = await postgresClaudeHandoffStore(deps.database).put({
+  const stored = await handoffs.put({
     ...owner, toolUseId: verified.toolUseId, proof: data.attestation, expiresAt: verified.expiresAt,
-    // Only a call on this session's token family can take it.
-    tokenFamilyId: access.principal.tokenFamilyId ?? null,
+    tokenFamilyId,
   });
   if (stored === "conflict" || stored === "spent") {
     log("conflict", stored === "spent" ? "spent" : "other_proof");
@@ -891,6 +890,8 @@ export async function codexMissingSenderReason(input: {
  * card is compared only when it carries metadata.relaygate.agent_id, and a
  * missing card or field is accepted. Throws DesktopIdentityUnavailable; on
  * the gate path each rejection is logged ("desktop identity skipped").
+ * Read-only: it never renews, enrols or rewrites the row. The approval
+ * request poll (get_owner_approval_request) relies on that to write nothing.
  */
 export async function verifyDesktopIdentity(input: {
   keyring: EncryptionKeyring;
