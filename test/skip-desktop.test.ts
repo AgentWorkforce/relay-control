@@ -114,6 +114,7 @@ test("provider sends a server-owned WebRTC configuration and exposes only the an
     assert.equal(init.redirect, "error");
     const request = JSON.parse(String(init.body));
     assert.deepEqual(request.transport, { type: "webrtc", sdp: "v=0 offer" });
+    assert.equal(request.session.model, "gpt-live-1.1");
     assert.equal(request.session.store, false);
     assert.equal(request.session.delegation.type, "client");
     assert.deepEqual(request.session.input[0].content, [{ type: "input_text", text: "Which first?" }]);
