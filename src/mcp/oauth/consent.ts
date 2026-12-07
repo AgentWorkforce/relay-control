@@ -80,8 +80,8 @@ export function createMcpOAuthConsentHandlers(deps: {
   workspaceAccess(principal: TenantOwner): Promise<boolean>;
   checkAgentNameAvailability(principal: TenantOwner, name: string): Promise<AgentNameAvailability>;
   /**
-   * Configured origins of this install's own sites (publicUrl, dashboardUrl,
-   * extra sites). Provider sign-in finishes on the OIDC redirect host, so on a
+   * Configured origins of this install's own sites (config.publicBaseUrl,
+   * config.dashboardUrl, extra sites; see browserOriginsFor). Provider sign-in finishes on the OIDC redirect host, so on a
    * split install the consent page is served from the dashboard host.
    */
   browserOrigins?: readonly string[];
