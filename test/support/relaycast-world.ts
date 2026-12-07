@@ -163,7 +163,7 @@ export function createRelaycastWorld(roster: unknown[]) {
       return ok({ id: agent.id, name: agent.name, token: agent.token }, 201);
     }
     if ((method === "POST" || method === "DELETE") && path === "/v1/workspace/leaders/self") {
-      if (!caller || workspace) return fail(403, "agent_token_required");
+      if (!caller || workspace || !caller.workspaceKey) return fail(403, "agent_token_required");
       const key = caller.workspaceKey!;
       const ids = leaderIds.get(key) ?? new Set<string>();
       const action = method === "POST" ? "add" : "remove";

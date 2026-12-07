@@ -672,6 +672,8 @@ test("rotating current sender preserves the registration row and legacy session 
 for (const provider of [false, true]) {
   test(`workspace leadership uses the current verified Codex DM sender (provider=${provider})`, async t => {
     const f = await fixture(t, provider);
+    Object.assign(f.original, { workspaceKey: "rk_primary" });
+    Object.assign(f.current, { workspaceKey: "rk_primary" });
     for (const tool of ["become_workspace_leader", "leave_workspace_leader"]) {
       const receipt = value(await f.call(tool));
       assert.equal(receipt.agent_id, f.current.id);

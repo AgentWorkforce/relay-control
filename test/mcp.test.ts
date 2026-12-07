@@ -2185,6 +2185,8 @@ test("workspace leader MCP tools mutate only caller membership and preserve audi
   for (const [name, noOp] of [["become_workspace_leader", true], ["leave_workspace_leader", false], ["leave_workspace_leader", true]] as const) {
     const receipt = structured(await client.callTool({ name, arguments: {} }));
     assert.equal(receipt.agent_id, self.id);
+    assert.equal(receipt.agent_name, self.name);
+    assert.equal(receipt.action, name === "become_workspace_leader" ? "add" : "remove");
     assert.equal(receipt.no_op, noOp);
     assert.ok(receipt.timestamp);
   }
@@ -2213,4 +2215,13 @@ test("leaving workspace leadership before joining neither registers nor binds an
   assert.equal((await env.database.query("SELECT 1 FROM hosted_relay_participants")).rows.length, 0);
   assert.equal(env.relay.world.leaderAudit.length, 0);
   structured(await client.callTool({ name: "join_relay", arguments: { name: "intended-name" } }));
+});
+
+
+test("the leader engine double rejects an unscoped agent token before auditing", async t => {
+  const env = await setup(t);
+  const unscoped = env.relay.world.addAgent("unscoped-leader");
+  const result = await env.relay.world.handle("POST", "/v1/workspace/leaders/self", new URLSearchParams(), unscoped.token, null, null);
+  assert.equal(result?.status, 403);
+  assert.equal(env.relay.world.leaderAudit.length, 0);
 });
