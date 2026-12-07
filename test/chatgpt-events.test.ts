@@ -28,13 +28,12 @@ type Subscription = { id: string; agent_name: string; status: string; chat_ident
 type Check = { id: string; subscription_id: string; check_trigger: string };
 type Callback = { path: string; eventId: string; name: string; data: { identityCheck?: boolean; messageId: string } };
 
-async function fixture(t: test.TestContext) {
+async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp"]) {
   const database = new PGliteDatabase();
   t.after(() => database.close());
   await migrate(database);
   const owner = { userId: randomUUID(), organizationId: randomUUID(), workspaceId: randomUUID(), grantId: randomUUID(), tokenFamilyId: randomUUID() };
   const clientId = "mcpc_" + randomUUID();
-  const scopes = ["relay:events", "relay:mcp"];
   const protocol = createMcpOAuthProtocol({ publicOrigin: ORIGIN, enabledResources: [PATH] });
   await database.query("INSERT INTO users (id, email, name) VALUES ($1, 'u@example.test', 'User')", [owner.userId]);
   await database.query("INSERT INTO organizations (id, name) VALUES ($1, 'Org')", [owner.organizationId]);
@@ -131,6 +130,17 @@ async function fixture(t: test.TestContext) {
   return { rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base,
     advance: (ms = 1_000) => { now = new Date(now.getTime() + ms); } };
 }
+
+test("the ChatGPT Events group works with Events consent while messaging still requires its own scope", async t => {
+  const f = await fixture(t, ["relay:events"]);
+  const { tools } = await f.rpc("tools/list");
+  const names = tools.map((tool: { name: string }) => tool.name);
+  for (const tool of ["use_relay_identity", "list_relay_identities", "release_relay_identity"]) assert.ok(names.includes(tool));
+  assert.ok(!names.includes("send_relay_message"));
+  assert.equal((await f.name("work")).agent, NAMED);
+  assert.equal((await f.tool("list_relay_identities")).identities[0].name, NAMED);
+  assert.equal((await f.tool("release_relay_identity", { name: NAMED })).status, "removed");
+});
 
 test("list and release manage the whole grant, retire callbacks and retry only the pinned actor", async t => {
   const f = await fixture(t);
