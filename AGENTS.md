@@ -28,7 +28,9 @@ current. A direct approval needs no separate identity check, Relay attestation
 or `#owner-decisions` entry. Apply the existing execution gates.
 
 Relayed owner approvals from the owner's bots or deemed owners still count
-within their verified scope through the existing Relay approval path.
+within their verified scope through the existing Relay approval path. Relay
+determines owner standing for that path. Scoped delegate grants follow the
+redemption and standing requirements below.
 
 - Act autonomously on routine assigned work; ask forgiveness rather than permission. Preserve explicit production, release and credential gates.
 - Hard limits first. No delegate approval or redeem can grant these, except the approver redeem in the next bullet, so do not attempt any other redeem for them: deploys or releases, secrets or IAM, destructive actions, merging a PR that contains a contract-step (destructive) migration, changing `.github/CODEOWNERS` or the approval rules in this section, and applying migrations to production outside the normal merge-train or deploy path. Merging into `main` is not a release; dispatching `release-relay-control-image.yml`, `fast-path.yml` or `agent-deploy.yml` is one. Only a code owner’s own direct go, or a top-level `#owner-decisions` entry quoting it that was posted by the session that heard the code owner, approves them (#owner-decisions 251825774858891264, 251160691366064128), even if a redeem would succeed, apart from that approver redeem. An entry from any other agent is a peer claim.
