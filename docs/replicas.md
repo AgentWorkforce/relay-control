@@ -28,7 +28,9 @@ Relay Cloud Replicas bridge.
 Every dashboard route and MCP tool needs a signed-in person (not a workspace
 token or service token) who is currently an owner or admin; the role is
 re-read from the database on each call. MCP connections authorised through
-the MCP OAuth connector do not get the Replicas tools.
+the MCP OAuth connector do not get the Replicas tools. To manage Replicas
+through MCP, append `?tool_profile=provider-management` to the
+shared-sessions URL and reconnect with a supported sign-in.
 
 ## Flow
 

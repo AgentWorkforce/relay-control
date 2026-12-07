@@ -26,6 +26,7 @@ import { relayLaunchCheck } from "./relay-launch-check.js";
 import { providerStatuses, type ProviderProbes } from "../providers/registry.js";
 import type { ControlPlaneStore, Principal } from "../store.js";
 import { AGENT_IDENTITY_TOOLS, MCP_FACADE, STAFF_READ_GRANT_TOOLS, type McpAuthMode } from "./catalog.js";
+import { hasProviderManagementProfile, PROVIDER_MANAGEMENT_PROFILE } from "./provider-management-profile.js";
 import { historyReadable, historyReader, sessionAccessDeps, type McpContext, type McpMember, type McpWorkspace } from "./context.js";
 import { sessionAccessConfigured } from "../sessions/access.js";
 import { ClaudeAttestationError, claudeAttestationFor, postgresClaudeHandoffStore, type ClaudeAttestation } from "./claude-attestation.js";
@@ -392,7 +393,9 @@ export function createMcpHandler(input: {
       rpcError(response, 405, -32000, "Method not allowed", null, { allow: "POST" });
       return true;
     }
-    const rawPath = new URL(request.url ?? "/", "http://localhost").pathname;
+    const requestUrl = new URL(request.url ?? "/", "http://localhost");
+    const rawPath = requestUrl.pathname;
+    const providerManagement = hasProviderManagementProfile(requestUrl);
     const eventsPath = resourceFor(rawPath) === CHATGPT_EVENTS_PATH;
     if (eventsPath && !bearerToken(request)?.startsWith("mcp_at_")) {
       rpcError(response, 401, -32001, "Unauthorized", null, { "www-authenticate": challenge(rawPath, false) });
@@ -541,7 +544,8 @@ export function createMcpHandler(input: {
       role: personOnly ? workspace.role : "none",
       origin: citationOrigin,
       approvalsPageEnabled: config.approvalsPageEnabled === true,
-      endpointUrl: `${site}${rawPath}`,
+      endpointUrl: `${site}${rawPath}${providerManagement ? `?${PROVIDER_MANAGEMENT_PROFILE}` : ""}`,
+      providerManagement,
       now: input.now,
       ...(chatEvents ? { chatEventsEndpoint: new URL(`/cloud${CHATGPT_EVENTS_PATH}`, config.publicBaseUrl).href } : {}),
       desktopCall,

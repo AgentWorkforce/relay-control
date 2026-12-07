@@ -57,6 +57,7 @@ export function registerCapabilityDiscovery(server: McpServer, context: McpConte
       scopes: context.principal.scopes,
       workspaceId: context.workspace.id,
       role: context.role,
+      providerManagement: context.providerManagement,
       amp: Boolean(context.amp),
       factory: Boolean(context.factory),
       replicas: Boolean(context.replicas),

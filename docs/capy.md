@@ -90,7 +90,9 @@ No production caller writes binding rows yet.
 ## Explicit OAuth reply permits (internal, not mounted)
 
 Migration `0046_capy_grant_permits.sql` keeps reply authority separate from the
-native binding. Optional `bind_capy_thread(thread_id)` requires an existing bound
+native binding. When the OAuth MCP permit tools are configured, append
+`?tool_profile=provider-management` to the shared-sessions URL and reconnect
+to manage permits. Optional `bind_capy_thread(thread_id)` requires an existing bound
 thread owned by this grant's person, current owner/admin membership and ownership
 of the connected key. It creates one live permit for the exact grant and binding,
 snapshotting generation, immutable remote ID and name. Repeated binds return the

@@ -49,6 +49,7 @@ export type McpContext = {
   approvalsPageEnabled: boolean;
   /** The URL this request was served at. */
   endpointUrl: string;
+  providerManagement?: boolean;
   now?: () => Date;
   chatEventsEndpoint?: string;
   desktopCall: DesktopCallContext;
