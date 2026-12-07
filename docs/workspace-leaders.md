@@ -155,3 +155,14 @@ reason `rate_limited`; an uncertain 429 remains `failed` with a null reason.
 No membership write was sent when `mutation_attempted` is false. When true,
 `outcome: failed` or `outcome: mismatch` requires reconciliation with the engine
 audit.
+
+
+Identity-change refusals are emitted at warning level with
+`refusal_reason=identity_changed`; the field-based alert replaces the former
+pre-mutation mismatch/error signal. Alert on the field rather than relying only
+on log severity. Missing pinned-agent records are identity drift, while an
+unjoined caller has `no_identity`. A non-null reason can accompany
+`mutation_attempted=true` when the engine definitively refuses the attempted
+request (for example a 4xx). These fields are operational identifiers, not
+bearer credentials. A 401 without positive identity-drift evidence remains an
+`upstream_refusal`; operators should include it in credential health monitoring.

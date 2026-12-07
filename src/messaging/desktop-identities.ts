@@ -719,6 +719,8 @@ export const DESKTOP_IDENTITY_MESSAGES = {
 } as const;
 
 export type LinkedDesktopIdentity = {
+  /** Status observed on the token proof; only leadership adds a released refusal. */
+  released?: boolean;
   id: string; name: string; address: string; agentId: string; token: string; sourceId: string;
   /** Authenticated markers can veto an already verified pair, never select an identity. */
   forwardingTo: string | null; aliasOf: string | null; markersKnown: boolean;
@@ -971,12 +973,11 @@ export async function verifyDesktopIdentity(input: {
     if (refused(error)) throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone);
     throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.unverified, "unavailable");
   }
-  if (agent.status === "released") throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone, "invalid", "released", { id: row.agentRemoteId, name: row.agentName });
   if (agent.id !== row.agentRemoteId || agent.name !== row.agentName || agent.address !== row.address ||
       agent.metadata.source !== DESKTOP_SOURCE || agent.metadata.owner_hash !== ownerHash(input.userId)) {
     throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone, "invalid", "identity_changed", { id: row.agentRemoteId, name: row.agentName });
   }
-  return verifiedLink(row, token, agent.metadata);
+  return { ...verifiedLink(row, token, agent.metadata), released: agent.status === "released" };
 }
 
 /**

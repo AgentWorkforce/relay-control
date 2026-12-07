@@ -1564,7 +1564,7 @@ test("leadership refuses a released rejected-token fallback without blocking joi
   remote.status = "released";
   const warning = t.mock.method(console, "warn", () => {});
   for (const name of ["become_workspace_leader", "leave_workspace_leader"]) {
-    assert.match(toolError(await client.callTool({ name, arguments: {} })), /was released.*Nothing was sent/);
+    assert.match(toolError(await client.callTool({ name, arguments: {} })), /Nothing was sent.*was released/);
     const event = warning.mock.calls.filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership").at(-1)!.arguments[1] as Record<string, unknown>;
     assert.equal(event.refusal_reason, "released");
     assert.equal(event.mutation_attempted, false);

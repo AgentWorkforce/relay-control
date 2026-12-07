@@ -319,3 +319,18 @@ test("workspace leader audit classifies the first linked Desktop identity proof"
   assert.equal(f.env.world.leaderAudit.length, 0);
   assert.doesNotMatch(JSON.stringify(warning.mock.calls), /UNTRUSTED_OBSERVED_NAME/);
 });
+
+
+test("released Desktop proof keeps ordinary join/send behavior and refuses only leadership", async t => {
+  enableWorkspaceLeaderSelf(t);
+  const f = await linkedDesktop(t);
+  f.chat.status = "released";
+  structured(await f.client.callTool({ name: "join_relay", arguments: { desktop_address: f.address } }));
+  structured(await f.client.callTool({ name: "send_relay_message", arguments: { to: "peer", text: "ordinary messaging remains unchanged" } }));
+  for (const name of ["become_workspace_leader", "leave_workspace_leader"]) {
+    const message = toolError(await f.client.callTool({ name, arguments: {} }));
+    assert.match(message, /Nothing was sent.*was released.*Desktop/);
+    assert.doesNotMatch(message, /join_relay/);
+  }
+  assert.equal(f.env.world.leaderAudit.length, 0);
+});

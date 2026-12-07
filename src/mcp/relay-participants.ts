@@ -74,7 +74,7 @@ export class RelayToolError extends Error {
 }
 export const WORKSPACE_LEADER_REFUSAL_REASONS = ["disabled", "no_identity", "sender_unavailable", "identity_changed", "released", "unsupported_install", "shared_identity", "rate_limited", "upstream_refusal", "local_refusal"] as const;
 type LeaderRefusalReason = typeof WORKSPACE_LEADER_REFUSAL_REASONS[number];
-class WorkspaceLeaderRefusalError extends RelayToolError {
+class RelayRefusalError extends RelayToolError {
   constructor(message: string, readonly refusalReason: LeaderRefusalReason,
     readonly expectedActor?: { id: string; name: string }) { super(message); }
 }
@@ -411,11 +411,11 @@ export function relayFailure(error: unknown, operation?: RelayToolOperation) {
     && upstream.operation === "register_hosted";
   const leadership = operation === "leadership" ? leaderFailureDetails(error) : null;
   const leadershipOutcome = leadership?.outcome ?? null;
-  const message = operation === "leadership" ? leadership?.refusal_reason === "released"
-    ? "Your Relay identity was released. Nothing was sent. Reconnect the app or call join_relay to choose an active identity, then retry."
-    : leadership?.refusal_reason === "identity_changed"
-    ? "Your Relay identity changed. Nothing was sent. Re-sync your identity, then retry."
-    : error instanceof RelayToolError ? error.message
+  const localLeaderMessage = error instanceof RelayToolError
+    ? error instanceof RelayRefusalError && ["released", "identity_changed"].includes(error.refusalReason)
+      && !error.message.includes("Nothing was sent") ? `Nothing was sent. ${error.message}` : error.message
+    : null;
+  const message = operation === "leadership" ? localLeaderMessage !== null ? localLeaderMessage
     : leadershipOutcome === "mismatch" ? "Workspace leader response identity mismatch. The outcome is unknown. Do not retry; ask the operator to investigate."
     : leadership?.refusal_reason === "rate_limited"
       ? "Workspace leader membership call was rate limited. Nothing changed. Wait for the rate limit to clear, then repeat the same call."
@@ -438,10 +438,10 @@ export function relayFailure(error: unknown, operation?: RelayToolOperation) {
 
 function leaderFailureDetails(error: unknown): {
   outcome: "refused" | "failed" | "mismatch";
-  refusal_reason: LeaderRefusalReason | "rate_limited" | "upstream_refusal" | "local_refusal" | null;
+  refusal_reason: LeaderRefusalReason | null;
 } {
   if (error instanceof WorkspaceLeaderIdentityMismatchError) return { outcome: "mismatch", refusal_reason: null };
-  if (error instanceof WorkspaceLeaderRefusalError) return { outcome: "refused", refusal_reason: error.refusalReason };
+  if (error instanceof RelayRefusalError) return { outcome: "refused", refusal_reason: error.refusalReason };
   if (error instanceof RelayToolError) return { outcome: "refused", refusal_reason: "local_refusal" };
   if (error instanceof RelaycastCallError && !error.outcomeUnknown && error.status >= 400
     && error.status < 500 && error.status !== 408) {
@@ -459,7 +459,7 @@ function leaderFailureDetails(error: unknown): {
  * installs): its token is an rg_ token, and every call it makes, reads
  * included, goes through relaygate.
  */
-type Identity = { name: string; token: string; desktop?: boolean; gated?: boolean; factory?: boolean; capy?: boolean; capyGrant?: boolean };
+type Identity = { name: string; token: string; released?: boolean; desktop?: boolean; gated?: boolean; factory?: boolean; capy?: boolean; capyGrant?: boolean };
 type DesktopActor = LinkedDesktopIdentity & { desktop: true };
 /**
  * `remotePresent` and the ownership checks come from the token or, when
@@ -613,7 +613,7 @@ function createRelayService(context: McpContext) {
         }), desktop: true as const };
       } catch (error) {
         if (error instanceof DesktopIdentityUnavailable) {
-          if (error.identityReason) throw new WorkspaceLeaderRefusalError(error.message, error.identityReason, error.expectedActor);
+          if (error.identityReason) throw new RelayRefusalError(error.message, error.identityReason, error.expectedActor);
           throw new RelayToolError(error.message);
         }
         throw error;
@@ -653,7 +653,7 @@ function createRelayService(context: McpContext) {
             return { sender: null, original, reason: await codexMissingSenderReason({ database, keyring,
               workspaceId, userId, relaycastWorkspaceId: relayWorkspaceId, nativeSessionId: native.id, original }) };
           } catch (recheckError) {
-            if (recheckError instanceof CanonicalDesktopIdentityChanged) throw new WorkspaceLeaderRefusalError(recheckError.message, "identity_changed", recheckError.expectedActor);
+            if (recheckError instanceof CanonicalDesktopIdentityChanged) throw new RelayRefusalError(recheckError.message, "identity_changed", recheckError.expectedActor);
             return { sender: null, original, reason: recheckError instanceof DesktopIdentityUnavailable && recheckError.failure === "invalid"
               ? "codex_sender_invalid" as const : "codex_sender_unverified" as const };
           }
@@ -681,7 +681,7 @@ function createRelayService(context: McpContext) {
         desktop: true as const };
     } catch (error) {
       if (error instanceof DesktopIdentityUnavailable) {
-        if (error.identityReason) throw new WorkspaceLeaderRefusalError(error.message, error.identityReason,
+        if (error.identityReason) throw new RelayRefusalError(error.message, error.identityReason,
           { id: row.agentRemoteId, name: row.agentName });
         throw new RelayToolError(error.message);
       }
@@ -739,6 +739,9 @@ function createRelayService(context: McpContext) {
    * When Relaycast rejects the token, the workspace-key roster answers for
    * existence, ownership and cleanup only: the token is not usable.
    */
+  const leaderReleasedGuidance = (desktop: boolean) => desktop
+    ? "Your Relay identity was released. Open Agent Relay Desktop to re-sync this chat, then retry."
+    : "Your Relay identity was released. Reconnect the app to choose an active agent, or call join_relay first, then retry.";
   async function hostedRemote(row: ParticipantRow, token: string): Promise<{ remote: RosterAgent | null; tokenUsable: boolean; released: boolean }> {
     try {
       const remote = await client.authenticatedAgent(token);
@@ -976,7 +979,7 @@ function createRelayService(context: McpContext) {
       : as ? { name: as } : sessionHash ? { sessionHash } : null;
     const row = selector ? await findParticipant(query, workspaceId, ownerKey, organizationId, selector) : null;
     if (!row) {
-      if (approvedId && !allowGone) throw new WorkspaceLeaderRefusalError("The approved agent is no longer available. Reconnect the app to choose an agent.", "no_identity");
+      if (approvedId && !allowGone) throw new RelayRefusalError("The approved agent is no longer available. Reconnect the app to choose an agent.", "identity_changed", { id: approvedId, name: oauth!.access.agentName });
       if (as && !allowMissing && !(oauth && !requested) && !approvedId) throw new RelayToolError(NO_PARTICIPANT_MESSAGE);
       return null;
     }
@@ -997,7 +1000,7 @@ function createRelayService(context: McpContext) {
     const token = decryptSecret(row.tokenCiphertext, keyring);
     const { remote, tokenUsable, released } = await hostedRemote(row, token);
     if (((!remote || (released && options.leadership)) && !allowGone) || (remote && (remote.id !== row.agentRemoteId || !ownsRemote(remote)))) {
-      throw new WorkspaceLeaderRefusalError("The hosted participant is no longer available. Its relay identity changed.",
+      throw new RelayRefusalError(released && options.leadership ? leaderReleasedGuidance(false) : "The hosted participant is no longer available. Its relay identity changed.",
         released ? "released" : "identity_changed", { id: row.agentRemoteId, name: row.agentName });
     }
     let name = row.agentName;
@@ -1623,7 +1626,7 @@ function createRelayService(context: McpContext) {
         const { sender, original, reason } = await directDesktop();
         const identity = sender ?? (options.reply || reason === "legacy_original" ? original : null);
         if (!identity) throw options.create === false
-          ? new WorkspaceLeaderRefusalError(codexSenderGuidance(reason), "sender_unavailable")
+          ? new RelayRefusalError(codexSenderGuidance(reason), "sender_unavailable")
           : new RelayToolError(codexSenderGuidance(reason));
         if (reason === "legacy_original") console.info("[selfhost-mcp] relay DM sender", {
           codexSender: "legacy_original", workspace_id: workspaceId, agent_id: identity.agentId,
@@ -1644,7 +1647,7 @@ function createRelayService(context: McpContext) {
     if (!hosted && viaCapy) return fn((await capyActor(as))!);
     if (!hosted && viaFactory) return fn(await factoryActor(as));
     if (!hosted) {
-      if (options.create === false) throw new WorkspaceLeaderRefusalError("Workspace leadership requires an existing Relay identity. Call join_relay first, then retry.", "no_identity");
+      if (options.create === false) throw new RelayRefusalError("Workspace leadership requires an existing Relay identity. Call join_relay first, then retry.", "no_identity");
       await join({});
       hosted = await participant();
     }
@@ -2188,20 +2191,23 @@ function createRelayService(context: McpContext) {
           mutation_attempted: false,
       };
       try {
-        if (!workspaceLeaderSelfEnabled()) throw new WorkspaceLeaderRefusalError("Workspace leader self-service is disabled on this deployment.", "disabled");
+        if (!workspaceLeaderSelfEnabled()) throw new RelayRefusalError("Workspace leader self-service is disabled on this deployment.", "disabled");
         // Both Desktop and hosted identities carry relaygate-only tokens on these installs.
-        if (gate) throw new WorkspaceLeaderRefusalError("Workspace leader self membership requires a direct Relaycast agent identity on this install.", "unsupported_install");
+        if (gate) throw new RelayRefusalError("Workspace leader self membership requires a direct Relaycast agent identity on this install.", "unsupported_install");
         if (oauth && await hostedClient() === "cursor-cloud") {
-          throw new WorkspaceLeaderRefusalError("Workspace leadership requires one authenticated agent identity. This shared Cursor cloud connection cannot identify a run on an empty-input call; no leader membership was changed.", "shared_identity");
+          throw new RelayRefusalError("Workspace leadership requires one authenticated agent identity. This shared Cursor cloud connection cannot identify a run on an empty-input call; no leader membership was changed.", "shared_identity");
         }
-        return await hostedActor(undefined, async identity => {
+        return await hostedActor(undefined, async (identity, original) => {
+          if (original?.released) throw new RelayRefusalError(leaderReleasedGuidance(true), "released",
+            { id: original.agentId, name: original.name });
           const expectedId = "agentId" in identity ? identity.agentId
             : "row" in identity ? (identity as Hosted).row.agentRemoteId : null;
           audit.agent_id = expectedId as string | null;
           audit.agent_name = identity.name;
+          if (identity.released) throw new RelayRefusalError(leaderReleasedGuidance(true), "released");
           const current = await client.authenticatedAgent(identity.token);
-          if (!expectedId || current.id !== expectedId) throw new WorkspaceLeaderRefusalError(CARD_IDENTITY_CHANGED, "identity_changed");
-          if (current.status === "released") throw new WorkspaceLeaderRefusalError("Your Relay identity was released. Nothing was sent. Reconnect the app or call join_relay to choose an active identity, then retry.", "released");
+          if (!expectedId || current.id !== expectedId) throw new RelayRefusalError(CARD_IDENTITY_CHANGED, "identity_changed");
+          if (current.status === "released") throw new RelayRefusalError(leaderReleasedGuidance(Boolean(identity.desktop)), "released");
           audit.agent_name = current.name;
           audit.mutation_attempted = true;
           const receipt = await client.changeOwnWorkspaceLeader(identity.token, action, expectedId as string);
@@ -2211,7 +2217,7 @@ function createRelayService(context: McpContext) {
           return receipt;
         }, { direct: true, create: false, leadership: true });
       } catch (error) {
-        if (error instanceof WorkspaceLeaderRefusalError && error.expectedActor) {
+        if (error instanceof RelayRefusalError && error.expectedActor) {
           audit.agent_id = error.expectedActor.id;
           audit.agent_name = error.expectedActor.name;
         }
