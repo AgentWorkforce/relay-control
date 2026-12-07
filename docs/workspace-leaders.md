@@ -142,5 +142,7 @@ sink, not a new durable Control audit table; verify the retained window before
 reconciliation.
 
 In the event fields, `upstream_status: 429` distinguishes rate limits from
-other refusals. `mutation_attempted: false` with a resolved `agent_id` identifies
-a failed pre-mutation identity check; no membership write was sent.
+other refusals. `mutation_attempted: false` with a resolved `agent_id` means
+processing stopped before a membership write was sent. Use `outcome` and
+`upstream_status` to distinguish an identity mismatch from a lookup refusal or
+lookup failure.
