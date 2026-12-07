@@ -25,8 +25,8 @@ const MERGE = { class: "merge", target: "acme/web#7", conditions: [{ type: "ci_g
 
 // approvalsPage enables owner approval requests and inbox questions on this install.
 async function setup(t: TestContext, approvalsPage = true) {
-  const clock = { offsetMs: 0 };
-  const env = await copilotDesktopSetup(t, { now: () => new Date(Date.now() + clock.offsetMs) }, undefined,
+  const clock: { offsetMs: number; fixedMs?: number } = { offsetMs: 0 };
+  const env = await copilotDesktopSetup(t, { now: () => new Date((clock.fixedMs ?? Date.now()) + clock.offsetMs) }, undefined,
     { approvalsPageEnabled: approvalsPage });
   const desktop = await env.desktopSignIn({ hostName: "owner-box" });
   const base = `/api/v1/workspaces/${env.workspaceId}`;
@@ -78,21 +78,31 @@ test("a timed owner question expires without being recreated or accepting a late
   const f = await setup(t);
   await f.call("join_relay", { name: "owner-bot" });
   const args = { question: "Which branch?", severity: "blocking", idempotency_key: "timed-wait", expires_in_minutes: 1 };
+  f.clock.fixedMs = Date.now();
   const asked = structured(await f.call("ask_owner_question", args));
+  const answered = structured(await f.call("ask_owner_question", { ...args, idempotency_key: "answered-before-deadline" }));
   assert.equal(Date.parse(asked.expires_at) - Date.parse(asked.created_at), 60_000);
   assert.match(toolError(await f.call("ask_owner_question", { ...args, expires_in_minutes: 2 })), /idempotency_conflict/);
-  f.clock.offsetMs = 61_000;
+  f.clock.offsetMs = 59_999;
+  const accepted = await f.browser(`/delegates/inbox/questions/${answered.request_id}`, "POST", { answer: "main" });
+  assert.equal(accepted.status, 200, accepted.raw);
+  assert.equal(Date.parse(accepted.body.answered_at), Date.parse(answered.expires_at) - 1);
 
+  f.clock.offsetMs = 60_000;
+  const late = await f.browser(`/delegates/inbox/questions/${asked.request_id}`, "POST", { answer: "main" });
+  assert.equal(late.status, 409);
+  assert.equal(late.body.code, "expired");
+
+  f.clock.offsetMs = 600_000;
   const replay = structured(await f.call("ask_owner_question", args));
   assert.equal(replay.request_id, asked.request_id);
   assert.equal(replay.expires_at, asked.expires_at);
   assert.equal(replay.status, "expired");
   const polled = structured(await f.call("get_owner_question", { request_id: asked.request_id }));
   assert.equal(polled.status, "expired");
+  assert.equal(polled.answer, null);
+  assert.equal(structured(await f.call("get_owner_question", { request_id: answered.request_id })).status, "answered");
   assert.deepEqual((await f.browser("/delegates/inbox", "GET")).body.items, []);
-  const late = await f.browser(`/delegates/inbox/questions/${asked.request_id}`, "POST", { answer: "main" });
-  assert.equal(late.status, 409);
-  assert.equal(late.body.code, "expired");
 });
 
 test("a delegate's request mints nothing; the owner's approve mints exactly its actions as Tier O, once", async (t) => {
