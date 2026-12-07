@@ -55,3 +55,12 @@ test("rate-limit backoff survives an unreadable response body on both leader wri
     });
   }
 });
+
+
+test("an uncertain 429 never claims a definite no-change outcome", () => {
+  const error = new RelaycastCallError(429, "", true, 7);
+  error.operation = "workspace_leader_self";
+  const message = relayFailure(error, "leadership").content[0]!.text;
+  assert.match(message, /outcome may be unknown.*safe to repeat/);
+  assert.doesNotMatch(message, /Nothing changed|was rate limited/);
+});

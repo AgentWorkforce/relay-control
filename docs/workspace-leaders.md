@@ -140,3 +140,7 @@ workspace id, then inspect the adjacent event fields. If your log sink parses
 those fields, filter by `event` and `workspace_id` there. Retention follows that
 sink, not a new durable Control audit table; verify the retained window before
 reconciliation.
+
+In the event fields, `upstream_status: 429` distinguishes rate limits from
+other refusals. `mutation_attempted: false` with a resolved `agent_id` identifies
+a failed pre-mutation identity check; no membership write was sent.
