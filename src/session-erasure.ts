@@ -38,15 +38,11 @@ const receiptSchema = z.object({
   sessionId: z.string().min(1).max(MAX_IDENTITY),
   requestId: z.string().min(1).max(MAX_IDENTITY),
   status: z.enum(["in_progress", "completed", "failed", "erased_unverified"]),
-  verificationClass: z.enum(["zero_worker", "legacy_unverified"]).optional(),
-  legacyResidual: z.enum(["none", "unverified"]).optional(),
-  sweep: z.object({
-    endsAt: timestamp,
-    expired: z.boolean(),
-    passesDone: z.number().int().nonnegative(),
-    passesFailed: z.number().int().nonnegative(),
-    lateObjects: z.number().int().nonnegative(),
-  }).optional(),
+  verificationClass: z.enum(["legacy_unverified", "verified"]).optional(),
+  legacyResidual: z.literal("unverified").nullable().optional(),
+  sweepEndsAt: timestamp.nullable().optional(),
+  sweepExpired: z.boolean().optional(),
+  failedPasses: z.number().int().min(0).max(9).optional(),
   requestedAt: timestamp,
   completedAt: timestamp.nullable(),
   artifacts: z.record(code, z.object({
@@ -233,6 +229,11 @@ function parseReceipt(value: unknown, target: ErasureTarget): ErasureReceipt {
     receipt.orgId !== target.organizationId || receipt.workspaceId !== target.workspaceId ||
     receipt.source !== target.source || receipt.sessionId !== target.sessionId
   ) throw invalid();
+  const classificationFields = [receipt.legacyResidual, receipt.sweepEndsAt, receipt.sweepExpired, receipt.failedPasses];
+  const classified = receipt.verificationClass !== undefined;
+  if (classificationFields.some(field => (field !== undefined) !== classified) ||
+      (receipt.legacyResidual === "unverified") !== (receipt.status === "erased_unverified") ||
+      (receipt.verificationClass === "legacy_unverified" && receipt.bytesErased)) throw invalid();
   if (receipt.status === "completed" || receipt.status === "erased_unverified") {
     const keys = Object.keys(receipt.artifacts);
     if (!receipt.uploadsFenced || !receipt.unreadable || keys.length !== ARTIFACT_KEYS.length ||
@@ -244,7 +245,7 @@ function parseReceipt(value: unknown, target: ErasureTarget): ErasureReceipt {
        receipt.legacyResidual === "unverified")) throw invalid();
   if (receipt.status === "erased_unverified" &&
       (receipt.verificationClass !== "legacy_unverified" || receipt.legacyResidual !== "unverified" ||
-       receipt.legacyScope !== "excluded" || !receipt.unreadableAt || receipt.completedAt !== null ||
+       receipt.sweepEndsAt == null || receipt.legacyScope !== "excluded" || !receipt.unreadableAt || receipt.completedAt !== null ||
        receipt.bytesErased || receipt.bytesErasedAt !== null || receipt.failure !== null)) throw invalid();
   return receipt;
 }

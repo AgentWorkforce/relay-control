@@ -12717,17 +12717,11 @@ components:
         sessionId: { type: string }
         requestId: { type: string }
         status: { type: string, enum: [in_progress, completed, failed, erased_unverified] }
-        verificationClass: { type: string, enum: [zero_worker, legacy_unverified] }
-        legacyResidual: { type: string, enum: [none, unverified] }
-        sweep:
-          type: object
-          required: [endsAt, expired, passesDone, passesFailed, lateObjects]
-          properties:
-            endsAt: { type: string, format: date-time }
-            expired: { type: boolean }
-            passesDone: { type: integer, minimum: 0 }
-            passesFailed: { type: integer, minimum: 0 }
-            lateObjects: { type: integer, minimum: 0 }
+        verificationClass: { type: string, enum: [legacy_unverified, verified] }
+        legacyResidual: { enum: [unverified, null] }
+        sweepEndsAt: { type: [string, "null"], format: date-time }
+        sweepExpired: { type: boolean }
+        failedPasses: { type: integer, minimum: 0, maximum: 9 }
         requestedAt: { type: string, format: date-time }
         completedAt: { type: [string, "null"], format: date-time }
         artifacts:
