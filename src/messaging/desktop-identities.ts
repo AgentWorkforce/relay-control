@@ -681,7 +681,9 @@ async function handOffClaudeAttestation(
 }
 
 export class DesktopIdentityUnavailable extends Error {
-  constructor(message: string, readonly failure: "invalid" | "unavailable" = "invalid") {
+  constructor(message: string, readonly failure: "invalid" | "unavailable" = "invalid",
+    readonly identityReason?: "identity_changed" | "released",
+    readonly expectedActor?: { id: string; name: string }) {
     super(message);
     this.name = "DesktopIdentityUnavailable";
   }
@@ -695,8 +697,8 @@ export class CodexSenderLinkError extends DesktopIdentityUnavailable {
 
 /** Positive storage evidence contradicts the canonical proof held by this call. */
 export class CanonicalDesktopIdentityChanged extends DesktopIdentityUnavailable {
-  constructor() {
-    super("This desktop identity changed. Retry after Agent Relay Desktop re-syncs it.");
+  constructor(expectedActor?: { id: string; name: string }) {
+    super("This desktop identity changed. Retry after Agent Relay Desktop re-syncs it.", "invalid", "identity_changed", expectedActor);
   }
 }
 
@@ -717,6 +719,8 @@ export const DESKTOP_IDENTITY_MESSAGES = {
 } as const;
 
 export type LinkedDesktopIdentity = {
+  /** Status observed on the token proof; only leadership adds a released refusal. */
+  released?: boolean;
   id: string; name: string; address: string; agentId: string; token: string; sourceId: string;
   /** Authenticated markers can veto an already verified pair, never select an identity. */
   forwardingTo: string | null; aliasOf: string | null; markersKnown: boolean;
@@ -867,17 +871,17 @@ export async function codexMissingSenderReason(input: {
       AND i.native_session_kind='codex' AND i.native_session_id=$4`,
   [input.workspaceId, input.userId, input.original.id, input.nativeSessionId]);
   const stored = result.rows[0];
-  if (!stored || stored.competing_canonical === true) throw new CanonicalDesktopIdentityChanged();
+  if (!stored || stored.competing_canonical === true) throw new CanonicalDesktopIdentityChanged({ id: input.original.agentId, name: input.original.name });
   const row = identityRow(stored);
   if (row.relaycastWorkspaceId !== input.relaycastWorkspaceId ||
       normalizeDesktopSourceId(row.sourceId) !== normalizeDesktopSourceId(input.original.sourceId) ||
       row.agentRemoteId !== input.original.agentId || row.agentName !== input.original.name || row.address !== input.original.address) {
-    throw new CanonicalDesktopIdentityChanged();
+    throw new CanonicalDesktopIdentityChanged({ id: input.original.agentId, name: input.original.name });
   }
   let token: string;
   try { token = decryptSecret(row.tokenCiphertext, input.keyring); }
   catch { throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone, "unavailable"); }
-  if (!secureEqual(token, input.original.token)) throw new CanonicalDesktopIdentityChanged();
+  if (!secureEqual(token, input.original.token)) throw new CanonicalDesktopIdentityChanged({ id: input.original.agentId, name: input.original.name });
   if (stored.has_sender === true) return "codex_sender_unverified";
   return row.codexSenderRequired ? "codex_sender_not_synced" : "legacy_original";
 }
@@ -971,9 +975,9 @@ export async function verifyDesktopIdentity(input: {
   }
   if (agent.id !== row.agentRemoteId || agent.name !== row.agentName || agent.address !== row.address ||
       agent.metadata.source !== DESKTOP_SOURCE || agent.metadata.owner_hash !== ownerHash(input.userId)) {
-    throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone);
+    throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone, "invalid", "identity_changed", { id: row.agentRemoteId, name: row.agentName });
   }
-  return verifiedLink(row, token, agent.metadata);
+  return { ...verifiedLink(row, token, agent.metadata), released: agent.status === "released" };
 }
 
 /**

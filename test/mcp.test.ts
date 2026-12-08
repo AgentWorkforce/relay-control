@@ -17,7 +17,7 @@ import { RECIPIENT_CARD_NOTE } from "../src/mcp/relay-agent-cards.js";
 import { describeCapabilities } from "../src/mcp/catalog.js";
 import { registerCapabilityDiscovery } from "../src/mcp/capabilities.js";
 import type { McpContext } from "../src/mcp/context.js";
-import { RelayToolError } from "../src/mcp/relay-participants.js";
+import { RelayToolError, WORKSPACE_LEADER_REFUSAL_REASONS } from "../src/mcp/relay-participants.js";
 
 async function listen(server: Server): Promise<string> {
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -1554,6 +1554,104 @@ test("join_relay recovers a participant whose token Relaycast rejects, and later
   assert.equal(takeovers(env, "owner-rotated").length, 1);
 });
 
+test("leadership refuses a released rejected-token fallback without blocking join recovery", async t => {
+  enableWorkspaceLeaderSelf(t);
+  const env = await setup(t);
+  const client = await relayClient(t, env);
+  structured(await client.callTool({ name: "join_relay", arguments: { name: "leader-recover" } }));
+  const remote = env.relay.world.agents.get("leader-recover")!;
+  env.relay.world.rotateToken(remote.name);
+  remote.status = "released";
+  const warning = t.mock.method(console, "warn", () => {});
+  for (const name of ["become_workspace_leader", "leave_workspace_leader"]) {
+    assert.match(toolError(await client.callTool({ name, arguments: {} })), /Nothing was sent.*was released/);
+    const event = warning.mock.calls.filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership").at(-1)!.arguments[1] as Record<string, unknown>;
+    assert.equal(event.refusal_reason, "released");
+    assert.equal(event.mutation_attempted, false);
+  }
+  assert.equal(env.relay.world.leaderAudit.length, 0);
+  const recovered = structured(await client.callTool({ name: "join_relay", arguments: { name: remote.name } }));
+  assert.equal(recovered.recovered, true);
+  assert.equal(takeovers(env, remote.name).length, 1);
+});
+
+test("leadership keeps an active hosted roster fallback's upstream token refusal", async t => {
+  enableWorkspaceLeaderSelf(t);
+  const env = await setup(t);
+  const client = await relayClient(t, env);
+  structured(await client.callTool({ name: "join_relay", arguments: { name: "leader-token-refused" } }));
+  const remote = env.relay.world.agents.get("leader-token-refused")!;
+  env.relay.world.rotateToken(remote.name);
+  const warning = t.mock.method(console, "warn", () => {});
+  for (const name of ["become_workspace_leader", "leave_workspace_leader"]) {
+    assert.match(toolError(await client.callTool({ name, arguments: {} })), /rejected.*join_relay.*recover/);
+    const event = warning.mock.calls.filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership").at(-1)!.arguments[1] as Record<string, unknown>;
+    assert.equal(event.refusal_reason, "upstream_refusal");
+    assert.equal(event.agent_id, remote.id);
+    assert.equal(event.agent_name, remote.name);
+    assert.equal(event.mutation_attempted, false);
+  }
+  assert.equal(env.relay.world.leaderAudit.length, 0);
+  assert.equal(structured(await client.callTool({ name: "join_relay", arguments: { name: remote.name } })).recovered, true);
+});
+
+test("leadership prioritizes drift over a released replacement in the 401 fallback", async t => {
+  enableWorkspaceLeaderSelf(t);
+  const env = await setup(t);
+  const client = await relayClient(t, env);
+  structured(await client.callTool({ name: "join_relay", arguments: { name: "leader-replacement" } }));
+  const remote = env.relay.world.agents.get("leader-replacement")!;
+  const expected = { id: remote.id, name: remote.name };
+  env.relay.world.rotateToken(remote.name);
+  remote.id = "replacement";
+  remote.status = "released";
+  const warning = t.mock.method(console, "warn", () => {});
+  for (const name of ["become_workspace_leader", "leave_workspace_leader"]) {
+    assert.match(toolError(await client.callTool({ name, arguments: {} })), /identity changed/);
+    const event = warning.mock.calls.filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership").at(-1)!.arguments[1] as Record<string, unknown>;
+    assert.equal(event.refusal_reason, "identity_changed");
+    assert.equal(event.agent_id, expected.id);
+    assert.equal(event.agent_name, expected.name);
+    assert.equal(event.mutation_attempted, false);
+  }
+  assert.equal(env.relay.world.leaderAudit.length, 0);
+});
+
+test("leadership keeps released token-proof drift visible before marking the agent gone", async t => {
+  enableWorkspaceLeaderSelf(t);
+  const env = await setup(t);
+  const client = await relayClient(t, env);
+  structured(await client.callTool({ name: "join_relay", arguments: { name: "leader-raw-proof" } }));
+  const expected = env.relay.world.agents.get("leader-raw-proof")!;
+  const handle = env.relay.world.handle;
+  let fault: "id" | "source" | "workspace" | "owner" = "id";
+  t.mock.method(env.relay.world, "handle", async (...args: Parameters<typeof handle>) => {
+    const result = await handle(...args);
+    if (args[0] !== "GET" || args[1] !== "/v1/agent" || args[3] !== expected.token || !result) return result;
+    const body = result.body as { ok: boolean; data: Record<string, unknown> };
+    const metadata = { ...(body.data.metadata as Record<string, unknown>) };
+    if (fault === "source") metadata.source = "other-source";
+    if (fault === "workspace") metadata.cloud_workspace_id = "other-workspace";
+    if (fault === "owner") metadata.owner_hash = "other-owner";
+    return { ...result, body: { ...body, data: { ...body.data, metadata, status: "released",
+      ...(fault === "id" ? { id: "replacement" } : {}),
+    } } };
+  });
+  const warning = t.mock.method(console, "warn", () => {});
+  for (const value of ["id", "source", "workspace", "owner"] as const) {
+    fault = value;
+    for (const name of ["become_workspace_leader", "leave_workspace_leader"]) {
+      assert.match(toolError(await client.callTool({ name, arguments: {} })), /identity changed/);
+      const event = warning.mock.calls.filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership").at(-1)!.arguments[1] as Record<string, unknown>;
+      assert.equal(event.refusal_reason, "identity_changed");
+      assert.equal(event.agent_id, expected.id);
+      assert.equal(event.agent_name, expected.name);
+      assert.equal(event.mutation_attempted, false);
+    }
+  }
+  assert.equal(env.relay.world.leaderAudit.length, 0);
+});
+
 test("a rejected token fails every other relay tool explicitly, and leave_relay still removes it", async (t) => {
   const env = await setup(t);
   env.relay.world.addAgent("peer-bot");
@@ -2280,6 +2378,56 @@ test("workspace leader tools and capability plans default off, and cached calls 
   assert.equal(env.relay.world.leaderAudit.length, 0);
 });
 
+test("workspace leader refusal reason vocabulary is stable", () => {
+  assert.deepEqual(WORKSPACE_LEADER_REFUSAL_REASONS, ["disabled", "no_identity", "sender_unavailable", "identity_changed", "released", "unsupported_install", "shared_identity", "rate_limited", "upstream_refusal", "local_refusal"]);
+});
+
+test("workspace leader audit separates typed identity refusals from lookup rate limits", async t => {
+  enableWorkspaceLeaderSelf(t);
+  const env = await setup(t);
+  const client = await relayClient(t, env);
+  structured(await client.callTool({ name: "join_relay", arguments: { name: "leader-reason" } }));
+  const self = env.relay.world.agents.get("leader-reason")!;
+  const original = env.relay.world.handle;
+  let lookups = 0;
+  let reason: "identity_changed" | "released" | "rate_limited" | "failed" = "identity_changed";
+  let targetLookup = 2;
+  t.mock.method(env.relay.world, "handle", async (...args: Parameters<typeof original>) => {
+    const result = await original(...args);
+    if (args[0] !== "GET" || args[1] !== "/v1/agent" || args[3] !== self.token || ++lookups !== targetLookup || !result) return result;
+    if (reason === "rate_limited" || reason === "failed") return { status: reason === "rate_limited" ? 429 : 503, body: { ok: false, error: { code: reason } } };
+    const body = result.body as { ok: boolean; data: Record<string, unknown> };
+    return { ...result, body: { ...body, data: { ...body.data,
+      ...(reason === "released" ? { status: "released" } : { id: "replacement", name: "UNTRUSTED_OBSERVED_NAME" }),
+    } } };
+  });
+  const warning = t.mock.method(console, "warn", () => {});
+  for (const lookup of [1, 2]) {
+    targetLookup = lookup;
+    for (const next of ["identity_changed", "released", "rate_limited", "failed"] as const) {
+      reason = next;
+      for (const name of ["become_workspace_leader", "leave_workspace_leader"]) {
+        lookups = 0;
+        const text = toolError(await client.callTool({ name, arguments: {} }));
+        assert.ok(lookups >= lookup);
+        assert.match(text, reason === "rate_limited" ? /rate limited.*Nothing changed.*Wait/
+          : reason === "failed" ? /outcome may be unknown/ : /Nothing was sent/);
+        if (reason === "released") assert.match(text, /was released.*Reconnect/);
+        const event = warning.mock.calls.filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership").at(-1)!.arguments[1] as Record<string, unknown>;
+        assert.equal(event.outcome, reason === "failed" ? "failed" : "refused");
+        assert.equal(event.refusal_reason, reason === "failed" ? null : reason);
+        assert.equal(event.mutation_attempted, false);
+        if (lookup === 2 || reason === "identity_changed" || reason === "released") {
+          assert.equal(event.agent_id, self.id);
+          assert.equal(event.agent_name, self.name);
+        }
+      }
+    }
+  }
+  assert.equal(env.relay.world.leaderAudit.length, 0);
+  assert.doesNotMatch(JSON.stringify(warning.mock.calls), /UNTRUSTED_OBSERVED_NAME/);
+});
+
 
 test("workspace leader failures give safe membership retry guidance for both tools", async t => {
   enableWorkspaceLeaderSelf(t);
@@ -2310,6 +2458,7 @@ test("workspace leader 403 and 404 refusals do not invite retries and are contex
       assert.doesNotMatch(text, /Refresh list_relay_agents|outcome may be unknown|safe to repeat|idempotency_key/);
       const event = warning.mock.calls.at(-1)!.arguments[1] as Record<string, unknown>;
       assert.equal(event.outcome, "refused");
+      assert.equal(event.refusal_reason, "upstream_refusal");
       assert.equal(event.action, action);
       assert.equal(event.no_op, null);
       assert.equal(event.upstream_status, status);
@@ -2350,6 +2499,7 @@ test("workspace leader unknown outcomes and mutating mismatches are audited with
         .filter(call => call.arguments[0] === "[selfhost-mcp] workspace leader membership");
       const event = records.at(-1)!.arguments[1] as Record<string, unknown>;
       assert.equal(event.outcome, outcome === "mismatch" ? "mismatch" : "failed");
+      assert.equal(event.refusal_reason, null);
       assert.equal(event.action, action);
       assert.equal(event.no_op, null);
       assert.equal(event.mutation_attempted, true);
@@ -2366,8 +2516,11 @@ test("leaving workspace leadership before joining neither registers nor binds an
   const env = await setup(t);
   const client = await relayClient(t, env);
   const before = env.relay.world.agents.size;
+  const warning = t.mock.method(console, "warn", () => {});
   const result = await client.callTool({ name: "leave_workspace_leader", arguments: {} });
   assert.match(toolError(result), /existing Relay identity/);
+  const event = warning.mock.calls.at(-1)!.arguments[1] as Record<string, unknown>;
+  assert.equal(event.refusal_reason, "no_identity");
   assert.equal(env.relay.world.agents.size, before);
   assert.equal((await env.database.query("SELECT 1 FROM hosted_relay_participants")).rows.length, 0);
   assert.equal(env.relay.world.leaderAudit.length, 0);
