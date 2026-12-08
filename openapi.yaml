@@ -14306,7 +14306,7 @@ components:
                 additionalProperties: false
                 required: [kind, id]
                 properties:
-                  kind: { type: string, enum: [codex, codex_sender, grok, pi, claude, copilot, cursor, opencode], description: codex_sender is sync-only and requires exactly one codex registration with the same id in this snapshot. It cannot be selected by MCP call metadata. }
+                  kind: { type: string, enum: [codex, codex_sender, grok, pi, claude, copilot, cursor, antigravity, opencode], description: codex_sender is sync-only and requires exactly one codex registration with the same id in this snapshot. It cannot be selected by MCP call metadata. }
                   id: { type: string, description: A UUID, or `ses_...` for opencode. }
         attestation_key:
           type: object
