@@ -209,36 +209,57 @@ test("session_delete is false when the pipeline cannot be reached, and capabilit
 
 test("legacy erasure is terminal without a verified completion audit", async (t) => {
   const { app, tenant, pipeline, path, erasure, audits } = await setup(t);
-  const sweep = { endsAt: "2026-04-01T00:00:00.000Z", expired: false, passesDone: 1, passesFailed: 0, lateObjects: 0 };
+  const sweepEndsAt = "2026-04-01T00:00:00.000Z";
   const legacy = { status: "erased_unverified", verificationClass: "legacy_unverified",
-    legacyResidual: "unverified", completedAt: null, bytesErased: false, bytesErasedAt: null, sweep };
+    legacyResidual: "unverified", completedAt: null, bytesErased: false, bytesErasedAt: null,
+    sweepEndsAt, sweepExpired: false, failedPasses: 0 };
   pipeline.state.reply = () => ({ status: 200, body: receipt(tenant.organizationId, legacy) });
   const deleted = await app.api(path, { method: "DELETE", token: tenant.ownerToken });
   assert.equal(deleted.status, 200);
   assert.equal(deleted.body.status, "erased_unverified");
   assert.equal(deleted.body.audit, null);
-  sweep.passesDone++;
+  legacy.failedPasses = 1;
   const read = await app.api(erasure, { token: tenant.ownerToken });
   assert.equal(read.status, 200);
   assert.equal(read.body.requestId, deleted.body.requestId);
   assert.equal(read.body.legacyResidual, "unverified");
   assert.equal(read.body.bytesErased, false);
-  assert.equal(read.body.sweep.passesDone, 2);
+  assert.equal(read.body.failedPasses, 1);
+  assert.equal(read.body.sweepEndsAt, sweepEndsAt);
   assert.equal(read.body.audit, null);
   assert.deepEqual((await audits()).map(event => event.action), ["session.hard_delete.requested"]);
 
   pipeline.state.reply = () => ({ status: 200, body: receipt(tenant.organizationId, { ...legacy, requestId: "wrong-request" }) });
   assert.equal((await app.api(erasure, { token: tenant.ownerToken })).status, 502);
 
-  for (const bad of [{ bytesErased: true }, { completedAt: sweep.endsAt }, { uploadsFenced: false },
+  for (const bad of [{ bytesErased: true }, { completedAt: sweepEndsAt }, { sweepEndsAt: null }, { uploadsFenced: false },
     { requestId: "wrong-request" }, { requestId: undefined }, { sessionId: "wrong-session" },
     { verificationClass: "zero_worker" }, { legacyResidual: undefined }, { artifacts: {} },
-    { status: "completed", completedAt: sweep.endsAt, bytesErased: true }]) {
+    { legacyResidual: null }, { status: "completed", completedAt: sweepEndsAt, bytesErased: true }]) {
     pipeline.state.reply = () => ({ status: 200, body: receipt(tenant.organizationId, { ...legacy, ...bad }) });
     const rejected = await app.api(path, { method: "DELETE", token: tenant.ownerToken });
     assert.equal(rejected.body.error, "invalid_session_erasure_response");
     assert.equal(rejected.status, 502);
   }
+});
+
+test("worker-transition in_progress and failed receipts (legacyResidual null) pass through", async (t) => {
+  const { app, tenant, pipeline, path } = await setup(t);
+  const transition = { verificationClass: "legacy_unverified", legacyResidual: null, sweepEndsAt: null,
+    sweepExpired: false, failedPasses: 0, completedAt: null, bytesErased: false, bytesErasedAt: null };
+  pipeline.state.reply = () => ({ status: 200, body: receipt(tenant.organizationId, { ...transition, status: "in_progress" }) });
+  const pending = await app.api(path, { method: "DELETE", token: tenant.ownerToken });
+  assert.equal(pending.status, 202);
+  assert.equal(pending.body.status, "in_progress");
+  assert.equal(pending.body.legacyResidual, null);
+  const failure = { step: "transcriptObjects", code: "erase_unavailable", retryable: true };
+  pipeline.state.reply = () => ({ status: 200, body: receipt(tenant.organizationId, { ...transition, status: "failed", failure }) });
+  const failed = await app.api(path, { method: "DELETE", token: tenant.ownerToken });
+  assert.equal(failed.status, 502);
+  assert.equal(failed.body.error, "session_erasure_failed");
+  pipeline.state.reply = () => ({ status: 200, body: receipt(tenant.organizationId, { ...transition, status: "in_progress", verificationClass: "bogus" }) });
+  const bogus = await app.api(path, { method: "DELETE", token: tenant.ownerToken });
+  assert.equal(bogus.body.error, "invalid_session_erasure_response");
 });
 
 test("session hard delete: owner erases, audits once, repeat is idempotent, membership kept", async (t) => {

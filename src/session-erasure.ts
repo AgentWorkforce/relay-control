@@ -38,15 +38,14 @@ const receiptSchema = z.object({
   sessionId: z.string().min(1).max(MAX_IDENTITY),
   requestId: z.string().min(1).max(MAX_IDENTITY),
   status: z.enum(["in_progress", "completed", "failed", "erased_unverified"]),
-  verificationClass: z.enum(["zero_worker", "legacy_unverified"]).optional(),
-  legacyResidual: z.enum(["none", "unverified"]).optional(),
-  sweep: z.object({
-    endsAt: timestamp,
-    expired: z.boolean(),
-    passesDone: z.number().int().nonnegative(),
-    passesFailed: z.number().int().nonnegative(),
-    lateObjects: z.number().int().nonnegative(),
-  }).optional(),
+  // Cut-1 receipt contract (relayhistory-pipeline src/session-erase/receipt.ts): absent on a
+  // zero-worker install; on a worker-transition install every receipt carries them, and
+  // legacyResidual is null until the erase ends in erased_unverified.
+  verificationClass: z.enum(["zero_worker", "legacy_unverified", "verified"]).optional(),
+  legacyResidual: z.enum(["none", "unverified"]).nullable().optional(),
+  sweepEndsAt: timestamp.nullable().optional(),
+  sweepExpired: z.boolean().optional(),
+  failedPasses: z.number().int().nonnegative().optional(),
   requestedAt: timestamp,
   completedAt: timestamp.nullable(),
   artifacts: z.record(code, z.object({
@@ -244,7 +243,7 @@ function parseReceipt(value: unknown, target: ErasureTarget): ErasureReceipt {
        receipt.legacyResidual === "unverified")) throw invalid();
   if (receipt.status === "erased_unverified" &&
       (receipt.verificationClass !== "legacy_unverified" || receipt.legacyResidual !== "unverified" ||
-       receipt.legacyScope !== "excluded" || !receipt.unreadableAt || receipt.completedAt !== null ||
+       receipt.legacyScope !== "excluded" || !receipt.unreadableAt || !receipt.sweepEndsAt || receipt.completedAt !== null ||
        receipt.bytesErased || receipt.bytesErasedAt !== null || receipt.failure !== null)) throw invalid();
   return receipt;
 }
