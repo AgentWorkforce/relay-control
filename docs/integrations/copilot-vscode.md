@@ -29,7 +29,7 @@ Ported from the hosted control plane's Copilot Desktop integration.
 | Managed join/send as the verified Desktop identity | `lib/mcp/relay-participants` desktop path | Ported for provider-bound (child credential) connections and `X-Agent-Relay-Desktop: 1` parent connections |
 | 128 KiB Copilot body cap | MCP route | Ported (64 KiB for every other caller) |
 | Claude session attestation (`claude_session_attestation`) | `lib/mcp/claude-attestation.ts` | Ported and advertised; see [claude-code.md](claude-code.md) |
-| Provider-native capability flags beyond `native_session_identity` | identities route | Not ported; not advertised |
+| Antigravity native identity capability | identities route | Ported separately as `antigravity_session_identity: 1`; see [antigravity.md](antigravity.md) |
 | Managed mode via `X-Agent-Relay-Desktop` on a parent connection (Codex `threadId`, Claude proofs) | MCP route | Ported: such calls act only as the verified chat's Desktop identity and fail closed without one |
 | Linked MCP connection (`join_relay desktop_address`, `linked_mcp`) | `lib/mcp/relay-service.ts`, `lib/mcp/relay-dependencies.ts`, identities route | Ported (migration 0035, `desktop_relay_session_bindings`); no Claude Code on the web auto-link |
 | Native wake / stop-hook delivery | Desktop | Out of scope (Desktop's job) |

@@ -57,6 +57,7 @@ export const NATIVE_SESSION_IDENTITY_CAPABILITY_VERSION = 1;
 export const CLAUDE_SESSION_ATTESTATION_CAPABILITY_VERSION = 1;
 export const COPILOT_SESSION_ATTESTATION_CAPABILITY_VERSION = 1;
 export const CURSOR_SESSION_ATTESTATION_CAPABILITY_VERSION = 1;
+export const ANTIGRAVITY_SESSION_IDENTITY_CAPABILITY_VERSION = 1;
 export const CLAUDE_ATTESTATION_HANDOFF_CAPABILITY_VERSION = 1;
 /** Desktop reads this as `== 1`, so it stays 1. */
 export const CLAUDE_ATTESTATION_ASYNC_HANDOFF_CAPABILITY_VERSION = 1;
@@ -71,6 +72,7 @@ export const DESKTOP_IDENTITY_CAPABILITIES = {
   claude_session_attestation: CLAUDE_SESSION_ATTESTATION_CAPABILITY_VERSION,
   copilot_session_attestation: COPILOT_SESSION_ATTESTATION_CAPABILITY_VERSION,
   cursor_session_attestation: CURSOR_SESSION_ATTESTATION_CAPABILITY_VERSION,
+  antigravity_session_identity: ANTIGRAVITY_SESSION_IDENTITY_CAPABILITY_VERSION,
   // POST .../desktop-identities/attestations takes a Claude Code proof ahead of its call.
   claude_attestation_handoff: CLAUDE_ATTESTATION_HANDOFF_CAPABILITY_VERSION,
   // The same route also takes {"async_handoff": true} and {"unattested": "<tool_use_id>"}: a call from a declared
@@ -85,7 +87,7 @@ const sourceId = z.string().min(1).max(200).transform(normalizeDesktopSourceId);
 
 const nativeSession = z.union([
   // codex_sender is a sync-only role, never an MCP native call kind.
-  z.object({ kind: z.enum(["codex", "codex_sender", "grok", "pi", "claude", "copilot", "cursor"]), id: uuid }).strict(),
+  z.object({ kind: z.enum(["codex", "codex_sender", "grok", "pi", "claude", "copilot", "cursor", "antigravity"]), id: uuid }).strict(),
   z.object({ kind: z.literal("opencode"), id: z.string().regex(/^ses_[A-Za-z0-9]{4,128}$/) }).strict(),
 ]);
 
@@ -715,7 +717,7 @@ export const DESKTOP_IDENTITY_MESSAGES = {
   otherRelay: "The desktop identity does not belong to this workspace's current relay.",
   gone: "The synced desktop identity is no longer available. Open Agent Relay Desktop to re-sync it.",
   notSynced: "This native chat is not synced to your desktop account and workspace. Agent Relay Desktop registers and syncs a chat "
-    + "when the chat starts through its integration; check the app is signed in to this workspace, then retry.",
+    + "when it starts or first joins through its integration; check the app is signed in to this workspace, then retry.",
 } as const;
 
 export type LinkedDesktopIdentity = {
