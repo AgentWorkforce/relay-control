@@ -773,6 +773,42 @@ in without a reset email.
   invite to) any other organization by then.
 - With SMTP configured, emailed verification, invites and reset are unchanged.
 
+### Setting and resetting passwords without email
+
+On an install without working SMTP (none configured, or every send failing),
+people still choose and reset their own passwords:
+
+- **Invite link.** Opening a valid invite link (`/login?invite=sh_inv_...`)
+  for an address with no password shows "Set password and join" instead of the
+  password sign-in form. It posts to `POST /login/password/invite` (JSON:
+  `POST /api/v1/auth/password/invite {invite, email?, password}`). The invite
+  token is the proof: it must be open (not accepted, canceled, replaced or
+  expired), the password goes to the invited address only (a different
+  `email` answers 403 `invite_email_mismatch`), and only while that address
+  has no password (409 `password_already_set`: sign in instead) and belongs to
+  no other organization (409 `member_of_other_organizations`). Spending the
+  invite, writing the credential and issuing the session commit in one
+  transaction that row-locks the invite, so the link works once (a second use
+  answers 410 `invite_invalid`). The person lands in the invited organization
+  with the invited role. An outstanding temporary password for the address is
+  canceled. This works with SMTP configured too; the emailed invite carries
+  the same link.
+- **Reset link from an owner or admin.** Settings > Members can create a
+  single-use reset link for a member:
+  `POST /api/v1/organizations/{id}/memberships/{userId}/password-reset-link`
+  answers `201 {userId, email, resetUrl, expiresAt}`. The link is the emailed
+  reset's: `<site>/login/password/reset#token=sh_pr_...`, 30 minutes, stored
+  only as a SHA-256 hash, and completing it revokes every session and pending
+  grant exactly like an emailed reset. The same rules as temporary passwords
+  decide who may create one (owners for anyone, admins for members, the
+  dashboard's account session, never for someone in another organization). 60
+  per actor per hour and 3 per member every 10 minutes. Audited as
+  `password.reset_link.create`; completion as `password.reset.completed`.
+- Without SMTP, `/login` and the reset page tell people to ask an owner or
+  admin for a reset link. `GET /api/v1/auth/methods` reports
+  `invitePasswordSetup` and `passwordResetLinks` so the dashboard can offer
+  both.
+
 ### Break-glass: the bootstrap bearer
 
 `SELFHOST_BOOTSTRAP_TOKEN` can still:

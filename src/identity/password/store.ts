@@ -96,6 +96,13 @@ export class SetupRefused extends Error {
   }
 }
 
+/** Thrown inside the invite set-password transaction to roll it back. */
+export class InvitePasswordRefused extends Error {
+  constructor(readonly reason: "invite_not_accepted" | "password_already_set" | "other_organization") {
+    super(reason);
+  }
+}
+
 /**
  * The lock that follows the `attempts`-th attempt: none while attempts stay
  * below the free allowance, then base, doubling, capped. The attempt that
@@ -449,7 +456,58 @@ export class PasswordStore {
     return inserted.rows.length === 1;
   }
 
+  // ---- first password from an invite link ------------------------------------------
+
+  /**
+   * Inside the sign-in transaction that just accepted the invite (signIn with
+   * inviteMustBePending, which row-locks the invite and refuses one accepted
+   * before): writes the invited address's first password. Throws
+   * InvitePasswordRefused, rolling back the sign-in and the acceptance, when
+   * the invite was not accepted by this person here, the person already
+   * belongs to another organization (an owner here must not be able to set
+   * the password of an account used elsewhere), or a password exists.
+   */
+  async redeemInvitePassword(tx: SqlExecutor, input: { userId: string; inviteTokenHash: string; stored: StoredPassword }): Promise<{ invitationId: string; organizationId: string; email: string }> {
+    const invite = (await tx.query<{ id: string; organization_id: string; email: string }>(
+      `SELECT id, organization_id, email FROM organization_invitations
+        WHERE token_hash = $1 AND accepted_by_user_id = $2 AND accepted_at IS NOT NULL AND revoked_at IS NULL`,
+      [input.inviteTokenHash, input.userId],
+    )).rows[0];
+    if (!invite) throw new InvitePasswordRefused("invite_not_accepted");
+    const other = await tx.query(
+      "SELECT 1 FROM organization_memberships WHERE user_id = $1 AND organization_id <> $2 LIMIT 1",
+      [input.userId, invite.organization_id],
+    );
+    if (other.rows.length) throw new InvitePasswordRefused("other_organization");
+    if (!await this.insertFirstCredential(tx, input.userId, input.stored)) throw new InvitePasswordRefused("password_already_set");
+    // The password is set: no other outstanding way to choose a first one,
+    // or a temporary password an owner set for the invite, still works.
+    await tx.query("UPDATE password_registrations SET consumed_at = now() WHERE email = $1 AND consumed_at IS NULL", [invite.email]);
+    await tx.query("UPDATE password_setup_tokens SET consumed_at = now() WHERE email = $1 AND consumed_at IS NULL", [invite.email]);
+    await tx.query("UPDATE temporary_passwords SET revoked_at = now() WHERE email = $1 AND used_at IS NULL AND revoked_at IS NULL", [invite.email]);
+    await this.clearAccount(tx, invite.email);
+    return { invitationId: invite.id, organizationId: invite.organization_id, email: invite.email };
+  }
+
   // ---- reset ---------------------------------------------------------------------
+
+  /**
+   * A reset token for a person, minted for an owner or admin to hand over
+   * (no email). The same table, lifetime and completion as an emailed reset,
+   * so completing it revokes every session; the person need not have a
+   * password yet. Older links stay valid until they expire or a reset
+   * completes. Null when the user does not exist.
+   */
+  async createResetForUser(userId: string): Promise<{ token: string; expiresAt: Date } | null> {
+    const token = opaqueToken("sh_pr_");
+    const expiresAt = new Date(this.now() + RESET_TTL_MS);
+    const inserted = await this.database.query(
+      `INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at)
+       SELECT $1, id, $3, $4 FROM users WHERE id = $2 RETURNING id`,
+      [randomUUID(), userId, hashSecret(token), expiresAt],
+    );
+    return inserted.rows.length ? { token, expiresAt } : null;
+  }
 
   /**
    * A reset token for an address that has a password, else null. Older

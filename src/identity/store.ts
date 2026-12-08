@@ -155,6 +155,12 @@ type SignInInput = {
   onSignedIn?: (tx: SqlExecutor, userId: string) => Promise<void>;
   name: string | null;
   inviteTokenHash: string | null;
+  /**
+   * The followed invite must still be open: accepted earlier (even by this
+   * person) refuses with 410 invite_accepted. Setting a first password from
+   * an invite link uses it, so a link spends exactly once.
+   */
+  inviteMustBePending?: boolean;
   method: SignInMethod;
   /**
    * Whether the identity provider asserted the address verified. Email links
@@ -173,6 +179,7 @@ type SignInContext = {
   signupSource: SignupSource | null;
   name: string | null;
   inviteTokenHash: string | null;
+  inviteMustBePending: boolean;
   method: SignInMethod;
   /** The address is verified for domain auto-join (see signIn). */
   emailVerified: boolean;
@@ -799,6 +806,7 @@ export class IdentityStore {
 
   /** What the sign-in page shows for an invite link. Never reveals other invites. */
   async describeInvitation(token: string): Promise<{
+    organizationId: string;
     organizationName: string;
     email: string;
     role: Role;
@@ -819,6 +827,7 @@ export class IdentityStore {
     if (!row) return null;
     const view = this.toInvitation(row);
     return {
+      organizationId: row.organization_id,
       organizationName: row.organization_name,
       email: view.email,
       role: view.role,
@@ -1064,6 +1073,7 @@ export class IdentityStore {
       signupSource: input.signupSource ?? null,
       name: input.name,
       inviteTokenHash: input.inviteTokenHash,
+      inviteMustBePending: input.inviteMustBePending === true,
       method: input.method,
       emailVerified: input.emailVerified !== false,
       addressVerified: input.emailVerified === true,
@@ -1119,7 +1129,7 @@ export class IdentityStore {
       if (!invite) throw new IdentityError(404, "invite_invalid", "This invite link is not valid. Ask for a new invite.");
       if (invite.revoked_at) throw new IdentityError(410, "invite_revoked", "Invite has been canceled. Ask for a new invite.");
       if (invite.accepted_at) {
-        if (!(context.role(organizationId) !== null && invite.accepted_by_user_id === context.userId)) {
+        if (context.inviteMustBePending || !(context.role(organizationId) !== null && invite.accepted_by_user_id === context.userId)) {
           throw new IdentityError(410, "invite_accepted", "Invite has already been accepted.");
         }
       } else if (new Date(invite.expires_at).getTime() <= this.now()) {

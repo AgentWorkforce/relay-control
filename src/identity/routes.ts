@@ -17,7 +17,7 @@ import {
   type CloudBridgeClaims,
   type CloudBridgeRefusalReason,
 } from "./cloud-bridge.js";
-import { choosePasswordPage, confirmEmailPage, loginPage, messagePage, PAGE_CSP, passwordLinkPage, type InviteBanner } from "./pages.js";
+import { choosePasswordPage, confirmEmailPage, invitePasswordPage, loginPage, messagePage, PAGE_CSP, passwordLinkPage, type InviteBanner } from "./pages.js";
 import { IdentityError, IdentityStore, type CloudBridgeAccountReason, type Role } from "./store.js";
 import type { Database } from "../database.js";
 import { PasswordHasher } from "./password/hashing.js";
@@ -378,15 +378,15 @@ export function createIdentityModule(input: {
   }
 
   /** Owners and the operator may set anyone's; admins only a member's. */
-  function temporaryPasswordAllowed(auth: Auth, targetRole: Role): void {
+  function temporaryPasswordAllowed(auth: Auth, targetRole: Role, action = "set a temporary password"): void {
     if (auth.kind === "bootstrap") return;
     // Setting a password is an account action: only the dashboard's account
     // session carries it, never a CLI, Desktop or legacy token.
     if (!auth.principal.scopes.includes(ACCOUNT_SCOPE) || auth.principal.pendingHandoff || auth.principal.handoff) {
-      throw new IdentityHttpError(403, "reauthentication_required", "Sign in to the dashboard to set a temporary password");
+      throw new IdentityHttpError(403, "reauthentication_required", `Sign in to the dashboard to ${action}`);
     }
     if (auth.principal.role !== "owner" && targetRole !== "member") {
-      throw new IdentityHttpError(403, "forbidden", "Only an owner can set a temporary password for an owner or admin.");
+      throw new IdentityHttpError(403, "forbidden", `Only an owner can ${action} for an owner or admin.`);
     }
   }
 
@@ -761,6 +761,12 @@ export function createIdentityModule(input: {
     if (method === "GET" && publicPath === "/login") {
       const next = safeNextPath(url.searchParams.get("next"));
       const invite = inviteParam(url.searchParams.get("invite"));
+      const inviteBanner = await banner(invite ?? (url.searchParams.has("invite") ? "invalid" : null));
+      // An open invite for an address with no password yet: choose one here,
+      // with no emailed link (SMTP off or failing makes no difference).
+      const inviteSetPassword = passwordRoutes && inviteBanner?.kind === "valid" && !await passwordRoutes.hasPassword(inviteBanner.email)
+        ? { minLength: PASSWORD_MIN_LENGTH }
+        : null;
       const started = await controlStore.startDeviceAuthorization(DASHBOARD_DEVICE_CLIENT, null, { reserved: true });
       const cookies = [setCookie(
         DEVICE_COOKIE,
@@ -771,7 +777,8 @@ export function createIdentityModule(input: {
       sendHtml(response, 200, loginPage({
         next,
         invite,
-        banner: await banner(invite ?? (url.searchParams.has("invite") ? "invalid" : null)),
+        banner: inviteBanner,
+        inviteSetPassword,
         oidc: oidc ? { displayName: oidc.config.displayName } : null,
         microsoft: microsoft ? { displayName: microsoft.config.displayName } : null,
         emailLogin,
@@ -860,6 +867,53 @@ export function createIdentityModule(input: {
         redirect(response, 303, next, [sessionCookie(result.tokens)]);
       } catch (error) {
         signInErrorPage(response, error, back);
+      }
+      return true;
+    }
+
+    // ---- invite link: choose a first password (no email) ------------------------
+    if (method === "POST" && publicPath === "/login/password/invite") {
+      if (!passwordRoutes) {
+        disabledMethod(response, "password");
+        return true;
+      }
+      if (!sameOriginForm(request, helpers)) {
+        sendHtml(response, 403, messagePage({ title: "Unable to sign in", message: "Cross-origin request refused." }));
+        return true;
+      }
+      const form = await formBody(request);
+      const next = safeNextPath(form.get("next"));
+      const invite = inviteParam(form.get("invite"));
+      const back = `/login?next=${encodeURIComponent(next)}${invite ? `&invite=${encodeURIComponent(invite)}` : ""}`;
+      try {
+        const result = await passwordRoutes.formCompleteInvite(request, {
+          invite: invite ?? "",
+          email: form.get("email"),
+          password: form.get("password") ?? "",
+        }, helpers.siteBaseUrl(request));
+        if (result.joined) log("member joined", { via: result.joined.via, role: result.joined.role, domain: emailDomain(result.email) });
+        redirect(response, 303, next, [sessionCookie(result.tokens)]);
+      } catch (error) {
+        const known = identityErrorResponse(error);
+        if (!known) throw error;
+        // A rejected password (policy, breach list) keeps the invite usable.
+        const described = known.status === 400 && invite ? await store.describeInvitation(invite) : null;
+        if (described && invite) {
+          sendHtml(response, 400, invitePasswordPage({
+            invite,
+            email: described.email,
+            organizationName: described.organizationName,
+            next,
+            minLength: PASSWORD_MIN_LENGTH,
+            notice: { kind: "error", text: known.body.message },
+          }));
+          return true;
+        }
+        sendHtml(response, known.status, messagePage({
+          title: known.status === 410 ? "Invite unavailable" : "Unable to continue",
+          message: known.body.message,
+          back,
+        }));
       }
       return true;
     }
@@ -972,7 +1026,7 @@ export function createIdentityModule(input: {
       if (kind === "reset" && !token && !passwordRoutes.selfService) {
         sendHtml(response, 404, messagePage({
           title: "Email is not configured",
-          message: "This installation cannot email reset links. Ask an owner or admin to set a temporary password for you.",
+          message: "This installation cannot email reset links. Ask an owner or admin of your organization for a password reset link.",
         }));
         return true;
       }
@@ -1162,6 +1216,10 @@ export function createIdentityModule(input: {
         password: passwordRoutes !== null,
         passwordSelfService: passwordRoutes?.selfService ?? false,
         temporaryPasswords: passwordRoutes !== null,
+        // An invite link lets its address choose a first password, no email.
+        invitePasswordSetup: passwordRoutes !== null,
+        // POST .../memberships/{userId}/password-reset-link is served.
+        passwordResetLinks: passwordRoutes !== null,
         inviteEmail: mailer !== null,
         autoJoinDomains: config.autoJoinDomains,
         inviteTtlHours: Math.round(config.inviteTtlMs / 3_600_000),
@@ -1303,6 +1361,45 @@ export function createIdentityModule(input: {
       temporaryPasswordAllowed(auth, member.role);
       const issued = await issueTemporaryPassword({ organizationId, email: member.email, auth, ttlMs, target: `user=${userId}` });
       sendJson(response, 201, { userId, email: member.email, temporaryPassword: issued.password, expiresAt: issued.expiresAt });
+      return true;
+    }
+
+    // ---- API: password reset link for a member (no email) ------------------------------
+    // The member opens it and chooses a new password themselves; completing it
+    // revokes every session, as an emailed reset does.
+    const memberResetLink = /^\/api\/v1\/organizations\/([^/]+)\/memberships\/([^/]+)\/password-reset-link$/.exec(path);
+    if (memberResetLink) {
+      if (method !== "POST") throw new IdentityHttpError(405, "method_not_allowed", "Use POST");
+      const organizationId = decodeURIComponent(memberResetLink[1]!);
+      const userId = decodeURIComponent(memberResetLink[2]!);
+      const auth = await helpers.organizationAccess(request, organizationId, true);
+      if (!helpers.bearer(request) && !cookieRequestAllowed(request, helpers.browserOrigins)) {
+        throw new IdentityHttpError(403, "csrf_rejected", "Cross-origin request refused");
+      }
+      if (!passwordRoutes) {
+        throw new IdentityHttpError(404, "signin_method_disabled", "Password sign-in is not enabled on this installation.");
+      }
+      if (auth.kind === "user" && limited(`password-reset-link:${auth.principal.userId}`, RATE.invite)) {
+        throw new IdentityHttpError(429, "rate_limited", "Too many reset links. Try again later.");
+      }
+      const member = await store.memberForTemporaryPassword(organizationId, userId);
+      if (!member) throw new IdentityHttpError(404, "membership_not_found", "That person is not a member of this organization.");
+      // The same rules as a temporary password: owners for anyone, admins only
+      // for a member, the dashboard's account session, and never for someone
+      // who also belongs to another organization.
+      temporaryPasswordAllowed(auth, member.role, "create a password reset link");
+      if (await store.otherOrganizationCount(organizationId, member.email) > 0) {
+        throw new IdentityHttpError(409, "member_of_other_organizations", "That person also belongs to another organization here, so only they can reset their password.");
+      }
+      const issued = await passwordRoutes.issueResetLink({ userId, email: member.email, site: helpers.siteBaseUrl(request) });
+      // Never the link or its token.
+      await store.audit({
+        organizationId,
+        actor: auth.kind === "user" ? { kind: "user", userId: auth.principal.userId } : { kind: "bootstrap" },
+        action: "password.reset_link.create",
+        target: `user=${userId} ${member.email} expires=${issued.expiresAt.toISOString()}`,
+      });
+      sendJson(response, 201, { userId, email: member.email, resetUrl: issued.url, expiresAt: issued.expiresAt.toISOString() });
       return true;
     }
 

@@ -1,0 +1,434 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { RESET_TTL_MS } from "../src/identity/password/store.js";
+import {
+  API,
+  auditActions,
+  BOOTSTRAP,
+  call,
+  login,
+  PASSWORD,
+  registerVerified,
+  session,
+  sessionCookie,
+  setup,
+  type Ctx,
+} from "./support/password.js";
+
+// A self-hosted install without working SMTP (none configured, or every send
+// failing): an invite link lets its address choose a first password on the
+// spot, and an owner or admin can hand a member a single-use reset link.
+
+const SETUP_KEY = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+const ADMIN = "admin@acme.test";
+const CHOSEN = "violet harbor lantern ninety";
+
+async function noSmtp(t: test.TestContext, env: Record<string, string> = {}): Promise<Ctx> {
+  return setup(t, { smtp: false, env: { SELFHOST_SETUP_KEY: SETUP_KEY, ...env } });
+}
+
+async function failingSmtp(t: test.TestContext): Promise<Ctx> {
+  return setup(t, { smtpFailing: true, env: { SELFHOST_SETUP_KEY: SETUP_KEY } });
+}
+
+async function organizationId(ctx: Ctx): Promise<string> {
+  return (await ctx.identityStore.bootstrapOrganizationId())!;
+}
+
+/** The bootstrap admin (owner), signed in through the setup key. */
+async function ownerCookie(ctx: Ctx): Promise<string> {
+  const res = await call(ctx.origin, `${API}/setup-key`, { json: { setupKey: SETUP_KEY, password: PASSWORD }, ip: "198.51.100.20" });
+  assert.equal(res.status, 200, res.text);
+  return sessionCookie(res);
+}
+
+async function invite(ctx: Ctx, cookie: string, email: string, role = "member") {
+  const res = await call(ctx.origin, `/cloud/api/v1/organizations/${await organizationId(ctx)}/invitations`, { cookie, json: { email, role } });
+  assert.equal(res.status, 201, res.text);
+  return res;
+}
+
+function inviteToken(res: { body: { inviteUrl: string } }): string {
+  const token = new URL(res.body.inviteUrl).searchParams.get("invite");
+  assert.ok(token?.startsWith("sh_inv_"));
+  return token!;
+}
+
+async function setFromInvite(ctx: Ctx, token: string, password = CHOSEN, email?: string, ip = "198.51.100.30") {
+  return call(ctx.origin, `${API}/invite`, { json: { invite: token, password, ...(email === undefined ? {} : { email }) }, ip });
+}
+
+async function userId(ctx: Ctx, email: string): Promise<string> {
+  return (await ctx.database.query<{ id: string }>("SELECT id FROM users WHERE email = $1", [email])).rows[0]!.id;
+}
+
+/** Invites `email` and has them choose CHOSEN from the link; returns their session cookie. */
+async function join(ctx: Ctx, owner: string, email: string, role = "member"): Promise<string> {
+  const res = await setFromInvite(ctx, inviteToken(await invite(ctx, owner, email, role)));
+  assert.equal(res.status, 200, res.text);
+  return sessionCookie(res);
+}
+
+function resetLinkPath(org: string, user: string): string {
+  return `/cloud/api/v1/organizations/${org}/memberships/${user}/password-reset-link`;
+}
+
+function resetToken(url: string): string {
+  const parsed = new URL(url);
+  assert.equal(parsed.pathname, "/login/password/reset");
+  assert.equal(parsed.search, "", "the token must not be in the query string");
+  const token = new URLSearchParams(parsed.hash.slice(1)).get("token");
+  assert.ok(token?.startsWith("sh_pr_"));
+  return token!;
+}
+
+// ---- invite link -> choose a password ---------------------------------------------------
+
+test("invite link without SMTP: /login offers a password form; setting it signs in to the invited workspace with the invited role", async (t) => {
+  const ctx = await noSmtp(t);
+  const owner = await ownerCookie(ctx);
+  const invited = await invite(ctx, owner, "new@acme.test", "admin");
+  assert.equal(invited.body.emailDelivery, "not_configured");
+  const token = inviteToken(invited);
+
+  const page = await call(ctx.origin, `/login?invite=${encodeURIComponent(token)}`);
+  assert.equal(page.status, 200);
+  assert.match(page.text, /action="\/login\/password\/invite"/);
+  assert.match(page.text, /Set password and join/);
+  assert.ok(!page.text.includes('action="/login/password"'), "no sign-in form for an address without a password");
+
+  const set = await setFromInvite(ctx, token);
+  assert.equal(set.status, 200, set.text);
+  assert.equal(set.body.email, "new@acme.test");
+  assert.equal(set.body.organizationId, await organizationId(ctx));
+  assert.ok(set.body.workspaceId);
+  const me = await session(ctx, sessionCookie(set));
+  assert.equal(me.status, 200, me.text);
+  const membership = await ctx.database.query<{ role: string }>(
+    "SELECT role FROM organization_memberships WHERE organization_id = $1 AND user_id = $2",
+    [await organizationId(ctx), await userId(ctx, "new@acme.test")],
+  );
+  assert.equal(membership.rows[0]?.role, "admin", "the invited role");
+  const accepted = await ctx.database.query<{ accepted_at: Date | null }>("SELECT accepted_at FROM organization_invitations WHERE id = $1", [invited.body.invitation.id]);
+  assert.ok(accepted.rows[0]!.accepted_at, "the invite is spent");
+
+  // The chosen password signs in from now on.
+  assert.equal((await login(ctx, "new@acme.test", CHOSEN)).status, 200);
+  const audit = await auditActions(ctx);
+  assert.ok(audit.some((row) => row.action === "password.invite.completed" && row.target?.includes("email=new@acme.test")));
+  assert.ok(audit.some((row) => row.action === "invitation.accept" && row.target?.includes("via=password")));
+  assert.ok(audit.every((row) => !row.target?.includes(token)), "never the invite token");
+  const stored = await ctx.database.query<{ password_hash: string }>("SELECT password_hash FROM password_credentials c JOIN users u ON u.id = c.user_id WHERE u.email = 'new@acme.test'");
+  assert.match(stored.rows[0]!.password_hash, /^\$argon2id\$/);
+});
+
+test("invite link: single use; a second use (JSON or form) is refused and changes nothing", async (t) => {
+  const ctx = await noSmtp(t);
+  const owner = await ownerCookie(ctx);
+  const token = inviteToken(await invite(ctx, owner, "once@acme.test"));
+  assert.equal((await setFromInvite(ctx, token)).status, 200);
+  const again = await setFromInvite(ctx, token, "an attacker passphrase here", undefined, "198.51.100.31");
+  assert.equal(again.status, 410, again.text);
+  assert.equal(again.body.error, "invite_invalid");
+  assert.equal(again.cookies.agent_relay_session, undefined);
+  const form = await call(ctx.origin, "/login/password/invite", { form: { invite: token, password: "an attacker passphrase here", next: "/" } });
+  assert.equal(form.status, 410);
+  assert.match(form.text, /expired, was canceled or was already used/);
+  assert.equal((await login(ctx, "once@acme.test", CHOSEN)).status, 200, "the first password stands");
+  assert.equal((await login(ctx, "once@acme.test", "an attacker passphrase here", "198.51.100.32")).status, 401);
+  // And /login no longer offers to set one.
+  assert.ok(!(await call(ctx.origin, `/login?invite=${encodeURIComponent(token)}`)).text.includes("/login/password/invite"));
+});
+
+test("invite link: concurrent uses race; exactly one sets the password", async (t) => {
+  const ctx = await noSmtp(t);
+  const owner = await ownerCookie(ctx);
+  const token = inviteToken(await invite(ctx, owner, "race@acme.test"));
+  const results = await Promise.all([
+    setFromInvite(ctx, token, "first racing passphrase", undefined, "198.51.100.33"),
+    setFromInvite(ctx, token, "second racing passphrase", undefined, "198.51.100.34"),
+  ]);
+  assert.deepEqual(results.map((res) => res.status).sort(), [200, 410], results.map((res) => res.text).join(" | "));
+  const credentials = await ctx.database.query("SELECT 1 FROM password_credentials c JOIN users u ON u.id = c.user_id WHERE u.email = 'race@acme.test'");
+  assert.equal(credentials.rows.length, 1);
+});
+
+test("invite link: honours the invite's expiry and cancellation", async (t) => {
+  const ctx = await noSmtp(t);
+  const owner = await ownerCookie(ctx);
+  const expiring = inviteToken(await invite(ctx, owner, "late@acme.test"));
+  // The identity store reads the wall clock: move the expiry instead.
+  await ctx.database.query("UPDATE organization_invitations SET expires_at = $2 WHERE email = $1", ["late@acme.test", new Date(Date.now() - 1_000)]);
+  const expired = await setFromInvite(ctx, expiring);
+  assert.equal(expired.status, 410, expired.text);
+  assert.equal(expired.body.error, "invite_invalid");
+  assert.match((await call(ctx.origin, `/login?invite=${encodeURIComponent(expiring)}`)).text, /This invite has expired/);
+
+  const canceled = await invite(ctx, owner, "canceled@acme.test");
+  const revoke = await call(ctx.origin, `/cloud/api/v1/organizations/${await organizationId(ctx)}/invitations/${canceled.body.invitation.id}`, { method: "DELETE", cookie: owner });
+  assert.equal(revoke.status, 200, revoke.text);
+  assert.equal((await setFromInvite(ctx, inviteToken(canceled))).status, 410);
+
+  // A replaced link (Copy link rotates it) stops working too.
+  const rotated = await invite(ctx, owner, "rotated@acme.test");
+  const fresh = await call(ctx.origin, `/cloud/api/v1/organizations/${await organizationId(ctx)}/invitations/${rotated.body.invitation.id}/link`, { cookie: owner, json: {} });
+  assert.equal(fresh.status, 200, fresh.text);
+  assert.equal((await setFromInvite(ctx, inviteToken(rotated))).status, 410);
+  assert.equal((await setFromInvite(ctx, inviteToken(fresh), CHOSEN, undefined, "198.51.100.35")).status, 200);
+
+  // A made-up token.
+  assert.equal((await setFromInvite(ctx, `sh_inv_${"x".repeat(43)}`)).status, 410);
+});
+
+test("invite link: bound to the invited address; a different email is refused and the invite stays usable", async (t) => {
+  const ctx = await noSmtp(t);
+  const owner = await ownerCookie(ctx);
+  const token = inviteToken(await invite(ctx, owner, "bound@acme.test"));
+  const wrong = await setFromInvite(ctx, token, CHOSEN, "someone-else@acme.test");
+  assert.equal(wrong.status, 403, wrong.text);
+  assert.equal(wrong.body.error, "invite_email_mismatch");
+  assert.equal((await ctx.database.query("SELECT 1 FROM users WHERE email = 'someone-else@acme.test'")).rows.length, 0, "no account for the other address");
+  // The same address, differently cased, is the invited one.
+  const right = await setFromInvite(ctx, token, CHOSEN, "Bound@ACME.test");
+  assert.equal(right.status, 200, right.text);
+  assert.equal(right.body.email, "bound@acme.test");
+});
+
+test("invite link: an address that already has a password signs in instead", async (t) => {
+  const ctx = await noSmtp(t);
+  const owner = await ownerCookie(ctx);
+  await join(ctx, owner, "back@acme.test");
+  // Removed from the organization, then invited again: the account keeps its password.
+  await ctx.database.query("DELETE FROM organization_memberships WHERE user_id = $1", [await userId(ctx, "back@acme.test")]);
+  const token = inviteToken(await invite(ctx, owner, "back@acme.test"));
+  const page = await call(ctx.origin, `/login?invite=${encodeURIComponent(token)}`);
+  assert.ok(!page.text.includes("/login/password/invite"), "no set-password form");
+  assert.match(page.text, /action="\/login\/password"/, "the sign-in form instead");
+  const refused = await setFromInvite(ctx, token, "a takeover passphrase");
+  assert.equal(refused.status, 409, refused.text);
+  assert.equal(refused.body.error, "password_already_set");
+  assert.equal((await login(ctx, "back@acme.test", "a takeover passphrase")).status, 401, "the password is untouched");
+  // Signing in with the existing password through the invite form accepts it.
+  const signIn = await call(ctx.origin, "/login/password", { form: { email: "back@acme.test", password: CHOSEN, invite: token, next: "/" } });
+  assert.equal(signIn.status, 303, signIn.text);
+  assert.equal((await session(ctx, sessionCookie(signIn))).status, 200);
+});
+
+test("invite link: refused for an account that belongs to another organization", async (t) => {
+  const ctx = await noSmtp(t);
+  const owner = await ownerCookie(ctx);
+  // Someone with no password (single sign-on, say) who belongs elsewhere.
+  const other = "00000000-0000-4000-8000-000000000077";
+  const person = "00000000-0000-4000-8000-000000000078";
+  await ctx.database.query("INSERT INTO organizations (id, name) VALUES ($1, 'Other')", [other]);
+  await ctx.database.query("INSERT INTO users (id, email, name) VALUES ($1, 'elsewhere@acme.test', 'Elsewhere')", [person]);
+  await ctx.database.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'owner')", [other, person]);
+  const token = inviteToken(await invite(ctx, owner, "elsewhere@acme.test"));
+  const refused = await setFromInvite(ctx, token);
+  assert.equal(refused.status, 409, refused.text);
+  assert.equal(refused.body.error, "member_of_other_organizations");
+  assert.equal((await ctx.database.query("SELECT 1 FROM password_credentials WHERE user_id = $1", [person])).rows.length, 0);
+  const open = await ctx.database.query<{ accepted_at: Date | null }>("SELECT accepted_at FROM organization_invitations WHERE email = 'elsewhere@acme.test'");
+  assert.equal(open.rows[0]!.accepted_at, null, "the invite stays open for a normal sign-in");
+});
+
+test("invite link: a rejected password keeps the invite usable; the /login form signs in and lands on next", async (t) => {
+  const ctx = await noSmtp(t);
+  const owner = await ownerCookie(ctx);
+  const token = inviteToken(await invite(ctx, owner, "form@acme.test"));
+  const weak = await call(ctx.origin, "/login/password/invite", { form: { invite: token, email: "form@acme.test", password: "short", next: "/settings" } });
+  assert.equal(weak.status, 400);
+  assert.match(weak.text, /at least 12 characters/);
+  assert.match(weak.text, /action="\/login\/password\/invite"/, "the form again, with the invite");
+  assert.equal(weak.cookies.agent_relay_session, undefined);
+  const cross = await call(ctx.origin, "/login/password/invite", { form: { invite: token, password: CHOSEN, next: "/" }, originHeader: "https://evil.test" });
+  assert.equal(cross.status, 403);
+  const done = await call(ctx.origin, "/login/password/invite", { form: { invite: token, email: "form@acme.test", password: CHOSEN, next: "/settings" } });
+  assert.equal(done.status, 303, done.text);
+  assert.equal(done.location, "/settings");
+  assert.equal((await session(ctx, sessionCookie(done))).status, 200);
+});
+
+test("invite link: an outstanding temporary password for the invite stops working once the person chooses their own", async (t) => {
+  const ctx = await noSmtp(t);
+  const owner = await ownerCookie(ctx);
+  const invited = await call(ctx.origin, `/cloud/api/v1/organizations/${await organizationId(ctx)}/invitations`, { cookie: owner, json: { email: "both@acme.test", temporaryPassword: true } });
+  assert.equal(invited.status, 201, invited.text);
+  assert.equal((await setFromInvite(ctx, inviteToken(invited))).status, 200);
+  assert.equal((await login(ctx, "both@acme.test", invited.body.temporaryPassword)).status, 401);
+});
+
+test("invite link with SMTP failing: the invite reports failed, the link still sets a password, the failed notice does not break sign-in", async (t) => {
+  const ctx = await failingSmtp(t);
+  const owner = await ownerCookie(ctx);
+  const invited = await invite(ctx, owner, "nomail@acme.test");
+  assert.equal(invited.body.emailDelivery, "failed");
+  const set = await setFromInvite(ctx, inviteToken(invited));
+  assert.equal(set.status, 200, set.text);
+  await ctx.identity.idle();
+  assert.equal((await session(ctx, sessionCookie(set))).status, 200);
+});
+
+test("invite link with SMTP working: invites and registration are still emailed; the link also lets the person choose a password", async (t) => {
+  const ctx = await setup(t);
+  const owner = sessionCookie(await registerVerified(ctx, ADMIN));
+  const before = ctx.mailer.sent.length;
+  const invited = await invite(ctx, owner, "mailed@acme.test");
+  assert.equal(invited.body.emailDelivery, "sent");
+  assert.equal(ctx.mailer.sent.length, before + 1);
+  assert.match(ctx.mailer.sent.at(-1)!.text, /\/login\?invite=sh_inv_/);
+  const page = await call(ctx.origin, `/login?invite=${encodeURIComponent(inviteToken(invited))}`);
+  assert.match(page.text, /\/login\/password\/invite/);
+  assert.ok((await call(ctx.origin, "/login")).text.includes("Forgot password?"), "the emailed links stay on offer");
+  const register = await call(ctx.origin, `${API}/register`, { json: { email: "self@acme.test" } });
+  assert.equal(register.status, 202);
+  await ctx.identity.idle();
+  assert.match(ctx.mailer.sent.at(-1)!.text, /\/login\/password\/verify#token=/);
+  const set = await setFromInvite(ctx, inviteToken(invited));
+  assert.equal(set.status, 200, set.text);
+  await ctx.identity.idle();
+  assert.match(ctx.mailer.sent.at(-1)!.subject, /password/i, "the usual password-added notice");
+});
+
+// ---- owner-generated reset links ------------------------------------------------------------
+
+test("reset link without SMTP: an owner creates one; the member sets a new password; every session is revoked; single use", async (t) => {
+  const ctx = await noSmtp(t);
+  const owner = await ownerCookie(ctx);
+  const org = await organizationId(ctx);
+  const memberSession = await join(ctx, owner, "member@acme.test");
+  const memberId = await userId(ctx, "member@acme.test");
+
+  const created = await call(ctx.origin, resetLinkPath(org, memberId), { cookie: owner, json: {} });
+  assert.equal(created.status, 201, created.text);
+  assert.equal(created.body.email, "member@acme.test");
+  assert.equal(Date.parse(created.body.expiresAt) - ctx.clock.now, RESET_TTL_MS, "30 minutes, like an emailed reset");
+  const token = resetToken(created.body.resetUrl);
+  const stored = await ctx.database.query<{ token_hash: string }>("SELECT token_hash FROM password_reset_tokens WHERE user_id = $1", [memberId]);
+  assert.equal(stored.rows.length, 1);
+  assert.notEqual(stored.rows[0]!.token_hash, token, "only a hash is stored");
+  // Until it is used, the member's password and session still work.
+  assert.equal((await session(ctx, memberSession)).status, 200);
+
+  // The reset page serves the form; the member chooses their own password.
+  assert.equal((await call(ctx.origin, "/login/password/reset")).status, 200);
+  const done = await call(ctx.origin, "/login/password/reset", { form: { token, password: "quiet orchard copper forty" } });
+  assert.equal(done.status, 200, done.text);
+  assert.match(done.text, /every session was signed out/);
+  assert.equal((await session(ctx, memberSession)).status, 401, "sessions revoked");
+  assert.equal((await login(ctx, "member@acme.test", CHOSEN)).status, 401, "the old password is gone");
+  assert.equal((await login(ctx, "member@acme.test", "quiet orchard copper forty", "198.51.100.50")).status, 200);
+  const again = await call(ctx.origin, `${API}/reset/complete`, { json: { token, password: "a second reset passphrase" } });
+  assert.equal(again.status, 410, "single use");
+
+  const audit = await auditActions(ctx);
+  assert.ok(audit.some((row) => row.action === "password.reset_link.create" && row.target?.includes(`user=${memberId}`)));
+  assert.ok(audit.some((row) => row.action === "password.reset.completed" && /sessions_revoked=[1-9]/.test(row.target ?? "")));
+  assert.ok(audit.every((row) => !row.target?.includes(token)), "never the token");
+});
+
+test("reset link: expires after 30 minutes", async (t) => {
+  const ctx = await noSmtp(t);
+  const owner = await ownerCookie(ctx);
+  await join(ctx, owner, "slow@acme.test");
+  const created = await call(ctx.origin, resetLinkPath(await organizationId(ctx), await userId(ctx, "slow@acme.test")), { cookie: owner, json: {} });
+  assert.equal(created.status, 201, created.text);
+  ctx.clock.now += RESET_TTL_MS + 1_000;
+  const late = await call(ctx.origin, `${API}/reset/complete`, { json: { token: resetToken(created.body.resetUrl), password: "too late passphrase" } });
+  assert.equal(late.status, 410);
+  assert.equal(late.body.error, "token_invalid");
+  assert.equal((await login(ctx, "slow@acme.test", CHOSEN)).status, 200);
+});
+
+test("reset link: owners and admins only; admins only for members; account session; not across organizations; rate-limited", async (t) => {
+  const ctx = await noSmtp(t);
+  const owner = await ownerCookie(ctx);
+  const org = await organizationId(ctx);
+  const member = await join(ctx, owner, "m@acme.test");
+  const admin = await join(ctx, owner, "a@acme.test", "admin");
+  const ownerId = await userId(ctx, ADMIN);
+  const memberId = await userId(ctx, "m@acme.test");
+  const adminId = await userId(ctx, "a@acme.test");
+
+  assert.equal((await call(ctx.origin, resetLinkPath(org, ownerId), { cookie: member, json: {} })).status, 403, "a member cannot");
+  assert.equal((await call(ctx.origin, resetLinkPath(org, adminId), { cookie: member, json: {} })).status, 403);
+  const adminOnOwner = await call(ctx.origin, resetLinkPath(org, ownerId), { cookie: admin, json: {} });
+  assert.equal(adminOnOwner.status, 403, "an admin cannot reset an owner");
+  assert.equal(adminOnOwner.body.error, "forbidden");
+  assert.equal((await call(ctx.origin, resetLinkPath(org, memberId), { cookie: admin, json: {} })).status, 201, "an admin may reset a member");
+  assert.equal((await call(ctx.origin, resetLinkPath(org, adminId), { cookie: owner, json: {} })).status, 201, "an owner may reset an admin");
+  assert.equal((await call(ctx.origin, resetLinkPath(org, memberId), { json: {}, originHeader: null })).status, 401, "anonymous");
+  assert.equal((await call(ctx.origin, resetLinkPath(org, memberId), { cookie: owner, json: {}, originHeader: "https://evil.test" })).status, 403, "CSRF");
+  assert.equal((await call(ctx.origin, resetLinkPath(org, "00000000-0000-4000-8000-000000000042"), { cookie: owner, json: {} })).status, 404);
+  assert.equal((await call(ctx.origin, resetLinkPath(org, memberId), { method: "GET", cookie: owner })).status, 405);
+
+  // The operator's bootstrap bearer may create one too.
+  assert.equal((await call(ctx.origin, `/api/v1/organizations/${org}/memberships/${adminId}/password-reset-link`, { bearer: BOOTSTRAP, json: {} })).status, 201);
+
+  // Per address: the emailed reset's bucket size (3 per 10 minutes).
+  const limited = await call(ctx.origin, resetLinkPath(org, memberId), { cookie: owner, json: {} });
+  assert.equal(limited.status, 201, "the second link for this member");
+  assert.equal((await call(ctx.origin, resetLinkPath(org, memberId), { cookie: owner, json: {} })).status, 201, "the third");
+  const fourth = await call(ctx.origin, resetLinkPath(org, memberId), { cookie: owner, json: {} });
+  assert.equal(fourth.status, 429);
+  assert.equal(fourth.body.error, "rate_limited");
+
+  // Someone who also belongs to another organization resets their own password.
+  const otherOrg = "00000000-0000-4000-8000-000000000099";
+  await ctx.database.query("INSERT INTO organizations (id, name) VALUES ($1, 'Other')", [otherOrg]);
+  await ctx.database.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'owner')", [otherOrg, adminId]);
+  const cross = await call(ctx.origin, resetLinkPath(org, adminId), { cookie: owner, json: {} });
+  assert.equal(cross.status, 409);
+  assert.equal(cross.body.error, "member_of_other_organizations");
+});
+
+test("reset link with SMTP failing: works the same; with SMTP working the emailed reset is unchanged", async (t) => {
+  const failing = await failingSmtp(t);
+  const owner = await ownerCookie(failing);
+  const member = await join(failing, owner, "fails@acme.test");
+  const created = await call(failing.origin, resetLinkPath(await organizationId(failing), await userId(failing, "fails@acme.test")), { cookie: owner, json: {} });
+  assert.equal(created.status, 201, created.text);
+  const done = await call(failing.origin, `${API}/reset/complete`, { json: { token: resetToken(created.body.resetUrl), password: "a passphrase without mail" } });
+  assert.equal(done.status, 200, done.text);
+  await failing.identity.idle();
+  assert.equal((await session(failing, member)).status, 401);
+  assert.equal((await login(failing, "fails@acme.test", "a passphrase without mail")).status, 200);
+
+  const mailed = await setup(t);
+  await registerVerified(mailed, "self@acme.test");
+  await mailed.identity.idle();
+  const before = mailed.mailer.sent.length;
+  assert.equal((await call(mailed.origin, `${API}/reset`, { json: { email: "self@acme.test" } })).status, 202);
+  await mailed.identity.idle();
+  assert.equal(mailed.mailer.sent.length, before + 1);
+  assert.match(mailed.mailer.sent.at(-1)!.text, /\/login\/password\/reset#token=sh_pr_/);
+});
+
+test("without SMTP: /login and the reset page point people to an owner or admin; /auth/methods advertises both features", async (t) => {
+  const ctx = await noSmtp(t);
+  const page = await call(ctx.origin, "/login");
+  assert.match(page.text, /Ask an owner or admin of your organization for a password reset link/);
+  const reset = await call(ctx.origin, "/login/password/reset", { form: { email: "x@acme.test" } });
+  assert.equal(reset.status, 404);
+  assert.match(reset.text, /password reset link/);
+  const api = await call(ctx.origin, `${API}/reset`, { json: { email: "x@acme.test" } });
+  assert.equal(api.body.error, "email_not_configured");
+  const owner = await ownerCookie(ctx);
+  const methods = await call(ctx.origin, "/cloud/api/v1/auth/methods", { cookie: owner });
+  assert.equal(methods.status, 200, methods.text);
+  assert.equal(methods.body.invitePasswordSetup, true);
+  assert.equal(methods.body.passwordResetLinks, true);
+  assert.equal(methods.body.passwordSelfService, false);
+});
+
+test("openapi.yaml documents the invite set-password and reset-link routes", async () => {
+  const { readFile } = await import("node:fs/promises");
+  const { parse } = await import("yaml");
+  const spec = parse(await readFile(new URL("../openapi.yaml", import.meta.url), "utf8"));
+  for (const path of [
+    "/api/v1/auth/password/invite",
+    "/api/v1/organizations/{organizationId}/memberships/{userId}/password-reset-link",
+  ]) {
+    assert.ok(spec.paths[path]?.post, path);
+  }
+});

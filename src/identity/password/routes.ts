@@ -22,6 +22,7 @@ import {
   accountKeySubject,
   accountSubject,
   CredentialChanged,
+  InvitePasswordRefused,
   ipSubject,
   LOCKOUT,
   OneTimeRefused,
@@ -48,9 +49,12 @@ import {
  *                                              password_change_required for one)
  *   POST /api/v1/auth/password/setup-key       {setupKey, password} -> 200 + session cookie
  *                                              (first-time setup of the bootstrap admin)
+ *   POST /api/v1/auth/password/invite          {invite, email?, password} -> 200 + session cookie
+ *                                              (first password from an invite link, no email)
  *
  * Without SMTP, register and reset answer 404 email_not_configured; sign-in,
- * the setup key and temporary passwords send no email and keep working.
+ * the setup key, temporary passwords, invite links and owner-made reset links
+ * (issueResetLink) send no email and keep working.
  *
  * The emailed links open server pages instead (/login/password/verify and
  * /login/password/reset, token in the URL fragment); identity/routes.ts
@@ -100,6 +104,7 @@ const ResetRequest = z.object({ email: z.string().max(320) }).strict();
 const ResetComplete = z.object({ token: Token, password: Secret }).strict();
 const ChangePassword = z.object({ email: z.string().max(320), currentPassword: Secret, newPassword: Secret }).strict();
 const SetupKey = z.object({ setupKey: Token, password: Secret }).strict();
+const InvitePassword = z.object({ invite: Token, email: z.string().max(320).optional(), password: Secret }).strict();
 const INVITE_TOKEN = /^sh_inv_[A-Za-z0-9_-]{20,200}$/;
 const TOKEN_GONE = "This link has expired or was already used. Register again.";
 const ALREADY_SET = "This address already has a password. Sign in, or reset the password instead.";
@@ -107,7 +112,11 @@ const RESET_GONE = "This reset link has expired or was already used. Request a n
 const BUSY = "The server is busy. Try again in a moment.";
 const SETUP_KEY_INVALID = "That setup key is not valid. It works once, for 24 hours, and only before the administrator first signs in.";
 const CHANGE_REQUIRED = "This is a temporary password. Choose a new password to finish signing in.";
-const NO_EMAIL = "Email is not configured on this installation. Ask an administrator for a temporary password.";
+const NO_EMAIL = "Email is not configured on this installation. Ask an owner or admin for a password reset link.";
+const INVITE_GONE = "This invite link has expired, was canceled or was already used. Ask for a new invite.";
+const INVITE_HAS_PASSWORD = "This address already has a password. Sign in with it to accept the invite.";
+const INVITE_OTHER_ORGANIZATION = "This address already has an account here. Sign in with it to accept the invite.";
+const INVITE_WRONG_ADDRESS = "This invite was sent to a different email address.";
 
 /** Every argon2id slot is busy: answer at once, without hashing. */
 function busy(): IdentityError {
@@ -211,6 +220,21 @@ export type PasswordRoutes = {
   formResetRequest(request: IncomingMessage, email: string, site: string): void;
   /** The /login/password/reset page with a token. Throws PasswordHttpError or IdentityError. */
   formCompleteReset(request: IncomingMessage, input: { token: string; password: string }, site: string): Promise<Revoked>;
+  /**
+   * The first password from an invite link (POST /login/password/invite):
+   * spends the invite, writes the password and signs in, in one transaction.
+   * `email`, when given, must be the invited address. Throws
+   * PasswordHttpError or IdentityError.
+   */
+  formCompleteInvite(request: IncomingMessage, input: { invite: string; email: string | null; password: string }, site: string): Promise<SignInResult>;
+  /** Whether the address already has a password (an invite then offers sign-in, not set-up). */
+  hasPassword(email: string): Promise<boolean>;
+  /**
+   * A single-use reset link for a person, for an owner or admin to copy (no
+   * email): the emailed reset's token, lifetime and completion. The caller
+   * checks who may create it and audits it. Throws PasswordHttpError (429).
+   */
+  issueResetLink(input: { userId: string; email: string; site: string }): Promise<{ url: string; expiresAt: Date }>;
   /** Retention sweep (see PasswordStore.sweep). */
   sweep(): Promise<void>;
   /** Resolves when background mail work (register, reset) has finished. */
@@ -282,11 +306,13 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
     email: string,
     inviteTokenHash: string | null,
     onSignedIn?: (tx: Parameters<PasswordStore["redeemSetup"]>[0], userId: string) => Promise<void>,
+    inviteMustBePending = false,
   ): Promise<SignInResult> {
     return identityStore.signIn({
       email,
       name: null,
       inviteTokenHash,
+      ...(inviteMustBePending ? { inviteMustBePending: true } : {}),
       ...(onSignedIn ? { onSignedIn } : {}),
       method: "password",
       emailVerified: true,
@@ -725,6 +751,67 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
     return finishRegistration(request, verified.setupToken, setup, stored, site);
   }
 
+  /**
+   * The first password from an invite link. The invite token is the proof:
+   * it must be open (not accepted, canceled or expired), the password goes to
+   * the invited address only, and only while that address has no password
+   * and belongs to no other organization. The checks run first so a
+   * rejected password keeps the link usable; then spending the invite,
+   * writing the credential and issuing the session commit together, and the
+   * invite row lock (inviteMustBePending) makes a second use fail.
+   */
+  async function completeInvite(
+    request: IncomingMessage,
+    form: { invite: string; email: string | null; password: string },
+    site: string,
+  ): Promise<SignInResult> {
+    tokenLimit(request);
+    const found = INVITE_TOKEN.test(form.invite) ? await identityStore.describeInvitation(form.invite) : null;
+    if (!found || found.status !== "pending") throw new PasswordHttpError(410, "invite_invalid", INVITE_GONE);
+    const email = found.email;
+    if (form.email !== null && normalizeEmailAddress(form.email) !== email) {
+      throw new PasswordHttpError(403, "invite_email_mismatch", INVITE_WRONG_ADDRESS);
+    }
+    if (await passwords.credentialByEmail(email)) throw new PasswordHttpError(409, "password_already_set", INVITE_HAS_PASSWORD);
+    if (await identityStore.otherOrganizationCount(found.organizationId, email) > 0) {
+      throw new PasswordHttpError(409, "member_of_other_organizations", INVITE_OTHER_ORGANIZATION);
+    }
+    await policyOrThrow(form.password, email);
+    const stored = await hashOrBusy(form.password);
+    const inviteTokenHash = hashSecret(form.invite);
+    const ip = clientIp(request).slice(0, 64);
+    let invitationId = "";
+    let result: SignInResult;
+    try {
+      result = await signInFor(request, email, inviteTokenHash, async (tx, userId) => {
+        invitationId = (await passwords.redeemInvitePassword(tx, { userId, inviteTokenHash, stored })).invitationId;
+      }, true);
+    } catch (error) {
+      if (error instanceof InvitePasswordRefused) {
+        await audit(null, "password.invite.refused", `email=${email} ip=${ip} reason=${error.reason}`);
+        if (error.reason === "password_already_set") throw new PasswordHttpError(409, "password_already_set", INVITE_HAS_PASSWORD);
+        if (error.reason === "other_organization") throw new PasswordHttpError(409, "member_of_other_organizations", INVITE_OTHER_ORGANIZATION);
+        throw new PasswordHttpError(410, "invite_invalid", INVITE_GONE);
+      }
+      // Accepted, canceled or expired since the check above (a second use).
+      if (error instanceof IdentityError && error.code.startsWith("invite_")) {
+        if (error.code === "invite_email_mismatch") throw new PasswordHttpError(403, "invite_email_mismatch", INVITE_WRONG_ADDRESS);
+        throw new PasswordHttpError(410, "invite_invalid", INVITE_GONE);
+      }
+      throw error;
+    }
+    await audit(result.userId, "password.invite.completed", `email=${email} invitation=${invitationId} ip=${ip}`);
+    const to = email;
+    later("password added notice", async () => {
+      await send(passwordAddedEmail({ to, url: resetPage(site), siteName: hostOf(site) }));
+    });
+    return result;
+  }
+
+  async function inviteSet(request: IncomingMessage, response: ServerResponse, body: z.infer<typeof InvitePassword>, site: string): Promise<void> {
+    signedIn(response, await completeInvite(request, { invite: body.invite, email: body.email ?? null, password: body.password }, site));
+  }
+
   function requestReset(request: IncomingMessage, rawEmail: string, site: string): void {
     if (!mailer) return;
     const email = normalizeEmailAddress(rawEmail);
@@ -787,7 +874,7 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
     async handle(request, response, path, helpers) {
       if (!path.startsWith(PASSWORD_PATH_PREFIX)) return false;
       const route = path.slice(PASSWORD_PATH_PREFIX.length);
-      if (!["login", "register", "verify", "set", "reset", "reset/complete", "change", "setup-key"].includes(route)) return false;
+      if (!["login", "register", "verify", "set", "reset", "reset/complete", "change", "setup-key", "invite"].includes(route)) return false;
       if (request.method !== "POST") throw new PasswordHttpError(405, "method_not_allowed", "Use POST");
       // Browser-only JSON: an allowed Origin (or same-origin fetch) and a JSON body.
       if (!cookieRequestAllowed(request, helpers.browserOrigins)) {
@@ -803,6 +890,7 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
         const body = parse(SetupKey, raw);
         setupKeyResponse(response, await completeSetupKey(request, { key: body.setupKey, password: body.password }));
       } else if (route === "login") await login(request, response, parse(Login, raw), site);
+      else if (route === "invite") await inviteSet(request, response, parse(InvitePassword, raw), site);
       else if (route === "register") await register(request, response, parse(Register, raw), site);
       else if (route === "verify") await verify(request, response, parse(TokenOnly, raw));
       else if (route === "set") await setPassword(request, response, parse(SetPassword, raw), site);
@@ -870,6 +958,28 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
     },
     async formCompleteReset(request, form, site) {
       return finishReset(request, { token: form.token.slice(0, 256), password: form.password.slice(0, 1_024) }, site);
+    },
+    async formCompleteInvite(request, form, site) {
+      return completeInvite(request, {
+        invite: form.invite.slice(0, 256),
+        email: form.email === null ? null : form.email.slice(0, 320),
+        password: form.password.slice(0, 1_024),
+      }, site);
+    },
+    async hasPassword(email) {
+      const normalized = normalizeEmailAddress(email);
+      return normalized ? (await passwords.credentialByEmail(normalized)) !== null : false;
+    },
+    async issueResetLink(request) {
+      // The emailed reset's per-address bucket size, in a bucket of its own,
+      // so an owner's links never use up the person's own reset mail.
+      if (limited(`pw-link-reset-addr:${request.email}`, RATE.mailResetPerAddress)) {
+        throw new PasswordHttpError(429, "rate_limited", "Too many reset links for this person. Try again in a few minutes.");
+      }
+      const created = await passwords.createResetForUser(request.userId);
+      if (!created) throw new PasswordHttpError(404, "membership_not_found", "That person is not a member of this organization.");
+      // In the fragment, as emailed: never sent to a server, so never in an access log.
+      return { url: `${resetPage(request.site)}#token=${encodeURIComponent(created.token)}`, expiresAt: created.expiresAt };
     },
     async sweep() {
       const swept = await passwords.sweep();
