@@ -521,3 +521,34 @@ test("openapi.yaml documents the invite set-password and reset-link routes", asy
     assert.ok(spec.paths[path]?.post, path);
   }
 });
+
+test("an invite-chosen password stays scoped: a later invite from another organization is not accepted by password sign-in", async (t) => {
+  const ctx = await noSmtp(t, { SELFHOST_TENANCY: "multi", SELFHOST_AUTO_JOIN_DOMAINS: "" });
+  const owner = await ownerCookie(ctx);
+  await join(ctx, owner, "scoped@acme.test");
+  const id = await userId(ctx, "scoped@acme.test");
+  const proven = async () => (await ctx.database.query<{ address_proven: boolean }>("SELECT address_proven FROM password_credentials WHERE user_id = $1", [id])).rows[0]!.address_proven;
+  assert.equal(await proven(), false, "an invite link does not prove the mailbox");
+
+  // Another organization invites the address afterwards.
+  const other = "00000000-0000-4000-8000-0000000000a1";
+  await ctx.database.query("INSERT INTO organizations (id, name) VALUES ($1, 'Other')", [other]);
+  await ctx.database.query(
+    `INSERT INTO organization_invitations (id, organization_id, email, role, token_hash, expires_at)
+     VALUES ('00000000-0000-4000-8000-0000000000a2', $1, 'scoped@acme.test', 'owner', 'hash-of-a-later-invite', now() + interval '1 day')`,
+    [other],
+  );
+  const signedIn = await login(ctx, "scoped@acme.test", CHOSEN, "198.51.100.80");
+  assert.equal(signedIn.status, 200, signedIn.text);
+  const memberships = await ctx.database.query<{ organization_id: string }>("SELECT organization_id FROM organization_memberships WHERE user_id = $1", [id]);
+  assert.deepEqual(memberships.rows.map((row) => row.organization_id), [await organizationId(ctx)], "only the inviting organization");
+  const later = await ctx.database.query<{ accepted_at: Date | null }>("SELECT accepted_at FROM organization_invitations WHERE id = '00000000-0000-4000-8000-0000000000a2'");
+  assert.equal(later.rows[0]!.accepted_at, null, "the other organization's invite still needs its own link");
+
+  // An owner's reset link keeps it unproven too.
+  await ctx.database.query("UPDATE organization_invitations SET revoked_at = now() WHERE id = '00000000-0000-4000-8000-0000000000a2'");
+  const link = await call(ctx.origin, resetLinkPath(await organizationId(ctx), id), { cookie: owner, json: {} });
+  assert.equal(link.status, 201, link.text);
+  assert.equal((await call(ctx.origin, `${API}/reset/complete`, { json: { token: resetToken(link.body.resetUrl), password: "quiet orchard copper forty" } })).status, 200);
+  assert.equal(await proven(), false);
+});

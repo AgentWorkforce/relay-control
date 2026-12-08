@@ -6,3 +6,13 @@
 -- its outstanding links.
 ALTER TABLE password_reset_tokens
   ADD COLUMN IF NOT EXISTS organization_id uuid REFERENCES organizations(id) ON DELETE CASCADE;
+
+-- Whether the address of a password was proven by its mailbox. A password
+-- chosen from an invite link or an owner's reset link proves only what that
+-- organization asserted: signing in with it is not treated as a verified
+-- address, so it accepts no other organization's open invite without that
+-- invite's own link, and earns no admin-email grant or domain auto-join.
+-- An emailed registration or reset proves it again. Existing credentials
+-- keep today's behaviour (true).
+ALTER TABLE password_credentials
+  ADD COLUMN IF NOT EXISTS address_proven boolean NOT NULL DEFAULT true;

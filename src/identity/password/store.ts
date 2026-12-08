@@ -158,15 +158,15 @@ export class PasswordStore {
 
   // ---- credentials -------------------------------------------------------------
 
-  async credentialByEmail(email: string): Promise<{ userId: string; hash: string; pepperVersion: number | null } | null> {
-    const result = await this.database.query<{ user_id: string; password_hash: string; pepper_version: number | null }>(
-      `SELECT c.user_id, c.password_hash, c.pepper_version
+  async credentialByEmail(email: string): Promise<{ userId: string; hash: string; pepperVersion: number | null; addressProven: boolean } | null> {
+    const result = await this.database.query<{ user_id: string; password_hash: string; pepper_version: number | null; address_proven: boolean }>(
+      `SELECT c.user_id, c.password_hash, c.pepper_version, c.address_proven
          FROM password_credentials c JOIN users u ON u.id = c.user_id
         WHERE u.email = $1`,
       [email],
     );
     const row = result.rows[0];
-    return row ? { userId: row.user_id, hash: row.password_hash, pepperVersion: row.pepper_version } : null;
+    return row ? { userId: row.user_id, hash: row.password_hash, pepperVersion: row.pepper_version, addressProven: row.address_proven } : null;
   }
 
   async upsertCredential(executor: SqlExecutor, userId: string, stored: StoredPassword): Promise<void> {
@@ -488,6 +488,8 @@ export class PasswordStore {
       throw new InvitePasswordRefused("other_organization");
     }
     if (!await this.insertFirstCredential(tx, input.userId, input.stored)) throw new InvitePasswordRefused("password_already_set");
+    // The invite link proves what the inviting organization asserted, not the mailbox.
+    await tx.query("UPDATE password_credentials SET address_proven = false WHERE user_id = $1", [input.userId]);
     // The password is set: no other outstanding way to choose a first one,
     // or a temporary password an owner set for the invite, still works.
     await tx.query("UPDATE password_registrations SET consumed_at = now() WHERE email = $1 AND consumed_at IS NULL", [invite.email]);
@@ -652,6 +654,8 @@ export class PasswordStore {
         if (await this.reachesOtherOrganization(tx, user.email, organizationId)) throw new ResetLinkRefused("other_organization");
       }
       await this.upsertCredential(tx, userId, stored);
+      // An emailed reset proves the mailbox; an owner's link does not.
+      await tx.query("UPDATE password_credentials SET address_proven = $2 WHERE user_id = $1", [userId, organizationId === null]);
       await revoke(tx, userId);
       // Every other outstanding link for the person stops working too.
       await tx.query("UPDATE password_reset_tokens SET used_at = now() WHERE user_id = $1 AND used_at IS NULL", [userId]);

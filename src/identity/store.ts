@@ -171,6 +171,13 @@ type SignInInput = {
    * means verified.
    */
   emailVerified?: boolean;
+  /**
+   * False: accept no open invite without its link (the invite token path
+   * still works). A password whose address no mailbox proved (an invite
+   * link or an owner's reset link chose it) must not pick up another
+   * organization's invite. Omitted means true.
+   */
+  openInvites?: boolean;
 };
 
 /** What one sign-in has learned and changed so far (single transaction). */
@@ -1006,7 +1013,7 @@ export class IdentityStore {
       await this.acceptInvites(tx, context, organizationId);
       return { kind: "organization", organizationId, context };
     }
-    const open = await tx.query<{ organization_id: string }>(
+    const open = input.openInvites === false ? { rows: [] as Array<{ organization_id: string }> } : await tx.query<{ organization_id: string }>(
       `SELECT DISTINCT organization_id FROM organization_invitations
         WHERE email = $1 AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > $2
         ORDER BY organization_id`,

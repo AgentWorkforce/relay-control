@@ -315,6 +315,12 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
     inviteTokenHash: string | null,
     onSignedIn?: (tx: Parameters<PasswordStore["redeemSetup"]>[0], userId: string) => Promise<void>,
     inviteMustBePending = false,
+    /**
+     * False for a password no mailbox proved (chosen from an invite link or
+     * an owner's reset link): not a verified address, and no open invite is
+     * accepted without its own link (migration 0112, address_proven).
+     */
+    addressProven = true,
   ): Promise<SignInResult> {
     return identityStore.signIn({
       email,
@@ -323,7 +329,8 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
       ...(inviteMustBePending ? { inviteMustBePending: true } : {}),
       ...(onSignedIn ? { onSignedIn } : {}),
       method: "password",
-      emailVerified: true,
+      emailVerified: addressProven,
+      ...(addressProven ? {} : { openInvites: false }),
       beforePersonalOrganization: () => {
         if (limited(`personal-org-addr:${email}`, RATE.personalOrgPerAddress) || limited(`personal-org-ip:${limiterKey(clientIp(request))}`, RATE.personalOrgPerIp)) {
           throw new IdentityError(429, "rate_limited", "Too many new organizations were created. Try again later.");
@@ -412,7 +419,7 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
       // Inside the sign-in transaction, which holds the identity lock a
       // reset also takes: the hash must still be the one just verified, or
       // the session rolls back (see PasswordStore.completeReset).
-      result = await signInFor(request, email!, inviteTokenHash, (tx, userId) => passwords.assertCredentialUnchanged(tx, userId, credential.hash));
+      result = await signInFor(request, email!, inviteTokenHash, (tx, userId) => passwords.assertCredentialUnchanged(tx, userId, credential.hash), false, credential.addressProven);
     } catch (error) {
       if (error instanceof CredentialChanged) return fail("credential_changed");
       throw error;
@@ -800,7 +807,7 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
     try {
       result = await signInFor(request, email, inviteTokenHash, async (tx, userId) => {
         invitationId = (await passwords.redeemInvitePassword(tx, { userId, inviteTokenHash, stored })).invitationId;
-      }, true);
+      }, true, false);
     } catch (error) {
       if (error instanceof InvitePasswordRefused) {
         await audit(null, "password.invite.refused", `email=${email} ip=${ip} reason=${error.reason}`);

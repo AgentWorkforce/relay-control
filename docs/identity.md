@@ -814,6 +814,14 @@ is not configured or configured but failing:
   a link either precedes a concurrent reset (which spends it) or follows it.
   60 per actor per hour and 3 per member every 10 minutes. Audited as
   `password.reset_link.create`; completion as `password.reset.completed`.
+- **Scoped to the organization that asserted the address.** A password
+  chosen from an invite link or an owner's reset link proves only what that
+  organization asserted, not the mailbox (`password_credentials.address_proven`,
+  migration 0112). Signing in with it is not treated as a verified address:
+  it accepts no other organization's open invite without that invite's own
+  link, and earns no `SELFHOST_ADMIN_EMAILS` grant or domain auto-join. An
+  emailed registration or reset proves the address again. Credentials that
+  existed before 0112, and temporary passwords, keep today's behaviour.
 - Without SMTP configured, `/login` and the reset page tell people to ask an
   owner or admin for a reset link. With SMTP configured, the reset page and its
   "check your email" answer add that hint in case no email arrives (a failing

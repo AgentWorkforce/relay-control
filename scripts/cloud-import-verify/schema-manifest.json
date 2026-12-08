@@ -113,7 +113,7 @@
     {"name":"0109_human_inbox_question_expiry.sql","sha256":"931a68b2eeca063a99dd833849b3d0f3ec983032cfe7e145aafa15c035697806"},
     {"name":"0110_skip_voice_calls.sql","sha256":"d2ba6c9d5eff6fee891994cb291d8fef33f592f58707b1e753604e364f8f40ef"},
     {"name":"0111_owner_input_pin_time.sql","sha256":"14472cfa8d391e6043695eb2bc3b57bc9b966dbd885dfb976263626b6c9019a0"},
-    {"name":"0112_password_reset_link_organization.sql","sha256":"dbd91cba9b8baa8897da0f89d656f362adce063ef59f94190f40bcbe485a3d9d"}
+    {"name":"0112_password_reset_link_organization.sql","sha256":"645f47c5283c3d49a2f5dccda5485798198a5199dd75c5f90dca8a0fae5eb038"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -1144,6 +1144,7 @@
     {"kind":"column","name":"public.organizations.name","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"text"}},
     {"kind":"column","name":"public.organizations.slug","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":6,"type":"text"}},
     {"kind":"column","name":"public.organizations.updated_at","definition":{"collation":null,"default":"now()","generated":"","identity":"","not_null":true,"position":4,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.password_credentials.address_proven","definition":{"collation":null,"default":"true","generated":"","identity":"","not_null":true,"position":8,"type":"boolean"}},
     {"kind":"column","name":"public.password_credentials.created_at","definition":{"collation":null,"default":"now()","generated":"","identity":"","not_null":true,"position":6,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.password_credentials.lockout_notice_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":5,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.password_credentials.params","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":4,"type":"text"}},
@@ -2960,5 +2961,5 @@
   "optional":{
 
   },
-  "sha256":"958644739e4828b043dce67f440dce01f6024f39e82b83141abe7773efbbe7c8"
+  "sha256":"fc193aa3a8cea0482f3b1d251b635dea718fa8fde2483ebdd81572771cd799a6"
 }
