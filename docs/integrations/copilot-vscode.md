@@ -102,9 +102,10 @@ tokens are refused.
 
 - `GET ?source_id=<uuid>` returns `{identities: [{agent_id, linked_mcp,
   linked_at}], capabilities: {native_session_identity: 1,
-  claude_session_attestation: 1, copilot_session_attestation: 1,
-  cursor_session_attestation: 1, antigravity_session_identity: 1, ...}}`.
-  The capability object also includes Codex sender and Claude handoff flags.
+  codex_active_sender: 1, claude_session_attestation: 1,
+  copilot_session_attestation: 1, cursor_session_attestation: 1,
+  antigravity_session_identity: 1, claude_attestation_handoff: 1,
+  claude_attestation_async_handoff: 1}}`.
   `linked_mcp` is `"agent-relay-sessions"`
   and `linked_at` the ISO time of the newest link when a hosted MCP session
   has linked that identity with `join_relay desktop_address`, else both are
@@ -113,9 +114,10 @@ tokens are refused.
 - `PUT` body (strict):
   `{source_id, identities: [{name, address, agent_id, token, web_session_id?,
   native_session?: {kind, id}}], attestation_key?: {kid, alg: "Ed25519",
-  public_key}}`. `native_session.kind` is one of codex, grok, pi, claude,
-  copilot (UUID id) or opencode (`ses_...`). `kid` must equal base64url of
-  the first 16 bytes of SHA-256 of the raw 32-byte public key.
+  public_key}}`. `native_session.kind` is one of codex, codex_sender, grok,
+  pi, claude, copilot, cursor, antigravity (UUID id) or opencode (`ses_...`).
+  `codex_sender` is sync-only; it cannot identify an MCP tool call. `kid` must
+  equal base64url of the first 16 bytes of SHA-256 of the raw 32-byte public key.
 - Each identity is kept only after Relaycast confirms the token authenticates
   exactly that agent, and the workspace-key lookup shows
   `metadata.source = "relay-desktop"` and `owner_hash = sha256(userId)` hex.
