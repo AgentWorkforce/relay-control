@@ -2300,6 +2300,8 @@ export class ControlPlaneStore {
     executor: SqlExecutor,
     userId: string,
     reason: string,
+    /** One sign-in (token family) to leave signed in: the one that changed the password. */
+    keepTokenFamilyId: string | null = null,
   ): Promise<{ sessions: number; mcpGrants: number; desktopRelayIdentities: number }> {
     // The user lock comes first, before any row is changed: it is the lock
     // order (identity, user, organizations in id order) every writer of
@@ -2310,8 +2312,9 @@ export class ControlPlaneStore {
       `UPDATE token_sessions
           SET revoked_at = now(), revoked_reason = $2, updated_at = now()
         WHERE user_id = $1 AND revoked_at IS NULL
+          AND ($3::uuid IS NULL OR token_family_id <> $3::uuid)
         RETURNING id`,
-      [userId, reason],
+      [userId, reason, keepTokenFamilyId],
     );
     await revokeSessionDeviceCredentials(executor, sessions.rows.map((row) => row.id));
     // The web device is shared by all of the person's browser sessions, so it

@@ -63,6 +63,8 @@ const RATE = {
   emailPerAddress: { limit: 3, windowMs: 10 * 60 * 1_000 },
   verify: { limit: 30, windowMs: 5 * 60 * 1_000 },
   invite: { limit: 60, windowMs: 60 * 60 * 1_000 },
+  /** Changing one's own password (each attempt also counts toward the login lockout). */
+  passwordChange: { limit: 10, windowMs: 60 * 60 * 1_000 },
   /** Multi mode: personal organizations created at sign-in. */
   personalOrgPerAddress: { limit: 3, windowMs: 60 * 60 * 1_000 },
   personalOrgPerIp: { limit: 10, windowMs: 60 * 60 * 1_000 },
@@ -77,6 +79,11 @@ const RATE = {
   organizationPerUser: { limit: 5, windowMs: 60 * 60 * 1_000 },
   organizationPerIp: { limit: 20, windowMs: 60 * 60 * 1_000 },
 };
+
+const OwnPasswordChange = z.object({
+  currentPassword: z.string().max(1_024),
+  newPassword: z.string().max(1_024),
+}).strict();
 
 const OrganizationCreate = z.object({
   name: z.string().trim().min(1).max(120),
@@ -1162,10 +1169,39 @@ export function createIdentityModule(input: {
         password: passwordRoutes !== null,
         passwordSelfService: passwordRoutes?.selfService ?? false,
         temporaryPasswords: passwordRoutes !== null,
+        // POST /api/v1/me/password: a signed-in person changes their own password.
+        passwordChange: passwordRoutes !== null,
         inviteEmail: mailer !== null,
         autoJoinDomains: config.autoJoinDomains,
         inviteTtlHours: Math.round(config.inviteTtlMs / 3_600_000),
       });
+      return true;
+    }
+
+    // ---- API: change your own password (signed in, no email involved) ------------------
+    if (path === "/api/v1/me/password" && passwordRoutes) {
+      if (method !== "POST") throw new IdentityHttpError(405, "method_not_allowed", "Use POST");
+      const auth = await helpers.authenticate(request);
+      if (auth.kind !== "user") throw new IdentityHttpError(403, "forbidden", "Sign in as a person to change a password");
+      if (!helpers.bearer(request) && !cookieRequestAllowed(request, helpers.browserOrigins)) {
+        throw new IdentityHttpError(403, "csrf_rejected", "Cross-origin request refused");
+      }
+      // An account action: only the dashboard's account session carries it.
+      if (!auth.principal.scopes.includes(ACCOUNT_SCOPE) || auth.principal.pendingHandoff || auth.principal.handoff) {
+        throw new IdentityHttpError(403, "reauthentication_required", "Sign in to the dashboard to change your password");
+      }
+      const body = parseBody(OwnPasswordChange, await helpers.requestObject(request));
+      if (limited(`password-change:${auth.principal.userId}`, RATE.passwordChange)) {
+        throw new IdentityHttpError(429, "rate_limited", "Too many password changes. Try again later.");
+      }
+      const revoked = await passwordRoutes.changeOwnPassword(request, {
+        userId: auth.principal.userId,
+        email: auth.principal.email,
+        tokenFamilyId: auth.principal.tokenFamilyId,
+        currentPassword: body.currentPassword,
+        newPassword: body.newPassword,
+      }, helpers.siteBaseUrl(request));
+      sendJson(response, 200, { status: "password_changed", revoked });
       return true;
     }
 

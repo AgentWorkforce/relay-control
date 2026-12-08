@@ -773,6 +773,29 @@ in without a reset email.
   invite to) any other organization by then.
 - With SMTP configured, emailed verification, invites and reset are unchanged.
 
+### Changing your own password
+
+A signed-in person changes their password in the dashboard (Settings >
+Account), which calls `POST /api/v1/me/password {currentPassword, newPassword}`
+with the dashboard's account session. No email is involved, so it works on an
+install without working SMTP. The details:
+
+- The current password is checked like a login, with the same lockout, rate
+  limit and audit. A temporary password does not count: at sign-in, it is
+  replaced through `POST /api/v1/auth/password/change` instead.
+- The new password must pass the password policy and differ from the current
+  one.
+- In one transaction under the identity lock:
+  - the credential is replaced, unless a reset or another change replaced it
+    meanwhile (409 `credential_changed`);
+  - outstanding reset links, temporary passwords, registration and
+    set-password tokens stop working;
+  - every other session, MCP grant and pending authorization of the person
+    ends. The calling sign-in stays signed in.
+- With SMTP configured, the address gets a "password changed" notice.
+- 10 changes per person an hour, audited as `password.changed`.
+  `GET /api/v1/auth/methods` reports `passwordChange`.
+
 ### Break-glass: the bootstrap bearer
 
 `SELFHOST_BOOTSTRAP_TOKEN` can still:

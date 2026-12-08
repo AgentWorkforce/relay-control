@@ -3157,13 +3157,48 @@ paths:
       responses:
         "200":
           description: "{ invitation, inviteUrl, emailDelivery: sent|failed|not_configured|skipped }"
+  /api/v1/me/password:
+    post:
+      operationId: changeOwnPassword
+      description: |
+        A signed-in person changes their own password from the dashboard's account session
+        (CLI, Desktop and handoff tokens are refused with `reauthentication_required`; a cookie
+        caller needs an allowed Origin). The current password is checked like a login: the
+        same lockout, rate limit and audit (`login.password.failure` with
+        `reason=change_wrong_password`); a temporary password does not count. The new one
+        must pass the password policy. In one transaction under the identity lock, the
+        credential is replaced (refused with `credential_changed` if a reset or another change
+        replaced it meanwhile), outstanding reset links, temporary passwords, registration and
+        set-password tokens stop working, and every other session, MCP grant and pending
+        authorization of the person ends; the calling sign-in stays. No email is needed: with
+        SMTP the address gets a "password changed" notice. 10 per person an hour. Audited as
+        `password.changed`. `GET /api/v1/auth/methods` reports `passwordChange`. For a
+        temporary password at sign-in, use `POST /api/v1/auth/password/change` instead.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [currentPassword, newPassword]
+              properties:
+                currentPassword: { type: string, maxLength: 1024 }
+                newPassword: { type: string, maxLength: 1024 }
+      responses:
+        "200": { description: "{ status: password_changed, revoked: { sessions, mcpGrants, desktopRelayIdentities, deviceAuthorizations, mcpCodes } }" }
+        "400": { description: "`password_unchanged` or a password policy code (`password_too_short`, ...)" }
+        "401": { description: Not signed in }
+        "403": { description: "`invalid_credentials` (wrong current password or locked out; 403 because the session is valid), `reauthentication_required`, `forbidden` or `csrf_rejected`" }
+        "409": { description: "`no_password` (the account has none yet) or `credential_changed`" }
+        "429": { description: "`rate_limited` or `busy`" }
   /api/v1/auth/methods:
     get:
       operationId: signInMethods
       description: Any signed-in member. Which sign-in methods and invite delivery are configured.
       responses:
         "200":
-          description: "{ oidc: {displayName, allowedDomains}|null, microsoft: {displayName}|null, emailLink, password, passwordSelfService, temporaryPasswords, inviteEmail, autoJoinDomains, inviteTtlHours }"
+          description: "{ oidc: {displayName, allowedDomains}|null, microsoft: {displayName}|null, emailLink, password, passwordSelfService, temporaryPasswords, passwordChange, inviteEmail, autoJoinDomains, inviteTtlHours }"
   /api/v1/auth/login-config:
     get:
       operationId: loginConfig
