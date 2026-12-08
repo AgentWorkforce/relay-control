@@ -75,7 +75,12 @@ test("Antigravity's native metadata fails closed without its grant or a synced c
   assert.equal(credential.status, 201, credential.raw);
   const sid = randomUUID();
   const meta = { "antigravity.google/conversation_id": sid };
-  for (const body of [call("join_relay", {}), call("join_relay", meta)]) {
+  const unbound = await rpc(env.origin, parent.accessToken, call("join_relay", {}, meta), MCP_PATH,
+    { "x-agent-relay-desktop": "1" });
+  assert.equal(unbound.status, 200);
+  assert.equal(unbound.body.result.isError, true);
+  assert.match(unbound.body.result.content[0].text, /native chat|not synced|Desktop/i);
+  for (const body of [call("join_relay", {}), call("join_relay", {}, meta)]) {
     const refused = await rpc(env.origin, secret, body);
     assert.equal(refused.status, 200);
     assert.equal(refused.body.result.isError, true);

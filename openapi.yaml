@@ -14257,7 +14257,7 @@ components:
         linked_at: { type: "null", description: Always null on self-host. }
     DesktopIdentityCapabilities:
       type: object
-      required: [native_session_identity, copilot_session_attestation]
+      required: [native_session_identity, copilot_session_attestation, antigravity_session_identity]
       properties:
         native_session_identity: { type: integer, const: 1 }
         codex_active_sender:
@@ -14270,6 +14270,10 @@ components:
           type: integer
           const: 1
           description: Cursor chats may sync native_session kind cursor (the Cursor conversation_id) and send kind cursor call proofs.
+        antigravity_session_identity:
+          type: integer
+          const: 1
+          description: Desktop may sync Antigravity conversation UUIDs and bind provider-credential MCP calls to them; Control does not independently verify the conversation.
         claude_attestation_handoff:
           type: integer
           const: 1

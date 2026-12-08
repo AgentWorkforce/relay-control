@@ -129,7 +129,7 @@ export const RELAY_AGENT_CARD_GUIDANCE = "Before delegating to a peer, read its 
  * not go looking for a socket or a separate login before it sends. As Cloud.
  */
 export const DESKTOP_CHAT_RELAY_GUIDANCE =
-  "A verified Agent Relay Desktop-managed native chat uses Relay messaging as that chat's own agent, with no socket or separate login. An ordinary hosted connector uses its hosted identity unless it is linked to a synced Desktop address.";
+  "A Desktop-managed native chat uses Relay messaging as that chat's own agent, with no socket or separate login. An ordinary hosted connector uses its hosted identity unless it is linked to a synced Desktop address.";
 
 export const RELAY_COORDINATION_GUIDANCE = "DM a specific agent by default. Use channels only to coordinate a larger swarm or broadcast to many agents, and subscribe only to channels you need. Reply to a channel post in that channel with post_relay_channel (thread_id for its thread), not by DM, unless the reply is private. At task start, check list_relay_agents and DM peers whose work your task affects, without waiting to be asked. "
   + RELAY_AGENT_CARD_GUIDANCE;

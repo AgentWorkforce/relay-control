@@ -102,7 +102,8 @@ tokens are refused.
 
 - `GET ?source_id=<uuid>` returns `{identities: [{agent_id, linked_mcp,
   linked_at}], capabilities: {native_session_identity: 1,
-  claude_session_attestation: 1, copilot_session_attestation: 1}}`. `linked_mcp` is `"agent-relay-sessions"`
+  claude_session_attestation: 1, copilot_session_attestation: 1,
+  antigravity_session_identity: 1}}`. `linked_mcp` is `"agent-relay-sessions"`
   and `linked_at` the ISO time of the newest link when a hosted MCP session
   has linked that identity with `join_relay desktop_address`, else both are
   null. The PUT response reports the same pair per synced identity. No token
@@ -199,7 +200,8 @@ provider credential routes.
 - A parent from another workspace gets 404 `workspace_not_found`, not 403.
 - `web_session_id` is ignored: there is no Claude Code on the web auto-link.
 - Provider-native capability flags beyond `native_session_identity`,
-  `claude_session_attestation` and `copilot_session_attestation` (such as
+  `claude_session_attestation`, `copilot_session_attestation` and
+  `antigravity_session_identity` (such as
   `provider_native_session_identity`) are not advertised.
 
 ## Release verification
