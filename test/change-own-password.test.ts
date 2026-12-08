@@ -126,3 +126,21 @@ test("rate-limited per person; /auth/methods advertises passwordChange; openapi 
   const spec = parse(await readFile(new URL("../openapi.yaml", import.meta.url), "utf8"));
   assert.ok(spec.paths["/api/v1/me/password"]?.post);
 });
+
+test("outstanding emailed sign-in links stop working; a differently spelled but equal password counts as unchanged", async (t) => {
+  const ctx = await ctxWith(t, true);
+  const mine = await owner(ctx);
+  await ctx.database.query(
+    `INSERT INTO email_login_tokens (id, email, token_hash, expires_at)
+     VALUES ('00000000-0000-4000-8000-0000000000e1', $1, 'hash-of-an-old-link', now() + interval '10 minutes')`,
+    [ADMIN],
+  );
+  const composed = "café harbor lantern ninety";
+  assert.equal((await change(ctx, mine, PASSWORD, composed)).status, 200);
+  const link = await ctx.database.query<{ consumed_at: Date | null }>("SELECT consumed_at FROM email_login_tokens WHERE id = '00000000-0000-4000-8000-0000000000e1'");
+  assert.ok(link.rows[0]!.consumed_at, "the emailed sign-in link is spent");
+  // The same password with a decomposed accent: the hasher normalizes both to NFC.
+  const same = await change(ctx, mine, composed, "café harbor lantern ninety", { ip: "198.51.100.90" });
+  assert.equal(same.status, 400, same.text);
+  assert.equal(same.body.error, "password_unchanged");
+});

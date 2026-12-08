@@ -911,7 +911,8 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
         throw wrong();
       }
       await guard.proven();
-      if (input.newPassword === input.currentPassword) {
+      // The hasher normalizes to NFC, so two spellings of one password are the same password.
+      if (input.newPassword.normalize("NFC") === input.currentPassword.normalize("NFC")) {
         throw new PasswordHttpError(400, "password_unchanged", "Choose a new password, not your current one.");
       }
       await policyOrThrow(input.newPassword, input.email);

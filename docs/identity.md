@@ -789,7 +789,7 @@ install without working SMTP. The details:
   - the credential is replaced, unless a reset or another change replaced it
     meanwhile (409 `credential_changed`);
   - outstanding reset links, temporary passwords, registration and
-    set-password tokens stop working;
+    set-password tokens and emailed sign-in links stop working;
   - every other session, MCP grant and pending authorization of the person
     ends. The calling sign-in stays signed in.
 - With SMTP configured, the address gets a "password changed" notice.

@@ -334,8 +334,8 @@ export class PasswordStore {
    * A signed-in person replaces their own password (they proved the current
    * one). Under the identity lock a reset also takes, the hash must still be
    * the one just verified (compare-and-set), or nothing changes (null).
-   * Every outstanding reset link, temporary password, registration and
-   * set-password token of the address stops working, and `revoke` ends the
+   * Every outstanding reset link, temporary password, registration,
+   * set-password token and emailed sign-in link of the address stops working, and `revoke` ends the
    * person's other sessions in the same transaction.
    */
   async changeOwnPassword(
@@ -358,6 +358,9 @@ export class PasswordStore {
       await tx.query("UPDATE password_registrations SET consumed_at = now() WHERE email = $1 AND consumed_at IS NULL", [user.email]);
       await tx.query("UPDATE password_setup_tokens SET consumed_at = now() WHERE email = $1 AND consumed_at IS NULL", [user.email]);
       await tx.query("UPDATE temporary_passwords SET revoked_at = now() WHERE email = $1 AND used_at IS NULL AND revoked_at IS NULL", [user.email]);
+      // An emailed sign-in link issued before the change would otherwise
+      // still open a fresh session without the new password.
+      await tx.query("UPDATE email_login_tokens SET consumed_at = now() WHERE email = $1 AND consumed_at IS NULL", [user.email]);
       await this.clearAccount(tx, user.email);
       await revoke(tx);
       return { email: user.email };

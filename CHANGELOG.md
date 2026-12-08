@@ -9,7 +9,7 @@ assigned at release.
   - `POST /api/v1/me/password {currentPassword, newPassword}` from the dashboard's account session, cookie callers with an allowed Origin. It returns 200 `{status: "password_changed", revoked}`.
   - The current password is checked like a login (lockout, rate limit, audit). A wrong one answers 403 `invalid_credentials`, not 401, so the dashboard does not read it as signed out.
   - The new password must pass the policy and differ from the current one (400 `password_unchanged`).
-  - Changing it spends outstanding reset links, temporary passwords and registration tokens, and revokes every other session, MCP grant and pending authorization. The calling sign-in stays.
+  - Changing it spends outstanding reset links, temporary passwords, registration tokens and emailed sign-in links, and revokes every other session, MCP grant and pending authorization. The calling sign-in stays.
   - No email is needed. With SMTP, a "password changed" notice is sent.
   - 10 per person an hour, audited as `password.changed`. `GET /api/v1/auth/methods` adds `passwordChange`.
   - The existing `POST /api/v1/auth/password/change` still replaces only a temporary password at sign-in.
