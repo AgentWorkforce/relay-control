@@ -5664,7 +5664,7 @@ paths:
         same-origin fetch metadata. See docs/session-erasure.md.
       responses:
         "200":
-          description: Erase completed
+          description: Terminal receipt (verified completion or historical residual unverified)
           content:
             application/json:
               schema: { $ref: "#/components/schemas/SessionErasure" }
@@ -12716,7 +12716,18 @@ components:
         source: { type: string }
         sessionId: { type: string }
         requestId: { type: string }
-        status: { type: string, enum: [in_progress, completed, failed] }
+        status: { type: string, enum: [in_progress, completed, failed, erased_unverified] }
+        verificationClass: { type: string, enum: [zero_worker, legacy_unverified] }
+        legacyResidual: { type: string, enum: [none, unverified] }
+        sweep:
+          type: object
+          required: [endsAt, expired, passesDone, passesFailed, lateObjects]
+          properties:
+            endsAt: { type: string, format: date-time }
+            expired: { type: boolean }
+            passesDone: { type: integer, minimum: 0 }
+            passesFailed: { type: integer, minimum: 0 }
+            lateObjects: { type: integer, minimum: 0 }
         requestedAt: { type: string, format: date-time }
         completedAt: { type: [string, "null"], format: date-time }
         artifacts:

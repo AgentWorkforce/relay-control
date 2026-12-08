@@ -37,7 +37,16 @@ const receiptSchema = z.object({
   source: z.string().min(1).max(MAX_IDENTITY),
   sessionId: z.string().min(1).max(MAX_IDENTITY),
   requestId: z.string().min(1).max(MAX_IDENTITY),
-  status: z.enum(["in_progress", "completed", "failed"]),
+  status: z.enum(["in_progress", "completed", "failed", "erased_unverified"]),
+  verificationClass: z.enum(["zero_worker", "legacy_unverified"]).optional(),
+  legacyResidual: z.enum(["none", "unverified"]).optional(),
+  sweep: z.object({
+    endsAt: timestamp,
+    expired: z.boolean(),
+    passesDone: z.number().int().nonnegative(),
+    passesFailed: z.number().int().nonnegative(),
+    lateObjects: z.number().int().nonnegative(),
+  }).optional(),
   requestedAt: timestamp,
   completedAt: timestamp.nullable(),
   artifacts: z.record(code, z.object({
@@ -224,13 +233,19 @@ function parseReceipt(value: unknown, target: ErasureTarget): ErasureReceipt {
     receipt.orgId !== target.organizationId || receipt.workspaceId !== target.workspaceId ||
     receipt.source !== target.source || receipt.sessionId !== target.sessionId
   ) throw invalid();
-  const keys = Object.keys(receipt.artifacts);
-  if (
-    receipt.status === "completed" &&
-    (!receipt.completedAt || !receipt.uploadsFenced || !receipt.unreadable || !receipt.bytesErased ||
-      keys.length !== ARTIFACT_KEYS.length || !ARTIFACT_KEYS.every((key) => keys.includes(key)) ||
-      Object.values(receipt.artifacts).some((artifact) => artifact.state === "pending"))
-  ) throw invalid();
+  if (receipt.status === "completed" || receipt.status === "erased_unverified") {
+    const keys = Object.keys(receipt.artifacts);
+    if (!receipt.uploadsFenced || !receipt.unreadable || keys.length !== ARTIFACT_KEYS.length ||
+        !ARTIFACT_KEYS.every((key) => keys.includes(key)) ||
+        Object.values(receipt.artifacts).some((artifact) => artifact.state === "pending")) throw invalid();
+  }
+  if (receipt.status === "completed" &&
+      (!receipt.completedAt || !receipt.bytesErased || receipt.verificationClass === "legacy_unverified" ||
+       receipt.legacyResidual === "unverified")) throw invalid();
+  if (receipt.status === "erased_unverified" &&
+      (receipt.verificationClass !== "legacy_unverified" || receipt.legacyResidual !== "unverified" ||
+       receipt.legacyScope !== "excluded" || !receipt.unreadableAt || receipt.completedAt !== null ||
+       receipt.bytesErased || receipt.bytesErasedAt !== null || receipt.failure !== null)) throw invalid();
   return receipt;
 }
 
@@ -303,6 +318,10 @@ async function withAudit(database: Database, target: ErasureTarget, receipt: Era
     );
     return existing.rows[0] ?? null;
   });
+  if (receipt.status === "erased_unverified") {
+    if (row && row.request_id !== receipt.requestId) throw invalid();
+    return { ...receipt, audit: null };
+  }
   return { ...receipt, audit: row ? auditFrom(row) : null };
 }
 
@@ -348,7 +367,9 @@ export async function eraseSession(
     actor: { kind: actor.kind, id: actorId ?? "bootstrap" },
   });
   if (status !== 200 && status !== 202) throw invalid();
-  const result = await withAudit(database, target, parseReceipt(value, target));
+  const receipt = parseReceipt(value, target);
+  if (receipt.status === "erased_unverified" && receipt.requestId !== requestId) throw invalid();
+  const result = await withAudit(database, target, receipt);
   if (result.status === "failed") {
     throw new SessionErasureError(502, "session_erasure_failed", "The session could not be fully erased; retry the request", result);
   }
