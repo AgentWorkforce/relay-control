@@ -53,6 +53,11 @@ test("Antigravity's provider-bound MCP call joins and sends as its synced native
   assert.notEqual(joined.body.result.isError, true, JSON.stringify(joined.body.result));
   assert.equal(joined.body.result.structuredContent.linked, "desktop");
   assert.equal(joined.body.result.structuredContent.address, `antigravity-chat@cloud-${chat.id}`);
+  const roster = await rpc(env.origin, secret, call("list_relay_agents", { status: "all" }, meta));
+  assert.equal(roster.status, 200, JSON.stringify(roster.body));
+  const listedChat = roster.body.result.structuredContent.agents.find((row: { name: string }) => row.name === "antigravity-chat");
+  assert.deepEqual([listedChat.session_id, listedChat.session_kind, listedChat.session_attribution],
+    [sid, "antigravity", "synced"]);
   const sent = await rpc(env.origin, secret, call("send_relay_message", { to: "peer", text: "hello from antigravity" }, meta), `/cloud${MCP_PATH}`);
   assert.equal(sent.status, 200, JSON.stringify(sent.body));
   assert.notEqual(sent.body.result.isError, true, JSON.stringify(sent.body.result));

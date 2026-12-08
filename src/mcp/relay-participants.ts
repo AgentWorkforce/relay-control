@@ -1066,7 +1066,7 @@ function createRelayService(context: McpContext) {
     )).filter(isListedRelayAgent);
   }
 
-  const syncedSessionKinds = new Set(["codex", "grok", "pi", "opencode", "claude", "copilot", "cursor"]);
+  const syncedSessionKinds = new Set(["codex", "grok", "pi", "opencode", "claude", "copilot", "cursor", "antigravity"]);
   const syncedSessionId = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,199}$/;
   type SyncedDesktopSessions = {
     sessions: Map<string, { sessionId: string; sessionKind: string }>;
