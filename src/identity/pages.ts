@@ -58,7 +58,7 @@ export function page(title: string, body: string, script = "", header = "", nonc
 }
 
 export type InviteBanner =
-  | { kind: "valid"; organizationName: string; inviterName: string | null; role: string; email: string }
+  | { kind: "valid"; organizationId?: string; organizationName: string; inviterName: string | null; role: string; email: string }
   | { kind: "invalid"; message: string };
 
 function roleText(role: string): string {
@@ -236,6 +236,8 @@ export function passwordLinkPage(input: {
   token?: string | null;
   notice?: { kind: "error" | "ok"; text: string } | null;
   minLength: number;
+  /** Reset links can be emailed (SMTP configured). Without, the page says whom to ask. */
+  emailReset?: boolean;
 }): string {
   const verify = input.kind === "verify";
   const title = verify ? "Set your password" : "Reset your password";
@@ -249,10 +251,13 @@ export function passwordLinkPage(input: {
 ${verify ? "" : `<p class="muted">Changing the password signs you out everywhere.</p>`}</form>`;
   const fallback = verify
     ? `<div id="none"${token ? " hidden" : ""}><p class="muted">Open the link from your confirmation email to set a password.</p><a class="btn secondary" href="/login">Back to sign in</a></div>`
-    : `<form id="none" method="post" action="/login/password/reset"${token ? " hidden" : ""}>
+    : input.emailReset === false
+      ? `<div id="none"${token ? " hidden" : ""}><p class="muted">This installation cannot email reset links. Ask an owner or admin of your organization for a password reset link.</p><a class="btn secondary" href="/login">Back to sign in</a></div>`
+      : `<form id="none" method="post" action="/login/password/reset"${token ? " hidden" : ""}>
 <p class="muted">Enter your email and we'll send you a reset link.</p>
 <input type="email" name="email" required autocomplete="email" placeholder="you@company.com" aria-label="Email address">
-<button class="btn" type="submit">Email me a reset link</button></form>`;
+<button class="btn" type="submit">Email me a reset link</button>
+<p class="muted">No email arriving? Ask an owner or admin of your organization for a password reset link.</p></form>`;
   const script = `const m=/^#token=([^&]*)/.exec(location.hash);
 if(m){document.getElementById("token").value=decodeURIComponent(m[1]);document.getElementById("set").hidden=false;document.getElementById("none").hidden=true}
 if(location.hash)history.replaceState(null,"",location.pathname);`;

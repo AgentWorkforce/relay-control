@@ -97,6 +97,13 @@ export class SetupRefused extends Error {
 }
 
 /** Thrown inside the invite set-password transaction to roll it back. */
+/** An owner's or admin's reset link that no longer applies to the person. */
+export class ResetLinkRefused extends Error {
+  constructor(readonly reason: "not_a_member" | "other_organization") {
+    super(reason);
+  }
+}
+
 export class InvitePasswordRefused extends Error {
   constructor(readonly reason: "invite_not_accepted" | "password_already_set" | "other_organization") {
     super(reason);
@@ -474,11 +481,12 @@ export class PasswordStore {
       [input.inviteTokenHash, input.userId],
     )).rows[0];
     if (!invite) throw new InvitePasswordRefused("invite_not_accepted");
-    const other = await tx.query(
-      "SELECT 1 FROM organization_memberships WHERE user_id = $1 AND organization_id <> $2 LIMIT 1",
-      [input.userId, invite.organization_id],
-    );
-    if (other.rows.length) throw new InvitePasswordRefused("other_organization");
+    // A password one organization's invite set must not reach another
+    // organization: neither one the person belongs to nor one whose open
+    // invite a later password sign-in would accept.
+    if (await this.reachesOtherOrganization(tx, invite.email, invite.organization_id)) {
+      throw new InvitePasswordRefused("other_organization");
+    }
     if (!await this.insertFirstCredential(tx, input.userId, input.stored)) throw new InvitePasswordRefused("password_already_set");
     // The password is set: no other outstanding way to choose a first one,
     // or a temporary password an owner set for the invite, still works.
@@ -489,24 +497,66 @@ export class PasswordStore {
     return { invitationId: invite.id, organizationId: invite.organization_id, email: invite.email };
   }
 
+  /**
+   * Whether the address belongs to an organization other than this one, or
+   * has an open invite to one. A password set on the strength of one
+   * organization (its invite link, or a link its owner or admin created)
+   * must not reach another organization the mailbox owner was never asked
+   * about.
+   */
+  private async reachesOtherOrganization(executor: SqlExecutor, email: string, organizationId: string): Promise<boolean> {
+    const result = await executor.query(
+      `SELECT 1 FROM organization_memberships m JOIN users u ON u.id = m.user_id
+        WHERE u.email = $1 AND m.organization_id <> $2
+       UNION ALL
+       SELECT 1 FROM organization_invitations i
+        WHERE i.email = $1 AND i.organization_id <> $2
+          AND i.accepted_at IS NULL AND i.revoked_at IS NULL AND i.expires_at > $3
+       LIMIT 1`,
+      [email, organizationId, new Date(this.now())],
+    );
+    return result.rows.length > 0;
+  }
+
+  /** reachesOtherOrganization, outside a transaction (the checks made before a password is hashed). */
+  async otherOrganizationReach(email: string, organizationId: string): Promise<boolean> {
+    return this.reachesOtherOrganization(this.database, email, organizationId);
+  }
+
   // ---- reset ---------------------------------------------------------------------
 
   /**
-   * A reset token for a person, minted for an owner or admin to hand over
-   * (no email). The same table, lifetime and completion as an emailed reset,
-   * so completing it revokes every session; the person need not have a
-   * password yet. Older links stay valid until they expire or a reset
-   * completes. Null when the user does not exist.
+   * A reset token for a member, minted for an owner or admin of the
+   * organization to hand over (no email). The same table, lifetime and
+   * completion as an emailed reset, so completing it revokes every session;
+   * the person need not have a password yet. It belongs to the organization:
+   * refused (ResetLinkRefused) when the person belongs to, or has an open
+   * invite to, another organization, and checked again when it is used.
+   * Created under the person's identity lock, so it either precedes a
+   * concurrent reset (which spends it) or follows it. Older links stay valid
+   * until they expire or a reset completes. Null when the person is not a
+   * member of the organization.
    */
-  async createResetForUser(userId: string): Promise<{ token: string; expiresAt: Date } | null> {
-    const token = opaqueToken("sh_pr_");
-    const expiresAt = new Date(this.now() + RESET_TTL_MS);
-    const inserted = await this.database.query(
-      `INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at)
-       SELECT $1, id, $3, $4 FROM users WHERE id = $2 RETURNING id`,
-      [randomUUID(), userId, hashSecret(token), expiresAt],
-    );
-    return inserted.rows.length ? { token, expiresAt } : null;
+  async createResetForUser(userId: string, organizationId: string): Promise<{ token: string; expiresAt: Date } | null> {
+    return this.database.transaction(async (tx) => {
+      const user = (await tx.query<{ email: string }>("SELECT email FROM users WHERE id = $1", [userId])).rows[0];
+      if (!user) return null;
+      await lockIdentity(tx, user.email);
+      const member = await tx.query(
+        "SELECT 1 FROM organization_memberships WHERE organization_id = $1 AND user_id = $2",
+        [organizationId, userId],
+      );
+      if (!member.rows.length) return null;
+      if (await this.reachesOtherOrganization(tx, user.email, organizationId)) throw new ResetLinkRefused("other_organization");
+      const token = opaqueToken("sh_pr_");
+      const expiresAt = new Date(this.now() + RESET_TTL_MS);
+      await tx.query(
+        `INSERT INTO password_reset_tokens (id, user_id, token_hash, expires_at, organization_id)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [randomUUID(), userId, hashSecret(token), expiresAt, organizationId],
+      );
+      return { token, expiresAt };
+    });
   }
 
   /**
@@ -581,15 +631,26 @@ export class PasswordStore {
       )).rows[0];
       if (!owner) return null;
       await lockIdentity(tx, owner.email);
-      const spent = await tx.query<{ user_id: string }>(
+      const spent = await tx.query<{ user_id: string; organization_id: string | null }>(
         `UPDATE password_reset_tokens SET used_at = now()
           WHERE token_hash = $1 AND used_at IS NULL AND expires_at > $2
-          RETURNING user_id`,
+          RETURNING user_id, organization_id`,
         [tokenHash, new Date(this.now())],
       );
       const userId = spent.rows[0]?.user_id;
       if (!userId) return null;
       const user = (await tx.query<{ email: string }>("SELECT email FROM users WHERE id = $1", [userId])).rows[0]!;
+      // A link an owner or admin created works only while the person is
+      // still theirs alone (see createResetForUser). Refusing rolls back.
+      const organizationId = spent.rows[0]!.organization_id;
+      if (organizationId) {
+        const member = await tx.query(
+          "SELECT 1 FROM organization_memberships WHERE organization_id = $1 AND user_id = $2",
+          [organizationId, userId],
+        );
+        if (!member.rows.length) throw new ResetLinkRefused("not_a_member");
+        if (await this.reachesOtherOrganization(tx, user.email, organizationId)) throw new ResetLinkRefused("other_organization");
+      }
       await this.upsertCredential(tx, userId, stored);
       await revoke(tx, userId);
       // Every other outstanding link for the person stops working too.

@@ -775,8 +775,9 @@ in without a reset email.
 
 ### Setting and resetting passwords without email
 
-On an install without working SMTP (none configured, or every send failing),
-people still choose and reset their own passwords:
+On an install without working SMTP, people still choose and reset their own
+passwords. Neither path below sends email, so they work the same whether SMTP
+is not configured or configured but failing:
 
 - **Invite link.** Opening a valid invite link (`/login?invite=sh_inv_...`)
   for an address with no password shows "Set password and join" instead of the
@@ -785,27 +786,39 @@ people still choose and reset their own passwords:
   token is the proof: it must be open (not accepted, canceled, replaced or
   expired), the password goes to the invited address only (a different
   `email` answers 403 `invite_email_mismatch`), and only while that address
-  has no password (409 `password_already_set`: sign in instead) and belongs to
-  no other organization (409 `member_of_other_organizations`). Spending the
+  has no password (409 `password_already_set`: sign in instead) and neither
+  belongs to nor has an open invite to another organization (409
+  `member_of_other_organizations`; a later password sign-in would otherwise
+  accept that other invite on the strength of this one). `/login` offers the
+  form only when it would be accepted. Spending the
   invite, writing the credential and issuing the session commit in one
   transaction that row-locks the invite, so the link works once (a second use
   answers 410 `invite_invalid`). The person lands in the invited organization
   with the invited role. An outstanding temporary password for the address is
   canceled. This works with SMTP configured too; the emailed invite carries
-  the same link.
-- **Reset link from an owner or admin.** Settings > Members can create a
-  single-use reset link for a member:
+  the same link. Every refusal is audited as `password.invite.refused`.
+- **Reset link from an owner, an admin or the bootstrap bearer.** Settings >
+  Members can create a single-use reset link for a member:
   `POST /api/v1/organizations/{id}/memberships/{userId}/password-reset-link`
   answers `201 {userId, email, resetUrl, expiresAt}`. The link is the emailed
   reset's: `<site>/login/password/reset#token=sh_pr_...`, 30 minutes, stored
   only as a SHA-256 hash, and completing it revokes every session and pending
   grant exactly like an emailed reset. The same rules as temporary passwords
-  decide who may create one (owners for anyone, admins for members, the
-  dashboard's account session, never for someone in another organization). 60
-  per actor per hour and 3 per member every 10 minutes. Audited as
+  decide who may create one (owners and the bootstrap bearer for anyone,
+  admins for members, from the dashboard's account session). The link belongs
+  to the organization it was created in (migration 0112): it is refused at
+  creation, and again in the transaction that completes it (409
+  `reset_link_not_applicable`, audited as `password.reset.refused`), when the
+  person is no longer a member of that organization or belongs to, or has an
+  open invite to, another one. Creation takes the person's identity lock, so
+  a link either precedes a concurrent reset (which spends it) or follows it.
+  60 per actor per hour and 3 per member every 10 minutes. Audited as
   `password.reset_link.create`; completion as `password.reset.completed`.
-- Without SMTP, `/login` and the reset page tell people to ask an owner or
-  admin for a reset link. `GET /api/v1/auth/methods` reports
+- Without SMTP configured, `/login` and the reset page tell people to ask an
+  owner or admin for a reset link. With SMTP configured, the reset page and its
+  "check your email" answer add that hint in case no email arrives (a failing
+  send is not visible to the person, by design: the answer never reveals
+  whether an address has an account). `GET /api/v1/auth/methods` reports
   `invitePasswordSetup` and `passwordResetLinks` so the dashboard can offer
   both.
 

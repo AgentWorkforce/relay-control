@@ -338,7 +338,7 @@ export function createIdentityModule(input: {
     if (found.status === "accepted") return { kind: "invalid", message: "This invite has already been accepted. Sign in to continue." };
     if (found.status === "revoked") return { kind: "invalid", message: "This invite has been canceled. Ask for a new invite." };
     if (found.status === "expired") return { kind: "invalid", message: "This invite has expired. Ask for a new invite." };
-    return { kind: "valid", organizationName: found.organizationName, inviterName: found.inviterName, role: found.role, email: found.email };
+    return { kind: "valid", organizationId: found.organizationId, organizationName: found.organizationName, inviterName: found.inviterName, role: found.role, email: found.email };
   }
 
   async function sendInvite(invitation: { email: string; role: Role; expiresAt: string }, token: string, organizationId: string, auth: Auth): Promise<"sent" | "failed" | "not_configured"> {
@@ -762,9 +762,11 @@ export function createIdentityModule(input: {
       const next = safeNextPath(url.searchParams.get("next"));
       const invite = inviteParam(url.searchParams.get("invite"));
       const inviteBanner = await banner(invite ?? (url.searchParams.has("invite") ? "invalid" : null));
-      // An open invite for an address with no password yet: choose one here,
-      // with no emailed link (SMTP off or failing makes no difference).
-      const inviteSetPassword = passwordRoutes && inviteBanner?.kind === "valid" && !await passwordRoutes.hasPassword(inviteBanner.email)
+      // An open invite for an address with no password yet, and in no other
+      // organization: choose one here, with no emailed link (SMTP off or
+      // failing makes no difference). Anyone else signs in instead.
+      const inviteSetPassword = passwordRoutes && inviteBanner?.kind === "valid" && inviteBanner.organizationId &&
+        await passwordRoutes.inviteSetPasswordOffered(inviteBanner.email, inviteBanner.organizationId)
         ? { minLength: PASSWORD_MIN_LENGTH }
         : null;
       const started = await controlStore.startDeviceAuthorization(DASHBOARD_DEVICE_CLIENT, null, { reserved: true });
@@ -1012,7 +1014,7 @@ export function createIdentityModule(input: {
         return true;
       }
       if (method === "GET") {
-        sendHtml(response, 200, passwordLinkPage({ kind, minLength: PASSWORD_MIN_LENGTH }));
+        sendHtml(response, 200, passwordLinkPage({ kind, minLength: PASSWORD_MIN_LENGTH, emailReset: passwordRoutes.selfService }));
         return true;
       }
       if (!sameOriginForm(request, helpers)) {
@@ -1035,7 +1037,7 @@ export function createIdentityModule(input: {
         sendHtml(response, 200, messagePage({
           title: "Check your email",
           kind: "ok",
-          message: "If that address has a password here, we've sent it a reset link. It works once and expires in 30 minutes.",
+          message: "If that address has a password here, we've sent it a reset link. It works once and expires in 30 minutes. If no email arrives, ask an owner or admin of your organization for a password reset link.",
         }));
         return true;
       }
@@ -1181,6 +1183,11 @@ export function createIdentityModule(input: {
         password_policy: passwordRoutes ? { min_length: PASSWORD_MIN_LENGTH, max_length: PASSWORD_MAX_LENGTH } : null,
         // Register and reset (emailed links) are available: SMTP is configured.
         password_self_service: passwordRoutes?.selfService ?? false,
+        // An invite link lets its address choose a first password with no
+        // email (POST /api/v1/auth/password/invite), and owners and admins can
+        // create a copyable reset link. Absent on an older relaycontrol.
+        invite_password_setup: passwordRoutes !== null,
+        password_reset_links: passwordRoutes !== null,
         // Show the "First-time setup: enter setup key" field (POST
         // /api/v1/auth/password/setup-key): a key is live and the bootstrap
         // admin has never signed in.
@@ -1391,7 +1398,7 @@ export function createIdentityModule(input: {
       if (await store.otherOrganizationCount(organizationId, member.email) > 0) {
         throw new IdentityHttpError(409, "member_of_other_organizations", "That person also belongs to another organization here, so only they can reset their password.");
       }
-      const issued = await passwordRoutes.issueResetLink({ userId, email: member.email, site: helpers.siteBaseUrl(request) });
+      const issued = await passwordRoutes.issueResetLink({ userId, organizationId, email: member.email, site: helpers.siteBaseUrl(request) });
       // Never the link or its token.
       await store.audit({
         organizationId,

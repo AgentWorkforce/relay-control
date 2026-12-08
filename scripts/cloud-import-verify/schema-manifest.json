@@ -112,7 +112,8 @@
     {"name":"0108_chatgpt_events.sql","sha256":"1e4d92ba788af8780a23bdc5d36625fe418f509f65526dd25398af81647943f2"},
     {"name":"0109_human_inbox_question_expiry.sql","sha256":"931a68b2eeca063a99dd833849b3d0f3ec983032cfe7e145aafa15c035697806"},
     {"name":"0110_skip_voice_calls.sql","sha256":"d2ba6c9d5eff6fee891994cb291d8fef33f592f58707b1e753604e364f8f40ef"},
-    {"name":"0111_owner_input_pin_time.sql","sha256":"14472cfa8d391e6043695eb2bc3b57bc9b966dbd885dfb976263626b6c9019a0"}
+    {"name":"0111_owner_input_pin_time.sql","sha256":"14472cfa8d391e6043695eb2bc3b57bc9b966dbd885dfb976263626b6c9019a0"},
+    {"name":"0112_password_reset_link_organization.sql","sha256":"dbd91cba9b8baa8897da0f89d656f362adce063ef59f94190f40bcbe485a3d9d"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -1160,6 +1161,7 @@
     {"kind":"column","name":"public.password_reset_tokens.created_at","definition":{"collation":null,"default":"now()","generated":"","identity":"","not_null":true,"position":6,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.password_reset_tokens.expires_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":4,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.password_reset_tokens.id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
+    {"kind":"column","name":"public.password_reset_tokens.organization_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":7,"type":"uuid"}},
     {"kind":"column","name":"public.password_reset_tokens.token_hash","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":3,"type":"text"}},
     {"kind":"column","name":"public.password_reset_tokens.used_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":5,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.password_reset_tokens.user_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
@@ -2151,6 +2153,7 @@
     {"kind":"constraint","name":"public.password_registrations.password_registrations_email_normalized","definition":{"deferrable":false,"deferred":false,"definition":"CHECK ((email = lower(email)))","no_inherit":false,"triggers":[],"type":"c","validated":true}},
     {"kind":"constraint","name":"public.password_registrations.password_registrations_pkey","definition":{"deferrable":false,"deferred":false,"definition":"PRIMARY KEY (id)","no_inherit":true,"triggers":[],"type":"p","validated":true}},
     {"kind":"constraint","name":"public.password_registrations.password_registrations_token_hash_key","definition":{"deferrable":false,"deferred":false,"definition":"UNIQUE (token_hash)","no_inherit":true,"triggers":[],"type":"u","validated":true}},
+    {"kind":"constraint","name":"public.password_reset_tokens.password_reset_tokens_organization_id_fkey","definition":{"deferrable":false,"deferred":false,"definition":"FOREIGN KEY (organization_id) REFERENCES organizations(id) ON DELETE CASCADE","no_inherit":true,"triggers":[{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_cascade_del","table":"public.organizations","type":9},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_noaction_upd","table":"public.organizations","type":17},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_ins","table":"public.password_reset_tokens","type":5},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_upd","table":"public.password_reset_tokens","type":17}],"type":"f","validated":true}},
     {"kind":"constraint","name":"public.password_reset_tokens.password_reset_tokens_pkey","definition":{"deferrable":false,"deferred":false,"definition":"PRIMARY KEY (id)","no_inherit":true,"triggers":[],"type":"p","validated":true}},
     {"kind":"constraint","name":"public.password_reset_tokens.password_reset_tokens_token_hash_key","definition":{"deferrable":false,"deferred":false,"definition":"UNIQUE (token_hash)","no_inherit":true,"triggers":[],"type":"u","validated":true}},
     {"kind":"constraint","name":"public.password_reset_tokens.password_reset_tokens_user_id_fkey","definition":{"deferrable":false,"deferred":false,"definition":"FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE","no_inherit":true,"triggers":[{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_ins","table":"public.password_reset_tokens","type":5},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_upd","table":"public.password_reset_tokens","type":17},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_cascade_del","table":"public.users","type":9},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_noaction_upd","table":"public.users","type":17}],"type":"f","validated":true}},
@@ -2957,5 +2960,5 @@
   "optional":{
 
   },
-  "sha256":"88ffadc002587501f5dadc7e32cf322da7fdc78fe7796eb829922a507077287b"
+  "sha256":"958644739e4828b043dce67f440dce01f6024f39e82b83141abe7773efbbe7c8"
 }

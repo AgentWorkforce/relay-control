@@ -230,6 +230,33 @@ test("invite link: refused for an account that belongs to another organization",
   assert.equal((await ctx.database.query("SELECT 1 FROM password_credentials WHERE user_id = $1", [person])).rows.length, 0);
   const open = await ctx.database.query<{ accepted_at: Date | null }>("SELECT accepted_at FROM organization_invitations WHERE email = 'elsewhere@acme.test'");
   assert.equal(open.rows[0]!.accepted_at, null, "the invite stays open for a normal sign-in");
+  assert.ok((await auditActions(ctx)).some((row) => row.action === "password.invite.refused" && row.target?.includes("reason=other_organization")), "refusals before the transaction are audited too");
+  // /login does not offer a form it would refuse.
+  const page = await call(ctx.origin, `/login?invite=${encodeURIComponent(token)}`);
+  assert.doesNotMatch(page.text, /Set password and join/);
+});
+
+test("invite link: refused while another organization has an open invite for the address (a later sign-in would accept it)", async (t) => {
+  const ctx = await noSmtp(t, { SELFHOST_TENANCY: "multi", SELFHOST_AUTO_JOIN_DOMAINS: "" });
+  const owner = await ownerCookie(ctx);
+  const other = "00000000-0000-4000-8000-000000000081";
+  await ctx.database.query("INSERT INTO organizations (id, name) VALUES ($1, 'Other')", [other]);
+  await ctx.database.query(
+    `INSERT INTO organization_invitations (id, organization_id, email, role, token_hash, expires_at)
+     VALUES ('00000000-0000-4000-8000-000000000082', $1, 'twice@acme.test', 'owner', 'hash-of-the-other-invite', now() + interval '1 day')`,
+    [other],
+  );
+  const token = inviteToken(await invite(ctx, owner, "twice@acme.test"));
+  assert.doesNotMatch((await call(ctx.origin, `/login?invite=${encodeURIComponent(token)}`)).text, /Set password and join/);
+  const refused = await setFromInvite(ctx, token);
+  assert.equal(refused.status, 409, refused.text);
+  assert.equal(refused.body.error, "member_of_other_organizations");
+  assert.equal((await ctx.database.query("SELECT 1 FROM password_credentials c JOIN users u ON u.id = c.user_id WHERE u.email = 'twice@acme.test'")).rows.length, 0);
+  // Once the other invite is gone, the link works.
+  await ctx.database.query("UPDATE organization_invitations SET revoked_at = now() WHERE id = '00000000-0000-4000-8000-000000000082'");
+  assert.match((await call(ctx.origin, `/login?invite=${encodeURIComponent(token)}`)).text, /Set password and join/);
+  const set = await setFromInvite(ctx, token);
+  assert.equal(set.status, 200, set.text);
 });
 
 test("invite link: a rejected password keeps the invite usable; the /login form signs in and lands on next", async (t) => {
@@ -382,6 +409,59 @@ test("reset link: owners and admins only; admins only for members; account sessi
   assert.equal(cross.body.error, "member_of_other_organizations");
 });
 
+test("reset link: belongs to its organization; refused at creation and at use when the person is (or is invited) elsewhere or has left", async (t) => {
+  const ctx = await noSmtp(t, { SELFHOST_TENANCY: "multi", SELFHOST_AUTO_JOIN_DOMAINS: "" });
+  const owner = await ownerCookie(ctx);
+  const org = await organizationId(ctx);
+  await join(ctx, owner, "moves@acme.test");
+  const id = await userId(ctx, "moves@acme.test");
+  const other = "00000000-0000-4000-8000-000000000091";
+  const hash = async () => (await ctx.database.query<{ password_hash: string }>("SELECT password_hash FROM password_credentials WHERE user_id = $1", [id])).rows[0]!.password_hash;
+  const original = await hash();
+  await ctx.database.query("INSERT INTO organizations (id, name) VALUES ($1, 'Other')", [other]);
+  const stored = await ctx.database.query<{ organization_id: string | null }>("SELECT organization_id FROM password_reset_tokens");
+  assert.equal(stored.rows.length, 0);
+
+  // Created, then the person is invited to another organization: the link no longer applies.
+  const first = await call(ctx.origin, resetLinkPath(org, id), { cookie: owner, json: {} });
+  assert.equal(first.status, 201, first.text);
+  assert.equal((await ctx.database.query<{ organization_id: string }>("SELECT organization_id FROM password_reset_tokens")).rows[0]!.organization_id, org);
+  await ctx.database.query(
+    `INSERT INTO organization_invitations (id, organization_id, email, role, token_hash, expires_at)
+     VALUES ('00000000-0000-4000-8000-000000000092', $1, 'moves@acme.test', 'member', 'hash-of-an-invite-elsewhere', now() + interval '1 day')`,
+    [other],
+  );
+  const late = await call(ctx.origin, `${API}/reset/complete`, { json: { token: resetToken(first.body.resetUrl), password: "a takeover passphrase" } });
+  assert.equal(late.status, 409, late.text);
+  assert.equal(late.body.error, "reset_link_not_applicable");
+  assert.equal(await hash(), original, "the password is unchanged");
+  assert.ok((await auditActions(ctx)).some((row) => row.action === "password.reset.refused" && row.target?.includes("reason=other_organization")));
+  // ...and no new one is created while that invite is open.
+  const refused = await call(ctx.origin, resetLinkPath(org, id), { cookie: owner, json: {} });
+  assert.equal(refused.status, 409, refused.text);
+  assert.equal(refused.body.error, "member_of_other_organizations");
+
+  // Joined another organization after the link was created.
+  await ctx.database.query("UPDATE organization_invitations SET revoked_at = now() WHERE id = '00000000-0000-4000-8000-000000000092'");
+  const second = await call(ctx.origin, resetLinkPath(org, id), { cookie: owner, json: {} });
+  assert.equal(second.status, 201, second.text);
+  await ctx.database.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'member')", [other, id]);
+  assert.equal((await call(ctx.origin, `${API}/reset/complete`, { json: { token: resetToken(second.body.resetUrl), password: "a takeover passphrase" } })).body.error, "reset_link_not_applicable");
+
+  // Removed from the organization that created it.
+  await ctx.database.query("DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [other, id]);
+  ctx.clock.now += 11 * 60 * 1_000; // past the 3-per-10-minutes bucket for this member
+  const third = await call(ctx.origin, resetLinkPath(org, id), { cookie: owner, json: {} });
+  assert.equal(third.status, 201, third.text);
+  await ctx.database.query("DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [org, id]);
+  assert.equal((await call(ctx.origin, `${API}/reset/complete`, { json: { token: resetToken(third.body.resetUrl), password: "a takeover passphrase" } })).body.error, "reset_link_not_applicable");
+  assert.equal(await hash(), original, "no refused link changed the password");
+
+  // An emailed reset (no organization) is not affected by memberships.
+  const emailed = await ctx.database.query<{ organization_id: string | null }>("SELECT organization_id FROM password_reset_tokens WHERE organization_id IS NULL");
+  assert.equal(emailed.rows.length, 0);
+});
+
 test("reset link with SMTP failing: works the same; with SMTP working the emailed reset is unchanged", async (t) => {
   const failing = await failingSmtp(t);
   const owner = await ownerCookie(failing);
@@ -402,12 +482,21 @@ test("reset link with SMTP failing: works the same; with SMTP working the emaile
   await mailed.identity.idle();
   assert.equal(mailed.mailer.sent.length, before + 1);
   assert.match(mailed.mailer.sent.at(-1)!.text, /\/login\/password\/reset#token=sh_pr_/);
+  // With SMTP the reset page still emails, and says whom to ask if nothing arrives.
+  const page = await call(mailed.origin, "/login/password/reset");
+  assert.match(page.text, /Email me a reset link/);
+  assert.match(page.text, /No email arriving\? Ask an owner or admin/);
+  const asked = await call(mailed.origin, "/login/password/reset", { form: { email: "self@acme.test" } });
+  assert.match(asked.text, /If no email arrives, ask an owner or admin/);
 });
 
 test("without SMTP: /login and the reset page point people to an owner or admin; /auth/methods advertises both features", async (t) => {
   const ctx = await noSmtp(t);
   const page = await call(ctx.origin, "/login");
   assert.match(page.text, /Ask an owner or admin of your organization for a password reset link/);
+  const resetPage = await call(ctx.origin, "/login/password/reset");
+  assert.doesNotMatch(resetPage.text, /Email me a reset link/, "no email form when nothing can be emailed");
+  assert.match(resetPage.text, /cannot email reset links\. Ask an owner or admin/);
   const reset = await call(ctx.origin, "/login/password/reset", { form: { email: "x@acme.test" } });
   assert.equal(reset.status, 404);
   assert.match(reset.text, /password reset link/);

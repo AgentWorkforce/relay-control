@@ -23,6 +23,7 @@ import {
   accountSubject,
   CredentialChanged,
   InvitePasswordRefused,
+  ResetLinkRefused,
   ipSubject,
   LOCKOUT,
   OneTimeRefused,
@@ -115,7 +116,8 @@ const CHANGE_REQUIRED = "This is a temporary password. Choose a new password to 
 const NO_EMAIL = "Email is not configured on this installation. Ask an owner or admin for a password reset link.";
 const INVITE_GONE = "This invite link has expired, was canceled or was already used. Ask for a new invite.";
 const INVITE_HAS_PASSWORD = "This address already has a password. Sign in with it to accept the invite.";
-const INVITE_OTHER_ORGANIZATION = "This address already has an account here. Sign in with it to accept the invite.";
+const INVITE_OTHER_ORGANIZATION = "This address belongs to, or is invited to, another organization here, so the invite link alone cannot set its password. Sign in to accept the invite, or ask an owner or admin.";
+const RESET_LINK_NOT_APPLICABLE = "This reset link no longer applies: the person's organizations changed since it was created. Ask an owner or admin for a new one.";
 const INVITE_WRONG_ADDRESS = "This invite was sent to a different email address.";
 
 /** Every argon2id slot is busy: answer at once, without hashing. */
@@ -234,7 +236,13 @@ export type PasswordRoutes = {
    * email): the emailed reset's token, lifetime and completion. The caller
    * checks who may create it and audits it. Throws PasswordHttpError (429).
    */
-  issueResetLink(input: { userId: string; email: string; site: string }): Promise<{ url: string; expiresAt: Date }>;
+  issueResetLink(input: { userId: string; organizationId: string; email: string; site: string }): Promise<{ url: string; expiresAt: Date }>;
+  /**
+   * Whether an invite to this organization offers "Set password and join":
+   * the address has no password and belongs to, and has an open invite to,
+   * no other organization (completeInvite would refuse it otherwise).
+   */
+  inviteSetPasswordOffered(email: string, organizationId: string): Promise<boolean>;
   /** Retention sweep (see PasswordStore.sweep). */
   sweep(): Promise<void>;
   /** Resolves when background mail work (register, reset) has finished. */
@@ -769,17 +777,24 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
     const found = INVITE_TOKEN.test(form.invite) ? await identityStore.describeInvitation(form.invite) : null;
     if (!found || found.status !== "pending") throw new PasswordHttpError(410, "invite_invalid", INVITE_GONE);
     const email = found.email;
+    const ip = clientIp(request).slice(0, 64);
+    // Refusals before anything is spent are audited like the in-transaction ones.
+    const refuse = async (reason: string, error: PasswordHttpError): Promise<never> => {
+      await audit(null, "password.invite.refused", `email=${email} ip=${ip} reason=${reason}`);
+      throw error;
+    };
     if (form.email !== null && normalizeEmailAddress(form.email) !== email) {
-      throw new PasswordHttpError(403, "invite_email_mismatch", INVITE_WRONG_ADDRESS);
+      await refuse("email_mismatch", new PasswordHttpError(403, "invite_email_mismatch", INVITE_WRONG_ADDRESS));
     }
-    if (await passwords.credentialByEmail(email)) throw new PasswordHttpError(409, "password_already_set", INVITE_HAS_PASSWORD);
-    if (await identityStore.otherOrganizationCount(found.organizationId, email) > 0) {
-      throw new PasswordHttpError(409, "member_of_other_organizations", INVITE_OTHER_ORGANIZATION);
+    if (await passwords.credentialByEmail(email)) {
+      await refuse("password_already_set", new PasswordHttpError(409, "password_already_set", INVITE_HAS_PASSWORD));
+    }
+    if (await passwords.otherOrganizationReach(email, found.organizationId)) {
+      await refuse("other_organization", new PasswordHttpError(409, "member_of_other_organizations", INVITE_OTHER_ORGANIZATION));
     }
     await policyOrThrow(form.password, email);
     const stored = await hashOrBusy(form.password);
     const inviteTokenHash = hashSecret(form.invite);
-    const ip = clientIp(request).slice(0, 64);
     let invitationId = "";
     let result: SignInResult;
     try {
@@ -844,14 +859,21 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
     await policyOrThrow(form.password, owner.email);
     const stored = await hashOrBusy(form.password);
     let revoked: Revoked = { sessions: 0, mcpGrants: 0, desktopRelayIdentities: 0, deviceAuthorizations: 0, mcpCodes: 0 };
-    const completed = await passwords.completeReset(form.token, stored, async (tx, userId) => {
-      // One transaction: every session, MCP grant and Desktop relay identity
-      // token ends, and nothing the person approved but nobody collected yet
-      // can still be redeemed.
-      const sessions = await controlStore.revokeAllForUser(tx, userId, "password_reset");
-      const pending = await controlStore.voidPendingAuthorizationsForUser(tx, userId);
-      revoked = { ...sessions, ...pending };
-    });
+    let completed: Awaited<ReturnType<typeof passwords.completeReset>>;
+    try {
+      completed = await passwords.completeReset(form.token, stored, async (tx, userId) => {
+        // One transaction: every session, MCP grant and Desktop relay identity
+        // token ends, and nothing the person approved but nobody collected yet
+        // can still be redeemed.
+        const sessions = await controlStore.revokeAllForUser(tx, userId, "password_reset");
+        const pending = await controlStore.voidPendingAuthorizationsForUser(tx, userId);
+        revoked = { ...sessions, ...pending };
+      });
+    } catch (error) {
+      if (!(error instanceof ResetLinkRefused)) throw error;
+      await passwords.audit({ userId: owner.userId, action: "password.reset.refused", target: `email=${owner.email} reason=${error.reason}` });
+      throw new PasswordHttpError(409, "reset_link_not_applicable", RESET_LINK_NOT_APPLICABLE);
+    }
     if (!completed) throw new PasswordHttpError(410, "token_invalid", RESET_GONE);
     await passwords.audit({
       userId: completed.userId,
@@ -970,13 +992,24 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
       const normalized = normalizeEmailAddress(email);
       return normalized ? (await passwords.credentialByEmail(normalized)) !== null : false;
     },
+    async inviteSetPasswordOffered(email, organizationId) {
+      const normalized = normalizeEmailAddress(email);
+      if (!normalized || (await passwords.credentialByEmail(normalized)) !== null) return false;
+      return !await passwords.otherOrganizationReach(normalized, organizationId);
+    },
     async issueResetLink(request) {
       // The emailed reset's per-address bucket size, in a bucket of its own,
       // so an owner's links never use up the person's own reset mail.
       if (limited(`pw-link-reset-addr:${request.email}`, RATE.mailResetPerAddress)) {
         throw new PasswordHttpError(429, "rate_limited", "Too many reset links for this person. Try again in a few minutes.");
       }
-      const created = await passwords.createResetForUser(request.userId);
+      let created: Awaited<ReturnType<typeof passwords.createResetForUser>>;
+      try {
+        created = await passwords.createResetForUser(request.userId, request.organizationId);
+      } catch (error) {
+        if (!(error instanceof ResetLinkRefused)) throw error;
+        throw new PasswordHttpError(409, "member_of_other_organizations", "That person also belongs to, or is invited to, another organization here, so only they can reset their password (from their mailbox).");
+      }
       if (!created) throw new PasswordHttpError(404, "membership_not_found", "That person is not a member of this organization.");
       // In the fragment, as emailed: never sent to a server, so never in an access log.
       return { url: `${resetPage(request.site)}#token=${encodeURIComponent(created.token)}`, expiresAt: created.expiresAt };

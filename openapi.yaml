@@ -12384,6 +12384,12 @@ components:
         password_self_service:
           type: boolean
           description: Register and reset (emailed links) are available, i.e. SMTP is configured. False hides "Forgot password?" and "Create an account".
+        invite_password_setup:
+          type: boolean
+          description: An invite link lets its address choose a first password with no email (POST /api/v1/auth/password/invite). Absent on an older relaycontrol.
+        password_reset_links:
+          type: boolean
+          description: Owners and admins can create a copyable password reset link for a member, so a sign-in page may tell people to ask for one. Absent on an older relaycontrol.
         setup_key:
           type: boolean
           description: |
