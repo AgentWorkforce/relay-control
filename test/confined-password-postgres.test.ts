@@ -41,14 +41,23 @@ async function fixture(t: test.TestContext) {
   });
   await admin.query(`CREATE SCHEMA "${schema}"`);
   const pool = await isolatedPostgresPool(postgresUrl!, schema, 8);
-  // The backend PIDs of this fixture's own connections (the pool keeps all
-  // eight open), so the barriers below never count another test's backends.
-  const held = await Promise.all(Array.from({ length: 8 }, () => pool.connect()));
-  const pids: number[] = [];
-  for (const client of held) pids.push((await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]!.pid);
-  for (const client of held) client.release();
+  // Registered for teardown before anything else can fail.
   const database = new PostgresDatabase(pool);
   opened = database;
+  // The backend PIDs of this fixture's own connections (the pool keeps all
+  // eight open), so the barriers below never count another test's backends.
+  // Every client checked out here is released, even when one checkout or
+  // query fails.
+  const checkouts = await Promise.allSettled(Array.from({ length: 8 }, () => pool.connect()));
+  const held = checkouts.flatMap((checkout) => checkout.status === "fulfilled" ? [checkout.value] : []);
+  const pids: number[] = [];
+  try {
+    const failed = checkouts.find((checkout) => checkout.status === "rejected");
+    if (failed) throw failed.reason;
+    for (const client of held) pids.push((await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]!.pid);
+  } finally {
+    for (const client of held) client.release();
+  }
   await migrate(database);
   const control = new ControlPlaneStore(database, KEYRING, 0, { tenancy: "multi" });
   const identity = new IdentityStore(database, KEYRING, {
