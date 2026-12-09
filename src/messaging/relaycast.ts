@@ -137,9 +137,10 @@ export type RelaySpawnTarget = {
 export const RELAY_APPROVAL_PROFILE_CAPABILITY = "relay:spawn-approval-profile:v1";
 /**
  * The node resolves an omitted approval_profile itself: full access where its
- * owner has it on for the harness, else requester, with approvable prompts
- * sent to the spawning agent and not to the machine owner. An omitted profile
- * is described only for nodes that advertise this.
+ * owner has it on for the harness, else requester. It reports where a spawned
+ * agent's approvable prompts go (`prompts_to`): the spawning agent, the
+ * machine owner (approvals from spawning agents off) or refused. An omitted
+ * profile is described only for nodes that advertise this.
  */
 export const RELAY_APPROVAL_DEFAULT_CAPABILITY = "relay:spawn-approval-default:v1";
 export const RELAY_APPROVAL_PROFILES = ["interactive", "requester", "full_access"] as const;

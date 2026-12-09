@@ -279,14 +279,15 @@ The reservation audit and spawn/status receipts include `approval_profile`, or
 policy rather than proving what a node applied. With `node_default`, on a node
 advertising `relay:spawn-approval-default:v1`, the reservation also records the
 target's advertised `full_access` for the harness (capability
-`metadata.configured.full_access`) when it reports one. Receipts then add
-`node_default_profile` (`full_access` or `requester`) and, when full access is
-off, `full_access_available: false` with a one-line `full_access_note` on
+`metadata.configured.full_access`) when it reports one for that harness.
+Only then do receipts before readiness add `node_default_profile` (`full_access`
+or `requester`) and, when full access is off, `full_access_available: false` with a one-line `full_access_note` on
 turning it on once in the node's spawn settings. Once the spawn is ready, the
 node's own `approval_profile`, `approval_profile_source` and `prompts_to`
 replace the advertisement (`applied_approval_profile`,
-`applied_approval_profile_source`, `prompts_to`); the node's free-text note is
-never kept. Older nodes keep their earlier default, and no default is described
+`applied_approval_profile_source`, `prompts_to`, and `node_default_profile`
+derived from them, also when no `full_access` was advertised); the node's
+free-text note is never kept. Older nodes keep their earlier default, and no default is described
 for them. `list_relay_spawn_targets` shows the per-harness `full_access`.
 
 Explicit `requester` sends approvable prompts to the authenticated spawning
