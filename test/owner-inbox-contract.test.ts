@@ -70,3 +70,39 @@ test("owner-inbox v1 shared contract, Control adapter and production stores", as
   assert.equal(Number(delivered.n),accepted.size); // Stable id across an ambiguous provider outcome.
   assert.equal((await flushInboxAlerts(service.deps,send)).delivered,0);
 });
+
+test("question creation samples time after a delayed quota lock", async t => {
+  const db = new PGliteDatabase(); t.after(() => db.close()); await migrate(db);
+  const owner = { workspaceId: randomUUID(), ownerUserId: randomUUID() }, org = randomUUID();
+  await db.query("INSERT INTO users(id,email,name) VALUES ($1,'clock@example.test','Owner')", [owner.ownerUserId]);
+  await db.query("INSERT INTO organizations(id,name) VALUES ($1,'Clock')", [org]);
+  await db.query("INSERT INTO organization_memberships(organization_id,user_id,role) VALUES ($1,$2,'owner')", [org,owner.ownerUserId]);
+  await db.query("INSERT INTO workspaces(id,organization_id,name) VALUES ($1,$2,'Clock')", [owner.workspaceId,org]);
+  // Model a long wait at the quota lock without sleeping or using a real DB.
+  // The clock advances when the lock row is acquired, before time is sampled.
+  await db.exec(`SET search_path TO public, pg_catalog;
+    SELECT set_config('owner_inbox.test_time','2026-12-09T00:00:00Z',false);
+    CREATE FUNCTION public.clock_timestamp() RETURNS timestamptz LANGUAGE sql AS
+      $$ SELECT current_setting('owner_inbox.test_time')::timestamptz $$;
+    CREATE FUNCTION advance_quota_clock() RETURNS trigger LANGUAGE plpgsql AS $$ BEGIN
+      PERFORM set_config('owner_inbox.test_time','2026-12-09T01:05:00Z',false); RETURN NEW; END $$;
+    CREATE TRIGGER delayed_quota BEFORE INSERT ON human_inbox_quota_locks
+      FOR EACH ROW EXECUTE FUNCTION advance_quota_clock();`);
+  const requester = {agentId:"clock-requester",name:"Requester"};
+  const input = {question:"Continue?",severity:"normal" as const,idempotency_key:"clock",inbox_version:1 as const,expires_in_minutes:1};
+  const created = await openQuestion(db,owner,requester,input);
+  assert.equal(created.created_at,"2026-12-09T01:05:00.000Z");
+  assert.equal(created.expires_at,"2026-12-09T01:06:00.000Z");
+  assert.equal(created.status,"pending");
+  // A replay that expires during the same wait must also use post-lock time.
+  await db.query(`UPDATE human_inbox_questions SET created_at='2026-12-08T23:59:30Z',expires_at='2026-12-09T00:00:30Z' WHERE id=$1`,[created.request_id]);
+  await db.query("SELECT set_config('owner_inbox.test_time','2026-12-09T00:00:00Z',false)");
+  assert.equal((await openQuestion(db,owner,requester,input)).status,"expired");
+  await db.query(`INSERT INTO human_inbox_questions
+    (id,workspace_id,owner_user_id,requester_agent_id,requester_agent_name,question,severity,idempotency_key,created_at,expires_at)
+    SELECT 'huq_clockquota'||n,$1,$2,$3,'Requester','Continue?','normal','quota'||n,
+      '2026-12-08T23:59:30Z'::timestamptz,'2026-12-09T00:00:30Z'::timestamptz FROM generate_series(1,20) n`,
+    [owner.workspaceId,owner.ownerUserId,requester.agentId]);
+  await db.query("SELECT set_config('owner_inbox.test_time','2026-12-09T00:00:00Z',false)");
+  assert.equal((await openQuestion(db,owner,requester,{...input,idempotency_key:"after-quota-expiry"})).status,"pending");
+});

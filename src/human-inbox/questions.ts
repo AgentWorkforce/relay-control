@@ -66,9 +66,11 @@ export async function openQuestion(database: Database, owner: Owner, requester: 
   const lifetime = input.expires_in_minutes === undefined ? input.inbox_version === 1 ? 3_600_000 : null : input.expires_in_minutes * 60_000;
   return database.transaction(async tx => {
     if (!await memberRole(tx, owner.workspaceId, owner.ownerUserId, true)) throw new InboxMembershipGone();
+    await lockInboxQuota(tx, owner);
+    // Quota acquisition can wait: creation, expiry and replay status must use
+    // the clock after that wait, as must the pending quota below.
     const now = await questionTime(tx, clock);
     const expiresAt = lifetime === null ? null : new Date(now.getTime() + lifetime);
-    await lockInboxQuota(tx, owner);
     const replay = (await tx.query<QuestionRow>(`SELECT ${COLUMNS} FROM human_inbox_questions
       WHERE workspace_id=$1 AND owner_user_id=$2 AND requester_agent_id=$3 AND idempotency_key=$4`,
     [owner.workspaceId, owner.ownerUserId, requester.agentId, input.idempotency_key])).rows[0];
