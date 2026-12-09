@@ -85,6 +85,15 @@ Discover the MCP protected resource and its authorization server using approved 
 - [PostHog's documented WAG setup](https://posthog.com/docs/api/oidc/claude-managed-agents) exposes a Claude Managed Agents provider by Anthropic issuer ID. It requires `aud_tenant` set to the regional project URL, uses a project service account as the permission ceiling, and matches workspace or agent claims. Ask PostHog whether its WAG policy can register a general Relay HTTPS issuer and preserve the external workload ID in the audit log. Confirm the exact claim template and supported lifetime before trying a sandbox exchange.
 - [Anthropic's launch](https://claude.com/resources/articles/workload-authorization-grant) names Datadog as a WAG acceptor. Datadog's [MCP setup](https://docs.datadoghq.com/mcp_server/setup/) documents regional resource URLs. Its [Cross-App Access guide](https://docs.datadoghq.com/account_management/org_settings/cross_app_access/) describes the separate ID-JAG user-delegation flow. Ask Datadog for the WAG onboarding and tenant mapping for a Relay issuer, then use the selected site's metadata and start with a read-only observability scope.
 
+Public metadata checked on 2026-12-09 identifies the following routes.
+
+| MCP resource | Authorization-server issuer used as `aud` | Token endpoint |
+| --- | --- | --- |
+| [PostHog](https://mcp.posthog.com/.well-known/oauth-protected-resource/mcp) | `https://oauth.posthog.com` | `https://oauth.posthog.com/oauth/token/` |
+| [Datadog US1](https://mcp.datadoghq.com/.well-known/oauth-protected-resource/v1/mcp) | `https://mcp.datadoghq.com/v1/mcp` | `https://app.datadoghq.com/api/v2/oauth2/token` |
+
+Both authorization servers advertise the JWT bearer grant, with ID-JAG as the only currently advertised grant profile. An advertised JWT bearer grant alone therefore cannot discover vendor WAG support. Draft §8 recommends WAG advertisement, so a vendor-confirmed configuration can pin the known endpoints and profile for the sandbox. PostHog's Claude guide omits requested `scope` and applies the trusted workload policy scopes. Verify those choices for the Relay registration with the vendor. [PostHog metadata](https://oauth.posthog.com/.well-known/oauth-authorization-server), [Datadog US1 metadata](https://mcp.datadoghq.com/.well-known/oauth-authorization-server/v1/mcp).
+
 If a vendor supports only a shared issuer plus tenant claim, use a separately reviewed vendor profile with a signed `tenant` claim as in ID-JAG §3.1 and a pinned tenant mapping, conditional on vendor support for a Relay-owned issuer (§6.3). Keep dedicated issuers as the default. Fail the WAG configuration if a vendor cannot register the Relay issuer. A fallback to shared connector credentials would lose workload attribution.
 
 ## Implementation and rollout
