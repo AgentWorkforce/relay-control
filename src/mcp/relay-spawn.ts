@@ -6,7 +6,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { SqlExecutor } from "../database.js";
 import {
-  RELAY_HARNESS_ID_PATTERN, RELAY_APPROVAL_PROFILES, RELAY_NODE_PAGE_LIMIT, RelaycastCallError, type RelayApprovalProfile, type RelaycastClient, type RelaySpawnInvocation, type RelaySpawnTarget,
+  RELAY_HARNESS_ID_PATTERN, RELAY_APPROVAL_PROFILES, RELAY_NODE_PAGE_LIMIT, RelaycastCallError, type RelayApprovalProfile, type RelaycastClient, type RelaySpawnApplied, type RelaySpawnInvocation, type RelaySpawnPromptsTo, type RelaySpawnTarget,
 } from "../messaging/relaycast.js";
 import { LAUNCH_ROLE_REFUSAL } from "./catalog.js";
 import type { McpContext } from "./context.js";
@@ -14,7 +14,7 @@ import type { RelayLaunchCheck } from "./relay-launch-check.js";
 import { relayLaunchCredentials, type RelayLaunchCredentials } from "./relay-launch-credentials.js";
 import { ownerHash, relayFailure, relayService, RelayToolError, type SpawnActor } from "./relay-participants.js";
 import {
-  alternativesFor, notAllowedMessage, rankTargets, type PlacedTarget, type PlacementRanking, type SpawnNodeOwner,
+  alternativesFor, notAllowedMessage, rankTargets, spawnPlacement, type PlacedTarget, type PlacementRanking, type SpawnNodeOwner,
 } from "./spawn-placement/index.js";
 
 /**
@@ -90,7 +90,7 @@ export const spawnInput = z.object({
   worker_cwd: z.string().max(1024).refine(value => /^(\/|[A-Za-z]:[\\/])/.test(value) && !/[\x00-\x1f\x7f$`]/.test(value)
     && !value.split(/[\\/]/).includes(".."), "Use a literal absolute directory on the selected machine.").optional()
     .describe("worker_cwd (strongly recommended): absolute working directory for the agent on the target machine. If omitted, the node applies the machine default."),
-  approval_profile: z.enum(RELAY_APPROVAL_PROFILES).optional().describe("Optional prompt policy. Omit to preserve the node default. requester lets the authenticated spawning agent and machine owner answer over Relay; interactive excludes spawning-requester approval (owner and independently authorized leaders retain access); full_access disables prompts only when the machine owner enabled it for this harness."),
+  approval_profile: z.enum(RELAY_APPROVAL_PROFILES).optional().describe("Optional prompt policy. Omit it for the node default: on nodes that report one, full access (no prompts) where the machine owner enabled it for this harness, otherwise requester. requester sends approvable prompts to the authenticated spawning agent, not to the machine owner, who may still answer and is sent them only if the spawning agent cannot answer; interactive excludes spawning-requester approval (owner and independently authorized leaders retain access); full_access disables prompts only when the machine owner enabled it for this harness."),
   idempotency_key: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/).optional()
     .describe("Use a stable key for this launch. Reuse it after a lost response; a new request without a key may describe another launch."),
 }).strict();
@@ -102,14 +102,67 @@ type SpawnInput = z.infer<typeof spawnInput>;
 export type SpawnState = "reserved" | "accepted" | "unknown" | "ready" | "failed" | "releasing" | "released";
 export type SpawnOwner = { workspaceId: string; userId: string; authorityHash: string; relaycastWorkspaceId: string; actorId: string };
 export type SpawnFailure = { code: string; message: string; node: string; harness: string; retryable: boolean; observed_at: string };
-export type SpawnAudit = { event: string; at: string; failure?: SpawnFailure; approval_profile?: RelayApprovalProfile | "node_default" };
+export type SpawnAudit = { event: string; at: string; failure?: SpawnFailure; approval_profile?: RelayApprovalProfile | "node_default";
+  /** With `node_default`: the target's advertised full-access setting for the harness when reserved, if it said. */
+  full_access?: boolean;
+  /** At readiness: the approval profile the node says it applied, on current nodes. */
+  applied?: RelaySpawnApplied };
+
+/**
+ * The target's advertised full-access setting for `cli`, as an audit field,
+ * when the node states one and resolves an omitted profile as
+ * `relay:spawn-approval-default:v1` says; older nodes keep their earlier
+ * default, which this does not describe.
+ */
+function advertisedFullAccess(target: RelaySpawnTarget, cli: string): { full_access?: boolean } {
+  if (!target.approvalDefaultSupported) return {};
+  const advertised = spawnPlacement(target.raw).fullAccess;
+  return Object.hasOwn(advertised, cli) ? { full_access: advertised[cli]! } : {};
+}
+
+/**
+ * What an omitted approval_profile comes to on a node advertising
+ * `relay:spawn-approval-default:v1`: full access, or `requester`, saying
+ * where the agent's approvable prompts go (`prompts_to`, from the node once
+ * the spawn is ready) and how to turn full access on once. Before readiness
+ * it rests on the full access the target advertised when reserved.
+ */
+export function nodeDefaultProfile(cli: string, fullAccess: boolean | undefined, promptsTo?: RelaySpawnPromptsTo) {
+  if (fullAccess === undefined) return {};
+  if (fullAccess) return { node_default_profile: "full_access" as const };
+  const where = promptsTo === "spawning_agent"
+    ? "the agent's permission prompts go to the agent that spawned it, unless the machine owner turned approvals from spawning agents off"
+    : promptsTo === "refused"
+      ? "actions its harness would ask about are refused or cannot be answered remotely"
+      : promptsTo === "machine_owner"
+        ? "the agent's permission prompts go to the machine owner"
+        : "the agent's permission prompts go to the agent that spawned it where the harness sends them over Relay (unless the machine owner turned approvals from spawning agents off), and otherwise actions that would ask are refused";
+  return { node_default_profile: "requester" as const, full_access_available: false, ...(promptsTo ? { prompts_to: promptsTo } : {}),
+    full_access_note: `Full access was not on for ${cli} on this node, so ${where}. ` +
+      `Where the harness offers it, the machine owner can turn on full access for ${cli} once in the node's spawn settings (Agent Relay Desktop › Spawning on a desktop) to run later spawned agents without prompts.` };
+}
+
+/** The approval fields of a result: the node's own answer once ready, else what the target advertised. */
+function approvalFields(row: SpawnRow) {
+  const reserved = row.audit.find(entry => entry.event === "reserved");
+  const requested = reserved?.approval_profile ?? "node_default";
+  const applied = row.audit.find(entry => entry.event === "ready")?.applied;
+  if (applied) {
+    return { approval_profile: requested, applied_approval_profile: applied.approval_profile,
+      ...(applied.approval_profile_source ? { applied_approval_profile_source: applied.approval_profile_source } : {}),
+      ...(requested === "node_default"
+        ? nodeDefaultProfile(row.cli, applied.approval_profile === "full_access", applied.prompts_to)
+        : applied.prompts_to ? { prompts_to: applied.prompts_to } : {}) };
+  }
+  return { approval_profile: requested, ...(requested === "node_default" ? nodeDefaultProfile(row.cli, reserved?.full_access) : {}) };
+}
 export type SpawnRow = SpawnOwner & {
   id: string; idempotencyHash: string; requestHash: string; agentName: string; cli: string; nodeId: string; state: SpawnState;
   invocationId: string | null; workerId: string | null; workerAddress: string | null; releaseInvocationId: string | null;
   taskUnconfirmed: boolean; revision: number; audit: SpawnAudit[]; updatedAt: Date;
 };
 type SpawnPatch = Partial<Pick<SpawnRow, "state" | "invocationId" | "workerId" | "workerAddress" | "releaseInvocationId" | "taskUnconfirmed">> &
-  { failure?: SpawnFailure; event?: string; clearReleaseInvocation?: boolean };
+  { failure?: SpawnFailure; event?: string; clearReleaseInvocation?: boolean; applied?: RelaySpawnApplied };
 
 const COLUMNS = `id, workspace_id, user_id, authority_hash, relaycast_workspace_id, actor_id, idempotency_hash, request_hash,
   agent_name, cli, node_id, state, invocation_id, worker_id, worker_address, release_invocation_id, task_unconfirmed,
@@ -207,8 +260,9 @@ export function spawnStore(database: { query: SqlExecutor["query"]; transaction<
     /** Revision compare-and-swap; a lost race returns the current row. */
     async update(row: SpawnRow, patch: SpawnPatch): Promise<SpawnRow> {
       assertSpawnPatch(row, patch);
-      const { failure, event, clearReleaseInvocation, ...columns } = patch;
-      const audit = [...row.audit, { event: event ?? patch.state ?? "updated", at: new Date().toISOString(), ...(failure ? { failure } : {}) }];
+      const { failure, event, clearReleaseInvocation, applied, ...columns } = patch;
+      const audit = [...row.audit, { event: event ?? patch.state ?? "updated", at: new Date().toISOString(), ...(failure ? { failure } : {}),
+        ...(applied && patch.state === "ready" ? { applied } : {}) }];
       const changed = await database.query(
         `UPDATE relay_spawns SET state = COALESCE($8, state), invocation_id = COALESCE($9, invocation_id),
            worker_id = COALESCE($10, worker_id), worker_address = COALESCE($11, worker_address),
@@ -311,7 +365,7 @@ function releaseDispatched(row: SpawnRow): boolean {
 function result(row: SpawnRow) {
   const recorded = [...row.audit].reverse().find(entry => entry.failure)?.failure ?? failure(null, row.nodeId, row.cli);
   return {
-    approval_profile: row.audit.find(entry => entry.event === "reserved")?.approval_profile ?? "node_default",
+    ...approvalFields(row),
     spawn_id: row.id, name: row.agentName, cli: row.cli, target_node: row.nodeId, status: row.state,
     ready: row.state === "ready", address: row.state === "ready" ? row.workerAddress : null,
     ...(row.taskUnconfirmed ? { warning: "spawn_task_unconfirmed" } : {}),
@@ -412,7 +466,7 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
       throw new RelayToolError("The launched agent identity is not yet verified. Check status again; do not launch a replacement.");
     }
     return deps.store.update(row, { state: "ready", workerId: agent.id, workerAddress: agent.address!,
-      taskUnconfirmed: invocation.taskUnconfirmed });
+      taskUnconfirmed: invocation.taskUnconfirmed, ...(invocation.applied ? { applied: invocation.applied } : {}) });
   }
 
   const memoryPolicy = deps.memoryPolicy ?? DEFAULT_MEMORY_POLICY;
@@ -619,7 +673,8 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
         const reserved = await deps.store.reserve({ ...owned, id: randomUUID(), idempotencyHash, requestHash,
           agentName: input.name, cli: input.cli, nodeId: target.id, state: "reserved", invocationId: null, workerId: null,
           workerAddress: null, releaseInvocationId: null, taskUnconfirmed: false, revision: 0,
-          audit: [{ event: "reserved", at: now, approval_profile: input.approval_profile ?? "node_default" }] });
+          audit: [{ event: "reserved", at: now, approval_profile: input.approval_profile ?? "node_default",
+            ...(input.approval_profile ? {} : advertisedFullAccess(target, input.cli)) }] });
         if (!reserved.created) return result(reserved.row);
         let row = reserved.row;
         // Minted before the launch is sent and kept sealed; the invocation below never carries it.
@@ -776,7 +831,7 @@ export function registerRelaySpawnTools(server: McpServer, context: McpContext, 
     inputSchema: targetsInput.shape, annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   }, input => run(service => service.targets(input)));
   server.registerTool("spawn_relay_agent", {
-    description: "Start an agent on one exact allowed target_node (a node id from list_relay_spawn_targets, or a name that only one node has, live) with a harness that target advertises. Among nodes sharing a name case-insensitively, the exact (case-sensitive) stored name wins when that node is live; otherwise the name is refused, and a value matching nothing is refused with the valid ids and names. The receipt always records the node id. worker_cwd (strongly recommended) is the absolute working directory on that machine. approval_profile requires node-advertised support when explicit; omit it to preserve the node default; requester lets the authenticated spawning agent and machine owner answer prompts over Relay, interactive excludes requester approval, and full_access requires the machine owner to enable it for this harness. Nothing is selected, queued, retried or rerouted automatically. Permission, capacity, availability and (when the memory policy enforces) free memory are rechecked; a rejection returns a structured failure and allowed alternatives that would take the launch now. spawn_memory_low is retryable. An accepted result includes spawn_id and is not yet a readiness confirmation; poll get_relay_spawn_status.",
+    description: "Start an agent on one exact allowed target_node (a node id from list_relay_spawn_targets, or a name that only one node has, live) with a harness that target advertises. Among nodes sharing a name case-insensitively, the exact (case-sensitive) stored name wins when that node is live; otherwise the name is refused, and a value matching nothing is refused with the valid ids and names. The receipt always records the node id. worker_cwd (strongly recommended) is the absolute working directory on that machine. approval_profile requires node-advertised support when explicit; omit it for the node default (on nodes that report one: full access where the machine owner enabled it, otherwise requester; targets show full_access per harness and the result says which applied); requester sends approvable prompts to the authenticated spawning agent, not to the machine owner, who may still answer and gets them only if the spawning agent cannot, interactive excludes requester approval, and full_access requires the machine owner to enable it for this harness. Nothing is selected, queued, retried or rerouted automatically. Permission, capacity, availability and (when the memory policy enforces) free memory are rechecked; a rejection returns a structured failure and allowed alternatives that would take the launch now. spawn_memory_low is retryable. An accepted result includes spawn_id and is not yet a readiness confirmation; poll get_relay_spawn_status.",
     inputSchema: spawnInput.shape, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   }, (input, extra) => run(service => service.spawn(input, extra.requestId)));
   server.registerTool("get_relay_spawn_status", {

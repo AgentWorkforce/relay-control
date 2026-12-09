@@ -27,6 +27,13 @@ export type PlacedTarget = {
   allowed: boolean;
   repositories: string[];
   harness_versions: Record<string, string>;
+  /**
+   * Whether each harness runs spawned agents without permission prompts
+   * (the machine owner's full-access setting), where the node says. Where it
+   * is off, an omitted approval_profile sends the agent's prompts to the
+   * spawning agent. Absent for nodes that do not say.
+   */
+  full_access?: Record<string, boolean>;
   load: PlacementLoad | null;
   why: string;
   /** Present unless the memory policy is off: whether this target would take the launch now. */
@@ -70,6 +77,7 @@ function candidate(target: RelaySpawnTarget, owner: SpawnNodeOwner | undefined, 
     allowed: decision.allowed,
     repositories: placement.repositories,
     harness_versions: placement.harnessVersions,
+    ...(Object.keys(placement.fullAccess).length > 0 ? { full_access: placement.fullAccess } : {}),
     load: placement.load,
     why: why(kind, owner, decision),
   };
