@@ -291,8 +291,8 @@ async function bridgeAudit(ctx: Ctx): Promise<Array<{ action: string; actor_kind
 }
 
 async function latestSession(ctx: Ctx, userId: string) {
-  const result = await ctx.database.query<{ workspace_id: string; organization_id: string; label: string }>(
-    "SELECT workspace_id, organization_id, label FROM token_sessions WHERE user_id = $1 ORDER BY created_at DESC, id LIMIT 1",
+  const result = await ctx.database.query<{ workspace_id: string; organization_id: string; label: string; browser_auth_time: number | null }>(
+    "SELECT workspace_id, organization_id, label, extract(epoch from browser_authenticated_at)::int AS browser_auth_time FROM token_sessions WHERE user_id = $1 ORDER BY created_at DESC, id LIMIT 1",
     [userId],
   );
   return result.rows[0];
@@ -350,7 +350,8 @@ test("cloud bridge consume: signs an imported member in without creating anythin
     workspaces: await count(ctx, "workspaces"),
     invitations: await count(ctx, "organization_invitations"),
   };
-  const signedIn = await bridge(ctx, { sub: alice, email: "someone-else@acme.test" }, { next: "/settings?tab=people" });
+  const authTime = nowSeconds() - 121;
+  const signedIn = await bridge(ctx, { sub: alice, email: "someone-else@acme.test", auth_time: authTime }, { next: "/settings?tab=people" });
   assert.equal(signedIn.result.status, 303, signedIn.result.text);
   assert.equal(signedIn.result.headers.get("location"), "/settings?tab=people");
   const sessionLine = signedIn.result.setCookies.find((line) => line.startsWith("agent_relay_session="));
@@ -366,6 +367,7 @@ test("cloud bridge consume: signs an imported member in without creating anythin
   const session = await latestSession(ctx, alice);
   assert.equal(session?.label, LABEL);
   assert.equal(session?.workspace_id, ctx.workspaceId);
+  assert.equal(session?.browser_auth_time, authTime);
 
   assert.deepEqual({
     users: await count(ctx, "users"),

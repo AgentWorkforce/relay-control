@@ -1669,7 +1669,8 @@ export function createApp(input: {
       response.setHeader("referrer-policy", "no-referrer");
       text(response, 200, ownerLinkPage({
         registrationId, signInPath: "/login?next=" + encodeURIComponent(next),
-        confirmation: preview && principal ? { email: preview.email, workspaceName: principal.workspaceName, cloudOrigin: preview.cloud_origin,
+        switchWorkspace: preview?.kind === "switch_workspace" ? preview.workspaceName : null,
+        confirmation: preview?.kind === "confirm" && principal ? { email: preview.email, workspaceName: principal.workspaceName, cloudOrigin: preview.cloud_origin,
           requestPath: "/cloud/api/v1/workspaces/" + encodeURIComponent(principal.workspaceId) + "/workload-owner-links/confirm",
           revision: preview.registration_revision, recent: preview.recent } : null,
       }), "text/html");

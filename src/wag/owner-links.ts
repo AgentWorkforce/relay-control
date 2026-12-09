@@ -76,12 +76,18 @@ export function createWagOwnerLinks(db: Database, pairs: readonly LinkRegistrati
   return {
     async preview(account: LinkAccount, registrationId: string) {
       const pair = byPairId.get(registrationId);
-      if (!pair || pair.workspaceId !== account.workspaceId) return null;
+      if (!pair) return null;
       return db.transaction(async tx => {
         const orgId = await lockPairMember(tx, pair, account.userId);
+        if (!orgId) return null;
+        if (pair.workspaceId !== account.workspaceId) {
+          const { rows: [workspace] } = await tx.query<{ name: string }>(
+            "SELECT name FROM workspaces WHERE id = $1", [pair.workspaceId]);
+          return workspace ? { kind: "switch_workspace" as const, workspaceName: workspace.name } : null;
+        }
         if (orgId !== account.organizationId) return null;
         const identity = await browserIdentity(tx, account, orgId);
-        return identity ? { ...resultBinding(pair), ...identity } : null;
+        return identity ? { kind: "confirm" as const, ...resultBinding(pair), ...identity } : null;
       });
     },
 

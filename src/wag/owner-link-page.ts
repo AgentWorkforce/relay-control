@@ -12,6 +12,7 @@ type Confirmation = {
 export function ownerLinkPage(input: {
   registrationId: string;
   signInPath: string;
+  switchWorkspace: string | null;
   confirmation: Confirmation | null;
 }): string {
   const details = input.confirmation;
@@ -24,9 +25,10 @@ export function ownerLinkPage(input: {
   const data = JSON.stringify(input).replaceAll("<", "\\u003c");
   return page("Confirm a Cloud account link", `<h1>Confirm a Cloud account link</h1>
 <p>Use the Control account shown here to verify ownership of workloads for the paired Cloud site.</p>
+${input.switchWorkspace ? `<p>Switch to <strong>${escapeHtml(input.switchWorkspace)}</strong> in Control, then reload this page.</p>` : ""}
 ${form}
 <p class="alert" id="status" role="status"></p>
-<div id="sign-in"${details?.recent ? " hidden" : ""}><a class="btn secondary" href="${escapeHtml(input.signInPath)}">Sign in to Control</a></div>`, `
+<div id="sign-in"${details?.recent || input.switchWorkspace ? " hidden" : ""}><a class="btn secondary" href="${escapeHtml(input.signInPath)}">Sign in to Control</a></div>`, `
 const input = ${data};
 const status = document.getElementById("status");
 const signIn = document.getElementById("sign-in");
@@ -59,7 +61,7 @@ if (!challenge) {
         document.getElementById("proof").hidden = false;
         copy.select();
         sessionStorage.removeItem(key);
-        status.textContent = "Copy this confirmation and paste it into Cloud within two minutes.";
+        status.textContent = "Copy this confirmation and paste it only into your own Cloud tab within two minutes.";
       } else if (result.error === "recent_authentication_required" || response.status === 401) {
         status.textContent = "Sign in again to confirm this account.";
         signIn.hidden = false;

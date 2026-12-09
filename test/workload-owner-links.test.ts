@@ -26,14 +26,15 @@ test("a paired Cloud service redeems one proof from a signed-in Control account"
   await db.query(`INSERT INTO workspaces (id, organization_id, name, relaycast_workspace_id, relaycast_api_key_ciphertext)
     VALUES ($1, $2, 'Example workspace', $3, 'fixture-binding')`, [workspace, org, relayWorkspace]);
 
-  async function session(scopes: string[], authenticatedAt: "recent" | "expired" | "unknown" = "recent") {
+  async function session(scopes: string[], authenticatedAt: "recent" | "expired" | "unknown" = "recent",
+    workspaceId = workspace, refreshToken = opaqueToken("sh_rt_")) {
     const id = randomUUID();
     const token = opaqueToken("sh_at_");
     await db.query(`INSERT INTO token_sessions (id, token_family_id, user_id, organization_id, workspace_id, label, scopes,
       access_token_hash, refresh_token_hash, access_token_expires_at, refresh_token_expires_at, browser_authenticated_at, last_refreshed_at)
       VALUES ($1, $1, $2, $3, $4, 'Example session', $5, $6, $7, now() + interval '1 hour', now() + interval '1 day',
       CASE $8::text WHEN 'recent' THEN now() WHEN 'expired' THEN now() - interval '10 minutes' END, now())`,
-    [id, owner, org, workspace, scopes, hashSecret(token), hashSecret(opaqueToken("sh_rt_")), authenticatedAt]);
+    [id, owner, org, workspaceId, scopes, hashSecret(token), hashSecret(refreshToken), authenticatedAt]);
     return token;
   }
 
@@ -102,6 +103,24 @@ test("a paired Cloud service redeems one proof from a signed-in Control account"
   assert.match(content, /owner@example\.test/);
   assert.match(content, /Example workspace/);
   assert.match(content, /cloud\.example\.test/);
+  const other = randomUUID();
+  await db.query(`INSERT INTO workspaces (id, organization_id, name, relaycast_workspace_id, relaycast_api_key_ciphertext)
+    VALUES ($1, $2, 'Other workspace', 'other-binding', 'fixture-binding')`, [other, org]);
+  const wrongWorkspace = await session(["account"], "recent", other);
+  const previewPath = `/cloud/workload-owner-links/confirm?registration_id=${registrationId}`;
+  const mismatch = await fetch(local + previewPath, { headers: { cookie: `agent_relay_session=${wrongWorkspace}` } });
+  assert.match(await mismatch.text(), /Switch to <strong>Example workspace<\/strong>/);
+  const signedOut = await fetch(local + previewPath);
+  assert.doesNotMatch(await signedOut.text(), /Example workspace/);
+
+  const refreshToken = opaqueToken("sh_rt_");
+  const stale = await session(["account"], "expired", workspace, refreshToken);
+  const timestamp = "SELECT browser_authenticated_at FROM token_sessions WHERE access_token_hash = $1";
+  const before = await db.query(timestamp, [hashSecret(stale)]);
+  const refreshed = await request(local, "/api/v1/auth/token/refresh", { method: "POST", body: { refreshToken } });
+  assert.equal(refreshed.status, 200);
+  assert.deepEqual((await db.query(timestamp, [hashSecret(refreshed.body.accessToken)])).rows, before.rows);
+  assert.equal((await confirm(proof, { ...browser, cookie: `agent_relay_session=${refreshed.body.accessToken}` })).status, 403);
 
   const issued = await confirm(proof);
   assert.equal(issued.status, 201);
