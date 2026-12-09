@@ -248,7 +248,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         try {
           const owner = { grantId: oauth.access.grantId, userId: context.principal.userId,
             organizationId: context.workspace.organizationId, workspaceId: context.workspace.id };
-          history.defer(owner, toolRecords(owner, String(params.name), record(params.arguments), result, startedAt, context.now?.() ?? new Date()));
+          await history.defer(owner, toolRecords(owner, String(params.name), record(params.arguments), result, startedAt, context.now?.() ?? new Date()));
         } catch { console.warn("[chatgpt-history] preparation failed"); }
       }
       return result.result ? ok(record(result.result)) : envelope({ error: result.error }, response.status);

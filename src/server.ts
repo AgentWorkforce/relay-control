@@ -352,12 +352,12 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   await mcpOAuthTeardown.stop();
   await grokRoutines.stop();
   await chatEventsWorker?.stop();
-  await chatgptSessionHistory.drain();
   await factory.stop();
   identity.stop();
   await emitStopping(analytics, signal, analyticsConfig.shutdownDeadlineMs);
   app.closeUpgrades();
   server.close(async () => {
+    await chatgptSessionHistory.drain();
     await database.close();
     process.exit(0);
   });

@@ -7,8 +7,9 @@ The pilot captures Relay direct messages and an allowlist of Relay tool activity
 on the authenticated ChatGPT Events endpoint. Incoming messages are recorded
 before webhook delivery, without requiring ChatGPT to read or save the event.
 Successful `get_event` and `get_recent_events` reads use the same native message
-identity. Sends use the Relay receipt's message id. A connection has one stable
-`chatgpt` Relay session; crossing midnight cannot duplicate a message.
+identity. Sends use the Relay receipt's message id. Daily `chatgpt` sessions use
+native message time; an untimestamped send uses a source-keyed session. This
+preserves retention boundaries without duplicating a message across midnight.
 
 Tool records contain name, status and duration, without arbitrary arguments or
 results. Message text passes the existing Technical Foul scrubber, loses URLs
@@ -41,8 +42,9 @@ Each upload retries one transient failure with identical bytes and batch/revisio
 ids. Receipts must acknowledge the exact revision ids. Large reads split below
 the edge's 2 MiB limit, within a shared 20-second network budget. A failed
 incoming-message upload leaves the existing durable webhook delivery pending;
-the normal Events retry/retention limits still apply. Tool activity runs after
-the response in a bounded in-memory queue and has no durable crash/outage outbox.
+the normal Events retry/retention limits still apply. Tool capture applies
+bounded backpressure before returning the completed tool response. It has no
+durable crash/outage outbox.
 That limitation remains a readiness dependency if lossless capture is required.
 
 ## Verification and remaining gates

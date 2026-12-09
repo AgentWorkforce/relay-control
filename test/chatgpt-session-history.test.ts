@@ -98,3 +98,72 @@ test("revocation between a failed first upload and retry stops the second write"
   assert.equal(await history.record(owner, [messageRecord(owner, eventMessage(event)!)!]), "unauthorized");
   assert.equal(writes, 1);
 });
+
+
+test("message partitions follow native time and untimestamped sends cannot move on a later retry", () => {
+  const callback = messageRecord(owner, eventMessage(event)!)!;
+  assert.ok(callback.sessionId.endsWith("2026-12-09"));
+  const send = (at: Date) => toolRecords(owner, "send_relay_message", { text: "safe outgoing" },
+    { result: { structuredContent: { message_id: "native-send-id" } } }, at, at)[0]!;
+  const first = send(now), retried = send(new Date("2026-12-10T08:00:00Z"));
+  assert.deepEqual(first, retried);
+  assert.ok(first.sessionId.includes("sent-"));
+});
+
+
+test("tool timing survives the wire and non-HTTP credential URLs are omitted", () => {
+  const records = toolRecords(owner, "relay_events_status", {}, { result: {} }, now, new Date(now.getTime() + 25));
+  const wire = deliveryRequest(owner, records).batch.records[0]!;
+  assert.equal(JSON.parse(String(wire.payload.envelope_record_json)).durationMs, 25);
+  assert.ok(!historyText("ftp://user:private-value@example.test/file").includes("private-value"));
+});
+
+test("an exhausted or cancelled pump never outlives session minting or sends a batch", async () => {
+  const controller = new AbortController();
+  let started!: () => void;
+  const mintStarted = new Promise<void>(resolve => { started = resolve; });
+  let writes = 0;
+  const history = new ChatgptSessionHistory({ enabled: () => true, authorize: async () => true,
+    pushSession: async (_scope, signal) => {
+      assert.ok(signal);
+      started();
+      return new Promise((_resolve, reject) => signal!.addEventListener("abort", () => reject(signal!.reason), { once: true }));
+    },
+    fetchImpl: async () => { writes++; throw new Error("must not upload"); },
+  });
+  assert.equal(await history.record(owner, [messageRecord(owner, eventMessage(event)!)!], {
+    deadline: Date.now() - 1, signal: controller.signal,
+  }), "failed");
+  const pending = history.record(owner, [messageRecord(owner, eventMessage(event)!)!], {
+    deadline: Date.now() + 1_000, signal: controller.signal,
+  });
+  await mintStarted;
+  controller.abort();
+  assert.equal(await pending, "failed");
+  assert.equal(writes, 0);
+});
+
+test("tool capture applies backpressure at capacity instead of discarding records", async () => {
+  const releases: Array<() => void> = [];
+  let writes = 0;
+  const history = new ChatgptSessionHistory({ enabled: () => true, authorize: async () => true,
+    pushSession: async () => ({ baseUrl: "https://pipeline.example.test", accessToken: "fake" }),
+    fetchImpl: async (_url, init) => {
+      writes++;
+      const body = JSON.parse(String(init?.body));
+      return new Promise<Response>(resolve => releases.push(() => resolve(Response.json({ batchId: body.batch.batch_id,
+        acceptedRevisionIds: body.batch.records.map((r: { revision_id: string }) => r.revision_id) }))));
+    },
+  });
+  const records = [messageRecord(owner, eventMessage(event)!)!];
+  const first = Array.from({ length: 100 }, () => history.defer(owner, records));
+  const queued = history.defer(owner, records);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(writes, 100);
+  for (const release of releases.splice(0)) release();
+  await Promise.all(first);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.equal(writes, 101);
+  for (const release of releases.splice(0)) release();
+  await queued;
+});

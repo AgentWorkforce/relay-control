@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { drainBody } from "../../drain-body.js";
 import type { PushSessionFactory } from "../../amp/history.js";
 import { scrubText } from "../../telemetry/technical-foul-scrub.js";
 import type { Database } from "../../database.js";
@@ -17,7 +18,7 @@ const MAX_TEXT = 16_384;
 
 /** Bound before scrubbing; omit URLs entirely (they can be bearer capabilities). */
 export function historyText(value: string): string {
-  const scrubbed = scrubText(value.slice(0, 262_144).replace(/https?:\/\/[^\s<>"']+/giu, "[link omitted]"));
+  const scrubbed = scrubText(value.slice(0, 262_144).replace(/(?:[a-z][a-z0-9+.-]*:\/\/|(?:data|mailto|blob):)[^\s<>"']+/giu, "[link omitted]"));
   const bytes = Buffer.from(scrubbed);
   if (bytes.length <= MAX_TEXT) return scrubbed;
   let end = MAX_TEXT;
@@ -30,7 +31,10 @@ export function messageRecord(owner: HistoryOwner, message: RelayHistoryMessage)
   const at = message.at ? new Date(message.at) : null;
   if (!message.id || (at && !Number.isFinite(at.getTime())) || (!at && message.direction === "received")) return null;
   const connection = hash(["relay-events-session", owner.grantId]).slice(0, 24);
-  return { v: 1, lens: "history", source: "chatgpt", sessionId: `chatgpt-${connection}-relay`,
+  // Preserve daily session/retention boundaries. A receipt without native
+  // time gets a source-keyed session, so retry time cannot move its identity.
+  const partition = at ? at.toISOString().slice(0, 10) : `sent-${hash(message.id).slice(0, 16)}`;
+  return { v: 1, lens: "history", source: "chatgpt", sessionId: `chatgpt-${connection}-${partition}`,
     eventId: `relay-message:${hash([owner.workspaceId, owner.grantId, message.direction, message.id])}`,
     kind: message.direction === "sent" ? "assistant" : "user", type: "relay_message",
     actorRole: message.direction === "sent" ? "assistant" : "user", ...(at ? { ts: at.toISOString() } : {}),
@@ -73,11 +77,24 @@ export function toolRecords(owner: HistoryOwner, tool: string, args: Record<stri
   const callId = randomUUID();
   const connection = hash(["relay-events-session", owner.grantId]).slice(0, 24);
   records.push({ v: 1, lens: "history", source: "chatgpt",
-    sessionId: `chatgpt-${connection}-relay`, eventId: `relay-tool:${callId}`,
+    sessionId: `chatgpt-${connection}-${startedAt.toISOString().slice(0, 10)}`, eventId: `relay-tool:${callId}`,
     kind: "tool_result", type: "tool_result", actorRole: "tool_result", toolName: tool,
     ts: finishedAt.toISOString(), taskTitle: "ChatGPT · Agent Relay", content: `${tool}: ${failed ? "error" : "ok"}`,
-    toolStatus: failed ? "error" : "ok", durationMs: Math.max(0, finishedAt.getTime() - startedAt.getTime()) });
+    toolStatus: failed ? "error" : "ok", durationMs: Math.max(0, finishedAt.getTime() - startedAt.getTime()),
+    record: { status: failed ? "error" : "ok", durationMs: Math.max(0, finishedAt.getTime() - startedAt.getTime()) } });
   return records;
+}
+
+/** Bound non-HTTP admission work too; a late result cannot start an upload. */
+async function withinBudget<T>(signal: AbortSignal, run: () => Promise<T>): Promise<T> {
+  signal.throwIfAborted();
+  let abort: () => void = () => {};
+  const stopped = new Promise<never>((_resolve, reject) => {
+    abort = () => reject(signal.reason);
+    signal.addEventListener("abort", abort, { once: true });
+  });
+  try { return await Promise.race([run(), stopped]); }
+  finally { signal.removeEventListener("abort", abort); }
 }
 
 export type HistoryOutcome = "recorded" | "disabled" | "push_session_unavailable" | "unauthorized" | "failed";
@@ -92,7 +109,7 @@ export class ChatgptSessionHistory {
   constructor(readonly options: {
     enabled(workspaceId: string): boolean;
     authorize(owner: HistoryOwner): Promise<boolean>;
-    pushSession?: PushSessionFactory;
+    pushSession?: (scope: Parameters<PushSessionFactory>[0], signal?: AbortSignal) => ReturnType<PushSessionFactory>;
     fetchImpl?: typeof fetch;
   }) {}
 
@@ -100,50 +117,55 @@ export class ChatgptSessionHistory {
     return !this.options.enabled(workspaceId) ? "disabled" : this.options.pushSession ? "configured" : "push_session_unavailable";
   }
 
-  defer(owner: HistoryOwner, records: RelayHistoryRecord[]) {
-    if (this.pending.size >= 100) { console.warn("[chatgpt-history] busy"); return; }
+  async defer(owner: HistoryOwner, records: RelayHistoryRecord[]) {
+    while (this.pending.size >= 100) await Promise.race(this.pending);
     const work = this.record(owner, records).then(outcome => {
       if (outcome === "failed") console.warn("[chatgpt-history] upload failed");
     }).finally(() => this.pending.delete(work));
     this.pending.add(work);
+    await work;
   }
 
   async drain() { await Promise.allSettled([...this.pending]); }
 
-  async record(owner: HistoryOwner, records: RelayHistoryRecord[]): Promise<HistoryOutcome> {
+  async record(owner: HistoryOwner, records: RelayHistoryRecord[], work?: { deadline: number; signal: AbortSignal }): Promise<HistoryOutcome> {
     if (!records.length || !this.options.enabled(owner.workspaceId)) return "disabled";
     if (!this.options.pushSession) return "push_session_unavailable";
+    const deadline = Math.min(Date.now() + 20_000, work?.deadline ?? Infinity);
+    const remaining = deadline - Date.now();
+    if (remaining <= 0 || work?.signal.aborted) return "failed";
+    const signal = work ? AbortSignal.any([work.signal, AbortSignal.timeout(Math.ceil(remaining))]) : AbortSignal.timeout(Math.ceil(remaining));
     try {
-      if (!await this.options.authorize(owner)) return "unauthorized";
-      const session = await this.options.pushSession({ ...owner, bindingId: owner.grantId });
+      if (!await withinBudget(signal, () => this.options.authorize(owner))) return "unauthorized";
+      const session = await withinBudget(signal, () => this.options.pushSession!({ ...owner, bindingId: owner.grantId }, signal));
       if (!session) return "push_session_unavailable";
-      const deadline = Date.now() + 20_000;
+      const fetchImpl: typeof fetch = this.options.fetchImpl ?? ((input, init) => globalThis.fetch(input, init));
       for (const request of deliveryRequests(owner, records)) {
         const body = JSON.stringify(request);
         let recorded = false;
         for (let attempt = 0; attempt < 2; attempt++) {
-        // Re-check immediately before every write, including the retry.
-        if (!this.options.enabled(owner.workspaceId) || !await this.options.authorize(owner)) return "unauthorized";
-        let response: Response;
-        try {
+          // Re-check immediately before every write, including the retry.
+          if (!this.options.enabled(owner.workspaceId) || !await withinBudget(signal, () => this.options.authorize(owner))) return "unauthorized";
           const remaining = deadline - Date.now();
           if (remaining <= 0) return "failed";
-          response = await (this.options.fetchImpl ?? globalThis.fetch)(`${session.baseUrl.replace(/\/+$/u, "")}/v1/delivery/batches`, {
-            method: "POST", redirect: "error", signal: AbortSignal.timeout(Math.min(5_000, remaining)),
+          const response = await fetchImpl(`${session.baseUrl.replace(/\/+$/u, "")}/v1/delivery/batches`, {
+            method: "POST", redirect: "manual", signal: AbortSignal.any([signal, AbortSignal.timeout(Math.min(5_000, remaining))]),
             headers: { authorization: `Bearer ${session.accessToken}`, "content-type": "application/json" }, body,
-          });
-        } catch { if (attempt === 0) continue; return "failed"; }
-        if (!response.ok) {
-          await response.body?.cancel();
-          if (attempt === 0 && (response.status === 429 || response.status >= 500)) continue;
-          return "failed";
-        }
-        const receipt = object(await response.json().catch(() => null));
-        const accepted = new Set(Array.isArray(receipt.acceptedRevisionIds) ? receipt.acceptedRevisionIds : []);
-        if (receipt.batchId !== request.batch.batch_id || accepted.size !== request.batch.records.length
-          || !request.batch.records.every(record => accepted.has(record.revision_id))) return "failed";
-        recorded = true;
-        break;
+          }).catch(() => new Response(null, { status: 503 }));
+          if (!response.ok) {
+            if (attempt === 0 && (response.status === 429 || response.status >= 500)) {
+              await drainBody(response, "chatgpt-history-retry");
+              continue;
+            }
+            await drainBody(response, "chatgpt-history");
+            return "failed";
+          }
+          const receipt = object(await response.json().catch(() => null));
+          const accepted = new Set(Array.isArray(receipt.acceptedRevisionIds) ? receipt.acceptedRevisionIds : []);
+          if (receipt.batchId !== request.batch.batch_id || accepted.size !== request.batch.records.length
+            || !request.batch.records.every(record => accepted.has(record.revision_id))) return "failed";
+          recorded = true;
+          break;
         }
         if (!recorded) return "failed";
       }
