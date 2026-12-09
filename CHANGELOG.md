@@ -5,6 +5,7 @@ assigned at release.
 
 ## Unreleased
 
+- Changed: `engines.node` is now `>=24.5.0`, the first Node.js 24 release that links OpenSSL 3.5. CI installs Node.js 24, and the runtime image is `node:24.23.0-bookworm-slim`. On that runtime a default TLS ClientHello offers `X25519MLKEM768` and still offers the classical groups and TLS 1.2. Nothing sets a cipher list or `ecdhCurve`. No migration.
 - Added: a signed-in person changes their own password.
   - `POST /api/v1/me/password {currentPassword, newPassword}` from the dashboard's account session, cookie callers with an allowed Origin. It returns 200 `{status: "password_changed", revoked}`.
   - The current password is checked like a login (lockout, rate limit, audit). A wrong one answers 403 `invalid_credentials`, not 401, so the dashboard does not read it as signed out.

@@ -1399,7 +1399,11 @@ test("streams: a cancelled download destroys the upstream body", async (t) => {
   const published = await world.call(`${FEED}/releases/2026.11.0/publish`, { token: publisher, profile: "acme", body: { latest: true } });
   const held: PassThrough[] = [];
   world.storage.held = held;
+  // Node 24's default agent can take the socket back on request.destroy()
+  // without closing it, so the server never sees the cancel. A connection
+  // with no agent is actually closed, which is what this assertion checks.
   const request = httpGet(`${world.origin}${FEED}/assets/${published.json.manifest.assets[0].id}`, {
+    agent: false,
     headers: { authorization: `Bearer ${token}`, "x-agent-relay-profile": "acme" },
   });
   request.on("error", () => undefined);
