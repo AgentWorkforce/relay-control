@@ -879,8 +879,9 @@ afterwards; a failed notice does not affect the result:
     (it would need a new membership, which fires the trigger).
   - Deleting that organization deletes the password.
 
-  An emailed registration or reset proves the address again and lifts the
-  confinement. Credentials that existed before 0112, and temporary passwords,
+  An emailed password reset (`POST /api/v1/auth/password/reset`, then its
+  link) proves the address again and lifts the confinement; nothing else
+  does (an emailed sign-in link proves only its own session). Credentials that existed before 0112, and temporary passwords,
   keep today's behaviour.
 - Without SMTP configured, `/login` and the reset page tell people to ask an
   owner or admin for a reset link. With SMTP configured, the reset page and its
