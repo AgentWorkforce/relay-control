@@ -428,8 +428,8 @@ test("negotiates every v2 page and passes the Reader's complete authorized proje
   env.reply(page("v2-e-semantic-reduced-visibility"));
   const second = await env.get("?contract=2&cursor=" + first.body.nextCursor);
   assert.equal(second.status, 200, second.raw);
-  assert.deepEqual(second.body, { ...reduced, workspace: env.alpha.id });
   assert.deepEqual(second.body.groups, first.body.groups.filter((g: { kind: string }) => g.kind !== "semantic"));
+  assert.deepEqual(second.body, { ...reduced, workspace: env.alpha.id });
   assert.deepEqual(env.readerCalls().map(query), [
     { contract: "2", workspace: env.alpha.id },
     { contract: "2", workspace: env.alpha.id, cursor: "wg2.synthetic" },
