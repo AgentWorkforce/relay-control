@@ -29,16 +29,19 @@ const HASH = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$confinedconfinedconfine
 async function fixture(t: test.TestContext) {
   const admin = new pg.Pool({ connectionString: postgresUrl, max: 4 });
   const schema = `confined_${randomUUID().replaceAll("-", "")}`;
-  await admin.query(`CREATE SCHEMA "${schema}"`);
-  const pool = await isolatedPostgresPool(postgresUrl!, schema, 8);
-  const database = new PostgresDatabase(pool);
   const barriers: pg.PoolClient[] = [];
+  let opened: PostgresDatabase | null = null;
+  // Registered before any setup step, so a failing step (schema, pool,
+  // migration) still releases the connections and drops the schema.
   t.after(async () => {
     for (const barrier of barriers) { await barrier.query("SELECT pg_advisory_unlock_all()").catch(() => {}); barrier.release(); }
-    try { await database.close(); } finally {
-      try { await admin.query(`DROP SCHEMA "${schema}" CASCADE`); } finally { await admin.end(); }
+    try { await opened?.close(); } finally {
+      try { await admin.query(`DROP SCHEMA IF EXISTS "${schema}" CASCADE`); } finally { await admin.end(); }
     }
   });
+  await admin.query(`CREATE SCHEMA "${schema}"`);
+  const database = new PostgresDatabase(await isolatedPostgresPool(postgresUrl!, schema, 8));
+  opened = database;
   await migrate(database);
   const control = new ControlPlaneStore(database, KEYRING, 0, { tenancy: "multi" });
   const identity = new IdentityStore(database, KEYRING, {

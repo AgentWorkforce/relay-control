@@ -843,10 +843,13 @@ afterwards; a failed notice does not affect the result:
     switch into the new membership. The sign-in that joined issues its own
     session after the trigger runs, and that session stays. The person then
     signs in by email or gets a new reset link.
-  - Every membership writer takes the person's identity lock, as password
-    sign-in does, so the two never interleave. A password sign-in also
-    re-reads the credential `FOR SHARE` as its last step, which serializes it
-    with the trigger even without that lock.
+  - Every writer that adds a membership takes the person's identity lock, as
+    password sign-in does, so the two never interleave. A password sign-in
+    also re-reads the credential `FOR SHARE` as its last step, which
+    serializes it with the trigger even without that lock. Removing a
+    membership does not take that lock and does not need it: a removal never
+    grants access anywhere, and a confined password then no longer signs in
+    (it would need a new membership, which fires the trigger).
   - Deleting that organization deletes the password.
 
   An emailed registration or reset proves the address again and lifts the
