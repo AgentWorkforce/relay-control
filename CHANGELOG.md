@@ -5,6 +5,8 @@ assigned at release.
 
 ## Unreleased
 
+- Added: `list_relay_spawn_targets` shows each harness's `full_access` where the node advertises it. A `spawn_relay_agent` launch that omits `approval_profile` reports what the default comes to (`node_default_profile`). Before the spawn is ready this comes from the target's advertisement; once it is ready, a current node's own answer (`applied_approval_profile`) replaces it. When full access is off, the receipt adds `full_access_available: false` and a one-line `full_access_note`. The note says where the agent's prompts go (the spawning agent for Codex and Claude, refused for other harnesses) and how to turn full access on once in Desktop settings (docs/agent-launch.md).
+
 - Added: people set and reset their own passwords on a self-hosted install without working SMTP (docs/identity.md, "Setting and resetting passwords without email").
   - Covers SMTP not configured, or configured but failing: neither path needs email delivery. With working SMTP the usual "password added" or "password changed" notice still follows.
   - Invite link: opening a valid invite link for an address with no password offers "Set password and join" on `/login` (`POST /login/password/invite`; JSON `POST /api/v1/auth/password/invite {invite, email?, password}`).
