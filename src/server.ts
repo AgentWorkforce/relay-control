@@ -1,5 +1,8 @@
 #!/usr/bin/env node
 import { ownerInbox } from "./human-inbox/requests.js";
+import { createInboxAlertJob } from "./human-inbox/alert-job.js";
+import { registerInboxAlertWake } from "./human-inbox/alert-wake.js";
+import { decryptSecret } from "./crypto.js";
 import { DesktopSkip } from "./skip/desktop.js";
 import { skipProvider } from "./skip/provider.js";
 import { ChatEventsWorker } from "./mcp/chatgpt-events/worker.js";
@@ -226,6 +229,14 @@ const delegationRetention = createDelegationRetention({
   relaycastBinding: (workspaceId) => store.existingRelaycastBinding(workspaceId),
 });
 const inboxMaintenance = ownerInbox(database, config.publicBaseUrl);
+const inboxAlerts = createInboxAlertJob(inboxMaintenance.deps, value=>decryptSecret(value,config.encryptionKeyring));
+const wakeInboxAlerts = () => {void inboxAlerts.run().then(result=>{
+  if(result.unavailable)console.warn("[owner-inbox] notification dispatch unavailable");
+});};
+const removeInboxAlertWake = registerInboxAlertWake(wakeInboxAlerts);
+const inboxAlertTimer = setInterval(wakeInboxAlerts,10_000);
+inboxAlertTimer.unref();
+wakeInboxAlerts();
 let inboxSweeping = false;
 const inboxSweepTimer = setInterval(() => {
   if (inboxSweeping) return;
@@ -356,6 +367,9 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   await eventsShimSweeper?.stop();
   delegationRetention.stop();
   clearInterval(inboxSweepTimer);
+  clearInterval(inboxAlertTimer);
+  removeInboxAlertWake();
+  await inboxAlerts.stop();
   await mcpOAuthTeardown.stop();
   await grokRoutines.stop();
   await chatEventsWorker?.stop();

@@ -62,14 +62,14 @@ jobs:
         run: |
           cd "$CONTROL_DIR"
           npm ci --ignore-scripts --no-audit --no-fund
-          node --import tsx --test --test-concurrency=1 test/owner-inbox-contract.test.ts test/owner-inbox-http.test.ts
+          node --import tsx --test --test-concurrency=1 test/owner-inbox-contract.test.ts test/owner-inbox-http.test.ts test/owner-inbox-delivery.test.ts
       - name: Cloud contract against actual storage
         shell: bash
         run: |
           cd "$CLOUD_DIR"
           npm ci --no-audit --no-fund
           npm run build:core
-          npx vitest run --maxWorkers=1 --no-file-parallelism packages/web/lib/human-inbox/contract.pglite.test.ts packages/web/lib/human-inbox/http.pglite.test.ts
+          npx vitest run --maxWorkers=1 --no-file-parallelism packages/web/lib/human-inbox/contract.pglite.test.ts packages/web/lib/human-inbox/http.pglite.test.ts packages/web/lib/human-inbox/delivery.pglite.test.ts
       - uses: actions/upload-artifact@v4
         with:
           name: owner-inbox-parity-${{ github.run_id }}

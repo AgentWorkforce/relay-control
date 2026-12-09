@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { enforceInboxCreationRate, lockInboxQuota, enqueueInboxAlerts } from "../human-inbox/engine.js";
 import { inboxKeySchema, severitySchema, type Severity } from "../human-inbox/questions.js";
 import { z } from "zod";
+import { signalInboxAlerts } from "../human-inbox/alert-wake.js";
 import type { Database, SqlExecutor } from "../database.js";
 import { loadPolicy, memberRole, mintId, recordDelegationAudit, type DelegationPolicy } from "./service.js";
 import { logRefused } from "./observe.js";
@@ -212,6 +213,7 @@ export async function openApprovalRequest(database: Database, input: { workspace
     await enqueueInboxAlerts(tx, { workspaceId: input.workspaceId, ownerUserId: input.ownerUserId }, row.id, severity);
     return recordFrom(row);
   });
+  if(severity!=="normal")signalInboxAlerts();
   return { ...approvalRequestView(request), approve_url: approveUrl(input.origin, input.workspaceId, request.id) };
 }
 

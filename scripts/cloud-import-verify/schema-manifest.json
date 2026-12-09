@@ -1,6 +1,6 @@
 {
   "version":1,
-  "baseline":"owner-inbox-v1-expand",
+  "baseline":"owner-inbox-v1-alert-delivery",
   "migrations":[
     {"name":"0001_control_plane.sql","sha256":"30a2c24ba04ba97831e5de03698b6d71a7c426fd48cbc6c69e896b142a5b8ea2"},
     {"name":"0002_single_organization.sql","sha256":"e5cd55596675a2035121811c605a9ae6febaf2aad4066f7c2651a0692cfc9859"},
@@ -113,7 +113,7 @@
     {"name":"0109_human_inbox_question_expiry.sql","sha256":"931a68b2eeca063a99dd833849b3d0f3ec983032cfe7e145aafa15c035697806"},
     {"name":"0110_skip_voice_calls.sql","sha256":"d2ba6c9d5eff6fee891994cb291d8fef33f592f58707b1e753604e364f8f40ef"},
     {"name":"0111_owner_input_pin_time.sql","sha256":"14472cfa8d391e6043695eb2bc3b57bc9b966dbd885dfb976263626b6c9019a0"},
-    {"name":"0112_owner_inbox_confirmations.sql","sha256":"eb1c9977ac0fdfad8e977d5a4bfc90c5f037c20d1653d91bcf9146cefeb4be1c"}
+    {"name":"0112_owner_inbox_confirmations.sql","sha256":"0f6d57fe3dacabe9faac4ca04b031a3e48659f37e09da32b42a85c0928075bbd"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -880,6 +880,13 @@
     {"kind":"column","name":"public.hosted_relay_participants.updated_at","definition":{"collation":null,"default":"now()","generated":"","identity":"","not_null":true,"position":10,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.hosted_relay_participants.user_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":3,"type":"uuid"}},
     {"kind":"column","name":"public.hosted_relay_participants.workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
+    {"kind":"column","name":"public.human_inbox_alert_producers.encrypted_credential","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":5,"type":"text"}},
+    {"kind":"column","name":"public.human_inbox_alert_producers.expires_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.human_inbox_alert_producers.gateway_origin","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":4,"type":"text"}},
+    {"kind":"column","name":"public.human_inbox_alert_producers.owner_user_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
+    {"kind":"column","name":"public.human_inbox_alert_producers.revoked_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":7,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.human_inbox_alert_producers.scope_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":3,"type":"text"}},
+    {"kind":"column","name":"public.human_inbox_alert_producers.workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
     {"kind":"column","name":"public.human_inbox_confirmations.action_digest","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
     {"kind":"column","name":"public.human_inbox_confirmations.answer","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":8,"type":"text"}},
     {"kind":"column","name":"public.human_inbox_confirmations.client_binding","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":5,"type":"text"}},
@@ -901,6 +908,8 @@
     {"kind":"column","name":"public.human_inbox_outbox.owner_user_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":3,"type":"uuid"}},
     {"kind":"column","name":"public.human_inbox_outbox.request_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":4,"type":"text"}},
     {"kind":"column","name":"public.human_inbox_outbox.settled_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":8,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.human_inbox_outbox.transport_expires_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":12,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.human_inbox_outbox.transport_scope_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":11,"type":"text"}},
     {"kind":"column","name":"public.human_inbox_outbox.workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
     {"kind":"column","name":"public.human_inbox_questions.answer","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":9,"type":"text"}},
     {"kind":"column","name":"public.human_inbox_questions.answered_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":11,"type":"timestamp with time zone"}},
@@ -2043,6 +2052,9 @@
     {"kind":"constraint","name":"public.hosted_relay_participants.hosted_relay_participants_pkey","definition":{"deferrable":false,"deferred":false,"definition":"PRIMARY KEY (id)","no_inherit":true,"triggers":[],"type":"p","validated":true}},
     {"kind":"constraint","name":"public.hosted_relay_participants.hosted_relay_participants_user_id_fkey","definition":{"deferrable":false,"deferred":false,"definition":"FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE","no_inherit":true,"triggers":[{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_ins","table":"public.hosted_relay_participants","type":5},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_upd","table":"public.hosted_relay_participants","type":17},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_cascade_del","table":"public.users","type":9},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_noaction_upd","table":"public.users","type":17}],"type":"f","validated":true}},
     {"kind":"constraint","name":"public.hosted_relay_participants.hosted_relay_participants_workspace_id_fkey","definition":{"deferrable":false,"deferred":false,"definition":"FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE","no_inherit":true,"triggers":[{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_ins","table":"public.hosted_relay_participants","type":5},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_upd","table":"public.hosted_relay_participants","type":17},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_cascade_del","table":"public.workspaces","type":9},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_noaction_upd","table":"public.workspaces","type":17}],"type":"f","validated":true}},
+    {"kind":"constraint","name":"public.human_inbox_alert_producers.human_inbox_alert_producers_owner_user_id_fkey","definition":{"deferrable":false,"deferred":false,"definition":"FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE","no_inherit":true,"triggers":[{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_ins","table":"public.human_inbox_alert_producers","type":5},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_upd","table":"public.human_inbox_alert_producers","type":17},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_cascade_del","table":"public.users","type":9},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_noaction_upd","table":"public.users","type":17}],"type":"f","validated":true}},
+    {"kind":"constraint","name":"public.human_inbox_alert_producers.human_inbox_alert_producers_pkey","definition":{"deferrable":false,"deferred":false,"definition":"PRIMARY KEY (workspace_id, owner_user_id)","no_inherit":true,"triggers":[],"type":"p","validated":true}},
+    {"kind":"constraint","name":"public.human_inbox_alert_producers.human_inbox_alert_producers_workspace_id_fkey","definition":{"deferrable":false,"deferred":false,"definition":"FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE","no_inherit":true,"triggers":[{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_ins","table":"public.human_inbox_alert_producers","type":5},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_upd","table":"public.human_inbox_alert_producers","type":17},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_cascade_del","table":"public.workspaces","type":9},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_noaction_upd","table":"public.workspaces","type":17}],"type":"f","validated":true}},
     {"kind":"constraint","name":"public.human_inbox_confirmations.human_inbox_confirmations_check","definition":{"deferrable":false,"deferred":false,"definition":"CHECK (((expires_at > created_at) AND (expires_at <= (created_at + '00:05:00'::interval))))","no_inherit":false,"triggers":[],"type":"c","validated":true}},
     {"kind":"constraint","name":"public.human_inbox_confirmations.human_inbox_confirmations_check1","definition":{"deferrable":false,"deferred":false,"definition":"CHECK (((decision = 'answer'::text) = (answer IS NOT NULL)))","no_inherit":false,"triggers":[],"type":"c","validated":true}},
     {"kind":"constraint","name":"public.human_inbox_confirmations.human_inbox_confirmations_decision_check","definition":{"deferrable":false,"deferred":false,"definition":"CHECK ((decision = ANY (ARRAY['approve'::text, 'deny'::text, 'answer'::text])))","no_inherit":false,"triggers":[],"type":"c","validated":true}},
@@ -2626,6 +2638,7 @@
     {"kind":"index","name":"public.hosted_relay_participants.hosted_relay_participants_agent_identity","definition":{"definition":"CREATE UNIQUE INDEX hosted_relay_participants_agent_identity ON public.hosted_relay_participants USING btree (workspace_id, agent_identity_id) WHERE (agent_identity_id IS NOT NULL)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.hosted_relay_participants.hosted_relay_participants_pkey","definition":{"definition":"CREATE UNIQUE INDEX hosted_relay_participants_pkey ON public.hosted_relay_participants USING btree (id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.hosted_relay_participants.hosted_relay_participants_session","definition":{"definition":"CREATE UNIQUE INDEX hosted_relay_participants_session ON public.hosted_relay_participants USING btree (workspace_id, user_id, session_hash) WHERE (session_hash IS NOT NULL)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":true,"valid":true}},
+    {"kind":"index","name":"public.human_inbox_alert_producers.human_inbox_alert_producers_pkey","definition":{"definition":"CREATE UNIQUE INDEX human_inbox_alert_producers_pkey ON public.human_inbox_alert_producers USING btree (workspace_id, owner_user_id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.human_inbox_confirmations.human_inbox_confirmations_pkey","definition":{"definition":"CREATE UNIQUE INDEX human_inbox_confirmations_pkey ON public.human_inbox_confirmations USING btree (id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.human_inbox_confirmations.human_inbox_confirmations_request_idx","definition":{"definition":"CREATE INDEX human_inbox_confirmations_request_idx ON public.human_inbox_confirmations USING btree (workspace_id, owner_user_id, request_id)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.human_inbox_outbox.human_inbox_outbox_pending_idx","definition":{"definition":"CREATE INDEX human_inbox_outbox_pending_idx ON public.human_inbox_outbox USING btree (next_attempt_at, id) WHERE ((delivered_at IS NULL) AND (settled_at IS NULL))","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
@@ -2912,6 +2925,7 @@
     {"kind":"table","name":"public.grok_bot_events","definition":{"force_row_security":false,"kind":"r","row_security":false}},
     {"kind":"table","name":"public.grok_bot_routines","definition":{"force_row_security":false,"kind":"r","row_security":false}},
     {"kind":"table","name":"public.hosted_relay_participants","definition":{"force_row_security":false,"kind":"r","row_security":false}},
+    {"kind":"table","name":"public.human_inbox_alert_producers","definition":{"force_row_security":false,"kind":"r","row_security":false}},
     {"kind":"table","name":"public.human_inbox_confirmations","definition":{"force_row_security":false,"kind":"r","row_security":false}},
     {"kind":"table","name":"public.human_inbox_outbox","definition":{"force_row_security":false,"kind":"r","row_security":false}},
     {"kind":"table","name":"public.human_inbox_questions","definition":{"force_row_security":false,"kind":"r","row_security":false}},
@@ -3011,5 +3025,5 @@
   "optional":{
 
   },
-  "sha256":"22763f4e121540e57bed353fb9932f8b48f1c2d8b7be42b529570889037f0aae"
+  "sha256":"35b7e226f32fb03a7117f3bbba9e980d3603a75f316b8de46aafde96e32b5ac2"
 }
