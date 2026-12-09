@@ -34,7 +34,10 @@ const registration = z.strictObject({
 });
 const registrations = z.array(registration).min(1);
 const introspectionDigests = z.array(z.string().regex(/^[a-f0-9]{64}$/)).min(1).max(2);
-const introspectionVerifiers = z.record(keyId, introspectionDigests).refine(verifiers => Object.keys(verifiers).length > 0);
+const introspectionVerifiers = z.record(keyId, introspectionDigests).refine(verifiers => {
+  const count = Object.keys(verifiers).length;
+  return count >= 1 && count <= 8;
+}, "A workload resource accepts one to eight named introspection verifiers");
 const runtimeConfig = z.union([registrations, z.strictObject({
   issuers: registrations,
   introspection_credentials: z.record(

@@ -316,8 +316,8 @@ To scope an introspection credential to a resource, put the existing array
 under `issuers` in the WAG config file and add `introspection_credentials`.
 Each key is an exact URL already listed under an issuer's `resources`. Its
 value is either an array of one or two lowercase SHA-256 digests for a
-single verifier or an object keyed by verifier. In the object form, each
-verifier has its own array of one or two digests. For example, a Gate,
+single verifier or an object keyed by up to eight named verifiers. In the
+object form, each verifier has its own array of one or two digests. For example, a Gate,
 gateway, and Engine verifying the same resource can each rotate
 independently. Every digest must be unique across the configuration.
 Credentials use the `relay_wic_` prefix and a 43-character base64url suffix.
@@ -336,5 +336,6 @@ For rotation, add the new digest beside the current digest for that
 verifier, switch it to the new credential, and remove the old digest.
 Control reads this file on startup. Apply each file update to the serving
 Control instances and check the startup credential count before proceeding
-to the next step. Named verifiers have separate counts. The log contains
-resource URLs, verifier names and counts.
+to the next step. Named verifiers have separate startup counts. If Control
+recognizes a named credential but refuses its audience or token kind, the
+refusal log includes the configured verifier label and a fixed reason.

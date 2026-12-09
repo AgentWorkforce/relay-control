@@ -278,11 +278,17 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   const introspect = async (options: Record<string, string> = {}, credentials = currentCaller) => request(local, INTROSPECT_PATH, {
     method: "POST", token: credentials, body: { token: success.body.access_token, aud: resource, ...options },
   });
+  const refusalLog = t.mock.method(console, "warn", () => {});
   assert.equal((await introspect({}, "wrong")).status, 401);
+  assert.equal((await introspect({ aud: siblingResource }, gateCaller)).status, 401);
+  assert.deepEqual(refusalLog.mock.calls.map(call => call.arguments), [
+    ["[selfhost-api] token introspection rejected", { reason: "wrong_secret" }],
+    ["[selfhost-api] token introspection rejected", { reason: "scoped_audience_mismatch", verifier: "relaygate" }],
+  ]);
+  refusalLog.mock.restore();
   assert.equal((await introspect({}, secret)).status, 401);
   assert.equal((await introspect({}, siblingCaller)).status, 401);
   assert.equal((await introspect({ aud: siblingResource })).status, 401);
-  assert.equal((await introspect({ aud: siblingResource }, gateCaller)).status, 401);
   assert.equal((await introspect({ aud: resource + "/" })).status, 401);
   assert.equal((await introspect({ token: node.accessToken })).status, 401);
   assert.equal((await introspect({ aud: siblingResource }, siblingCaller)).body.active, false);
@@ -424,13 +430,13 @@ test("explicit runtime file enables the normal discovery composition with isolat
     );
     const scoped = await loadScoped({ [resource]: [digest] });
     assert.equal(scoped?.workloadIntrospectionCredentials.requiredFor(resource), true);
-    assert.equal(scoped?.workloadIntrospectionCredentials.audienceFor(resourceCredential), resource);
+    assert.deepEqual(scoped?.workloadIntrospectionCredentials.credentialFor(resourceCredential), { audience: resource });
     const overlapping = await loadScoped({ [resource]: [digest, hashSecret(nextCredential)] });
     assert.deepEqual(overlapping?.workloadIntrospectionCredentials.resourceCounts, [{ audience: resource, count: 2 }]);
     const rotated = await loadScoped({ [resource]: [hashSecret(nextCredential)] });
     assert.deepEqual(rotated?.workloadIntrospectionCredentials.resourceCounts, [{ audience: resource, count: 1 }]);
-    assert.equal(rotated?.workloadIntrospectionCredentials.audienceFor(resourceCredential), undefined);
-    assert.equal(rotated?.workloadIntrospectionCredentials.audienceFor(nextCredential), resource);
+    assert.equal(rotated?.workloadIntrospectionCredentials.credentialFor(resourceCredential), undefined);
+    assert.deepEqual(rotated?.workloadIntrospectionCredentials.credentialFor(nextCredential), { audience: resource });
     const gateCredential = opaqueToken("relay_wic_");
     const nextGateCredential = opaqueToken("relay_wic_");
     const gatewayCredential = opaqueToken("relay_wic_");
@@ -446,17 +452,23 @@ test("explicit runtime file enables the normal discovery composition with isolat
       { audience: resource, verifier: "relaygate", count: 2 },
       { audience: resource, verifier: "gateway", count: 1 },
     ]);
-    assert.equal(gateOverlap.audienceFor(gateCredential), resource);
-    assert.equal(gateOverlap.audienceFor(nextGateCredential), resource);
+    assert.deepEqual(gateOverlap.credentialFor(gateCredential), { audience: resource, verifier: "relaygate" });
+    assert.deepEqual(gateOverlap.credentialFor(nextGateCredential), { audience: resource, verifier: "relaygate" });
     const gateRotated = (await loadVerifiers([nextGate]))?.workloadIntrospectionCredentials;
     assert(gateRotated);
-    assert.equal(gateRotated.audienceFor(gateCredential), undefined);
+    assert.equal(gateRotated.credentialFor(gateCredential), undefined);
     for (const credential of [nextGateCredential, resourceCredential, nextCredential, gatewayCredential]) {
-      assert.equal(gateRotated.audienceFor(credential), resource);
+      assert.equal(gateRotated.credentialFor(credential)?.audience, resource);
     }
     await assert.rejects(loadVerifiers([digest]), /separate and unique/);
     await assert.rejects(loadVerifiers([gate, nextGate, hashSecret(opaqueToken("relay_wic_"))]));
     await assert.rejects(loadScoped({ [resource]: {} }));
+    const verifiers = Array.from({ length: 9 }, (_, index) => [
+      `verifier-${index}`, [hashSecret(opaqueToken("relay_wic_"))],
+    ] as const);
+    const maxVerifiers = await loadScoped({ [resource]: Object.fromEntries(verifiers.slice(0, 8)) });
+    assert.equal(maxVerifiers?.workloadIntrospectionCredentials.resourceCounts.length, 8);
+    await assert.rejects(loadScoped({ [resource]: Object.fromEntries(verifiers) }), /one to eight/);
     await assert.rejects(loadScoped({ [resource + "/"]: [digest] }), /exact registered resource/);
     await assert.rejects(loadScoped({ [resource]: [digest, digest] }), /separate and unique/);
     await assert.rejects(loadScoped({ [resource]: [digest], [siblingResource]: [digest] }), /separate and unique/);
