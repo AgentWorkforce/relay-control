@@ -53,6 +53,24 @@ Test with multiple agents and owners. Verify that an agent can open its own requ
 
 Owner decision, 2026-12-08: an in-chat approval is a **server-issued confirmation bound to a request ID and action digest**, short-lived and single use, confirmed only by the owner's own verified client. Agent-written chat text never counts. Delegates, agents, OAuth inbox reviewers, and the requester cannot decide, even if they share the owner's account, can read an item, or know its confirmation ID. This extends the inbox above; it does not create another queue or approval engine.
 
+### Client baseline and compatibility
+
+The relay-app lead reported the following baseline on 2026-12-08, against main `f20eea70` and the unlanded `review/codex-owner-inbox-beta-rebased` head `56d188c`:
+
+| Client | Shipped behavior | Built but not landed |
+| --- | --- | --- |
+| Desktop | Native question escalation sends question DMs, answered with `answer <ref> <n|text>`, with a 30-minute native timeout. There is no owner approval decision UI. Existing alerts concern marked DMs and opt-in coordination. | A **Needs your input** queue in macOS and GTK, with category filters, severity/age order, answer, approve/deny, and original-session navigation. It polls the existing combined list every 30 seconds with bounded backoff and uses a Desktop sign-in bearer. |
+| iOS/iPad | `QuestionCard.swift` / `QuestionCardView.swift` parse question DMs into options/free-text cards and reply by DM. No approval card or decision-inbox API client. Question DMs receive ordinary Relaycast APNs message push; a local-message fallback is used without an APNs token. | No iOS decision-inbox counterpart in the Desktop stack. |
+| Desktop decision notifications | No landed decision-specific notifier. | A journal deduplicates blocking/urgent notifications. Fixed generic lock-screen text and an `agent-relay-owner-inbox:<id>` link open the item. Notifications require a recently active display-capable app. |
+
+Native question DMs are a separate legacy runtime channel; their short `q...` references and 30-minute timeout are not durable `huq_` inbox receipts. Migrating that channel needs an explicit runtime adapter and round-trip proof. Ordinary message APNs delivery does not demonstrate decision-specific routing, deduplication, or owner confirmation.
+
+Preserve the current `huq_`/`apq_` IDs, combined-list envelope, and existing list/answer/approval routes. The unlanded Desktop implementation posts `{"answer": ...}` to `/delegates/inbox/questions/{huq_}` and `{"decision": "approve"|"deny"}` to `/delegates/approval-requests/{apq_}`. It treats 404/409 as settled and removes the item; 401/403 clears the queue until sign-in. Do not change that contract underneath its deployment validation. Publish a versioned `owner_confirmation_v1` capability and migrate clients explicitly before enabling confirmation-required behavior on existing routes. The new endpoints below are additive; a new human MCP transport must not call a legacy route as a bypass.
+
+For confirmation-aware clients, distinguish a terminal item from an expired or stale card: a 409 can leave the request pending. Refresh the owner-scoped item and show a fresh confirmation when appropriate rather than unconditionally removing it. Keep the old route's existing 404/409 settlement contract during the compatibility period. Existing browser/verified Desktop decisions retain the current explicit human-click behavior until their confirmation-aware replacement is enabled; they never become available to agent or reviewer credentials.
+
+The app lead's reported release holds are deployed-backend route validation, a signed-in two-account click-through, release review, and Khaliq's own beta approval. Lock-screen wording and urgent batching remain product decisions in that stack; the notification contract below is proposed behavior, not a claim those decisions have been settled.
+
 ### Identity and client boundary
 
 Reuse cloud #6704's `humanCaller` rule: a current workspace member using a signed-in browser session with origin/JSON CSRF checks, or a live Desktop-verified sign-in bearer. Control uses its equivalent `humanPrincipal` verification. The authenticated user must equal the item's `owner_user_id`; an organization admin has no override. Ordinary CLI tokens, MCP OAuth tokens, workspace keys, agent tokens, role bindings, approver grants, and a claimed owner name do not establish this identity. Recheck membership and credential revocation when confirming, under the same authorization locks as the decision.
