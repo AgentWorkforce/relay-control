@@ -13,6 +13,10 @@ import {
 import { WagAuthority } from "../src/wag/authority.js";
 import { createWagOAuth } from "../src/wag/oauth.js";
 import { PostgresWagStore } from "../src/wag/store.js";
+import { createWagSpawnBroker, WORKLOAD_GRANT_PATH } from "../src/wag/spawn-broker.js";
+import { ApiTokenStore } from "../src/admin/api-tokens.js";
+import { relayNodeCredentials } from "../src/relay-node/credentials.js";
+import { loadWorkloadRuntime } from "../src/wag/runtime.js";
 import { close, listen, PGliteDatabase, request } from "./support/harness.js";
 
 const origin = "https://control.example.test";
@@ -101,12 +105,12 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
     VALUES ($1, $2, 'Fixture workspace', 'relay-workspace', 'fixture-binding')`, [workspace, organization]);
   await db.query(`INSERT INTO relay_spawns
     (id, workspace_id, user_id, authority_hash, relaycast_workspace_id, actor_id, idempotency_hash,
-     request_hash, agent_name, cli, node_id, state, worker_id, audit)
+     request_hash, agent_name, cli, node_id, state, worker_id, invocation_id, audit)
     VALUES ($1, $2, $3, 'fixture-authority', 'relay-workspace', 'fixture-actor', 'fixture-idempotency',
-      'fixture-request', 'fixture-agent', 'codex', 'fixture-node', 'ready', 'verified-agent', '{}')`, [spawnId, workspace, owner]);
+      'fixture-request', 'fixture-agent', 'codex', 'fixture-node', 'ready', 'verified-agent', 'invocation-fixture', '{}')`, [spawnId, workspace, owner]);
 
   const store = new PostgresWagStore(db);
-  const admit = { issuer: issuerUrl, spawnId, workspaceId: workspace, nodeId: "fixture-node", permissionTier: "message",
+  const admit = { issuer: issuerUrl, spawnId, workspaceId: workspace, nodeId: "fixture-node", workerId: "verified-agent", permissionTier: "message",
     scopes: ["relay:message:send", "relay:agent:read"] };
   assert.equal(await store.admitReadySpawn({ ...admit, nodeId: "other-node" }), null);
   const subject = await store.admitReadySpawn(admit);
@@ -126,6 +130,21 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
     },
   });
   const workloadOAuth = createWagOAuth({ authorizationServer: audience, authority, issuers: [issuer] });
+  const broker = createWagSpawnBroker({
+    store, authority, audience,
+    policyFor: async check => check.workspaceId === workspace && check.spawnId === spawnId && check.resource === resource
+      ? { issuer, permissionTier: admit.permissionTier, scopes: admit.scopes }
+      : null,
+  });
+  const nodeName = "fixture-node-name";
+  const nodeTokens = new ApiTokenStore(db);
+  const createNodeToken = () => nodeTokens.create({
+    workspaceId: workspace, organizationId: organization, label: nodeName,
+    purpose: "relay-node", nodeName, expiryDays: 1, neverExpires: false, actor: { kind: "user", userId: owner },
+  });
+  const node = await createNodeToken();
+  const unboundNode = await createNodeToken();
+  const mint = { spawn_id: spawnId, worker_id: admit.workerId, resource };
   const keyring = { active: { id: "fixture-key", key: Buffer.alloc(32, 7) } };
   const secret = "fixture-introspection-secret-long-enough";
   const config: SelfhostConfig = {
@@ -133,6 +152,7 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
     publicBaseUrl: origin,
     relaycastUrl: resource,
     relaycastPublicUrl: resource,
+    relaygatePublicUrl: "https://gate.example.test",
     relayhistoryUrl: "https://history.example.test",
     relayhistoryPublicUrl: "https://history.example.test",
     sessionReadApi: { url: "https://history.example.test", publicUrl: "https://history.example.test", secret },
@@ -146,9 +166,28 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
     port: 0,
     host: "127.0.0.1",
   };
-  const server = createServer(createApp({ config, store: new ControlPlaneStore(db, keyring), workloadOAuth }));
+  await relayNodeCredentials(db, keyring).save({
+    nodeName, workspaceId: workspace, organizationId: organization, relaycastNodeId: admit.nodeId,
+    apiTokenId: node.id, token: "fixture-node-credential",
+  });
+  const server = createServer(createApp({
+    config, store: new ControlPlaneStore(db, keyring), workloadOAuth, workloadSpawnBroker: broker,
+  }));
   const local = await listen(server);
   t.after(() => close(server));
+  const obtainGrant = (body: unknown, token = node.accessToken) => request(local, WORKLOAD_GRANT_PATH, { method: "POST", token, body });
+  assert.equal((await obtainGrant(mint, "invalid")).status, 401);
+  assert.equal((await obtainGrant(mint, unboundNode.accessToken)).status, 403);
+  assert.equal((await obtainGrant({ ...mint, worker_id: "other-worker" })).status, 403);
+  assert.equal((await obtainGrant({ ...mint, owner_id: "claimed-owner" })).status, 400);
+  assert.equal((await obtainGrant({ ...mint, resource: siblingResource })).status, 403);
+  const minted = await obtainGrant(mint);
+  assert.equal(minted.status, 200);
+  const fromInvocation = await obtainGrant({ invocation_id: "invocation-fixture", worker_id: admit.workerId, resource });
+  assert.equal(fromInvocation.status, 200);
+  assert.equal(verifier.verify(fromInvocation.body.assertion, Math.floor(Date.now() / 1000))?.claims.sub, subject);
+  assert.equal((await obtainGrant({ invocation_id: "another-invocation", worker_id: admit.workerId, resource })).status, 403);
+  assert.equal(verifier.verify(minted.body.assertion, Math.floor(Date.now() / 1000))?.claims.sub, subject);
 
   const meta = await request(local, "/.well-known/oauth-authorization-server/oauth/workload");
   assert.deepEqual(meta.body, {
@@ -224,4 +263,27 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   assert.equal((await introspect()).body.active, false);
   assert.equal(await issue(), null);
   assert.equal(await store.admitReadySpawn(admit), null);
+  assert.equal((await obtainGrant(mint)).status, 403);
+});
+
+test("explicit runtime file enables the normal discovery composition with isolated workspace keys", async () => {
+  const generated = generateKeyPairSync("ec", { namedCurve: "prime256v1" });
+  const privateKey = generated.privateKey.export({ type: "pkcs8", format: "pem" });
+  const workspaceEntry = { workspace_id: workspace, signing_key_file: "fixture-key", kid: "current",
+    permission_tier: "message", resources: { [resource]: ["relay:message:send"] } };
+  const config = { publicBaseUrl: origin, relaygatePublicUrl: "https://gate.example.test",
+    introspectSecret: "fixture-introspection-secret-long-enough" };
+  const unusedDb = new PGliteDatabase();
+  try {
+    const readText = (entries: unknown[]) => async (file: string) => file === "fixture-key" ? String(privateKey) : JSON.stringify(entries);
+    assert.equal(await loadWorkloadRuntime(undefined, config, unusedDb, readText([])), undefined);
+    const runtime = await loadWorkloadRuntime("fixture.json", config, unusedDb, readText([workspaceEntry]));
+    assert(runtime?.workloadOAuth.metadata(new URL(issuerUrl).pathname + "/jwks.json"));
+    await assert.rejects(loadWorkloadRuntime("fixture.json", config, unusedDb,
+      readText([workspaceEntry, { ...workspaceEntry, workspace_id: randomUUID() }])), /unique to their issuer/);
+    await assert.rejects(loadWorkloadRuntime("fixture.json", { ...config, publicBaseUrl: "http://fixture.test" },
+      unusedDb, readText([workspaceEntry])), /HTTPS Control origin/);
+  } finally {
+    await unusedDb.close();
+  }
 });

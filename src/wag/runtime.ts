@@ -1,0 +1,101 @@
+import { createPrivateKey } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { z } from "zod";
+import type { SelfhostConfig } from "../config.js";
+import type { Database } from "../database.js";
+import { WagIssuer, WagVerifier, httpsIdentifier, localEs256Signer, parseScopes } from "./assertion.js";
+import { WagAuthority } from "./authority.js";
+import { createWagOAuth } from "./oauth.js";
+import { createWagSpawnBroker } from "./spawn-broker.js";
+import { PostgresWagStore } from "./store.js";
+
+const keyId = z.string().min(1).max(200).regex(/^[\x21-\x7e]+$/);
+const publicKey = z.strictObject({
+  kid: keyId,
+  kty: z.literal("EC"),
+  crv: z.literal("P-256"),
+  alg: z.literal("ES256"),
+  use: z.literal("sig"),
+  x: z.string(),
+  y: z.string(),
+});
+const scope = z.string().refine(value => parseScopes(value)?.[0] === value);
+const registration = z.strictObject({
+  workspace_id: z.uuid(),
+  signing_key_file: z.string().min(1),
+  kid: keyId,
+  previous_keys: z.array(publicKey).max(8).default([]),
+  permission_tier: keyId,
+  resources: z.record(z.string().refine(httpsIdentifier), z.array(scope).min(1).max(64)),
+});
+const registrations = z.array(registration).min(1);
+
+export async function loadWorkloadRuntime(
+  path: string | undefined,
+  config: Pick<SelfhostConfig, "publicBaseUrl" | "relaygatePublicUrl" | "introspectSecret">,
+  db: Database,
+  readText = (filename: string) => readFile(filename, "utf8"),
+) {
+  if (!path) return undefined;
+  if (!config.relaygatePublicUrl || !config.introspectSecret) {
+    throw new Error("WAG needs Control's gate-only node enrollment and internal token introspection");
+  }
+  const control = new URL(config.publicBaseUrl);
+  if (control.protocol !== "https:") throw new Error("WAG needs an HTTPS Control origin");
+  const audience = control.origin + "/oauth/workload";
+  const configured = registrations.parse(JSON.parse(await readText(path)) as unknown);
+  const policies = new Map<string, {
+    issuer: WagIssuer; permissionTier: string; scopes: string[]; resources: Record<string, string[]>;
+  }>();
+
+  for (const entry of configured) {
+    if (policies.has(entry.workspace_id)) throw new Error("Each configured workspace needs a unique WAG issuer");
+    const resources = Object.values(entry.resources);
+    const scopes = [...new Set(resources.flat())].sort();
+    if (!scopes.length || parseScopes(scopes.join(" ")) === null) throw new Error("Invalid WAG workload scope ceiling");
+    let issuer: WagIssuer;
+    try {
+      const pem = await readText(entry.signing_key_file);
+      const signer = localEs256Signer(entry.kid, createPrivateKey(pem));
+      issuer = new WagIssuer(`${control.origin}/workload-issuers/${entry.workspace_id}`, signer, entry.previous_keys);
+    } catch {
+      throw new Error("WAG signing keys are unavailable or invalid");
+    }
+    policies.set(entry.workspace_id, { issuer, permissionTier: entry.permission_tier, scopes, resources: entry.resources });
+  }
+
+  const entries = [...policies];
+  const issuers = entries.map(([, policy]) => policy.issuer);
+  const verifier = new WagVerifier(audience, entries.map(([workspaceId, { issuer }]) => ({
+    issuer: issuer.issuer, workspaceId, keys: issuer.jwks().keys,
+  })));
+  const identities = new Set<string>();
+  for (const issuer of issuers) for (const key of issuer.jwks().keys) {
+    const identity = `${key.x}.${key.y}`;
+    if (identities.has(identity)) throw new Error("WAG signing keys must be unique to their issuer");
+    identities.add(identity);
+  }
+  const store = new PostgresWagStore(db);
+  const authority = new WagAuthority({
+    verifier,
+    store,
+    resources: new Set(entries.flatMap(([, policy]) => Object.keys(policy.resources))),
+    async allowedScopes(workload, resource) {
+      const policy = policies.get(workload.identity.workspace_id);
+      if (!policy || policy.issuer.issuer !== workload.issuer || policy.permissionTier !== workload.identity.permission_tier) return [];
+      return policy.resources[resource] ?? [];
+    },
+  });
+
+  return {
+    workloadOAuth: createWagOAuth({ authorizationServer: audience, authority, issuers }),
+    workloadSpawnBroker: createWagSpawnBroker({
+      authority, store, audience,
+      async policyFor({ workspaceId, resource }) {
+        const policy = policies.get(workspaceId);
+        return policy?.resources[resource]?.length ? policy : null;
+      },
+    }),
+    pruneExpired: () => store.pruneExpired(),
+  };
+}

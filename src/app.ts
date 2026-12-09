@@ -1,4 +1,5 @@
 import { MAX_WAG_FORM_BYTES, workloadOAuthError, type WagOAuth } from "./wag/oauth.js";
+import { WORKLOAD_GRANT_PATH, type WagSpawnBroker } from "./wag/spawn-broker.js";
 import { authenticatedCaller, decideOpRequest, enrollmentPath, verifierPath, unavailable as opUnavailable, type OpAuthority } from "./op-intake.js";
 import { page } from "./identity/pages.js";
 import { revokeOrganizationMcpOAuthGrants } from "./mcp/oauth/revocations.js";
@@ -434,6 +435,7 @@ export type AppHandler = ((request: IncomingMessage, response: ServerResponse) =
 export function createApp(input: {
   opAuthority?: OpAuthority;
   workloadOAuth?: WagOAuth;
+  workloadSpawnBroker?: WagSpawnBroker;
   config: SelfhostConfig;
   store: ControlPlaneStore;
   flows?: FlowsStore | (() => FlowsStore);
@@ -1641,6 +1643,33 @@ export function createApp(input: {
       json,
     })) {
       return;
+    }
+
+    if (method === "POST" && publicPath === WORKLOAD_GRANT_PATH && input.workloadSpawnBroker && relayNodeCredentialStore) {
+      const token = bearer(request);
+      const principal = token ? await apiTokens.authenticateRelayNode(token) : null;
+      if (!principal) {
+        request.resume();
+        return json(response, 401, { error: "token_invalid" }, true);
+      }
+      rateLimit(response, `workload-grant:${principal.tokenId}`, RELAY_NODE_RATE_LIMIT, "rate_limited", "Workload grant rate limited");
+      if (request.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+        request.resume();
+        return json(response, 415, { error: "unsupported_media_type" }, true);
+      }
+      let body: unknown;
+      try {
+        body = JSON.parse(await bodyText(request, 4096));
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        return json(response, 400, { error: "invalid_request" }, true);
+      }
+      try {
+        const result = await input.workloadSpawnBroker(principal, relayNodeCredentialStore, body);
+        return json(response, result.status, result.body, true);
+      } catch {
+        return json(response, 503, { error: "temporarily_unavailable" }, true);
+      }
     }
 
     // Relay node broker (docs/relay-node-credential.md): a relay-node token
