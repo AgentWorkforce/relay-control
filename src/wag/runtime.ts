@@ -5,6 +5,7 @@ import type { SelfhostConfig } from "../config.js";
 import type { Database } from "../database.js";
 import { WagIssuer, WagVerifier, httpsIdentifier, localEs256Signer, parseScopes } from "./assertion.js";
 import { WagAuthority, WORKLOAD_MESSAGE_SEND_SCOPE } from "./authority.js";
+import { createWagIntrospectionCredentials } from "./introspection-credentials.js";
 import { createWagOAuth } from "./oauth.js";
 import { createWagOwnerLookup, ownerLookupConfig, type OwnerLookupRegistration } from "./owner-lookup.js";
 import { createWagOwnerLinks, ownerLinkConfig, type LinkRegistration } from "./owner-links.js";
@@ -32,6 +33,13 @@ const registration = z.strictObject({
   owner_lookup: ownerLookupConfig.extend({ owner_link: ownerLinkConfig.optional() }).optional(),
 });
 const registrations = z.array(registration).min(1);
+const runtimeConfig = z.union([registrations, z.strictObject({
+  issuers: registrations,
+  introspection_credentials: z.record(
+    z.string().refine(httpsIdentifier),
+    z.array(z.string().regex(/^[a-f0-9]{64}$/)).min(1).max(2),
+  ).default({}),
+})]);
 
 export async function loadWorkloadRuntime(
   path: string | undefined,
@@ -46,7 +54,8 @@ export async function loadWorkloadRuntime(
   const control = new URL(config.publicBaseUrl);
   if (control.protocol !== "https:") throw new Error("WAG needs an HTTPS Control origin");
   const audience = control.origin + "/oauth/workload";
-  const configured = registrations.parse(JSON.parse(await readText(path)) as unknown);
+  const source = runtimeConfig.parse(JSON.parse(await readText(path)) as unknown);
+  const configured = Array.isArray(source) ? source : source.issuers;
   const relaycastOrigins = new Set([new URL(config.relaygatePublicUrl).origin, new URL(config.relaycastPublicUrl).origin]);
   const ownerLookupRegistrations: OwnerLookupRegistration[] = [];
   const ownerLinkRegistrations: LinkRegistration[] = [];
@@ -97,10 +106,14 @@ export async function loadWorkloadRuntime(
     throw new Error("Workload owner link and lookup credentials must be separate");
   }
   const ownerLinks = ownerLinkRegistrations.length ? createWagOwnerLinks(db, ownerLinkRegistrations) : undefined;
+  const resources = new Set(entries.flatMap(([, policy]) => Object.keys(policy.resources)));
+  const workloadIntrospectionCredentials = createWagIntrospectionCredentials(
+    Array.isArray(source) ? {} : source.introspection_credentials, resources, config.introspectSecret,
+  );
   const authority = new WagAuthority({
     verifier,
     store,
-    resources: new Set(entries.flatMap(([, policy]) => Object.keys(policy.resources))),
+    resources,
     async allowedScopes(workload, resource) {
       const policy = policies.get(workload.identity.workspace_id);
       if (!policy || policy.issuer.issuer !== workload.issuer || policy.permissionTier !== workload.identity.permission_tier) return [];
@@ -110,6 +123,7 @@ export async function loadWorkloadRuntime(
 
   return {
     workloadOAuth: createWagOAuth({ authorizationServer: audience, authority, issuers }),
+    workloadIntrospectionCredentials,
     workloadOwnerLookup: ownerLookupRegistrations.length ? createWagOwnerLookup(ownerLookupRegistrations, authority) : undefined,
     workloadOwnerLinks: ownerLinks,
     workloadSpawnBroker: createWagSpawnBroker({

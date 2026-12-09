@@ -1,4 +1,5 @@
 import { isWorkloadAccessToken, type AccessPrincipal, type WagAuthority } from "../wag/authority.js";
+import type { WagIntrospectionCredentials } from "../wag/introspection-credentials.js";
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import type { ApiTokenStore } from "../admin/api-tokens.js";
@@ -41,7 +42,9 @@ import {
  * - `machine_id` is the verified machine, or null when `machine` was absent
  *   (a read-only principal). History takes the machine id only from this
  *   response, never from its own caller.
- * - Authenticated by RELAYCONTROL_INTROSPECT_SECRET only; unset = 404.
+ * - Uses RELAYCONTROL_INTROSPECT_SECRET for legacy principals. An enrolled
+ *   workload resource requires its own credential for its exact audience.
+ *   An unset RELAYCONTROL_INTROSPECT_SECRET keeps this route disabled (404).
  * - 200 for every well-formed authenticated request; inactive answers carry
  *   only `{active:false, reason}`.
  * - Relayfile agent tokens (v1.3): a workspace API token (`sh_wk_`) is
@@ -754,6 +757,7 @@ export async function handleIntrospection(
   hold?: IntrospectionHold,
   hostedCredentials?: RelayHostedCredentials,
   workloadAuthority?: WagAuthority,
+  workloadCredentials?: WagIntrospectionCredentials,
 ): Promise<IntrospectionOutcome> {
   const secret = config.introspectSecret;
   if (!secret) {
@@ -762,7 +766,9 @@ export async function handleIntrospection(
     return { status: 404, error: "not_found", message: "Route not found" };
   }
   const presented = presentedSecret(request);
-  if (!presented || !secretMatches(presented, secret)) {
+  const legacy = presented !== null && secretMatches(presented, secret);
+  const scopedAudience = presented ? workloadCredentials?.audienceFor(presented) : undefined;
+  if (!legacy && scopedAudience === undefined) {
     request.resume();
     log("[selfhost-api] token introspection rejected", {
       reason: presented ? "wrong_secret" : "missing_secret",
@@ -777,7 +783,12 @@ export async function handleIntrospection(
       message: "Body must be a JSON object with string token and aud, optionally a non-empty string (or null) workspace, and optionally a node-id string machine (at most 16 KiB)",
     };
   }
-  if (isWorkloadAccessToken(body.token)) {
+  const workloadToken = isWorkloadAccessToken(body.token);
+  if ((scopedAudience !== undefined && (!workloadToken || scopedAudience !== body.aud)) ||
+      (scopedAudience === undefined && workloadToken && workloadCredentials?.requiredFor(body.aud))) {
+    return { status: 401, error: "unauthorized", message: "Authentication required" };
+  }
+  if (workloadToken) {
     const result = await workloadAuthority?.introspect(body.token, body.aud);
     const workspaceMatches = body.workspace === undefined || (result?.active && result.workspace === body.workspace);
     return {

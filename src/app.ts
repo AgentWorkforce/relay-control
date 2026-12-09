@@ -1,4 +1,5 @@
 import { MAX_WAG_FORM_BYTES, workloadOAuthError, type WagOAuth } from "./wag/oauth.js";
+import type { WagIntrospectionCredentials } from "./wag/introspection-credentials.js";
 import { WORKLOAD_OWNER_LINK_CONFIRM_PAGE, WORKLOAD_OWNER_LINK_REDEEM_PATH, type WagOwnerLinks } from "./wag/owner-links.js";
 import { ownerLinkPage } from "./wag/owner-link-page.js";
 import { WORKLOAD_OWNER_LOOKUP_PATH, type WagOwnerLookup } from "./wag/owner-lookup.js";
@@ -452,6 +453,7 @@ export type AppHandler = ((request: IncomingMessage, response: ServerResponse) =
 export function createApp(input: {
   opAuthority?: OpAuthority;
   workloadOAuth?: WagOAuth;
+  workloadIntrospectionCredentials?: WagIntrospectionCredentials;
   workloadOwnerLookup?: WagOwnerLookup;
   workloadOwnerLinks?: WagOwnerLinks;
   workloadSpawnBroker?: WagSpawnBroker;
@@ -1720,7 +1722,7 @@ export function createApp(input: {
     if (method === "POST" && publicPath === INTROSPECT_PATH) {
       const outcome = await handleIntrospection(
         config, store, request, undefined, admin?.apiTokens, flowRelayfileCredentials, relayLaunchCredentialStore, introspectionHold,
-        relayHostedCredentialStore, input.workloadOAuth?.authority,
+        relayHostedCredentialStore, input.workloadOAuth?.authority, input.workloadIntrospectionCredentials,
       );
       if (outcome.status === 200) json(response, 200, outcome.body, true);
       else json(response, outcome.status, { error: outcome.error, message: outcome.message }, true);

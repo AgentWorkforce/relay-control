@@ -244,6 +244,7 @@ const workloadPruning = workloadRuntime ? setInterval(() => {
 
 const app = createApp({
   workloadOAuth: workloadRuntime?.workloadOAuth,
+  workloadIntrospectionCredentials: workloadRuntime?.workloadIntrospectionCredentials,
   workloadOwnerLookup: workloadRuntime?.workloadOwnerLookup,
   workloadOwnerLinks: workloadRuntime?.workloadOwnerLinks,
   workloadSpawnBroker: workloadRuntime?.workloadSpawnBroker,
