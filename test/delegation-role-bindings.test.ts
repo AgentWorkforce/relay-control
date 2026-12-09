@@ -66,6 +66,7 @@ test("parity: the preset table, class descriptions and connector kinds pin Cloud
     external_comms: "Send messages outside the workspace, such as Slack or email.",
     prompt_approval: "Answer permission prompts in your own sessions.",
     config_change: "Change one setting of your own agent session.",
+    provider_read: "Read one allowlisted non-secret provider setting after owner approval.",
   });
   // relay-control's connector classifier also knows cursor-cloud, which Cloud's does not.
   assert.deepEqual([...CONNECTOR_KINDS], ["grok-bot", "chatgpt", "cursor-cloud", "muse", "mcp"]);

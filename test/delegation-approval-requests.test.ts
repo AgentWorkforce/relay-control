@@ -1,6 +1,9 @@
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
+import { Ajv2020 } from "ajv/dist/2020.js";
+import { parse as parseYaml } from "yaml";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { copilotDesktopSetup, MCP_PATH } from "./support/copilot-desktop.js";
@@ -91,6 +94,13 @@ test("provider reads are owner-decided, exact, requester-bound and single use", 
   const approved = await f.browser(path, "POST", { decision: "approve" });
   assert.equal(approved.status, 200, approved.raw);
   assert.deepEqual((await f.approvals())[0]?.actions, [PROVIDER_READ]);
+  const spec = parseYaml(readFileSync(new URL("../openapi.yaml", import.meta.url), "utf8"));
+  const ajv = new Ajv2020({ strict: false, validateFormats: false });
+  ajv.addSchema({ $id: "openapi", components: spec.components });
+  const validateRequest = ajv.compile({ $ref: "openapi#/components/schemas/DelegationApprovalRequest" });
+  assert.equal(validateRequest(approved.body), true, JSON.stringify(validateRequest.errors));
+  const validateMintAction = ajv.compile({ $ref: "openapi#/components/schemas/DelegationActionRef" });
+  assert.equal(validateMintAction(PROVIDER_READ), false);
 
   const peer = new Client({ name: "peer", version: "1.0.0" });
   await peer.connect(new StreamableHTTPClientTransport(new URL(`${f.env.origin}${MCP_PATH}`),
