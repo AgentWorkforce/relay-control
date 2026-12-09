@@ -5,6 +5,12 @@ export async function runOwnerInboxContract(f) {
   const checked = [];
   async function check(name, run) { await run(); checked.push(name); }
   const error = (code, status) => e => e?.code === code && e?.status === status;
+  await check("canonical digest is stable across services and orderings",async()=>{
+    const row={id:"apq_contract001",workspace_id:"00000000-0000-4000-8000-000000000001",owner_user_id:"00000000-0000-4000-8000-000000000002",
+      actions:[{class:"merge",target:"acme/web#7",conditions:[{type:"head_sha",sha:"a".repeat(40)},{type:"ci_green"}]}]};
+    assert.equal(f.actionDigest(row),"4659d8e9440834d60d3d4d8f302b8dae63acd82e3ff0b09a2ff1d340f30f4cb9");
+    row.actions[0].conditions.reverse();assert.equal(f.actionDigest(row),"4659d8e9440834d60d3d4d8f302b8dae63acd82e3ff0b09a2ff1d340f30f4cb9");
+  });
   const pending = await f.approval();
   const card = await f.get(pending.request_id, "owner");
   await check("safe item shape", async () => {
