@@ -61,7 +61,9 @@ export function createRelaycastWorld(roster: unknown[]) {
   const nodesHistory = { unsupported: false };
   /** Native spawn/release invocations. `spawnOutcome` decides how the next spawn completes. */
   const invocations = new Map<string, Record<string, any>>();
-  const spawnOutcome = { mode: "ready" as "ready" | "pending" | "failed" | "rejected" };
+  const spawnOutcome = { mode: "ready" as "ready" | "pending" | "failed" | "rejected",
+    /** More fields the node's answer to a ready spawn carries (a current node's approval profile). */
+    output: {} as Record<string, unknown> };
   /** How the next agent-token exact release ends: stop the worker, or fail and leave it running. */
   const releaseOutcome = { mode: "completed" as "completed" | "failed" };
   /** Workspace leaders patterns per workspace key (PUT/GET /v1/workspace/leaders). */
@@ -221,7 +223,7 @@ export function createRelaycastWorld(roster: unknown[]) {
       if (spawnOutcome.mode === "ready") {
         const worker = addAgent(input.name, { fleet: { invocation_id: id, node_id: node.id } });
         invocation.status = "completed";
-        invocation.output = { name: worker.name, spawned: true, ready: true };
+        invocation.output = { ...spawnOutcome.output, name: worker.name, spawned: true, ready: true };
       } else if (spawnOutcome.mode === "failed") {
         invocation.status = "failed";
         invocation.error = "spawn_failed: harness exited (token at_secret)";
