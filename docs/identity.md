@@ -849,7 +849,14 @@ afterwards; a failed notice does not affect the result:
   - Creating another organization (self-serve) is refused with 409
     `password_confined` while the person's password is confined: the new
     owner membership would delete it and sign them out everywhere, which on a
-    password-only installation leaves no way back in.
+    password-only installation leaves no way back in. What lifts it is an
+    emailed password reset (`POST /api/v1/auth/password/reset`, then
+    `POST /api/v1/auth/password/reset/complete` with the mailed token): the
+    reset proves the mailbox for the stored password and clears the
+    confinement, and the person signs in again with the new password. An
+    emailed sign-in link proves the mailbox only for the session it starts,
+    so the password stays confined and creation is still refused. Without
+    working SMTP there is no way to lift it.
   - When the person joins any other organization, by whatever path (an
     emailed link, an invite, an admin adding them), a database
     trigger deletes the password. It also revokes every existing session of

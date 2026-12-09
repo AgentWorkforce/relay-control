@@ -362,14 +362,16 @@ export class IdentityStore {
         // A password an invite or reset link set (migration 0112) is confined
         // to its organization: the owner membership below would delete it and
         // sign the person out everywhere, leaving no way back in on a
-        // password-only installation. Refused until the person proves the
-        // address (an emailed reset or sign-in link).
+        // password-only installation. Refused until an emailed password reset
+        // (POST /api/v1/auth/password/reset, then its link) proves the mailbox
+        // for the stored password; signing in by email link proves it only
+        // for that session and leaves the confinement in place.
         const confined = await tx.query(
           "SELECT 1 FROM password_credentials WHERE user_id = $1 AND confined_organization_id IS NOT NULL",
           [input.userId],
         );
         if (confined.rows[0]) {
-          throw new IdentityError(409, "password_confined", "Your password was set from an invitation or reset link, so it only works in that organization. Confirm your email address (an emailed password reset or sign-in link) before creating another organization.");
+          throw new IdentityError(409, "password_confined", "Your password was set from an invitation or reset link, so it only works in that organization. Reset it from the emailed link (Forgot password on the sign-in page), sign in with the new password, then create the organization. Signing in with an emailed sign-in link does not lift this.");
         }
         const id = randomUUID();
         const workspaceId = randomUUID();

@@ -8,6 +8,7 @@ import {
   auditActions,
   BOOTSTRAP,
   call,
+  linkToken,
   login,
   PASSWORD,
   registerVerified,
@@ -708,27 +709,48 @@ test("reset link: a malformed id in the path is a client error, not a server err
   assert.equal(encoded.status, 201, "valid encoded ids still work");
 });
 
-test("a confined password cannot create another organization (self-serve): refused before anything changes", async (t) => {
+test("a confined password cannot create another organization (self-serve) until an emailed reset lifts it; an emailed sign-in link does not", async (t) => {
   let provisioned = 0;
   const ctx = await setup(t, {
-    smtp: false,
     env: { SELFHOST_SETUP_KEY: SETUP_KEY, SELFHOST_TENANCY: "multi", SELFHOST_AUTO_JOIN_DOMAINS: "" },
     provisioner: { async create() { provisioned += 1; return { id: `rc-${randomUUID()}`, apiKey: "rk_live_test" }; }, async remove() {} },
   });
   const owner = await ownerCookie(ctx);
   const member = await join(ctx, owner, "maker@acme.test");
   const id = await userId(ctx, "maker@acme.test");
-  const refused = await call(ctx.origin, "/cloud/api/v1/organizations", { method: "POST", cookie: member, json: { name: "Side Project" } });
+  const create = (cookie: string) => call(ctx.origin, "/cloud/api/v1/organizations", { method: "POST", cookie, json: { name: "Side Project" } });
+  const refused = await create(member);
   assert.equal(refused.status, 409, refused.text);
   assert.equal(refused.body.error, "password_confined");
+  assert.match(refused.body.message, /Reset it from the emailed link/);
   assert.equal((await ctx.database.query("SELECT 1 FROM organization_memberships WHERE user_id = $1", [id])).rows.length, 1, "no new membership");
   assert.equal((await ctx.database.query("SELECT 1 FROM password_credentials WHERE user_id = $1", [id])).rows.length, 1, "the password is kept");
   assert.equal((await session(ctx, member)).status, 200, "the session is kept");
-  // Control: once the address is proven, the same person creates one.
-  await ctx.database.query("UPDATE password_credentials SET address_proven = true, confined_organization_id = NULL WHERE user_id = $1", [id]);
-  const created = await call(ctx.origin, "/cloud/api/v1/organizations", { method: "POST", cookie: member, json: { name: "Side Project" } });
+
+  // An emailed sign-in link proves the mailbox for its session only: still refused.
+  await ctx.identity.idle();
+  assert.equal((await call(ctx.origin, "/login/email", { method: "POST", form: { email: "maker@acme.test", next: "/" } })).status, 200);
+  await ctx.identity.idle();
+  const link = new URL(/Sign in: (\S+)/.exec(ctx.mailer.sent.at(-1)!.text)![1]!);
+  const byLink = await call(ctx.origin, "/login/email/verify", { method: "POST", form: { token: link.searchParams.get("token")! } });
+  assert.equal(byLink.status, 303, byLink.text);
+  assert.equal((await create(sessionCookie(byLink))).body.error, "password_confined");
+
+  // The advertised path: an emailed password reset, then a password sign-in.
+  assert.equal((await call(ctx.origin, `${API}/reset`, { json: { email: "maker@acme.test" } })).status, 202);
+  await ctx.identity.idle();
+  const token = linkToken(ctx.mailer.sent.at(-1)!, "/login/password/reset");
+  const reset = await call(ctx.origin, `${API}/reset/complete`, { json: { token, password: "a mailbox proven passphrase" } });
+  assert.equal(reset.status, 200, reset.text);
+  const proven = await ctx.database.query<{ address_proven: boolean; confined_organization_id: string | null }>(
+    "SELECT address_proven, confined_organization_id FROM password_credentials WHERE user_id = $1", [id]);
+  assert.deepEqual(proven.rows[0], { address_proven: true, confined_organization_id: null }, "the reset lifted the confinement");
+  const signedIn = await login(ctx, "maker@acme.test", "a mailbox proven passphrase", "198.51.100.95");
+  assert.equal(signedIn.status, 200, signedIn.text);
+  const created = await create(sessionCookie(signedIn));
   assert.equal(created.status, 201, created.text);
   assert.ok(provisioned >= 1);
+  assert.equal((await login(ctx, "maker@acme.test", "a mailbox proven passphrase", "198.51.100.96")).status, 200, "the password still signs in");
 });
 
 test("a confined password does not rejoin by domain (SELFHOST_AUTO_JOIN_DOMAINS) once its person was removed", async (t) => {

@@ -2582,7 +2582,9 @@ paths:
             Single mode and an organization already exists, or
             `password_confined`: the person's password was set from an invite
             or reset link and is confined to that organization (migration
-            0112); they confirm the address by email first
+            0112). An emailed password reset (POST
+            /api/v1/auth/password/reset, then its link) lifts the confinement;
+            an emailed sign-in link does not
         "429":
           description: Self-serve rate limit
         "503":
