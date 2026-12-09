@@ -1565,6 +1565,13 @@ export class ControlPlaneStore {
       const person = await tx.query<{ email: string }>("SELECT email FROM users WHERE id = $1", [input.userId]);
       if (!person.rows[0]) return "not_member";
       await lockIdentity(tx, person.rows[0].email);
+      // Parents before the membership share lock and the authorization's
+      // foreign keys (lock order: src/tenancy.ts), so a concurrent removal or
+      // workspace deletion waits here instead of deadlocking.
+      const target = (await tx.query<{ organization_id: string }>(
+        "SELECT organization_id FROM workspaces WHERE id = $1", [input.workspaceId])).rows[0];
+      if (!target) return "not_member";
+      await this.lockSessionParents(tx, [target.organization_id], [input.workspaceId]);
       if (input.sessionId !== undefined) {
         const live = await tx.query(
           `SELECT 1 FROM token_sessions
@@ -1921,7 +1928,7 @@ export class ControlPlaneStore {
     sourceSessionId?: string;
   }): Promise<IssuedTokens> {
     return this.database.transaction(async (tx) => {
-      if (input.sourceSessionId !== undefined) await this.fenceSourceSession(tx, input.userId, input.sourceSessionId);
+      if (input.sourceSessionId !== undefined) await this.fenceSourceSession(tx, input.userId, input.sourceSessionId, input);
       return this.issueTokens(tx, {
         userId: input.userId,
         organizationId: input.organizationId,
@@ -1952,10 +1959,23 @@ export class ControlPlaneStore {
    * advisory lock, then this one session row; no key row is taken, so it
    * cannot invert #438's key-before-session order.
    */
-  private async fenceSourceSession(tx: SqlExecutor, userId: string, sessionId: string): Promise<void> {
+  private async fenceSourceSession(
+    tx: SqlExecutor,
+    userId: string,
+    sessionId: string,
+    target: { organizationId: string; workspaceId: string },
+  ): Promise<void> {
     const person = await tx.query<{ email: string }>("SELECT email FROM users WHERE id = $1", [userId]);
     if (!person.rows[0]) throw new SourceSessionEnded("source session ended");
     await lockIdentity(tx, person.rows[0].email);
+    // Parents before the session row (lock order: src/tenancy.ts): a removal
+    // of the source or target membership, or a deletion of either workspace,
+    // either finishes first or waits for this issuance; it never holds a
+    // parent this transaction then needs while waiting on the source row.
+    const source = (await tx.query<{ organization_id: string; workspace_id: string }>(
+      "SELECT organization_id, workspace_id FROM token_sessions WHERE id = $1 AND user_id = $2", [sessionId, userId])).rows[0];
+    if (!source) throw new SourceSessionEnded("source session ended");
+    await this.lockSessionParents(tx, [source.organization_id, target.organizationId], [source.workspace_id, target.workspaceId]);
     const live = await tx.query(
       `SELECT 1 FROM token_sessions
         WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND access_token_expires_at > now()
@@ -1963,6 +1983,18 @@ export class ControlPlaneStore {
       [sessionId, userId],
     );
     if (!live.rows[0]) throw new SourceSessionEnded("source session ended");
+  }
+
+  /**
+   * Steps 3 and 5 of the lock order (src/tenancy.ts) for a transaction that
+   * locks or writes a session: the organization advisory locks in id order,
+   * then share locks on the workspace rows in id order. Removal and
+   * membership writers take the organization lock before that organization's
+   * rows; workspace deletion locks its workspace rows FOR UPDATE.
+   */
+  private async lockSessionParents(tx: SqlExecutor, organizationIds: string[], workspaceIds: string[]): Promise<void> {
+    for (const organizationId of [...new Set(organizationIds)].sort()) await lockOrganization(tx, organizationId);
+    await tx.query("SELECT id FROM workspaces WHERE id = ANY($1::uuid[]) ORDER BY id FOR SHARE", [[...new Set(workspaceIds)]]);
   }
 
   /**
@@ -2188,7 +2220,7 @@ export class ControlPlaneStore {
     sourceSessionId?: string;
   }): Promise<IssuedTokens> {
     return this.database.transaction(async (tx) => {
-      if (input.sourceSessionId !== undefined) await this.fenceSourceSession(tx, input.userId, input.sourceSessionId);
+      if (input.sourceSessionId !== undefined) await this.fenceSourceSession(tx, input.userId, input.sourceSessionId, input);
       return this.issueTokens(tx, {
         userId: input.userId,
         organizationId: input.organizationId,
@@ -2216,6 +2248,14 @@ export class ControlPlaneStore {
       const person = await tx.query<{ email: string }>("SELECT email FROM users WHERE id = $1", [input.userId]);
       if (!person.rows[0]) return null;
       await lockIdentity(tx, person.rows[0].email);
+      // Parents before the session row (lock order: src/tenancy.ts).
+      const parents = (await tx.query<{ source_org: string; source_ws: string; target_org: string | null }>(
+        `SELECT s.organization_id AS source_org, s.workspace_id AS source_ws,
+                (SELECT organization_id FROM workspaces WHERE id = $3) AS target_org
+           FROM token_sessions s WHERE s.id = $1 AND s.user_id = $2`,
+        [input.sessionId, input.userId, input.workspaceId])).rows[0];
+      if (!parents?.target_org) return null;
+      await this.lockSessionParents(tx, [parents.source_org, parents.target_org], [parents.source_ws, input.workspaceId]);
       const current = await tx.query<{ label: string | null; token_family_id: string }>(
         `SELECT label, token_family_id FROM token_sessions
           WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND $3 = ANY(scopes)
@@ -2487,6 +2527,11 @@ export class ControlPlaneStore {
     reason: string,
     keepTokenFamilyId: string | null,
   ): Promise<{ sessions: number; mcpGrants: number; desktopRelayIdentities: number; deviceAuthorizations: number; mcpCodes: number; enrollmentKeys: number }> {
+    // The user lock before any row (lock order: src/tenancy.ts): membership
+    // removal holds it while its hook revokes this person's enrollment keys,
+    // so taking a key row first and the user lock second (inside
+    // revokeAllForUser) would deadlock against a removal.
+    await lockUser(tx, userId);
     // Keys first: ApiTokenStore.revokeIn locks a key row, then the sessions it
     // provisioned. Taking sessions before keys here would deadlock against it.
     const keys = await tx.query<{ id: string }>(

@@ -817,8 +817,9 @@ afterwards; a failed notice does not affect the result:
   admins for members, from the dashboard's account session). Both roles are
   read again inside the creating transaction, under share locks, so a
   promotion or demotion that lands after the route's own check still counts
-  (403 `forbidden`). A malformed id in the path answers 400
-  `invalid_request`. The link belongs to the organization it was created in
+  (403 `forbidden`). A path segment that is not valid percent-encoding
+  answers 400 `invalid_request`; a user id that decodes but is not a UUID
+  answers 404 `membership_not_found`, like a UUID with no membership. The link belongs to the organization it was created in
   (migration 0112), and creation and use are checked separately:
   - Creation answers 404 `membership_not_found` when the person is not a
     member of that organization, and 409 `member_of_other_organizations` when
@@ -846,7 +847,12 @@ afterwards; a failed notice does not affect the result:
     grant or domain auto-join, in either tenancy mode
     (`SELFHOST_AUTO_JOIN_DOMAINS` included).
   - It signs in only while the person is a member of that organization. Once
-    removed, only a new invitation's link brings them back.
+    removed, signing in with that password neither works nor rejoins the
+    person. Other paths still can: a new invitation's link, or, where an
+    auto-join domain covers the address (`SELFHOST_AUTO_JOIN_DOMAINS` or an
+    organization domain), an emailed sign-in link, which proves the mailbox
+    for that session. Either way the stored password stays confined until an
+    emailed password reset.
   - Creating another organization (self-serve) is refused with 409
     `password_confined` while the person's password is confined: the new
     owner membership would delete it and sign them out everywhere, which on a

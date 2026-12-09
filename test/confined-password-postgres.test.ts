@@ -360,3 +360,68 @@ test("Desktop issuance commits first, a sign-out (store.revoke) of the source se
   assert.equal(await e.control.authenticateAccessToken(signedIn.tokens.accessToken), null);
   assert.ok(await e.control.authenticateAccessToken(issued.accessToken), "the Desktop session was issued while its source was live");
 });
+
+test("a device approval and a concurrent removal from that organization serialize on the organization lock instead of deadlocking", options, async (t) => {
+  const e = await fixture(t);
+  const signedIn = await e.passwordSignIn();
+  const started = await e.control.startDeviceAuthorization("relay-cli");
+  // Park the approval as it writes the decision: it holds the membership share lock by then.
+  const pause = await e.pauseAt("device_authorizations", "UPDATE", "NEW.status = 'approved'");
+  const approving = e.approveFrom(started.userCode, signedIn.tokens.sessionId);
+  await pause.reached();
+  const removing = e.control.deleteMembership(e.orgA, e.userId);
+  await pause.blocking(); // the removal waits on the parked approval
+  assert.equal(await settled(removing), false);
+  await pause.release();
+  assert.equal(await approving, "approved", "the approval committed while the person was a member");
+  assert.equal(await removing, true, "then the removal went through");
+  const polled = await e.control.pollDeviceAuthorization(started.deviceCode);
+  assert.notEqual(polled.kind, "issued", "the removed person's approval issues nothing");
+});
+
+test("Desktop issuance from a session and a concurrent removal of its membership serialize instead of deadlocking", options, async (t) => {
+  const e = await fixture(t);
+  const signedIn = await e.passwordSignIn();
+  const family = (await e.database.query<{ token_family_id: string }>(
+    "SELECT token_family_id FROM token_sessions WHERE id = $1", [signedIn.tokens.sessionId])).rows[0]!.token_family_id;
+  // Park the issuance as it inserts the derived session: it holds the source row by then.
+  const pause = await e.pauseAt("token_sessions", "INSERT", `NEW.user_id = '${e.userId}'::uuid`);
+  const issuing = e.control.issueDesktopSession({
+    userId: e.userId, organizationId: e.orgA, workspaceId: e.workspaceA, tokenFamilyId: family, sourceSessionId: signedIn.tokens.sessionId,
+  });
+  await pause.reached();
+  const removing = e.control.deleteMembership(e.orgA, e.userId);
+  await pause.blocking(); // the removal waits on the parked issuance
+  assert.equal(await settled(removing), false);
+  await pause.release();
+  const issued = await issuing;
+  assert.equal(await removing, true, "then the removal went through");
+  assert.equal(await e.control.authenticateAccessToken(issued.accessToken), null, "the removal took the new session with it");
+  assert.deepEqual(await e.liveSessions(), []);
+});
+
+test("a password change and a concurrent removal that revokes the person's enrollment keys serialize on the user lock instead of deadlocking", options, async (t) => {
+  const e = await fixture(t);
+  await e.passwordSignIn();
+  const key = randomUUID();
+  await e.database.query(
+    `INSERT INTO workspace_api_tokens (id, workspace_id, label, purpose, scopes, token_hash, token_prefix, user_id, max_uses)
+     VALUES ($1, $2, 'enrol', 'desktop-enrollment', '{}', $3, 'sh_ek_', $4, 1)`,
+    [key, e.workspaceA, `hash-${key}`, e.userId],
+  );
+  // Park the change on the key row it revokes (only the change sets
+  // revoked_by_user_id): before the fix it held no user lock yet.
+  const pause = await e.pauseAt("workspace_api_tokens", "UPDATE", "NEW.revoked_by_user_id IS NOT NULL");
+  const changing = e.database.transaction((tx) => e.control.revokeForCredentialChange(tx, e.userId, "password_changed", null));
+  await pause.reached();
+  // A removal whose hook revokes the person's enrollment keys, as the membership route's does.
+  const removing = e.control.deleteMembership(e.orgA, e.userId, async (tx) => {
+    await tx.query("UPDATE workspace_api_tokens SET revoked_at = now() WHERE user_id = $1 AND revoked_at IS NULL", [e.userId]);
+  });
+  await pause.blocking(); // the removal waits on the parked change
+  assert.equal(await settled(removing), false);
+  await pause.release();
+  const changed = await changing;
+  assert.equal(changed.enrollmentKeys, 1);
+  assert.equal(await removing, true);
+});

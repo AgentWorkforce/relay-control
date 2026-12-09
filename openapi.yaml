@@ -3185,7 +3185,7 @@ paths:
                   email: { type: string }
                   resetUrl: { type: string }
                   expiresAt: { type: string, format: date-time }
-        "400": { description: "`invalid_request`: a malformed id in the path" }
+        "400": { description: "`invalid_request`: a path segment that is not valid percent-encoding (a decoded user id that is not a UUID is 404 `membership_not_found`)" }
         "403": { description: "`forbidden` (a member, or an admin for an owner or admin), `reauthentication_required` or `csrf_rejected`" }
         "404": { description: "`membership_not_found` or `signin_method_disabled`" }
         "409": { description: "`member_of_other_organizations`: another membership or an unexpired open invite elsewhere" }

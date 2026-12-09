@@ -71,6 +71,34 @@ export function loadTenancyConfig(env: Env = process.env): TenancyConfig {
  *   4. ORGANIZATION_CREATE_LOCK (1947182642), last, only when creating an
  *      organization that must be unique (single mode, the bootstrap one).
  * No path takes a lock from an earlier step after a later one.
+ *
+ * Row locks come after every advisory lock, parents before children:
+ *   5. organization rows, then workspace rows (in id order), then
+ *      membership rows and the person's password credential;
+ *   6. API key rows (workspace_api_tokens), before
+ *   7. session rows (token_sessions), then what hangs off a session or a
+ *      person (device credentials, device authorizations, MCP grants).
+ * A path may skip steps but never goes back to an earlier one. Foreign-key
+ * checks and ON DELETE CASCADE take parent and child row locks implicitly,
+ * so a transaction that will insert or update a child of an organization,
+ * workspace or membership protects those parents first: the organization
+ * advisory lock (which removal and membership writers take before any of
+ * that organization's rows) and a share lock on the workspace rows (which
+ * workspace deletion locks FOR UPDATE). The identity-path writers and where
+ * they sit in this order:
+ *   - membership addition (sign-in joins, invites, putMembership, the 0112
+ *     trigger): 1, 3, 5 (then the trigger's 5-7 on the same person);
+ *   - membership removal: 2, 3, 5, then the cascade to 7; the enrollment
+ *     keys its hook revokes (6, then 7) come after that cascade, a
+ *     suspected pre-existing inversion tracked in relay-control#441;
+ *   - password change and reset (revokeForCredentialChange): 1, 2, 6, 7;
+ *   - reset-link creation: 1, 3, 5, then the token row;
+ *   - device approval: 1, 3, 5 (workspace share, membership share), 7 (read
+ *     of the approving session), then the device authorization;
+ *   - Desktop issuance from a session, and workspace switch: 1, 3 (source
+ *     and target organizations), 5 (source and target workspaces share,
+ *     membership share), 7 (source session FOR UPDATE), then the new session;
+ *   - ApiTokenStore.revokeIn: 6, 7.
  */
 export const ORGANIZATION_CREATE_LOCK = 1947182642;
 
