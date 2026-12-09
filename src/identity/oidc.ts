@@ -49,6 +49,7 @@ export type OidcIdentity = {
    * unless the operator named this issuer as trusted for it.
    */
   emailVerified: boolean;
+  authenticatedAt?: Date;
 };
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
@@ -161,7 +162,7 @@ export class OidcClient {
     return value;
   }
 
-  async authorizationUrl(input: { redirectUri: string; state: string; nonce: string; codeChallenge: string; loginHint?: string }): Promise<string> {
+  async authorizationUrl(input: { redirectUri: string; state: string; nonce: string; codeChallenge: string; loginHint?: string; freshAuthentication?: boolean }): Promise<string> {
     const discovery = await this.discovery();
     const url = new URL(discovery.authorization_endpoint);
     url.searchParams.set("response_type", "code");
@@ -173,6 +174,7 @@ export class OidcClient {
     url.searchParams.set("code_challenge", input.codeChallenge);
     url.searchParams.set("code_challenge_method", "S256");
     if (input.loginHint) url.searchParams.set("login_hint", input.loginHint);
+    if (input.freshAuthentication) url.searchParams.set("max_age", "0");
     // Google Workspace: preselect the hosted domain when exactly one is allowed.
     // Never for Microsoft (it has no allowed domains anyway).
     if (this.config.kind !== "microsoft" && this.config.allowedDomains.length === 1) url.searchParams.set("hd", this.config.allowedDomains[0]!);
@@ -293,7 +295,10 @@ export class OidcClient {
     if (!email) {
       throw new OidcError("email_missing", "Your identity provider did not share an email address. Ask your administrator to add the email claim.");
     }
-    if (this.config.kind === "microsoft") return this.microsoftIdentity(claims, email);
+    const authTime = claims.auth_time;
+    const verifiedTime = typeof authTime === "number" && Number.isSafeInteger(authTime) && authTime > 0 && authTime <= nowS
+      ? { authenticatedAt: new Date(authTime * 1_000) } : {};
+    if (this.config.kind === "microsoft") return { ...this.microsoftIdentity(claims, email), ...verifiedTime };
     // Providers that send email_verified must mark it true. (Microsoft Entra
     // ID omits it; its email comes from the tenant directory.)
     if (claims.email_verified === false || claims.email_verified === "false") {
@@ -308,7 +313,7 @@ export class OidcClient {
     // matched the configured issuer above.
     const emailVerified = claims.email_verified === true || claims.email_verified === "true"
       || (claims.email_verified === undefined && this.config.trustMissingEmailVerified);
-    return { subject: claims.sub, email, name, emailVerified };
+    return { subject: claims.sub, email, name, emailVerified, ...verifiedTime };
   }
 
   /**

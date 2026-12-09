@@ -494,6 +494,7 @@ export function createIdentityModule(input: {
         state: attempt.state,
         nonce: attempt.nonce,
         codeChallenge: pkce.challenge,
+        freshAuthentication: next.startsWith("/cloud/workload-owner-links/confirm?"),
         ...(described?.status === "pending" ? { loginHint: described.email } : {}),
       });
     } catch (error) {
@@ -558,6 +559,7 @@ export function createIdentityModule(input: {
         inviteTokenHash: attempt.invite ? hashSecret(attempt.invite) : null,
         method: provider.method,
         emailVerified: identity.emailVerified,
+        providerAuthenticatedAt: identity.authenticatedAt,
         beforePersonalOrganization: () => {
           if (limited(`personal-org-addr:${identity.email.toLowerCase()}`, RATE.personalOrgPerAddress) || limited(`personal-org-ip:${limiterKey(clientIp(request))}`, RATE.personalOrgPerIp)) {
             throw new IdentityError(429, "rate_limited", "Too many new organizations were created. Try again later.");
