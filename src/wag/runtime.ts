@@ -4,8 +4,9 @@ import { z } from "zod";
 import type { SelfhostConfig } from "../config.js";
 import type { Database } from "../database.js";
 import { WagIssuer, WagVerifier, httpsIdentifier, localEs256Signer, parseScopes } from "./assertion.js";
-import { WagAuthority } from "./authority.js";
+import { WagAuthority, WORKLOAD_MESSAGE_SEND_SCOPE } from "./authority.js";
 import { createWagOAuth } from "./oauth.js";
+import { createWagOwnerLookup, ownerLookupConfig, type OwnerLookupRegistration } from "./owner-lookup.js";
 import { createWagSpawnBroker } from "./spawn-broker.js";
 import { PostgresWagStore, type WorkloadRevocation } from "./store.js";
 
@@ -27,12 +28,13 @@ const registration = z.strictObject({
   previous_keys: z.array(publicKey).max(8).default([]),
   permission_tier: keyId,
   resources: z.record(z.string().refine(httpsIdentifier), z.array(scope).min(1).max(64)),
+  owner_lookup: ownerLookupConfig.optional(),
 });
 const registrations = z.array(registration).min(1);
 
 export async function loadWorkloadRuntime(
   path: string | undefined,
-  config: Pick<SelfhostConfig, "publicBaseUrl" | "relaygatePublicUrl" | "introspectSecret">,
+  config: Pick<SelfhostConfig, "publicBaseUrl" | "relaygatePublicUrl" | "introspectSecret" | "relaycastPublicUrl">,
   db: Database,
   readText = (filename: string) => readFile(filename, "utf8"),
 ) {
@@ -44,6 +46,8 @@ export async function loadWorkloadRuntime(
   if (control.protocol !== "https:") throw new Error("WAG needs an HTTPS Control origin");
   const audience = control.origin + "/oauth/workload";
   const configured = registrations.parse(JSON.parse(await readText(path)) as unknown);
+  const relaycastOrigins = new Set([new URL(config.relaygatePublicUrl).origin, new URL(config.relaycastPublicUrl).origin]);
+  const ownerLookupRegistrations: OwnerLookupRegistration[] = [];
   const policies = new Map<string, {
     issuer: WagIssuer; permissionTier: string; scopes: string[]; resources: Record<string, string[]>;
   }>();
@@ -60,6 +64,14 @@ export async function loadWorkloadRuntime(
       issuer = new WagIssuer(`${control.origin}/workload-issuers/${entry.workspace_id}`, signer, entry.previous_keys);
     } catch {
       throw new Error("WAG signing keys are unavailable or invalid");
+    }
+    const ownerLookup = entry.owner_lookup;
+    if (ownerLookup) {
+      if (!relaycastOrigins.has(new URL(ownerLookup.resource).origin) ||
+          !entry.resources[ownerLookup.resource]?.includes(WORKLOAD_MESSAGE_SEND_SCOPE)) {
+        throw new Error("Workload owner lookup requires a registered RelayCast message-send resource");
+      }
+      ownerLookupRegistrations.push({ ...ownerLookup, issuer: issuer.issuer, workspaceId: entry.workspace_id });
     }
     policies.set(entry.workspace_id, { issuer, permissionTier: entry.permission_tier, scopes, resources: entry.resources });
   }
@@ -89,6 +101,7 @@ export async function loadWorkloadRuntime(
 
   return {
     workloadOAuth: createWagOAuth({ authorizationServer: audience, authority, issuers }),
+    workloadOwnerLookup: ownerLookupRegistrations.length ? createWagOwnerLookup(ownerLookupRegistrations, authority) : undefined,
     workloadSpawnBroker: createWagSpawnBroker({
       authority, store, audience,
       async policyFor({ workspaceId, resource }) {

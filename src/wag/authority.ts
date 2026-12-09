@@ -38,6 +38,17 @@ export type AccessPrincipal = Readonly<{
   exp: number;
 }>;
 
+export const WORKLOAD_MESSAGE_SEND_SCOPE = "relay:message:send";
+
+type WorkloadSender = Readonly<{
+  issuer: string;
+  subject: string;
+  workspaceId: string;
+  relayWorkspaceId: string;
+  relayAgentId: string;
+  resource: string;
+}>;
+
 export interface WagStore {
   loadActive(issuer: string, subject: string): Promise<Workload | null>;
   // Atomically consume (issuer, jti) and write the token record while the workload is active.
@@ -74,6 +85,15 @@ export class WagAuthority {
   private async allowed(workload: Workload, resource: string): Promise<Set<string>> {
     const live = await this.options.allowedScopes(workload, resource);
     return new Set(workload.scopes.filter(scope => live.includes(scope)));
+  }
+
+  async resolveMessageSenderOwner(sender: WorkloadSender): Promise<string | null> {
+    if (!this.options.resources.has(sender.resource)) return null;
+    const workload = await this.options.store.loadActive(sender.issuer, sender.subject);
+    if (!workload || workload.identity.workspace_id !== sender.workspaceId ||
+        workload.relayWorkspaceId !== sender.relayWorkspaceId || workload.relayAgentId !== sender.relayAgentId) return null;
+    const allowed = await this.allowed(workload, sender.resource);
+    return allowed.has(WORKLOAD_MESSAGE_SEND_SCOPE) ? workload.identity.owner_id : null;
   }
 
   // The supervisor authenticates its particular spawn before invoking this method.

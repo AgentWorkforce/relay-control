@@ -1,4 +1,5 @@
 import { MAX_WAG_FORM_BYTES, workloadOAuthError, type WagOAuth } from "./wag/oauth.js";
+import { WORKLOAD_OWNER_LOOKUP_PATH, type WagOwnerLookup } from "./wag/owner-lookup.js";
 import { WORKLOAD_GRANT_PATH, type WagSpawnBroker } from "./wag/spawn-broker.js";
 import type { WorkloadRevocation } from "./wag/store.js";
 import { authenticatedCaller, decideOpRequest, enrollmentPath, verifierPath, unavailable as opUnavailable, type OpAuthority } from "./op-intake.js";
@@ -436,6 +437,7 @@ export type AppHandler = ((request: IncomingMessage, response: ServerResponse) =
 export function createApp(input: {
   opAuthority?: OpAuthority;
   workloadOAuth?: WagOAuth;
+  workloadOwnerLookup?: WagOwnerLookup;
   workloadSpawnBroker?: WagSpawnBroker;
   revokeWorkloadSpawn?: (input: WorkloadRevocation) => Promise<boolean>;
   config: SelfhostConfig;
@@ -1606,6 +1608,33 @@ export function createApp(input: {
         } catch {
           return json(response, 503, { error: "temporarily_unavailable" }, true);
         }
+      }
+    }
+
+    if (method === "POST" && publicPath === WORKLOAD_OWNER_LOOKUP_PATH && input.workloadOwnerLookup) {
+      const caller = input.workloadOwnerLookup(bearer(request));
+      if (!caller) {
+        request.resume();
+        return json(response, 401, { error: "unauthorized" }, true);
+      }
+      rateLimit(response, `workload-owner-lookup:${caller.registrationId}`, { limit: 300, windowMs: 60_000 },
+        "rate_limited", "Workload owner lookup rate limited");
+      if (request.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+        request.resume();
+        return json(response, 415, { error: "unsupported_media_type" }, true);
+      }
+      let body: unknown;
+      try {
+        body = JSON.parse(await bodyText(request, 4096));
+      } catch (error) {
+        if (error instanceof HttpError) throw error;
+        return json(response, 400, { error: "invalid_request" }, true);
+      }
+      try {
+        const outcome = await caller.resolve(body);
+        return json(response, outcome.status, outcome.body, true);
+      } catch {
+        return json(response, 503, { error: "temporarily_unavailable" }, true);
       }
     }
 
