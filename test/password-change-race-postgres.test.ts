@@ -13,8 +13,9 @@ import { isolatedPostgresPool } from "./support/postgres.js";
 // gave earlier can be issuing a session at that very moment: it holds the
 // device_authorizations row lock and has inserted its (uncommitted) session.
 // PGlite is single-connection, so this needs real, concurrent PostgreSQL
-// connections. A test-only trigger pauses the poll right after it inserted
-// the session, so the interleaving is deterministic.
+// connections. A test-only trigger parks the issuer right after it inserted
+// its session; the test waits until the issuer is parked (pg_locks) and the
+// change waits on its row lock (pg_stat_activity), so no step relies on timing.
 
 const postgresUrl = process.env.TEST_DATABASE_URL;
 const options = { skip: postgresUrl ? false : "TEST_DATABASE_URL is not set (password change race proof)", timeout: 90_000 };
@@ -64,29 +65,46 @@ async function fixture(t: test.TestContext) {
     await database.exec(`CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN PERFORM pg_advisory_xact_lock(${key}); RETURN NEW; END $$;
       CREATE TRIGGER ${name} BEFORE ${event} ON ${table} FOR EACH ROW WHEN (${when}) EXECUTE FUNCTION ${name}();`);
-    return { release: async () => { await barrier.query("SELECT pg_advisory_unlock($1)", [key]); } };
+    return {
+      /** Resolves once a transaction is parked on this trigger's advisory lock. */
+      reached: () => until(async () => (await admin.query(
+        "SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND objid = $1", [key])).rows.length > 0),
+      release: async () => { await barrier.query("SELECT pg_advisory_unlock($1)", [key]); },
+    };
   }
+  /** Resolves once some transaction waits on a row (tuple or transaction) lock. */
+  const rowLockWaiter = () => until(async () => (await admin.query(
+    "SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND wait_event IN ('transactionid', 'tuple')")).rows.length > 0);
   /** Pauses the poll after it inserted its session, before it marks the row consumed and commits. */
   const pausePollAfterIssuing = () => pauseAt("device_authorizations", "UPDATE OF status", "NEW.status = 'consumed'");
 
   const liveSessions = async () => Number((await database.query<{ count: string }>(
     "SELECT count(*)::text AS count FROM token_sessions WHERE user_id = $1 AND revoked_at IS NULL", [person.userId])).rows[0]!.count);
-  return { database, store, person, approvedDevice, pauseAt, pausePollAfterIssuing, liveSessions };
+  return { database, store, person, approvedDevice, pauseAt, pausePollAfterIssuing, rowLockWaiter, liveSessions };
 }
 
-/** Whether a promise settles within the window; a statement waiting on a lock does not. */
-const settlesWithin = (promise: Promise<unknown>, ms = 400) =>
-  Promise.race([promise.then(() => true, () => true), delay(ms).then(() => false)]);
+/** Polls `condition` until it holds; fails after 20 s rather than hanging. */
+async function until(condition: () => Promise<boolean>): Promise<void> {
+  for (const deadline = Date.now() + 20_000; Date.now() < deadline; await delay(20)) {
+    if (await condition()) return;
+  }
+  throw new Error("timed out waiting for the interleaving");
+}
+
+/** Whether a promise has settled yet. */
+const settled = (promise: Promise<unknown>) =>
+  Promise.race([promise.then(() => true, () => true), delay(0).then(() => false)]);
 
 test("a device poll issuing a session while the password changes: that session ends too", options, async (t) => {
   const e = await fixture(t);
   const deviceCode = await e.approvedDevice();
   const pause = await e.pausePollAfterIssuing();
   const polling = e.store.pollDeviceAuthorization(deviceCode);
-  await delay(200);
+  await pause.reached();
   const changing = e.database.transaction((tx) => e.store.revokeForCredentialChange(tx, e.person.userId, "password_changed", null));
   // The change waits on the poll's row lock instead of committing past it.
-  assert.equal(await settlesWithin(changing), false);
+  await e.rowLockWaiter();
+  assert.equal(await settled(changing), false);
   await pause.release();
   const polled = await polling;
   assert.equal(polled.kind, "issued", "the poll had already issued before the change reached the row");
@@ -104,9 +122,10 @@ test("a Desktop handoff exchanged while the password changes: the exchanged sess
   const pause = await e.pauseAt("token_sessions", "INSERT",
     `NEW.token_family_id = '${family}'::uuid AND NEW.desktop_exchange_challenge IS NULL`);
   const exchanging = e.store.exchangeDesktopHandoff(handoff.accessToken, (c) => c === "challenge");
-  await delay(200);
+  await pause.reached();
   const changing = e.database.transaction((tx) => e.store.revokeForCredentialChange(tx, e.person.userId, "password_changed", null));
-  assert.equal(await settlesWithin(changing), false);
+  await e.rowLockWaiter();
+  assert.equal(await settled(changing), false);
   await pause.release();
   assert.ok(await exchanging, "the exchange had claimed the handoff before the change reached it");
   await changing;
@@ -129,12 +148,13 @@ test("control: a single revocation pass (the reset path's order) leaves the raci
   const deviceCode = await e.approvedDevice();
   const pause = await e.pausePollAfterIssuing();
   const polling = e.store.pollDeviceAuthorization(deviceCode);
-  await delay(200);
+  await pause.reached();
   const single = e.database.transaction(async (tx) => {
     await e.store.revokeAllForUser(tx, e.person.userId, "password_reset");
     await e.store.voidPendingAuthorizationsForUser(tx, e.person.userId);
   });
-  assert.equal(await settlesWithin(single), false);
+  await e.rowLockWaiter();
+  assert.equal(await settled(single), false);
   await pause.release();
   await polling;
   await single;
