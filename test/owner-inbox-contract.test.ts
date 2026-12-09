@@ -58,25 +58,29 @@ test("owner-inbox v1 shared contract, Control adapter and production stores", as
 
   // A final authority check can wait past a card deadline after the first read.
   time+=61*60_000; // Earlier contract fixtures no longer occupy pending caps.
-  for(const decision of ["approve","deny","answer"] as const) {
-    const request=decision==="answer"?await f.question({inbox_version:1,expires_in_minutes:1}):await f.approval();
+  for(const deadline of ["card","request"] as const) for(const decision of ["approve","deny","answer"] as const) {
+    const request=decision==="answer"?await f.question({inbox_version:1}):await f.approval();
     const item=await f.get(request.request_id,"owner"),before=await f.approvalCount();
     const confirmation=await f.prepare(request.request_id,"owner",decision,item.action_digest,decision==="answer"?"private delayed answer":undefined);
     let checks=0;
-    const delayed={...actor("owner"),authorize:async()=>{if(++checks===2)time+=300_001;return true;}};
+    const delayed={...actor("owner"),authorize:async()=>{if(++checks===2)time+=deadline==="card"?300_001:3_600_001;return true;}};
     await assert.rejects(service.confirm(owner,request.request_id,confirmation.confirmation_id,delayed,confirmation),{code:"expired",status:409});
     assert.equal(await f.approvalCount(),before);
+    assert.equal((await f.get(request.request_id,"owner")).status,deadline==="card"?"pending":"expired");
     assert.equal((await db.query("SELECT consumed_at FROM human_inbox_confirmations WHERE id=$1",[confirmation.confirmation_id])).rows[0]!.consumed_at,null);
   }
 
-  const policyRequest=await f.approval(),policyItem=await f.get(policyRequest.request_id,"owner");
-  const policyCard=await f.prepare(policyRequest.request_id,"owner","approve",policyItem.action_digest);
-  const validate=service.deps.validateApproval,beforePolicy=await f.approvalCount();
-  service.deps.validateApproval=async(...args)=>{await validate(...args);time+=300_001;};
-  try {
-    await assert.rejects(service.confirm(owner,policyRequest.request_id,policyCard.confirmation_id,actor("owner"),policyCard),{code:"expired",status:409});
-    assert.equal(await f.approvalCount(),beforePolicy);
-  } finally {service.deps.validateApproval=validate;}
+  for(const deadline of ["card","request"] as const) {
+    const policyRequest=await f.approval(),policyItem=await f.get(policyRequest.request_id,"owner");
+    const policyCard=await f.prepare(policyRequest.request_id,"owner","approve",policyItem.action_digest);
+    const validate=service.deps.validateApproval,beforePolicy=await f.approvalCount();
+    service.deps.validateApproval=async(...args)=>{await validate(...args);time+=deadline==="card"?300_001:3_600_001;};
+    try {
+      await assert.rejects(service.confirm(owner,policyRequest.request_id,policyCard.confirmation_id,actor("owner"),policyCard),{code:"expired",status:409});
+      assert.equal(await f.approvalCount(),beforePolicy);
+      assert.equal((await f.get(policyRequest.request_id,"owner")).status,deadline==="card"?"pending":"expired");
+    } finally {service.deps.validateApproval=validate;}
+  }
   for(const operation of ["prepare","cancel"] as const) {
     const request=await f.question({inbox_version:1,expires_in_minutes:1}),item=await f.get(request.request_id,"owner");
     let checks=0;
