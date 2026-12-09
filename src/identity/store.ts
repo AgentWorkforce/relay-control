@@ -175,7 +175,8 @@ type SignInInput = {
    * False: accept no open invite without its link (the invite token path
    * still works). A password whose address no mailbox proved (an invite
    * link or an owner's reset link chose it) must not pick up another
-   * organization's invite. Omitted means true.
+   * organization's invite, nor, once removed, a new invite to its own
+   * organization in either tenancy mode. Omitted means true.
    */
   openInvites?: boolean;
   /**
@@ -200,6 +201,8 @@ type SignInContext = {
   addressVerified: boolean;
   /** Auto-join by email domain allowed (SignInInput.domainJoin). */
   domainJoin: boolean;
+  /** An open invite may be accepted without its link (SignInInput.openInvites). */
+  openInvites: boolean;
   userId: string | null;
   /** The person's memberships, updated as the sign-in joins organizations. */
   roles: Map<string, Role>;
@@ -1115,6 +1118,7 @@ export class IdentityStore {
       emailVerified: input.emailVerified !== false,
       addressVerified: input.emailVerified === true,
       domainJoin: input.domainJoin !== false,
+      openInvites: input.openInvites !== false,
       userId,
       roles,
       joined: null,
@@ -1178,7 +1182,11 @@ export class IdentityStore {
         await accept(invite);
       }
     }
-    if (context.role(organizationId) === null) {
+    // Without its link, an open invite is accepted only when the sign-in
+    // allows it: an unproven password (openInvites false) must not bring a
+    // removed member back, in either tenancy mode. The single-mode sign-in
+    // reaches here for every sign-in, not only for invited organizations.
+    if (context.openInvites && context.role(organizationId) === null) {
       const open = await tx.query<InvitationRow>(
         `${INVITATION_SELECT}
           WHERE i.organization_id = $1 AND i.email = $2 AND i.accepted_at IS NULL

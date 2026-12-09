@@ -793,3 +793,25 @@ test("device approval: refused once the approving session has ended", async (t) 
   const row = await ctx.database.query<{ status: string }>("SELECT status FROM device_authorizations WHERE user_code = $1", [started.userCode]);
   assert.equal(row.rows[0]!.status, "pending", "nothing was approved");
 });
+
+test("a confined password does not accept an open invitation without its link once its person was removed (single tenancy)", async (t) => {
+  const ctx = await noSmtp(t, { SELFHOST_AUTO_JOIN_DOMAINS: "" });
+  const owner = await ownerCookie(ctx);
+  const org = await organizationId(ctx);
+  await join(ctx, owner, "removed@acme.test");
+  const id = await userId(ctx, "removed@acme.test");
+  await ctx.database.query("DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [org, id]);
+  const pending = inviteToken(await invite(ctx, owner, "removed@acme.test"));
+
+  // Signing in with the confined password, without the invitation's link.
+  const tried = await login(ctx, "removed@acme.test", CHOSEN, "198.51.100.94");
+  assert.equal(tried.status, 403, tried.text);
+  assert.equal(tried.body.error, "not_invited");
+  assert.equal((await ctx.database.query("SELECT 1 FROM organization_memberships WHERE user_id = $1", [id])).rows.length, 0, "not rejoined");
+  assert.equal((await ctx.database.query(
+    "SELECT 1 FROM organization_invitations WHERE email = $1 AND accepted_at IS NULL", ["removed@acme.test"])).rows.length, 1, "the invitation stays open");
+  // The invitation's own link still brings them back.
+  const back = await call(ctx.origin, "/login/password", { form: { email: "removed@acme.test", password: CHOSEN, invite: pending, next: "/" }, ip: "198.51.100.95" });
+  assert.equal(back.status, 303, back.text);
+  assert.equal((await ctx.database.query("SELECT 1 FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [org, id])).rows.length, 1, "rejoined through the link");
+});

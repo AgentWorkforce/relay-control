@@ -848,7 +848,8 @@ afterwards; a failed notice does not affect the result:
     (`SELFHOST_AUTO_JOIN_DOMAINS` included).
   - It signs in only while the person is a member of that organization. Once
     removed, signing in with that password neither works nor rejoins the
-    person. Other paths still can: a new invitation's link, or, where an
+    person, even while a new invitation to that organization is open: without
+    the invitation's link it is not accepted. Other paths still can: a new invitation's link, or, where an
     auto-join domain covers the address (`SELFHOST_AUTO_JOIN_DOMAINS` or an
     organization domain), an emailed sign-in link, which proves the mailbox
     for that session. Either way the stored password stays confined until an
