@@ -564,8 +564,11 @@ test("an invite-chosen password stays scoped: a later invite from another organi
   const later = await ctx.database.query<{ accepted_at: Date | null }>("SELECT accepted_at FROM organization_invitations WHERE id = '00000000-0000-4000-8000-0000000000a2'");
   assert.equal(later.rows[0]!.accepted_at, null, "the other organization's invite still needs its own link");
 
-  // An owner's reset link keeps it unproven too.
+  // An owner's reset link marks even a proven password unproven (as if an
+  // emailed registration had proven it earlier).
   await ctx.database.query("UPDATE organization_invitations SET revoked_at = now() WHERE id = '00000000-0000-4000-8000-0000000000a2'");
+  await ctx.database.query("UPDATE password_credentials SET address_proven = true WHERE user_id = $1", [id]);
+  assert.equal(await proven(), true);
   const link = await call(ctx.origin, resetLinkPath(await organizationId(ctx), id), { cookie: owner, json: {} });
   assert.equal(link.status, 201, link.text);
   assert.equal((await call(ctx.origin, `${API}/reset/complete`, { json: { token: resetToken(link.body.resetUrl), password: "quiet orchard copper forty" } })).status, 200);

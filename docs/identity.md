@@ -818,10 +818,13 @@ audited, like the same answers on registration.
   person is no longer a member of that organization or belongs to, or has an
   open invite to, another one. Creation takes the person's identity lock, so
   a link either precedes a concurrent reset (which spends it) or follows it.
-  60 per actor per hour and 3 per member every 10 minutes. Audited as
+  60 per signed-in actor per hour (the bootstrap bearer is break-glass and
+  exempt, as for temporary passwords and invitations) and 3 per member every
+  10 minutes whoever creates them. Audited as
   `password.reset_link.create`; completion as `password.reset.completed`.
 - **Scoped to the organization that asserted the address.** A password
-  chosen from an invite link or an owner's reset link proves only what that
+  chosen from an invite link or an organization-bound reset link (created by
+  an owner, an admin or the bootstrap bearer) proves only what that
   organization asserted, not the mailbox (`password_credentials.address_proven`,
   migration 0112). Signing in with it is not treated as a verified address:
   it accepts no other organization's open invite without that invite's own

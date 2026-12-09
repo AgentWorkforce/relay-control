@@ -3155,7 +3155,7 @@ paths:
         once. Works whether or not the member has a password yet. Requires the dashboard's
         account session (not a CLI or Desktop token) or the bootstrap bearer, and password
         sign-in enabled. Refused (409 `member_of_other_organizations`) for someone who also
-        belongs to another organization. Limited to 60 per actor per hour and 3 per member
+        belongs to another organization. Limited to 60 per signed-in actor per hour (the bootstrap bearer is exempt) and 3 per member
         every 10 minutes. Audited as `password.reset_link.create` (never the link).
       responses:
         "201":
