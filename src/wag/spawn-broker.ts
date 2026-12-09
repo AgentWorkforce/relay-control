@@ -7,11 +7,14 @@ import type { PostgresWagStore } from "./store.js";
 
 export const WORKLOAD_GRANT_PATH = "/relay-node/v1/workloads/grant";
 
-const requestSchema = z.strictObject({
-  spawn_id: z.uuid(),
+const requestFields = {
   worker_id: z.string().min(1).max(200),
   resource: z.string().max(2048).refine(httpsIdentifier),
-});
+};
+const requestSchema = z.union([
+  z.strictObject({ ...requestFields, spawn_id: z.uuid() }),
+  z.strictObject({ ...requestFields, invocation_id: z.string().min(1).max(200) }),
+]);
 
 type WorkloadPolicy = {
   issuer: WagIssuer;
@@ -21,7 +24,7 @@ type WorkloadPolicy = {
 
 export function createWagSpawnBroker(options: {
   authority: WagAuthority;
-  store: Pick<PostgresWagStore, "admitReadySpawn">;
+  store: Pick<PostgresWagStore, "admitReadySpawn" | "readySpawnForInvocation">;
   audience: string;
   /** The same spawn ceiling across all approved resources; the authority narrows it per resource. */
   policyFor(input: { workspaceId: string; spawnId: string; resource: string }): Promise<WorkloadPolicy | null>;
@@ -38,7 +41,11 @@ export function createWagSpawnBroker(options: {
       return { status: 403, body: { error: "node_binding_required" } };
     }
 
-    const { spawn_id: spawnId, worker_id: workerId, resource } = parsed.data;
+    const { worker_id: workerId, resource } = parsed.data;
+    const spawnId = "spawn_id" in parsed.data ? parsed.data.spawn_id : await options.store.readySpawnForInvocation({
+      invocationId: parsed.data.invocation_id, workspaceId: principal.workspaceId, workerId, nodeId: enrolled.relaycastNodeId,
+    });
+    if (!spawnId) return { status: 403, body: { error: "workload_refused" } };
     const policy = await options.policyFor({ workspaceId: principal.workspaceId, spawnId, resource });
     if (!policy || !policy.scopes.length) return { status: 403, body: { error: "resource_refused" } };
     const subject = await options.store.admitReadySpawn({

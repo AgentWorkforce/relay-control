@@ -9011,10 +9011,14 @@ paths:
           application/json:
             schema:
               type: object
-              required: [spawn_id, worker_id, resource]
+              required: [worker_id, resource]
+              oneOf:
+                - required: [spawn_id]
+                - required: [invocation_id]
               additionalProperties: false
               properties:
                 spawn_id: { type: string, format: uuid }
+                invocation_id: { type: string, description: The authenticated node's invocation ID. }
                 worker_id: { type: string, description: The immutable worker ID bound to the spawn. }
                 resource: { type: string, format: uri }
       responses:

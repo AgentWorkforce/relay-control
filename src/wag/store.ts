@@ -36,6 +36,17 @@ type AccessRow = {
 export class PostgresWagStore implements WagStore {
   constructor(private readonly db: Database) {}
 
+  async readySpawnForInvocation(input: {
+    invocationId: string; workspaceId: string; nodeId: string; workerId: string;
+  }): Promise<string | null> {
+    const { rows } = await this.db.query<{ id: string }>(`
+      SELECT id FROM relay_spawns
+       WHERE workspace_id = $1 AND invocation_id = $2 AND node_id = $3 AND worker_id = $4 AND state = 'ready'
+       LIMIT 2
+    `, [input.workspaceId, input.invocationId, input.nodeId, input.workerId]);
+    return rows.length === 1 ? rows[0]!.id : null;
+  }
+
   /**
    * Only the trusted spawn supervisor calls this. Bind the authority to the
    * verified node and worker on a ready spawn. The tuple stays immutable
@@ -116,6 +127,8 @@ export class PostgresWagStore implements WagStore {
   }
 
   async pruneExpired(): Promise<void> {
-    await this.db.query("DELETE FROM relay_workload_access WHERE expires_at <= statement_timestamp() - interval '5 seconds'");
+    // A tolerated future iat can make the grant expire five seconds after
+    // the access token. Keep the replay record through that plus five seconds.
+    await this.db.query("DELETE FROM relay_workload_access WHERE expires_at <= statement_timestamp() - interval '10 seconds'");
   }
 }

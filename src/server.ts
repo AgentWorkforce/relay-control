@@ -52,6 +52,7 @@ import {
 } from "./analytics/lifecycle.js";
 import { createDelegationRetention } from "./delegation/retention.js";
 import { relaycastQuoteRedactor } from "./delegation/service.js";
+import { loadWorkloadRuntime } from "./wag/runtime.js";
 
 const config = loadConfig();
 // An unknown SELFHOST_FEATURES name stops startup.
@@ -236,7 +237,14 @@ if (skip.close) {
     finally { sweeping = false; }
   }, 60_000).unref();
 }
+const workloadRuntime = await loadWorkloadRuntime(process.env.RELAY_WAG_CONFIG_FILE, config, database);
+const workloadPruning = workloadRuntime ? setInterval(() => {
+  void workloadRuntime.pruneExpired().catch(() => console.warn("[selfhost-api] workload ledger cleanup unavailable"));
+}, 60_000).unref() : undefined;
+
 const app = createApp({
+  workloadOAuth: workloadRuntime?.workloadOAuth,
+  workloadSpawnBroker: workloadRuntime?.workloadSpawnBroker,
   skipProvider: skip,
   opAuthority: composeOpAuthority(process.env, config.publicBaseUrl, database),
   config,
@@ -338,6 +346,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   setTimeout(() => process.exit(1), 10_000).unref();
   console.log("[selfhost-api] shutting down", { signal });
   bootstrapAbort.abort();
+  if (workloadPruning) clearInterval(workloadPruning);
   await telemetry.stop();
   await amp.stop();
   await capyCleanup.stop();
