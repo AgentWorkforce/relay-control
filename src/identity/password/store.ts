@@ -337,22 +337,15 @@ export class PasswordStore {
    * here, and the sign-in (and its session) rolls back.
    */
   async assertCredentialUnchanged(tx: SqlExecutor, userId: string, verifiedHash: string): Promise<void> {
-    const current = await tx.query<{ password_hash: string; confined_organization_id: string | null }>(
-      "SELECT password_hash, confined_organization_id FROM password_credentials WHERE user_id = $1",
+    // FOR SHARE, as the last step of the sign-in: a membership elsewhere that
+    // deletes a confined password (migration 0112 trigger) either waits for
+    // this sign-in to commit and then revokes its session, or committed first
+    // and this finds no credential and rolls the sign-in back.
+    const current = await tx.query<{ password_hash: string }>(
+      "SELECT password_hash FROM password_credentials WHERE user_id = $1 FOR SHARE",
       [userId],
     );
-    const row = current.rows[0];
-    if (row?.password_hash !== verifiedHash) throw new CredentialChanged();
-    // A confined (unproven) password signs in only while the person is still
-    // a member of the organization that set it; it never starts a session
-    // anywhere else (joining another organization already deleted it).
-    if (row.confined_organization_id) {
-      const member = await tx.query(
-        "SELECT 1 FROM organization_memberships WHERE organization_id = $1 AND user_id = $2",
-        [row.confined_organization_id, userId],
-      );
-      if (!member.rows.length) throw new CredentialChanged();
-    }
+    if (current.rows[0]?.password_hash !== verifiedHash) throw new CredentialChanged();
   }
 
   // ---- registration --------------------------------------------------------------

@@ -21,9 +21,19 @@ ALTER TABLE password_credentials
 -- link or reset link set it. NULL exactly when the address is proven. The
 -- password is usable only while the person belongs to no other
 -- organization: joining another one, by any path, deletes it and revokes
--- every session of the person (a session of this password could otherwise
--- switch into the new membership). Deleting that organization deletes the
--- password.
+-- every session, pending device approval and device credential of the
+-- person (a session of this password could otherwise switch into the new
+-- membership). The session the joining sign-in issues afterwards stays.
+-- Deleting that organization deletes the password.
+--
+-- Concurrency: a password sign-in re-reads the credential FOR SHARE as the
+-- last step of its transaction (PasswordStore.assertCredentialUnchanged).
+-- If it got there first, the DELETE below waits for it to commit, and the
+-- revocations that follow (new statements) see its session. If the DELETE
+-- got there first, the sign-in finds no credential and rolls back. Expiring
+-- approvals first waits on a device poll in flight; the second session pass
+-- sees what it, or a Desktop handoff exchange the first pass waited on,
+-- committed.
 ALTER TABLE password_credentials
   ADD COLUMN IF NOT EXISTS confined_organization_id uuid REFERENCES organizations(id) ON DELETE CASCADE;
 ALTER TABLE password_credentials DROP CONSTRAINT IF EXISTS password_credentials_confinement;
@@ -38,12 +48,19 @@ BEGIN
      AND confined_organization_id IS NOT NULL
      AND confined_organization_id <> NEW.organization_id;
   IF FOUND THEN
-    UPDATE person_device_credentials
-       SET revoked_at = now(), upstream_revoked_at = NULL, updated_at = now()
-     WHERE revoked_at IS NULL
-       AND session_id IN (SELECT id FROM token_sessions WHERE user_id = NEW.user_id AND revoked_at IS NULL);
+    UPDATE device_authorizations
+       SET status = 'expired', updated_at = now()
+     WHERE approved_by_user_id = NEW.user_id AND status = 'approved';
     UPDATE token_sessions
        SET revoked_at = now(), revoked_reason = 'confined_password_ended', updated_at = now()
+     WHERE user_id = NEW.user_id AND revoked_at IS NULL;
+    UPDATE token_sessions
+       SET revoked_at = now(), revoked_reason = 'confined_password_ended', updated_at = now()
+     WHERE user_id = NEW.user_id AND revoked_at IS NULL;
+    -- Every device credential of the person, including the shared web one
+    -- (session_id NULL), as revokeAllForUser does.
+    UPDATE person_device_credentials
+       SET revoked_at = now(), upstream_revoked_at = NULL, updated_at = now()
      WHERE user_id = NEW.user_id AND revoked_at IS NULL;
   END IF;
   RETURN NULL;

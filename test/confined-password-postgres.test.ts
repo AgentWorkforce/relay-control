@@ -1,0 +1,164 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
+import pg from "pg";
+import { PostgresDatabase } from "../src/database.js";
+import { migrate } from "../src/migrations.js";
+import { CredentialChanged, PasswordStore } from "../src/identity/password/store.js";
+import { IdentityStore } from "../src/identity/store.js";
+import { ControlPlaneStore } from "../src/store.js";
+import { loadTenancyConfig } from "../src/tenancy.js";
+import { isolatedPostgresPool } from "./support/postgres.js";
+
+// A password an organization's invite or reset link set is confined to that
+// organization (migration 0112): a membership anywhere else deletes it and
+// revokes every session of the person. Here a real membership writer
+// (ControlPlaneStore.putMembership, an operator adding the person to
+// organization B) races a real password sign-in on two PostgreSQL
+// connections, in both commit orders. PGlite is single-connection, so this
+// needs a server. A test-only trigger parks one side mid-transaction, so each
+// interleaving is deterministic.
+
+const postgresUrl = process.env.TEST_DATABASE_URL;
+const options = { skip: postgresUrl ? false : "TEST_DATABASE_URL is not set (confined password race proof)", timeout: 90_000 };
+const KEYRING = { active: { id: "test-key", key: Buffer.alloc(32, 7) } };
+const EMAIL = "e@acme.test";
+const HASH = "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHQ$confinedconfinedconfined";
+
+async function fixture(t: test.TestContext) {
+  const admin = new pg.Pool({ connectionString: postgresUrl, max: 4 });
+  const schema = `confined_${randomUUID().replaceAll("-", "")}`;
+  await admin.query(`CREATE SCHEMA "${schema}"`);
+  const pool = await isolatedPostgresPool(postgresUrl!, schema, 8);
+  const database = new PostgresDatabase(pool);
+  const barriers: pg.PoolClient[] = [];
+  t.after(async () => {
+    for (const barrier of barriers) { await barrier.query("SELECT pg_advisory_unlock_all()").catch(() => {}); barrier.release(); }
+    try { await database.close(); } finally {
+      try { await admin.query(`DROP SCHEMA "${schema}" CASCADE`); } finally { await admin.end(); }
+    }
+  });
+  await migrate(database);
+  const control = new ControlPlaneStore(database, KEYRING, 0, { tenancy: "multi" });
+  const identity = new IdentityStore(database, KEYRING, {
+    inviteTtlMs: 60_000,
+    autoJoinDomains: [],
+    tenancy: loadTenancyConfig({ SELFHOST_TENANCY: "multi" }),
+    provisioner: { async create() { return { id: `rc-${randomUUID()}`, apiKey: "rk_live_race" }; }, async remove() {} },
+    issueSession: (tx, session) => control.issueBrowserSession(tx, session),
+  });
+  const passwords = new PasswordStore(database);
+  const orgA: string = randomUUID();
+  const orgB: string = randomUUID();
+  for (const org of [orgA, orgB]) {
+    await database.query("INSERT INTO organizations (id, name) VALUES ($1, $2)", [org, `Org ${org.slice(0, 4)}`]);
+    const workspace = randomUUID();
+    await database.query(`INSERT INTO workspaces (id, organization_id, name, relaycast_workspace_id, relaycast_api_key_ciphertext)
+      VALUES ($1, $2, 'W', $3, 'x')`, [workspace, org, `rc-${workspace}`]);
+  }
+  const userId = randomUUID();
+  await database.query("INSERT INTO users (id, email, name) VALUES ($1, $2, 'E')", [userId, EMAIL]);
+  await database.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'member')", [orgA, userId]);
+  // The password organization A's invite link set: unproven, confined to A.
+  await database.query(`INSERT INTO password_credentials (user_id, password_hash, params, address_proven, confined_organization_id)
+    VALUES ($1, $2, 'm=19456,t=2,p=1', false, $3)`, [userId, HASH, orgA]);
+
+  /** A password sign-in with P, as POST /api/v1/auth/password/login runs it. */
+  const passwordSignIn = () => identity.signIn({
+    email: EMAIL, name: null, inviteTokenHash: null, method: "password", emailVerified: false, openInvites: false,
+    onSignedIn: (tx, id) => passwords.assertCredentialUnchanged(tx, id, HASH),
+  });
+  /** The operator adds the person to organization B (a membership writer without a sign-in). */
+  const addToB = () => control.putMembership({ organizationId: orgB, email: EMAIL, name: "E", role: "member", operator: true });
+  /** An emailed sign-in link (mailbox proof). */
+  const mailboxSignIn = () => identity.signIn({ email: EMAIL, name: null, inviteTokenHash: null, method: "email" });
+
+  /** Parks whichever transaction fires `event` on `table` (matching `when`) until release(). */
+  async function pauseAt(table: string, event: string, when: string) {
+    const key = Math.floor(Math.random() * 1_000_000_000);
+    const name = `pause_${randomUUID().replaceAll("-", "")}`;
+    const barrier = await admin.connect();
+    barriers.push(barrier);
+    await barrier.query("SELECT pg_advisory_lock($1)", [key]);
+    await database.exec(`CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$
+      BEGIN PERFORM pg_advisory_xact_lock(${key}); RETURN NEW; END $$;
+      CREATE TRIGGER ${name} BEFORE ${event} ON ${table} FOR EACH ROW WHEN (${when}) EXECUTE FUNCTION ${name}();`);
+    return {
+      reached: () => until(async () => (await admin.query(
+        "SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND objid = $1", [key])).rows.length > 0),
+      release: async () => { await barrier.query("SELECT pg_advisory_unlock($1)", [key]); },
+    };
+  }
+  /** Resolves once `n` transactions of this database wait on a lock (the parked one counts). */
+  const lockWaiters = (n: number) => until(async () => Number((await admin.query<{ n: string }>(
+    "SELECT count(*)::text AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")).rows[0]!.n) >= n);
+  const liveSessions = async () => (await database.query<{ organization_id: string }>(
+    "SELECT organization_id FROM token_sessions WHERE user_id = $1 AND revoked_at IS NULL ORDER BY created_at", [userId])).rows.map((row) => row.organization_id);
+  const credential = async () => (await database.query("SELECT 1 FROM password_credentials WHERE user_id = $1", [userId])).rows.length === 1;
+  const memberOfB = async () => (await database.query(
+    "SELECT 1 FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [orgB, userId])).rows.length === 1;
+  return { userId, orgA, orgB, passwordSignIn, addToB, mailboxSignIn, pauseAt, lockWaiters, liveSessions, credential, memberOfB };
+}
+
+async function until(condition: () => Promise<boolean>): Promise<void> {
+  for (const deadline = Date.now() + 20_000; Date.now() < deadline; await delay(20)) {
+    if (await condition()) return;
+  }
+  throw new Error("timed out waiting for the interleaving");
+}
+
+const settled = (promise: Promise<unknown>) =>
+  Promise.race([promise.then(() => true, () => true), delay(0).then(() => false)]);
+
+test("password sign-in commits first, the membership in B second: the trigger revokes that session", options, async (t) => {
+  const e = await fixture(t);
+  // Park the sign-in as it inserts its session (it holds the identity lock).
+  const pause = await e.pauseAt("token_sessions", "INSERT", `NEW.user_id = '${e.userId}'::uuid`);
+  const signingIn = e.passwordSignIn();
+  await pause.reached();
+  const adding = e.addToB();
+  await e.lockWaiters(2); // the parked sign-in, and the writer waiting for it
+  assert.equal(await settled(adding), false, "the membership writer waits for the sign-in");
+  await pause.release();
+  const signedIn = await signingIn;
+  assert.equal(signedIn.organizationId, e.orgA, "P signed in to A before the person joined B");
+  await adding;
+  assert.equal(await e.memberOfB(), true);
+  assert.equal(await e.credential(), false, "joining B deleted the confined password");
+  assert.deepEqual(await e.liveSessions(), [], "the session P started is revoked, so it cannot switch into B");
+  await assert.rejects(e.passwordSignIn(), CredentialChanged, "P signs in nowhere now");
+  const proven = await e.mailboxSignIn();
+  assert.ok([e.orgA, e.orgB].includes(proven.organizationId), "a mailbox-proven sign-in still works");
+  assert.equal((await e.liveSessions()).length, 1);
+});
+
+test("the membership in B commits first, the password sign-in second: the sign-in is refused", options, async (t) => {
+  const e = await fixture(t);
+  // Park the writer inside the trigger, after it deleted the password and as it revokes sessions.
+  const pause = await e.pauseAt("token_sessions", "UPDATE OF revoked_at", "NEW.revoked_reason = 'confined_password_ended'");
+  // A session P started earlier, so the trigger has one to revoke.
+  const earlier = await e.passwordSignIn();
+  assert.equal(earlier.organizationId, e.orgA);
+  const adding = e.addToB();
+  await pause.reached();
+  const signingIn = e.passwordSignIn();
+  await e.lockWaiters(2); // the parked writer, and the sign-in waiting for it
+  assert.equal(await settled(signingIn), false, "the sign-in waits for the membership writer");
+  await pause.release();
+  await adding;
+  await assert.rejects(signingIn, CredentialChanged, "the sign-in finds no credential and rolls back");
+  assert.equal(await e.memberOfB(), true);
+  assert.equal(await e.credential(), false);
+  assert.deepEqual(await e.liveSessions(), [], "neither the earlier session nor the refused one is live");
+  const proven = await e.mailboxSignIn();
+  assert.ok([e.orgA, e.orgB].includes(proven.organizationId), "a mailbox-proven sign-in still works");
+});
+
+test("while the person belongs only to the confining organization, the password signs in there", options, async (t) => {
+  const e = await fixture(t);
+  const signedIn = await e.passwordSignIn();
+  assert.equal(signedIn.organizationId, e.orgA);
+  assert.equal(await e.credential(), true);
+  assert.deepEqual(await e.liveSessions(), [e.orgA]);
+});

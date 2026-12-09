@@ -837,10 +837,16 @@ audited, like the same answers on registration.
   - It signs in only while the person is a member of that organization.
   - When the person joins any other organization, by whatever path (an
     emailed link, an invite, an admin adding them, creating one), a database
-    trigger deletes the password and revokes every session of the person, so
-    no session it started can switch into the new membership. The sign-in that
-    joined keeps its new session. The person then signs in by email or gets a
-    new reset link.
+    trigger deletes the password. It also revokes every existing session of
+    the person, their approved-but-uncollected device logins and every device
+    credential (the shared web one included), so no existing session can
+    switch into the new membership. The sign-in that joined issues its own
+    session after the trigger runs, and that session stays. The person then
+    signs in by email or gets a new reset link.
+  - Every membership writer takes the person's identity lock, as password
+    sign-in does, so the two never interleave. A password sign-in also
+    re-reads the credential `FOR SHARE` as its last step, which serializes it
+    with the trigger even without that lock.
   - Deleting that organization deletes the password.
 
   An emailed registration or reset proves the address again and lifts the

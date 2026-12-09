@@ -592,6 +592,12 @@ test("a confined (invite-set) password never reaches another organization: joini
   const asP = await login(ctx, "e@acme.test", CHOSEN, "198.51.100.81");
   assert.equal(asP.status, 200, asP.text);
   const pSession = sessionCookie(asP);
+  // The person's shared web device credential (session_id NULL).
+  const webDevice = randomUUID();
+  await ctx.database.query(`INSERT INTO person_device_credentials (id, workspace_id, user_id, device_id, device_name, device_kind, session_id,
+      relaycast_workspace_id, agent_name, agent_remote_id, token_ciphertext, expires_at)
+    SELECT $1, w.id, $2, 'web', 'Web', 'web', NULL, w.relaycast_workspace_id, 'e', 'r', 'x', now() + interval '1 day'
+      FROM workspaces w WHERE w.organization_id = $3 LIMIT 1`, [webDevice, id, orgA]);
 
   // Organization B invites E; E joins B through an emailed sign-in link (mailbox proof).
   const orgB = randomUUID();
@@ -619,16 +625,37 @@ test("a confined (invite-set) password never reaches another organization: joini
   const live = await ctx.database.query<{ organization_id: string }>(
     "SELECT organization_id FROM token_sessions WHERE user_id = $1 AND revoked_at IS NULL", [id]);
   assert.deepEqual(live.rows.map((row) => row.organization_id), [orgB], "only the mailbox-proven sign-in to B is live");
+  const device = await ctx.database.query<{ revoked_at: Date | null }>("SELECT revoked_at FROM person_device_credentials WHERE id = $1", [webDevice]);
+  assert.ok(device.rows[0]!.revoked_at, "the shared web device credential is revoked too");
 });
 
-test("a confined password does not sign in once the person has left its organization", async (t) => {
-  const ctx = await noSmtp(t, { SELFHOST_TENANCY: "multi", SELFHOST_AUTO_JOIN_DOMAINS: "" });
+test("a confined password does not sign in once the person has left its organization (personal organizations enabled)", async (t) => {
+  // A working provisioner, so a sign-in with no membership would create a
+  // personal organization: the refusal must come from the confinement, not
+  // from a missing provisioner.
+  let provisioned = 0;
+  const ctx = await setup(t, {
+    smtp: false,
+    env: { SELFHOST_SETUP_KEY: SETUP_KEY, SELFHOST_TENANCY: "multi", SELFHOST_AUTO_JOIN_DOMAINS: "" },
+    provisioner: { async create() { provisioned += 1; return { id: `rc-${randomUUID()}`, apiKey: "rk_live_test" }; }, async remove() {} },
+  });
   const owner = await ownerCookie(ctx);
   await join(ctx, owner, "left@acme.test");
   const id = await userId(ctx, "left@acme.test");
-  await ctx.database.query("DELETE FROM organization_memberships WHERE user_id = $1", [id]);
+  // Control: a proven password with no membership does get a personal organization here.
+  await join(ctx, owner, "proven@acme.test");
+  const provenId = await userId(ctx, "proven@acme.test");
+  await ctx.database.query("UPDATE password_credentials SET address_proven = true, confined_organization_id = NULL WHERE user_id = $1", [provenId]);
+  await ctx.database.query("DELETE FROM organization_memberships WHERE user_id = ANY($1::uuid[])", [[id, provenId]]);
+  assert.equal((await login(ctx, "proven@acme.test", CHOSEN, "198.51.100.84")).status, 200, "personal organizations work on this fixture");
+
   const tried = await login(ctx, "left@acme.test", CHOSEN, "198.51.100.83");
-  assert.notEqual(tried.status, 200, tried.text);
+  assert.equal(tried.status, 401, tried.text);
+  assert.ok(provisioned >= 2, "the confined sign-in got as far as provisioning a personal organization");
   const orgs = await ctx.database.query("SELECT 1 FROM organization_memberships WHERE user_id = $1", [id]);
-  assert.equal(orgs.rows.length, 0, "no personal organization was created for it");
+  assert.equal(orgs.rows.length, 0, "the personal organization was rolled back");
+  assert.ok((await auditActions(ctx)).some((row) => row.action === "login.password.failure" && row.target?.includes("left@acme.test") && row.target?.includes("reason=credential_changed")),
+    "refused because joining the personal organization ended the confined password");
+  const kept = await ctx.database.query("SELECT 1 FROM password_credentials WHERE user_id = $1", [id]);
+  assert.equal(kept.rows.length, 1, "the refused sign-in rolled back, so nothing else changed");
 });
