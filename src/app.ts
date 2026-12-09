@@ -1,3 +1,4 @@
+import { MAX_WAG_FORM_BYTES, type WagOAuth } from "./wag/oauth.js";
 import { authenticatedCaller, decideOpRequest, enrollmentPath, verifierPath, unavailable as opUnavailable, type OpAuthority } from "./op-intake.js";
 import { page } from "./identity/pages.js";
 import { revokeOrganizationMcpOAuthGrants } from "./mcp/oauth/revocations.js";
@@ -432,6 +433,7 @@ export type AppHandler = ((request: IncomingMessage, response: ServerResponse) =
 
 export function createApp(input: {
   opAuthority?: OpAuthority;
+  workloadOAuth?: WagOAuth;
   config: SelfhostConfig;
   store: ControlPlaneStore;
   flows?: FlowsStore | (() => FlowsStore);
@@ -1579,12 +1581,36 @@ export function createApp(input: {
       return;
     }
 
+    const workloadOAuth = input.workloadOAuth;
+    if (workloadOAuth) {
+      const metadata = method === "GET" ? workloadOAuth.metadata(publicPath) : null;
+      if (metadata) return json(response, 200, metadata);
+      if (method === "POST" && publicPath === workloadOAuth.tokenPath) {
+        if (request.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/x-www-form-urlencoded") {
+          request.resume();
+          return json(response, 400, { error: "invalid_request" }, true);
+        }
+        const quota = limiter.consume(`workload-exchange:${request.socket.remoteAddress ?? "unknown"}`, 300, 60_000);
+        if (!quota.allowed) {
+          request.resume();
+          return json(response, 429, { error: "temporarily_unavailable" }, true);
+        }
+        const form = new URLSearchParams(await bodyText(request, MAX_WAG_FORM_BYTES));
+        try {
+          const result = await workloadOAuth.token(form);
+          return json(response, "error" in result ? 400 : 200, result, true);
+        } catch {
+          return json(response, 503, { error: "temporarily_unavailable" }, true);
+        }
+      }
+    }
+
     // The sessions pipeline and relayfile verify relaycontrol access tokens here.
     // Internal only: never reachable through the /cloud alias.
     if (method === "POST" && publicPath === INTROSPECT_PATH) {
       const outcome = await handleIntrospection(
         config, store, request, undefined, admin?.apiTokens, flowRelayfileCredentials, relayLaunchCredentialStore, introspectionHold,
-        relayHostedCredentialStore,
+        relayHostedCredentialStore, input.workloadOAuth?.authority,
       );
       if (outcome.status === 200) json(response, 200, outcome.body, true);
       else json(response, outcome.status, { error: outcome.error, message: outcome.message }, true);

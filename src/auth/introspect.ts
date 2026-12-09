@@ -1,3 +1,4 @@
+import { isWorkloadAccessToken, type AccessPrincipal, type WagAuthority } from "../wag/authority.js";
 import { createHash, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 import type { ApiTokenStore } from "../admin/api-tokens.js";
@@ -141,6 +142,7 @@ export type InactiveReason =
 export type IntrospectionRequest = { token: string; aud: string; workspace?: string; machine?: string };
 
 export type IntrospectionResult =
+  | AccessPrincipal
   | { active: false; reason: InactiveReason }
   | {
     active: true;
@@ -751,6 +753,7 @@ export async function handleIntrospection(
   launchCredentials?: RelayLaunchCredentials,
   hold?: IntrospectionHold,
   hostedCredentials?: RelayHostedCredentials,
+  workloadAuthority?: WagAuthority,
 ): Promise<IntrospectionOutcome> {
   const secret = config.introspectSecret;
   if (!secret) {
@@ -772,6 +775,16 @@ export async function handleIntrospection(
       status: 400,
       error: "invalid_request",
       message: "Body must be a JSON object with string token and aud, optionally a non-empty string (or null) workspace, and optionally a node-id string machine (at most 16 KiB)",
+    };
+  }
+  if (isWorkloadAccessToken(body.token)) {
+    const result = await workloadAuthority?.introspect(body.token, body.aud);
+    const workspaceMatches = body.workspace === undefined || (result?.active && result.workspace === body.workspace);
+    return {
+      status: 200,
+      body: result?.active && workspaceMatches && body.machine === undefined
+        ? result
+        : { active: false, reason: "unknown" },
     };
   }
   return { status: 200, body: await introspect(config, store, body, apiTokens, flowRunCredentials, launchCredentials, { hold, log, hostedCredentials }) };
