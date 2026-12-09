@@ -1,3 +1,4 @@
+import { InboxError } from "../human-inbox/engine.js";
 import * as humanInbox from "../human-inbox/questions.js";
 import { DAY_MS } from "./chatgpt-events/protocol.js";
 import { MAX_CHAT_NAMES, pruneChatSessions } from "./chatgpt-events/identities.js";
@@ -2138,6 +2139,7 @@ function createRelayService(context: McpContext) {
         return await requests.openApprovalRequest(database, { workspaceId, ownerUserId: owner, authMethod: "hosted_mcp",
           requester: { agentId: identity.agentId, name: identity.name }, request: parsed.data, origin: context.origin });
       } catch (error) {
+        if (error instanceof InboxError) throw new RelayToolError(`${error.code}: Too many new requests; retry after one minute. Nothing was requested.`);
         if (error instanceof requests.ApprovalRequestRefused) throw new RelayToolError(`${error.code}: ${error.message}. Nothing was requested.`);
         if (error instanceof requests.ApprovalRequestMembershipGone) throw new RelayToolError("You are not a current member of this workspace.");
         throw error;
@@ -2171,9 +2173,26 @@ function createRelayService(context: McpContext) {
       try {
         return await humanInbox.openQuestion(database, { workspaceId, ownerUserId }, requester, question, context.now);
       } catch (error) {
+        if (error instanceof InboxError) throw new RelayToolError(`${error.code}: ${error.code === "inbox_request_rate_limit" ? "Too many new requests; retry after one minute." : error.status === 429 ? "Too many pending questions; wait for a decision or cancel an existing question." : "Invalid question lifetime."}`);
         if (error instanceof humanInbox.InboxKeyConflict) throw new RelayToolError("idempotency_conflict: This request key was used for a different question, severity or lifetime.");
         if (error instanceof humanInbox.InboxMembershipGone) throw new RelayToolError("You are not a current member of this workspace.");
         throw error;
+      }
+    },
+
+    async cancelOwnerRequest(requestId: string, as?: string) {
+      const ownerUserId = approvalRequestOwner();
+      const requester = await existingRequesterIdentity(as);
+      if (!requester) throw new RelayToolError("Request not found");
+      const { ownerInbox } = await import("../human-inbox/requests.js");
+      const { InboxError } = await import("../human-inbox/engine.js");
+      try {
+        return await ownerInbox(database, context.origin, context.now).cancel({ workspaceId, ownerUserId }, requestId, {
+          kind: "requester", authMethod: "mcp", client: ownerHash(context.relay.sessionId ?? "mcp"), agentId: requester.agentId,
+          authorize: async tx => { if (context.oauth) await context.oauth.lock(tx as SqlExecutor); return true; },
+        });
+      } catch (error) {
+        throw new RelayToolError(error instanceof InboxError ? error.code : "Owner request cancellation unavailable");
       }
     },
 

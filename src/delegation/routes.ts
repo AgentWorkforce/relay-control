@@ -1,4 +1,6 @@
 import { listPendingOwnerRequests } from "../human-inbox/inbox.js";
+import { ownerInbox, inboxClientBinding } from "../human-inbox/requests.js";
+import { InboxError, INBOX_REQUEST_ID, INBOX_CONFIRMATION_ID, type InboxActor } from "../human-inbox/engine.js";
 import { answerInputSchema, answerQuestion, InboxKeyConflict, InboxMembershipGone, InboxQuestionExpired, questionIdSchema } from "../human-inbox/questions.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
@@ -498,7 +500,7 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
     return (await executor.query<SessionFacts>(
       `SELECT created_at, desktop_host_name, desktop_verified_at, desktop_exchange_challenge,
               provisioned_by_token_id, scopes
-         FROM token_sessions WHERE access_token_hash = $1 AND revoked_at IS NULL AND access_token_expires_at > now()
+         FROM token_sessions WHERE access_token_hash = $1 AND revoked_at IS NULL AND access_token_expires_at > clock_timestamp()
          ${lock ? "FOR SHARE" : ""}`,
       [hashSecret(token)],
     )).rows[0] ?? null;
@@ -944,6 +946,59 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       await memberWorkspaceId(principal, workspaceId);
       return fail("approver_grants_unavailable", "Approver grants aren't available on this install", 404);
     }
+    if (sub?.startsWith("inbox/requests/")) {
+      const parts = sub.slice("inbox/requests/".length).split("/");
+      const requestId = parts[0]!;
+      if (!INBOX_REQUEST_ID.test(requestId)) fail("not_found", "Not found", 404);
+      const configuredOrigin = input.browserOrigins[0];
+      if (!configuredOrigin) fail("unavailable", "Owner inbox origin is not configured", 503);
+      const service = ownerInbox(input.database, configuredOrigin!, input.now);
+      if (parts.length === 2 && parts[1] === "cancel" && method === "POST") {
+        const token = bearer(request);
+        if (!token) fail("unauthorized", "Unauthorized", 401);
+        input.rateLimit(response, `owner-inbox-cancel:${input.clientKey(request)}`, AGENT_ROUTE_RATE);
+        const identity = await input.relaycast.authenticatedAgent(token!);
+        const binding = await input.relaycastBinding(workspaceId);
+        if (!binding || identity.workspaceId !== binding.relaycastWorkspaceId) fail("not_found", "Not found", 404);
+        const source = requestId.startsWith("apq_") ? "delegation_approval_requests" : "human_inbox_questions";
+        const row = (await input.database.query<{ owner_user_id: string }>(`SELECT owner_user_id::text FROM ${source}
+          WHERE workspace_id=$1 AND id=$2 AND requester_agent_id=$3`, [workspaceId, requestId, identity.id])).rows[0];
+        if (!row) fail("not_found", "Not found", 404);
+        const owner = { workspaceId, ownerUserId: row!.owner_user_id };
+        const actor: InboxActor = { kind: "requester", authMethod: "agent_token", client: inboxClientBinding(token!), agentId: identity.id,
+          authorize: async () => { const live = await input.relaycast.authenticatedAgent(token!);
+            return live.id === identity.id && live.workspaceId === binding!.relaycastWorkspaceId; } };
+        try { json(200, await service.cancel(owner, requestId, actor)); }
+        catch (error) { if (error instanceof InboxError) {if (error.status === 429) response.setHeader("retry-after","60");fail(error.code,error.message,error.status);} throw error; }
+        return true;
+      }
+      const { principal, authMethod } = await humanPrincipal(request, publicPath, { write: method !== "GET" });
+      if (principal.workspaceId !== workspaceId) fail("not_found", "Not found", 404);
+      const token = bearer(request) ?? controlSessionToken(request.headers.cookie) ?? "";
+      const actor: InboxActor = { kind: "owner", authMethod, client: inboxClientBinding(token),
+        authorize: async tx => {
+          const facts = await sessionFacts(token, tx as SqlExecutor, true);
+          return authMethod === "desktop_bearer" ? desktopVerified(facts, false)
+            : Boolean(facts?.scopes.includes(ACCOUNT_SCOPE));
+        } };
+      const owner = { workspaceId, ownerUserId: principal.userId };
+      try {
+        if (parts.length === 1 && method === "GET") json(200, await service.get(owner, requestId, actor));
+        else if (parts.length === 2 && parts[1] === "confirmations" && method === "POST") {
+          const body = parse(z.object({ decision: z.enum(["approve", "deny", "answer"]), action_digest: z.string().regex(/^[a-f0-9]{64}$/u),
+            answer: z.string().trim().min(1).max(4000).optional() }).strict(), await readJson(request), "Invalid confirmation");
+          json(201, await service.prepare(owner, requestId, actor, body));
+        } else if (parts.length === 3 && parts[1] === "confirmations" && method === "POST" && INBOX_CONFIRMATION_ID.test(parts[2]!)) {
+          const body = parse(z.object({ confirmation_token: z.string().regex(/^[a-f0-9]{64}$/u),
+            action_digest: z.string().regex(/^[a-f0-9]{64}$/u) }).strict(), await readJson(request), "Invalid confirmation");
+          json(200, await service.confirm(owner, requestId, parts[2]!, actor, body));
+        } else fail("method_not_allowed", "Method not allowed", 405);
+      } catch (error) {
+        if (error instanceof InboxError) {if (error.status === 429) response.setHeader("retry-after","60");fail(error.code,error.message,error.status);}
+        throw error;
+      }
+      return true;
+    }
     if (sub?.startsWith("inbox/reviewers/")) {
       if (method !== "PUT") fail("method_not_allowed", "Method not allowed", 405);
       const { principal, authMethod } = await humanPrincipal(request, publicPath, { write: true });
@@ -972,13 +1027,27 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
     if (sub === "inbox" || sub?.startsWith("inbox/questions/")) {
       if (method !== (sub === "inbox" ? "GET" : "POST")) fail("method_not_allowed", "Method not allowed", 405);
       const { principal, authMethod } = await humanPrincipal(request, publicPath, { write: method === "POST" });
-      await memberWorkspaceId(principal, workspaceId);
+      const versionedInbox = sub === "inbox" && new URL(request.url ?? "/", "http://localhost").searchParams.get("inbox_version") === "1";
+      if (versionedInbox) {
+        if (principal.workspaceId !== workspaceId) fail("not_found", "Not found", 404);
+      } else await memberWorkspaceId(principal, workspaceId);
       const owner = { workspaceId, ownerUserId: principal.userId };
       const at = now();
       if (sub === "inbox") {
         const parameters = new URL(request.url ?? "/", "http://localhost").searchParams;
         const limit = parse(z.coerce.number().int().min(1).max(200),
           parameters.get("limit") ?? 100, "Invalid inbox limit");
+        if (parameters.get("inbox_version") === "1") {
+          const credential = bearer(request) ?? controlSessionToken(request.headers.cookie) ?? "";
+          const actor: InboxActor = { kind: "owner", authMethod, client: inboxClientBinding(credential),
+            authorize: async tx => {
+              const facts = await sessionFacts(credential, tx as SqlExecutor, true);
+              return authMethod === "desktop_bearer" ? desktopVerified(facts, false) : Boolean(facts?.scopes.includes(ACCOUNT_SCOPE));
+            } };
+          try { json(200, await ownerInbox(input.database, input.browserOrigins[0]!, input.now).list(owner, actor, limit)); }
+          catch (error) { if (error instanceof InboxError) fail(error.code,error.message,error.status); throw error; }
+          return true;
+        }
         const inbox = await input.database.transaction(async tx => {
           if (!await memberRole(tx, workspaceId, principal.userId, true)) fail("forbidden", "Forbidden", 403);
           return listPendingOwnerRequests(tx, owner, limit, at, input.now);

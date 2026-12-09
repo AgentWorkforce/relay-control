@@ -218,6 +218,11 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
    * token, which has no person to ask (catalog.ts APPROVAL_REQUEST_TOOLS).
    */
   if (context.authMode === "agent_identity") return;
+  server.registerTool("cancel_owner_request", {
+    description: "Cancel only a still-pending question or approval created by this exact authenticated Relay identity. Never decides or revokes an approval.",
+    inputSchema: { request_id: z.string().regex(/^(apq|huq)_[A-Za-z0-9]{8,64}$/u), as },
+    annotations: { ...annotations, readOnlyHint: false, idempotentHint: false },
+  }, input => run(service => service.cancelOwnerRequest(input.request_id, input.as)));
   server.registerTool("request_owner_approval", {
     description: [
       "Ask your owner to approve exact actions (a Tier O approval request). This grants nothing: it returns a request_id and an approve_url to give your owner, who approves or denies in their own signed-in Agent Relay session. Nothing is approved until they do.",
@@ -228,10 +233,10 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
     inputSchema: {
       actions: z.array(z.record(z.string(), z.unknown())).min(1).max(20).describe("The exact actions to approve, each {class, target, conditions?}."),
       note: z.string().optional().describe("Why you need it, shown to your owner (at most 500 characters). Never put your owner's words here."),
-      single_use: z.boolean().optional().describe("Make every action usable once. High-risk actions are single use anyway."),
+      single_use: z.literal(true).optional().describe("Every new request is single use; false is refused."),
       severity: severitySchema.optional().describe("Inbox priority. Use blocking if dependent work is stopped, urgent for a time-sensitive decision, or normal."),
       idempotency_key: inboxKeySchema.optional().describe("Reuse for retries of this exact request."),
-      expires_in_minutes: z.number().int().optional().describe("How long your owner has to decide: 1 to 1440 minutes, default 60. An approval, once given, has its own 1-hour window."),
+      expires_in_minutes: z.number().int().optional().describe("How long your owner has to decide: 1 to 1440 minutes, default 60. An issued approval lasts at most one hour and never beyond this original deadline."),
       as: as.describe("Request as your own hosted participant by name (e.g. a Cursor cloud agent run); omitted, your session's own identity."),
     },
     annotations: { ...annotations, readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },

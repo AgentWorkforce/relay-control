@@ -1,6 +1,7 @@
 import { z } from "zod";
 import type { Database, SqlExecutor } from "../database.js";
 import { memberRole, mintId, recordDelegationAudit } from "../delegation/service.js";
+import { enforceInboxCreationRate, enqueueInboxAlerts, InboxError, lockInboxQuota } from "./engine.js";
 
 export const severitySchema = z.enum(["blocking", "urgent", "normal"]);
 export type Severity = z.infer<typeof severitySchema>;
@@ -10,8 +11,9 @@ export const questionInputSchema = z.object({
   question: z.string().trim().min(1).max(4_000),
   severity: severitySchema,
   idempotency_key: inboxKeySchema,
+  inbox_version: z.literal(1).optional().describe("Opt into the version 1 lifetime: default 60 minutes, maximum 1440. Legacy callers retain their original deadline contract."),
   expires_in_minutes: z.number().int().min(1).max(10_080).optional()
-    .describe("Optional question lifetime in minutes. Omit for a question that stays open until answered."),
+    .describe("Question lifetime: v1 defaults to 60 and caps at 1440 minutes. Without inbox_version, omission preserves no expiry and the legacy cap is 10080 minutes."),
 });
 export const answerInputSchema = z.object({ answer: z.string().trim().min(1).max(4_000) }).strict();
 
@@ -27,8 +29,9 @@ type QuestionRow = {
   created_at: Date | string;
   answered_at: Date | string | null;
   expires_at: Date | string | null;
+  cancelled_at: Date | string | null;
 };
-const COLUMNS = "id, requester_agent_id, requester_agent_name, question, severity, answer, created_at, answered_at, expires_at";
+const COLUMNS = "id, requester_agent_id, requester_agent_name, question, severity, answer, created_at, answered_at, expires_at, cancelled_at";
 
 async function questionTime(executor: SqlExecutor, clock?: () => Date): Promise<Date> {
   if (clock) return clock();
@@ -38,7 +41,7 @@ async function questionTime(executor: SqlExecutor, clock?: () => Date): Promise<
 
 function view(row: QuestionRow, now: Date) {
   const expiresAt = row.expires_at === null ? null : new Date(row.expires_at);
-  const status = row.answer !== null ? "answered" : expiresAt && expiresAt <= now ? "expired" : "pending";
+  const status = row.cancelled_at ? "cancelled" : row.answer !== null ? "answered" : expiresAt && expiresAt <= now ? "expired" : "pending";
   return {
     kind: "question" as const,
     request_id: row.id,
@@ -59,11 +62,27 @@ export class InboxQuestionExpired extends Error {}
 
 export async function openQuestion(database: Database, owner: Owner, requester: Requester,
   input: z.infer<typeof questionInputSchema>, clock?: () => Date) {
-  const lifetime = input.expires_in_minutes === undefined ? null : input.expires_in_minutes * 60_000;
+  if (input.inbox_version === 1 && (input.expires_in_minutes ?? 60) > 1440) throw new InboxError("invalid_expiry", 400);
+  const lifetime = input.expires_in_minutes === undefined ? input.inbox_version === 1 ? 3_600_000 : null : input.expires_in_minutes * 60_000;
   return database.transaction(async tx => {
     if (!await memberRole(tx, owner.workspaceId, owner.ownerUserId, true)) throw new InboxMembershipGone();
     const now = await questionTime(tx, clock);
     const expiresAt = lifetime === null ? null : new Date(now.getTime() + lifetime);
+    await lockInboxQuota(tx, owner);
+    const replay = (await tx.query<QuestionRow>(`SELECT ${COLUMNS} FROM human_inbox_questions
+      WHERE workspace_id=$1 AND owner_user_id=$2 AND requester_agent_id=$3 AND idempotency_key=$4`,
+    [owner.workspaceId, owner.ownerUserId, requester.agentId, input.idempotency_key])).rows[0];
+    if (replay) {
+      const previousLifetime = replay.expires_at === null ? null : new Date(replay.expires_at).getTime() - new Date(replay.created_at).getTime();
+      if (replay.question !== input.question || replay.severity !== input.severity || previousLifetime !== lifetime) throw new InboxKeyConflict();
+      return view(replay, now);
+    }
+    await enforceInboxCreationRate(tx,owner,requester.agentId);
+    const quota = (await tx.query<{ total: string; per_agent: string }>(`SELECT count(*)::text AS total,
+      count(*) FILTER (WHERE requester_agent_id=$3)::text AS per_agent FROM human_inbox_questions
+      WHERE workspace_id=$1 AND owner_user_id=$2 AND answered_at IS NULL AND cancelled_at IS NULL
+        AND (expires_at IS NULL OR expires_at>$4)`, [owner.workspaceId, owner.ownerUserId, requester.agentId, now])).rows[0]!;
+    if (Number(quota.total) >= 200 || Number(quota.per_agent) >= 20) throw new InboxError("pending_question_limit", 429);
     const inserted = (await tx.query<QuestionRow>(
       `INSERT INTO human_inbox_questions
         (id, workspace_id, owner_user_id, requester_agent_id, requester_agent_name, question, severity, idempotency_key, created_at, expires_at)
@@ -73,7 +92,14 @@ export async function openQuestion(database: Database, owner: Owner, requester: 
       [mintId("huq"), owner.workspaceId, owner.ownerUserId, requester.agentId, requester.name,
         input.question, input.severity, input.idempotency_key, now, expiresAt],
     )).rows[0];
-    if (inserted) return view(inserted, now);
+    if (inserted) {
+      await tx.query("UPDATE human_inbox_questions SET inbox_version=$2 WHERE id=$1", [inserted.id, input.inbox_version ?? 0]);
+      await recordDelegationAudit(tx, { ...owner, event: "human_inbox.requested", actorUserId: owner.ownerUserId,
+        actorAgentId: requester.agentId, authMethod: "mcp", data: { request_id: inserted.id, kind: "question", severity: input.severity,
+          client: "mcp", expires_at: expiresAt?.toISOString() ?? null } });
+      await enqueueInboxAlerts(tx, owner, inserted.id, input.severity);
+      return view(inserted, now);
+    }
     const existing = (await tx.query<QuestionRow>(
       `SELECT ${COLUMNS} FROM human_inbox_questions
          WHERE workspace_id = $1 AND owner_user_id = $2 AND requester_agent_id = $3 AND idempotency_key = $4 FOR SHARE`,
@@ -103,7 +129,7 @@ export async function pendingQuestions(executor: SqlExecutor, owner: Owner, limi
   const now = await questionTime(executor, clock);
   return (await executor.query<QuestionRow>(
     `SELECT ${COLUMNS} FROM human_inbox_questions
-       WHERE workspace_id = $1 AND owner_user_id = $2 AND answered_at IS NULL
+       WHERE workspace_id = $1 AND owner_user_id = $2 AND answered_at IS NULL AND cancelled_at IS NULL
          AND (expires_at IS NULL OR expires_at > $4)
        ORDER BY CASE severity WHEN 'blocking' THEN 0 WHEN 'urgent' THEN 1 ELSE 2 END, created_at, id LIMIT $3`,
     [owner.workspaceId, owner.ownerUserId, limit, now],
@@ -122,6 +148,7 @@ export async function answerQuestion(database: Database, owner: Owner, questionI
     if (!existing) return null;
     const now = await questionTime(tx, clock);
     const question = view(existing, now);
+    if (question.status === "cancelled") throw new InboxKeyConflict();
     if (question.status === "expired") throw new InboxQuestionExpired();
     if (question.status === "answered") {
       if (existing.answer !== answer) throw new InboxKeyConflict();

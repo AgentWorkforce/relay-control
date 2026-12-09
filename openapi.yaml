@@ -4567,6 +4567,7 @@ paths:
         - cookieAuth: []
       parameters:
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
+        - { name: inbox_version, in: query, schema: { type: integer, enum: [1] }, description: Opt into digest-bound unified items; unversioned clients keep their existing shape. }
       responses:
         "200":
           description: Pending items
@@ -4591,6 +4592,120 @@ paths:
         "400": { description: Invalid limit }
         "401": { description: Missing or invalid credential }
         "403": { description: Human credential or workspace membership required }
+  /api/v1/workspaces/{workspaceId}/delegates/inbox/requests/{requestId}:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - name: requestId
+        in: path
+        required: true
+        schema: { type: string, pattern: "^(apq|huq)_[A-Za-z0-9]{8,64}$" }
+    get:
+      operationId: getOwnerInboxRequest
+      tags: [Owner delegates]
+      description: Read one owner-private item, including its terminal state.
+      security: [{bearerAuth: []}, {cookieAuth: []}]
+      responses:
+        "200":
+          description: Owner-scoped result
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OwnerInboxItem" }
+        "400": { description: Invalid request }
+        "401": { description: Missing or invalid credential }
+        "403": { description: Verified human proof or confirmation token refused }
+        "404": { description: Not found in this caller's workspace and owner scope }
+        "409": { description: Already decided, expired, stale action, or replacement required; refresh the item }
+        "429": { description: Confirmation preparation rate limit }
+        "503": { description: Inbox unavailable; no decision was fabricated }
+  /api/v1/workspaces/{workspaceId}/delegates/inbox/requests/{requestId}/confirmations:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - name: requestId
+        in: path
+        required: true
+        schema: { type: string, pattern: "^(apq|huq)_[A-Za-z0-9]{8,64}$" }
+    post:
+      operationId: prepareOwnerInboxConfirmation
+      tags: [Owner delegates]
+      description: Prepare a five-minute confirmation in the owner verified human client. No approval is minted.
+      security: [{bearerAuth: []}, {cookieAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/OwnerInboxPrepare" }
+      responses:
+        "201":
+          description: Owner-scoped result
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OwnerInboxConfirmation" }
+        "400": { description: Invalid request }
+        "401": { description: Missing or invalid credential }
+        "403": { description: Verified human proof or confirmation token refused }
+        "404": { description: Not found in this caller's workspace and owner scope }
+        "409": { description: Already decided, expired, stale action, or replacement required; refresh the item }
+        "429": { description: Confirmation preparation rate limit }
+        "503": { description: Inbox unavailable; no decision was fabricated }
+  /api/v1/workspaces/{workspaceId}/delegates/inbox/requests/{requestId}/confirmations/{confirmationId}:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - name: requestId
+        in: path
+        required: true
+        schema: { type: string, pattern: "^(apq|huq)_[A-Za-z0-9]{8,64}$" }
+      - name: confirmationId
+        in: path
+        required: true
+        schema: { type: string, pattern: "^icf_[a-f0-9]{32}$" }
+    post:
+      operationId: confirmOwnerInboxRequest
+      tags: [Owner delegates]
+      description: Atomically consume a client-bound confirmation and decide the exact request.
+      security: [{bearerAuth: []}, {cookieAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/OwnerInboxConfirm" }
+      responses:
+        "200":
+          description: Owner-scoped result
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OwnerInboxItem" }
+        "400": { description: Invalid request }
+        "401": { description: Missing or invalid credential }
+        "403": { description: Verified human proof or confirmation token refused }
+        "404": { description: Not found in this caller's workspace and owner scope }
+        "409": { description: Already decided, expired, stale action, or replacement required; refresh the item }
+        "429": { description: Confirmation preparation rate limit }
+        "503": { description: Inbox unavailable; no decision was fabricated }
+  /api/v1/workspaces/{workspaceId}/delegates/inbox/requests/{requestId}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - name: requestId
+        in: path
+        required: true
+        schema: { type: string, pattern: "^(apq|huq)_[A-Za-z0-9]{8,64}$" }
+    post:
+      operationId: cancelOwnerInboxRequest
+      tags: [Owner delegates]
+      description: Cancel a still-pending item as its immutable originating Relay identity.
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Owner-scoped result
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OwnerInboxItem" }
+        "400": { description: Invalid request }
+        "401": { description: Missing or invalid credential }
+        "403": { description: Verified human proof or confirmation token refused }
+        "404": { description: Not found in this caller's workspace and owner scope }
+        "409": { description: Already decided, expired, stale action, or replacement required; refresh the item }
+        "429": { description: Confirmation preparation rate limit }
+        "503": { description: Inbox unavailable; no decision was fabricated }
   /api/v1/workspaces/{workspaceId}/delegates/inbox/reviewers/{grantId}:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -11850,6 +11965,50 @@ components:
       description: A declared `expected_assets[].name`; one path segment.
       schema: { type: string, maxLength: 255, pattern: "^[A-Za-z0-9][A-Za-z0-9_+-]*(?:\\.[A-Za-z0-9_+-]+)*$" }
   schemas:
+    OwnerInboxItem:
+      type: object
+      required: [kind, request_id, status, severity, requester, action_digest, approve_url, created_at, expires_at]
+      description: Unified v1 item. Only the human owner receives answers. Agent and OAuth reviewer projections omit answers and never carry confirmation capabilities.
+      properties:
+        kind: { type: string, enum: [approval, question] }
+        request_id: { type: string }
+        status: { type: string, enum: [pending, approved, denied, answered, expired, cancelled] }
+        severity: { type: string, enum: [blocking, urgent, normal] }
+        requester: { type: object, required: [agent_id, name], properties: { agent_id: {type: string}, name: {type: string} } }
+        action_digest: { type: string, pattern: "^[a-f0-9]{64}$" }
+        approve_url: { type: string, format: uri }
+        created_at: { type: string, format: date-time }
+        expires_at: { type: [string, "null"], format: date-time }
+        question: { type: string }
+        answer: { type: [string, "null"], description: Human-owner projection only; review consent never grants answer sharing. }
+        actions: { type: array, items: { $ref: "#/components/schemas/DelegationActionRef" } }
+        single_use: { type: boolean }
+        replacement_required: { type: boolean }
+    OwnerInboxPrepare:
+      type: object
+      additionalProperties: false
+      required: [decision, action_digest]
+      properties:
+        decision: { type: string, enum: [approve, deny, answer] }
+        action_digest: { type: string, pattern: "^[a-f0-9]{64}$" }
+        answer: { type: string, minLength: 1, maxLength: 4000 }
+    OwnerInboxConfirm:
+      type: object
+      additionalProperties: false
+      required: [confirmation_token, action_digest]
+      properties:
+        confirmation_token: { type: string, pattern: "^[a-f0-9]{64}$", description: Secret human-client capability; never put in a URL or agent response. }
+        action_digest: { type: string, pattern: "^[a-f0-9]{64}$" }
+    OwnerInboxConfirmation:
+      type: object
+      required: [confirmation_id, confirmation_token, expires_at, decision, action_digest, request]
+      properties:
+        confirmation_id: { type: string, pattern: "^icf_[a-f0-9]{32}$" }
+        confirmation_token: { type: string, pattern: "^[a-f0-9]{64}$" }
+        expires_at: { type: string, format: date-time }
+        decision: { type: string, enum: [approve, deny, answer] }
+        action_digest: { type: string, pattern: "^[a-f0-9]{64}$" }
+        request: { $ref: "#/components/schemas/OwnerInboxItem" }
     DelegationActionClass:
       type: string
       enum: [merge, pr_ops, deploy, release, secret_change, destructive, spend, external_comms, prompt_approval, config_change]
@@ -12000,7 +12159,7 @@ components:
             name: { type: string }
         question: { type: string }
         severity: { type: string, enum: [blocking, urgent, normal] }
-        status: { type: string, enum: [pending, answered] }
+        status: { type: string, enum: [pending, answered, expired, cancelled] }
         answer: { type: [string, "null"] }
         created_at: { type: string, format: date-time }
         answered_at: { type: [string, "null"], format: date-time }
@@ -12009,7 +12168,7 @@ components:
       required: [request_id, status, actions, note, severity, single_use, requester, approval_id, expires_at, created_at, decided_at]
       properties:
         request_id: { type: string, pattern: "^apq_[A-Za-z0-9]{8,64}$" }
-        status: { type: string, enum: [pending, approved, denied, expired] }
+        status: { type: string, enum: [pending, approved, denied, expired, cancelled] }
         actions: { type: array, items: { $ref: "#/components/schemas/DelegationActionRef" } }
         note: { type: [string, "null"] }
         severity: { type: string, enum: [blocking, urgent, normal] }

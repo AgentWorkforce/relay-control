@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { ownerInbox } from "./human-inbox/requests.js";
 import { DesktopSkip } from "./skip/desktop.js";
 import { skipProvider } from "./skip/provider.js";
 import { ChatEventsWorker } from "./mcp/chatgpt-events/worker.js";
@@ -224,6 +225,15 @@ const delegationRetention = createDelegationRetention({
     internalSecret: identityConfig.relaycastInternalSecret }),
   relaycastBinding: (workspaceId) => store.existingRelaycastBinding(workspaceId),
 });
+const inboxMaintenance = ownerInbox(database, config.publicBaseUrl);
+let inboxSweeping = false;
+const inboxSweepTimer = setInterval(() => {
+  if (inboxSweeping) return;
+  inboxSweeping = true;
+  void inboxMaintenance.sweep().catch(() => console.error("[owner-inbox] expiry sweep unavailable"))
+    .finally(() => { inboxSweeping = false; });
+}, 60_000);
+inboxSweepTimer.unref();
 const skip = skipProvider();
 if (skip.close) {
   const voiceCalls = new DesktopSkip(database, skip);
@@ -345,6 +355,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   await replicasSync?.stop();
   await eventsShimSweeper?.stop();
   delegationRetention.stop();
+  clearInterval(inboxSweepTimer);
   await mcpOAuthTeardown.stop();
   await grokRoutines.stop();
   await chatEventsWorker?.stop();
