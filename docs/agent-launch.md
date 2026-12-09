@@ -63,7 +63,7 @@ and memory) ranks above everything but permission; see [Free memory](#free-memor
    `task` (at most
    8,192 UTF-8 bytes), optional `worker_cwd` (literal absolute path) and a
    stable `idempotency_key`. Optional `approval_profile` accepts `interactive`,
-   `requester`, or `full_access`; omit it for the node default (on current nodes: full access where the machine owner enabled it for the harness, otherwise prompts go to the spawning agent, not the machine owner). `accepted` means dispatch receipt, not readiness.
+   `requester`, or `full_access`; omit it for the node default (on nodes that advertise `relay:spawn-approval-default:v1`: full access where the machine owner enabled it for the harness, otherwise `requester`, where approvable prompts go to the spawning agent for harnesses that send them over Relay, such as Codex and Claude, and other harnesses refuse what would ask). `accepted` means dispatch receipt, not readiness.
    Refusals (`spawn_target_not_allowed`, `spawn_target_offline`,
    `spawn_target_unavailable`, `spawn_harness_unavailable`,
    `spawn_capacity_exceeded`, `spawn_memory_low` (retryable; under the
@@ -276,13 +276,22 @@ remain recoverable and omitted profiles preserve the prior path.
 
 The reservation audit and spawn/status receipts include `approval_profile`, or
 `node_default` for omitted profiles and older rows. This records the requested
-policy rather than proving what a node applied. With `node_default`, the
-reservation also records the target's advertised `full_access` for the harness
-(capability `metadata.configured.full_access`) when it reports one. Receipts
-then add `node_default_profile` (`full_access` or `requester`) and, when full
-access is off, `full_access_available: false` with a one-line
-`full_access_note` on turning it on once in Desktop settings.
-`list_relay_spawn_targets` shows the same per-harness `full_access`. A profile refusal from an older
+policy rather than proving what a node applied. With `node_default`, on a node
+advertising `relay:spawn-approval-default:v1`, the reservation also records the
+target's advertised `full_access` for the harness (capability
+`metadata.configured.full_access`) when it reports one. Receipts then add
+`node_default_profile` (`full_access` or `requester`) and, when full access is
+off, `full_access_available: false` with a one-line `full_access_note` on
+turning it on once in the node's spawn settings. Once the spawn is ready, the
+node's own `approval_profile`, `approval_profile_source` and `prompts_to`
+replace the advertisement (`applied_approval_profile`,
+`applied_approval_profile_source`, `prompts_to`); the node's free-text note is
+never kept. Older nodes keep their earlier default, and no default is described
+for them. `list_relay_spawn_targets` shows the per-harness `full_access`.
+
+Explicit `requester` sends approvable prompts to the authenticated spawning
+agent, not to the machine owner, who may still answer and is sent them only if
+the spawning agent cannot answer them. A profile refusal from an older
 or owner-restricted node is terminal for that receipt (`spawn_failed`,
 `retryable: false`), with any allowed alternatives. Retain the original receipt
 for investigation; only a new intentional launch uses a new key.
