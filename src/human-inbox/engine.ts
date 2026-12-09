@@ -27,6 +27,8 @@ export type InboxDeps = {
   basePath?: string;
   member: (tx: InboxSql, owner: InboxOwner) => Promise<boolean>;
   audit: (tx: InboxSql, owner: InboxOwner, event: string, actor: InboxActor | null, data: Record<string, unknown>) => Promise<void>;
+  /** Acquire and validate policy locks before the engine's final deadline check. */
+  validateApproval: (tx: InboxSql, owner: InboxOwner, row: InboxRow, actor: InboxActor) => Promise<void>;
   approve: (tx: InboxSql, owner: InboxOwner, row: InboxRow, actor: InboxActor, expiresAt: Date) => Promise<string>;
   clock?: () => Date;
 };
@@ -211,7 +213,7 @@ export class OwnerInbox {
     const result = await this.deps.database.transaction(async tx => {
       await this.authorize(tx, owner, actor, true);
       const row = await this.row(tx, owner, id);
-      const now = await this.now(tx);
+      let now = await this.now(tx);
       if (inboxRequestStatus(row, now) !== "pending") {
         await this.expire(tx, owner, row, now);
         return this.refusal(tx,owner,id,actor,inboxRequestStatus(row,now) === "expired" ? "expired" : "already_decided",409);
@@ -227,6 +229,11 @@ export class OwnerInbox {
         [owner.workspaceId, owner.ownerUserId, id, new Date(now.getTime()-60_000)])).rows[0]!;
       if (Number(recent.n) >= 10) return this.refusal(tx,owner,id,actor,"confirmation_rate_limit",429);
       await this.authorize(tx, owner, actor, true);
+      now = await this.now(tx);
+      if (inboxRequestStatus(row, now) !== "pending") {
+        await this.expire(tx, owner, row, now);
+        return this.refusal(tx,owner,id,actor,inboxRequestStatus(row,now) === "expired" ? "expired" : "already_decided",409);
+      }
       const confirmationId = `icf_${randomBytes(16).toString("hex")}`;
       const token = randomBytes(32).toString("hex");
       const expires = new Date(Math.min(now.getTime() + 300_000, row.expires_at ? new Date(row.expires_at).getTime() : Infinity));
@@ -255,15 +262,26 @@ export class OwnerInbox {
       const supplied = Buffer.from(digest(input.confirmation_token));
       const expected = Buffer.from(String(confirmation.token_hash));
       if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) return this.refusal(tx,owner,id,actor,"invalid_confirmation",403);
-      const now = await this.now(tx);
+      let now = await this.now(tx);
       if (inboxRequestStatus(row, now) !== "pending" || confirmation.consumed_at) {
         await this.expire(tx, owner, row, now);
         return this.refusal(tx,owner,id,actor,inboxRequestStatus(row,now) === "expired" ? "expired" : "already_decided",409);
       }
       if (new Date(confirmation.expires_at as string) <= now) return this.refusal(tx,owner,id,actor,"expired",409);
       if (confirmation.action_digest !== input.action_digest || inboxActionDigest(row) !== input.action_digest) return this.refusal(tx,owner,id,actor,"stale_action",409);
-      await this.authorize(tx, owner, actor, true);
       const decision = confirmation.decision;
+      if (decision === "approve") {
+        try {await this.deps.validateApproval(tx,owner,row,actor);}
+        catch(error) {if (error instanceof InboxError) return this.refusal(tx,owner,id,actor,error.code,error.status);throw error;}
+      }
+      await this.authorize(tx, owner, actor, true);
+      // Credential and policy locks can wait past either deadline. Sample time
+      // only after those checks before minting or recording any decision.
+      now = await this.now(tx);
+      if (inboxRequestStatus(row, now) !== "pending" || new Date(confirmation.expires_at as string) <= now) {
+        await this.expire(tx, owner, row, now);
+        return this.refusal(tx,owner,id,actor,"expired",409);
+      }
       if (decision === "approve") {
         let approvalId: string;
         try {approvalId = await this.deps.approve(tx,owner,row,actor,new Date(Math.min(new Date(row.expires_at!).getTime(),now.getTime()+3_600_000)));}
@@ -296,12 +314,17 @@ export class OwnerInbox {
       await this.authorize(tx, owner, actor);
       const row = await this.row(tx, owner, id);
       if (actor.kind !== "requester" || !actor.agentId || row.requester_agent_id !== actor.agentId) throw new InboxError("not_found", 404);
-      const now = await this.now(tx);
+      let now = await this.now(tx);
       if (inboxRequestStatus(row, now) !== "pending") {
         await this.expire(tx, owner, row, now);
         return new InboxError(inboxRequestStatus(row, now) === "expired" ? "expired" : "already_decided", 409);
       }
       await this.authorize(tx, owner, actor);
+      now = await this.now(tx);
+      if (inboxRequestStatus(row, now) !== "pending") {
+        await this.expire(tx, owner, row, now);
+        return new InboxError(inboxRequestStatus(row, now) === "expired" ? "expired" : "already_decided", 409);
+      }
       await tx.query(`UPDATE ${table(id)} SET cancelled_at=$4 WHERE workspace_id=$1 AND owner_user_id=$2 AND id=$3`,
         [owner.workspaceId, owner.ownerUserId, id, now]);
       await tx.query(`UPDATE human_inbox_confirmations SET consumed_at=$4 WHERE workspace_id=$1 AND owner_user_id=$2 AND request_id=$3 AND consumed_at IS NULL`,
