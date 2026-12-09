@@ -107,6 +107,11 @@ Included:
   helper signs each call (`cursor_session_attestation`, kind `cursor` on the
   Claude proof path, arguments signed and bound), so a Cursor chat sends as its own
   Desktop identity; see [docs/integrations/cursor.md](integrations/cursor.md)
+- Antigravity chat identity through Agent Relay Desktop: its managed stdio MCP
+  bridge checks the calling runtime and forwards the current conversation ID
+  in reserved MCP metadata with an `antigravity`-bound provider credential.
+  Control accepts only a synced Antigravity chat for actor tools; see
+  [docs/integrations/antigravity.md](integrations/antigravity.md)
 - events shim (`SELFHOST_FEATURES=events_shim`, off by default): a webhook
   inbox that wakes an agent. A signed-in person creates one and gets an MCP
   URL (`claude mcp add --transport http webhooks <mcp_url>`) and a webhook

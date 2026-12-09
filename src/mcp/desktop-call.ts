@@ -9,7 +9,7 @@
  * never fall back to a hosted participant. `attested` is a Claude, Cursor or Copilot call proof
  * the route already verified (`claudeAttestationFor` / `copilotAttestationFor`).
  */
-export type NativeSession = { kind: "codex" | "grok" | "pi" | "opencode" | "claude" | "copilot" | "cursor"; id: string };
+export type NativeSession = { kind: "codex" | "grok" | "pi" | "opencode" | "claude" | "copilot" | "cursor" | "antigravity"; id: string };
 /** `nativeSourceId` is set when a signed proof names the desktop source that must own the chat. */
 export type DesktopCallContext = { required: boolean; nativeSession?: NativeSession; nativeSourceId?: string; provider?: string };
 export const NATIVE_SESSION_CAPABILITY = "com.agentrelay/native-session-identity";
@@ -34,13 +34,14 @@ export function desktopCallContext(body: unknown, headers: Headers, provider?: s
   }
   const managed = provider !== undefined ? { provider } : {};
   if (!required) return { required: false };
-  const request = body as { method?: unknown; params?: { _meta?: { threadId?: unknown; "ai.opencode/sessionID"?: unknown } } } | null;
+  const request = body as { method?: unknown; params?: { _meta?: { threadId?: unknown; "ai.opencode/sessionID"?: unknown; "antigravity.google/conversation_id"?: unknown } } } | null;
   if (request?.method !== "tools/call") return { required, ...managed };
   if (attested) {
     // A verified hook proof is the only native context this call may carry.
     if (provider !== undefined && provider !== attested.nativeSession.kind) throw new DesktopCallContextError("Unsupported native chat context.");
     if (headers.has("x-agent-relay-native-session-id") || request.params?._meta?.threadId !== undefined ||
-        request.params?._meta?.["ai.opencode/sessionID"] !== undefined) {
+        request.params?._meta?.["ai.opencode/sessionID"] !== undefined ||
+        request.params?._meta?.["antigravity.google/conversation_id"] !== undefined) {
       throw new DesktopCallContextError("Conflicting native chat context.");
     }
     return { required, ...managed, nativeSession: attested.nativeSession, nativeSourceId: attested.sourceId };
@@ -54,6 +55,15 @@ export function desktopCallContext(body: unknown, headers: Headers, provider?: s
     return { required, ...managed, nativeSession: { kind: provider, id: nativeHeader.toLowerCase() } };
   }
   if (nativeHeader !== null) throw new DesktopCallContextError("Unsupported native chat context.");
+  if (provider === "antigravity") {
+    // Desktop's managed stdio bridge checks its caller and keeps the grant.
+    // Control binds its asserted conversation ID to that grant; it does not
+    // verify the Antigravity conversation independently.
+    const id = request.params?._meta?.["antigravity.google/conversation_id"];
+    if (id === undefined) return { required, ...managed };
+    if (typeof id !== "string" || !UUID.test(id)) throw new DesktopCallContextError("Invalid native chat context.");
+    return { required, ...managed, nativeSession: { kind: "antigravity", id: id.toLowerCase() } };
+  }
   if (provider === "opencode") {
     const id = request.params?._meta?.["ai.opencode/sessionID"];
     if (id === undefined) return { required, ...managed };

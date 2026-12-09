@@ -659,3 +659,16 @@ test("a confined password does not sign in once the person has left its organiza
   const kept = await ctx.database.query("SELECT 1 FROM password_credentials WHERE user_id = $1", [id]);
   assert.equal(kept.rows.length, 1, "the refused sign-in rolled back, so nothing else changed");
 });
+
+test("changing a confined password (POST /api/v1/me/password) keeps it confined: knowing it does not prove the mailbox", async (t) => {
+  const ctx = await noSmtp(t, { SELFHOST_TENANCY: "multi", SELFHOST_AUTO_JOIN_DOMAINS: "" });
+  const owner = await ownerCookie(ctx);
+  const member = await join(ctx, owner, "changes@acme.test");
+  const id = await userId(ctx, "changes@acme.test");
+  const changed = await call(ctx.origin, "/cloud/api/v1/me/password", { cookie: member, json: { currentPassword: CHOSEN, newPassword: "a brand new passphrase here" } });
+  assert.equal(changed.status, 200, changed.text);
+  const row = await ctx.database.query<{ address_proven: boolean; confined_organization_id: string | null }>(
+    "SELECT address_proven, confined_organization_id FROM password_credentials WHERE user_id = $1", [id]);
+  assert.equal(row.rows[0]!.address_proven, false);
+  assert.equal(row.rows[0]!.confined_organization_id, await organizationId(ctx));
+});

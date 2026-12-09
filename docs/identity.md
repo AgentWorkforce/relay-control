@@ -799,10 +799,10 @@ afterwards; a failed notice does not affect the result:
   with the invited role. An outstanding temporary password for the address is
   canceled. This works with SMTP configured too; the emailed invite carries
   the same link. Refusals for a known, open invite (wrong address, a
-password already set, another organization, including those found in the
-transaction) are audited as `password.invite.refused`. An unknown or spent
-link (410 `invite_invalid`) and a password the policy rejects are not
-audited, like the same answers on registration.
+  password already set, another organization, including those found in the
+  transaction) are audited as `password.invite.refused`. An unknown or spent
+  link (410 `invite_invalid`) and a password the policy rejects are not
+  audited, like the same answers on registration.
 - **Reset link from an owner, an admin or the bootstrap bearer.** Settings >
   Members can create a single-use reset link for a member:
   `POST /api/v1/organizations/{id}/memberships/{userId}/password-reset-link`
@@ -859,6 +859,58 @@ audited, like the same answers on registration.
   whether an address has an account). `GET /api/v1/auth/methods` reports
   `invitePasswordSetup` and `passwordResetLinks` so the dashboard can offer
   both.
+
+### Changing your own password
+
+A signed-in person changes their password in the dashboard (Settings >
+Account), which calls `POST /api/v1/me/password {currentPassword, newPassword}`
+with the dashboard's account session. No email is involved, so it works on an
+install without working SMTP. The details:
+
+- The current password is checked like a login, with the same lockout, rate
+  limit and audit. A temporary password does not count: at sign-in, it is
+  replaced through `POST /api/v1/auth/password/change` instead.
+- The new password must pass the password policy and differ from the current
+  one.
+- In one transaction under the identity lock:
+  - the credential is replaced, unless a reset or another change replaced it
+    meanwhile (409 `credential_changed`);
+  - outstanding reset links, temporary passwords, registration and
+    set-password tokens and emailed sign-in links stop working;
+  - every other session of the person ends: web, CLI device tokens, Desktop
+    sessions and unexchanged Desktop handoffs. So do their MCP grants and
+    unredeemed MCP codes, device authorizations they approved that were not
+    yet collected, their Desktop relay identities and their web-device
+    credential.
+  - Every Desktop enrollment key bound to the person is revoked, whether the
+    person or an admin minted it, so no key can mint a session afterwards. An
+    admin mints a new key if a machine still needs enrolling.
+  - A session that a concurrent device poll, Desktop handoff exchange or
+    enrollment-key exchange is issuing at that moment ends too. The change
+    waits for that transaction, then revokes again.
+- What survives, and why:
+  - The calling sign-in (its token family) stays signed in. Its holder just
+    proved the current password.
+  - Workspace API tokens of every other purpose survive: `agent-runtime`,
+    `workflow`, `deployment`, `relayfile-agent`, `acquisition-operator`,
+    `relay-node` and `enrollment-operator`. That includes tokens the person
+    created. Why: they are bound to the workspace, not to a person (`user_id`
+    is NULL; `created_by_user_id` only records who minted them). They
+    authenticate as the workspace or one of its agents, never as the person,
+    so the person's password is not what protects them. Revoking them when
+    one owner changes a password would stop running agents, workflows and
+    deployments. An owner who suspects the old password was misused should
+    review the workspace's tokens (`GET /api/v1/workspaces/{id}/deployment-api-tokens`)
+    and revoke any they do not recognise.
+- Password reset does not revoke enrollment keys yet (relay-control#439).
+- A password that is confined to one organization (set from an invite or
+  reset link, see "Setting and resetting passwords without email") stays
+  confined after a change: knowing the current password does not prove the
+  mailbox.
+- With SMTP configured, the address gets a "password changed" notice.
+- 10 changes per person an hour, per replica (the limiter is in memory, like
+  the other per-person limits), audited as `password.changed`.
+  `GET /api/v1/auth/methods` reports `passwordChange`.
 
 ### Break-glass: the bootstrap bearer
 
@@ -1261,6 +1313,9 @@ only):
   `enrollment_key_revoked`. Desktop relay identities are keyed by source,
   not by session, so they are not deleted; they cannot be used without a
   live session.
+- When the person changes their own password (`POST /api/v1/me/password`),
+  every key bound to them is revoked, admin-minted ones included ("Changing
+  your own password").
 
 The employee can see, mint and revoke their own keys with a signed-in user
 token (`cli:auth` or `account` scope) in the token's organization:
