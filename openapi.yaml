@@ -8999,6 +8999,26 @@ paths:
       responses:
         "204": { description: Revoked }
         "404": { description: "token_not_found: not the caller's own live relay-node token; not_found: not a gate-only install" }
+  /api/v1/workspaces/{workspaceId}/workloads/by-spawn/{spawnId}:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - { name: spawnId, in: path, required: true, schema: { type: string, format: uuid } }
+    delete:
+      operationId: revokeSpawnWorkload
+      summary: Revoke workload authorization for a single bound spawn.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      description: |
+        Requires an owner or admin account session in this workspace.
+        The operation is idempotent. A bound spawn can be revoked before
+        its first grant. The issuer's signing keys and other workloads
+        stay usable. The spawn itself keeps its existing lifecycle.
+        Audited as workload.revoke.
+      responses:
+        "204": { description: The spawn's workload authorization is revoked. }
+        "401": { description: A user session is required. }
+        "403": { description: Workspace role, account scope or request origin refused. }
+        "404": { description: Workspace or bound spawn unavailable, or workload authorization disabled. }
+        "429": { description: Revocation rate limited. }
   /relay-node/v1/workloads/grant:
     post:
       operationId: relayNodeWorkloadGrant

@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
-import type { Database } from "../database.js";
+import { recordAudit } from "../admin/audit.js";
+import type { Database, SqlExecutor } from "../database.js";
 import type { WagStore, Workload, WorkloadAccess } from "./authority.js";
 
 const ACTIVE_WORKLOAD = `
@@ -31,6 +32,13 @@ type AccessRow = {
   audience: string;
   scopes: string[];
   expires_at: Date;
+};
+
+export type WorkloadRevocation = {
+  workspaceId: string;
+  organizationId: string;
+  actorUserId: string;
+  spawnId: string;
 };
 
 export class PostgresWagStore implements WagStore {
@@ -119,11 +127,58 @@ export class PostgresWagStore implements WagStore {
     } : null;
   }
 
-  async revoke(issuer: string, subject: string): Promise<void> {
-    await this.db.query(`
+  async revoke(issuer: string, subject: string, executor: SqlExecutor = this.db): Promise<void> {
+    await executor.query(`
       UPDATE relay_workloads SET revoked_at = statement_timestamp()
        WHERE issuer = $1 AND subject::text = $2 AND revoked_at IS NULL
     `, [issuer, subject]);
+  }
+
+  async revokeSpawn(input: WorkloadRevocation & {
+    issuer: string; permissionTier: string; scopes: readonly string[];
+  }): Promise<boolean> {
+    return this.db.transaction(async tx => {
+      const admin = await tx.query(`
+        SELECT 1 FROM workspaces w
+        JOIN organization_memberships m ON m.organization_id = w.organization_id
+        WHERE w.id = $1 AND w.organization_id = $2 AND m.user_id = $3
+          AND m.role IN ('owner', 'admin')
+        FOR SHARE OF w, m
+      `, [input.workspaceId, input.organizationId, input.actorUserId]);
+      if (!admin.rows.length) return false;
+
+      // Share the spawn lock with grant admission so a revoke and first
+      // enrollment cannot create different records for the same spawn.
+      const spawn = (await tx.query<{ worker_id: string; user_id: string }>(`
+        SELECT worker_id, user_id FROM relay_spawns
+         WHERE id = $1 AND workspace_id = $2 AND worker_id IS NOT NULL
+         FOR UPDATE
+      `, [input.spawnId, input.workspaceId])).rows[0];
+      if (!spawn) return false;
+      const workload = (await tx.query<{ subject: string; revoked_at: Date | null }>(`
+        SELECT subject, revoked_at FROM relay_workloads
+         WHERE issuer = $1 AND workspace_id = $2 AND spawn_id = $3
+         FOR UPDATE
+      `, [input.issuer, input.workspaceId, input.spawnId])).rows[0];
+      if (workload?.revoked_at) return true;
+
+      const subject = workload?.subject ?? randomUUID();
+      if (workload) {
+        await this.revoke(input.issuer, subject, tx);
+      } else {
+        await tx.query(`
+          INSERT INTO relay_workloads (issuer, subject, spawn_id, workspace_id, owner_id, worker_id, permission_tier, scopes, revoked_at)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, statement_timestamp())
+        `, [input.issuer, subject, input.spawnId, input.workspaceId, spawn.user_id, spawn.worker_id,
+          input.permissionTier, [...input.scopes]]);
+      }
+      await recordAudit(tx, {
+        organizationId: input.organizationId, workspaceId: input.workspaceId,
+        actor: { kind: "user", userId: input.actorUserId },
+        action: "workload.revoke", target: `${input.issuer}#${subject}`,
+      });
+      return true;
+    });
   }
 
   async pruneExpired(): Promise<void> {
