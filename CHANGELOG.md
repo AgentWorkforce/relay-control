@@ -5,6 +5,8 @@ assigned at release.
 
 ## Unreleased
 
+- Fixed: Devin connection validation uses the documented organization session-list GET instead of a POST to a nonexistent session, which could reject a valid v3 PAT. Current `cog_` PATs and service-user keys work; legacy `apk_` / `apk_user_` keys receive setup guidance. Validation proves read access only, not message permission. No migration or Devin runtime capability change.
+
 - Added: people set and reset their own passwords on a self-hosted install without working SMTP (docs/identity.md, "Setting and resetting passwords without email").
   - Covers SMTP not configured, or configured but failing: neither path needs email delivery. With working SMTP the usual "password added" or "password changed" notice still follows.
   - Invite link: opening a valid invite link for an address with no password offers "Set password and join" on `/login` (`POST /login/password/invite`; JSON `POST /api/v1/auth/password/invite {invite, email?, password}`).
