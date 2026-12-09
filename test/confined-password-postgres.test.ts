@@ -7,7 +7,7 @@ import { PostgresDatabase } from "../src/database.js";
 import { migrate } from "../src/migrations.js";
 import { CredentialChanged, PasswordStore } from "../src/identity/password/store.js";
 import { IdentityStore } from "../src/identity/store.js";
-import { ControlPlaneStore } from "../src/store.js";
+import { ControlPlaneStore, SourceSessionEnded } from "../src/store.js";
 import { loadTenancyConfig } from "../src/tenancy.js";
 import { isolatedPostgresPool } from "./support/postgres.js";
 
@@ -108,7 +108,7 @@ async function fixture(t: test.TestContext) {
   const deviceStatus = async (userCode: string) => (await database.query<{ status: string }>(
     "SELECT status FROM device_authorizations WHERE user_code = $1", [userCode])).rows[0]!.status;
   return {
-    userId, orgA, orgB, workspaceA, control, passwordSignIn, addToB, mailboxSignIn, approveFrom, deviceStatus,
+    userId, orgA, orgB, workspaceA, control, passwords, database, passwordSignIn, addToB, mailboxSignIn, approveFrom, deviceStatus,
     pauseAt, lockWaiters, liveSessions, credential, memberOfB,
   };
 }
@@ -232,4 +232,62 @@ test("a workspace switch and a membership in B: the switch waits for the identit
   assert.equal(await switching, null, "the switch finds its session revoked by the trigger");
   assert.equal(await e.memberOfB(), true);
   assert.deepEqual(await e.liveSessions(), []);
+});
+
+test("a Desktop session issued from a session commits first, the membership in B second: the trigger revokes it too", options, async (t) => {
+  const e = await fixture(t);
+  const signedIn = await e.passwordSignIn();
+  const family = (await e.database.query<{ token_family_id: string }>(
+    "SELECT token_family_id FROM token_sessions WHERE id = $1", [signedIn.tokens.sessionId])).rows[0]!.token_family_id;
+  // Park the issuance as it inserts the derived session (it holds the identity lock).
+  const pause = await e.pauseAt("token_sessions", "INSERT", `NEW.user_id = '${e.userId}'::uuid`);
+  const issuing = e.control.issueDesktopSession({
+    userId: e.userId, organizationId: e.orgA, workspaceId: e.workspaceA, tokenFamilyId: family, sourceSessionId: signedIn.tokens.sessionId,
+  });
+  await pause.reached();
+  const adding = e.addToB();
+  await e.lockWaiters(2); // the parked issuance, and the writer waiting for it
+  assert.equal(await settled(adding), false, "the membership writer waits for the issuance");
+  await pause.release();
+  const issued = await issuing;
+  await adding;
+  assert.equal(await e.control.authenticateAccessToken(issued.accessToken), null, "the derived Desktop session was revoked by the trigger");
+  assert.deepEqual(await e.liveSessions(), []);
+});
+
+test("the membership in B commits first, a Desktop session issued from a session second: refused (SourceSessionEnded)", options, async (t) => {
+  const e = await fixture(t);
+  const signedIn = await e.passwordSignIn();
+  const family = (await e.database.query<{ token_family_id: string }>(
+    "SELECT token_family_id FROM token_sessions WHERE id = $1", [signedIn.tokens.sessionId])).rows[0]!.token_family_id;
+  const pause = await e.pauseAt("token_sessions", "UPDATE OF revoked_at", "NEW.revoked_reason = 'confined_password_ended'");
+  const adding = e.addToB();
+  await pause.reached();
+  // A request authenticated before the join, now choosing a workspace in B.
+  const workspaceB = (await e.database.query<{ id: string }>("SELECT id FROM workspaces WHERE organization_id = $1", [e.orgB])).rows[0]!.id;
+  const issuing = e.control.issueDesktopSession({
+    userId: e.userId, organizationId: e.orgB, workspaceId: workspaceB, tokenFamilyId: family, sourceSessionId: signedIn.tokens.sessionId,
+  });
+  await e.lockWaiters(2); // the parked writer, and the issuance waiting for it
+  assert.equal(await settled(issuing), false, "the issuance waits for the membership writer");
+  await pause.release();
+  await adding;
+  await assert.rejects(issuing, SourceSessionEnded);
+  assert.deepEqual(await e.liveSessions(), [], "no session reached B");
+});
+
+test("reset-link creation and a concurrent removal serialize on the organization lock instead of deadlocking", options, async (t) => {
+  const e = await fixture(t);
+  // Park the creation as it writes the token: it holds the membership share lock by then.
+  const pause = await e.pauseAt("password_reset_tokens", "INSERT", `NEW.user_id = '${e.userId}'::uuid`);
+  const creating = e.passwords.createResetForUser(e.userId, e.orgA);
+  await pause.reached();
+  const removing = e.control.deleteMembership(e.orgA, e.userId);
+  await e.lockWaiters(2); // the parked creation, and the removal waiting for it
+  assert.equal(await settled(removing), false, "the removal waits for the creation");
+  await pause.release();
+  assert.ok(await creating, "the link was created while the person was still a member");
+  assert.equal(await removing, true, "then the removal went through");
+  const member = await e.database.query("SELECT 1 FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [e.orgA, e.userId]);
+  assert.equal(member.rows.length, 0);
 });

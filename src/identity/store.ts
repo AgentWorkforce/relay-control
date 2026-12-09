@@ -1655,7 +1655,7 @@ export class IdentityStore {
 
   /** A member's address and role, for setting a temporary password. */
   async memberForTemporaryPassword(organizationId: string, userId: string): Promise<{ email: string; role: Role } | null> {
-    if (!/^[0-9a-f-]{36}$/i.test(userId)) return null;
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userId)) return null;
     const result = await this.database.query<{ email: string; role: Role }>(
       `SELECT u.email, m.role FROM organization_memberships m JOIN users u ON u.id = m.user_id
         WHERE m.organization_id = $1 AND m.user_id = $2`,

@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Database, SqlExecutor } from "../../database.js";
 import { hashSecret, opaqueToken } from "../../crypto.js";
 import { recordAudit, type AuditActor } from "../../admin/audit.js";
-import { lockIdentity } from "../../tenancy.js";
+import { lockIdentity, lockOrganization } from "../../tenancy.js";
 import type { StoredPassword } from "./hashing.js";
 
 /**
@@ -592,6 +592,12 @@ export class PasswordStore {
       const user = (await tx.query<{ email: string }>("SELECT email FROM users WHERE id = $1", [userId])).rows[0];
       if (!user) return null;
       await lockIdentity(tx, user.email);
+      // The organization lock before any membership row lock (DG-005 order:
+      // email, user, organization), as removal takes it before it locks the
+      // organization row and deletes the membership. Otherwise the share lock
+      // below and the token insert's foreign-key check on the organization
+      // row could deadlock with a concurrent removal.
+      await lockOrganization(tx, organizationId);
       const role = async (id: string) => (await tx.query<{ role: string }>(
         "SELECT role FROM organization_memberships WHERE organization_id = $1 AND user_id = $2 FOR SHARE",
         [organizationId, id],

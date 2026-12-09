@@ -705,6 +705,10 @@ test("reset link: a malformed id in the path is a client error, not a server err
   const res = await call(ctx.origin, resetLinkPath(org, "%E0%A4%A"), { cookie: owner, json: {} });
   assert.equal(res.status, 400, res.text);
   assert.equal(res.body.error, "invalid_request");
+  // Hex digits and hyphens in the wrong shape: not a UUID, so a 404 rather than a database error.
+  const notUuid = await call(ctx.origin, resetLinkPath(org, "-".repeat(36)), { cookie: owner, json: {} });
+  assert.equal(notUuid.status, 404, notUuid.text);
+  assert.equal(notUuid.body.error, "membership_not_found");
   const encoded = await call(ctx.origin, resetLinkPath(encodeURIComponent(org), encodeURIComponent(await userId(ctx, ADMIN))), { cookie: owner, json: {} });
   assert.equal(encoded.status, 201, "valid encoded ids still work");
 });

@@ -832,7 +832,8 @@ afterwards; a failed notice does not affect the result:
   concurrent reset (which spends it) or follows it.
   60 per signed-in actor per hour (the bootstrap bearer is break-glass and
   exempt, as for temporary passwords and invitations) and 3 per member every
-  10 minutes whoever creates them. Audited as
+  10 minutes whoever creates them; both limits are in memory and per
+  replica, like the other password limits. Audited as
   `password.reset_link.create`; completion as `password.reset.completed`.
 - **Scoped to the organization that asserted the address.** A password
   chosen from an invite link or an organization-bound reset link (created by
@@ -869,7 +870,11 @@ afterwards; a failed notice does not affect the result:
     identity lock before anything else, so an approval either commits first
     (the trigger then expires it) or sees its own session revoked (401
     `session_revoked`), and a switch never holds a session row that the
-    trigger's revocation is waiting for.
+    trigger's revocation is waiting for. Desktop issuance from an existing
+    session (the browser handoff and `POST /api/v1/auth/desktop/workspaces`)
+    takes the same lock and rechecks that its source session is live (401
+    `session_revoked`), so a request authenticated just before the join
+    cannot mint a session in the new organization.
   - Every writer that adds a membership takes the person's identity lock, as
     password sign-in does, so the two never interleave. A password sign-in
     also re-reads the credential `FOR SHARE` as its last step, which

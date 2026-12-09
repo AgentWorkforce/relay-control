@@ -2128,7 +2128,7 @@ paths:
         "400":
           description: Missing workspaceId
         "401":
-          description: Invalid or expired bearer
+          description: Invalid or expired bearer, or `session_revoked` (the presenting session ended before the new pair was issued, for example when joining another organization ended a confined password; migration 0112)
         "403":
           description: reauthentication_required, the bearer lacks desktop:workspaces; or handoff_not_exchanged, a handoff token before its verifier exchange
         "404":
@@ -3171,7 +3171,7 @@ paths:
         the person is not a member of this organization, and (409
         `member_of_other_organizations`) when they also belong to, or have an unexpired open
         invite to, another organization (a canceled or expired invite does not count). Limited to 60 per signed-in actor per hour (the bootstrap bearer is exempt) and 3 per member
-        every 10 minutes. Audited as `password.reset_link.create` (never the link).
+        every 10 minutes, both per replica (in memory). Audited as `password.reset_link.create` (never the link).
       responses:
         "201":
           description: Returned once

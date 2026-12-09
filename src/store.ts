@@ -151,6 +151,12 @@ export type EncryptionRotationStatus = {
 export class MembershipConflictError extends Error {}
 export class OrganizationConflictError extends Error {}
 export class OrganizationBoundaryError extends Error {}
+/**
+ * The session a derived session is issued from ended before issuance
+ * committed (for example, joining another organization ended a confined
+ * password and every session; migration 0112).
+ */
+export class SourceSessionEnded extends Error {}
 /** An imported workspace is unbound and this installation cannot provision it yet. */
 export class RelaycastBindingUnavailableError extends Error {
   readonly status = 503;
@@ -1911,9 +1917,12 @@ export class ControlPlaneStore {
     workspaceId: string;
     codeChallenge: string;
     consentedHostName?: string;
+    /** The browser session the handoff is issued from; rechecked under the identity lock. */
+    sourceSessionId?: string;
   }): Promise<IssuedTokens> {
-    return this.database.transaction((tx) =>
-      this.issueTokens(tx, {
+    return this.database.transaction(async (tx) => {
+      if (input.sourceSessionId !== undefined) await this.fenceSourceSession(tx, input.userId, input.sourceSessionId);
+      return this.issueTokens(tx, {
         userId: input.userId,
         organizationId: input.organizationId,
         workspaceId: input.workspaceId,
@@ -1924,7 +1933,28 @@ export class ControlPlaneStore {
         desktopExchangeChallenge: input.codeChallenge,
         scopes: DESKTOP_SCOPES,
         desktopHostName: input.consentedHostName,
-      }));
+      });
+    });
+  }
+
+  /**
+   * Takes the person's identity lock, which every membership addition takes
+   * before its insert, then requires the source session to be live
+   * (SourceSessionEnded otherwise). A session derived from it then either
+   * commits before a join whose trigger revokes every session of the person
+   * (migration 0112), so the trigger revokes it too, or sees the source
+   * session revoked.
+   */
+  private async fenceSourceSession(tx: SqlExecutor, userId: string, sessionId: string): Promise<void> {
+    const person = await tx.query<{ email: string }>("SELECT email FROM users WHERE id = $1", [userId]);
+    if (!person.rows[0]) throw new SourceSessionEnded("source session ended");
+    await lockIdentity(tx, person.rows[0].email);
+    const live = await tx.query(
+      `SELECT 1 FROM token_sessions
+        WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND access_token_expires_at > now()`,
+      [sessionId, userId],
+    );
+    if (!live.rows[0]) throw new SourceSessionEnded("source session ended");
   }
 
   /**
@@ -2146,14 +2176,18 @@ export class ControlPlaneStore {
     organizationId: string;
     workspaceId: string;
     tokenFamilyId: string;
+    /** The presenting Desktop session; rechecked under the identity lock. */
+    sourceSessionId?: string;
   }): Promise<IssuedTokens> {
-    return this.database.transaction((tx) =>
-      this.issueTokens(tx, {
+    return this.database.transaction(async (tx) => {
+      if (input.sourceSessionId !== undefined) await this.fenceSourceSession(tx, input.userId, input.sourceSessionId);
+      return this.issueTokens(tx, {
         userId: input.userId,
         organizationId: input.organizationId,
         workspaceId: input.workspaceId,
         label: DESKTOP_SESSION_LABEL,
-      }, { tokenFamilyId: input.tokenFamilyId, scopes: DESKTOP_SCOPES }));
+      }, { tokenFamilyId: input.tokenFamilyId, scopes: DESKTOP_SCOPES });
+    });
   }
 
   /**
