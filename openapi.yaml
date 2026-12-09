@@ -1650,6 +1650,11 @@ paths:
                       status:
                         enum: [approved, denied]
                   - $ref: "#/components/schemas/DeviceLookup"
+        "401":
+          description: >-
+            `session_revoked`: the approving session ended before the decision
+            committed (for example, joining another organization ended a
+            confined password and every session; migration 0112)
         "403":
           description: Approver is not a member of the workspace, or a cookie request failed the CSRF check
         "404":
@@ -2573,7 +2578,11 @@ paths:
             request, self_serve_disabled, or reauthentication_required (not
             the browser account session)
         "409":
-          description: Single mode and an organization already exists
+          description: >-
+            Single mode and an organization already exists, or
+            `password_confined`: the person's password was set from an invite
+            or reset link and is confined to that organization (migration
+            0112); they confirm the address by email first
         "429":
           description: Self-serve rate limit
         "503":
@@ -3155,8 +3164,11 @@ paths:
         enrollment key; see relay-control#439). Only the token's SHA-256 hash is stored; the link is returned
         once. Works whether or not the member has a password yet. Requires the dashboard's
         account session (not a CLI or Desktop token) or the bootstrap bearer, and password
-        sign-in enabled. Refused (409 `member_of_other_organizations`) for someone who also
-        belongs to another organization. Limited to 60 per signed-in actor per hour (the bootstrap bearer is exempt) and 3 per member
+        sign-in enabled. Both roles are read again under lock when the link is created, so a
+        concurrent promotion or demotion still counts. Refused (404 `membership_not_found`) when
+        the person is not a member of this organization, and (409
+        `member_of_other_organizations`) when they also belong to, or have an unexpired open
+        invite to, another organization (a canceled or expired invite does not count). Limited to 60 per signed-in actor per hour (the bootstrap bearer is exempt) and 3 per member
         every 10 minutes. Audited as `password.reset_link.create` (never the link).
       responses:
         "201":
@@ -3171,9 +3183,10 @@ paths:
                   email: { type: string }
                   resetUrl: { type: string }
                   expiresAt: { type: string, format: date-time }
+        "400": { description: "`invalid_request`: a malformed id in the path" }
         "403": { description: "`forbidden` (a member, or an admin for an owner or admin), `reauthentication_required` or `csrf_rejected`" }
         "404": { description: "`membership_not_found` or `signin_method_disabled`" }
-        "409": { description: "`member_of_other_organizations`" }
+        "409": { description: "`member_of_other_organizations`: another membership or an unexpired open invite elsewhere" }
         "429": { description: "`rate_limited`" }
   /api/v1/organizations/{organizationId}/invitations/{invitationId}/link:
     parameters:
@@ -3554,8 +3567,10 @@ paths:
         First password from an invite link, with no email involved (works whether SMTP is
         off, or configured but failing). The invite token is the proof: it must be open (not
         accepted, canceled, replaced or expired), the password is set for the invited address
-        only (`email`, when sent, must match it), and only while that address has no password
-        and belongs to no other organization. Spending the invite, writing the credential
+        only (`email`, when sent, must match it), and only while that address has no password,
+        belongs to no other organization and has no unexpired open invite from another
+        organization (a later sign-in would otherwise accept it; a canceled or expired one does
+        not count). Spending the invite, writing the credential
         (argon2id, the usual 12-128 policy) and issuing the session commit in one
         transaction that row-locks the invite, so the link works exactly once. The person
         lands in the invited organization with the invited role. A policy rejection (400)
@@ -3580,7 +3595,7 @@ paths:
         "400": { $ref: "#/components/responses/PasswordPolicyError" }
         "403": { description: "`invite_email_mismatch`, or `csrf_rejected`" }
         "404": { $ref: "#/components/responses/SignInMethodDisabled" }
-        "409": { description: "`password_already_set` (sign in instead) or `member_of_other_organizations`" }
+        "409": { description: "`password_already_set` (sign in instead) or `member_of_other_organizations` (another membership or an unexpired open invite elsewhere)" }
         "410": { description: "`invite_invalid`: unknown, accepted, canceled, replaced or expired" }
         "429": { description: "`rate_limited`" }
   /login/oidc/start:

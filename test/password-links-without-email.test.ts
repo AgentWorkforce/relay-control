@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { hashSecret } from "../src/crypto.js";
-import { RESET_TTL_MS } from "../src/identity/password/store.js";
+import { PasswordStore, ResetLinkRefused, RESET_TTL_MS } from "../src/identity/password/store.js";
 import {
   API,
   auditActions,
@@ -671,4 +671,99 @@ test("changing a confined password (POST /api/v1/me/password) keeps it confined:
     "SELECT address_proven, confined_organization_id FROM password_credentials WHERE user_id = $1", [id]);
   assert.equal(row.rows[0]!.address_proven, false);
   assert.equal(row.rows[0]!.confined_organization_id, await organizationId(ctx));
+});
+
+test("reset link: the issuer's and the person's roles are read again when the link is created", async (t) => {
+  const ctx = await noSmtp(t);
+  const owner = await ownerCookie(ctx);
+  const org = await organizationId(ctx);
+  await join(ctx, owner, "promoted@acme.test");
+  await join(ctx, owner, "issuer@acme.test", "admin");
+  const target = await userId(ctx, "promoted@acme.test");
+  const issuer = await userId(ctx, "issuer@acme.test");
+  const passwords = new PasswordStore(ctx.database);
+  // The route checked "admin resets a member"; a promotion commits before the link is written.
+  await ctx.database.query("UPDATE organization_memberships SET role = 'admin' WHERE organization_id = $1 AND user_id = $2", [org, target]);
+  await assert.rejects(passwords.createResetForUser(target, org, issuer), (error) => error instanceof ResetLinkRefused && error.reason === "forbidden");
+  // The issuer demoted to member meanwhile: refused too, even for a member.
+  await ctx.database.query("UPDATE organization_memberships SET role = 'member' WHERE organization_id = $1 AND user_id = ANY($2::uuid[])", [org, [target, issuer]]);
+  await assert.rejects(passwords.createResetForUser(target, org, issuer), (error) => error instanceof ResetLinkRefused && error.reason === "forbidden");
+  assert.equal((await ctx.database.query("SELECT 1 FROM password_reset_tokens WHERE user_id = $1", [target])).rows.length, 0, "no link was written");
+  // An admin for a member, an owner for anyone and the operator (no issuer) still work.
+  await ctx.database.query("UPDATE organization_memberships SET role = 'admin' WHERE organization_id = $1 AND user_id = $2", [org, issuer]);
+  assert.ok(await passwords.createResetForUser(target, org, issuer));
+  await ctx.database.query("UPDATE organization_memberships SET role = 'owner' WHERE organization_id = $1 AND user_id = $2", [org, target]);
+  assert.ok(await passwords.createResetForUser(target, org, await userId(ctx, ADMIN)));
+  assert.ok(await passwords.createResetForUser(target, org));
+});
+
+test("reset link: a malformed id in the path is a client error, not a server error", async (t) => {
+  const ctx = await noSmtp(t);
+  const owner = await ownerCookie(ctx);
+  const org = await organizationId(ctx);
+  const res = await call(ctx.origin, resetLinkPath(org, "%E0%A4%A"), { cookie: owner, json: {} });
+  assert.equal(res.status, 400, res.text);
+  assert.equal(res.body.error, "invalid_request");
+  const encoded = await call(ctx.origin, resetLinkPath(encodeURIComponent(org), encodeURIComponent(await userId(ctx, ADMIN))), { cookie: owner, json: {} });
+  assert.equal(encoded.status, 201, "valid encoded ids still work");
+});
+
+test("a confined password cannot create another organization (self-serve): refused before anything changes", async (t) => {
+  let provisioned = 0;
+  const ctx = await setup(t, {
+    smtp: false,
+    env: { SELFHOST_SETUP_KEY: SETUP_KEY, SELFHOST_TENANCY: "multi", SELFHOST_AUTO_JOIN_DOMAINS: "" },
+    provisioner: { async create() { provisioned += 1; return { id: `rc-${randomUUID()}`, apiKey: "rk_live_test" }; }, async remove() {} },
+  });
+  const owner = await ownerCookie(ctx);
+  const member = await join(ctx, owner, "maker@acme.test");
+  const id = await userId(ctx, "maker@acme.test");
+  const refused = await call(ctx.origin, "/cloud/api/v1/organizations", { method: "POST", cookie: member, json: { name: "Side Project" } });
+  assert.equal(refused.status, 409, refused.text);
+  assert.equal(refused.body.error, "password_confined");
+  assert.equal((await ctx.database.query("SELECT 1 FROM organization_memberships WHERE user_id = $1", [id])).rows.length, 1, "no new membership");
+  assert.equal((await ctx.database.query("SELECT 1 FROM password_credentials WHERE user_id = $1", [id])).rows.length, 1, "the password is kept");
+  assert.equal((await session(ctx, member)).status, 200, "the session is kept");
+  // Control: once the address is proven, the same person creates one.
+  await ctx.database.query("UPDATE password_credentials SET address_proven = true, confined_organization_id = NULL WHERE user_id = $1", [id]);
+  const created = await call(ctx.origin, "/cloud/api/v1/organizations", { method: "POST", cookie: member, json: { name: "Side Project" } });
+  assert.equal(created.status, 201, created.text);
+  assert.ok(provisioned >= 1);
+});
+
+test("a confined password does not rejoin by domain (SELFHOST_AUTO_JOIN_DOMAINS) once its person was removed", async (t) => {
+  const ctx = await noSmtp(t, { SELFHOST_AUTO_JOIN_DOMAINS: "acme.test" });
+  const owner = await ownerCookie(ctx);
+  const org = await organizationId(ctx);
+  await join(ctx, owner, "removed@acme.test");
+  await join(ctx, owner, "proven@acme.test");
+  const id = await userId(ctx, "removed@acme.test");
+  const provenId = await userId(ctx, "proven@acme.test");
+  await ctx.database.query("UPDATE password_credentials SET address_proven = true, confined_organization_id = NULL WHERE user_id = $1", [provenId]);
+  await ctx.database.query("DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = ANY($2::uuid[])", [org, [id, provenId]]);
+  // Control: a proven password on this domain auto-joins as before.
+  assert.equal((await login(ctx, "proven@acme.test", CHOSEN, "198.51.100.91")).status, 200, "domain auto-join works on this fixture");
+
+  const tried = await login(ctx, "removed@acme.test", CHOSEN, "198.51.100.92");
+  assert.equal(tried.status, 403, tried.text);
+  assert.equal(tried.body.error, "not_invited");
+  assert.equal((await ctx.database.query("SELECT 1 FROM organization_memberships WHERE user_id = $1", [id])).rows.length, 0, "not rejoined");
+  // A new invitation's link still brings them back.
+  const back = await call(ctx.origin, "/login/password", { form: { email: "removed@acme.test", password: CHOSEN, invite: inviteToken(await invite(ctx, owner, "removed@acme.test")), next: "/" }, ip: "198.51.100.93" });
+  assert.equal(back.status, 303, back.text);
+  assert.equal((await ctx.database.query("SELECT 1 FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [org, id])).rows.length, 1, "rejoined through the invitation");
+});
+
+test("device approval: refused once the approving session has ended", async (t) => {
+  const ctx = await noSmtp(t);
+  const owner = await ownerCookie(ctx);
+  await join(ctx, owner, "approver@acme.test");
+  const id = await userId(ctx, "approver@acme.test");
+  const live = (await ctx.database.query<{ id: string; workspace_id: string }>(
+    "SELECT id, workspace_id FROM token_sessions WHERE user_id = $1 AND revoked_at IS NULL LIMIT 1", [id])).rows[0]!;
+  const started = await ctx.store.startDeviceAuthorization("relay-cli");
+  await ctx.database.query("UPDATE token_sessions SET revoked_at = now() WHERE id = $1", [live.id]);
+  assert.equal(await ctx.store.decideDeviceAuthorization({ userCode: started.userCode, approve: true, userId: id, workspaceId: live.workspace_id, sessionId: live.id }), "session_revoked");
+  const row = await ctx.database.query<{ status: string }>("SELECT status FROM device_authorizations WHERE user_code = $1", [started.userCode]);
+  assert.equal(row.rows[0]!.status, "pending", "nothing was approved");
 });

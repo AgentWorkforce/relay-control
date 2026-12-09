@@ -814,13 +814,22 @@ afterwards; a failed notice does not affect the result:
   exchange issues at that moment, and one minted from an enrollment key
   (relay-control#439). The same rules as temporary passwords decide who may
   create one (owners and the bootstrap bearer for anyone,
-  admins for members, from the dashboard's account session). The link belongs
-  to the organization it was created in (migration 0112): creation answers 409
-  `member_of_other_organizations`, and the transaction that completes it 409
-  `reset_link_not_applicable` (audited as `password.reset.refused`), when the
-  person is no longer a member of that organization or belongs to, or has an
-  open invite to, another one. Creation takes the person's identity lock, so
-  a link either precedes a concurrent reset (which spends it) or follows it.
+  admins for members, from the dashboard's account session). Both roles are
+  read again inside the creating transaction, under share locks, so a
+  promotion or demotion that lands after the route's own check still counts
+  (403 `forbidden`). A malformed id in the path answers 400
+  `invalid_request`. The link belongs to the organization it was created in
+  (migration 0112), and creation and use are checked separately:
+  - Creation answers 404 `membership_not_found` when the person is not a
+    member of that organization, and 409 `member_of_other_organizations` when
+    they belong to, or have an unexpired open invite to, another one.
+  - The transaction that completes an existing link answers 409
+    `reset_link_not_applicable` (audited as `password.reset.refused`) when the
+    person has since left that organization, or now belongs to, or has an
+    open invite to, another one.
+
+  Creation takes the person's identity lock, so a link either precedes a
+  concurrent reset (which spends it) or follows it.
   60 per signed-in actor per hour (the bootstrap bearer is break-glass and
   exempt, as for temporary passwords and invitations) and 3 per member every
   10 minutes whoever creates them. Audited as
@@ -833,16 +842,27 @@ afterwards; a failed notice does not affect the result:
   (`password_credentials.confined_organization_id`):
   - Signing in with it is not treated as a verified address. It accepts no
     other organization's open invite, and earns no `SELFHOST_ADMIN_EMAILS`
-    grant or domain auto-join.
-  - It signs in only while the person is a member of that organization.
+    grant or domain auto-join, in either tenancy mode
+    (`SELFHOST_AUTO_JOIN_DOMAINS` included).
+  - It signs in only while the person is a member of that organization. Once
+    removed, only a new invitation's link brings them back.
+  - Creating another organization (self-serve) is refused with 409
+    `password_confined` while the person's password is confined: the new
+    owner membership would delete it and sign them out everywhere, which on a
+    password-only installation leaves no way back in.
   - When the person joins any other organization, by whatever path (an
-    emailed link, an invite, an admin adding them, creating one), a database
+    emailed link, an invite, an admin adding them), a database
     trigger deletes the password. It also revokes every existing session of
     the person, their approved-but-uncollected device logins and every device
     credential (the shared web one included), so no existing session can
     switch into the new membership. The sign-in that joined issues its own
     session after the trigger runs, and that session stays. The person then
-    signs in by email or gets a new reset link.
+    signs in by email or gets a new reset link. A device approval
+    (`POST /api/v1/auth/device/approve`) and a workspace switch take the same
+    identity lock before anything else, so an approval either commits first
+    (the trigger then expires it) or sees its own session revoked (401
+    `session_revoked`), and a switch never holds a session row that the
+    trigger's revocation is waiting for.
   - Every writer that adds a membership takes the person's identity lock, as
     password sign-in does, so the two never interleave. A password sign-in
     also re-reads the credential `FOR SHARE` as its last step, which

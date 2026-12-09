@@ -101,7 +101,16 @@ async function fixture(t: test.TestContext) {
   const credential = async () => (await database.query("SELECT 1 FROM password_credentials WHERE user_id = $1", [userId])).rows.length === 1;
   const memberOfB = async () => (await database.query(
     "SELECT 1 FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [orgB, userId])).rows.length === 1;
-  return { userId, orgA, orgB, passwordSignIn, addToB, mailboxSignIn, pauseAt, lockWaiters, liveSessions, credential, memberOfB };
+  const workspaceA = (await database.query<{ id: string }>("SELECT id FROM workspaces WHERE organization_id = $1", [orgA])).rows[0]!.id;
+  /** The dashboard's device approval (POST /api/v1/auth/device/approve) from the session `sessionId`. */
+  const approveFrom = (userCode: string, sessionId: string) =>
+    control.decideDeviceAuthorization({ userCode, approve: true, userId, workspaceId: workspaceA, sessionId });
+  const deviceStatus = async (userCode: string) => (await database.query<{ status: string }>(
+    "SELECT status FROM device_authorizations WHERE user_code = $1", [userCode])).rows[0]!.status;
+  return {
+    userId, orgA, orgB, workspaceA, control, passwordSignIn, addToB, mailboxSignIn, approveFrom, deviceStatus,
+    pauseAt, lockWaiters, liveSessions, credential, memberOfB,
+  };
 }
 
 async function until(condition: () => Promise<boolean>): Promise<void> {
@@ -164,4 +173,63 @@ test("while the person belongs only to the confining organization, the password 
   assert.equal(signedIn.organizationId, e.orgA);
   assert.equal(await e.credential(), true);
   assert.deepEqual(await e.liveSessions(), [e.orgA]);
+});
+
+test("a device approval commits first, the membership in B second: the trigger expires the approval", options, async (t) => {
+  const e = await fixture(t);
+  const signedIn = await e.passwordSignIn();
+  const started = await e.control.startDeviceAuthorization("relay-cli");
+  // Park the approval as it writes the decision (it holds the identity lock).
+  const pause = await e.pauseAt("device_authorizations", "UPDATE", "NEW.status = 'approved'");
+  const approving = e.approveFrom(started.userCode, signedIn.tokens.sessionId);
+  await pause.reached();
+  const adding = e.addToB();
+  await e.lockWaiters(2); // the parked approval, and the writer waiting for it
+  assert.equal(await settled(adding), false, "the membership writer waits for the approval");
+  await pause.release();
+  assert.equal(await approving, "approved");
+  await adding;
+  assert.equal(await e.deviceStatus(started.userCode), "expired", "the trigger expired the approval nobody collected");
+  const polled = await e.control.pollDeviceAuthorization(started.deviceCode);
+  assert.notEqual(polled.kind, "issued", "the device gets no session");
+  assert.deepEqual(await e.liveSessions(), []);
+});
+
+test("the membership in B commits first, a device approval second: the approval sees its session revoked", options, async (t) => {
+  const e = await fixture(t);
+  const signedIn = await e.passwordSignIn();
+  const started = await e.control.startDeviceAuthorization("relay-cli");
+  // Park the writer inside the trigger, as it revokes sessions.
+  const pause = await e.pauseAt("token_sessions", "UPDATE OF revoked_at", "NEW.revoked_reason = 'confined_password_ended'");
+  const adding = e.addToB();
+  await pause.reached();
+  const approving = e.approveFrom(started.userCode, signedIn.tokens.sessionId);
+  await e.lockWaiters(2); // the parked writer, and the approval waiting for it
+  assert.equal(await settled(approving), false, "the approval waits for the membership writer");
+  await pause.release();
+  await adding;
+  assert.equal(await approving, "session_revoked");
+  assert.equal(await e.deviceStatus(started.userCode), "pending", "nothing was approved");
+  const polled = await e.control.pollDeviceAuthorization(started.deviceCode);
+  assert.notEqual(polled.kind, "issued");
+  assert.deepEqual(await e.liveSessions(), []);
+});
+
+test("a workspace switch and a membership in B: the switch waits for the identity lock instead of deadlocking", options, async (t) => {
+  const e = await fixture(t);
+  const signedIn = await e.passwordSignIn();
+  // Park the writer after it has locked the users row (upsertUser), as it inserts the membership.
+  const pause = await e.pauseAt("organization_memberships", "INSERT", `NEW.organization_id = '${e.orgB}'::uuid`);
+  const adding = e.addToB();
+  await pause.reached();
+  // Before the fix the switch locked its session row, then waited on that
+  // users row, while the trigger then waited on the session row: a cycle.
+  const switching = e.control.switchAccountSession({ sessionId: signedIn.tokens.sessionId, userId: e.userId, workspaceId: e.workspaceA });
+  await e.lockWaiters(2); // the parked writer, and the switch waiting for it
+  assert.equal(await settled(switching), false, "the switch waits for the membership writer");
+  await pause.release();
+  await adding;
+  assert.equal(await switching, null, "the switch finds its session revoked by the trigger");
+  assert.equal(await e.memberOfB(), true);
+  assert.deepEqual(await e.liveSessions(), []);
 });

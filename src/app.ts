@@ -2275,8 +2275,10 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
         approve: action === "approve",
         userId,
         workspaceId,
+        ...(auth.kind === "user" ? { sessionId: auth.principal.sessionId } : {}),
       });
       const errors: Record<string, [number, string]> = {
+        session_revoked: [401, "Sign in again"],
         not_found: [404, "Device authorization not found"],
         expired: [410, "Device authorization expired"],
         already_decided: [409, "Device authorization already decided"],

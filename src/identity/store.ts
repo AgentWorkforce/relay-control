@@ -178,6 +178,12 @@ type SignInInput = {
    * organization's invite. Omitted means true.
    */
   openInvites?: boolean;
+  /**
+   * False: join no organization by email domain (auto-join), in either
+   * tenancy mode. Set for the same unproven passwords as openInvites.
+   * Omitted means true.
+   */
+  domainJoin?: boolean;
 };
 
 /** What one sign-in has learned and changed so far (single transaction). */
@@ -192,6 +198,8 @@ type SignInContext = {
   emailVerified: boolean;
   /** The address was positively verified (email link, password, OIDC email_verified: true). */
   addressVerified: boolean;
+  /** Auto-join by email domain allowed (SignInInput.domainJoin). */
+  domainJoin: boolean;
   userId: string | null;
   /** The person's memberships, updated as the sign-in joins organizations. */
   roles: Map<string, Role>;
@@ -351,6 +359,18 @@ export class IdentityStore {
         }
         const user = await tx.query<{ id: string }>("SELECT id FROM users WHERE id = $1 AND email = $2", [input.userId, input.email]);
         if (!user.rows[0]) throw new IdentityError(401, "unauthorized", "Sign in again.");
+        // A password an invite or reset link set (migration 0112) is confined
+        // to its organization: the owner membership below would delete it and
+        // sign the person out everywhere, leaving no way back in on a
+        // password-only installation. Refused until the person proves the
+        // address (an emailed reset or sign-in link).
+        const confined = await tx.query(
+          "SELECT 1 FROM password_credentials WHERE user_id = $1 AND confined_organization_id IS NOT NULL",
+          [input.userId],
+        );
+        if (confined.rows[0]) {
+          throw new IdentityError(409, "password_confined", "Your password was set from an invitation or reset link, so it only works in that organization. Confirm your email address (an emailed password reset or sign-in link) before creating another organization.");
+        }
         const id = randomUUID();
         const workspaceId = randomUUID();
         await tx.query("INSERT INTO organizations (id, name) VALUES ($1, $2)", [id, name]);
@@ -1084,6 +1104,7 @@ export class IdentityStore {
       method: input.method,
       emailVerified: input.emailVerified !== false,
       addressVerified: input.emailVerified === true,
+      domainJoin: input.domainJoin !== false,
       userId,
       roles,
       joined: null,
@@ -1212,6 +1233,10 @@ export class IdentityStore {
 
   /** Joins as member when the email's domain is an auto-join domain of the org. Caller holds the org lock. */
   private async autoJoin(tx: SqlExecutor, context: SignInContext, organizationId: string): Promise<void> {
+    // A password no mailbox proved (an invite or reset link set it, migration
+    // 0112) joins nothing by domain: once removed, only a new invitation's
+    // link brings the person back.
+    if (!context.domainJoin) return;
     const { email } = context;
     const domain = asciiDomain(emailDomain(email));
     if (!domain) return;

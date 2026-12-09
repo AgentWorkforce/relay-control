@@ -236,7 +236,14 @@ export type PasswordRoutes = {
    * email): the emailed reset's token, lifetime and completion. The caller
    * checks who may create it and audits it. Throws PasswordHttpError (429).
    */
-  issueResetLink(input: { userId: string; organizationId: string; email: string; site: string }): Promise<{ url: string; expiresAt: Date }>;
+  issueResetLink(input: {
+    userId: string;
+    organizationId: string;
+    email: string;
+    site: string;
+    /** The owner or admin creating it, roles rechecked under lock; absent for the operator. */
+    issuerUserId?: string;
+  }): Promise<{ url: string; expiresAt: Date }>;
   /**
    * Whether an invite to this organization offers "Set password and join":
    * the address has no password and belongs to, and has an open invite to,
@@ -330,8 +337,9 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
     inviteMustBePending = false,
     /**
      * False for a password no mailbox proved (chosen from an invite link or
-     * an owner's reset link): not a verified address, and no open invite is
-     * accepted without its own link (migration 0112, address_proven).
+     * an owner's reset link): not a verified address, no open invite is
+     * accepted without its own link and no organization is joined by email
+     * domain (migration 0112, address_proven).
      */
     addressProven = true,
   ): Promise<SignInResult> {
@@ -343,7 +351,7 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
       ...(onSignedIn ? { onSignedIn } : {}),
       method: "password",
       emailVerified: addressProven,
-      ...(addressProven ? {} : { openInvites: false }),
+      ...(addressProven ? {} : { openInvites: false, domainJoin: false }),
       beforePersonalOrganization: () => {
         if (limited(`personal-org-addr:${email}`, RATE.personalOrgPerAddress) || limited(`personal-org-ip:${limiterKey(clientIp(request))}`, RATE.personalOrgPerIp)) {
           throw new IdentityError(429, "rate_limited", "Too many new organizations were created. Try again later.");
@@ -1025,9 +1033,12 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
       }
       let created: Awaited<ReturnType<typeof passwords.createResetForUser>>;
       try {
-        created = await passwords.createResetForUser(request.userId, request.organizationId);
+        created = await passwords.createResetForUser(request.userId, request.organizationId, request.issuerUserId);
       } catch (error) {
         if (!(error instanceof ResetLinkRefused)) throw error;
+        if (error.reason === "forbidden") {
+          throw new PasswordHttpError(403, "forbidden", "Only an owner can create a password reset link for an owner or admin.");
+        }
         throw new PasswordHttpError(409, "member_of_other_organizations", "That person also belongs to, or is invited to, another organization here, so only they can reset their password (from their mailbox).");
       }
       if (!created) throw new PasswordHttpError(404, "membership_not_found", "That person is not a member of this organization.");

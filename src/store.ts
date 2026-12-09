@@ -1529,12 +1529,21 @@ export class ControlPlaneStore {
     return approveDeviceForWebSession(this.database, { ...input, signedInWindowMs: REFRESH_TOKEN_TTL_MS });
   }
 
+  /**
+   * `sessionId` is the approving session (absent for the bootstrap bearer).
+   * The decision runs under the approver's identity lock, which every
+   * membership addition takes before its insert, and rechecks that session
+   * is still live: a join that ends a confined password (migration 0112)
+   * either commits first, so the approval sees its session revoked
+   * (session_revoked), or after, so its trigger expires the approval.
+   */
   async decideDeviceAuthorization(input: {
     userCode: string;
     approve: boolean;
     userId: string;
     workspaceId: string;
-  }): Promise<"approved" | "denied" | "not_found" | "expired" | "already_decided" | "not_member"> {
+    sessionId?: string;
+  }): Promise<"approved" | "denied" | "not_found" | "expired" | "already_decided" | "not_member" | "session_revoked"> {
     const userCode = normalizeUserCode(input.userCode);
     if (!userCode) return "not_found";
     const found = await this.database.query<{ status: string; expires_at: Date | string }>(
@@ -1546,24 +1555,40 @@ export class ControlPlaneStore {
     if (new Date(current.expires_at).getTime() <= Date.now()) return "expired";
     if (current.status !== "pending") return "already_decided";
 
-    const workspace = await this.workspaceMembershipForUser(input.workspaceId, input.userId);
-    if (!workspace) return "not_member";
-    const result = await this.database.query<{ id: string }>(
-      `UPDATE device_authorizations
-          SET status = $2, approved_at = now(), approved_by_user_id = $3,
-              organization_id = $4, workspace_id = $5, updated_at = now()
-        WHERE user_code = $1 AND status = 'pending' AND expires_at > now()
-        RETURNING id`,
-      [
-        userCode,
-        input.approve ? "approved" : "denied",
-        input.userId,
-        workspace.organizationId,
-        workspace.id,
-      ],
-    );
-    if (!result.rows[0]) return "already_decided";
-    return input.approve ? "approved" : "denied";
+    return this.database.transaction(async (tx) => {
+      const person = await tx.query<{ email: string }>("SELECT email FROM users WHERE id = $1", [input.userId]);
+      if (!person.rows[0]) return "not_member";
+      await lockIdentity(tx, person.rows[0].email);
+      if (input.sessionId !== undefined) {
+        const live = await tx.query(
+          `SELECT 1 FROM token_sessions
+            WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND access_token_expires_at > now()`,
+          [input.sessionId, input.userId],
+        );
+        if (!live.rows[0]) return "session_revoked";
+      }
+      const membership = await tx.query<{ id: string; organization_id: string }>(
+        `SELECT w.id, w.organization_id
+           FROM workspaces w
+           JOIN organization_memberships m
+             ON m.organization_id = w.organization_id AND m.user_id = $2
+          WHERE w.id = $1
+          FOR SHARE OF m`,
+        [input.workspaceId, input.userId],
+      );
+      const workspace = membership.rows[0];
+      if (!workspace) return "not_member";
+      const result = await tx.query<{ id: string }>(
+        `UPDATE device_authorizations
+            SET status = $2, approved_at = now(), approved_by_user_id = $3,
+                organization_id = $4, workspace_id = $5, updated_at = now()
+          WHERE user_code = $1 AND status = 'pending' AND expires_at > now()
+          RETURNING id`,
+        [userCode, input.approve ? "approved" : "denied", input.userId, workspace.organization_id, workspace.id],
+      );
+      if (!result.rows[0]) return "already_decided";
+      return input.approve ? "approved" : "denied";
+    });
   }
 
   /**
@@ -2142,6 +2167,13 @@ export class ControlPlaneStore {
     workspaceId: string;
   }): Promise<IssuedTokens | null> {
     return this.database.transaction(async (tx) => {
+      // The person's identity lock first, as every membership addition takes
+      // it before its insert: a join whose trigger revokes this person's
+      // sessions (migration 0112) then never waits on this session row while
+      // this switch waits on the users row that join already locked.
+      const person = await tx.query<{ email: string }>("SELECT email FROM users WHERE id = $1", [input.userId]);
+      if (!person.rows[0]) return null;
+      await lockIdentity(tx, person.rows[0].email);
       const current = await tx.query<{ label: string | null; token_family_id: string }>(
         `SELECT label, token_family_id FROM token_sessions
           WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND $3 = ANY(scopes)

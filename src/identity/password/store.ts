@@ -99,7 +99,7 @@ export class SetupRefused extends Error {
 /** Thrown inside the invite set-password transaction to roll it back. */
 /** An owner's or admin's reset link that no longer applies to the person. */
 export class ResetLinkRefused extends Error {
-  constructor(readonly reason: "not_a_member" | "other_organization") {
+  constructor(readonly reason: "not_a_member" | "other_organization" | "forbidden") {
     super(reason);
   }
 }
@@ -580,17 +580,28 @@ export class PasswordStore {
    * concurrent reset (which spends it) or follows it. Older links stay valid
    * until they expire or a reset completes. Null when the person is not a
    * member of the organization.
+   *
+   * `issuerUserId` is the owner or admin creating it (absent for the
+   * operator). Both roles are read here, under share locks, so a promotion
+   * or demotion that commits after the route's own check still counts:
+   * ResetLinkRefused("forbidden") unless the issuer is an owner, or an admin
+   * and the person a member.
    */
-  async createResetForUser(userId: string, organizationId: string): Promise<{ token: string; expiresAt: Date } | null> {
+  async createResetForUser(userId: string, organizationId: string, issuerUserId?: string): Promise<{ token: string; expiresAt: Date } | null> {
     return this.database.transaction(async (tx) => {
       const user = (await tx.query<{ email: string }>("SELECT email FROM users WHERE id = $1", [userId])).rows[0];
       if (!user) return null;
       await lockIdentity(tx, user.email);
-      const member = await tx.query(
-        "SELECT 1 FROM organization_memberships WHERE organization_id = $1 AND user_id = $2",
-        [organizationId, userId],
-      );
-      if (!member.rows.length) return null;
+      const role = async (id: string) => (await tx.query<{ role: string }>(
+        "SELECT role FROM organization_memberships WHERE organization_id = $1 AND user_id = $2 FOR SHARE",
+        [organizationId, id],
+      )).rows[0]?.role ?? null;
+      const targetRole = await role(userId);
+      if (targetRole === null) return null;
+      if (issuerUserId !== undefined) {
+        const issuerRole = await role(issuerUserId);
+        if (issuerRole !== "owner" && !(issuerRole === "admin" && targetRole === "member")) throw new ResetLinkRefused("forbidden");
+      }
       if (await this.reachesOtherOrganization(tx, user.email, organizationId)) throw new ResetLinkRefused("other_organization");
       const token = opaqueToken("sh_pr_");
       const expiresAt = new Date(this.now() + RESET_TTL_MS);

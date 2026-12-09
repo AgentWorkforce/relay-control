@@ -1413,8 +1413,14 @@ export function createIdentityModule(input: {
     const memberResetLink = /^\/api\/v1\/organizations\/([^/]+)\/memberships\/([^/]+)\/password-reset-link$/.exec(path);
     if (memberResetLink) {
       if (method !== "POST") throw new IdentityHttpError(405, "method_not_allowed", "Use POST");
-      const organizationId = decodeURIComponent(memberResetLink[1]!);
-      const userId = decodeURIComponent(memberResetLink[2]!);
+      let organizationId: string;
+      let userId: string;
+      try {
+        organizationId = decodeURIComponent(memberResetLink[1]!);
+        userId = decodeURIComponent(memberResetLink[2]!);
+      } catch {
+        throw new IdentityHttpError(400, "invalid_request", "Malformed organization or user id in the path.");
+      }
       const auth = await helpers.organizationAccess(request, organizationId, true);
       if (!helpers.bearer(request) && !cookieRequestAllowed(request, helpers.browserOrigins)) {
         throw new IdentityHttpError(403, "csrf_rejected", "Cross-origin request refused");
@@ -1434,7 +1440,13 @@ export function createIdentityModule(input: {
       if (await store.otherOrganizationCount(organizationId, member.email) > 0) {
         throw new IdentityHttpError(409, "member_of_other_organizations", "That person also belongs to another organization here, so only they can reset their password.");
       }
-      const issued = await passwordRoutes.issueResetLink({ userId, organizationId, email: member.email, site: helpers.siteBaseUrl(request) });
+      const issued = await passwordRoutes.issueResetLink({
+        userId,
+        organizationId,
+        email: member.email,
+        site: helpers.siteBaseUrl(request),
+        ...(auth.kind === "user" ? { issuerUserId: auth.principal.userId } : {}),
+      });
       // Never the link or its token.
       await store.audit({
         organizationId,
