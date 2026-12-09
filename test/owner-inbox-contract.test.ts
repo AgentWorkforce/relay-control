@@ -55,6 +55,44 @@ test("owner-inbox v1 shared contract, Control adapter and production stores", as
   await assert.rejects(f.prepare(legacy.request_id,"owner","approve",legacyItem.action_digest),{code:"replacement_required",status:409});
   const denial=await f.prepare(legacy.request_id,"owner","deny",legacyItem.action_digest);
   assert.equal((await f.confirm(legacy.request_id,"owner",denial)).status,"denied");
+
+  // A final authority check can wait past a card deadline after the first read.
+  time+=61*60_000; // Earlier contract fixtures no longer occupy pending caps.
+  for(const decision of ["approve","deny","answer"] as const) {
+    const request=decision==="answer"?await f.question({inbox_version:1,expires_in_minutes:1}):await f.approval();
+    const item=await f.get(request.request_id,"owner"),before=await f.approvalCount();
+    const confirmation=await f.prepare(request.request_id,"owner",decision,item.action_digest,decision==="answer"?"private delayed answer":undefined);
+    let checks=0;
+    const delayed={...actor("owner"),authorize:async()=>{if(++checks===2)time+=300_001;return true;}};
+    await assert.rejects(service.confirm(owner,request.request_id,confirmation.confirmation_id,delayed,confirmation),{code:"expired",status:409});
+    assert.equal(await f.approvalCount(),before);
+    assert.equal((await db.query("SELECT consumed_at FROM human_inbox_confirmations WHERE id=$1",[confirmation.confirmation_id])).rows[0]!.consumed_at,null);
+  }
+
+  const policyRequest=await f.approval(),policyItem=await f.get(policyRequest.request_id,"owner");
+  const policyCard=await f.prepare(policyRequest.request_id,"owner","approve",policyItem.action_digest);
+  const validate=service.deps.validateApproval,beforePolicy=await f.approvalCount();
+  service.deps.validateApproval=async(...args)=>{await validate(...args);time+=300_001;};
+  try {
+    await assert.rejects(service.confirm(owner,policyRequest.request_id,policyCard.confirmation_id,actor("owner"),policyCard),{code:"expired",status:409});
+    assert.equal(await f.approvalCount(),beforePolicy);
+  } finally {service.deps.validateApproval=validate;}
+  for(const operation of ["prepare","cancel"] as const) {
+    const request=await f.question({inbox_version:1,expires_in_minutes:1}),item=await f.get(request.request_id,"owner");
+    let checks=0;
+    const delayed={...actor(operation==="prepare"?"owner":"requester"),authorize:async()=>{if(++checks===2)time+=60_001;return true;}};
+    const run=operation==="prepare"
+      ?service.prepare(owner,request.request_id,delayed,{decision:"answer",action_digest:item.action_digest,answer:"private delayed answer"})
+      :service.cancel(owner,request.request_id,delayed);
+    await assert.rejects(run,{code:"expired",status:409});
+    assert.equal((await f.get(request.request_id,"owner")).status,"expired");
+    assert.equal((await db.query("SELECT id FROM human_inbox_confirmations WHERE request_id=$1",[request.request_id])).rows.length,0);
+  }
+  const freshRequest=await f.approval(),freshItem=await f.get(freshRequest.request_id,"owner");
+  let prepareChecks=0;
+  const slowOwner={...actor("owner"),authorize:async()=>{if(++prepareChecks===2)time+=60_000;return true;}};
+  const freshCard=await service.prepare(owner,freshRequest.request_id,slowOwner,{decision:"deny",action_digest:freshItem.action_digest});
+  assert.equal(Date.parse(freshCard.expires_at)-time,300_000);
   const accepted = new Set<string>(); let loseAck = true;
   const send = async (alert: Parameters<Parameters<typeof flushInboxAlerts>[1]>[0]) => {
     assert.equal(alert.title,"Needs your input");

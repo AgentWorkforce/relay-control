@@ -17,11 +17,13 @@ export function ownerInbox(database: Database, origin: string, clock?: () => Dat
       authMethod: actor?.authMethod ?? "system", data: { ...data, client: actor?.client ?? "system",
         actor_kind: actor?.kind ?? "system", ...(actor?.grantId ? { oauth_grant_id: actor.grantId } : {}) },
     }),
-    approve: async (tx, owner, row, actor, expiresAt) => {
+    validateApproval: async (tx, owner, row) => {
       const actions = row.actions as Action[];
       const refused = approvalRequestRefusal(actions, await loadPolicy(tx as SqlExecutor, owner.workspaceId, true));
       if (refused) throw new InboxError(refused.code, 403, refused.error);
-      return insertOwnerApproval(tx as SqlExecutor, { ...owner, actions, singleUse: true, expiresAt,
+    },
+    approve: (tx, owner, row, actor, expiresAt) => {
+      return insertOwnerApproval(tx as SqlExecutor, { ...owner, actions:row.actions as Action[], singleUse: true, expiresAt,
         actorUserId: owner.ownerUserId, authMethod: actor.authMethod, requestId: row.id });
     },
   });
