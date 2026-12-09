@@ -795,22 +795,19 @@ install without working SMTP. The details:
     unredeemed MCP codes, device authorizations they approved that were not
     yet collected, their Desktop relay identities and their web-device
     credential.
-  - A session that a concurrent device poll or Desktop handoff exchange is
-    issuing at that moment ends too. The change waits for that transaction,
-    then revokes again.
+  - Every Desktop enrollment key bound to the person is revoked, whether the
+    person or an admin minted it, so no key can mint a session afterwards. An
+    admin mints a new key if a machine still needs enrolling.
+  - A session that a concurrent device poll, Desktop handoff exchange or
+    enrollment-key exchange is issuing at that moment ends too. The change
+    waits for that transaction, then revokes again.
 - What survives, and why:
   - The calling sign-in (its token family) stays signed in. Its holder just
     proved the current password.
-  - Desktop enrollment keys bound to the person, minted by an admin or by
-    the person, stay usable until they expire, are spent or are revoked. A key
-    redeemed after the change (or while it runs) yields a new Desktop session.
-    Password reset behaves the same. Revoke keys explicitly
-    (`DELETE /api/v1/me/enrollment-keys/{id}`, or an admin revokes the
-    workspace token). Whether a credential change should revoke them is open
-    in a follow-up issue.
   - Workspace API tokens (agent runtime, workflow, deployment, relayfile
     agent, acquisition operator) are workspace credentials, not the person's
     sign-in, and are not touched.
+- Password reset does not revoke enrollment keys yet (relay-control#439).
 - With SMTP configured, the address gets a "password changed" notice.
 - 10 changes per person an hour, per replica (the limiter is in memory, like
   the other per-person limits), audited as `password.changed`.
@@ -1217,6 +1214,9 @@ only):
   `enrollment_key_revoked`. Desktop relay identities are keyed by source,
   not by session, so they are not deleted; they cannot be used without a
   live session.
+- When the person changes their own password (`POST /api/v1/me/password`),
+  every key bound to them is revoked, admin-minted ones included ("Changing
+  your own password").
 
 The employee can see, mint and revoke their own keys with a signed-in user
 token (`cli:auth` or `account` scope) in the token's organization:

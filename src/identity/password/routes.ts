@@ -245,7 +245,7 @@ function generateTemporaryPassword(email: string): string {
   }
 }
 
-export type Revoked = { sessions: number; mcpGrants: number; desktopRelayIdentities: number; deviceAuthorizations: number; mcpCodes: number };
+export type Revoked = { sessions: number; mcpGrants: number; desktopRelayIdentities: number; deviceAuthorizations: number; mcpCodes: number; enrollmentKeys?: number };
 
 export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes {
   const { hasher, passwords, identityStore, controlStore, mailer, log } = input;
@@ -919,16 +919,16 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
       const stored = await hashOrBusy(input.newPassword);
       let revoked: Revoked = { sessions: 0, mcpGrants: 0, desktopRelayIdentities: 0, deviceAuthorizations: 0, mcpCodes: 0 };
       const changed = await passwords.changeOwnPassword(input.userId, credential.hash, stored, async (tx) => {
-        // Every other session ends, including one a concurrent device poll or
-        // handoff exchange is issuing. Survives: this sign-in's token family,
-        // enrollment keys bound to the person (as with reset; a key redeemed
-        // later mints a new Desktop session) and workspace API tokens.
+        // Every other session ends, including one a concurrent device poll,
+        // handoff exchange or enrollment-key exchange is issuing, and every
+        // enrollment key bound to the person is revoked. Survives: this
+        // sign-in's token family and workspace API tokens (not a person's).
         revoked = await controlStore.revokeForCredentialChange(tx, input.userId, "password_changed", input.tokenFamilyId);
       });
       if (!changed) {
         throw new PasswordHttpError(409, "credential_changed", "Your password was changed meanwhile. Sign in again and retry.");
       }
-      await audit(input.userId, "password.changed", `email=${changed.email} ip=${guard.ip} sessions_revoked=${revoked.sessions} mcp_grants_revoked=${revoked.mcpGrants}`);
+      await audit(input.userId, "password.changed", `email=${changed.email} ip=${guard.ip} sessions_revoked=${revoked.sessions} mcp_grants_revoked=${revoked.mcpGrants} enrollment_keys_revoked=${revoked.enrollmentKeys ?? 0}`);
       const to = changed.email;
       later("password changed notice", async () => {
         await send(passwordChangedEmail({ to, url: resetPage(site), siteName: hostOf(site) }));

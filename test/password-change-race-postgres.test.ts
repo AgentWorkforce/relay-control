@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import pg from "pg";
 import { PostgresDatabase } from "../src/database.js";
 import { migrate } from "../src/migrations.js";
+import { hashSecret } from "../src/crypto.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { isolatedPostgresPool } from "./support/postgres.js";
 
@@ -80,7 +81,18 @@ async function fixture(t: test.TestContext) {
 
   const liveSessions = async () => Number((await database.query<{ count: string }>(
     "SELECT count(*)::text AS count FROM token_sessions WHERE user_id = $1 AND revoked_at IS NULL", [person.userId])).rows[0]!.count);
-  return { database, store, person, approvedDevice, pauseAt, pausePollAfterIssuing, rowLockWaiter, liveSessions };
+  /** A Desktop enrollment key bound to the person. Returns [id, secret]. */
+  async function enrollmentKey(): Promise<[string, string]> {
+    const id = randomUUID();
+    const secret = `sh_ek_${randomUUID().replaceAll("-", "")}`;
+    await database.query(
+      `INSERT INTO workspace_api_tokens (id, workspace_id, label, purpose, scopes, token_hash, token_prefix, created_by_user_id, expires_at, user_id, max_uses)
+       VALUES ($1, $2, 'k', 'desktop-enrollment', '{}', $3, $4, $5, now() + interval '1 day', $5, 5)`,
+      [id, person.workspaceId, hashSecret(secret), secret.slice(0, 10), person.userId]);
+    return [id, secret];
+  }
+  const exchangeKey = (key: string) => store.exchangeEnrollmentKey({ key, clientName: "Desktop", desktopHostName: "host", clientIp: "198.51.100.61" });
+  return { database, store, person, approvedDevice, enrollmentKey, exchangeKey, pauseAt, pausePollAfterIssuing, rowLockWaiter, liveSessions };
 }
 
 /** Polls `condition` until it holds; fails after 20 s rather than hanging. */
@@ -130,6 +142,25 @@ test("a Desktop handoff exchanged while the password changes: the exchanged sess
   assert.ok(await exchanging, "the exchange had claimed the handoff before the change reached it");
   await changing;
   assert.equal(await e.liveSessions(), 0, "the Desktop session the exchange issued does not survive the change");
+});
+
+test("an enrollment key exchanged while the password changes: its session ends and the key is revoked", options, async (t) => {
+  const e = await fixture(t);
+  const [keyId, secret] = await e.enrollmentKey();
+  // The exchange holds the key row lock; pause it as it inserts the Desktop session.
+  const pause = await e.pauseAt("token_sessions", "INSERT", `NEW.provisioned_by_token_id = '${keyId}'::uuid`);
+  const exchanging = e.exchangeKey(secret);
+  await pause.reached();
+  const changing = e.database.transaction((tx) => e.store.revokeForCredentialChange(tx, e.person.userId, "password_changed", null));
+  // The change waits on the key row instead of committing past the exchange.
+  await e.rowLockWaiter();
+  assert.equal(await settled(changing), false);
+  await pause.release();
+  assert.equal((await exchanging).ok, true, "the exchange had claimed the key before the change reached it");
+  const revoked = await changing;
+  assert.equal(revoked.enrollmentKeys, 1);
+  assert.equal(await e.liveSessions(), 0, "the Desktop session the key minted does not survive the change");
+  assert.equal((await e.exchangeKey(secret)).ok, false, "the key mints nothing after the change");
 });
 
 test("a device poll that reaches the row after the change started is refused", options, async (t) => {

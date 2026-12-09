@@ -2387,32 +2387,46 @@ export class ControlPlaneStore {
    * A credential change (the person changed their own password): ends every
    * session, MCP grant and pending authorization of the person except the
    * calling sign-in (keepTokenFamilyId), including one a concurrent device
-   * poll or Desktop handoff exchange is issuing at this moment.
+   * poll, Desktop handoff exchange or enrollment-key exchange is issuing at
+   * this moment. It also revokes every unrevoked Desktop enrollment key bound
+   * to the person (self- or admin-minted), so none can mint a session later.
+   * Workspace tokens of other purposes are not bound to a person and stay.
    *
    * Such an issuer holds a row lock (the device_authorizations row, or the
-   * handoff token_sessions row) while it inserts its new session. The first
-   * pass cannot see that uncommitted insert. Voiding the approvals then
-   * waits on those row locks, so by the time it returns every racing issuer
-   * has either committed (its session is visible) or will find the
-   * approval expired or the handoff revoked once it gets the lock. The second
+   * handoff token_sessions row, or the workspace_api_tokens key row) while it
+   * inserts its new session. The first pass cannot see that uncommitted
+   * insert. Voiding the approvals and revoking the keys then wait on those row
+   * locks, so by the time they return every racing issuer has either
+   * committed (its session is visible) or will find the approval expired, the
+   * handoff revoked or the key revoked once it gets the lock. The second
    * pass, a new statement, revokes whatever the racers committed. The lock
-   * order is unchanged (user, then grants, then device rows), so this cannot
-   * deadlock against a poll (grant, then device row).
+   * order is unchanged (user, then grants, then device rows, then key rows),
+   * so this cannot deadlock against a poll (grant, then device row) or a key
+   * exchange (key row only; the user and identity locks are advisory and an
+   * exchange takes neither).
    */
   async revokeForCredentialChange(
     tx: SqlExecutor,
     userId: string,
     reason: string,
     keepTokenFamilyId: string | null,
-  ): Promise<{ sessions: number; mcpGrants: number; desktopRelayIdentities: number; deviceAuthorizations: number; mcpCodes: number }> {
+  ): Promise<{ sessions: number; mcpGrants: number; desktopRelayIdentities: number; deviceAuthorizations: number; mcpCodes: number; enrollmentKeys: number }> {
     const first = await this.revokeAllForUser(tx, userId, reason, keepTokenFamilyId);
     const pending = await this.voidPendingAuthorizationsForUser(tx, userId);
+    const keys = await tx.query<{ id: string }>(
+      `UPDATE workspace_api_tokens
+          SET revoked_at = now(), revoked_by_user_id = $1
+        WHERE user_id = $1 AND purpose = 'desktop-enrollment' AND revoked_at IS NULL
+        RETURNING id`,
+      [userId],
+    );
     const second = await this.revokeAllForUser(tx, userId, reason, keepTokenFamilyId);
     return {
       sessions: first.sessions + second.sessions,
       mcpGrants: first.mcpGrants + second.mcpGrants,
       desktopRelayIdentities: first.desktopRelayIdentities + second.desktopRelayIdentities,
       ...pending,
+      enrollmentKeys: keys.rows.length,
     };
   }
 

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { randomUUID } from "node:crypto";
+import { hashSecret } from "../src/crypto.js";
 import {
   API,
   auditActions,
@@ -170,4 +172,53 @@ test("outstanding emailed sign-in links stop working; a differently spelled but 
   const same = await change(ctx, mine, composed, "café harbor lantern ninety", { ip: "198.51.100.90" });
   assert.equal(same.status, 400, same.text);
   assert.equal(same.body.error, "password_unchanged");
+});
+
+test("revokes every Desktop enrollment key bound to the person; other people's keys and workspace tokens stay", async (t) => {
+  const ctx = await ctxWith(t, false);
+  const mine = await owner(ctx);
+  const ids = (await ctx.database.query<{ user_id: string; workspace_id: string }>(
+    `SELECT u.id AS user_id, w.id AS workspace_id
+       FROM users u JOIN organization_memberships m ON m.user_id = u.id JOIN workspaces w ON w.organization_id = m.organization_id
+      WHERE u.email = $1 LIMIT 1`, [ADMIN])).rows[0]!;
+  const otherUser = randomUUID();
+  await ctx.database.query("INSERT INTO users (id, email, name) VALUES ($1, 'other@acme.test', 'Other')", [otherUser]);
+  await ctx.database.query(
+    "INSERT INTO organization_memberships (organization_id, user_id, role) SELECT organization_id, $1, 'member' FROM workspaces WHERE id = $2",
+    [otherUser, ids.workspace_id]);
+  /** A workspace token row; a desktop-enrollment key when userId is set. Returns [id, secret]. */
+  async function token(userId: string | null, purpose: string): Promise<[string, string]> {
+    const id = randomUUID();
+    const secret = `sh_ek_${randomUUID().replaceAll("-", "")}`;
+    await ctx.database.query(
+      `INSERT INTO workspace_api_tokens (id, workspace_id, label, purpose, scopes, token_hash, token_prefix, created_by_user_id, expires_at, user_id, max_uses)
+       VALUES ($1, $2, 'k', $3, $4, $5, $6, $7, now() + interval '1 day', $8, $9)`,
+      [id, ids.workspace_id, purpose, [], hashSecret(secret), secret.slice(0, 10), ids.user_id, userId, purpose === "desktop-enrollment" ? 5 : 1]);
+    return [id, secret];
+  }
+  const [selfKey, selfSecret] = await token(ids.user_id, "desktop-enrollment");
+  const [adminMintedKey] = await token(ids.user_id, "desktop-enrollment");
+  const [othersKey, othersSecret] = await token(otherUser, "desktop-enrollment");
+  const [workspaceToken] = await token(null, "deployment");
+  const exchange = (key: string) => ctx.store.exchangeEnrollmentKey({ key, clientName: "Desktop", desktopHostName: "host", clientIp: "198.51.100.60" });
+  // A session minted from the key before the change.
+  const before = await exchange(selfSecret);
+  assert.equal(before.ok, true);
+
+  const changed = await change(ctx, mine, PASSWORD, NEW);
+  assert.equal(changed.status, 200, changed.text);
+  assert.equal(changed.body.revoked.enrollmentKeys, 2);
+  const revoked = async (id: string) => (await ctx.database.query<{ revoked_at: Date | null }>(
+    "SELECT revoked_at FROM workspace_api_tokens WHERE id = $1", [id])).rows[0]!.revoked_at !== null;
+  assert.equal(await revoked(selfKey), true);
+  assert.equal(await revoked(adminMintedKey), true, "admin-minted keys bound to the person are revoked too");
+  assert.equal(await revoked(othersKey), false, "another person's key is untouched");
+  assert.equal(await revoked(workspaceToken), false, "a workspace token (not a person's) is untouched");
+  assert.equal((await exchange(selfSecret)).ok, false, "the key can no longer mint a session");
+  assert.equal((await exchange(othersSecret)).ok, true, "another person's key still works");
+  if (before.ok) {
+    const live = await ctx.database.query("SELECT 1 FROM token_sessions WHERE id = $1 AND revoked_at IS NULL", [before.tokens.sessionId]);
+    assert.equal(live.rows.length, 0, "the session the key minted earlier ends too");
+  }
+  assert.ok((await auditActions(ctx)).some((row) => row.action === "password.changed" && row.target?.includes("enrollment_keys_revoked=2")));
 });
