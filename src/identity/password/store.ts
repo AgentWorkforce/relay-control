@@ -330,6 +330,43 @@ export class PasswordStore {
     if (current.rows[0]?.password_hash !== verifiedHash) throw new CredentialChanged();
   }
 
+  /**
+   * A signed-in person replaces their own password (they proved the current
+   * one). Under the identity lock a reset also takes, the hash must still be
+   * the one just verified (compare-and-set), or nothing changes (null).
+   * Every outstanding reset link, temporary password, registration,
+   * set-password token and emailed sign-in link of the address stops working, and `revoke` ends the
+   * person's other sessions in the same transaction.
+   */
+  async changeOwnPassword(
+    userId: string,
+    verifiedHash: string,
+    stored: StoredPassword,
+    revoke: (tx: SqlExecutor) => Promise<void>,
+  ): Promise<{ email: string } | null> {
+    return this.database.transaction(async (tx) => {
+      const user = (await tx.query<{ email: string }>("SELECT email FROM users WHERE id = $1", [userId])).rows[0];
+      if (!user) return null;
+      await lockIdentity(tx, user.email);
+      const current = await tx.query<{ password_hash: string }>(
+        "SELECT password_hash FROM password_credentials WHERE user_id = $1 FOR UPDATE",
+        [userId],
+      );
+      if (current.rows[0]?.password_hash !== verifiedHash) return null;
+      await this.upsertCredential(tx, userId, stored);
+      await tx.query("UPDATE password_reset_tokens SET used_at = now() WHERE user_id = $1 AND used_at IS NULL", [userId]);
+      await tx.query("UPDATE password_registrations SET consumed_at = now() WHERE email = $1 AND consumed_at IS NULL", [user.email]);
+      await tx.query("UPDATE password_setup_tokens SET consumed_at = now() WHERE email = $1 AND consumed_at IS NULL", [user.email]);
+      await tx.query("UPDATE temporary_passwords SET revoked_at = now() WHERE email = $1 AND used_at IS NULL AND revoked_at IS NULL", [user.email]);
+      // An emailed sign-in link issued before the change would otherwise
+      // still open a fresh session without the new password.
+      await tx.query("UPDATE email_login_tokens SET consumed_at = now() WHERE email = $1 AND consumed_at IS NULL", [user.email]);
+      await this.clearAccount(tx, user.email);
+      await revoke(tx);
+      return { email: user.email };
+    });
+  }
+
   // ---- registration --------------------------------------------------------------
 
   /**

@@ -211,6 +211,19 @@ export type PasswordRoutes = {
   formResetRequest(request: IncomingMessage, email: string, site: string): void;
   /** The /login/password/reset page with a token. Throws PasswordHttpError or IdentityError. */
   formCompleteReset(request: IncomingMessage, input: { token: string; password: string }, site: string): Promise<Revoked>;
+  /**
+   * A signed-in person changes their own password: the current one is
+   * checked like a login (lockout, rate limit, audit; a temporary password
+   * does not count), the new one against the policy. Every other session,
+   * MCP grant and pending authorization of the person ends; the calling
+   * sign-in (token family) stays. Sends no email when SMTP is off; with
+   * SMTP the address is told. Throws PasswordHttpError.
+   */
+  changeOwnPassword(
+    request: IncomingMessage,
+    input: { userId: string; email: string; tokenFamilyId: string; currentPassword: string; newPassword: string },
+    site: string,
+  ): Promise<Revoked>;
   /** Retention sweep (see PasswordStore.sweep). */
   sweep(): Promise<void>;
   /** Resolves when background mail work (register, reset) has finished. */
@@ -232,7 +245,7 @@ function generateTemporaryPassword(email: string): string {
   }
 }
 
-export type Revoked = { sessions: number; mcpGrants: number; desktopRelayIdentities: number; deviceAuthorizations: number; mcpCodes: number };
+export type Revoked = { sessions: number; mcpGrants: number; desktopRelayIdentities: number; deviceAuthorizations: number; mcpCodes: number; enrollmentKeys?: number };
 
 export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes {
   const { hasher, passwords, identityStore, controlStore, mailer, log } = input;
@@ -870,6 +883,57 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
     },
     async formCompleteReset(request, form, site) {
       return finishReset(request, { token: form.token.slice(0, 256), password: form.password.slice(0, 1_024) }, site);
+    },
+    async changeOwnPassword(request, input, site) {
+      const wrong = () => new PasswordHttpError(403, "invalid_credentials", "Incorrect current password.");
+      const guard = await reserve(request, input.email, site);
+      // Locked out: answered like a wrong password (403, not 401: the session is fine).
+      if (!guard) throw wrong();
+      const { credential, fail } = guard;
+      const current = input.currentPassword.slice(0, 1_024);
+      if (!credential || credential.userId !== input.userId) {
+        try {
+          await hasher.dummyVerify(current);
+        } catch (error) {
+          return guard.busy(error);
+        }
+        await fail("change_no_password");
+        throw new PasswordHttpError(409, "no_password", "Your account has no password yet. Ask an owner or admin for a password reset link to set one.");
+      }
+      let ok: boolean;
+      try {
+        ok = (await hasher.verify(current, credential)).ok;
+      } catch (error) {
+        return guard.busy(error);
+      }
+      if (!ok) {
+        await fail("change_wrong_password");
+        throw wrong();
+      }
+      await guard.proven();
+      // The hasher normalizes to NFC, so two spellings of one password are the same password.
+      if (input.newPassword.normalize("NFC") === input.currentPassword.normalize("NFC")) {
+        throw new PasswordHttpError(400, "password_unchanged", "Choose a new password, not your current one.");
+      }
+      await policyOrThrow(input.newPassword, input.email);
+      const stored = await hashOrBusy(input.newPassword);
+      let revoked: Revoked = { sessions: 0, mcpGrants: 0, desktopRelayIdentities: 0, deviceAuthorizations: 0, mcpCodes: 0 };
+      const changed = await passwords.changeOwnPassword(input.userId, credential.hash, stored, async (tx) => {
+        // Every other session ends, including one a concurrent device poll,
+        // handoff exchange or enrollment-key exchange is issuing, and every
+        // enrollment key bound to the person is revoked. Survives: this
+        // sign-in's token family and workspace API tokens (not a person's).
+        revoked = await controlStore.revokeForCredentialChange(tx, input.userId, "password_changed", input.tokenFamilyId);
+      });
+      if (!changed) {
+        throw new PasswordHttpError(409, "credential_changed", "Your password was changed meanwhile. Sign in again and retry.");
+      }
+      await audit(input.userId, "password.changed", `email=${changed.email} ip=${guard.ip} sessions_revoked=${revoked.sessions} mcp_grants_revoked=${revoked.mcpGrants} enrollment_keys_revoked=${revoked.enrollmentKeys ?? 0}`);
+      const to = changed.email;
+      later("password changed notice", async () => {
+        await send(passwordChangedEmail({ to, url: resetPage(site), siteName: hostOf(site) }));
+      });
+      return revoked;
     },
     async sweep() {
       const swept = await passwords.sweep();

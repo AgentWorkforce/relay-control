@@ -2300,6 +2300,8 @@ export class ControlPlaneStore {
     executor: SqlExecutor,
     userId: string,
     reason: string,
+    /** One sign-in (token family) to leave signed in: the one that changed the password. */
+    keepTokenFamilyId: string | null = null,
   ): Promise<{ sessions: number; mcpGrants: number; desktopRelayIdentities: number }> {
     // The user lock comes first, before any row is changed: it is the lock
     // order (identity, user, organizations in id order) every writer of
@@ -2310,8 +2312,9 @@ export class ControlPlaneStore {
       `UPDATE token_sessions
           SET revoked_at = now(), revoked_reason = $2, updated_at = now()
         WHERE user_id = $1 AND revoked_at IS NULL
+          AND ($3::uuid IS NULL OR token_family_id <> $3::uuid)
         RETURNING id`,
-      [userId, reason],
+      [userId, reason, keepTokenFamilyId],
     );
     await revokeSessionDeviceCredentials(executor, sessions.rows.map((row) => row.id));
     // The web device is shared by all of the person's browser sessions, so it
@@ -2378,6 +2381,57 @@ export class ControlPlaneStore {
       [userId],
     );
     return { deviceAuthorizations: devices.rows.length, mcpCodes: codes.rows.length };
+  }
+
+  /**
+   * A credential change (the person changed their own password): ends every
+   * session, MCP grant and pending authorization of the person except the
+   * calling sign-in (keepTokenFamilyId), including one a concurrent device
+   * poll, Desktop handoff exchange or enrollment-key exchange is issuing at
+   * this moment. It also revokes every unrevoked Desktop enrollment key bound
+   * to the person (self- or admin-minted), so none can mint a session later.
+   * Workspace tokens of other purposes are not bound to a person and stay.
+   *
+   * Such an issuer holds a row lock (the device_authorizations row, or the
+   * handoff token_sessions row, or the workspace_api_tokens key row) while it
+   * inserts its new session. Keys are revoked first (waiting on a key
+   * exchange in flight), then the first pass cannot see an uncommitted poll or
+   * handoff insert; voiding the approvals waits on those row locks, so by the
+   * time it returns every racing issuer has either committed (its session is
+   * visible) or will find the approval expired, the handoff revoked or the key
+   * revoked once it gets the lock. The second
+   * pass, a new statement, revokes whatever the racers committed. The lock
+   * order is key rows, then sessions and grants, then device rows: the same
+   * key-before-session order as an explicit key revocation
+   * (ApiTokenStore.revokeIn), and no conflict with a poll (grant, then device
+   * row) or a key exchange (key row only; the user and identity locks are
+   * advisory and neither takes them).
+   */
+  async revokeForCredentialChange(
+    tx: SqlExecutor,
+    userId: string,
+    reason: string,
+    keepTokenFamilyId: string | null,
+  ): Promise<{ sessions: number; mcpGrants: number; desktopRelayIdentities: number; deviceAuthorizations: number; mcpCodes: number; enrollmentKeys: number }> {
+    // Keys first: ApiTokenStore.revokeIn locks a key row, then the sessions it
+    // provisioned. Taking sessions before keys here would deadlock against it.
+    const keys = await tx.query<{ id: string }>(
+      `UPDATE workspace_api_tokens
+          SET revoked_at = now(), revoked_by_user_id = $1
+        WHERE user_id = $1 AND purpose = 'desktop-enrollment' AND revoked_at IS NULL
+        RETURNING id`,
+      [userId],
+    );
+    const first = await this.revokeAllForUser(tx, userId, reason, keepTokenFamilyId);
+    const pending = await this.voidPendingAuthorizationsForUser(tx, userId);
+    const second = await this.revokeAllForUser(tx, userId, reason, keepTokenFamilyId);
+    return {
+      sessions: first.sessions + second.sessions,
+      mcpGrants: first.mcpGrants + second.mcpGrants,
+      desktopRelayIdentities: first.desktopRelayIdentities + second.desktopRelayIdentities,
+      ...pending,
+      enrollmentKeys: keys.rows.length,
+    };
   }
 
   private async upsertUser(
