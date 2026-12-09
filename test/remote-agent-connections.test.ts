@@ -23,7 +23,6 @@ test("provider connection API validates upstream, encrypts keys, and preserves p
     if (url.endsWith("/projects")) return Response.json({ items: [] });
     if (url.endsWith("/whoami")) return Response.json({ organization: { id: "replica-org" } });
     if (url.endsWith("/v1/me")) return Response.json({ userId: 42, apiKeyName: "workspace-key", createdAt: "2026-11-10T00:00:00Z" });
-    if (url.includes("devin-00000000000000000000000000000000/messages")) return new Response(null, { status: 404 });
     if (url.endsWith("/sessions?first=1")) return Response.json({ items: [] });
     throw new Error("Unexpected provider request");
   };
@@ -51,7 +50,7 @@ test("provider connection API validates upstream, encrypts keys, and preserves p
   });
   await t.test("all provider connection checks persist encrypted keys and return hints only", async () => {
     for (const id of ["capy", "replicas", "devin", "cursor-cloud"] as const) {
-      const key = id === "capy" ? "capy_" + "s".repeat(32) : "provider_key_" + "s".repeat(32);
+      const key = id === "capy" ? "capy_" + "s".repeat(32) : id === "devin" ? "cog_" + "s".repeat(32) : "provider_key_" + "s".repeat(32);
       const saved = await api(`${path}/${id}`, { method: "POST", token, body: { key, ...(id === "devin" ? { orgId: "cognition-org" } : {}) } });
       assert.equal(saved.status, 200, saved.text);
       assert.equal(saved.body.connection.keyHint, "…ssss");
@@ -61,7 +60,7 @@ test("provider connection API validates upstream, encrypts keys, and preserves p
       assert.equal(await storage.keyFor(tenant.workspaceId, id), key);
       assert.equal(await storage.keyFor(tenant.otherWorkspaceId, id), null);
     }
-    assert.equal(calls.length, 5);
+    assert.equal(calls.length, 4);
     for (const call of calls) {
       assert.equal(call.init.redirect, "error");
       assert.ok(call.init.signal instanceof AbortSignal);
@@ -131,21 +130,51 @@ test("provider connection API validates upstream, encrypts keys, and preserves p
     assert.equal(result.body.error, "credential_check_failed");
     assert.equal(await storage.keyFor(tenant.workspaceId, "capy"), "capy_" + "s".repeat(32));
   });
-  await t.test("Devin probe cleanup cannot hold a successful connection open", { timeout: 1_000 }, async child => {
-    let cancelled = false;
+  await t.test("Devin v3 PAT connects without a nonexistent-session permission probe", async child => {
+    const count = calls.length;
+    // A provider can hide a nonexistent session with 403 even for a valid PAT.
+    // Only the documented list should be requested, so this must still connect.
     streamResponse = url => url.endsWith("/messages")
-      ? new Response(new ReadableStream<Uint8Array>({
-        cancel() { cancelled = true; return new Promise<void>(() => {}); },
-      }), { status: 404 })
+      ? Response.json({ detail: "session hidden" }, { status: 403 })
       : Response.json({ items: [] });
     child.after(() => { streamResponse = undefined; });
-    const key = "provider_key_" + "s".repeat(32);
-    const result = await api(`${path}/devin`, { method: "POST", token, body: { key, orgId: "cognition-org" } });
-    assert.equal(cancelled, true);
-    assert.equal(result.status, 200);
+    const key = "cog_" + "s".repeat(32);
+    const result = await api(`${path}/devin`, { method: "POST", token, body: { key: ` Bearer ${key} `, orgId: "cognition-org" } });
+    assert.equal(result.status, 200, result.text);
+    assert.equal(calls.length, count + 1);
+    assert.equal(calls.at(-1)!.url, "https://api.devin.ai/v3/organizations/cognition-org/sessions?first=1");
+    assert.equal(calls.at(-1)!.init.method ?? "GET", "GET");
+    assert.equal(new Headers(calls.at(-1)!.init.headers).get("authorization"), `Bearer ${key}`);
     assert.equal(result.body.connection.providerAccount, "cognition-org");
     assert.equal(result.text.includes(key), false);
     assert.equal(await storage.keyFor(tenant.workspaceId, "devin"), key);
+  });
+  await t.test("legacy Devin keys fail before provider I/O and preserve the current PAT", async () => {
+    const count = calls.length;
+    for (const prefix of ["apk_", "apk_user_"]) {
+      const result = await api(`${path}/devin`, { method: "POST", token, body: { key: prefix + "x".repeat(32), orgId: "cognition-org" } });
+      assert.equal(result.status, 400);
+      assert.equal(result.body.error, "invalid_key");
+      assert.ok(result.text.includes("PATs"));
+      assert.equal(result.text.includes(prefix + "x".repeat(32)), false);
+    }
+    assert.equal(calls.length, count);
+    assert.equal(await storage.keyFor(tenant.workspaceId, "devin"), "cog_" + "s".repeat(32));
+  });
+  await t.test("Devin list errors and malformed success preserve the current credential", async child => {
+    child.after(() => { replyOverride = null; });
+    for (const status of [401, 403, 404, 429, 500]) {
+      replyOverride = Response.json({ detail: "secret-provider-error-body" }, { status });
+      const result = await api(`${path}/devin`, { method: "POST", token, body: { key: "cog_" + "x".repeat(32), orgId: "cognition-org" } });
+      assert.equal(result.status, 502);
+      assert.equal(result.text.includes("secret-provider-error-body"), false);
+      assert.equal(await storage.keyFor(tenant.workspaceId, "devin"), "cog_" + "s".repeat(32));
+    }
+    replyOverride = Response.json({ items: {} });
+    const result = await api(`${path}/devin`, { method: "POST", token, body: { key: "cog_" + "x".repeat(32), orgId: "cognition-org" } });
+    assert.equal(result.status, 502);
+    assert.equal(result.body.error, "invalid_provider_response");
+    assert.equal(await storage.keyFor(tenant.workspaceId, "devin"), "cog_" + "s".repeat(32));
   });
   await t.test("cookie writes reject cross-site Origin and allow same-origin JSON", async () => {
     const count = calls.length;

@@ -172,13 +172,16 @@ export class RemoteAgentConnections {
       return existing.rows[0]?.key_ciphertext ?? null;
     });
     const raw = typeof input.key === "string" ? input.key.trim().replace(/^Bearer\s+/i, "") : "";
+    if (provider === "devin" && raw.startsWith("apk_")) {
+      throw new RemoteAgentError(400, "invalid_key", "Legacy apk_ keys do not work with Devin API v3. Use a cog_ PAT from Devin Settings → Devin API → PATs, or a cog_ service-user key.");
+    }
     const grammar = provider === "capy" ? /^capy_[A-Za-z0-9_-]{16,256}$/
       : provider === "devin" ? /^[A-Za-z0-9_-]{16,256}$/
       : provider === "cursor-cloud" ? /^[!-~]{16,512}$/ : /^[A-Za-z0-9_.-]{16,512}$/;
     if (!grammar.test(raw)) throw new RemoteAgentError(400, "invalid_key", "Paste a complete provider API key.");
     const org = typeof input.orgId === "string" ? input.orgId.trim() : "";
     if (provider === "devin" && !/^[A-Za-z0-9][A-Za-z0-9_-]{2,127}$/.test(org)) {
-      throw new RemoteAgentError(400, "invalid_organization", "Enter your Cognition organization ID.");
+      throw new RemoteAgentError(400, "invalid_organization", "Copy the organization ID from the top of Devin Settings → Devin API.");
     }
     const signal = AbortSignal.timeout(15_000);
     const check = async (url: string, init: RequestInit = {}) => {
@@ -213,21 +216,10 @@ export class RemoteAgentConnections {
       const base = `https://api.devin.ai/v3/organizations/${encodeURIComponent(org)}`;
       const result = await check(`${base}/sessions?first=1`);
       if (!Array.isArray(result.items)) throw new RemoteAgentError(502, "invalid_provider_response", "Devin returned an unsupported session list.");
-      // Hosted Cloud's zero-session scope probe: prove ManageOrgSessions
-      // without writing into a real session. Read-only keys cannot connect.
-      let response: Response;
-      try {
-        response = await this.fetchImpl(`${base}/sessions/devin-00000000000000000000000000000000/messages`, {
-          method: "POST", signal, redirect: "error", cache: "no-store",
-          headers: { authorization: `Bearer ${raw}`, "content-type": "application/json" },
-          body: JSON.stringify({ message: "agent relay connection check" }),
-        });
-      } catch {
-        throw new RemoteAgentError(502, "credential_check_failed", "Devin could not confirm the key's session-management permission.");
-      }
-      if (response.status !== 404 && !response.ok) throw new RemoteAgentError(502, "credential_check_failed", "Devin could not confirm the key's session-management permission.");
-      // The status is sufficient; cleanup must not extend the validation deadline.
-      void response.body?.cancel().catch(() => undefined);
+      // The documented list proves this credential can read the selected org.
+      // A PAT inherits its user's role; a service key uses the service user's role.
+      // Sending still requires ManageOrgSessions. A fabricated-session POST cannot
+      // prove that permission: missing-resource/auth check ordering is undocumented.
       account = org;
     } else {
       const result = await check("https://api.cursor.com/v1/me");
