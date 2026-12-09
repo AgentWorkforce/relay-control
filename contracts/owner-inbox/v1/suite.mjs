@@ -1,5 +1,127 @@
 import assert from "node:assert/strict";
 
+/** The same real-store transport matrix runs through both service adapters. */
+export async function runOwnerInboxDeliveryContract(f) {
+  const checked=[];
+  let current;
+  const token="oia_live_"+"a".repeat(43),rotated="oia_live_"+"b".repeat(43);
+  const origin="https://receiver.example.test",scope="fixture-scope";
+  const payload=(credential=token)=>({version:1,workspace_id:f.owner.workspaceId,owner_user_id:f.owner.ownerUserId,
+    scope_id:scope,gateway_origin:origin,credential});
+  const accepted=()=>Response.json({ok:true,data:{accepted:true}},{status:202});
+  async function bind(value=payload()) {
+    const ciphertext=await f.encrypt(JSON.stringify(value));
+    await f.query(`INSERT INTO human_inbox_alert_producers
+      (workspace_id,owner_user_id,scope_id,gateway_origin,encrypted_credential,expires_at)
+      VALUES ($1,$2,$3,$4,$5,clock_timestamp()+interval '1 day')
+      ON CONFLICT(workspace_id,owner_user_id) DO UPDATE SET scope_id=$3,gateway_origin=$4,
+        encrypted_credential=$5,expires_at=clock_timestamp()+interval '1 day',revoked_at=NULL`,
+      [f.owner.workspaceId,f.owner.ownerUserId,scope,origin,ciphertext]);
+  }
+  async function pending() {
+    await f.query("UPDATE human_inbox_outbox SET settled_at=clock_timestamp() WHERE delivered_at IS NULL");
+    return f.request();
+  }
+  async function check(name,run){await run();checked.push(name);}
+
+  await check("only configured mobile work is sent, with fixed strict hints",async()=>{
+    const request=await pending();let calls=0;
+    const sink=f.sink(f.decrypt,async(url,init)=>{
+      calls++;assert.equal(url,origin+"/v1/notifications/owner-inbox");assert.equal(init.redirect,"error");
+      assert.equal(init.headers.Authorization,`Bearer ${token}`);
+      const body=JSON.parse(init.body);
+      assert.deepEqual(Object.keys(body).sort(),["expires_at","idempotency_key","request_id"]);
+      assert.equal(body.request_id,request.request_id);assert.ok(body.expires_at>Math.floor(Date.now()/1000));
+      assert.equal(init.body.includes("private transport note"),false);
+      assert.equal(init.body.includes(f.owner.ownerUserId),false);
+      return accepted();
+    });
+    assert.equal((await f.flush(sink)).delivered,0);assert.equal(calls,0);
+    await bind();assert.equal((await f.flush(sink)).delivered,1);assert.equal(calls,1);
+    const rows=(await f.query("SELECT destination,delivered_at FROM human_inbox_outbox WHERE request_id=$1",[request.request_id])).rows;
+    assert.equal(rows.find(row=>row.destination==="desktop").delivered_at,null);
+    assert.ok(rows.find(row=>row.destination==="mobile").delivered_at);
+  });
+  await check("lost acknowledgement and credential rotation keep the same hint",async()=>{
+    await pending();await bind();let firstBody,secondBody;
+    assert.equal((await f.flush(f.sink(f.decrypt,async(_url,init)=>{
+      firstBody=init.body;throw new Error("lost acknowledgement");
+    }))).deferred,1);
+    await bind(payload(rotated));
+    await f.query("UPDATE human_inbox_outbox SET next_attempt_at=clock_timestamp()-interval '1 second' WHERE delivered_at IS NULL AND settled_at IS NULL");
+    assert.equal((await f.flush(f.sink(f.decrypt,async(_url,init)=>{
+      secondBody=init.body;assert.equal(init.headers.Authorization,`Bearer ${rotated}`);return accepted();
+    }))).delivered,1);
+    assert.equal(secondBody,firstBody);
+  });
+  await check("ciphertext copied to another owner or origin cannot send",async()=>{
+    for(const change of [{owner_user_id:"another-owner"},{workspace_id:"another-workspace"},{gateway_origin:"https://other.example.test"}]) {
+      await pending();await bind({...payload(),...change});let calls=0;
+      assert.equal((await f.flush(f.sink(f.decrypt,async()=>{calls++;return accepted();}))).deferred,1);
+      assert.equal(calls,0);
+    }
+  });
+  await check("scope replacement cannot redirect a previously attempted hint",async()=>{
+    await pending();await bind();let calls=0;
+    await f.flush(f.sink(f.decrypt,async()=>{throw new Error("lost acknowledgement");}));
+    await f.query("UPDATE human_inbox_alert_producers SET scope_id='replacement-scope'");
+    await f.query("UPDATE human_inbox_outbox SET next_attempt_at=clock_timestamp()-interval '1 second' WHERE delivered_at IS NULL AND settled_at IS NULL");
+    assert.equal((await f.flush(f.sink(f.decrypt,async()=>{calls++;return accepted();}))).deferred,1);
+    assert.equal(calls,0);
+  });
+  await check("wrong acknowledgement and redirect never count as accepted",async()=>{
+    for(const response of [()=>Response.json({ok:false},{status:202}),()=>new Response(null,{status:204}),
+      ()=>Response.redirect("https://other.example.test",302)]) {
+      await pending();await bind();
+      assert.equal((await f.flush(f.sink(f.decrypt,async()=>response()))).deferred,1);
+    }
+  });
+  await check("decryption waits cannot outlive revocation, cancellation or lease ownership",async()=>{
+    for(const change of [
+      ()=>f.query("UPDATE human_inbox_alert_producers SET revoked_at=clock_timestamp()"),
+      ()=>f.query("UPDATE delegation_approval_requests SET cancelled_at=clock_timestamp() WHERE id=$1",[current.request_id]),
+      ()=>f.query("UPDATE human_inbox_outbox SET attempts=attempts+1 WHERE request_id=$1",[current.request_id]),
+      ()=>f.query("UPDATE human_inbox_outbox SET next_attempt_at=clock_timestamp()-interval '1 second' WHERE request_id=$1",[current.request_id]),
+    ]) {
+      current=await pending();await bind();let calls=0;
+      const delayed=async value=>{await change();return f.decrypt(value);};
+      await f.flush(f.sink(delayed,async()=>{calls++;return accepted();}));assert.equal(calls,0);
+    }
+  });
+  await check("expired transport is settled while the decision remains pending",async()=>{
+    const request=await pending();await bind();let calls=0;
+    await f.query("UPDATE human_inbox_outbox SET transport_expires_at=clock_timestamp()-interval '1 second' WHERE request_id=$1",[request.request_id]);
+    await f.flush(f.sink(f.decrypt,async()=>{calls++;return accepted();}));assert.equal(calls,0);
+    const row=(await f.query("SELECT settled_at FROM human_inbox_outbox WHERE request_id=$1 AND destination='mobile'",[request.request_id])).rows[0];
+    assert.ok(row.settled_at);assert.equal((await f.get(request.request_id)).status,"pending");
+  });
+  await check("job coalesces concurrent wakes and retains its dispatch lifetime",async()=>{
+    await pending();await f.request();await f.request();await bind();
+    let entered,release;
+    const started=new Promise(resolve=>{entered=resolve;}),waiting=new Promise(resolve=>{release=resolve;});
+    let calls=0,active=0,maxActive=0;
+    const job=f.job(f.decrypt,async()=>{calls++;active++;maxActive=Math.max(maxActive,active);entered();await waiting;active--;return accepted();});
+    const first=job.run();await started;const second=job.run();assert.equal(first,second);release();
+    const result=await first;assert.equal(result.delivered,3);assert.equal(result.unavailable,false);
+    assert.equal(calls,3);assert.ok(maxActive<=4);await job.stop();
+    assert.equal((await job.run()).delivered,0);
+  });
+  await check("job shutdown prevents a send after a delayed secret read",async()=>{
+    await pending();await bind();let entered,release,calls=0;
+    const started=new Promise(resolve=>{entered=resolve;}),waiting=new Promise(resolve=>{release=resolve;});
+    const job=f.job(async value=>{entered();await waiting;return f.decrypt(value);},async()=>{calls++;return accepted();});
+    const run=job.run();await started;const stopped=job.stop();release();await stopped;await run;assert.equal(calls,0);
+  });
+  await check("membership removed during decryption grants no transport",async()=>{
+    await pending();await bind();let calls=0;
+    await f.flush(f.sink(async value=>{await f.removeMember();return f.decrypt(value);},async()=>{calls++;return accepted();}));
+    assert.equal(calls,0);
+  });
+  assert.equal(JSON.stringify(await f.audit()).includes(token),false);
+  assert.equal(JSON.stringify(await f.audit()).includes(rotated),false);
+  return checked;
+}
+
 /** The single executable contract. Adapters supply their service's actual persistence/authority seams. */
 export async function runOwnerInboxContract(f) {
   const checked = [];
