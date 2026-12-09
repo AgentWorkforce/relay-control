@@ -1650,6 +1650,11 @@ paths:
                       status:
                         enum: [approved, denied]
                   - $ref: "#/components/schemas/DeviceLookup"
+        "401":
+          description: >-
+            `session_revoked`: the approving session ended before the decision
+            committed (for example, joining another organization ended a
+            confined password and every session; migration 0112)
         "403":
           description: Approver is not a member of the workspace, or a cookie request failed the CSRF check
         "404":
@@ -2123,7 +2128,7 @@ paths:
         "400":
           description: Missing workspaceId
         "401":
-          description: Invalid or expired bearer
+          description: Invalid or expired bearer, or `session_revoked` (the presenting session ended before the new pair was issued, for example when joining another organization ended a confined password; migration 0112)
         "403":
           description: reauthentication_required, the bearer lacks desktop:workspaces; or handoff_not_exchanged, a handoff token before its verifier exchange
         "404":
@@ -2573,7 +2578,13 @@ paths:
             request, self_serve_disabled, or reauthentication_required (not
             the browser account session)
         "409":
-          description: Single mode and an organization already exists
+          description: >-
+            Single mode and an organization already exists, or
+            `password_confined`: the person's password was set from an invite
+            or reset link and is confined to that organization (migration
+            0112). An emailed password reset (POST
+            /api/v1/auth/password/reset, then its link) lifts the confinement;
+            an emailed sign-in link does not
         "429":
           description: Self-serve rate limit
         "503":
@@ -3140,6 +3151,45 @@ paths:
         "404": { description: "`membership_not_found` or `signin_method_disabled`" }
         "409": { description: "`member_of_other_organizations`" }
         "429": { description: "`rate_limited`" }
+  /api/v1/organizations/{organizationId}/memberships/{userId}/password-reset-link:
+    parameters:
+      - $ref: "#/components/parameters/OrganizationId"
+      - { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
+    post:
+      operationId: createMemberPasswordResetLink
+      description: |
+        An owner or the bootstrap bearer for anyone; an admin only for a member. Creates a
+        single-use password reset link for the member to open themselves (no email):
+        `<site>/login/password/reset#token=sh_pr_...`, the same token, 30-minute lifetime and
+        completion as an emailed reset, so completing it revokes every session and pending
+        grant of the person (except one being issued concurrently, or minted from an
+        enrollment key; see relay-control#439). Only the token's SHA-256 hash is stored; the link is returned
+        once. Works whether or not the member has a password yet. Requires the dashboard's
+        account session (not a CLI or Desktop token) or the bootstrap bearer, and password
+        sign-in enabled. Both roles are read again under lock when the link is created, so a
+        concurrent promotion or demotion still counts. Refused (404 `membership_not_found`) when
+        the person is not a member of this organization, and (409
+        `member_of_other_organizations`) when they also belong to, or have an unexpired open
+        invite to, another organization (a canceled or expired invite does not count). Limited to 60 per signed-in actor per hour (the bootstrap bearer is exempt) and 3 per member
+        every 10 minutes, both per replica (in memory). Audited as `password.reset_link.create` (never the link).
+      responses:
+        "201":
+          description: Returned once
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [userId, email, resetUrl, expiresAt]
+                properties:
+                  userId: { type: string, format: uuid }
+                  email: { type: string }
+                  resetUrl: { type: string }
+                  expiresAt: { type: string, format: date-time }
+        "400": { description: "`invalid_request`: a path segment that is not valid percent-encoding (a decoded user id that is not a UUID is 404 `membership_not_found`)" }
+        "403": { description: "`forbidden` (a member, or an admin for an owner or admin), `reauthentication_required` or `csrf_rejected`" }
+        "404": { description: "`membership_not_found` or `signin_method_disabled`" }
+        "409": { description: "`member_of_other_organizations`: another membership or an unexpired open invite elsewhere" }
+        "429": { description: "`rate_limited`" }
   /api/v1/organizations/{organizationId}/invitations/{invitationId}/link:
     parameters:
       - $ref: "#/components/parameters/OrganizationId"
@@ -3202,7 +3252,7 @@ paths:
       description: Any signed-in member. Which sign-in methods and invite delivery are configured.
       responses:
         "200":
-          description: "{ oidc: {displayName, allowedDomains}|null, microsoft: {displayName}|null, emailLink, password, passwordSelfService, temporaryPasswords, passwordChange, inviteEmail, autoJoinDomains, inviteTtlHours }"
+          description: "{ oidc: {displayName, allowedDomains}|null, microsoft: {displayName}|null, emailLink, password, passwordSelfService, temporaryPasswords, passwordChange, invitePasswordSetup, passwordResetLinks, inviteEmail, autoJoinDomains, inviteTtlHours }"
   /api/v1/auth/login-config:
     get:
       operationId: loginConfig
@@ -3511,6 +3561,44 @@ paths:
         "401": { description: "`setup_key_invalid`: wrong, used, expired or revoked, or the admin already signed in" }
         "403": { $ref: "#/components/responses/PasswordCsrfRejected" }
         "404": { $ref: "#/components/responses/SignInMethodDisabled" }
+        "429": { description: "`rate_limited`" }
+  /api/v1/auth/password/invite:
+    post:
+      operationId: passwordFromInvite
+      description: |
+        First password from an invite link, with no email involved (works whether SMTP is
+        off, or configured but failing). The invite token is the proof: it must be open (not
+        accepted, canceled, replaced or expired), the password is set for the invited address
+        only (`email`, when sent, must match it), and only while that address has no password,
+        belongs to no other organization and has no unexpired open invite from another
+        organization (a later sign-in would otherwise accept it; a canceled or expired one does
+        not count). Spending the invite, writing the credential
+        (argon2id, the usual 12-128 policy) and issuing the session commit in one
+        transaction that row-locks the invite, so the link works exactly once. The person
+        lands in the invited organization with the invited role. A policy rejection (400)
+        does not spend the invite. Limited to 30 attempts per IP every 5 minutes (the
+        verify/set/reset-complete bucket). Audited as `password.invite.completed` (never the
+        token). With SMTP the usual "password added" notice is sent.
+      security: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [invite, password]
+              properties:
+                invite: { type: string, maxLength: 256 }
+                email: { type: string, maxLength: 320 }
+                password: { type: string, maxLength: 1024 }
+      responses:
+        "200": { $ref: "#/components/responses/PasswordSignedIn" }
+        "400": { $ref: "#/components/responses/PasswordPolicyError" }
+        "403": { description: "`invite_email_mismatch`, or `csrf_rejected`" }
+        "404": { $ref: "#/components/responses/SignInMethodDisabled" }
+        "409": { description: "`password_already_set` (sign in instead) or `member_of_other_organizations` (another membership or an unexpired open invite elsewhere)" }
+        "410": { description: "`invite_invalid`: unknown, accepted, canceled, replaced or expired" }
         "429": { description: "`rate_limited`" }
   /login/oidc/start:
     get:
@@ -12353,6 +12441,12 @@ components:
         password_self_service:
           type: boolean
           description: Register and reset (emailed links) are available, i.e. SMTP is configured. False hides "Forgot password?" and "Create an account".
+        invite_password_setup:
+          type: boolean
+          description: An invite link lets its address choose a first password with no email (POST /api/v1/auth/password/invite). Absent on an older relaycontrol.
+        password_reset_links:
+          type: boolean
+          description: Owners and admins can create a copyable password reset link for a member, so a sign-in page may tell people to ask for one. Absent on an older relaycontrol.
         setup_key:
           type: boolean
           description: |

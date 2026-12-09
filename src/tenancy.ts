@@ -71,6 +71,65 @@ export function loadTenancyConfig(env: Env = process.env): TenancyConfig {
  *   4. ORGANIZATION_CREATE_LOCK (1947182642), last, only when creating an
  *      organization that must be unique (single mode, the bootstrap one).
  * No path takes a lock from an earlier step after a later one.
+ *
+ * Row locks, parents before children:
+ *   5. organization rows, then workspace rows (in id order), then
+ *      membership rows and the person's password credential;
+ *   6. API key rows (workspace_api_tokens), before
+ *   7. session rows (token_sessions), then what hangs off a session or a
+ *      person (device credentials, device authorizations, MCP grants).
+ * A path may skip steps but never goes back to an earlier one, with the
+ * exceptions named below. Rows are not ordered against every advisory lock:
+ * a path takes a row lock and then an advisory lock only where no holder of
+ * that advisory lock waits on that row. The users row is the case that
+ * matters: holders of the user lock (2) alone, without the identity lock,
+ * update or reference it (the Cloud bridge sign-in updates last_*), so a
+ * path that takes the user lock never row-locks an existing person's users
+ * row first. The multi-mode sign-in (selectOrganization) and
+ * ControlPlaneStore.createOrganization lock an existing person's user (2)
+ * before upsertUser's row lock, and a new person's once the inserted row
+ * exists (no other transaction can see that row yet). Membership writers
+ * that never take the user lock (putMembership, the single-mode sign-in,
+ * bootstrap) upsert the row under 1 and 3 (or 4) only. Foreign-key
+ * checks and ON DELETE CASCADE take parent and child row locks implicitly,
+ * so a transaction that will insert or update a child of an organization,
+ * workspace or membership protects those parents first: the organization
+ * advisory lock (which removal and membership writers take before any of
+ * that organization's rows) and a share lock on the workspace rows (which
+ * workspace deletion locks FOR UPDATE). The identity-path writers and where
+ * they sit in this order:
+ *   - membership addition (sign-in joins, invites, putMembership, the 0112
+ *     trigger): 1, 2 (the multi-mode sign-in, selectOrganization, only),
+ *     3, 5 (then the trigger's 5-7 on the same person);
+ *   - membership removal: 2, 3, 5, then the cascade to 7; the enrollment
+ *     keys its hook revokes (6, then 7) come after that cascade, a
+ *     suspected pre-existing inversion tracked in relay-control#441;
+ *   - password change (PasswordStore.changeOwnPassword, then
+ *     revokeForCredentialChange): 1, then 5 (the credential row FOR UPDATE
+ *     and the person's password-token rows), then 2, 6 (enrollment keys), 7;
+ *   - password reset, emailed or from a reset link (PasswordStore
+ *     .completeReset, then revokeAllForUser and
+ *     voidPendingAuthorizationsForUser): 1, then 5 (the reset token, the
+ *     credential and the password-token rows), then 2, 7 (sessions, MCP
+ *     grants, Desktop relay identities, device authorizations, MCP codes); no
+ *     keys (relay-control#439);
+ *     both take the user lock (2) after those step-5 rows. That is safe
+ *     because they hold the identity lock (1) throughout, and no path that
+ *     holds the user lock waits on a credential, reset-token or other
+ *     password-token row (removal and revokeAllForUser touch none of them);
+ *   - reset-link creation: 1, 3, 5 (membership shares), then the token row;
+ *   - device approval: 1, 3, 5 (workspace share, membership share), 7 (a
+ *     plain read of the approving session), then the device authorization;
+ *   - workspace switch: 1, 3 (source and target organizations), 5 (source
+ *     and target workspaces share, target membership share), 7 (source
+ *     session FOR UPDATE), then the new session and the users row (the
+ *     identity lock already serializes every other writer of that row);
+ *   - Desktop issuance from a session: 1, 3 (source and target
+ *     organizations), 5 (source and target workspaces share), 7 (source
+ *     session FOR UPDATE), then the new session. Its membership check
+ *     (issueTokens) is a plain read; the organization locks keep a removal
+ *     out until it commits;
+ *   - ApiTokenStore.revokeIn: 6, 7.
  */
 export const ORGANIZATION_CREATE_LOCK = 1947182642;
 

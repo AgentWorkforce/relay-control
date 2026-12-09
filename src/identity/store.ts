@@ -155,6 +155,12 @@ type SignInInput = {
   onSignedIn?: (tx: SqlExecutor, userId: string) => Promise<void>;
   name: string | null;
   inviteTokenHash: string | null;
+  /**
+   * The followed invite must still be open: accepted earlier (even by this
+   * person) refuses with 410 invite_accepted. Setting a first password from
+   * an invite link uses it, so a link spends exactly once.
+   */
+  inviteMustBePending?: boolean;
   method: SignInMethod;
   /**
    * Whether the identity provider asserted the address verified. Email links
@@ -165,6 +171,20 @@ type SignInInput = {
    * means verified.
    */
   emailVerified?: boolean;
+  /**
+   * False: accept no open invite without its link (the invite token path
+   * still works). A password whose address no mailbox proved (an invite
+   * link or an owner's reset link chose it) must not pick up another
+   * organization's invite, nor, once removed, a new invite to its own
+   * organization in either tenancy mode. Omitted means true.
+   */
+  openInvites?: boolean;
+  /**
+   * False: join no organization by email domain (auto-join), in either
+   * tenancy mode. Set for the same unproven passwords as openInvites.
+   * Omitted means true.
+   */
+  domainJoin?: boolean;
 };
 
 /** What one sign-in has learned and changed so far (single transaction). */
@@ -173,11 +193,16 @@ type SignInContext = {
   signupSource: SignupSource | null;
   name: string | null;
   inviteTokenHash: string | null;
+  inviteMustBePending: boolean;
   method: SignInMethod;
   /** The address is verified for domain auto-join (see signIn). */
   emailVerified: boolean;
   /** The address was positively verified (email link, password, OIDC email_verified: true). */
   addressVerified: boolean;
+  /** Auto-join by email domain allowed (SignInInput.domainJoin). */
+  domainJoin: boolean;
+  /** An open invite may be accepted without its link (SignInInput.openInvites). */
+  openInvites: boolean;
   userId: string | null;
   /** The person's memberships, updated as the sign-in joins organizations. */
   roles: Map<string, Role>;
@@ -337,6 +362,20 @@ export class IdentityStore {
         }
         const user = await tx.query<{ id: string }>("SELECT id FROM users WHERE id = $1 AND email = $2", [input.userId, input.email]);
         if (!user.rows[0]) throw new IdentityError(401, "unauthorized", "Sign in again.");
+        // A password an invite or reset link set (migration 0112) is confined
+        // to its organization: the owner membership below would delete it and
+        // sign the person out everywhere, leaving no way back in on a
+        // password-only installation. Refused until an emailed password reset
+        // (POST /api/v1/auth/password/reset, then its link) proves the mailbox
+        // for the stored password; signing in by email link proves it only
+        // for that session and leaves the confinement in place.
+        const confined = await tx.query(
+          "SELECT 1 FROM password_credentials WHERE user_id = $1 AND confined_organization_id IS NOT NULL",
+          [input.userId],
+        );
+        if (confined.rows[0]) {
+          throw new IdentityError(409, "password_confined", "Your password was set from an invitation or reset link, so it only works in that organization. Reset it from the emailed link (Forgot password on the sign-in page), sign in with the new password, then create the organization. Signing in with an emailed sign-in link does not lift this.");
+        }
         const id = randomUUID();
         const workspaceId = randomUUID();
         await tx.query("INSERT INTO organizations (id, name) VALUES ($1, $2)", [id, name]);
@@ -799,6 +838,7 @@ export class IdentityStore {
 
   /** What the sign-in page shows for an invite link. Never reveals other invites. */
   async describeInvitation(token: string): Promise<{
+    organizationId: string;
     organizationName: string;
     email: string;
     role: Role;
@@ -819,6 +859,7 @@ export class IdentityStore {
     if (!row) return null;
     const view = this.toInvitation(row);
     return {
+      organizationId: row.organization_id,
       organizationName: row.organization_name,
       email: view.email,
       role: view.role,
@@ -981,8 +1022,16 @@ export class IdentityStore {
     input: SignInInput,
   ): Promise<{ kind: "organization"; organizationId: string; context: SignInContext } | { kind: "personal"; context: SignInContext }> {
     // The email lock comes first (a new person has no user id yet), then the
-    // user row and its lock; the caller rolls back when sign-in is refused.
+    // user lock, then the user row; the caller rolls back when sign-in is
+    // refused. An existing person's user lock is taken before upsertUser
+    // row-locks the users row: paths that hold only the user lock (the Cloud
+    // bridge sign-in updates last_*) go on to wait on that row, so the row
+    // first and the lock second would deadlock against them. The identity
+    // lock keeps the email's row from appearing meanwhile; a new person's
+    // lock is taken once the row exists.
     await lockIdentity(tx, email);
+    const known = await tx.query<{ id: string }>("SELECT id FROM users WHERE email = $1", [email]);
+    if (known.rows[0]) await lockUser(tx, known.rows[0].id);
     const user = await this.upsertUser(tx, email, input.name ?? email.slice(0, email.indexOf("@")), input.name !== null, input.signupSource ?? null);
     await lockUser(tx, user.id);
     const context = await this.signInContext(tx, email, input);
@@ -997,7 +1046,7 @@ export class IdentityStore {
       await this.acceptInvites(tx, context, organizationId);
       return { kind: "organization", organizationId, context };
     }
-    const open = await tx.query<{ organization_id: string }>(
+    const open = input.openInvites === false ? { rows: [] as Array<{ organization_id: string }> } : await tx.query<{ organization_id: string }>(
       `SELECT DISTINCT organization_id FROM organization_invitations
         WHERE email = $1 AND accepted_at IS NULL AND revoked_at IS NULL AND expires_at > $2
         ORDER BY organization_id`,
@@ -1064,9 +1113,12 @@ export class IdentityStore {
       signupSource: input.signupSource ?? null,
       name: input.name,
       inviteTokenHash: input.inviteTokenHash,
+      inviteMustBePending: input.inviteMustBePending === true,
       method: input.method,
       emailVerified: input.emailVerified !== false,
       addressVerified: input.emailVerified === true,
+      domainJoin: input.domainJoin !== false,
+      openInvites: input.openInvites !== false,
       userId,
       roles,
       joined: null,
@@ -1119,7 +1171,7 @@ export class IdentityStore {
       if (!invite) throw new IdentityError(404, "invite_invalid", "This invite link is not valid. Ask for a new invite.");
       if (invite.revoked_at) throw new IdentityError(410, "invite_revoked", "Invite has been canceled. Ask for a new invite.");
       if (invite.accepted_at) {
-        if (!(context.role(organizationId) !== null && invite.accepted_by_user_id === context.userId)) {
+        if (context.inviteMustBePending || !(context.role(organizationId) !== null && invite.accepted_by_user_id === context.userId)) {
           throw new IdentityError(410, "invite_accepted", "Invite has already been accepted.");
         }
       } else if (new Date(invite.expires_at).getTime() <= this.now()) {
@@ -1130,7 +1182,11 @@ export class IdentityStore {
         await accept(invite);
       }
     }
-    if (context.role(organizationId) === null) {
+    // Without its link, an open invite is accepted only when the sign-in
+    // allows it: an unproven password (openInvites false) must not bring a
+    // removed member back, in either tenancy mode. The single-mode sign-in
+    // reaches here for every sign-in, not only for invited organizations.
+    if (context.openInvites && context.role(organizationId) === null) {
       const open = await tx.query<InvitationRow>(
         `${INVITATION_SELECT}
           WHERE i.organization_id = $1 AND i.email = $2 AND i.accepted_at IS NULL
@@ -1195,6 +1251,10 @@ export class IdentityStore {
 
   /** Joins as member when the email's domain is an auto-join domain of the org. Caller holds the org lock. */
   private async autoJoin(tx: SqlExecutor, context: SignInContext, organizationId: string): Promise<void> {
+    // A password no mailbox proved (an invite or reset link set it, migration
+    // 0112) joins nothing by domain: once removed, only a new invitation's
+    // link brings the person back.
+    if (!context.domainJoin) return;
     const { email } = context;
     const domain = asciiDomain(emailDomain(email));
     if (!domain) return;
@@ -1611,7 +1671,7 @@ export class IdentityStore {
 
   /** A member's address and role, for setting a temporary password. */
   async memberForTemporaryPassword(organizationId: string, userId: string): Promise<{ email: string; role: Role } | null> {
-    if (!/^[0-9a-f-]{36}$/i.test(userId)) return null;
+    if (!/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(userId)) return null;
     const result = await this.database.query<{ email: string; role: Role }>(
       `SELECT u.email, m.role FROM organization_memberships m JOIN users u ON u.id = m.user_id
         WHERE m.organization_id = $1 AND m.user_id = $2`,

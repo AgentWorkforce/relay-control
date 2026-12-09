@@ -773,6 +773,136 @@ in without a reset email.
   invite to) any other organization by then.
 - With SMTP configured, emailed verification, invites and reset are unchanged.
 
+### Setting and resetting passwords without email
+
+On an install without working SMTP, people still choose and reset their own
+passwords. Neither path below needs email delivery, so they work the same
+whether SMTP is not configured or configured but failing. When SMTP works, the
+address still gets the usual "password added" or "password changed" notice
+afterwards; a failed notice does not affect the result:
+
+- **Invite link.** Opening a valid invite link (`/login?invite=sh_inv_...`)
+  for an address with no password shows "Set password and join" instead of the
+  password sign-in form. It posts to `POST /login/password/invite` (JSON:
+  `POST /api/v1/auth/password/invite {invite, email?, password}`). The invite
+  token is the proof: it must be open (not accepted, canceled, replaced or
+  expired), the password goes to the invited address only (a different
+  `email` answers 403 `invite_email_mismatch`), and only while that address
+  has no password (409 `password_already_set`: sign in instead) and neither
+  belongs to nor has an open invite to another organization (409
+  `member_of_other_organizations`; a later password sign-in would otherwise
+  accept that other invite on the strength of this one). `/login` offers the
+  form only when it would be accepted. Spending the
+  invite, writing the credential and issuing the session commit in one
+  transaction that row-locks the invite, so the link works once (a second use
+  answers 410 `invite_invalid`). The person lands in the invited organization
+  with the invited role. An outstanding temporary password for the address is
+  canceled. This works with SMTP configured too; the emailed invite carries
+  the same link. Refusals for a known, open invite (wrong address, a
+  password already set, another organization, including those found in the
+  transaction) are audited as `password.invite.refused`. An unknown or spent
+  link (410 `invite_invalid`) and a password the policy rejects are not
+  audited, like the same answers on registration.
+- **Reset link from an owner, an admin or the bootstrap bearer.** Settings >
+  Members can create a single-use reset link for a member:
+  `POST /api/v1/organizations/{id}/memberships/{userId}/password-reset-link`
+  answers `201 {userId, email, resetUrl, expiresAt}`. The link is the emailed
+  reset's: `<site>/login/password/reset#token=sh_pr_...`, 30 minutes, stored
+  only as a SHA-256 hash, and completing it revokes every session and pending
+  grant exactly like an emailed reset. As with an emailed reset, two kinds of
+  session can survive it: one that a concurrent device poll or Desktop handoff
+  exchange issues at that moment, and one minted from an enrollment key
+  (relay-control#439). The same rules as temporary passwords decide who may
+  create one (owners and the bootstrap bearer for anyone,
+  admins for members, from the dashboard's account session). Both roles are
+  read again inside the creating transaction, under share locks, so a
+  promotion or demotion that lands after the route's own check still counts
+  (403 `forbidden`). A path segment that is not valid percent-encoding
+  answers 400 `invalid_request`; a user id that decodes but is not a UUID
+  answers 404 `membership_not_found`, like a UUID with no membership. The link belongs to the organization it was created in
+  (migration 0112), and creation and use are checked separately:
+  - Creation answers 404 `membership_not_found` when the person is not a
+    member of that organization, and 409 `member_of_other_organizations` when
+    they belong to, or have an unexpired open invite to, another one.
+  - The transaction that completes an existing link answers 409
+    `reset_link_not_applicable` (audited as `password.reset.refused`) when the
+    person has since left that organization, or now belongs to, or has an
+    open invite to, another one.
+
+  Creation takes the person's identity lock, so a link either precedes a
+  concurrent reset (which spends it) or follows it.
+  60 per signed-in actor per hour (the bootstrap bearer is break-glass and
+  exempt, as for temporary passwords and invitations) and 3 per member every
+  10 minutes whoever creates them; both limits are in memory and per
+  replica, like the other password limits. Audited as
+  `password.reset_link.create`; completion as `password.reset.completed`.
+- **Scoped to the organization that asserted the address.** A password
+  chosen from an invite link or an organization-bound reset link (created by
+  an owner, an admin or the bootstrap bearer) proves only what that
+  organization asserted, not the mailbox (`password_credentials.address_proven`,
+  migration 0112). It is confined to that organization
+  (`password_credentials.confined_organization_id`):
+  - Signing in with it is not treated as a verified address. It accepts no
+    other organization's open invite, and earns no `SELFHOST_ADMIN_EMAILS`
+    grant or domain auto-join, in either tenancy mode
+    (`SELFHOST_AUTO_JOIN_DOMAINS` included).
+  - It signs in only while the person is a member of that organization. Once
+    removed, signing in with that password neither works nor rejoins the
+    person, even while a new invitation to that organization is open: without
+    the invitation's link it is not accepted. Other paths still can: a new invitation's link, or, where an
+    auto-join domain covers the address (`SELFHOST_AUTO_JOIN_DOMAINS` or an
+    organization domain), an emailed sign-in link, which proves the mailbox
+    for that session. Either way the stored password stays confined until an
+    emailed password reset.
+  - Creating another organization (self-serve) is refused with 409
+    `password_confined` while the person's password is confined: the new
+    owner membership would delete it and sign them out everywhere, which on a
+    password-only installation leaves no way back in. What lifts it is an
+    emailed password reset (`POST /api/v1/auth/password/reset`, then
+    `POST /api/v1/auth/password/reset/complete` with the mailed token): the
+    reset proves the mailbox for the stored password and clears the
+    confinement, and the person signs in again with the new password. An
+    emailed sign-in link proves the mailbox only for the session it starts,
+    so the password stays confined and creation is still refused. Without
+    working SMTP there is no way to lift it.
+  - When the person joins any other organization, by whatever path (an
+    emailed link, an invite, an admin adding them), a database
+    trigger deletes the password. It also revokes every existing session of
+    the person, their approved-but-uncollected device logins and every device
+    credential (the shared web one included), so no existing session can
+    switch into the new membership. The sign-in that joined issues its own
+    session after the trigger runs, and that session stays. The person then
+    signs in by email or gets a new reset link. A device approval
+    (`POST /api/v1/auth/device/approve`) and a workspace switch take the same
+    identity lock before anything else, so an approval either commits first
+    (the trigger then expires it) or sees its own session revoked (401
+    `session_revoked`), and a switch never holds a session row that the
+    trigger's revocation is waiting for. Desktop issuance from an existing
+    session (the browser handoff and `POST /api/v1/auth/desktop/workspaces`)
+    takes the same lock and rechecks that its source session is live (401
+    `session_revoked`), so a request authenticated just before the join
+    cannot mint a session in the new organization.
+  - Every writer that adds a membership takes the person's identity lock, as
+    password sign-in does, so the two never interleave. A password sign-in
+    also re-reads the credential `FOR SHARE` as its last step, which
+    serializes it with the trigger even without that lock. Removing a
+    membership does not take that lock and does not need it: a removal never
+    grants access anywhere, and a confined password then no longer signs in
+    (it would need a new membership, which fires the trigger).
+  - Deleting that organization deletes the password.
+
+  An emailed password reset (`POST /api/v1/auth/password/reset`, then its
+  link) proves the address again and lifts the confinement; nothing else
+  does (an emailed sign-in link proves only its own session). Credentials that existed before 0112, and temporary passwords,
+  keep today's behaviour.
+- Without SMTP configured, `/login` and the reset page tell people to ask an
+  owner or admin for a reset link. With SMTP configured, the reset page and its
+  "check your email" answer add that hint in case no email arrives (a failing
+  send is not visible to the person, by design: the answer never reveals
+  whether an address has an account). `GET /api/v1/auth/methods` reports
+  `invitePasswordSetup` and `passwordResetLinks` so the dashboard can offer
+  both.
+
 ### Changing your own password
 
 A signed-in person changes their password in the dashboard (Settings >
@@ -816,6 +946,10 @@ install without working SMTP. The details:
     review the workspace's tokens (`GET /api/v1/workspaces/{id}/deployment-api-tokens`)
     and revoke any they do not recognise.
 - Password reset does not revoke enrollment keys yet (relay-control#439).
+- A password that is confined to one organization (set from an invite or
+  reset link, see "Setting and resetting passwords without email") stays
+  confined after a change: knowing the current password does not prove the
+  mailbox.
 - With SMTP configured, the address gets a "password changed" notice.
 - 10 changes per person an hour, per replica (the limiter is in memory, like
   the other per-person limits), audited as `password.changed`.

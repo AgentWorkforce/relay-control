@@ -92,6 +92,7 @@ import {
   NODE_ID_PATTERN,
   NodeClaimError,
   OrganizationBoundaryError,
+  SourceSessionEnded,
   OrganizationConflictError,
   ReservedClientNameError,
   RelaycastBindingUnavailableError,
@@ -1867,13 +1868,20 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
         redirectUri: login.redirectUri,
       };
       const issueHandoff = async (status: 303 | 307, consentedHostName?: string) => {
-        const issued = await store.issueDesktopHandoff({
-          userId: principal.userId,
-          organizationId: target.organizationId,
-          workspaceId: target.workspaceId,
-          codeChallenge,
-          ...(consentedHostName ? { consentedHostName } : {}),
-        });
+        let issued;
+        try {
+          issued = await store.issueDesktopHandoff({
+            userId: principal.userId,
+            organizationId: target.organizationId,
+            workspaceId: target.workspaceId,
+            codeChallenge,
+            sourceSessionId: principal.sessionId,
+            ...(consentedHostName ? { consentedHostName } : {}),
+          });
+        } catch (error) {
+          if (error instanceof SourceSessionEnded) throw new HttpError(401, "session_revoked", "Sign in again");
+          throw error;
+        }
         response.writeHead(status, {
           location: handoffCallbackUrl(login, issued, `${apiSiteBaseUrl(request)}/cloud`),
           "cache-control": "no-store",
@@ -2117,8 +2125,10 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
           organizationId: target.organizationId,
           workspaceId: target.id,
           tokenFamilyId: principal.tokenFamilyId,
+          sourceSessionId: principal.sessionId,
         });
       } catch (error) {
+        if (error instanceof SourceSessionEnded) throw new HttpError(401, "session_revoked", "Sign in again");
         if (error instanceof OrganizationBoundaryError) {
           throw new HttpError(404, "workspace_not_found", "Workspace not found");
         }
@@ -2275,8 +2285,10 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
         approve: action === "approve",
         userId,
         workspaceId,
+        ...(auth.kind === "user" ? { sessionId: auth.principal.sessionId } : {}),
       });
       const errors: Record<string, [number, string]> = {
+        session_revoked: [401, "Sign in again"],
         not_found: [404, "Device authorization not found"],
         expired: [410, "Device authorization expired"],
         already_decided: [409, "Device authorization already decided"],

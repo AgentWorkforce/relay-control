@@ -58,7 +58,7 @@ export function page(title: string, body: string, script = "", header = "", nonc
 }
 
 export type InviteBanner =
-  | { kind: "valid"; organizationName: string; inviterName: string | null; role: string; email: string }
+  | { kind: "valid"; organizationId?: string; organizationName: string; inviterName: string | null; role: string; email: string }
   | { kind: "invalid"; message: string };
 
 function roleText(role: string): string {
@@ -96,6 +96,12 @@ export function loginPage(input: {
   /** Dashboard pages for people without a working password. Only with `password`. */
   passwordLinks?: { forgot: string; register: string } | null;
   /**
+   * A valid invite whose address has no password yet: choose one here (POST
+   * /login/password/invite), with no emailed link. Replaces the password
+   * sign-in form. Only with `password` and a valid banner.
+   */
+  inviteSetPassword?: { minLength: number } | null;
+  /**
    * The first-time setup key field: only while a setup key is live and the
    * bootstrap admin has never signed in.
    */
@@ -128,13 +134,22 @@ export function loginPage(input: {
   const provider = Boolean(input.oidc || input.microsoft);
   const invitedEmail = input.banner?.kind === "valid" ? ` value="${escapeHtml(input.banner.email)}"` : "";
   const hidden = `<input type="hidden" name="next" value="${escapeHtml(input.next)}">${input.invite ? `<input type="hidden" name="invite" value="${escapeHtml(input.invite)}">` : ""}`;
-  if (input.password) {
+  if (input.password && input.inviteSetPassword && input.invite && input.banner?.kind === "valid") {
+    methods.push(invitePasswordForm({
+      invite: input.invite,
+      email: input.banner.email,
+      next: input.next,
+      minLength: input.inviteSetPassword.minLength,
+      primary: !provider,
+    }));
+  } else if (input.password) {
     methods.push(`<form method="post" action="/login/password">
 ${hidden}
 <input type="email" name="email" required autocomplete="username" placeholder="you@company.com" aria-label="Email address"${invitedEmail}>
 <input type="password" name="password" required autocomplete="current-password" placeholder="Password" aria-label="Password" maxlength="1024">
 <button class="btn${provider ? " secondary" : ""}" type="submit">Sign in with password</button></form>${input.passwordLinks ? `
-<p class="muted"><a href="${escapeHtml(input.passwordLinks.forgot)}">Forgot password?</a> · <a href="${escapeHtml(input.passwordLinks.register)}">Create an account</a></p>` : ""}`);
+<p class="muted"><a href="${escapeHtml(input.passwordLinks.forgot)}">Forgot password?</a> · <a href="${escapeHtml(input.passwordLinks.register)}">Create an account</a></p>` : `
+<p class="muted">Forgot your password? Ask an owner or admin of your organization for a password reset link.</p>`}`);
   }
   if (input.emailLogin) {
     methods.push(`<form method="post" action="/login/email">
@@ -165,6 +180,35 @@ setTimeout(poll,${input.pollIntervalMs});`;
   return page("Sign in to Agent Relay", parts.join("\n"), script, brandHeader(input.coBrand ?? null));
 }
 
+/**
+ * Choose a first password from an invite link: the invite token rides in a
+ * hidden field (it is already in this page's address) and the address is the
+ * invited one, shown read-only. No email is involved.
+ */
+function invitePasswordForm(input: { invite: string; email: string; next: string; minLength: number; primary: boolean }): string {
+  return `<form method="post" action="/login/password/invite">
+<input type="hidden" name="next" value="${escapeHtml(input.next)}"><input type="hidden" name="invite" value="${escapeHtml(input.invite)}">
+<p class="muted">Choose a password for <strong>${escapeHtml(input.email)}</strong> to accept the invite.</p>
+<input type="email" name="email" value="${escapeHtml(input.email)}" autocomplete="username" aria-label="Email address" readonly>
+<input type="password" name="password" required autocomplete="new-password" placeholder="New password" aria-label="New password" minlength="${input.minLength}" maxlength="1024">
+<button class="btn${input.primary ? "" : " secondary"}" type="submit">Set password and join</button></form>`;
+}
+
+/** The invite set-password form on its own, after a rejected password (policy, breach list). */
+export function invitePasswordPage(input: {
+  invite: string;
+  email: string;
+  organizationName: string;
+  next: string;
+  minLength: number;
+  notice?: { kind: "error" | "ok"; text: string } | null;
+}): string {
+  const notice = input.notice ? `<div class="notice ${input.notice.kind}">${escapeHtml(input.notice.text)}</div>` : "";
+  return page("Choose your password", `<h1>Join ${escapeHtml(input.organizationName)}</h1>
+${notice}
+${invitePasswordForm({ ...input, primary: true })}`);
+}
+
 export function messagePage(input: { title: string; message: string; kind?: "error" | "ok"; back?: string | null }): string {
   return page(input.title, `<h1>${escapeHtml(input.title)}</h1>
 <div class="notice ${input.kind ?? "error"}">${escapeHtml(input.message)}</div>
@@ -192,6 +236,8 @@ export function passwordLinkPage(input: {
   token?: string | null;
   notice?: { kind: "error" | "ok"; text: string } | null;
   minLength: number;
+  /** Reset links can be emailed (SMTP configured). Without, the page says whom to ask. */
+  emailReset?: boolean;
 }): string {
   const verify = input.kind === "verify";
   const title = verify ? "Set your password" : "Reset your password";
@@ -205,10 +251,13 @@ export function passwordLinkPage(input: {
 ${verify ? "" : `<p class="muted">Changing the password signs you out everywhere.</p>`}</form>`;
   const fallback = verify
     ? `<div id="none"${token ? " hidden" : ""}><p class="muted">Open the link from your confirmation email to set a password.</p><a class="btn secondary" href="/login">Back to sign in</a></div>`
-    : `<form id="none" method="post" action="/login/password/reset"${token ? " hidden" : ""}>
+    : input.emailReset === false
+      ? `<div id="none"${token ? " hidden" : ""}><p class="muted">This installation cannot email reset links. Ask an owner or admin of your organization for a password reset link.</p><a class="btn secondary" href="/login">Back to sign in</a></div>`
+      : `<form id="none" method="post" action="/login/password/reset"${token ? " hidden" : ""}>
 <p class="muted">Enter your email and we'll send you a reset link.</p>
 <input type="email" name="email" required autocomplete="email" placeholder="you@company.com" aria-label="Email address">
-<button class="btn" type="submit">Email me a reset link</button></form>`;
+<button class="btn" type="submit">Email me a reset link</button>
+<p class="muted">No email arriving? Ask an owner or admin of your organization for a password reset link.</p></form>`;
   const script = `const m=/^#token=([^&]*)/.exec(location.hash);
 if(m){document.getElementById("token").value=decodeURIComponent(m[1]);document.getElementById("set").hidden=false;document.getElementById("none").hidden=true}
 if(location.hash)history.replaceState(null,"",location.pathname);`;
