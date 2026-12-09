@@ -722,10 +722,11 @@ test("Relay-only history pilot captures a callback before any ChatGPT read and d
   const outgoing = f.historyRequests.flatMap(r => r.batch.records).filter(r => r.payload.text === "pilot-outgoing-marker");
   assert.equal(outgoing.length, 2);
   assert.equal(new Set(outgoing.map(r => r.record_id)).size, 1);
-  const foreign = createChatgptSessionHistory(f.database, [f.owner.workspaceId, "foreign-workspace"], async () => {
+  const foreignWorkspace = randomUUID();
+  const foreign = createChatgptSessionHistory(f.database, [f.owner.workspaceId, foreignWorkspace], async () => {
     throw new Error("must not mint for a foreign tenant");
   });
-  assert.equal(await foreign.record({ ...f.owner, workspaceId: "foreign-workspace" }, [{ eventId: "untrusted", sessionId: "test", content: "must not upload" }]), "unauthorized");
+  assert.equal(await foreign.record({ ...f.owner, workspaceId: foreignWorkspace }, [{ eventId: "untrusted", sessionId: "test", content: "must not upload" }]), "unauthorized");
   const beforeRevocation = f.historyRequests.length;
   await f.database.query("UPDATE mcp_oauth_grants SET revoked_at = now() WHERE id = $1", [f.owner.grantId]);
   assert.equal(await f.history.record(f.owner, [{ eventId: "untrusted", sessionId: "test", content: "must not upload" }]), "unauthorized");
