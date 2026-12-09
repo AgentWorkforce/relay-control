@@ -321,8 +321,8 @@ verifier has its own array of one or two digests. For example, a Gate,
 gateway, and Engine verifying the same resource can each rotate
 independently. Every digest must be unique across the configuration.
 Credentials use the `relay_wic_` prefix and a 43-character base64url suffix.
-Verifier names are configuration labels. Control selects the verifier by
-the bearer digest.
+Verifier names are configuration labels. Control authorizes the request by
+matching the bearer digest and exact audience.
 
 Configure the resource server with its own credential through its normal
 secret store. It sends that credential as the bearer to
