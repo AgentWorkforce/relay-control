@@ -260,7 +260,7 @@ test("an omitted approval profile says what it comes to on a node that reports i
   assert.equal(receipt.approval_profile, "node_default");
   assert.equal(receipt.node_default_profile, "requester");
   assert.equal(receipt.full_access_available, false);
-  assert.match(String(receipt.full_access_note), /not sent to the machine owner/);
+  assert.match(String(receipt.full_access_note), /unless the machine owner turned approvals from spawning agents off/);
   assert.match(String(receipt.full_access_note), /spawn settings/);
   assert.equal("approval_profile" in env.world.bodies.find(body => body.path === "/v1/actions/spawn/invoke")!.body!.input, false);
   const status = data(await client.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } }));
