@@ -86,7 +86,7 @@ export function spawnPlacement(node: Record<string, unknown>): Placement {
   const fullAccess: Record<string, boolean> = {};
   for (const entry of configured) {
     const value = entry.configured?.full_access;
-    if (typeof value === "boolean" && !(entry.harness in fullAccess)) fullAccess[entry.harness] = value;
+    if (typeof value === "boolean" && !Object.hasOwn(fullAccess, entry.harness)) fullAccess[entry.harness] = value;
   }
   const resources = configured.map(entry => record(entry.live?.resources)).filter(Boolean);
   const first = (read: (resource: Record<string, unknown> | null) => number | null) =>
