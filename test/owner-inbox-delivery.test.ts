@@ -65,5 +65,5 @@ test("shared job lifetime contract with stalled database adapters",async t=>{
     advance:async(ms:number)=>{t.mock.timers.tick(ms);await nextTurn();},
     turn:()=>nextTurn(),
   });
-  assert.equal(checked.length,2);
+  assert.equal(checked.length,3);
 });

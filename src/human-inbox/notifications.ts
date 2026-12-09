@@ -63,13 +63,14 @@ export async function flushInboxAlerts(deps: InboxDeps, send: InboxAlertSink, li
     if(options.signal?.aborted)controller.abort();
     let timer: ReturnType<typeof setTimeout> | undefined;
     try {
-      const deadline = new Promise<never>((_,reject) => {
-        timer = setTimeout(() => {controller.abort();reject(new Error("notification_timeout"));},10_000);
-      });
+      // Signal the adapter deadline, but retain its actual promise. A DB
+      // driver may ignore cancellation until its pending query returns. The
+      // enclosing job bounds callers while retaining this dispatch slot.
+      timer = setTimeout(() => controller.abort(),10_000);
       if(controller.signal.aborted)throw new Error("notification_cancelled");
-      await Promise.race([send({idempotencyKey:claimed.id,workspaceId:owner.workspaceId,ownerUserId:owner.ownerUserId,
+      await send({idempotencyKey:claimed.id,workspaceId:owner.workspaceId,ownerUserId:owner.ownerUserId,
         requestId:claimed.request_id,destination:claimed.destination,
-        title:"Needs your input",body:"An agent is waiting for you in Agent Relay."},controller.signal), deadline]);
+        title:"Needs your input",body:"An agent is waiting for you in Agent Relay."},controller.signal);
       accepted = !controller.signal.aborted;
     } catch { /* Retry without retaining provider error text or credentials. */ }
     finally {clearTimeout(timer);options.signal?.removeEventListener("abort",cancel);}

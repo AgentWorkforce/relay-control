@@ -1,3 +1,4 @@
+import { cancellableDatabase } from "./alert-cancellation.js";
 import { inboxRequestStatus, type InboxDeps, type InboxOwner, type InboxRow } from "./engine.js";
 import type { InboxAlert, InboxAlertSink } from "./notifications.js";
 
@@ -45,8 +46,9 @@ export function createOwnerInboxAlertSink(deps: InboxDeps, decrypt: DecryptAlert
   fetchImpl: AlertFetch = (input, init) => globalThis.fetch(input, init)): InboxAlertSink {
   return async (alert: InboxAlert, signal: AbortSignal) => {
     if (alert.destination !== "mobile" || signal.aborted) throw unavailable();
+    const database=cancellableDatabase(deps.database,signal);
     const owner: InboxOwner = { workspaceId: alert.workspaceId, ownerUserId: alert.ownerUserId };
-    const prepared = await deps.database.transaction(async tx => {
+    const prepared = await database.transaction(async tx => {
       if (signal.aborted || !await deps.member(tx, owner)) throw unavailable();
       const source = alert.requestId.startsWith("apq_") ? "delegation_approval_requests" : "human_inbox_questions";
       const row = (await tx.query<InboxRow>(`SELECT * FROM ${source}
@@ -78,7 +80,7 @@ export function createOwnerInboxAlertSink(deps: InboxDeps, decrypt: DecryptAlert
     if (signal.aborted || prepared.expiresAt <= Math.floor(Date.now() / 1000)) throw unavailable();
     // Recheck membership, source, producer binding and frozen transport after
     // decryption waits. Read locks are released before sending the hint.
-    const valid = await deps.database.transaction(async tx => {
+    const valid = await database.transaction(async tx => {
       if (!await deps.member(tx, owner)) return false;
       const source = alert.requestId.startsWith("apq_") ? "delegation_approval_requests" : "human_inbox_questions";
       const row = (await tx.query<InboxRow>(`SELECT * FROM ${source}

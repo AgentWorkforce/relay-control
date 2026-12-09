@@ -36,6 +36,8 @@ Urgent/blocking creation wakes dispatch only after its transaction commits. Cont
 
 Question detail links currently use the working human-authenticated detail API, because the existing dashboard renders approvals only. Native clients use that same endpoint to render questions. A browser question card is a separate client integration, and must be proven before replacing this detail link with a dashboard URL.
 
+The ten-second send timeout signals cancellation while retaining the actual sink promise. It does not race away a sink still waiting on SQL. The sink also guards its database operations with that send-specific signal, so cancelled work cannot resume into later transport queries. The enclosing job's twenty-second deadline bounds its caller while the single underlying dispatch drains. A shared stalled-sink regression runs against both adapters.
+
 ## Release evidence
 
 Keep the implementation PRs draft with `merge-train:hold` until both services' CI passes, notification integration is proven, and an independent reviewer signs off on each exact head. Send the full heads and CI results for owner approval. No merge, deployment, real-database migration or protect-main change is authorized by this implementation plan or by a passing test.
