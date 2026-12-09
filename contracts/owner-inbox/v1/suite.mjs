@@ -310,5 +310,37 @@ export async function runOwnerInboxJobLifetimeContract(f) {
     assert.equal(rolledBack,true,"a resumed cancelled transaction callback rolls back");
     assert.equal((await job.run()).delivered,0);
   }
-  return ["bounded stalled read without overlapping work","bounded shutdown and fenced late transaction work"];
+  {
+    let release,enter;const gate=new Promise(resolve=>{release=resolve;}),entered=new Promise(resolve=>{enter=resolve;});
+    const row={id:"outbox",workspace_id:"workspace",owner_user_id:"owner",request_id:"apq_00000000",destination:"mobile",attempts:1,
+      next_attempt_at:new Date(Date.now()+60_000),transport_scope_id:null,transport_expires_at:null};
+    const request={id:row.request_id,workspace_id:row.workspace_id,owner_user_id:row.owner_user_id,created_at:new Date(),expires_at:new Date(Date.now()+60_000)};
+    let candidates=0,sourceReads=0,producerReads=0,rolledBack=false;
+    const database={
+      query:async text=>{
+        if(text.includes("ORDER BY next_attempt_at,id")){candidates++;return {rows:candidates===1?[row]:[]};}
+        if(text.includes("SELECT clock_timestamp()"))return {rows:[{at:new Date()}]};
+        if(text.includes("SELECT * FROM delegation_approval_requests")){
+          sourceReads++;if(sourceReads===2){enter();await gate;}return {rows:[request]};
+        }
+        if(text.includes("FROM human_inbox_alert_producers")){
+          producerReads++;return {rows:[{scope_id:"scope",expires_at:new Date(Date.now()+60_000)}]};
+        }
+        return {rows:[row]};
+      },
+      transaction:async run=>{try{return await run(database);}catch(error){rolledBack=true;throw error;}},
+    };
+    const job=f.job({...deps(database),member:async()=>true,audit:async()=>{}});
+    const first=job.run();await entered;let result;
+    void first.then(value=>{result=value;});
+    try{
+      await f.advance(10_000);
+      assert.equal(result,undefined,"the send timeout must not discard a sink still waiting on SQL");
+      assert.equal(job.run(),first,"the pending send retains the job's underlying dispatch slot");
+      assert.equal(candidates,1,"a second wake must not start another candidate read");
+    }finally{release();await first;await f.turn();await job.stop();}
+    assert.equal(producerReads,0,"a send cancelled at ten seconds must not resume into another transport query");
+    assert.equal(rolledBack,true);
+  }
+  return ["bounded stalled read without overlapping work","bounded shutdown and fenced late transaction work","send timeout retains stalled sink and fences its SQL"];
 }
