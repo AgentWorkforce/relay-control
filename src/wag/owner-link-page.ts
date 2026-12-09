@@ -26,7 +26,7 @@ export function ownerLinkPage(input: {
 <p>Use the Control account shown here to verify ownership of workloads for the paired Cloud site.</p>
 ${form}
 <p class="alert" id="status" role="status"></p>
-<a class="btn secondary" id="sign-in" ${details?.recent ? "hidden" : ""} href="${escapeHtml(input.signInPath)}">Sign in to Control</a>`, `
+<div id="sign-in"${details?.recent ? " hidden" : ""}><a class="btn secondary" href="${escapeHtml(input.signInPath)}">Sign in to Control</a></div>`, `
 const input = ${data};
 const status = document.getElementById("status");
 const signIn = document.getElementById("sign-in");
