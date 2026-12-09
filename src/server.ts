@@ -2,6 +2,7 @@
 import { DesktopSkip } from "./skip/desktop.js";
 import { skipProvider } from "./skip/provider.js";
 import { ChatEventsWorker } from "./mcp/chatgpt-events/worker.js";
+import { createChatgptSessionHistory } from "./mcp/chatgpt-events/session-history.js";
 import { ownerLockFetch } from "./mcp/owner-lock-deadline.js";
 import { composeOpAuthority } from "./op-authority.js";
 import { createServer } from "node:http";
@@ -190,7 +191,9 @@ const mcpOAuthTeardown = new McpOAuthTeardown({
 const grokRoutines = new GrokRoutines(grokRoutinesOptions(config, {
   database, tenancyMode: store.tenancy, client: createRelaycastClient({ internalOrigin: config.relaycastUrl }),
 }));
+const chatgptSessionHistory = createChatgptSessionHistory(database, config.chatgptSessionSyncWorkspaces ?? []);
 const chatEventsWorker = mcpOAuthActive(config) ? new ChatEventsWorker({
+  sessionHistory: chatgptSessionHistory,
   pumpEnabled: config.mcpOAuth?.pumpEnabled === true,
   database, keyring: config.encryptionKeyring,
   client: createRelaycastClient({ internalOrigin: config.relaycastUrl, fetchImpl: ownerLockFetch(mcpOAuthTeardownFetch()) }),
@@ -237,6 +240,7 @@ if (skip.close) {
   }, 60_000).unref();
 }
 const app = createApp({
+  chatgptSessionHistory,
   skipProvider: skip,
   opAuthority: composeOpAuthority(process.env, config.publicBaseUrl, database),
   config,
@@ -348,6 +352,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   await mcpOAuthTeardown.stop();
   await grokRoutines.stop();
   await chatEventsWorker?.stop();
+  await chatgptSessionHistory.drain();
   await factory.stop();
   identity.stop();
   await emitStopping(analytics, signal, analyticsConfig.shutdownDeadlineMs);

@@ -10,6 +10,7 @@ import { GITHUB_PULL_REQUEST_EVENT, matchesGitHubPullRequestFilter, type GitHubP
 import { SLACK_MESSAGE_CREATED_EVENT, matchesSlackMessageCreatedFilter, type SlackMessageCreatedEvent } from "./slack-message.js";
 import { truncateEventText } from "./event-text.js";
 import { retireChatCallbacks } from "./retire.js";
+import { eventMessage, messageRecord, type ChatgptSessionHistory, type HistoryOwner } from "./session-history.js";
 
 type InboxRow = {
   id: string;
@@ -92,7 +93,8 @@ export class ChatEventsWorker {
   private readonly events: ChatEvents;
 
   constructor(readonly options: { database: Database; keyring: EncryptionKeyring; client: RelaycastClient;
-    gate?: RelaycastClient; fetchImpl?: typeof fetch; now?: () => Date; pumpEnabled?: boolean }) {
+    gate?: RelaycastClient; fetchImpl?: typeof fetch; now?: () => Date; pumpEnabled?: boolean;
+    sessionHistory?: ChatgptSessionHistory }) {
     this.events = new ChatEvents(options.database, options.keyring, options.now);
   }
 
@@ -427,12 +429,26 @@ export class ChatEventsWorker {
       const now = this.now();
       try {
         // Release can retire a claimed callback before any network write.
-        const current = await database.query(`SELECT 1 FROM mcp_chat_event_deliveries d
+        const current = await database.query<{ user_id: string; organization_id: string; workspace_id: string }>(`SELECT g.user_id, g.organization_id, g.workspace_id FROM mcp_chat_event_deliveries d
           JOIN mcp_chat_event_subscriptions s ON s.id = d.subscription_id ${AVAILABLE_INBOX}
           AND d.event_id = $2 AND d.subscription_id = $3 AND d.attempts = $4
           AND d.status = 'sending' AND NOT s.retired AND s.destination_ciphertext = $5 AND p.id = $6`,
         [now, row.event_id, row.subscription_id, row.attempts, row.destination_ciphertext, row.participant_id]);
         if (!current.rows.length) return;
+        const scope = current.rows[0]!;
+        const owner: HistoryOwner = { grantId: row.grant_id, userId: scope.user_id,
+          organizationId: scope.organization_id, workspaceId: scope.workspace_id };
+        const message = eventMessage(row.payload);
+        const history = this.options.sessionHistory;
+        if (message && history?.readiness(owner.workspaceId) === "configured") {
+          const prepared = messageRecord(owner, message);
+          const outcome = prepared ? await history.record(owner, [prepared]) : "disabled";
+          if (outcome === "failed" || outcome === "push_session_unavailable") {
+            // Leave the durable delivery pending. Retry uses the same source
+            // id if ingest committed but its receipt was lost.
+            throw new Error("chatgpt_history_retry");
+          }
+        }
         const destination = JSON.parse(decryptSecret(row.destination_ciphertext, keyring)) as { url: string; secret: string };
         const { text: _text, ...data } = row.payload.data;
         const { detail: _detail, ...event } = row.payload;

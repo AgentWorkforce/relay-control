@@ -1,4 +1,5 @@
 import type { CursorCloudDeps } from "./cursor-cloud.js";
+import type { ChatgptSessionHistory } from "./chatgpt-events/session-history.js";
 import type { MemoryPolicy } from "@agent-relay/spawn-placement";
 import type { CapyBindings } from "../capy/bindings.js";
 import type { AmpDeps } from "../amp/service.js";
@@ -52,6 +53,7 @@ export type McpContext = {
   providerManagement?: boolean;
   now?: () => Date;
   chatEventsEndpoint?: string;
+  chatgptSessionHistory?: ChatgptSessionHistory;
   desktopCall: DesktopCallContext;
   /** Present only after the MCP-only OAuth resolver admits its exact resource. */
   oauth?: McpOAuthConnection;

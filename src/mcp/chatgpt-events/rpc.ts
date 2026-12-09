@@ -11,6 +11,7 @@ import { chatListenKey } from "./identities.js";
 import { automationPrompt, ChatEventsError, chatSessionHash, modernProtocol, MODERN_PROTOCOL, record, RELAY_MESSAGE_EVENT } from "./protocol.js";
 import type { ChatEvents } from "./service.js";
 import { ChatEventsWorker } from "./worker.js";
+import { toolRecords } from "./session-history.js";
 import { GITHUB_PULL_REQUEST_EVENT_DEFINITION } from "./github-pull-request.js";
 import { SLACK_MESSAGE_CREATED_EVENT_DEFINITION } from "./slack-message.js";
 
@@ -195,6 +196,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       const prompt = automationPrompt(identity?.agent_name);
       return toolResult({
         agent: inbox.name, subscriptions,
+        session_history: context.chatgptSessionHistory?.readiness(context.workspace.id) ?? "disabled",
         ...(identity && session ? { listen_key: chatListenKey(service.keyring, session) } : {}),
         next_steps: [
           `Call ChatGPT's subscribe_to_events tool now for relay.message with this automation prompt, exactly: "${prompt}"`
@@ -238,8 +240,17 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       const request = new Request("http://mcp.internal", { method: "POST", headers: {
         "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": LATEST_PROTOCOL_VERSION,
       }, body: JSON.stringify(message) });
+      const startedAt = context.now?.() ?? new Date();
       const response = await transport.handleRequest(request, { parsedBody: message });
       const result = record(await response.json());
+      const history = context.chatgptSessionHistory;
+      if (history && method === "tools/call" && history.readiness(context.workspace.id) === "configured") {
+        try {
+          const owner = { grantId: oauth.access.grantId, userId: context.principal.userId,
+            organizationId: context.workspace.organizationId, workspaceId: context.workspace.id };
+          history.defer(owner, toolRecords(owner, String(params.name), record(params.arguments), result, startedAt, context.now?.() ?? new Date()));
+        } catch { console.warn("[chatgpt-history] preparation failed"); }
+      }
       return result.result ? ok(record(result.result)) : envelope({ error: result.error }, response.status);
     } finally {
       await sdk.close();
