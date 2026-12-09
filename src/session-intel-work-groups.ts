@@ -87,6 +87,7 @@ const v2Page = z.strictObject({
     status: z.enum(["complete", "partial", "stale", "missing"]),
     through: timestamp.nullable(),
   })),
+  labels: z.strictObject({ state: z.enum(["on", "off"]) }),
   groups: z.array(z.custom<Record<string, unknown>>(isRecord)),
   nextCursor: z.string().refine(cursor => cursorMatches(cursor, 2)).nullable(),
 });
@@ -150,7 +151,7 @@ export async function readWorkGroups(
     // workspace attestation, invalid JSON and every other status.
     return workGroupsError(502, "upstream_failed");
   }
-  if (read.status === "not_found") return version === 2 ? workGroupsError(403, "forbidden") : workGroupsUnsupported();
+  if (read.status === "not_found") return version === 2 ? workGroupsError(502, "upstream_failed") : workGroupsUnsupported();
   if (read.status === "unsupported") {
     if (read.reason === "param_contract") {
       if (version === 1) return workGroupsUnsupported();

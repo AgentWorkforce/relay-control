@@ -1,0 +1,29 @@
+{
+  "description": "A v2 client asks for contract 2. A server without v2 rejects the unknown parameter exactly as today; the client retries without it and decodes v1.",
+  "request": {
+    "method": "GET",
+    "path": "/v1/session-intel/work-groups",
+    "query": {
+      "workspace": "example-workspace",
+      "contract": "2"
+    }
+  },
+  "response": {
+    "status": 501,
+    "body": {
+      "error": {
+        "code": "unsupported_by_backend",
+        "message": "not served by this backend: param_contract",
+        "reason": "param_contract"
+      }
+    }
+  },
+  "retry": {
+    "method": "GET",
+    "path": "/v1/session-intel/work-groups",
+    "query": {
+      "workspace": "example-workspace"
+    }
+  },
+  "retryPage": "page-one.json"
+}

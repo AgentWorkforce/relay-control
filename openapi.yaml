@@ -7165,7 +7165,7 @@ paths:
             `work_group_cursor_unavailable`, ...); otherwise it is
             `work_groups_not_configured`, which also answers when session
             access or the Reader is not configured here or a legacy v1 read returns
-            404. For v2, a Reader 404 is concealed as forbidden.
+            404. For v2, an ambiguous Reader 404 returns 502 upstream_failed.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/WorkGroupsError" }
@@ -12634,6 +12634,13 @@ components:
         snapshotId: { type: string }
         asOf: { type: string, format: date-time }
         sourceCoverage: { type: array, items: { type: object } }
+        labels:
+          description: Required on v2 pages.
+          type: object
+          required: [state]
+          additionalProperties: false
+          properties:
+            state: { type: string, enum: ["on", "off"] }
         groups: { type: array, items: { type: object } }
         nextCursor: { type: [string, "null"] }
     WorkGroupsError:
