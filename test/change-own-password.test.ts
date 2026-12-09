@@ -98,9 +98,34 @@ test("the same password, or one the policy rejects, is refused and the current o
   assert.equal((await login(ctx, ADMIN, PASSWORD, "198.51.100.26")).status, 200);
 });
 
-test("needs the dashboard account session: anonymous, cross-origin and the bootstrap bearer are refused", async (t) => {
+test("needs the dashboard account session: anonymous, cross-origin, the bootstrap bearer and CLI, Desktop and handoff tokens are refused", async (t) => {
   const ctx = await ctxWith(t, false);
   const mine = await owner(ctx);
+  const ids = (await ctx.database.query<{ user_id: string; organization_id: string; workspace_id: string }>(
+    `SELECT u.id AS user_id, w.organization_id, w.id AS workspace_id
+       FROM users u JOIN organization_memberships m ON m.user_id = u.id JOIN workspaces w ON w.organization_id = m.organization_id
+      WHERE u.email = $1 LIMIT 1`, [ADMIN])).rows[0]!;
+  const person = { userId: ids.user_id, organizationId: ids.organization_id, workspaceId: ids.workspace_id };
+  // A CLI token: a device authorization the person approved, collected by polling.
+  const started = await ctx.store.startDeviceAuthorization("agent-relay-cli");
+  await ctx.database.query(
+    `UPDATE device_authorizations SET status = 'approved', approved_by_user_id = $2, organization_id = $3, workspace_id = $4 WHERE user_code = $1`,
+    [started.userCode, person.userId, person.organizationId, person.workspaceId]);
+  const cli = await ctx.store.pollDeviceAuthorization(started.deviceCode);
+  assert.equal(cli.kind, "issued");
+  // A Desktop handoff token, and the Desktop session it exchanges for.
+  const handoff = await ctx.store.issueDesktopHandoff({ ...person, codeChallenge: "challenge" });
+  const desktop = await ctx.store.exchangeDesktopHandoff(handoff.accessToken, (c) => c === "challenge");
+  assert.ok(desktop);
+  const pendingHandoff = await ctx.store.issueDesktopHandoff({ ...person, codeChallenge: "other" });
+  for (const [name, token] of [
+    ["CLI", cli.kind === "issued" ? cli.tokens.accessToken : ""],
+    ["Desktop", desktop.accessToken],
+    ["handoff", pendingHandoff.accessToken],
+  ] as const) {
+    const refused = await call(ctx.origin, "/api/v1/me/password", { bearer: token, json: { currentPassword: PASSWORD, newPassword: NEW } });
+    assert.ok(refused.status === 401 || refused.status === 403, `${name} token: ${refused.status} ${refused.text}`);
+  }
   assert.equal((await call(ctx.origin, PATH, { json: { currentPassword: PASSWORD, newPassword: NEW } })).status, 401);
   const csrf = await change(ctx, mine, PASSWORD, NEW, { originHeader: "https://evil.test" });
   assert.equal(csrf.status, 403);
@@ -116,11 +141,12 @@ test("rate-limited per person; /auth/methods advertises passwordChange; openapi 
   const mine = await owner(ctx);
   const methods = await call(ctx.origin, "/cloud/api/v1/auth/methods", { cookie: mine });
   assert.equal(methods.body.passwordChange, true);
-  let last = 0;
+  const statuses: number[] = [];
   for (let i = 0; i < 11; i += 1) {
-    last = (await change(ctx, mine, PASSWORD, PASSWORD, { ip: `198.51.100.${100 + i}` })).status;
+    statuses.push((await change(ctx, mine, PASSWORD, PASSWORD, { ip: `198.51.100.${100 + i}` })).status);
   }
-  assert.equal(last, 429);
+  // Ten attempts reach validation (400 password_unchanged); the eleventh is limited.
+  assert.deepEqual(statuses, [...Array(10).fill(400), 429]);
   const { readFile } = await import("node:fs/promises");
   const { parse } = await import("yaml");
   const spec = parse(await readFile(new URL("../openapi.yaml", import.meta.url), "utf8"));
@@ -130,15 +156,16 @@ test("rate-limited per person; /auth/methods advertises passwordChange; openapi 
 test("outstanding emailed sign-in links stop working; a differently spelled but equal password counts as unchanged", async (t) => {
   const ctx = await ctxWith(t, true);
   const mine = await owner(ctx);
-  await ctx.database.query(
-    `INSERT INTO email_login_tokens (id, email, token_hash, expires_at)
-     VALUES ('00000000-0000-4000-8000-0000000000e1', $1, 'hash-of-an-old-link', now() + interval '10 minutes')`,
-    [ADMIN],
-  );
+  // A real emailed sign-in link, requested before the change.
+  const before = ctx.mailer.sent.length;
+  assert.equal((await call(ctx.origin, "/login/email", { method: "POST", form: { email: ADMIN, next: "/" } })).status, 200);
+  assert.equal(ctx.mailer.sent.length, before + 1);
+  const link = new URL(/Sign in: (\S+)/.exec(ctx.mailer.sent.at(-1)!.text)![1]!);
   const composed = "café harbor lantern ninety";
   assert.equal((await change(ctx, mine, PASSWORD, composed)).status, 200);
-  const link = await ctx.database.query<{ consumed_at: Date | null }>("SELECT consumed_at FROM email_login_tokens WHERE id = '00000000-0000-4000-8000-0000000000e1'");
-  assert.ok(link.rows[0]!.consumed_at, "the emailed sign-in link is spent");
+  const redeemed = await call(ctx.origin, "/login/email/verify", { method: "POST", form: { token: link.searchParams.get("token")! } });
+  assert.notEqual(redeemed.status, 303, "the link no longer signs anyone in");
+  assert.deepEqual(Object.keys(redeemed.cookies), [], "no session cookie");
   // The same password with a decomposed accent: the hasher normalizes both to NFC.
   const same = await change(ctx, mine, composed, "café harbor lantern ninety", { ip: "198.51.100.90" });
   assert.equal(same.status, 400, same.text);

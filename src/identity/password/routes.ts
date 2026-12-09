@@ -919,9 +919,11 @@ export function createPasswordRoutes(input: PasswordRoutesInput): PasswordRoutes
       const stored = await hashOrBusy(input.newPassword);
       let revoked: Revoked = { sessions: 0, mcpGrants: 0, desktopRelayIdentities: 0, deviceAuthorizations: 0, mcpCodes: 0 };
       const changed = await passwords.changeOwnPassword(input.userId, credential.hash, stored, async (tx) => {
-        const sessions = await controlStore.revokeAllForUser(tx, input.userId, "password_changed", input.tokenFamilyId);
-        const pending = await controlStore.voidPendingAuthorizationsForUser(tx, input.userId);
-        revoked = { ...sessions, ...pending };
+        // Every other session ends, including one a concurrent device poll or
+        // handoff exchange is issuing. Survives: this sign-in's token family,
+        // enrollment keys bound to the person (as with reset; a key redeemed
+        // later mints a new Desktop session) and workspace API tokens.
+        revoked = await controlStore.revokeForCredentialChange(tx, input.userId, "password_changed", input.tokenFamilyId);
       });
       if (!changed) {
         throw new PasswordHttpError(409, "credential_changed", "Your password was changed meanwhile. Sign in again and retry.");

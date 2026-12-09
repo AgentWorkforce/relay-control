@@ -2383,6 +2383,39 @@ export class ControlPlaneStore {
     return { deviceAuthorizations: devices.rows.length, mcpCodes: codes.rows.length };
   }
 
+  /**
+   * A credential change (the person changed their own password): ends every
+   * session, MCP grant and pending authorization of the person except the
+   * calling sign-in (keepTokenFamilyId), including one a concurrent device
+   * poll or Desktop handoff exchange is issuing at this moment.
+   *
+   * Such an issuer holds a row lock (the device_authorizations row, or the
+   * handoff token_sessions row) while it inserts its new session. The first
+   * pass cannot see that uncommitted insert. Voiding the approvals then
+   * waits on those row locks, so by the time it returns every racing issuer
+   * has either committed (its session is visible) or will find the
+   * approval expired or the handoff revoked once it gets the lock. The second
+   * pass, a new statement, revokes whatever the racers committed. The lock
+   * order is unchanged (user, then grants, then device rows), so this cannot
+   * deadlock against a poll (grant, then device row).
+   */
+  async revokeForCredentialChange(
+    tx: SqlExecutor,
+    userId: string,
+    reason: string,
+    keepTokenFamilyId: string | null,
+  ): Promise<{ sessions: number; mcpGrants: number; desktopRelayIdentities: number; deviceAuthorizations: number; mcpCodes: number }> {
+    const first = await this.revokeAllForUser(tx, userId, reason, keepTokenFamilyId);
+    const pending = await this.voidPendingAuthorizationsForUser(tx, userId);
+    const second = await this.revokeAllForUser(tx, userId, reason, keepTokenFamilyId);
+    return {
+      sessions: first.sessions + second.sessions,
+      mcpGrants: first.mcpGrants + second.mcpGrants,
+      desktopRelayIdentities: first.desktopRelayIdentities + second.desktopRelayIdentities,
+      ...pending,
+    };
+  }
+
   private async upsertUser(
     tx: SqlExecutor,
     emailInput: string,

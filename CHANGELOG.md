@@ -9,9 +9,10 @@ assigned at release.
   - `POST /api/v1/me/password {currentPassword, newPassword}` from the dashboard's account session, cookie callers with an allowed Origin. It returns 200 `{status: "password_changed", revoked}`.
   - The current password is checked like a login (lockout, rate limit, audit). A wrong one answers 403 `invalid_credentials`, not 401, so the dashboard does not read it as signed out.
   - The new password must pass the policy and differ from the current one (400 `password_unchanged`).
-  - Changing it spends outstanding reset links, temporary passwords, registration tokens and emailed sign-in links, and revokes every other session, MCP grant and pending authorization. The calling sign-in stays.
+  - Changing it spends outstanding reset links, temporary passwords, registration tokens and emailed sign-in links. It revokes every other session (web, CLI, Desktop, unexchanged handoffs), MCP grant and pending authorization, including a session a concurrent device poll or handoff exchange is issuing.
+  - What survives: the calling sign-in; Desktop enrollment keys bound to the person, as with password reset (revoke them explicitly; policy tracked in a follow-up issue); workspace API tokens, which are not the person's sign-in.
   - No email is needed. With SMTP, a "password changed" notice is sent.
-  - 10 per person an hour, audited as `password.changed`. `GET /api/v1/auth/methods` adds `passwordChange`.
+  - 10 per person an hour per replica (in-memory limiter), audited as `password.changed`. `GET /api/v1/auth/methods` adds `passwordChange`.
   - The existing `POST /api/v1/auth/password/change` still replaces only a temporary password at sign-in.
   - No migration (docs/identity.md, "Changing your own password").
 - Changed: Agent Relay Desktop's Skip voice calls (`POST /api/v1/workspaces/{workspaceId}/voice/live-sessions`) start OpenAI GPT-Live sessions on `gpt-live-1.1` instead of `gpt-live-1`, which OpenAI deprecated (shutdown June 1, 2027). Same session configuration, price and events. No migration.

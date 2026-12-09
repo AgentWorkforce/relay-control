@@ -3170,8 +3170,11 @@ paths:
         credential is replaced (refused with `credential_changed` if a reset or another change
         replaced it meanwhile), outstanding reset links, temporary passwords, registration and
         set-password tokens stop working, and every other session, MCP grant and pending
-        authorization of the person ends; the calling sign-in stays. No email is needed: with
-        SMTP the address gets a "password changed" notice. 10 per person an hour. Audited as
+        authorization of the person ends (including a session a concurrent device poll or
+        handoff exchange is issuing). Survive: the calling sign-in, Desktop enrollment keys bound
+        to the person (as with reset) and workspace API tokens. Emailed sign-in links stop
+        working too. No email is needed: with SMTP the address gets a "password changed"
+        notice. 10 per person an hour per replica. Audited as
         `password.changed`. `GET /api/v1/auth/methods` reports `passwordChange`. For a
         temporary password at sign-in, use `POST /api/v1/auth/password/change` instead.
       requestBody:

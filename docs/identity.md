@@ -790,10 +790,30 @@ install without working SMTP. The details:
     meanwhile (409 `credential_changed`);
   - outstanding reset links, temporary passwords, registration and
     set-password tokens and emailed sign-in links stop working;
-  - every other session, MCP grant and pending authorization of the person
-    ends. The calling sign-in stays signed in.
+  - every other session of the person ends: web, CLI device tokens, Desktop
+    sessions and unexchanged Desktop handoffs. So do their MCP grants and
+    unredeemed MCP codes, device authorizations they approved that were not
+    yet collected, their Desktop relay identities and their web-device
+    credential.
+  - A session that a concurrent device poll or Desktop handoff exchange is
+    issuing at that moment ends too. The change waits for that transaction,
+    then revokes again.
+- What survives, and why:
+  - The calling sign-in (its token family) stays signed in. Its holder just
+    proved the current password.
+  - Desktop enrollment keys bound to the person, minted by an admin or by
+    the person, stay usable until they expire, are spent or are revoked. A key
+    redeemed after the change (or while it runs) yields a new Desktop session.
+    Password reset behaves the same. Revoke keys explicitly
+    (`DELETE /api/v1/me/enrollment-keys/{id}`, or an admin revokes the
+    workspace token). Whether a credential change should revoke them is open
+    in a follow-up issue.
+  - Workspace API tokens (agent runtime, workflow, deployment, relayfile
+    agent, acquisition operator) are workspace credentials, not the person's
+    sign-in, and are not touched.
 - With SMTP configured, the address gets a "password changed" notice.
-- 10 changes per person an hour, audited as `password.changed`.
+- 10 changes per person an hour, per replica (the limiter is in memory, like
+  the other per-person limits), audited as `password.changed`.
   `GET /api/v1/auth/methods` reports `passwordChange`.
 
 ### Break-glass: the bootstrap bearer
