@@ -134,7 +134,9 @@ export function nodeDefaultProfile(cli: string, fullAccess: boolean | undefined,
     ? "the agent's permission prompts go to the agent that spawned it, unless the machine owner turned approvals from spawning agents off"
     : promptsTo === "refused"
       ? "actions its harness would ask about are refused or cannot be answered remotely"
-      : "the agent's permission prompts are not sent to the machine owner: they go to the agent that spawned it where the harness sends them over Relay, and otherwise actions that would ask are refused";
+      : promptsTo === "machine_owner"
+        ? "the agent's permission prompts go to the machine owner"
+        : "the agent's permission prompts are not sent to the machine owner: they go to the agent that spawned it where the harness sends them over Relay, and otherwise actions that would ask are refused";
   return { node_default_profile: "requester" as const, full_access_available: false, ...(promptsTo ? { prompts_to: promptsTo } : {}),
     full_access_note: `Full access was not on for ${cli} on this node, so ${where}. ` +
       `Where the harness offers it, the machine owner can turn on full access for ${cli} once in the node's spawn settings (Agent Relay Desktop › Spawning on a desktop) to run later spawned agents without prompts.` };
