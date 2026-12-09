@@ -48,6 +48,13 @@ test("owner-inbox v1 shared contract, Control adapter and production stores", as
   };
   const checked = await runOwnerInboxContract(f); assert.ok(checked.length >= 12);
   t.diagnostic(checked.join("; "));
+  assert.ok((await f.audit()).some(e=>e.event === "human_inbox.confirmation_refused"));
+  const legacy=await f.approval();
+  await db.query("UPDATE delegation_approval_requests SET single_use=false WHERE id=$1",[legacy.request_id]);
+  const legacyItem=await f.get(legacy.request_id,"owner");
+  await assert.rejects(f.prepare(legacy.request_id,"owner","approve",legacyItem.action_digest),{code:"replacement_required",status:409});
+  const denial=await f.prepare(legacy.request_id,"owner","deny",legacyItem.action_digest);
+  assert.equal((await f.confirm(legacy.request_id,"owner",denial)).status,"denied");
   const accepted = new Set<string>(); let loseAck = true;
   const send = async (alert: Parameters<Parameters<typeof flushInboxAlerts>[1]>[0]) => {
     assert.equal(alert.title,"Needs your input");

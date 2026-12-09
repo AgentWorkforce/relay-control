@@ -130,6 +130,12 @@ export class OwnerInbox {
     if (human && actor.kind !== "owner") throw new InboxError("human_confirmation_required", 403);
     if (!await actor.authorize(tx) || !await this.deps.member(tx, owner)) throw new InboxError("not_found", 404);
   }
+  private async refusal(tx: InboxSql, owner: InboxOwner, id: string, actor: InboxActor, code: string, status: number) {
+    // Call only after an authorized owner-scoped lookup; outsiders never
+    // produce victim-specific audit records. Do not retain supplied secrets.
+    await this.deps.audit(tx,owner,"human_inbox.confirmation_refused",actor,{request_id:id,reason:code});
+    return new InboxError(code,status);
+  }
   private async row(tx: InboxSql, owner: InboxOwner, id: string): Promise<InboxRow> {
     const row = (await tx.query<InboxRow>(`SELECT * FROM ${table(id)} WHERE workspace_id=$1 AND owner_user_id=$2 AND id=$3 FOR UPDATE`,
       [owner.workspaceId, owner.ownerUserId, id])).rows[0];
@@ -208,18 +214,18 @@ export class OwnerInbox {
       const now = await this.now(tx);
       if (inboxRequestStatus(row, now) !== "pending") {
         await this.expire(tx, owner, row, now);
-        return new InboxError(inboxRequestStatus(row, now) === "expired" ? "expired" : "already_decided", 409);
+        return this.refusal(tx,owner,id,actor,inboxRequestStatus(row,now) === "expired" ? "expired" : "already_decided",409);
       }
-      if (input.action_digest !== inboxActionDigest(row)) throw new InboxError("stale_action", 409);
-      if (id.startsWith("apq_") ? input.decision === "answer" : input.decision !== "answer") throw new InboxError("invalid_decision", 400);
-      if (id.startsWith("apq_") && row.single_use !== true) throw new InboxError("replacement_required", 409);
+      if (input.action_digest !== inboxActionDigest(row)) return this.refusal(tx,owner,id,actor,"stale_action",409);
+      if (id.startsWith("apq_") ? input.decision === "answer" : input.decision !== "answer") return this.refusal(tx,owner,id,actor,"invalid_decision",400);
+      if (id.startsWith("apq_") && input.decision === "approve" && row.single_use !== true) return this.refusal(tx,owner,id,actor,"replacement_required",409);
       const answer = input.decision === "answer" ? input.answer?.trim() : null;
-      if (input.decision === "answer" && (!answer || answer.length > 4000 || answer.includes("\0"))) throw new InboxError("invalid_answer", 400);
+      if (input.decision === "answer" && (!answer || answer.length > 4000 || answer.includes("\0"))) return this.refusal(tx,owner,id,actor,"invalid_answer",400);
       // The locked request row serializes preparations, including parallel clients.
       const recent = (await tx.query<{ n: string }>(`SELECT count(*)::text n FROM human_inbox_confirmations
         WHERE workspace_id=$1 AND owner_user_id=$2 AND request_id=$3 AND created_at>$4`,
         [owner.workspaceId, owner.ownerUserId, id, new Date(now.getTime()-60_000)])).rows[0]!;
-      if (Number(recent.n) >= 10) throw new InboxError("confirmation_rate_limit", 429);
+      if (Number(recent.n) >= 10) return this.refusal(tx,owner,id,actor,"confirmation_rate_limit",429);
       await this.authorize(tx, owner, actor, true);
       const confirmationId = `icf_${randomBytes(16).toString("hex")}`;
       const token = randomBytes(32).toString("hex");
@@ -245,21 +251,23 @@ export class OwnerInbox {
       const confirmation = (await tx.query<Record<string, unknown>>(`SELECT * FROM human_inbox_confirmations
         WHERE id=$1 AND workspace_id=$2 AND owner_user_id=$3 AND request_id=$4 FOR UPDATE`,
       [confirmationId, owner.workspaceId, owner.ownerUserId, id])).rows[0];
-      if (!confirmation || confirmation.client_binding !== actor.client) throw new InboxError("not_found", 404);
+      if (!confirmation || confirmation.client_binding !== actor.client) return this.refusal(tx,owner,id,actor,"not_found",404);
       const supplied = Buffer.from(digest(input.confirmation_token));
       const expected = Buffer.from(String(confirmation.token_hash));
-      if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) throw new InboxError("invalid_confirmation", 403);
+      if (supplied.length !== expected.length || !timingSafeEqual(supplied, expected)) return this.refusal(tx,owner,id,actor,"invalid_confirmation",403);
       const now = await this.now(tx);
       if (inboxRequestStatus(row, now) !== "pending" || confirmation.consumed_at) {
         await this.expire(tx, owner, row, now);
-        return new InboxError(inboxRequestStatus(row, now) === "expired" ? "expired" : "already_decided", 409);
+        return this.refusal(tx,owner,id,actor,inboxRequestStatus(row,now) === "expired" ? "expired" : "already_decided",409);
       }
-      if (new Date(confirmation.expires_at as string) <= now) return new InboxError("expired", 409);
-      if (confirmation.action_digest !== input.action_digest || inboxActionDigest(row) !== input.action_digest) return new InboxError("stale_action", 409);
+      if (new Date(confirmation.expires_at as string) <= now) return this.refusal(tx,owner,id,actor,"expired",409);
+      if (confirmation.action_digest !== input.action_digest || inboxActionDigest(row) !== input.action_digest) return this.refusal(tx,owner,id,actor,"stale_action",409);
       await this.authorize(tx, owner, actor, true);
       const decision = confirmation.decision;
       if (decision === "approve") {
-        const approvalId = await this.deps.approve(tx, owner, row, actor, new Date(Math.min(new Date(row.expires_at!).getTime(), now.getTime() + 3_600_000)));
+        let approvalId: string;
+        try {approvalId = await this.deps.approve(tx,owner,row,actor,new Date(Math.min(new Date(row.expires_at!).getTime(),now.getTime()+3_600_000)));}
+        catch(error) {if (error instanceof InboxError) return this.refusal(tx,owner,id,actor,error.code,error.status);throw error;}
         await tx.query(`UPDATE delegation_approval_requests SET status='approved',approval_id=$4,decided_at=$5,decided_auth_method=$6
           WHERE workspace_id=$1 AND owner_user_id=$2 AND id=$3`, [owner.workspaceId, owner.ownerUserId, id, approvalId, now, actor.authMethod]);
         row.status = "approved"; row.approval_id = approvalId; row.decided_at = now;
