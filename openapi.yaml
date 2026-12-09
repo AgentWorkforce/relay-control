@@ -3151,7 +3151,8 @@ paths:
         single-use password reset link for the member to open themselves (no email):
         `<site>/login/password/reset#token=sh_pr_...`, the same token, 30-minute lifetime and
         completion as an emailed reset, so completing it revokes every session and pending
-        grant of the person. Only the token's SHA-256 hash is stored; the link is returned
+        grant of the person (except one being issued concurrently, or minted from an
+        enrollment key; see relay-control#439). Only the token's SHA-256 hash is stored; the link is returned
         once. Works whether or not the member has a password yet. Requires the dashboard's
         account session (not a CLI or Desktop token) or the bootstrap bearer, and password
         sign-in enabled. Refused (409 `member_of_other_organizations`) for someone who also

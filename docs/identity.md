@@ -809,7 +809,9 @@ audited, like the same answers on registration.
   answers `201 {userId, email, resetUrl, expiresAt}`. The link is the emailed
   reset's: `<site>/login/password/reset#token=sh_pr_...`, 30 minutes, stored
   only as a SHA-256 hash, and completing it revokes every session and pending
-  grant exactly like an emailed reset. The same rules as temporary passwords
+  grant exactly like an emailed reset. As with an emailed reset, a session a
+  concurrent device poll or Desktop handoff exchange is issuing at that moment,
+  or one minted from an enrollment key, can survive (relay-control#439). The same rules as temporary passwords
   decide who may create one (owners and the bootstrap bearer for anyone,
   admins for members, from the dashboard's account session). The link belongs
   to the organization it was created in (migration 0112): creation answers 409
