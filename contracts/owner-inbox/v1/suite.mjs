@@ -79,7 +79,10 @@ export async function runOwnerInboxDeliveryContract(f) {
   await check("decryption waits cannot outlive revocation, cancellation or lease ownership",async()=>{
     for(const change of [
       ()=>f.query("UPDATE human_inbox_alert_producers SET revoked_at=clock_timestamp()"),
+      ()=>f.query("UPDATE human_inbox_alert_producers SET expires_at=clock_timestamp()+interval '10 minutes'"),
+      ()=>bind(payload(rotated)),
       ()=>f.query("UPDATE delegation_approval_requests SET cancelled_at=clock_timestamp() WHERE id=$1",[current.request_id]),
+      ()=>f.query("UPDATE delegation_approval_requests SET expires_at=clock_timestamp()-interval '1 second' WHERE id=$1",[current.request_id]),
       ()=>f.query("UPDATE human_inbox_outbox SET attempts=attempts+1 WHERE request_id=$1",[current.request_id]),
       ()=>f.query("UPDATE human_inbox_outbox SET next_attempt_at=clock_timestamp()-interval '1 second' WHERE request_id=$1",[current.request_id]),
     ]) {
