@@ -1,6 +1,6 @@
 # Reviewed target schema and verification scope
 
-`schema-manifest.json` is a committed reference built from all 113 checked-in
+`schema-manifest.json` is a committed reference built from all 114 checked-in
 Control migrations (including Codex sender adoption, Skip task grants, Grok
 routine receipts, the workspace group directory and the device web-session
 binding, operator-approved OP runtime authority, human inbox requests,
@@ -11,7 +11,7 @@ Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 158 tables and 2,878 logical catalogue objects.
+The mandatory inventory has 159 tables and 2,901 logical catalogue objects.
 It covers tables/relation kind and RLS flags, column types/positions/nullability/
 defaults/identity/generated/collation, constraints and definitions/validation/
 deferral/FK-trigger state, indexes and definitions/predicates/validity/readiness/
@@ -124,3 +124,8 @@ unchanged.
 0113 adds 32 catalogue objects for the workload identity and assertion replay
 ledger. The existing 2,846 definitions and 112 prior migration hashes are
 unchanged. The inventory was generated from the isolated PostgreSQL 15 fixture.
+
+0114 adds 23 catalogue objects for the one-time workload owner link code store.
+It adds one table, 12 columns, five constraints and five indexes. The previous
+2,878 definitions and 113 migration hashes match the prior manifest. The
+inventory was generated from the isolated PostgreSQL 15 fixture.

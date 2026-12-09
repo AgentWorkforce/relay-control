@@ -7,6 +7,7 @@ import { WagIssuer, WagVerifier, httpsIdentifier, localEs256Signer, parseScopes 
 import { WagAuthority, WORKLOAD_MESSAGE_SEND_SCOPE } from "./authority.js";
 import { createWagOAuth } from "./oauth.js";
 import { createWagOwnerLookup, ownerLookupConfig, type OwnerLookupRegistration } from "./owner-lookup.js";
+import { createWagOwnerLinks, ownerLinkConfig, type LinkRegistration } from "./owner-links.js";
 import { createWagSpawnBroker } from "./spawn-broker.js";
 import { PostgresWagStore, type WorkloadRevocation } from "./store.js";
 
@@ -28,7 +29,7 @@ const registration = z.strictObject({
   previous_keys: z.array(publicKey).max(8).default([]),
   permission_tier: keyId,
   resources: z.record(z.string().refine(httpsIdentifier), z.array(scope).min(1).max(64)),
-  owner_lookup: ownerLookupConfig.optional(),
+  owner_lookup: ownerLookupConfig.extend({ owner_link: ownerLinkConfig.optional() }).optional(),
 });
 const registrations = z.array(registration).min(1);
 
@@ -48,6 +49,7 @@ export async function loadWorkloadRuntime(
   const configured = registrations.parse(JSON.parse(await readText(path)) as unknown);
   const relaycastOrigins = new Set([new URL(config.relaygatePublicUrl).origin, new URL(config.relaycastPublicUrl).origin]);
   const ownerLookupRegistrations: OwnerLookupRegistration[] = [];
+  const ownerLinkRegistrations: LinkRegistration[] = [];
   const policies = new Map<string, {
     issuer: WagIssuer; permissionTier: string; scopes: string[]; resources: Record<string, string[]>;
   }>();
@@ -71,7 +73,9 @@ export async function loadWorkloadRuntime(
           !entry.resources[ownerLookup.resource]?.includes(WORKLOAD_MESSAGE_SEND_SCOPE)) {
         throw new Error("Workload owner lookup requires a registered RelayCast message-send resource");
       }
-      ownerLookupRegistrations.push({ ...ownerLookup, issuer: issuer.issuer, workspaceId: entry.workspace_id });
+      const pair = { ...ownerLookup, issuer: issuer.issuer, workspaceId: entry.workspace_id };
+      ownerLookupRegistrations.push(pair);
+      if (ownerLookup.owner_link) ownerLinkRegistrations.push({ ...pair, owner_link: ownerLookup.owner_link });
     }
     policies.set(entry.workspace_id, { issuer, permissionTier: entry.permission_tier, scopes, resources: entry.resources });
   }
@@ -88,6 +92,11 @@ export async function loadWorkloadRuntime(
     identities.add(identity);
   }
   const store = new PostgresWagStore(db);
+  const lookupCredentials = new Set(ownerLookupRegistrations.map(pair => pair.credential_sha256));
+  if (ownerLinkRegistrations.some(pair => lookupCredentials.has(pair.owner_link.credential_sha256))) {
+    throw new Error("Workload owner link and lookup credentials must be separate");
+  }
+  const ownerLinks = ownerLinkRegistrations.length ? createWagOwnerLinks(db, ownerLinkRegistrations) : undefined;
   const authority = new WagAuthority({
     verifier,
     store,
@@ -102,6 +111,7 @@ export async function loadWorkloadRuntime(
   return {
     workloadOAuth: createWagOAuth({ authorizationServer: audience, authority, issuers }),
     workloadOwnerLookup: ownerLookupRegistrations.length ? createWagOwnerLookup(ownerLookupRegistrations, authority) : undefined,
+    workloadOwnerLinks: ownerLinks,
     workloadSpawnBroker: createWagSpawnBroker({
       authority, store, audience,
       async policyFor({ workspaceId, resource }) {
@@ -115,6 +125,8 @@ export async function loadWorkloadRuntime(
         ...input, issuer: policy.issuer.issuer, permissionTier: policy.permissionTier, scopes: policy.scopes,
       }) : Promise.resolve(false);
     },
-    pruneExpired: () => store.pruneExpired(),
+    async pruneExpired() {
+      await Promise.all([store.pruneExpired(), ownerLinks?.pruneExpired()]);
+    },
   };
 }
