@@ -149,11 +149,28 @@ export type RelaySpawnInvocation = {
   spawned: boolean;
   ready: boolean;
   taskUnconfirmed: boolean;
+  /**
+   * The approval profile a current node says the spawn runs under, and
+   * whether it chose it (`node_default`), read only when well formed. Its
+   * free-text note is never kept.
+   */
+  applied?: RelaySpawnApplied;
   /** The upstream error code prefix only (never the free-text reason). */
   errorCode: string | null;
   /** A structured spawn refusal code, when Relaycast attached one. */
   errorDetailsCode: string | null;
 };
+
+export type RelaySpawnApplied = { approval_profile: RelayApprovalProfile; approval_profile_source: "requested" | "node_default" | null };
+
+/** The node's own answer about a ready spawn's approval profile, or nothing when absent or malformed. */
+export function spawnApplied(output: Record<string, unknown> | null | undefined): RelaySpawnApplied | undefined {
+  const profile = output?.approval_profile;
+  if (typeof profile !== "string" || !(RELAY_APPROVAL_PROFILES as readonly string[]).includes(profile)) return undefined;
+  const source = output?.approval_profile_source;
+  return { approval_profile: profile as RelayApprovalProfile,
+    approval_profile_source: source === "requested" || source === "node_default" ? source : null };
+}
 
 /** `spawn:<harness id>`: lowercase letters, digits and hyphens, at most 32 characters. */
 export const RELAY_HARNESS_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -377,6 +394,7 @@ export function createRelaycastClient(input: {
       nodeId: text(data?.dispatched_node_id) ?? text(data?.handler_node_id),
       name: text(output?.name), spawned: output?.spawned === true, ready: output?.ready === true,
       taskUnconfirmed: warning === "spawn_task_unconfirmed" || record(warning)?.code === "spawn_task_unconfirmed",
+      ...(spawnApplied(output) ? { applied: spawnApplied(output) } : {}),
       // Free text can echo tokens: keep only a code-shaped prefix.
       errorCode: error ? (/^([a-z_]{1,64})(?::|$)/.exec(error)?.[1] ?? "spawn_failed") : null,
       errorDetailsCode: text(details?.code),
