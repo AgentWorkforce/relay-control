@@ -415,7 +415,10 @@ test("explicit runtime file enables the normal discovery composition with isolat
     const scoped = await loadScoped({ [resource]: [digest] });
     assert.equal(scoped?.workloadIntrospectionCredentials.requiredFor(resource), true);
     assert.equal(scoped?.workloadIntrospectionCredentials.audienceFor(resourceCredential), resource);
+    const overlapping = await loadScoped({ [resource]: [digest, hashSecret(nextCredential)] });
+    assert.deepEqual(overlapping?.workloadIntrospectionCredentials.resourceCounts, [{ audience: resource, count: 2 }]);
     const rotated = await loadScoped({ [resource]: [hashSecret(nextCredential)] });
+    assert.deepEqual(rotated?.workloadIntrospectionCredentials.resourceCounts, [{ audience: resource, count: 1 }]);
     assert.equal(rotated?.workloadIntrospectionCredentials.audienceFor(resourceCredential), undefined);
     assert.equal(rotated?.workloadIntrospectionCredentials.audienceFor(nextCredential), resource);
     await assert.rejects(loadScoped({ [resource + "/"]: [digest] }), /exact registered resource/);

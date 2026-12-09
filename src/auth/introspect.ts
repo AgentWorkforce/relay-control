@@ -786,6 +786,10 @@ export async function handleIntrospection(
   const workloadToken = isWorkloadAccessToken(body.token);
   if ((scopedAudience !== undefined && (!workloadToken || scopedAudience !== body.aud)) ||
       (scopedAudience === undefined && workloadToken && workloadCredentials?.requiredFor(body.aud))) {
+    log("[selfhost-api] token introspection rejected", {
+      reason: scopedAudience === undefined ? "scoped_credential_required"
+        : !workloadToken ? "scoped_token_type_mismatch" : "scoped_audience_mismatch",
+    });
     return { status: 401, error: "unauthorized", message: "Authentication required" };
   }
   if (workloadToken) {

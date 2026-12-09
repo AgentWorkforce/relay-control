@@ -6,8 +6,9 @@ export function createWagIntrospectionCredentials(
   legacySecret: string,
 ) {
   const audiences = new Map<string, string>();
+  const resourceEntries = Object.entries(entries);
   const legacyDigest = hashSecret(legacySecret);
-  for (const [audience, digests] of Object.entries(entries)) {
+  for (const [audience, digests] of resourceEntries) {
     if (!resources.has(audience)) throw new Error("Workload introspection requires an exact registered resource");
     for (const digest of digests) {
       if (digest === legacyDigest || audiences.has(digest)) {
@@ -17,6 +18,7 @@ export function createWagIntrospectionCredentials(
     }
   }
   return {
+    resourceCounts: resourceEntries.map(([audience, digests]) => ({ audience, count: digests.length })),
     audienceFor(credential: string) {
       if (!/^relay_wic_[A-Za-z0-9_-]{43}$/.test(credential)) return undefined;
       return audiences.get(hashSecret(credential));
