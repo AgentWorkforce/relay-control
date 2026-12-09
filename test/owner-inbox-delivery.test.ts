@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import {randomUUID} from "node:crypto";
 import test from "node:test";
-import {runOwnerInboxDeliveryContract} from "../contracts/owner-inbox/v1/suite.mjs";
+import {runOwnerInboxDeliveryContract,runOwnerInboxJobLifetimeContract} from "../contracts/owner-inbox/v1/suite.mjs";
+import {setImmediate as nextTurn} from "node:timers/promises";
+import type {InboxDeps} from "../src/human-inbox/engine.js";
 import {grantRuntimeDatabaseRole,migrate} from "../src/migrations.js";
 import {encryptSecret,decryptSecret} from "../src/crypto.js";
 import {openApprovalRequest} from "../src/delegation/approval-requests.js";
@@ -53,4 +55,15 @@ test("shared owner inbox delivery contract with Control encryption and stores",a
   const brokenWake=registerInboxAlertWake(()=>{throw new Error("transport unavailable");});
   try {assert.equal((await openQuestion(db,owner,{agentId:"wake-agent",name:"Requester"},{...input,idempotency_key:randomUUID()})).status,"pending");}
   finally {brokenWake();}
+});
+
+test("shared job lifetime contract with stalled database adapters",async t=>{
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const unused=async()=>{throw new Error("unexpected transport");};
+  const checked=await runOwnerInboxJobLifetimeContract({
+    job:(deps:InboxDeps)=>createInboxAlertJob(deps,unused,unused),
+    advance:async(ms:number)=>{t.mock.timers.tick(ms);await nextTurn();},
+    turn:()=>nextTurn(),
+  });
+  assert.equal(checked.length,2);
 });
