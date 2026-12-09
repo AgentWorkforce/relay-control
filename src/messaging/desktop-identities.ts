@@ -57,6 +57,7 @@ export const NATIVE_SESSION_IDENTITY_CAPABILITY_VERSION = 1;
 export const CLAUDE_SESSION_ATTESTATION_CAPABILITY_VERSION = 1;
 export const COPILOT_SESSION_ATTESTATION_CAPABILITY_VERSION = 1;
 export const CURSOR_SESSION_ATTESTATION_CAPABILITY_VERSION = 1;
+export const ANTIGRAVITY_SESSION_IDENTITY_CAPABILITY_VERSION = 1;
 export const CLAUDE_ATTESTATION_HANDOFF_CAPABILITY_VERSION = 1;
 /** Desktop reads this as `== 1`, so it stays 1. */
 export const CLAUDE_ATTESTATION_ASYNC_HANDOFF_CAPABILITY_VERSION = 1;
@@ -71,6 +72,7 @@ export const DESKTOP_IDENTITY_CAPABILITIES = {
   claude_session_attestation: CLAUDE_SESSION_ATTESTATION_CAPABILITY_VERSION,
   copilot_session_attestation: COPILOT_SESSION_ATTESTATION_CAPABILITY_VERSION,
   cursor_session_attestation: CURSOR_SESSION_ATTESTATION_CAPABILITY_VERSION,
+  antigravity_session_identity: ANTIGRAVITY_SESSION_IDENTITY_CAPABILITY_VERSION,
   // POST .../desktop-identities/attestations takes a Claude Code proof ahead of its call.
   claude_attestation_handoff: CLAUDE_ATTESTATION_HANDOFF_CAPABILITY_VERSION,
   // The same route also takes {"async_handoff": true} and {"unattested": "<tool_use_id>"}: a call from a declared
@@ -85,7 +87,7 @@ const sourceId = z.string().min(1).max(200).transform(normalizeDesktopSourceId);
 
 const nativeSession = z.union([
   // codex_sender is a sync-only role, never an MCP native call kind.
-  z.object({ kind: z.enum(["codex", "codex_sender", "grok", "pi", "claude", "copilot", "cursor"]), id: uuid }).strict(),
+  z.object({ kind: z.enum(["codex", "codex_sender", "grok", "pi", "claude", "copilot", "cursor", "antigravity"]), id: uuid }).strict(),
   z.object({ kind: z.literal("opencode"), id: z.string().regex(/^ses_[A-Za-z0-9]{4,128}$/) }).strict(),
 ]);
 
@@ -681,7 +683,9 @@ async function handOffClaudeAttestation(
 }
 
 export class DesktopIdentityUnavailable extends Error {
-  constructor(message: string, readonly failure: "invalid" | "unavailable" = "invalid") {
+  constructor(message: string, readonly failure: "invalid" | "unavailable" = "invalid",
+    readonly identityReason?: "identity_changed" | "released",
+    readonly expectedActor?: { id: string; name: string }) {
     super(message);
     this.name = "DesktopIdentityUnavailable";
   }
@@ -695,8 +699,8 @@ export class CodexSenderLinkError extends DesktopIdentityUnavailable {
 
 /** Positive storage evidence contradicts the canonical proof held by this call. */
 export class CanonicalDesktopIdentityChanged extends DesktopIdentityUnavailable {
-  constructor() {
-    super("This desktop identity changed. Retry after Agent Relay Desktop re-syncs it.");
+  constructor(expectedActor?: { id: string; name: string }) {
+    super("This desktop identity changed. Retry after Agent Relay Desktop re-syncs it.", "invalid", "identity_changed", expectedActor);
   }
 }
 
@@ -713,10 +717,12 @@ export const DESKTOP_IDENTITY_MESSAGES = {
   otherRelay: "The desktop identity does not belong to this workspace's current relay.",
   gone: "The synced desktop identity is no longer available. Open Agent Relay Desktop to re-sync it.",
   notSynced: "This native chat is not synced to your desktop account and workspace. Agent Relay Desktop registers and syncs a chat "
-    + "when the chat starts through its integration; check the app is signed in to this workspace, then retry.",
+    + "when it starts or first joins through its integration; check the app is signed in to this workspace, then retry.",
 } as const;
 
 export type LinkedDesktopIdentity = {
+  /** Status observed on the token proof; only leadership adds a released refusal. */
+  released?: boolean;
   id: string; name: string; address: string; agentId: string; token: string; sourceId: string;
   /** Authenticated markers can veto an already verified pair, never select an identity. */
   forwardingTo: string | null; aliasOf: string | null; markersKnown: boolean;
@@ -867,17 +873,17 @@ export async function codexMissingSenderReason(input: {
       AND i.native_session_kind='codex' AND i.native_session_id=$4`,
   [input.workspaceId, input.userId, input.original.id, input.nativeSessionId]);
   const stored = result.rows[0];
-  if (!stored || stored.competing_canonical === true) throw new CanonicalDesktopIdentityChanged();
+  if (!stored || stored.competing_canonical === true) throw new CanonicalDesktopIdentityChanged({ id: input.original.agentId, name: input.original.name });
   const row = identityRow(stored);
   if (row.relaycastWorkspaceId !== input.relaycastWorkspaceId ||
       normalizeDesktopSourceId(row.sourceId) !== normalizeDesktopSourceId(input.original.sourceId) ||
       row.agentRemoteId !== input.original.agentId || row.agentName !== input.original.name || row.address !== input.original.address) {
-    throw new CanonicalDesktopIdentityChanged();
+    throw new CanonicalDesktopIdentityChanged({ id: input.original.agentId, name: input.original.name });
   }
   let token: string;
   try { token = decryptSecret(row.tokenCiphertext, input.keyring); }
   catch { throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone, "unavailable"); }
-  if (!secureEqual(token, input.original.token)) throw new CanonicalDesktopIdentityChanged();
+  if (!secureEqual(token, input.original.token)) throw new CanonicalDesktopIdentityChanged({ id: input.original.agentId, name: input.original.name });
   if (stored.has_sender === true) return "codex_sender_unverified";
   return row.codexSenderRequired ? "codex_sender_not_synced" : "legacy_original";
 }
@@ -971,9 +977,9 @@ export async function verifyDesktopIdentity(input: {
   }
   if (agent.id !== row.agentRemoteId || agent.name !== row.agentName || agent.address !== row.address ||
       agent.metadata.source !== DESKTOP_SOURCE || agent.metadata.owner_hash !== ownerHash(input.userId)) {
-    throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone);
+    throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone, "invalid", "identity_changed", { id: row.agentRemoteId, name: row.agentName });
   }
-  return verifiedLink(row, token, agent.metadata);
+  return { ...verifiedLink(row, token, agent.metadata), released: agent.status === "released" };
 }
 
 /**

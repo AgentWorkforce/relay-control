@@ -16,7 +16,7 @@ const params = { client_id: client.clientId, response_type: "code", redirect_uri
 const body = { params, decision: "approve", workspace_id: principal.workspaceId, agent_name: "fake-agent" };
 
 function harness(options: { session?: McpConsentSession | null; access?: boolean; grok?: boolean; connected?: boolean;
-  continuationError?: boolean; nameTakenError?: boolean;
+  continuationError?: boolean; nameTakenError?: boolean; browserOrigins?: string[];
   availability?: "available" | "yours" | "taken" | "unknown" | Error } = {}) {
   const calls: Array<{ operation: string; input?: unknown }> = [];
   const protocol = createMcpOAuthProtocol({ publicOrigin: ORIGIN, enabledResources: [SHARED, EVENTS] });
@@ -41,6 +41,7 @@ function harness(options: { session?: McpConsentSession | null; access?: boolean
       async listConnectedAgentNames(owner) { calls.push({ operation: "connected", input: owner });
         return options.connected ? [{ workspaceId: principal.workspaceId, agentName: "fake-agent" }] : []; },
     },
+    ...(options.browserOrigins ? { browserOrigins: options.browserOrigins } : {}),
     now: () => Date.parse("2026-01-01T00:00:00Z"),
   });
   return { handlers, calls };
@@ -87,6 +88,19 @@ test("consent origin is the configured origin; missing/foreign origins fail befo
     assert.equal((await handlers.authorize(request(body, { origin }))).status, 403);
     assert.equal(calls.length, 0);
   }
+});
+
+test("consent accepts this install's other configured site origins (split API/dashboard hosts)", async () => {
+  // Provider sign-in finishes on the dashboard host, so the consent page posts from there.
+  const DASHBOARD = "https://app.relay.example.test";
+  const { handlers, calls } = harness({ browserOrigins: [ORIGIN, DASHBOARD] });
+  assert.equal((await handlers.authorize(request(body, { origin: DASHBOARD }))).status, 200);
+  const before = calls.length;
+  const foreign = await handlers.authorize(request(body, { origin: "https://evil.example.test" }));
+  assert.equal(foreign.status, 403);
+  assert.equal(calls.length, before, "a foreign origin fails before store access");
+  // Without the configured list only the OAuth origin is accepted.
+  assert.equal((await harness().handlers.authorize(request(body, { origin: DASHBOARD }))).status, 403);
 });
 
 test("another workspace and revoked live access cannot issue a code", async () => {

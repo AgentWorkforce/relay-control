@@ -3360,7 +3360,7 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
         target,
         auth.kind === "user" ? { kind: "user", userId: auth.principal.userId } : { kind: "bootstrap" },
       );
-      json(response, result.status === "completed" ? 200 : 202, result, true);
+      json(response, result.status === "in_progress" ? 202 : 200, result, true);
       return;
     }
 

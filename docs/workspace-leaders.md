@@ -128,7 +128,7 @@ capability discovery.
 Per-workspace opt-out and administrator eviction remain policy decisions outside
 this PR. Flipping the rollout flag is not complete revocation of existing authority.
 
-The MCP flag gates exposure only. Deploying a hosted engine with the self
+The MCP flag gates tool exposure and calls. Deploying a hosted engine with the self
 endpoint activates direct agent-token self-election in every workspace,
 independent of this flag; that engine rollout is the security activation event.
 Control audit events always include `principal_id`, the authenticated principal.
@@ -141,8 +141,41 @@ those fields, filter by `event` and `workspace_id` there. Retention follows that
 sink, not a new durable Control audit table; verify the retained window before
 reconciliation.
 
-In the event fields, `upstream_status: 429` distinguishes rate limits from
-other refusals. `mutation_attempted: false` with a resolved `agent_id` means
-processing stopped before a membership write was sent. Use `outcome` and
-`upstream_status` to distinguish an identity mismatch from a lookup refusal or
-lookup failure.
+Every event includes `refusal_reason`, null for confirmed, failed or
+post-mutation mismatch outcomes. Refused calls use `disabled`, `no_identity`,
+`sender_unavailable`, `identity_changed`, `released`, `unsupported_install`,
+`shared_identity`, `rate_limited`, `upstream_refusal` or `local_refusal`.
+The last value covers other local guards without inferring an identity change
+from the audit phase. Alert on `identity_changed`: it remains a definitive
+refusal with `mutation_attempted: false`, distinct from an unknown
+post-mutation `outcome: mismatch`.
+
+The audit and retry guidance share this classification. A definitive 429 has
+reason `rate_limited`; an uncertain 429 remains `failed` with a null reason.
+No membership write was sent when `mutation_attempted` is false. When true,
+`outcome: failed` or `outcome: mismatch` requires reconciliation with the engine
+audit.
+
+Identity-change refusals are emitted at warning level with
+`refusal_reason=identity_changed`. Pre-mutation identity changes were previously
+indistinguishable `refused` warnings. Alert on
+`event=workspace_leader.self AND refusal_reason=identity_changed` (any occurrence
+should trigger investigation), rather than relying only on log severity. Missing
+pinned-agent records are identity drift, while an unjoined caller has `no_identity`. A non-null reason can accompany
+`mutation_attempted=true` when the engine definitively refuses the attempted
+request (for example a 4xx). These fields are operational identifiers, not
+bearer credentials. A 401 without positive identity-drift evidence remains an
+`upstream_refusal`; operators should include it in credential health monitoring.
+
+For renamed Codex chats, the verified current DM sender is the acting identity;
+a released pre-rename original does not veto that sender. When no sender is
+synced, `sender_unavailable` takes precedence over the original's released
+status and retains the original's stored actor for diagnosis. Typed drift in
+the sender proof retains `identity_changed` and the stored sender actor.
+Identity or ownership drift takes precedence over a replacement roster row's
+released status. Ordinary conversation fallback remains unchanged.
+
+First-lookup rate limits or outages can still lack actor fields; correlate them
+by workspace and principal. Monitor `local_refusal` volume as a catch-all for
+untyped setup guards. The shared refusal error subclasses the existing tool
+error; only leadership consumes its reason for audit and retry classification.

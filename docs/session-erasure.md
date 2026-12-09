@@ -66,7 +66,7 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" \
 
 | Status | Meaning |
 | --- | --- |
-| 200 | Erase completed; the body is the receipt below |
+| 200 | Terminal receipt: verified completion or historical residual unverified |
 | 202 | Erase in progress; poll the verification read. Object-store and analytics deletes are asynchronous and can take up to about 48 hours |
 | 501 `not_implemented` | The pipeline erase is not configured or not yet available |
 | 502 `session_erasure_failed` | Erase failed; the receipt is in `erasure`. Repeat the `DELETE` to retry |
@@ -74,8 +74,7 @@ curl -X DELETE -H "Authorization: Bearer $TOKEN" \
 | 503 `session_erasure_unavailable` | The pipeline could not be reached; repeat the `DELETE` |
 | 503 `session_erasure_unsupported_storage` | The pipeline cannot erase this session with its current storage or ingest configuration; do not repeat the request, an operator change or supported cutover is required |
 
-The route is idempotent: repeating a completed delete returns the same receipt. A 200 is only returned when the
-pipeline reports completion with a completion time, nothing pending, and late uploads for that session fenced off.
+The route is idempotent: repeating a completed delete returns the same receipt. Read the receipt status to distinguish the two terminal outcomes. For `erased_unverified`, discoverable data is erased and late uploads are fenced. Historical residuals remain unverified. Stop polling and retrying. The receipt retains its request ID, reports `legacyResidual: "unverified"`, `bytesErased: false` and null completion time and audit. Later sweep counts can change without promoting this receipt to verified completion. Zero-worker receipts omit all five classification fields. Classified receipts include verificationClass, legacyResidual, sweepEndsAt, sweepExpired and failedPasses (0–9). Active and failed transition receipts carry a null residual.
 
 An unknown session is not an error: the pipeline fences that id against a late first upload and reports zero counts.
 All-zero counts therefore mean nothing was found, so check the id, workspace and source if you expected data.
@@ -119,8 +118,8 @@ the `step`, a `code`, and whether it is `retryable`.
 `legacyScope: "excluded"` means data held in older storage generations is **not** covered by this erase. Handle that
 data separately if your retention obligations include it.
 
-After deploying, check that `status` is `completed`, `audit` is present, and reading the session through the normal
-session routes no longer returns it.
+For verified erasures, check for `completed` and a completion audit. For historical residuals, check for
+`erased_unverified` and a null audit. In either case, normal session reads should no longer return the session.
 
 ## Audit
 
@@ -137,7 +136,7 @@ Both events are written to `admin_audit_events` with the organization and worksp
 Control calls the pipeline with `Authorization: Bearer <SESSION_ERASE_API_SECRET>`.
 
 - `POST /internal/v1/session-erase/organizations/{org}/workspaces/{workspace}/sources/{source}/sessions/{id}` with
-  `{"requestId":"<uuid>","actor":{"kind":"user|bootstrap","id":"<user id, or bootstrap>"}}`. 200 completed or failed,
+  `{"requestId":"<uuid>","actor":{"kind":"user|bootstrap","id":"<user id, or bootstrap>"}}`. 200 completed, erased_unverified or failed,
   202 in progress.
   Idempotent per target: a repeat returns the existing receipt and never erases twice.
 - `GET` on the same path returns the receipt, or 404 `{"error":"erasure_not_found"}`.

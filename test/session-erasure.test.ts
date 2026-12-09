@@ -207,6 +207,64 @@ test("session_delete is false when the pipeline cannot be reached, and capabilit
   assert.equal(read.body.capabilities.session_delete, false);
 });
 
+test("legacy erasure is terminal without a verified completion audit", async (t) => {
+  const { app, tenant, pipeline, path, erasure, audits } = await setup(t);
+  const legacy = { status: "erased_unverified", verificationClass: "legacy_unverified",
+    legacyResidual: "unverified", completedAt: null, bytesErased: false, bytesErasedAt: null,
+    sweepEndsAt: "2027-03-09T10:00:01.000Z", sweepExpired: false, failedPasses: 0 };
+  pipeline.state.reply = () => ({ status: 200, body: receipt(tenant.organizationId, legacy) });
+  const deleted = await app.api(path, { method: "DELETE", token: tenant.ownerToken });
+  assert.equal(deleted.status, 200);
+  assert.equal(deleted.body.status, "erased_unverified");
+  assert.equal(deleted.body.audit, null);
+  assert.equal(deleted.body.sweepEndsAt, legacy.sweepEndsAt);
+  legacy.failedPasses++;
+  legacy.sweepExpired = true;
+  const read = await app.api(erasure, { token: tenant.ownerToken });
+  assert.equal(read.status, 200);
+  assert.equal(read.body.requestId, deleted.body.requestId);
+  assert.equal(read.body.legacyResidual, "unverified");
+  assert.equal(read.body.bytesErased, false);
+  assert.equal(read.body.sweepExpired, true);
+  assert.equal(read.body.failedPasses, 1);
+  assert.equal(read.body.audit, null);
+  assert.deepEqual((await audits()).map(event => event.action), ["session.hard_delete.requested"]);
+
+  pipeline.state.reply = () => ({ status: 200, body: receipt(tenant.organizationId, { ...legacy, requestId: "wrong-request" }) });
+  assert.equal((await app.api(erasure, { token: tenant.ownerToken })).status, 502);
+
+  for (const bad of [{ bytesErased: true }, { completedAt: legacy.sweepEndsAt }, { uploadsFenced: false },
+    { requestId: "wrong-request" }, { requestId: undefined }, { sessionId: "wrong-session" },
+    { verificationClass: "unknown" }, { verificationClass: undefined }, { sweepEndsAt: null },
+    { sweepExpired: undefined }, { failedPasses: 10 }, { verificationClass: "zero_worker" }, { legacyResidual: undefined }, { artifacts: {} },
+    { status: "completed", completedAt: legacy.sweepEndsAt, bytesErased: true }]) {
+    pipeline.state.reply = () => ({ status: 200, body: receipt(tenant.organizationId, { ...legacy, ...bad }) });
+    const rejected = await app.api(path, { method: "DELETE", token: tenant.ownerToken });
+    assert.equal(rejected.body.error, "invalid_session_erasure_response");
+    assert.equal(rejected.status, 502);
+  }
+});
+
+test("classified active and failed receipts preserve null residual and flat sweep metadata", async (t) => {
+  const { app, tenant, pipeline, path, erasure } = await setup(t);
+  for (const status of ["in_progress", "failed"]) {
+    const fields = { verificationClass: "legacy_unverified", legacyResidual: null,
+      sweepEndsAt: null, sweepExpired: false, failedPasses: 0 };
+    pipeline.state.reply = () => ({ status: 200, body: receipt(tenant.organizationId, {
+      ...fields, status, completedAt: null, bytesErased: false, bytesErasedAt: null,
+      failure: status === "failed" ? { step: "transcriptObjects", code: "erase_unavailable", retryable: true } : null,
+    }) });
+    const deleted = await app.api(path, { method: "DELETE", token: tenant.ownerToken });
+    assert.equal(deleted.status, status === "failed" ? 502 : 202);
+    const read = await app.api(erasure, { token: tenant.ownerToken });
+    assert.equal(read.status, 200);
+    for (const body of [status === "failed" ? deleted.body.erasure : deleted.body, read.body]) {
+      assert.equal(body.status, status);
+      for (const [key, value] of Object.entries(fields)) assert.equal(body[key], value);
+    }
+  }
+});
+
 test("session hard delete: owner erases, audits once, repeat is idempotent, membership kept", async (t) => {
   const { app, tenant, pipeline, path, internal, audits } = await setup(t);
   pipeline.state.reply = () => ({ status: 200, body: receipt(tenant.organizationId) });
@@ -218,6 +276,9 @@ test("session hard delete: owner erases, audits once, repeat is idempotent, memb
   const first = await app.api(path, { method: "DELETE", token: tenant.ownerToken });
   assert.equal(first.status, 200);
   assert.equal(first.body.status, "completed");
+  for (const key of ["verificationClass", "legacyResidual", "sweepEndsAt", "sweepExpired", "failedPasses"]) {
+    assert.equal(Object.hasOwn(first.body, key), false);
+  }
   assert.equal(first.body.audit.action, "session.hard_deleted");
   assert.equal(first.headers.get("cache-control"), "no-store");
 
