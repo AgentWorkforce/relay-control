@@ -8999,6 +8999,39 @@ paths:
       responses:
         "204": { description: Revoked }
         "404": { description: "token_not_found: not the caller's own live relay-node token; not_found: not a gate-only install" }
+  /relay-node/v1/workloads/grant:
+    post:
+      operationId: relayNodeWorkloadGrant
+      tags: [relay-node]
+      summary: Issue a resource-bound WAG for the authenticated node's ready spawn.
+      security: [{ relayNodeBearer: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [spawn_id, worker_id, resource]
+              additionalProperties: false
+              properties:
+                spawn_id: { type: string, format: uuid }
+                worker_id: { type: string, description: The immutable worker ID bound to the spawn. }
+                resource: { type: string, format: uri }
+      responses:
+        "200":
+          description: Short-lived signed assertion for the configured authorization server.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [assertion, expires_in]
+                properties:
+                  assertion: { type: string }
+                  expires_in: { type: integer, maximum: 120 }
+        "400": { description: Invalid grant request }
+        "401": { $ref: "#/components/responses/RelayNodeTokenInvalid" }
+        "403": { description: Node binding, workload or resource refused }
+        "503": { description: The workload authority is unavailable }
   /relay-node/v1/workspace:
     get:
       operationId: relayNodeWorkspace
