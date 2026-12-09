@@ -2,6 +2,7 @@ import { z } from "zod";
 import type { Database, SqlExecutor } from "../database.js";
 import { memberRole, mintId, recordDelegationAudit } from "../delegation/service.js";
 import { enforceInboxCreationRate, enqueueInboxAlerts, InboxError, lockInboxQuota } from "./engine.js";
+import { signalInboxAlerts } from "./alert-wake.js";
 
 export const severitySchema = z.enum(["blocking", "urgent", "normal"]);
 export type Severity = z.infer<typeof severitySchema>;
@@ -64,7 +65,7 @@ export async function openQuestion(database: Database, owner: Owner, requester: 
   input: z.infer<typeof questionInputSchema>, clock?: () => Date) {
   if (input.inbox_version === 1 && (input.expires_in_minutes ?? 60) > 1440) throw new InboxError("invalid_expiry", 400);
   const lifetime = input.expires_in_minutes === undefined ? input.inbox_version === 1 ? 3_600_000 : null : input.expires_in_minutes * 60_000;
-  return database.transaction(async tx => {
+  const result=await database.transaction(async tx => {
     if (!await memberRole(tx, owner.workspaceId, owner.ownerUserId, true)) throw new InboxMembershipGone();
     await lockInboxQuota(tx, owner);
     // Quota acquisition can wait: creation, expiry and replay status must use
@@ -113,6 +114,8 @@ export async function openQuestion(database: Database, owner: Owner, requester: 
     if (existingLifetime !== lifetime) throw new InboxKeyConflict();
     return view(existing, await questionTime(tx, clock));
   });
+  if(input.severity!=="normal")signalInboxAlerts();
+  return result;
 }
 
 export async function readQuestion(database: Database, owner: Owner, requesterAgentId: string, questionId: string, clock?: () => Date) {

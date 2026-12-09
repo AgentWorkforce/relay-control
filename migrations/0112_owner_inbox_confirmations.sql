@@ -39,6 +39,21 @@ CREATE TABLE human_inbox_outbox (
   settled_at timestamptz,
   attempts integer NOT NULL DEFAULT 0,
   next_attempt_at timestamptz NOT NULL DEFAULT now(),
+  transport_scope_id text,
+  transport_expires_at timestamptz,
   UNIQUE (workspace_id,owner_user_id,request_id,destination)
 );
 CREATE INDEX human_inbox_outbox_pending_idx ON human_inbox_outbox(next_attempt_at,id) WHERE delivered_at IS NULL AND settled_at IS NULL;
+
+-- Server-only provisioning: no agent, reviewer or owner decision route exposes
+-- these encrypted enqueue credentials. Existing credential encryption keys apply.
+CREATE TABLE human_inbox_alert_producers (
+  workspace_id uuid NOT NULL REFERENCES workspaces(id) ON DELETE CASCADE,
+  owner_user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  scope_id text NOT NULL,
+  gateway_origin text NOT NULL,
+  encrypted_credential text NOT NULL,
+  expires_at timestamptz NOT NULL,
+  revoked_at timestamptz,
+  PRIMARY KEY (workspace_id,owner_user_id)
+);
