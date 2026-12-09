@@ -9355,6 +9355,43 @@ paths:
           description: Not a workspace owner or admin
         "404":
           description: Not this credential's workspace
+  /oauth/workload/token:
+    post:
+      tags: [auth]
+      operationId: exchangeWorkloadAuthorizationGrant
+      security: []
+      description: >
+        Exchanges one signed draft-carleton-workload-authz-grant-02 assertion
+        for a short-lived access token bound to the exact resource URI.
+        Available when a workload authorization authority is configured.
+      requestBody:
+        required: true
+        content:
+          application/x-www-form-urlencoded:
+            schema:
+              type: object
+              required: [grant_type, assertion, resource]
+              properties:
+                grant_type: { const: "urn:ietf:params:oauth:grant-type:jwt-bearer" }
+                assertion: { type: string, maxLength: 8192 }
+                resource: { type: string, format: uri }
+                scope: { type: string }
+      responses:
+        "200":
+          description: Resource-bound access token
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [access_token, token_type, expires_in, scope]
+                properties:
+                  access_token: { type: string, pattern: "^relay_wat_[A-Za-z0-9_-]{43}$" }
+                  token_type: { const: Bearer }
+                  expires_in: { type: integer, minimum: 1, maximum: 120 }
+                  scope: { type: string }
+        "400": { description: OAuth token request or grant refused }
+        "429": { description: Exchange quota exceeded }
+        "503": { description: Authorization authority unavailable }
   /internal/v1/auth/introspect:
     post:
       tags: [internal]
@@ -9435,6 +9472,13 @@ paths:
         and `node_name` of the launch, `scopes` `["relay:agent:enrol"]`,
         `token_id` the credential id, `iat` the mint time and `exp` its expiry
         (10 minutes later).
+
+        Workload access tokens (`relay_wat_`) are accepted only when the WAG
+        authority is configured. Their audience is the exact resource URI.
+        An active answer has principal_type `relay_workload` and carries the
+        issuer, workload subject and spawn plus the bound owner, workspace,
+        agent ID, scopes, and expiry. Workload credentials carry no machine
+        or user session authority.
       requestBody:
         required: true
         content:
@@ -9467,6 +9511,25 @@ paths:
             application/json:
               schema:
                 oneOf:
+                  - type: object
+                    additionalProperties: false
+                    required: [active, iss, sub, principal_type, owner_id, workspace, relaycast_workspace, relaycast_agent, spawn_id, permission_tier, scopes, aud, exp]
+                    properties:
+                      active: { const: true }
+                      iss: { type: string, format: uri }
+                      sub: { type: string, format: uuid }
+                      principal_type: { const: relay_workload }
+                      owner_id: { type: string, format: uuid }
+                      workspace: { type: string, format: uuid }
+                      relaycast_workspace: { type: string }
+                      relaycast_agent: { type: string }
+                      spawn_id: { type: string, format: uuid }
+                      permission_tier: { type: string }
+                      scopes:
+                        type: array
+                        items: { type: string }
+                      aud: { type: string, format: uri }
+                      exp: { type: integer }
                   - type: object
                     additionalProperties: false
                     required: [active, sub, email, principal_type, agent_name, machine_id, org, workspace, cloud_relay_workspace_id, role, scopes, aud, iat, exp, token_id, capture_policy]

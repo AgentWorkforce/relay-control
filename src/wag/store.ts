@@ -1,0 +1,121 @@
+import { randomUUID } from "node:crypto";
+import type { Database } from "../database.js";
+import type { WagStore, Workload, WorkloadAccess } from "./authority.js";
+
+const ACTIVE_WORKLOAD = `
+  FROM relay_workloads a
+  JOIN relay_spawns s ON s.id = a.spawn_id AND s.worker_id = a.worker_id AND s.state = 'ready'
+    AND s.workspace_id = a.workspace_id AND s.user_id = a.owner_id
+  JOIN workspaces w ON w.id = s.workspace_id AND w.relaycast_workspace_id = s.relaycast_workspace_id
+  JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = s.user_id
+  WHERE a.issuer = $1 AND a.subject::text = $2 AND a.revoked_at IS NULL
+`;
+
+type WorkloadRow = {
+  issuer: string;
+  subject: string;
+  spawn_id: string;
+  workspace_id: string;
+  user_id: string;
+  relaycast_workspace_id: string;
+  worker_id: string;
+  permission_tier: string;
+  scopes: string[];
+};
+
+type AccessRow = {
+  issuer: string;
+  subject: string;
+  jti: string;
+  kid: string;
+  audience: string;
+  scopes: string[];
+  expires_at: Date;
+};
+
+export class PostgresWagStore implements WagStore {
+  constructor(private readonly db: Database) {}
+
+  /**
+   * Only the trusted spawn supervisor calls this. Bind the authority to the
+   * verified node and worker on a ready spawn. The tuple stays immutable
+   * across retries, and a revoked or replaced worker cannot resurrect it.
+   */
+  async admitReadySpawn(input: {
+    issuer: string; spawnId: string; workspaceId: string; nodeId: string;
+    permissionTier: string; scopes: readonly string[];
+  }): Promise<string | null> {
+    return this.db.transaction(async tx => {
+      const spawn = (await tx.query<{ worker_id: string; user_id: string }>(`
+        SELECT s.worker_id, s.user_id
+          FROM relay_spawns s
+          JOIN workspaces w ON w.id = s.workspace_id AND w.relaycast_workspace_id = s.relaycast_workspace_id
+          JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = s.user_id
+         WHERE s.id = $1 AND s.workspace_id = $2 AND s.node_id = $3 AND s.state = 'ready'
+           AND s.worker_id IS NOT NULL
+         FOR UPDATE OF s
+      `, [input.spawnId, input.workspaceId, input.nodeId])).rows[0];
+      if (!spawn) return null;
+      const inserted = await tx.query<{ subject: string }>(`
+        INSERT INTO relay_workloads (issuer, subject, spawn_id, worker_id, permission_tier, scopes, workspace_id, owner_id)
+        VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+        ON CONFLICT (issuer, spawn_id) DO NOTHING RETURNING subject
+      `, [input.issuer, randomUUID(), input.spawnId, spawn.worker_id, input.permissionTier, [...input.scopes], input.workspaceId, spawn.user_id]);
+      if (inserted.rows[0]) return inserted.rows[0].subject;
+
+      return (await tx.query<{ subject: string }>(`
+        SELECT subject FROM relay_workloads
+         WHERE issuer = $1 AND spawn_id = $2 AND worker_id = $3 AND permission_tier = $4
+           AND scopes = $5::text[] AND workspace_id = $6 AND owner_id = $7 AND revoked_at IS NULL
+      `, [input.issuer, input.spawnId, spawn.worker_id, input.permissionTier, [...input.scopes], input.workspaceId, spawn.user_id])).rows[0]?.subject ?? null;
+    });
+  }
+
+  async loadActive(issuer: string, subject: string): Promise<Workload | null> {
+    const row = (await this.db.query<WorkloadRow>(`
+      SELECT a.issuer, a.subject, a.spawn_id, s.workspace_id, s.user_id,
+             s.relaycast_workspace_id, a.worker_id, a.permission_tier, a.scopes
+      ${ACTIVE_WORKLOAD}
+    `, [issuer, subject])).rows[0];
+    return row ? {
+      issuer: row.issuer, subject: row.subject,
+      relayWorkspaceId: row.relaycast_workspace_id, relayAgentId: row.worker_id, scopes: row.scopes,
+      identity: { owner_id: row.user_id, workspace_id: row.workspace_id, spawn_id: row.spawn_id, permission_tier: row.permission_tier },
+    } : null;
+  }
+
+  async consume(tokenHash: string, access: WorkloadAccess): Promise<boolean> {
+    const { issuer, subject, kid, jti, audience, scopes, expiresAt } = access;
+    const result = await this.db.query(`
+      WITH active AS (SELECT a.subject ${ACTIVE_WORKLOAD} FOR UPDATE OF a)
+      INSERT INTO relay_workload_access (issuer, subject, kid, jti, audience, scopes, expires_at, token_hash)
+      SELECT $1, subject, $3, $4, $5, $6, to_timestamp($7), $8 FROM active
+       WHERE to_timestamp($7) > statement_timestamp()
+      ON CONFLICT (issuer, jti) DO NOTHING
+      RETURNING subject
+    `, [issuer, subject, kid, jti, audience, [...scopes], expiresAt, tokenHash]);
+    return result.rows.length === 1;
+  }
+
+  async access(tokenHash: string): Promise<WorkloadAccess | null> {
+    const row = (await this.db.query<AccessRow>(`
+      SELECT issuer, subject, kid, jti, audience, scopes, expires_at
+        FROM relay_workload_access WHERE token_hash = $1 AND expires_at > statement_timestamp()
+    `, [tokenHash])).rows[0];
+    return row ? {
+      issuer: row.issuer, subject: row.subject, kid: row.kid, jti: row.jti,
+      audience: row.audience, scopes: row.scopes, expiresAt: Math.floor(row.expires_at.getTime() / 1000),
+    } : null;
+  }
+
+  async revoke(issuer: string, subject: string): Promise<void> {
+    await this.db.query(`
+      UPDATE relay_workloads SET revoked_at = statement_timestamp()
+       WHERE issuer = $1 AND subject::text = $2 AND revoked_at IS NULL
+    `, [issuer, subject]);
+  }
+
+  async pruneExpired(): Promise<void> {
+    await this.db.query("DELETE FROM relay_workload_access WHERE expires_at <= statement_timestamp() - interval '5 seconds'");
+  }
+}
