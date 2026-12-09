@@ -108,9 +108,10 @@ export type SpawnAudit = { event: string; at: string; failure?: SpawnFailure; ap
   /** At readiness: the approval profile the node says it applied, on current nodes. */
   applied?: RelaySpawnApplied };
 
-/** The target's advertised full-access setting for `cli`, if it states one. */
-function fullAccessOf(target: RelaySpawnTarget, cli: string): boolean | undefined {
-  return spawnPlacement(target.raw).fullAccess[cli];
+/** The target's advertised full-access setting for `cli`, as an audit field, if it states one. */
+function advertisedFullAccess(target: RelaySpawnTarget, cli: string): { full_access?: boolean } {
+  const fullAccess = spawnPlacement(target.raw).fullAccess[cli];
+  return typeof fullAccess === "boolean" ? { full_access: fullAccess } : {};
 }
 
 /** Harnesses whose spawned agents' prompts a node sends to the spawning agent; others refuse what would ask. */
@@ -662,8 +663,7 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
           agentName: input.name, cli: input.cli, nodeId: target.id, state: "reserved", invocationId: null, workerId: null,
           workerAddress: null, releaseInvocationId: null, taskUnconfirmed: false, revision: 0,
           audit: [{ event: "reserved", at: now, approval_profile: input.approval_profile ?? "node_default",
-            ...(!input.approval_profile && typeof fullAccessOf(target, input.cli) === "boolean"
-              ? { full_access: fullAccessOf(target, input.cli) } : {}) }] });
+            ...(input.approval_profile ? {} : advertisedFullAccess(target, input.cli)) }] });
         if (!reserved.created) return result(reserved.row);
         let row = reserved.row;
         // Minted before the launch is sent and kept sealed; the invocation below never carries it.
