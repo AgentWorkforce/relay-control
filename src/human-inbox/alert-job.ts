@@ -1,33 +1,10 @@
-import type { InboxDatabase, InboxDeps, InboxSql } from "./engine.js";
+import type { InboxDeps } from "./engine.js";
 import { createOwnerInboxAlertSink, type AlertFetch, type DecryptAlertProducer } from "./alert-transport.js";
 import { flushInboxAlerts } from "./notifications.js";
 
-type Result = {delivered:number;deferred:number;unavailable:boolean};
+import { cancellableDatabase } from "./alert-cancellation.js";
 
-/** A cancelled database wait may finish later; refuse its next query and roll back its callback. */
-function cancellableDatabase(database:InboxDatabase,signal:AbortSignal):InboxDatabase {
-  const wrap=(sql:InboxSql):InboxSql=>({
-    ...sql,
-    async query<T extends Record<string,unknown>>(text:string,values?:unknown[]):Promise<{rows:T[]}>{
-      signal.throwIfAborted();
-      const result=await sql.query<T>(text,values);
-      signal.throwIfAborted();
-      return result;
-    },
-  });
-  return {
-    ...wrap(database),
-    async transaction(run){
-      signal.throwIfAborted();
-      return database.transaction(async tx=>{
-        signal.throwIfAborted();
-        const result=await run(wrap(tx));
-        signal.throwIfAborted();
-        return result;
-      });
-    },
-  };
-}
+type Result = {delivered:number;deferred:number;unavailable:boolean};
 
 /** Bounded caller lifetime, with at most one underlying dispatch even after a timed-out DB wait. */
 export function createInboxAlertJob(deps:InboxDeps,decrypt:DecryptAlertProducer,fetchImpl?:AlertFetch) {
