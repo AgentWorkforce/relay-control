@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { providerReadActionSchema } from "./provider-read.js";
 
 /**
  * Owner-named trusted delegates: the v1 wire contract's data rules
@@ -10,7 +11,7 @@ import { z } from "zod";
 /** §16.1: the closed, protocol-versioned action classes. */
 export const ACTION_CLASSES = [
   "merge", "pr_ops", "deploy", "release", "secret_change", "destructive", "spend", "external_comms", "prompt_approval",
-  "config_change",
+  "config_change", "provider_read",
 ] as const;
 export type ActionClass = typeof ACTION_CLASSES[number];
 
@@ -26,6 +27,7 @@ export const CLASS_DESCRIPTIONS: Record<ActionClass, string> = {
   external_comms: "Send messages outside the workspace, such as Slack or email.",
   prompt_approval: "Answer permission prompts in your own sessions.",
   config_change: "Change one setting of your own agent session.",
+  provider_read: "Read one allowlisted non-secret provider setting after owner approval.",
 };
 
 /**
@@ -128,6 +130,8 @@ const rfc3339 = z.string().max(64).refine(validRfc3339, { message: "must be RFC 
 export const APPROVAL_REF = /^apv_[A-Za-z0-9]{8,64}$/;
 
 export const actionClass = z.enum(ACTION_CLASSES);
+// A provider read is approved and redeemed through the request inbox only.
+export const delegatedActionClass = actionClass.exclude(["provider_read"]);
 const target = z.string().min(1).max(MAX_TARGET_CHARS).refine(value => !/[\u0000-\u001f\u007f]/.test(value));
 
 /** `owner/repo#N`: the only target PR conditions apply to (Cloud's PR_TARGET). */
@@ -172,6 +176,7 @@ export function isConcreteTarget(target: string): boolean {
 
 /** Whether an action is well formed: concrete target, and conditions valid for that target (§16.1). */
 export function actionIsValid(action: Pick<Action, "class" | "target" | "conditions">): boolean {
+  if (action.class === "provider_read") return false;
   if (!isConcreteTarget(action.target)) return false;
   if (action.class === "prompt_approval" && !PROMPT_TARGET.test(action.target)) return false;
   if (action.class === "config_change" && !configTarget(action.target)) return false;
@@ -195,11 +200,14 @@ const uniqueActions = (actions: ReadonlyArray<Pick<Action, "class" | "target">>)
   new Set(actions.map(action => `${action.class}\u0000${action.target}`)).size === actions.length;
 
 /** An action in a tier O mint body: class, target, conditions (no note), as Cloud. */
-export const actionSchema = z.object({
+const actionFields = z.object({
   class: actionClass,
   target,
   conditions: z.array(conditionSchema).max(MAX_CONDITIONS).optional(),
-}).strict().refine(actionIsValid, { message: "invalid target or conditions for this action" });
+}).strict();
+export const actionSchema = actionFields.refine(actionIsValid, "invalid target or conditions for this action");
+export const approvalRequestActionSchema = actionFields.refine(action => action.class === "provider_read"
+  ? providerReadActionSchema.safeParse(action).success : actionIsValid(action), "invalid target or conditions for this action");
 export const mintActionsSchema = z.array(actionSchema).min(1).max(MAX_ACTIONS)
   .refine(uniqueActions, { message: "one entry per class and target" });
 
@@ -330,6 +338,7 @@ export function validConfigPattern(pattern: string): boolean {
 
 /** Whether a grant pattern of `cls` covers `target` (or, with `subsumes`, another pattern). */
 export function classTargetCovered(cls: ActionClass, pattern: string, target: string, subsumes = false): boolean {
+  if (cls === "provider_read") return false;
   if (cls === "config_change") {
     if (!validConfigPattern(pattern)) return false;
     if (subsumes) return pattern === "*" ? validConfigPattern(target) : target === pattern;

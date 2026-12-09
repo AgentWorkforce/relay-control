@@ -1736,7 +1736,7 @@ function createRelayService(context: McpContext) {
 
   const cardOptions = { organization: context.workspace.name, relaycastUrl: context.relay.relaycastPublicUrl };
 
-  type CardIdentity = { name: string; agentId: string; linked: "desktop" | "hosted"; kind: string; gated?: { token: string } };
+  type CardIdentity = { name: string; agentId: string; linked: "desktop" | "hosted"; kind: string; gated?: { token: string }; released?: boolean };
 
   /** Cards stay on the original native registration, even when status reports a distinct Codex DM sender. */
   /**
@@ -1812,10 +1812,11 @@ function createRelayService(context: McpContext) {
     if (managed) {
       await managedActorOnly(as);
       const identity = await desktop();
-      return { name: identity.name, agentId: identity.agentId, linked: "desktop", kind: DESKTOP_KIND };
+      return { name: identity.name, agentId: identity.agentId, linked: "desktop", kind: DESKTOP_KIND, released: identity.released };
     }
     const linkedIdentity = as ? null : await linkedDesktop();
-    if (linkedIdentity) return { name: linkedIdentity.name, agentId: linkedIdentity.agentId, linked: "desktop", kind: DESKTOP_KIND };
+    if (linkedIdentity) return { name: linkedIdentity.name, agentId: linkedIdentity.agentId, linked: "desktop", kind: DESKTOP_KIND,
+      released: linkedIdentity.released };
     // `as` selects the caller's own participant, e.g. a Cursor cloud agent run (never someone else's).
     const hosted = await participant(as);
     if (!hosted) throw new RelayToolError(CARD_NEEDS_IDENTITY);
@@ -2133,6 +2134,9 @@ function createRelayService(context: McpContext) {
       const { as, ...request } = input;
       const parsed = requests.approvalRequestInputSchema.safeParse(request);
       if (!parsed.success) throw new RelayToolError(`invalid_request: ${requests.approvalRequestIssue(parsed.error)}. Nothing was requested.`);
+      if (as && parsed.data.actions.some(action => action.class === "provider_read")) {
+        throw new RelayToolError("invalid_request: provider_read must use your session's own identity. Omit as. Nothing was requested.");
+      }
       const identity = await requesterIdentity(as);
       try {
         return await requests.openApprovalRequest(database, { workspaceId, ownerUserId: owner, authMethod: "hosted_mcp",
@@ -2158,6 +2162,14 @@ function createRelayService(context: McpContext) {
         requesterAgentId: identity.agentId }) : null;
       if (!found) throw new RelayToolError(APPROVAL_REQUEST_NOT_FOUND);
       return found;
+    },
+
+    async redeemProviderRead(requestId: string, target: string) {
+      const ownerUserId = approvalRequestOwner();
+      const identity = await requesterIdentity();
+      if (identity.released) return { ok: false, reason: "not_found" };
+      return approvalRequests.redeemProviderReadApproval(database, { workspaceId, ownerUserId, authMethod: "hosted_mcp",
+        requesterAgentId: identity.agentId, requestId, target }, context.now);
     },
 
     async askOwnerQuestion(input: Parameters<typeof humanInbox.openQuestion>[3] & { as?: string }) {

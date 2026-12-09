@@ -22,6 +22,7 @@ function toolError(result: CallResult): string {
 }
 
 const MERGE = { class: "merge", target: "acme/web#7", conditions: [{ type: "ci_green" }] };
+const PROVIDER_READ = { class: "provider_read", target: "relayhistory-api:production:SEARCH_BACKEND" };
 
 // approvalsPage enables owner approval requests and inbox questions on this install.
 async function setup(t: TestContext, approvalsPage = true) {
@@ -61,6 +62,65 @@ test("with no approvals page on this install, a request is refused before anythi
   assert.equal(stored.rows[0]!.n, "0");
   assert.deepEqual(await f.events(), []);
   assert.deepEqual(await f.approvals(), []);
+});
+
+test("provider reads are owner-decided, exact, requester-bound and single use", async (t) => {
+  const f = await setup(t);
+  const requester = structured(await f.call("join_relay", { name: "requester" }));
+  for (const actions of [
+    [{ ...PROVIDER_READ, target: "relayhistory-api:production:*" }],
+    [{ ...PROVIDER_READ, target: "relayhistory-api:production:DATABASE_URL" }],
+    [{ ...PROVIDER_READ, conditions: [{ type: "not_before", at: "2030-01-01T00:00:00Z" }] }],
+    [PROVIDER_READ, MERGE],
+  ]) {
+    assert.match(toolError(await f.call("request_owner_approval", { actions })), /invalid_request/);
+  }
+  const mintedDirectly = await f.browser("/delegates/approvals", "POST", { actions: [PROVIDER_READ] });
+  assert.equal(mintedDirectly.status, 400, mintedDirectly.raw);
+  assert.match(toolError(await f.call("request_owner_approval", { actions: [PROVIDER_READ], as: "requester" })), /Omit as/);
+
+  const asked = await f.ask({ actions: [PROVIDER_READ], single_use: false });
+  const path = `/delegates/approval-requests/${asked.request_id}`;
+  const input = { request_id: asked.request_id, target: PROVIDER_READ.target };
+  const redeem = () => f.call("redeem_provider_read_approval", input).then(structured);
+  assert.equal(asked.single_use, true);
+  assert.deepEqual(await redeem(), { ok: false, reason: "not_approved" });
+  const agentCannotApprove = await request(f.env.origin, `${f.base}${path}`,
+    { method: "POST", token: f.cliToken, body: { decision: "approve" } });
+  assert.equal(agentCannotApprove.status, 403);
+  const approved = await f.browser(path, "POST", { decision: "approve" });
+  assert.equal(approved.status, 200, approved.raw);
+  assert.deepEqual((await f.approvals())[0]?.actions, [PROVIDER_READ]);
+
+  const peer = new Client({ name: "peer", version: "1.0.0" });
+  await peer.connect(new StreamableHTTPClientTransport(new URL(`${f.env.origin}${MCP_PATH}`),
+    { requestInit: { headers: { authorization: `Bearer ${f.cliToken}` } } }));
+  t.after(() => peer.close());
+  structured(await peer.callTool({ name: "join_relay", arguments: { name: "peer" } }));
+  assert.deepEqual(structured(await peer.callTool({ name: "redeem_provider_read_approval", arguments: input })),
+    { ok: false, reason: "not_found" });
+  assert.match(toolError(await peer.callTool({ name: "redeem_provider_read_approval", arguments: { ...input, as: "requester" } })),
+    /[Uu]nrecognized key/);
+  assert.deepEqual(structured(await f.call("redeem_provider_read_approval", {
+    ...input, target: "relayhistory-api:dev:SEARCH_BACKEND",
+  })), { ok: false, reason: "out_of_scope" });
+
+  const receipt = await redeem();
+  assert.deepEqual(receipt, { ok: true, consumed: true, request_id: asked.request_id,
+    action: PROVIDER_READ, expires_at: new Date(Date.parse(approved.body.decided_at) + 3_600_000).toISOString() });
+  assert.deepEqual(await redeem(), { ok: false, reason: "consumed" });
+  const { rows } = await f.env.database.query<{ recipient_agent_id: string; data: unknown }>(
+    "SELECT recipient_agent_id, data FROM delegation_audit_events WHERE event = 'approval.redeemed'",
+  );
+  assert.deepEqual(rows, [{ recipient_agent_id: f.env.world.agents.get(requester.name)!.id,
+    data: { request_id: asked.request_id, action: PROVIDER_READ, consumed: true, tier: "O" } }]);
+
+  const toExpire = await f.ask({ actions: [PROVIDER_READ] });
+  const secondApproval = await f.browser(`/delegates/approval-requests/${toExpire.request_id}`, "POST", { decision: "approve" });
+  assert.equal(secondApproval.status, 200, secondApproval.raw);
+  f.clock.fixedMs = Date.parse(secondApproval.body.decided_at) + 3_600_000;
+  assert.deepEqual(structured(await f.call("redeem_provider_read_approval", { ...input, request_id: toExpire.request_id })),
+    { ok: false, reason: "expired" });
 });
 
 test("a disabled owner inbox refuses blocking questions without storing them", async (t) => {

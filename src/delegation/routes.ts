@@ -18,6 +18,7 @@ import type { WorkflowOidcVerifier } from "./oidc.js";
 import {
   ACTION_CLASSES,
   actionClass,
+  delegatedActionClass,
   APPROVAL_DEFAULT_MS,
   APPROVAL_MAX_MS,
   canonicalAction,
@@ -197,7 +198,7 @@ const NOT_ENABLED = () => fail("not_enabled", "Delegation is off for this worksp
 const rfc3339 = z.string().max(64).refine(validRfc3339, "must be RFC 3339 with a real date");
 const classList = z.array(actionClass).max(ACTION_CLASSES.length);
 const scopeSchema = z.object({
-  class: actionClass,
+  class: delegatedActionClass,
   targets: z.array(z.string().max(256)).min(1).max(50),
 }).strict().refine(scope => scope.targets.every(target =>
   scope.class === "prompt_approval" ? validPromptPattern(target)
@@ -270,7 +271,7 @@ const principalBody = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("agent"), ref: agentIdField }).strict(),
 ]);
 const bindingBodyFields = {
-  classes: z.array(actionClass).min(1).max(ACTION_CLASSES.length).optional(),
+  classes: z.array(delegatedActionClass).min(1).max(ACTION_CLASSES.length).optional(),
   require_tier_o: classList.optional(),
   pr_ops_limit: z.array(z.enum(PR_OPS_OPS)).min(1).max(PR_OPS_OPS.length).nullable().optional(),
   // Partial: a role names conditions only for the classes it conditions (zod's record over an enum needs every key).
@@ -334,7 +335,7 @@ const attestBody = z.object({
 const redeemBody = z.object({
   ...recipientFields,
   approval_id: z.string().regex(/^apv_[A-Za-z0-9]{8,64}$/u),
-  action: z.object({ class: actionClass, target: z.string().min(1).max(256) }).strict(),
+  action: z.object({ class: delegatedActionClass, target: z.string().min(1).max(256) }).strict(),
 }).strict();
 const withdrawBody = z.object({
   delegate_agent_id: z.string().min(1).max(200),
@@ -435,7 +436,7 @@ const gateBody = z.object({
 });
 const gateRedeemBody = z.object({
   approval_id: z.string().regex(/^apv_[A-Za-z0-9]{8,64}$/u),
-  action: z.object({ class: actionClass, target: z.string().min(1).max(256) }).strict(),
+  action: z.object({ class: delegatedActionClass, target: z.string().min(1).max(256) }).strict(),
   dry_run: z.boolean().optional(),
 }).strict();
 const GATE_ID = /^gate_[A-Za-z0-9]{8,64}$/u;
@@ -1320,7 +1321,7 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
             return { role, label: preset.label, description: preset.description, classes: preset.classes,
               require_tier_o: preset.requireTierO, pr_ops_limit: preset.prOpsLimit, required_conditions: preset.requiredConditions };
           }),
-          classes: ACTION_CLASSES.map(item => ({ class: item, description: CLASS_DESCRIPTIONS[item] })), pr_ops_ops: PR_OPS_OPS, required_condition_types: REQUIRED_CONDITION_TYPES,
+          classes: delegatedActionClass.options.map(item => ({ class: item, description: CLASS_DESCRIPTIONS[item] })), pr_ops_ops: PR_OPS_OPS, required_condition_types: REQUIRED_CONDITION_TYPES,
           principal_kinds: PRINCIPAL_KINDS.filter(kind => kind !== "all_agents"), connector_kinds: CONNECTOR_KINDS,
         });
         return true;

@@ -221,8 +221,8 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
   server.registerTool("request_owner_approval", {
     description: [
       "Ask your owner to approve exact actions (a Tier O approval request). This grants nothing: it returns a request_id and an approve_url to give your owner, who approves or denies in their own signed-in Agent Relay session. Nothing is approved until they do.",
-      "Poll the request by its request_id. Once it is approved, send the same actions in owner_approval with approval_ref set to its approval_id; the recipient's Agent Relay then verifies and redeems it as any owner approval.",
-      "actions use the owner_approval action shapes: {class, target, conditions?}, one per class and target. The request is made as your own Agent Relay identity, to your own owner.",
+      "Poll the request by its request_id. For provider_read, omit as and redeem the approved request yourself with that id and the exact target. For other classes, send the same actions in owner_approval with approval_ref set to its approval_id; the recipient's Agent Relay then verifies and redeems it.",
+      "Each action is {class, target, conditions?}, one per class and target. A provider_read request names one allowlisted setting (relayhistory-api:production:SEARCH_BACKEND) and takes no conditions. The request is made as your own Agent Relay identity, to your own owner.",
       "On an install whose dashboard has no approvals page, this refuses with approvals_unavailable and requests nothing; ask your owner directly instead.",
     ].join(" "),
     inputSchema: {
@@ -243,6 +243,12 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
       as: as.describe("Optional. The hosted participant name you made the request as, e.g. after reconnecting to a new session; omitted, your session's own identity. Read-only: it joins, renews or changes nothing.") },
     annotations,
   }, input => run(service => service.ownerApprovalRequest(input.request_id, input.as)));
+
+  server.registerTool("redeem_provider_read_approval", {
+    description: "Spend your own approved provider_read request once right before reading its exact service:environment:key. Use the request_id and identical target. This records an approval receipt and grants no provider access or setting value. A repeat is refused.",
+    inputSchema: z.object({ request_id: z.string().regex(/^apq_[A-Za-z0-9]{8,64}$/u), target: z.string().min(1).max(256) }).strict(),
+    annotations: { ...annotations, readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+  }, input => run(service => service.redeemProviderRead(input.request_id, input.target)));
 
   server.registerTool("ask_owner_question", {
     description: "Put a question in your owner's private Agent Relay inbox. Blocking means dependent work is stopped. Urgent means an answer is time-sensitive. Normal is for other requests. Returns request_id and status. Set expires_in_minutes for a deadline returned as expires_at. A retry with the same key and lifetime preserves the deadline. A different lifetime conflicts, including adding or removing one. Use a new key to ask again after expiry.",

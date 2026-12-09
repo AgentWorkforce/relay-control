@@ -49,13 +49,13 @@ export function ensureToolTitles(server: McpServer): void {
 
 export const RELAY_TOOLS = ["list_relay_agents", "get_relay_agent_card", "set_relay_agent_card", "send_relay_message", "get_relay_message_status", "read_relay_conversation", "join_relay", "leave_relay",
   "relay_status", "check_relay_inbox", "list_relay_channels", "subscribe_relay_channel", "unsubscribe_relay_channel",
-  "post_relay_channel", "read_relay_channel", "become_workspace_leader", "leave_workspace_leader", "request_owner_approval", "get_owner_approval_request", "ask_owner_question", "get_owner_question"] as const;
+  "post_relay_channel", "read_relay_channel", "become_workspace_leader", "leave_workspace_leader", "request_owner_approval", "get_owner_approval_request", "redeem_provider_read_approval", "ask_owner_question", "get_owner_question"] as const;
 /**
  * One-tap Tier O approval requests ask the caller's own person. A workspace
  * agent identity token has none, so it is not offered them (as Cloud,
  * cloud#6704 c2ddd8ed).
  */
-export const APPROVAL_REQUEST_TOOLS: readonly string[] = ["request_owner_approval", "get_owner_approval_request"];
+export const APPROVAL_REQUEST_TOOLS: readonly string[] = ["request_owner_approval", "get_owner_approval_request", "redeem_provider_read_approval"];
 const PERSON_ONLY_RELAY_TOOLS = [...APPROVAL_REQUEST_TOOLS, "ask_owner_question", "get_owner_question"];
 const AGENT_IDENTITY_RELAY_TOOLS: readonly string[] = RELAY_TOOLS.filter(tool => !PERSON_ONLY_RELAY_TOOLS.includes(tool));
 /** Directory reads do not act as the managed chat, so they survive a missing synced Desktop identity. */

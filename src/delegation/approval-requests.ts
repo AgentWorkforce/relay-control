@@ -2,10 +2,11 @@ import { createHash } from "node:crypto";
 import { inboxKeySchema, severitySchema, type Severity } from "../human-inbox/questions.js";
 import { z } from "zod";
 import type { Database, SqlExecutor } from "../database.js";
-import { loadPolicy, memberRole, mintId, recordDelegationAudit, type DelegationPolicy } from "./service.js";
+import { consumeAction, loadPolicy, memberRole, mintId, recordDelegationAudit, type ApprovalRow, type DelegationPolicy } from "./service.js";
 import { logRefused } from "./observe.js";
+import { providerReadActionSchema, type ProviderReadRedemption } from "./provider-read.js";
 import {
-  APPROVAL_DEFAULT_MS, APPROVAL_MAX_MS, MAX_ACTIONS, actionSchema, canonicalAction, configTarget, isUndelegableSetting,
+  APPROVAL_DEFAULT_MS, APPROVAL_MAX_MS, MAX_ACTIONS, approvalRequestActionSchema, canonicalAction, configTarget, isUndelegableSetting,
   type Action,
 } from "./scope.js";
 
@@ -27,9 +28,11 @@ export const APPROVAL_REQUEST_NOTE_MAX = 500;
 export const APPROVAL_REQUEST_ID = /^apq_[A-Za-z0-9]{8,64}$/u;
 
 export const approvalRequestInputSchema = z.object({
-  actions: z.array(actionSchema).min(1).max(MAX_ACTIONS)
+  actions: z.array(approvalRequestActionSchema).min(1).max(MAX_ACTIONS)
     .refine(actions => new Set(actions.map(action => `${action.class}\u0000${action.target}`)).size === actions.length,
-      "one entry per class and target"),
+      "one entry per class and target")
+    .refine(actions => actions.length === 1 || !actions.some(action => action.class === "provider_read"),
+      "a provider_read request must name exactly one setting"),
   note: z.string().trim().min(1).max(APPROVAL_REQUEST_NOTE_MAX).optional(),
   single_use: z.boolean().optional(),
   severity: severitySchema.optional(),
@@ -166,7 +169,7 @@ export async function openApprovalRequest(database: Database, input: { workspace
   if (refused) throw new ApprovalRequestRefused(refused.code, refused.error);
   const minutes = input.request.expires_in_minutes ?? APPROVAL_REQUEST_DEFAULT_MINUTES;
   const expiresAt = new Date(now.getTime() + minutes * 60_000);
-  const singleUse = Boolean(input.request.single_use);
+  const singleUse = actions.some(action => action.class === "provider_read") || Boolean(input.request.single_use);
   const note = input.request.note ?? null;
   const severity = input.request.severity ?? "normal";
   const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -260,6 +263,51 @@ export async function pendingApprovalRequests(executor: SqlExecutor, owner: { wo
        ORDER BY CASE severity WHEN 'blocking' THEN 0 WHEN 'urgent' THEN 1 ELSE 2 END, created_at, id LIMIT $4`,
     [owner.workspaceId, owner.ownerUserId, now, limit],
   )).rows.map(row => ({ kind: "approval" as const, ...approvalRequestView(recordFrom(row)) }));
+}
+
+/** Redeem the requester-bound inbox approval without a relay delivery or delegate grant. */
+export async function redeemProviderReadApproval(database: Database, input: {
+  workspaceId: string; ownerUserId: string; requesterAgentId: string; requestId: string; target: string; authMethod: string;
+}, clock = () => new Date()): Promise<ProviderReadRedemption> {
+  const action = providerReadActionSchema.safeParse({ class: "provider_read", target: input.target });
+  if (!action.success) return { ok: false, reason: "out_of_scope" };
+  return database.transaction(async tx => {
+    const [request] = (await tx.query<ApprovalRequestRow>(
+      `SELECT ${COLUMNS} FROM delegation_approval_requests
+       WHERE id = $1 AND workspace_id = $2 AND owner_user_id = $3 AND requester_agent_id = $4`,
+      [input.requestId, input.workspaceId, input.ownerUserId, input.requesterAgentId],
+    )).rows;
+    if (!request) return { ok: false, reason: "not_found" };
+    if (!sameProviderRead(request.actions, input.target) || !request.single_use) return { ok: false, reason: "out_of_scope" };
+    if (request.status !== "approved" || !request.approval_id) {
+      return { ok: false, reason: new Date(request.expires_at) <= clock() ? "expired" : "not_approved" };
+    }
+    if (!await memberRole(tx, input.workspaceId, input.ownerUserId, true)) return { ok: false, reason: "not_found" };
+    if (approvalRequestRefusal(request.actions, await loadPolicy(tx, input.workspaceId, true))) {
+      return { ok: false, reason: "out_of_scope" };
+    }
+    const [approval] = (await tx.query<ApprovalRow>(
+      `SELECT * FROM delegation_approvals WHERE id = $1 AND workspace_id = $2 AND owner_user_id = $3 FOR NO KEY UPDATE`,
+      [request.approval_id, input.workspaceId, input.ownerUserId],
+    )).rows;
+    if (!approval || approval.invalidated_at) return { ok: false, reason: "revoked" };
+    if (approval.tier !== "O" || !approval.single_use || !sameProviderRead(approval.actions, input.target)) {
+      return { ok: false, reason: "out_of_scope" };
+    }
+    const expiresAt = new Date(approval.expires_at);
+    if (expiresAt <= clock()) return { ok: false, reason: "expired" };
+    if (!await consumeAction(tx, { approvalId: approval.id, workspaceId: input.workspaceId,
+      action: action.data, consumedBy: input.requesterAgentId })) return { ok: false, reason: "consumed" };
+    await recordDelegationAudit(tx, { workspaceId: input.workspaceId, event: "approval.redeemed", actorUserId: input.ownerUserId,
+      authMethod: input.authMethod, ownerUserId: input.ownerUserId, approvalId: approval.id, recipientAgentId: input.requesterAgentId,
+      data: { request_id: request.id, action: action.data, consumed: true, tier: "O" } });
+    return { ok: true, consumed: true, request_id: request.id, action: action.data, expires_at: expiresAt.toISOString() };
+  });
+}
+
+function sameProviderRead(actions: unknown[], target: string): boolean {
+  const parsed = providerReadActionSchema.safeParse(actions[0]);
+  return actions.length === 1 && parsed.success && parsed.data.target === target;
 }
 
 export type ApprovalRequestDecision =
