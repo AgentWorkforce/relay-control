@@ -8,7 +8,7 @@ export const WORKLOAD_OWNER_LOOKUP_MAX_AGE_SECONDS = 30;
 
 const relayId = z.string().min(1).max(200).regex(/^[\x21-\x7e]+$/);
 const httpsUri = z.string().max(2048).refine(httpsIdentifier);
-const registrationRevision = z.number().int().positive();
+export const registrationRevision = z.number().int().min(1).max(2_147_483_647);
 
 export const ownerLookupConfig = z.strictObject({
   registration_id: z.uuid(),

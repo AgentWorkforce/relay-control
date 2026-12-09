@@ -1,4 +1,5 @@
 import { MAX_WAG_FORM_BYTES, workloadOAuthError, type WagOAuth } from "./wag/oauth.js";
+import { WORKLOAD_OWNER_LINK_REDEEM_PATH, type WagOwnerLinks } from "./wag/owner-links.js";
 import { WORKLOAD_OWNER_LOOKUP_PATH, type WagOwnerLookup } from "./wag/owner-lookup.js";
 import { WORKLOAD_GRANT_PATH, type WagSpawnBroker } from "./wag/spawn-broker.js";
 import type { WorkloadRevocation } from "./wag/store.js";
@@ -28,7 +29,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import { delegationQuoteSecret, SELFHOST_API_VERSION, type SelfhostConfig } from "./config.js";
 import { browserOriginsFor } from "./site-origins.js";
-import { secureEqual } from "./crypto.js";
+import { hashSecret, secureEqual } from "./crypto.js";
 import type { SqlExecutor } from "./database.js";
 import { adminErrorResponse, type AdminModule } from "./admin/routes.js";
 import { ApiTokenStore, ENROLLMENT_KEY_PREFIX, type AgentIdentityRosterCheck } from "./admin/api-tokens.js";
@@ -335,6 +336,19 @@ async function requestObject(request: IncomingMessage): Promise<JsonObject> {
   return parsed as JsonObject;
 }
 
+async function workloadLinkBody(request: IncomingMessage): Promise<unknown> {
+  if (request.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/json") {
+    request.resume();
+    throw new HttpError(415, "unsupported_media_type", "Expected a JSON body");
+  }
+  const raw = await bodyText(request, 4096);
+  try {
+    return JSON.parse(raw) as unknown;
+  } catch {
+    throw new HttpError(400, "invalid_request", "Body must be valid JSON");
+  }
+}
+
 function stringField(body: JsonObject, name: string, required = true): string | undefined {
   const value = body[name];
   if (value === undefined && !required) return undefined;
@@ -438,6 +452,7 @@ export function createApp(input: {
   opAuthority?: OpAuthority;
   workloadOAuth?: WagOAuth;
   workloadOwnerLookup?: WagOwnerLookup;
+  workloadOwnerLinks?: WagOwnerLinks;
   workloadSpawnBroker?: WagSpawnBroker;
   revokeWorkloadSpawn?: (input: WorkloadRevocation) => Promise<boolean>;
   config: SelfhostConfig;
@@ -1632,6 +1647,46 @@ export function createApp(input: {
       }
       try {
         const outcome = await caller.resolve(body);
+        return json(response, outcome.status, outcome.body, true);
+      } catch {
+        return json(response, 503, { error: "temporarily_unavailable" }, true);
+      }
+    }
+
+    const workloadOwnerLinks = input.workloadOwnerLinks;
+    if (method === "POST" && publicPath === WORKLOAD_OWNER_LINK_REDEEM_PATH && workloadOwnerLinks) {
+      const caller = workloadOwnerLinks.authenticate(bearer(request));
+      if (!caller) {
+        request.resume();
+        return json(response, 401, { error: "unauthorized" }, true);
+      }
+      rateLimit(response, `workload-owner-link-redeem:${caller.registrationId}`, AGENT_NAMES_RATE,
+        "rate_limited", "Workload owner link redemption rate limited");
+      const body = await workloadLinkBody(request);
+      try {
+        const outcome = await caller.redeem(body);
+        return json(response, outcome.status, outcome.body, true);
+      } catch {
+        return json(response, 503, { error: "temporarily_unavailable" }, true);
+      }
+    }
+
+    const ownerLinkConfirm = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/workload-owner-links\/confirm$/);
+    if (ownerLinkConfirm && method === "POST" && workloadOwnerLinks) {
+      const principal = await accountSession(request, publicPath);
+      const token = controlSessionToken(request.headers.cookie);
+      if (!principal || !token || principal.provisionedByTokenId) {
+        request.resume();
+        return json(response, 401, { error: "unauthorized" }, true);
+      }
+      if (!cookieRequestAllowed(request, browserOrigins)) throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
+      if (principal.workspaceId !== ownerLinkConfirm[0]) throw new HttpError(404, "workspace_not_found", "Workspace not found");
+      rateLimit(response, `workload-owner-link-confirm:${principal.workspaceId}:${principal.userId}`, AGENT_NAMES_RATE,
+        "rate_limited", "Workload owner link confirmation rate limited");
+      const body = await workloadLinkBody(request);
+      try {
+        const { sessionId, userId, workspaceId, organizationId } = principal;
+        const outcome = await workloadOwnerLinks.confirm({ sessionId, userId, workspaceId, organizationId, accessHash: hashSecret(token) }, body);
         return json(response, outcome.status, outcome.body, true);
       } catch {
         return json(response, 503, { error: "temporarily_unavailable" }, true);
