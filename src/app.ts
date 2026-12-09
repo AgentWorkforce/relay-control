@@ -56,7 +56,7 @@ import {
   PeopleInputError, PersonNotFoundError, peopleAudit, peopleReport, personSessions, recordPeopleView, UsagePeopleStore,
 } from "./usage/people.js";
 import { mcpReaderMarker, readerKindOf, readSessionRequest, readRefreshRequest, requestReadSession, SessionReadError } from "./session-read.js";
-import { readWorkGroups, workGroupsCursor, workGroupsError, type WorkGroupsOutcome } from "./session-intel-work-groups.js";
+import { readWorkGroups, workGroupsCursor, workGroupsError, workGroupsUnsupported, type WorkGroupsOutcome } from "./session-intel-work-groups.js";
 import { bearer } from "./auth/bearer.js";
 import { z } from "zod";
 import {
@@ -3537,7 +3537,12 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
           if (browser && !cookieDeleteAllowed(request, browserOrigins)) return workGroupsError(403, "forbidden");
           if (principal.pendingHandoff) return workGroupsError(403, "forbidden");
           if (!principal.scopes.includes("rth:read")) return workGroupsError(403, "forbidden");
-          const cursor = workGroupsCursor(url.searchParams);
+          const contracts = url.searchParams.getAll("contract");
+          if (contracts.length && (contracts.length !== 1 || contracts[0] !== "2")) {
+            return workGroupsUnsupported("unsupported_contract");
+          }
+          const version = contracts.length ? 2 : 1;
+          const cursor = workGroupsCursor(url.searchParams, version);
           if (cursor === null) return workGroupsError(409, "stale_cursor");
           rateLimit(response, `work-groups:${principal.userId}:${workspace.id}`,
             { limit: 30, windowMs: 60_000 }, "rate_limited", "Too many work groups requests");
@@ -3546,7 +3551,7 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
           const read = await readWorkGroups(config, {
             userId: principal.userId, organizationId: workspace.organizationId, workspaceId: workspace.id,
             role: workspace.role, callerToken: access.token, readerKind: readerKindOf(request),
-          }, cursor);
+          }, cursor, version);
           if (read.status !== 200) return read;
           // The Reader cannot see a member removed (or a sign-in revoked)
           // while the read was in flight, so authorize again at the response

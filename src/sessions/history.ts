@@ -152,12 +152,23 @@ export const UNSUPPORTED_BY_BACKEND = "unsupported_by_backend";
 
 export async function unsupportedReason(response: Response): Promise<string> {
   const body: unknown = await response.json().catch(() => null);
+  const reason = readErrorReason(body, response.status);
+  if (response.status !== 501 || reason !== "param_contract") return reason;
+  // Only an explicit unsupported reason permits the client to restart in v1.
+  if (!isRecord(body)) return UNSUPPORTED_BY_BACKEND;
+  if (body.error === undefined && body.code === undefined && body.reason === reason) return reason;
+  if (isRecord(body.error) && body.error.code === UNSUPPORTED_BY_BACKEND &&
+    body.error.reason === reason && (body.reason === undefined || body.reason === reason)) return reason;
+  return UNSUPPORTED_BY_BACKEND;
+}
+
+function readErrorReason(body: unknown, status: number): string {
   if (isRecord(body)) {
     if (nonEmptyString(body.reason)) return body.reason;
     // The native read API uses { error: { code, reason, message } }.
     if (isRecord(body.error)) {
       // Agent-filter 400s are classified by code, not by explanatory reason.
-      if (response.status === 400 && nonEmptyString(body.error.code)) return body.error.code;
+      if (status === 400 && nonEmptyString(body.error.code)) return body.error.code;
       if (nonEmptyString(body.error.reason)) return body.error.reason;
       if (nonEmptyString(body.error.code)) return body.error.code;
     }

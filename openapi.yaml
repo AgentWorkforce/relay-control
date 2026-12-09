@@ -7093,12 +7093,12 @@ paths:
         Control mints a person-bound rth:read token for exactly this {user,
         organization, workspace} (the session-read handoff, cached per caller
         session) and calls the Reader with
-        `GET /v1/session-intel/work-groups?workspace=<resolved id>[&cursor=]`.
+        `GET /v1/session-intel/work-groups?workspace=<resolved id>[&contract=2][&cursor=]`.
         The caller's own bearer never reaches the Reader, and the caller
         never receives a Reader token. Tenancy comes from the resolved
         workspace only: a `workspace` query parameter is ignored. A reply
         without `X-Relayhistory-Workspace-Id` equal to the workspace, or a page
-        that is not contract `session-intel-work-groups/1` for this workspace,
+        that does not match the requested version and resolved workspace,
         is refused as 502, as is one missing `snapshotId`, `asOf`,
         `sourceCoverage`, `groups` or `nextCursor`. There is no fallback to a
         broader read.
@@ -7117,6 +7117,11 @@ paths:
         `{"error":{"code","message","reason"?}}` (WorkGroupsError); only a 501
         carries a reason. Replies carry Cache-Control: private, no-store.
       parameters:
+        - name: contract
+          in: query
+          required: false
+          description: Omit for v1. Request 2 on every v2 page. Only a first-page 501 with reason param_contract permits a fresh unversioned traversal. Never carry a cursor between versions.
+          schema: { type: string, enum: ["2"] }
         - name: cursor
           in: query
           required: false
@@ -7124,7 +7129,7 @@ paths:
           schema: { type: string, minLength: 1, maxLength: 2048 }
       responses:
         "200":
-          description: One page of work groups, contract `session-intel-work-groups/1`, exactly as the Reader sent it.
+          description: One page of work groups in the requested version, as the Reader sent it.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/SessionIntelWorkGroupsPage" }
@@ -7159,8 +7164,8 @@ paths:
             (`work_group_viewer_scope_unavailable`,
             `work_group_cursor_unavailable`, ...); otherwise it is
             `work_groups_not_configured`, which also answers when session
-            access or the Reader is not configured here or the Reader answers
-            404.
+            access or the Reader is not configured here or a legacy v1 read returns
+            404. For v2, a Reader 404 is concealed as forbidden.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/WorkGroupsError" }
@@ -12620,12 +12625,11 @@ components:
     SessionIntelWorkGroupsPage:
       type: object
       description: |
-        The sessions pipeline's work-groups page, owned by relayhistory-pipeline
-        (`src/shared/work-groups/work-groups-v1.schema.json`). Control checks
-        only `contract` and `workspace` and passes the rest through unchanged.
+        The sessions pipeline owns work-group projection. Control validates the envelope, workspace and cursor
+        version before forwarding group contents unchanged.
       required: [contract, workspace, snapshotId, asOf, sourceCoverage, groups, nextCursor]
       properties:
-        contract: { type: string, enum: ["session-intel-work-groups/1"] }
+        contract: { type: string, enum: ["session-intel-work-groups/1", "session-intel-work-groups/2"] }
         workspace: { type: string, description: The resolved workspace id. }
         snapshotId: { type: string }
         asOf: { type: string, format: date-time }

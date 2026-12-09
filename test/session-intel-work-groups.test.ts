@@ -311,9 +311,9 @@ test("a database outage answers 502 upstream_failed in the contract's body, neve
 });
 
 /** The Reader's page, sent only after `during` ran: a change made while the read is in flight. */
-function pageAfter(during: () => Promise<unknown>): ReaderReply {
+function pageAfter(during: () => Promise<unknown>, result: ReaderReply = page("page-one")): ReaderReply {
   return (call, workspaceId, response) => {
-    void during().then(() => page("page-one")(call, workspaceId, response),
+    void during().then(() => result(call, workspaceId, response),
       (error: unknown) => { response.writeHead(599); response.end(String(error)); });
   };
 }
@@ -334,13 +334,14 @@ test("a member removed while the read is in flight gets the usual 403 and none o
 test("a cursor request is rechecked the same way, for the same person and workspace", async (t) => {
   const env = await setup(t);
   env.reply(pageAfter(() => env.database.query(
-    "DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [env.org.id, env.org.owner.id])));
-  const answer = await env.get("?cursor=synthetic-continuation");
+    "DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [env.org.id, env.org.owner.id]),
+    page("page-two", { contract: "session-intel-work-groups/2", groups: [fixture("semantic-group")] })));
+  const answer = await env.get("?contract=2&cursor=wg2.continuation");
   assertError(answer, 403, "forbidden");
   assert.equal(answer.raw, JSON.stringify({ error: answer.body.error }), "the body is the error envelope and nothing else");
   assert.equal(answer.raw.includes("example-"), false, "zero page data");
   const [call] = env.readerCalls();
-  assert.deepEqual(query(call!), { cursor: "synthetic-continuation", workspace: env.alpha.id });
+  assert.deepEqual(query(call!), { contract: "2", cursor: "wg2.continuation", workspace: env.alpha.id });
 });
 
 test("a sign-in revoked or a role changed while the read is in flight drops the page", async (t) => {
@@ -413,4 +414,60 @@ test("an outage during the re-check answers 502 and drops the page", async (t) =
     console.error = original;
   }
   assert.equal(env.readerCalls().length, 1);
+});
+
+test("negotiates every v2 page and passes the Reader's complete authorized projection", async (t) => {
+  const env = await setup(t);
+  const contract = "session-intel-work-groups/2";
+  const group = fixture("semantic-group");
+  const visible = { contract, groups: [group], nextCursor: "wg2.synthetic" };
+  env.reply(page("page-one", visible));
+  const first = await env.get("?contract=2");
+  assert.equal(first.status, 200, first.raw);
+  assert.deepEqual(first.body.groups, [group]);
+  // Reader now omits the whole group following a change in session visibility.
+  env.reply(page("page-two", { contract, groups: [] }));
+  const second = await env.get("?contract=2&cursor=" + first.body.nextCursor);
+  assert.equal(second.status, 200, second.raw);
+  assert.deepEqual(second.body, { ...fixture("page-two"), contract, workspace: env.alpha.id, groups: [] });
+  assert.deepEqual(env.readerCalls().map(query), [
+    { contract: "2", workspace: env.alpha.id },
+    { contract: "2", workspace: env.alpha.id, cursor: "wg2.synthetic" },
+  ]);
+  assert.ok(env.readerCalls().every(call => call.authorization === `Bearer ${READ_TOKEN}`));
+});
+
+test("old Reader explicitly refuses negotiation; the caller starts v1 from its first page", async (t) => {
+  const env = await setup(t);
+  env.reply(status(501, { error: { code: "unsupported_by_backend", reason: "param_contract" } }));
+  assertError(await env.get("?contract=2"), 501, "unsupported_by_backend", "param_contract");
+  assert.equal(env.readerCalls().length, 1);
+  env.reply(page("page-one"));
+  assert.equal((await env.get()).body.contract, "session-intel-work-groups/1");
+  assert.deepEqual(env.readerCalls().map(query), [
+    { contract: "2", workspace: env.alpha.id }, { workspace: env.alpha.id },
+  ]);
+});
+
+test("refuses stripped negotiation, cross-version cursors, concealment and downgrade during continuation", async (t) => {
+  const env = await setup(t);
+  env.reply(page("page-one")); // Reader silently ignored contract=2.
+  assertError(await env.get("?contract=2"), 502, "upstream_failed");
+  env.reply(page("page-one", { contract: "session-intel-work-groups/2", nextCursor: "wg1.old" }));
+  assertError(await env.get("?contract=2"), 502, "upstream_failed");
+  env.reply(page("page-two", { contract: "session-intel-work-groups/2", privateMetadata: "unrecognized" }));
+  assertError(await env.get("?contract=2"), 502, "upstream_failed");
+  assertError(await env.get("?contract=2&cursor=wg1.old"), 409, "stale_cursor");
+  assertError(await env.get("?cursor=wg2.new"), 409, "stale_cursor");
+  assert.equal(env.readerCalls().length, 3);
+  for (const code of [403, 404]) {
+    env.reply(status(code));
+    assertError(await env.get("?contract=2"), 403, "forbidden");
+  }
+  env.reply(status(501, { error: { code: "forbidden", reason: "param_contract" } }));
+  assertError(await env.get("?contract=2"), 501, "unsupported_by_backend", "work_groups_not_configured");
+  env.reply(status(501, { reason: "param_contract" }));
+  assertError(await env.get("?contract=2&cursor=wg2.new"), 409, "stale_cursor");
+  assert.equal(env.readerCalls().length, 7);
+  assert.ok(env.readerCalls().every(call => call.query.get("contract") === "2"));
 });
