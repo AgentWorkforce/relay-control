@@ -337,11 +337,22 @@ export class PasswordStore {
    * here, and the sign-in (and its session) rolls back.
    */
   async assertCredentialUnchanged(tx: SqlExecutor, userId: string, verifiedHash: string): Promise<void> {
-    const current = await tx.query<{ password_hash: string }>(
-      "SELECT password_hash FROM password_credentials WHERE user_id = $1",
+    const current = await tx.query<{ password_hash: string; confined_organization_id: string | null }>(
+      "SELECT password_hash, confined_organization_id FROM password_credentials WHERE user_id = $1",
       [userId],
     );
-    if (current.rows[0]?.password_hash !== verifiedHash) throw new CredentialChanged();
+    const row = current.rows[0];
+    if (row?.password_hash !== verifiedHash) throw new CredentialChanged();
+    // A confined (unproven) password signs in only while the person is still
+    // a member of the organization that set it; it never starts a session
+    // anywhere else (joining another organization already deleted it).
+    if (row.confined_organization_id) {
+      const member = await tx.query(
+        "SELECT 1 FROM organization_memberships WHERE organization_id = $1 AND user_id = $2",
+        [row.confined_organization_id, userId],
+      );
+      if (!member.rows.length) throw new CredentialChanged();
+    }
   }
 
   // ---- registration --------------------------------------------------------------
@@ -489,7 +500,8 @@ export class PasswordStore {
     }
     if (!await this.insertFirstCredential(tx, input.userId, input.stored)) throw new InvitePasswordRefused("password_already_set");
     // The invite link proves what the inviting organization asserted, not the mailbox.
-    await tx.query("UPDATE password_credentials SET address_proven = false WHERE user_id = $1", [input.userId]);
+    // Confined to the inviting organization: joining another one ends it (migration 0112 trigger).
+    await tx.query("UPDATE password_credentials SET address_proven = false, confined_organization_id = $2 WHERE user_id = $1", [input.userId, invite.organization_id]);
     // The password is set: no other outstanding way to choose a first one,
     // or a temporary password an owner set for the invite, still works.
     await tx.query("UPDATE password_registrations SET consumed_at = now() WHERE email = $1 AND consumed_at IS NULL", [invite.email]);
@@ -655,7 +667,8 @@ export class PasswordStore {
       }
       await this.upsertCredential(tx, userId, stored);
       // An emailed reset proves the mailbox; an owner's link does not.
-      await tx.query("UPDATE password_credentials SET address_proven = $2 WHERE user_id = $1", [userId, organizationId === null]);
+      // An owner's link confines it to that organization (migration 0112 trigger).
+      await tx.query("UPDATE password_credentials SET address_proven = $2, confined_organization_id = $3 WHERE user_id = $1", [userId, organizationId === null, organizationId]);
       await revoke(tx, userId);
       // Every other outstanding link for the person stops working too.
       await tx.query("UPDATE password_reset_tokens SET used_at = now() WHERE user_id = $1 AND used_at IS NULL", [userId]);

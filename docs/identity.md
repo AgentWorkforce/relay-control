@@ -809,10 +809,11 @@ audited, like the same answers on registration.
   answers `201 {userId, email, resetUrl, expiresAt}`. The link is the emailed
   reset's: `<site>/login/password/reset#token=sh_pr_...`, 30 minutes, stored
   only as a SHA-256 hash, and completing it revokes every session and pending
-  grant exactly like an emailed reset. As with an emailed reset, a session a
-  concurrent device poll or Desktop handoff exchange is issuing at that moment,
-  or one minted from an enrollment key, can survive (relay-control#439). The same rules as temporary passwords
-  decide who may create one (owners and the bootstrap bearer for anyone,
+  grant exactly like an emailed reset. As with an emailed reset, two kinds of
+  session can survive it: one that a concurrent device poll or Desktop handoff
+  exchange issues at that moment, and one minted from an enrollment key
+  (relay-control#439). The same rules as temporary passwords decide who may
+  create one (owners and the bootstrap bearer for anyone,
   admins for members, from the dashboard's account session). The link belongs
   to the organization it was created in (migration 0112): creation answers 409
   `member_of_other_organizations`, and the transaction that completes it 409
@@ -828,11 +829,23 @@ audited, like the same answers on registration.
   chosen from an invite link or an organization-bound reset link (created by
   an owner, an admin or the bootstrap bearer) proves only what that
   organization asserted, not the mailbox (`password_credentials.address_proven`,
-  migration 0112). Signing in with it is not treated as a verified address:
-  it accepts no other organization's open invite without that invite's own
-  link, and earns no `SELFHOST_ADMIN_EMAILS` grant or domain auto-join. An
-  emailed registration or reset proves the address again. Credentials that
-  existed before 0112, and temporary passwords, keep today's behaviour.
+  migration 0112). It is confined to that organization
+  (`password_credentials.confined_organization_id`):
+  - Signing in with it is not treated as a verified address. It accepts no
+    other organization's open invite, and earns no `SELFHOST_ADMIN_EMAILS`
+    grant or domain auto-join.
+  - It signs in only while the person is a member of that organization.
+  - When the person joins any other organization, by whatever path (an
+    emailed link, an invite, an admin adding them, creating one), a database
+    trigger deletes the password and revokes every session of the person, so
+    no session it started can switch into the new membership. The sign-in that
+    joined keeps its new session. The person then signs in by email or gets a
+    new reset link.
+  - Deleting that organization deletes the password.
+
+  An emailed registration or reset proves the address again and lifts the
+  confinement. Credentials that existed before 0112, and temporary passwords,
+  keep today's behaviour.
 - Without SMTP configured, `/login` and the reset page tell people to ask an
   owner or admin for a reset link. With SMTP configured, the reset page and its
   "check your email" answer add that hint in case no email arrives (a failing

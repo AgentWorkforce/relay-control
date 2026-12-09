@@ -16,3 +16,40 @@ ALTER TABLE password_reset_tokens
 -- keep today's behaviour (true).
 ALTER TABLE password_credentials
   ADD COLUMN IF NOT EXISTS address_proven boolean NOT NULL DEFAULT true;
+
+-- The organization an unproven password is confined to: the one whose invite
+-- link or reset link set it. NULL exactly when the address is proven. The
+-- password is usable only while the person belongs to no other
+-- organization: joining another one, by any path, deletes it and revokes
+-- every session of the person (a session of this password could otherwise
+-- switch into the new membership). Deleting that organization deletes the
+-- password.
+ALTER TABLE password_credentials
+  ADD COLUMN IF NOT EXISTS confined_organization_id uuid REFERENCES organizations(id) ON DELETE CASCADE;
+ALTER TABLE password_credentials DROP CONSTRAINT IF EXISTS password_credentials_confinement;
+ALTER TABLE password_credentials ADD CONSTRAINT password_credentials_confinement
+  CHECK (address_proven = (confined_organization_id IS NULL));
+
+CREATE OR REPLACE FUNCTION end_confined_password_on_other_membership() RETURNS trigger
+LANGUAGE plpgsql AS $$
+BEGIN
+  DELETE FROM password_credentials
+   WHERE user_id = NEW.user_id
+     AND confined_organization_id IS NOT NULL
+     AND confined_organization_id <> NEW.organization_id;
+  IF FOUND THEN
+    UPDATE person_device_credentials
+       SET revoked_at = now(), upstream_revoked_at = NULL, updated_at = now()
+     WHERE revoked_at IS NULL
+       AND session_id IN (SELECT id FROM token_sessions WHERE user_id = NEW.user_id AND revoked_at IS NULL);
+    UPDATE token_sessions
+       SET revoked_at = now(), revoked_reason = 'confined_password_ended', updated_at = now()
+     WHERE user_id = NEW.user_id AND revoked_at IS NULL;
+  END IF;
+  RETURN NULL;
+END $$;
+
+DROP TRIGGER IF EXISTS end_confined_password_on_other_membership ON organization_memberships;
+CREATE TRIGGER end_confined_password_on_other_membership
+  AFTER INSERT ON organization_memberships
+  FOR EACH ROW EXECUTE FUNCTION end_confined_password_on_other_membership();

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import test from "node:test";
+import { hashSecret } from "../src/crypto.js";
 import { RESET_TTL_MS } from "../src/identity/password/store.js";
 import {
   API,
@@ -416,7 +418,7 @@ test("reset link: belongs to its organization; refused at creation and at use wh
   await join(ctx, owner, "moves@acme.test");
   const id = await userId(ctx, "moves@acme.test");
   const other = "00000000-0000-4000-8000-000000000091";
-  const hash = async () => (await ctx.database.query<{ password_hash: string }>("SELECT password_hash FROM password_credentials WHERE user_id = $1", [id])).rows[0]!.password_hash;
+  const hash = async () => (await ctx.database.query<{ password_hash: string }>("SELECT password_hash FROM password_credentials WHERE user_id = $1", [id])).rows[0]?.password_hash ?? null;
   const original = await hash();
   await ctx.database.query("INSERT INTO organizations (id, name) VALUES ($1, 'Other')", [other]);
   const stored = await ctx.database.query<{ organization_id: string | null }>("SELECT organization_id FROM password_reset_tokens");
@@ -446,6 +448,8 @@ test("reset link: belongs to its organization; refused at creation and at use wh
   const second = await call(ctx.origin, resetLinkPath(org, id), { cookie: owner, json: {} });
   assert.equal(second.status, 201, second.text);
   await ctx.database.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'member')", [other, id]);
+  // Joining another organization also ends the invite-set (confined) password.
+  assert.equal(await hash(), null, "the confined password is gone once the person joins another organization");
   assert.equal((await call(ctx.origin, `${API}/reset/complete`, { json: { token: resetToken(second.body.resetUrl), password: "a takeover passphrase" } })).body.error, "reset_link_not_applicable");
 
   // Removed from the organization that created it.
@@ -455,7 +459,7 @@ test("reset link: belongs to its organization; refused at creation and at use wh
   assert.equal(third.status, 201, third.text);
   await ctx.database.query("DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [org, id]);
   assert.equal((await call(ctx.origin, `${API}/reset/complete`, { json: { token: resetToken(third.body.resetUrl), password: "a takeover passphrase" } })).body.error, "reset_link_not_applicable");
-  assert.equal(await hash(), original, "no refused link changed the password");
+  assert.equal(await hash(), null, "no refused link set a password");
 });
 
 test("an emailed reset (no organization) still completes for a person who belongs to several organizations", async (t) => {
@@ -567,10 +571,64 @@ test("an invite-chosen password stays scoped: a later invite from another organi
   // An owner's reset link marks even a proven password unproven (as if an
   // emailed registration had proven it earlier).
   await ctx.database.query("UPDATE organization_invitations SET revoked_at = now() WHERE id = '00000000-0000-4000-8000-0000000000a2'");
-  await ctx.database.query("UPDATE password_credentials SET address_proven = true WHERE user_id = $1", [id]);
+  await ctx.database.query("UPDATE password_credentials SET address_proven = true, confined_organization_id = NULL WHERE user_id = $1", [id]);
   assert.equal(await proven(), true);
   const link = await call(ctx.origin, resetLinkPath(await organizationId(ctx), id), { cookie: owner, json: {} });
   assert.equal(link.status, 201, link.text);
   assert.equal((await call(ctx.origin, `${API}/reset/complete`, { json: { token: resetToken(link.body.resetUrl), password: "quiet orchard copper forty" } })).status, 200);
   assert.equal(await proven(), false);
+});
+
+test("a confined (invite-set) password never reaches another organization: joining one ends it and every session", async (t) => {
+  const ctx = await setup(t, { env: { SELFHOST_SETUP_KEY: SETUP_KEY, SELFHOST_TENANCY: "multi", SELFHOST_AUTO_JOIN_DOMAINS: "" } });
+  const owner = await ownerCookie(ctx);
+  const orgA = await organizationId(ctx);
+  const fromInvite = await join(ctx, owner, "e@acme.test");
+  const id = await userId(ctx, "e@acme.test");
+  const confined = async () => (await ctx.database.query<{ confined_organization_id: string | null }>(
+    "SELECT confined_organization_id FROM password_credentials WHERE user_id = $1", [id])).rows[0]?.confined_organization_id;
+  assert.equal(await confined(), orgA, "the invite-set password is confined to the inviting organization");
+  // Organization A's side can sign in with P while E belongs only to A.
+  const asP = await login(ctx, "e@acme.test", CHOSEN, "198.51.100.81");
+  assert.equal(asP.status, 200, asP.text);
+  const pSession = sessionCookie(asP);
+
+  // Organization B invites E; E joins B through an emailed sign-in link (mailbox proof).
+  const orgB = randomUUID();
+  const workspaceB = randomUUID();
+  await ctx.database.query("INSERT INTO organizations (id, name) VALUES ($1, 'B')", [orgB]);
+  await ctx.database.query(`INSERT INTO workspaces (id, organization_id, name, relaycast_workspace_id, relaycast_api_key_ciphertext)
+    VALUES ($1, $2, 'B', $3, 'x')`, [workspaceB, orgB, `rc-${workspaceB}`]);
+  const inviteB = `sh_inv_${randomUUID().replaceAll("-", "")}`;
+  await ctx.database.query(`INSERT INTO organization_invitations (id, organization_id, email, role, token_hash, expires_at)
+    VALUES ($1, $2, 'e@acme.test', 'member', $3, now() + interval '1 day')`, [randomUUID(), orgB, hashSecret(inviteB)]);
+  await ctx.identity.idle();
+  assert.equal((await call(ctx.origin, "/login/email", { method: "POST", form: { email: "e@acme.test", next: "/", invite: inviteB } })).status, 200);
+  await ctx.identity.idle();
+  const link = new URL(/Sign in: (\S+)/.exec(ctx.mailer.sent.at(-1)!.text)![1]!);
+  const joined = await call(ctx.origin, "/login/email/verify", { method: "POST", form: { token: link.searchParams.get("token")! } });
+  assert.equal(joined.status, 303, joined.text);
+  const memberB = await ctx.database.query("SELECT 1 FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [orgB, id]);
+  assert.equal(memberB.rows.length, 1, "E is in B");
+
+  // P is gone, and so is every session that could have switched into B.
+  assert.equal(await confined(), undefined, "the confined password is deleted");
+  assert.equal((await login(ctx, "e@acme.test", CHOSEN, "198.51.100.82")).status, 401, "P no longer signs in anywhere");
+  assert.equal((await session(ctx, pSession)).status, 401, "the session P started is revoked");
+  assert.equal((await session(ctx, fromInvite)).status, 401, "the invite-link session is revoked");
+  const live = await ctx.database.query<{ organization_id: string }>(
+    "SELECT organization_id FROM token_sessions WHERE user_id = $1 AND revoked_at IS NULL", [id]);
+  assert.deepEqual(live.rows.map((row) => row.organization_id), [orgB], "only the mailbox-proven sign-in to B is live");
+});
+
+test("a confined password does not sign in once the person has left its organization", async (t) => {
+  const ctx = await noSmtp(t, { SELFHOST_TENANCY: "multi", SELFHOST_AUTO_JOIN_DOMAINS: "" });
+  const owner = await ownerCookie(ctx);
+  await join(ctx, owner, "left@acme.test");
+  const id = await userId(ctx, "left@acme.test");
+  await ctx.database.query("DELETE FROM organization_memberships WHERE user_id = $1", [id]);
+  const tried = await login(ctx, "left@acme.test", CHOSEN, "198.51.100.83");
+  assert.notEqual(tried.status, 200, tried.text);
+  const orgs = await ctx.database.query("SELECT 1 FROM organization_memberships WHERE user_id = $1", [id]);
+  assert.equal(orgs.rows.length, 0, "no personal organization was created for it");
 });
