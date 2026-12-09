@@ -2,6 +2,7 @@ import { checkHistoryToken, HISTORY_CHECK } from "./shepherd/history.js";
 import { IOS_NATIVE_CLIENT, IOS_NATIVE_DEVICE_CONSENT, iosInboxOnlySession, iosNativeSession, parseIosDeviceStart } from "./auth/ios-native-proof.js";
 import { MAX_WAG_FORM_BYTES, workloadOAuthError, type WagOAuth } from "./wag/oauth.js";
 import { WORKLOAD_GRANT_PATH, type WagSpawnBroker } from "./wag/spawn-broker.js";
+import type { WorkloadRevocation } from "./wag/store.js";
 import { authenticatedCaller, decideOpRequest, enrollmentPath, verifierPath, unavailable as opUnavailable, type OpAuthority } from "./op-intake.js";
 import { page } from "./identity/pages.js";
 import { revokeOrganizationMcpOAuthGrants } from "./mcp/oauth/revocations.js";
@@ -497,6 +498,7 @@ export function createApp(input: {
   sessionAudienceEngine?: AudienceEngine | null;
   workloadOAuth?: WagOAuth;
   workloadSpawnBroker?: WagSpawnBroker;
+  revokeWorkloadSpawn?: (input: WorkloadRevocation) => Promise<boolean>;
   config: SelfhostConfig;
   store: ControlPlaneStore;
   flows?: FlowsStore | (() => FlowsStore);
@@ -2621,6 +2623,27 @@ export function createApp(input: {
         console.warn("[selfhost-api] workload grant unavailable", error instanceof TypeError ? "TypeError" : "Error");
         return json(response, 503, { error: "temporarily_unavailable" }, true);
       }
+    }
+
+    const workloadSpawn = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/workloads\/by-spawn\/([^/]+)$/);
+    if (workloadSpawn && method === "DELETE" && input.revokeWorkloadSpawn) {
+      if (!bearer(request) && !cookieDeleteAllowed(request, browserOrigins)) {
+        throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
+      }
+      const { principal, workspace } = await workspaceAccess(request, workloadSpawn[0]!, true);
+      if (!principal.scopes.includes(ACCOUNT_SCOPE) || principal.pendingHandoff || principal.handoff || principal.provisionedByTokenId) {
+        throw new HttpError(403, "insufficient_scope", "A human account session is required to revoke workload authorization");
+      }
+      rateLimit(response, `workload-revoke:${workspace.id}:${principal.userId}`, AGENT_NAMES_RATE, "rate_limited", "Workload revocation rate limited");
+      const spawnId = workloadSpawn[1]!;
+      if (!isUuid(spawnId) || !await input.revokeWorkloadSpawn({
+        workspaceId: workspace.id, organizationId: workspace.organizationId, actorUserId: principal.userId, spawnId,
+      })) {
+        throw new HttpError(404, "workload_not_found", "Workload spawn not found");
+      }
+      response.writeHead(204, { "cache-control": "no-store" });
+      response.end();
+      return;
     }
 
     // Relay node broker (docs/relay-node-credential.md): a relay-node token

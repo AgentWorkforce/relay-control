@@ -329,6 +329,7 @@ const app = createApp({
   sessionAudienceEngine: audienceEngine,
   workloadOAuth: workloadRuntime?.workloadOAuth,
   workloadSpawnBroker: workloadRuntime?.workloadSpawnBroker,
+  revokeWorkloadSpawn: workloadRuntime?.revokeWorkloadSpawn,
   skipProvider: skip,
   opAuthority: composeOpAuthority(process.env, config.publicBaseUrl, database),
   config,
