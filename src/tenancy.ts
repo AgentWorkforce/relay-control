@@ -91,13 +91,31 @@ export function loadTenancyConfig(env: Env = process.env): TenancyConfig {
  *   - membership removal: 2, 3, 5, then the cascade to 7; the enrollment
  *     keys its hook revokes (6, then 7) come after that cascade, a
  *     suspected pre-existing inversion tracked in relay-control#441;
- *   - password change and reset (revokeForCredentialChange): 1, 2, 6, 7;
- *   - reset-link creation: 1, 3, 5, then the token row;
- *   - device approval: 1, 3, 5 (workspace share, membership share), 7 (read
- *     of the approving session), then the device authorization;
- *   - Desktop issuance from a session, and workspace switch: 1, 3 (source
- *     and target organizations), 5 (source and target workspaces share,
- *     membership share), 7 (source session FOR UPDATE), then the new session;
+ *   - password change (PasswordStore.changeOwnPassword, then
+ *     revokeForCredentialChange): 1, then 5 (the credential row FOR UPDATE
+ *     and the person's password-token rows), then 2, 6 (enrollment keys), 7;
+ *   - password reset, emailed or from a reset link (PasswordStore
+ *     .completeReset, then revokeAllForUser and
+ *     voidPendingAuthorizationsForUser): 1, then 5 (the reset token, the
+ *     credential and the password-token rows), then 2, 7 (sessions, MCP
+ *     grants, Desktop relay identities, device authorizations, MCP codes); no
+ *     keys (relay-control#439);
+ *     both take the user lock (2) after those step-5 rows. That is safe
+ *     because they hold the identity lock (1) throughout, and no path that
+ *     holds the user lock waits on a credential, reset-token or other
+ *     password-token row (removal and revokeAllForUser touch none of them);
+ *   - reset-link creation: 1, 3, 5 (membership shares), then the token row;
+ *   - device approval: 1, 3, 5 (workspace share, membership share), 7 (a
+ *     plain read of the approving session), then the device authorization;
+ *   - workspace switch: 1, 3 (source and target organizations), 5 (source
+ *     and target workspaces share, target membership share), 7 (source
+ *     session FOR UPDATE), then the new session and the users row (the
+ *     identity lock already serializes every other writer of that row);
+ *   - Desktop issuance from a session: 1, 3 (source and target
+ *     organizations), 5 (source and target workspaces share), 7 (source
+ *     session FOR UPDATE), then the new session. Its membership check
+ *     (issueTokens) is a plain read; the organization locks keep a removal
+ *     out until it commits;
  *   - ApiTokenStore.revokeIn: 6, 7.
  */
 export const ORGANIZATION_CREATE_LOCK = 1947182642;

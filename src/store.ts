@@ -2256,14 +2256,7 @@ export class ControlPlaneStore {
         [input.sessionId, input.userId, input.workspaceId])).rows[0];
       if (!parents?.target_org) return null;
       await this.lockSessionParents(tx, [parents.source_org, parents.target_org], [parents.source_ws, input.workspaceId]);
-      const current = await tx.query<{ label: string | null; token_family_id: string }>(
-        `SELECT label, token_family_id FROM token_sessions
-          WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND $3 = ANY(scopes)
-          FOR UPDATE`,
-        [input.sessionId, input.userId, ACCOUNT_SCOPE],
-      );
-      const session = current.rows[0];
-      if (!session) return null;
+      // The target membership (step 5) before the source session (step 7).
       const target = await tx.query<{ organization_id: string }>(
         `SELECT w.organization_id
            FROM workspaces w
@@ -2275,6 +2268,14 @@ export class ControlPlaneStore {
       );
       const organizationId = target.rows[0]?.organization_id;
       if (!organizationId) return null;
+      const current = await tx.query<{ label: string | null; token_family_id: string }>(
+        `SELECT label, token_family_id FROM token_sessions
+          WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND $3 = ANY(scopes)
+          FOR UPDATE`,
+        [input.sessionId, input.userId, ACCOUNT_SCOPE],
+      );
+      const session = current.rows[0];
+      if (!session) return null;
       const tokens = await this.issueTokens(tx, {
         userId: input.userId,
         organizationId,
