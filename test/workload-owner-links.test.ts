@@ -26,13 +26,14 @@ test("a paired Cloud service redeems one proof from a signed-in Control account"
   await db.query(`INSERT INTO workspaces (id, organization_id, name, relaycast_workspace_id, relaycast_api_key_ciphertext)
     VALUES ($1, $2, 'Example workspace', $3, 'fixture-binding')`, [workspace, org, relayWorkspace]);
 
-  async function session(scopes: string[]) {
+  async function session(scopes: string[], authenticatedAt: "recent" | "expired" | "unknown" = "recent") {
     const id = randomUUID();
     const token = opaqueToken("sh_at_");
     await db.query(`INSERT INTO token_sessions (id, token_family_id, user_id, organization_id, workspace_id, label, scopes,
-      access_token_hash, refresh_token_hash, access_token_expires_at, refresh_token_expires_at)
-      VALUES ($1, $1, $2, $3, $4, 'Example session', $5, $6, $7, now() + interval '1 hour', now() + interval '1 day')`,
-    [id, owner, org, workspace, scopes, hashSecret(token), hashSecret(opaqueToken("sh_rt_"))]);
+      access_token_hash, refresh_token_hash, access_token_expires_at, refresh_token_expires_at, browser_authenticated_at, last_refreshed_at)
+      VALUES ($1, $1, $2, $3, $4, 'Example session', $5, $6, $7, now() + interval '1 hour', now() + interval '1 day',
+      CASE $8::text WHEN 'recent' THEN now() WHEN 'expired' THEN now() - interval '10 minutes' END, now())`,
+    [id, owner, org, workspace, scopes, hashSecret(token), hashSecret(opaqueToken("sh_rt_")), authenticatedAt]);
     return token;
   }
 
@@ -85,12 +86,29 @@ test("a paired Cloud service redeems one proof from a signed-in Control account"
   assert.equal((await confirm(proof, browser, confirmPath.replace(workspace, randomUUID()))).status, 404);
   assert.equal((await confirm({ ...proof, registration_revision: revision - 1 })).status, 404);
   assert.equal((await confirm({ ...proof, owner_id: randomUUID() })).status, 400);
+  for (const freshness of ["expired", "unknown"] as const) {
+    const stale = await session(["account"], freshness);
+    const rejection = await confirm(proof, { ...browser, cookie: `agent_relay_session=${stale}` });
+    assert.equal(rejection.status, 403);
+    assert.deepEqual(rejection.body, { error: "recent_authentication_required" });
+  }
+  const screen = await fetch(local + `/cloud/workload-owner-links/confirm?registration_id=${registrationId}`, {
+    headers: { cookie: browser.cookie },
+  });
+  assert.equal(screen.status, 200);
+  assert.match(screen.headers.get("content-security-policy") ?? "", /frame-ancestors 'none'/);
+  assert.match(screen.headers.get("cache-control") ?? "", /no-store/);
+  const content = await screen.text();
+  assert.match(content, /owner@example\.test/);
+  assert.match(content, /Example workspace/);
+  assert.match(content, /cloud\.example\.test/);
 
   const issued = await confirm(proof);
   assert.equal(issued.status, 201);
   assert.match(issued.headers.get("cache-control") ?? "", /no-store/);
   assert.equal(issued.body.expires_in, 120);
   assert.equal(issued.body.cloud_origin, cloud);
+  assert.equal(issued.body.owner_label, "owner@example.test");
   const use = { ...proof, code: issued.body.code };
   assert.equal((await confirm(proof)).status, 409);
   assert.equal((await redeem(use, lookupToken)).status, 401);
@@ -106,7 +124,7 @@ test("a paired Cloud service redeems one proof from a signed-in Control account"
   const accepted = attempted.find(result => result.status === 200)!;
   assert.match(accepted.headers.get("cache-control") ?? "", /no-store/);
   assert.deepEqual(accepted.body, { ...proof, iss: `${origin}/workload-issuers/${workspace}`, workspace,
-    relaycast_workspace: relayWorkspace, cloud_origin: cloud, owner_id: owner, proof_id: accepted.body.proof_id });
+    relaycast_workspace: relayWorkspace, cloud_origin: cloud, owner_id: owner, owner_label: "owner@example.test", proof_id: accepted.body.proof_id });
   const persisted = await db.query("SELECT code_hash, challenge_hash FROM relay_workload_owner_link_codes WHERE id = $1", [accepted.body.proof_id]);
   assert.deepEqual(persisted.rows, [{ code_hash: hashSecret(use.code), challenge_hash: hashSecret(proof.challenge) }]);
   const audit = await db.query("SELECT action, actor_id FROM admin_audit_events WHERE target = $1 ORDER BY action", [accepted.body.proof_id]);

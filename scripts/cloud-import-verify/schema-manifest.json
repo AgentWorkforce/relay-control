@@ -115,7 +115,8 @@
     {"name":"0111_owner_input_pin_time.sql","sha256":"14472cfa8d391e6043695eb2bc3b57bc9b966dbd885dfb976263626b6c9019a0"},
     {"name":"0112_password_reset_link_organization.sql","sha256":"e7862e256b86c98bb1b1248597926522cce0301dc1fcb29331a7fd36c324073a"},
     {"name":"0113_workload_authorization_grants.sql","sha256":"04e7b0f7f8f05eb7ebf8aeed898b9651986fdf0f924ce350a36ae9ba84ac191e"},
-    {"name":"0114_wag_owner_link_proofs.sql","sha256":"34e2f28740932fb66b0320f9e04e244c16baad8a3f0c68a8dab8590cf69fe2cb"}
+    {"name":"0114_wag_owner_link_proofs.sql","sha256":"34e2f28740932fb66b0320f9e04e244c16baad8a3f0c68a8dab8590cf69fe2cb"},
+    {"name":"0115_workload_owner_link_recent_auth.sql","sha256":"52c47fe3202e67c9d7a1274a7878cf170b9b7f15f6184c50b1cc5bfafdbbb578"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -1556,6 +1557,7 @@
     {"kind":"column","name":"public.temporary_passwords.used_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":9,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.token_sessions.access_token_expires_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":10,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.token_sessions.access_token_hash","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":8,"type":"text"}},
+    {"kind":"column","name":"public.token_sessions.browser_authenticated_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":26,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.token_sessions.client_platform","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":23,"type":"text"}},
     {"kind":"column","name":"public.token_sessions.client_version","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":22,"type":"text"}},
     {"kind":"column","name":"public.token_sessions.created_at","definition":{"collation":null,"default":"now()","generated":"","identity":"","not_null":true,"position":14,"type":"timestamp with time zone"}},

@@ -2272,8 +2272,8 @@ export class ControlPlaneStore {
       );
       const organizationId = target.rows[0]?.organization_id;
       if (!organizationId) return null;
-      const current = await tx.query<{ label: string | null; token_family_id: string }>(
-        `SELECT label, token_family_id FROM token_sessions
+      const current = await tx.query<{ label: string | null; browser_authenticated_at: Date | string | null }>(
+        `SELECT label, browser_authenticated_at FROM token_sessions
           WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND $3 = ANY(scopes)
           FOR UPDATE`,
         [input.sessionId, input.userId, ACCOUNT_SCOPE],
@@ -2285,7 +2285,7 @@ export class ControlPlaneStore {
         organizationId,
         workspaceId: input.workspaceId,
         label: session.label,
-      }, { scopes: ACCOUNT_SCOPES });
+      }, { scopes: ACCOUNT_SCOPES, browserAuthenticatedAt: session.browser_authenticated_at ? new Date(session.browser_authenticated_at) : undefined });
       await tx.query(
         `UPDATE token_sessions
             SET revoked_at = now(), revoked_reason = 'workspace_switch', updated_at = now()
@@ -2602,9 +2602,9 @@ export class ControlPlaneStore {
    */
   async issueBrowserSession(
     tx: SqlExecutor,
-    input: { userId: string; organizationId: string; workspaceId: string; label: string },
+    input: { userId: string; organizationId: string; workspaceId: string; label: string; browserAuthenticatedAt?: Date },
   ): Promise<IssuedTokens> {
-    return this.issueTokens(tx, input, { scopes: ACCOUNT_SCOPES });
+    return this.issueTokens(tx, input, { scopes: ACCOUNT_SCOPES, browserAuthenticatedAt: input.browserAuthenticatedAt });
   }
 
   /**
@@ -2643,6 +2643,7 @@ export class ControlPlaneStore {
       desktopExchangeChallenge?: string;
       desktopHostName?: string;
       desktopVerified?: boolean;
+      browserAuthenticatedAt?: Date;
       /** A desktop-enrollment key's id (token_sessions.provisioned_by_token_id). */
       provisionedByTokenId?: string;
     },
@@ -2672,9 +2673,9 @@ export class ControlPlaneStore {
         (id, token_family_id, user_id, organization_id, workspace_id, label, scopes,
          access_token_hash, refresh_token_hash, access_token_expires_at, refresh_token_expires_at,
          desktop_exchange_challenge, desktop_host_name, desktop_verified_at,
-         provisioned_by_token_id)
+         provisioned_by_token_id, browser_authenticated_at)
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-               CASE WHEN $14::boolean THEN now() ELSE NULL END, $15)`,
+               CASE WHEN $14::boolean THEN now() ELSE NULL END, $15, $16)`,
       [
         sessionId,
         options.tokenFamilyId ?? randomUUID(),
@@ -2691,6 +2692,7 @@ export class ControlPlaneStore {
         options.desktopHostName ?? null,
         options.desktopVerified === true,
         options.provisionedByTokenId ?? null,
+        options.browserAuthenticatedAt ?? null,
       ],
     );
     return {

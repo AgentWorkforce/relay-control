@@ -1,6 +1,6 @@
 # Reviewed target schema and verification scope
 
-`schema-manifest.json` is a committed reference built from all 114 checked-in
+`schema-manifest.json` is a committed reference built from all 115 checked-in
 Control migrations (including Codex sender adoption, Skip task grants, Grok
 routine receipts, the workspace group directory and the device web-session
 binding, operator-approved OP runtime authority, human inbox requests,
@@ -129,3 +129,6 @@ unchanged. The inventory was generated from the isolated PostgreSQL 15 fixture.
 It adds one table, 12 columns, five constraints and five indexes. The previous
 2,878 definitions and 113 migration hashes match the prior manifest. The
 inventory was generated from the isolated PostgreSQL 15 fixture.
+
+0115 adds the nullable browser authentication timestamp to Control's token
+sessions. Existing sessions retain a null timestamp until a new verified sign-in.

@@ -1,10 +1,11 @@
 import { MAX_WAG_FORM_BYTES, workloadOAuthError, type WagOAuth } from "./wag/oauth.js";
-import { WORKLOAD_OWNER_LINK_REDEEM_PATH, type WagOwnerLinks } from "./wag/owner-links.js";
+import { WORKLOAD_OWNER_LINK_CONFIRM_PAGE, WORKLOAD_OWNER_LINK_REDEEM_PATH, type WagOwnerLinks } from "./wag/owner-links.js";
+import { ownerLinkPage } from "./wag/owner-link-page.js";
 import { WORKLOAD_OWNER_LOOKUP_PATH, type WagOwnerLookup } from "./wag/owner-lookup.js";
 import { WORKLOAD_GRANT_PATH, type WagSpawnBroker } from "./wag/spawn-broker.js";
 import type { WorkloadRevocation } from "./wag/store.js";
 import { authenticatedCaller, decideOpRequest, enrollmentPath, verifierPath, unavailable as opUnavailable, type OpAuthority } from "./op-intake.js";
-import { page } from "./identity/pages.js";
+import { page, PAGE_CSP } from "./identity/pages.js";
 import { revokeOrganizationMcpOAuthGrants } from "./mcp/oauth/revocations.js";
 import { createMcpOAuthHttpModule } from "./mcp/oauth/routes.js";
 import { McpOAuthStore } from "./mcp/oauth/store.js";
@@ -1654,6 +1655,26 @@ export function createApp(input: {
     }
 
     const workloadOwnerLinks = input.workloadOwnerLinks;
+    if (method === "GET" && publicPath === WORKLOAD_OWNER_LINK_CONFIRM_PAGE && workloadOwnerLinks) {
+      const registrationId = url.searchParams.get("registration_id") ?? "";
+      if (!/^[0-9a-f-]{36}$/i.test(registrationId)) throw new HttpError(404, "registration_not_found", "Registration not found");
+      const token = controlSessionToken(request.headers.cookie);
+      const principal = token && !bearer(request) ? await store.authenticateAccessToken(token) : null;
+      const preview = token && principal?.scopes.includes(ACCOUNT_SCOPE) && !principal.handoff && !principal.pendingHandoff
+        ? await workloadOwnerLinks.preview({ sessionId: principal.sessionId, userId: principal.userId, workspaceId: principal.workspaceId,
+          organizationId: principal.organizationId, accessHash: hashSecret(token) }, registrationId) : null;
+      const next = WORKLOAD_OWNER_LINK_CONFIRM_PAGE + "?registration_id=" + encodeURIComponent(registrationId);
+      response.setHeader("cache-control", "no-store");
+      response.setHeader("content-security-policy", PAGE_CSP);
+      response.setHeader("referrer-policy", "no-referrer");
+      text(response, 200, ownerLinkPage({
+        registrationId, signInPath: "/login?next=" + encodeURIComponent(next),
+        confirmation: preview && principal ? { email: preview.email, workspaceName: principal.workspaceName, cloudOrigin: preview.cloud_origin,
+          requestPath: "/cloud/api/v1/workspaces/" + encodeURIComponent(principal.workspaceId) + "/workload-owner-links/confirm",
+          revision: preview.registration_revision, recent: preview.recent } : null,
+      }), "text/html");
+      return;
+    }
     if (method === "POST" && publicPath === WORKLOAD_OWNER_LINK_REDEEM_PATH && workloadOwnerLinks) {
       const caller = workloadOwnerLinks.authenticate(bearer(request));
       if (!caller) {

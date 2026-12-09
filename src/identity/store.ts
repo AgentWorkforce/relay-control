@@ -142,6 +142,8 @@ function bridgeRefusal(reason: CloudBridgeAccountReason): IdentityError {
 }
 
 type SignInInput = {
+  /** Authentication time independently verified in the provider's ID token. */
+  providerAuthenticatedAt?: Date;
   /**
    * Where this account is being created (users.signup_source, 0068), when the
    * sign-in names it. Written only when the user row is created.
@@ -195,6 +197,7 @@ type SignInContext = {
   inviteTokenHash: string | null;
   inviteMustBePending: boolean;
   method: SignInMethod;
+  browserAuthenticatedAt?: Date;
   /** The address is verified for domain auto-join (see signIn). */
   emailVerified: boolean;
   /** The address was positively verified (email link, password, OIDC email_verified: true). */
@@ -231,7 +234,7 @@ export class IdentityStore {
     private readonly options: {
       inviteTtlMs: number;
       autoJoinDomains: string[];
-      issueSession: (tx: SqlExecutor, input: { userId: string; organizationId: string; workspaceId: string; label: string }) => Promise<IssuedTokens>;
+      issueSession: (tx: SqlExecutor, input: { userId: string; organizationId: string; workspaceId: string; label: string; browserAuthenticatedAt?: Date }) => Promise<IssuedTokens>;
       now?: () => number;
       /** SELFHOST_TENANCY (default single). */
       tenancy?: TenancyConfig;
@@ -1115,6 +1118,7 @@ export class IdentityStore {
       inviteTokenHash: input.inviteTokenHash,
       inviteMustBePending: input.inviteMustBePending === true,
       method: input.method,
+      browserAuthenticatedAt: input.method === "password" || input.method === "email" ? new Date(this.now()) : input.providerAuthenticatedAt,
       emailVerified: input.emailVerified !== false,
       addressVerified: input.emailVerified === true,
       domainJoin: input.domainJoin !== false,
@@ -1320,6 +1324,7 @@ export class IdentityStore {
       userId,
       organizationId,
       workspaceId,
+      browserAuthenticatedAt: context.browserAuthenticatedAt,
       label: method === "oidc" ? "Browser sign-in (SSO)" : method === "microsoft" ? "Browser sign-in (Microsoft)" : method === "password" ? "Browser sign-in (password)" : "Browser sign-in (email link)",
     });
     if (onSignedIn) await onSignedIn(tx, userId);
@@ -1523,6 +1528,7 @@ export class IdentityStore {
         userId: input.userId,
         organizationId: input.organizationId,
         workspaceId,
+        browserAuthenticatedAt: new Date(input.authTime * 1_000),
         label: "Browser sign-in (moved from Cloud)",
       });
       await recordAudit(tx, {

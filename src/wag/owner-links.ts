@@ -8,7 +8,9 @@ import { httpsIdentifier } from "./assertion.js";
 import { registrationRevision, type OwnerLookupRegistration } from "./owner-lookup.js";
 
 export const WORKLOAD_OWNER_LINK_REDEEM_PATH = "/internal/v1/workloads/owner-link/redeem";
+export const WORKLOAD_OWNER_LINK_CONFIRM_PAGE = "/cloud/workload-owner-links/confirm";
 const CODE_LIFETIME_SECONDS = 120;
+const MAX_BROWSER_AUTH_AGE_SECONDS = 300;
 const codePattern = /^relay_olc_[A-Za-z0-9_-]{43}$/;
 const challenge = z.string().regex(/^[A-Za-z0-9_-]{43}$/);
 
@@ -45,6 +47,19 @@ async function lockPairMember(tx: SqlExecutor, pair: LinkRegistration, ownerId: 
   return member.rows.length ? parent.organization_id : null;
 }
 
+async function browserIdentity(tx: SqlExecutor, account: LinkAccount, orgId: string) {
+  const { rows: [session] } = await tx.query<{ email: string; recent: boolean }>(`
+    SELECT u.email, COALESCE(s.browser_authenticated_at BETWEEN
+      statement_timestamp() - make_interval(secs => $7) AND statement_timestamp(), false) AS recent
+    FROM token_sessions s JOIN users u ON u.id = s.user_id
+    WHERE s.id = $1 AND s.access_token_hash = $2 AND s.revoked_at IS NULL AND s.workspace_id = $3
+      AND s.user_id = $4 AND s.organization_id = $5 AND $6 = ANY(s.scopes) AND NOT ('mcp:desktop' = ANY(s.scopes))
+      AND s.desktop_exchange_challenge IS NULL AND s.provisioned_by_token_id IS NULL
+      AND s.access_token_expires_at > statement_timestamp() FOR SHARE OF s`,
+  [account.sessionId, account.accessHash, account.workspaceId, account.userId, orgId, ACCOUNT_SCOPE, MAX_BROWSER_AUTH_AGE_SECONDS]);
+  return session;
+}
+
 function resultBinding(pair: LinkRegistration) {
   return { registration_id: pair.registration_id, registration_revision: pair.registration_revision,
     iss: pair.issuer, workspace: pair.workspaceId, relaycast_workspace: pair.relaycast_workspace, cloud_origin: pair.owner_link.cloud_origin };
@@ -59,6 +74,17 @@ export function createWagOwnerLinks(db: Database, pairs: readonly LinkRegistrati
   }
 
   return {
+    async preview(account: LinkAccount, registrationId: string) {
+      const pair = byPairId.get(registrationId);
+      if (!pair || pair.workspaceId !== account.workspaceId) return null;
+      return db.transaction(async tx => {
+        const orgId = await lockPairMember(tx, pair, account.userId);
+        if (orgId !== account.organizationId) return null;
+        const identity = await browserIdentity(tx, account, orgId);
+        return identity ? { ...resultBinding(pair), ...identity } : null;
+      });
+    },
+
     async confirm(account: LinkAccount, input: unknown) {
       const parsed = confirmSchema.safeParse(input);
       if (!parsed.success) return { status: 400, body: { error: "invalid_request" } };
@@ -71,12 +97,9 @@ export function createWagOwnerLinks(db: Database, pairs: readonly LinkRegistrati
       const result = await db.transaction(async tx => {
         const orgId = await lockPairMember(tx, pair, account.userId);
         if (orgId !== account.organizationId) return "unauthorized" as const;
-        const session = await tx.query(`SELECT 1 FROM token_sessions
-          WHERE id = $1 AND access_token_hash = $2 AND revoked_at IS NULL AND workspace_id = $3
-            AND user_id = $4 AND organization_id = $5 AND $6 = ANY(scopes) AND NOT ('mcp:desktop' = ANY(scopes))
-            AND desktop_exchange_challenge IS NULL AND provisioned_by_token_id IS NULL FOR SHARE`,
-        [account.sessionId, account.accessHash, account.workspaceId, account.userId, orgId, ACCOUNT_SCOPE]);
-        if (!session.rows.length) return "unauthorized" as const;
+        const identity = await browserIdentity(tx, account, orgId);
+        if (!identity) return "unauthorized" as const;
+        if (!identity.recent) return "recent_authentication_required" as const;
 
         const id = randomUUID();
         const proof = await tx.query(`
@@ -91,11 +114,12 @@ export function createWagOwnerLinks(db: Database, pairs: readonly LinkRegistrati
         if (!proof.rows.length) return "challenge_unavailable" as const;
         await recordAudit(tx, { organizationId: orgId, workspaceId: pair.workspaceId,
           actor: { kind: "user", userId: account.userId }, action: "workload_owner_link.confirm", target: id });
-        return "confirmed" as const;
+        return { email: identity.email };
       });
       if (result === "unauthorized") return { status: 403, body: { error: result } };
+      if (result === "recent_authentication_required") return { status: 403, body: { error: result } };
       if (result === "challenge_unavailable") return { status: 409, body: { error: result } };
-      return { status: 201, body: { ...resultBinding(pair), code, expires_in: CODE_LIFETIME_SECONDS } };
+      return { status: 201, body: { ...resultBinding(pair), code, owner_label: result.email, expires_in: CODE_LIFETIME_SECONDS } };
     },
 
     authenticate(token: string | null) {
@@ -120,6 +144,8 @@ export function createWagOwnerLinks(db: Database, pairs: readonly LinkRegistrati
             if (!proof) return null;
             const orgId = await lockPairMember(tx, pair, proof.owner_id);
             if (!orgId) return null;
+            const { rows: [owner] } = await tx.query<{ email: string }>("SELECT email FROM users WHERE id = $1", [proof.owner_id]);
+            if (!owner) return null;
             const locked = await tx.query("SELECT 1 FROM relay_workload_owner_link_codes WHERE id = $1 AND redeemed_at IS NULL FOR UPDATE", [proof.id]);
             if (!locked.rows.length) return null;
             const used = await tx.query(`UPDATE relay_workload_owner_link_codes SET redeemed_at = clock_timestamp()
@@ -127,10 +153,10 @@ export function createWagOwnerLinks(db: Database, pairs: readonly LinkRegistrati
             if (!used.rows.length) return null;
             await recordAudit(tx, { organizationId: orgId, workspaceId: pair.workspaceId,
               actor: { kind: "service", subject: pair.registration_id }, action: "workload_owner_link.redeem", target: proof.id });
-            return { ownerId: proof.owner_id, proofId: proof.id };
+            return { ownerId: proof.owner_id, ownerLabel: owner.email, proofId: proof.id };
           });
           return redeemed ? { status: 200, body: { ...resultBinding(pair), challenge: request.challenge,
-            owner_id: redeemed.ownerId, proof_id: redeemed.proofId } } : refused;
+            owner_id: redeemed.ownerId, owner_label: redeemed.ownerLabel, proof_id: redeemed.proofId } } : refused;
         },
       };
     },
