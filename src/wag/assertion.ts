@@ -48,7 +48,8 @@ const claimsSchema = z.object({
   [WORKLOAD_CLAIM]: workloadSchema,
 });
 const headerSchema = z.strictObject({
-  typ: z.literal(WAG_TYPE),
+  // RFC 7515 §4.1.9 compares the media type case-insensitively and permits the short form.
+  typ: z.string().regex(/^(?:application\/)?oauth-wag\+jwt$/i),
   alg: z.literal("ES256"),
   kid: identifier,
 });

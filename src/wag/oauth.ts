@@ -3,6 +3,18 @@ import type { WagAuthority } from "./authority.js";
 
 export const MAX_WAG_FORM_BYTES = 16_384;
 
+const oauthErrors = {
+  invalid_request: "The workload client must send one form parameter per field.",
+  unsupported_grant_type: "The workload client must use the JWT bearer grant.",
+  invalid_grant: "The workload platform can supply a fresh grant. Contact the authorization server administrator if the grant still fails.",
+  invalid_target: "The workload client needs an authorized resource. Confirm the resource with the authorization server administrator.",
+  invalid_scope: "Confirm the available scopes with the authorization server administrator.",
+} as const;
+
+export function workloadOAuthError(error: keyof typeof oauthErrors) {
+  return { error, error_description: oauthErrors[error] };
+}
+
 function metadataPath(value: URL): string {
   return "/.well-known/oauth-authorization-server" + value.pathname.replace(/\/$/, "");
 }
@@ -46,16 +58,17 @@ export function createWagOAuth(options: {
     async token(form: URLSearchParams) {
       const single = (key: string) => form.getAll(key).length === 1 ? form.get(key) : null;
       const grantType = single("grant_type");
-      if (!grantType) return { error: "invalid_request" };
-      if (grantType !== JWT_BEARER_GRANT) return { error: "unsupported_grant_type" };
+      if (!grantType) return workloadOAuthError("invalid_request");
+      if (grantType !== JWT_BEARER_GRANT) return workloadOAuthError("unsupported_grant_type");
       const assertion = single("assertion");
       const resource = single("resource");
       const scope = single("scope");
       // Owner approval uses the separate existing flow until step-up is implemented.
       if (!assertion || (scope === null && form.has("scope")) ||
-          form.has("authorization_details") || form.has("client_assertion")) return { error: "invalid_request" };
-      if (!resource) return { error: "invalid_target" };
-      return authority.exchange({ assertion, resource, ...(scope === null ? {} : { scope }) });
+          form.has("authorization_details") || form.has("client_assertion")) return workloadOAuthError("invalid_request");
+      if (!resource) return workloadOAuthError("invalid_target");
+      const result = await authority.exchange({ assertion, resource, ...(scope === null ? {} : { scope }) });
+      return "error" in result ? workloadOAuthError(result.error) : result;
     },
   };
 }

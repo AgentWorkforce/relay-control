@@ -116,6 +116,6 @@ export class PostgresWagStore implements WagStore {
   }
 
   async pruneExpired(): Promise<void> {
-    await this.db.query("DELETE FROM relay_workload_access WHERE expires_at <= statement_timestamp()");
+    await this.db.query("DELETE FROM relay_workload_access WHERE expires_at <= statement_timestamp() - interval '5 seconds'");
   }
 }

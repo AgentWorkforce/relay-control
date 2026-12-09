@@ -1,4 +1,4 @@
-import { MAX_WAG_FORM_BYTES, type WagOAuth } from "./wag/oauth.js";
+import { MAX_WAG_FORM_BYTES, workloadOAuthError, type WagOAuth } from "./wag/oauth.js";
 import { authenticatedCaller, decideOpRequest, enrollmentPath, verifierPath, unavailable as opUnavailable, type OpAuthority } from "./op-intake.js";
 import { page } from "./identity/pages.js";
 import { revokeOrganizationMcpOAuthGrants } from "./mcp/oauth/revocations.js";
@@ -1588,7 +1588,7 @@ export function createApp(input: {
       if (method === "POST" && publicPath === workloadOAuth.tokenPath) {
         if (request.headers["content-type"]?.split(";")[0]?.trim().toLowerCase() !== "application/x-www-form-urlencoded") {
           request.resume();
-          return json(response, 400, { error: "invalid_request" }, true);
+          return json(response, 400, workloadOAuthError("invalid_request"), true);
         }
         const quota = limiter.consume(`workload-exchange:${request.socket.remoteAddress ?? "unknown"}`, 300, 60_000);
         if (!quota.allowed) {

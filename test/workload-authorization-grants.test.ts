@@ -26,7 +26,7 @@ const spawnId = randomUUID();
 const identity = { workspace_id: workspace, owner_id: owner, spawn_id: spawnId, permission_tier: "message" };
 const signer = (kid: string) => localEs256Signer(kid, generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey);
 
-test("WAG draft-02 issuer and verifier agree on claims, key rotation and trust", async () => {
+test("WAG-01/04/06/07/09/10/12 signed claims, key rotation and trust", async () => {
   const now = Math.floor(Date.now() / 1000);
   const subject = randomUUID();
   const previous = signer("old");
@@ -45,6 +45,26 @@ test("WAG draft-02 issuer and verifier agree on claims, key rotation and trust",
   assert.notEqual(signed?.claims.jti, verifier.verify(repeated, now)?.claims.jti);
   assert.equal(verifier.verify(issued, now + 120), null);
   assert.equal(verifier.verify(issued, now - 6), null);
+  async function resign(protectedHeader: Record<string, unknown>, body: unknown) {
+    const compact = [protectedHeader, body].map(value => Buffer.from(JSON.stringify(value)).toString("base64url")).join(".");
+    const signature = await current.sign(Buffer.from(compact, "ascii"));
+    return `${compact}.${signature.toString("base64url")}`;
+  }
+  const wagHeader = { typ: WAG_TYPE, alg: "ES256", kid: "current" };
+  for (const typ of ["APPLICATION/OAuth-WAG+JWT", "OAuth-WAG+JWT"]) {
+    assert.equal(verifier.verify(await resign({ ...wagHeader, typ }, signed?.claims), now)?.claims.sub, subject);
+  }
+  for (const extra of [{ typ: undefined }, { typ: "application/jwt" }, { kid: "unknown" }, { jwk: current.key },
+    { jku: "https://keys.test" }, { x5c: ["certificate"] }, { x5u: "https://keys.test/cert" }]) {
+    assert.equal(verifier.verify(await resign({ ...wagHeader, ...extra }, signed?.claims), now), null);
+  }
+  for (const invalid of [{ aud: [audience] }, { aud: audience + "/token" }, { iss: issuerUrl + "?x=1" },
+    { iss: issuerUrl + "#" }, { iss: issuerUrl.replace("https", "http") }]) {
+    assert.equal(verifier.verify(await resign(wagHeader, { ...signed?.claims, ...invalid }), now), null);
+  }
+  const nickname = await resign(wagHeader, { ...signed?.claims, nickname: "Fixture owner" });
+  assert.deepEqual(verifier.verify(nickname, now)?.claims, signed?.claims);
+
   assert(!JSON.stringify(issuer.jwks()).includes('"d":'));
 
   const oldIssuer = new WagIssuer(issuerUrl, previous);
@@ -69,7 +89,7 @@ test("WAG draft-02 issuer and verifier agree on claims, key rotation and trust",
   ]), /one registration/);
 });
 
-test("live Control routes exchange grants once and introspect scoped, revocable workload tokens", async t => {
+test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload tokens", async t => {
   const db = new PGliteDatabase();
   t.after(() => db.close());
   await migrate(db);
@@ -163,6 +183,9 @@ test("live Control routes exchange grants once and introspect scoped, revocable 
   const success = both.find(reply => reply.status === 200)!;
   const refused = both.find(reply => reply.status === 400)!;
   assert.equal(refused.body.error, "invalid_grant");
+  assert.match(refused.body.error_description, /workload platform/);
+  assert(!refused.raw.includes(issued));
+  assert(success.body.expires_in <= 120);
   assert.match(success.body.access_token, /^relay_wat_/);
   assert.equal(success.body.token_type, "Bearer");
   assert.equal(success.body.refresh_token, undefined);
@@ -183,7 +206,21 @@ test("live Control routes exchange grants once and introspect scoped, revocable 
   assert.deepEqual(active.body.scopes, live);
   live = ["relay:agent:read"];
   assert.deepEqual((await introspect()).body.scopes, live);
+  const accessRows = await db.query<{ jti: string; expires_at: Date }>("SELECT jti, expires_at FROM relay_workload_access");
+  const firstAccess = accessRows.rows[0]!;
+  const wagExp = verifier.verify(issued, Math.floor(Date.now() / 1000))?.claims.exp;
+  assert(wagExp && firstAccess.expires_at.getTime() / 1000 <= wagExp);
+  // Identical opaque identifiers can occur in separate registrations.
+  const secondaryIssuer = issuerUrl + "-other";
+  await db.query(`INSERT INTO relay_workloads (issuer, subject, spawn_id, workspace_id, owner_id, worker_id, permission_tier, scopes)
+    SELECT $1, subject, spawn_id, workspace_id, owner_id, worker_id, permission_tier, scopes
+      FROM relay_workloads WHERE issuer = $2`, [secondaryIssuer, issuerUrl]);
+  assert.equal(await store.consume("fixture-secondary-token", {
+    issuer: secondaryIssuer, subject, kid: "other", jti: firstAccess.jti,
+    audience: resource, scopes: live, expiresAt: firstAccess.expires_at.getTime() / 1000,
+  }), true);
   await store.revoke(issuerUrl, subject);
+  assert.equal(await store.loadActive(secondaryIssuer, subject).then(record => record?.issuer), secondaryIssuer);
   assert.equal((await introspect()).body.active, false);
   assert.equal(await issue(), null);
   assert.equal(await store.admitReadySpawn(admit), null);
