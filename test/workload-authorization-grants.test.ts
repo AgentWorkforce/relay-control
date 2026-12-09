@@ -5,6 +5,7 @@ import test from "node:test";
 import { createApp } from "../src/app.js";
 import { INTROSPECT_PATH } from "../src/auth/introspect.js";
 import type { SelfhostConfig } from "../src/config.js";
+import { hashSecret, opaqueToken } from "../src/crypto.js";
 import { migrate } from "../src/migrations.js";
 import { ControlPlaneStore } from "../src/store.js";
 import {
@@ -103,11 +104,24 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   await db.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'owner')", [organization, owner]);
   await db.query(`INSERT INTO workspaces (id, organization_id, name, relaycast_workspace_id, relaycast_api_key_ciphertext)
     VALUES ($1, $2, 'Fixture workspace', 'relay-workspace', 'fixture-binding')`, [workspace, organization]);
-  await db.query(`INSERT INTO relay_spawns
+  const member = randomUUID();
+  await db.query("INSERT INTO users (id, email, name) VALUES ($1, 'member@example.test', 'Fixture member')", [member]);
+  await db.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'member')", [organization, member]);
+  const session = async (userId: string, scopes: string[]) => {
+    const token = opaqueToken("sh_at_");
+    await db.query(`INSERT INTO token_sessions (id, token_family_id, user_id, organization_id, workspace_id, label, scopes,
+      access_token_hash, refresh_token_hash, access_token_expires_at, refresh_token_expires_at)
+      VALUES ($1, $1, $2, $3, $4, 'Fixture session', $5, $6, $7, now() + interval '1 hour', now() + interval '1 day')`,
+    [randomUUID(), userId, organization, workspace, scopes, hashSecret(token), hashSecret(opaqueToken("sh_rt_"))]);
+    return token;
+  };
+  const createReadySpawn = (id: string, workerId: string, invocationId: string) => db.query(`INSERT INTO relay_spawns
     (id, workspace_id, user_id, authority_hash, relaycast_workspace_id, actor_id, idempotency_hash,
      request_hash, agent_name, cli, node_id, state, worker_id, invocation_id, audit)
-    VALUES ($1, $2, $3, 'fixture-authority', 'relay-workspace', 'fixture-actor', 'fixture-idempotency',
-      'fixture-request', 'fixture-agent', 'codex', 'fixture-node', 'ready', 'verified-agent', 'invocation-fixture', '{}')`, [spawnId, workspace, owner]);
+    VALUES ($1, $2, $3, 'fixture-authority', 'relay-workspace', 'fixture-actor', $4,
+      'fixture-request', $5, 'codex', 'fixture-node', 'ready', $5, $6, '{}')`,
+  [id, workspace, owner, randomUUID(), workerId, invocationId]);
+  await createReadySpawn(spawnId, "verified-agent", "invocation-fixture");
 
   const store = new PostgresWagStore(db);
   const admit = { issuer: issuerUrl, spawnId, workspaceId: workspace, nodeId: "fixture-node", workerId: "verified-agent", permissionTier: "message",
@@ -132,7 +146,7 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   const workloadOAuth = createWagOAuth({ authorizationServer: audience, authority, issuers: [issuer] });
   const broker = createWagSpawnBroker({
     store, authority, audience,
-    policyFor: async check => check.workspaceId === workspace && check.spawnId === spawnId && check.resource === resource
+    policyFor: async check => check.workspaceId === workspace && check.resource === resource
       ? { issuer, permissionTier: admit.permissionTier, scopes: admit.scopes }
       : null,
   });
@@ -172,6 +186,9 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   });
   const server = createServer(createApp({
     config, store: new ControlPlaneStore(db, keyring), workloadOAuth, workloadSpawnBroker: broker,
+    revokeWorkloadSpawn: input => store.revokeSpawn({
+      ...input, issuer: issuerUrl, permissionTier: admit.permissionTier, scopes: admit.scopes,
+    }),
   }));
   const local = await listen(server);
   t.after(() => close(server));
@@ -258,12 +275,41 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
     issuer: secondaryIssuer, subject, kid: "other", jti: firstAccess.jti,
     audience: resource, scopes: live, expiresAt: firstAccess.expires_at.getTime() / 1000,
   }), true);
-  await store.revoke(issuerUrl, subject);
+  const ownerToken = await session(owner, ["account"]);
+  const revokeSpawn = (id: string, token: string, workspaceId = workspace) =>
+    request(local, `/api/v1/workspaces/${workspaceId}/workloads/by-spawn/${id}`, { method: "DELETE", token });
+  assert.equal((await revokeSpawn(spawnId, success.body.access_token)).status, 401);
+  assert.equal((await revokeSpawn(spawnId, await session(member, ["account"]))).status, 403);
+  assert.equal((await revokeSpawn(spawnId, await session(owner, ["rth:read"]))).status, 403);
+  assert.equal((await revokeSpawn(spawnId, ownerToken, randomUUID())).status, 404);
+  assert.equal((await revokeSpawn(randomUUID(), ownerToken)).status, 404);
+
+  const untouchedSpawn = randomUUID();
+  await createReadySpawn(untouchedSpawn, "other-verified-agent", "invocation-other");
+  const untouchedSubject = await store.admitReadySpawn({ ...admit, spawnId: untouchedSpawn, workerId: "other-verified-agent" });
+  assert(untouchedSubject);
+  const untouchedGrant = await authority.issueForWorkload(issuer, untouchedSubject, audience, resource);
+  assert(untouchedGrant);
+  const untouchedAccess = await exchange(changed({ assertion: untouchedGrant }));
+  assert.equal(untouchedAccess.status, 200);
+  const revocations = await Promise.all([revokeSpawn(spawnId, ownerToken), revokeSpawn(spawnId, ownerToken)]);
+  assert.deepEqual(revocations.map(result => result.status), [204, 204]);
+  const audit = await db.query<{ actor_id: string }>(
+    "SELECT actor_id FROM admin_audit_events WHERE action = 'workload.revoke' AND target = $1", [`${issuerUrl}#${subject}`],
+  );
+  assert.deepEqual(audit.rows, [{ actor_id: owner }]);
   assert.equal(await store.loadActive(secondaryIssuer, subject).then(record => record?.issuer), secondaryIssuer);
   assert.equal((await introspect()).body.active, false);
+  assert.equal((await introspect({ token: untouchedAccess.body.access_token })).body.active, true);
+  assert.equal((await exchange(changed({ assertion: fromInvocation.body.assertion }))).body.error, "invalid_grant");
   assert.equal(await issue(), null);
   assert.equal(await store.admitReadySpawn(admit), null);
   assert.equal((await obtainGrant(mint)).status, 403);
+
+  const neverMinted = randomUUID();
+  await createReadySpawn(neverMinted, "unminted-agent", "invocation-unminted");
+  assert.equal((await revokeSpawn(neverMinted, ownerToken)).status, 204);
+  assert.equal((await obtainGrant({ ...mint, spawn_id: neverMinted, worker_id: "unminted-agent" })).status, 403);
 });
 
 test("explicit runtime file enables the normal discovery composition with isolated workspace keys", async () => {
