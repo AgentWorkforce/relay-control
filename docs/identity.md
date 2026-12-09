@@ -804,9 +804,17 @@ install without working SMTP. The details:
 - What survives, and why:
   - The calling sign-in (its token family) stays signed in. Its holder just
     proved the current password.
-  - Workspace API tokens (agent runtime, workflow, deployment, relayfile
-    agent, acquisition operator) are workspace credentials, not the person's
-    sign-in, and are not touched.
+  - Workspace API tokens of every other purpose survive: `agent-runtime`,
+    `workflow`, `deployment`, `relayfile-agent`, `acquisition-operator`,
+    `relay-node` and `enrollment-operator`. That includes tokens the person
+    created. Why: they are bound to the workspace, not to a person (`user_id`
+    is NULL; `created_by_user_id` only records who minted them). They
+    authenticate as the workspace or one of its agents, never as the person,
+    so the person's password is not what protects them. Revoking them when
+    one owner changes a password would stop running agents, workflows and
+    deployments. An owner who suspects the old password was misused should
+    review the workspace's tokens (`GET /api/v1/workspaces/{id}/deployment-api-tokens`)
+    and revoke any they do not recognise.
 - Password reset does not revoke enrollment keys yet (relay-control#439).
 - With SMTP configured, the address gets a "password changed" notice.
 - 10 changes per person an hour, per replica (the limiter is in memory, like

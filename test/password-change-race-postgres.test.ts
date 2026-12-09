@@ -5,6 +5,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import pg from "pg";
 import { PostgresDatabase } from "../src/database.js";
 import { migrate } from "../src/migrations.js";
+import { ApiTokenStore } from "../src/admin/api-tokens.js";
 import { hashSecret } from "../src/crypto.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { isolatedPostgresPool } from "./support/postgres.js";
@@ -162,6 +163,37 @@ test("an enrollment key exchanged while the password changes: its session ends a
   assert.equal(await e.liveSessions(), 0, "the Desktop session the key minted does not survive the change");
   assert.equal((await e.exchangeKey(secret)).ok, false, "the key mints nothing after the change");
 });
+
+/** An explicit key revocation (ApiTokenStore.revokeIn) and a password change, racing on one key and its session. */
+async function keyRevocationRace(t: test.TestContext, first: "revocation" | "change") {
+  const e = await fixture(t);
+  const [keyId, secret] = await e.enrollmentKey();
+  assert.equal((await e.exchangeKey(secret)).ok, true, "the key provisioned a session");
+  const tokens = new ApiTokenStore(e.database);
+  const revokeKey = () => e.database.transaction((tx) => tokens.revokeIn(tx, {
+    workspaceId: e.person.workspaceId, organizationId: e.person.organizationId, tokenId: keyId, actor: { kind: "bootstrap" } }));
+  const changePassword = () => e.database.transaction((tx) => e.store.revokeForCredentialChange(tx, e.person.userId, "password_changed", null));
+  // Pause the first side right after it locked the key row, as it starts on sessions.
+  const reason = first === "revocation" ? "enrollment_key_revoked" : "password_changed";
+  const pause = await e.pauseAt("token_sessions", "UPDATE OF revoked_at", `NEW.revoked_reason = '${reason}'`);
+  const leading = first === "revocation" ? revokeKey() : changePassword();
+  await pause.reached();
+  const trailing = first === "revocation" ? changePassword() : revokeKey();
+  // The other side waits on the key row instead of locking sessions first.
+  await e.rowLockWaiter();
+  assert.equal(await settled(trailing), false);
+  await pause.release();
+  // Neither side deadlocks (PostgreSQL would abort one with 40P01).
+  const [a, b] = await Promise.all([leading, trailing]);
+  assert.ok(a !== undefined && b !== undefined);
+  const key = await e.database.query<{ revoked_at: Date | null }>("SELECT revoked_at FROM workspace_api_tokens WHERE id = $1", [keyId]);
+  assert.ok(key.rows[0]!.revoked_at, "the key is revoked");
+  assert.equal(await e.liveSessions(), 0, "no session of the person survives");
+  assert.equal((await e.exchangeKey(secret)).ok, false);
+}
+
+test("an explicit key revocation in progress, then a password change: no deadlock, both consistent", options, (t) => keyRevocationRace(t, "revocation"));
+test("a password change in progress, then an explicit key revocation: no deadlock, both consistent", options, (t) => keyRevocationRace(t, "change"));
 
 test("a device poll that reaches the row after the change started is refused", options, async (t) => {
   const e = await fixture(t);

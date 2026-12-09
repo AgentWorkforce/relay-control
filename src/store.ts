@@ -2394,16 +2394,18 @@ export class ControlPlaneStore {
    *
    * Such an issuer holds a row lock (the device_authorizations row, or the
    * handoff token_sessions row, or the workspace_api_tokens key row) while it
-   * inserts its new session. The first pass cannot see that uncommitted
-   * insert. Voiding the approvals and revoking the keys then wait on those row
-   * locks, so by the time they return every racing issuer has either
-   * committed (its session is visible) or will find the approval expired, the
-   * handoff revoked or the key revoked once it gets the lock. The second
+   * inserts its new session. Keys are revoked first (waiting on a key
+   * exchange in flight), then the first pass cannot see an uncommitted poll or
+   * handoff insert; voiding the approvals waits on those row locks, so by the
+   * time it returns every racing issuer has either committed (its session is
+   * visible) or will find the approval expired, the handoff revoked or the key
+   * revoked once it gets the lock. The second
    * pass, a new statement, revokes whatever the racers committed. The lock
-   * order is unchanged (user, then grants, then device rows, then key rows),
-   * so this cannot deadlock against a poll (grant, then device row) or a key
-   * exchange (key row only; the user and identity locks are advisory and an
-   * exchange takes neither).
+   * order is key rows, then sessions and grants, then device rows: the same
+   * key-before-session order as an explicit key revocation
+   * (ApiTokenStore.revokeIn), and no conflict with a poll (grant, then device
+   * row) or a key exchange (key row only; the user and identity locks are
+   * advisory and neither takes them).
    */
   async revokeForCredentialChange(
     tx: SqlExecutor,
@@ -2411,8 +2413,8 @@ export class ControlPlaneStore {
     reason: string,
     keepTokenFamilyId: string | null,
   ): Promise<{ sessions: number; mcpGrants: number; desktopRelayIdentities: number; deviceAuthorizations: number; mcpCodes: number; enrollmentKeys: number }> {
-    const first = await this.revokeAllForUser(tx, userId, reason, keepTokenFamilyId);
-    const pending = await this.voidPendingAuthorizationsForUser(tx, userId);
+    // Keys first: ApiTokenStore.revokeIn locks a key row, then the sessions it
+    // provisioned. Taking sessions before keys here would deadlock against it.
     const keys = await tx.query<{ id: string }>(
       `UPDATE workspace_api_tokens
           SET revoked_at = now(), revoked_by_user_id = $1
@@ -2420,6 +2422,8 @@ export class ControlPlaneStore {
         RETURNING id`,
       [userId],
     );
+    const first = await this.revokeAllForUser(tx, userId, reason, keepTokenFamilyId);
+    const pending = await this.voidPendingAuthorizationsForUser(tx, userId);
     const second = await this.revokeAllForUser(tx, userId, reason, keepTokenFamilyId);
     return {
       sessions: first.sessions + second.sessions,

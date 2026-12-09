@@ -3172,7 +3172,8 @@ paths:
         set-password tokens stop working, and every other session, MCP grant and pending
         authorization of the person ends (including a session a concurrent device poll or
         handoff exchange is issuing), and every Desktop enrollment key bound to the person is
-        revoked. Survive: the calling sign-in and workspace API tokens. Emailed sign-in links stop
+        revoked. Survive: the calling sign-in and workspace API tokens of every other purpose
+        (bound to the workspace, not the person; see docs/identity.md). Emailed sign-in links stop
         working too. No email is needed: with SMTP the address gets a "password changed"
         notice. 10 per person an hour per replica. Audited as
         `password.changed`. `GET /api/v1/auth/methods` reports `passwordChange`. For a
