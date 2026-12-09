@@ -456,10 +456,29 @@ test("reset link: belongs to its organization; refused at creation and at use wh
   await ctx.database.query("DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [org, id]);
   assert.equal((await call(ctx.origin, `${API}/reset/complete`, { json: { token: resetToken(third.body.resetUrl), password: "a takeover passphrase" } })).body.error, "reset_link_not_applicable");
   assert.equal(await hash(), original, "no refused link changed the password");
+});
 
-  // An emailed reset (no organization) is not affected by memberships.
-  const emailed = await ctx.database.query<{ organization_id: string | null }>("SELECT organization_id FROM password_reset_tokens WHERE organization_id IS NULL");
-  assert.equal(emailed.rows.length, 0);
+test("an emailed reset (no organization) still completes for a person who belongs to several organizations", async (t) => {
+  const ctx = await setup(t, { env: { SELFHOST_SETUP_KEY: SETUP_KEY, SELFHOST_TENANCY: "multi", SELFHOST_AUTO_JOIN_DOMAINS: "" } });
+  const owner = await ownerCookie(ctx);
+  await join(ctx, owner, "multi@acme.test");
+  const id = await userId(ctx, "multi@acme.test");
+  await ctx.identity.idle();
+  const before = ctx.mailer.sent.length;
+  assert.equal((await call(ctx.origin, `${API}/reset`, { json: { email: "multi@acme.test" } })).status, 202);
+  await ctx.identity.idle();
+  assert.equal(ctx.mailer.sent.length, before + 1);
+  const token = /#token=(sh_pr_[A-Za-z0-9_-]+)/.exec(ctx.mailer.sent.at(-1)!.text)![1]!;
+  const stored = await ctx.database.query<{ organization_id: string | null }>("SELECT organization_id FROM password_reset_tokens WHERE user_id = $1 AND used_at IS NULL", [id]);
+  assert.deepEqual(stored.rows.map((row) => row.organization_id), [null], "an emailed reset is bound to no organization");
+  // The person joins (and is invited to) other organizations before completing it.
+  const other = "00000000-0000-4000-8000-000000000093";
+  await ctx.database.query("INSERT INTO organizations (id, name) VALUES ($1, 'Other')", [other]);
+  await ctx.database.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'member')", [other, id]);
+  const done = await call(ctx.origin, `${API}/reset/complete`, { json: { token, password: "an emailed reset passphrase" } });
+  assert.equal(done.status, 200, done.text);
+  const proven = await ctx.database.query<{ address_proven: boolean }>("SELECT address_proven FROM password_credentials WHERE user_id = $1", [id]);
+  assert.equal(proven.rows[0]!.address_proven, true, "an emailed reset proves the mailbox again");
 });
 
 test("reset link with SMTP failing: works the same; with SMTP working the emailed reset is unchanged", async (t) => {

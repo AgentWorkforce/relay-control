@@ -776,8 +776,10 @@ in without a reset email.
 ### Setting and resetting passwords without email
 
 On an install without working SMTP, people still choose and reset their own
-passwords. Neither path below sends email, so they work the same whether SMTP
-is not configured or configured but failing:
+passwords. Neither path below needs email delivery, so they work the same
+whether SMTP is not configured or configured but failing. When SMTP works, the
+address still gets the usual "password added" or "password changed" notice
+afterwards; a failed notice does not affect the result:
 
 - **Invite link.** Opening a valid invite link (`/login?invite=sh_inv_...`)
   for an address with no password shows "Set password and join" instead of the
@@ -796,7 +798,11 @@ is not configured or configured but failing:
   answers 410 `invite_invalid`). The person lands in the invited organization
   with the invited role. An outstanding temporary password for the address is
   canceled. This works with SMTP configured too; the emailed invite carries
-  the same link. Every refusal is audited as `password.invite.refused`.
+  the same link. Refusals for a known, open invite (wrong address, a
+password already set, another organization, including those found in the
+transaction) are audited as `password.invite.refused`. An unknown or spent
+link (410 `invite_invalid`) and a password the policy rejects are not
+audited, like the same answers on registration.
 - **Reset link from an owner, an admin or the bootstrap bearer.** Settings >
   Members can create a single-use reset link for a member:
   `POST /api/v1/organizations/{id}/memberships/{userId}/password-reset-link`
@@ -806,9 +812,9 @@ is not configured or configured but failing:
   grant exactly like an emailed reset. The same rules as temporary passwords
   decide who may create one (owners and the bootstrap bearer for anyone,
   admins for members, from the dashboard's account session). The link belongs
-  to the organization it was created in (migration 0112): it is refused at
-  creation, and again in the transaction that completes it (409
-  `reset_link_not_applicable`, audited as `password.reset.refused`), when the
+  to the organization it was created in (migration 0112): creation answers 409
+  `member_of_other_organizations`, and the transaction that completes it 409
+  `reset_link_not_applicable` (audited as `password.reset.refused`), when the
   person is no longer a member of that organization or belongs to, or has an
   open invite to, another one. Creation takes the person's identity lock, so
   a link either precedes a concurrent reset (which spends it) or follows it.
