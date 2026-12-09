@@ -153,13 +153,14 @@ export const UNSUPPORTED_BY_BACKEND = "unsupported_by_backend";
 export async function unsupportedReason(response: Response): Promise<string> {
   const body: unknown = await response.json().catch(() => null);
   const reason = readErrorReason(body, response.status);
-  if (response.status !== 501 || reason !== "param_contract") return reason;
-  // Only an explicit unsupported reason permits the client to restart in v1.
-  if (!isRecord(body)) return UNSUPPORTED_BY_BACKEND;
-  if (body.error === undefined && body.code === undefined && body.reason === reason) return reason;
-  if (isRecord(body.error) && body.error.code === UNSUPPORTED_BY_BACKEND &&
-    body.error.reason === reason && (body.reason === undefined || body.reason === reason)) return reason;
-  return UNSUPPORTED_BY_BACKEND;
+  if (response.status !== 501) return reason;
+  if (isRecord(body) && isRecord(body.error) &&
+    body.error.code === UNSUPPORTED_BY_BACKEND && body.error.reason === "param_contract") {
+    return "param_contract";
+  }
+  // Generic reason extraction also accepts top-level strings and codes.
+  // Those shapes cannot signal a contract downgrade.
+  return reason === "param_contract" ? UNSUPPORTED_BY_BACKEND : reason;
 }
 
 function readErrorReason(body: unknown, status: number): string {

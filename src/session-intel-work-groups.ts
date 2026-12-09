@@ -152,8 +152,9 @@ export async function readWorkGroups(
   }
   if (read.status === "not_found") return version === 2 ? workGroupsError(403, "forbidden") : workGroupsUnsupported();
   if (read.status === "unsupported") {
-    if (version === 2 && cursor !== undefined && read.reason === "param_contract") {
-      return workGroupsError(409, "stale_cursor");
+    if (read.reason === "param_contract") {
+      if (version === 1) return workGroupsUnsupported();
+      if (cursor !== undefined) return workGroupsError(409, "stale_cursor");
     }
     return workGroupsUnsupported(read.reason);
   }

@@ -439,7 +439,8 @@ test("negotiates every v2 page and passes the Reader's complete authorized proje
 
 test("old Reader explicitly refuses negotiation; the caller starts v1 from its first page", async (t) => {
   const env = await setup(t);
-  env.reply(status(501, { error: { code: "unsupported_by_backend", reason: "param_contract" } }));
+  env.reply(status(501, { correlationId: "opaque-value",
+    error: { code: "unsupported_by_backend", reason: "param_contract", message: "localized message" } }));
   assertError(await env.get("?contract=2"), 501, "unsupported_by_backend", "param_contract");
   assert.equal(env.readerCalls().length, 1);
   env.reply(page("page-one"));
@@ -466,8 +467,36 @@ test("refuses stripped negotiation, cross-version cursors, concealment and downg
   }
   env.reply(status(501, { error: { code: "forbidden", reason: "param_contract" } }));
   assertError(await env.get("?contract=2"), 501, "unsupported_by_backend", "work_groups_not_configured");
-  env.reply(status(501, { reason: "param_contract" }));
+  env.reply(status(501, { error: { code: "unsupported_by_backend", reason: "param_contract" } }));
   assertError(await env.get("?contract=2&cursor=wg2.new"), 409, "stale_cursor");
   assert.equal(env.readerCalls().length, 7);
   assert.ok(env.readerCalls().every(call => call.query.get("contract") === "2"));
+});
+
+test("only a fresh explicit v2 request can receive the nested negotiation signal", async (t) => {
+  const env = await setup(t);
+  const unsupported = "unsupported_by_backend";
+  const param = "param_contract";
+  const cases = [
+    { reason: param },
+    { error: param },
+    { error: { code: param } },
+    { error: { reason: param } },
+    { error: { code: unsupported, message: param } },
+    { error: { code: "forbidden", reason: param } },
+    { error: { code: unsupported, reason: "other" } },
+    { error: null, correlationId: param },
+  ];
+  for (const body of cases) {
+    env.reply(status(501, body));
+    const answer = await env.get("?contract=2");
+    assert.equal(answer.status, 501);
+    assert.notEqual(answer.body.error.reason, param);
+  }
+  const valid = { error: { code: unsupported, reason: param } };
+  env.reply(status(403, valid));
+  assertError(await env.get("?contract=2"), 403, "forbidden");
+  env.reply(status(501, valid));
+  assertError(await env.get(), 501, unsupported, "work_groups_not_configured");
+  assert.equal(env.readerCalls().length, cases.length + 2);
 });
