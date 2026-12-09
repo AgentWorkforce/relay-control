@@ -309,3 +309,24 @@ a ready spawn bound to this enrollment. The node exchanges the returned
 assertion at `/oauth/workload/token` and keeps both values in the supervisor.
 Scope and ownership come from Control. See the
 [WAG proposal](https://github.com/AgentWorkforce/relay-control/pull/442).
+
+### Resource credentials for workload introspection
+
+To scope an introspection credential to a resource, put the existing array
+under `issuers` in the WAG config file and add `introspection_credentials`.
+Each key is an exact URL already listed under an issuer's `resources`. Its
+value is an array of one or two lowercase SHA-256 digests of credentials
+with the `relay_wic_` prefix and a 43-character base64url suffix.
+
+Configure the resource server with its own credential through its normal
+secret store. It sends that credential as the bearer to
+`POST /internal/v1/auth/introspect` with the exact resource URL as `aud`.
+Control accepts it only for workload tokens at that audience. Once an
+audience is configured, the shared Control introspection bearer cannot
+introspect workload tokens for it. Legacy callers and workload audiences
+without a scoped credential retain their existing behavior.
+
+For rotation, add the new digest beside the current digest, switch the
+resource server to the new credential, and remove the old digest. Control
+reads this file on startup. Apply each file update to the serving Control
+instances before proceeding to the next step.

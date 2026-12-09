@@ -12,6 +12,7 @@ import {
   JWT_BEARER_GRANT, WAG_PROFILE, WAG_TYPE, WORKLOAD_CLAIM, WagIssuer, WagVerifier, localEs256Signer,
 } from "../src/wag/assertion.js";
 import { WagAuthority } from "../src/wag/authority.js";
+import { createWagIntrospectionCredentials } from "../src/wag/introspection-credentials.js";
 import { createWagOAuth } from "../src/wag/oauth.js";
 import { createWagOwnerLookup, WORKLOAD_OWNER_LOOKUP_PATH } from "../src/wag/owner-lookup.js";
 import { PostgresWagStore } from "../src/wag/store.js";
@@ -27,6 +28,7 @@ const workspace = randomUUID();
 const issuerUrl = origin + "/workload-issuers/" + workspace;
 const resource = "https://relaycast.example.test/v1";
 const siblingResource = "https://relaycast.example.test/api";
+const legacyResource = "https://legacy.example.test/v1";
 const owner = randomUUID();
 const spawnId = randomUUID();
 const identity = { workspace_id: workspace, owner_id: owner, spawn_id: spawnId, permission_tier: "message" };
@@ -138,7 +140,7 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   let live = ["relay:message:send", "relay:agent:read"];
   let available = true;
   const authority = new WagAuthority({
-    store, verifier, resources: new Set([resource, siblingResource]),
+    store, verifier, resources: new Set([resource, siblingResource, legacyResource]),
     allowedScopes: async () => {
       if (!available) throw Error("test authority unavailable");
       return live;
@@ -173,6 +175,13 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   const mint = { spawn_id: spawnId, worker_id: admit.workerId, resource };
   const keyring = { active: { id: "fixture-key", key: Buffer.alloc(32, 7) } };
   const secret = "fixture-introspection-secret-long-enough";
+  const currentCaller = opaqueToken("relay_wic_");
+  const priorCaller = opaqueToken("relay_wic_");
+  const siblingCaller = opaqueToken("relay_wic_");
+  const workloadIntrospectionCredentials = createWagIntrospectionCredentials({
+    [resource]: [hashSecret(currentCaller), hashSecret(priorCaller)],
+    [siblingResource]: [hashSecret(siblingCaller)],
+  }, new Set([resource, siblingResource, legacyResource]), secret);
   const config: SelfhostConfig = {
     databaseUrl: "unused",
     publicBaseUrl: origin,
@@ -198,6 +207,7 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   });
   const server = createServer(createApp({
     config, store: new ControlPlaneStore(db, keyring), workloadOAuth, workloadOwnerLookup, workloadSpawnBroker: broker,
+    workloadIntrospectionCredentials,
     revokeWorkloadSpawn: input => store.revokeSpawn({
       ...input, issuer: issuerUrl, permissionTier: admit.permissionTier, scopes: admit.scopes,
     }),
@@ -259,11 +269,24 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   assert.equal(success.body.refresh_token, undefined);
   assert.match(success.headers.get("cache-control") ?? "", /no-store/);
 
-  const introspect = async (options: Record<string, string> = {}, credentials = secret) => request(local, INTROSPECT_PATH, {
+  const introspect = async (options: Record<string, string> = {}, credentials = currentCaller) => request(local, INTROSPECT_PATH, {
     method: "POST", token: credentials, body: { token: success.body.access_token, aud: resource, ...options },
   });
   assert.equal((await introspect({}, "wrong")).status, 401);
-  assert.equal((await introspect({ aud: siblingResource })).body.active, false);
+  assert.equal((await introspect({}, secret)).status, 401);
+  assert.equal((await introspect({}, siblingCaller)).status, 401);
+  assert.equal((await introspect({ aud: siblingResource })).status, 401);
+  assert.equal((await introspect({ aud: resource + "/" })).status, 401);
+  assert.equal((await introspect({ token: node.accessToken })).status, 401);
+  assert.equal((await introspect({ aud: siblingResource }, siblingCaller)).body.active, false);
+  assert.equal((await introspect({}, priorCaller)).body.active, true);
+  const legacyAssertion = await authority.issueForWorkload(issuer, subject, audience, legacyResource);
+  assert(legacyAssertion);
+  const legacyGrant = await exchange(changed({ assertion: legacyAssertion, resource: legacyResource }));
+  assert.equal(legacyGrant.status, 200);
+  const legacyAccess = { aud: legacyResource, token: legacyGrant.body.access_token };
+  assert.equal((await introspect(legacyAccess, secret)).body.active, true);
+  assert.equal((await introspect(legacyAccess)).status, 401);
   assert.equal((await introspect({ workspace: randomUUID() })).body.active, false);
   const active = await introspect();
   assert.equal(active.body.principal_type, "relay_workload");
@@ -302,7 +325,8 @@ test("WAG-02/03/04/10/11/13/14 Control HTTP exchange and revocable workload toke
   live = ["relay:agent:read"];
   assert.deepEqual((await introspect()).body.scopes, live);
   assert.deepEqual((await lookup()).body, { active: false });
-  const accessRows = await db.query<{ jti: string; expires_at: Date }>("SELECT jti, expires_at FROM relay_workload_access");
+  const accessRows = await db.query<{ jti: string; expires_at: Date }>(
+    "SELECT jti, expires_at FROM relay_workload_access WHERE audience = $1", [resource]);
   const firstAccess = accessRows.rows[0]!;
   const wagExp = verifier.verify(issued, Math.floor(Date.now() / 1000))?.claims.exp;
   assert(wagExp && firstAccess.expires_at.getTime() / 1000 <= wagExp);
@@ -373,11 +397,34 @@ test("explicit runtime file enables the normal discovery composition with isolat
     introspectSecret: "fixture-introspection-secret-long-enough" };
   const unusedDb = new PGliteDatabase();
   try {
-    const readText = (entries: unknown[]) => async (file: string) => file === "fixture-key" ? String(privateKey) : JSON.stringify(entries);
+    const readText = (entries: unknown) => async (file: string) => file === "fixture-key" ? String(privateKey) : JSON.stringify(entries);
     assert.equal(await loadWorkloadRuntime(undefined, config, unusedDb, readText([])), undefined);
     const runtime = await loadWorkloadRuntime("fixture.json", config, unusedDb, readText([workspaceEntry]));
     assert(runtime?.workloadOAuth.metadata(new URL(issuerUrl).pathname + "/jwks.json"));
     assert.equal(runtime?.workloadOwnerLookup, undefined);
+    assert.equal(runtime?.workloadIntrospectionCredentials.requiredFor(resource), false);
+    const resourceCredential = opaqueToken("relay_wic_");
+    const nextCredential = opaqueToken("relay_wic_");
+    const digest = hashSecret(resourceCredential);
+    const loadScoped = (introspection_credentials: Record<string, string[]>) => loadWorkloadRuntime(
+      "fixture.json", config, unusedDb, readText({
+        issuers: [{ ...workspaceEntry, resources: { ...workspaceEntry.resources, [siblingResource]: ["relay:message:send"] } }],
+        introspection_credentials,
+      }),
+    );
+    const scoped = await loadScoped({ [resource]: [digest] });
+    assert.equal(scoped?.workloadIntrospectionCredentials.requiredFor(resource), true);
+    assert.equal(scoped?.workloadIntrospectionCredentials.audienceFor(resourceCredential), resource);
+    const overlapping = await loadScoped({ [resource]: [digest, hashSecret(nextCredential)] });
+    assert.deepEqual(overlapping?.workloadIntrospectionCredentials.resourceCounts, [{ audience: resource, count: 2 }]);
+    const rotated = await loadScoped({ [resource]: [hashSecret(nextCredential)] });
+    assert.deepEqual(rotated?.workloadIntrospectionCredentials.resourceCounts, [{ audience: resource, count: 1 }]);
+    assert.equal(rotated?.workloadIntrospectionCredentials.audienceFor(resourceCredential), undefined);
+    assert.equal(rotated?.workloadIntrospectionCredentials.audienceFor(nextCredential), resource);
+    await assert.rejects(loadScoped({ [resource + "/"]: [digest] }), /exact registered resource/);
+    await assert.rejects(loadScoped({ [resource]: [digest, digest] }), /separate and unique/);
+    await assert.rejects(loadScoped({ [resource]: [digest], [siblingResource]: [digest] }), /separate and unique/);
+    await assert.rejects(loadScoped({ [resource]: [hashSecret(config.introspectSecret)] }), /separate and unique/);
     const lookupToken = opaqueToken("relay_wol_");
     const ownerLookup = { registration_id: randomUUID(), registration_revision: 1, relaycast_workspace: "relay-workspace",
       resource, credential_sha256: hashSecret(lookupToken) };
