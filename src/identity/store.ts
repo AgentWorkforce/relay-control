@@ -1019,8 +1019,16 @@ export class IdentityStore {
     input: SignInInput,
   ): Promise<{ kind: "organization"; organizationId: string; context: SignInContext } | { kind: "personal"; context: SignInContext }> {
     // The email lock comes first (a new person has no user id yet), then the
-    // user row and its lock; the caller rolls back when sign-in is refused.
+    // user lock, then the user row; the caller rolls back when sign-in is
+    // refused. An existing person's user lock is taken before upsertUser
+    // row-locks the users row: paths that hold only the user lock (the Cloud
+    // bridge sign-in updates last_*) go on to wait on that row, so the row
+    // first and the lock second would deadlock against them. The identity
+    // lock keeps the email's row from appearing meanwhile; a new person's
+    // lock is taken once the row exists.
     await lockIdentity(tx, email);
+    const known = await tx.query<{ id: string }>("SELECT id FROM users WHERE email = $1", [email]);
+    if (known.rows[0]) await lockUser(tx, known.rows[0].id);
     const user = await this.upsertUser(tx, email, input.name ?? email.slice(0, email.indexOf("@")), input.name !== null, input.signupSource ?? null);
     await lockUser(tx, user.id);
     const context = await this.signInContext(tx, email, input);

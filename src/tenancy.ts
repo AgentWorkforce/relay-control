@@ -72,13 +72,25 @@ export function loadTenancyConfig(env: Env = process.env): TenancyConfig {
  *      organization that must be unique (single mode, the bootstrap one).
  * No path takes a lock from an earlier step after a later one.
  *
- * Row locks come after every advisory lock, parents before children:
+ * Row locks, parents before children:
  *   5. organization rows, then workspace rows (in id order), then
  *      membership rows and the person's password credential;
  *   6. API key rows (workspace_api_tokens), before
  *   7. session rows (token_sessions), then what hangs off a session or a
  *      person (device credentials, device authorizations, MCP grants).
- * A path may skip steps but never goes back to an earlier one. Foreign-key
+ * A path may skip steps but never goes back to an earlier one, with the
+ * exceptions named below. Rows are not ordered against every advisory lock:
+ * a path takes a row lock and then an advisory lock only where no holder of
+ * that advisory lock waits on that row. The users row is the case that
+ * matters: holders of the user lock (2) alone, without the identity lock,
+ * update or reference it (the Cloud bridge sign-in updates last_*), so a
+ * path that takes the user lock never row-locks an existing person's users
+ * row first. The multi-mode sign-in (selectOrganization) and
+ * ControlPlaneStore.createOrganization lock an existing person's user (2)
+ * before upsertUser's row lock, and a new person's once the inserted row
+ * exists (no other transaction can see that row yet). Membership writers
+ * that never take the user lock (putMembership, the single-mode sign-in,
+ * bootstrap) upsert the row under 1 and 3 (or 4) only. Foreign-key
  * checks and ON DELETE CASCADE take parent and child row locks implicitly,
  * so a transaction that will insert or update a child of an organization,
  * workspace or membership protects those parents first: the organization
@@ -87,7 +99,8 @@ export function loadTenancyConfig(env: Env = process.env): TenancyConfig {
  * workspace deletion locks FOR UPDATE). The identity-path writers and where
  * they sit in this order:
  *   - membership addition (sign-in joins, invites, putMembership, the 0112
- *     trigger): 1, 3, 5 (then the trigger's 5-7 on the same person);
+ *     trigger): 1, 2 (the multi-mode sign-in, selectOrganization, only),
+ *     3, 5 (then the trigger's 5-7 on the same person);
  *   - membership removal: 2, 3, 5, then the cascade to 7; the enrollment
  *     keys its hook revokes (6, then 7) come after that cascade, a
  *     suspected pre-existing inversion tracked in relay-control#441;

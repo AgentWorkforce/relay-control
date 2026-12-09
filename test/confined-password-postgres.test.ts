@@ -136,7 +136,7 @@ async function fixture(t: test.TestContext) {
   const deviceStatus = async (userCode: string) => (await database.query<{ status: string }>(
     "SELECT status FROM device_authorizations WHERE user_code = $1", [userCode])).rows[0]!.status;
   return {
-    userId, orgA, orgB, workspaceA, control, passwords, database, passwordSignIn, addToB, mailboxSignIn, approveFrom, deviceStatus,
+    userId, orgA, orgB, workspaceA, control, identity, passwords, database, passwordSignIn, addToB, mailboxSignIn, approveFrom, deviceStatus,
     pauseAt, liveSessions, credential, memberOfB,
   };
 }
@@ -424,4 +424,29 @@ test("a password change and a concurrent removal that revokes the person's enrol
   const changed = await changing;
   assert.equal(changed.enrollmentKeys, 1);
   assert.equal(await removing, true);
+});
+
+test("a sign-in and a Cloud bridge sign-in of the same person serialize on the user lock instead of deadlocking", options, async (t) => {
+  const e = await fixture(t);
+  await e.database.query(
+    "INSERT INTO cloud_bridge_organizations (organization_id, closes_at, set_by) VALUES ($1, now() + interval '1 hour', 'test')", [e.orgA]);
+  // Park the sign-in in upsertUser, after it has row-locked the users row
+  // (only the upsert leaves last_organization_id unchanged). Before the fix
+  // it held no user lock yet and took it after this row lock.
+  const pause = await e.pauseAt("users", "UPDATE", "NEW.last_organization_id IS NOT DISTINCT FROM OLD.last_organization_id");
+  const signingIn = e.mailboxSignIn();
+  await pause.reached();
+  // The bridge holds the user lock while it updates that users row (last_*):
+  // before the fix it took the lock, then waited on the row while the parked
+  // sign-in waited on the lock.
+  const bridging = e.identity.bridgeSignIn({
+    userId: e.userId, organizationId: e.orgA, workspaceId: null, authTime: Math.floor(Date.now() / 1_000), authMethod: null,
+    jti: randomUUID(), maxAuthAgeSeconds: 300, skewSeconds: 60,
+  });
+  await pause.blocking(); // the bridge waits on the parked sign-in
+  assert.equal(await settled(bridging), false);
+  await pause.release();
+  await signingIn;
+  const bridged = await bridging;
+  assert.equal(bridged.organizationId, e.orgA);
 });

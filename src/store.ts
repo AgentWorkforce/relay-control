@@ -355,9 +355,13 @@ export class ControlPlaneStore {
     const name = cleanName(input.name, "name");
     const ownerEmail = normalizeEmail(input.ownerEmail);
     return this.database.transaction(async (tx) => {
-      // Lock order (src/tenancy.ts): the owner's email lock and user row
-      // first, the organization-creation lock last.
+      // Lock order (src/tenancy.ts): the owner's email lock, then an
+      // existing owner's user lock before upsertUser row-locks the users row
+      // (paths that hold only the user lock may wait on that row), the
+      // organization-creation lock last.
       await lockIdentity(tx, ownerEmail);
+      const known = await tx.query<{ id: string }>("SELECT id FROM users WHERE email = $1", [ownerEmail]);
+      if (known.rows[0]) await lockUser(tx, known.rows[0].id);
       const owner = await this.upsertUser(tx, ownerEmail, input.ownerName);
       await lockUser(tx, owner.id);
       if (this.tenancy === "single") {
