@@ -270,3 +270,45 @@ export async function runOwnerInboxContract(f) {
   });
   return checked;
 }
+
+/** No database or network I/O: both services exercise the same stalled-adapter lifetime contract. */
+export async function runOwnerInboxJobLifetimeContract(f) {
+  const unused=async()=>{throw new Error("unexpected downstream operation");};
+  const deps=database=>({database,origin:"https://inbox.example.test",member:unused,audit:unused,validateApproval:unused,approve:unused});
+  {
+    let release;const gate=new Promise(resolve=>{release=resolve;});let reads=0;
+    const database={query:async()=>{reads++;if(reads===1)await gate;return {rows:[]};},transaction:unused};
+    const job=f.job(deps(database));const first=job.run();let result;
+    void first.then(value=>{result=value;});
+    try {
+      await f.advance(20_000);
+      assert.equal(result?.unavailable,true,"a stalled read must not outlive the public job budget");
+      assert.equal(job.run(),first,"a timed-out read retains the one underlying dispatch slot");
+      assert.equal(reads,1);
+    } finally {release();await first;await f.turn();}
+    assert.equal((await job.run()).unavailable,false,"dispatch resumes after the cancelled read drains");
+    assert.equal(reads,2);await job.stop();
+  }
+  {
+    let release,enter;const gate=new Promise(resolve=>{release=resolve;}),entered=new Promise(resolve=>{enter=resolve;});
+    let followingQueries=0,rolledBack=false;
+    const database={
+      query:async()=>({rows:[{id:"outbox",workspace_id:"workspace",owner_user_id:"owner",request_id:"apq_00000000",destination:"mobile"}]}),
+      transaction:async run=>{
+        try{return await run({query:async()=>{followingQueries++;return {rows:[]};}});}
+        catch(error){rolledBack=true;throw error;}
+      },
+    };
+    const job=f.job({...deps(database),member:async()=>{enter();await gate;return true;}});
+    const running=job.run();await entered;let finished=false;
+    const stopped=job.stop().then(()=>{finished=true;});
+    let observed;
+    try{await f.turn();observed=finished;}
+    finally{release();await running;await stopped;await f.turn();}
+    assert.equal(observed,true,"shutdown returns without waiting for the stalled authority read");
+    assert.equal(followingQueries,0,"cancelled work cannot resume into another SQL operation");
+    assert.equal(rolledBack,true,"a resumed cancelled transaction callback rolls back");
+    assert.equal((await job.run()).delivered,0);
+  }
+  return ["bounded stalled read without overlapping work","bounded shutdown and fenced late transaction work"];
+}
