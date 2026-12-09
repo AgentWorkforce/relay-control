@@ -33,11 +33,16 @@ const registration = z.strictObject({
   owner_lookup: ownerLookupConfig.extend({ owner_link: ownerLinkConfig.optional() }).optional(),
 });
 const registrations = z.array(registration).min(1);
+const introspectionDigests = z.array(z.string().regex(/^[a-f0-9]{64}$/)).min(1).max(2);
+const introspectionVerifiers = z.record(keyId, introspectionDigests).refine(verifiers => {
+  const count = Object.keys(verifiers).length;
+  return count >= 1 && count <= 8;
+}, "A workload resource accepts one to eight named introspection verifiers");
 const runtimeConfig = z.union([registrations, z.strictObject({
   issuers: registrations,
   introspection_credentials: z.record(
     z.string().refine(httpsIdentifier),
-    z.array(z.string().regex(/^[a-f0-9]{64}$/)).min(1).max(2),
+    z.union([introspectionDigests, introspectionVerifiers]),
   ).default({}),
 })]);
 

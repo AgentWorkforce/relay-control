@@ -767,8 +767,8 @@ export async function handleIntrospection(
   }
   const presented = presentedSecret(request);
   const legacy = presented !== null && secretMatches(presented, secret);
-  const scopedAudience = presented ? workloadCredentials?.audienceFor(presented) : undefined;
-  if (!legacy && scopedAudience === undefined) {
+  const scopedCredential = presented ? workloadCredentials?.credentialFor(presented) : undefined;
+  if (!legacy && scopedCredential === undefined) {
     request.resume();
     log("[selfhost-api] token introspection rejected", {
       reason: presented ? "wrong_secret" : "missing_secret",
@@ -784,11 +784,13 @@ export async function handleIntrospection(
     };
   }
   const workloadToken = isWorkloadAccessToken(body.token);
-  if ((scopedAudience !== undefined && (!workloadToken || scopedAudience !== body.aud)) ||
-      (scopedAudience === undefined && workloadToken && workloadCredentials?.requiredFor(body.aud))) {
+  if ((scopedCredential !== undefined && (!workloadToken || scopedCredential.audience !== body.aud)) ||
+      (scopedCredential === undefined && workloadToken && workloadCredentials?.requiredFor(body.aud))) {
+    const verifier = scopedCredential?.verifier;
     log("[selfhost-api] token introspection rejected", {
-      reason: scopedAudience === undefined ? "scoped_credential_required"
+      reason: scopedCredential === undefined ? "scoped_credential_required"
         : !workloadToken ? "scoped_token_type_mismatch" : "scoped_audience_mismatch",
+      ...(verifier === undefined ? {} : { verifier }),
     });
     return { status: 401, error: "unauthorized", message: "Authentication required" };
   }
