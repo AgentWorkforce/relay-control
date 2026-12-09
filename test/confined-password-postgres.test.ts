@@ -40,7 +40,14 @@ async function fixture(t: test.TestContext) {
     }
   });
   await admin.query(`CREATE SCHEMA "${schema}"`);
-  const database = new PostgresDatabase(await isolatedPostgresPool(postgresUrl!, schema, 8));
+  const pool = await isolatedPostgresPool(postgresUrl!, schema, 8);
+  // The backend PIDs of this fixture's own connections (the pool keeps all
+  // eight open), so the barriers below never count another test's backends.
+  const held = await Promise.all(Array.from({ length: 8 }, () => pool.connect()));
+  const pids: number[] = [];
+  for (const client of held) pids.push((await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]!.pid);
+  for (const client of held) client.release();
+  const database = new PostgresDatabase(pool);
   opened = database;
   await migrate(database);
   const control = new ControlPlaneStore(database, KEYRING, 0, { tenancy: "multi" });
@@ -87,15 +94,27 @@ async function fixture(t: test.TestContext) {
     await database.exec(`CREATE FUNCTION ${name}() RETURNS trigger LANGUAGE plpgsql AS $$
       BEGIN PERFORM pg_advisory_xact_lock(${key}); RETURN NEW; END $$;
       CREATE TRIGGER ${name} BEFORE ${event} ON ${table} FOR EACH ROW WHEN (${when}) EXECUTE FUNCTION ${name}();`);
+    /** The fixture backend parked on this pause's key. */
+    const parked = async () => (await admin.query<{ pid: number }>(
+      "SELECT pid FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND objid = $1 AND pid = ANY($2::int[])",
+      [key, pids])).rows[0]?.pid ?? null;
     return {
-      reached: () => until(async () => (await admin.query(
-        "SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND objid = $1", [key])).rows.length > 0),
+      reached: () => until(async () => (await parked()) !== null),
+      /**
+       * Resolves once another of this fixture's backends waits on a lock the
+       * parked transaction holds (pg_blocking_pids): the overlap each race
+       * test claims, never satisfied by an unrelated test's backends.
+       */
+      blocking: () => until(async () => {
+        const pid = await parked();
+        if (pid === null) return false;
+        return (await admin.query(
+          "SELECT 1 FROM unnest($2::int[]) AS waiter(pid) WHERE waiter.pid <> $1 AND $1 = ANY(pg_blocking_pids(waiter.pid))",
+          [pid, pids])).rows.length > 0;
+      }),
       release: async () => { await barrier.query("SELECT pg_advisory_unlock($1)", [key]); },
     };
   }
-  /** Resolves once `n` transactions of this database wait on a lock (the parked one counts). */
-  const lockWaiters = (n: number) => until(async () => Number((await admin.query<{ n: string }>(
-    "SELECT count(*)::text AS n FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock'")).rows[0]!.n) >= n);
   const liveSessions = async () => (await database.query<{ organization_id: string }>(
     "SELECT organization_id FROM token_sessions WHERE user_id = $1 AND revoked_at IS NULL ORDER BY created_at", [userId])).rows.map((row) => row.organization_id);
   const credential = async () => (await database.query("SELECT 1 FROM password_credentials WHERE user_id = $1", [userId])).rows.length === 1;
@@ -109,7 +128,7 @@ async function fixture(t: test.TestContext) {
     "SELECT status FROM device_authorizations WHERE user_code = $1", [userCode])).rows[0]!.status;
   return {
     userId, orgA, orgB, workspaceA, control, passwords, database, passwordSignIn, addToB, mailboxSignIn, approveFrom, deviceStatus,
-    pauseAt, lockWaiters, liveSessions, credential, memberOfB,
+    pauseAt, liveSessions, credential, memberOfB,
   };
 }
 
@@ -130,7 +149,7 @@ test("password sign-in commits first, the membership in B second: the trigger re
   const signingIn = e.passwordSignIn();
   await pause.reached();
   const adding = e.addToB();
-  await e.lockWaiters(2); // the parked sign-in, and the writer waiting for it
+  await pause.blocking(); // the parked sign-in, and the writer waiting for it
   assert.equal(await settled(adding), false, "the membership writer waits for the sign-in");
   await pause.release();
   const signedIn = await signingIn;
@@ -155,7 +174,7 @@ test("the membership in B commits first, the password sign-in second: the sign-i
   const adding = e.addToB();
   await pause.reached();
   const signingIn = e.passwordSignIn();
-  await e.lockWaiters(2); // the parked writer, and the sign-in waiting for it
+  await pause.blocking(); // the parked writer, and the sign-in waiting for it
   assert.equal(await settled(signingIn), false, "the sign-in waits for the membership writer");
   await pause.release();
   await adding;
@@ -184,7 +203,7 @@ test("a device approval commits first, the membership in B second: the trigger e
   const approving = e.approveFrom(started.userCode, signedIn.tokens.sessionId);
   await pause.reached();
   const adding = e.addToB();
-  await e.lockWaiters(2); // the parked approval, and the writer waiting for it
+  await pause.blocking(); // the parked approval, and the writer waiting for it
   assert.equal(await settled(adding), false, "the membership writer waits for the approval");
   await pause.release();
   assert.equal(await approving, "approved");
@@ -204,7 +223,7 @@ test("the membership in B commits first, a device approval second: the approval 
   const adding = e.addToB();
   await pause.reached();
   const approving = e.approveFrom(started.userCode, signedIn.tokens.sessionId);
-  await e.lockWaiters(2); // the parked writer, and the approval waiting for it
+  await pause.blocking(); // the parked writer, and the approval waiting for it
   assert.equal(await settled(approving), false, "the approval waits for the membership writer");
   await pause.release();
   await adding;
@@ -225,7 +244,7 @@ test("a workspace switch and a membership in B: the switch waits for the identit
   // Before the fix the switch locked its session row, then waited on that
   // users row, while the trigger then waited on the session row: a cycle.
   const switching = e.control.switchAccountSession({ sessionId: signedIn.tokens.sessionId, userId: e.userId, workspaceId: e.workspaceA });
-  await e.lockWaiters(2); // the parked writer, and the switch waiting for it
+  await pause.blocking(); // the parked writer, and the switch waiting for it
   assert.equal(await settled(switching), false, "the switch waits for the membership writer");
   await pause.release();
   await adding;
@@ -246,7 +265,7 @@ test("a Desktop session issued from a session commits first, the membership in B
   });
   await pause.reached();
   const adding = e.addToB();
-  await e.lockWaiters(2); // the parked issuance, and the writer waiting for it
+  await pause.blocking(); // the parked issuance, and the writer waiting for it
   assert.equal(await settled(adding), false, "the membership writer waits for the issuance");
   await pause.release();
   const issued = await issuing;
@@ -268,7 +287,7 @@ test("the membership in B commits first, a Desktop session issued from a session
   const issuing = e.control.issueDesktopSession({
     userId: e.userId, organizationId: e.orgB, workspaceId: workspaceB, tokenFamilyId: family, sourceSessionId: signedIn.tokens.sessionId,
   });
-  await e.lockWaiters(2); // the parked writer, and the issuance waiting for it
+  await pause.blocking(); // the parked writer, and the issuance waiting for it
   assert.equal(await settled(issuing), false, "the issuance waits for the membership writer");
   await pause.release();
   await adding;
@@ -283,7 +302,7 @@ test("reset-link creation and a concurrent removal serialize on the organization
   const creating = e.passwords.createResetForUser(e.userId, e.orgA);
   await pause.reached();
   const removing = e.control.deleteMembership(e.orgA, e.userId);
-  await e.lockWaiters(2); // the parked creation, and the removal waiting for it
+  await pause.blocking(); // the parked creation, and the removal waiting for it
   assert.equal(await settled(removing), false, "the removal waits for the creation");
   await pause.release();
   assert.ok(await creating, "the link was created while the person was still a member");
@@ -304,7 +323,7 @@ test("a sign-out (store.revoke) of the source commits first, Desktop issuance se
   const issuing = e.control.issueDesktopSession({
     userId: e.userId, organizationId: e.orgA, workspaceId: e.workspaceA, tokenFamilyId: family, sourceSessionId: signedIn.tokens.sessionId,
   });
-  await e.lockWaiters(2); // the parked revocation, and the issuance waiting on the source row
+  await pause.blocking(); // the parked revocation, and the issuance waiting on the source row
   assert.equal(await settled(issuing), false, "the issuance waits for the revocation");
   await pause.release();
   assert.equal(await revoking, true);
@@ -324,7 +343,7 @@ test("Desktop issuance commits first, a sign-out (store.revoke) of the source se
   });
   await pause.reached();
   const revoking = e.control.revoke(signedIn.tokens.accessToken);
-  await e.lockWaiters(2); // the parked issuance, and the revocation waiting on the source row
+  await pause.blocking(); // the parked issuance, and the revocation waiting on the source row
   assert.equal(await settled(revoking), false, "the revocation waits for the issuance");
   await pause.release();
   const issued = await issuing;
