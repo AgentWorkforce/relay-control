@@ -291,3 +291,44 @@ test("reset-link creation and a concurrent removal serialize on the organization
   const member = await e.database.query("SELECT 1 FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [e.orgA, e.userId]);
   assert.equal(member.rows.length, 0);
 });
+
+test("a sign-out (store.revoke) of the source commits first, Desktop issuance second: nothing is minted", options, async (t) => {
+  const e = await fixture(t);
+  const signedIn = await e.passwordSignIn();
+  const family = (await e.database.query<{ token_family_id: string }>(
+    "SELECT token_family_id FROM token_sessions WHERE id = $1", [signedIn.tokens.sessionId])).rows[0]!.token_family_id;
+  // Park the revocation holding the source row (no identity lock on this path).
+  const pause = await e.pauseAt("token_sessions", "UPDATE OF revoked_at", "NEW.revoked_reason = 'user_requested'");
+  const revoking = e.control.revoke(signedIn.tokens.accessToken);
+  await pause.reached();
+  const issuing = e.control.issueDesktopSession({
+    userId: e.userId, organizationId: e.orgA, workspaceId: e.workspaceA, tokenFamilyId: family, sourceSessionId: signedIn.tokens.sessionId,
+  });
+  await e.lockWaiters(2); // the parked revocation, and the issuance waiting on the source row
+  assert.equal(await settled(issuing), false, "the issuance waits for the revocation");
+  await pause.release();
+  assert.equal(await revoking, true);
+  await assert.rejects(issuing, SourceSessionEnded, "the re-read finds the source revoked");
+  assert.deepEqual(await e.liveSessions(), [], "no session was minted from the revoked source");
+});
+
+test("Desktop issuance commits first, a sign-out (store.revoke) of the source second: the derived session came from a live source", options, async (t) => {
+  const e = await fixture(t);
+  const signedIn = await e.passwordSignIn();
+  const family = (await e.database.query<{ token_family_id: string }>(
+    "SELECT token_family_id FROM token_sessions WHERE id = $1", [signedIn.tokens.sessionId])).rows[0]!.token_family_id;
+  // Park the issuance as it inserts the derived session, holding the source row.
+  const pause = await e.pauseAt("token_sessions", "INSERT", `NEW.user_id = '${e.userId}'::uuid`);
+  const issuing = e.control.issueDesktopSession({
+    userId: e.userId, organizationId: e.orgA, workspaceId: e.workspaceA, tokenFamilyId: family, sourceSessionId: signedIn.tokens.sessionId,
+  });
+  await pause.reached();
+  const revoking = e.control.revoke(signedIn.tokens.accessToken);
+  await e.lockWaiters(2); // the parked issuance, and the revocation waiting on the source row
+  assert.equal(await settled(revoking), false, "the revocation waits for the issuance");
+  await pause.release();
+  const issued = await issuing;
+  assert.equal(await revoking, true, "then the source is revoked");
+  assert.equal(await e.control.authenticateAccessToken(signedIn.tokens.accessToken), null);
+  assert.ok(await e.control.authenticateAccessToken(issued.accessToken), "the Desktop session was issued while its source was live");
+});

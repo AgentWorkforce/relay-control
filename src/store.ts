@@ -1944,6 +1944,13 @@ export class ControlPlaneStore {
    * commits before a join whose trigger revokes every session of the person
    * (migration 0112), so the trigger revokes it too, or sees the source
    * session revoked.
+   *
+   * The source row is then locked FOR UPDATE: a revocation that takes no
+   * identity lock (store.revoke, a sign-out) either commits first, and this
+   * re-read finds the row revoked, or waits until the derived session has
+   * been issued from a source that was still live. Lock order: identity
+   * advisory lock, then this one session row; no key row is taken, so it
+   * cannot invert #438's key-before-session order.
    */
   private async fenceSourceSession(tx: SqlExecutor, userId: string, sessionId: string): Promise<void> {
     const person = await tx.query<{ email: string }>("SELECT email FROM users WHERE id = $1", [userId]);
@@ -1951,7 +1958,8 @@ export class ControlPlaneStore {
     await lockIdentity(tx, person.rows[0].email);
     const live = await tx.query(
       `SELECT 1 FROM token_sessions
-        WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND access_token_expires_at > now()`,
+        WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND access_token_expires_at > now()
+        FOR UPDATE`,
       [sessionId, userId],
     );
     if (!live.rows[0]) throw new SourceSessionEnded("source session ended");
