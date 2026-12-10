@@ -225,6 +225,16 @@ async function setup(t: test.TestContext, extra: Partial<SelfhostConfig> = {}, f
 
 const ANTHROPIC = "sk-ant-api03-very-secret-plaintext-value";
 
+test("GitLab OAuth is broker-only and cannot escape through token exports or runtime environment", async t => {
+  const ctx = await setup(t); const secret = "fixture-broad-gitlab-token";
+  await ctx.database.query(`INSERT INTO integration_connections(id,workspace_id,provider,auth_mode,status,credentials_ciphertext,token_type,metadata)
+    VALUES(gen_random_uuid(),$1,'gitlab','oauth2','ready',$2,'Bearer','{}')`, [ctx.workspaceId, encryptSecret(JSON.stringify({ accessToken: secret }), KEYRING.active)]);
+  const token = await request(ctx.origin, `/internal/v1/workspaces/${ctx.workspaceId}/integrations/gitlab/token`, { method: "POST", token: SERVICE, body: {} });
+  assert.equal(token.status, 403); assert.equal(token.body.error, "repository_grant_required"); assert.ok(!token.raw.includes(secret));
+  const environment = await request(ctx.origin, `/internal/v1/workspaces/${ctx.workspaceId}/environment?includeIntegrations=1`, { token: SERVICE });
+  assert.equal(environment.status, 200); assert.ok(!environment.raw.includes(secret)); assert.ok(!("WORKFORCE_INTEGRATION_GITLAB_TOKEN" in environment.body.env));
+});
+
 test("env vars: admin-only writes, write-only values, encryption at rest, runtime read", async (t) => {
   const ctx = await setup(t);
   const base = `/api/v1/workspaces/${ctx.workspaceId}/secrets`;

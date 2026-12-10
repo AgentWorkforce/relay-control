@@ -17,6 +17,7 @@ import {
   type GithubAppConfig,
 } from "./admin/github-app.js";
 import { recordAudit } from "./admin/audit.js";
+import { drainBody } from "./drain-body.js";
 
 const id = z.uuid();
 const coordinate = z
@@ -24,6 +25,14 @@ const coordinate = z
   .min(1)
   .max(240)
   .regex(/^[A-Za-z0-9_-]+(?:[./-][A-Za-z0-9_-]+)*$/);
+const repositoryName = z
+  .string()
+  .min(1)
+  .max(240)
+  .regex(/^[A-Za-z0-9_.-]+$/)
+  .refine((v) => v !== "." && v !== "..");
+const repositoryKey = (host: string, owner: string, repo: string) =>
+  host === "github" ? `${owner}/${repo}`.toLowerCase() : `${owner}/${repo}`;
 const ref = z
   .string()
   .min(1)
@@ -40,7 +49,7 @@ export const repositoryRequestSchema = z
   .strictObject({
     host: z.enum(["github", "gitlab"]).default("github"),
     owner: coordinate,
-    repo: coordinate,
+    repo: repositoryName,
     baseBranch: ref,
     baseSha: z.string().regex(/^[a-f0-9]{40}$/),
     branch: ref.refine((v) => v.startsWith("relayflow/")),
@@ -167,14 +176,32 @@ export class FlowProviderBroker {
     } catch {
       return refuse("provider_unavailable", 503);
     }
-    if (!response.ok)
+    const throttled =
+      response.status === 403 &&
+      new URL(url).hostname === "api.github.com" &&
+      (response.headers.get("x-ratelimit-remaining") === "0" ||
+        response.headers.has("retry-after"));
+    if (!response.ok) {
+      await drainBody(response, "flow-provider.refused");
       refuse(
-        response.status === 429 || response.status >= 500
+        throttled || response.status === 429 || response.status >= 500
           ? "provider_unavailable"
           : "provider_permission_denied",
-        response.status === 429 || response.status >= 500 ? 503 : 403,
+        throttled || response.status === 429 || response.status >= 500
+          ? 503
+          : 403,
       );
+    }
     return response;
+  }
+
+  private async revokeToken(token: string) {
+    const response = await this.fetch(
+      "https://api.github.com/installation/token",
+      token,
+      "DELETE",
+    );
+    await drainBody(response, "flow-provider.revoke-token");
   }
 
   private async json(
@@ -237,7 +264,7 @@ export class FlowProviderBroker {
         ...identity.omit({ runId: true }).shape,
         host: z.enum(["github", "gitlab"]),
         owner: coordinate,
-        repo: coordinate.refine((v) => !v.includes("/")),
+        repo: repositoryName,
         workflows: z.boolean().optional(),
       })
       .safeParse(input);
@@ -249,7 +276,7 @@ export class FlowProviderBroker {
       parsed.workflows === true,
     );
     if (member.role === "member") refuse();
-    const repository = `${parsed.owner}/${parsed.repo}`;
+    const repository = repositoryKey(parsed.host, parsed.owner, parsed.repo);
     if (!enabled) {
       await this.deps.database.query(
         "DELETE FROM flow_repository_allowlists WHERE workspace_id=$1 AND host=$2 AND repository=$3",
@@ -298,7 +325,7 @@ export class FlowProviderBroker {
     await this.member(input, request.workflows === true);
     if (request.host === "github" && request.owner.includes("/"))
       refuse("invalid_request", 400);
-    const repository = `${request.owner}/${request.repo}`;
+    const repository = repositoryKey(request.host, request.owner, request.repo);
     const allow = (
       await this.deps.database.query<AllowRow>(
         "SELECT * FROM flow_repository_allowlists WHERE workspace_id=$1 AND host=$2 AND repository=$3",
@@ -344,11 +371,7 @@ export class FlowProviderBroker {
     // that launch will use. The preflight credential never leaves this service.
     if (grant.repository.host === "github") {
       const scoped = await this.mint(grant, token);
-      await this.fetch(
-        "https://api.github.com/installation/token",
-        scoped.accessToken,
-        "DELETE",
-      );
+      await this.revokeToken(scoped.accessToken);
     }
     return grant;
   }
@@ -441,11 +464,7 @@ export class FlowProviderBroker {
         );
       });
     } catch (error) {
-      await this.fetch(
-        "https://api.github.com/installation/token",
-        minted.accessToken,
-        "DELETE",
-      ).catch(() => undefined);
+      await this.revokeToken(minted.accessToken).catch(() => undefined);
       throw error;
     }
     return {
@@ -491,6 +510,7 @@ export class FlowProviderBroker {
         } catch {
           throw new FlowProviderError(503, "provider_unavailable");
         }
+        await drainBody(response, "flow-provider.revoke-run-token");
         if (!response.ok && ![401, 404].includes(response.status))
           throw new FlowProviderError(503, "provider_unavailable");
       }
@@ -529,6 +549,7 @@ export class FlowProviderBroker {
       refuse("flow_run_revoked", 403);
     const project = `${grant.repository.owner}/${grant.repository.repo}`;
     let target: string;
+    let smartGit = false;
     if (
       (input.path === "/info/refs?service=git-upload-pack" &&
         input.method === "GET") ||
@@ -538,6 +559,7 @@ export class FlowProviderBroker {
       (input.path === "/git-receive-pack" && input.method === "POST")
     ) {
       target = `https://gitlab.com/${project}.git${input.path}`;
+      smartGit = true;
     } else {
       // No query-supplied path, redirect, repository selector or project escape.
       const prefix = `/api/v4/projects/${grant.repositoryId}`;
@@ -616,7 +638,9 @@ export class FlowProviderBroker {
         redirect: "error",
         signal: AbortSignal.timeout(60_000),
         headers: {
-          authorization: `Bearer ${token.accessToken}`,
+          authorization: smartGit
+            ? `Basic ${Buffer.from(`oauth2:${token.accessToken}`).toString("base64")}`
+            : `Bearer ${token.accessToken}`,
           "content-type": input.contentType ?? "application/json",
         },
         ...(input.body === undefined
@@ -626,8 +650,10 @@ export class FlowProviderBroker {
     } catch {
       return refuse("provider_unavailable", 503);
     }
-    if (response.status >= 300 && response.status < 400)
+    if (response.status >= 300 && response.status < 400) {
+      await drainBody(response, "flow-provider.gitlab-redirect");
       refuse("provider_redirect_refused", 502);
+    }
     const bytes = await boundedResponse(response, 32 * 1024 * 1024);
     return {
       status: response.status,
@@ -642,13 +668,39 @@ export class FlowProviderBroker {
     endpoint: string,
     body: Record<string, unknown>,
   ) {
+    const read = new Set([
+      "auth.test",
+      "users.info",
+      "users.list",
+      "conversations.info",
+      "conversations.list",
+      "conversations.history",
+      "conversations.replies",
+    ]).has(endpoint);
+    const url = new URL(`https://slack.com/api/${endpoint}`);
+    if (read)
+      for (const [key, value] of Object.entries(body))
+        url.searchParams.set(key, String(value));
     const result = await this.json(
-      `https://slack.com/api/${endpoint}`,
+      url.toString(),
       token.accessToken,
-      "POST",
-      body,
+      read ? "GET" : "POST",
+      read ? undefined : body,
     );
-    if (result.ok !== true) refuse("slack_operation_failed", 409);
+    if (result.ok !== true) {
+      if (
+        [
+          "internal_error",
+          "service_unavailable",
+          "request_timeout",
+          "timeout",
+          "ratelimited",
+          "fatal_error",
+        ].includes(String(result.error))
+      )
+        refuse("provider_unavailable", 503);
+      refuse("slack_operation_failed", 409);
+    }
     return result;
   }
 
@@ -656,7 +708,7 @@ export class FlowProviderBroker {
     const input = z
       .object({
         ...identity.shape,
-        action: z.enum(["resolve", "post", "lookup"]),
+        action: z.enum(["resolve", "post", "lookup", "human"]),
         user: z.string().max(100).optional(),
         channel: z
           .string()
@@ -696,6 +748,21 @@ export class FlowProviderBroker {
       authorizationRevision: revision,
       teamId: String(auth.team_id),
     };
+    if (input.action === "human") {
+      if (!input.user || !/^[UW][A-Z0-9]{6,}$/.test(input.user))
+        refuse("invalid_request", 400);
+      const info = object(
+        (await this.slackCall(token, "users.info", { user: input.user })).user,
+      );
+      if (
+        info.id !== input.user ||
+        info.deleted === true ||
+        info.is_bot === true ||
+        info.is_app_user === true
+      )
+        refuse("slack_user_not_found", 404);
+      return { ...binding, human: true, userId: input.user };
+    }
     if (input.action === "resolve") {
       if (input.user) {
         let user = input.user.replace(/^@/, "");
@@ -729,7 +796,12 @@ export class FlowProviderBroker {
         const info = object(
           (await this.slackCall(token, "users.info", { user })).user,
         );
-        if (info.deleted === true || info.is_bot === true || info.id !== user)
+        if (
+          info.deleted === true ||
+          info.is_bot === true ||
+          info.is_app_user === true ||
+          info.id !== user
+        )
           refuse("slack_user_not_found", 404);
         const opened = await this.slackCall(token, "conversations.open", {
           users: user,
@@ -782,10 +854,15 @@ export class FlowProviderBroker {
     )
       refuse("invalid_request", 400);
     if (input.action === "lookup") {
-      const history = await this.slackCall(token, "conversations.history", {
-        channel: input.channel,
-        limit: 100,
-      });
+      const history = await this.slackCall(
+        token,
+        input.threadTs ? "conversations.replies" : "conversations.history",
+        {
+          channel: input.channel,
+          limit: 100,
+          ...(input.threadTs ? { ts: input.threadTs } : {}),
+        },
+      );
       const found = (Array.isArray(history.messages) ? history.messages : [])
         .map(object)
         .find((m) => m.client_msg_id === input.messageId);

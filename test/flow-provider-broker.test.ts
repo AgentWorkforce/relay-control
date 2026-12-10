@@ -54,7 +54,14 @@ async function setup(t: TestContext) {
     "INSERT INTO organization_memberships(organization_id,user_id,role) VALUES($1,$2,'member')",
     [org.id, memberId],
   );
-  const calls: Array<{ url: string; method: string; body: any }> = [];
+  const calls: Array<{
+    url: string;
+    method: string;
+    body: any;
+    authorization: string | null;
+  }> = [];
+  let slackFailure: string | null = null;
+  let githubFailure: Record<string, string> | null = null;
   let badPermissions = false;
   let extraRepository = false;
   let revokeAlreadyDone = false;
@@ -76,9 +83,17 @@ async function setup(t: TestContext) {
     actor: { kind: "service", subject: "fixture" },
   });
   async function fetcher(url: string, init: RequestInit) {
-    const body =
+    let body =
       typeof init.body === "string" ? JSON.parse(init.body) : undefined;
-    calls.push({ url, method: init.method ?? "GET", body });
+    const parsedUrl = new URL(url);
+    if (parsedUrl.hostname === "slack.com" && init.method === "GET")
+      body = Object.fromEntries(parsedUrl.searchParams);
+    calls.push({
+      url,
+      method: init.method ?? "GET",
+      body,
+      authorization: new Headers(init.headers).get("authorization"),
+    });
     if (body?.repository_ids && mintGate) {
       mintStarted?.();
       await mintGate;
@@ -104,8 +119,14 @@ async function setup(t: TestContext) {
       });
     if (url.endsWith("/installation/token"))
       return new Response(null, { status: revokeAlreadyDone ? 401 : 204 });
-    if (url.endsWith("/repos/example/project"))
-      return Response.json({ id: 7, full_name: "example/project" });
+    if (/\/repos\/example\/(?:project|\.github)$/i.test(url)) {
+      if (githubFailure)
+        return Response.json({}, { status: 403, headers: githubFailure });
+      return Response.json({
+        id: 7,
+        full_name: parsedUrl.pathname.slice("/repos/".length),
+      });
+    }
     if (url.includes("/git/ref/heads/"))
       return Response.json({ object: { sha: repo.baseSha } });
     if (url === "https://gitlab.com/api/v4/projects/example%2Fproject")
@@ -118,18 +139,29 @@ async function setup(t: TestContext) {
       return Response.json({ commit: { id: repo.baseSha } });
     if (url === "https://gitlab.com/api/v4/projects/7/merge_requests")
       return Response.json({ id: 1 });
+    if (url.startsWith("https://gitlab.com/example/project.git/"))
+      return new Response("fixture-pack");
+    if (parsedUrl.hostname === "slack.com" && slackFailure)
+      return Response.json({ ok: false, error: slackFailure });
     if (url === "https://slack.com/api/auth.test")
       return Response.json({ ok: true, team_id: "T0FIXTURE" });
-    if (url.endsWith("/users.info"))
+    if (parsedUrl.pathname === "/api/users.info") {
+      assert.equal(init.method, "GET");
+      assert.ok(body?.user);
       return Response.json({
         ok: true,
-        user: { id: "U0APPROVER", is_bot: false },
+        user: { id: body.user, is_bot: body.user === "U0BOTUSER" },
       });
+    }
     if (url.endsWith("/conversations.open"))
       return Response.json({ ok: true, channel: { id: "D0APPROVER" } });
     if (url.endsWith("/chat.postMessage"))
       return Response.json({ ok: true, ts: "1700000000.000100" });
-    if (url.endsWith("/conversations.history"))
+    if (
+      ["/api/conversations.history", "/api/conversations.replies"].includes(
+        parsedUrl.pathname,
+      )
+    )
       return Response.json({
         ok: true,
         messages: [
@@ -253,6 +285,12 @@ async function setup(t: TestContext) {
     imported,
     post,
     seedOAuth,
+    setSlackFailure: (code: string) => {
+      slackFailure = code;
+    },
+    setGithubFailure: (headers: Record<string, string>) => {
+      githubFailure = headers;
+    },
     holdMint: () => {
       let release!: () => void;
       mintGate = new Promise<void>((resolve) => {
@@ -659,4 +697,166 @@ test("Slack resolution, idempotent delivery and ingress mapping pin the live wor
     cp.calls.filter((c) => c.url.endsWith("/chat.postMessage")).length,
     1,
   );
+});
+
+test("Slack reads use query arguments, threaded lookup uses replies, and bot accounts are refused", async (t) => {
+  const cp = await setup(t);
+  await cp.seedOAuth("slack");
+  const resolved = await cp.post("slack", {
+    ...cp.identity,
+    action: "resolve",
+    user: "U0APPROVER",
+  });
+  assert.equal(resolved.status, 200);
+  const { userId: _recipient, ...target } = resolved.body;
+  const found = await cp.post("slack", {
+    ...cp.identity,
+    ...target,
+    action: "lookup",
+    threadTs: "1699999999.000100",
+    messageId: "00000000-0000-4000-8000-000000000001",
+  });
+  assert.equal(found.status, 200);
+  assert.equal(found.body.ts, "1700000000.000100");
+  const lookup = cp.calls.find(
+    (c) => new URL(c.url).pathname === "/api/conversations.replies",
+  )!;
+  assert.equal(lookup.method, "GET");
+  assert.equal(new URL(lookup.url).searchParams.get("ts"), "1699999999.000100");
+  assert.equal(
+    (
+      await cp.post("slack", {
+        ...cp.identity,
+        ...target,
+        action: "human",
+        user: "U0BOTUSER",
+      })
+    ).status,
+    404,
+  );
+  const human = await cp.post("slack", {
+    ...cp.identity,
+    ...target,
+    action: "human",
+    user: "U0APPROVER",
+  });
+  assert.equal(human.body.human, true);
+});
+
+test("Slack transient error codes remain retryable while permission errors are refused", async (t) => {
+  for (const code of [
+    "internal_error",
+    "service_unavailable",
+    "missing_scope",
+  ]) {
+    const cp = await setup(t);
+    await cp.seedOAuth("slack");
+    cp.setSlackFailure(code);
+    const result = await cp.post("slack", {
+      ...cp.identity,
+      action: "resolve",
+      user: "U0APPROVER",
+    });
+    assert.equal(result.status, code === "missing_scope" ? 409 : 503);
+    assert.equal(
+      result.body.error,
+      code === "missing_scope"
+        ? "slack_operation_failed"
+        : "provider_unavailable",
+    );
+  }
+});
+
+test("GitLab smart Git uses OAuth Basic authentication while its project REST API uses Bearer", async (t) => {
+  const cp = await setup(t);
+  await cp.seedOAuth("gitlab");
+  await cp.providers.allow(
+    { ...cp.owner, host: "gitlab", owner: repo.owner, repo: repo.repo },
+    true,
+  );
+  const admitted = await cp.post("repository/admit", {
+    ...cp.identity,
+    repository: { ...repo, host: "gitlab" },
+  });
+  assert.equal(admitted.status, 200);
+  assert.equal(
+    (
+      await cp.post("repository/gitlab", {
+        grant: admitted.body,
+        method: "GET",
+        path: "/info/refs?service=git-upload-pack",
+      })
+    ).status,
+    200,
+  );
+  const smart = cp.calls.find((c) => c.url.includes("/example/project.git/"))!;
+  assert.equal(
+    smart.authorization,
+    `Basic ${Buffer.from("oauth2:fixture-gitlab-token").toString("base64")}`,
+  );
+  const metadata = cp.calls.find(
+    (c) => c.url === "https://gitlab.com/api/v4/projects/example%2Fproject",
+  )!;
+  assert.equal(metadata.authorization, "Bearer fixture-gitlab-token");
+});
+
+test("GitHub approval keys are case-insensitive and accept .github without path traversal", async (t) => {
+  const cp = await setup(t);
+  assert.equal(
+    (
+      await cp.post("repository/admit", {
+        ...cp.identity,
+        repository: { ...repo, owner: "Example", repo: "Project" },
+      })
+    ).status,
+    200,
+  );
+  await cp.providers.allow(
+    { ...cp.owner, host: "github", owner: "EXAMPLE", repo: "PROJECT" },
+    false,
+  );
+  assert.equal(
+    (await cp.post("repository/admit", { ...cp.identity, repository: repo }))
+      .status,
+    403,
+  );
+  await cp.providers.allow(
+    { ...cp.owner, host: "github", owner: "example", repo: ".github" },
+    true,
+  );
+  assert.equal(
+    (
+      await cp.post("repository/admit", {
+        ...cp.identity,
+        repository: { ...repo, repo: ".github" },
+      })
+    ).status,
+    200,
+  );
+  for (const name of [".", "..", "../other"])
+    assert.equal(
+      (
+        await cp.post("repository/admit", {
+          ...cp.identity,
+          repository: { ...repo, repo: name },
+        })
+      ).status,
+      400,
+    );
+});
+
+test("GitHub primary and secondary throttling are outages and an ordinary 403 stays a refusal", async (t) => {
+  const cp = await setup(t);
+  for (const headers of [
+    { "x-ratelimit-remaining": "0" },
+    { "retry-after": "1" },
+    {},
+  ] as Array<Record<string, string>>) {
+    cp.setGithubFailure(headers);
+    const result = await cp.post("repository/admit", {
+      ...cp.identity,
+      repository: repo,
+    });
+    assert.equal(result.status, Object.keys(headers).length ? 503 : 403);
+  }
 });

@@ -33,14 +33,16 @@ The service-authenticated prefix `/internal/v1/flows/credentials/` adds:
 | `repository/admit` | Identity plus `repository` with host, owner, repo, baseBranch, baseSha, relayflow/ branch and optional workflows. Returns a pinned grant. |
 | `repository/credential` | `{ grant, phase: "launch" | "refresh" }`; repeats live membership, connection and provider checks. Launch verifies the base pin. |
 | `repository/gitlab` | `{ grant, method, path, body?, contentType? }`; request/response bytes are base64. Project-scoped smart Git and explicitly supported same-project MR API operations only. |
-| `slack` | Canonical identity plus resolve/post/lookup action; resolves a named user or channel against the live Slack connection and pins its team/revision. |
+| `slack` | Canonical identity plus resolve/post/lookup/human action; resolves recipients, posts/reconciles questions, and verifies a replying account is a live human against the pinned Slack team/revision. |
 | `slack/workspace` | Resolves a verified ingress workspace binding and team to its canonical workspace/connection/revision. |
 
 GitHub credentials contain only contents and pull_requests write plus implicit
 metadata read, for exactly one verified numeric repository ID. Workflow writes
 require the additional explicit permission. GitLab's OAuth token stays here;
 workers receive only a per-run proxy capability from relayfile-control. The
-GitLab.com OAuth app needs `api` scope. Self-managed GitLab hosts are not yet
+GitLab.com OAuth app needs `api` scope. Its token is broker-only: generic runtime
+token export and integration environment injection never return it. Smart Git
+uses OAuth HTTP Basic while project REST operations use Bearer. Self-managed GitLab hosts are not yet
 supported by this broker. No arbitrary URL, redirect or cross-project body
 selector is forwarded.
 
@@ -61,7 +63,9 @@ and subscribe their Events API to `message.im`, channel messages and
 The canonical `userId` in broker requests is the run actor's UUID. A resolved
 Slack recipient's `userId` is response/delivery metadata only; callers must not
 spread it over the actor identity. Posts use a durable `client_msg_id`; lookup
-checks the latest 100 conversation messages. An older, unconfirmed post remains
+checks the latest 100 conversation messages, or the supplied thread's replies.
+Read methods use query arguments; Slack transient codes and GitHub throttle
+headers remain retryable service failures. An older, unconfirmed post remains
 ambiguous for operator investigation, never automatically reposted.
 
 Failures return fixed codes, never raw provider bodies or credentials. Provider

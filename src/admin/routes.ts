@@ -475,6 +475,7 @@ export function createAdminModule(input: {
     if (internalToken && method === "POST") {
       const [workspaceId, provider] = internalToken as [string, string];
       const actor = await runtimeAccess(request, helpers, workspaceId, RUNTIME_INTEGRATIONS_SCOPE);
+      if (providers.get(provider)?.runtimeTokenPolicy === "broker_only") throw new AdminHttpError(403, "repository_grant_required", "Use a project-scoped Flows provider grant");
       const body = await helpers.requestObject(request);
       const token = await connections.runtimeToken({
         workspaceId,

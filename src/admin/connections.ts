@@ -1250,7 +1250,7 @@ export class ConnectionStore {
     const failed: Array<{ provider: string; error: string }> = [];
     for (const connection of await this.list(workspaceId)) {
       const provider = this.providers.get(connection.provider);
-      if (!provider) continue;
+      if (!provider || provider.runtimeTokenPolicy === "broker_only") continue;
       try {
         const token = await this.runtimeToken({ workspaceId, provider: provider.id, actor });
         const prefix = `WORKFORCE_INTEGRATION_${provider.envName}`;

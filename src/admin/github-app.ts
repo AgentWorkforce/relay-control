@@ -1,5 +1,6 @@
 import { sign, type KeyObject } from "node:crypto";
 import type { FetchLike } from "./connections.js";
+import { drainBody } from "../drain-body.js";
 
 export type GithubAppConfig = { appId: string; privateKey: KeyObject };
 
@@ -79,10 +80,14 @@ export async function mintGithubInstallationToken(
         method: "GET", redirect: "error", signal: AbortSignal.timeout(15_000), headers: { authorization: `Bearer ${data.token}`, accept: "application/vnd.github+json" },
       });
       const body = selected.ok ? await selected.json() as { total_count?: unknown; repositories?: Array<{ id?: unknown }> } : {};
+      await drainBody(selected, "github-app.repository-scope");
       valid = valid && body.total_count === 1 && body.repositories?.length === 1 && body.repositories[0]?.id === scope.repositoryId;
     } catch { valid = false; }
     if (!valid) {
-      await fetchImpl("https://api.github.com/installation/token", { method: "DELETE", redirect: "error", signal: AbortSignal.timeout(5000), headers: { authorization: `Bearer ${data.token}` } }).catch(() => undefined);
+      try {
+        const revoked = await fetchImpl("https://api.github.com/installation/token", { method: "DELETE", redirect: "error", signal: AbortSignal.timeout(5000), headers: { authorization: `Bearer ${data.token}` } });
+        await drainBody(revoked, "github-app.invalid-scope-revoke");
+      } catch { /* The rejected credential is never returned. */ }
       throw new GithubAppTokenError("installation_scope_invalid", 503);
     }
   }

@@ -38,6 +38,8 @@ export type CredentialField = {
 };
 
 type BaseProvider = {
+  /** Broad provider credentials may only be used behind a scoped broker. */
+  runtimeTokenPolicy?: "broker_only";
   id: string;
   displayName: string;
   description: string;
@@ -182,6 +184,7 @@ const slack: OAuthProvider = {
 };
 
 const gitlab: OAuthProvider = {
+  runtimeTokenPolicy: "broker_only",
   id: "gitlab", displayName: "GitLab", description: "Projects, repositories, and merge requests.",
   configKey: "gitlab-relay", vfsRoot: "/gitlab", categories: ["dev-tools"],
   docs: "https://docs.gitlab.com/api/oauth2/", envName: "GITLAB", authMode: "oauth2",
