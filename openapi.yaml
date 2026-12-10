@@ -11722,8 +11722,148 @@ paths:
           description: Unknown or expired MCP URL.
         "503":
           description: "`unavailable` (Relaycast refused or unreachable; retry-after 60) or `not_configured` (no RELAYCAST_INTERNAL_SECRET)."
+  /api/v1/workspaces/{workspaceId}/integrations/{provider}/flow-repositories:
+    parameters:
+      - { in: path, name: workspaceId, required: true, schema: { type: string, format: uuid } }
+      - { in: path, name: provider, required: true, schema: { enum: [github, gitlab] } }
+    post:
+      operationId: approveFlowRepository
+      summary: Approve a connected repository for member Flows runs
+      description: Owner/admin only; workflows opt-in requires a current owner. Pins numeric repository, connection and authorization revision.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FlowRepositoryApproval' }
+      responses:
+        '200': { description: Approved with numeric repositoryId }
+        '403': { description: Membership, workflow-owner or provider permission refused }
+        '503': { description: Provider unavailable }
+    delete:
+      operationId: revokeFlowRepositoryApproval
+      summary: Remove repository approval for subsequent admission and refresh
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FlowRepositoryApproval' }
+      responses:
+        '200': { description: Approval removed }
+        '403': { description: Owner/admin required }
+  /internal/v1/flows/credentials/membership:
+    post:
+      operationId: verifyFlowMembership
+      security: [{ flowBrokerAuth: [] }]
+      description: Service-only canonical provider authority. See docs/flow-provider-broker.md for each action. No /cloud alias. Off when the broker secret is unset. Repository grants pin canonical identity, numeric repository, connection and authorization revision. GitLab request and response bytes use base64; no broad token is returned.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Verified grant, limited credential, project response, membership or Slack binding/result }
+        '400': { description: Invalid action body or unsupported project operation }
+        '401': { description: Dedicated broker service credential required }
+        '403': { description: Canonical membership, provider permission or tenant binding refused }
+        '404': { description: Broker disabled or connection/recipient unavailable }
+        '409': { description: Authorization revision, pinned base or grant changed }
+        '503': { description: Provider unavailable or limited token could not be verified }
+  /internal/v1/flows/credentials/repository/admit:
+    post:
+      operationId: admitFlowRepository
+      security: [{ flowBrokerAuth: [] }]
+      description: Service-only canonical provider authority. See docs/flow-provider-broker.md for each action. No /cloud alias. Off when the broker secret is unset. Repository grants pin canonical identity, numeric repository, connection and authorization revision. GitLab request and response bytes use base64; no broad token is returned.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Verified grant, limited credential, project response, membership or Slack binding/result }
+        '400': { description: Invalid action body or unsupported project operation }
+        '401': { description: Dedicated broker service credential required }
+        '403': { description: Canonical membership, provider permission or tenant binding refused }
+        '404': { description: Broker disabled or connection/recipient unavailable }
+        '409': { description: Authorization revision, pinned base or grant changed }
+        '503': { description: Provider unavailable or limited token could not be verified }
+  /internal/v1/flows/credentials/repository/credential:
+    post:
+      operationId: issueFlowRepositoryCredential
+      security: [{ flowBrokerAuth: [] }]
+      description: Service-only canonical provider authority. See docs/flow-provider-broker.md for each action. No /cloud alias. Off when the broker secret is unset. Repository grants pin canonical identity, numeric repository, connection and authorization revision. GitLab request and response bytes use base64; no broad token is returned.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Verified grant, limited credential, project response, membership or Slack binding/result }
+        '400': { description: Invalid action body or unsupported project operation }
+        '401': { description: Dedicated broker service credential required }
+        '403': { description: Canonical membership, provider permission or tenant binding refused }
+        '404': { description: Broker disabled or connection/recipient unavailable }
+        '409': { description: Authorization revision, pinned base or grant changed }
+        '503': { description: Provider unavailable or limited token could not be verified }
+  /internal/v1/flows/credentials/repository/gitlab:
+    post:
+      operationId: proxyFlowGitlab
+      security: [{ flowBrokerAuth: [] }]
+      description: Service-only canonical provider authority. See docs/flow-provider-broker.md for each action. No /cloud alias. Off when the broker secret is unset. Repository grants pin canonical identity, numeric repository, connection and authorization revision. GitLab request and response bytes use base64; no broad token is returned.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Verified grant, limited credential, project response, membership or Slack binding/result }
+        '400': { description: Invalid action body or unsupported project operation }
+        '401': { description: Dedicated broker service credential required }
+        '403': { description: Canonical membership, provider permission or tenant binding refused }
+        '404': { description: Broker disabled or connection/recipient unavailable }
+        '409': { description: Authorization revision, pinned base or grant changed }
+        '503': { description: Provider unavailable or limited token could not be verified }
+  /internal/v1/flows/credentials/slack:
+    post:
+      operationId: executeFlowSlack
+      security: [{ flowBrokerAuth: [] }]
+      description: Service-only canonical provider authority. See docs/flow-provider-broker.md for each action. No /cloud alias. Off when the broker secret is unset. Repository grants pin canonical identity, numeric repository, connection and authorization revision. GitLab request and response bytes use base64; no broad token is returned.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Verified grant, limited credential, project response, membership or Slack binding/result }
+        '400': { description: Invalid action body or unsupported project operation }
+        '401': { description: Dedicated broker service credential required }
+        '403': { description: Canonical membership, provider permission or tenant binding refused }
+        '404': { description: Broker disabled or connection/recipient unavailable }
+        '409': { description: Authorization revision, pinned base or grant changed }
+        '503': { description: Provider unavailable or limited token could not be verified }
+  /internal/v1/flows/credentials/slack/workspace:
+    post:
+      operationId: resolveFlowSlackWorkspace
+      security: [{ flowBrokerAuth: [] }]
+      description: Service-only canonical provider authority. See docs/flow-provider-broker.md for each action. No /cloud alias. Off when the broker secret is unset. Repository grants pin canonical identity, numeric repository, connection and authorization revision. GitLab request and response bytes use base64; no broad token is returned.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Verified grant, limited credential, project response, membership or Slack binding/result }
+        '400': { description: Invalid action body or unsupported project operation }
+        '401': { description: Dedicated broker service credential required }
+        '403': { description: Canonical membership, provider permission or tenant binding refused }
+        '404': { description: Broker disabled or connection/recipient unavailable }
+        '409': { description: Authorization revision, pinned base or grant changed }
+        '503': { description: Provider unavailable or limited token could not be verified }
 components:
   securitySchemes:
+    flowBrokerAuth:
+      type: http
+      scheme: bearer
+      description: RELAYFILE_CONTROL_BROKER_SECRET only. Never a user session or worker token.
     customerSupportService:
       type: http
       scheme: bearer
@@ -11939,6 +12079,13 @@ components:
       description: A declared `expected_assets[].name`; one path segment.
       schema: { type: string, maxLength: 255, pattern: "^[A-Za-z0-9][A-Za-z0-9_+-]*(?:\\.[A-Za-z0-9_+-]+)*$" }
   schemas:
+    FlowRepositoryApproval:
+      type: object
+      required: [owner, repo]
+      properties:
+        owner: { type: string }
+        repo: { type: string }
+        workflows: { type: boolean, description: GitHub-only explicit workflow-file writes; requires owner }
     DelegationActionClass:
       type: string
       enum: [merge, pr_ops, deploy, release, secret_change, destructive, spend, external_comms, prompt_approval, config_change]

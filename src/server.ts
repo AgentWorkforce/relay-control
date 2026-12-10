@@ -4,6 +4,7 @@ import { skipProvider } from "./skip/provider.js";
 import { ChatEventsWorker } from "./mcp/chatgpt-events/worker.js";
 import { ownerLockFetch } from "./mcp/owner-lock-deadline.js";
 import { composeOpAuthority } from "./op-authority.js";
+import { setTimeout as delay } from "node:timers/promises";
 import { createServer } from "node:http";
 import { browserOriginsFor, createApp } from "./app.js";
 import { createFactoryModule } from "./factory/routes.js";
@@ -107,6 +108,7 @@ const flows = lazyFlowsStore(() => {
   return instance;
 });
 const admin = createAdminModule({
+  flowMembership: (workspaceId, userId) => store.workspaceMembershipForUser(workspaceId, userId),
   config,
   database,
   keyring: config.encryptionKeyring,
@@ -224,6 +226,14 @@ const delegationRetention = createDelegationRetention({
     internalSecret: identityConfig.relaycastInternalSecret }),
   relaycastBinding: (workspaceId) => store.existingRelaycastBinding(workspaceId),
 });
+const providerCleanupAbort=new AbortController();
+let providerCleanup: Promise<void> | undefined;
+const providerCleanupTimer = admin?.flowProviders ? setInterval(() => {
+  if (!providerCleanup) providerCleanup = admin.flowProviders!.cleanup(providerCleanupAbort.signal)
+    .catch(() => console.error("[flows] provider revocation cleanup deferred"))
+    .finally(() => { providerCleanup = undefined; });
+}, 60_000) : null;
+providerCleanupTimer?.unref();
 const skip = skipProvider();
 if (skip.close) {
   const voiceCalls = new DesktopSkip(database, skip);
@@ -337,6 +347,10 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   // (SHUTDOWN_DEADLINE_MS, at most 8 s), server.close and database.close.
   setTimeout(() => process.exit(1), 10_000).unref();
   console.log("[selfhost-api] shutting down", { signal });
+  if (providerCleanupTimer) clearInterval(providerCleanupTimer);
+  providerCleanupAbort.abort();
+  // SQL is bounded too; never spend the entire shutdown budget waiting for pool acquisition.
+  if (providerCleanup) await Promise.race([providerCleanup, delay(600,undefined,{ref:false})]);
   bootstrapAbort.abort();
   await telemetry.stop();
   await amp.stop();

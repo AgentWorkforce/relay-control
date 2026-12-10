@@ -38,6 +38,8 @@ export type CredentialField = {
 };
 
 type BaseProvider = {
+  /** Broad provider credentials may only be used behind a scoped broker. */
+  runtimeTokenPolicy?: "broker_only";
   id: string;
   displayName: string;
   description: string;
@@ -151,7 +153,7 @@ const slack: OAuthProvider = {
   defaultScopes: [
     "app_mentions:read", "channels:history", "channels:join", "channels:read",
     "chat:write", "chat:write.public", "groups:history", "groups:read",
-    "reactions:read", "reactions:write", "users:read", "users:read.email",
+    "reactions:read", "reactions:write", "users:read", "users:read.email", "im:write", "im:history",
   ],
   scopeSeparator: ",",
   clientAuth: "body",
@@ -179,6 +181,16 @@ const slack: OAuthProvider = {
       },
     };
   },
+};
+
+const gitlab: OAuthProvider = {
+  runtimeTokenPolicy: "broker_only",
+  id: "gitlab", displayName: "GitLab", description: "Projects, repositories, and merge requests.",
+  configKey: "gitlab-relay", vfsRoot: "/gitlab", categories: ["dev-tools"],
+  docs: "https://docs.gitlab.com/api/oauth2/", envName: "GITLAB", authMode: "oauth2",
+  authorizeUrl: "https://gitlab.com/oauth/authorize", tokenUrl: "https://gitlab.com/oauth/token",
+  defaultScopes: ["api"], scopeSeparator: " ", clientAuth: "body", tokenBody: "form", pkce: true,
+  appSetupUrl: "https://gitlab.com/-/user_settings/applications",
 };
 
 const linear: OAuthProvider = {
@@ -317,6 +329,7 @@ const API_KEY_PROVIDERS: ApiKeyProvider[] = [
 
 export const DEFAULT_PROVIDERS: readonly ProviderDefinition[] = [
   github,
+  gitlab,
   slack,
   linear,
   notion,

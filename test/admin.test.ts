@@ -178,7 +178,7 @@ async function setup(t: test.TestContext, extra: Partial<SelfhostConfig> = {}, f
     ...extra,
   };
   const store = new ControlPlaneStore(database, KEYRING, 0);
-  const admin = createAdminModule({ config, database, keyring: KEYRING, providers, ...(fetchImpl ? {fetchImpl} : {}) });
+  const admin = createAdminModule({ flowMembership:(workspaceId,userId)=>store.workspaceMembershipForUser(workspaceId,userId), config, database, keyring: KEYRING, providers, ...(fetchImpl ? {fetchImpl} : {}) });
   control.on("request", createApp({ config, store, admin }));
   t.after(async () => {
     await close(control);
@@ -210,6 +210,7 @@ async function setup(t: test.TestContext, extra: Partial<SelfhostConfig> = {}, f
   assert.equal(member.status, 200);
   const workspaceId = workspaces[0]!;
   return {
+    config,
     database,
     connections: admin.connections,
     mock,
@@ -224,6 +225,16 @@ async function setup(t: test.TestContext, extra: Partial<SelfhostConfig> = {}, f
 }
 
 const ANTHROPIC = "sk-ant-api03-very-secret-plaintext-value";
+
+test("GitLab OAuth is broker-only and cannot escape through token exports or runtime environment", async t => {
+  const ctx = await setup(t); const secret = "fixture-broad-gitlab-token";
+  await ctx.database.query(`INSERT INTO integration_connections(id,workspace_id,provider,auth_mode,status,credentials_ciphertext,token_type,metadata)
+    VALUES(gen_random_uuid(),$1,'gitlab','oauth2','ready',$2,'Bearer','{}')`, [ctx.workspaceId, encryptSecret(JSON.stringify({ accessToken: secret }), KEYRING.active)]);
+  const token = await request(ctx.origin, `/internal/v1/workspaces/${ctx.workspaceId}/integrations/gitlab/token`, { method: "POST", token: SERVICE, body: {} });
+  assert.equal(token.status, 403); assert.equal(token.body.error, "repository_grant_required"); assert.ok(!token.raw.includes(secret));
+  const environment = await request(ctx.origin, `/internal/v1/workspaces/${ctx.workspaceId}/environment?includeIntegrations=1`, { token: SERVICE });
+  assert.equal(environment.status, 200); assert.ok(!environment.raw.includes(secret)); assert.ok(!("WORKFORCE_INTEGRATION_GITLAB_TOKEN" in environment.body.env));
+});
 
 test("env vars: admin-only writes, write-only values, encryption at rest, runtime read", async (t) => {
   const ctx = await setup(t);
@@ -1120,4 +1131,22 @@ test("cookie writes to secrets and coding agents apply the same origin check as 
   });
   assert.equal(bearerAgent.status, 201);
   assert.equal((await request(ctx.origin, `${base}/cloud-agents/${bearerAgent.body.id}`, { method: "DELETE", token: ctx.owner })).status, 200);
+});
+
+
+test("Flow repository approval DELETE checks cookie Origin before mutating policy", async t => {
+  const ctx=await setup(t,{},async()=>new Response("{}",{status:200}));
+  const route=`/api/v1/workspaces/${ctx.workspaceId}/integrations/github/flow-repositories`;
+  for (const headers of [{origin:"https://elsewhere.example"},{}] as Array<Record<string,string>>) {
+    const result=await request(ctx.origin,route,{method:"DELETE",cookie:`agent_relay_session=${ctx.owner}`,headers,body:{owner:"example",repo:"project"}});
+    assert.equal(result.status,403); assert.equal(result.body.error,"csrf_rejected");
+  }
+});
+
+
+test("Flow repository policy requires canonical membership and is disabled without its resolver", async t=>{
+  const ctx=await setup(t);const route=`/api/v1/workspaces/${ctx.workspaceId}/integrations/github/flow-repositories`;
+  assert.equal((await request(ctx.origin,route,{method:"DELETE",token:ctx.member,body:{owner:"example",repo:"project"}})).status,403);
+  assert.equal((await request(ctx.origin,route,{method:"DELETE",token:ctx.owner,body:{owner:"example",repo:"project"}})).status,200);
+  assert.equal(createAdminModule({config:ctx.config,database:ctx.database,keyring:KEYRING}).flowProviders,undefined);
 });

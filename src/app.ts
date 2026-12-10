@@ -312,8 +312,8 @@ async function bodyText(request: IncomingMessage, maxBytes = DEFAULT_BODY_LIMIT_
   return Buffer.concat(chunks).toString("utf8");
 }
 
-async function requestObject(request: IncomingMessage): Promise<JsonObject> {
-  const raw = await bodyText(request);
+async function requestObject(request: IncomingMessage, maxBytes?: number): Promise<JsonObject> {
+  const raw = await bodyText(request, maxBytes);
   if (!raw.trim()) return {};
   const contentType = request.headers["content-type"]?.split(";")[0]?.trim();
   if (contentType === "application/x-www-form-urlencoded") {
