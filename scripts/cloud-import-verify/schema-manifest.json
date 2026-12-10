@@ -114,7 +114,8 @@
     {"name":"0110_skip_voice_calls.sql","sha256":"d2ba6c9d5eff6fee891994cb291d8fef33f592f58707b1e753604e364f8f40ef"},
     {"name":"0111_owner_input_pin_time.sql","sha256":"14472cfa8d391e6043695eb2bc3b57bc9b966dbd885dfb976263626b6c9019a0"},
     {"name":"0112_password_reset_link_organization.sql","sha256":"e7862e256b86c98bb1b1248597926522cce0301dc1fcb29331a7fd36c324073a"},
-    {"name":"0113_flow_provider_grants.sql","sha256":"6cdc478fb9cabd5ffc310b526400038f24a6283815feeb8e5a59953da7133085"}
+    {"name":"0113_flow_provider_grants.sql","sha256":"6cdc478fb9cabd5ffc310b526400038f24a6283815feeb8e5a59953da7133085"},
+    {"name":"0114_session_erasures_actor_pending.sql","sha256":"97a5d55f5666d59ec54619d09c0ac12cf3dcae297818cf49243c09180f039f29"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -1426,6 +1427,7 @@
     {"kind":"column","name":"public.run_steps.updated_at","definition":{"collation":null,"default":"now()","generated":"","identity":"","not_null":true,"position":21,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.session_erasures.actor_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":5,"type":"text"}},
     {"kind":"column","name":"public.session_erasures.actor_kind","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":4,"type":"text"}},
+    {"kind":"column","name":"public.session_erasures.actor_pending","definition":{"collation":null,"default":"false","generated":"","identity":"","not_null":true,"position":10,"type":"boolean"}},
     {"kind":"column","name":"public.session_erasures.completed_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":7,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.session_erasures.organization_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
     {"kind":"column","name":"public.session_erasures.request_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":3,"type":"uuid"}},
@@ -2273,6 +2275,7 @@
     {"kind":"constraint","name":"public.run_steps.run_steps_run_id_fkey","definition":{"deferrable":false,"deferred":false,"definition":"FOREIGN KEY (run_id) REFERENCES workflow_runs(id) ON DELETE CASCADE","no_inherit":true,"triggers":[{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_ins","table":"public.run_steps","type":5},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_upd","table":"public.run_steps","type":17},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_cascade_del","table":"public.workflow_runs","type":9},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_noaction_upd","table":"public.workflow_runs","type":17}],"type":"f","validated":true}},
     {"kind":"constraint","name":"public.run_steps.run_steps_source","definition":{"deferrable":false,"deferred":false,"definition":"CHECK ((source = ANY (ARRAY['snapshot'::text, 'final'::text])))","no_inherit":false,"triggers":[],"type":"c","validated":true}},
     {"kind":"constraint","name":"public.session_erasures.session_erasures_organization_id_fkey","definition":{"deferrable":false,"deferred":false,"definition":"FOREIGN KEY (organization_id) REFERENCES organizations(id) ON DELETE CASCADE","no_inherit":true,"triggers":[{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_cascade_del","table":"public.organizations","type":9},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_noaction_upd","table":"public.organizations","type":17},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_ins","table":"public.session_erasures","type":5},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_upd","table":"public.session_erasures","type":17}],"type":"f","validated":true}},
+    {"kind":"constraint","name":"public.session_erasures.session_erasures_pending_not_completed","definition":{"deferrable":false,"deferred":false,"definition":"CHECK ((NOT (actor_pending AND (completed_at IS NOT NULL))))","no_inherit":false,"triggers":[],"type":"c","validated":true}},
     {"kind":"constraint","name":"public.session_erasures.session_erasures_pkey","definition":{"deferrable":false,"deferred":false,"definition":"PRIMARY KEY (organization_id, workspace_id, source, session_id)","no_inherit":true,"triggers":[],"type":"p","validated":true}},
     {"kind":"constraint","name":"public.session_erasures.session_erasures_workspace_id_fkey","definition":{"deferrable":false,"deferred":false,"definition":"FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE","no_inherit":true,"triggers":[{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_ins","table":"public.session_erasures","type":5},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_upd","table":"public.session_erasures","type":17},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_cascade_del","table":"public.workspaces","type":9},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_noaction_upd","table":"public.workspaces","type":17}],"type":"f","validated":true}},
     {"kind":"constraint","name":"public.setup_keys.setup_keys_email_check","definition":{"deferrable":false,"deferred":false,"definition":"CHECK ((email = lower(email)))","no_inherit":false,"triggers":[],"type":"c","validated":true}},
@@ -3000,5 +3003,5 @@
   "optional":{
 
   },
-  "sha256":"97bd4cee3537c9461e500754c4e63dbb3c8e215015cc8f7334bd85d49aec2f40"
+  "sha256":"2131c5fa31f5270c62ff7efdf5d1f5b8aa0c5eefef33e62d5ab2bd72a30e40e7"
 }
