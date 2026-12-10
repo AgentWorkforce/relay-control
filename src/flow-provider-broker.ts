@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import type { Database } from "./database.js";
+import type { Database, SqlExecutor } from "./database.js";
 import {
   decryptSecret,
   encryptSecret,
@@ -76,6 +76,10 @@ type Identity = z.infer<typeof identity>;
 type Membership = {
   organizationId: string;
   role: "owner" | "admin" | "member";
+};
+type TokenRow = Record<string, unknown> & {
+  id: string;
+  token_ciphertext: string;
 };
 type AllowRow = Record<string, unknown> & {
   repository_id: string | number;
@@ -302,6 +306,18 @@ export class FlowProviderBroker {
     );
     const repositoryId = await this.project(parsed.host, repository, token);
     await this.deps.database.transaction(async (tx) => {
+      const live = (
+        await tx.query<{ id: string; authorization_revision: string | number }>(
+          "SELECT id,authorization_revision FROM integration_connections WHERE workspace_id=$1 AND provider=$2 AND status='ready' FOR UPDATE",
+          [parsed.workspaceId, parsed.host],
+        )
+      ).rows[0];
+      if (
+        !live ||
+        live.id !== token.connectionId ||
+        String(live.authorization_revision) !== revision
+      )
+        refuse("flow_connection_changed", 409);
       await tx.query(
         `INSERT INTO flow_repository_allowlists
       (workspace_id,host,repository,repository_id,connection_id,authorization_revision,workflows,allowed_by)
@@ -381,6 +397,7 @@ export class FlowProviderBroker {
       identity.parse(input),
       input.repository,
     );
+    await this.assertRunOpen(grant.runId);
     await this.verifyBase(grant, token);
     // Admission proves the installation can issue the same limited write authority
     // that launch will use. The preflight credential never leaves this service.
@@ -393,7 +410,20 @@ export class FlowProviderBroker {
         throw error;
       }
     }
+    await this.assertRunOpen(grant.runId);
     return grant;
+  }
+
+  private async assertRunOpen(runId: string) {
+    if (
+      (
+        await this.deps.database.query(
+          "SELECT run_id FROM flow_repository_run_revocations WHERE run_id=$1",
+          [runId],
+        )
+      ).rows.length
+    )
+      refuse("flow_run_revoked", 403);
   }
 
   private async mint(grant: FlowRepositoryGrant, token: RuntimeToken) {
@@ -516,11 +546,7 @@ export class FlowProviderBroker {
             [grant.runId],
           );
           await tx.query(
-            "INSERT INTO flow_repository_run_revocations(run_id) VALUES($1) ON CONFLICT DO NOTHING",
-            [grant.runId],
-          );
-          await tx.query(
-            `INSERT INTO flow_repository_tokens(id,workspace_id,run_id,token_ciphertext,expires_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT(id) DO NOTHING`,
+            `INSERT INTO flow_repository_tokens(id,workspace_id,run_id,token_ciphertext,expires_at,cleanup_required) VALUES($1,$2,$3,$4,$5,true) ON CONFLICT(id) DO NOTHING`,
             [tokenId, grant.workspaceId, grant.runId, ciphertext, expiresAt],
           );
         });
@@ -542,69 +568,101 @@ export class FlowProviderBroker {
     throw new FlowProviderError(503, "provider_cleanup_unavailable");
   }
 
-  /** Retry failed provider revocations; purge only ciphertext already revoked upstream. */
-  async cleanup(signal?: AbortSignal) {
-    const runs = await this.deps.database.query<{
-      run_id: string;
-    }>(`SELECT DISTINCT t.run_id FROM flow_repository_tokens t
-      JOIN flow_repository_run_revocations r ON r.run_id=t.run_id WHERE t.revoked_at IS NULL LIMIT 100`);
-    const results = await Promise.allSettled(
-      runs.rows.map((r) => this.revoke(r.run_id, signal)),
+  /** Bound maintenance SQL and stop starting queries after shutdown. */
+  private async maintenanceTransaction<T>(
+    signal: AbortSignal | undefined,
+    run: (tx: SqlExecutor) => Promise<T>,
+  ): Promise<T> {
+    if (signal?.aborted)
+      throw new FlowProviderError(503, "provider_unavailable");
+    return this.deps.database.transaction(async (tx) => {
+      if (signal?.aborted)
+        throw new FlowProviderError(503, "provider_unavailable");
+      if (signal)
+        await tx.exec(
+          "SET LOCAL statement_timeout='500ms'; SET LOCAL lock_timeout='250ms'",
+        );
+      if (signal?.aborted)
+        throw new FlowProviderError(503, "provider_unavailable");
+      return run(tx);
+    });
+  }
+
+  /** Retry private cleanup and terminal revocations without changing a run's fence. */
+  async cleanup(signal: AbortSignal = new AbortController().signal) {
+    const rows = await this.maintenanceTransaction(signal, (tx) =>
+      tx.query<TokenRow>(`SELECT t.id,t.token_ciphertext FROM flow_repository_tokens t
+      WHERE t.revoked_at IS NULL AND (t.cleanup_required OR EXISTS(SELECT 1 FROM flow_repository_run_revocations r WHERE r.run_id=t.run_id))
+      ORDER BY t.expires_at LIMIT 100`),
     );
-    await this.deps.database.query(
-      "DELETE FROM flow_repository_tokens WHERE revoked_at < now()-interval '7 days'",
-    );
-    if (results.some((r) => r.status === "rejected"))
+    let failed = false;
+    try {
+      await this.revokeRows(rows.rows, signal);
+    } catch {
+      failed = true;
+    }
+    if (!signal.aborted)
+      await this.maintenanceTransaction(signal, (tx) =>
+        tx.query(
+          "DELETE FROM flow_repository_tokens WHERE revoked_at < now()-interval '7 days'",
+        ),
+      );
+    if (failed || signal.aborted)
       throw new FlowProviderError(503, "provider_unavailable");
   }
 
   async revoke(runId: string, signal?: AbortSignal) {
-    const rows = await this.deps.database.transaction(async (tx) => {
-      await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
+    const rows = await this.maintenanceTransaction(signal, async (tx) => {
+      await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
         runId,
       ]);
       await tx.query(
         "INSERT INTO flow_repository_run_revocations(run_id) VALUES($1) ON CONFLICT DO NOTHING",
         [runId],
       );
-      return tx.query<{
-        id: string;
-        token_ciphertext: string;
-        expires_at: Date | string;
-      }>(
-        "SELECT id,token_ciphertext,expires_at FROM flow_repository_tokens WHERE run_id=$1 AND revoked_at IS NULL",
+      return tx.query<TokenRow>(
+        "SELECT id,token_ciphertext FROM flow_repository_tokens WHERE run_id=$1 AND revoked_at IS NULL",
         [runId],
       );
     });
-    for (const row of rows.rows) {
-      {
-        // Cache expiry is not proof that GitHub has invalidated this token.
+    await this.revokeRows(rows.rows, signal);
+  }
+
+  private async revokeRows(rows: TokenRow[], signal?: AbortSignal) {
+    let failed = false;
+    for (const row of rows) {
+      if (signal?.aborted) {
+        failed = true;
+        break;
+      }
+      try {
+        // Local expiry or a broken sibling row must never skip this credential.
         const token = decryptSecret(row.token_ciphertext, this.deps.keyring);
-        let response: Response;
-        try {
-          response = await (this.deps.fetchImpl ?? globalThis.fetch)(
-            "https://api.github.com/installation/token",
-            {
-              method: "DELETE",
-              redirect: "error",
-              signal: signal
-                ? AbortSignal.any([signal, AbortSignal.timeout(15_000)])
-                : AbortSignal.timeout(15_000),
-              headers: { authorization: `Bearer ${token}` },
-            },
-          );
-        } catch {
-          throw new FlowProviderError(503, "provider_unavailable");
-        }
+        const response = await (this.deps.fetchImpl ?? globalThis.fetch)(
+          "https://api.github.com/installation/token",
+          {
+            method: "DELETE",
+            redirect: "error",
+            signal: signal
+              ? AbortSignal.any([signal, AbortSignal.timeout(15000)])
+              : AbortSignal.timeout(15000),
+            headers: { authorization: `Bearer ${token}` },
+          },
+        );
         await drainBody(response, "flow-provider.revoke-run-token");
         if (!response.ok && ![401, 404].includes(response.status))
           throw new FlowProviderError(503, "provider_unavailable");
+        await this.maintenanceTransaction(signal, (tx) =>
+          tx.query(
+            "UPDATE flow_repository_tokens SET revoked_at=now() WHERE id=$1",
+            [row.id],
+          ),
+        );
+      } catch {
+        failed = true;
       }
-      await this.deps.database.query(
-        "UPDATE flow_repository_tokens SET revoked_at=now() WHERE id=$1",
-        [row.id],
-      );
     }
+    if (failed) throw new FlowProviderError(503, "provider_unavailable");
   }
 
   /** GitLab's broad OAuth token stays here. Only the granted project's git/API routes cross the seam. */
@@ -719,7 +777,9 @@ export class FlowProviderBroker {
       target = `https://gitlab.com${input.path}`;
     }
     // A preliminary MR lookup may have outlived cancellation or a policy change.
-    await this.checked(identity.parse(grant), grant.repository, grant);
+    const dispatchToken = (
+      await this.checked(identity.parse(grant), grant.repository, grant)
+    ).token;
     if (
       (
         await this.deps.database.query(
@@ -737,8 +797,8 @@ export class FlowProviderBroker {
         signal: AbortSignal.timeout(60_000),
         headers: {
           authorization: smartGit
-            ? `Basic ${Buffer.from(`oauth2:${token.accessToken}`).toString("base64")}`
-            : `Bearer ${token.accessToken}`,
+            ? `Basic ${Buffer.from(`oauth2:${dispatchToken.accessToken}`).toString("base64")}`
+            : `Bearer ${dispatchToken.accessToken}`,
           "content-type": input.contentType ?? "application/json",
         },
         ...(input.body === undefined

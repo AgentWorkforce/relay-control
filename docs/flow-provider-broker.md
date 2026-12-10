@@ -78,3 +78,7 @@ The broker's dedicated service credential authenticates relayfile-control. Retur
 Token cleanup records remain encrypted until GitHub accepts revocation (or reports already invalid). The periodic sweep retries terminal revocations; only confirmed-revoked ciphertext older than seven days is purged. Run revocation tombstones remain to fence delayed issuance. Slack lookup is bounded to ten pages; an unresolved question remains ambiguous and is never automatically reposted.
 
 Cleanup storage retries transient database failures and returns a fixed retryable 503 if persistence is still unavailable. No credential is published without its tracking commit. If the database fails after a private preflight mint while GitHub revocation is also unavailable, there is no atomic transaction across those two systems: the unused credential remains private and bounded by GitHub's expiry. This implementation does not claim crash-durable cleanup across simultaneous loss of both systems.
+
+Before reauthorizing an existing Slack installation, add `im:write` and `im:history` to any configured operator or workspace scope override. Overrides replace defaults; installations without an override can continue using the defaults.
+
+Private rejected/preflight-token cleanup is marked independently of terminal run revocation, so a transient cleanup outage does not permanently fence an admission retry. Admission refuses a terminally revoked run ID. Sweep SQL uses a 500 ms statement timeout and 250 ms lock timeout; abort prevents new sweep queries while leaving unfinished rows for retry.

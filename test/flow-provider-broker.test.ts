@@ -70,6 +70,8 @@ async function setup(t: TestContext) {
   let revokeWait: (() => void) | undefined;
   let mrTarget = "main";
   let revokeAtMrRead = false;
+  let refreshAtMrRead = false;
+  let projectWait: { started: () => void; gate: Promise<void> } | undefined;
   let mintGate: Promise<void> | undefined;
   let mintStarted: (() => void) | undefined;
   const connections = new ConnectionStore(
@@ -139,6 +141,12 @@ async function setup(t: TestContext) {
         status: revokeUnavailable ? 503 : revokeAlreadyDone ? 401 : 204,
       });
     if (/\/repos\/example\/(?:project|\.github)$/i.test(url)) {
+      if (projectWait) {
+        const waiting = projectWait;
+        projectWait = undefined;
+        waiting.started();
+        await waiting.gate;
+      }
       if (githubFailure)
         return Response.json({}, { status: 403, headers: githubFailure });
       return Response.json({
@@ -161,6 +169,15 @@ async function setup(t: TestContext) {
       init.method === "GET"
     ) {
       if (revokeAtMrRead) await providers.revoke(identity.runId);
+      if (refreshAtMrRead) {
+        const original = connections.runtimeToken.bind(connections);
+        connections.runtimeToken = async (input) => {
+          const current = await original(input);
+          return input.provider === "gitlab"
+            ? { ...current, accessToken: "fixture-refreshed-gitlab-token" }
+            : current;
+        };
+      }
       return Response.json({
         source_project_id: 7,
         target_project_id: 7,
@@ -342,6 +359,21 @@ async function setup(t: TestContext) {
     },
     extraRepository: () => {
       extraRepository = true;
+    },
+    holdProject: () => {
+      let started!: () => void;
+      let release!: () => void;
+      const entered = new Promise<void>((r) => {
+        started = r;
+      });
+      const gate = new Promise<void>((r) => {
+        release = r;
+      });
+      projectWait = { started, gate };
+      return { entered, release };
+    },
+    refreshAtMrRead: () => {
+      refreshAtMrRead = true;
     },
     setMrTarget: (value: string) => {
       mrTarget = value;
@@ -917,7 +949,7 @@ test("GitHub primary and secondary throttling are outages and an ordinary 403 st
   }
 });
 
-test("failed preflight revocation is encrypted, fences issuance and is retried by cleanup", async (t) => {
+test("failed preflight revocation is encrypted and retried without fencing the run", async (t) => {
   const cp = await setup(t);
   cp.setRevokeUnavailable(true);
   const admitted = await cp.post("repository/admit", {
@@ -949,7 +981,7 @@ test("failed preflight revocation is encrypted, fences issuance and is retried b
         [cp.identity.runId],
       )
     ).rows.length,
-    1,
+    0,
   );
 });
 
@@ -1171,3 +1203,172 @@ test(
     );
   },
 );
+
+test(
+  "a stale approval cannot overwrite a reconnected repository revision",
+  { timeout: 10000 },
+  async (t) => {
+    const cp = await setup(t);
+    const gate = cp.holdProject();
+    const old = cp.providers.allow(
+      { ...cp.owner, host: "github", owner: repo.owner, repo: repo.repo },
+      true,
+    );
+    const rejected = assert.rejects(old, /flow_connection_changed/);
+    await gate.entered;
+    await cp.db.query(
+      "UPDATE integration_connections SET authorization_revision=1 WHERE id=$1",
+      [cp.imported.connectionId],
+    );
+    await cp.providers.allow(
+      { ...cp.owner, host: "github", owner: repo.owner, repo: repo.repo },
+      true,
+    );
+    gate.release();
+    await rejected;
+    const saved = (
+      await cp.db.query(
+        "SELECT authorization_revision FROM flow_repository_allowlists WHERE workspace_id=$1",
+        [cp.workspace.id],
+      )
+    ).rows[0]!;
+    assert.equal(String(saved.authorization_revision), "1");
+  },
+);
+
+test("private cleanup does not fence admission retries and explicit revocation still does", async (t) => {
+  const cp = await setup(t);
+  cp.setRevokeUnavailable(true);
+  assert.equal(
+    (await cp.post("repository/admit", { ...cp.identity, repository: repo }))
+      .status,
+    503,
+  );
+  cp.setRevokeUnavailable(false);
+  const retry = await cp.post("repository/admit", {
+    ...cp.identity,
+    repository: repo,
+  });
+  assert.equal(retry.status, 200);
+  assert.equal(
+    (
+      await cp.post("repository/credential", {
+        grant: retry.body,
+        phase: "launch",
+      })
+    ).status,
+    200,
+  );
+  await cp.providers.cleanup();
+  assert.equal(
+    (
+      await cp.db.query(
+        "SELECT id FROM flow_repository_tokens WHERE revoked_at IS NULL AND NOT cleanup_required",
+      )
+    ).rows.length,
+    1,
+  );
+  assert.equal(
+    (await cp.post("revoke", { runId: cp.identity.runId })).status,
+    200,
+  );
+  assert.equal(
+    (await cp.post("repository/admit", { ...cp.identity, repository: repo }))
+      .status,
+    403,
+  );
+});
+
+test("one unreadable credential never blocks revocation of a sibling token", async (t) => {
+  const cp = await setup(t);
+  const admitted = await cp.post("repository/admit", {
+    ...cp.identity,
+    repository: repo,
+  });
+  await cp.db.query(
+    "INSERT INTO flow_repository_tokens(id,workspace_id,run_id,token_ciphertext,expires_at) VALUES($1,$2,$3,'unreadable-retired-key',now()-interval '1 hour')",
+    [randomUUID(), cp.workspace.id, cp.identity.runId],
+  );
+  assert.equal(
+    (
+      await cp.post("repository/credential", {
+        grant: admitted.body,
+        phase: "launch",
+      })
+    ).status,
+    200,
+  );
+  const before = cp.calls.filter((c) =>
+    c.url.endsWith("/installation/token"),
+  ).length;
+  assert.equal(
+    (await cp.post("revoke", { runId: cp.identity.runId })).status,
+    503,
+  );
+  assert.equal(
+    cp.calls.filter((c) => c.url.endsWith("/installation/token")).length,
+    before + 1,
+  );
+  assert.equal(
+    (
+      await cp.db.query(
+        "SELECT id FROM flow_repository_tokens WHERE revoked_at IS NOT NULL",
+      )
+    ).rows.length,
+    1,
+  );
+});
+
+test("GitLab dispatch uses the credential returned after its MR preflight refresh", async (t) => {
+  const cp = await setup(t);
+  await cp.seedOAuth("gitlab");
+  await cp.providers.allow(
+    { ...cp.owner, host: "gitlab", owner: repo.owner, repo: repo.repo },
+    true,
+  );
+  const admitted = await cp.post("repository/admit", {
+    ...cp.identity,
+    repository: { ...repo, host: "gitlab" },
+  });
+  cp.refreshAtMrRead();
+  const result = await cp.post("repository/gitlab", {
+    grant: admitted.body,
+    method: "PUT",
+    path: "/api/v4/projects/7/merge_requests/1",
+    body: Buffer.from(JSON.stringify({ title: "changed" })).toString("base64"),
+  });
+  assert.equal(result.status, 200);
+  assert.equal(
+    cp.calls.find((c) => c.method === "PUT")!.authorization,
+    "Bearer fixture-refreshed-gitlab-token",
+  );
+});
+
+test("maintenance SQL is locally bounded and abort starts no new transactions", async (t) => {
+  const cp = await setup(t);
+  const execs: string[] = [];
+  const original = cp.db.transaction.bind(cp.db);
+  cp.db.transaction = async <T>(run: (tx: SqlExecutor) => Promise<T>) =>
+    original((tx) =>
+      run({
+        ...tx,
+        exec: async (sql) => {
+          execs.push(sql);
+          await tx.exec(sql);
+        },
+      }),
+    );
+  await cp.providers.cleanup();
+  assert.equal(execs.length, 2);
+  assert.ok(
+    execs.every((sql) => sql.includes("500ms") && sql.includes("250ms")),
+  );
+  const abort = new AbortController();
+  abort.abort();
+  await assert.rejects(
+    cp.providers.cleanup(abort.signal),
+    /provider_unavailable/,
+  );
+  assert.equal(execs.length, 2);
+  cp.db.transaction = original;
+});

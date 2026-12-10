@@ -114,7 +114,7 @@
     {"name":"0110_skip_voice_calls.sql","sha256":"d2ba6c9d5eff6fee891994cb291d8fef33f592f58707b1e753604e364f8f40ef"},
     {"name":"0111_owner_input_pin_time.sql","sha256":"14472cfa8d391e6043695eb2bc3b57bc9b966dbd885dfb976263626b6c9019a0"},
     {"name":"0112_password_reset_link_organization.sql","sha256":"e7862e256b86c98bb1b1248597926522cce0301dc1fcb29331a7fd36c324073a"},
-    {"name":"0113_flow_provider_grants.sql","sha256":"5c3c7bc2970ba12d97d63589b2dab150dfbc31f9b830f68b51e483630c62ef81"}
+    {"name":"0113_flow_provider_grants.sql","sha256":"6cdc478fb9cabd5ffc310b526400038f24a6283815feeb8e5a59953da7133085"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -819,6 +819,7 @@
     {"kind":"column","name":"public.flow_repository_allowlists.workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
     {"kind":"column","name":"public.flow_repository_run_revocations.revoked_at","definition":{"collation":null,"default":"now()","generated":"","identity":"","not_null":true,"position":2,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.flow_repository_run_revocations.run_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
+    {"kind":"column","name":"public.flow_repository_tokens.cleanup_required","definition":{"collation":null,"default":"false","generated":"","identity":"","not_null":true,"position":7,"type":"boolean"}},
     {"kind":"column","name":"public.flow_repository_tokens.expires_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":5,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.flow_repository_tokens.id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
     {"kind":"column","name":"public.flow_repository_tokens.revoked_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":6,"type":"timestamp with time zone"}},
@@ -2594,6 +2595,7 @@
     {"kind":"index","name":"public.flow_definitions.flow_definitions_workspace_id_name_key","definition":{"definition":"CREATE UNIQUE INDEX flow_definitions_workspace_id_name_key ON public.flow_definitions USING btree (workspace_id, name)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.flow_repository_allowlists.flow_repository_allowlists_pkey","definition":{"definition":"CREATE UNIQUE INDEX flow_repository_allowlists_pkey ON public.flow_repository_allowlists USING btree (workspace_id, host, repository)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.flow_repository_run_revocations.flow_repository_run_revocations_pkey","definition":{"definition":"CREATE UNIQUE INDEX flow_repository_run_revocations_pkey ON public.flow_repository_run_revocations USING btree (run_id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
+    {"kind":"index","name":"public.flow_repository_tokens.flow_repository_tokens_cleanup_idx","definition":{"definition":"CREATE INDEX flow_repository_tokens_cleanup_idx ON public.flow_repository_tokens USING btree (expires_at) WHERE ((revoked_at IS NULL) AND cleanup_required)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.flow_repository_tokens.flow_repository_tokens_pkey","definition":{"definition":"CREATE UNIQUE INDEX flow_repository_tokens_pkey ON public.flow_repository_tokens USING btree (id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.flow_repository_tokens.flow_repository_tokens_run_idx","definition":{"definition":"CREATE INDEX flow_repository_tokens_run_idx ON public.flow_repository_tokens USING btree (run_id) WHERE (revoked_at IS NULL)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.flow_run_relayfile_credentials.flow_run_relayfile_credentials_active_run_unique","definition":{"definition":"CREATE UNIQUE INDEX flow_run_relayfile_credentials_active_run_unique ON public.flow_run_relayfile_credentials USING btree (run_id) WHERE (revoked_at IS NULL)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":true,"valid":true}},
@@ -2998,5 +3000,5 @@
   "optional":{
 
   },
-  "sha256":"2cdabe66f5cfbffaa2e1c76056df2e5416d25832262a3bf36b22236e705c08fb"
+  "sha256":"97bd4cee3537c9461e500754c4e63dbb3c8e215015cc8f7334bd85d49aec2f40"
 }

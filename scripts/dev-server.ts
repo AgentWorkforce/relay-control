@@ -83,6 +83,7 @@ const config: SelfhostConfig = {
 const store = new ControlPlaneStore(database, config.encryptionKeyring, 1);
 const flows = new FlowsStore(database, config.encryptionKeyring, defaultFlowsConfig(), config.relaycastPublicUrl);
 const admin = createAdminModule({
+  flowMembership: (workspaceId,userId)=>store.workspaceMembershipForUser(workspaceId,userId),
   config,
   database,
   keyring: config.encryptionKeyring,

@@ -21,8 +21,10 @@ CREATE TABLE flow_repository_tokens (
   run_id uuid NOT NULL,
   token_ciphertext text NOT NULL,
   expires_at timestamptz NOT NULL,
-  revoked_at timestamptz
+  revoked_at timestamptz,
+  cleanup_required boolean NOT NULL DEFAULT false
 );
+CREATE INDEX flow_repository_tokens_cleanup_idx ON flow_repository_tokens (expires_at) WHERE revoked_at IS NULL AND cleanup_required;
 CREATE INDEX flow_repository_tokens_run_idx ON flow_repository_tokens (run_id) WHERE revoked_at IS NULL;
 
 -- A late mint must not recreate authority after a terminal revocation was delivered.

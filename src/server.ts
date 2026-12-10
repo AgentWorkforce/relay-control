@@ -4,6 +4,7 @@ import { skipProvider } from "./skip/provider.js";
 import { ChatEventsWorker } from "./mcp/chatgpt-events/worker.js";
 import { ownerLockFetch } from "./mcp/owner-lock-deadline.js";
 import { composeOpAuthority } from "./op-authority.js";
+import { setTimeout as delay } from "node:timers/promises";
 import { createServer } from "node:http";
 import { browserOriginsFor, createApp } from "./app.js";
 import { createFactoryModule } from "./factory/routes.js";
@@ -348,7 +349,8 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   console.log("[selfhost-api] shutting down", { signal });
   if (providerCleanupTimer) clearInterval(providerCleanupTimer);
   providerCleanupAbort.abort();
-  await providerCleanup;
+  // SQL is bounded too; never spend the entire shutdown budget waiting for pool acquisition.
+  if (providerCleanup) await Promise.race([providerCleanup, delay(600,undefined,{ref:false})]);
   bootstrapAbort.abort();
   await telemetry.stop();
   await amp.stop();

@@ -178,7 +178,7 @@ async function setup(t: test.TestContext, extra: Partial<SelfhostConfig> = {}, f
     ...extra,
   };
   const store = new ControlPlaneStore(database, KEYRING, 0);
-  const admin = createAdminModule({ config, database, keyring: KEYRING, providers, ...(fetchImpl ? {fetchImpl} : {}) });
+  const admin = createAdminModule({ flowMembership:(workspaceId,userId)=>store.workspaceMembershipForUser(workspaceId,userId), config, database, keyring: KEYRING, providers, ...(fetchImpl ? {fetchImpl} : {}) });
   control.on("request", createApp({ config, store, admin }));
   t.after(async () => {
     await close(control);
@@ -210,6 +210,7 @@ async function setup(t: test.TestContext, extra: Partial<SelfhostConfig> = {}, f
   assert.equal(member.status, 200);
   const workspaceId = workspaces[0]!;
   return {
+    config,
     database,
     connections: admin.connections,
     mock,
@@ -1140,4 +1141,12 @@ test("Flow repository approval DELETE checks cookie Origin before mutating polic
     const result=await request(ctx.origin,route,{method:"DELETE",cookie:`agent_relay_session=${ctx.owner}`,headers,body:{owner:"example",repo:"project"}});
     assert.equal(result.status,403); assert.equal(result.body.error,"csrf_rejected");
   }
+});
+
+
+test("Flow repository policy requires canonical membership and is disabled without its resolver", async t=>{
+  const ctx=await setup(t);const route=`/api/v1/workspaces/${ctx.workspaceId}/integrations/github/flow-repositories`;
+  assert.equal((await request(ctx.origin,route,{method:"DELETE",token:ctx.member,body:{owner:"example",repo:"project"}})).status,403);
+  assert.equal((await request(ctx.origin,route,{method:"DELETE",token:ctx.owner,body:{owner:"example",repo:"project"}})).status,200);
+  assert.equal(createAdminModule({config:ctx.config,database:ctx.database,keyring:KEYRING}).flowProviders,undefined);
 });

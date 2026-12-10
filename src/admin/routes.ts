@@ -209,9 +209,10 @@ export function createAdminModule(input: {
     config.operatorOAuthApps ?? {},
     config.githubApp ?? null,
   );
-  const flowProviders = new FlowProviderBroker({ database, keyring: input.keyring, connections,
+  // A broker is enabled only with its required canonical membership resolver.
+  const flowProviders = input.flowMembership ? new FlowProviderBroker({ database, keyring: input.keyring, connections,
     githubApp: config.githubApp ?? null, fetchImpl: input.fetchImpl,
-    membership: input.flowMembership ?? (async () => null) });
+    membership: input.flowMembership }) : undefined;
 
   // The primary dashboard and every extra site's (SELFHOST_EXTRA_SITES).
   const dashboardOrigins = new Set([
@@ -606,6 +607,7 @@ export function createAdminModule(input: {
       requireJsonWrite(request, helpers);
       const access = await helpers.workspaceAccess(request, workspaceId, true);
       const body = await helpers.requestObject(request);
+      if (!flowProviders) throw new AdminHttpError(503,"provider_broker_not_configured","Canonical membership is not configured");
       json(response, 200, await flowProviders.allow({ workspaceId: access.workspace.id,
         organizationId: access.workspace.organizationId, userId: access.principal.userId,
         host: flowRepositories[0] as "github" | "gitlab", owner: body.owner as string, repo: body.repo as string,
