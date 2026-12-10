@@ -674,7 +674,7 @@ test("GitLab API access stays in the granted project and rejects cross-project b
   );
 });
 
-test("Slack resolution, idempotent delivery and ingress mapping pin the live workspace team and connection", async (t) => {
+test("Slack resolution, delivery reconciliation and ingress mapping pin the live workspace team and connection", async (t) => {
   const cp = await setup(t);
   const connectionId = await cp.seedOAuth("slack");
   const resolved = await cp.post("slack", {
