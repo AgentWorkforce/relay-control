@@ -65,6 +65,9 @@ async function setup(t: TestContext) {
   let badPermissions = false;
   let extraRepository = false;
   let revokeAlreadyDone = false;
+  let revokeUnavailable = false;
+  let mrTarget = "main";
+  let revokeAtMrRead = false;
   let mintGate: Promise<void> | undefined;
   let mintStarted: (() => void) | undefined;
   const connections = new ConnectionStore(
@@ -118,7 +121,9 @@ async function setup(t: TestContext) {
         repositories: extraRepository ? [{ id: 7 }, { id: 8 }] : [{ id: 7 }],
       });
     if (url.endsWith("/installation/token"))
-      return new Response(null, { status: revokeAlreadyDone ? 401 : 204 });
+      return new Response(null, {
+        status: revokeUnavailable ? 503 : revokeAlreadyDone ? 401 : 204,
+      });
     if (/\/repos\/example\/(?:project|\.github)$/i.test(url)) {
       if (githubFailure)
         return Response.json({}, { status: 403, headers: githubFailure });
@@ -137,6 +142,23 @@ async function setup(t: TestContext) {
       });
     if (url.includes("/api/v4/projects/7/repository/branches/"))
       return Response.json({ commit: { id: repo.baseSha } });
+    if (
+      url === "https://gitlab.com/api/v4/projects/7/merge_requests/1" &&
+      init.method === "GET"
+    ) {
+      if (revokeAtMrRead) await providers.revoke(identity.runId);
+      return Response.json({
+        source_project_id: 7,
+        target_project_id: 7,
+        source_branch: repo.branch,
+        target_branch: mrTarget,
+      });
+    }
+    if (
+      url === "https://gitlab.com/api/v4/projects/7/merge_requests/1" &&
+      init.method === "PUT"
+    )
+      return Response.json({ id: 1 });
     if (url === "https://gitlab.com/api/v4/projects/7/merge_requests")
       return Response.json({ id: 1 });
     if (url.startsWith("https://gitlab.com/example/project.git/"))
@@ -307,6 +329,15 @@ async function setup(t: TestContext) {
     extraRepository: () => {
       extraRepository = true;
     },
+    setMrTarget: (value: string) => {
+      mrTarget = value;
+    },
+    setRevokeAtMrRead: () => {
+      revokeAtMrRead = true;
+    },
+    setRevokeUnavailable: (value: boolean) => {
+      revokeUnavailable = value;
+    },
     revokeAlreadyDone: () => {
       revokeAlreadyDone = true;
     },
@@ -330,12 +361,15 @@ test("the broker admits a member and mints only the approved numeric repository 
     repository: repo,
   });
   assert.equal(admitted.status, 200);
-  for (const phase of ["launch", "refresh"])
-    assert.equal(
-      (await cp.post("repository/credential", { grant: admitted.body, phase }))
-        .status,
-      200,
-    );
+  for (const phase of ["launch", "refresh"]) {
+    const result = await cp.post("repository/credential", {
+      grant: admitted.body,
+      phase,
+    });
+    assert.equal(result.status, 200);
+    assert.equal(result.body.token, "fixture-scoped-token");
+    assert.equal(result.body.repositoryId, 7);
+  }
   const scoped = cp.calls.filter(
     (c) => c.url.endsWith("/access_tokens") && c.body?.repository_ids,
   );
@@ -545,7 +579,12 @@ test("terminal revocation wins a delayed token mint and prevents all later crede
     grant: admitted.body,
     phase: "launch",
   });
-  await gate.started;
+  await Promise.race([
+    gate.started,
+    new Promise((_, reject) =>
+      setTimeout(() => reject(new Error("mint did not start")), 5000).unref(),
+    ),
+  ]);
   assert.equal(
     (await cp.post("revoke", { runId: cp.identity.runId })).status,
     200,
@@ -859,4 +898,168 @@ test("GitHub primary and secondary throttling are outages and an ordinary 403 st
     });
     assert.equal(result.status, Object.keys(headers).length ? 503 : 403);
   }
+});
+
+test("failed preflight revocation is encrypted, fences issuance and is retried by cleanup", async (t) => {
+  const cp = await setup(t);
+  cp.setRevokeUnavailable(true);
+  const admitted = await cp.post("repository/admit", {
+    ...cp.identity,
+    repository: repo,
+  });
+  assert.equal(admitted.status, 503);
+  const held = (
+    await cp.db.query<{ token_ciphertext: string }>(
+      "SELECT token_ciphertext FROM flow_repository_tokens WHERE revoked_at IS NULL",
+    )
+  ).rows;
+  assert.equal(held.length, 1);
+  assert.doesNotMatch(held[0]!.token_ciphertext, /fixture-scoped-token/);
+  cp.setRevokeUnavailable(false);
+  await cp.providers.cleanup();
+  assert.equal(
+    (
+      await cp.db.query(
+        "SELECT id FROM flow_repository_tokens WHERE revoked_at IS NULL",
+      )
+    ).rows.length,
+    0,
+  );
+  assert.equal(
+    (
+      await cp.db.query(
+        "SELECT run_id FROM flow_repository_run_revocations WHERE run_id=$1",
+        [cp.identity.runId],
+      )
+    ).rows.length,
+    1,
+  );
+});
+
+test("local cache expiry never skips provider revocation", async (t) => {
+  const cp = await setup(t);
+  const admitted = await cp.post("repository/admit", {
+    ...cp.identity,
+    repository: repo,
+  });
+  const credential = await cp.post("repository/credential", {
+    grant: admitted.body,
+    phase: "launch",
+  });
+  assert.equal(credential.status, 200);
+  assert.equal(credential.body.token, "fixture-scoped-token");
+  assert.equal(credential.body.repositoryId, 7);
+  await cp.db.query(
+    "UPDATE flow_repository_tokens SET expires_at=now()-interval '1 minute'",
+  );
+  const before = cp.calls.filter((c) =>
+    c.url.endsWith("/installation/token"),
+  ).length;
+  assert.equal(
+    (await cp.post("revoke", { runId: cp.identity.runId })).status,
+    200,
+  );
+  assert.equal(
+    cp.calls.filter((c) => c.url.endsWith("/installation/token")).length,
+    before + 1,
+  );
+});
+
+test("rejected token scope retains encrypted cleanup if provider deletion fails", async (t) => {
+  const cp = await setup(t);
+  cp.badPermissions();
+  cp.setRevokeUnavailable(true);
+  assert.equal(
+    (await cp.post("repository/admit", { ...cp.identity, repository: repo }))
+      .status,
+    503,
+  );
+  assert.equal(
+    (
+      await cp.db.query(
+        "SELECT id FROM flow_repository_tokens WHERE revoked_at IS NULL",
+      )
+    ).rows.length,
+    1,
+  );
+  cp.setRevokeUnavailable(false);
+  await cp.providers.cleanup();
+  assert.equal(
+    (
+      await cp.db.query(
+        "SELECT id FROM flow_repository_tokens WHERE revoked_at IS NULL",
+      )
+    ).rows.length,
+    0,
+  );
+});
+
+test("GitLab MR update rechecks the target branch and terminal fence after its preflight read", async (t) => {
+  for (const revoke of [false, true]) {
+    const cp = await setup(t);
+    await cp.seedOAuth("gitlab");
+    await cp.providers.allow(
+      { ...cp.owner, host: "gitlab", owner: repo.owner, repo: repo.repo },
+      true,
+    );
+    const admitted = await cp.post("repository/admit", {
+      ...cp.identity,
+      repository: { ...repo, host: "gitlab" },
+    });
+    if (revoke) cp.setRevokeAtMrRead();
+    else cp.setMrTarget("another-base");
+    const result = await cp.post("repository/gitlab", {
+      grant: admitted.body,
+      method: "PUT",
+      path: "/api/v4/projects/7/merge_requests/1",
+      body: Buffer.from(JSON.stringify({ title: "changed" })).toString(
+        "base64",
+      ),
+    });
+    assert.equal(result.status, 403);
+    assert.equal(
+      cp.calls.filter(
+        (c) => c.url.endsWith("/merge_requests/1") && c.method === "PUT",
+      ).length,
+      0,
+    );
+  }
+});
+
+test("Slack human proof requires all connection, revision and team pins", async (t) => {
+  const cp = await setup(t);
+  await cp.seedOAuth("slack");
+  for (const pins of [
+    {},
+    { connectionId: cp.imported.connectionId },
+    { teamId: "T0FIXTURE" },
+  ]) {
+    const result = await cp.post("slack", {
+      ...cp.identity,
+      action: "human",
+      user: "U0APPROVER",
+      ...pins,
+    });
+    assert.equal(result.status, 400);
+  }
+});
+
+test("an ingress revision pin cannot silently rebind after Slack reauthorization", async (t) => {
+  const cp = await setup(t);
+  const connectionId = await cp.seedOAuth("slack");
+  await cp.db.query(
+    "UPDATE integration_connections SET authorization_revision=1 WHERE id=$1",
+    [connectionId],
+  );
+  assert.equal(
+    (
+      await cp.post("slack/workspace", {
+        workspaceId: cp.workspace.id,
+        connectionId,
+        authorizationRevision: "0",
+        teamId: "T0FIXTURE",
+      })
+    ).status,
+    409,
+  );
 });

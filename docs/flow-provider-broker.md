@@ -31,7 +31,7 @@ The service-authenticated prefix `/internal/v1/flows/credentials/` adds:
 |---|---|
 | `membership` | Canonical workspace/organization/user/run identity; verifies current active membership. |
 | `repository/admit` | Identity plus `repository` with host, owner, repo, baseBranch, baseSha, relayflow/ branch and optional workflows. Returns a pinned grant. |
-| `repository/credential` | `{ grant, phase: "launch" | "refresh" }`; repeats live membership, connection and provider checks. Launch verifies the base pin. |
+| `repository/credential` | `{ grant, phase: "launch" \| "refresh" }`; repeats live membership, connection and provider checks. Launch verifies the base pin. |
 | `repository/gitlab` | `{ grant, method, path, body?, contentType? }`; request/response bytes are base64. Project-scoped smart Git and explicitly supported same-project MR API operations only. |
 | `slack` | Canonical identity plus resolve/post/lookup/human action; resolves recipients, posts/reconciles questions, and verifies a replying account is a live human against the pinned Slack team/revision. |
 | `slack/workspace` | Resolves a verified ingress workspace binding and team to its canonical workspace/connection/revision. |
@@ -46,7 +46,7 @@ uses OAuth HTTP Basic while project REST operations use Bearer. Self-managed Git
 supported by this broker. No arbitrary URL, redirect or cross-project body
 selector is forwarded.
 
-Existing `POST .../revoke` now revokes every recorded unexpired GitHub run
+Existing `POST .../revoke` now revokes every recorded unrevoked GitHub run
 token and records a run tombstone before enumerating tokens. A mint finishing
 after that tombstone is revoked and refused. Revocation records survive workspace
 deletion so cleanup can retry. Retain tombstones for the lifetime of any run IDs
@@ -63,7 +63,7 @@ and subscribe their Events API to `message.im`, channel messages and
 The canonical `userId` in broker requests is the run actor's UUID. A resolved
 Slack recipient's `userId` is response/delivery metadata only; callers must not
 spread it over the actor identity. Posts use a durable `client_msg_id`; lookup
-checks the latest 100 conversation messages, or the supplied thread's replies.
+checks up to ten pages of 100 conversation messages, or the supplied thread's replies.
 Read methods use query arguments; Slack transient codes and GitHub throttle
 headers remain retryable service failures. An older, unconfirmed post remains
 ambiguous for operator investigation, never automatically reposted.
@@ -72,3 +72,7 @@ Failures return fixed codes, never raw provider bodies or credentials. Provider
 outages are retryable service failures; permission, tenant and binding refusals
 remain distinct. `integration_bindings.active` is ingress routing state, not
 credential authority.
+
+The broker's dedicated service credential authenticates relayfile-control. Returned grants are snapshots for that trusted consumer's immutable run record, not bearer capabilities: each exchange independently checks current canonical policy and provider access. Public workers cannot submit or replace a grant, select an actor or bypass the consumer's first-launch verification.
+
+Token cleanup records remain encrypted until GitHub accepts revocation (or reports already invalid). The periodic sweep retries terminal revocations; only confirmed-revoked ciphertext older than seven days is purged. Run revocation tombstones remain to fence delayed issuance. Slack lookup is bounded to ten pages; an unresolved question remains ambiguous and is never automatically reposted.

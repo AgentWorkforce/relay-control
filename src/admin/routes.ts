@@ -602,6 +602,7 @@ export function createAdminModule(input: {
     // Provider policy is canonical here, while flow runs live in relayfile-control.
     const flowRepositories = match(rest, /^integrations\/(github|gitlab)\/flow-repositories$/);
     if (flowRepositories && (method === "POST" || method === "DELETE")) {
+      requireCookieOrigin(request, helpers);
       requireJsonWrite(request, helpers);
       const access = await helpers.workspaceAccess(request, workspaceId, true);
       const body = await helpers.requestObject(request);

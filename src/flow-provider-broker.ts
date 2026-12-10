@@ -24,7 +24,9 @@ const coordinate = z
   .string()
   .min(1)
   .max(240)
-  .regex(/^[A-Za-z0-9_-]+(?:[./-][A-Za-z0-9_-]+)*$/);
+  .refine((v) =>
+    v.split(/[./]/).every((part) => /^[A-Za-z0-9_-]+$/.test(part)),
+  );
 const repositoryName = z
   .string()
   .min(1)
@@ -278,10 +280,18 @@ export class FlowProviderBroker {
     if (member.role === "member") refuse();
     const repository = repositoryKey(parsed.host, parsed.owner, parsed.repo);
     if (!enabled) {
-      await this.deps.database.query(
-        "DELETE FROM flow_repository_allowlists WHERE workspace_id=$1 AND host=$2 AND repository=$3",
-        [parsed.workspaceId, parsed.host, repository],
-      );
+      await this.deps.database.transaction(async (tx) => {
+        await tx.query(
+          "DELETE FROM flow_repository_allowlists WHERE workspace_id=$1 AND host=$2 AND repository=$3",
+          [parsed.workspaceId, parsed.host, repository],
+        );
+        await recordAudit(tx, {
+          workspaceId: parsed.workspaceId,
+          actor: { kind: "user", userId: parsed.userId },
+          action: "flow.repository.disallow",
+          target: repository,
+        });
+      });
       return { enabled: false };
     }
     if (parsed.host === "gitlab" && parsed.workflows)
@@ -291,28 +301,30 @@ export class FlowProviderBroker {
       parsed.host,
     );
     const repositoryId = await this.project(parsed.host, repository, token);
-    await this.deps.database.query(
-      `INSERT INTO flow_repository_allowlists
+    await this.deps.database.transaction(async (tx) => {
+      await tx.query(
+        `INSERT INTO flow_repository_allowlists
       (workspace_id,host,repository,repository_id,connection_id,authorization_revision,workflows,allowed_by)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT(workspace_id,host,repository) DO UPDATE SET
       repository_id=EXCLUDED.repository_id,connection_id=EXCLUDED.connection_id,authorization_revision=EXCLUDED.authorization_revision,
       workflows=EXCLUDED.workflows,allowed_by=EXCLUDED.allowed_by,updated_at=now()`,
-      [
-        parsed.workspaceId,
-        parsed.host,
-        repository,
-        repositoryId,
-        token.connectionId,
-        revision,
-        parsed.workflows === true,
-        parsed.userId,
-      ],
-    );
-    await recordAudit(this.deps.database, {
-      workspaceId: parsed.workspaceId,
-      actor: { kind: "user", userId: parsed.userId },
-      action: "flow.repository.allow",
-      target: repository,
+        [
+          parsed.workspaceId,
+          parsed.host,
+          repository,
+          repositoryId,
+          token.connectionId,
+          revision,
+          parsed.workflows === true,
+          parsed.userId,
+        ],
+      );
+      await recordAudit(tx, {
+        workspaceId: parsed.workspaceId,
+        actor: { kind: "user", userId: parsed.userId },
+        action: "flow.repository.allow",
+        target: repository,
+      });
     });
     return { enabled: true, repositoryId };
   }
@@ -320,7 +332,7 @@ export class FlowProviderBroker {
   private async checked(
     input: Identity,
     request: z.infer<typeof repositoryRequestSchema>,
-    persisted?: FlowRepositoryGrant,
+    expectedSnapshot?: FlowRepositoryGrant,
   ) {
     await this.member(input, request.workflows === true);
     if (request.host === "github" && request.owner.includes("/"))
@@ -353,7 +365,10 @@ export class FlowProviderBroker {
       connectionId: token.connectionId,
       authorizationRevision: revision,
     };
-    if (persisted && JSON.stringify(grant) !== JSON.stringify(persisted))
+    if (
+      expectedSnapshot &&
+      JSON.stringify(grant) !== JSON.stringify(expectedSnapshot)
+    )
       refuse("flow_repository_grant_changed", 409);
     return { grant, token };
   }
@@ -371,7 +386,12 @@ export class FlowProviderBroker {
     // that launch will use. The preflight credential never leaves this service.
     if (grant.repository.host === "github") {
       const scoped = await this.mint(grant, token);
-      await this.revokeToken(scoped.accessToken);
+      try {
+        await this.revokeToken(scoped.accessToken);
+      } catch (error) {
+        await this.retainCleanup(grant, scoped.accessToken, scoped.expiresAt);
+        throw error;
+      }
     }
     return grant;
   }
@@ -387,6 +407,8 @@ export class FlowProviderBroker {
         {
           repositoryId: grant.repositoryId,
           workflows: grant.repository.workflows,
+          onRevocationFailed: (accessToken, expiresAt) =>
+            this.retainCleanup(grant, accessToken, expiresAt),
         },
       );
     } catch (error) {
@@ -464,7 +486,11 @@ export class FlowProviderBroker {
         );
       });
     } catch (error) {
-      await this.revokeToken(minted.accessToken).catch(() => undefined);
+      try {
+        await this.revokeToken(minted.accessToken);
+      } catch {
+        await this.retainCleanup(grant, minted.accessToken, minted.expiresAt);
+      }
       throw error;
     }
     return {
@@ -473,6 +499,48 @@ export class FlowProviderBroker {
       token: minted.accessToken,
       expiresAt: minted.expiresAt.toISOString(),
     };
+  }
+
+  private async retainCleanup(
+    grant: FlowRepositoryGrant,
+    accessToken: string,
+    expiresAt: Date,
+  ) {
+    await this.deps.database.transaction(async (tx) => {
+      await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
+        grant.runId,
+      ]);
+      await tx.query(
+        "INSERT INTO flow_repository_run_revocations(run_id) VALUES($1) ON CONFLICT DO NOTHING",
+        [grant.runId],
+      );
+      await tx.query(
+        `INSERT INTO flow_repository_tokens(id,workspace_id,run_id,token_ciphertext,expires_at) VALUES($1,$2,$3,$4,$5)`,
+        [
+          randomUUID(),
+          grant.workspaceId,
+          grant.runId,
+          encryptSecret(accessToken, this.deps.keyring.active),
+          expiresAt,
+        ],
+      );
+    });
+  }
+
+  /** Retry failed provider revocations; purge only ciphertext already revoked upstream. */
+  async cleanup() {
+    const runs = await this.deps.database.query<{
+      run_id: string;
+    }>(`SELECT DISTINCT t.run_id FROM flow_repository_tokens t
+      JOIN flow_repository_run_revocations r ON r.run_id=t.run_id WHERE t.revoked_at IS NULL LIMIT 100`);
+    const results = await Promise.allSettled(
+      runs.rows.map((r) => this.revoke(r.run_id)),
+    );
+    await this.deps.database.query(
+      "DELETE FROM flow_repository_tokens WHERE revoked_at < now()-interval '7 days'",
+    );
+    if (results.some((r) => r.status === "rejected"))
+      throw new FlowProviderError(503, "provider_unavailable");
   }
 
   async revoke(runId: string) {
@@ -494,7 +562,8 @@ export class FlowProviderBroker {
       );
     });
     for (const row of rows.rows) {
-      if (new Date(row.expires_at).getTime() > Date.now()) {
+      {
+        // Cache expiry is not proof that GitHub has invalidated this token.
         const token = decryptSecret(row.token_ciphertext, this.deps.keyring);
         let response: Response;
         try {
@@ -620,7 +689,8 @@ export class FlowProviderBroker {
           if (
             existing.source_project_id !== grant.repositoryId ||
             existing.target_project_id !== grant.repositoryId ||
-            existing.source_branch !== grant.repository.branch
+            existing.source_branch !== grant.repository.branch ||
+            existing.target_branch !== grant.repository.baseBranch
           )
             refuse();
         }
@@ -631,6 +701,17 @@ export class FlowProviderBroker {
       }
       target = `https://gitlab.com${input.path}`;
     }
+    // A preliminary MR lookup may have outlived cancellation or a policy change.
+    await this.checked(identity.parse(grant), grant.repository, grant);
+    if (
+      (
+        await this.deps.database.query(
+          "SELECT run_id FROM flow_repository_run_revocations WHERE run_id=$1",
+          [grant.runId],
+        )
+      ).rows.length
+    )
+      refuse("flow_run_revoked", 403);
     let response: Response;
     try {
       response = await (this.deps.fetchImpl ?? globalThis.fetch)(target, {
@@ -654,7 +735,13 @@ export class FlowProviderBroker {
       await drainBody(response, "flow-provider.gitlab-redirect");
       refuse("provider_redirect_refused", 502);
     }
-    const bytes = await boundedResponse(response, 32 * 1024 * 1024);
+    let bytes: Buffer;
+    try {
+      bytes = await boundedResponse(response, 32 * 1024 * 1024);
+    } catch (error) {
+      if (error instanceof FlowProviderError) throw error;
+      throw new FlowProviderError(503, "provider_unavailable");
+    }
     return {
       status: response.status,
       contentType:
@@ -729,6 +816,13 @@ export class FlowProviderBroker {
         teamId: z.string().optional(),
       })
       .parse(value);
+    if (
+      input.action !== "resolve" &&
+      (!input.connectionId ||
+        input.authorizationRevision === undefined ||
+        !input.teamId)
+    )
+      refuse("invalid_request", 400);
     await this.member(input);
     const { token, revision } = await this.connection(
       input.workspaceId,
@@ -854,21 +948,29 @@ export class FlowProviderBroker {
     )
       refuse("invalid_request", 400);
     if (input.action === "lookup") {
-      const history = await this.slackCall(
-        token,
-        input.threadTs ? "conversations.replies" : "conversations.history",
-        {
-          channel: input.channel,
-          limit: 100,
-          ...(input.threadTs ? { ts: input.threadTs } : {}),
-        },
-      );
-      const found = (Array.isArray(history.messages) ? history.messages : [])
-        .map(object)
-        .find((m) => m.client_msg_id === input.messageId);
-      return found
-        ? { ...binding, ts: String(found.ts), channel: input.channel }
-        : null;
+      let cursor: string | undefined;
+      for (let page = 0; page < 10; page++) {
+        const history = await this.slackCall(
+          token,
+          input.threadTs ? "conversations.replies" : "conversations.history",
+          {
+            channel: input.channel,
+            limit: 100,
+            ...(input.threadTs ? { ts: input.threadTs } : {}),
+            ...(cursor ? { cursor } : {}),
+          },
+        );
+        const found = (Array.isArray(history.messages) ? history.messages : [])
+          .map(object)
+          .find((m) => m.client_msg_id === input.messageId);
+        if (found)
+          return { ...binding, ts: String(found.ts), channel: input.channel };
+        const next = object(history.response_metadata).next_cursor;
+        if (typeof next !== "string" || !next || next === cursor) break;
+        cursor = next;
+      }
+      // A bounded miss stays ambiguous in the consumer; never authorize repost.
+      return null;
     }
     if (!input.text) refuse("invalid_request", 400);
     const posted = await this.slackCall(token, "chat.postMessage", {
@@ -886,6 +988,7 @@ export class FlowProviderBroker {
       .object({
         workspaceId: z.string().min(1).max(140),
         connectionId: id.optional(),
+        authorizationRevision: z.string().regex(/^\d+$/).optional(),
         teamId: z.string().regex(/^T[A-Z0-9]{6,}$/),
       })
       .parse(value);
@@ -900,7 +1003,11 @@ export class FlowProviderBroker {
     if (rows.rows.length !== 1) refuse("workspace_not_found", 404);
     const workspace = rows.rows[0]!;
     const { token, revision } = await this.connection(workspace.id, "slack");
-    if (input.connectionId && input.connectionId !== token.connectionId)
+    if (
+      (input.connectionId && input.connectionId !== token.connectionId) ||
+      (input.authorizationRevision !== undefined &&
+        input.authorizationRevision !== revision)
+    )
       refuse("flow_connection_changed", 409);
     const auth = await this.slackCall(token, "auth.test", {});
     if (auth.team_id !== input.teamId) refuse("slack_team_mismatch", 403);

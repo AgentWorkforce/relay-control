@@ -1131,3 +1131,13 @@ test("cookie writes to secrets and coding agents apply the same origin check as 
   assert.equal(bearerAgent.status, 201);
   assert.equal((await request(ctx.origin, `${base}/cloud-agents/${bearerAgent.body.id}`, { method: "DELETE", token: ctx.owner })).status, 200);
 });
+
+
+test("Flow repository approval DELETE checks cookie Origin before mutating policy", async t => {
+  const ctx=await setup(t,{},async()=>new Response("{}",{status:200}));
+  const route=`/api/v1/workspaces/${ctx.workspaceId}/integrations/github/flow-repositories`;
+  for (const headers of [{origin:"https://elsewhere.example"},{}] as Array<Record<string,string>>) {
+    const result=await request(ctx.origin,route,{method:"DELETE",cookie:`agent_relay_session=${ctx.owner}`,headers,body:{owner:"example",repo:"project"}});
+    assert.equal(result.status,403); assert.equal(result.body.error,"csrf_rejected");
+  }
+});

@@ -225,6 +225,13 @@ const delegationRetention = createDelegationRetention({
     internalSecret: identityConfig.relaycastInternalSecret }),
   relaycastBinding: (workspaceId) => store.existingRelaycastBinding(workspaceId),
 });
+let providerCleanup: Promise<void> | undefined;
+const providerCleanupTimer = admin?.flowProviders ? setInterval(() => {
+  if (!providerCleanup) providerCleanup = admin.flowProviders!.cleanup()
+    .catch(() => console.error("[flows] provider revocation cleanup deferred"))
+    .finally(() => { providerCleanup = undefined; });
+}, 60_000) : null;
+providerCleanupTimer?.unref();
 const skip = skipProvider();
 if (skip.close) {
   const voiceCalls = new DesktopSkip(database, skip);
@@ -338,6 +345,8 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   // (SHUTDOWN_DEADLINE_MS, at most 8 s), server.close and database.close.
   setTimeout(() => process.exit(1), 10_000).unref();
   console.log("[selfhost-api] shutting down", { signal });
+  if (providerCleanupTimer) clearInterval(providerCleanupTimer);
+  await providerCleanup;
   bootstrapAbort.abort();
   await telemetry.stop();
   await amp.stop();

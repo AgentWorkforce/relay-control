@@ -16,7 +16,7 @@ export async function mintGithubInstallationToken(
   app: GithubAppConfig,
   installationId: string,
   fetchImpl: FetchLike,
-  scope?: { repositoryId: number; workflows?: boolean },
+  scope?: { repositoryId: number; workflows?: boolean; onRevocationFailed?: (token: string, expiresAt: Date) => Promise<void> },
 ): Promise<{ accessToken: string; expiresAt: Date }> {
   if (!/^[1-9][0-9]{0,19}$/.test(installationId)) {
     throw new GithubAppTokenError("invalid_installation_id", 409);
@@ -84,10 +84,13 @@ export async function mintGithubInstallationToken(
       valid = valid && body.total_count === 1 && body.repositories?.length === 1 && body.repositories[0]?.id === scope.repositoryId;
     } catch { valid = false; }
     if (!valid) {
+      let revokedUpstream = false;
       try {
         const revoked = await fetchImpl("https://api.github.com/installation/token", { method: "DELETE", redirect: "error", signal: AbortSignal.timeout(5000), headers: { authorization: `Bearer ${data.token}` } });
         await drainBody(revoked, "github-app.invalid-scope-revoke");
-      } catch { /* The rejected credential is never returned. */ }
+        revokedUpstream = revoked.ok || [401,404].includes(revoked.status);
+      } catch { /* Canonical caller retains encrypted retry state below. */ }
+      if (!revokedUpstream) await scope.onRevocationFailed?.(data.token, new Date(expiresAt));
       throw new GithubAppTokenError("installation_scope_invalid", 503);
     }
   }

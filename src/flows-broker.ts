@@ -121,9 +121,12 @@ export async function handleFlowsBroker(
     } else {
       const body = revokeBody.safeParse(raw);
       if (!body.success) return invalid(), true;
-      await logins.revokeRun(body.data.runId);
-      await deps.relayfileCredentials()?.revokeForRun(body.data.runId);
-      await deps.admin.flowProviders?.revoke(body.data.runId);
+      const revoked = await Promise.allSettled([
+        logins.revokeRun(body.data.runId),
+        deps.relayfileCredentials()?.revokeForRun(body.data.runId),
+        deps.admin.flowProviders?.revoke(body.data.runId),
+      ]);
+      if (revoked.some(r => r.status === "rejected")) throw new FlowProviderError(503,"provider_unavailable");
       send(200, { revoked: true });
     }
     return true;
