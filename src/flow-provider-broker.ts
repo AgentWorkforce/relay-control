@@ -414,10 +414,13 @@ export class FlowProviderBroker {
     return grant;
   }
 
-  private async assertRunOpen(runId: string) {
+  private async assertRunOpen(
+    runId: string,
+    executor: SqlExecutor = this.deps.database,
+  ) {
     if (
       (
-        await this.deps.database.query(
+        await executor.query(
           "SELECT run_id FROM flow_repository_run_revocations WHERE run_id=$1",
           [runId],
         )
@@ -474,15 +477,7 @@ export class FlowProviderBroker {
       input.grant.repository,
       input.grant,
     );
-    if (
-      (
-        await this.deps.database.query(
-          "SELECT run_id FROM flow_repository_run_revocations WHERE run_id=$1",
-          [grant.runId],
-        )
-      ).rows.length
-    )
-      refuse("flow_run_revoked", 403);
+    await this.assertRunOpen(grant.runId);
     if (input.phase === "launch") await this.verifyBase(grant, token);
     if (grant.repository.host === "gitlab")
       return { host: "gitlab", repositoryId: grant.repositoryId, proxy: true };
@@ -495,15 +490,7 @@ export class FlowProviderBroker {
           "SELECT pg_advisory_xact_lock(hashtextextended($1, 0))",
           [grant.runId],
         );
-        if (
-          (
-            await tx.query(
-              "SELECT run_id FROM flow_repository_run_revocations WHERE run_id=$1",
-              [grant.runId],
-            )
-          ).rows.length
-        )
-          refuse("flow_run_revoked", 403);
+        await this.assertRunOpen(grant.runId, tx);
         await tx.query(
           `INSERT INTO flow_repository_tokens(id,workspace_id,run_id,token_ciphertext,expires_at) VALUES($1,$2,$3,$4,$5)`,
           [
@@ -578,10 +565,9 @@ export class FlowProviderBroker {
     return this.deps.database.transaction(async (tx) => {
       if (signal?.aborted)
         throw new FlowProviderError(503, "provider_unavailable");
-      if (signal)
-        await tx.exec(
-          "SET LOCAL statement_timeout='500ms'; SET LOCAL lock_timeout='250ms'",
-        );
+      await tx.exec(
+        "SET LOCAL statement_timeout='500ms'; SET LOCAL lock_timeout='250ms'",
+      );
       if (signal?.aborted)
         throw new FlowProviderError(503, "provider_unavailable");
       return run(tx);
@@ -682,15 +668,7 @@ export class FlowProviderBroker {
       input.grant.repository,
       input.grant,
     );
-    if (
-      (
-        await this.deps.database.query(
-          "SELECT run_id FROM flow_repository_run_revocations WHERE run_id=$1",
-          [grant.runId],
-        )
-      ).rows.length
-    )
-      refuse("flow_run_revoked", 403);
+    await this.assertRunOpen(grant.runId);
     const project = `${grant.repository.owner}/${grant.repository.repo}`;
     let target: string;
     let smartGit = false;
@@ -780,15 +758,7 @@ export class FlowProviderBroker {
     const dispatchToken = (
       await this.checked(identity.parse(grant), grant.repository, grant)
     ).token;
-    if (
-      (
-        await this.deps.database.query(
-          "SELECT run_id FROM flow_repository_run_revocations WHERE run_id=$1",
-          [grant.runId],
-        )
-      ).rows.length
-    )
-      refuse("flow_run_revoked", 403);
+    await this.assertRunOpen(grant.runId);
     let response: Response;
     try {
       response = await (this.deps.fetchImpl ?? globalThis.fetch)(target, {

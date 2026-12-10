@@ -1363,12 +1363,14 @@ test("maintenance SQL is locally bounded and abort starts no new transactions", 
   assert.ok(
     execs.every((sql) => sql.includes("500ms") && sql.includes("250ms")),
   );
+  await cp.providers.revoke(randomUUID()); // Normal revocation is bounded even without a shutdown signal.
+  assert.equal(execs.length, 3);
   const abort = new AbortController();
   abort.abort();
   await assert.rejects(
     cp.providers.cleanup(abort.signal),
     /provider_unavailable/,
   );
-  assert.equal(execs.length, 2);
+  assert.equal(execs.length, 3);
   cp.db.transaction = original;
 });
