@@ -506,35 +506,50 @@ export class FlowProviderBroker {
     accessToken: string,
     expiresAt: Date,
   ) {
-    await this.deps.database.transaction(async (tx) => {
-      await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1,0))", [
-        grant.runId,
-      ]);
-      await tx.query(
-        "INSERT INTO flow_repository_run_revocations(run_id) VALUES($1) ON CONFLICT DO NOTHING",
-        [grant.runId],
-      );
-      await tx.query(
-        `INSERT INTO flow_repository_tokens(id,workspace_id,run_id,token_ciphertext,expires_at) VALUES($1,$2,$3,$4,$5)`,
-        [
-          randomUUID(),
-          grant.workspaceId,
-          grant.runId,
-          encryptSecret(accessToken, this.deps.keyring.active),
-          expiresAt,
-        ],
-      );
-    });
+    const tokenId = randomUUID();
+    const ciphertext = encryptSecret(accessToken, this.deps.keyring.active);
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try {
+        await this.deps.database.transaction(async (tx) => {
+          await tx.query(
+            "SELECT pg_advisory_xact_lock(hashtextextended($1,0))",
+            [grant.runId],
+          );
+          await tx.query(
+            "INSERT INTO flow_repository_run_revocations(run_id) VALUES($1) ON CONFLICT DO NOTHING",
+            [grant.runId],
+          );
+          await tx.query(
+            `INSERT INTO flow_repository_tokens(id,workspace_id,run_id,token_ciphertext,expires_at) VALUES($1,$2,$3,$4,$5) ON CONFLICT(id) DO NOTHING`,
+            [tokenId, grant.workspaceId, grant.runId, ciphertext, expiresAt],
+          );
+        });
+        return;
+      } catch {
+        if (attempt < 2)
+          await new Promise((resolve) =>
+            setTimeout(resolve, 25 * (attempt + 1)),
+          );
+      }
+    }
+    // No token is published if both independent systems are unavailable.
+    // Retry provider cleanup once more before returning a classified outage.
+    try {
+      await this.revokeToken(accessToken);
+    } catch {
+      /* Private token remains bounded by provider expiry. */
+    }
+    throw new FlowProviderError(503, "provider_cleanup_unavailable");
   }
 
   /** Retry failed provider revocations; purge only ciphertext already revoked upstream. */
-  async cleanup() {
+  async cleanup(signal?: AbortSignal) {
     const runs = await this.deps.database.query<{
       run_id: string;
     }>(`SELECT DISTINCT t.run_id FROM flow_repository_tokens t
       JOIN flow_repository_run_revocations r ON r.run_id=t.run_id WHERE t.revoked_at IS NULL LIMIT 100`);
     const results = await Promise.allSettled(
-      runs.rows.map((r) => this.revoke(r.run_id)),
+      runs.rows.map((r) => this.revoke(r.run_id, signal)),
     );
     await this.deps.database.query(
       "DELETE FROM flow_repository_tokens WHERE revoked_at < now()-interval '7 days'",
@@ -543,7 +558,7 @@ export class FlowProviderBroker {
       throw new FlowProviderError(503, "provider_unavailable");
   }
 
-  async revoke(runId: string) {
+  async revoke(runId: string, signal?: AbortSignal) {
     const rows = await this.deps.database.transaction(async (tx) => {
       await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [
         runId,
@@ -572,7 +587,9 @@ export class FlowProviderBroker {
             {
               method: "DELETE",
               redirect: "error",
-              signal: AbortSignal.timeout(15_000),
+              signal: signal
+                ? AbortSignal.any([signal, AbortSignal.timeout(15_000)])
+                : AbortSignal.timeout(15_000),
               headers: { authorization: `Bearer ${token}` },
             },
           );

@@ -8,6 +8,7 @@ import { FlowProviderBroker } from "../src/flow-provider-broker.js";
 import { handleFlowsBroker } from "../src/flows-broker.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { encryptSecret } from "../src/crypto.js";
+import type { SqlExecutor } from "../src/database.js";
 import { migrate } from "../src/migrations.js";
 import { close, listen, PGliteDatabase, request } from "./support/harness.js";
 
@@ -66,6 +67,7 @@ async function setup(t: TestContext) {
   let extraRepository = false;
   let revokeAlreadyDone = false;
   let revokeUnavailable = false;
+  let revokeWait: (() => void) | undefined;
   let mrTarget = "main";
   let revokeAtMrRead = false;
   let mintGate: Promise<void> | undefined;
@@ -120,6 +122,18 @@ async function setup(t: TestContext) {
         total_count: extraRepository ? 2 : 1,
         repositories: extraRepository ? [{ id: 7 }, { id: 8 }] : [{ id: 7 }],
       });
+    if (url.endsWith("/installation/token") && revokeWait) {
+      revokeWait();
+      await new Promise((_, reject) => {
+        if (init.signal?.aborted) reject(new Error("aborted"));
+        else
+          init.signal?.addEventListener(
+            "abort",
+            () => reject(new Error("aborted")),
+            { once: true },
+          );
+      });
+    }
     if (url.endsWith("/installation/token"))
       return new Response(null, {
         status: revokeUnavailable ? 503 : revokeAlreadyDone ? 401 : 204,
@@ -334,6 +348,9 @@ async function setup(t: TestContext) {
     },
     setRevokeAtMrRead: () => {
       revokeAtMrRead = true;
+    },
+    holdRevoke: (started?: () => void) => {
+      revokeWait = started;
     },
     setRevokeUnavailable: (value: boolean) => {
       revokeUnavailable = value;
@@ -1063,3 +1080,94 @@ test("an ingress revision pin cannot silently rebind after Slack reauthorization
     409,
   );
 });
+
+test("failed cleanup persistence is retried and returns a fixed outage without publishing a token", async (t) => {
+  const cp = await setup(t);
+  cp.badPermissions();
+  cp.setRevokeUnavailable(true);
+  const original = cp.db.transaction.bind(cp.db);
+  let attempts = 0;
+  cp.db.transaction = async <T>(
+    run: (transaction: SqlExecutor) => Promise<T>,
+  ): Promise<T> =>
+    original((tx) =>
+      run({
+        ...tx,
+        query: async <R extends Record<string, unknown>>(
+          sql: string,
+          params: unknown[] = [],
+        ) => {
+          if (sql.includes("INSERT INTO flow_repository_tokens")) {
+            attempts++;
+            throw new Error("fixture storage failure");
+          }
+          return tx.query<R>(sql, params);
+        },
+      }),
+    );
+  const result = await cp.post("repository/admit", {
+    ...cp.identity,
+    repository: repo,
+  });
+  cp.db.transaction = original;
+  assert.equal(result.status, 503);
+  assert.equal(result.body.error, "provider_cleanup_unavailable");
+  assert.equal(attempts, 3);
+  assert.doesNotMatch(
+    JSON.stringify(result.body),
+    /fixture-scoped-token|fixture storage failure/,
+  );
+});
+
+test(
+  "shutdown aborts an in-flight provider sweep and leaves encrypted cleanup retryable",
+  { timeout: 10000 },
+  async (t) => {
+    const cp = await setup(t);
+    const admitted = await cp.post("repository/admit", {
+      ...cp.identity,
+      repository: repo,
+    });
+    assert.equal(
+      (
+        await cp.post("repository/credential", {
+          grant: admitted.body,
+          phase: "launch",
+        })
+      ).status,
+      200,
+    );
+    await cp.db.query(
+      "INSERT INTO flow_repository_run_revocations(run_id) VALUES($1)",
+      [cp.identity.runId],
+    );
+    let started!: () => void;
+    const entered = new Promise<void>((resolve) => {
+      started = resolve;
+    });
+    cp.holdRevoke(started);
+    const abort = new AbortController();
+    const cleanup = cp.providers.cleanup(abort.signal);
+    await entered;
+    abort.abort();
+    await assert.rejects(cleanup, /provider_unavailable/);
+    assert.equal(
+      (
+        await cp.db.query(
+          "SELECT id FROM flow_repository_tokens WHERE revoked_at IS NULL",
+        )
+      ).rows.length,
+      1,
+    );
+    cp.holdRevoke();
+    await cp.providers.cleanup();
+    assert.equal(
+      (
+        await cp.db.query(
+          "SELECT id FROM flow_repository_tokens WHERE revoked_at IS NULL",
+        )
+      ).rows.length,
+      0,
+    );
+  },
+);

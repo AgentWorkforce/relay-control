@@ -90,7 +90,10 @@ export async function mintGithubInstallationToken(
         await drainBody(revoked, "github-app.invalid-scope-revoke");
         revokedUpstream = revoked.ok || [401,404].includes(revoked.status);
       } catch { /* Canonical caller retains encrypted retry state below. */ }
-      if (!revokedUpstream) await scope.onRevocationFailed?.(data.token, new Date(expiresAt));
+      if (!revokedUpstream) {
+        try { await scope.onRevocationFailed?.(data.token, new Date(expiresAt)); }
+        catch { throw new GithubAppTokenError("provider_cleanup_unavailable",503); }
+      }
       throw new GithubAppTokenError("installation_scope_invalid", 503);
     }
   }

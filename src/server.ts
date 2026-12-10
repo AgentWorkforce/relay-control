@@ -225,9 +225,10 @@ const delegationRetention = createDelegationRetention({
     internalSecret: identityConfig.relaycastInternalSecret }),
   relaycastBinding: (workspaceId) => store.existingRelaycastBinding(workspaceId),
 });
+const providerCleanupAbort=new AbortController();
 let providerCleanup: Promise<void> | undefined;
 const providerCleanupTimer = admin?.flowProviders ? setInterval(() => {
-  if (!providerCleanup) providerCleanup = admin.flowProviders!.cleanup()
+  if (!providerCleanup) providerCleanup = admin.flowProviders!.cleanup(providerCleanupAbort.signal)
     .catch(() => console.error("[flows] provider revocation cleanup deferred"))
     .finally(() => { providerCleanup = undefined; });
 }, 60_000) : null;
@@ -346,6 +347,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   setTimeout(() => process.exit(1), 10_000).unref();
   console.log("[selfhost-api] shutting down", { signal });
   if (providerCleanupTimer) clearInterval(providerCleanupTimer);
+  providerCleanupAbort.abort();
   await providerCleanup;
   bootstrapAbort.abort();
   await telemetry.stop();
