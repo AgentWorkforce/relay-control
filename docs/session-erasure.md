@@ -1,6 +1,6 @@
 # Session hard delete
 
-An organization owner/admin can permanently erase one session and its derived server-side artifacts (transcript
+An organization owner/admin can permanently erase any session, and a member can erase a session they own (see "Delete your own session"). Erase removes one session and its derived server-side artifacts (transcript
 objects, buffered batches, ledger rows, search indexes, summaries and briefs) without using the end-user UI. Erasing a
 session does not offboard its user: organization membership is never touched.
 
@@ -54,7 +54,7 @@ handling (a pipeline that is switched off after a live verdict still answers 501
 ## Delete a session
 
 `DELETE /api/v1/organizations/{org}/sessions/{sessionId}` (also under `/cloud/api/v1/...` with the session cookie;
-cookie callers need an allowed Origin or `Sec-Fetch-Site: same-origin`). Owner/admin or bootstrap bearer; members 403,
+cookie callers need an allowed Origin or `Sec-Fetch-Site: same-origin`). Owner/admin or bootstrap bearer for any session; members for their own sessions only (below),
 other organizations 404. A session id is only unique within its workspace and source, so `workspaceId` and `source`
 are required query parameters on both routes (400 `invalid_session_target` without them, 404 `workspace_not_found` if
 the workspace is not in the organization).
@@ -145,3 +145,28 @@ Control calls the pipeline with `Authorization: Bearer <SESSION_ERASE_API_SECRET
 A completed status means every artifact is `done` or `not_applicable`, each store is verified erased, and a late
 in-flight upload can no longer restore the session. The receipt outlives the erase, and a failed erase can be retried
 with another `POST`.
+
+## Delete your own session
+
+A member (any role other than owner or admin) may delete a session they own with the same `DELETE`, and read its
+receipt with the same `GET .../erasure`. Control never decides ownership itself: it calls the pipeline's owner-only
+route, `<erase path>/owners/{callerUserId}`, always with the caller's own user id, and never falls back to the operator
+route. The pipeline erases only when it can prove, atomically, that every stored copy of the session (every alias and
+pending writer) belongs to that user; absent, foreign, mixed or unknown ownership is refused before anything changes.
+
+| Status | Meaning |
+| --- | --- |
+| 403 `not_session_owner` | Not the caller's session, or ownership cannot be proven. It never says whether the session exists |
+| 501 `not_implemented` | `capabilities.session_delete_own` is false: the pipeline does not offer the owner route |
+
+Everything else (the operator-controls gate, CSRF, receipts, audit, idempotency) is the same as an operator delete.
+The audit names the member as the actor. When the pipeline refuses, Control forgets the ledger row the request created,
+so a later operator delete is attributed to the operator; the `session.hard_delete.requested` audit of the attempt
+stays.
+
+`capabilities.session_delete_own` is true only when erase is configured, the operator-controls gate permits writes, and
+the pipeline's non-mutating `GET /internal/v1/session-erase/capabilities` answers 200 with
+`features.session_delete_own: true` (the pipeline reports that only when the owner routes and its database safeguards
+are ready). Any other status, a timeout or an unreachable pipeline is false. A 403 from the owner route is never read as
+readiness. The verdict is cached and refreshed like `session_delete`. The dashboard shows members the Delete session
+control only while it is true, and only on sessions they own.

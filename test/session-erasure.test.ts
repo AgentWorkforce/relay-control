@@ -125,6 +125,10 @@ const PROBE_PATH = "/internal/v1/session-erase/organizations/relay-control%3Acap
 /** The pipeline contract's answer to a GET for a key with no erase. */
 const NOT_FOUND: Reply = { status: 404, body: { error: "erasure_not_found", feature: "session_erase" } };
 
+const CAPABILITIES_PATH = "/internal/v1/session-erase/capabilities";
+const OWN_READY: Reply = { status: 200, body: { features: { session_delete_own: true } } };
+const read0 = (read: { body: any }) => read.body.capabilities.session_delete_own as boolean;
+
 function operatorControls(t: TestContext, mode: string) {
   const previous = process.env.SELFHOST_OPERATOR_CONTROLS;
   process.env.SELFHOST_OPERATOR_CONTROLS = mode;
@@ -156,7 +160,12 @@ test("session_delete is advertised once the pipeline erase route answers, withou
   assert.equal(cookie.headers.get("cache-control"), "no-store");
   assert.equal((await app.api("/api/v1/capabilities")).status, 401);
   // One cached probe: a side-effect-free GET for the sentinel key, with the real bearer.
-  assert.deepEqual(pipeline.calls.map((call) => [call.method, call.path, call.authorization]), [["GET", PROBE_PATH, `Bearer ${SECRET}`]]);
+  // (plus the owner-erase feature read, which the 500 here keeps false).
+  assert.deepEqual(pipeline.calls.map((call) => [call.method, call.path, call.authorization]), [
+    ["GET", PROBE_PATH, `Bearer ${SECRET}`],
+    ["GET", CAPABILITIES_PATH, `Bearer ${SECRET}`],
+  ]);
+  assert.equal(read0(await app.api("/api/v1/capabilities", { token: tenant.ownerToken })), false);
 
   for (const mode of ["off", "invalid"]) {
     process.env.SELFHOST_OPERATOR_CONTROLS = mode;
@@ -165,7 +174,7 @@ test("session_delete is advertised once the pipeline erase route answers, withou
       assert.equal(read.body.capabilities.session_delete, false, mode);
     }
   }
-  assert.equal(pipeline.calls.length, 1);
+  assert.equal(pipeline.calls.filter((call) => call.path === PROBE_PATH).length, 1);
   assert.equal((await audits()).length, 0);
 });
 
@@ -309,8 +318,12 @@ test("session hard delete: owner erases, audits once, repeat is idempotent, memb
 test("session hard delete: authorization, entitlement and CSRF gates reach no pipeline", async (t) => {
   const { app, tenant, pipeline, base, path, erasure } = await setup(t);
   assert.equal((await app.api(path, { method: "DELETE" })).status, 401);
-  assert.equal((await app.api(path, { method: "DELETE", token: tenant.memberToken })).status, 403);
-  assert.equal((await app.api(erasure, { token: tenant.memberToken })).status, 403);
+  // A member without the pipeline's owner-only erase: 501, and nothing is erased or read.
+  for (const [route, method] of [[path, "DELETE"], [erasure, "GET"]] as const) {
+    const member = await app.api(route, { method, token: tenant.memberToken });
+    assert.equal(member.status, 501);
+    assert.equal(member.body.error, "not_implemented");
+  }
 
   for (const suffix of ["", `?workspaceId=${tenant.workspaceId}`, `?source=${SOURCE}`]) {
     const incomplete = await app.api(`${base}${suffix}`, { method: "DELETE", token: tenant.ownerToken });
@@ -347,7 +360,7 @@ test("session hard delete: authorization, entitlement and CSRF gates reach no pi
     assert.equal(invalid.body.error, "invalid_session_id");
   }
 
-  assert.equal(pipeline.calls.length, 0);
+  assert.deepEqual(pipeline.calls.filter((call) => call.path !== CAPABILITIES_PATH), []);
 });
 
 test("session hard delete: in-progress erase completes and is audited through the read", async (t) => {
@@ -623,7 +636,11 @@ test("erase probe caches live verdicts longer than dead ones and serves the last
   assert.equal(call.init?.method, "GET");
   assert.equal(call.init?.body, undefined);
   assert.equal((call.init?.headers as Record<string, string>).authorization, `Bearer ${SECRET}`);
-  assert.deepEqual(logs, [{ live: false, result: 501 }, { live: true, result: 404 }, { live: false, result: 501 }]);
+  assert.deepEqual(logs, [
+    { feature: "erase", live: false, result: 501 },
+    { feature: "erase", live: true, result: 404 },
+    { feature: "erase", live: false, result: 501 },
+  ]);
   assert.equal(JSON.stringify(logs).includes(SECRET), false);
 });
 
@@ -665,5 +682,114 @@ test("erase probe bounds a hanging pipeline by its timeout", async () => {
   assert.equal(await probe.live(), false);
   clearTimeout(keepAlive);
   assert.ok(Date.now() - started < 2_000);
-  assert.deepEqual(logs, [{ live: false, result: "timeout" }]);
+  assert.deepEqual(logs, [{ feature: "erase", live: false, result: "timeout" }]);
+});
+
+/** A pipeline offering the owner-only erase; `erase` answers every erase call. */
+function ownerReady(erase: (call: Call) => Reply) {
+  return (call: Call): Reply => (call.method === "GET" && call.path === CAPABILITIES_PATH ? OWN_READY : erase(call));
+}
+const erases = (calls: Call[]) => calls.filter((call) => call.path !== CAPABILITIES_PATH && call.path !== PROBE_PATH);
+
+test("session_delete_own is read only from the pipeline's feature endpoint", async (t) => {
+  operatorControls(t, "always");
+  const cases: Array<[string, Reply, boolean]> = [
+    ["ready", OWN_READY, true],
+    ["feature false", { status: 200, body: { features: { session_delete_own: false } } }, false],
+    ["feature truthy string", { status: 200, body: { features: { session_delete_own: "true" } } }, false],
+    ["no features", { status: 200, body: {} }, false],
+    ["old pipeline 404", { status: 404, body: { error: "not_found" } }, false],
+    ["owner-route style 403", { status: 403, body: { error: "not_session_owner", feature: "session_erase" } }, false],
+    ["501", { status: 501, body: { error: "not_implemented", feature: "session_erase" } }, false],
+    ["401", { status: 401, body: { error: "invalid_token", feature: "session_erase" } }, false],
+  ];
+  for (const [label, reply, own] of cases) {
+    const { app, tenant, pipeline } = await setup(t);
+    pipeline.state.reply = (call) => (call.path === CAPABILITIES_PATH ? reply : { status: 500, body: {} });
+    const read = await app.api("/api/v1/capabilities", { token: tenant.memberToken });
+    assert.equal(read.status, 200, label);
+    assert.equal(read0(read), own, label);
+    const call = pipeline.calls.find((c) => c.path === CAPABILITIES_PATH)!;
+    assert.equal(call.method, "GET", label);
+    assert.equal(call.authorization, `Bearer ${SECRET}`, label);
+    assert.equal(call.body, undefined, label);
+  }
+  const { app, tenant, pipeline } = await setup(t);
+  pipeline.state.reply = ownerReady(() => ({ status: 500, body: {} }));
+  process.env.SELFHOST_OPERATOR_CONTROLS = "off";
+  assert.equal(read0(await app.api("/api/v1/capabilities", { token: tenant.memberToken })), false);
+});
+
+test("a member deletes their own session only through the owner route", async (t) => {
+  operatorControls(t, "always");
+  const { tenant, app, pipeline, path, erasure, internal, audits } = await setup(t);
+  const member = (tenant as typeof tenant & { memberUserId: string }).memberUserId;
+  pipeline.state.reply = ownerReady(() => ({ status: 200, body: receipt(tenant.organizationId) }));
+
+  const deleted = await app.api(path, { method: "DELETE", token: tenant.memberToken });
+  assert.equal(deleted.status, 200);
+  assert.equal(deleted.body.status, "completed");
+  assert.equal(deleted.body.audit.actorId, member);
+
+  const [post] = erases(pipeline.calls);
+  assert.equal(post!.method, "POST");
+  assert.equal(post!.path, `${internal}/${SESSION}/owners/${member}`);
+  assert.deepEqual(post!.body.actor, { kind: "user", id: member });
+
+  const read = await app.api(erasure, { token: tenant.memberToken });
+  assert.equal(read.status, 200);
+  const get = erases(pipeline.calls).at(-1)!;
+  assert.equal(get.method, "GET");
+  assert.equal(get.path, `${internal}/${SESSION}/owners/${member}`);
+
+  // Owners still use the operator route, never an owner path.
+  await app.api(path, { method: "DELETE", token: tenant.ownerToken });
+  assert.equal(erases(pipeline.calls).at(-1)!.path, `${internal}/${SESSION}`);
+
+  assert.ok((await audits()).some((event) => event.action === "session.hard_deleted" && event.actor_id === member));
+});
+
+test("a member's refused delete erases nothing and leaves no ledger row behind", async (t) => {
+  operatorControls(t, "always");
+  const { tenant, app, pipeline, path, erasure, audits } = await setup(t);
+  pipeline.state.reply = ownerReady((call) => (call.path.includes("/owners/")
+    ? { status: 403, body: { error: "not_session_owner", feature: "session_erase" } }
+    : { status: 200, body: receipt(tenant.organizationId) }));
+
+  const refused = await app.api(path, { method: "DELETE", token: tenant.memberToken });
+  assert.equal(refused.status, 403);
+  assert.deepEqual(refused.body, { error: "not_session_owner", message: "You can only delete sessions you own" });
+  assert.equal((await app.api(erasure, { token: tenant.memberToken })).status, 403);
+  const ledger = async () => (await app.database.query(
+    `SELECT actor_id FROM session_erasures WHERE organization_id = $1`, [tenant.organizationId],
+  )).rows;
+  assert.deepEqual(await ledger(), []);
+
+  // A later operator erase gets its own request, attributed to the operator.
+  const owner = await app.api(path, { method: "DELETE", token: tenant.ownerToken });
+  assert.equal(owner.status, 200);
+  const rows = await ledger();
+  assert.equal(rows.length, 1);
+  assert.notEqual(rows[0]!.actor_id, (tenant as typeof tenant & { memberUserId: string }).memberUserId);
+  const completed = (await audits()).filter((event) => event.action === "session.hard_deleted");
+  assert.equal(completed.length, 1);
+  assert.equal(completed[0]!.actor_id, rows[0]!.actor_id);
+});
+
+test("a member's delete never trusts an unexpected owner-route answer or falls back", async (t) => {
+  operatorControls(t, "always");
+  const cases: Array<[string, Reply, number, string]> = [
+    ["403 other body", { status: 403, body: { error: "forbidden" } }, 502, "invalid_session_erasure_response"],
+    ["old pipeline 404", { status: 404, body: { error: "not_found" } }, 501, "not_implemented"],
+    ["404 html", { status: 404, body: null, raw: "<html>nope</html>" }, 501, "not_implemented"],
+    ["501", { status: 501, body: {} }, 501, "not_implemented"],
+  ];
+  for (const [label, reply, status, error] of cases) {
+    const { tenant, app, pipeline, path } = await setup(t);
+    pipeline.state.reply = ownerReady(() => reply);
+    const result = await app.api(path, { method: "DELETE", token: tenant.memberToken });
+    assert.equal(result.status, status, label);
+    assert.equal(result.body.error, error, label);
+    assert.ok(erases(pipeline.calls).every((call) => call.path.includes("/owners/")), label);
+  }
 });

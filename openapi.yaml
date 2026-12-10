@@ -5782,7 +5782,11 @@ paths:
     delete:
       operationId: hardDeleteSession
       description: |
-        Organization owner/admin or bootstrap bearer. Permanently erases one
+        Organization owner/admin or bootstrap bearer for any session; a member
+        for a session they own only (Control sends the caller's user id to the
+        pipeline's owner-only erase route, which proves ownership; 403
+        `not_session_owner` otherwise, without saying whether the session
+        exists; 501 while `session_delete_own` is false). Permanently erases one
         session and its derived server-side artifacts through the session
         pipeline; membership is untouched. Idempotent: repeating it returns the
         same receipt. Audited as `session.hard_delete.requested` before any data
@@ -5801,7 +5805,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/SessionErasure" }
         "400": { description: "`invalid_session_id` or `invalid_session_target`" }
-        "403": { description: "Owner/admin role required, `operator_controls_not_entitled`, or cross-origin cookie request" }
+        "403": { description: "`not_session_owner` (a member, for a session they do not own or whose ownership cannot be proven), `operator_controls_not_entitled`, or cross-origin cookie request" }
         "404": { description: "Organization not found, or `workspace_not_found`" }
         "501": { description: "`not_implemented`: the session pipeline erase is not configured or not yet available" }
         "502": { description: "`session_erasure_failed` (carries the receipt as `erasure`) or `invalid_session_erasure_response`" }
@@ -5824,7 +5828,8 @@ paths:
     get:
       operationId: getSessionErasure
       description: |
-        Organization owner/admin or bootstrap bearer. The pipeline's erase
+        Organization owner/admin or bootstrap bearer; a member for a session
+        they own only (403 `not_session_owner` otherwise). The pipeline's erase
         receipt plus the audit record, for verifying a delete. Never gated by
         SELFHOST_OPERATOR_CONTROLS.
       responses:
@@ -5834,7 +5839,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/SessionErasure" }
         "400": { description: "`invalid_session_id` or `invalid_session_target`" }
-        "403": { description: Owner/admin role required }
+        "403": { description: "`not_session_owner`: a member, for a session they do not own" }
         "404": { description: "Organization not found, `workspace_not_found`, or `erasure_not_found`" }
         "501": { description: "`not_implemented`: the session pipeline erase is not configured or not yet available" }
         "502": { description: "`invalid_session_erasure_response`" }
@@ -13248,7 +13253,7 @@ components:
         updatedAt: { type: string, format: date-time }
     FeatureCapabilities:
       type: object
-      required: [flows, relayfile, chief, usage, launch, usage_people, events_shim, teams, session_delete, session_access, enrollment_keys, enrollment_self_mint]
+      required: [flows, relayfile, chief, usage, launch, usage_people, events_shim, teams, session_delete, session_delete_own, session_access, enrollment_keys, enrollment_self_mint]
       additionalProperties: false
       description: Optional features selected by SELFHOST_FEATURES, plus configured operator capabilities. session_delete is derived from erase wiring, the operator-controls gate and a pipeline liveness probe, and session_access from session-read configuration, not SELFHOST_FEATURES.
       properties:
@@ -13262,7 +13267,10 @@ components:
         teams: { type: boolean }
         session_delete:
           type: boolean
-          description: True when the erase API URL and dedicated secret are configured, operator controls permit writes, and a cached probe shows the pipeline's erase route is enabled and accepts Control's secret (a GET for a sentinel key answers 404 erasure_not_found, or 200 with a valid receipt for that key). False when the pipeline answers 501, 401, any other status, or is unreachable. Not a per-session storage verdict; owner/admin authorization is still required for DELETE.
+          description: True when the erase API URL and dedicated secret are configured, operator controls permit writes, and a cached probe shows the pipeline's erase route is enabled and accepts Control's secret (a GET for a sentinel key answers 404 erasure_not_found, or 200 with a valid receipt for that key). False when the pipeline answers 501, 401, any other status, or is unreachable. Not a per-session storage verdict; DELETE still checks the caller (owner/admin for any session).
+        session_delete_own:
+          type: boolean
+          description: True when the erase API is configured, operator controls permit writes, and a cached probe of the pipeline's GET /internal/v1/session-erase/capabilities answers 200 with features.session_delete_own true. Members may then DELETE sessions they own; the pipeline proves ownership on every request. Any other answer, or an unreachable pipeline, is false. Not a per-session grant.
         session_access:
           type: boolean
           description: True when the session access routes are configured (SESSION_READ_MINT_INCLUDE_READER_KIND and SESSION_READ_API_MCP_READS on, and a History URL configured), so the dashboard may offer per-session access management. Configuration availability only; it grants nothing, and the routes still check rth:read and relaygate still decides who administers each session.

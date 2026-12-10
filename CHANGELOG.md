@@ -5,6 +5,8 @@ assigned at release.
 
 ## Unreleased
 
+- Added: a member can delete a session they own (docs/session-erasure.md, "Delete your own session"). `DELETE /api/v1/organizations/{org}/sessions/{id}` and `GET .../erasure` now accept members, but only through the pipeline's owner-only erase route (`.../owners/{callerUserId}`). Control always sends the caller's own id there and never falls back to the operator route. The pipeline proves ownership and answers 403 `not_session_owner` for anything else, without saying whether the session exists. `GET /api/v1/capabilities` adds `session_delete_own`, read from the pipeline's `GET /internal/v1/session-erase/capabilities`; members get 501 while it is false. Owner/admin and bootstrap deletes are unchanged. Requires a pipeline with the owner-only erase. No migration.
+
 - Fixed: Devin connection validation uses the documented organization session-list GET instead of a POST to a nonexistent session, which could reject a valid v3 PAT. Current `cog_` PATs and service-user keys work; legacy `apk_` / `apk_user_` keys receive setup guidance. Validation proves read access only, not message permission. No migration or Devin runtime capability change.
 
 - Added: people set and reset their own passwords on a self-hosted install without working SMTP (docs/identity.md, "Setting and resetting passwords without email").

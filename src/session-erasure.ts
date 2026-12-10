@@ -14,6 +14,17 @@ export type ErasureTarget = {
   sessionId: string;
 };
 
+/**
+ * Who the erase is for. An operator (owner/admin or the bootstrap bearer)
+ * erases any session through the pipeline's operator route. A member erases
+ * only a session they own: Control always sends the caller's own user id on the
+ * pipeline's owner-only route, which proves ownership itself and has no
+ * operator fallback (docs/session-erasure.md, "Delete your own session").
+ */
+export type ErasureScope = { kind: "operator" } | { kind: "owner"; userId: string };
+
+export const OPERATOR_SCOPE: ErasureScope = Object.freeze({ kind: "operator" });
+
 const MAX_RECEIPT_BYTES = 16_384;
 /** A 5xx error body is only read to recognise one fixed refusal shape. */
 const MAX_ERROR_BYTES = 4_096;
@@ -72,7 +83,7 @@ export type ErasureResult = ErasureReceipt & { audit: ErasureAudit | null };
 /** Fixed metadata only: never carries upstream bodies or the service secret. */
 export class SessionErasureError extends Error {
   constructor(
-    readonly status: 400 | 404 | 501 | 502 | 503,
+    readonly status: 400 | 403 | 404 | 501 | 502 | 503,
     readonly code: string,
     message: string,
     readonly erasure?: ErasureResult,
@@ -116,6 +127,11 @@ export function requireErasureApi(config: SelfhostConfig): ErasureApi {
   return config.sessionErasureApi;
 }
 
+/** A member's own-session erase on a pipeline that does not offer it. */
+export function ownerEraseUnavailable(): SessionErasureError {
+  return notImplemented();
+}
+
 function notImplemented(): SessionErasureError {
   return new SessionErasureError(501, "not_implemented", "Session erasure is not configured for this installation");
 }
@@ -136,24 +152,38 @@ function unsupportedStorage(): SessionErasureError {
   );
 }
 
+/** Every ownership refusal looks the same: it never says whether the session exists. */
+function notSessionOwner(): SessionErasureError {
+  return new SessionErasureError(403, "not_session_owner", "You can only delete sessions you own");
+}
+
 function invalid(): SessionErasureError {
   return new SessionErasureError(502, "invalid_session_erasure_response", "The session pipeline returned an invalid response");
 }
 
-function erasePath(target: ErasureTarget): string {
+function erasePath(target: ErasureTarget, scope: ErasureScope = OPERATOR_SCOPE): string {
   const enc = encodeURIComponent;
-  return `/internal/v1/session-erase/organizations/${enc(target.organizationId)}/workspaces/${enc(target.workspaceId)}/sources/${enc(target.source)}/sessions/${enc(target.sessionId)}`;
+  const path = `/internal/v1/session-erase/organizations/${enc(target.organizationId)}/workspaces/${enc(target.workspaceId)}/sources/${enc(target.source)}/sessions/${enc(target.sessionId)}`;
+  return scope.kind === "owner" ? `${path}/owners/${enc(scope.userId)}` : path;
+}
+
+/** The pipeline's ownership refusal: exactly 403 not_session_owner for session_erase. */
+function isNotSessionOwner(value: unknown): boolean {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return false;
+  const { error, feature } = value as { error?: unknown; feature?: unknown };
+  return error === "not_session_owner" && feature === "session_erase";
 }
 
 async function callPipeline(
   api: ErasureApi,
   method: "GET" | "POST",
   target: ErasureTarget,
+  scope: ErasureScope,
   body?: unknown,
 ): Promise<{ status: number; value: unknown }> {
   let response: Response;
   try {
-    response = await fetch(new URL(erasePath(target), api.url), {
+    response = await fetch(new URL(erasePath(target, scope), api.url), {
       method,
       redirect: "error",
       signal: AbortSignal.timeout(30_000),
@@ -179,6 +209,18 @@ async function callPipeline(
     }
     await response.body?.cancel();
     throw unavailable();
+  }
+  if (scope.kind === "owner" && (response.status === 403 || response.status === 404)) {
+    const value = await readJson(response, MAX_ERROR_BYTES).catch(() => null);
+    if (response.status === 403) {
+      // Anything but the exact refusal is untrusted, and still no erase.
+      if (isNotSessionOwner(value)) throw notSessionOwner();
+      throw invalid();
+    }
+    // A pipeline without the owner route answers its unknown-path 404. Never
+    // fall back to the operator route: a member's erase is simply unavailable.
+    if (upstreamError(value) !== "erasure_not_found") throw notImplemented();
+    return { status: 404, value };
   }
   try {
     return { status: response.status, value: await readJson(response, MAX_RECEIPT_BYTES) };
@@ -336,15 +378,21 @@ export async function eraseSession(
   api: ErasureApi,
   target: ErasureTarget,
   actor: AuditActor,
+  scope: ErasureScope = OPERATOR_SCOPE,
 ): Promise<ErasureResult> {
   const key = [target.organizationId, target.workspaceId, target.source, target.sessionId];
   const actorId = actor.kind === "user" ? actor.userId : actor.kind === "service" ? actor.subject : null;
-  const requestId = await database.transaction(async (tx) => {
-    await tx.query(
+  if (scope.kind === "owner" && (actor.kind !== "user" || actor.userId !== scope.userId)) {
+    // A member's erase is only ever for the member's own sessions.
+    throw notSessionOwner();
+  }
+  const { requestId, inserted } = await database.transaction(async (tx) => {
+    const insert = await tx.query(
       `INSERT INTO session_erasures
          (organization_id, workspace_id, source, session_id, request_id, actor_kind, actor_id)
        VALUES ($1, $2::uuid, $3, $4, $5, $6, $7)
-       ON CONFLICT (organization_id, workspace_id, source, session_id) DO NOTHING`,
+       ON CONFLICT (organization_id, workspace_id, source, session_id) DO NOTHING
+       RETURNING request_id`,
       [...key, randomUUID(), actor.kind, actorId],
     );
     const row = await tx.query<{ request_id: string }>(
@@ -359,14 +407,29 @@ export async function eraseSession(
       action: "session.hard_delete.requested",
       target: auditTarget(target, id),
     });
-    return id;
+    return { requestId: id, inserted: insert.rows.length > 0 };
   });
 
-  const { status, value } = await callPipeline(api, "POST", target, {
-    requestId,
-    // The pipeline requires a non-empty actor id; the bootstrap bearer has none.
-    actor: { kind: actor.kind, id: actorId ?? "bootstrap" },
-  });
+  let reply: { status: number; value: unknown };
+  try {
+    reply = await callPipeline(api, "POST", target, scope, {
+      requestId,
+      // The pipeline requires a non-empty actor id; the bootstrap bearer has none.
+      actor: { kind: actor.kind, id: actorId ?? "bootstrap" },
+    });
+  } catch (error) {
+    // The pipeline refused before touching anything. Forget a ledger row this
+    // call created, so a later operator erase is not attributed to the member.
+    // The requested audit stays: it records the attempt.
+    if (inserted && error instanceof SessionErasureError && (error.code === "not_session_owner" || error.code === "not_implemented")) {
+      await database.query(
+        `DELETE FROM session_erasures WHERE ${TARGET_WHERE} AND request_id::text = $5 AND completed_at IS NULL`,
+        [...key, requestId],
+      );
+    }
+    throw error;
+  }
+  const { status, value } = reply;
   if (status !== 200 && status !== 202) throw invalid();
   const receipt = parseReceipt(value, target);
   if (receipt.status === "erased_unverified" && receipt.requestId !== requestId) throw invalid();
@@ -382,8 +445,9 @@ export async function readSessionErasure(
   database: Database,
   api: ErasureApi,
   target: ErasureTarget,
+  scope: ErasureScope = OPERATOR_SCOPE,
 ): Promise<ErasureResult> {
-  const { status, value } = await callPipeline(api, "GET", target);
+  const { status, value } = await callPipeline(api, "GET", target, scope);
   if (status === 404 && upstreamError(value) === "erasure_not_found") {
     throw new SessionErasureError(404, "erasure_not_found", "No erasure exists for this session");
   }
@@ -403,7 +467,19 @@ export const ERASE_PROBE_TARGET: Readonly<ErasureTarget> = Object.freeze({
   sessionId: "relay-control:capability-probe",
 });
 
+/** The pipeline's non-mutating feature read for the erase service. */
+export const ERASE_CAPABILITIES_PATH = "/internal/v1/session-erase/capabilities";
+
 export type ErasureProbeOptions = {
+  /**
+   * `erase` (default): the operator erase route is live (`session_delete`).
+   * `owner`: the pipeline reports its owner-only erase ready
+   * (`session_delete_own`), from GET {@link ERASE_CAPABILITIES_PATH} answering
+   * 200 `{features:{session_delete_own:true}}`. Nothing else counts; in
+   * particular a 403 on the owner route proves neither the POST nor the
+   * pipeline's ownership safeguards.
+   */
+  feature?: "erase" | "owner";
   fetch?: typeof fetch;
   /** Milliseconds since the epoch; tests inject a clock. */
   now?: () => number;
@@ -438,6 +514,7 @@ export type ErasureProbeOptions = {
  */
 export class SessionErasureProbe {
   readonly #api: ErasureApi;
+  readonly #feature: "erase" | "owner";
   readonly #fetch: typeof fetch;
   readonly #now: () => number;
   readonly #liveTtlMs: number;
@@ -452,6 +529,7 @@ export class SessionErasureProbe {
 
   constructor(api: ErasureApi, options: ErasureProbeOptions = {}) {
     this.#api = api;
+    this.#feature = options.feature ?? "erase";
     this.#fetch = options.fetch ?? ((input, init) => fetch(input, init));
     this.#now = options.now ?? Date.now;
     this.#liveTtlMs = options.liveTtlMs ?? 60_000;
@@ -473,7 +551,7 @@ export class SessionErasureProbe {
 
   #refresh(): Promise<boolean> {
     this.#inflight ??= this.#probe().then((live) => {
-      if (live !== this.#value) this.#log("session erase probe", { live, result: this.#lastResult });
+      if (live !== this.#value) this.#log("session erase probe", { feature: this.#feature, live, result: this.#lastResult });
       this.#value = live;
       this.#expiresAt = this.#now() + (live ? this.#liveTtlMs : this.#deadTtlMs);
       return live;
@@ -487,7 +565,8 @@ export class SessionErasureProbe {
   async #probe(): Promise<boolean> {
     let response: Response;
     try {
-      response = await this.#fetch(new URL(erasePath(ERASE_PROBE_TARGET), this.#api.url), {
+      const path = this.#feature === "owner" ? ERASE_CAPABILITIES_PATH : erasePath(ERASE_PROBE_TARGET);
+      response = await this.#fetch(new URL(path, this.#api.url), {
         method: "GET",
         redirect: "error",
         signal: AbortSignal.timeout(this.#timeoutMs),
@@ -499,6 +578,18 @@ export class SessionErasureProbe {
     }
     this.#lastResult = response.status;
     try {
+      if (this.#feature === "owner") {
+        if (response.status !== 200) {
+          await response.body?.cancel();
+          return false;
+        }
+        const value = await readJson(response, MAX_ERROR_BYTES).catch(() => null);
+        const features = value && typeof value === "object" && !Array.isArray(value)
+          ? (value as { features?: unknown }).features
+          : null;
+        return Boolean(features && typeof features === "object" && !Array.isArray(features) &&
+          (features as { session_delete_own?: unknown }).session_delete_own === true);
+      }
       if (response.status === 404) {
         const value = await readJson(response, MAX_ERROR_BYTES).catch(() => null);
         return upstreamError(value) === "erasure_not_found";
