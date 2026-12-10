@@ -878,3 +878,40 @@ test("a member's refused delete never removes or replaces an existing operator l
   // The member's attempt carried the existing request id, for correlation only.
   assert.equal(erases(pipeline.calls).at(-1)!.body.requestId, before[0]!.request_id);
 });
+
+test("a refused member's provisional attribution is never credited with another member's completed erase", async (t) => {
+  operatorControls(t, "always");
+  const { tenant, app, pipeline, path, erasure, audits } = await setup(t);
+  const member = (tenant as typeof tenant & { memberUserId: string }).memberUserId;
+  // An earlier member was refused: their attribution is still provisional.
+  await app.database.query(
+    `INSERT INTO session_erasures
+       (organization_id, workspace_id, source, session_id, request_id, actor_kind, actor_id, actor_pending)
+     VALUES ($1, $2::uuid, $3, $4, $5, 'user', 'refused-user', true)`,
+    [tenant.organizationId, tenant.workspaceId, SOURCE, SESSION, randomUUID()],
+  );
+  // The real owner's erase is accepted and completed, but the answer is lost.
+  let lose = true;
+  pipeline.state.reply = ownerReady(() => {
+    if (lose) { lose = false; return { status: 500, body: {} }; }
+    return { status: 200, body: receipt(tenant.organizationId) };
+  });
+  assert.equal((await app.api(path, { method: "DELETE", token: tenant.memberToken })).status, 503);
+
+  // An operator read sees the receipt but credits nobody while attribution is provisional.
+  const operatorRead = await app.api(erasure, { token: tenant.ownerToken });
+  assert.equal(operatorRead.status, 200);
+  assert.equal(operatorRead.body.audit, null);
+  assert.equal((await audits()).filter((event) => event.action === "session.hard_deleted").length, 0);
+
+  // The owner's own read is authorized by the pipeline: it confirms and completes as them.
+  const ownerRead = await app.api(erasure, { token: tenant.memberToken });
+  assert.equal(ownerRead.status, 200);
+  assert.equal(ownerRead.body.audit.actorId, member);
+  const completed = (await audits()).filter((event) => event.action === "session.hard_deleted");
+  assert.deepEqual(completed.map((event) => event.actor_id), [member]);
+  const [row] = (await app.database.query<{ actor_id: string; actor_pending: boolean }>(
+    `SELECT actor_id, actor_pending FROM session_erasures WHERE organization_id = $1`, [tenant.organizationId],
+  )).rows;
+  assert.deepEqual(row, { actor_id: member, actor_pending: false });
+});

@@ -332,6 +332,8 @@ const TARGET_WHERE = "organization_id = $1 AND workspace_id::text = $2 AND sourc
  * it, and returns the ledger's audit view. Safe to call on every read: the
  * `completed_at IS NULL` claim makes concurrent callers race for one insert. A
  * receipt for another request id is not this erase, so it is never audited as one.
+ * A provisional (member, not yet accepted) attribution is never credited: the
+ * completion audit waits until an accepted request confirms who asked.
  */
 async function withAudit(database: Database, target: ErasureTarget, receipt: ErasureReceipt): Promise<ErasureResult> {
   const key = [target.organizationId, target.workspaceId, target.source, target.sessionId];
@@ -339,7 +341,7 @@ async function withAudit(database: Database, target: ErasureTarget, receipt: Era
     if (receipt.status === "completed") {
       const claimed = await tx.query<ErasureRow>(
         `UPDATE session_erasures SET completed_at = now()
-          WHERE ${TARGET_WHERE} AND completed_at IS NULL AND request_id::text = $5
+          WHERE ${TARGET_WHERE} AND completed_at IS NULL AND request_id::text = $5 AND NOT actor_pending
           RETURNING request_id, actor_kind, actor_id, completed_at`,
         [...key, receipt.requestId],
       );
@@ -366,6 +368,20 @@ async function withAudit(database: Database, target: ErasureTarget, receipt: Era
     return { ...receipt, audit: null };
   }
   return { ...receipt, audit: row ? auditFrom(row) : null };
+}
+
+/**
+ * The pipeline just authorized this member on its owner-only route, so the
+ * member owns the session: take over a provisional attribution (which may name
+ * an earlier, refused member). A confirmed one (an operator's) stays. Only an
+ * authorized owner-route answer may call this.
+ */
+async function confirmOwner(database: Database, target: ErasureTarget, userId: string): Promise<void> {
+  await database.query(
+    `UPDATE session_erasures SET actor_kind = 'user', actor_id = $5, actor_pending = false
+      WHERE ${TARGET_WHERE} AND actor_pending AND completed_at IS NULL`,
+    [target.organizationId, target.workspaceId, target.source, target.sessionId, userId],
+  );
 }
 
 /**
@@ -431,15 +447,7 @@ export async function eraseSession(
   if (status !== 200 && status !== 202) throw invalid();
   const receipt = parseReceipt(value, target);
   if (receipt.status === "erased_unverified" && receipt.requestId !== requestId) throw invalid();
-  if (owner) {
-    // The pipeline proved this member owns the session: confirm the
-    // attribution if nobody has yet (an operator's or earlier member's stays).
-    await database.query(
-      `UPDATE session_erasures SET actor_kind = 'user', actor_id = $5, actor_pending = false
-        WHERE ${TARGET_WHERE} AND actor_pending AND completed_at IS NULL`,
-      [...key, actorId],
-    );
-  }
+  if (scope.kind === "owner") await confirmOwner(database, target, scope.userId);
   const result = await withAudit(database, target, receipt);
   if (result.status === "failed") {
     throw new SessionErasureError(502, "session_erasure_failed", "The session could not be fully erased; retry the request", result);
@@ -459,7 +467,12 @@ export async function readSessionErasure(
     throw new SessionErasureError(404, "erasure_not_found", "No erasure exists for this session");
   }
   if (status !== 200) throw invalid();
-  return withAudit(database, target, parseReceipt(value, target));
+  const receipt = parseReceipt(value, target);
+  // An owner-route receipt is the pipeline's proof that this member owns the session.
+  if (scope.kind === "owner") await confirmOwner(database, target, scope.userId);
+  // While attribution is still provisional (no accepted request confirmed it),
+  // withAudit records no completion: a pending actor is never credited.
+  return withAudit(database, target, receipt);
 }
 
 /**

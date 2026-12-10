@@ -164,7 +164,10 @@ The audit names the member as the actor. Every request for one session, member o
 single ledger row and its stable request id before calling the pipeline, so concurrent, retried and crash-recovered
 requests always share one id. A member's attribution is provisional (`actor_pending`) until the pipeline accepts that
 member's request; an operator request takes a provisional attribution over, so a refused member is never credited with a
-later operator erase. The `session.hard_delete.requested` audit of every attempt stays.
+later operator erase. A member's owner-route receipt read also confirms that member, since the pipeline authorized it.
+The `session.hard_deleted` completion audit is never written while attribution is provisional: it waits for an
+accepted request or an authorized owner read to confirm who asked. The `session.hard_delete.requested` audit of every
+attempt stays.
 
 `capabilities.session_delete_own` is true only when erase is configured, the operator-controls gate permits writes, and
 the pipeline's non-mutating `GET /internal/v1/session-erase/capabilities` answers 200 with
