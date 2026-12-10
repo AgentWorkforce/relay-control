@@ -2120,9 +2120,10 @@ function createRelayService(context: McpContext) {
      */
     async requestOwnerApproval(input: Record<string, unknown> & { as?: string }) {
       // Refuse before anything is written: a request whose approve_url leads
-      // nowhere can never be decided. relay-web serves the page from
-      // relay-web#205 on; an older dashboard has none, so an install opts in
-      // with SELFHOST_APPROVALS_PAGE once its dashboard serves it.
+      // nowhere can never be decided. relay-web#205 added the approvals page
+      // (/dashboard/approvals/<id>) and the "Needs your input" inbox; an older
+      // dashboard has neither, so an install opts in with
+      // SELFHOST_APPROVALS_PAGE once its deployed dashboard serves them.
       if (!context.approvalsPageEnabled) {
         throw new RelayToolError("approvals_unavailable: Owner approval requests aren't available on this install, because its "
           + "dashboard has no approvals page for your owner to decide in. Nothing was requested. Ask your owner directly, "
