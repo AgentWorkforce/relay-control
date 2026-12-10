@@ -386,20 +386,25 @@ export async function eraseSession(
     // A member's erase is only ever for the member's own sessions.
     throw notSessionOwner();
   }
-  const { requestId, inserted } = await database.transaction(async (tx) => {
-    const insert = await tx.query(
-      `INSERT INTO session_erasures
-         (organization_id, workspace_id, source, session_id, request_id, actor_kind, actor_id)
-       VALUES ($1, $2::uuid, $3, $4, $5, $6, $7)
-       ON CONFLICT (organization_id, workspace_id, source, session_id) DO NOTHING
-       RETURNING request_id`,
-      [...key, randomUUID(), actor.kind, actorId],
-    );
+  const owner = scope.kind === "owner";
+  const insertLedger = (executor: Pick<Database, "query">, requestId: string) => executor.query(
+    `INSERT INTO session_erasures
+       (organization_id, workspace_id, source, session_id, request_id, actor_kind, actor_id)
+     VALUES ($1, $2::uuid, $3, $4, $5, $6, $7)
+     ON CONFLICT (organization_id, workspace_id, source, session_id) DO NOTHING`,
+    [...key, requestId, actor.kind, actorId],
+  );
+  const requestId = await database.transaction(async (tx) => {
+    // An operator erase claims the ledger row up front. A member's does not:
+    // the pipeline may still refuse it, and a refused attempt must never leave
+    // a row (or replace an existing operator one). It reuses an existing
+    // request id for correlation only; the pipeline authorizes it regardless.
+    if (!owner) await insertLedger(tx, randomUUID());
     const row = await tx.query<{ request_id: string }>(
       `SELECT request_id FROM session_erasures WHERE ${TARGET_WHERE}`,
       key,
     );
-    const id = row.rows[0]!.request_id;
+    const id = row.rows[0]?.request_id ?? randomUUID();
     await recordAudit(tx, {
       organizationId: target.organizationId,
       workspaceId: target.workspaceId,
@@ -407,32 +412,23 @@ export async function eraseSession(
       action: "session.hard_delete.requested",
       target: auditTarget(target, id),
     });
-    return { requestId: id, inserted: insert.rows.length > 0 };
+    return id;
   });
 
-  let reply: { status: number; value: unknown };
-  try {
-    reply = await callPipeline(api, "POST", target, scope, {
-      requestId,
-      // The pipeline requires a non-empty actor id; the bootstrap bearer has none.
-      actor: { kind: actor.kind, id: actorId ?? "bootstrap" },
-    });
-  } catch (error) {
-    // The pipeline refused before touching anything. Forget a ledger row this
-    // call created, so a later operator erase is not attributed to the member.
-    // The requested audit stays: it records the attempt.
-    if (inserted && error instanceof SessionErasureError && (error.code === "not_session_owner" || error.code === "not_implemented")) {
-      await database.query(
-        `DELETE FROM session_erasures WHERE ${TARGET_WHERE} AND request_id::text = $5 AND completed_at IS NULL`,
-        [...key, requestId],
-      );
-    }
-    throw error;
-  }
-  const { status, value } = reply;
+  const { status, value } = await callPipeline(api, "POST", target, scope, {
+    requestId,
+    // The pipeline requires a non-empty actor id; the bootstrap bearer has none.
+    actor: { kind: actor.kind, id: actorId ?? "bootstrap" },
+  });
   if (status !== 200 && status !== 202) throw invalid();
   const receipt = parseReceipt(value, target);
-  if (receipt.status === "erased_unverified" && receipt.requestId !== requestId) throw invalid();
+  if (owner) {
+    // Accepted after the pipeline proved ownership. Its receipt's request id is
+    // authoritative (an earlier accepted attempt may hold it); never replaces a row.
+    await insertLedger(database, receipt.requestId);
+  } else if (receipt.status === "erased_unverified" && receipt.requestId !== requestId) {
+    throw invalid();
+  }
   const result = await withAudit(database, target, receipt);
   if (result.status === "failed") {
     throw new SessionErasureError(502, "session_erasure_failed", "The session could not be fully erased; retry the request", result);

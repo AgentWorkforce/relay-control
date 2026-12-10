@@ -793,3 +793,26 @@ test("a member's delete never trusts an unexpected owner-route answer or falls b
     assert.ok(erases(pipeline.calls).every((call) => call.path.includes("/owners/")), label);
   }
 });
+
+test("a member's refused delete never removes or replaces an existing operator ledger row", async (t) => {
+  operatorControls(t, "always");
+  const { tenant, app, pipeline, path } = await setup(t);
+  let refuse = false;
+  pipeline.state.reply = ownerReady((call) => (refuse && call.path.includes("/owners/")
+    ? { status: 403, body: { error: "not_session_owner", feature: "session_erase" } }
+    : { status: 202, body: receipt(tenant.organizationId, {
+        status: "in_progress", completedAt: null, bytesErased: false, bytesErasedAt: null,
+      }) }));
+  assert.equal((await app.api(path, { method: "DELETE", token: tenant.ownerToken })).status, 202);
+  const ledger = async () => (await app.database.query(
+    `SELECT request_id::text, actor_id FROM session_erasures WHERE organization_id = $1`, [tenant.organizationId],
+  )).rows;
+  const before = await ledger();
+  assert.equal(before.length, 1);
+
+  refuse = true;
+  assert.equal((await app.api(path, { method: "DELETE", token: tenant.memberToken })).status, 403);
+  assert.deepEqual(await ledger(), before);
+  // The member's attempt carried the existing request id, for correlation only.
+  assert.equal(erases(pipeline.calls).at(-1)!.body.requestId, before[0]!.request_id);
+});

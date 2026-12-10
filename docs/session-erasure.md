@@ -160,8 +160,8 @@ pending writer) belongs to that user; absent, foreign, mixed or unknown ownershi
 | 501 `not_implemented` | `capabilities.session_delete_own` is false: the pipeline does not offer the owner route |
 
 Everything else (the operator-controls gate, CSRF, receipts, audit, idempotency) is the same as an operator delete.
-The audit names the member as the actor. When the pipeline refuses, Control forgets the ledger row the request created,
-so a later operator delete is attributed to the operator; the `session.hard_delete.requested` audit of the attempt
+The audit names the member as the actor. A member's request records its ledger row only after the pipeline accepts it,
+so a refused attempt never leaves or replaces a row and a later operator delete is attributed to the operator; the `session.hard_delete.requested` audit of the attempt
 stays.
 
 `capabilities.session_delete_own` is true only when erase is configured, the operator-controls gate permits writes, and
