@@ -387,24 +387,32 @@ export async function eraseSession(
     throw notSessionOwner();
   }
   const owner = scope.kind === "owner";
-  const insertLedger = (executor: Pick<Database, "query">, requestId: string) => executor.query(
-    `INSERT INTO session_erasures
-       (organization_id, workspace_id, source, session_id, request_id, actor_kind, actor_id)
-     VALUES ($1, $2::uuid, $3, $4, $5, $6, $7)
-     ON CONFLICT (organization_id, workspace_id, source, session_id) DO NOTHING`,
-    [...key, requestId, actor.kind, actorId],
-  );
+  // One durable request id per target, claimed before any dispatch by member
+  // and operator alike, so concurrent, retried and crash-recovered requests
+  // always correlate. A member's attribution is provisional (actor_pending)
+  // until the pipeline accepts that member's request.
   const requestId = await database.transaction(async (tx) => {
-    // An operator erase claims the ledger row up front. A member's does not:
-    // the pipeline may still refuse it, and a refused attempt must never leave
-    // a row (or replace an existing operator one). It reuses an existing
-    // request id for correlation only; the pipeline authorizes it regardless.
-    if (!owner) await insertLedger(tx, randomUUID());
+    await tx.query(
+      `INSERT INTO session_erasures
+         (organization_id, workspace_id, source, session_id, request_id, actor_kind, actor_id, actor_pending)
+       VALUES ($1, $2::uuid, $3, $4, $5, $6, $7, $8)
+       ON CONFLICT (organization_id, workspace_id, source, session_id) DO NOTHING`,
+      [...key, randomUUID(), actor.kind, actorId, owner],
+    );
+    if (!owner) {
+      // An operator asked for this erase outright: it takes over attribution
+      // a member has not yet earned (the member may yet be refused).
+      await tx.query(
+        `UPDATE session_erasures SET actor_kind = $5, actor_id = $6, actor_pending = false
+          WHERE ${TARGET_WHERE} AND actor_pending AND completed_at IS NULL`,
+        [...key, actor.kind, actorId],
+      );
+    }
     const row = await tx.query<{ request_id: string }>(
       `SELECT request_id FROM session_erasures WHERE ${TARGET_WHERE}`,
       key,
     );
-    const id = row.rows[0]?.request_id ?? randomUUID();
+    const id = row.rows[0]!.request_id;
     await recordAudit(tx, {
       organizationId: target.organizationId,
       workspaceId: target.workspaceId,
@@ -422,12 +430,15 @@ export async function eraseSession(
   });
   if (status !== 200 && status !== 202) throw invalid();
   const receipt = parseReceipt(value, target);
+  if (receipt.status === "erased_unverified" && receipt.requestId !== requestId) throw invalid();
   if (owner) {
-    // Accepted after the pipeline proved ownership. Its receipt's request id is
-    // authoritative (an earlier accepted attempt may hold it); never replaces a row.
-    await insertLedger(database, receipt.requestId);
-  } else if (receipt.status === "erased_unverified" && receipt.requestId !== requestId) {
-    throw invalid();
+    // The pipeline proved this member owns the session: confirm the
+    // attribution if nobody has yet (an operator's or earlier member's stays).
+    await database.query(
+      `UPDATE session_erasures SET actor_kind = 'user', actor_id = $5, actor_pending = false
+        WHERE ${TARGET_WHERE} AND actor_pending AND completed_at IS NULL`,
+      [...key, actorId],
+    );
   }
   const result = await withAudit(database, target, receipt);
   if (result.status === "failed") {
