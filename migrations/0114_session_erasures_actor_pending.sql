@@ -7,3 +7,12 @@
 -- operator erase. An operator request takes over a provisional attribution;
 -- an accepted member request confirms it.
 ALTER TABLE session_erasures ADD COLUMN IF NOT EXISTS actor_pending boolean NOT NULL DEFAULT false;
+
+-- Enforced in the database, not only in Control's SQL: a provisional
+-- attribution can never be completed. An older Control replica (mixed rollout
+-- or rollback) that does not know actor_pending fails its completion update on
+-- this constraint instead of crediting a member the pipeline may have refused.
+-- Existing rows all have actor_pending = false, so the constraint validates.
+ALTER TABLE session_erasures
+  ADD CONSTRAINT session_erasures_pending_not_completed
+  CHECK (NOT (actor_pending AND completed_at IS NOT NULL));

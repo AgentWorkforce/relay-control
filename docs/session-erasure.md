@@ -166,7 +166,8 @@ requests always share one id. A member's attribution is provisional (`actor_pend
 member's request; an operator request takes a provisional attribution over, so a refused member is never credited with a
 later operator erase. A member's owner-route receipt read also confirms that member, since the pipeline authorized it.
 The `session.hard_deleted` completion audit is never written while attribution is provisional: it waits for an
-accepted request or an authorized owner read to confirm who asked. The `session.hard_delete.requested` audit of every
+accepted request or an authorized owner read to confirm who asked. The database enforces this too (`CHECK (NOT (actor_pending AND completed_at IS NOT NULL))`), so an older
+Control replica during a mixed rollout or rollback fails its completion update instead of crediting a provisional actor. The `session.hard_delete.requested` audit of every
 attempt stays.
 
 `capabilities.session_delete_own` is true only when erase is configured, the operator-controls gate permits writes, and

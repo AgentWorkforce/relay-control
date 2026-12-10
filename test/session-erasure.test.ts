@@ -915,3 +915,26 @@ test("a refused member's provisional attribution is never credited with another 
   )).rows;
   assert.deepEqual(row, { actor_id: member, actor_pending: false });
 });
+
+test("the database refuses to complete a provisional attribution, so an older Control cannot credit it", async (t) => {
+  const { tenant, app } = await setup(t);
+  const requestId = randomUUID();
+  await app.database.query(
+    `INSERT INTO session_erasures
+       (organization_id, workspace_id, source, session_id, request_id, actor_kind, actor_id, actor_pending)
+     VALUES ($1, $2::uuid, $3, $4, $5, 'user', 'refused-user', true)`,
+    [tenant.organizationId, tenant.workspaceId, SOURCE, SESSION, requestId],
+  );
+  // Exactly the completion claim an older Control (before actor_pending) runs.
+  await assert.rejects(app.database.query(
+    `UPDATE session_erasures SET completed_at = now()
+      WHERE organization_id = $1 AND workspace_id::text = $2 AND source = $3 AND session_id = $4
+        AND completed_at IS NULL AND request_id::text = $5
+      RETURNING request_id, actor_kind, actor_id, completed_at`,
+    [tenant.organizationId, tenant.workspaceId, SOURCE, SESSION, requestId],
+  ), /session_erasures_pending_not_completed|check constraint/i);
+  const [row] = (await app.database.query<{ completed_at: Date | null; actor_pending: boolean }>(
+    `SELECT completed_at, actor_pending FROM session_erasures WHERE organization_id = $1`, [tenant.organizationId],
+  )).rows;
+  assert.deepEqual(row, { completed_at: null, actor_pending: true });
+});
