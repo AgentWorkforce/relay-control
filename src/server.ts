@@ -107,6 +107,7 @@ const flows = lazyFlowsStore(() => {
   return instance;
 });
 const admin = createAdminModule({
+  flowMembership: (workspaceId, userId) => store.workspaceMembershipForUser(workspaceId, userId),
   config,
   database,
   keyring: config.encryptionKeyring,

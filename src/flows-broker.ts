@@ -1,6 +1,8 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
 import { CodingAgentError } from "./admin/coding-agents.js";
+import { ConnectionError } from "./admin/connections.js";
+import { FlowProviderError } from "./flow-provider-broker.js";
 import type { AdminModule } from "./admin/routes.js";
 import { secureEqual } from "./crypto.js";
 import {
@@ -26,13 +28,13 @@ const relayfileBody = z.strictObject({
 
 export type FlowsBrokerDeps = {
   secret: string | null | undefined;
-  admin: Pick<AdminModule, "logins" | "runtimeEnvironment"> | undefined;
+  admin: Pick<AdminModule, "logins" | "runtimeEnvironment" | "flowProviders"> | undefined;
   /** Per-run Relayfile credentials; null/undefined = relayfile answers 404 relayfile_not_configured. */
   relayfileCredentials(): Pick<FlowRunRelayfileCredentials, "issue" | "revokeForRun"> | null | undefined;
   relaycastBinding(workspaceId: string): Promise<{ relaycastWorkspaceId: string; relaycastApiKey: string } | null>;
   requireFlows(): void;
   bearer(request: IncomingMessage): string | null;
-  requestObject(request: IncomingMessage): Promise<Record<string, unknown>>;
+  requestObject(request: IncomingMessage, maxBytes?: number): Promise<Record<string, unknown>>;
   json(response: ServerResponse, status: number, body: unknown, noStore: boolean): void;
 };
 
@@ -60,6 +62,13 @@ export async function handleFlowsBroker(
   const action = path.slice(PREFIX.length);
   const workspace = /^workspaces\/([^/]+)\/(relaycast|environment)$/.exec(action);
   try {
+    if (["repository/admit", "repository/credential", "repository/gitlab", "slack", "slack/workspace", "membership"].includes(action)) {
+      if (method !== "POST") return send(405, { error: "method_not_allowed" }), true;
+      if (!deps.admin.flowProviders) return send(404, { error: "provider_broker_not_configured" }), true;
+      try { send(200, await deps.admin.flowProviders.execute(action, await deps.requestObject(request, action === "repository/gitlab" ? 25_000_000 : undefined))); }
+      catch (error) { if (error instanceof z.ZodError) send(400, { error: "invalid_request", message: "Invalid provider broker request" }); else throw error; }
+      return true;
+    }
     if (workspace) {
       if (method !== "GET") return send(405, { error: "method_not_allowed" }), true;
       const id = uuid.safeParse(decodeURIComponent(workspace[1]!));
@@ -114,11 +123,12 @@ export async function handleFlowsBroker(
       if (!body.success) return invalid(), true;
       await logins.revokeRun(body.data.runId);
       await deps.relayfileCredentials()?.revokeForRun(body.data.runId);
+      await deps.admin.flowProviders?.revoke(body.data.runId);
       send(200, { revoked: true });
     }
     return true;
   } catch (error) {
-    if (error instanceof CodingAgentError || error instanceof FlowRelayfileCredentialError) {
+    if (error instanceof CodingAgentError || error instanceof FlowRelayfileCredentialError || error instanceof FlowProviderError || error instanceof ConnectionError) {
       send(error.status, { error: error.code, message: error.message });
       return true;
     }

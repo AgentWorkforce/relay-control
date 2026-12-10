@@ -22,6 +22,7 @@ import {
 import { acceptedAudiences } from "../auth/introspect.js";
 import { listAudit, recordAudit, type AuditActor } from "./audit.js";
 import { ConnectionError, ConnectionStore, type FetchLike } from "./connections.js";
+import { FlowProviderBroker, FlowProviderError } from "../flow-provider-broker.js";
 import { EnvVarStore } from "./env-vars.js";
 import { CodingAgentError, CodingAgentStore } from "./coding-agents.js";
 import { handleCodingAgentRoute } from "./coding-agent-routes.js";
@@ -73,6 +74,7 @@ export type RuntimeCredentialVerifier = (token: string) => Promise<
 >;
 
 export type AdminModule = {
+  flowProviders?: FlowProviderBroker;
   handle(
     request: IncomingMessage,
     response: ServerResponse,
@@ -193,6 +195,7 @@ export function createAdminModule(input: {
   runtimeCredentialVerifier?: RuntimeCredentialVerifier;
   /** Where subscription-login auth files are stored. Default: from env (Postgres fallback). */
   credentialBackend?: CredentialObjectBackend;
+  flowMembership?: (workspaceId: string, userId: string) => Promise<{ organizationId: string; role: "owner" | "admin" | "member" } | null>;
 }): AdminModule {
   const { config, database } = input;
   const providers = new ProviderRegistry(input.providers ?? DEFAULT_PROVIDERS);
@@ -206,6 +209,9 @@ export function createAdminModule(input: {
     config.operatorOAuthApps ?? {},
     config.githubApp ?? null,
   );
+  const flowProviders = new FlowProviderBroker({ database, keyring: input.keyring, connections,
+    githubApp: config.githubApp ?? null, fetchImpl: input.fetchImpl,
+    membership: input.flowMembership ?? (async () => null) });
 
   // The primary dashboard and every extra site's (SELFHOST_EXTRA_SITES).
   const dashboardOrigins = new Set([
@@ -592,6 +598,19 @@ export function createAdminModule(input: {
       }
     }
 
+    // Provider policy is canonical here, while flow runs live in relayfile-control.
+    const flowRepositories = match(rest, /^integrations\/(github|gitlab)\/flow-repositories$/);
+    if (flowRepositories && (method === "POST" || method === "DELETE")) {
+      requireJsonWrite(request, helpers);
+      const access = await helpers.workspaceAccess(request, workspaceId, true);
+      const body = await helpers.requestObject(request);
+      json(response, 200, await flowProviders.allow({ workspaceId: access.workspace.id,
+        organizationId: access.workspace.organizationId, userId: access.principal.userId,
+        host: flowRepositories[0] as "github" | "gitlab", owner: body.owner as string, repo: body.repo as string,
+        ...(body.workflows === undefined ? {} : { workflows: body.workflows as boolean }) }, method === "POST"));
+      return true;
+    }
+
     // Provider connections.
     if (rest === "integrations" && method === "GET") {
       const access = await helpers.workspaceAccess(request, workspaceId, false);
@@ -968,7 +987,7 @@ export function createAdminModule(input: {
     return false;
   }
 
-  return { handle, envVars, connections, apiTokens, providers, codingAgents, logins, runtimeEnvironment };
+  return { handle, envVars, connections, apiTokens, providers, codingAgents, logins, runtimeEnvironment, flowProviders };
 }
 
 /** Maps admin-module errors to HTTP. Returns null for foreign errors. */
@@ -983,6 +1002,7 @@ export function adminErrorResponse(
     };
   }
   if (
+    error instanceof FlowProviderError ||
     error instanceof AdminHttpError ||
     error instanceof ConnectionError ||
     error instanceof CodingAgentError

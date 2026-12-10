@@ -1,0 +1,662 @@
+import assert from "node:assert/strict";
+import { generateKeyPairSync, randomUUID } from "node:crypto";
+import { createServer } from "node:http";
+import test, { type TestContext } from "node:test";
+import { ConnectionStore } from "../src/admin/connections.js";
+import { ProviderRegistry } from "../src/admin/providers.js";
+import { FlowProviderBroker } from "../src/flow-provider-broker.js";
+import { handleFlowsBroker } from "../src/flows-broker.js";
+import { ControlPlaneStore } from "../src/store.js";
+import { encryptSecret } from "../src/crypto.js";
+import { migrate } from "../src/migrations.js";
+import { close, listen, PGliteDatabase, request } from "./support/harness.js";
+
+const app = {
+  appId: "fixture-app",
+  privateKey: generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey,
+};
+const keys = { active: { id: "test", key: Buffer.alloc(32, 4) } };
+const secret = "fixture-provider-broker-service-secret";
+const repo = {
+  host: "github" as const,
+  owner: "example",
+  repo: "project",
+  baseBranch: "main",
+  baseSha: "a".repeat(40),
+  branch: "relayflow/proof",
+};
+
+async function setup(t: TestContext) {
+  const db = new PGliteDatabase();
+  await migrate(db);
+  const control = new ControlPlaneStore(db, keys, 0, { tenancy: "multi" });
+  const org = await control.createOrganization({
+    name: "Fixture",
+    ownerName: "Owner",
+    ownerEmail: "owner@fixture.test",
+  });
+  const workspace = await control.createWorkspace({
+    organizationId: org.id,
+    name: "Primary",
+    relaycastApiKey: "fixture-relaycast-key",
+  });
+  const other = await control.createWorkspace({
+    organizationId: org.id,
+    name: "Other",
+    relaycastApiKey: "fixture-other-key",
+  });
+  const memberId = randomUUID();
+  await db.query(
+    "INSERT INTO users(id,email,name) VALUES($1,'member@fixture.test','Member')",
+    [memberId],
+  );
+  await db.query(
+    "INSERT INTO organization_memberships(organization_id,user_id,role) VALUES($1,$2,'member')",
+    [org.id, memberId],
+  );
+  const calls: Array<{ url: string; method: string; body: any }> = [];
+  let badPermissions = false;
+  let extraRepository = false;
+  let revokeAlreadyDone = false;
+  let mintGate: Promise<void> | undefined;
+  let mintStarted: (() => void) | undefined;
+  const connections = new ConnectionStore(
+    db,
+    keys,
+    new ProviderRegistry(),
+    "https://control.test/callback",
+    fetcher,
+    {},
+    app,
+  );
+  const imported = await connections.importGithubAppConnection({
+    workspaceId: workspace.id,
+    organizationId: org.id,
+    installationId: "12345",
+    actor: { kind: "service", subject: "fixture" },
+  });
+  async function fetcher(url: string, init: RequestInit) {
+    const body =
+      typeof init.body === "string" ? JSON.parse(init.body) : undefined;
+    calls.push({ url, method: init.method ?? "GET", body });
+    if (body?.repository_ids && mintGate) {
+      mintStarted?.();
+      await mintGate;
+    }
+    if (url.endsWith("/access_tokens"))
+      return Response.json({
+        token: body?.repository_ids
+          ? "fixture-scoped-token"
+          : "fixture-installation-token",
+        expires_at: new Date(Date.now() + 3600_000).toISOString(),
+        permissions: {
+          contents: "write",
+          pull_requests: "write",
+          metadata: "read",
+          ...(body?.permissions?.workflows ? { workflows: "write" } : {}),
+          ...(badPermissions ? { administration: "write" } : {}),
+        },
+      });
+    if (url.includes("/installation/repositories"))
+      return Response.json({
+        total_count: extraRepository ? 2 : 1,
+        repositories: extraRepository ? [{ id: 7 }, { id: 8 }] : [{ id: 7 }],
+      });
+    if (url.endsWith("/installation/token"))
+      return new Response(null, { status: revokeAlreadyDone ? 401 : 204 });
+    if (url.endsWith("/repos/example/project"))
+      return Response.json({ id: 7, full_name: "example/project" });
+    if (url.includes("/git/ref/heads/"))
+      return Response.json({ object: { sha: repo.baseSha } });
+    if (url === "https://gitlab.com/api/v4/projects/example%2Fproject")
+      return Response.json({
+        id: 7,
+        path_with_namespace: "example/project",
+        permissions: { project_access: { access_level: 30 } },
+      });
+    if (url.includes("/api/v4/projects/7/repository/branches/"))
+      return Response.json({ commit: { id: repo.baseSha } });
+    if (url === "https://gitlab.com/api/v4/projects/7/merge_requests")
+      return Response.json({ id: 1 });
+    if (url === "https://slack.com/api/auth.test")
+      return Response.json({ ok: true, team_id: "T0FIXTURE" });
+    if (url.endsWith("/users.info"))
+      return Response.json({
+        ok: true,
+        user: { id: "U0APPROVER", is_bot: false },
+      });
+    if (url.endsWith("/conversations.open"))
+      return Response.json({ ok: true, channel: { id: "D0APPROVER" } });
+    if (url.endsWith("/chat.postMessage"))
+      return Response.json({ ok: true, ts: "1700000000.000100" });
+    if (url.endsWith("/conversations.history"))
+      return Response.json({
+        ok: true,
+        messages: [
+          {
+            client_msg_id: "00000000-0000-4000-8000-000000000001",
+            ts: "1700000000.000100",
+          },
+        ],
+      });
+    throw new Error(`Unexpected fixture request ${url}`);
+  }
+  const providers = new FlowProviderBroker({
+    database: db,
+    keyring: keys,
+    connections,
+    githubApp: app,
+    fetchImpl: fetcher,
+    membership: (workspaceId, userId) =>
+      control.workspaceMembershipForUser(workspaceId, userId),
+  });
+  const owner = {
+    workspaceId: workspace.id,
+    organizationId: org.id,
+    userId: org.owner.id,
+  };
+  await providers.allow(
+    { ...owner, host: "github", owner: repo.owner, repo: repo.repo },
+    true,
+  );
+  const server = createServer(async (req, res) => {
+    const json = (_res: typeof res, status: number, body: unknown) => {
+      res.writeHead(status, {
+        "content-type": "application/json",
+        "cache-control": "no-store",
+      });
+      res.end(JSON.stringify(body));
+    };
+    try {
+      const handled = await handleFlowsBroker(
+        req,
+        res,
+        req.method!,
+        new URL(req.url!, "http://fixture").pathname,
+        {
+          secret,
+          admin: {
+            flowProviders: providers,
+            logins: { revokeRun: async () => undefined } as never,
+            runtimeEnvironment: async () => ({
+              workspaceId: workspace.id,
+              env: {},
+              secretEnvNames: [],
+              skipped: [],
+              integrationErrors: [],
+            }),
+          },
+          relayfileCredentials: () => null,
+          relaycastBinding: async () => null,
+          requireFlows: () => undefined,
+          bearer: (request) =>
+            /^Bearer (.+)$/.exec(request.headers.authorization ?? "")?.[1] ??
+            null,
+          requestObject: async (request) => {
+            const chunks = [];
+            for await (const chunk of request) chunks.push(Buffer.from(chunk));
+            return JSON.parse(Buffer.concat(chunks).toString());
+          },
+          json,
+        },
+      );
+      if (!handled) json(res, 404, { error: "not_found" });
+    } catch {
+      json(res, 500, { error: "internal" });
+    }
+  });
+  const origin = await listen(server);
+  t.after(async () => {
+    await close(server);
+    await db.close();
+  });
+  const identity = {
+    workspaceId: workspace.id,
+    organizationId: org.id,
+    userId: memberId,
+    runId: randomUUID(),
+  };
+  const post = (action: string, body: unknown, token = secret) =>
+    request(origin, `/internal/v1/flows/credentials/${action}`, {
+      method: "POST",
+      token,
+      body,
+    });
+  const seedOAuth = async (provider: string) => {
+    const connectionId = randomUUID();
+    await db.query(
+      `INSERT INTO integration_connections(id,workspace_id,provider,auth_mode,status,credentials_ciphertext,token_type,metadata)
+      VALUES($1,$2,$3,'oauth2','ready',$4,'Bearer','{}')`,
+      [
+        connectionId,
+        workspace.id,
+        provider,
+        encryptSecret(
+          JSON.stringify({ accessToken: `fixture-${provider}-token` }),
+          keys.active,
+        ),
+      ],
+    );
+    return connectionId;
+  };
+  return {
+    db,
+    providers,
+    connections,
+    control,
+    workspace,
+    other,
+    org,
+    owner,
+    identity,
+    calls,
+    imported,
+    post,
+    seedOAuth,
+    holdMint: () => {
+      let release!: () => void;
+      mintGate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const started = new Promise<void>((resolve) => {
+        mintStarted = resolve;
+      });
+      return { release, started };
+    },
+    badPermissions: () => {
+      badPermissions = true;
+    },
+    extraRepository: () => {
+      extraRepository = true;
+    },
+    revokeAlreadyDone: () => {
+      revokeAlreadyDone = true;
+    },
+  };
+}
+
+test("the broker admits a member and mints only the approved numeric repository at launch and refresh", async (t) => {
+  const cp = await setup(t);
+  assert.equal(
+    (
+      await cp.post(
+        "repository/admit",
+        { ...cp.identity, repository: repo },
+        "wrong-service-secret",
+      )
+    ).status,
+    401,
+  );
+  const admitted = await cp.post("repository/admit", {
+    ...cp.identity,
+    repository: repo,
+  });
+  assert.equal(admitted.status, 200);
+  for (const phase of ["launch", "refresh"])
+    assert.equal(
+      (await cp.post("repository/credential", { grant: admitted.body, phase }))
+        .status,
+      200,
+    );
+  const scoped = cp.calls.filter(
+    (c) => c.url.endsWith("/access_tokens") && c.body?.repository_ids,
+  );
+  assert.equal(scoped.length, 3); // Admission preflight plus launch and refresh.
+  for (const call of scoped)
+    assert.deepEqual(call.body, {
+      repository_ids: [7],
+      permissions: { contents: "write", pull_requests: "write" },
+    });
+  const stored = (
+    await cp.db.query<{ token_ciphertext: string }>(
+      "SELECT token_ciphertext FROM flow_repository_tokens",
+    )
+  ).rows;
+  assert.equal(stored.length, 2);
+  assert.ok(
+    stored.every(
+      (row) => !row.token_ciphertext.includes("fixture-scoped-token"),
+    ),
+  );
+  cp.revokeAlreadyDone();
+  assert.equal(
+    (await cp.post("revoke", { runId: cp.identity.runId })).status,
+    200,
+  );
+  assert.equal(
+    (
+      await cp.db.query(
+        "SELECT id FROM flow_repository_tokens WHERE revoked_at IS NULL",
+      )
+    ).rows.length,
+    0,
+  );
+});
+
+test("canonical membership removal and tenant/repository mismatches refuse grants before scoped token mint", async (t) => {
+  const cp = await setup(t);
+  for (const changed of [
+    { organizationId: randomUUID() },
+    { workspaceId: cp.other.id },
+    { userId: randomUUID() },
+  ]) {
+    assert.equal(
+      (
+        await cp.post("repository/admit", {
+          ...cp.identity,
+          ...changed,
+          repository: repo,
+        })
+      ).status,
+      403,
+    );
+  }
+  const admitted = await cp.post("repository/admit", {
+    ...cp.identity,
+    repository: repo,
+  });
+  assert.equal(admitted.status, 200);
+  await cp.db.query(
+    "DELETE FROM organization_memberships WHERE user_id=$1 AND organization_id=$2",
+    [cp.identity.userId, cp.org.id],
+  );
+  for (const phase of ["launch", "refresh"])
+    assert.equal(
+      (await cp.post("repository/credential", { grant: admitted.body, phase }))
+        .status,
+      403,
+    );
+  assert.equal(cp.calls.filter((c) => c.body?.repository_ids).length, 1); // Admission only.
+});
+
+test("an active admin can approve and run an ordinary repository, while a member cannot change approval policy", async (t) => {
+  const cp = await setup(t);
+  const input = {
+    ...cp.identity,
+    host: "github" as const,
+    owner: repo.owner,
+    repo: repo.repo,
+  };
+  await assert.rejects(cp.providers.allow(input, true), {
+    code: "flow_repository_forbidden",
+  });
+  await cp.db.query(
+    "UPDATE organization_memberships SET role='admin' WHERE organization_id=$1 AND user_id=$2",
+    [cp.org.id, cp.identity.userId],
+  );
+  assert.equal((await cp.providers.allow(input, true)).enabled, true);
+  assert.equal(
+    (await cp.post("repository/admit", { ...cp.identity, repository: repo }))
+      .status,
+    200,
+  );
+});
+
+test("reauthorization changes the grant revision, while a token refresh does not", async (t) => {
+  const cp = await setup(t);
+  const admitted = await cp.post("repository/admit", {
+    ...cp.identity,
+    repository: repo,
+  });
+  assert.equal(admitted.status, 200);
+  await cp.connections.runtimeToken({
+    workspaceId: cp.workspace.id,
+    provider: "github",
+    actor: { kind: "service", subject: "fixture" },
+    forceRefresh: true,
+  });
+  assert.equal(
+    (
+      await cp.post("repository/credential", {
+        grant: admitted.body,
+        phase: "refresh",
+      })
+    ).status,
+    200,
+  );
+  await cp.connections.importGithubAppConnection({
+    workspaceId: cp.workspace.id,
+    organizationId: cp.org.id,
+    installationId: "12345",
+    actor: { kind: "service", subject: "fixture" },
+  });
+  assert.equal(
+    (
+      await cp.post("repository/credential", {
+        grant: admitted.body,
+        phase: "refresh",
+      })
+    ).status,
+    409,
+  );
+});
+
+test("a saved workflow-file opt-in does not survive owner demotion", async (t) => {
+  const cp = await setup(t);
+  await cp.providers.allow(
+    {
+      ...cp.owner,
+      host: "github",
+      owner: repo.owner,
+      repo: repo.repo,
+      workflows: true,
+    },
+    true,
+  );
+  const input = {
+    ...cp.owner,
+    runId: randomUUID(),
+    repository: { ...repo, workflows: true },
+  };
+  const admitted = await cp.post("repository/admit", input);
+  assert.equal(admitted.status, 200);
+  await cp.db.query(
+    "UPDATE organization_memberships SET role='owner' WHERE organization_id=$1 AND user_id=$2",
+    [cp.org.id, cp.identity.userId],
+  );
+  await cp.db.query(
+    "UPDATE organization_memberships SET role='member' WHERE organization_id=$1 AND user_id=$2",
+    [cp.org.id, cp.owner.userId],
+  );
+  assert.equal((await cp.post("repository/admit", input)).status, 403);
+  for (const phase of ["launch", "refresh"])
+    assert.equal(
+      (await cp.post("repository/credential", { grant: admitted.body, phase }))
+        .status,
+      403,
+    );
+});
+
+test("a provider response that widens permissions or repository selection is revoked and never returned", async (t) => {
+  for (const wider of ["permissions", "repositories"]) {
+    const cp = await setup(t);
+    const admitted = await cp.post("repository/admit", {
+      ...cp.identity,
+      repository: repo,
+    });
+    assert.equal(admitted.status, 200);
+    if (wider === "permissions") cp.badPermissions();
+    else cp.extraRepository();
+    const result = await cp.post("repository/credential", {
+      grant: admitted.body,
+      phase: "launch",
+    });
+    assert.equal(result.status, 503);
+    assert.equal(result.body.error, "installation_scope_invalid");
+    assert.equal(
+      cp.calls.filter(
+        (c) => c.url.endsWith("/installation/token") && c.method === "DELETE",
+      ).length,
+      2,
+    );
+    assert.equal(
+      (await cp.db.query("SELECT id FROM flow_repository_tokens")).rows.length,
+      0,
+    );
+  }
+});
+
+test("terminal revocation wins a delayed token mint and prevents all later credentials", async (t) => {
+  const cp = await setup(t);
+  const admitted = await cp.post("repository/admit", {
+    ...cp.identity,
+    repository: repo,
+  });
+  const gate = cp.holdMint();
+  const request = cp.post("repository/credential", {
+    grant: admitted.body,
+    phase: "launch",
+  });
+  await gate.started;
+  assert.equal(
+    (await cp.post("revoke", { runId: cp.identity.runId })).status,
+    200,
+  );
+  gate.release();
+  const refused = await request;
+  assert.equal(refused.status, 403);
+  assert.equal(refused.body.error, "flow_run_revoked");
+  assert.equal(
+    (await cp.db.query("SELECT id FROM flow_repository_tokens")).rows.length,
+    0,
+  );
+  assert.equal(
+    (
+      await cp.post("repository/credential", {
+        grant: admitted.body,
+        phase: "refresh",
+      })
+    ).status,
+    403,
+  );
+});
+
+test("GitLab API access stays in the granted project and rejects cross-project body selectors", async (t) => {
+  const cp = await setup(t);
+  await cp.seedOAuth("gitlab");
+  await cp.providers.allow(
+    { ...cp.owner, host: "gitlab", owner: repo.owner, repo: repo.repo },
+    true,
+  );
+  const admitted = await cp.post("repository/admit", {
+    ...cp.identity,
+    repository: { ...repo, host: "gitlab" },
+  });
+  assert.equal(admitted.status, 200);
+  const input = {
+    grant: admitted.body,
+    method: "POST",
+    path: "/api/v4/projects/7/merge_requests",
+    contentType: "application/json",
+  };
+  const body = {
+    title: "Fixture",
+    source_branch: repo.branch,
+    target_branch: "main",
+  };
+  for (const changed of [
+    { target_project_id: 8 },
+    { source_project_id: 8 },
+    { start_project: 8 },
+    { source_branch: "main" },
+  ]) {
+    assert.equal(
+      (
+        await cp.post("repository/gitlab", {
+          ...input,
+          body: Buffer.from(JSON.stringify({ ...body, ...changed })).toString(
+            "base64",
+          ),
+        })
+      ).status,
+      400,
+    );
+  }
+  assert.equal(
+    cp.calls.filter((c) => c.url.endsWith("/merge_requests")).length,
+    0,
+  );
+  assert.equal(
+    (
+      await cp.post("repository/gitlab", {
+        ...input,
+        body: Buffer.from(JSON.stringify(body)).toString("base64"),
+      })
+    ).status,
+    200,
+  );
+  await cp.post("revoke", { runId: cp.identity.runId });
+  assert.equal(
+    (
+      await cp.post("repository/gitlab", {
+        ...input,
+        body: Buffer.from(JSON.stringify(body)).toString("base64"),
+      })
+    ).status,
+    403,
+  );
+});
+
+test("Slack resolution, idempotent delivery and ingress mapping pin the live workspace team and connection", async (t) => {
+  const cp = await setup(t);
+  const connectionId = await cp.seedOAuth("slack");
+  const resolved = await cp.post("slack", {
+    ...cp.identity,
+    action: "resolve",
+    user: "U0APPROVER",
+  });
+  assert.equal(resolved.status, 200);
+  const { userId: _recipient, ...target } = resolved.body;
+  assert.equal(target.connectionId, connectionId);
+  assert.equal(target.teamId, "T0FIXTURE");
+  const messageId = "00000000-0000-4000-8000-000000000001";
+  assert.equal(
+    (
+      await cp.post("slack", {
+        ...cp.identity,
+        ...target,
+        action: "post",
+        text: "Approve?",
+        messageId,
+      })
+    ).status,
+    200,
+  );
+  const found = await cp.post("slack", {
+    ...cp.identity,
+    ...target,
+    action: "lookup",
+    messageId,
+  });
+  assert.equal(found.body.ts, "1700000000.000100");
+  assert.equal(
+    (
+      await cp.post("slack/workspace", {
+        workspaceId: cp.workspace.id,
+        connectionId,
+        teamId: "T0OTHERTEAM",
+      })
+    ).status,
+    403,
+  );
+  await cp.db.query(
+    "UPDATE integration_connections SET authorization_revision=1 WHERE id=$1",
+    [connectionId],
+  );
+  assert.equal(
+    (
+      await cp.post("slack", {
+        ...cp.identity,
+        ...target,
+        action: "post",
+        text: "Approve?",
+        messageId,
+      })
+    ).status,
+    409,
+  );
+  assert.equal(
+    cp.calls.filter((c) => c.url.endsWith("/chat.postMessage")).length,
+    1,
+  );
+});

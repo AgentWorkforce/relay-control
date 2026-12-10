@@ -79,6 +79,7 @@ export type ConnectionRecord = Partial<AuthorizationHealth> & {
 
 export type RuntimeToken = {
   connectionId: string;
+  authorizationRevision?: string;
   /** Exact encrypted credential snapshot returned atomically with this token. */
   credentialVersion: string;
   provider: string;
@@ -122,12 +123,13 @@ type ConnectionRow = {
   updated_at: Date | string;
   github_app_refresh_id: string | null;
   github_app_refresh_until: Date | string | null;
+  authorization_revision: string | number;
 };
 
 const CONNECTION_COLUMNS = `id, provider, auth_mode, installation_id, status, credentials_ciphertext, token_type,
   scopes, access_token_expires_at, account_id, account_label, metadata,
   last_refreshed_at, last_error, created_by_user_id, updated_by_user_id,
-  created_at, updated_at, github_app_refresh_id, github_app_refresh_until`;
+  created_at, updated_at, github_app_refresh_id, github_app_refresh_until, authorization_revision`;
 
 type GithubAppClaim = { githubAppClaim: { row: ConnectionRow; claimId: string } };
 
@@ -650,6 +652,7 @@ export class ConnectionStore {
            github_app_organization_id = EXCLUDED.github_app_organization_id,
            github_app_refresh_id = NULL,
            github_app_refresh_until = NULL,
+           authorization_revision = integration_connections.authorization_revision + 1,
            status = 'ready',
            credentials_ciphertext = EXCLUDED.credentials_ciphertext,
            token_type = EXCLUDED.token_type,
@@ -1211,6 +1214,7 @@ export class ConnectionStore {
     return {
       connectionId: row.id,
       credentialVersion: connectionVersion(row),
+      authorizationRevision: String(row.authorization_revision),
       provider: row.provider,
       authMode: row.auth_mode,
       installationId: row.installation_id,
