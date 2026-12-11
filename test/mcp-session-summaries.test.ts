@@ -5,7 +5,7 @@ import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { BackendUnsupportedError, type McpContext } from "../src/mcp/context.js";
 import { registerSharedSessionReads, utcInstant } from "../src/mcp/shared-session-reads.js";
-import { resetShortSummaryRefusal } from "../src/mcp/session-summaries.js";
+import { resetShortSummaryRefusal, SHORT_SUMMARY_REFUSAL_TTL_MS } from "../src/mcp/session-summaries.js";
 import { resultSessionsOf, buildReadAuditRecord, AUDITED_READ_TOOLS } from "../src/mcp/read-audit.js";
 import { SHARED_SESSION_READ_TOOLS } from "../src/mcp/catalog.js";
 
@@ -388,4 +388,29 @@ test("offset-free agent bounds are UTC whatever the server timezone", async t =>
   const params = new URL(f.paths[0]!, "https://reader.test").searchParams;
   assert.equal(params.get("lastTsAfter"), "2026-12-10T12:00:00.000Z");
   assert.equal(params.get("lastTsBefore"), "2026-12-11T00:00:00.500Z");
+});
+
+test("a remembered refusal expires, so turning listShortSummary on is picked up without a restart", async t => {
+  const f = await fixture(t);
+  let enabled = false;
+  const paths: string[] = [];
+  (f.context as any).readHistory = async (path: string) => {
+    paths.push(path);
+    const optIn = new URL(path, "https://reader.test").searchParams.has("includeShortSummary");
+    if (!enabled && optIn) throw new BackendUnsupportedError("param_includeShortSummary");
+    if (optIn) return page();
+    const { shortSummary: _s, shortSummaryGeneratedAt: _g, ...bare } = row();
+    return { sessions: [bare], nextCursor: null };
+  };
+  const realNow = Date.now(); let now = realNow;
+  t.mock.method(Date, "now", () => now);
+  assert.equal(data(await call(f.client, "list_session_summaries", {})).sessions[0].short_summary_status, "unsupported");
+  enabled = true;
+  now = realNow + SHORT_SUMMARY_REFUSAL_TTL_MS - 1;
+  data(await call(f.client, "list_session_summaries", {}));
+  assert.equal(new URL(paths.at(-1)!, "https://reader.test").searchParams.has("includeShortSummary"), false, "inside the window the opt-in is skipped");
+  now = realNow + SHORT_SUMMARY_REFUSAL_TTL_MS + 1;
+  const value = data(await call(f.client, "list_session_summaries", {}));
+  assert.equal(new URL(paths.at(-1)!, "https://reader.test").searchParams.get("includeShortSummary"), "recorded");
+  assert.equal(value.sessions[0].short_summary_status, "available", "summaries return once the reader serves them");
 });
