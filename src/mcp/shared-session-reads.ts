@@ -56,15 +56,29 @@ const IsoDateSchema = z
  * offset (or date-only) is UTC. Anything else (`2026/12/10 12:00`) is refused
  * rather than parsed by Date in server-local time.
  */
+/** A window bound as toISOString() writes it for years 0000-9999 (24 characters). */
+const WINDOW_BOUND = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
 const ISO_INSTANT = /^(\d{4}-\d{2}-\d{2})(?:[Tt ](\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?)([Zz]|[+-]\d{2}:?\d{2})?)?$/u;
 export function utcInstant(value: string): string {
   const match = ISO_INSTANT.exec(value.trim());
   if (!match) throw new SharedSessionsToolError("Pass since and until as ISO 8601 date-times, such as 2026-12-10T12:00:00Z.");
   const [, date, time = "00:00:00", zone] = match;
+  const refuse = () => new SharedSessionsToolError("Pass since and until as ISO 8601 date-times, such as 2026-12-10T12:00:00Z.");
+  // Date rolls impossible fields over (2026-02-30 is March 2, 24:00 the next
+  // day): require a real calendar date and clock time instead.
+  const [hours, minutes, seconds = "0"] = time.split(":");
+  const calendar = new Date(`${date}T00:00:00Z`);
+  if (!Number.isFinite(calendar.getTime()) || calendar.toISOString().slice(0, 10) !== date ||
+      Number(hours) > 23 || Number(minutes) > 59 || Number(seconds) >= 60 ||
+      (zone && zone.length > 1 && (Number(zone.slice(1, 3)) > 23 || Number(zone.slice(-2)) > 59))) throw refuse();
   const offset = !zone || zone === "z" || zone === "Z" ? "Z" : zone.length === 5 ? `${zone.slice(0, 3)}:${zone.slice(3)}` : zone;
   const instant = new Date(`${date}T${time}${offset}`);
-  if (!Number.isFinite(instant.getTime())) throw new SharedSessionsToolError("Pass since and until as ISO 8601 date-times, such as 2026-12-10T12:00:00Z.");
-  return instant.toISOString();
+  if (!Number.isFinite(instant.getTime())) throw refuse();
+  const iso = instant.toISOString();
+  // An offset can move a year-0000/9999 bound to a signed six-digit year that
+  // the continuation envelope (WINDOW_BOUND) does not carry: refuse it up front.
+  if (!WINDOW_BOUND.test(iso)) throw refuse();
+  return iso;
 }
 
 /**
@@ -76,7 +90,6 @@ export function utcInstant(value: string): string {
  * bounded by AGENT_CURSOR_MAX_LENGTH for any directory cursor the tool accepts.
  */
 const AGENT_WINDOW_CURSOR = "agw1.";
-const WINDOW_BOUND = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
 export const AGENT_CURSOR_MAX_LENGTH =
   AGENT_WINDOW_CURSOR.length + Math.ceil((2 * 24 + 2 + MAX_CURSOR_LENGTH) / 3) * 4;
 type AgentWindow = { after?: string; before?: string };

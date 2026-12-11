@@ -449,3 +449,13 @@ test("a full-size directory cursor survives the window envelope and its own inpu
   const oversized: any = await call(f.client, "search_shared_sessions", { query: "x", cursor: "y".repeat(4097) });
   assert.equal(oversized.isError, true, "a plain cursor keeps the 4096 bound");
 });
+
+test("agent bounds refuse impossible dates and times and out-of-envelope years", () => {
+  for (const bad of ["2026-02-30", "2026-02-29T00:00:00Z", "2026-13-01", "2026-12-10T24:00:00Z", "2026-12-10T12:60:00Z",
+    "2026-12-10T12:00:60Z", "2026-12-10T12:00:00+24:00", "9999-12-31T23:00:00-05:00", "0000-01-01T01:00:00+05:00"]) {
+    assert.throws(() => utcInstant(bad), /ISO 8601/u, bad);
+  }
+  assert.equal(utcInstant("2028-02-29"), "2028-02-29T00:00:00.000Z");
+  assert.equal(utcInstant("9999-12-31T23:59:59.999Z"), "9999-12-31T23:59:59.999Z");
+  assert.equal(utcInstant("0000-01-01T00:00:00Z"), "0000-01-01T00:00:00.000Z");
+});
