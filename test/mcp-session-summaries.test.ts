@@ -4,7 +4,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { BackendUnsupportedError, type McpContext } from "../src/mcp/context.js";
-import { registerSharedSessionReads, utcInstant } from "../src/mcp/shared-session-reads.js";
+import { AGENT_CURSOR_MAX_LENGTH, registerSharedSessionReads, utcInstant } from "../src/mcp/shared-session-reads.js";
 import { resetShortSummaryRefusal, SHORT_SUMMARY_REFUSAL_TTL_MS } from "../src/mcp/session-summaries.js";
 import { resultSessionsOf, buildReadAuditRecord, AUDITED_READ_TOOLS } from "../src/mcp/read-audit.js";
 import { SHARED_SESSION_READ_TOOLS } from "../src/mcp/catalog.js";
@@ -413,4 +413,39 @@ test("a remembered refusal expires, so turning listShortSummary on is picked up 
   const value = data(await call(f.client, "list_session_summaries", {}));
   assert.equal(new URL(paths.at(-1)!, "https://reader.test").searchParams.get("includeShortSummary"), "recorded");
   assert.equal(value.sessions[0].short_summary_status, "available", "summaries return once the reader serves them");
+});
+
+test("agent bounds accept only ISO 8601 shapes, any separator case, and never parse server-local", async t => {
+  const previous = process.env.TZ;
+  process.env.TZ = "America/New_York";
+  t.after(() => { if (previous === undefined) delete process.env.TZ; else process.env.TZ = previous; });
+  assert.equal(utcInstant("2026-12-10t12:00:00"), "2026-12-10T12:00:00.000Z");
+  assert.equal(utcInstant("2026-12-10T12:00:00z"), "2026-12-10T12:00:00.000Z");
+  assert.equal(utcInstant("2026-12-10T12:00:00+0500"), "2026-12-10T07:00:00.000Z");
+  for (const bad of ["2026/12/10 12:00", "Dec 10 2026 12:00", "2026-12-10T25:00:00", "12/10/2026"]) {
+    assert.throws(() => utcInstant(bad), /ISO 8601/u, bad);
+  }
+  const f = await fixture(t);
+  const refused: any = await call(f.client, "search_shared_sessions", { agent: "gamma", since: "2026/12/10 12:00" });
+  assert.equal(refused.isError, true);
+  assert.deepEqual(f.paths, [], "a refused bound reads nothing");
+});
+
+test("a full-size directory cursor survives the window envelope and its own input bound", async t => {
+  const f = await fixture(t);
+  const long = "b96l1:" + "x".repeat(4096 - 6);
+  (f.context as any).readHistory = async (path: string) => {
+    f.paths.push(path);
+    return { sessions: [], nextCursor: long };
+  };
+  const first = data(await call(f.client, "search_shared_sessions", { agent: "gamma", since: "2026-12-01T00:00:00Z", until: "2026-12-10T00:00:00Z" }));
+  assert.ok(first.next_cursor.length > 4096);
+  assert.ok(first.next_cursor.length <= AGENT_CURSOR_MAX_LENGTH);
+  data(await call(f.client, "search_shared_sessions", { agent: "gamma", cursor: first.next_cursor }));
+  const second = new URL(f.paths[1]!, "https://reader.test").searchParams;
+  assert.equal(second.get("cursor"), long);
+  assert.equal(second.get("lastTsAfter"), "2026-12-01T00:00:00.000Z");
+  assert.equal(second.get("lastTsBefore"), "2026-12-10T00:00:00.000Z");
+  const oversized: any = await call(f.client, "search_shared_sessions", { query: "x", cursor: "y".repeat(4097) });
+  assert.equal(oversized.isError, true, "a plain cursor keeps the 4096 bound");
 });

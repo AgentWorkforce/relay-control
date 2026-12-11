@@ -50,15 +50,20 @@ const IsoDateSchema = z
   .refine((value) => Number.isFinite(Date.parse(value)), "Must be an ISO date-time");
 
 /**
- * An ISO date-time as one instant, whatever the server's timezone: a value with
- * a time but no offset (`2026-12-10T12:00:00`) is read as UTC, as a date-only
- * value already is, never as server-local time.
+ * An ISO 8601 date-time as one instant, whatever the server's timezone. Only
+ * `YYYY-MM-DD`, optionally followed by `T`/`t`/space and `HH:MM[:SS[.fff]]`
+ * and an optional `Z` or `±HH[:]MM` offset, is accepted; a value without an
+ * offset (or date-only) is UTC. Anything else (`2026/12/10 12:00`) is refused
+ * rather than parsed by Date in server-local time.
  */
+const ISO_INSTANT = /^(\d{4}-\d{2}-\d{2})(?:[Tt ](\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?)([Zz]|[+-]\d{2}:?\d{2})?)?$/u;
 export function utcInstant(value: string): string {
-  const trimmed = value.trim().replace(/^(\d{4}-\d{2}-\d{2}) (?=\d)/u, "$1T");
-  const offsetFree = /T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/u.test(trimmed);
-  const instant = new Date(offsetFree ? `${trimmed}Z` : trimmed);
-  if (!Number.isFinite(instant.getTime())) throw new SharedSessionsToolError("Pass since and until as ISO date-times.");
+  const match = ISO_INSTANT.exec(value.trim());
+  if (!match) throw new SharedSessionsToolError("Pass since and until as ISO 8601 date-times, such as 2026-12-10T12:00:00Z.");
+  const [, date, time = "00:00:00", zone] = match;
+  const offset = !zone || zone === "z" || zone === "Z" ? "Z" : zone.length === 5 ? `${zone.slice(0, 3)}:${zone.slice(3)}` : zone;
+  const instant = new Date(`${date}T${time}${offset}`);
+  if (!Number.isFinite(instant.getTime())) throw new SharedSessionsToolError("Pass since and until as ISO 8601 date-times, such as 2026-12-10T12:00:00Z.");
   return instant.toISOString();
 }
 
@@ -66,36 +71,35 @@ export function utcInstant(value: string): string {
  * A windowed agent listing's continuation cursor carries its window, because
  * the directory's keyset cursor does not: a cursor-only next call must apply
  * the same lastTsAfter/lastTsBefore as the page that produced it.
+ * Envelope: `agw1.` + base64url(`<after>|<before>|<directory cursor>`), where
+ * after/before are empty or a 24-character toISOString(), so its length is
+ * bounded by AGENT_CURSOR_MAX_LENGTH for any directory cursor the tool accepts.
  */
 const AGENT_WINDOW_CURSOR = "agw1.";
-const AgentWindowCursorSchema = z.strictObject({
-  c: z.string().min(1).max(MAX_CURSOR_LENGTH - 512),
-  a: z.string().max(64).optional(),
-  b: z.string().max(64).optional(),
-});
+const WINDOW_BOUND = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
+export const AGENT_CURSOR_MAX_LENGTH =
+  AGENT_WINDOW_CURSOR.length + Math.ceil((2 * 24 + 2 + MAX_CURSOR_LENGTH) / 3) * 4;
 type AgentWindow = { after?: string; before?: string };
 
 function wrapAgentCursor(cursor: string | null, window: AgentWindow): string | null {
   if (cursor === null || (!window.after && !window.before)) return cursor;
-  const payload = { c: cursor, ...(window.after ? { a: window.after } : {}), ...(window.before ? { b: window.before } : {}) };
-  return AGENT_WINDOW_CURSOR + Buffer.from(JSON.stringify(payload)).toString("base64url");
+  return AGENT_WINDOW_CURSOR + Buffer.from(`${window.after ?? ""}|${window.before ?? ""}|${cursor}`, "utf8").toString("base64url");
 }
 
 function unwrapAgentCursor(cursor: string | undefined, explicit: AgentWindow): { cursor?: string; window: AgentWindow } {
   if (!cursor?.startsWith(AGENT_WINDOW_CURSOR)) return { ...(cursor ? { cursor } : {}), window: explicit };
-  let parsed: z.infer<typeof AgentWindowCursorSchema>;
-  try {
-    const decoded = AgentWindowCursorSchema.safeParse(JSON.parse(Buffer.from(cursor.slice(AGENT_WINDOW_CURSOR.length), "base64url").toString("utf8")));
-    if (!decoded.success) throw new Error("invalid");
-    parsed = decoded.data;
-  } catch {
-    throw new SharedSessionsToolError("That cursor is not valid. Start the agent listing again without a cursor.");
-  }
-  const window: AgentWindow = { ...(parsed.a ? { after: parsed.a } : {}), ...(parsed.b ? { before: parsed.b } : {}) };
+  const invalid = () => new SharedSessionsToolError("That cursor is not valid. Start the agent listing again without a cursor.");
+  const decoded = Buffer.from(cursor.slice(AGENT_WINDOW_CURSOR.length), "base64url").toString("utf8");
+  const first = decoded.indexOf("|"), second = first < 0 ? -1 : decoded.indexOf("|", first + 1);
+  if (second < 0) throw invalid();
+  const after = decoded.slice(0, first), before = decoded.slice(first + 1, second), inner = decoded.slice(second + 1);
+  if ((after && !WINDOW_BOUND.test(after)) || (before && !WINDOW_BOUND.test(before)) || (!after && !before) ||
+      !inner || inner.length > MAX_CURSOR_LENGTH) throw invalid();
+  const window: AgentWindow = { ...(after ? { after } : {}), ...(before ? { before } : {}) };
   if ((explicit.after && explicit.after !== window.after) || (explicit.before && explicit.before !== window.before)) {
     throw new SharedSessionsToolError("A continuation keeps the first page's since and until. Repeat them unchanged or omit them.");
   }
-  return { cursor: parsed.c, window };
+  return { cursor: inner, window };
 }
 
 const WorkspaceIdSchema = z
@@ -118,7 +122,8 @@ const CursorSchema = z
   .string()
   .trim()
   .min(1)
-  .max(MAX_CURSOR_LENGTH)
+  .max(AGENT_CURSOR_MAX_LENGTH)
+  .refine((value) => value.length <= MAX_CURSOR_LENGTH || value.startsWith("agw1."), `Must be at most ${MAX_CURSOR_LENGTH} characters`)
   .optional()
   .describe("Opaque continuation cursor returned by the preceding call.");
 
