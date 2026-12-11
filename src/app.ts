@@ -554,19 +554,26 @@ export function createApp(input: {
   // Installation wiring, not an opt-in SELFHOST_FEATURES name or a grant to
   // the caller. DELETE still checks organization role and the operator gate.
   // `wait` false (readiness) never waits on the erase probe.
-  const capabilities = async (wait = true) => ({
-    ...features,
-    session_delete: erasureProbe !== null && operatorControlsEntitled() && await erasureProbe.live(wait),
-    // Members may delete sessions they own (docs/session-erasure.md). Not a
-    // per-session verdict: the pipeline proves ownership on every request.
-    session_delete_own: ownerErasureProbe !== null && operatorControlsEntitled() && await ownerErasureProbe.live(wait),
-    // Session reads follow per-session access (docs/sessions-read-api.md#session-access).
-    session_access: sessionAccessConfigured(config) && Boolean(config.relayhistoryUrl),
-    // Desktop enrollment keys (docs/identity.md): always served.
-    enrollment_keys: true,
-    // Member self-mint at POST /api/v1/me/enrollment-keys (SELFHOST_ENROLLMENT_SELF_RENEWAL).
-    enrollment_self_mint: config.enrollmentSelfRenewal !== false,
-  });
+  const capabilities = async (wait = true) => {
+    // Both probes start together, so a cold read waits at most one probe bound.
+    const [sessionDelete, sessionDeleteOwn] = await Promise.all([
+      erasureProbe !== null && operatorControlsEntitled() ? erasureProbe.live(wait) : false,
+      ownerErasureProbe !== null && operatorControlsEntitled() ? ownerErasureProbe.live(wait) : false,
+    ]);
+    return {
+      ...features,
+      session_delete: sessionDelete,
+      // Members may delete sessions they own (docs/session-erasure.md). Not a
+      // per-session verdict: the pipeline proves ownership on every request.
+      session_delete_own: sessionDeleteOwn,
+      // Session reads follow per-session access (docs/sessions-read-api.md#session-access).
+      session_access: sessionAccessConfigured(config) && Boolean(config.relayhistoryUrl),
+      // Desktop enrollment keys (docs/identity.md): always served.
+      enrollment_keys: true,
+      // Member self-mint at POST /api/v1/me/enrollment-keys (SELFHOST_ENROLLMENT_SELF_RENEWAL).
+      enrollment_self_mint: config.enrollmentSelfRenewal !== false,
+    };
+  };
   // Usage page counters: written only while the `usage` feature is selected.
   const usage = new UsageStore(store.database, () => input.now?.() ?? new Date());
   const desktopReleases = config.desktopReleasesRepo
@@ -1116,7 +1123,13 @@ export function createApp(input: {
   /** Owners, admins and the bootstrap bearer erase as operators; anyone else only their own sessions. */
   async function erasureScope(auth: Auth, organizationId: string): Promise<ErasureScope> {
     if (auth.kind !== "user") return OPERATOR_SCOPE;
+    // An unexchanged Desktop sign-in handoff never authorizes a permanent erase.
+    if (auth.principal.pendingHandoff) {
+      throw new HttpError(403, "handoff_not_exchanged", "Exchange the sign-in handoff first");
+    }
     const role = await store.memberRole(organizationId, auth.principal.userId);
+    // Removed since the access check: no erase, not even of their own sessions.
+    if (!role) throw new HttpError(404, "organization_not_found", "Organization not found");
     return role === "owner" || role === "admin" ? OPERATOR_SCOPE : { kind: "owner", userId: auth.principal.userId };
   }
 

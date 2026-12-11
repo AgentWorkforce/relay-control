@@ -81,7 +81,8 @@ All-zero counts therefore mean nothing was found, so check the id, workspace and
 
 ## Verify a delete
 
-`GET /api/v1/organizations/{org}/sessions/{sessionId}/erasure?workspaceId=&source=` (owner/admin or bootstrap bearer)
+`GET /api/v1/organizations/{org}/sessions/{sessionId}/erasure?workspaceId=&source=` (owner/admin or bootstrap bearer for
+any session; a member for a session they own, through the owner route, see "Delete your own session")
 returns the pipeline's receipt, with ids and counts only and never content. 404 `erasure_not_found` means no erase
 exists for that session.
 
@@ -128,7 +129,8 @@ Both events are written to `admin_audit_events` with the organization and worksp
 
 - `session.hard_delete.requested`: one per `DELETE` that passes authorization, committed before the pipeline is called.
 - `session.hard_deleted`: exactly once per session and source, when Control first observes completion on a `DELETE` or
-  the verification read, attributed to whoever first requested the erase. A long-running erase is audited when it is
+  the verification read, attributed to the confirmed requester: an operator, or a member whose request the pipeline
+  accepted (a provisional member attribution is never credited; see "Delete your own session"). A long-running erase is audited when it is
   next polled, so poll until it completes.
 
 ## Internal pipeline contract
@@ -160,7 +162,8 @@ pending writer) belongs to that user; absent, foreign, mixed or unknown ownershi
 | 501 `not_implemented` | `capabilities.session_delete_own` is false: the pipeline does not offer the owner route |
 
 Everything else (the operator-controls gate, CSRF, receipts, audit, idempotency) is the same as an operator delete.
-The audit names the member as the actor. Every request for one session, member or operator, claims the session's
+The audit names the member as the actor. An unexchanged Desktop sign-in handoff (`handoff_not_exchanged`) and a caller
+removed from the organization (404) can never erase. Every request for one session, member or operator, claims the session's
 single ledger row and its stable request id before calling the pipeline, so concurrent, retried and crash-recovered
 requests always share one id. A member's attribution is provisional (`actor_pending`) until the pipeline accepts that
 member's request; an operator request takes a provisional attribution over, so a refused member is never credited with a
