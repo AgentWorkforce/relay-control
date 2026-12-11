@@ -3,7 +3,7 @@ import test, { type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import type { McpContext } from "../src/mcp/context.js";
+import { BackendUnsupportedError, type McpContext } from "../src/mcp/context.js";
 import { registerSharedSessionReads } from "../src/mcp/shared-session-reads.js";
 import { resultSessionsOf, buildReadAuditRecord, AUDITED_READ_TOOLS } from "../src/mcp/read-audit.js";
 import { SHARED_SESSION_READ_TOOLS } from "../src/mcp/catalog.js";
@@ -243,4 +243,52 @@ test("summary audit retains recorded owner IDs without persisting a raw person l
   assert.deepEqual(record.resultSessions[0]!.owner_user_ids, ["former-user", "user-a"]);
   assert.ok(!JSON.stringify(record).includes("fake@example.test"));
   assert.ok(!JSON.stringify(record).includes(row().shortSummary));
+});
+
+test("a reader without list short summaries still lists sessions, with summaries unsupported", async t => {
+  const paths: string[] = [];
+  const f = await fixture(t);
+  (f.context as any).readHistory = async (path: string) => {
+    paths.push(path);
+    if (new URL(path, "https://reader.test").searchParams.has("includeShortSummary")) {
+      throw new BackendUnsupportedError("param_includeShortSummary");
+    }
+    const { shortSummary: _s, shortSummaryGeneratedAt: _g, ...bare } = row();
+    return { sessions: [bare], nextCursor: null };
+  };
+  const value = data(await call(f.client, "list_session_summaries", { limit: 5 }));
+  assert.equal(paths.length, 2);
+  assert.equal(new URL(paths[1]!, "https://reader.test").searchParams.has("includeShortSummary"), false);
+  assert.equal(value.sessions.length, 1);
+  assert.equal(value.sessions[0].short_summary_status, "unsupported");
+  assert.equal(value.sessions[0].short_summary, null);
+});
+
+test("other 501s are not retried and name their reason", async t => {
+  const f = await fixture(t, { readError: new BackendUnsupportedError("directory_not_migrated") });
+  const result: any = await call(f.client, "list_session_summaries", {});
+  assert.equal(result.isError, true);
+  assert.equal(f.paths.length, 1);
+  assert.match(JSON.stringify(result), /unsupported_by_backend: directory_not_migrated/);
+});
+
+test("an unactivated agent index tells the agent what to do; odd reasons are not echoed", async t => {
+  const notReady = await fixture(t, { readError: new BackendUnsupportedError("agent_filter_not_ready") });
+  const refused: any = await call(notReady.client, "search_shared_sessions", { agent: "gamma" });
+  assert.equal(refused.isError, true);
+  assert.match(JSON.stringify(refused), /agent_filter_not_ready/);
+  assert.match(JSON.stringify(refused), /agent-catalog activation/);
+  assert.equal(new BackendUnsupportedError("<b>not a code</b>").publicMessage,
+    "The selected backend does not support this view (unsupported_by_backend).");
+});
+
+test("an agent listing bounds its window with lastTsAfter/lastTsBefore, never since/until", async t => {
+  const f = await fixture(t);
+  data(await call(f.client, "search_shared_sessions", { agent: "gamma", since: "2026-12-01T00:00:00Z", until: "2026-12-10T00:00:00Z" }));
+  const params = new URL(f.paths[0]!, "https://reader.test").searchParams;
+  assert.equal(params.get("agent"), "gamma");
+  assert.equal(params.get("lastTsAfter"), "2026-12-01T00:00:00.000Z");
+  assert.equal(params.get("lastTsBefore"), "2026-12-10T00:00:00.000Z");
+  assert.equal(params.has("since"), false);
+  assert.equal(params.has("until"), false);
 });

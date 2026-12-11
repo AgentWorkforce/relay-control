@@ -155,10 +155,26 @@ export class SharedSessionsToolError extends Error {
   }
 }
 
+/**
+ * Read API 501 reasons an agent can act on. Every other reason is named in the
+ * generic message so the agent, the read audit and support see which view the
+ * backend refused instead of a bare "unsupported_by_backend".
+ */
+const UNSUPPORTED_REASON_MESSAGES: Record<string, string> = {
+  agent_filter_not_ready:
+    "Agent session search is not activated on this installation yet (unsupported_by_backend: agent_filter_not_ready). " +
+    "An administrator must run the one-time agent-catalog activation. Until then, find the sessions with " +
+    "list_session_summaries or search_shared_sessions query text.",
+};
+/** A backend code is shown only when it is a plain code, never arbitrary upstream text. */
+const REASON_CODE = /^[a-z0-9_]{1,64}$/u;
+
 /** The read API answered 501 for this view; `reason` is its code (see unsupportedReason). */
 export class BackendUnsupportedError extends SharedSessionsToolError {
   constructor(readonly reason: string) {
-    super("The selected backend does not support this view (unsupported_by_backend).");
+    super(UNSUPPORTED_REASON_MESSAGES[reason] ?? (REASON_CODE.test(reason)
+      ? `The selected backend does not support this view (unsupported_by_backend: ${reason}).`
+      : "The selected backend does not support this view (unsupported_by_backend)."));
     this.name = "BackendUnsupportedError";
   }
 }

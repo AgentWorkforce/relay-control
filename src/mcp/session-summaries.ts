@@ -1,6 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { type McpContext, SharedSessionsToolError, sessionCitation, toolError } from "./context.js";
+import { BackendUnsupportedError, type McpContext, SharedSessionsToolError, sessionCitation, toolError } from "./context.js";
 import { noteResultOwners } from "./read-audit.js";
 import { recordedSummaryResponse } from "../sessions/summary.js";
 
@@ -77,7 +77,16 @@ export function registerSessionSummaries(server: McpServer, context: McpContext)
         if (matches.length !== 1) throw new SharedSessionsToolError("Choose one unambiguous workspace member ID, name or email.");
         params.set("user", matches[0]!.userId);
       }
-      const parsed = listPage.safeParse(await context.readHistory(`/v1/sessions?${params}`));
+      // A read API with READ_API_LIST_SHORT_SUMMARY_ENABLED off refuses the
+      // opt-in with 501 param_includeShortSummary. List the sessions without
+      // it (their summaries then report "unsupported") instead of failing the
+      // whole directory read.
+      const body = await context.readHistory(`/v1/sessions?${params}`).catch((error: unknown) => {
+        if (!(error instanceof BackendUnsupportedError) || error.reason !== "param_includeShortSummary") throw error;
+        params.delete("includeShortSummary");
+        return context.readHistory(`/v1/sessions?${params}`);
+      });
+      const parsed = listPage.safeParse(body);
       if (!parsed.success || parsed.data.sessions.length > input.limit) throw new SharedSessionsToolError(unsupported);
       const page = parsed.data;
       const selected = page.sessions.filter(row => !input.repo || row.catalog?.repoUrl?.toLowerCase().includes(input.repo.toLowerCase()));

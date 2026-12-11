@@ -451,8 +451,11 @@ export function registerSharedSessionReads(mcpServer: McpServer, context: McpCon
         const list = new URLSearchParams({ agent, limit: String(input.limit) });
         if (input.source) list.set("source", input.source);
         if (input.project) list.set("projectContains", input.project);
-        if (input.since) list.set("since", input.since);
-        if (input.until) list.set("until", input.until);
+        // The session list bounds activity with lastTsAfter/lastTsBefore; the
+        // native read API answers since/until on /v1/sessions with 501
+        // param_since/param_until, so an agent listing with a window failed.
+        if (input.since) list.set("lastTsAfter", new Date(input.since).toISOString());
+        if (input.until) list.set("lastTsBefore", new Date(input.until).toISOString());
         if (input.cursor) list.set("cursor", input.cursor);
         const listStarted = performance.now();
         const listBody = await context.readHistory(`/v1/sessions?${list.toString()}`, { timeoutMessage: SEARCH_TIMEOUT_MESSAGE });
