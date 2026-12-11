@@ -965,3 +965,18 @@ test("a member removed between the access check and the erase scope erases nothi
   assert.equal(removed.body.error, "organization_not_found");
   assert.deepEqual(erases(pipeline.calls), []);
 });
+
+test("a member's erase is bound to the workspace their credential was issued for", async (t) => {
+  operatorControls(t, "always");
+  const { tenant, app, pipeline, base } = await setup(t);
+  pipeline.state.reply = ownerReady(() => ({ status: 200, body: receipt(tenant.organizationId) }));
+  const other = `?workspaceId=${tenant.otherWorkspaceId}&source=${SOURCE}`;
+  for (const [route, method] of [[`${base}${other}`, "DELETE"], [`${base}/erasure${other}`, "GET"]] as const) {
+    const refused = await app.api(route, { method, token: tenant.memberToken });
+    assert.equal(refused.status, 404, method);
+    assert.equal(refused.body.error, "workspace_not_found", method);
+  }
+  assert.deepEqual(erases(pipeline.calls), []);
+  // An owner keeps operator access to any workspace in the organization.
+  assert.equal((await app.api(`${base}${other}`, { method: "DELETE", token: tenant.ownerToken })).status, 200);
+});

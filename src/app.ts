@@ -1120,6 +1120,19 @@ export function createApp(input: {
     return auth;
   }
 
+  /**
+   * A member erases only in the workspace their credential is bound to, and
+   * only one they still belong to, exactly as workspaceAccess binds member
+   * reads. The pipeline's owner check sees Control's service bearer, not the
+   * caller's token, so the binding must hold here.
+   */
+  async function memberWorkspaceBound(auth: Auth, workspaceId: string): Promise<void> {
+    if (auth.kind !== "user" || workspaceId !== auth.principal.workspaceId ||
+        !await store.workspaceForUser(workspaceId, auth.principal.userId)) {
+      throw new HttpError(404, "workspace_not_found", "Workspace not found");
+    }
+  }
+
   /** Owners, admins and the bootstrap bearer erase as operators; anyone else only their own sessions. */
   async function erasureScope(auth: Auth, organizationId: string): Promise<ErasureScope> {
     if (auth.kind !== "user") return OPERATOR_SCOPE;
@@ -3402,7 +3415,10 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       const api = requireErasureApi(config);
       const target = await erasureTarget(store.database, organizationId, sessionId, url.searchParams);
       const scope = await erasureScope(auth, organizationId);
-      if (scope.kind === "owner" && !await ownerErasureProbe?.live()) throw ownerEraseUnavailable();
+      if (scope.kind === "owner") {
+        await memberWorkspaceBound(auth, target.workspaceId);
+        if (!await ownerErasureProbe?.live()) throw ownerEraseUnavailable();
+      }
       const result = await eraseSession(
         store.database,
         api,
@@ -3422,7 +3438,10 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       const target = await erasureTarget(store.database, organizationId, sessionId, url.searchParams);
       // A member reads only through the owner route, which refuses a session they do not own.
       const scope = await erasureScope(auth, organizationId);
-      if (scope.kind === "owner" && !await ownerErasureProbe?.live()) throw ownerEraseUnavailable();
+      if (scope.kind === "owner") {
+        await memberWorkspaceBound(auth, target.workspaceId);
+        if (!await ownerErasureProbe?.live()) throw ownerEraseUnavailable();
+      }
       json(response, 200, await readSessionErasure(store.database, api, target, scope), true);
       return;
     }
