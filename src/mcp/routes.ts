@@ -1,4 +1,5 @@
 import { ChatEvents } from "./chatgpt-events/service.js";
+import type { ChatgptSessionHistory } from "./chatgpt-events/session-history.js";
 import { CHATGPT_EVENTS_PATH } from "./chatgpt-events/protocol.js";
 import { handleChatEventsRpc } from "./chatgpt-events/rpc.js";
 import type { CursorCloudDeps } from "./cursor-cloud.js";
@@ -179,6 +180,7 @@ export function createMcpHandler(input: {
   launch?: boolean;
   /** Own credential resolver, used only at these MCP routes when the module is enabled. */
   oauthSessions?: McpOAuthSessions;
+  chatgptSessionHistory?: ChatgptSessionHistory;
   grokRoutines?: GrokRoutines;
   cursorCloud?: CursorCloudDeps;
   /** get_agent_rules source; every context but a staff read grant gets it. */
@@ -594,6 +596,7 @@ export function createMcpHandler(input: {
         rpcError(response, 403, -32003, "This endpoint is for ChatGPT connections.");
         return true;
       }
+      context.chatgptSessionHistory = input.chatgptSessionHistory;
       const result = await handleChatEventsRpc(headers, body, context, chatEvents);
       const out: Record<string, string> = {};
       result.headers.forEach((value, name) => { out[name] = value; });

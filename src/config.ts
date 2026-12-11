@@ -154,6 +154,8 @@ export type SelfhostConfig = {
   factory?: FactoryConfig;
   /** Hosted MCP module settings; omitted is off. Loading does not mount routes. */
   mcpOAuth?: McpOAuthConfig;
+  /** Relay-only session pilot; exact workspace allowlist, empty by default. */
+  chatgptSessionSyncWorkspaces?: string[];
   /** Cursor cloud agents (docs/cursor-cloud-agents.md); needs MCP OAuth. Omitted: on, run identity optional. */
   cursorCloud?: CursorCloudConfig;
   /**
@@ -650,6 +652,7 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     ...optionalField("defaultSharingMode", loadDefaultSharingMode(env)),
     ...optionalField("sharingModeOverrideRoles", loadSharingModeOverrideRoles(env)),
     eventsShimRelayOrigins: loadEventsShimRelayOrigins(env),
+    chatgptSessionSyncWorkspaces: (env.SELFHOST_CHATGPT_SESSION_SYNC_WORKSPACES ?? "").split(",").map(value => value.trim()).filter(Boolean),
     relaygatePublicUrl,
     relayNodeSelfMint: loadRelayNodeSelfMint(env),
     spawnMemoryPolicy: loadSpawnMemoryPolicy(env),

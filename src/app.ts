@@ -124,6 +124,7 @@ import { isBindingOwnedIdentity } from "./messaging/binding-identities.js";
 import type { McpContext } from "./mcp/context.js";
 import { createFactoryModule, mountFactoryRoutes, type FactoryModule } from "./factory/routes.js";
 import { createMcpHandler } from "./mcp/routes.js";
+import { createChatgptSessionHistory, type ChatgptSessionHistory } from "./mcp/chatgpt-events/session-history.js";
 import { createCustomerSupportNoticeHandler } from "./mcp/customer-support-notice.js";
 import type { AmpModule } from "./amp/module.js";
 import type { ReplicasModule } from "./replicas/module.js";
@@ -483,6 +484,8 @@ export function createApp(input: {
   };
   /** Person messaging. Tests pass fetchImpl; the server uses global fetch. */
   messagingFetch?: typeof fetch;
+  /** Internal producer seam. No HTTP route accepts a push credential. */
+  chatgptSessionHistory?: ChatgptSessionHistory;
   /** Test hook: fetch for release-gate OIDC discovery and JWKS (docs/owner-delegates.md). */
   delegationOidcFetch?: typeof fetch;
   /** GitHub's REST API, for resolving a gate's repository ids at registration (tests inject it). */
@@ -850,6 +853,7 @@ export function createApp(input: {
     ...(input.now ? { now: input.now } : {}),
   } : null;
   const mcp = createMcpHandler({
+    chatgptSessionHistory: input.chatgptSessionHistory ?? createChatgptSessionHistory(store.database, config.chatgptSessionSyncWorkspaces ?? []),
     config, store, browserOrigins, siteBaseUrl, fetchImpl: input.messagingFetch, providerProbes,
     onError: (error, context) => telemetry?.observeError(error, context),
     ...(agentLinks ? { webhookInbox: agentLinks } : {}),

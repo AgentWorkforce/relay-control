@@ -6,6 +6,7 @@ import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { encryptSecret } from "../src/crypto.js";
 import { ChatEventsWorker } from "../src/mcp/chatgpt-events/worker.js";
+import { createChatgptSessionHistory } from "../src/mcp/chatgpt-events/session-history.js";
 import { PROVIDER_EVENTS_PATH } from "../src/mcp/chatgpt-events/provider-ingest.js";
 import { createMcpOAuthProtocol } from "../src/mcp/oauth/protocol.js";
 import { describeCapabilities } from "../src/mcp/catalog.js";
@@ -30,7 +31,7 @@ type Subscription = { id: string; agent_name: string; status: string; chat_ident
 type Check = { id: string; subscription_id: string; check_trigger: string };
 type Callback = { path: string; eventId: string; name: string; data: { identityCheck?: boolean; messageId: string } };
 
-async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp"]) {
+async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp"], pilot = false) {
   const database = new PGliteDatabase();
   t.after(() => database.close());
   await migrate(database);
@@ -65,8 +66,20 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
   };
   const cast = createRelaycastClient({ internalOrigin: "http://fake-relay.test", fetchImpl: relayFetch });
   const callbacks: Callback[] = [];
+  const historyRequests: Array<{ batch: { batch_id: string; records: Array<{ record_id: string; revision_id: string; payload: Record<string, unknown> }> } }> = [];
+  const history = createChatgptSessionHistory(database, pilot ? [owner.workspaceId] : [], async scope => {
+    assert.equal(scope.workspaceId, owner.workspaceId);
+    assert.equal(scope.userId, owner.userId);
+    assert.equal(scope.organizationId, owner.organizationId);
+    return { baseUrl: "https://safe-pipeline-contract.test", accessToken: "fake-internal-push" };
+  }, async (_url, init) => {
+    const request = JSON.parse(String(init?.body));
+    historyRequests.push(request);
+    return Response.json({ batchId: request.batch.batch_id, acceptedRevisionIds: request.batch.records.map((r: { revision_id: string }) => r.revision_id) });
+  });
+  t.after(() => history.drain());
   const callback = { onSend: async (_event: Callback) => {} };
-  const worker = new ChatEventsWorker({ database, keyring: KEYRING, client: cast, now: () => now, fetchImpl: async (input, init) => {
+  const worker = new ChatEventsWorker({ sessionHistory: history, database, keyring: KEYRING, client: cast, now: () => now, fetchImpl: async (input, init) => {
     const path = new URL(String(input)).pathname;
     const headers = new Headers(init?.headers);
     const body = String(init?.body);
@@ -89,7 +102,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
     mcpOAuth: { enabled: true, unavailable: null, eventsEnabled: true, pumpEnabled: true, providerEventsToken: PROVIDER_TOKEN, oidc: null },
   };
   const store = new ControlPlaneStore(database, KEYRING, 0, { tenancy: "multi" });
-  const server = createServer(createApp({ config, store, messagingFetch: relayFetch, now: () => now }));
+  const server = createServer(createApp({ config, store, chatgptSessionHistory: history, messagingFetch: relayFetch, now: () => now }));
   const base = await listen(server);
   t.after(() => close(server));
   const requestRpc = async (method: string, params: Record<string, unknown> = {}, session?: string) => {
@@ -129,7 +142,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
   const dm = async (to: string, text: string, from = "sender") => cast.sendDirectMessage({
     token: (world.agents.get(from) ?? world.addAgent(from, {})).token, to, text, idempotencyKey: randomUUID(),
   });
-  return { rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base,
+  return { rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base, history, historyRequests,
     clock: () => now, advance: (ms = 1_000) => { now = new Date(now.getTime() + ms); } };
 }
 
@@ -686,4 +699,36 @@ test("a replacement recovers a retry when the first sender loses its delivery le
   assert.deepEqual(f.callbacks.map(event => [event.path, event.eventId]), [
     ["/first", original.eventId], ["/replacement", original.eventId],
   ]);
+});
+
+test("Relay-only history pilot captures a callback before any ChatGPT read and dedupes its tool overlap", async t => {
+  const f = await fixture(t, ["relay:events", "relay:mcp"], true);
+  await f.subscribe("pilot-local-contract");
+  await f.dm(DEFAULT_AGENT, "safe-pilot-marker api_key=do-not-retain");
+  await f.worker.runOnce();
+  const callbackMessage = f.historyRequests.flatMap(r => r.batch.records).filter(r => String(r.payload.prompt).includes("safe-pilot-marker"));
+  assert.equal(callbackMessage.length, 1);
+  assert.ok(!JSON.stringify(callbackMessage).includes("do-not-retain"));
+  const delivered = f.callbacks.find(callback => !callback.data.identityCheck)!;
+  await f.get(delivered.eventId);
+  await f.history.drain();
+  const afterRead = f.historyRequests.flatMap(r => r.batch.records).filter(r => String(r.payload.prompt).includes("safe-pilot-marker"));
+  assert.equal(afterRead.length, 2);
+  assert.equal(new Set(afterRead.map(r => r.record_id)).size, 1);
+  for (let attempt = 0; attempt < 2; attempt++) {
+    await f.tool("send_relay_message", { to: "sender", text: "pilot-outgoing-marker", idempotency_key: "pilot-send-retry-001" });
+    await f.history.drain();
+  }
+  const outgoing = f.historyRequests.flatMap(r => r.batch.records).filter(r => r.payload.text === "pilot-outgoing-marker");
+  assert.equal(outgoing.length, 2);
+  assert.equal(new Set(outgoing.map(r => r.record_id)).size, 1);
+  const foreignWorkspace = randomUUID();
+  const foreign = createChatgptSessionHistory(f.database, [f.owner.workspaceId, foreignWorkspace], async () => {
+    throw new Error("must not mint for a foreign tenant");
+  });
+  assert.equal(await foreign.record({ ...f.owner, workspaceId: foreignWorkspace }, [{ eventId: "untrusted", sessionId: "test", content: "must not upload" }]), "unauthorized");
+  const beforeRevocation = f.historyRequests.length;
+  await f.database.query("UPDATE mcp_oauth_grants SET revoked_at = now() WHERE id = $1", [f.owner.grantId]);
+  assert.equal(await f.history.record(f.owner, [{ eventId: "untrusted", sessionId: "test", content: "must not upload" }]), "unauthorized");
+  assert.equal(f.historyRequests.length, beforeRevocation);
 });
