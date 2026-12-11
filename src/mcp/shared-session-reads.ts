@@ -49,6 +49,9 @@ const IsoDateSchema = z
   .max(64)
   .refine((value) => Number.isFinite(Date.parse(value)), "Must be an ISO date-time");
 
+/** A window bound as toISOString() writes it for years 0000-9999 (24 characters). */
+const WINDOW_BOUND = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
+const ISO_INSTANT = /^(\d{4}-\d{2}-\d{2})(?:[Tt ](\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?)([Zz]|[+-]\d{2}:?\d{2})?)?$/u;
 /**
  * An ISO 8601 date-time as one instant, whatever the server's timezone. Only
  * `YYYY-MM-DD`, optionally followed by `T`/`t`/space and `HH:MM[:SS[.fff]]`
@@ -56,9 +59,6 @@ const IsoDateSchema = z
  * offset (or date-only) is UTC. Anything else (`2026/12/10 12:00`) is refused
  * rather than parsed by Date in server-local time.
  */
-/** A window bound as toISOString() writes it for years 0000-9999 (24 characters). */
-const WINDOW_BOUND = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
-const ISO_INSTANT = /^(\d{4}-\d{2}-\d{2})(?:[Tt ](\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?)([Zz]|[+-]\d{2}:?\d{2})?)?$/u;
 export function utcInstant(value: string): string {
   const match = ISO_INSTANT.exec(value.trim());
   if (!match) throw new SharedSessionsToolError("Pass since and until as ISO 8601 date-times, such as 2026-12-10T12:00:00Z.");
