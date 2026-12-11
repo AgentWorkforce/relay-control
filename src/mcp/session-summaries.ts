@@ -1,8 +1,9 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
-import { type McpContext, SharedSessionsToolError, sessionCitation, toolError } from "./context.js";
+import { BackendUnsupportedError, type McpContext, SharedSessionsToolError, sessionCitation, toolError } from "./context.js";
 import { noteResultOwners } from "./read-audit.js";
 import { recordedSummaryResponse } from "../sessions/summary.js";
+import { normalizeReadIncomplete, ReadIncompleteSchema } from "../sessions/read-incomplete.js";
 
 const timestamp = z.iso.datetime({ offset: true });
 const id = z.string().trim().min(1).max(512);
@@ -10,10 +11,23 @@ const cursor = z.string().min(1).max(4096);
 const annotations = { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false };
 const unsupported = "The selected backend does not support recorded session summaries (unsupported_by_backend).";
 
+/**
+ * A read API with READ_API_LIST_SHORT_SUMMARY_ENABLED off refuses the
+ * includeShortSummary opt-in with 501 param_includeShortSummary. One refusal
+ * is remembered for this process for a while, so later list calls skip the
+ * opt-in instead of sending a request known to fail; the window is short so
+ * turning the flag on later is picked up without a Control restart.
+ */
+export const SHORT_SUMMARY_REFUSAL_TTL_MS = 5 * 60_000;
+let shortSummaryRefusedUntil = 0;
+/** Test seam: forget a remembered refusal. */
+export function resetShortSummaryRefusal(): void { shortSummaryRefusedUntil = 0; }
+
 // Read only recorded summaries, never the generic `summary` field (which can
 // be a task title). Omitted fields stay unknown, distinct from a recorded
 // row with no generated summary yet, without hiding the session metadata.
 const listPage = z.object({
+  incomplete: ReadIncompleteSchema.optional(),
   sessions: z.array(z.object({
     sessionId: id, source: id, userIds: z.array(id), projectId: z.string().nullable(),
     lastTs: timestamp, shortSummary: z.string().max(2000).refine(value => Array.from(value).length <= 1000).nullish(),
@@ -50,7 +64,8 @@ export function registerSessionSummaries(server: McpServer, context: McpContext)
       limit: z.number().int().min(1).max(50).default(20),
       cursor: cursor.optional().describe("Opaque next_cursor from the preceding call; keep the same filters."),
     },
-    outputSchema: { workspace_id: z.string(), sessions: z.array(session).max(50), next_cursor: cursor.nullable() },
+    outputSchema: { workspace_id: z.string(), sessions: z.array(session).max(50), next_cursor: cursor.nullable(),
+      incomplete: ReadIncompleteSchema.optional().describe("Present when the directory reported this page's coverage as incomplete: an empty or short page then does not mean nothing matched.") },
     annotations,
   }, async input => {
     try {
@@ -59,7 +74,9 @@ export function registerSessionSummaries(server: McpServer, context: McpContext)
         return [];
       });
       const names = new Map(members.map(member => [member.userId, member.name ?? member.email]));
-      const params = new URLSearchParams({ limit: String(input.limit), includeShortSummary: "recorded" });
+      const params = new URLSearchParams({ limit: String(input.limit) });
+      const summaryRefused = Date.now() < shortSummaryRefusedUntil;
+      if (!summaryRefused) params.set("includeShortSummary", "recorded");
       if (input.since) params.set("lastTsAfter", input.since);
       // projectContains also searches the recorded repository URL. Push a
       // repo-only filter into the directory so the limit counts matching
@@ -77,7 +94,19 @@ export function registerSessionSummaries(server: McpServer, context: McpContext)
         if (matches.length !== 1) throw new SharedSessionsToolError("Choose one unambiguous workspace member ID, name or email.");
         params.set("user", matches[0]!.userId);
       }
-      const parsed = listPage.safeParse(await context.readHistory(`/v1/sessions?${params}`));
+      // On 501 param_includeShortSummary, list the sessions without the opt-in
+      // (their summaries then report "unsupported") instead of failing the
+      // whole directory read, and remember the refusal (see above).
+      const body = await context.readHistory(`/v1/sessions?${params}`).catch((error: unknown) => {
+        if (summaryRefused || !(error instanceof BackendUnsupportedError) || error.reason !== "param_includeShortSummary") throw error;
+        shortSummaryRefusedUntil = Date.now() + SHORT_SUMMARY_REFUSAL_TTL_MS;
+        params.delete("includeShortSummary");
+        return context.readHistory(`/v1/sessions?${params}`);
+      });
+      // Validate the coverage marker before Zod could strip it (as parsePage):
+      // an incomplete page must not read as a complete no-match.
+      const parsed = listPage.safeParse(body && typeof body === "object" && !Array.isArray(body)
+        ? normalizeReadIncomplete(body as Record<string, unknown>) : body);
       if (!parsed.success || parsed.data.sessions.length > input.limit) throw new SharedSessionsToolError(unsupported);
       const page = parsed.data;
       const selected = page.sessions.filter(row => !input.repo || row.catalog?.repoUrl?.toLowerCase().includes(input.repo.toLowerCase()));
@@ -91,7 +120,7 @@ export function registerSessionSummaries(server: McpServer, context: McpContext)
         transcript_status: "not_verified" as const,
         short_summary_generated_at: row.shortSummaryGeneratedAt ?? null,
         citation_url: sessionCitation(context.origin, row.sessionId, row.source),
-      })), next_cursor: page.nextCursor });
+      })), next_cursor: page.nextCursor, ...(page.incomplete ? { incomplete: page.incomplete } : {}) });
       noteResultOwners(result, selected.map(row => ({ sessionId: row.sessionId, source: row.source, userIds: row.userIds })));
       return result;
     } catch (error) { return toolError(error); }

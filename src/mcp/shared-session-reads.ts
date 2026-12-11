@@ -49,6 +49,72 @@ const IsoDateSchema = z
   .max(64)
   .refine((value) => Number.isFinite(Date.parse(value)), "Must be an ISO date-time");
 
+/** A window bound as toISOString() writes it for years 0000-9999 (24 characters). */
+const WINDOW_BOUND = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/u;
+const ISO_INSTANT = /^(\d{4}-\d{2}-\d{2})(?:[Tt ](\d{2}:\d{2}(?::\d{2}(?:\.\d{1,9})?)?)([Zz]|[+-]\d{2}:?\d{2})?)?$/u;
+/**
+ * An ISO 8601 date-time as one instant, whatever the server's timezone. Only
+ * `YYYY-MM-DD`, optionally followed by `T`/`t`/space and `HH:MM[:SS[.fff]]`
+ * and an optional `Z` or `±HH[:]MM` offset, is accepted; a value without an
+ * offset (or date-only) is UTC. Anything else (`2026/12/10 12:00`) is refused
+ * rather than parsed by Date in server-local time.
+ */
+export function utcInstant(value: string): string {
+  const match = ISO_INSTANT.exec(value.trim());
+  if (!match) throw new SharedSessionsToolError("Pass since and until as ISO 8601 date-times, such as 2026-12-10T12:00:00Z.");
+  const [, date, time = "00:00:00", zone] = match;
+  const refuse = () => new SharedSessionsToolError("Pass since and until as ISO 8601 date-times, such as 2026-12-10T12:00:00Z.");
+  // Date rolls impossible fields over (2026-02-30 is March 2, 24:00 the next
+  // day): require a real calendar date and clock time instead.
+  const [hours, minutes, seconds = "0"] = time.split(":");
+  const calendar = new Date(`${date}T00:00:00Z`);
+  if (!Number.isFinite(calendar.getTime()) || calendar.toISOString().slice(0, 10) !== date ||
+      Number(hours) > 23 || Number(minutes) > 59 || Number(seconds) >= 60 ||
+      (zone && zone.length > 1 && (Number(zone.slice(1, 3)) > 23 || Number(zone.slice(-2)) > 59))) throw refuse();
+  const offset = !zone || zone === "z" || zone === "Z" ? "Z" : zone.length === 5 ? `${zone.slice(0, 3)}:${zone.slice(3)}` : zone;
+  const instant = new Date(`${date}T${time}${offset}`);
+  if (!Number.isFinite(instant.getTime())) throw refuse();
+  const iso = instant.toISOString();
+  // An offset can move a year-0000/9999 bound to a signed six-digit year that
+  // the continuation envelope (WINDOW_BOUND) does not carry: refuse it up front.
+  if (!WINDOW_BOUND.test(iso)) throw refuse();
+  return iso;
+}
+
+/**
+ * A windowed agent listing's continuation cursor carries its window, because
+ * the directory's keyset cursor does not: a cursor-only next call must apply
+ * the same lastTsAfter/lastTsBefore as the page that produced it.
+ * Envelope: `agw1.` + base64url(`<after>|<before>|<directory cursor>`), where
+ * after/before are empty or a 24-character toISOString(), so its length is
+ * bounded by AGENT_CURSOR_MAX_LENGTH for any directory cursor the tool accepts.
+ */
+const AGENT_WINDOW_CURSOR = "agw1.";
+export const AGENT_CURSOR_MAX_LENGTH =
+  AGENT_WINDOW_CURSOR.length + Math.ceil((2 * 24 + 2 + MAX_CURSOR_LENGTH) / 3) * 4;
+type AgentWindow = { after?: string; before?: string };
+
+function wrapAgentCursor(cursor: string | null, window: AgentWindow): string | null {
+  if (cursor === null || (!window.after && !window.before)) return cursor;
+  return AGENT_WINDOW_CURSOR + Buffer.from(`${window.after ?? ""}|${window.before ?? ""}|${cursor}`, "utf8").toString("base64url");
+}
+
+function unwrapAgentCursor(cursor: string | undefined, explicit: AgentWindow): { cursor?: string; window: AgentWindow } {
+  if (!cursor?.startsWith(AGENT_WINDOW_CURSOR)) return { ...(cursor ? { cursor } : {}), window: explicit };
+  const invalid = () => new SharedSessionsToolError("That cursor is not valid. Start the agent listing again without a cursor.");
+  const decoded = Buffer.from(cursor.slice(AGENT_WINDOW_CURSOR.length), "base64url").toString("utf8");
+  const first = decoded.indexOf("|"), second = first < 0 ? -1 : decoded.indexOf("|", first + 1);
+  if (second < 0) throw invalid();
+  const after = decoded.slice(0, first), before = decoded.slice(first + 1, second), inner = decoded.slice(second + 1);
+  if ((after && !WINDOW_BOUND.test(after)) || (before && !WINDOW_BOUND.test(before)) || (!after && !before) ||
+      !inner || inner.length > MAX_CURSOR_LENGTH) throw invalid();
+  const window: AgentWindow = { ...(after ? { after } : {}), ...(before ? { before } : {}) };
+  if ((explicit.after && explicit.after !== window.after) || (explicit.before && explicit.before !== window.before)) {
+    throw new SharedSessionsToolError("A continuation keeps the first page's since and until. Repeat them unchanged or omit them.");
+  }
+  return { cursor: inner, window };
+}
+
 const WorkspaceIdSchema = z
   .string()
   .trim()
@@ -69,7 +135,8 @@ const CursorSchema = z
   .string()
   .trim()
   .min(1)
-  .max(MAX_CURSOR_LENGTH)
+  .max(AGENT_CURSOR_MAX_LENGTH)
+  .refine((value) => value.length <= MAX_CURSOR_LENGTH || value.startsWith("agw1."), `Must be at most ${MAX_CURSOR_LENGTH} characters`)
   .optional()
   .describe("Opaque continuation cursor returned by the preceding call.");
 
@@ -431,8 +498,8 @@ export function registerSharedSessionReads(mcpServer: McpServer, context: McpCon
       source: SourceSchema,
       project: z.string().trim().min(1).max(512).optional()
         .describe("Case-insensitive substring of the session's project id, such as relay-control."),
-      since: IsoDateSchema.optional().describe("Transcript search defaults to 90 days before until (or now). Pass an earlier timestamp to search older transcripts."),
-      until: IsoDateSchema.optional(),
+      since: IsoDateSchema.optional().describe("Transcript search defaults to 90 days before until (or now). Pass an earlier timestamp to search older transcripts. For an agent listing, sessions last active at or after this time; a time without an offset is UTC, and next_cursor keeps the window."),
+      until: IsoDateSchema.optional().describe("For an agent listing, sessions last active before this time; a time without an offset is UTC, and next_cursor keeps the window."),
       limit: z.number().int().min(1).max(20).default(10),
       cursor: CursorSchema,
       max_content: z.number().int().min(100).max(MAX_CONTENT_LENGTH).default(1_200),
@@ -451,9 +518,18 @@ export function registerSharedSessionReads(mcpServer: McpServer, context: McpCon
         const list = new URLSearchParams({ agent, limit: String(input.limit) });
         if (input.source) list.set("source", input.source);
         if (input.project) list.set("projectContains", input.project);
-        if (input.since) list.set("since", input.since);
-        if (input.until) list.set("until", input.until);
-        if (input.cursor) list.set("cursor", input.cursor);
+        // The session list bounds activity with lastTsAfter/lastTsBefore; the
+        // native read API answers since/until on /v1/sessions with 501
+        // param_since/param_until, so an agent listing with a window failed.
+        // A windowed page's cursor carries the window (see wrapAgentCursor).
+        const explicit: AgentWindow = {
+          ...(input.since ? { after: utcInstant(input.since) } : {}),
+          ...(input.until ? { before: utcInstant(input.until) } : {}),
+        };
+        const { cursor: upstreamCursor, window } = unwrapAgentCursor(input.cursor, explicit);
+        if (window.after) list.set("lastTsAfter", window.after);
+        if (window.before) list.set("lastTsBefore", window.before);
+        if (upstreamCursor) list.set("cursor", upstreamCursor);
         const listStarted = performance.now();
         const listBody = await context.readHistory(`/v1/sessions?${list.toString()}`, { timeoutMessage: SEARCH_TIMEOUT_MESSAGE });
         const listMs = elapsedMs(listStarted);
@@ -468,7 +544,7 @@ export function registerSharedSessionReads(mcpServer: McpServer, context: McpCon
             citation_url: sessionCitation(origin, row.sessionId, row.source ?? undefined),
           })),
           ignored_agents: ignored,
-          next_cursor: sessions.nextCursor ?? null,
+          next_cursor: wrapAgentCursor(sessions.nextCursor ?? null, window),
           correlation_id: correlationId,
           history_ms: listMs,
           ...(sessions.incomplete ? { incomplete: sessions.incomplete } : {}),
