@@ -4,7 +4,8 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { BackendUnsupportedError, type McpContext } from "../src/mcp/context.js";
-import { registerSharedSessionReads } from "../src/mcp/shared-session-reads.js";
+import { registerSharedSessionReads, utcInstant } from "../src/mcp/shared-session-reads.js";
+import { resetShortSummaryRefusal } from "../src/mcp/session-summaries.js";
 import { resultSessionsOf, buildReadAuditRecord, AUDITED_READ_TOOLS } from "../src/mcp/read-audit.js";
 import { SHARED_SESSION_READ_TOOLS } from "../src/mcp/catalog.js";
 
@@ -15,6 +16,8 @@ const row = () => ({ sessionId: "fake/session", source: "codex", userIds: ["user
 const page = () => ({ sessions: [row()], nextCursor: "b96l1:opaque-page" });
 type Setup = { body?: unknown; readError?: Error; members?: () => Promise<any[]> };
 async function fixture(t: TestContext, options: Setup = {}) {
+  resetShortSummaryRefusal();
+  t.after(resetShortSummaryRefusal);
   const paths: string[] = [];
   const context = { workspace: { id: "ws-a", organizationId: "org-a" }, origin: "https://relay.example.test",
     members: options.members ?? (async () => [{ userId: "user-a", name: "Example User", email: "fake@example.test" }]),
@@ -291,4 +294,98 @@ test("an agent listing bounds its window with lastTsAfter/lastTsBefore, never si
   assert.equal(params.get("lastTsBefore"), "2026-12-10T00:00:00.000Z");
   assert.equal(params.has("since"), false);
   assert.equal(params.has("until"), false);
+});
+
+test("a remembered short-summary refusal skips the known-failing opt-in on later calls", async t => {
+  const paths: string[] = [];
+  const f = await fixture(t);
+  (f.context as any).readHistory = async (path: string) => {
+    paths.push(path);
+    if (new URL(path, "https://reader.test").searchParams.has("includeShortSummary")) {
+      throw new BackendUnsupportedError("param_includeShortSummary");
+    }
+    return { sessions: [], nextCursor: null };
+  };
+  data(await call(f.client, "list_session_summaries", {}));
+  data(await call(f.client, "list_session_summaries", {}));
+  assert.equal(paths.length, 3, "one refused request, its retry, then one direct request");
+  assert.equal(new URL(paths[2]!, "https://reader.test").searchParams.has("includeShortSummary"), false);
+});
+
+test("a remembered refusal does not hide a later 501 behind a retry loop", async t => {
+  const f = await fixture(t);
+  let calls = 0;
+  (f.context as any).readHistory = async (path: string) => {
+    calls += 1;
+    if (new URL(path, "https://reader.test").searchParams.has("includeShortSummary")) throw new BackendUnsupportedError("param_includeShortSummary");
+    throw new BackendUnsupportedError("directory_not_migrated");
+  };
+  const first: any = await call(f.client, "list_session_summaries", {});
+  const second: any = await call(f.client, "list_session_summaries", {});
+  assert.equal(first.isError, true); assert.equal(second.isError, true);
+  assert.equal(calls, 3);
+  assert.match(JSON.stringify(second), /directory_not_migrated/);
+});
+
+test("an incomplete directory page keeps its marker, through the fallback too", async t => {
+  for (const refuse of [false, true]) {
+    const f = await fixture(t);
+    (f.context as any).readHistory = async (path: string) => {
+      if (refuse && new URL(path, "https://reader.test").searchParams.has("includeShortSummary")) {
+        throw new BackendUnsupportedError("param_includeShortSummary");
+      }
+      return { sessions: [], nextCursor: null, incomplete: { reason: "session_partial" } };
+    };
+    const value = data(await call(f.client, "list_session_summaries", {}));
+    assert.deepEqual(value.sessions, []);
+    assert.deepEqual(value.incomplete, { reason: "session_partial" }, `refuse=${refuse}`);
+  }
+  const complete = data(await call((await fixture(t)).client, "list_session_summaries", {}));
+  assert.equal("incomplete" in complete, false, "a complete page gains no field");
+  const bad = await fixture(t, { body: { sessions: [], nextCursor: null, incomplete: { reason: "made_up" } } });
+  const refused: any = await call(bad.client, "list_session_summaries", {});
+  assert.equal(refused.isError, true, "an unknown coverage marker is not a complete page");
+});
+
+test("reason codes: own keys only, camelCase codes named", () => {
+  for (const reason of ["constructor", "__proto__", "toString", "hasOwnProperty"]) {
+    const message = new BackendUnsupportedError(reason).publicMessage;
+    assert.equal(typeof message, "string", reason);
+    assert.match(message, /^The selected backend does not support this view \(unsupported_by_backend/u, reason);
+  }
+  assert.equal(new BackendUnsupportedError("param_includeAgentName").publicMessage,
+    "The selected backend does not support this view (unsupported_by_backend: param_includeAgentName).");
+});
+
+test("a cursor-only agent continuation keeps the first page's window", async t => {
+  const f = await fixture(t);
+  const first = data(await call(f.client, "search_shared_sessions", { agent: "gamma", since: "2026-12-01T00:00:00Z" }));
+  assert.match(first.next_cursor, /^agw1\./u);
+  data(await call(f.client, "search_shared_sessions", { agent: "gamma", cursor: first.next_cursor }));
+  const second = new URL(f.paths[1]!, "https://reader.test").searchParams;
+  assert.equal(second.get("lastTsAfter"), "2026-12-01T00:00:00.000Z");
+  assert.equal(second.get("cursor"), "b96l1:opaque-page", "the directory gets its own cursor back");
+  data(await call(f.client, "search_shared_sessions", { agent: "gamma", since: "2026-12-01T00:00:00.000Z", cursor: first.next_cursor }));
+  const changed: any = await call(f.client, "search_shared_sessions", { agent: "gamma", since: "2026-11-01T00:00:00Z", cursor: first.next_cursor });
+  assert.equal(changed.isError, true);
+  assert.match(JSON.stringify(changed), /keeps the first page's since and until/u);
+  const forged: any = await call(f.client, "search_shared_sessions", { agent: "gamma", cursor: "agw1.not-json" });
+  assert.equal(forged.isError, true);
+  const plain = data(await call(f.client, "search_shared_sessions", { agent: "gamma" }));
+  assert.equal(plain.next_cursor, "b96l1:opaque-page", "an unwindowed listing keeps the directory cursor as is");
+});
+
+test("offset-free agent bounds are UTC whatever the server timezone", async t => {
+  const previous = process.env.TZ;
+  process.env.TZ = "America/New_York";
+  t.after(() => { if (previous === undefined) delete process.env.TZ; else process.env.TZ = previous; });
+  assert.equal(utcInstant("2026-12-10T12:00:00"), "2026-12-10T12:00:00.000Z");
+  assert.equal(utcInstant("2026-12-10 12:00"), "2026-12-10T12:00:00.000Z");
+  assert.equal(utcInstant("2026-12-10"), "2026-12-10T00:00:00.000Z");
+  assert.equal(utcInstant("2026-12-10T12:00:00-05:00"), "2026-12-10T17:00:00.000Z");
+  const f = await fixture(t);
+  data(await call(f.client, "search_shared_sessions", { agent: "gamma", since: "2026-12-10T12:00:00", until: "2026-12-11T00:00:00.5" }));
+  const params = new URL(f.paths[0]!, "https://reader.test").searchParams;
+  assert.equal(params.get("lastTsAfter"), "2026-12-10T12:00:00.000Z");
+  assert.equal(params.get("lastTsBefore"), "2026-12-11T00:00:00.500Z");
 });

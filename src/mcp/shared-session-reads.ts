@@ -49,6 +49,55 @@ const IsoDateSchema = z
   .max(64)
   .refine((value) => Number.isFinite(Date.parse(value)), "Must be an ISO date-time");
 
+/**
+ * An ISO date-time as one instant, whatever the server's timezone: a value with
+ * a time but no offset (`2026-12-10T12:00:00`) is read as UTC, as a date-only
+ * value already is, never as server-local time.
+ */
+export function utcInstant(value: string): string {
+  const trimmed = value.trim().replace(/^(\d{4}-\d{2}-\d{2}) (?=\d)/u, "$1T");
+  const offsetFree = /T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?$/u.test(trimmed);
+  const instant = new Date(offsetFree ? `${trimmed}Z` : trimmed);
+  if (!Number.isFinite(instant.getTime())) throw new SharedSessionsToolError("Pass since and until as ISO date-times.");
+  return instant.toISOString();
+}
+
+/**
+ * A windowed agent listing's continuation cursor carries its window, because
+ * the directory's keyset cursor does not: a cursor-only next call must apply
+ * the same lastTsAfter/lastTsBefore as the page that produced it.
+ */
+const AGENT_WINDOW_CURSOR = "agw1.";
+const AgentWindowCursorSchema = z.strictObject({
+  c: z.string().min(1).max(MAX_CURSOR_LENGTH - 512),
+  a: z.string().max(64).optional(),
+  b: z.string().max(64).optional(),
+});
+type AgentWindow = { after?: string; before?: string };
+
+function wrapAgentCursor(cursor: string | null, window: AgentWindow): string | null {
+  if (cursor === null || (!window.after && !window.before)) return cursor;
+  const payload = { c: cursor, ...(window.after ? { a: window.after } : {}), ...(window.before ? { b: window.before } : {}) };
+  return AGENT_WINDOW_CURSOR + Buffer.from(JSON.stringify(payload)).toString("base64url");
+}
+
+function unwrapAgentCursor(cursor: string | undefined, explicit: AgentWindow): { cursor?: string; window: AgentWindow } {
+  if (!cursor?.startsWith(AGENT_WINDOW_CURSOR)) return { ...(cursor ? { cursor } : {}), window: explicit };
+  let parsed: z.infer<typeof AgentWindowCursorSchema>;
+  try {
+    const decoded = AgentWindowCursorSchema.safeParse(JSON.parse(Buffer.from(cursor.slice(AGENT_WINDOW_CURSOR.length), "base64url").toString("utf8")));
+    if (!decoded.success) throw new Error("invalid");
+    parsed = decoded.data;
+  } catch {
+    throw new SharedSessionsToolError("That cursor is not valid. Start the agent listing again without a cursor.");
+  }
+  const window: AgentWindow = { ...(parsed.a ? { after: parsed.a } : {}), ...(parsed.b ? { before: parsed.b } : {}) };
+  if ((explicit.after && explicit.after !== window.after) || (explicit.before && explicit.before !== window.before)) {
+    throw new SharedSessionsToolError("A continuation keeps the first page's since and until. Repeat them unchanged or omit them.");
+  }
+  return { cursor: parsed.c, window };
+}
+
 const WorkspaceIdSchema = z
   .string()
   .trim()
@@ -431,8 +480,8 @@ export function registerSharedSessionReads(mcpServer: McpServer, context: McpCon
       source: SourceSchema,
       project: z.string().trim().min(1).max(512).optional()
         .describe("Case-insensitive substring of the session's project id, such as relay-control."),
-      since: IsoDateSchema.optional().describe("Transcript search defaults to 90 days before until (or now). Pass an earlier timestamp to search older transcripts."),
-      until: IsoDateSchema.optional(),
+      since: IsoDateSchema.optional().describe("Transcript search defaults to 90 days before until (or now). Pass an earlier timestamp to search older transcripts. For an agent listing, sessions last active at or after this time; a time without an offset is UTC, and next_cursor keeps the window."),
+      until: IsoDateSchema.optional().describe("For an agent listing, sessions last active before this time; a time without an offset is UTC, and next_cursor keeps the window."),
       limit: z.number().int().min(1).max(20).default(10),
       cursor: CursorSchema,
       max_content: z.number().int().min(100).max(MAX_CONTENT_LENGTH).default(1_200),
@@ -454,9 +503,15 @@ export function registerSharedSessionReads(mcpServer: McpServer, context: McpCon
         // The session list bounds activity with lastTsAfter/lastTsBefore; the
         // native read API answers since/until on /v1/sessions with 501
         // param_since/param_until, so an agent listing with a window failed.
-        if (input.since) list.set("lastTsAfter", new Date(input.since).toISOString());
-        if (input.until) list.set("lastTsBefore", new Date(input.until).toISOString());
-        if (input.cursor) list.set("cursor", input.cursor);
+        // A windowed page's cursor carries the window (see wrapAgentCursor).
+        const explicit: AgentWindow = {
+          ...(input.since ? { after: utcInstant(input.since) } : {}),
+          ...(input.until ? { before: utcInstant(input.until) } : {}),
+        };
+        const { cursor: upstreamCursor, window } = unwrapAgentCursor(input.cursor, explicit);
+        if (window.after) list.set("lastTsAfter", window.after);
+        if (window.before) list.set("lastTsBefore", window.before);
+        if (upstreamCursor) list.set("cursor", upstreamCursor);
         const listStarted = performance.now();
         const listBody = await context.readHistory(`/v1/sessions?${list.toString()}`, { timeoutMessage: SEARCH_TIMEOUT_MESSAGE });
         const listMs = elapsedMs(listStarted);
@@ -471,7 +526,7 @@ export function registerSharedSessionReads(mcpServer: McpServer, context: McpCon
             citation_url: sessionCitation(origin, row.sessionId, row.source ?? undefined),
           })),
           ignored_agents: ignored,
-          next_cursor: sessions.nextCursor ?? null,
+          next_cursor: wrapAgentCursor(sessions.nextCursor ?? null, window),
           correlation_id: correlationId,
           history_ms: listMs,
           ...(sessions.incomplete ? { incomplete: sessions.incomplete } : {}),

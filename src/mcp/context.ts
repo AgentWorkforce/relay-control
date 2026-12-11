@@ -166,15 +166,24 @@ const UNSUPPORTED_REASON_MESSAGES: Record<string, string> = {
     "An administrator must run the one-time agent-catalog activation. Until then, find the sessions with " +
     "list_session_summaries or search_shared_sessions query text.",
 };
-/** A backend code is shown only when it is a plain code, never arbitrary upstream text. */
-const REASON_CODE = /^[a-z0-9_]{1,64}$/u;
+/**
+ * A backend code is shown only when it is a plain code (ASCII letters, digits
+ * and underscores, as in `param_includeAgentName`), never arbitrary upstream text.
+ */
+const REASON_CODE = /^[A-Za-z0-9_]{1,64}$/u;
+
+/** The public message for a 501 reason. Own keys only: `constructor` or `__proto__` is just an unlisted code. */
+function unsupportedMessage(reason: string): string {
+  if (Object.hasOwn(UNSUPPORTED_REASON_MESSAGES, reason)) return UNSUPPORTED_REASON_MESSAGES[reason]!;
+  return REASON_CODE.test(reason)
+    ? `The selected backend does not support this view (unsupported_by_backend: ${reason}).`
+    : "The selected backend does not support this view (unsupported_by_backend).";
+}
 
 /** The read API answered 501 for this view; `reason` is its code (see unsupportedReason). */
 export class BackendUnsupportedError extends SharedSessionsToolError {
   constructor(readonly reason: string) {
-    super(UNSUPPORTED_REASON_MESSAGES[reason] ?? (REASON_CODE.test(reason)
-      ? `The selected backend does not support this view (unsupported_by_backend: ${reason}).`
-      : "The selected backend does not support this view (unsupported_by_backend)."));
+    super(unsupportedMessage(reason));
     this.name = "BackendUnsupportedError";
   }
 }
