@@ -175,7 +175,10 @@ import { isListedRelayAgent } from "./mcp/team-activity.js";
 import {
   erasureTarget,
   eraseSession,
+  OPERATOR_SCOPE,
+  ownerEraseUnavailable,
   readSessionErasure,
+  type ErasureScope,
   requireErasureApi,
   SessionErasureError,
   SessionErasureProbe,
@@ -540,19 +543,37 @@ export function createApp(input: {
         log: (message, fields) => console.warn(`[selfhost-api] ${message}`, fields),
       })
     : null;
+  // Does the pipeline offer the owner-only erase a member's DELETE uses?
+  // Read from its feature endpoint, never inferred from the owner route.
+  const ownerErasureProbe = config.sessionErasureApi
+    ? new SessionErasureProbe(config.sessionErasureApi, {
+        feature: "owner",
+        log: (message, fields) => console.warn(`[selfhost-api] ${message}`, fields),
+      })
+    : null;
   // Installation wiring, not an opt-in SELFHOST_FEATURES name or a grant to
   // the caller. DELETE still checks organization role and the operator gate.
   // `wait` false (readiness) never waits on the erase probe.
-  const capabilities = async (wait = true) => ({
-    ...features,
-    session_delete: erasureProbe !== null && operatorControlsEntitled() && await erasureProbe.live(wait),
-    // Session reads follow per-session access (docs/sessions-read-api.md#session-access).
-    session_access: sessionAccessConfigured(config) && Boolean(config.relayhistoryUrl),
-    // Desktop enrollment keys (docs/identity.md): always served.
-    enrollment_keys: true,
-    // Member self-mint at POST /api/v1/me/enrollment-keys (SELFHOST_ENROLLMENT_SELF_RENEWAL).
-    enrollment_self_mint: config.enrollmentSelfRenewal !== false,
-  });
+  const capabilities = async (wait = true) => {
+    // Both probes start together, so a cold read waits at most one probe bound.
+    const [sessionDelete, sessionDeleteOwn] = await Promise.all([
+      erasureProbe !== null && operatorControlsEntitled() ? erasureProbe.live(wait) : false,
+      ownerErasureProbe !== null && operatorControlsEntitled() ? ownerErasureProbe.live(wait) : false,
+    ]);
+    return {
+      ...features,
+      session_delete: sessionDelete,
+      // Members may delete sessions they own (docs/session-erasure.md). Not a
+      // per-session verdict: the pipeline proves ownership on every request.
+      session_delete_own: sessionDeleteOwn,
+      // Session reads follow per-session access (docs/sessions-read-api.md#session-access).
+      session_access: sessionAccessConfigured(config) && Boolean(config.relayhistoryUrl),
+      // Desktop enrollment keys (docs/identity.md): always served.
+      enrollment_keys: true,
+      // Member self-mint at POST /api/v1/me/enrollment-keys (SELFHOST_ENROLLMENT_SELF_RENEWAL).
+      enrollment_self_mint: config.enrollmentSelfRenewal !== false,
+    };
+  };
   // Usage page counters: written only while the `usage` feature is selected.
   const usage = new UsageStore(store.database, () => input.now?.() ?? new Date());
   const desktopReleases = config.desktopReleasesRepo
@@ -1097,6 +1118,32 @@ export function createApp(input: {
       throw new HttpError(403, "forbidden", "Organization admin role required");
     }
     return auth;
+  }
+
+  /**
+   * A member erases only in the workspace their credential is bound to, and
+   * only one they still belong to, exactly as workspaceAccess binds member
+   * reads. The pipeline's owner check sees Control's service bearer, not the
+   * caller's token, so the binding must hold here.
+   */
+  async function memberWorkspaceBound(auth: Auth, workspaceId: string): Promise<void> {
+    if (auth.kind !== "user" || workspaceId !== auth.principal.workspaceId ||
+        !await store.workspaceForUser(workspaceId, auth.principal.userId)) {
+      throw new HttpError(404, "workspace_not_found", "Workspace not found");
+    }
+  }
+
+  /** Owners, admins and the bootstrap bearer erase as operators; anyone else only their own sessions. */
+  async function erasureScope(auth: Auth, organizationId: string): Promise<ErasureScope> {
+    if (auth.kind !== "user") return OPERATOR_SCOPE;
+    // An unexchanged Desktop sign-in handoff never authorizes a permanent erase.
+    if (auth.principal.pendingHandoff) {
+      throw new HttpError(403, "handoff_not_exchanged", "Exchange the sign-in handoff first");
+    }
+    const role = await store.memberRole(organizationId, auth.principal.userId);
+    // Removed since the access check: no erase, not even of their own sessions.
+    if (!role) throw new HttpError(404, "organization_not_found", "Organization not found");
+    return role === "owner" || role === "admin" ? OPERATOR_SCOPE : { kind: "owner", userId: auth.principal.userId };
   }
 
   // Standard installs: the node token proves the node against Relaycast; it
@@ -3352,12 +3399,13 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       return;
     }
 
-    // Operator session hard delete (docs/session-erasure.md). Erases session
-    // data only: organization membership is never touched.
+    // Session hard delete (docs/session-erasure.md). Owners/admins erase any
+    // session; a member erases only their own, proven by the pipeline's
+    // owner-only route. Erases session data only: membership is never touched.
     const sessionErase = routeMatch(path, /^\/api\/v1\/organizations\/([^/]+)\/sessions\/([^/]+)$/);
     if (sessionErase && method === "DELETE") {
       const [organizationId, sessionId] = sessionErase as [string, string];
-      const auth = await organizationAccess(request, organizationId, true);
+      const auth = await organizationAccess(request, organizationId);
       if (!operatorControlsEntitled()) {
         throw new HttpError(403, "operator_controls_not_entitled", "Operator controls are not enabled for this installation");
       }
@@ -3366,11 +3414,17 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       }
       const api = requireErasureApi(config);
       const target = await erasureTarget(store.database, organizationId, sessionId, url.searchParams);
+      const scope = await erasureScope(auth, organizationId);
+      if (scope.kind === "owner") {
+        await memberWorkspaceBound(auth, target.workspaceId);
+        if (!await ownerErasureProbe?.live()) throw ownerEraseUnavailable();
+      }
       const result = await eraseSession(
         store.database,
         api,
         target,
         auth.kind === "user" ? { kind: "user", userId: auth.principal.userId } : { kind: "bootstrap" },
+        scope,
       );
       json(response, result.status === "in_progress" ? 202 : 200, result, true);
       return;
@@ -3379,10 +3433,16 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
     const sessionErasure = routeMatch(path, /^\/api\/v1\/organizations\/([^/]+)\/sessions\/([^/]+)\/erasure$/);
     if (sessionErasure && method === "GET") {
       const [organizationId, sessionId] = sessionErasure as [string, string];
-      await organizationAccess(request, organizationId, true);
+      const auth = await organizationAccess(request, organizationId);
       const api = requireErasureApi(config);
       const target = await erasureTarget(store.database, organizationId, sessionId, url.searchParams);
-      json(response, 200, await readSessionErasure(store.database, api, target), true);
+      // A member reads only through the owner route, which refuses a session they do not own.
+      const scope = await erasureScope(auth, organizationId);
+      if (scope.kind === "owner") {
+        await memberWorkspaceBound(auth, target.workspaceId);
+        if (!await ownerErasureProbe?.live()) throw ownerEraseUnavailable();
+      }
+      json(response, 200, await readSessionErasure(store.database, api, target, scope), true);
       return;
     }
 

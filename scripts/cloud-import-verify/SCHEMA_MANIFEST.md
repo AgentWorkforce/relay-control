@@ -1,6 +1,6 @@
 # Reviewed target schema and verification scope
 
-`schema-manifest.json` is a committed reference built from all 113 checked-in
+`schema-manifest.json` is a committed reference built from all 114 checked-in
 Control migrations (including Codex sender adoption, Skip task grants, Grok
 routine receipts, the workspace group directory and the device web-session
 binding, operator-approved OP runtime authority, human inbox requests,
@@ -11,7 +11,11 @@ Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 159 tables and 2,879 logical catalogue objects.
+The mandatory inventory has 159 tables and 2,881 logical catalogue objects.
+
+0114 adds 2 catalogue objects for member own-session erase attribution: the
+`session_erasures.actor_pending` column and the `session_erasures_pending_not_completed`
+CHECK constraint. All prior definitions and all 113 prior migration hashes remain unchanged.
 It covers tables/relation kind and RLS flags, column types/positions/nullability/
 defaults/identity/generated/collation, constraints and definitions/validation/
 deferral/FK-trigger state, indexes and definitions/predicates/validity/readiness/

@@ -155,6 +155,7 @@ export async function seedTenant(api: Api) {
     otherWorkspaceId: other,
     ownerToken: await login(org.body.owner.id, primary),
     otherOwnerToken: await login(org.body.owner.id, other),
+    memberUserId: member.body.userId as string,
     memberToken: await login(member.body.userId, primary),
   };
 }

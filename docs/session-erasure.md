@@ -1,6 +1,6 @@
 # Session hard delete
 
-An organization owner/admin can permanently erase one session and its derived server-side artifacts (transcript
+An organization owner/admin can permanently erase any session, and a member can erase a session they own (see "Delete your own session"). Erase removes one session and its derived server-side artifacts (transcript
 objects, buffered batches, ledger rows, search indexes, summaries and briefs) without using the end-user UI. Erasing a
 session does not offboard its user: organization membership is never touched.
 
@@ -54,7 +54,7 @@ handling (a pipeline that is switched off after a live verdict still answers 501
 ## Delete a session
 
 `DELETE /api/v1/organizations/{org}/sessions/{sessionId}` (also under `/cloud/api/v1/...` with the session cookie;
-cookie callers need an allowed Origin or `Sec-Fetch-Site: same-origin`). Owner/admin or bootstrap bearer; members 403,
+cookie callers need an allowed Origin or `Sec-Fetch-Site: same-origin`). Owner/admin or bootstrap bearer for any session; members for their own sessions only (below),
 other organizations 404. A session id is only unique within its workspace and source, so `workspaceId` and `source`
 are required query parameters on both routes (400 `invalid_session_target` without them, 404 `workspace_not_found` if
 the workspace is not in the organization).
@@ -81,12 +81,14 @@ All-zero counts therefore mean nothing was found, so check the id, workspace and
 
 ## Verify a delete
 
-`GET /api/v1/organizations/{org}/sessions/{sessionId}/erasure?workspaceId=&source=` (owner/admin or bootstrap bearer)
+`GET /api/v1/organizations/{org}/sessions/{sessionId}/erasure?workspaceId=&source=` (owner/admin or bootstrap bearer for
+any session; a member for a session they own, through the owner route, see "Delete your own session")
 returns the pipeline's receipt, with ids and counts only and never content. 404 `erasure_not_found` means no erase
 exists for that session.
 
-Under per-session access (see [sessions-read-api.md](sessions-read-api.md#session-access)) neither route checks
-whether the caller may read the session, and neither needs to: the target is only the ids the caller supplied
+Under per-session access (see [sessions-read-api.md](sessions-read-api.md#session-access)) an operator's request does
+not check whether the caller may read the session, and does not need to. A member's request is different: it goes through
+the pipeline's owner route, which proves the member owns the session. For operators the target is only the ids the caller supplied
 (organization, workspace, source, session), and the receipt carries those ids, the request id, status, timestamps,
 artifact counts and states, flags and the acting user id, never the session's owner, title or content.
 
@@ -128,7 +130,8 @@ Both events are written to `admin_audit_events` with the organization and worksp
 
 - `session.hard_delete.requested`: one per `DELETE` that passes authorization, committed before the pipeline is called.
 - `session.hard_deleted`: exactly once per session and source, when Control first observes completion on a `DELETE` or
-  the verification read, attributed to whoever first requested the erase. A long-running erase is audited when it is
+  the verification read, attributed to the confirmed requester: an operator, or a member whose request the pipeline
+  accepted (a provisional member attribution is never credited; see "Delete your own session"). A long-running erase is audited when it is
   next polled, so poll until it completes.
 
 ## Internal pipeline contract
@@ -145,3 +148,46 @@ Control calls the pipeline with `Authorization: Bearer <SESSION_ERASE_API_SECRET
 A completed status means every artifact is `done` or `not_applicable`, each store is verified erased, and a late
 in-flight upload can no longer restore the session. The receipt outlives the erase, and a failed erase can be retried
 with another `POST`.
+
+## Delete your own session
+
+A member (any role other than owner or admin) may delete a session they own with the same `DELETE`, and read its
+receipt with the same `GET .../erasure`. Control never decides ownership itself: it calls the pipeline's owner-only
+route, `<erase path>/owners/{callerUserId}`, always with the caller's own user id, and never falls back to the operator
+route. The pipeline erases only when it can prove, atomically, that every stored copy of the session (every alias and
+pending writer) belongs to that user; absent, foreign, mixed or unknown ownership is refused before anything changes.
+
+A member's request is also bound to their credential's workspace, exactly like member session reads: `workspaceId` must
+be the workspace the token or cookie was issued for, and one the member still belongs to.
+
+| Status (member requests) | Meaning |
+| --- | --- |
+| 403 `not_session_owner` | Not the caller's session, or ownership cannot be proven. It never says whether the session exists |
+| 403 `handoff_not_exchanged` | The credential is an unexchanged Desktop sign-in handoff (refused for every caller, DELETE and GET) |
+| 403 `operator_controls_not_entitled` | `SELFHOST_OPERATOR_CONTROLS` forbids writes (DELETE only; the read is never gated) |
+| 404 `organization_not_found` | The caller is no longer a member of the organization (every caller, DELETE and GET) |
+| 404 `workspace_not_found` | `workspaceId` is not the credential's workspace, or the member no longer belongs to it |
+| 501 `not_implemented` | The pipeline does not offer the owner route: its capabilities read does not report `session_delete_own` (DELETE and GET) |
+
+`capabilities.session_delete_own` (below) also folds in the operator-controls gate, so it is false while that gate
+forbids writes even though a member's receipt read still works; the route answers above are authoritative.
+
+Everything else (receipts, idempotency, the operator status codes) is the same as an operator delete.
+
+Audit: every member `DELETE` that passes authorization writes its own `session.hard_delete.requested` event naming the
+member. The `session.hard_deleted` completion event names the confirmed requester, which is not necessarily the member.
+Every request for one session, member or operator, claims the session's single ledger row and its stable request id
+before calling the pipeline, so concurrent, retried and crash-recovered requests always share one id. A member's
+attribution is provisional (`actor_pending`) until the pipeline accepts that member's request or answers that member's
+owner-route receipt read. An operator request takes a provisional attribution over; a confirmed one (for example an
+operator who asked first) never changes, so a later member request or read leaves the operator as the completion actor.
+A refused member is never credited. The completion audit is never written while attribution is provisional, and the
+database enforces it (`CHECK (NOT (actor_pending AND completed_at IS NOT NULL))`): an older Control replica during a
+mixed rollout or rollback fails its completion update instead of crediting a provisional actor.
+
+`capabilities.session_delete_own` is true only when erase is configured, the operator-controls gate permits writes, and
+the pipeline's non-mutating `GET /internal/v1/session-erase/capabilities` answers 200 with
+`features.session_delete_own: true` (the pipeline reports that only when the owner routes and its database safeguards
+are ready). Any other status, a timeout or an unreachable pipeline is false. A 403 from the owner route is never read as
+readiness. The verdict is cached and refreshed like `session_delete`. The dashboard shows members the Delete session
+control only while it is true, and only on sessions they own.

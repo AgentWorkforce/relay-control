@@ -18,17 +18,18 @@ const ARTIFACTS = Object.fromEntries([
 ].map((key) => [key, { count: 1, state: "done" }]));
 
 /** `raw` is sent verbatim instead of the JSON-serialized `body`. */
-type Reply = { status: number; body: unknown; raw?: string; headers?: Record<string, string> };
+/** `drop` destroys the connection after the request is read: the answer is lost. */
+type Reply = { status: number; body: unknown; raw?: string; headers?: Record<string, string>; drop?: boolean };
 type Call = { method: string; path: string; authorization?: string; body: any };
 
 async function fakePipeline(t: TestContext) {
   const calls: Call[] = [];
-  const state: { reply: (call: Call) => Reply } = { reply: () => ({ status: 503, body: {} }) };
+  const state: { reply: (call: Call) => Reply | Promise<Reply> } = { reply: () => ({ status: 503, body: {} }) };
   let requestId = "";
   const server = createServer((request, response) => {
     const chunks: Buffer[] = [];
     request.on("data", (chunk: Buffer) => chunks.push(chunk));
-    request.on("end", () => {
+    request.on("end", async () => {
       const text = Buffer.concat(chunks).toString("utf8");
       const call: Call = {
         method: request.method ?? "",
@@ -38,7 +39,11 @@ async function fakePipeline(t: TestContext) {
       };
       calls.push(call);
       if (call.body?.requestId) requestId = call.body.requestId;
-      const reply = state.reply(call);
+      const reply = await state.reply(call);
+      if (reply.drop) {
+        request.socket.destroy();
+        return;
+      }
       if (reply.raw !== undefined) {
         response.writeHead(reply.status, { "content-type": "application/json", ...reply.headers });
         response.end(reply.raw);
@@ -125,6 +130,10 @@ const PROBE_PATH = "/internal/v1/session-erase/organizations/relay-control%3Acap
 /** The pipeline contract's answer to a GET for a key with no erase. */
 const NOT_FOUND: Reply = { status: 404, body: { error: "erasure_not_found", feature: "session_erase" } };
 
+const CAPABILITIES_PATH = "/internal/v1/session-erase/capabilities";
+const OWN_READY: Reply = { status: 200, body: { features: { session_delete_own: true } } };
+const read0 = (read: { body: any }) => read.body.capabilities.session_delete_own as boolean;
+
 function operatorControls(t: TestContext, mode: string) {
   const previous = process.env.SELFHOST_OPERATOR_CONTROLS;
   process.env.SELFHOST_OPERATOR_CONTROLS = mode;
@@ -156,7 +165,12 @@ test("session_delete is advertised once the pipeline erase route answers, withou
   assert.equal(cookie.headers.get("cache-control"), "no-store");
   assert.equal((await app.api("/api/v1/capabilities")).status, 401);
   // One cached probe: a side-effect-free GET for the sentinel key, with the real bearer.
-  assert.deepEqual(pipeline.calls.map((call) => [call.method, call.path, call.authorization]), [["GET", PROBE_PATH, `Bearer ${SECRET}`]]);
+  // (plus the owner-erase feature read, which the 500 here keeps false).
+  assert.deepEqual(pipeline.calls.map((call) => [call.method, call.path, call.authorization]), [
+    ["GET", PROBE_PATH, `Bearer ${SECRET}`],
+    ["GET", CAPABILITIES_PATH, `Bearer ${SECRET}`],
+  ]);
+  assert.equal(read0(await app.api("/api/v1/capabilities", { token: tenant.ownerToken })), false);
 
   for (const mode of ["off", "invalid"]) {
     process.env.SELFHOST_OPERATOR_CONTROLS = mode;
@@ -165,7 +179,7 @@ test("session_delete is advertised once the pipeline erase route answers, withou
       assert.equal(read.body.capabilities.session_delete, false, mode);
     }
   }
-  assert.equal(pipeline.calls.length, 1);
+  assert.equal(pipeline.calls.filter((call) => call.path === PROBE_PATH).length, 1);
   assert.equal((await audits()).length, 0);
 });
 
@@ -309,8 +323,12 @@ test("session hard delete: owner erases, audits once, repeat is idempotent, memb
 test("session hard delete: authorization, entitlement and CSRF gates reach no pipeline", async (t) => {
   const { app, tenant, pipeline, base, path, erasure } = await setup(t);
   assert.equal((await app.api(path, { method: "DELETE" })).status, 401);
-  assert.equal((await app.api(path, { method: "DELETE", token: tenant.memberToken })).status, 403);
-  assert.equal((await app.api(erasure, { token: tenant.memberToken })).status, 403);
+  // A member without the pipeline's owner-only erase: 501, and nothing is erased or read.
+  for (const [route, method] of [[path, "DELETE"], [erasure, "GET"]] as const) {
+    const member = await app.api(route, { method, token: tenant.memberToken });
+    assert.equal(member.status, 501);
+    assert.equal(member.body.error, "not_implemented");
+  }
 
   for (const suffix of ["", `?workspaceId=${tenant.workspaceId}`, `?source=${SOURCE}`]) {
     const incomplete = await app.api(`${base}${suffix}`, { method: "DELETE", token: tenant.ownerToken });
@@ -347,7 +365,8 @@ test("session hard delete: authorization, entitlement and CSRF gates reach no pi
     assert.equal(invalid.body.error, "invalid_session_id");
   }
 
-  assert.equal(pipeline.calls.length, 0);
+  // Only the owner-erase feature read (one cached GET); no erase was ever called.
+  assert.deepEqual(pipeline.calls.map((call) => [call.method, call.path, call.body]), [["GET", CAPABILITIES_PATH, undefined]]);
 });
 
 test("session hard delete: in-progress erase completes and is audited through the read", async (t) => {
@@ -623,7 +642,11 @@ test("erase probe caches live verdicts longer than dead ones and serves the last
   assert.equal(call.init?.method, "GET");
   assert.equal(call.init?.body, undefined);
   assert.equal((call.init?.headers as Record<string, string>).authorization, `Bearer ${SECRET}`);
-  assert.deepEqual(logs, [{ live: false, result: 501 }, { live: true, result: 404 }, { live: false, result: 501 }]);
+  assert.deepEqual(logs, [
+    { feature: "erase", live: false, result: 501 },
+    { feature: "erase", live: true, result: 404 },
+    { feature: "erase", live: false, result: 501 },
+  ]);
   assert.equal(JSON.stringify(logs).includes(SECRET), false);
 });
 
@@ -665,5 +688,295 @@ test("erase probe bounds a hanging pipeline by its timeout", async () => {
   assert.equal(await probe.live(), false);
   clearTimeout(keepAlive);
   assert.ok(Date.now() - started < 2_000);
-  assert.deepEqual(logs, [{ live: false, result: "timeout" }]);
+  assert.deepEqual(logs, [{ feature: "erase", live: false, result: "timeout" }]);
+});
+
+/** A pipeline offering the owner-only erase; `erase` answers every erase call. */
+function ownerReady(erase: (call: Call) => Reply | Promise<Reply>) {
+  return (call: Call): Reply | Promise<Reply> => (call.method === "GET" && call.path === CAPABILITIES_PATH ? OWN_READY : erase(call));
+}
+const erases = (calls: Call[]) => calls.filter((call) => call.path !== CAPABILITIES_PATH && call.path !== PROBE_PATH);
+
+test("session_delete_own is read only from the pipeline's feature endpoint", async (t) => {
+  operatorControls(t, "always");
+  const cases: Array<[string, Reply, boolean]> = [
+    ["ready", OWN_READY, true],
+    ["feature false", { status: 200, body: { features: { session_delete_own: false } } }, false],
+    ["feature truthy string", { status: 200, body: { features: { session_delete_own: "true" } } }, false],
+    ["no features", { status: 200, body: {} }, false],
+    ["old pipeline 404", { status: 404, body: { error: "not_found" } }, false],
+    ["owner-route style 403", { status: 403, body: { error: "not_session_owner", feature: "session_erase" } }, false],
+    ["501", { status: 501, body: { error: "not_implemented", feature: "session_erase" } }, false],
+    ["401", { status: 401, body: { error: "invalid_token", feature: "session_erase" } }, false],
+  ];
+  for (const [label, reply, own] of cases) {
+    const { app, tenant, pipeline } = await setup(t);
+    pipeline.state.reply = (call) => (call.path === CAPABILITIES_PATH ? reply : { status: 500, body: {} });
+    const read = await app.api("/api/v1/capabilities", { token: tenant.memberToken });
+    assert.equal(read.status, 200, label);
+    assert.equal(read0(read), own, label);
+    const call = pipeline.calls.find((c) => c.path === CAPABILITIES_PATH)!;
+    assert.equal(call.method, "GET", label);
+    assert.equal(call.authorization, `Bearer ${SECRET}`, label);
+    assert.equal(call.body, undefined, label);
+  }
+  const { app, tenant, pipeline } = await setup(t);
+  pipeline.state.reply = ownerReady(() => ({ status: 500, body: {} }));
+  process.env.SELFHOST_OPERATOR_CONTROLS = "off";
+  assert.equal(read0(await app.api("/api/v1/capabilities", { token: tenant.memberToken })), false);
+});
+
+test("a member deletes their own session only through the owner route", async (t) => {
+  operatorControls(t, "always");
+  const { tenant, app, pipeline, path, erasure, internal, audits } = await setup(t);
+  const member = (tenant as typeof tenant & { memberUserId: string }).memberUserId;
+  pipeline.state.reply = ownerReady(() => ({ status: 200, body: receipt(tenant.organizationId) }));
+
+  const deleted = await app.api(path, { method: "DELETE", token: tenant.memberToken });
+  assert.equal(deleted.status, 200);
+  assert.equal(deleted.body.status, "completed");
+  assert.equal(deleted.body.audit.actorId, member);
+
+  const [post] = erases(pipeline.calls);
+  assert.equal(post!.method, "POST");
+  assert.equal(post!.path, `${internal}/${SESSION}/owners/${member}`);
+  assert.deepEqual(post!.body.actor, { kind: "user", id: member });
+
+  const read = await app.api(erasure, { token: tenant.memberToken });
+  assert.equal(read.status, 200);
+  const get = erases(pipeline.calls).at(-1)!;
+  assert.equal(get.method, "GET");
+  assert.equal(get.path, `${internal}/${SESSION}/owners/${member}`);
+
+  // Owners still use the operator route, never an owner path.
+  await app.api(path, { method: "DELETE", token: tenant.ownerToken });
+  assert.equal(erases(pipeline.calls).at(-1)!.path, `${internal}/${SESSION}`);
+
+  assert.ok((await audits()).some((event) => event.action === "session.hard_deleted" && event.actor_id === member));
+});
+
+test("a member's refused delete erases nothing and a later operator erase is the operator's", async (t) => {
+  operatorControls(t, "always");
+  const { tenant, app, pipeline, path, erasure, audits } = await setup(t);
+  const member = (tenant as typeof tenant & { memberUserId: string }).memberUserId;
+  pipeline.state.reply = ownerReady((call) => (call.path.includes("/owners/")
+    ? { status: 403, body: { error: "not_session_owner", feature: "session_erase" } }
+    : { status: 200, body: receipt(tenant.organizationId) }));
+
+  const refused = await app.api(path, { method: "DELETE", token: tenant.memberToken });
+  assert.equal(refused.status, 403);
+  assert.deepEqual(refused.body, { error: "not_session_owner", message: "You can only delete sessions you own" });
+  assert.equal((await app.api(erasure, { token: tenant.memberToken })).status, 403);
+  const ledger = async () => (await app.database.query<{ request_id: string; actor_id: string | null; actor_pending: boolean }>(
+    `SELECT request_id::text, actor_id, actor_pending FROM session_erasures WHERE organization_id = $1`, [tenant.organizationId],
+  )).rows;
+  const [pending] = await ledger();
+  assert.equal(pending!.actor_id, member);
+  assert.equal(pending!.actor_pending, true);
+
+  // The operator erase shares the request id and takes over the attribution.
+  const owner = await app.api(path, { method: "DELETE", token: tenant.ownerToken });
+  assert.equal(owner.status, 200);
+  assert.equal(erases(pipeline.calls).at(-1)!.body.requestId, pending!.request_id);
+  const [row] = await ledger();
+  assert.notEqual(row!.actor_id, member);
+  assert.equal(row!.actor_pending, false);
+  const completed = (await audits()).filter((event) => event.action === "session.hard_deleted");
+  assert.equal(completed.length, 1);
+  assert.equal(completed[0]!.actor_id, row!.actor_id);
+});
+
+test("an accepted member erase and a concurrent operator erase share one request id", async (t) => {
+  operatorControls(t, "always");
+  const { tenant, app, pipeline, path } = await setup(t);
+  const member = (tenant as typeof tenant & { memberUserId: string }).memberUserId;
+  let release!: () => void;
+  const parked = new Promise<void>((resolve) => { release = resolve; });
+  let accepted = "";
+  const unverified = (requestId: string) => ({
+    status: 200,
+    body: receipt(tenant.organizationId, {
+      requestId, status: "erased_unverified", verificationClass: "legacy_unverified", legacyResidual: "unverified",
+      sweepEndsAt: "2026-01-03T00:00:00.000Z", sweepExpired: false, failedPasses: 0, completedAt: null,
+      bytesErased: false, bytesErasedAt: null,
+    }),
+  });
+  pipeline.state.reply = ownerReady(async (call) => {
+    // The pipeline keeps the first accepted request id, as its idempotency does.
+    accepted ||= call.body?.requestId ?? "";
+    if (call.path.includes("/owners/")) await parked; // member's response is held after acceptance
+    return unverified(accepted);
+  });
+
+  const memberDelete = app.api(path, { method: "DELETE", token: tenant.memberToken });
+  const deadline = Date.now() + 5_000;
+  while (!accepted) {
+    if (Date.now() > deadline) throw new Error("member erase was not dispatched");
+    await new Promise((resolve) => setTimeout(resolve, 5));
+  }
+  const operator = await app.api(path, { method: "DELETE", token: tenant.ownerToken });
+  assert.equal(operator.status, 200, JSON.stringify(operator.body));
+  release();
+  const memberResult = await memberDelete;
+  assert.equal(memberResult.status, 200, JSON.stringify(memberResult.body));
+  const ids = erases(pipeline.calls).map((call) => call.body.requestId);
+  assert.equal(new Set(ids).size, 1);
+  // The operator asked outright while the member's acceptance was not yet recorded.
+  const [row] = (await app.database.query<{ actor_id: string; actor_pending: boolean }>(
+    `SELECT actor_id, actor_pending FROM session_erasures WHERE organization_id = $1`, [tenant.organizationId],
+  )).rows;
+  assert.notEqual(row!.actor_id, member);
+  assert.equal(row!.actor_pending, false);
+  // A retry keeps working.
+  assert.equal((await app.api(path, { method: "DELETE", token: tenant.ownerToken })).status, 200);
+});
+
+test("a member's accepted erase whose response is lost is retried with the same request id", async (t) => {
+  operatorControls(t, "always");
+  const { tenant, app, pipeline, path } = await setup(t);
+  const member = (tenant as typeof tenant & { memberUserId: string }).memberUserId;
+  let lose = true;
+  pipeline.state.reply = ownerReady(() => {
+    if (lose) { lose = false; return { status: 200, body: {}, drop: true }; } // accepted, connection lost before the answer
+    return { status: 200, body: receipt(tenant.organizationId) };
+  });
+  assert.equal((await app.api(path, { method: "DELETE", token: tenant.memberToken })).status, 503);
+  const retry = await app.api(path, { method: "DELETE", token: tenant.memberToken });
+  assert.equal(retry.status, 200);
+  assert.equal(retry.body.audit.actorId, member);
+  const [first, second] = erases(pipeline.calls);
+  assert.equal(first!.body.requestId, second!.body.requestId);
+});
+
+test("a member's delete never trusts an unexpected owner-route answer or falls back", async (t) => {
+  operatorControls(t, "always");
+  const cases: Array<[string, Reply, number, string]> = [
+    ["403 other body", { status: 403, body: { error: "forbidden" } }, 502, "invalid_session_erasure_response"],
+    ["old pipeline 404", { status: 404, body: { error: "not_found" } }, 501, "not_implemented"],
+    ["404 html", { status: 404, body: null, raw: "<html>nope</html>" }, 501, "not_implemented"],
+    ["501", { status: 501, body: {} }, 501, "not_implemented"],
+  ];
+  for (const [label, reply, status, error] of cases) {
+    const { tenant, app, pipeline, path } = await setup(t);
+    pipeline.state.reply = ownerReady(() => reply);
+    const result = await app.api(path, { method: "DELETE", token: tenant.memberToken });
+    assert.equal(result.status, status, label);
+    assert.equal(result.body.error, error, label);
+    assert.ok(erases(pipeline.calls).every((call) => call.path.includes("/owners/")), label);
+  }
+});
+
+test("a member's refused delete never removes or replaces an existing operator ledger row", async (t) => {
+  operatorControls(t, "always");
+  const { tenant, app, pipeline, path } = await setup(t);
+  let refuse = false;
+  pipeline.state.reply = ownerReady((call) => (refuse && call.path.includes("/owners/")
+    ? { status: 403, body: { error: "not_session_owner", feature: "session_erase" } }
+    : { status: 202, body: receipt(tenant.organizationId, {
+        status: "in_progress", completedAt: null, bytesErased: false, bytesErasedAt: null,
+      }) }));
+  assert.equal((await app.api(path, { method: "DELETE", token: tenant.ownerToken })).status, 202);
+  const ledger = async () => (await app.database.query(
+    `SELECT request_id::text, actor_id FROM session_erasures WHERE organization_id = $1`, [tenant.organizationId],
+  )).rows;
+  const before = await ledger();
+  assert.equal(before.length, 1);
+
+  refuse = true;
+  assert.equal((await app.api(path, { method: "DELETE", token: tenant.memberToken })).status, 403);
+  assert.deepEqual(await ledger(), before);
+  // The member's attempt carried the existing request id, for correlation only.
+  assert.equal(erases(pipeline.calls).at(-1)!.body.requestId, before[0]!.request_id);
+});
+
+test("a refused member's provisional attribution is never credited with another member's completed erase", async (t) => {
+  operatorControls(t, "always");
+  const { tenant, app, pipeline, path, erasure, audits } = await setup(t);
+  const member = (tenant as typeof tenant & { memberUserId: string }).memberUserId;
+  // An earlier member was refused: their attribution is still provisional.
+  await app.database.query(
+    `INSERT INTO session_erasures
+       (organization_id, workspace_id, source, session_id, request_id, actor_kind, actor_id, actor_pending)
+     VALUES ($1, $2::uuid, $3, $4, $5, 'user', 'refused-user', true)`,
+    [tenant.organizationId, tenant.workspaceId, SOURCE, SESSION, randomUUID()],
+  );
+  // The real owner's erase is accepted and completed, but the answer is lost.
+  let lose = true;
+  pipeline.state.reply = ownerReady(() => {
+    if (lose) { lose = false; return { status: 200, body: {}, drop: true }; }
+    return { status: 200, body: receipt(tenant.organizationId) };
+  });
+  assert.equal((await app.api(path, { method: "DELETE", token: tenant.memberToken })).status, 503);
+
+  // An operator read sees the receipt but credits nobody while attribution is provisional.
+  const operatorRead = await app.api(erasure, { token: tenant.ownerToken });
+  assert.equal(operatorRead.status, 200);
+  assert.equal(operatorRead.body.audit, null);
+  assert.equal((await audits()).filter((event) => event.action === "session.hard_deleted").length, 0);
+
+  // The owner's own read is authorized by the pipeline: it confirms and completes as them.
+  const ownerRead = await app.api(erasure, { token: tenant.memberToken });
+  assert.equal(ownerRead.status, 200);
+  assert.equal(ownerRead.body.audit.actorId, member);
+  const completed = (await audits()).filter((event) => event.action === "session.hard_deleted");
+  assert.deepEqual(completed.map((event) => event.actor_id), [member]);
+  const [row] = (await app.database.query<{ actor_id: string; actor_pending: boolean }>(
+    `SELECT actor_id, actor_pending FROM session_erasures WHERE organization_id = $1`, [tenant.organizationId],
+  )).rows;
+  assert.deepEqual(row, { actor_id: member, actor_pending: false });
+});
+
+test("the database refuses to complete a provisional attribution, so an older Control cannot credit it", async (t) => {
+  const { tenant, app } = await setup(t);
+  const requestId = randomUUID();
+  await app.database.query(
+    `INSERT INTO session_erasures
+       (organization_id, workspace_id, source, session_id, request_id, actor_kind, actor_id, actor_pending)
+     VALUES ($1, $2::uuid, $3, $4, $5, 'user', 'refused-user', true)`,
+    [tenant.organizationId, tenant.workspaceId, SOURCE, SESSION, requestId],
+  );
+  // Exactly the completion claim an older Control (before actor_pending) runs.
+  await assert.rejects(app.database.query(
+    `UPDATE session_erasures SET completed_at = now()
+      WHERE organization_id = $1 AND workspace_id::text = $2 AND source = $3 AND session_id = $4
+        AND completed_at IS NULL AND request_id::text = $5
+      RETURNING request_id, actor_kind, actor_id, completed_at`,
+    [tenant.organizationId, tenant.workspaceId, SOURCE, SESSION, requestId],
+  ), /session_erasures_pending_not_completed|check constraint/i);
+  const [row] = (await app.database.query<{ completed_at: Date | null; actor_pending: boolean }>(
+    `SELECT completed_at, actor_pending FROM session_erasures WHERE organization_id = $1`, [tenant.organizationId],
+  )).rows;
+  assert.deepEqual(row, { completed_at: null, actor_pending: true });
+});
+
+test("a member removed between the access check and the erase scope erases nothing", async (t) => {
+  operatorControls(t, "always");
+  const { tenant, app, pipeline, path } = await setup(t);
+  pipeline.state.reply = ownerReady(() => ({ status: 200, body: receipt(tenant.organizationId) }));
+  const member = (tenant as typeof tenant & { memberUserId: string }).memberUserId;
+  const original = app.store.memberRole.bind(app.store);
+  let calls = 0;
+  // The first lookup (organizationAccess) sees the member; the next, after removal, does not.
+  app.store.memberRole = async (organizationId: string, userId: string) =>
+    userId === member && ++calls > 1 ? null : original(organizationId, userId);
+  t.after(() => { app.store.memberRole = original; });
+  const removed = await app.api(path, { method: "DELETE", token: tenant.memberToken });
+  assert.equal(removed.status, 404);
+  assert.equal(removed.body.error, "organization_not_found");
+  assert.deepEqual(erases(pipeline.calls), []);
+});
+
+test("a member's erase is bound to the workspace their credential was issued for", async (t) => {
+  operatorControls(t, "always");
+  const { tenant, app, pipeline, base } = await setup(t);
+  pipeline.state.reply = ownerReady(() => ({ status: 200, body: receipt(tenant.organizationId) }));
+  const other = `?workspaceId=${tenant.otherWorkspaceId}&source=${SOURCE}`;
+  for (const [route, method] of [[`${base}${other}`, "DELETE"], [`${base}/erasure${other}`, "GET"]] as const) {
+    const refused = await app.api(route, { method, token: tenant.memberToken });
+    assert.equal(refused.status, 404, method);
+    assert.equal(refused.body.error, "workspace_not_found", method);
+  }
+  assert.deepEqual(erases(pipeline.calls), []);
+  // An owner keeps operator access to any workspace in the organization.
+  assert.equal((await app.api(`${base}${other}`, { method: "DELETE", token: tenant.ownerToken })).status, 200);
 });
