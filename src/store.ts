@@ -3,7 +3,9 @@ import { recordAudit, type AuditActor } from "./admin/audit.js";
 import { ProvisionError, type RelaycastProvisioner } from "./identity/bootstrap.js";
 import { removeCompletedWorkspaceCapyInTx, retireCapyBindingsInTx } from "./capy/lifecycle.js";
 import { capturePolicyFromRow, type CapturePolicy } from "./capture-policy.js";
-import { consentAttemptKey, type ConsentAttempt } from "./auth/desktop-login.js";
+import { consentAttemptKey, DESKTOP_CHALLENGE_PATTERN, type ConsentAttempt } from "./auth/desktop-login.js";
+import { desktopDeviceProofMatches, type DesktopDeviceProof } from "./auth/desktop-device-proof.js";
+import { sanitizeDesktopHostName } from "./auth/device-approval.js";
 import type { Database, SqlExecutor } from "./database.js";
 import { revokeMcpOAuthGrantRows } from "./mcp/oauth/store.js";
 import { retireChatCallbacks } from "./mcp/chatgpt-events/retire.js";
@@ -1414,6 +1416,8 @@ export class ControlPlaneStore {
    */
   async startDeviceAuthorization(clientName?: string, desktopHostName?: string | null, options: {
     reserved?: boolean;
+    /** Validated S256 binding; never inferred from a client name or host alone. */
+    desktopProof?: DesktopDeviceProof;
     /** The claude.ai/code session this device runs in (validated by the route), for approve_relay_device. */
     webSessionId?: string | null;
     /** The workspace the device asks to join; only approve_relay_device reads it. */
@@ -1426,6 +1430,11 @@ export class ControlPlaneStore {
     expiresAt: string;
     intervalSeconds: number;
   }> {
+    const desktop = options.desktopProof;
+    if (desktop && (!DESKTOP_CHALLENGE_PATTERN.test(desktop.challenge) ||
+        desktop.hostName !== sanitizeDesktopHostName(desktop.hostName) || desktop.hostName !== desktopHostName)) {
+      throw new Error("Invalid Desktop device proof");
+    }
     const deviceCode = opaqueToken("sh_dc_");
     const expiresAt = new Date(Date.now() + DEVICE_CODE_TTL_MS);
     const client = clientName ? cleanName(clientName, "clientName") : null;
@@ -1443,8 +1452,9 @@ export class ControlPlaneStore {
           await tx.query(
             `INSERT INTO device_authorizations
               (id, device_code_hash, user_code, client_name, interval_seconds, expires_at,
-               desktop_host_name, web_session_id, requested_workspace_id, web_session_contested_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $10::boolean THEN now() END)`,
+               desktop_host_name, web_session_id, requested_workspace_id, web_session_contested_at,
+               desktop_proof_required, desktop_code_challenge)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $10::boolean THEN now() END, $11, $12)`,
             [
               randomUUID(),
               hashSecret(deviceCode),
@@ -1456,6 +1466,8 @@ export class ControlPlaneStore {
               webSessionId,
               options.requestedWorkspaceId ?? null,
               collided > 0,
+              Boolean(desktop),
+              desktop?.challenge ?? null,
             ],
           );
           return collided;
@@ -1553,6 +1565,9 @@ export class ControlPlaneStore {
     userId: string;
     workspaceId: string;
     sessionId?: string;
+    /** Only the HTTP browser-cookie path may supply this capability. */
+    desktopBrowser?: boolean;
+    desktopConsentHost?: string | null;
   }): Promise<"approved" | "denied" | "not_found" | "expired" | "already_decided" | "not_member" | "session_revoked"> {
     const userCode = normalizeUserCode(input.userCode);
     if (!userCode) return "not_found";
@@ -1569,6 +1584,7 @@ export class ControlPlaneStore {
       const person = await tx.query<{ email: string }>("SELECT email FROM users WHERE id = $1", [input.userId]);
       if (!person.rows[0]) return "not_member";
       await lockIdentity(tx, person.rows[0].email);
+      await lockUser(tx, input.userId);
       // Parents before the membership share lock and the authorization's
       // foreign keys (lock order: src/tenancy.ts), so a concurrent removal or
       // workspace deletion waits here instead of deadlocking.
@@ -1576,14 +1592,6 @@ export class ControlPlaneStore {
         "SELECT organization_id FROM workspaces WHERE id = $1", [input.workspaceId])).rows[0];
       if (!target) return "not_member";
       await this.lockSessionParents(tx, [target.organization_id], [input.workspaceId]);
-      if (input.sessionId !== undefined) {
-        const live = await tx.query(
-          `SELECT 1 FROM token_sessions
-            WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND access_token_expires_at > now()`,
-          [input.sessionId, input.userId],
-        );
-        if (!live.rows[0]) return "session_revoked";
-      }
       const membership = await tx.query<{ id: string; organization_id: string }>(
         `SELECT w.id, w.organization_id
            FROM workspaces w
@@ -1595,13 +1603,44 @@ export class ControlPlaneStore {
       );
       const workspace = membership.rows[0];
       if (!workspace) return "not_member";
+      let sessionExpiresAt: number | undefined;
+      if (input.sessionId !== undefined) {
+        const live = await tx.query<{ scopes: string[]; access_token_expires_at: Date | string;
+          desktop_exchange_challenge: string | null }>(
+          `SELECT scopes, access_token_expires_at, desktop_exchange_challenge FROM token_sessions
+            WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL FOR SHARE`,
+          [input.sessionId, input.userId],
+        );
+        const session = live.rows[0];
+        sessionExpiresAt = session ? new Date(session.access_token_expires_at).getTime() : undefined;
+        if (!session || new Date(session.access_token_expires_at).getTime() <= Date.now() ||
+            (input.desktopBrowser && (!session.scopes.includes(ACCOUNT_SCOPE) ||
+              session.desktop_exchange_challenge !== null))) return "session_revoked";
+      }
+      if (input.desktopBrowser && !input.sessionId) return "session_revoked";
+      // Lock and re-read after all waits: a stale browser lookup is not consent
+      // to a changed grant, expired request, or another requested workspace.
+      const grant = (await tx.query<{ desktop_proof_required: boolean; desktop_host_name: string | null;
+        requested_workspace_id: string | null; expires_at: Date | string; status: string }>(
+        `SELECT desktop_proof_required, desktop_host_name, requested_workspace_id, expires_at, status
+         FROM device_authorizations WHERE user_code = $1 FOR UPDATE`, [userCode])).rows[0];
+      if (sessionExpiresAt !== undefined && sessionExpiresAt <= Date.now()) return "session_revoked";
+      if (!grant) return "not_found";
+      if (new Date(grant.expires_at).getTime() <= Date.now()) return "expired";
+      if (grant.status !== "pending") return "already_decided";
+      if (grant.desktop_proof_required && grant.requested_workspace_id &&
+          grant.requested_workspace_id !== workspace.id) return "not_member";
+      const desktopHost = input.approve && input.desktopBrowser && grant.desktop_proof_required &&
+        input.desktopConsentHost === grant.desktop_host_name ? grant.desktop_host_name : null;
       const result = await tx.query<{ id: string }>(
         `UPDATE device_authorizations
             SET status = $2, approved_at = now(), approved_by_user_id = $3,
-                organization_id = $4, workspace_id = $5, updated_at = now()
-          WHERE user_code = $1 AND status = 'pending' AND expires_at > now()
+                organization_id = $4, workspace_id = $5, updated_at = now(),
+                desktop_host_name = CASE WHEN desktop_proof_required THEN $6 ELSE desktop_host_name END,
+                desktop_consent_checked_at = CASE WHEN desktop_proof_required THEN clock_timestamp() END
+          WHERE user_code = $1 AND status = 'pending' AND expires_at > clock_timestamp()
           RETURNING id`,
-        [userCode, input.approve ? "approved" : "denied", input.userId, workspace.organization_id, workspace.id],
+        [userCode, input.approve ? "approved" : "denied", input.userId, workspace.organization_id, workspace.id, desktopHost],
       );
       if (!result.rows[0]) return "already_decided";
       return input.approve ? "approved" : "denied";
@@ -1614,11 +1653,20 @@ export class ControlPlaneStore {
    * attempt was started by GET /login (DASHBOARD_DEVICE_CLIENT), otherwise
    * BROWSER_SESSION_SCOPES. Neither browser case carries rth:acquire.
    */
-  async pollDeviceAuthorization(deviceCode: string, client: "device" | "browser" = "device"): Promise<
+  async pollDeviceAuthorization(deviceCode: string, client: "device" | "browser" = "device", desktopCodeVerifier?: unknown): Promise<
     | { kind: "issued"; tokens: IssuedTokens }
     | { kind: "error"; error: string; intervalSeconds: number }
   > {
     return this.database.transaction(async (tx) => {
+      const proofOwner = (await tx.query<{ user_id: string; email: string; organization_id: string; workspace_id: string }>(
+        `SELECT d.approved_by_user_id AS user_id, u.email, d.organization_id, d.workspace_id
+         FROM device_authorizations d JOIN users u ON u.id = d.approved_by_user_id
+         WHERE d.device_code_hash = $1 AND d.desktop_proof_required`, [hashSecret(deviceCode)])).rows[0];
+      if (proofOwner) {
+        await lockIdentity(tx, proofOwner.email);
+        await lockUser(tx, proofOwner.user_id);
+        await this.lockSessionParents(tx, [proofOwner.organization_id], [proofOwner.workspace_id]);
+      }
       // Lock order is grant, then device row, as connector revocation takes
       // them (revokeMcpOAuthGrantRows locks the grant, then updates device
       // rows). Read which grant approved this request without a lock, share-
@@ -1641,9 +1689,14 @@ export class ControlPlaneStore {
         organization_id: string | null;
         workspace_id: string | null;
         approved_by_oauth_grant_id: string | null;
+        desktop_proof_required: boolean;
+        desktop_code_challenge: string | null;
+        desktop_consent_checked_at: Date | string | null;
+        desktop_host_name: string | null;
       }>(
         `SELECT id, status, client_name, interval_seconds, last_polled_at, expires_at,
-                approved_by_user_id, organization_id, workspace_id, approved_by_oauth_grant_id
+                approved_by_user_id, organization_id, workspace_id, approved_by_oauth_grant_id,
+                desktop_proof_required, desktop_code_challenge, desktop_consent_checked_at, desktop_host_name
            FROM device_authorizations
           WHERE device_code_hash = $1 FOR UPDATE`,
         [hashSecret(deviceCode)],
@@ -1652,6 +1705,14 @@ export class ControlPlaneStore {
       if (!row) return { kind: "error", error: "invalid_grant", intervalSeconds: 5 };
       const fail = (error: string, intervalSeconds = row.interval_seconds) =>
         ({ kind: "error" as const, error, intervalSeconds });
+      if (row.desktop_proof_required) {
+        if (client !== "device" || !row.desktop_code_challenge ||
+            !desktopDeviceProofMatches(row.desktop_code_challenge, desktopCodeVerifier)) return fail("invalid_grant");
+      } else if (desktopCodeVerifier !== undefined) {
+        // An older start writer may have ignored the binding. Never downgrade
+        // a proof-bearing exchange to collection of that unbound request.
+        return fail("invalid_grant");
+      }
       if (row.status === "consumed") return fail("invalid_grant");
       if (row.status === "denied") return fail("access_denied");
       if (row.status === "expired" || new Date(row.expires_at).getTime() <= Date.now()) {
@@ -1682,6 +1743,17 @@ export class ControlPlaneStore {
       if (!row.approved_by_user_id || !row.organization_id || !row.workspace_id) {
         return fail("invalid_grant");
       }
+      if (row.desktop_proof_required && !row.desktop_consent_checked_at) return fail("invalid_grant");
+      if (row.desktop_proof_required && (!proofOwner ||
+          proofOwner.user_id !== row.approved_by_user_id || proofOwner.organization_id !== row.organization_id ||
+          proofOwner.workspace_id !== row.workspace_id)) return fail("authorization_pending");
+      if (row.desktop_proof_required) {
+        const member = await tx.query(
+          `SELECT 1 FROM organization_memberships m JOIN workspaces w ON w.organization_id=m.organization_id
+           WHERE m.user_id=$1 AND m.organization_id=$2 AND w.id=$3`,
+          [row.approved_by_user_id, row.organization_id, row.workspace_id]);
+        if (!member.rows[0]) return fail("access_denied");
+      }
       // A device approve_relay_device approved is collected only while its
       // connector is live, serialized with that connector's revocation. An
       // approval that landed between the unlocked read and the row lock has a
@@ -1700,10 +1772,13 @@ export class ControlPlaneStore {
         scopes: client === "browser"
           ? (row.client_name === DASHBOARD_DEVICE_CLIENT ? ACCOUNT_SCOPES : BROWSER_SESSION_SCOPES)
           : DEVICE_SCOPES,
+        ...(row.desktop_proof_required && row.desktop_host_name
+          ? { desktopHostName: row.desktop_host_name, desktopVerified: true } : {}),
       });
       await tx.query(
         `UPDATE device_authorizations
-            SET status = 'consumed', api_token_session_id = $2, updated_at = now()
+            SET status = 'consumed', api_token_session_id = $2, updated_at = now(),
+                desktop_proof_verified_at = CASE WHEN desktop_proof_required THEN clock_timestamp() END
           WHERE id = $1 AND status = 'approved'`,
         [row.id, tokens.sessionId],
       );

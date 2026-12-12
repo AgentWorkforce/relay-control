@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { s256Challenge } from "../src/auth/desktop-login.js";
 import test from "node:test";
 import {
   approveDeviceForWebSession,
@@ -76,6 +77,22 @@ test("approves a pending code started from the same web session; the poll gets d
   assert.equal(audit.rows.length, 1);
   assert.ok(!audit.rows[0]!.target.includes(started.userCode), "the audit target never carries the code");
   assert.ok(!audit.rows[0]!.target.includes("cse_"), "nor the raw web session id");
+});
+
+test("MCP approval never grants Desktop consent; a bound ordinary session still requires its verifier", async (t) => {
+  const e = await setup(t);
+  const verifier = Buffer.alloc(32, 19).toString("base64url");
+  const started = await e.store.startDeviceAuthorization("Desktop", "fixture-host", {
+    webSessionId: WEB_SESSION, desktopProof: { challenge: s256Challenge(verifier), hostName: "fixture-host" } });
+  assert.equal((await e.approve(started.userCode)).kind, "approved");
+  const missing = await e.store.pollDeviceAuthorization(started.deviceCode);
+  assert.equal(missing.kind === "error" && missing.error, "invalid_grant");
+  const issued = await e.store.pollDeviceAuthorization(started.deviceCode, "device", verifier);
+  assert.equal(issued.kind, "issued");
+  if (issued.kind !== "issued") return;
+  const facts = (await e.database.query<{ host: string | null; verified: Date | null }>(
+    "SELECT desktop_host_name AS host,desktop_verified_at AS verified FROM token_sessions WHERE id=$1", [issued.tokens.sessionId])).rows[0];
+  assert.deepEqual(facts, { host: null, verified: null });
 });
 
 test("refuses without a valid web session on the call, leaving the code pending for the approval page", async (t) => {

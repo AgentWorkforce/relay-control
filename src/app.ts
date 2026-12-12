@@ -58,6 +58,7 @@ import {
 import { mcpReaderMarker, readerKindOf, readSessionRequest, readRefreshRequest, requestReadSession, SessionReadError } from "./session-read.js";
 import { readWorkGroups, workGroupsCursor, workGroupsError, type WorkGroupsOutcome } from "./session-intel-work-groups.js";
 import { bearer } from "./auth/bearer.js";
+import { desktopDeviceStart } from "./auth/desktop-device-proof.js";
 import { z } from "zod";
 import {
   acceptedAudiences,
@@ -2211,6 +2212,8 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       if (clientName && isDeviceReservedClientName(clientName.trim())) {
         throw new HttpError(400, "invalid_request", "client_name is reserved");
       }
+      const desktop = desktopDeviceStart(body);
+      if ("error" in desktop) throw new HttpError(400, "invalid_request", desktop.error);
       // A device in a Claude Code on the web container names its session
       // (CLAUDE_CODE_REMOTE_SESSION_ID), and optionally the workspace it
       // wants, so approve_relay_device from that same session can approve it.
@@ -2230,6 +2233,7 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
         clientName,
         sanitizeDesktopHostName(body.desktop_host_name),
         {
+          ...(desktop.kind === "desktop" ? { desktopProof: desktop.proof } : {}),
           ...(webSessionId ? { webSessionId, clientIp: clientIp(request) } : {}),
           ...(requestedWorkspaceId ? { requestedWorkspaceId } : {}),
         },
@@ -2327,12 +2331,17 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       const userId = auth.kind === "bootstrap"
         ? stringField(body, "user_id")!
         : auth.principal.userId;
+      const desktopBrowser = auth.kind === "user" && !bearer(request) &&
+        auth.principal.scopes.includes(ACCOUNT_SCOPE) && !auth.principal.pendingHandoff && !auth.principal.handoff;
       const result = await store.decideDeviceAuthorization({
         userCode,
         approve: action === "approve",
         userId,
         workspaceId,
         ...(auth.kind === "user" ? { sessionId: auth.principal.sessionId } : {}),
+        desktopBrowser,
+        desktopConsentHost: action === "approve" && body.desktop_consent === true
+          ? sanitizeDesktopHostName(body.desktop_host_name) : null,
       });
       const errors: Record<string, [number, string]> = {
         session_revoked: [401, "Sign in again"],
@@ -2364,7 +2373,10 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       if (grantType !== "urn:ietf:params:oauth:grant-type:device_code") {
         throw new HttpError(400, "unsupported_grant_type", "Unsupported grant_type");
       }
-      const result = await store.pollDeviceAuthorization(stringField(body, "device_code")!);
+      if (body.desktop_code_verifier !== undefined && body.code_verifier !== undefined) {
+        throw new HttpError(400, "invalid_request", "A token request cannot combine native proof bindings");
+      }
+      const result = await store.pollDeviceAuthorization(stringField(body, "device_code")!, "device", body.desktop_code_verifier);
       if (result.kind === "error") {
         json(response, 400, {
           error: result.error,

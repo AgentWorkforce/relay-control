@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { createHash } from "node:crypto";
 import test from "node:test";
 import { createApp } from "../src/app.js";
 import {
@@ -70,6 +71,7 @@ async function setup(t: test.TestContext) {
   return {
     origin,
     database,
+    store,
     ownerId: org.body.owner.id as string,
     workspaceId: workspace.body.id as string,
     otherWorkspaceId: other.body.id as string,
@@ -135,14 +137,15 @@ async function browserPost(
 const APPROVE = "/cloud/api/v1/auth/device/approve";
 
 test("a Desktop device sign-in is approved from the dashboard and returns hosted Cloud's token shape", async (t) => {
-  const { origin, ownerId, workspaceId, otherWorkspaceId } = await setup(t);
+  const { origin, database, ownerId, workspaceId, otherWorkspaceId } = await setup(t);
+  const verifier = Buffer.alloc(32, 7).toString("base64url");
 
   // Desktop starts the flow (cloud_login.rs device_start_body).
   const started = await request(origin, "/cloud/api/v1/auth/device/start", {
     method: "POST",
     body: {
       client_name: "Agent Relay for macOS",
-      desktop_code_challenge: "x".repeat(43),
+      desktop_code_challenge: createHash("sha256").update(verifier).digest("base64url"),
       desktop_code_challenge_method: "S256",
       desktop_host_name: "studio\nmini",
     },
@@ -245,7 +248,7 @@ test("a Desktop device sign-in is approved from the dashboard and returns hosted
     body: {
       grant_type: "urn:ietf:params:oauth:grant-type:device_code",
       device_code: started.body.device_code,
-      desktop_code_verifier: "verifier",
+      desktop_code_verifier: verifier,
     },
   });
   assert.equal(pending.status, 400);
@@ -260,7 +263,7 @@ test("a Desktop device sign-in is approved from the dashboard and returns hosted
 
   const approved = await browserPost(origin, APPROVE, {
     cookie,
-    body: { action: "approve", user_code: userCode },
+    body: { action: "approve", user_code: userCode, desktop_consent: true, desktop_host_name: "studio mini" },
   });
   assert.equal(approved.status, 200);
   assert.deepEqual(approved.body, { status: "approved" });
@@ -276,6 +279,7 @@ test("a Desktop device sign-in is approved from the dashboard and returns hosted
     body: {
       grant_type: "urn:ietf:params:oauth:grant-type:device_code",
       device_code: started.body.device_code,
+      desktop_code_verifier: verifier,
     },
   });
   assert.equal(issued.status, 200);
@@ -296,6 +300,10 @@ test("a Desktop device sign-in is approved from the dashboard and returns hosted
   const whoami = await request(origin, "/cloud/api/v1/auth/whoami", { token: issued.body.access_token });
   assert.equal(whoami.status, 200);
   assert.equal(whoami.body.currentWorkspace.id, workspaceId);
+  const verified = await database.query<{ desktop_host_name: string; verified: boolean }>(
+    `SELECT desktop_host_name, desktop_verified_at IS NOT NULL AS verified
+     FROM token_sessions WHERE user_id=$1 AND label='Agent Relay for macOS'`, [ownerId]);
+  assert.deepEqual(verified.rows, [{ desktop_host_name: "studio mini", verified: true }]);
 
   const refreshed = await request(origin, "/cloud/api/v1/auth/token/refresh", {
     method: "POST",
@@ -509,4 +517,141 @@ test("device start binds a Claude Code on the web session and flags a collision 
     assert.equal(refused.status, 400, JSON.stringify(bad));
     assert.equal(refused.body.error, "invalid_request");
   }
+});
+
+
+const desktopVerifier = Buffer.alloc(32, 11).toString("base64url");
+const desktopChallenge = createHash("sha256").update(desktopVerifier).digest("base64url");
+const desktopBody = { client_name: "Desktop proof fixture", desktop_host_name: "fixture-host",
+  desktop_code_challenge: desktopChallenge, desktop_code_challenge_method: "S256" };
+const pollDesktop = (origin: string, deviceCode: string, verifier: unknown = desktopVerifier) =>
+  request(origin, "/cloud/api/v1/auth/device/token", { method: "POST",
+    body: { device_code: deviceCode, ...(verifier === null ? {} : { desktop_code_verifier: verifier }) } });
+
+test("Desktop start rejects incomplete, malformed and mixed native proof without creating grants", async (t) => {
+  const e = await setup(t);
+  for (const body of [
+    { desktop_host_name: "host" },
+    { ...desktopBody, desktop_code_challenge: null },
+    { ...desktopBody, desktop_code_challenge: "short" },
+    { ...desktopBody, desktop_code_challenge_method: "plain" },
+    { ...desktopBody, desktop_host_name: "" },
+    { ...desktopBody, client_kind: "ios_native" },
+    { ...desktopBody, code_challenge: desktopChallenge },
+  ]) {
+    const result = await request(e.origin, "/cloud/api/v1/auth/device/start", { method: "POST", body });
+    assert.equal(result.status, 400);
+    assert.equal(result.body.error, "invalid_request");
+  }
+  assert.equal(Number((await e.database.query<{ n: string }>("SELECT count(*) AS n FROM device_authorizations")).rows[0]!.n), 0);
+});
+
+test("proof-bound collection rejects absent/wrong proof, mints once and preserves verification on refresh", async (t) => {
+  const e = await setup(t);
+  const cookie = await browserSession(e.origin, e.ownerId, e.workspaceId);
+  const started = await request(e.origin, "/cloud/api/v1/auth/device/start", { method: "POST", body: desktopBody });
+  const decision = await browserPost(e.origin, APPROVE, { cookie, body: { action: "approve", user_code: started.body.user_code,
+    desktop_consent: true, desktop_host_name: "fixture-host" } });
+  assert.equal(decision.status, 200);
+  for (const verifier of [null, "wrong", Buffer.alloc(32, 12).toString("base64url"), true]) {
+    const result = await pollDesktop(e.origin, started.body.device_code, verifier);
+    assert.equal(result.body.error, "invalid_grant");
+  }
+  const collected = await Promise.all([pollDesktop(e.origin, started.body.device_code), pollDesktop(e.origin, started.body.device_code)]);
+  assert.deepEqual(collected.map(r => r.status).sort(), [200, 400]);
+  const issued = collected.find(r => r.status === 200)!;
+  assert.equal((await pollDesktop(e.origin, started.body.device_code)).body.error, "invalid_grant");
+  const refreshed = await request(e.origin, "/cloud/api/v1/auth/token/refresh", { method: "POST", body: { refreshToken: issued.body.refresh_token } });
+  assert.equal(refreshed.status, 200);
+  const facts = await e.database.query<{ desktop_host_name: string; verified: boolean; challenge_absent: boolean; scopes: string[] }>(
+    `SELECT desktop_host_name, desktop_verified_at IS NOT NULL AS verified,
+       desktop_exchange_challenge IS NULL AS challenge_absent, scopes FROM token_sessions WHERE label=$1`, [desktopBody.client_name]);
+  assert.equal(facts.rows.length, 1);
+  assert.equal(facts.rows[0]!.desktop_host_name, "fixture-host");
+  assert.equal(facts.rows[0]!.verified, true);
+  assert.equal(facts.rows[0]!.challenge_absent, true);
+  assert(facts.rows[0]!.scopes.includes("cli:auth"));
+  assert(!facts.rows[0]!.scopes.includes("mcp:desktop"));
+  const attested = await request(e.origin, `/cloud/api/v1/workspaces/${e.workspaceId}/messaging/delegation`, {
+    method: "POST", token: refreshed.body.accessToken,
+    body: { recipient_agent_id: "123456789012345678", recipient_token: "local-fixture-only",
+      message_id: "234567890123456789", accept: "code_owners" } });
+  assert.equal(attested.status, 200, "the verified Desktop bearer passes the unchanged recipient guard");
+  assert.equal(attested.body.reason, "not_enabled", "no delegation is enabled or exercised by this fixture");
+});
+
+test("absent/wrong host consent and bearer/bootstrap consent issue ordinary sessions, still bound to PKCE", async (t) => {
+  const e = await setup(t);
+  const cookie = await browserSession(e.origin, e.ownerId, e.workspaceId);
+  const browserToken = await e.store.startDeviceAuthorization("ordinary-cli");
+  await e.store.decideDeviceAuthorization({ userCode: browserToken.userCode, approve: true, userId: e.ownerId, workspaceId: e.workspaceId });
+  const cli = await e.store.pollDeviceAuthorization(browserToken.deviceCode);
+  assert.equal(cli.kind, "issued");
+  if (cli.kind !== "issued") return;
+  for (const mode of ["none", "wrong-host", "bootstrap", "bearer"]) {
+    const started = await request(e.origin, "/cloud/api/v1/auth/device/start", { method: "POST", body: desktopBody });
+    const body = { action: "approve", user_code: started.body.user_code, workspace_id: e.workspaceId, user_id: e.ownerId,
+      ...(mode === "none" ? {} : { desktop_consent: true, desktop_host_name: mode === "wrong-host" ? "other-host" : "fixture-host" }) };
+    const approved: Pick<Awaited<ReturnType<typeof request>>, "status" | "body"> = mode === "bootstrap" || mode === "bearer"
+      ? await request(e.origin, APPROVE, { method: "POST", token: mode === "bootstrap" ? BOOTSTRAP : cli.tokens.accessToken, body })
+      : await browserPost(e.origin, APPROVE, { cookie, body });
+    assert.equal(approved.status, 200, mode);
+    assert.equal((await pollDesktop(e.origin, started.body.device_code, null)).body.error, "invalid_grant");
+    const issued = await pollDesktop(e.origin, started.body.device_code);
+    assert.equal(issued.status, 200, mode);
+  }
+  const facts = await e.database.query<{ host: boolean; verified: boolean }>(
+    `SELECT desktop_host_name IS NOT NULL AS host, desktop_verified_at IS NOT NULL AS verified
+     FROM token_sessions WHERE label=$1`, [desktopBody.client_name]);
+  assert.equal(facts.rows.length, 4);
+  assert(facts.rows.every(r => !r.host && !r.verified));
+});
+
+test("legacy writers cannot approve or consume a bound grant; failed token insert transaction rolls back", async (t) => {
+  const e = await setup(t);
+  const started = await request(e.origin, "/cloud/api/v1/auth/device/start", { method: "POST", body: desktopBody });
+  await assert.rejects(e.database.query(
+    "UPDATE device_authorizations SET status='approved' WHERE user_code=$1", [started.body.user_code]), /desktop_exchange_check/);
+  await assert.rejects(e.database.query(
+    "UPDATE device_authorizations SET desktop_code_challenge=NULL WHERE user_code=$1", [started.body.user_code]), /desktop_binding_check/);
+  const cookie = await browserSession(e.origin, e.ownerId, e.workspaceId);
+  assert.equal((await browserPost(e.origin, APPROVE, { cookie, body: { action: "approve", user_code: started.body.user_code,
+    desktop_consent: true, desktop_host_name: "fixture-host" } })).status, 200);
+  const count = async () => Number((await e.database.query<{ n: string }>("SELECT count(*) AS n FROM token_sessions")).rows[0]!.n);
+  const before = await count();
+  await assert.rejects(e.database.transaction(async tx => {
+    // Simulate the old writer copying a session before its consumed update.
+    const id = "00000000-0000-4000-8000-000000000018";
+    await tx.query(`INSERT INTO token_sessions
+      (id,token_family_id,user_id,organization_id,workspace_id,scopes,access_token_hash,refresh_token_hash,access_token_expires_at,refresh_token_expires_at)
+      SELECT $1,$1,user_id,organization_id,workspace_id,scopes,'fixture-old-access','fixture-old-refresh',access_token_expires_at,refresh_token_expires_at
+      FROM token_sessions LIMIT 1`, [id]);
+    await tx.query("UPDATE device_authorizations SET status='consumed',api_token_session_id=$2 WHERE user_code=$1", [started.body.user_code, id]);
+  }), /desktop_exchange_check/);
+  assert.equal(await count(), before);
+  assert.equal((await e.store.findDeviceAuthorization(started.body.user_code))!.status, "approved");
+  assert.equal((await pollDesktop(e.origin, started.body.device_code)).status, 200);
+  await e.database.query("DELETE FROM token_sessions WHERE label=$1", [desktopBody.client_name]);
+  const retired = (await e.database.query<{ status: string; api_token_session_id: string | null }>(
+    "SELECT status,api_token_session_id FROM device_authorizations WHERE user_code=$1", [started.body.user_code])).rows[0];
+  assert.deepEqual(retired, { status: "consumed", api_token_session_id: null },
+    "the existing ON DELETE SET NULL retirement path is preserved");
+  assert.equal((await pollDesktop(e.origin, started.body.device_code)).body.error, "invalid_grant");
+  const unbound = await request(e.origin, "/cloud/api/v1/auth/device/start", { method: "POST", body: { client_name: "legacy fixture" } });
+  assert.equal((await pollDesktop(e.origin, unbound.body.device_code)).body.error, "invalid_grant");
+});
+
+test("denial, expiry and invalid workspace cannot become Desktop approval", async (t) => {
+  const e = await setup(t);
+  const cookie = await browserSession(e.origin, e.ownerId, e.workspaceId);
+  const started = await request(e.origin, "/cloud/api/v1/auth/device/start", { method: "POST", body: { ...desktopBody, workspace_id: e.otherWorkspaceId } });
+  const body = { action: "approve", user_code: started.body.user_code, desktop_consent: true, desktop_host_name: "fixture-host" };
+  assert.equal((await browserPost(e.origin, APPROVE, { cookie, body })).status, 403);
+  assert.equal((await browserPost(e.origin, APPROVE, { cookie, origin: "https://evil.test", body: { ...body, workspace_id: e.otherWorkspaceId } })).status, 403);
+  assert.equal((await browserPost(e.origin, APPROVE, { cookie, body: { ...body, action: "deny", workspace_id: e.otherWorkspaceId } })).status, 200);
+  assert.equal((await pollDesktop(e.origin, started.body.device_code)).body.error, "access_denied");
+  const expired = await request(e.origin, "/cloud/api/v1/auth/device/start", { method: "POST", body: desktopBody });
+  await e.database.query("UPDATE device_authorizations SET expires_at=now()-interval '1 second' WHERE user_code=$1", [expired.body.user_code]);
+  assert.equal((await browserPost(e.origin, APPROVE, { cookie, body: { ...body, user_code: expired.body.user_code } })).status, 410);
+  assert.equal((await pollDesktop(e.origin, expired.body.device_code)).body.error, "expired_token");
 });

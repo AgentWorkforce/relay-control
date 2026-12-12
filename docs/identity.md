@@ -2416,3 +2416,42 @@ remembered selections, the kill-switch overrides, and the organization
 attribution of queued issue reports. Sessions issued with `account` or
 `desktop:workspaces` keep working on the old image, which ignores scopes it
 does not know. Upgrading again re-applies the migration.
+
+
+### Desktop device-code proof and consent
+
+Desktop device-code sign-in binds `desktop_code_challenge` (base64url SHA-256),
+`desktop_code_challenge_method: "S256"` and `desktop_host_name` at start. All
+three fields are required together. Mixed iOS/Desktop bindings, malformed
+challenges and missing hosts are refused. A client name or host alone grants
+no authority. Every poll of the bound request requires `desktop_code_verifier`
+(43–128 RFC 7636 characters), including after an ordinary approval.
+
+The dashboard must show the normalized lookup host and explicitly submit
+`desktop_consent: true` plus that same `desktop_host_name` from an authenticated
+account browser cookie. The decision rechecks the live session, account scope,
+expiry and selected workspace membership after lock waits. A requested workspace
+on a proof-bound grant must match the decision. Only this consent plus the local
+verifier can mint a session with `desktop_host_name` and `desktop_verified_at`.
+The device scopes stay unchanged. CLI/bootstrap bearers and MCP approval cannot
+grant Desktop consent. A valid ordinary approval without the matching consent
+clears the host but keeps the challenge: collection remains proof-bound and the
+result is an ordinary session. Denial, invalid origin, revoked/expired session
+and failed workspace authorization are refusals, never ordinary approvals.
+
+Migration 0118 fences mixed-version writers with an internal proof-required
+marker, decision timestamp and successful-exchange timestamp. Older approval or
+poll writers cannot complete a new bound grant; a failing consumed update rolls
+back its token insert. The challenge cannot be cleared on a bound grant to
+turn it into an ordinary request. Existing unbound rows remain ordinary, and
+new poll code refuses a supplied Desktop verifier against such a row. An entirely
+old start/poll pair remains unverified. There is no backfill or promotion of
+already-issued credentials. After deployment, an affected user needs a fresh,
+properly consented sign-in; a healthy whoami alone is not Desktop verification.
+
+Rollout dependency: the serving dashboard must display the normalized host and
+send both consent fields. The Cloud UI source supports that wire contract;
+the actual staging dashboard version still needs runtime qualification. Source
+and synthetic tests do not prove the live pod revision or a historical session.
+The migration adds CHECK constraints, so its merge/deployment requires the
+contract-migration owner gate, separate from code review and test success.
