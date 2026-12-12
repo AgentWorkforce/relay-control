@@ -1420,7 +1420,7 @@ export class ControlPlaneStore {
     desktopProof?: DesktopDeviceProof;
     /** The claude.ai/code session this device runs in (validated by the route), for approve_relay_device. */
     webSessionId?: string | null;
-    /** The workspace the device asks to join; only approve_relay_device reads it. */
+    /** Requested workspace, honored by MCP and proof-bound Desktop approval. */
     requestedWorkspaceId?: string | null;
     /** The caller's IP, only hashed into the contest log line. */
     clientIp?: string | null;
