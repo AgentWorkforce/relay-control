@@ -39,8 +39,8 @@ jobs:
           permission-contents: read
       - uses: actions/checkout@v4
         with:
-          repository: ${{ github.repository == 'AgentWorkforce/cloud' && 'AgentWorkforce/relay-control' || 'AgentWorkforce/cloud' }}
-          ref: ${{ github.repository == 'AgentWorkforce/cloud' && 'feat/owner-confirmations-control' || 'feat/owner-confirmations-cloud' }}
+          repository: AgentWorkforce/cloud
+          ref: ce22e62afe9998dba4c2c1cc8848b213592dd3d3
           token: ${{ steps.peer.outputs.token || github.token }}
           path: peer
       - name: Compare the canonical executable contract

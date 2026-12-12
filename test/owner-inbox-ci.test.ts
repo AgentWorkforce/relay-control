@@ -21,3 +21,10 @@ test("trusted Control verification requires parity and fork verification stays s
   assert.equal(fork.status, 0);
   assert.ok(job.steps.some((step: { run?: string }) => step.run === "npm test"));
 });
+
+test("Control parity checks out the Cloud adapter by full commit hash", () => {
+  const workflow = parse(readFileSync(new URL("../.github/workflows/owner-inbox-parity.yml", import.meta.url), "utf8"));
+  const peer = workflow.jobs.parity.steps.find((step: { with?: { path?: string } }) => step.with?.path === "peer");
+  assert.equal(peer.with.repository, "AgentWorkforce/cloud");
+  assert.match(peer.with.ref, /^[0-9a-f]{40}$/u);
+});
