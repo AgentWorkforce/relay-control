@@ -90,9 +90,9 @@ async function setup(t: TestContext, options: { signing?: boolean; relaycastInte
   }
 
   async function attest(recipient: { id: string; token: string }, messageId: string,
-    accept: "own_owner" | "code_owners" = "code_owners", token = desktop.accessToken) {
+    accept: "own_owner" | "code_owners" = "code_owners", token = desktop.accessToken, traceId?: string) {
     return request(env.origin, `${base}/messaging/delegation`, {
-      method: "POST", token,
+      method: "POST", token, headers: traceId ? { "x-agent-relay-attestation-trace": traceId } : undefined,
       body: { recipient_agent_id: recipient.id, recipient_token: recipient.token, message_id: messageId, accept },
     });
   }
@@ -719,8 +719,31 @@ test("attestation: expired grant, relay outage, wrong credentials and a released
 
   // The attest route takes only a verified Desktop bearer.
   const cli = await env.deviceLogin();
-  assert.equal((await env.attest(recipient, messageId, "own_owner", cli)).status, 403);
-  assert.equal((await env.attest(recipient, messageId, "own_owner", recipient.token)).status, 401);
+  const traceId = randomBytes(16).toString("hex");
+  const lines: string[] = [];
+  setDelegationLogSinkForTesting((_level, line) => lines.push(line));
+  try {
+    const plainCli = await env.attest(recipient, messageId, "own_owner", cli, traceId);
+    assert.equal(plainCli.status, 403);
+    assert.deepEqual(plainCli.body, { error: "Forbidden", code: "forbidden" });
+    const differentWorkspace = await request(env.origin, `/api/v1/workspaces/${randomUUID()}/messaging/delegation`, {
+      method: "POST", token: env.desktop.accessToken, body: {},
+      headers: { "x-agent-relay-attestation-trace": traceId },
+    });
+    assert.equal(differentWorkspace.status, 403);
+    assert.deepEqual(differentWorkspace.body, plainCli.body);
+    assert.equal((await env.attest(recipient, messageId, "own_owner", recipient.token, "invalid-trace-value")).status, 401);
+    assert.deepEqual(lines.map(line => {
+      const { message, op, traceId, reason } = JSON.parse(line);
+      return { message, op, traceId, reason };
+    }), [
+      { message: "delegation.refused", op: "attest", traceId, reason: "desktop_signin_unverified" },
+      { message: "delegation.refused", op: "attest", traceId, reason: "desktop_workspace_scope_mismatch" },
+    ]);
+    assert.ok(lines.every(line => !line.includes(cli) && !line.includes(recipient.token)));
+  } finally {
+    setDelegationLogSinkForTesting(null);
+  }
   const bad = await request(env.origin, `${env.base}/messaging/delegation`, {
     method: "POST", token: env.desktop.accessToken, body: { recipient_agent_id: recipient.id, recipient_token: recipient.token },
   });
@@ -739,6 +762,87 @@ test("attestation: expired grant, relay outage, wrong credentials and a released
   assert.equal(grant.revoked_reason, "agent_released");
 });
 
+test("early attestation refusal logging is bounded and recovers without changing HTTP responses", async (t) => {
+  const env = await setup(t);
+  const cliToken = await env.deviceLogin();
+  const lines: { reason: string; traceId: string }[] = [];
+  setDelegationLogSinkForTesting((_level, line) => lines.push(JSON.parse(line)));
+  t.after(() => setDelegationLogSinkForTesting(null));
+
+  async function refuse(traceId: string, token?: string) {
+    const response = await request(env.origin, `${env.base}/messaging/delegation`, {
+      method: "POST", token, headers: { "x-agent-relay-attestation-trace": traceId }, body: {},
+    });
+    if (token === cliToken) {
+      assert.equal(response.status, 403);
+      assert.deepEqual(response.body, { error: "Forbidden", code: "forbidden" });
+    } else {
+      assert.equal(response.status, 401);
+      assert.deepEqual(response.body, { error: "Unauthorized", code: "unauthorized" });
+    }
+    assert.equal(response.headers.get("retry-after"), null);
+  }
+
+  for (let n = 0; n < 32; n++) {
+    await refuse(randomBytes(16).toString("hex"), n % 2 === 0 ? undefined : "unrecognized");
+  }
+  assert.equal(lines.length, 30);
+  assert.deepEqual(new Set(lines.map(line => line.reason)), new Set(["desktop_bearer_required", "desktop_bearer_unverified"]));
+
+  const recognizedTrace = randomBytes(16).toString("hex");
+  await refuse(recognizedTrace, cliToken);
+  assert.equal(lines.at(-1)?.traceId, recognizedTrace);
+  assert.equal(lines.at(-1)?.reason, "desktop_signin_unverified");
+  for (let n = 0; n < 31; n++) {
+    await refuse(randomBytes(16).toString("hex"), cliToken);
+  }
+  assert.equal(lines.length, 60);
+
+  env.clock.offsetMs += 60_001;
+  const recoveredTrace = randomBytes(16).toString("hex");
+  await refuse(recoveredTrace);
+  assert.equal(lines.length, 61);
+  assert.equal(lines.at(-1)?.traceId, recoveredTrace);
+  assert.equal(lines.at(-1)?.reason, "desktop_bearer_required");
+
+  const recoveredCliTrace = randomBytes(16).toString("hex");
+  await refuse(recoveredCliTrace, cliToken);
+  assert.equal(lines.length, 62);
+  assert.equal(lines.at(-1)?.traceId, recoveredCliTrace);
+  assert.equal(lines.at(-1)?.reason, "desktop_signin_unverified");
+});
+
+test("a workspace lookup outage and a membership refusal keep the same public attestation response", async (t) => {
+  const env = await setup(t);
+  const traceId = randomBytes(16).toString("hex");
+  const secret = "simulated workspace dependency details";
+  const lookup = t.mock.method(env.store, "workspaceForUser", async () => { throw new Error(secret); });
+  const lines: string[] = [];
+  setDelegationLogSinkForTesting((_level, line) => lines.push(line));
+  t.after(() => setDelegationLogSinkForTesting(null));
+
+  const attest = () => request(env.origin, `${env.base}/messaging/delegation`, {
+    method: "POST", token: env.desktop.accessToken,
+    headers: { "x-agent-relay-attestation-trace": traceId }, body: {},
+  });
+  const outage = await attest();
+  assert.equal(outage.status, 403);
+  assert.deepEqual(outage.body, { error: "Forbidden", code: "forbidden" });
+
+  lookup.mock.mockImplementation(async () => null);
+  const refusal = await attest();
+  assert.equal(refusal.status, outage.status);
+  assert.deepEqual(refusal.body, outage.body);
+  assert.deepEqual(lines.map(line => {
+    const { message, op, traceId, reason } = JSON.parse(line);
+    return { message, op, traceId, reason };
+  }), [
+    { message: "delegation.unavailable", op: "attest", traceId, reason: "desktop_workspace_lookup_unavailable" },
+    { message: "delegation.refused", op: "attest", traceId, reason: "desktop_workspace_membership_unverified" },
+  ]);
+  assert.ok(lines.every(line => !line.includes(secret)));
+});
+
 test("attestation without a signing key is unavailable and the JWKS is empty", async (t) => {
   const env = await setup(t, { signing: false });
   await env.enable();
@@ -746,7 +850,19 @@ test("attestation without a signing key is unavailable and the JWKS is empty", a
   const bot = await env.claim("assistant");
   await env.grant(bot.id, [{ class: "merge", targets: ["a/*"] }]);
   const messageId = send(env, bot, recipient, env.approval([{ class: "merge", target: "a/b" }]));
-  assert.equal((await env.attest(recipient, messageId)).body.reason, "unavailable");
+  const traceId = randomBytes(16).toString("hex");
+  const lines: string[] = [];
+  setDelegationLogSinkForTesting((_level, line) => lines.push(line));
+  try {
+    const response = await env.attest(recipient, messageId, "own_owner", env.desktop.accessToken, traceId);
+    assert.deepEqual(response.body, { verdict: "none", reason: "unavailable" });
+    assert.deepEqual(lines.map(line => {
+      const { message, op, traceId, reason, signerConfigured } = JSON.parse(line);
+      return { message, op, traceId, reason, signerConfigured };
+    }), [{ message: "delegation.refused", op: "attest", traceId, reason: "unavailable", signerConfigured: false }]);
+  } finally {
+    setDelegationLogSinkForTesting(null);
+  }
   assert.deepEqual(await env.jwks(), { keys: [] });
 });
 
