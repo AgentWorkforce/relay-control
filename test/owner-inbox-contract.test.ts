@@ -50,6 +50,13 @@ test("owner-inbox v1 shared contract, Control adapter and production stores", as
     audit: async () => (await db.query("SELECT event,data FROM delegation_audit_events ORDER BY id")).rows,
     outboxCount: async (id:string) => Number((await db.query<{n:string}>("SELECT count(*)::text n FROM human_inbox_outbox WHERE request_id=$1",[id])).rows[0]!.n),
   };
+  const structured = await f.question({ inbox_version: 1,
+    choices: [{ id: "main", label: "Main" }, { id: "next", label: "Next" }] });
+  // This is the parent version's UPDATE during a rolling upgrade.
+  await assert.rejects(db.query(`UPDATE human_inbox_questions SET answer=$4,answered_at=$5
+    WHERE workspace_id=$1 AND owner_user_id=$2 AND id=$3`, [owner.workspaceId, owner.ownerUserId,
+    structured.request_id, "Legacy free text", new Date(time)]), { code: "23514" });
+  assert.equal((await f.get(structured.request_id,"owner")).status,"pending");
   const checked = await runOwnerInboxContract(f); assert.ok(checked.length >= 12);
   t.diagnostic(checked.join("; "));
   assert.ok((await f.audit()).some(e=>e.event === "human_inbox.confirmation_refused"));

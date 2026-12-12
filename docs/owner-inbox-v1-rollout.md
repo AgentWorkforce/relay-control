@@ -59,4 +59,6 @@ original item digest. Validate both the selected ID and the request before an
 explicit final tap. Confirm using only the card's token and card digest.
 The settled item and the original requester's poll return the selected
 `choice_id` and its label as `answer`. Reviewer reads do not reveal either
-result. The legacy direct answer route refuses structured questions.
+result. The legacy direct answer route refuses structured questions. A
+database constraint also blocks older server instances from setting a
+structured answer without a choice during a rolling upgrade.
