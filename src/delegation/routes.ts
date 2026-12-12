@@ -2,7 +2,7 @@ import { listPendingOwnerRequests } from "../human-inbox/inbox.js";
 import { answerInputSchema, answerQuestion, InboxKeyConflict, InboxMembershipGone, InboxQuestionExpired, questionIdSchema } from "../human-inbox/questions.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
-import { cookieRequestAllowed } from "../auth/device-approval.js";
+import { cookieRequestAllowed, RateLimiter } from "../auth/device-approval.js";
 import { bearer } from "../auth/bearer.js";
 import { controlSessionToken } from "../auth/session-cookie.js";
 import { hashSecret, type EncryptionKeyring } from "../crypto.js";
@@ -122,6 +122,7 @@ import { secureEqual } from "../crypto.js";
 
 const CLAIM_COMPLETE_RATE = { limit: 20, windowMs: 60_000 };
 const AGENT_ROUTE_RATE = { limit: 120, windowMs: 60_000 };
+const ATTEST_REFUSAL_LOG_RATE = { limit: 30, windowMs: 60_000 };
 const MAX_AUDIT_EVENTS = 1000;
 const GRANT_ID = /^grt_[A-Za-z0-9]{8,64}$/u;
 
@@ -485,6 +486,7 @@ export function isDelegationPath(path: string): boolean {
 
 export function createDelegationHandler(input: DelegationRoutesInput) {
   const now = input.now ?? (() => new Date());
+  const attestRefusalLogs = new RateLimiter(() => now().getTime());
   const deps: DelegationDeps = {
     database: input.database, relaycast: input.relaycast, signer: input.signer, gateOnly: input.gateOnly, now,
     quoteKey: input.quoteKey,
@@ -518,14 +520,17 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
    * requires), or 403 forbidden.
    */
   async function memberWorkspace(principal: Principal, workspaceId: string,
-    onRefusal?: (reason: string) => void) {
+    observe?: { refused: (reason: string) => void; unavailable: (error: unknown) => void }) {
     if (principal.workspaceId !== workspaceId) {
-      onRefusal?.("desktop_workspace_scope_mismatch");
+      observe?.refused("desktop_workspace_scope_mismatch");
       return fail("forbidden", "Forbidden", 403);
     }
-    const workspace = await input.workspaceForUser(workspaceId, principal.userId).catch(() => null);
+    const workspace = await input.workspaceForUser(workspaceId, principal.userId).catch((error: unknown) => {
+      observe?.unavailable(error);
+      return fail("forbidden", "Forbidden", 403);
+    });
     if (!workspace || workspace.organizationId !== principal.organizationId) {
-      onRefusal?.("desktop_workspace_membership_unverified");
+      observe?.refused("desktop_workspace_membership_unverified");
       return fail("forbidden", "Forbidden", 403);
     }
     return workspace;
@@ -584,24 +589,39 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
 
   /** Attest, redeem, prompt-delegates: the recipient owner's Desktop-verified bearer (Cloud's desktopBearer). */
   async function desktopCaller(request: IncomingMessage, workspaceId: string, traceId?: string) {
-    const onRefusal = traceId ? (reason: string) => logRefused("attest", {
-      workspaceId: UUID.test(workspaceId) ? workspaceId : null, traceId, reason,
-    }) : undefined;
+    const trace = traceId ? { workspaceId: UUID.test(workspaceId) ? workspaceId : null, traceId } : undefined;
+    function canLog(bearerClass: "unrecognized" | "recognized"): boolean {
+      const { limit, windowMs } = ATTEST_REFUSAL_LOG_RATE;
+      // Separate fixed buckets keep unauthenticated traffic from spending the
+      // budget for recognized sessions. Caller-supplied fields never define a bucket.
+      return attestRefusalLogs.consume(bearerClass, limit, windowMs).allowed;
+    }
+    function logRefusal(reason: string, bearerClass: "unrecognized" | "recognized"): void {
+      if (trace && canLog(bearerClass)) logRefused("attest", { ...trace, reason });
+    }
+
     const token = bearer(request);
     if (!token) {
-      onRefusal?.("desktop_bearer_required");
+      logRefusal("desktop_bearer_required", "unrecognized");
       return fail("unauthorized", "Unauthorized", 401);
     }
     const principal = await input.authenticateAccessToken(token);
     if (!principal) {
-      onRefusal?.("desktop_bearer_unverified");
+      logRefusal("desktop_bearer_unverified", "unrecognized");
       return fail("unauthorized", "Unauthorized", 401);
     }
     if (!desktopVerified(await sessionFacts(token), true)) {
-      onRefusal?.("desktop_signin_unverified");
+      logRefusal("desktop_signin_unverified", "recognized");
       return fail("forbidden", "Forbidden", 403);
     }
-    const workspace = await memberWorkspace(principal, workspaceId, onRefusal);
+    const workspace = await memberWorkspace(principal, workspaceId, trace ? {
+      refused: (reason) => logRefusal(reason, "recognized"),
+      unavailable: (error) => {
+        if (canLog("recognized")) {
+          logUnavailable("attest", error, { ...trace, reason: "desktop_workspace_lookup_unavailable" });
+        }
+      },
+    } : undefined);
     return { principal, workspace,
       stillAuthorized: async (executor?: SqlExecutor) => desktopVerified(await sessionFacts(token, executor, Boolean(executor)), true) };
   }
