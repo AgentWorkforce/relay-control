@@ -195,7 +195,11 @@ export async function openApprovalRequest(database: Database, input: { workspace
            WHERE id = $1 AND workspace_id = $2 AND owner_user_id = $3 AND requester_agent_id = $4 FOR UPDATE`,
         [id, input.workspaceId, input.ownerUserId, input.requester.agentId],
       )).rows[0];
-      if (!key || !existing || existing.request_fingerprint !== fingerprint) {
+      // Before single-use became mandatory, an omitted flag was fingerprinted
+      // as false. Return that row with its original terms on the same input.
+      const legacyMatch = existing?.single_use === false && input.request.single_use === undefined &&
+        existing.request_fingerprint === digest([actions, note, false, minutes, severity]);
+      if (!key || !existing || (existing.request_fingerprint !== fingerprint && !legacyMatch)) {
         throw new ApprovalRequestRefused("idempotency_conflict", "This request key was used for a different approval request");
       }
       if (existing.status === "pending" && new Date(existing.expires_at) <= now) {

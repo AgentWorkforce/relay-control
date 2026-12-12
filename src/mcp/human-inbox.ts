@@ -1,6 +1,8 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { listPendingOwnerRequests } from "../human-inbox/inbox.js";
+import { questionIdSchema } from "../human-inbox/questions.js";
+import { APPROVAL_REQUEST_ID } from "../delegation/approval-requests.js";
 import { ownerInbox, ownerConfirmationRequired } from "../human-inbox/requests.js";
 import { InboxError, type InboxActor } from "../human-inbox/engine.js";
 import type { SqlExecutor } from "../database.js";
@@ -83,7 +85,7 @@ export function registerOwnerInboxReview(server: McpServer, context: McpContext)
   }, ({ request_id }) => respond(request_id, false));
   for (const name of ["approve_owner_request", "deny_owner_request", "answer_owner_question"]) server.registerTool(name, {
     description: "Open the exact request's verified-human confirmation flow. This agent/reviewer call cannot decide or obtain a confirmation capability; the owner's own verified client confirms through the human API.",
-    inputSchema: { request_id: z.string().regex(/^(apq|huq)_[A-Za-z0-9]{8,64}$/u) },
+    inputSchema: { request_id: name === "answer_owner_question" ? questionIdSchema : z.string().regex(APPROVAL_REQUEST_ID) },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, ({ request_id }) => respond(request_id, true));
 }

@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { openApprovalRequest } from "../src/delegation/approval-requests.js";
+import type { McpContext } from "../src/mcp/context.js";
+import { registerOwnerInboxReview } from "../src/mcp/human-inbox.js";
 import { copilotDesktopSetup } from "./support/copilot-desktop.js";
 import { request } from "./support/harness.js";
 
@@ -34,4 +39,23 @@ test("owner confirmation HTTP admits only the owner's live browser or verified D
   assert.equal((await json(`/confirmations/${c.confirmation_id}`,confirm)).status,409);
   const inbox=await request(env.origin,`/cloud/api/v1/workspaces/${env.workspaceId}/delegates/inbox?inbox_version=1`,{token:desktop.accessToken});
   assert.equal(inbox.status,200,inbox.raw);assert.equal(inbox.body.items.length,0);
+});
+
+test("owner inbox MCP decision links reject the other request kind", async t => {
+  const server = new McpServer({ name: "test", version: "1" });
+  registerOwnerInboxReview(server, {} as McpContext);
+  const [clientSide, serverSide] = InMemoryTransport.createLinkedPair();
+  const client = new Client({ name: "test", version: "1" });
+  t.after(async () => { await client.close(); await server.close(); });
+  await server.connect(serverSide);
+  await client.connect(clientSide);
+  for (const [name, request_id] of [
+    ["approve_owner_request", "huq_abcdefgh"],
+    ["deny_owner_request", "huq_abcdefgh"],
+    ["answer_owner_question", "apq_abcdefgh"],
+  ]) {
+    const result = await client.callTool({ name: name!, arguments: { request_id } });
+    assert.equal(result.isError, true, name);
+    assert.match(JSON.stringify(result.content), /invalid arguments/i, name);
+  }
 });

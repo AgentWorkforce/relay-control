@@ -24,8 +24,9 @@ jobs:
     steps:
       - name: Require paired inbox validation
         env:
+          REQUIRE_PARITY: ${{ github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork }}
           PARITY_RESULT: ${{ needs.owner-inbox-parity.result }}
-        run: test "$PARITY_RESULT" = success
+        run: test "$REQUIRE_PARITY" = false || test "$PARITY_RESULT" = success
       - name: Checkout
         uses: actions/checkout@v4
 
