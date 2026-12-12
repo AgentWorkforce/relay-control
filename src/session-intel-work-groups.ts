@@ -1,3 +1,4 @@
+import { z } from "zod";
 import type { SelfhostConfig } from "./config.js";
 import { ReadCursorExpiredError, UpstreamError } from "./relayhistory.js";
 import { sessionAccessConfigured } from "./sessions/access.js";
@@ -13,13 +14,15 @@ import { isRecord, readWorkspaceHistory, type HistoryIdentity } from "./sessions
  *
  * Response contract (Cloud's, AgentWorkforce/cloud#6920; every reply is
  * Cache-Control: private, no-store):
- * - 200: the Reader's page as it sent it, contract `session-intel-work-groups/1`;
+ * - 200: the Reader's page as it sent it, the requested contract (v1 by default);
  * - errors: `{ "error": { "code", "message", "reason"? } }`, where code is
  *   one of unsupported_by_backend (501), forbidden (403), unauthenticated
  *   (401: the caller's own sign-in only), stale_cursor (409) or
  *   upstream_failed (502). Only 501 carries a reason. Self-host adds
  *   rate_limited (429), the per-user rate limit every session read has here.
  */
+type WorkGroupsVersion = 1 | 2;
+
 export const WORK_GROUPS_CONTRACT = "session-intel-work-groups/1";
 export const WORK_GROUPS_READER_PATH = "/v1/session-intel/work-groups";
 /** 501 reason when session access or the Reader is not configured here, or the Reader has no such route. */
@@ -38,6 +41,13 @@ export type WorkGroupsOutcome =
 const CURSOR = /^[\x21-\x7e]{1,2048}$/;
 /** Reasons are passed through only as plain snake_case tokens, never as free upstream text. */
 const REASON = /^[a-z][a-z0-9_]{0,63}$/;
+
+// v1 cursors were opaque to this proxy. The Reader reserves wg2. for v2.
+function cursorMatches(cursor: string, version: WorkGroupsVersion): boolean {
+  if (!CURSOR.test(cursor)) return false;
+  if (version === 2) return cursor.startsWith("wg2.") && cursor.length > 4;
+  return !cursor.startsWith("wg2.");
+}
 
 const MESSAGES: Record<WorkGroupsErrorCode, string> = {
   unsupported_by_backend: "Work groups are not available from this backend",
@@ -64,25 +74,43 @@ export function workGroupsUnsupported(reason?: string): Extract<WorkGroupsOutcom
   };
 }
 
+// The Reader owns group definitions and visibility. Validate its v2 transport
+// envelope without projecting, recomputing or caching any member data.
+const timestamp = z.iso.datetime({ offset: true });
+const v2Page = z.strictObject({
+  contract: z.literal("session-intel-work-groups/2"),
+  workspace: z.string().min(1),
+  snapshotId: z.string().min(1),
+  asOf: timestamp,
+  sourceCoverage: z.array(z.strictObject({
+    source: z.string().min(1),
+    status: z.enum(["complete", "partial", "stale", "missing"]),
+    through: timestamp.nullable(),
+  })),
+  labels: z.strictObject({ state: z.enum(["on", "off"]) }),
+  groups: z.array(z.custom<Record<string, unknown>>(isRecord)),
+  nextCursor: z.string().refine(cursor => cursorMatches(cursor, 2)).nullable(),
+});
+
 /** The page fields Desktop relies on, beyond contract and workspace. The groups themselves are the Reader's. */
-function pageShaped(body: Record<string, unknown>): boolean {
-  return typeof body.snapshotId === "string" && body.snapshotId.length > 0 &&
+function pageShaped(body: Record<string, unknown>, version: WorkGroupsVersion): boolean {
+  if (version === 2) return v2Page.safeParse(body).success;
+  return body.contract === WORK_GROUPS_CONTRACT && typeof body.snapshotId === "string" && body.snapshotId.length > 0 &&
     typeof body.asOf === "string" && !Number.isNaN(Date.parse(body.asOf)) &&
     Array.isArray(body.sourceCoverage) && Array.isArray(body.groups) &&
-    (body.nextCursor === null || (typeof body.nextCursor === "string" && body.nextCursor.length > 0));
+    (body.nextCursor === null || (typeof body.nextCursor === "string" && cursorMatches(body.nextCursor, version)));
 }
 
 /**
  * The page cursor from the caller's query: undefined for the first page, the
  * cursor, or null when it is malformed or repeated (answered as stale_cursor:
- * Desktop restarts from the first page either way). Every other parameter,
- * a `workspace` one included, is ignored: tenancy comes from the resolved
- * workspace only.
+ * Desktop restarts from the first page either way). Tenancy comes from
+ * the resolved workspace only.
  */
-export function workGroupsCursor(query: URLSearchParams): string | undefined | null {
+export function workGroupsCursor(query: URLSearchParams, version: WorkGroupsVersion): string | undefined | null {
   const values = query.getAll("cursor");
   if (values.length === 0) return undefined;
-  if (values.length > 1 || !CURSOR.test(values[0]!)) return null;
+  if (values.length > 1 || !cursorMatches(values[0]!, version)) return null;
   return values[0]!;
 }
 
@@ -100,11 +128,13 @@ export async function readWorkGroups(
   config: SelfhostConfig,
   identity: HistoryIdentity,
   cursor: string | undefined,
+  version: WorkGroupsVersion,
 ): Promise<WorkGroupsOutcome> {
   if (!sessionAccessConfigured(config) || !config.sessionReadApi?.url || !config.relayhistoryUrl) {
     return workGroupsUnsupported();
   }
   const params = new URLSearchParams();
+  if (version === 2) params.set("contract", "2");
   if (cursor !== undefined) params.set("cursor", cursor);
   let read;
   try {
@@ -121,8 +151,14 @@ export async function readWorkGroups(
     // workspace attestation, invalid JSON and every other status.
     return workGroupsError(502, "upstream_failed");
   }
-  if (read.status === "not_found") return workGroupsUnsupported();
-  if (read.status === "unsupported") return workGroupsUnsupported(read.reason);
+  if (read.status === "not_found") return version === 2 ? workGroupsError(502, "upstream_failed") : workGroupsUnsupported();
+  if (read.status === "unsupported") {
+    if (read.reason === "param_contract") {
+      if (version === 1) return workGroupsUnsupported();
+      if (cursor !== undefined) return workGroupsError(409, "stale_cursor");
+    }
+    return workGroupsUnsupported(read.reason);
+  }
   if (read.status !== "ok") return workGroupsError(502, "upstream_failed");
   // The page goes to Desktop as the Reader sent it; these checks only refuse
   // a page that is not this contract, names another workspace or lacks a
@@ -130,8 +166,8 @@ export async function readWorkGroups(
   // sourceCoverage), so a page carrying one is not this contract either.
   const body = read.body;
   if (
-    !isRecord(body) || body.contract !== WORK_GROUPS_CONTRACT || body.workspace !== identity.workspaceId ||
-    !pageShaped(body) || Object.hasOwn(body, "incomplete")
+    !isRecord(body) || body.workspace !== identity.workspaceId ||
+    !pageShaped(body, version) || Object.hasOwn(body, "incomplete")
   ) {
     return workGroupsError(502, "upstream_failed");
   }

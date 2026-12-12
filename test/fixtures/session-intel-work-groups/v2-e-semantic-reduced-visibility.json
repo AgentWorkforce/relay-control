@@ -1,0 +1,107 @@
+{
+  "contract": "session-intel-work-groups/2",
+  "workspace": "example-workspace",
+  "snapshotId": "example-v2-snapshot-d",
+  "asOf": "2000-01-01T00:10:00Z",
+  "sourceCoverage": [
+    {
+      "source": "synthetic",
+      "status": "complete",
+      "through": "2000-01-01T00:10:00Z"
+    }
+  ],
+  "labels": {
+    "state": "off"
+  },
+  "groups": [
+    {
+      "id": "wg_explicit_task_b9d6e9486e7f9b2cd5e2506074918963",
+      "kind": "explicit",
+      "evidence": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-c"
+          },
+          "eventId": "example-declaration-c",
+          "observedAt": "2000-01-01T00:03:00Z",
+          "kind": "declaration"
+        },
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-d"
+          },
+          "eventId": "example-declaration-d",
+          "observedAt": "2000-01-01T00:04:00Z",
+          "kind": "declaration"
+        }
+      ],
+      "summary": "Rotate CI tokens",
+      "outcome": {
+        "state": "unknown",
+        "reason": null,
+        "evidence": []
+      },
+      "decisions": [],
+      "ownerSessions": [],
+      "state": "unknown",
+      "memberCount": 2,
+      "members": [
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-c"
+          },
+          "displayName": "example-agent-c",
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-c"
+              },
+              "eventId": "example-declaration-c",
+              "observedAt": "2000-01-01T00:03:00Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        },
+        {
+          "session": {
+            "source": "synthetic",
+            "sessionId": "session-d"
+          },
+          "displayName": "example-agent-d",
+          "registrationRef": null,
+          "membershipEvidence": [
+            {
+              "session": {
+                "source": "synthetic",
+                "sessionId": "session-d"
+              },
+              "eventId": "example-declaration-d",
+              "observedAt": "2000-01-01T00:04:00Z",
+              "kind": "declaration"
+            }
+          ],
+          "role": "unknown",
+          "presence": null,
+          "lifecycle": "ended",
+          "outcome": "unknown",
+          "humanDecision": "unknown",
+          "membershipOrigin": "task_title"
+        }
+      ],
+      "edges": [],
+      "pullRequests": []
+    }
+  ],
+  "nextCursor": null
+}
