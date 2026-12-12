@@ -1,8 +1,11 @@
+import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import type { SqlExecutor } from "../src/database.js";
+import { openQuestion } from "../src/human-inbox/questions.js";
 import { openApprovalRequest } from "../src/delegation/approval-requests.js";
 import type { McpContext } from "../src/mcp/context.js";
 import { registerOwnerInboxReview } from "../src/mcp/human-inbox.js";
@@ -39,6 +42,103 @@ test("owner confirmation HTTP admits only the owner's live browser or verified D
   assert.equal((await json(`/confirmations/${c.confirmation_id}`,confirm)).status,409);
   const inbox=await request(env.origin,`/cloud/api/v1/workspaces/${env.workspaceId}/delegates/inbox?inbox_version=1`,{token:desktop.accessToken});
   assert.equal(inbox.status,200,inbox.raw);assert.equal(inbox.body.items.length,0);
+});
+
+test("iOS device grant requires browser approval and its S256 verifier before owner inbox use", async t => {
+  const env = await copilotDesktopSetup(t, {}, undefined, { approvalsPageEnabled: true });
+  const browser = await env.browserSession();
+  const cli = await env.deviceLogin();
+  const codeVerifier = "v".repeat(43);
+  const challenge = createHash("sha256").update(codeVerifier).digest("base64url");
+  const startPath = "/api/v1/auth/device/start";
+  const started = await request(env.origin, startPath, { method: "POST", body: {
+    client_kind: "ios_native", code_challenge: challenge, code_challenge_method: "S256", workspace_id: env.workspaceId,
+  } });
+  assert.equal(started.status, 201, started.raw);
+  const approveBody = { action: "approve_ios_native", user_code: started.body.user_code };
+  await assert.rejects(env.database.query(
+    "UPDATE device_authorizations SET status='approved' WHERE user_code=$1", [started.body.user_code],
+  ), { code: "23514" }); // An older approver cannot mark a native grant consented.
+  const approvePath = "/cloud/api/v1/auth/device/approve";
+  const verification = new URL(started.body.verification_uri_complete);
+  const page = await request(env.origin, verification.pathname + verification.search, { cookie: browser });
+  assert.equal(page.status, 200, page.raw);
+  assert.match(page.raw, /Approve Owner Inbox access/);
+  assert.match(page.raw, /answer questions and approve or deny Owner Inbox requests/);
+  const ordinaryApproval = await request(env.origin, approvePath, { method: "POST", cookie: browser,
+    body: { ...approveBody, action: "approve" }, headers: { origin: env.origin } });
+  assert.equal(ordinaryApproval.status, 403, ordinaryApproval.raw);
+  assert.equal(ordinaryApproval.body.error, "native_consent_required");
+  assert.equal((await request(env.origin, approvePath, { method: "POST", token: cli, body: approveBody })).status, 403);
+  assert.equal((await request(env.origin, approvePath, { method: "POST", cookie: browser, body: approveBody,
+    headers: { origin: "https://other.example.test" } })).status, 403);
+  assert.equal((await request(env.origin, approvePath, { method: "POST", cookie: browser,
+    body: { ...approveBody, workspace_id: env.otherWorkspaceId }, headers: { origin: env.origin } })).status, 403);
+  for (const field of ["access_token_expires_at", "revoked_at"]) {
+    const staleBrowser = await env.browserSession();
+    const cookieValue = staleBrowser.split("=")[1]!;
+    const staleHash = createHash("sha256").update(cookieValue).digest("hex");
+    const original = env.database.transaction.bind(env.database);
+    env.database.transaction = <T>(run: (tx: SqlExecutor) => Promise<T>) => original(async tx => {
+      await tx.query(`UPDATE token_sessions SET ${field}=clock_timestamp() WHERE access_token_hash=$1`, [staleHash]);
+      return run(tx);
+    });
+    try {
+      const stale = await request(env.origin, approvePath, { method: "POST", cookie: staleBrowser, body: approveBody,
+        headers: { origin: env.origin } });
+      assert.equal(stale.status, 401, stale.raw);
+      assert.equal(stale.body.error, "session_revoked");
+    } finally {
+      env.database.transaction = original;
+    }
+  }
+  const allowed = await request(env.origin, approvePath, { method: "POST", cookie: browser, body: approveBody,
+    headers: { origin: env.origin } });
+  assert.equal(allowed.status, 200, allowed.raw);
+  const cliHash = createHash("sha256").update(cli).digest("hex");
+  const readLabel = () => env.database.query("SELECT label FROM token_sessions WHERE access_token_hash=$1", [cliHash]);
+  const before = await readLabel();
+  await assert.rejects(env.database.transaction(async tx => {
+    await tx.query("UPDATE token_sessions SET label='legacy-transaction-write' WHERE access_token_hash=$1", [cliHash]);
+    await tx.query(`UPDATE device_authorizations SET status='consumed',
+      api_token_session_id=(SELECT id FROM token_sessions WHERE access_token_hash=$2) WHERE user_code=$1`,
+    [started.body.user_code, cliHash]);
+  }), { code: "23514" });
+  assert.deepEqual((await readLabel()).rows, before.rows);
+  const exchange = (code_verifier?: string) => request(env.origin, "/api/v1/auth/device/token", { method: "POST",
+    body: { device_code: started.body.device_code, code_verifier } });
+  assert.equal((await exchange()).body.error, "invalid_grant");
+  assert.equal((await exchange(challenge)).body.error, "invalid_grant");
+  const redeemed = await exchange(codeVerifier);
+  assert.equal(redeemed.status, 200, redeemed.raw);
+  assert.equal(redeemed.body.client_kind, "ios_native");
+  assert.equal(redeemed.body.workspace_id, env.workspaceId);
+  assert.equal((await exchange(codeVerifier)).body.error, "invalid_grant");
+
+  const question = await openQuestion(env.database, { workspaceId: env.workspaceId, ownerUserId: env.ownerId },
+    { agentId: "requester", name: "Requester" },
+    { question: "Which branch?", severity: "normal", idempotency_key: "ios-fixture" });
+  const path = `/cloud/api/v1/workspaces/${env.workspaceId}/delegates/inbox/requests/${question.request_id}`;
+  const bearer = String(redeemed.body.access_token);
+  const item = await request(env.origin, path, { token: bearer });
+  assert.equal(item.status, 200, item.raw);
+  assert.equal((await request(env.origin, path.replace(env.workspaceId, env.otherWorkspaceId), { token: bearer })).status, 404);
+  const legacy = `/cloud/api/v1/workspaces/${env.workspaceId}/delegates/inbox/questions/${question.request_id}`;
+  assert.equal((await request(env.origin, legacy, { method: "POST", token: bearer, body: { answer: "main" } })).status, 403);
+  const prepare = await request(env.origin, path + "/confirmations", { method: "POST", token: bearer,
+    body: { decision: "answer", action_digest: item.body.action_digest, answer: "main" } });
+  assert.equal(prepare.status, 201, prepare.raw);
+  const card = prepare.body;
+  const confirm = await request(env.origin, path + `/confirmations/${card.confirmation_id}`, { method: "POST", token: bearer,
+    body: { confirmation_token: card.confirmation_token, action_digest: card.action_digest } });
+  assert.equal(confirm.status, 200, confirm.raw);
+  assert.equal(confirm.body.answer, "main");
+
+  const refreshed = await request(env.origin, "/api/v1/auth/token/refresh", { method: "POST",
+    body: { refreshToken: redeemed.body.refresh_token } });
+  assert.equal(refreshed.status, 200, refreshed.raw);
+  assert.equal((await request(env.origin, path, { token: bearer })).status, 401);
+  assert.equal((await request(env.origin, path, { token: refreshed.body.accessToken })).status, 200);
 });
 
 test("owner inbox MCP decision links reject the other request kind", async t => {
