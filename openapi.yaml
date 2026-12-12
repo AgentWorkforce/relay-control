@@ -12372,11 +12372,15 @@ components:
       required: [delegate_agent_id, scopes]
       properties:
         delegate_agent_id: { type: string, minLength: 1, maxLength: 200 }
+        delegate_principal_id:
+          type: string
+          pattern: '^prn_[0-9]{1,20}$'
+          description: Approvers only. Expected Relaycast principal of the owner-bound agent in this workspace. Control verifies the expectation against the live agent record.
         scopes: { type: array, minItems: 1, items: { $ref: "#/components/schemas/DelegationScope" } }
         expires_at: { type: string, format: date-time }
         require_tier_o: { type: array, items: { $ref: "#/components/schemas/DelegationActionClass" } }
         kind: { type: string, enum: [delegate, approver] }
-        delegate_address: { type: string, minLength: 3, maxLength: 512, description: "Required for kind approver: the exact address the agent is bound at." }
+        delegate_address: { type: string, minLength: 3, maxLength: 512, description: "Legacy approver pin when delegate_principal_id is omitted. Display only when a principal is supplied." }
         github_logins: { type: array, maxItems: 10, items: { type: string }, description: "Required (at least one) for kind approver; lowercased and deduplicated. An app login may end in [bot]." }
     DelegateGrantPatch:
       type: object
@@ -12432,6 +12436,9 @@ components:
         grant_id: { type: string }
         owner_id: { type: string }
         delegate_agent_id: { type: string }
+        delegate_principal_id:
+          type: [string, "null"]
+          description: Present on approver grants. Existing address-pinned grants return null. This install cannot issue approver grants.
         scopes: { type: array, items: { $ref: "#/components/schemas/DelegationGrantScope" } }
         require_tier_o: { type: array, items: { $ref: "#/components/schemas/DelegationActionClass" } }
         expires_at: { type: string, format: date-time }

@@ -2491,6 +2491,27 @@ async function approverReady(t: TestContext) {
   return { env, recipient, approver, address, scopes, seedApprover };
 }
 
+test("approvers: a stable pin requires the owner-bound live record and preserves the code-owner refusal", async t => {
+  const { env, approver } = await approverReady(t);
+  const grant = { delegate_agent_id: approver.id, kind: "approver", github_logins: ["example-user"],
+    scopes: [{ class: "release", targets: ["AgentWorkforce/cloud:land:*:*"] }], delegate_principal_id: "prn_123" };
+  const post = (extra = {}) => env.browser("/delegates", "POST", { ...grant, ...extra });
+  assert.equal((await post()).body.code, "identity_mismatch");
+  const handle = env.world.handle;
+  env.world.handle = async (...args) => {
+    if (args[0] === "GET" && args[1] === `/v1/agents/${approver.name}`) {
+      return { status: 200, body: { ok: true, data: { id: approver.id, name: approver.name,
+        principal_id: "prn_123", status: "online" } } };
+    }
+    return handle(...args);
+  };
+  assert.equal((await post({ delegate_principal_id: "prn_456" })).body.code, "identity_mismatch");
+  assert.equal((await post({ delegate_address: "old@address" })).body.code, "not_code_owner");
+  assert.equal((await post()).body.code, "not_code_owner");
+  assert.equal((await post({ kind: "delegate" })).status, 400);
+  assert.equal((await env.database.query("SELECT 1 FROM delegation_grants")).rows.length, 0);
+});
+
 test("approvers: refused by the route on relay-control, after the address pin and the exact-repository check", async (t) => {
   const { env, approver, address, scopes, seedApprover } = await approverReady(t);
   const lines: string[] = [];
@@ -2563,6 +2584,7 @@ test("approvers: refused by the route on relay-control, after the address pin an
   const approverView = (await env.bearer("/delegates")).body.grants.find((grant: any) => grant.grant_id === grantId);
   assert.equal(approverView.kind, "approver");
   assert.equal(approverView.delegate_address, address);
+  assert.equal(approverView.delegate_principal_id, null);
   assert.deepEqual(approverView.github_logins, ["release-bot", "khaliq", "agent-relay-code[bot]"]);
   // A delegate grant's view carries none of the approver fields; a pre-0101 row (null kind) reads as a delegate.
   const other = await env.desktopIdentity("plain-bot");

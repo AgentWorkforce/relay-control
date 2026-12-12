@@ -206,7 +206,14 @@ The self-hosted twin of Cloud's approver registry (cloud#6709). An approver
 is an owner-made grant with `kind: "approver"`, created through `POST
 /delegates` like any grant (human-only, for the owner's own bound agent):
 
-- `delegate_address` pins it to the exact `name@host` the agent is bound at
+- A principal-aware client sends the selected `delegate_principal_id` alongside
+  `delegate_agent_id`. Control resolves the owner binding in this workspace
+  and checks the exact live registration's server-issued `principal_id`.
+  A missing or conflicting principal refuses the request even if an address
+  matches. The address is display-only on this path. Code-owner checks still
+  apply. Control cannot issue an approver grant, and reports a null principal
+  on existing legacy approver grants.
+- For a legacy request without a principal, `delegate_address` pins it to the exact `name@host` the agent is bound at
   now, alongside its immutable agent id; any other address is `403
   identity_mismatch`. A claimed agent has no address, so it cannot be an
   approver.
