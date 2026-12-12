@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: AgentWorkforce/cloud
-          ref: a72e6fc507e16c9b189bb0414452ff3978296ffe
+          ref: d97a0cdfcc0f0e5ebd894186c5d9d1dba81b47cf
           token: ${{ steps.peer.outputs.token || github.token }}
           path: peer
       - name: Compare the canonical executable contract
