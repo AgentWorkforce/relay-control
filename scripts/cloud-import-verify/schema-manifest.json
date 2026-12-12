@@ -116,7 +116,8 @@
     {"name":"0112_owner_inbox_confirmations.sql","sha256":"0f6d57fe3dacabe9faac4ca04b031a3e48659f37e09da32b42a85c0928075bbd"},
     {"name":"0112_password_reset_link_organization.sql","sha256":"e7862e256b86c98bb1b1248597926522cce0301dc1fcb29331a7fd36c324073a"},
     {"name":"0113_flow_provider_grants.sql","sha256":"6cdc478fb9cabd5ffc310b526400038f24a6283815feeb8e5a59953da7133085"},
-    {"name":"0114_session_erasures_actor_pending.sql","sha256":"97a5d55f5666d59ec54619d09c0ac12cf3dcae297818cf49243c09180f039f29"}
+    {"name":"0114_session_erasures_actor_pending.sql","sha256":"97a5d55f5666d59ec54619d09c0ac12cf3dcae297818cf49243c09180f039f29"},
+    {"name":"0116_owner_inbox_choice.sql","sha256":"72ee4316a2c3378250cc8026fc3ef85b3447c800dc47a852395ff48f8d534935"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -910,6 +911,7 @@
     {"kind":"column","name":"public.human_inbox_alert_producers.workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
     {"kind":"column","name":"public.human_inbox_confirmations.action_digest","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
     {"kind":"column","name":"public.human_inbox_confirmations.answer","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":8,"type":"text"}},
+    {"kind":"column","name":"public.human_inbox_confirmations.choice_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":13,"type":"text"}},
     {"kind":"column","name":"public.human_inbox_confirmations.client_binding","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":5,"type":"text"}},
     {"kind":"column","name":"public.human_inbox_confirmations.consumed_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":12,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.human_inbox_confirmations.created_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":10,"type":"timestamp with time zone"}},
@@ -935,6 +937,8 @@
     {"kind":"column","name":"public.human_inbox_questions.answer","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":9,"type":"text"}},
     {"kind":"column","name":"public.human_inbox_questions.answered_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":11,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.human_inbox_questions.cancelled_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":13,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.human_inbox_questions.choice_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":17,"type":"text"}},
+    {"kind":"column","name":"public.human_inbox_questions.choices","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":16,"type":"jsonb"}},
     {"kind":"column","name":"public.human_inbox_questions.created_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":10,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.human_inbox_questions.expires_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":12,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.human_inbox_questions.id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"text"}},
@@ -2099,6 +2103,7 @@
     {"kind":"constraint","name":"public.human_inbox_outbox.human_inbox_outbox_workspace_id_fkey","definition":{"deferrable":false,"deferred":false,"definition":"FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE","no_inherit":true,"triggers":[{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_ins","table":"public.human_inbox_outbox","type":5},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_upd","table":"public.human_inbox_outbox","type":17},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_cascade_del","table":"public.workspaces","type":9},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_noaction_upd","table":"public.workspaces","type":17}],"type":"f","validated":true}},
     {"kind":"constraint","name":"public.human_inbox_outbox.human_inbox_outbox_workspace_id_owner_user_id_request_id_de_key","definition":{"deferrable":false,"deferred":false,"definition":"UNIQUE (workspace_id, owner_user_id, request_id, destination)","no_inherit":true,"triggers":[],"type":"u","validated":true}},
     {"kind":"constraint","name":"public.human_inbox_questions.human_inbox_questions_check","definition":{"deferrable":false,"deferred":false,"definition":"CHECK (((answer IS NULL) = (answered_at IS NULL)))","no_inherit":false,"triggers":[],"type":"c","validated":true}},
+    {"kind":"constraint","name":"public.human_inbox_questions.human_inbox_questions_choice_answer_check","definition":{"deferrable":false,"deferred":false,"definition":"CHECK (\nCASE\n    WHEN (choices IS NULL) THEN (choice_id IS NULL)\n    ELSE ((answer IS NULL) = (choice_id IS NULL))\nEND)","no_inherit":false,"triggers":[],"type":"c","validated":true}},
     {"kind":"constraint","name":"public.human_inbox_questions.human_inbox_questions_owner_user_id_fkey","definition":{"deferrable":false,"deferred":false,"definition":"FOREIGN KEY (owner_user_id) REFERENCES users(id) ON DELETE CASCADE","no_inherit":true,"triggers":[{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_ins","table":"public.human_inbox_questions","type":5},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_upd","table":"public.human_inbox_questions","type":17},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_cascade_del","table":"public.users","type":9},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_noaction_upd","table":"public.users","type":17}],"type":"f","validated":true}},
     {"kind":"constraint","name":"public.human_inbox_questions.human_inbox_questions_pkey","definition":{"deferrable":false,"deferred":false,"definition":"PRIMARY KEY (id)","no_inherit":true,"triggers":[],"type":"p","validated":true}},
     {"kind":"constraint","name":"public.human_inbox_questions.human_inbox_questions_severity_check","definition":{"deferrable":false,"deferred":false,"definition":"CHECK ((severity = ANY (ARRAY['blocking'::text, 'urgent'::text, 'normal'::text])))","no_inherit":false,"triggers":[],"type":"c","validated":true}},
@@ -3071,5 +3076,5 @@
   "optional":{
 
   },
-  "sha256":"3e4fd46b2e0c9c20c6fac1717d07d37186f5b1ec78b2dd083f23b147523c5ab1"
+  "sha256":"c6faf2d8b9b20f76c22a4a937fa4bade108fe04127269ca332385af023a58fcb"
 }

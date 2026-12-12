@@ -12221,7 +12221,19 @@ components:
         created_at: { type: string, format: date-time }
         expires_at: { type: [string, "null"], format: date-time }
         question: { type: string }
+        choices:
+          type: [array, "null"]
+          description: Ordered options for a structured question, or null for free text.
+          minItems: 2
+          maxItems: 10
+          items:
+            type: object
+            required: [id, label]
+            properties:
+              id: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }
+              label: { type: string, minLength: 1, maxLength: 200 }
         answer: { type: [string, "null"], description: Human-owner projection only; review consent never grants answer sharing. }
+        choice_id: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$", description: Selected choice for a settled question. Human-owner projection only. }
         actions: { type: array, items: { $ref: "#/components/schemas/DelegationActionRef" } }
         single_use: { type: boolean }
         replacement_required: { type: boolean }
@@ -12229,17 +12241,19 @@ components:
       type: object
       additionalProperties: false
       required: [decision, action_digest]
+      description: Send the digest from the request item. A structured answer requires choice_id instead of answer.
       properties:
         decision: { type: string, enum: [approve, deny, answer] }
         action_digest: { type: string, pattern: "^[a-f0-9]{64}$" }
         answer: { type: string, minLength: 1, maxLength: 4000 }
+        choice_id: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }
     OwnerInboxConfirm:
       type: object
       additionalProperties: false
       required: [confirmation_token, action_digest]
       properties:
         confirmation_token: { type: string, pattern: "^[a-f0-9]{64}$", description: Secret human-client capability; never put in a URL or agent response. }
-        action_digest: { type: string, pattern: "^[a-f0-9]{64}$" }
+        action_digest: { type: string, pattern: "^[a-f0-9]{64}$", description: Use the digest returned by prepare. }
     OwnerInboxConfirmation:
       type: object
       required: [confirmation_id, confirmation_token, expires_at, decision, action_digest, request]
@@ -12248,7 +12262,8 @@ components:
         confirmation_token: { type: string, pattern: "^[a-f0-9]{64}$" }
         expires_at: { type: string, format: date-time }
         decision: { type: string, enum: [approve, deny, answer] }
-        action_digest: { type: string, pattern: "^[a-f0-9]{64}$" }
+        action_digest: { type: string, pattern: "^[a-f0-9]{64}$", description: For a structured answer this binds the chosen ID to the request digest. }
+        choice_id: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$", description: Choice bound to this confirmation. }
         request: { $ref: "#/components/schemas/OwnerInboxItem" }
     DelegationActionClass:
       type: string

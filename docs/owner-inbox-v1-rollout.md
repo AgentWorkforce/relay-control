@@ -43,3 +43,22 @@ The ten-second send timeout signals cancellation while retaining the actual sink
 ## Release evidence
 
 Keep the implementation PRs draft with `merge-train:hold` until both services' CI passes, notification integration is proven, and an independent reviewer signs off on each exact head. Send the full heads and CI results for owner approval. No merge, deployment, real-database migration or protect-main change is authorized by this implementation plan or by a passing test.
+
+## Structured questions
+
+An agent creates a structured question with `inbox_version: 1` and `choices`.
+The array contains two to ten ordered objects with a unique `id` and a
+nonempty `label`. Replaying a creation key requires the same choices in the
+same order. The owner item exposes those choices and their request digest.
+
+To prepare a choice, send `{"decision":"answer","action_digest":"…","choice_id":"next"}`
+with the item's digest. The card echoes `choice_id` and returns an
+`action_digest` derived as SHA-256 of the compact UTF-8 JSON array
+`["owner-inbox-v1-choice", item_digest, choice_id]`. The nested request has the
+original item digest. Validate both the selected ID and the request before an
+explicit final tap. Confirm using only the card's token and card digest.
+The settled item and the original requester's poll return the selected
+`choice_id` and its label as `answer`. Reviewer reads do not reveal either
+result. The legacy direct answer route refuses structured questions. A
+database constraint also blocks older server instances from setting a
+structured answer without a choice during a rolling upgrade.

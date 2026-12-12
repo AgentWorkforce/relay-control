@@ -3,6 +3,7 @@ import type { Database, SqlExecutor } from "../database.js";
 import { memberRole, mintId, recordDelegationAudit } from "../delegation/service.js";
 import { enforceInboxCreationRate, enqueueInboxAlerts, InboxError, lockInboxQuota } from "./engine.js";
 import { signalInboxAlerts } from "./alert-wake.js";
+import { questionChoicesSchema, sameQuestionChoices, type InboxChoice } from "./choices.js";
 
 export const severitySchema = z.enum(["blocking", "urgent", "normal"]);
 export type Severity = z.infer<typeof severitySchema>;
@@ -11,6 +12,7 @@ export const questionIdSchema = z.string().regex(/^huq_[A-Za-z0-9]{8,64}$/u);
 export const questionInputSchema = z.object({
   question: z.string().trim().min(1).max(4_000),
   severity: severitySchema,
+  choices: questionChoicesSchema.optional().describe("Structured options for inbox_version 1, displayed in order."),
   idempotency_key: inboxKeySchema,
   inbox_version: z.literal(1).optional().describe("Opt into the version 1 lifetime: default 60 minutes, maximum 1440. Legacy callers retain their original deadline contract."),
   expires_in_minutes: z.number().int().min(1).max(10_080).optional()
@@ -27,12 +29,14 @@ type QuestionRow = {
   question: string;
   severity: Severity;
   answer: string | null;
+  choices: InboxChoice[] | null;
+  choice_id: string | null;
   created_at: Date | string;
   answered_at: Date | string | null;
   expires_at: Date | string | null;
   cancelled_at: Date | string | null;
 };
-const COLUMNS = "id, requester_agent_id, requester_agent_name, question, severity, answer, created_at, answered_at, expires_at, cancelled_at";
+const COLUMNS = "id, requester_agent_id, requester_agent_name, question, severity, answer, choices, choice_id, created_at, answered_at, expires_at, cancelled_at";
 
 async function questionTime(executor: SqlExecutor, clock?: () => Date): Promise<Date> {
   if (clock) return clock();
@@ -51,6 +55,7 @@ function view(row: QuestionRow, now: Date) {
     severity: row.severity,
     status,
     answer: row.answer,
+    ...(row.choices === null ? {} : { choices: row.choices, choice_id: row.choice_id }),
     created_at: new Date(row.created_at).toISOString(),
     answered_at: row.answered_at && new Date(row.answered_at).toISOString(),
     expires_at: expiresAt?.toISOString() ?? null,
@@ -63,6 +68,11 @@ export class InboxQuestionExpired extends Error {}
 
 export async function openQuestion(database: Database, owner: Owner, requester: Requester,
   input: z.infer<typeof questionInputSchema>, clock?: () => Date) {
+  const parsedChoices = questionChoicesSchema.optional().safeParse(input.choices);
+  if (!parsedChoices.success || parsedChoices.data !== undefined && input.inbox_version !== 1) {
+    throw new InboxError("invalid_choices", 400);
+  }
+  const choices = parsedChoices.data;
   if (input.inbox_version === 1 && (input.expires_in_minutes ?? 60) > 1440) throw new InboxError("invalid_expiry", 400);
   const lifetime = input.expires_in_minutes === undefined ? input.inbox_version === 1 ? 3_600_000 : null : input.expires_in_minutes * 60_000;
   const result=await database.transaction(async tx => {
@@ -77,7 +87,8 @@ export async function openQuestion(database: Database, owner: Owner, requester: 
     [owner.workspaceId, owner.ownerUserId, requester.agentId, input.idempotency_key])).rows[0];
     if (replay) {
       const previousLifetime = replay.expires_at === null ? null : new Date(replay.expires_at).getTime() - new Date(replay.created_at).getTime();
-      if (replay.question !== input.question || replay.severity !== input.severity || previousLifetime !== lifetime) throw new InboxKeyConflict();
+      if (replay.question !== input.question || replay.severity !== input.severity || previousLifetime !== lifetime ||
+          !sameQuestionChoices(replay.choices, choices)) throw new InboxKeyConflict();
       return view(replay, now);
     }
     await enforceInboxCreationRate(tx,owner,requester.agentId);
@@ -88,12 +99,12 @@ export async function openQuestion(database: Database, owner: Owner, requester: 
     if (Number(quota.total) >= 200 || Number(quota.per_agent) >= 20) throw new InboxError("pending_question_limit", 429);
     const inserted = (await tx.query<QuestionRow>(
       `INSERT INTO human_inbox_questions
-        (id, workspace_id, owner_user_id, requester_agent_id, requester_agent_name, question, severity, idempotency_key, created_at, expires_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        (id, workspace_id, owner_user_id, requester_agent_id, requester_agent_name, question, severity, idempotency_key, created_at, expires_at, choices)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb)
        ON CONFLICT (workspace_id, owner_user_id, requester_agent_id, idempotency_key) DO NOTHING
        RETURNING ${COLUMNS}`,
       [mintId("huq"), owner.workspaceId, owner.ownerUserId, requester.agentId, requester.name,
-        input.question, input.severity, input.idempotency_key, now, expiresAt],
+        input.question, input.severity, input.idempotency_key, now, expiresAt, choices ? JSON.stringify(choices) : null],
     )).rows[0];
     if (inserted) {
       await tx.query("UPDATE human_inbox_questions SET inbox_version=$2 WHERE id=$1", [inserted.id, input.inbox_version ?? 0]);
@@ -111,7 +122,7 @@ export async function openQuestion(database: Database, owner: Owner, requester: 
     if (!existing || existing.question !== input.question || existing.severity !== input.severity) throw new InboxKeyConflict();
     const existingLifetime = existing.expires_at === null ? null
       : new Date(existing.expires_at).getTime() - new Date(existing.created_at).getTime();
-    if (existingLifetime !== lifetime) throw new InboxKeyConflict();
+    if (existingLifetime !== lifetime || !sameQuestionChoices(existing.choices, choices)) throw new InboxKeyConflict();
     return view(existing, await questionTime(tx, clock));
   });
   if(input.severity!=="normal")signalInboxAlerts();
@@ -155,6 +166,7 @@ export async function answerQuestion(database: Database, owner: Owner, questionI
     const question = view(existing, now);
     if (question.status === "cancelled") throw new InboxKeyConflict();
     if (question.status === "expired") throw new InboxQuestionExpired();
+    if (existing.choices !== null) throw new InboxError("confirmation_required", 409);
     if (question.status === "answered") {
       if (existing.answer !== answer) throw new InboxKeyConflict();
       return question;

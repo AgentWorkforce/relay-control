@@ -1,3 +1,4 @@
+import { choiceIdSchema } from "../human-inbox/choices.js";
 import { listPendingOwnerRequests } from "../human-inbox/inbox.js";
 import { ownerInbox, inboxClientBinding } from "../human-inbox/requests.js";
 import { InboxError, INBOX_REQUEST_ID, INBOX_CONFIRMATION_ID, type InboxActor } from "../human-inbox/engine.js";
@@ -986,7 +987,7 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
         if (parts.length === 1 && method === "GET") json(200, await service.get(owner, requestId, actor));
         else if (parts.length === 2 && parts[1] === "confirmations" && method === "POST") {
           const body = parse(z.object({ decision: z.enum(["approve", "deny", "answer"]), action_digest: z.string().regex(/^[a-f0-9]{64}$/u),
-            answer: z.string().trim().min(1).max(4000).optional() }).strict(), await readJson(request), "Invalid confirmation");
+            answer: z.string().trim().min(1).max(4000).optional(), choice_id: choiceIdSchema.optional() }).strict(), await readJson(request), "Invalid confirmation");
           json(201, await service.prepare(owner, requestId, actor, body));
         } else if (parts.length === 3 && parts[1] === "confirmations" && method === "POST" && INBOX_CONFIRMATION_ID.test(parts[2]!)) {
           const body = parse(z.object({ confirmation_token: z.string().regex(/^[a-f0-9]{64}$/u),
@@ -1061,6 +1062,7 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       const { answer } = parse(answerInputSchema, await readJson(request), "Invalid answer");
       const result = await answerQuestion(input.database, owner, questionId, answer, authMethod, input.now).catch((error: unknown) => {
         if (error instanceof InboxKeyConflict) return fail("already_answered", "This question was already answered", 409);
+        if (error instanceof InboxError) return fail(error.code, "A structured question requires a human confirmation", error.status);
         if (error instanceof InboxQuestionExpired) {
           logRefused("owner_question", { reason: "expired", requestId: questionId });
           return fail("expired", "This question has expired", 409);

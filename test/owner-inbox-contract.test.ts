@@ -4,7 +4,7 @@ import test from "node:test";
 import { runOwnerInboxContract } from "../contracts/owner-inbox/v1/suite.mjs";
 import { migrate } from "../src/migrations.js";
 import { openApprovalRequest } from "../src/delegation/approval-requests.js";
-import { openQuestion } from "../src/human-inbox/questions.js";
+import { answerQuestion, InboxKeyConflict, openQuestion, readQuestion } from "../src/human-inbox/questions.js";
 import { ownerInbox } from "../src/human-inbox/requests.js";
 import { flushInboxAlerts } from "../src/human-inbox/notifications.js";
 import { inboxActionDigest, type InboxActor } from "../src/human-inbox/engine.js";
@@ -36,9 +36,13 @@ test("owner-inbox v1 shared contract, Control adapter and production stores", as
       request:{actions:[{class:"merge",target:"acme/web#7",conditions:[{type:"ci_green"}]}],severity:"urgent"} },new Date(time)),
     question: (input: Record<string,unknown>, agentId = "requester") => openQuestion(db,owner,{agentId,name:"Requester"},
       {question:"Which branch?",severity:"normal",idempotency_key:randomUUID(),...input},() => new Date(time)),
+    isQuestionConflict: (error: unknown) => error instanceof InboxKeyConflict,
+    setChoices: (id: string, choices: unknown) => db.query("UPDATE human_inbox_questions SET choices=$2::jsonb WHERE id=$1", [id, JSON.stringify(choices)]),
+    pollQuestion: (id: string) => readQuestion(db, owner, "requester", id, () => new Date(time)),
+    legacyAnswer: (id: string, answer: string) => answerQuestion(db, owner, id, answer, "cookie_session", () => new Date(time)),
     get: (id: string,name: string) => service.get(scope(name),id,actor(name)),
     list: (name: string) => service.list(scope(name),actor(name)),
-    prepare: (id: string,name: string,decision: "approve"|"deny"|"answer",action_digest: string,answer?: string) => service.prepare(scope(name),id,actor(name),{decision,action_digest,answer}),
+    prepare: (id: string,name: string,decision: "approve"|"deny"|"answer",action_digest: string,answer?: string,choice_id?: string) => service.prepare(scope(name),id,actor(name),{decision,action_digest,answer,choice_id}),
     confirm: (id: string,name: string,c: {confirmation_id:string;confirmation_token:string;action_digest:string}) => service.confirm(scope(name),id,c.confirmation_id,actor(name),c),
     cancel: (id: string,name: string) => service.cancel(scope(name),id,actor(name)),
     approvalCount: async () => Number((await db.query<{n:string}>("SELECT count(*)::text n FROM delegation_approvals")).rows[0]!.n),
@@ -46,6 +50,13 @@ test("owner-inbox v1 shared contract, Control adapter and production stores", as
     audit: async () => (await db.query("SELECT event,data FROM delegation_audit_events ORDER BY id")).rows,
     outboxCount: async (id:string) => Number((await db.query<{n:string}>("SELECT count(*)::text n FROM human_inbox_outbox WHERE request_id=$1",[id])).rows[0]!.n),
   };
+  const structured = await f.question({ inbox_version: 1,
+    choices: [{ id: "main", label: "Main" }, { id: "next", label: "Next" }] });
+  // This is the parent version's UPDATE during a rolling upgrade.
+  await assert.rejects(db.query(`UPDATE human_inbox_questions SET answer=$4,answered_at=$5
+    WHERE workspace_id=$1 AND owner_user_id=$2 AND id=$3`, [owner.workspaceId, owner.ownerUserId,
+    structured.request_id, "Legacy free text", new Date(time)]), { code: "23514" });
+  assert.equal((await f.get(structured.request_id,"owner")).status,"pending");
   const checked = await runOwnerInboxContract(f); assert.ok(checked.length >= 12);
   t.diagnostic(checked.join("; "));
   assert.ok((await f.audit()).some(e=>e.event === "human_inbox.confirmation_refused"));
