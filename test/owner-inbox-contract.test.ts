@@ -4,7 +4,7 @@ import test from "node:test";
 import { runOwnerInboxContract } from "../contracts/owner-inbox/v1/suite.mjs";
 import { migrate } from "../src/migrations.js";
 import { openApprovalRequest } from "../src/delegation/approval-requests.js";
-import { openQuestion } from "../src/human-inbox/questions.js";
+import { answerQuestion, InboxKeyConflict, openQuestion, readQuestion } from "../src/human-inbox/questions.js";
 import { ownerInbox } from "../src/human-inbox/requests.js";
 import { flushInboxAlerts } from "../src/human-inbox/notifications.js";
 import { inboxActionDigest, type InboxActor } from "../src/human-inbox/engine.js";
@@ -36,9 +36,13 @@ test("owner-inbox v1 shared contract, Control adapter and production stores", as
       request:{actions:[{class:"merge",target:"acme/web#7",conditions:[{type:"ci_green"}]}],severity:"urgent"} },new Date(time)),
     question: (input: Record<string,unknown>, agentId = "requester") => openQuestion(db,owner,{agentId,name:"Requester"},
       {question:"Which branch?",severity:"normal",idempotency_key:randomUUID(),...input},() => new Date(time)),
+    isQuestionConflict: (error: unknown) => error instanceof InboxKeyConflict,
+    setChoices: (id: string, choices: unknown) => db.query("UPDATE human_inbox_questions SET choices=$2::jsonb WHERE id=$1", [id, JSON.stringify(choices)]),
+    pollQuestion: (id: string) => readQuestion(db, owner, "requester", id, () => new Date(time)),
+    legacyAnswer: (id: string, answer: string) => answerQuestion(db, owner, id, answer, "cookie_session", () => new Date(time)),
     get: (id: string,name: string) => service.get(scope(name),id,actor(name)),
     list: (name: string) => service.list(scope(name),actor(name)),
-    prepare: (id: string,name: string,decision: "approve"|"deny"|"answer",action_digest: string,answer?: string) => service.prepare(scope(name),id,actor(name),{decision,action_digest,answer}),
+    prepare: (id: string,name: string,decision: "approve"|"deny"|"answer",action_digest: string,answer?: string,choice_id?: string) => service.prepare(scope(name),id,actor(name),{decision,action_digest,answer,choice_id}),
     confirm: (id: string,name: string,c: {confirmation_id:string;confirmation_token:string;action_digest:string}) => service.confirm(scope(name),id,c.confirmation_id,actor(name),c),
     cancel: (id: string,name: string) => service.cancel(scope(name),id,actor(name)),
     approvalCount: async () => Number((await db.query<{n:string}>("SELECT count(*)::text n FROM delegation_approvals")).rows[0]!.n),

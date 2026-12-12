@@ -116,7 +116,8 @@
     {"name":"0112_owner_inbox_confirmations.sql","sha256":"0f6d57fe3dacabe9faac4ca04b031a3e48659f37e09da32b42a85c0928075bbd"},
     {"name":"0112_password_reset_link_organization.sql","sha256":"e7862e256b86c98bb1b1248597926522cce0301dc1fcb29331a7fd36c324073a"},
     {"name":"0113_flow_provider_grants.sql","sha256":"6cdc478fb9cabd5ffc310b526400038f24a6283815feeb8e5a59953da7133085"},
-    {"name":"0114_session_erasures_actor_pending.sql","sha256":"97a5d55f5666d59ec54619d09c0ac12cf3dcae297818cf49243c09180f039f29"}
+    {"name":"0114_session_erasures_actor_pending.sql","sha256":"97a5d55f5666d59ec54619d09c0ac12cf3dcae297818cf49243c09180f039f29"},
+    {"name":"0116_owner_inbox_choice.sql","sha256":"f245e4443ab2fb4005e0f6d2a8af5f6d046c1102e479e311f369bb0e659f7b2a"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -910,6 +911,7 @@
     {"kind":"column","name":"public.human_inbox_alert_producers.workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
     {"kind":"column","name":"public.human_inbox_confirmations.action_digest","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
     {"kind":"column","name":"public.human_inbox_confirmations.answer","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":8,"type":"text"}},
+    {"kind":"column","name":"public.human_inbox_confirmations.choice_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":13,"type":"text"}},
     {"kind":"column","name":"public.human_inbox_confirmations.client_binding","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":5,"type":"text"}},
     {"kind":"column","name":"public.human_inbox_confirmations.consumed_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":12,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.human_inbox_confirmations.created_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":10,"type":"timestamp with time zone"}},
@@ -935,6 +937,8 @@
     {"kind":"column","name":"public.human_inbox_questions.answer","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":9,"type":"text"}},
     {"kind":"column","name":"public.human_inbox_questions.answered_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":11,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.human_inbox_questions.cancelled_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":13,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.human_inbox_questions.choice_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":17,"type":"text"}},
+    {"kind":"column","name":"public.human_inbox_questions.choices","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":16,"type":"jsonb"}},
     {"kind":"column","name":"public.human_inbox_questions.created_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":10,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.human_inbox_questions.expires_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":12,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.human_inbox_questions.id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"text"}},
@@ -3071,5 +3075,5 @@
   "optional":{
 
   },
-  "sha256":"3e4fd46b2e0c9c20c6fac1717d07d37186f5b1ec78b2dd083f23b147523c5ab1"
+  "sha256":"b482d94bf6989908c98c6530a833189efcaf3dcfeed3d84864e83b58ec93cfc1"
 }

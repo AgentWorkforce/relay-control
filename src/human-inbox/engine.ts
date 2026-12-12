@@ -1,4 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import type { InboxChoice } from "./choices.js";
 
 /** Portable HTTP contract implementation. Each service supplies its own DB and authority adapters. */
 export interface InboxSql {
@@ -58,6 +59,12 @@ export function inboxActionDigest(row: InboxRow): string {
   return digest(["owner-inbox-v1", row.workspace_id, row.owner_user_id, row.id,
     actions ?? canonical({ question: row.question, choices: row.choices ?? null })]);
 }
+function choiceFromRow(row: InboxRow, choiceId: string | undefined): InboxChoice | undefined {
+  return choiceId && Array.isArray(row.choices) ? (row.choices as InboxChoice[]).find(choice => choice.id === choiceId) : undefined;
+}
+function confirmationActionDigest(requestDigest: string, choiceId?: string): string {
+  return choiceId === undefined ? requestDigest : digest(["owner-inbox-v1-choice", requestDigest, choiceId]);
+}
 function table(id: string): string {
   if (!INBOX_REQUEST_ID.test(id)) throw new InboxError("not_found", 404);
   return id.startsWith("apq_") ? "delegation_approval_requests" : "human_inbox_questions";
@@ -92,7 +99,8 @@ export function inboxView(row: InboxRow, owner: InboxOwner, actor: InboxActor, n
       decided_at: iso(row.decided_at), replacement_required: row.single_use !== true } : {
       question: row.question, choices: row.choices ?? null, answered_at: iso(row.answered_at),
       // Consent to REVIEW is never consent to read the owner's answer.
-      ...(actor.kind === "owner" ? { answer: row.answer ?? null } : {}),
+      ...(actor.kind === "owner" ? { answer: row.answer ?? null,
+        ...(row.choice_id == null ? {} : { choice_id: row.choice_id }) } : {}),
     }),
   };
 }
@@ -210,7 +218,7 @@ export class OwnerInbox {
         capabilities: {owner_confirmation_v1:{version:1,human_client_only:true,max_age_seconds:300}} };
     });
   }
-  async prepare(owner: InboxOwner, id: string, actor: InboxActor, input: { decision: "approve" | "deny" | "answer"; action_digest: string; answer?: string }) {
+  async prepare(owner: InboxOwner, id: string, actor: InboxActor, input: { decision: "approve" | "deny" | "answer"; action_digest: string; answer?: string; choice_id?: string }) {
     const result = await this.deps.database.transaction(async tx => {
       await this.authorize(tx, owner, actor, true);
       const row = await this.row(tx, owner, id);
@@ -222,8 +230,16 @@ export class OwnerInbox {
       if (input.action_digest !== inboxActionDigest(row)) return this.refusal(tx,owner,id,actor,"stale_action",409);
       if (id.startsWith("apq_") ? input.decision === "answer" : input.decision !== "answer") return this.refusal(tx,owner,id,actor,"invalid_decision",400);
       if (id.startsWith("apq_") && input.decision === "approve" && row.single_use !== true) return this.refusal(tx,owner,id,actor,"replacement_required",409);
-      const answer = input.decision === "answer" ? input.answer?.trim() : null;
-      if (input.decision === "answer" && (!answer || answer.length > 4000 || answer.includes("\0"))) return this.refusal(tx,owner,id,actor,"invalid_answer",400);
+      const choice = choiceFromRow(row, input.choice_id);
+      if (input.choice_id !== undefined && (input.decision !== "answer" || input.answer !== undefined || !choice) ||
+          input.decision === "answer" && row.choices != null && !choice) {
+        return this.refusal(tx,owner,id,actor,"invalid_choice",400);
+      }
+      const answer = input.decision === "answer" ? choice?.label ?? input.answer?.trim() : null;
+      if (input.decision === "answer" && !choice && (!answer || answer.length > 4000 || answer.includes("\0"))) {
+        return this.refusal(tx,owner,id,actor,"invalid_answer",400);
+      }
+      const actionDigest = confirmationActionDigest(input.action_digest, choice?.id);
       // The locked request row serializes preparations, including parallel clients.
       const recent = (await tx.query<{ n: string }>(`SELECT count(*)::text n FROM human_inbox_confirmations
         WHERE workspace_id=$1 AND owner_user_id=$2 AND request_id=$3 AND created_at>$4`,
@@ -239,13 +255,14 @@ export class OwnerInbox {
       const token = randomBytes(32).toString("hex");
       const expires = new Date(Math.min(now.getTime() + 300_000, row.expires_at ? new Date(row.expires_at).getTime() : Infinity));
       await tx.query(`INSERT INTO human_inbox_confirmations
-        (id,workspace_id,owner_user_id,request_id,client_binding,action_digest,decision,answer,token_hash,expires_at,created_at)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)`,
-      [confirmationId, owner.workspaceId, owner.ownerUserId, id, actor.client, input.action_digest, input.decision, answer,
-        digest(token), expires, now]);
-      await this.deps.audit(tx, owner, "human_inbox.confirmation_prepared", actor, { request_id: id, confirmation_id: confirmationId, action_digest: input.action_digest, decision: input.decision });
+        (id,workspace_id,owner_user_id,request_id,client_binding,action_digest,decision,answer,token_hash,expires_at,created_at,choice_id)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`,
+      [confirmationId, owner.workspaceId, owner.ownerUserId, id, actor.client, actionDigest, input.decision, answer,
+        digest(token), expires, now, choice?.id ?? null]);
+      await this.deps.audit(tx, owner, "human_inbox.confirmation_prepared", actor, { request_id: id, confirmation_id: confirmationId, action_digest: actionDigest, decision: input.decision });
       return { confirmation_id: confirmationId, confirmation_token: token, expires_at: expires.toISOString(),
-        decision: input.decision, action_digest: input.action_digest, request: this.view(row, owner, actor, now) };
+        decision: input.decision, action_digest: actionDigest, ...(choice ? { choice_id: choice.id } : {}),
+        request: this.view(row, owner, actor, now) };
     });
     if (result instanceof InboxError) throw result;
     return result;
@@ -269,8 +286,14 @@ export class OwnerInbox {
         return this.refusal(tx,owner,id,actor,inboxRequestStatus(row,now) === "expired" ? "expired" : "already_decided",409);
       }
       if (new Date(confirmation.expires_at as string) <= now) return this.refusal(tx,owner,id,actor,"expired",409);
-      if (confirmation.action_digest !== input.action_digest || inboxActionDigest(row) !== input.action_digest) return this.refusal(tx,owner,id,actor,"stale_action",409);
       const decision = confirmation.decision;
+      const choiceId = typeof confirmation.choice_id === "string" ? confirmation.choice_id : undefined;
+      const choice = choiceFromRow(row, choiceId);
+      if (confirmation.action_digest !== input.action_digest ||
+          confirmationActionDigest(inboxActionDigest(row), choiceId) !== input.action_digest ||
+          (choiceId !== undefined || decision === "answer" && row.choices != null) && !choice) {
+        return this.refusal(tx,owner,id,actor,"stale_action",409);
+      }
       if (decision === "approve") {
         try {await this.deps.validateApproval(tx,owner,row,actor);}
         catch(error) {if (error instanceof InboxError) return this.refusal(tx,owner,id,actor,error.code,error.status);throw error;}
@@ -295,9 +318,10 @@ export class OwnerInbox {
           WHERE workspace_id=$1 AND owner_user_id=$2 AND id=$3`, [owner.workspaceId, owner.ownerUserId, id, now, actor.authMethod]);
         row.status = "denied"; row.decided_at = now;
       } else {
-        await tx.query(`UPDATE human_inbox_questions SET answer=$4,answered_at=$5 WHERE workspace_id=$1 AND owner_user_id=$2 AND id=$3`,
-          [owner.workspaceId, owner.ownerUserId, id, confirmation.answer, now]);
-        row.answer = confirmation.answer; row.answered_at = now;
+        const answer = choice?.label ?? confirmation.answer;
+        await tx.query(`UPDATE human_inbox_questions SET answer=$4,answered_at=$5,choice_id=$6 WHERE workspace_id=$1 AND owner_user_id=$2 AND id=$3`,
+          [owner.workspaceId, owner.ownerUserId, id, answer, now, choice?.id ?? null]);
+        row.answer = answer; row.answered_at = now; row.choice_id = choice?.id ?? null;
       }
       await tx.query(`UPDATE human_inbox_confirmations SET consumed_at=$4 WHERE workspace_id=$1 AND owner_user_id=$2 AND request_id=$3 AND consumed_at IS NULL`,
         [owner.workspaceId, owner.ownerUserId, id, now]);

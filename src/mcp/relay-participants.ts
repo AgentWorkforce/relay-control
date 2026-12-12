@@ -2174,8 +2174,8 @@ function createRelayService(context: McpContext) {
       try {
         return await humanInbox.openQuestion(database, { workspaceId, ownerUserId }, requester, question, context.now);
       } catch (error) {
-        if (error instanceof InboxError) throw new RelayToolError(`${error.code}: ${error.code === "inbox_request_rate_limit" ? "Too many new requests; retry after one minute." : error.status === 429 ? "Too many pending questions; wait for a decision or cancel an existing question." : "Invalid question lifetime."}`);
-        if (error instanceof humanInbox.InboxKeyConflict) throw new RelayToolError("idempotency_conflict: This request key was used for a different question, severity or lifetime.");
+        if (error instanceof InboxError) throw new RelayToolError(`${error.code}: ${error.code === "inbox_request_rate_limit" ? "Too many new requests; retry after one minute." : error.status === 429 ? "Too many pending questions; wait for a decision or cancel an existing question." : error.code === "invalid_choices" ? "Choices require inbox_version 1." : "Invalid question lifetime."}`);
+        if (error instanceof humanInbox.InboxKeyConflict) throw new RelayToolError("idempotency_conflict: This request key was used for a different question, severity, choices or lifetime.");
         if (error instanceof humanInbox.InboxMembershipGone) throw new RelayToolError("You are not a current member of this workspace.");
         throw error;
       }
