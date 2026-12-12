@@ -112,17 +112,30 @@ async function setup(t: TestContext, env?: Record<string, string>) {
     return added.body.userId as string;
   };
   const deviceToken = async (userId: string, workspaceId: string, desktopHostName?: string) => {
+    const verifier = Buffer.alloc(32, 29).toString("base64url");
     const started = await request(origin, "/api/v1/auth/device/start", {
-      method: "POST", body: desktopHostName ? { desktop_host_name: desktopHostName } : {},
+      method: "POST", body: desktopHostName ? { desktop_host_name: desktopHostName,
+        desktop_code_challenge: createHash("sha256").update(verifier).digest("base64url"),
+        desktop_code_challenge_method: "S256" } : {},
     });
     assert.equal(started.status, 201);
-    const approved = await request(origin, "/api/v1/auth/device/approve", {
-      method: "POST", token: BOOTSTRAP,
-      body: { action: "approve", user_code: started.body.user_code, user_id: userId, workspace_id: workspaceId },
+    let cookie: string | undefined;
+    if (desktopHostName) {
+      const row = (await database.query<{ organization_id: string }>(
+        "SELECT organization_id FROM workspaces WHERE id=$1", [workspaceId])).rows[0]!;
+      const browser = await database.transaction(tx => store.issueBrowserSession(tx, {
+        userId, organizationId: row.organization_id, workspaceId, label: "Fixture browser" }));
+      cookie = `agent_relay_session=${browser.accessToken}`;
+    }
+    const approved = await request(origin, "/cloud/api/v1/auth/device/approve", {
+      method: "POST", ...(cookie ? { cookie, headers: { origin } } : { token: BOOTSTRAP }),
+      body: { action: "approve", user_code: started.body.user_code, user_id: userId, workspace_id: workspaceId,
+        ...(desktopHostName ? { desktop_consent: true, desktop_host_name: desktopHostName } : {}) },
     });
     assert.equal(approved.status, 200);
     const issued = await request(origin, "/api/v1/auth/device/token", {
-      method: "POST", body: { device_code: started.body.device_code },
+      method: "POST", body: { device_code: started.body.device_code,
+        ...(desktopHostName ? { desktop_code_verifier: verifier } : {}) },
     });
     assert.equal(issued.status, 200);
     return issued.body.access_token as string;
@@ -267,7 +280,7 @@ test("only an owner of the operator organization on its domain reaches the route
       ["cli:auth", "rth:read", "rth:sync", "rth:acquire", "desktop:workspaces"], sha256(desktop), sha256(`${desktop}-refresh`)],
   );
   // A device-code session Agent Relay Desktop started for the staff person
-  // (DEVICE_SCOPES, the same as a CLI login, but the code names its host).
+  // (DEVICE_SCOPES, with browser host consent and local proof; still not a staff CLI login).
   const desktopDeviceCode = await env.deviceToken(env.operator.ownerId, env.operatorWorkspace, "build-01");
   // An enrollment-key session of the staff person.
   const key = await request(env.origin, `/api/v1/workspaces/${env.operatorWorkspace}/deployment-api-tokens`, {
