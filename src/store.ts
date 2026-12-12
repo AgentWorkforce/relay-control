@@ -1619,16 +1619,26 @@ export class ControlPlaneStore {
     | { kind: "error"; error: string; intervalSeconds: number }
   > {
     return this.database.transaction(async (tx) => {
-      // Lock order is grant, then device row, as connector revocation takes
-      // them (revokeMcpOAuthGrantRows locks the grant, then updates device
-      // rows). Read which grant approved this request without a lock, share-
-      // lock it first, then lock the row and check the grant is unchanged.
-      // The opposite order deadlocks a poll against a concurrent revocation.
-      const link = await tx.query<{ grant_id: string | null }>(
-        "SELECT approved_by_oauth_grant_id AS grant_id FROM device_authorizations WHERE device_code_hash = $1",
+      // Lock order is user and organization (the tenancy advisory locks),
+      // then grant, then device row, as organization departure and connector
+      // revocation take them: departure locks the user and organization,
+      // deletes the membership row, then revokes grants; revocation locks the
+      // grant, then updates device rows. Issuing tokens checks the membership
+      // (and its insert's keys) after this, so without the tenancy locks a
+      // poll holding the grant would wait on a departing membership row
+      // while the departure waits on the grant: a deadlock. Read who approved
+      // this request and through which grant without a lock, take the locks
+      // in order, then lock the row and check nothing changed.
+      const link = await tx.query<{ grant_id: string | null; user_id: string | null; organization_id: string | null }>(
+        `SELECT approved_by_oauth_grant_id AS grant_id, approved_by_user_id AS user_id, organization_id
+           FROM device_authorizations WHERE device_code_hash = $1`,
         [hashSecret(deviceCode)],
       );
       const linkedGrant = link.rows[0]?.grant_id ?? null;
+      if (linkedGrant && link.rows[0]?.user_id && link.rows[0]?.organization_id) {
+        await lockUser(tx, link.rows[0].user_id);
+        await lockOrganization(tx, link.rows[0].organization_id);
+      }
       const grantLive = linkedGrant ? await lockLiveOauthGrant(tx, linkedGrant) : true;
       const found = await tx.query<{
         id: string;

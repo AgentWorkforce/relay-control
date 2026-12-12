@@ -8,6 +8,7 @@ import { PostgresDatabase } from "../src/database.js";
 import { migrate } from "../src/migrations.js";
 import { createMcpOAuthProtocol } from "../src/mcp/oauth/protocol.js";
 import { McpOAuthStore } from "../src/mcp/oauth/store.js";
+import { revokeOrganizationMcpOAuthGrants } from "../src/mcp/oauth/revocations.js";
 import { ControlPlaneStore, REFRESH_TOKEN_TTL_MS } from "../src/store.js";
 import { isolatedPostgresPool } from "./support/postgres.js";
 
@@ -44,7 +45,11 @@ async function fixture(t: test.TestContext) {
   const person = { userId: randomUUID(), organizationId: randomUUID(), workspaceId: randomUUID() };
   await database.query("INSERT INTO users(id,email,name) VALUES ($1,$2,'Person')", [person.userId, `p-${person.userId}@example.test`]);
   await database.query("INSERT INTO organizations(id,name) VALUES ($1,'Org')", [person.organizationId]);
-  await database.query("INSERT INTO organization_memberships(organization_id,user_id,role) VALUES ($1,$2,'owner')", [person.organizationId, person.userId]);
+  // A plain member, with a separate owner, so the person can be removed from the organization.
+  const ownerId = randomUUID();
+  await database.query("INSERT INTO users(id,email,name) VALUES ($1,$2,'Owner')", [ownerId, `o-${ownerId}@example.test`]);
+  await database.query("INSERT INTO organization_memberships(organization_id,user_id,role) VALUES ($1,$2,'owner'),($1,$3,'member')",
+    [person.organizationId, ownerId, person.userId]);
   await database.query(`INSERT INTO workspaces(id,organization_id,name,relaycast_workspace_id,relaycast_api_key_ciphertext)
     VALUES ($1,$2,'Workspace',$3,'x')`, [person.workspaceId, person.organizationId, `rc-${person.workspaceId}`]);
   const clientId = `mcpc_${randomUUID()}`;
@@ -74,8 +79,12 @@ async function fixture(t: test.TestContext) {
   const liveSessions = async () => Number((await database.query<{ count: string }>(
     "SELECT count(*)::text AS count FROM token_sessions WHERE revoked_at IS NULL")).rows[0]!.count);
   const revoke = () => oauth.revokeMcpOAuthGrant(grantId, "user_revoked");
+  // Organization departure as DELETE /organizations/:id/memberships/:user runs it:
+  // user and org locks, the membership row, then the person's OAuth grants.
+  const depart = () => store.deleteMembership(person.organizationId, person.userId,
+    (tx, member) => revokeOrganizationMcpOAuthGrants(tx, member, new Date()));
   const pauseRevoker = () => pauseAt("mcp_oauth_grants", "UPDATE OF revoked_at", `OLD.id = '${grantId}'::uuid`);
-  return { store, approve, start, status, liveSessions, revoke, pauseAt, pauseRevoker };
+  return { store, approve, start, status, liveSessions, revoke, depart, pauseAt, pauseRevoker };
 }
 
 /** Whether a promise settles within the window; a statement waiting on a lock does not. */
@@ -165,5 +174,38 @@ test("a poll in flight when revocation starts mints first, and the revocation th
   await pause.release();
   assert.equal((await polling).kind, "issued");
   await revoking;
+  assert.equal(await e.liveSessions(), 0);
+});
+
+test("a poll arriving while the person leaves the organization waits and mints nothing (no deadlock)", options, async (t) => {
+  const e = await fixture(t);
+  const started = await e.start("cse_01POLLDURINGDEPARTURE");
+  assert.equal((await e.approve(started.userCode, "cse_01POLLDURINGDEPARTURE")).kind, "approved");
+  // Departure paused inside its grant revocation: membership deleted, grant locked.
+  const pause = await e.pauseRevoker();
+  const departing = e.depart();
+  await delay(200);
+  const polling = e.store.pollDeviceAuthorization(started.deviceCode).then(value => ({ value }), error => ({ error }));
+  assert.equal(await settlesWithin(polling), false);
+  await pause.release();
+  assert.equal(await departing, true);
+  const polled = await polling;
+  assert.ok(!("error" in polled) || !/deadlock/i.test(String((polled as { error: unknown }).error)), "no deadlock");
+  assert.ok("error" in polled || (polled.value.kind === "error"), "nothing is issued");
+  assert.equal(await e.liveSessions(), 0);
+});
+
+test("a poll in flight when the person leaves the organization mints first, and departure then revokes it (no deadlock)", options, async (t) => {
+  const e = await fixture(t);
+  const started = await e.start("cse_01POLLBEFOREDEPARTURE");
+  assert.equal((await e.approve(started.userCode, "cse_01POLLBEFOREDEPARTURE")).kind, "approved");
+  const pause = await e.pauseAt("token_sessions", "INSERT", "true");
+  const polling = e.store.pollDeviceAuthorization(started.deviceCode);
+  await delay(200);
+  const departing = e.depart();
+  assert.equal(await settlesWithin(departing), false);
+  await pause.release();
+  assert.equal((await polling).kind, "issued");
+  assert.equal(await departing, true);
   assert.equal(await e.liveSessions(), 0);
 });

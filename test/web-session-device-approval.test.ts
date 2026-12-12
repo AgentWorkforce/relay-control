@@ -4,7 +4,6 @@ import test from "node:test";
 import {
   approveDeviceForWebSession,
   PERSON_APPROVALS_PER_WINDOW,
-  WEB_SESSION_APPROVALS_PER_WINDOW,
 } from "../src/auth/web-session-approval.js";
 import { migrate } from "../src/migrations.js";
 import { revokeMcpOAuthGrantRows } from "../src/mcp/oauth/revocations.js";
@@ -167,20 +166,23 @@ test("someone else's sign-in for the same public session id does not block the p
   assert.equal((await e.approve(own.userCode)).kind, "approved");
 });
 
-test("caps approvals per web session and per person per day", async (t) => {
+test("approves once per web session per person; other people's approvals never use it up; caps per person per day", async (t) => {
   const e = await setup(t);
-  // The caller's own approvals already block the session (signed in), so fill
-  // the per-session cap with other people's MCP approvals.
-  for (let i = 0; i < WEB_SESSION_APPROVALS_PER_WINDOW; i += 1) {
+  // Outsiders' MCP approvals for the same public session id never block the person.
+  for (let i = 0; i < 3; i += 1) {
     const started = await e.start(WEB_SESSION);
     const other = randomUUID();
     await e.database.query("INSERT INTO users(id,email,name) VALUES ($1,$2,'Other')", [other, `other${i}@acme.test`]);
     await e.database.query(`UPDATE device_authorizations SET status = 'consumed', approved_via = 'mcp_web_session',
       approved_at = $2, approved_by_user_id = $3 WHERE user_code = $1`, [started.userCode, e.now(), other]);
   }
-  const over = await e.start(WEB_SESSION);
-  assert.deepEqual(await e.approve(over.userCode), { kind: "refused", reason: "web_session_limit" });
-  for (let i = 0; i < PERSON_APPROVALS_PER_WINDOW; i += 1) {
+  const own = await e.start(WEB_SESSION);
+  assert.equal((await e.approve(own.userCode)).kind, "approved");
+  // The person's own second approval for the session is refused.
+  await e.database.query("UPDATE device_authorizations SET expires_at = now() - interval '1 second' WHERE user_code = $1", [own.userCode]);
+  const again = await e.start(WEB_SESSION);
+  assert.deepEqual(await e.approve(again.userCode), { kind: "refused", reason: "web_session_signed_in" });
+  for (let i = 1; i < PERSON_APPROVALS_PER_WINDOW; i += 1) {
     const session = `cse_01PERSONCAP${i}`;
     const started = await e.start(session);
     assert.equal((await e.approve(started.userCode, session)).kind, "approved");
