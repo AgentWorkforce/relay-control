@@ -9,13 +9,24 @@ permissions:
   contents: read
 
 jobs:
+  owner-inbox-parity:
+    if: github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork
+    uses: ./.github/workflows/owner-inbox-parity.yml
+    secrets: inherit
   verify:
     name: Typecheck and test
+    needs: owner-inbox-parity
+    if: always()
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
     # The suite takes 13 to 17 minutes on a typical runner and has grown close to the old
     # 20-minute limit, so a slower runner was cut off mid-suite with no failing test.
     timeout-minutes: 30
     steps:
+      - name: Require paired inbox validation
+        env:
+          REQUIRE_PARITY: ${{ github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork }}
+          PARITY_RESULT: ${{ needs.owner-inbox-parity.result }}
+        run: test "$REQUIRE_PARITY" = false || test "$PARITY_RESULT" = success
       - name: Checkout
         uses: actions/checkout@v4
 

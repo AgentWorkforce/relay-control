@@ -1,10 +1,15 @@
 #!/usr/bin/env node
+import { ownerInbox } from "./human-inbox/requests.js";
+import { createInboxAlertJob } from "./human-inbox/alert-job.js";
+import { createInboxMaintenance } from "./human-inbox/maintenance.js";
+import { decryptSecret } from "./crypto.js";
 import { DesktopSkip } from "./skip/desktop.js";
 import { skipProvider } from "./skip/provider.js";
 import { ChatEventsWorker } from "./mcp/chatgpt-events/worker.js";
 import { ownerLockFetch } from "./mcp/owner-lock-deadline.js";
 import { composeOpAuthority } from "./op-authority.js";
 import { setTimeout as delay } from "node:timers/promises";
+import { once } from "node:events";
 import { createServer } from "node:http";
 import { browserOriginsFor, createApp } from "./app.js";
 import { createFactoryModule } from "./factory/routes.js";
@@ -234,6 +239,12 @@ const providerCleanupTimer = admin?.flowProviders ? setInterval(() => {
     .finally(() => { providerCleanup = undefined; });
 }, 60_000) : null;
 providerCleanupTimer?.unref();
+const inbox = ownerInbox(database, config.publicBaseUrl);
+const inboxMaintenance = createInboxMaintenance(
+  inbox,
+  createInboxAlertJob(inbox.deps, value => decryptSecret(value, config.encryptionKeyring)),
+  () => database.close(),
+);
 const skip = skipProvider();
 if (skip.close) {
   const voiceCalls = new DesktopSkip(database, skip);
@@ -290,32 +301,34 @@ async function start(): Promise<void> {
   }
   else if(config.mcpOAuth?.unavailable) console.warn("[selfhost-api] hosted MCP OAuth unavailable", { reason: config.mcpOAuth.unavailable.reason, detail: config.mcpOAuth.unavailable.detail });
   factory.start();
-  server.listen(config.port, config.host, () => {
-    console.log("[selfhost-api] listening", {
-      host: config.host,
-      port: config.port,
-      config: configFingerprint(config),
-      tenancy: identityConfig.tenancy,
-      signIn: {
-        oidc: identityConfig.oidc ? identityConfig.oidc.issuer : null,
-        emailLink: identityConfig.emailLogin,
-        password: identityConfig.signinMethods.includes("password"),
-        smtp: identityConfig.smtp !== null,
-        autoJoinDomains: identityConfig.autoJoinDomains.length,
-      },
-      // Off: deleting a workspace leaves any relayfile-control Flows data in place.
-      flowsWorkspaceDelete: config.flowsWorkspaceDelete !== null && config.flowsWorkspaceDelete !== undefined,
-      amp: {
-        enabled: amp.config.enabled,
-        transport: amp.config.transport !== null,
-        internalJob: amp.config.internalSecret !== null,
-      },
-      replicas: { enabled: replicas.config.enabled },
-    });
-    emitServiceStarted(analytics, {
-      componentVersion: relaycontrolVersion,
-      configFingerprint: configFingerprint(config),
-    });
+  server.listen(config.port, config.host);
+  await once(server, "listening");
+  if (bootstrapAbort.signal.aborted) return;
+  inboxMaintenance.start();
+  console.log("[selfhost-api] listening", {
+    host: config.host,
+    port: config.port,
+    config: configFingerprint(config),
+    tenancy: identityConfig.tenancy,
+    signIn: {
+      oidc: identityConfig.oidc ? identityConfig.oidc.issuer : null,
+      emailLink: identityConfig.emailLogin,
+      password: identityConfig.signinMethods.includes("password"),
+      smtp: identityConfig.smtp !== null,
+      autoJoinDomains: identityConfig.autoJoinDomains.length,
+    },
+    // Off: deleting a workspace leaves any relayfile-control Flows data in place.
+    flowsWorkspaceDelete: config.flowsWorkspaceDelete !== null && config.flowsWorkspaceDelete !== undefined,
+    amp: {
+      enabled: amp.config.enabled,
+      transport: amp.config.transport !== null,
+      internalJob: amp.config.internalSecret !== null,
+    },
+    replicas: { enabled: replicas.config.enabled },
+  });
+  emitServiceStarted(analytics, {
+    componentVersion: relaycontrolVersion,
+    configFingerprint: configFingerprint(config),
   });
   if (identityConfig.bootstrap) {
     // In the background: Relaycast may still be starting; the API (and the
@@ -336,10 +349,14 @@ void start().catch(async (error: unknown) => {
   console.error("[selfhost-api] startup failed", {
     error: error instanceof Error ? error.message : String(error),
   });
+  if (server.listening) server.close();
   // The flush deadline timer holds the process open, so this completes or
   // times out (SHUTDOWN_DEADLINE_MS) before exit.
-  await emitStopping(analytics, "startup_failed", analyticsConfig.shutdownDeadlineMs);
-  await database.close();
+  await Promise.all([
+    inboxMaintenance.stop(),
+    emitStopping(analytics, "startup_failed", analyticsConfig.shutdownDeadlineMs),
+  ]);
+  await inboxMaintenance.close();
 });
 
 async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
@@ -347,6 +364,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   // (SHUTDOWN_DEADLINE_MS, at most 8 s), server.close and database.close.
   setTimeout(() => process.exit(1), 10_000).unref();
   console.log("[selfhost-api] shutting down", { signal });
+  const inboxStopped = inboxMaintenance.stop();
   if (providerCleanupTimer) clearInterval(providerCleanupTimer);
   providerCleanupAbort.abort();
   // SQL is bounded too; never spend the entire shutdown budget waiting for pool acquisition.
@@ -364,10 +382,10 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   await chatEventsWorker?.stop();
   await factory.stop();
   identity.stop();
-  await emitStopping(analytics, signal, analyticsConfig.shutdownDeadlineMs);
+  await Promise.all([inboxStopped, emitStopping(analytics, signal, analyticsConfig.shutdownDeadlineMs)]);
   app.closeUpgrades();
   server.close(async () => {
-    await database.close();
+    await inboxMaintenance.close();
     process.exit(0);
   });
 }

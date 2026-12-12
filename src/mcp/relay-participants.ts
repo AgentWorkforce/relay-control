@@ -1,3 +1,4 @@
+import { InboxError } from "../human-inbox/engine.js";
 import * as humanInbox from "../human-inbox/questions.js";
 import { DAY_MS } from "./chatgpt-events/protocol.js";
 import { MAX_CHAT_NAMES, pruneChatSessions } from "./chatgpt-events/identities.js";
@@ -849,15 +850,15 @@ function createRelayService(context: McpContext) {
       : "Call join_relay with cursor_identity_token."}`);
   }
 
-  /** The row participant() would select for `as` (or this session), read without the owner lock. */
-  async function selectedRow(as?: string): Promise<ParticipantRow | null> {
-    if (agent) return findParticipant(executor, workspaceId, ownerKey, organizationId, { owned: true });
-    if (await ownRun(as)) return findParticipant(executor, workspaceId, ownerKey, organizationId, { name: as! });
+  /** The row participant() would select for `as` (or this session), using the caller's executor. */
+  async function selectedRow(as?: string, query: SqlExecutor = executor): Promise<ParticipantRow | null> {
+    if (agent) return findParticipant(query, workspaceId, ownerKey, organizationId, { owned: true });
+    if (await ownRun(as, query)) return findParticipant(query, workspaceId, ownerKey, organizationId, { name: as! });
     const approvedId = oauth?.access.agentRemoteId;
     const name = oauth && !approvedId ? oauth.access.agentName : as;
     const selector: Selector | null = approvedId ? { agentRemoteId: approvedId, chatGrantId: oauth?.chatIdentity ? oauth.access.grantId : undefined }
       : name ? { name } : sessionHash ? { sessionHash } : null;
-    return selector ? findParticipant(executor, workspaceId, ownerKey, organizationId, selector) : null;
+    return selector ? findParticipant(query, workspaceId, ownerKey, organizationId, selector) : null;
   }
 
   /**
@@ -1764,7 +1765,7 @@ function createRelayService(context: McpContext) {
    * old one) finds the identity its request was made as. Null when there is
    * none, so every not-found case answers the same.
    */
-  async function existingRequesterIdentity(as?: string): Promise<{ agentId: string; name: string } | null> {
+  async function existingRequesterIdentity(as?: string, query: SqlExecutor = executor): Promise<{ agentId: string; name: string } | null> {
     const none = (error: unknown) => {
       if (error instanceof RelayToolError) return null;
       throw error;
@@ -1780,21 +1781,21 @@ function createRelayService(context: McpContext) {
     }
     // A workspace agent identity token never polls: approvalRequestOwner refuses it first.
     if (agent || agentMissing) return null;
-    const run = await ownRun(as);
-    if (oauth && !run && await runRequired()) return null;
-    const row = await selectedRow(as);
+    const run = await ownRun(as, query);
+    if (oauth && !run && await runRequired(query)) return null;
+    const row = await selectedRow(as, query);
     if (!row || row.relayWorkspaceId !== relayWorkspaceId) return null;
     if (gate && row.agentName === launcherName(userId)) return null;
     // Gate-only installs: only a row relaygate enrolled and admitted this
     // caller's hosted client for, as gatedParticipant enforces. The poll reads
     // the stored admission and never enrols to obtain one.
-    if (gate && (row.relaygateAgentId === null || !row.admittedClients.includes(await hostedClient()))) return null;
+    if (gate && (row.relaygateAgentId === null || !row.admittedClients.includes(await hostedClient(query)))) return null;
     // An OAuth grant acts only as its approved agent, as participant() enforces.
     if (oauth && !run) {
       try { oauth.assertActor(as, row.agentName); } catch { return null; }
       // A name-only grant never reads as a retiring identity: participant()'s
       // retirement fence refuses it before it could adopt (and pin) the row.
-      if (!oauth.access.agentRemoteId && await retiringIdentity(executor,
+      if (!oauth.access.agentRemoteId && await retiringIdentity(query,
         { organizationId, workspaceId, userId, agentRemoteId: row.agentRemoteId, agentName: row.agentName })) return null;
     }
     return { agentId: row.agentRemoteId, name: row.agentName };
@@ -2139,6 +2140,7 @@ function createRelayService(context: McpContext) {
         return await requests.openApprovalRequest(database, { workspaceId, ownerUserId: owner, authMethod: "hosted_mcp",
           requester: { agentId: identity.agentId, name: identity.name }, request: parsed.data, origin: context.origin });
       } catch (error) {
+        if (error instanceof InboxError) throw new RelayToolError(`${error.code}: Too many new requests; retry after one minute. Nothing was requested.`);
         if (error instanceof requests.ApprovalRequestRefused) throw new RelayToolError(`${error.code}: ${error.message}. Nothing was requested.`);
         if (error instanceof requests.ApprovalRequestMembershipGone) throw new RelayToolError("You are not a current member of this workspace.");
         throw error;
@@ -2172,9 +2174,35 @@ function createRelayService(context: McpContext) {
       try {
         return await humanInbox.openQuestion(database, { workspaceId, ownerUserId }, requester, question, context.now);
       } catch (error) {
+        if (error instanceof InboxError) throw new RelayToolError(`${error.code}: ${error.code === "inbox_request_rate_limit" ? "Too many new requests; retry after one minute." : error.status === 429 ? "Too many pending questions; wait for a decision or cancel an existing question." : "Invalid question lifetime."}`);
         if (error instanceof humanInbox.InboxKeyConflict) throw new RelayToolError("idempotency_conflict: This request key was used for a different question, severity or lifetime.");
         if (error instanceof humanInbox.InboxMembershipGone) throw new RelayToolError("You are not a current member of this workspace.");
         throw error;
+      }
+    },
+
+    async cancelOwnerRequest(requestId: string, as?: string) {
+      const ownerUserId = approvalRequestOwner();
+      const requester = await existingRequesterIdentity(as);
+      if (!requester) throw new RelayToolError("Request not found");
+      const { ownerInbox } = await import("../human-inbox/requests.js");
+      const { InboxError } = await import("../human-inbox/engine.js");
+      try {
+        return await ownerInbox(database, context.origin, context.now).cancel({ workspaceId, ownerUserId }, requestId, {
+          kind: "requester", authMethod: "mcp", client: ownerHash(context.relay.sessionId ?? "mcp"), agentId: requester.agentId,
+          authorize: async tx => {
+            if (!oauth) return true;
+            const query = tx as SqlExecutor;
+            await oauth.lock(query);
+            // The fence refreshes the live grant pin. Re-resolve through this
+            // transaction so an earlier actor cannot survive a changed pin or
+            // run binding. Never start a global DB read while holding it.
+            const live = await existingRequesterIdentity(as, query);
+            return live?.agentId === requester.agentId;
+          },
+        });
+      } catch (error) {
+        throw new RelayToolError(error instanceof InboxError ? error.code : "Owner request cancellation unavailable");
       }
     },
 

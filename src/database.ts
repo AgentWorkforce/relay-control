@@ -13,7 +13,7 @@ export interface SqlExecutor {
 }
 
 export interface Database extends SqlExecutor {
-  transaction<T>(run: (transaction: SqlExecutor) => Promise<T>): Promise<T>;
+  transaction<T>(run: (transaction: SqlExecutor) => Promise<T>, signal?: AbortSignal): Promise<T>;
   close(): Promise<void>;
 }
 
@@ -39,25 +39,39 @@ export class PostgresDatabase implements Database {
     return { rows: result.rows as T[] };
   }
 
-  async transaction<T>(run: (transaction: SqlExecutor) => Promise<T>): Promise<T> {
+  async transaction<T>(run: (transaction: SqlExecutor) => Promise<T>, signal?: AbortSignal): Promise<T> {
+    signal?.throwIfAborted();
     const client = await this.#pool.connect();
+    let destroyed = false;
+    const cancel = () => {
+      destroyed = true;
+      // Dispose of this checked-out connection to interrupt even a query
+      // waiting on the network. PostgreSQL rolls back its open transaction.
+      client.release(true);
+    };
+    signal?.addEventListener("abort", cancel, { once: true });
     try {
+      signal?.throwIfAborted();
       await client.query("BEGIN");
       const executor: SqlExecutor = {
         query: async <R extends Record<string, unknown>>(sql: string, params: unknown[] = []) => {
+          signal?.throwIfAborted();
           const result = params.length > 0
             ? await client.query(sql, params)
             : await client.query(sql);
           return { rows: result.rows as R[] };
         },
         exec: async (sql: string) => {
+          signal?.throwIfAborted();
           await client.query(sql);
         },
       };
       const result = await run(executor);
+      signal?.throwIfAborted();
       await client.query("COMMIT");
       return result;
     } catch (error) {
+      signal?.throwIfAborted();
       // A failed ROLLBACK (typically a dead connection) must not mask the
       // original error: callers classify COMMIT failures by it.
       try {
@@ -73,7 +87,8 @@ export class PostgresDatabase implements Database {
       }
       throw error;
     } finally {
-      client.release();
+      signal?.removeEventListener("abort", cancel);
+      if (!destroyed) client.release();
     }
   }
 
