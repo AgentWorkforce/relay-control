@@ -4,6 +4,7 @@ import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import type { SqlExecutor } from "../src/database.js";
 import { openQuestion } from "../src/human-inbox/questions.js";
 import { openApprovalRequest } from "../src/delegation/approval-requests.js";
 import type { McpContext } from "../src/mcp/context.js";
@@ -54,16 +55,56 @@ test("iOS device grant requires browser approval and its S256 verifier before ow
     client_kind: "ios_native", code_challenge: challenge, code_challenge_method: "S256", workspace_id: env.workspaceId,
   } });
   assert.equal(started.status, 201, started.raw);
-  const approveBody = { action: "approve", user_code: started.body.user_code };
+  const approveBody = { action: "approve_ios_native", user_code: started.body.user_code };
+  await assert.rejects(env.database.query(
+    "UPDATE device_authorizations SET status='approved' WHERE user_code=$1", [started.body.user_code],
+  ), { code: "23514" }); // An older approver cannot mark a native grant consented.
   const approvePath = "/cloud/api/v1/auth/device/approve";
+  const verification = new URL(started.body.verification_uri_complete);
+  const page = await request(env.origin, verification.pathname + verification.search, { cookie: browser });
+  assert.equal(page.status, 200, page.raw);
+  assert.match(page.raw, /Approve Owner Inbox access/);
+  assert.match(page.raw, /answer questions and approve or deny Owner Inbox requests/);
+  const ordinaryApproval = await request(env.origin, approvePath, { method: "POST", cookie: browser,
+    body: { ...approveBody, action: "approve" }, headers: { origin: env.origin } });
+  assert.equal(ordinaryApproval.status, 403, ordinaryApproval.raw);
+  assert.equal(ordinaryApproval.body.error, "native_consent_required");
   assert.equal((await request(env.origin, approvePath, { method: "POST", token: cli, body: approveBody })).status, 403);
   assert.equal((await request(env.origin, approvePath, { method: "POST", cookie: browser, body: approveBody,
     headers: { origin: "https://other.example.test" } })).status, 403);
   assert.equal((await request(env.origin, approvePath, { method: "POST", cookie: browser,
     body: { ...approveBody, workspace_id: env.otherWorkspaceId }, headers: { origin: env.origin } })).status, 403);
+  for (const field of ["access_token_expires_at", "revoked_at"]) {
+    const staleBrowser = await env.browserSession();
+    const cookieValue = staleBrowser.split("=")[1]!;
+    const staleHash = createHash("sha256").update(cookieValue).digest("hex");
+    const original = env.database.transaction.bind(env.database);
+    env.database.transaction = <T>(run: (tx: SqlExecutor) => Promise<T>) => original(async tx => {
+      await tx.query(`UPDATE token_sessions SET ${field}=clock_timestamp() WHERE access_token_hash=$1`, [staleHash]);
+      return run(tx);
+    });
+    try {
+      const stale = await request(env.origin, approvePath, { method: "POST", cookie: staleBrowser, body: approveBody,
+        headers: { origin: env.origin } });
+      assert.equal(stale.status, 401, stale.raw);
+      assert.equal(stale.body.error, "session_revoked");
+    } finally {
+      env.database.transaction = original;
+    }
+  }
   const allowed = await request(env.origin, approvePath, { method: "POST", cookie: browser, body: approveBody,
     headers: { origin: env.origin } });
   assert.equal(allowed.status, 200, allowed.raw);
+  const cliHash = createHash("sha256").update(cli).digest("hex");
+  const readLabel = () => env.database.query("SELECT label FROM token_sessions WHERE access_token_hash=$1", [cliHash]);
+  const before = await readLabel();
+  await assert.rejects(env.database.transaction(async tx => {
+    await tx.query("UPDATE token_sessions SET label='legacy-transaction-write' WHERE access_token_hash=$1", [cliHash]);
+    await tx.query(`UPDATE device_authorizations SET status='consumed',
+      api_token_session_id=(SELECT id FROM token_sessions WHERE access_token_hash=$2) WHERE user_code=$1`,
+    [started.body.user_code, cliHash]);
+  }), { code: "23514" });
+  assert.deepEqual((await readLabel()).rows, before.rows);
   const exchange = (code_verifier?: string) => request(env.origin, "/api/v1/auth/device/token", { method: "POST",
     body: { device_code: started.body.device_code, code_verifier } });
   assert.equal((await exchange()).body.error, "invalid_grant");

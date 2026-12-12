@@ -1624,7 +1624,8 @@ paths:
         that user and their session's workspace; `workspace_id` defaults to it
         and any other is `404`. The bootstrap bearer may approve for `user_id`
         and `workspace_id`; this is the initial provisioning path. An ios_native
-        approval requires the signed-in account browser cookie. Bootstrap and
+        approval uses the dedicated approve_ios_native action and the signed-in
+        account browser cookie. Bootstrap and
         CLI bearers cannot approve that grant.
 
         Cookie requests must be `application/json` with an `Origin` of the API
@@ -1639,7 +1640,7 @@ paths:
               required: [action, user_code]
               properties:
                 action:
-                  enum: [lookup, approve, deny]
+                  enum: [lookup, approve, approve_ios_native, deny]
                 user_code:
                   type: string
                 workspace_id:

@@ -23,10 +23,12 @@ An optional UUID `workspace_id` restricts which workspace the person may
 approve. The start response is HTTP 201 with `device_code`, `user_code`,
 `verification_uri`, `verification_uri_complete`, `expires_in` and `interval`.
 Open the server's verification URL for the person to sign in and approve the
-code in the browser. The approval page identifies the grant as Agent Relay for
-iOS (Owner Inbox). It binds the grant to that person and the selected workspace.
-The browser's approval cannot come from a CLI, MCP, agent, bootstrap or
-workspace bearer. A client name alone carries no authority.
+code in the browser. **Approve Owner Inbox access** names the permission to
+answer questions and approve or deny requests in that workspace. The page sends
+`action: "approve_ios_native"` with the user code and selected workspace to the
+existing device-approval endpoint. It binds the grant to that person and
+workspace. This action requires a signed-in account browser. A client name
+alone carries no authority.
 
 ## Exchange
 

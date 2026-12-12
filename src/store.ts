@@ -1564,8 +1564,8 @@ export class ControlPlaneStore {
     userId: string;
     workspaceId: string;
     sessionId?: string;
-    iosBrowserConsent?: boolean;
-  }): Promise<"native_consent_required" | "workspace_mismatch" | "approved" | "denied" | "not_found" | "expired" | "already_decided" | "not_member" | "session_revoked"> {
+    iosBrowserAccessToken?: string;
+  }): Promise<"native_consent_required" | "wrong_client_kind" | "workspace_mismatch" | "approved" | "denied" | "not_found" | "expired" | "already_decided" | "not_member" | "session_revoked"> {
     const userCode = normalizeUserCode(input.userCode);
     if (!userCode) return "not_found";
     const found = await this.database.query<{ status: string; expires_at: Date | string;
@@ -1577,8 +1577,10 @@ export class ControlPlaneStore {
     if (!current) return "not_found";
     if (new Date(current.expires_at).getTime() <= Date.now()) return "expired";
     if (current.status !== "pending") return "already_decided";
-    if (input.approve && current.client_kind === IOS_NATIVE_CLIENT) {
-      if (!input.iosBrowserConsent || !input.sessionId) return "native_consent_required";
+    if (input.iosBrowserAccessToken && current.client_kind !== IOS_NATIVE_CLIENT) return "wrong_client_kind";
+    const nativeApproval = input.approve && current.client_kind === IOS_NATIVE_CLIENT;
+    if (nativeApproval) {
+      if (!input.iosBrowserAccessToken || !input.sessionId) return "native_consent_required";
       if (current.requested_workspace_id && current.requested_workspace_id !== input.workspaceId) return "workspace_mismatch";
     }
 
@@ -1612,6 +1614,12 @@ export class ControlPlaneStore {
       );
       const workspace = membership.rows[0];
       if (!workspace) return "not_member";
+      if (nativeApproval) {
+        // Serialize revocation and refresh before the consent write. Check
+        // the presented cookie again after any wait on the grant row itself.
+        await tx.query(`SELECT id FROM token_sessions WHERE id=$1 AND user_id=$2 FOR SHARE`,
+          [input.sessionId, input.userId]);
+      }
       const result = await tx.query<{ id: string }>(
         `UPDATE device_authorizations
             SET status = $2, approved_at = now(), approved_by_user_id = $3,
@@ -1622,10 +1630,21 @@ export class ControlPlaneStore {
               ($6::boolean AND (requested_workspace_id IS NULL OR requested_workspace_id = $5)))
           RETURNING id`,
         [userCode, input.approve ? "approved" : "denied", input.userId, workspace.organization_id, workspace.id,
-          Boolean(input.iosBrowserConsent && input.sessionId)],
+          nativeApproval],
       );
       if (!result.rows[0]) return "already_decided";
+      if (nativeApproval) {
+        const liveBrowser = await tx.query(`SELECT id FROM token_sessions
+          WHERE id=$1 AND user_id=$2 AND access_token_hash=$3 AND revoked_at IS NULL
+            AND access_token_expires_at > clock_timestamp() AND $4=ANY(scopes)
+            AND desktop_exchange_challenge IS NULL`,
+        [input.sessionId, input.userId, hashSecret(input.iosBrowserAccessToken!), ACCOUNT_SCOPE]);
+        if (liveBrowser.rows.length !== 1) throw new SourceSessionEnded("iOS consent browser session ended");
+      }
       return input.approve ? "approved" : "denied";
+    }).catch(error => {
+      if (error instanceof SourceSessionEnded) return "session_revoked" as const;
+      throw error;
     });
   }
 
