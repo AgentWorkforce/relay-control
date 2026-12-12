@@ -1567,6 +1567,8 @@ export class ControlPlaneStore {
     sessionId?: string;
     /** Only the HTTP browser-cookie path may supply this capability. */
     desktopBrowser?: boolean;
+    /** Digest of the cookie authenticated by the route, never a replacement credential. */
+    desktopBrowserCredentialHash?: string;
     desktopConsentHost?: string | null;
   }): Promise<"approved" | "denied" | "not_found" | "expired" | "already_decided" | "not_member" | "session_revoked"> {
     const userCode = normalizeUserCode(input.userCode);
@@ -1606,8 +1608,8 @@ export class ControlPlaneStore {
       let sessionExpiresAt: number | undefined;
       if (input.sessionId !== undefined) {
         const live = await tx.query<{ scopes: string[]; access_token_expires_at: Date | string;
-          desktop_exchange_challenge: string | null }>(
-          `SELECT scopes, access_token_expires_at, desktop_exchange_challenge FROM token_sessions
+          desktop_exchange_challenge: string | null; access_token_hash: string }>(
+          `SELECT scopes, access_token_expires_at, desktop_exchange_challenge, access_token_hash FROM token_sessions
             WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL FOR SHARE`,
           [input.sessionId, input.userId],
         );
@@ -1615,7 +1617,8 @@ export class ControlPlaneStore {
         sessionExpiresAt = session ? new Date(session.access_token_expires_at).getTime() : undefined;
         if (!session || new Date(session.access_token_expires_at).getTime() <= Date.now() ||
             (input.desktopBrowser && (!session.scopes.includes(ACCOUNT_SCOPE) ||
-              session.desktop_exchange_challenge !== null))) return "session_revoked";
+              session.desktop_exchange_challenge !== null || !input.desktopBrowserCredentialHash ||
+              !secureEqual(session.access_token_hash, input.desktopBrowserCredentialHash)))) return "session_revoked";
       }
       if (input.desktopBrowser && !input.sessionId) return "session_revoked";
       // Lock and re-read after all waits: a stale browser lookup is not consent

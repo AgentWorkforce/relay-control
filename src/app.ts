@@ -24,7 +24,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import { delegationQuoteSecret, SELFHOST_API_VERSION, type SelfhostConfig } from "./config.js";
 import { browserOriginsFor } from "./site-origins.js";
-import { secureEqual } from "./crypto.js";
+import { hashSecret, secureEqual } from "./crypto.js";
 import type { SqlExecutor } from "./database.js";
 import { adminErrorResponse, type AdminModule } from "./admin/routes.js";
 import { ApiTokenStore, ENROLLMENT_KEY_PREFIX, type AgentIdentityRosterCheck } from "./admin/api-tokens.js";
@@ -989,10 +989,11 @@ export function createApp(input: {
     ) {
       throw notFound();
     }
-    // Agent Relay Desktop also signs in by device code, naming its host; such
-    // a session carries no Desktop marker, so look at the device code itself.
+    // Preserve origin even after a valid ordinary approval clears the host.
+    // A Desktop device flow does not become a staff CLI credential by declining consent.
     const desktopDeviceCode = await store.database.query(
-      "SELECT 1 FROM device_authorizations WHERE api_token_session_id = $1 AND desktop_host_name IS NOT NULL",
+      `SELECT 1 FROM device_authorizations WHERE api_token_session_id = $1
+       AND (desktop_host_name IS NOT NULL OR desktop_proof_required)`,
       [principal.sessionId],
     );
     if (desktopDeviceCode.rows.length > 0) throw notFound();
@@ -2340,8 +2341,9 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
         workspaceId,
         ...(auth.kind === "user" ? { sessionId: auth.principal.sessionId } : {}),
         desktopBrowser,
-        desktopConsentHost: action === "approve" && body.desktop_consent === true
-          ? sanitizeDesktopHostName(body.desktop_host_name) : null,
+        ...(desktopBrowser && auth.kind === "user" ? { desktopBrowserCredentialHash: hashSecret(auth.token) } : {}),
+        desktopConsentHost: action === "approve" && body.desktop_consent === true && typeof body.desktop_host_name === "string"
+          ? body.desktop_host_name : null,
       });
       const errors: Record<string, [number, string]> = {
         session_revoked: [401, "Sign in again"],

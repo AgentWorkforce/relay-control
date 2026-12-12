@@ -6,6 +6,7 @@ import pg from "pg";
 import { PostgresDatabase } from "../src/database.js";
 import { migrate } from "../src/migrations.js";
 import { s256Challenge } from "../src/auth/desktop-login.js";
+import { hashSecret } from "../src/crypto.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { isolatedPostgresPool } from "./support/postgres.js";
 
@@ -39,34 +40,48 @@ async function fixture(t: test.TestContext) {
   const start = () => store.startDeviceAuthorization("Desktop", "fixture-host", {
     desktopProof: { challenge: s256Challenge(verifier), hostName: "fixture-host" } });
   const decide = (userCode: string) => store.decideDeviceAuthorization({ userCode, approve: true, ...person,
-    sessionId: browser.sessionId, desktopBrowser: true, desktopConsentHost: "fixture-host" });
+    sessionId: browser.sessionId, desktopBrowser: true, desktopBrowserCredentialHash: hashSecret(browser.accessToken),
+    desktopConsentHost: "fixture-host" });
+  let identityBlocker: number | undefined;
   const holdIdentity = async () => {
     const client = await pool.connect(); held.push(client);
     await client.query("BEGIN");
+    identityBlocker = (await client.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]!.pid;
     await client.query("SELECT pg_advisory_xact_lock(hashtext('email:' || $1::text))", [email]);
     return () => client.query("COMMIT");
   };
-  const waitForLock = async () => {
+  const waitForBlocker = async (blocker: number) => {
     for (const until = Date.now() + 10_000; Date.now() < until; await delay(10)) {
-      const result = await admin.query("SELECT 1 FROM pg_stat_activity WHERE datname=current_database() AND wait_event='advisory' AND query LIKE '%email:%'");
+      const result = await admin.query(`SELECT a.pid FROM pg_stat_activity a
+        WHERE a.datname=current_database() AND a.wait_event_type='Lock'
+          AND $1::int = ANY(pg_blocking_pids(a.pid))`, [blocker]);
       if (result.rows.length) return;
     }
-    throw new Error("Desktop proof transaction never reached the held identity lock");
+    throw new Error("Desktop proof transaction never reached this fixture's blocker");
   };
-  return { database, pool, store, person, browser, start, decide, holdIdentity, waitForLock };
+  const waitForLock = () => {
+    assert(identityBlocker !== undefined);
+    return waitForBlocker(identityBlocker);
+  };
+  return { database, pool, store, person, browser, start, decide, holdIdentity, waitForLock, waitForBlocker };
 }
 
-for (const change of ["revoked", "expired", "scope"]) {
+for (const change of ["revoked", "expired", "scope", "rotated"]) {
   test(`Desktop approval rechecks ${change} browser authority after an identity-lock wait`, options, async t => {
     const e = await fixture(t);
     const started = await e.start();
     const release = await e.holdIdentity();
     const deciding = e.decide(started.userCode);
     await e.waitForLock();
-    const mutation = change === "revoked" ? "revoked_at=clock_timestamp()"
-      : change === "expired" ? "access_token_expires_at=clock_timestamp()-interval '1 second'"
-      : "scopes=ARRAY['cli:auth']";
-    await e.database.query(`UPDATE token_sessions SET ${mutation} WHERE id=$1`, [e.browser.sessionId]);
+    if (change === "rotated") {
+      const refreshed = await e.store.refresh(e.browser.refreshToken);
+      assert.equal(refreshed?.sessionId, e.browser.sessionId, "refresh rotates the credential on the same session row");
+    } else {
+      const mutation = change === "revoked" ? "revoked_at=clock_timestamp()"
+        : change === "expired" ? "access_token_expires_at=clock_timestamp()-interval '1 second'"
+        : "scopes=ARRAY['cli:auth']";
+      await e.database.query(`UPDATE token_sessions SET ${mutation} WHERE id=$1`, [e.browser.sessionId]);
+    }
     await release();
     assert.equal(await deciding, "session_revoked");
     assert.equal((await e.store.findDeviceAuthorization(started.userCode))!.status, "pending");
@@ -89,18 +104,14 @@ test("browser expiry while approval waits on the device row cannot use transacti
   const held = await e.pool.connect();
   try {
     await held.query("BEGIN");
+    const blocker = (await held.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]!.pid;
     await held.query("SELECT id FROM device_authorizations WHERE user_code=$1 FOR UPDATE", [started.userCode]);
     const expiry = (await e.database.query<{ access_token_expires_at: Date }>(
       `UPDATE token_sessions SET access_token_expires_at=clock_timestamp()+interval '10 seconds'
        WHERE id=$1 RETURNING access_token_expires_at`, [e.browser.sessionId])).rows[0]!.access_token_expires_at;
     const deciding = e.decide(started.userCode);
     // Observe the device-row wait, rather than assuming the transaction reached it.
-    let waiting = false;
-    for (const until = Date.now() + 10_000; Date.now() < until; await delay(10)) {
-      if ((await e.database.query(`SELECT 1 FROM pg_stat_activity WHERE datname=current_database()
-        AND wait_event_type='Lock' AND query LIKE '%WHERE user_code = $1 FOR UPDATE%'`)).rows.length) { waiting = true; break; }
-    }
-    assert(waiting);
+    await e.waitForBlocker(blocker);
     while (Date.now() <= expiry.getTime()) await delay(20);
     await held.query("COMMIT");
     assert.equal(await deciding, "session_revoked");

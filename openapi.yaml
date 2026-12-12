@@ -1658,7 +1658,7 @@ paths:
                 desktop_host_name:
                   type: string
                   maxLength: 80
-                  description: Must match the normalized lookup host to retain Desktop authority.
+                  description: Must match the displayed normalized lookup host verbatim to retain Desktop authority.
       responses:
         "200":
           description: Decision recorded, or the lookup result

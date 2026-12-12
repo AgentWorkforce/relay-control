@@ -2430,13 +2430,19 @@ no authority. Every poll of the bound request requires `desktop_code_verifier`
 The dashboard must show the normalized lookup host and explicitly submit
 `desktop_consent: true` plus that same `desktop_host_name` from an authenticated
 account browser cookie. The decision rechecks the live session, account scope,
-expiry and selected workspace membership after lock waits. A requested workspace
-on a proof-bound grant must match the decision. Only this consent plus the local
-verifier can mint a session with `desktop_host_name` and `desktop_verified_at`.
+expiry, the presented cookie digest and selected workspace membership after lock
+waits. A refreshed credential on the same session row cannot extend an old
+cookie's consent. The submitted host echo must match the displayed normalized
+host verbatim; it is not normalized again at approval. A requested workspace
+on a proof-bound grant must match the decision. Within the device-code flow,
+only this consent plus the local verifier can mint a session with
+`desktop_host_name` and `desktop_verified_at`. Enrollment-key consent is a
+separate contract and is unchanged.
 The device scopes stay unchanged. CLI/bootstrap bearers and MCP approval cannot
 grant Desktop consent. A valid ordinary approval without the matching consent
 clears the host but keeps the challenge: collection remains proof-bound and the
-result is an ordinary session. Denial, invalid origin, revoked/expired session
+result has ordinary device scopes. Its retained Desktop-flow origin still
+excludes it from the staff-only read-grant routes. Denial, invalid origin, revoked/expired session
 and failed workspace authorization are refusals, never ordinary approvals.
 
 Migration 0118 fences mixed-version writers with an internal proof-required

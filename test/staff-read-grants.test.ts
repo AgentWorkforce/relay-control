@@ -111,7 +111,7 @@ async function setup(t: TestContext, env?: Record<string, string>) {
     assert.equal(added.status, 200);
     return added.body.userId as string;
   };
-  const deviceToken = async (userId: string, workspaceId: string, desktopHostName?: string) => {
+  const deviceToken = async (userId: string, workspaceId: string, desktopHostName?: string, desktopConsent = true) => {
     const verifier = Buffer.alloc(32, 29).toString("base64url");
     const started = await request(origin, "/api/v1/auth/device/start", {
       method: "POST", body: desktopHostName ? { desktop_host_name: desktopHostName,
@@ -130,7 +130,7 @@ async function setup(t: TestContext, env?: Record<string, string>) {
     const approved = await request(origin, "/cloud/api/v1/auth/device/approve", {
       method: "POST", ...(cookie ? { cookie, headers: { origin } } : { token: BOOTSTRAP }),
       body: { action: "approve", user_code: started.body.user_code, user_id: userId, workspace_id: workspaceId,
-        ...(desktopHostName ? { desktop_consent: true, desktop_host_name: desktopHostName } : {}) },
+        ...(desktopHostName && desktopConsent ? { desktop_consent: true, desktop_host_name: desktopHostName } : {}) },
     });
     assert.equal(approved.status, 200);
     const issued = await request(origin, "/api/v1/auth/device/token", {
@@ -282,6 +282,7 @@ test("only an owner of the operator organization on its domain reaches the route
   // A device-code session Agent Relay Desktop started for the staff person
   // (DEVICE_SCOPES, with browser host consent and local proof; still not a staff CLI login).
   const desktopDeviceCode = await env.deviceToken(env.operator.ownerId, env.operatorWorkspace, "build-01");
+  const desktopWithoutConsent = await env.deviceToken(env.operator.ownerId, env.operatorWorkspace, "build-01", false);
   // An enrollment-key session of the staff person.
   const key = await request(env.origin, `/api/v1/workspaces/${env.operatorWorkspace}/deployment-api-tokens`, {
     method: "POST", token: env.staffToken,
@@ -304,6 +305,7 @@ test("only an owner of the operator organization on its domain reaches the route
     ["outsider", outsider], ["operator member", operatorMember], ["customer owner", customerOwner],
     ["customer member", customerMember], ["desktop session", desktop],
     ["desktop device-code session", desktopDeviceCode], ["enrollment session", enrolled.body.access_token],
+    ["Desktop origin without host consent", desktopWithoutConsent],
     ["runtime token", runtime.body.accessToken], ["the grant itself", grant], ["bootstrap", BOOTSTRAP],
     ["service token", SERVICE], ["garbage", "sh_at_not-a-token"],
     ["launch-check shape", `sh_lt_${randomUUID().replaceAll("-", "")}`],

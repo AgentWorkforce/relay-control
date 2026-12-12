@@ -588,10 +588,11 @@ test("absent/wrong host consent and bearer/bootstrap consent issue ordinary sess
   const cli = await e.store.pollDeviceAuthorization(browserToken.deviceCode);
   assert.equal(cli.kind, "issued");
   if (cli.kind !== "issued") return;
-  for (const mode of ["none", "wrong-host", "bootstrap", "bearer"]) {
+  for (const mode of ["none", "wrong-host", "normalized-mismatch", "bootstrap", "bearer"]) {
     const started = await request(e.origin, "/cloud/api/v1/auth/device/start", { method: "POST", body: desktopBody });
     const body = { action: "approve", user_code: started.body.user_code, workspace_id: e.workspaceId, user_id: e.ownerId,
-      ...(mode === "none" ? {} : { desktop_consent: true, desktop_host_name: mode === "wrong-host" ? "other-host" : "fixture-host" }) };
+      ...(mode === "none" ? {} : { desktop_consent: true, desktop_host_name: mode === "wrong-host" ? "other-host"
+        : mode === "normalized-mismatch" ? " fixture-host " : "fixture-host" }) };
     const approved: Pick<Awaited<ReturnType<typeof request>>, "status" | "body"> = mode === "bootstrap" || mode === "bearer"
       ? await request(e.origin, APPROVE, { method: "POST", token: mode === "bootstrap" ? BOOTSTRAP : cli.tokens.accessToken, body })
       : await browserPost(e.origin, APPROVE, { cookie, body });
@@ -603,7 +604,7 @@ test("absent/wrong host consent and bearer/bootstrap consent issue ordinary sess
   const facts = await e.database.query<{ host: boolean; verified: boolean }>(
     `SELECT desktop_host_name IS NOT NULL AS host, desktop_verified_at IS NOT NULL AS verified
      FROM token_sessions WHERE label=$1`, [desktopBody.client_name]);
-  assert.equal(facts.rows.length, 4);
+  assert.equal(facts.rows.length, 5);
   assert(facts.rows.every(r => !r.host && !r.verified));
 });
 
@@ -639,6 +640,27 @@ test("legacy writers cannot approve or consume a bound grant; failed token inser
   assert.equal((await pollDesktop(e.origin, started.body.device_code)).body.error, "invalid_grant");
   const unbound = await request(e.origin, "/cloud/api/v1/auth/device/start", { method: "POST", body: { client_name: "legacy fixture" } });
   assert.equal((await pollDesktop(e.origin, unbound.body.device_code)).body.error, "invalid_grant");
+});
+
+test("HTTP consent cannot use an old cookie after refresh rotates the same session row", async (t) => {
+  const e = await setup(t);
+  const workspace = (await e.database.query<{ organization_id: string }>(
+    "SELECT organization_id FROM workspaces WHERE id=$1", [e.workspaceId])).rows[0]!;
+  const browser = await e.database.transaction(tx => e.store.issueBrowserSession(tx, {
+    userId: e.ownerId, organizationId: workspace.organization_id, workspaceId: e.workspaceId, label: "Rotation fixture browser" }));
+  const started = await request(e.origin, "/cloud/api/v1/auth/device/start", { method: "POST", body: desktopBody });
+  const decide = e.store.decideDeviceAuthorization.bind(e.store);
+  e.store.decideDeviceAuthorization = async input => {
+    // The route authenticated the presented cookie; rotate before the consent lock.
+    const refreshed = await e.store.refresh(browser.refreshToken);
+    assert.equal(refreshed?.sessionId, browser.sessionId);
+    return decide(input);
+  };
+  const approved = await browserPost(e.origin, APPROVE, { cookie: `agent_relay_session=${browser.accessToken}`,
+    body: { action: "approve", user_code: started.body.user_code, desktop_consent: true, desktop_host_name: "fixture-host" } });
+  assert.equal(approved.status, 401);
+  assert.equal(approved.body.error, "session_revoked");
+  assert.equal((await e.store.findDeviceAuthorization(started.body.user_code))!.status, "pending");
 });
 
 test("denial, expiry and invalid workspace cannot become Desktop approval", async (t) => {
