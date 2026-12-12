@@ -116,7 +116,8 @@
     {"name":"0112_owner_inbox_confirmations.sql","sha256":"0f6d57fe3dacabe9faac4ca04b031a3e48659f37e09da32b42a85c0928075bbd"},
     {"name":"0112_password_reset_link_organization.sql","sha256":"e7862e256b86c98bb1b1248597926522cce0301dc1fcb29331a7fd36c324073a"},
     {"name":"0113_flow_provider_grants.sql","sha256":"6cdc478fb9cabd5ffc310b526400038f24a6283815feeb8e5a59953da7133085"},
-    {"name":"0114_session_erasures_actor_pending.sql","sha256":"97a5d55f5666d59ec54619d09c0ac12cf3dcae297818cf49243c09180f039f29"}
+    {"name":"0114_session_erasures_actor_pending.sql","sha256":"97a5d55f5666d59ec54619d09c0ac12cf3dcae297818cf49243c09180f039f29"},
+    {"name":"0115_agent_wake_webhooks.sql","sha256":"cd96c0ae73d4937e98de795cb53a974dcb7a9721f3d3d142e128bbc1bea7ad13"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -144,6 +145,18 @@
     {"kind":"column","name":"public.agent_rules_overlays.updated_at","definition":{"collation":null,"default":"now()","generated":"","identity":"","not_null":true,"position":6,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.agent_rules_overlays.updated_by","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":5,"type":"uuid"}},
     {"kind":"column","name":"public.agent_rules_overlays.version","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":3,"type":"integer"}},
+    {"kind":"column","name":"public.agent_wake_webhooks.agent_name","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
+    {"kind":"column","name":"public.agent_wake_webhooks.callback_ciphertext","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":9,"type":"text"}},
+    {"kind":"column","name":"public.agent_wake_webhooks.callback_origin","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":8,"type":"text"}},
+    {"kind":"column","name":"public.agent_wake_webhooks.channels","definition":{"collation":"pg_catalog.default","default":"'{}'::text[]","generated":"","identity":"","not_null":true,"position":7,"type":"text[]"}},
+    {"kind":"column","name":"public.agent_wake_webhooks.created_at","definition":{"collation":null,"default":"now()","generated":"","identity":"","not_null":true,"position":12,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.agent_wake_webhooks.created_by","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":5,"type":"uuid"}},
+    {"kind":"column","name":"public.agent_wake_webhooks.hook_secret_ciphertext","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":10,"type":"text"}},
+    {"kind":"column","name":"public.agent_wake_webhooks.id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
+    {"kind":"column","name":"public.agent_wake_webhooks.organization_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
+    {"kind":"column","name":"public.agent_wake_webhooks.relaycast_subscription_ids","definition":{"collation":"pg_catalog.default","default":"'{}'::text[]","generated":"","identity":"","not_null":true,"position":11,"type":"text[]"}},
+    {"kind":"column","name":"public.agent_wake_webhooks.relaycast_workspace_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":4,"type":"text"}},
+    {"kind":"column","name":"public.agent_wake_webhooks.workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":3,"type":"uuid"}},
     {"kind":"column","name":"public.amp_bindings.agent_name","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":9,"type":"text"}},
     {"kind":"column","name":"public.amp_bindings.agent_remote_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":10,"type":"text"}},
     {"kind":"column","name":"public.amp_bindings.created_at","definition":{"collation":null,"default":"now()","generated":"","identity":"","not_null":true,"position":21,"type":"timestamp with time zone"}},
@@ -1783,6 +1796,8 @@
     {"kind":"constraint","name":"public.agent_rules_overlays.agent_rules_overlays_text_check","definition":{"deferrable":false,"deferred":false,"definition":"CHECK ((octet_length(text) <= 16384))","no_inherit":false,"triggers":[],"type":"c","validated":true}},
     {"kind":"constraint","name":"public.agent_rules_overlays.agent_rules_overlays_updated_by_fkey","definition":{"deferrable":false,"deferred":false,"definition":"FOREIGN KEY (updated_by) REFERENCES users(id) ON DELETE SET NULL","no_inherit":true,"triggers":[{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_ins","table":"public.agent_rules_overlays","type":5},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_upd","table":"public.agent_rules_overlays","type":17},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_setnull_del","table":"public.users","type":9},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_noaction_upd","table":"public.users","type":17}],"type":"f","validated":true}},
     {"kind":"constraint","name":"public.agent_rules_overlays.agent_rules_overlays_version_check","definition":{"deferrable":false,"deferred":false,"definition":"CHECK ((version >= 1))","no_inherit":false,"triggers":[],"type":"c","validated":true}},
+    {"kind":"constraint","name":"public.agent_wake_webhooks.agent_wake_webhooks_pkey","definition":{"deferrable":false,"deferred":false,"definition":"PRIMARY KEY (id)","no_inherit":true,"triggers":[],"type":"p","validated":true}},
+    {"kind":"constraint","name":"public.agent_wake_webhooks.agent_wake_webhooks_workspace_id_fkey","definition":{"deferrable":false,"deferred":false,"definition":"FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE","no_inherit":true,"triggers":[{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_ins","table":"public.agent_wake_webhooks","type":5},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_upd","table":"public.agent_wake_webhooks","type":17},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_cascade_del","table":"public.workspaces","type":9},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_noaction_upd","table":"public.workspaces","type":17}],"type":"f","validated":true}},
     {"kind":"constraint","name":"public.amp_bindings.amp_bindings_pkey","definition":{"deferrable":false,"deferred":false,"definition":"PRIMARY KEY (id)","no_inherit":true,"triggers":[],"type":"p","validated":true}},
     {"kind":"constraint","name":"public.amp_bindings.amp_bindings_state_check","definition":{"deferrable":false,"deferred":false,"definition":"CHECK ((state = ANY (ARRAY['preparing'::text, 'bound'::text, 'retired'::text])))","no_inherit":false,"triggers":[],"type":"c","validated":true}},
     {"kind":"constraint","name":"public.amp_bindings.amp_bindings_user_id_fkey","definition":{"deferrable":false,"deferred":false,"definition":"FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE RESTRICT","no_inherit":true,"triggers":[{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_ins","table":"public.amp_bindings","type":5},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_upd","table":"public.amp_bindings","type":17},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_restrict_del","table":"public.users","type":9},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_noaction_upd","table":"public.users","type":17}],"type":"f","validated":true}},
@@ -2498,6 +2513,8 @@
     {"kind":"index","name":"public.agent_identities.agent_identities_pkey","definition":{"definition":"CREATE UNIQUE INDEX agent_identities_pkey ON public.agent_identities USING btree (id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.agent_identities.agent_identities_workspace_name","definition":{"definition":"CREATE UNIQUE INDEX agent_identities_workspace_name ON public.agent_identities USING btree (workspace_id, lower(agent_name))","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.agent_rules_overlays.agent_rules_overlays_pkey","definition":{"definition":"CREATE UNIQUE INDEX agent_rules_overlays_pkey ON public.agent_rules_overlays USING btree (organization_id, audience, version)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
+    {"kind":"index","name":"public.agent_wake_webhooks.agent_wake_webhooks_pkey","definition":{"definition":"CREATE UNIQUE INDEX agent_wake_webhooks_pkey ON public.agent_wake_webhooks USING btree (id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
+    {"kind":"index","name":"public.agent_wake_webhooks.agent_wake_webhooks_workspace","definition":{"definition":"CREATE INDEX agent_wake_webhooks_workspace ON public.agent_wake_webhooks USING btree (workspace_id, created_at)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.amp_bindings.amp_bindings_history_queued","definition":{"definition":"CREATE INDEX amp_bindings_history_queued ON public.amp_bindings USING btree (history_queued_at) WHERE ((state = 'bound'::text) AND (history_queued_at IS NOT NULL))","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.amp_bindings.amp_bindings_pkey","definition":{"definition":"CREATE UNIQUE INDEX amp_bindings_pkey ON public.amp_bindings USING btree (id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.amp_bindings.amp_bindings_thread","definition":{"definition":"CREATE UNIQUE INDEX amp_bindings_thread ON public.amp_bindings USING btree (thread_id)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":true,"valid":true}},
@@ -2897,6 +2914,7 @@
     {"kind":"table","name":"public.admin_email_grants","definition":{"force_row_security":false,"kind":"r","row_security":false}},
     {"kind":"table","name":"public.agent_identities","definition":{"force_row_security":false,"kind":"r","row_security":false}},
     {"kind":"table","name":"public.agent_rules_overlays","definition":{"force_row_security":false,"kind":"r","row_security":false}},
+    {"kind":"table","name":"public.agent_wake_webhooks","definition":{"force_row_security":false,"kind":"r","row_security":false}},
     {"kind":"table","name":"public.amp_bindings","definition":{"force_row_security":false,"kind":"r","row_security":false}},
     {"kind":"table","name":"public.amp_connections","definition":{"force_row_security":false,"kind":"r","row_security":false}},
     {"kind":"table","name":"public.amp_deliveries","definition":{"force_row_security":false,"kind":"r","row_security":false}},
@@ -3071,5 +3089,5 @@
   "optional":{
 
   },
-  "sha256":"3e4fd46b2e0c9c20c6fac1717d07d37186f5b1ec78b2dd083f23b147523c5ab1"
+  "sha256":"c49588f94f896981fe31661fcc6ed950c9056fba692b8c5d3352a60ea91a8d62"
 }

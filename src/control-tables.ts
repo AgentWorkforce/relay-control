@@ -8,6 +8,7 @@ export const CONTROL_TABLES: readonly string[] = [
   "admin_email_grants",
   "agent_identities",
   "agent_rules_overlays",
+  "agent_wake_webhooks",
   "amp_bindings",
   "amp_connections",
   "amp_deliveries",

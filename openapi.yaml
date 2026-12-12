@@ -56,6 +56,11 @@ tags:
       404 {"error":"Not found"} before authentication. Creating an inbox needs
       a signed-in person; every other route is capability-based: the token in
       the URL or the manage bearer. Inboxes expire after 7 idle days.
+  - name: agent-wake
+    description: |
+      Agent wake webhooks (docs/agent-wake-webhooks.md). Off unless
+      SELFHOST_AGENT_WAKE_CALLBACK_ORIGINS lists https origins; while off every
+      path answers 404 {"error":"Not found"} before authentication.
   - name: factory
     description: |
       Factory sessions (docs/factory-sessions.md). Every operation answers
@@ -11654,6 +11659,89 @@ paths:
           description: Wrong credential
         "413":
           description: payload_too_large (64 KiB)
+  /api/v1/workspaces/{workspaceId}/agent-wake-webhooks:
+    get:
+      operationId: listAgentWakeWebhooks
+      tags: [agent-wake]
+      summary: The workspace's agent wake webhooks. Owner or admin, signed in as a person (cli:auth). Secrets are never returned.
+      parameters:
+        - { name: workspaceId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: "{webhooks: [{id, agent, channels, url, created_by, created_at}]}"
+        "403":
+          description: Not a current owner or admin
+        "404":
+          description: Off, or workspace not found
+    post:
+      operationId: createAgentWakeWebhook
+      tags: [agent-wake]
+      summary: Wake a Relay agent's callback on its DMs, @mentions and the listed channels. Creates the Relaycast subscriptions with the workspace key.
+      parameters:
+        - { name: workspaceId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [agent, url, secret]
+              properties:
+                agent: { type: string, description: A Relay agent name in the workspace }
+                url: { type: string, description: https callback on an origin in SELFHOST_AGENT_WAKE_CALLBACK_ORIGINS }
+                secret: { type: string, description: "The subscriber's Standard Webhooks secret: whsec_ + base64 of 24 to 64 bytes" }
+                channels: { type: array, maxItems: 10, items: { type: string } }
+      responses:
+        "201":
+          description: "{id, agent, channels, url, created_at}"
+        "400":
+          description: invalid_request, invalid_agent, invalid_callback, invalid_secret or invalid_channels
+        "403":
+          description: Not a current owner or admin, or cross-origin cookie write
+        "404":
+          description: Off, workspace not found, or unknown_agent
+        "409":
+          description: limit_reached (10 per workspace) or relay_unavailable
+        "502":
+          description: relay_subscription_failed; nothing was kept
+  /api/v1/workspaces/{workspaceId}/agent-wake-webhooks/{hookId}:
+    delete:
+      operationId: deleteAgentWakeWebhook
+      tags: [agent-wake]
+      summary: Delete the webhook and its Relaycast subscriptions. Owner or admin.
+      parameters:
+        - { name: workspaceId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: hookId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: "{id, deleted: true}"
+        "404":
+          description: Off, or no such webhook in this workspace
+        "502":
+          description: Relaycast could not delete a subscription; the webhook is kept
+  /api/v1/agent-wake/relay-events/{hookId}:
+    post:
+      operationId: receiveAgentWakeRelayEvent
+      tags: [agent-wake]
+      summary: Relaycast delivery for one agent wake webhook, verified with Standard Webhooks v1. A matching message is forwarded to the callback as an MCP Events relay.message or relay.channel_message.
+      security: []
+      parameters:
+        - { name: hookId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: webhook-id, in: header, required: true, schema: { type: string } }
+        - { name: webhook-timestamp, in: header, required: true, schema: { type: string } }
+        - { name: webhook-signature, in: header, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: "{ok, delivered} | {ok, delivered: false, refused} (the callback refused with a 4xx)"
+        "400":
+          description: Invalid event body
+        "401":
+          description: Bad or missing signature
+        "410":
+          description: Webhook gone, creator no longer an owner or admin, workspace rebound, or origin no longer allowed
+        "503":
+          description: The callback failed or timed out; Relaycast retries
   /api/v1/events-shim/shims:
     post:
       operationId: createEventsShim

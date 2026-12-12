@@ -733,7 +733,8 @@ export function createRelaycastClient(input: {
       events: string[];
       url: string;
       secret: string;
-      filter?: { mentions?: string; channel?: string };
+      /** recipients: message events with one of these recipient agent names or ids. */
+      filter?: { mentions?: string; channel?: string; recipients?: string[] };
     }): Promise<string> {
       const data = record(await labeled("create_subscription", () => call("POST", "/v1/subscriptions", workspaceKey, {
         events: input.events,
