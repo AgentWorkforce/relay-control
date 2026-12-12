@@ -1535,6 +1535,16 @@ paths:
                 client_name:
                   type: string
                   maxLength: 120
+                client_kind:
+                  const: ios_native
+                  description: Requests a browser-consented native Owner Inbox session.
+                code_challenge:
+                  type: string
+                  pattern: "^[A-Za-z0-9_-]{43}$"
+                  description: Required with client_kind ios_native. Base64url SHA-256 of the code verifier.
+                code_challenge_method:
+                  const: S256
+                  description: Required with client_kind ios_native.
                 desktop_host_name:
                   type: string
                   maxLength: 80
@@ -1558,7 +1568,8 @@ paths:
                   description: |
                     The workspace the device asks to join. approve_relay_device
                     refuses when it differs from the OAuth connection's
-                    workspace; the approval page keeps its own picker.
+                    workspace. For ios_native, the signed-in person must approve
+                    the requested workspace when one is supplied.
           application/x-www-form-urlencoded:
             schema:
               type: object
@@ -1612,7 +1623,9 @@ paths:
         (bearer, or the dashboard session cookie under `/cloud`) approves for
         that user and their session's workspace; `workspace_id` defaults to it
         and any other is `404`. The bootstrap bearer may approve for `user_id`
-        and `workspace_id`; this is the initial provisioning path.
+        and `workspace_id`; this is the initial provisioning path. An ios_native
+        approval requires the signed-in account browser cookie. Bootstrap and
+        CLI bearers cannot approve that grant.
 
         Cookie requests must be `application/json` with an `Origin` of the API
         or dashboard origin (or `Sec-Fetch-Site: same-origin`), else `403
@@ -13491,6 +13504,12 @@ components:
           const: urn:ietf:params:oauth:grant-type:device_code
         device_code:
           type: string
+        code_verifier:
+          type: string
+          minLength: 43
+          maxLength: 128
+          pattern: "^[A-Za-z0-9._~-]+$"
+          description: Required to redeem an ios_native device grant.
     OAuthTokenPair:
       type: object
       required:
@@ -13516,6 +13535,13 @@ components:
           format: date-time
         scope:
           type: string
+        client_kind:
+          const: ios_native
+          description: Present on a redeemed native iOS grant.
+        workspace_id:
+          type: string
+          format: uuid
+          description: Approved workspace for the ios_native session.
         api_url:
           type: string
           format: uri
@@ -13530,6 +13556,9 @@ components:
           type: [string, "null"]
         desktop_host_name:
           type: [string, "null"]
+        client_kind:
+          const: ios_native
+          description: Present on an iOS Owner Inbox sign-in request.
         contested:
           type: boolean
           description: |

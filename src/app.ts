@@ -1,3 +1,4 @@
+import { IOS_NATIVE_CLIENT, parseIosDeviceStart } from "./auth/ios-native-proof.js";
 import { authenticatedCaller, decideOpRequest, enrollmentPath, verifierPath, unavailable as opUnavailable, type OpAuthority } from "./op-intake.js";
 import { page } from "./identity/pages.js";
 import { revokeOrganizationMcpOAuthGrants } from "./mcp/oauth/revocations.js";
@@ -2207,6 +2208,8 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
         "Too many device authorization requests",
       );
       const body = await requestObject(request);
+      const iosDevice = parseIosDeviceStart(body);
+      if (iosDevice.kind === "invalid") throw new HttpError(400, "invalid_request", "iOS sign-in requires an S256 challenge");
       const clientName = stringField(body, "client_name", false);
       if (clientName && isDeviceReservedClientName(clientName.trim())) {
         throw new HttpError(400, "invalid_request", "client_name is reserved");
@@ -2232,6 +2235,7 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
         {
           ...(webSessionId ? { webSessionId, clientIp: clientIp(request) } : {}),
           ...(requestedWorkspaceId ? { requestedWorkspaceId } : {}),
+          ...(iosDevice.kind === IOS_NATIVE_CLIENT ? { iosChallenge: iosDevice.challenge } : {}),
         },
       );
       // Under /cloud/api so it reaches this service on a shared dashboard
@@ -2303,6 +2307,7 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
           user_code: found.userCode,
           client_name: found.clientName,
           desktop_host_name: found.desktopHostName,
+          ...(found.clientKind ? { client_kind: found.clientKind } : {}),
           // One of several requests started for the same Claude Code on the web
           // session at once: the dashboard warns before the person approves.
           contested: found.contested,
@@ -2332,10 +2337,13 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
         approve: action === "approve",
         userId,
         workspaceId,
-        ...(auth.kind === "user" ? { sessionId: auth.principal.sessionId } : {}),
+        ...(auth.kind === "user" ? { sessionId: auth.principal.sessionId,
+          iosBrowserConsent: !bearer(request) && auth.principal.scopes.includes(ACCOUNT_SCOPE) } : {}),
       });
       const errors: Record<string, [number, string]> = {
         session_revoked: [401, "Sign in again"],
+        native_consent_required: [403, "Approve the iOS sign-in from an account browser session"],
+        workspace_mismatch: [403, "This device requested a different workspace"],
         not_found: [404, "Device authorization not found"],
         expired: [410, "Device authorization expired"],
         already_decided: [409, "Device authorization already decided"],
@@ -2364,7 +2372,8 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       if (grantType !== "urn:ietf:params:oauth:grant-type:device_code") {
         throw new HttpError(400, "unsupported_grant_type", "Unsupported grant_type");
       }
-      const result = await store.pollDeviceAuthorization(stringField(body, "device_code")!);
+      const result = await store.pollDeviceAuthorization(stringField(body, "device_code")!, "device",
+        typeof body.code_verifier === "string" ? body.code_verifier : undefined);
       if (result.kind === "error") {
         json(response, 400, {
           error: result.error,
@@ -2381,6 +2390,7 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
         access_token_expires_at: result.tokens.accessTokenExpiresAt,
         refresh_token_expires_at: result.tokens.refreshTokenExpiresAt,
         scope: result.tokens.scopes.join(" "),
+        ...(result.iosWorkspaceId ? { client_kind: IOS_NATIVE_CLIENT, workspace_id: result.iosWorkspaceId } : {}),
         // Hosted Cloud's shape: the API base is the site's /cloud mount, and
         // Desktop refuses a sign-in whose api_url is anything else.
         api_url: `${apiSiteBaseUrl(request)}/cloud`,

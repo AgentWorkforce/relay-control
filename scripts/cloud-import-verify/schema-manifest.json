@@ -116,7 +116,8 @@
     {"name":"0112_owner_inbox_confirmations.sql","sha256":"0f6d57fe3dacabe9faac4ca04b031a3e48659f37e09da32b42a85c0928075bbd"},
     {"name":"0112_password_reset_link_organization.sql","sha256":"e7862e256b86c98bb1b1248597926522cce0301dc1fcb29331a7fd36c324073a"},
     {"name":"0113_flow_provider_grants.sql","sha256":"6cdc478fb9cabd5ffc310b526400038f24a6283815feeb8e5a59953da7133085"},
-    {"name":"0114_session_erasures_actor_pending.sql","sha256":"97a5d55f5666d59ec54619d09c0ac12cf3dcae297818cf49243c09180f039f29"}
+    {"name":"0114_session_erasures_actor_pending.sql","sha256":"97a5d55f5666d59ec54619d09c0ac12cf3dcae297818cf49243c09180f039f29"},
+    {"name":"0117_ios_native_device_proof.sql","sha256":"2878d272cc744d180d91d37b5656459edb0254426e4ef31745cce175eff72834"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -632,6 +633,7 @@
     {"kind":"column","name":"public.device_authorizations.approved_by_oauth_grant_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":21,"type":"uuid"}},
     {"kind":"column","name":"public.device_authorizations.approved_by_user_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":10,"type":"uuid"}},
     {"kind":"column","name":"public.device_authorizations.approved_via","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":20,"type":"text"}},
+    {"kind":"column","name":"public.device_authorizations.client_kind","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":22,"type":"text"}},
     {"kind":"column","name":"public.device_authorizations.client_name","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":5,"type":"text"}},
     {"kind":"column","name":"public.device_authorizations.created_at","definition":{"collation":null,"default":"now()","generated":"","identity":"","not_null":true,"position":14,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.device_authorizations.desktop_host_name","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":16,"type":"text"}},
@@ -639,6 +641,9 @@
     {"kind":"column","name":"public.device_authorizations.expires_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":8,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.device_authorizations.id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
     {"kind":"column","name":"public.device_authorizations.interval_seconds","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"integer"}},
+    {"kind":"column","name":"public.device_authorizations.ios_code_challenge","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":23,"type":"text"}},
+    {"kind":"column","name":"public.device_authorizations.ios_consented_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":24,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.device_authorizations.ios_verified_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":25,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.device_authorizations.last_polled_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":7,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.device_authorizations.organization_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":11,"type":"uuid"}},
     {"kind":"column","name":"public.device_authorizations.requested_workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":19,"type":"uuid"}},
@@ -2615,6 +2620,7 @@
     {"kind":"index","name":"public.desktop_relay_session_bindings.desktop_relay_session_binding_workspace_id_user_id_session__key","definition":{"definition":"CREATE UNIQUE INDEX desktop_relay_session_binding_workspace_id_user_id_session__key ON public.desktop_relay_session_bindings USING btree (workspace_id, user_id, session_hash)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.desktop_relay_session_bindings.desktop_relay_session_bindings_pkey","definition":{"definition":"CREATE UNIQUE INDEX desktop_relay_session_bindings_pkey ON public.desktop_relay_session_bindings USING btree (id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.device_authorizations.device_authorizations_device_code_hash_key","definition":{"definition":"CREATE UNIQUE INDEX device_authorizations_device_code_hash_key ON public.device_authorizations USING btree (device_code_hash)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":true,"valid":true}},
+    {"kind":"index","name":"public.device_authorizations.device_authorizations_ios_session_unique","definition":{"definition":"CREATE UNIQUE INDEX device_authorizations_ios_session_unique ON public.device_authorizations USING btree (api_token_session_id) WHERE ((client_kind = 'ios_native'::text) AND (api_token_session_id IS NOT NULL))","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.device_authorizations.device_authorizations_pkey","definition":{"definition":"CREATE UNIQUE INDEX device_authorizations_pkey ON public.device_authorizations USING btree (id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.device_authorizations.device_authorizations_user_code_key","definition":{"definition":"CREATE UNIQUE INDEX device_authorizations_user_code_key ON public.device_authorizations USING btree (user_code)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.device_authorizations.device_expiry_idx","definition":{"definition":"CREATE INDEX device_expiry_idx ON public.device_authorizations USING btree (expires_at) WHERE (status = ANY (ARRAY['pending'::text, 'approved'::text]))","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
@@ -3071,5 +3077,5 @@
   "optional":{
 
   },
-  "sha256":"3e4fd46b2e0c9c20c6fac1717d07d37186f5b1ec78b2dd083f23b147523c5ab1"
+  "sha256":"01c46c92cc4a543cfdb4b48293211630c8add4e1805135e87a96db51c3a4b156"
 }
