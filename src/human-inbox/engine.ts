@@ -4,7 +4,7 @@ import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 export interface InboxSql {
   query<T extends Record<string, unknown> = Record<string, unknown>>(text: string, values?: unknown[]): Promise<{ rows: T[] }>;
 }
-export interface InboxDatabase extends InboxSql { transaction<T>(run: (tx: InboxSql) => Promise<T>): Promise<T> }
+export interface InboxDatabase extends InboxSql { transaction<T>(run: (tx: InboxSql) => Promise<T>, signal?: AbortSignal): Promise<T> }
 export type InboxOwner = { workspaceId: string; ownerUserId: string };
 export type InboxActor = {
   kind: "owner" | "reviewer" | "requester";
@@ -155,9 +155,10 @@ export class OwnerInbox {
     if (result.rows.length) await this.deps.audit(tx, owner, "human_inbox.expired", null, { request_id: row.id });
   }
   /** Bounded expiry maintenance; callers run only as the service, never on an agent's authority. */
-  async sweep(limit = 100) {
+  async sweep(limit = 100, signal?: AbortSignal) {
     if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new InboxError("invalid_request", 400);
     return this.deps.database.transaction(async tx => {
+      await tx.query("SELECT set_config('lock_timeout', '250ms', true), set_config('statement_timeout', '1s', true)");
       const now = await this.now(tx); let expired = 0;
       for (const name of ["delegation_approval_requests", "human_inbox_questions"]) {
         const pending = name === "delegation_approval_requests" ? "status IN ('pending','expired')" : "answer IS NULL";
@@ -174,7 +175,7 @@ export class OwnerInbox {
       await tx.query(`DELETE FROM human_inbox_confirmations WHERE id IN (SELECT id FROM human_inbox_confirmations
         WHERE expires_at<$1 ORDER BY expires_at LIMIT $2)`, [new Date(now.getTime()-86_400_000),limit]);
       return {expired};
-    });
+    }, signal);
   }
   async get(owner: InboxOwner, id: string, actor: InboxActor) {
     return this.deps.database.transaction(async tx => {

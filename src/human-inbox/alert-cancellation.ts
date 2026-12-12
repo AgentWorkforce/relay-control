@@ -20,7 +20,7 @@ export function cancellableDatabase(database:InboxDatabase,signal:AbortSignal):I
         const result=await run(wrap(tx));
         signal.throwIfAborted();
         return result;
-      });
+      }, signal);
     },
   };
 }
