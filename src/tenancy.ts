@@ -118,8 +118,12 @@ export function loadTenancyConfig(env: Env = process.env): TenancyConfig {
  *     holds the user lock waits on a credential, reset-token or other
  *     password-token row (removal and revokeAllForUser touch none of them);
  *   - reset-link creation: 1, 3, 5 (membership shares), then the token row;
- *   - device approval: 1, 3, 5 (workspace share, membership share), 7 (a
- *     plain read of the approving session), then the device authorization;
+ *   - device approval: 1, 2, 3, 5 (workspace share, membership share), 7
+ *     (approving session FOR SHARE), then the device authorization;
+ *   - proof-bound device collection: 1, 2, 3, 5 (workspace share), then
+ *     the approving OAuth grant (when present) and device authorization.
+ *     It rechecks the preflight owner/workspace after locking the device;
+ *     its membership read is protected by the organization lock;
  *   - workspace switch: 1, 3 (source and target organizations), 5 (source
  *     and target workspaces share, target membership share), 7 (source
  *     session FOR UPDATE), then the new session and the users row (the

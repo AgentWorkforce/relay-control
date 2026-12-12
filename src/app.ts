@@ -24,7 +24,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import { delegationQuoteSecret, SELFHOST_API_VERSION, type SelfhostConfig } from "./config.js";
 import { browserOriginsFor } from "./site-origins.js";
-import { secureEqual } from "./crypto.js";
+import { hashSecret, secureEqual } from "./crypto.js";
 import type { SqlExecutor } from "./database.js";
 import { adminErrorResponse, type AdminModule } from "./admin/routes.js";
 import { ApiTokenStore, ENROLLMENT_KEY_PREFIX, type AgentIdentityRosterCheck } from "./admin/api-tokens.js";
@@ -58,6 +58,7 @@ import {
 import { mcpReaderMarker, readerKindOf, readSessionRequest, readRefreshRequest, requestReadSession, SessionReadError } from "./session-read.js";
 import { readWorkGroups, workGroupsCursor, workGroupsError, type WorkGroupsOutcome } from "./session-intel-work-groups.js";
 import { bearer } from "./auth/bearer.js";
+import { desktopDeviceStart } from "./auth/desktop-device-proof.js";
 import { z } from "zod";
 import {
   acceptedAudiences,
@@ -988,10 +989,11 @@ export function createApp(input: {
     ) {
       throw notFound();
     }
-    // Agent Relay Desktop also signs in by device code, naming its host; such
-    // a session carries no Desktop marker, so look at the device code itself.
+    // Preserve origin even after a valid ordinary approval clears the host.
+    // A Desktop device flow does not become a staff CLI credential by declining consent.
     const desktopDeviceCode = await store.database.query(
-      "SELECT 1 FROM device_authorizations WHERE api_token_session_id = $1 AND desktop_host_name IS NOT NULL",
+      `SELECT 1 FROM device_authorizations WHERE api_token_session_id = $1
+       AND (desktop_host_name IS NOT NULL OR desktop_proof_required)`,
       [principal.sessionId],
     );
     if (desktopDeviceCode.rows.length > 0) throw notFound();
@@ -2211,6 +2213,8 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       if (clientName && isDeviceReservedClientName(clientName.trim())) {
         throw new HttpError(400, "invalid_request", "client_name is reserved");
       }
+      const desktop = desktopDeviceStart(body);
+      if ("error" in desktop) throw new HttpError(400, "invalid_request", desktop.error);
       // A device in a Claude Code on the web container names its session
       // (CLAUDE_CODE_REMOTE_SESSION_ID), and optionally the workspace it
       // wants, so approve_relay_device from that same session can approve it.
@@ -2230,6 +2234,7 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
         clientName,
         sanitizeDesktopHostName(body.desktop_host_name),
         {
+          ...(desktop.kind === "desktop" ? { desktopProof: desktop.proof } : {}),
           ...(webSessionId ? { webSessionId, clientIp: clientIp(request) } : {}),
           ...(requestedWorkspaceId ? { requestedWorkspaceId } : {}),
         },
@@ -2327,12 +2332,18 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       const userId = auth.kind === "bootstrap"
         ? stringField(body, "user_id")!
         : auth.principal.userId;
+      const desktopBrowser = auth.kind === "user" && !bearer(request) &&
+        auth.principal.scopes.includes(ACCOUNT_SCOPE) && !auth.principal.pendingHandoff && !auth.principal.handoff;
       const result = await store.decideDeviceAuthorization({
         userCode,
         approve: action === "approve",
         userId,
         workspaceId,
         ...(auth.kind === "user" ? { sessionId: auth.principal.sessionId } : {}),
+        desktopBrowser,
+        ...(desktopBrowser && auth.kind === "user" ? { desktopBrowserCredentialHash: hashSecret(auth.token) } : {}),
+        desktopConsentHost: action === "approve" && body.desktop_consent === true && typeof body.desktop_host_name === "string"
+          ? body.desktop_host_name : null,
       });
       const errors: Record<string, [number, string]> = {
         session_revoked: [401, "Sign in again"],
@@ -2364,7 +2375,10 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       if (grantType !== "urn:ietf:params:oauth:grant-type:device_code") {
         throw new HttpError(400, "unsupported_grant_type", "Unsupported grant_type");
       }
-      const result = await store.pollDeviceAuthorization(stringField(body, "device_code")!);
+      if (body.desktop_code_verifier !== undefined && body.code_verifier !== undefined) {
+        throw new HttpError(400, "invalid_request", "A token request cannot combine native proof bindings");
+      }
+      const result = await store.pollDeviceAuthorization(stringField(body, "device_code")!, "device", body.desktop_code_verifier);
       if (result.kind === "error") {
         json(response, 400, {
           error: result.error,
