@@ -220,7 +220,10 @@ export async function createAgentWakeWebhook(deps: AgentWakeDeps, actor: AgentWa
         throw new Error("removed");
       }
     }
-    await deps.database.query("UPDATE agent_wake_webhooks SET status = 'active' WHERE id = $1 AND status = 'creating'", [id]);
+    const activated = await deps.database.query(
+      "UPDATE agent_wake_webhooks SET status = 'active' WHERE id = $1 AND status = 'creating' RETURNING id", [id]);
+    // A concurrent delete moved the row to cleanup (or removed it): this create did not succeed.
+    if (!activated.rows.length) throw new Error("removed");
   } catch {
     await removeSubscriptions(deps, key, id);
     throw new AgentWakeError(502, "relay_subscription_failed", "Relay could not create the subscriptions for this webhook. Try again.");
@@ -296,6 +299,13 @@ function deliveryOf(event: Record<string, unknown>) {
   };
 }
 
+/** A Relaycast recipient object ({agent_id, agent_name, delivery_id}); name/id are accepted too. Id wins when present. */
+function recipientMatches(recipient: Record<string, unknown>, row: Pick<Row, "agent_name" | "agent_remote_id">): boolean {
+  const id = str(recipient.agent_id) ?? str(recipient.id);
+  if (id) return id === row.agent_remote_id;
+  return (str(recipient.agent_name) ?? str(recipient.name)) === row.agent_name;
+}
+
 function mentions(agent: string, text: string): boolean {
   return new RegExp(`@${agent.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=[._-]*(?:$|[^A-Za-z0-9._-]))`).test(text);
 }
@@ -327,7 +337,7 @@ export function wakeEventFor(row: Pick<Row, "id" | "agent_name" | "agent_remote_
     || senderId === row.agent_remote_id) return null;
   const recipients = Array.isArray(data.recipients) ? data.recipients : [];
   const toAgent = data.to === row.agent_name || recipients.some(recipient => recipient === row.agent_name
-    || recipient === row.agent_remote_id || record(recipient).name === row.agent_name || record(recipient).id === row.agent_remote_id);
+    || recipient === row.agent_remote_id || recipientMatches(record(recipient), row));
   const mentioned = mentions(row.agent_name, text);
   const conversationId = str(data.conversation_id);
   const chosen = channel !== null && row.channels.includes(channel);

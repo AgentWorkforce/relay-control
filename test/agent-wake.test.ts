@@ -207,6 +207,21 @@ test("a rollback that cannot delete every subscription keeps the ids left, and a
   assert.equal((await database.query("SELECT 1 FROM agent_wake_webhooks")).rows.length, 0);
 });
 
+test("a delete that lands mid-create makes the create fail, not report an active webhook", async (t) => {
+  const { database, deps, owner, state } = await fixture(t);
+  const create = deps.relaycast.createSubscription;
+  let calls = 0;
+  deps.relaycast.createSubscription = async (key, input) => {
+    const made = await create(key, input);
+    if (++calls === 2) await database.query("UPDATE agent_wake_webhooks SET status = 'cleanup'");
+    return made;
+  };
+  await assert.rejects(createAgentWakeWebhook(deps, owner, { agent: AGENT, url: CALLBACK, secret: secret() }),
+    (error: unknown) => error instanceof AgentWakeError && error.code === "relay_subscription_failed");
+  assert.deepEqual(state.deleted.sort(), ["sub_1", "sub_2"]);
+  assert.equal((await database.query("SELECT 1 FROM agent_wake_webhooks")).rows.length, 0);
+});
+
 test("each subscription id is recorded as soon as Relaycast returns it", async (t) => {
   const { database, deps, owner, state } = await fixture(t);
   const seen: string[][] = [];
@@ -295,6 +310,13 @@ test("thread replies: a DM thread reply is relay.message; a channel reply wakes 
     "being a recipient of a channel thread is not enough");
   assert.deepEqual(await deliver(deps, id, reply({ id: "r_listed", parent: "p_other", channel: "sales" })),
     { status: 200, body: { ok: true, delivered: true } });
+  // Relaycast's recipients objects, with no data.to.
+  const recipientsOnly = (msgId: string, recipients: unknown[]) => ({ type: "dm.received", workspace_id: "rc-1", timestamp: NOW.toISOString(),
+    data: { id: msgId, from_name: "khaliq", conversation_id: "c1", recipients, message: { id: msgId, agent_name: "khaliq", text: "hi" } } });
+  assert.deepEqual(await deliver(deps, id, recipientsOnly("m_rcpt", [{ agent_id: "agent-sales-1", agent_name: AGENT, delivery_id: "d1" }])),
+    { status: 200, body: { ok: true, delivered: true } });
+  assert.deepEqual(await deliver(deps, id, recipientsOnly("m_stale", [{ agent_id: "agent-other", agent_name: AGENT, delivery_id: "d2" }])), skipped,
+    "a recipient with this name but another agent id is not this agent");
   state.getMessageFails = true;
   assert.equal((await deliver(deps, id, reply({ id: "r_retry", parent: "p_agent", channel: "general" }))).status, 503);
   const bodies = state.posted.map(sent => JSON.parse(sent.body) as { name: string; data: Record<string, unknown> });
@@ -302,6 +324,7 @@ test("thread replies: a DM thread reply is relay.message; a channel reply wakes 
     [DM_EVENT, "r_dm", null, "p_dm"],
     [CHANNEL_EVENT, "r_own", "thread", "p_agent"],
     [CHANNEL_EVENT, "r_listed", "channel", "p_other"],
+    [DM_EVENT, "m_rcpt", null, null],
   ]);
 });
 
