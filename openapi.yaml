@@ -1540,8 +1540,15 @@ paths:
                   maxLength: 80
                   description: |
                     Agent Relay Desktop's machine name, shown on the approval
-                    page. Display data only. Desktop's PKCE fields
-                    (`desktop_code_challenge*`) are accepted and ignored.
+                    page. Required together with both Desktop challenge fields;
+                    partial or mixed native bindings are rejected. Normalized
+                    for display and explicitly consented by the browser owner.
+                desktop_code_challenge:
+                  type: string
+                  pattern: "^[A-Za-z0-9_-]{43}$"
+                  description: Base64url SHA-256 of the locally retained verifier.
+                desktop_code_challenge_method:
+                  const: S256
                 web_session_id:
                   type: string
                   pattern: "^cse_[A-Za-z0-9]{8,64}$"
@@ -1558,7 +1565,8 @@ paths:
                   description: |
                     The workspace the device asks to join. approve_relay_device
                     refuses when it differs from the OAuth connection's
-                    workspace; the approval page keeps its own picker.
+                    workspace. Proof-bound Desktop approval also refuses a
+                    different workspace; ordinary approval keeps its picker.
           application/x-www-form-urlencoded:
             schema:
               type: object
@@ -1617,6 +1625,13 @@ paths:
         Cookie requests must be `application/json` with an `Origin` of the API
         or dashboard origin (or `Sec-Fetch-Site: same-origin`), else `403
         csrf_rejected`. Users are limited to 30 calls per 5 minutes.
+
+        Verified Desktop authority requires an account-scoped browser cookie,
+        `desktop_consent: true` and the exact normalized host returned by lookup.
+        A valid ordinary approval without that consent (including CLI/bootstrap
+        bearers and MCP approval) clears the host, retains the S256 binding and
+        grants ordinary device scopes only. Invalid origin, expired/revoked
+        session or unauthorized workspace is refused, never downgraded to approval.
       requestBody:
         required: true
         content:
@@ -1637,6 +1652,13 @@ paths:
                   type: string
                   format: uuid
                   description: Required with the bootstrap bearer; ignored for user bearers.
+                desktop_consent:
+                  type: boolean
+                  description: Explicit browser-owner consent to the displayed Desktop host.
+                desktop_host_name:
+                  type: string
+                  maxLength: 80
+                  description: Must match the displayed normalized lookup host verbatim to retain Desktop authority.
       responses:
         "200":
           description: Decision recorded, or the lookup result
@@ -13491,6 +13513,14 @@ components:
           const: urn:ietf:params:oauth:grant-type:device_code
         device_code:
           type: string
+        desktop_code_verifier:
+          type: string
+          pattern: "^[A-Za-z0-9._~-]{43,128}$"
+          description: |
+            Required on every poll of a Desktop proof-bound grant, including
+            after ordinary approval without Desktop consent. Wrong/missing
+            proof or supplying it to an unbound legacy grant returns
+            invalid_grant without consuming the grant or minting a session.
     OAuthTokenPair:
       type: object
       required:
