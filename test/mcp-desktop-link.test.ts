@@ -37,7 +37,7 @@ async function linkedDesktop(t: TestContext) {
   const chat = env.world.addAgent("desk-chat", { source: "relay-desktop", owner_hash: ownerHash(env.ownerId) });
   const peer = env.world.addAgent("peer");
   const identity = (agent: typeof chat) => ({ name: agent.name, address: `${agent.name}@cloud-${agent.id}`, agent_id: agent.id, token: agent.token });
-  const sync = (identities: Array<ReturnType<typeof identity>>) => request(env.origin, identitiesPath(env.workspaceId), {
+  const sync = (identities: Array<ReturnType<typeof identity> & { native_session?: { kind: string; id: string } }>) => request(env.origin, identitiesPath(env.workspaceId), {
     method: "PUT", token: parent.accessToken, body: { source_id: sourceId, identities },
   });
   const synced = await sync([identity(chat)]);
@@ -159,6 +159,38 @@ test("unknown, unsynced, other-workspace and another owner's addresses are refus
 
   assert.equal((await f.bindings()).length, 0);
   assert.equal((await f.env.database.query("SELECT 1 FROM hosted_relay_participants")).rows.length, 0);
+});
+
+test("a direct address for a different registration never suggests a same-name profile", async (t) => {
+  const f = await linkedDesktop(t);
+  const otherProfile = "desk-chat@cloud-257558804221870080";
+  assert.equal(toolError(await f.client.callTool({
+    name: "join_relay", arguments: { desktop_address: otherProfile },
+  })), NOT_SYNCED);
+  assert.equal((await f.bindings()).length, 0);
+});
+
+test("reassigning a native registration clears only its stale transport links", async (t) => {
+  const f = await linkedDesktop(t);
+  const original = { ...f.identity(f.chat), native_session: { kind: "codex", id: randomUUID() } };
+  const other = f.env.world.addAgent("another-chat", { source: "relay-desktop", owner_hash: ownerHash(f.env.ownerId) });
+  const otherIdentity = f.identity(other);
+  const otherClient = await f.connect();
+  const join = (client: Client, address: string) => client.callTool({ name: "join_relay", arguments: { desktop_address: address } });
+  assert.equal((await f.sync([original, otherIdentity])).status, 200);
+  assert.equal(structured(await join(f.client, original.address)).address, original.address);
+  assert.equal(structured(await join(otherClient, otherIdentity.address)).address, otherIdentity.address);
+  assert.equal((await f.sync([original, otherIdentity])).status, 200);
+  assert.equal((await f.bindings()).length, 2, "routine refresh keeps both links");
+
+  const replacement = { ...original, native_session: { ...original.native_session, id: randomUUID() } };
+  const synced = await f.sync([replacement, otherIdentity]);
+  assert.equal(synced.status, 200);
+  assert.equal(synced.body.identities.find((identity: { agent_id: string }) => identity.agent_id === f.chat.id).linked_at, null);
+  assert.equal((await f.bindings()).length, 1);
+  assert.equal(structured(await f.client.callTool({ name: "relay_status" })).joined, false);
+  assert.equal(structured(await otherClient.callTool({ name: "relay_status" })).address, otherIdentity.address);
+  assert.equal(structured(await join(f.client, replacement.address)).already_joined, false);
 });
 
 test("desktop_address cannot be combined with name or description", async (t) => {
