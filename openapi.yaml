@@ -11668,7 +11668,7 @@ paths:
         - { name: workspaceId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
         "200":
-          description: "{webhooks: [{id, agent, channels, url, created_by, created_at}]}"
+          description: "{webhooks: [{id, agent, channels, url, status (creating, active or cleanup), created_by, created_at}]}"
         "403":
           description: Not a current owner or admin
         "404":
@@ -11694,7 +11694,7 @@ paths:
                 channels: { type: array, maxItems: 10, items: { type: string } }
       responses:
         "201":
-          description: "{id, agent, channels, url, created_at}"
+          description: "{id, agent, channels, url, status: active, created_at}"
         "400":
           description: invalid_request, invalid_agent, invalid_callback, invalid_secret or invalid_channels
         "403":
@@ -11702,9 +11702,9 @@ paths:
         "404":
           description: Off, workspace not found, or unknown_agent
         "409":
-          description: limit_reached (10 per workspace) or relay_unavailable
+          description: limit_reached (10 per workspace) or relay_unavailable (no Relay workspace)
         "502":
-          description: relay_subscription_failed; nothing was kept
+          description: relay_subscription_failed, or relay_unavailable (Relaycast unreachable). Subscriptions already made are deleted; any that cannot be are kept on the webhook in cleanup
   /api/v1/workspaces/{workspaceId}/agent-wake-webhooks/{hookId}:
     delete:
       operationId: deleteAgentWakeWebhook
@@ -11715,11 +11715,11 @@ paths:
         - { name: hookId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
         "200":
-          description: "{id, deleted: true}"
+          description: "{id, deleted: true} | {id, deleted: true, relaycast_subscriptions_left} (workspace rebound; subscriptions on the old Relaycast workspace must be removed there)"
         "404":
           description: Off, or no such webhook in this workspace
         "502":
-          description: Relaycast could not delete a subscription; the webhook is kept
+          description: Relaycast could not delete a subscription; the webhook is kept with the ones left
   /api/v1/agent-wake/relay-events/{hookId}:
     post:
       operationId: receiveAgentWakeRelayEvent
@@ -11733,15 +11733,15 @@ paths:
         - { name: webhook-signature, in: header, required: true, schema: { type: string } }
       responses:
         "200":
-          description: "{ok, delivered} | {ok, delivered: false, refused} (the callback refused with a 4xx)"
+          description: "{ok, delivered} | {ok, delivered: false, refused} (the callback refused with a 4xx) | {ok, delivered: false, agent_changed: true} (the name now belongs to another agent)"
         "400":
           description: Invalid event body
         "401":
           description: Bad or missing signature
         "410":
-          description: Webhook gone, creator no longer an owner or admin, workspace rebound, or origin no longer allowed
+          description: Webhook gone or not active, creator no longer an owner or admin, workspace rebound, or origin no longer allowed
         "503":
-          description: The callback failed or timed out; Relaycast retries
+          description: The callback failed or timed out, or Relaycast could not be reached to check the thread parent or the agent; Relaycast retries
   /api/v1/events-shim/shims:
     post:
       operationId: createEventsShim
