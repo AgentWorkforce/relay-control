@@ -47,6 +47,14 @@ async function readBody(request: IncomingMessage, limit: number): Promise<string
   return Buffer.concat(chunks).toString("utf8");
 }
 
+/** A bodiless cookie DELETE needs an allowed Origin, or same-origin fetch metadata (as app.ts). */
+export function cookieDeleteAllowed(request: IncomingMessage, browserOrigins: readonly string[]): boolean {
+  const origin = request.headers.origin;
+  return typeof origin === "string" && origin && origin !== "null"
+    ? browserOrigins.includes(origin)
+    : request.headers["sec-fetch-site"] === "same-origin";
+}
+
 function decode(value: string): string {
   try {
     return decodeURIComponent(value);
@@ -73,12 +81,18 @@ export function createAgentWakeHandler(input: { deps: AgentWakeDeps | null; brow
       if (status === 403) throw new AgentWakeError(403, "forbidden", "Only current owners and admins can manage agent wake webhooks.");
       throw error;
     }
-    if (access.principal.pendingHandoff) throw new AgentWakeError(403, "handoff_not_exchanged", "Exchange the sign-in handoff first.");
+    // An unexchanged handoff, or the original handoff bearer after its exchange, never manages webhooks:
+    // only the PKCE-proven session issued by the exchange does (as /mcp and the account routes).
+    if (access.principal.pendingHandoff || access.principal.handoff) {
+      throw new AgentWakeError(403, "handoff_not_exchanged", "Use the session issued by the sign-in handoff exchange.");
+    }
     // A person's own sign-in only: narrower read or service tokens never manage webhooks.
     if (!access.principal.scopes.includes("cli:auth")) {
       throw new AgentWakeError(403, "forbidden", "Only current owners and admins can manage agent wake webhooks.");
     }
-    if (method !== "GET" && !helpers.bearer(request) && !cookieRequestAllowed(request, input.browserOrigins)) {
+    const cookieWriteAllowed = method === "DELETE" ? cookieDeleteAllowed(request, input.browserOrigins)
+      : cookieRequestAllowed(request, input.browserOrigins);
+    if (method !== "GET" && !helpers.bearer(request) && !cookieWriteAllowed) {
       throw new AgentWakeError(403, "csrf_rejected", "Cross-origin request refused.");
     }
     return { userId: access.principal.userId, workspaceId: access.workspace.id, organizationId: access.workspace.organizationId };

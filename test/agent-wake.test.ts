@@ -55,7 +55,13 @@ async function fixture(t: TestContext) {
     deleted: [] as string[],
     keys: new Set<string>(),
     failCreateAt: null as number | null,
-    agents: new Set([AGENT, "someone-else"]),
+    /** name -> immutable agent id */
+    agents: new Map([[AGENT, "agent-sales-1"], ["someone-else", "agent-else"]]),
+    /** message id -> author */
+    messages: new Map<string, { agentId: string | null; agentName: string }>(),
+    getAgentFails: false,
+    getMessageFails: false,
+    deleteFails: new Set<string>(),
     posted: [] as Posted[],
     reply: (): Response | Promise<Response> => new Response("{}", { status: 200 }),
   };
@@ -69,7 +75,15 @@ async function fixture(t: TestContext) {
     relaycast: {
       getAgent: async (key, name) => {
         state.keys.add(key);
-        return state.agents.has(name) ? { id: `agent-${name}`, name, metadata: {} } as never : null;
+        if (state.getAgentFails) throw new Error("relaycast down");
+        const id = state.agents.get(name);
+        return id ? { id, name, metadata: {} } as never : null;
+      },
+      getMessage: async (key, messageId) => {
+        state.keys.add(key);
+        if (state.getMessageFails) throw new Error("relaycast down");
+        const message = state.messages.get(messageId);
+        return message ? { id: messageId, agentName: message.agentName, agentId: message.agentId, threadId: null, channelId: "ch" } : null;
       },
       createSubscription: async (key, input) => {
         state.keys.add(key);
@@ -80,6 +94,7 @@ async function fixture(t: TestContext) {
         return id;
       },
       deleteSubscription: async (_key, id) => {
+        if (state.deleteFails.has(id)) throw new Error("relaycast down");
         state.deleted.push(id);
         state.subscriptions.delete(id);
       },
@@ -128,7 +143,7 @@ test("an owner creates a webhook: Relaycast subscriptions for DMs, mentions and 
   assert.equal(JSON.stringify(made).includes(callbackSecret), false, "the callback secret is never echoed");
   const subs = [...state.subscriptions.values()];
   assert.deepEqual(subs.map(sub => [sub.events, sub.filter]), [
-    [["dm.received", "thread.reply"], { recipients: [AGENT] }],
+    [["dm.received", "thread.reply"], { recipients: [AGENT, "agent-sales-1"] }],
     [["message.created"], { mentions: AGENT }],
     [["message.created", "thread.reply"], { channel: "sales" }],
     [["message.created", "thread.reply"], { channel: "deals" }],
@@ -140,7 +155,7 @@ test("an owner creates a webhook: Relaycast subscriptions for DMs, mentions and 
   }
   assert.deepEqual([...state.keys], ["rk_live_1"]);
   const listed = await listAgentWakeWebhooks(deps, owner);
-  assert.deepEqual(listed.webhooks.map(hook => [hook.id, hook.agent, hook.url]), [[made.id, AGENT, CALLBACK]]);
+  assert.deepEqual(listed.webhooks.map(hook => [hook.id, hook.agent, hook.url, hook.status]), [[made.id, AGENT, CALLBACK, "active"]]);
 });
 
 test("create refuses members, other origins, bad secrets, unknown agents and too many webhooks", async (t) => {
@@ -161,6 +176,50 @@ test("create refuses members, other origins, bad secrets, unknown agents and too
   await refused(owner, { ...good, extra: true }, "invalid_request");
   for (let index = 0; index < MAX_WEBHOOKS_PER_WORKSPACE; index += 1) await createAgentWakeWebhook(deps, owner, good);
   await refused(owner, good, "limit_reached");
+});
+
+test("a Relaycast outage while checking the agent is a 502, not a crash", async (t) => {
+  const { deps, owner, state } = await fixture(t);
+  state.getAgentFails = true;
+  await assert.rejects(createAgentWakeWebhook(deps, owner, { agent: AGENT, url: CALLBACK, secret: secret() }),
+    (error: unknown) => error instanceof AgentWakeError && error.status === 502 && error.code === "relay_unavailable");
+});
+
+test("a rollback that cannot delete every subscription keeps the ids left, and a later delete finishes it", async (t) => {
+  const { database, deps, owner, state } = await fixture(t);
+  state.failCreateAt = 3;
+  state.deleteFails.add("sub_2");
+  await assert.rejects(createAgentWakeWebhook(deps, owner, { agent: AGENT, url: CALLBACK, secret: secret(), channels: ["sales"] }),
+    (error: unknown) => error instanceof AgentWakeError && error.code === "relay_subscription_failed");
+  const rows = (await database.query<{ id: string; status: string; relaycast_subscription_ids: string[] }>(
+    "SELECT id, status, relaycast_subscription_ids FROM agent_wake_webhooks")).rows;
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]!.status, "cleanup");
+  assert.deepEqual(rows[0]!.relaycast_subscription_ids, ["sub_2"]);
+  assert.deepEqual((await listAgentWakeWebhooks(deps, owner)).webhooks.map(hook => hook.status), ["cleanup"]);
+  // A cleanup row never delivers.
+  assert.equal((await deliver(deps, rows[0]!.id, dm(AGENT))).status, 410);
+  await assert.rejects(deleteAgentWakeWebhook(deps, owner, rows[0]!.id),
+    (error: unknown) => error instanceof AgentWakeError && error.status === 502);
+  state.deleteFails.clear();
+  assert.deepEqual(await deleteAgentWakeWebhook(deps, owner, rows[0]!.id), { id: rows[0]!.id, deleted: true });
+  assert.deepEqual(state.deleted.sort(), ["sub_1", "sub_2"]);
+  assert.equal((await database.query("SELECT 1 FROM agent_wake_webhooks")).rows.length, 0);
+});
+
+test("each subscription id is recorded as soon as Relaycast returns it", async (t) => {
+  const { database, deps, owner, state } = await fixture(t);
+  const seen: string[][] = [];
+  const create = deps.relaycast.createSubscription;
+  deps.relaycast.createSubscription = async (key, input) => {
+    const rows = (await database.query<{ relaycast_subscription_ids: string[]; status: string }>(
+      "SELECT relaycast_subscription_ids, status FROM agent_wake_webhooks")).rows;
+    seen.push([rows[0]!.status, ...rows[0]!.relaycast_subscription_ids]);
+    return create(key, input);
+  };
+  await createAgentWakeWebhook(deps, owner, { agent: AGENT, url: CALLBACK, secret: secret(), channels: ["sales"] });
+  assert.deepEqual(seen, [["creating"], ["creating", "sub_1"], ["creating", "sub_1", "sub_2"]]);
+  assert.equal(state.subscriptions.size, 3);
 });
 
 test("a failed Relaycast subscription removes the webhook and the subscriptions already made", async (t) => {
@@ -216,6 +275,47 @@ test("only the agent's DMs, mentions and chosen channels are forwarded; its own 
     [CHANNEL_EVENT, "general", "mention", "m_g1"],
   ]);
   assert.ok(bodies.every(body => body.data.agent === AGENT));
+});
+
+test("thread replies: a DM thread reply is relay.message; a channel reply wakes only in the agent's own thread", async (t) => {
+  const { deps, owner, state } = await fixture(t);
+  const { id } = await createAgentWakeWebhook(deps, owner, { agent: AGENT, url: CALLBACK, secret: secret(), channels: ["sales"] });
+  const reply = (input: { id: string; parent: string; channel?: string; to?: string; text?: string }) => ({
+    type: "thread.reply", workspace_id: "rc-1", timestamp: NOW.toISOString(),
+    data: { id: input.id, thread_id: input.parent, from_name: "khaliq", agent_name: "khaliq", text: input.text ?? "Following up",
+      ...(input.channel ? { channel_name: input.channel } : {}), ...(input.to ? { to: input.to } : {}) },
+  });
+  state.messages.set("p_agent", { agentId: "agent-sales-1", agentName: AGENT });
+  state.messages.set("p_other", { agentId: "agent-else", agentName: "someone-else" });
+  const skipped = { status: 200, body: { ok: true, delivered: false } };
+  assert.deepEqual(await deliver(deps, id, reply({ id: "r_dm", parent: "p_dm", to: AGENT })), { status: 200, body: { ok: true, delivered: true } });
+  assert.deepEqual(await deliver(deps, id, reply({ id: "r_own", parent: "p_agent", channel: "general" })),
+    { status: 200, body: { ok: true, delivered: true } });
+  assert.deepEqual(await deliver(deps, id, reply({ id: "r_other", parent: "p_other", channel: "general", to: AGENT })), skipped,
+    "being a recipient of a channel thread is not enough");
+  assert.deepEqual(await deliver(deps, id, reply({ id: "r_listed", parent: "p_other", channel: "sales" })),
+    { status: 200, body: { ok: true, delivered: true } });
+  state.getMessageFails = true;
+  assert.equal((await deliver(deps, id, reply({ id: "r_retry", parent: "p_agent", channel: "general" }))).status, 503);
+  const bodies = state.posted.map(sent => JSON.parse(sent.body) as { name: string; data: Record<string, unknown> });
+  assert.deepEqual(bodies.map(body => [body.name, body.data.messageId, body.data.addressed ?? null, body.data.threadId]), [
+    [DM_EVENT, "r_dm", null, "p_dm"],
+    [CHANNEL_EVENT, "r_own", "thread", "p_agent"],
+    [CHANNEL_EVENT, "r_listed", "channel", "p_other"],
+  ]);
+});
+
+test("the webhook follows the agent it was made for, not its name", async (t) => {
+  const { deps, owner, state } = await fixture(t);
+  const { id } = await createAgentWakeWebhook(deps, owner, { agent: AGENT, url: CALLBACK, secret: secret() });
+  state.agents.set(AGENT, "agent-sales-2");
+  assert.deepEqual(await deliver(deps, id, dm(AGENT)), { status: 200, body: { ok: true, delivered: false, agent_changed: true } });
+  state.agents.delete(AGENT);
+  assert.equal((await deliver(deps, id, dm(AGENT))).body.agent_changed, true);
+  assert.equal(state.posted.length, 0);
+  state.agents.set(AGENT, "agent-sales-1");
+  state.getAgentFails = true;
+  assert.equal((await deliver(deps, id, dm(AGENT))).status, 503);
 });
 
 test("callback failures are retried by Relaycast; a permanent refusal is not", async (t) => {

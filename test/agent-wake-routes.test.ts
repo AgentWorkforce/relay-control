@@ -3,6 +3,7 @@ import { randomBytes } from "node:crypto";
 import { createServer } from "node:http";
 import test, { type TestContext } from "node:test";
 import { createApp } from "../src/app.js";
+import { cookieDeleteAllowed } from "../src/agent-wake/routes.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { migrate } from "../src/migrations.js";
 import { ControlPlaneStore } from "../src/store.js";
@@ -132,4 +133,14 @@ test("an owner creates, lists and deletes an agent wake webhook over HTTP; a mem
   assert.equal(removed.status, 200);
   assert.deepEqual(deleted.sort(), ["sub_1", "sub_2", "sub_3"]);
   assert.equal((await api(`${base}/${id}`, { method: "DELETE", token: ownerToken })).status, 404);
+});
+
+test("a cookie DELETE needs an allowed Origin or same-origin fetch metadata, not a JSON content type", () => {
+  const request = (headers: Record<string, string>) => ({ headers }) as unknown as import("node:http").IncomingMessage;
+  const origins = ["https://control.selfhosted.company"];
+  assert.equal(cookieDeleteAllowed(request({ origin: "https://control.selfhosted.company" }), origins), true);
+  assert.equal(cookieDeleteAllowed(request({ "sec-fetch-site": "same-origin" }), origins), true);
+  assert.equal(cookieDeleteAllowed(request({ origin: "https://evil.example.test" }), origins), false);
+  assert.equal(cookieDeleteAllowed(request({ origin: "null" }), origins), false);
+  assert.equal(cookieDeleteAllowed(request({ "sec-fetch-site": "cross-site" }), origins), false);
 });

@@ -39,7 +39,7 @@ export type AgentWakeActor = { userId: string; workspaceId: string; organization
 export type AgentWakeDeps = {
   database: Database;
   keyring: EncryptionKeyring;
-  relaycast: Pick<RelaycastClient, "createSubscription" | "deleteSubscription" | "getAgent">;
+  relaycast: Pick<RelaycastClient, "createSubscription" | "deleteSubscription" | "getAgent" | "getMessage">;
   /** Control's public origin (and base path); Relaycast delivers to the receiver under it. */
   publicBaseUrl: string;
   /** Origins a callback may be on. Empty: the feature is off. */
@@ -55,11 +55,13 @@ type Row = {
   relaycast_workspace_id: string;
   created_by: string;
   agent_name: string;
+  agent_remote_id: string;
   channels: string[];
   callback_origin: string;
   callback_ciphertext: string;
   hook_secret_ciphertext: string;
   relaycast_subscription_ids: string[];
+  status: "creating" | "active" | "cleanup";
   created_at: string | Date;
 };
 
@@ -142,6 +144,7 @@ function view(deps: AgentWakeDeps, row: Row) {
     agent: row.agent_name,
     channels: row.channels,
     url: callback.url,
+    status: row.status,
     created_by: row.created_by,
     created_at: new Date(row.created_at).toISOString(),
   };
@@ -151,10 +154,14 @@ export function relayEventsUrl(deps: Pick<AgentWakeDeps, "publicBaseUrl">, id: s
   return `${deps.publicBaseUrl.replace(/\/+$/, "")}/api/v1/agent-wake/relay-events/${id}`;
 }
 
-/** The Relaycast subscriptions one webhook needs: its DMs, its @mentions and each chosen channel. */
-function subscriptionsFor(agent: string, channels: readonly string[]) {
+/**
+ * The Relaycast subscriptions one webhook needs: its DMs and thread replies
+ * (by recipient, name or immutable id), its @mentions and each chosen channel.
+ * The receiver checks the immutable id again on every delivery.
+ */
+function subscriptionsFor(agent: string, agentId: string, channels: readonly string[]) {
   return [
-    { events: ["dm.received", "thread.reply"], filter: { recipients: [agent] } },
+    { events: ["dm.received", "thread.reply"], filter: { recipients: [agent, agentId] } },
     { events: ["message.created"], filter: { mentions: agent } },
     ...channels.map(channel => ({ events: ["message.created", "thread.reply"], filter: { channel } })),
   ];
@@ -172,10 +179,16 @@ export async function createAgentWakeWebhook(deps: AgentWakeDeps, actor: AgentWa
   const input = parseCreate(body, deps.callbackOrigins);
   const relay = await requireAdmin(deps.database, actor);
   const key = decryptSecret(relay.key, deps.keyring);
-  const agent = await deps.relaycast.getAgent(key, input.agent);
-  if (!agent || agent.name !== input.agent) {
+  let agent: Awaited<ReturnType<AgentWakeDeps["relaycast"]["getAgent"]>>;
+  try {
+    agent = await deps.relaycast.getAgent(key, input.agent);
+  } catch {
+    throw new AgentWakeError(502, "relay_unavailable", "Relay could not be reached to check the agent. Try again.");
+  }
+  if (!agent || agent.name !== input.agent || !agent.id) {
     throw new AgentWakeError(404, "unknown_agent", "No Relay agent with that name in this workspace.");
   }
+  const agentId = agent.id;
   const id = randomUUID();
   const hookSecret = `whsec_${randomBytes(32).toString("base64")}`;
   const now = deps.now();
@@ -188,27 +201,55 @@ export async function createAgentWakeWebhook(deps: AgentWakeDeps, actor: AgentWa
       throw new AgentWakeError(409, "limit_reached", `A workspace can have at most ${MAX_WEBHOOKS_PER_WORKSPACE} agent wake webhooks.`);
     }
     await tx.query(`INSERT INTO agent_wake_webhooks (id, organization_id, workspace_id, relaycast_workspace_id, created_by,
-        agent_name, channels, callback_origin, callback_ciphertext, hook_secret_ciphertext, created_at)
-      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
-    [id, actor.organizationId, actor.workspaceId, relay.relaycastWorkspaceId, actor.userId, input.agent, input.channels,
+        agent_name, agent_remote_id, channels, callback_origin, callback_ciphertext, hook_secret_ciphertext, status, created_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, 'creating', $12)`,
+    [id, actor.organizationId, actor.workspaceId, relay.relaycastWorkspaceId, actor.userId, input.agent, agentId, input.channels,
       input.origin, encryptSecret(JSON.stringify({ url: input.url, secret: input.secret }), deps.keyring.active),
       encryptSecret(hookSecret, deps.keyring.active), now]);
   });
-  // Relaycast calls happen outside any transaction. A failure removes what was made.
-  const created: string[] = [];
+  // Relaycast calls happen outside any transaction. Each subscription id is
+  // recorded as soon as Relaycast returns it, so a restart or a failed
+  // rollback leaves a row a delete can finish cleaning up.
   try {
-    for (const subscription of subscriptionsFor(input.agent, input.channels)) {
-      created.push(await deps.relaycast.createSubscription(key, { ...subscription, url: relayEventsUrl(deps, id), secret: hookSecret }));
+    for (const subscription of subscriptionsFor(input.agent, agentId, input.channels)) {
+      const made = await deps.relaycast.createSubscription(key, { ...subscription, url: relayEventsUrl(deps, id), secret: hookSecret });
+      const recorded = await deps.database.query(`UPDATE agent_wake_webhooks
+        SET relaycast_subscription_ids = array_append(relaycast_subscription_ids, $2) WHERE id = $1 RETURNING id`, [id, made]);
+      if (!recorded.rows.length) {
+        await deps.relaycast.deleteSubscription(key, made).catch(() => {});
+        throw new Error("removed");
+      }
     }
-    const updated = await deps.database.query(
-      "UPDATE agent_wake_webhooks SET relaycast_subscription_ids = $2 WHERE id = $1 RETURNING id", [id, created]);
-    if (!updated.rows.length) throw new Error("removed");
+    await deps.database.query("UPDATE agent_wake_webhooks SET status = 'active' WHERE id = $1 AND status = 'creating'", [id]);
   } catch {
-    await Promise.allSettled(created.map(subscription => deps.relaycast.deleteSubscription(key, subscription)));
-    await deps.database.query("DELETE FROM agent_wake_webhooks WHERE id = $1", [id]);
+    await removeSubscriptions(deps, key, id);
     throw new AgentWakeError(502, "relay_subscription_failed", "Relay could not create the subscriptions for this webhook. Try again.");
   }
-  return { id, agent: input.agent, channels: input.channels, url: input.url, created_at: now.toISOString() };
+  return { id, agent: input.agent, channels: input.channels, url: input.url, status: "active", created_at: now.toISOString() };
+}
+
+/**
+ * Deletes a webhook's recorded Relaycast subscriptions one by one, forgetting
+ * each as it goes. When all are gone the row is removed; otherwise the row is
+ * kept in `cleanup` with the ids left, so a later delete can retry. True when
+ * the row is gone.
+ */
+async function removeSubscriptions(deps: AgentWakeDeps, key: string, id: string): Promise<boolean> {
+  const row = (await deps.database.query<{ relaycast_subscription_ids: string[] }>(
+    "UPDATE agent_wake_webhooks SET status = 'cleanup' WHERE id = $1 RETURNING relaycast_subscription_ids", [id])).rows[0];
+  if (!row) return true;
+  for (const subscription of row.relaycast_subscription_ids) {
+    try {
+      await deps.relaycast.deleteSubscription(key, subscription);
+    } catch {
+      continue;
+    }
+    await deps.database.query(`UPDATE agent_wake_webhooks
+      SET relaycast_subscription_ids = array_remove(relaycast_subscription_ids, $2) WHERE id = $1`, [id, subscription]);
+  }
+  const removed = await deps.database.query(
+    "DELETE FROM agent_wake_webhooks WHERE id = $1 AND cardinality(relaycast_subscription_ids) = 0 RETURNING id", [id]);
+  return removed.rows.length > 0;
 }
 
 export async function deleteAgentWakeWebhook(deps: AgentWakeDeps, actor: AgentWakeActor, id: string) {
@@ -218,16 +259,15 @@ export async function deleteAgentWakeWebhook(deps: AgentWakeDeps, actor: AgentWa
     "SELECT * FROM agent_wake_webhooks WHERE id = $1 AND workspace_id = $2 AND organization_id = $3",
     [id, actor.workspaceId, actor.organizationId])).rows[0];
   if (!row) throw new AgentWakeError(404, "not_found", "No agent wake webhook with that id.");
-  // The subscriptions live on the Relaycast workspace they were made on; a rebound workspace has none to remove.
-  if (row.relaycast_workspace_id === relay.relaycastWorkspaceId) {
-    const key = decryptSecret(relay.key, deps.keyring);
-    const results = await Promise.allSettled(row.relaycast_subscription_ids.map(subscription =>
-      deps.relaycast.deleteSubscription(key, subscription)));
-    if (results.some(result => result.status === "rejected")) {
-      throw new AgentWakeError(502, "relay_subscription_failed", GENERIC);
-    }
+  // The subscriptions live on the Relaycast workspace they were made on. After
+  // a rebind Control no longer holds that key, so it can only forget them.
+  if (row.relaycast_workspace_id !== relay.relaycastWorkspaceId) {
+    await deps.database.query("DELETE FROM agent_wake_webhooks WHERE id = $1", [id]);
+    return { id, deleted: true, relaycast_subscriptions_left: row.relaycast_subscription_ids.length };
   }
-  await deps.database.query("DELETE FROM agent_wake_webhooks WHERE id = $1", [id]);
+  if (!await removeSubscriptions(deps, decryptSecret(relay.key, deps.keyring), id)) {
+    throw new AgentWakeError(502, "relay_subscription_failed", GENERIC);
+  }
   return { id, deleted: true };
 }
 
@@ -238,36 +278,66 @@ function truncate(text: string): string {
   return chars.length <= SUMMARY_CHARS ? text : `${chars.slice(0, SUMMARY_CHARS - 1).join("")}…`;
 }
 
+/** The fields of one Relaycast delivery this module reads. */
+function deliveryOf(event: Record<string, unknown>) {
+  const data = record(event.data);
+  const inner = Object.keys(record(data.message)).length ? record(data.message) : data;
+  const channel = str(data.channel_name) ?? str(event.channel) ?? str(data.channel);
+  return {
+    type: str(event.type),
+    data,
+    inner,
+    messageId: str(inner.id) ?? str(data.id),
+    from: str(data.from_name) ?? str(inner.agent_name) ?? str(data.agent_name),
+    senderId: str(inner.agent_id) ?? str(data.agent_id) ?? str(data.from_agent_id),
+    text: str(inner.text) ?? str(data.text) ?? "",
+    channel: channel?.replace(/^#/, "") ?? null,
+    threadId: str(data.thread_id) ?? str(data.parent_id),
+  };
+}
+
+function mentions(agent: string, text: string): boolean {
+  return new RegExp(`@${agent.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=[._-]*(?:$|[^A-Za-z0-9._-]))`).test(text);
+}
+
+/**
+ * Whether the receiver must look up a channel thread reply's parent: the
+ * reply is in a channel the webhook does not list and does not mention the
+ * agent, so it is for the agent only when the agent wrote the parent.
+ */
+export function needsThreadParent(row: Pick<Row, "agent_name" | "channels">, event: Record<string, unknown>): string | null {
+  const delivery = deliveryOf(event);
+  return delivery.type === "thread.reply" && delivery.channel && delivery.threadId
+    && !row.channels.includes(delivery.channel) && !mentions(row.agent_name, delivery.text) ? delivery.threadId : null;
+}
+
 /**
  * The MCP Events event for one Relaycast delivery, or null when it is not for
  * this webhook: a DM or DM thread reply to the agent is relay.message; an
- * @mention of the agent, or a post or thread reply in a chosen channel, is
+ * @mention of the agent, a reply in a thread the agent started (parentByAgent,
+ * resolved by the receiver), or a post or thread reply in a chosen channel is
  * relay.channel_message. The agent's own messages never wake it.
  */
-export function wakeEventFor(row: Pick<Row, "id" | "agent_name" | "channels">, event: Record<string, unknown>, now: Date) {
-  const type = str(event.type);
-  const data = record(event.data);
-  const inner = Object.keys(record(data.message)).length ? record(data.message) : data;
-  const messageId = str(inner.id) ?? str(data.id);
-  const from = str(data.from_name) ?? str(inner.agent_name) ?? str(data.agent_name);
-  const text = str(inner.text) ?? str(data.text) ?? "";
+export function wakeEventFor(row: Pick<Row, "id" | "agent_name" | "agent_remote_id" | "channels">, event: Record<string, unknown>,
+  now: Date, parentByAgent = false) {
+  const { type, data, inner, messageId, from, senderId, text, channel, threadId } = deliveryOf(event);
   if (!type || !messageId || !/^[A-Za-z0-9_-]{1,128}$/.test(messageId)) return null;
-  // from_name can be a display name; the sender's agent name is checked too.
-  if (from === row.agent_name || inner.agent_name === row.agent_name || data.agent_name === row.agent_name) return null;
-  const channel = str(data.channel_name) ?? str(event.channel) ?? str(data.channel);
+  // from_name can be a display name; the sender's agent name and id are checked too.
+  if (from === row.agent_name || inner.agent_name === row.agent_name || data.agent_name === row.agent_name
+    || senderId === row.agent_remote_id) return null;
   const recipients = Array.isArray(data.recipients) ? data.recipients : [];
-  const toAgent = data.to === row.agent_name
-    || recipients.some(recipient => recipient === row.agent_name || record(recipient).name === row.agent_name);
-  const mentioned = new RegExp(`@${row.agent_name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=[._-]*(?:$|[^A-Za-z0-9._-]))`).test(text);
-  const threadId = str(data.thread_id) ?? str(data.parent_id);
+  const toAgent = data.to === row.agent_name || recipients.some(recipient => recipient === row.agent_name
+    || recipient === row.agent_remote_id || record(recipient).name === row.agent_name || record(recipient).id === row.agent_remote_id);
+  const mentioned = mentions(row.agent_name, text);
   const conversationId = str(data.conversation_id);
-  const chosen = channel !== null && row.channels.includes(channel.replace(/^#/, ""));
+  const chosen = channel !== null && row.channels.includes(channel);
   let name: typeof DM_EVENT | typeof CHANNEL_EVENT;
   let addressed: "mention" | "thread" | "channel" | null = null;
   if ((type === "dm.received" || (type === "thread.reply" && !channel)) && toAgent) name = DM_EVENT;
-  else if ((type === "message.created" || type === "thread.reply") && channel && (mentioned || chosen || toAgent)) {
+  else if ((type === "message.created" || type === "thread.reply") && channel
+    && (mentioned || chosen || (type === "thread.reply" && parentByAgent))) {
     name = CHANNEL_EVENT;
-    addressed = mentioned ? "mention" : type === "thread.reply" && toAgent ? "thread" : "channel";
+    addressed = mentioned ? "mention" : type === "thread.reply" && parentByAgent ? "thread" : "channel";
   } else return null;
   const eventId = `evt_${createHash("sha256").update(JSON.stringify([row.id, name, messageId])).digest("hex").slice(0, 32)}`;
   const createdAt = str(data.created_at) ?? str(inner.created_at);
@@ -276,9 +346,7 @@ export function wakeEventFor(row: Pick<Row, "id" | "agent_name" | "channels">, e
     eventId, name, timestamp, cursor: eventId,
     data: {
       messageId, agent: row.agent_name, from, summary: truncate(text),
-      ...(name === DM_EVENT ? { conversationId, threadId } : {
-        channel: channel!.replace(/^#/, ""), threadId, addressed,
-      }),
+      ...(name === DM_EVENT ? { conversationId, threadId } : { channel, threadId, addressed }),
     },
   };
 }
@@ -307,14 +375,37 @@ export async function receiveRelayEvent(
   } catch {
     return { status: 400, body: { ok: false } };
   }
-  // Still the same Relay workspace, still created by a current owner or admin, still an allowed origin.
-  const current = (await deps.database.query(`SELECT 1 FROM workspaces w
+  // Only a fully created webhook delivers. Still the same Relay workspace,
+  // still created by a current owner or admin, still an allowed origin.
+  if (row.status !== "active") return { status: 410, body: { ok: false } };
+  const workspace = (await deps.database.query<{ relaycast_api_key_ciphertext: string }>(`SELECT w.relaycast_api_key_ciphertext
+      FROM workspaces w
       JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = $3 AND m.role IN ('owner', 'admin')
-     WHERE w.id = $1 AND w.organization_id = $2 AND w.relaycast_workspace_id = $4`,
-  [row.workspace_id, row.organization_id, row.created_by, row.relaycast_workspace_id])).rows.length > 0;
-  if (!current || !deps.callbackOrigins.includes(row.callback_origin)) return { status: 410, body: { ok: false } };
-  const wake = wakeEventFor(row, event, now);
-  if (!wake) return { status: 200, body: { ok: true, delivered: false } };
+     WHERE w.id = $1 AND w.organization_id = $2 AND w.relaycast_workspace_id = $4 AND w.relaycast_api_key_ciphertext IS NOT NULL`,
+  [row.workspace_id, row.organization_id, row.created_by, row.relaycast_workspace_id])).rows[0];
+  if (!workspace || !deps.callbackOrigins.includes(row.callback_origin)) return { status: 410, body: { ok: false } };
+  const key = decryptSecret(workspace.relaycast_api_key_ciphertext, deps.keyring);
+  let parentByAgent = false;
+  const parentId = needsThreadParent(row, event);
+  try {
+    if (parentId) {
+      const parent = await deps.relaycast.getMessage(key, parentId);
+      parentByAgent = Boolean(parent && (parent.agentId ? parent.agentId === row.agent_remote_id : parent.agentName === row.agent_name));
+    }
+    const wake = wakeEventFor(row, event, now, parentByAgent);
+    if (!wake) return { status: 200, body: { ok: true, delivered: false } };
+    // The webhook belongs to the agent it was made for, not to its name: a
+    // later agent that took the name is never woken.
+    const agent = await deps.relaycast.getAgent(key, row.agent_name);
+    if (!agent || agent.id !== row.agent_remote_id) return { status: 200, body: { ok: true, delivered: false, agent_changed: true } };
+    return await forward(deps, row, wake, now);
+  } catch {
+    // Relaycast unreachable while checking: Relaycast retries.
+    return { status: 503, body: { ok: false, retry: true } };
+  }
+}
+
+async function forward(deps: AgentWakeDeps, row: Row, wake: NonNullable<ReturnType<typeof wakeEventFor>>, now: Date): Promise<RelayEventResult> {
   const callback = JSON.parse(decryptSecret(row.callback_ciphertext, deps.keyring)) as { url: string; secret: string };
   const body = JSON.stringify(wake);
   const timestamp = Math.floor(now.getTime() / 1000);
