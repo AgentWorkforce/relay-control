@@ -375,7 +375,10 @@ and reads the gid relaygate allocated. Relaygate owns that gid. The ACL write
 names that authenticated workspace and the directory version just read.
 Relaygate compares the version in the same transaction as the ACL write. It
 does not take the session's workspace from that write. Before the write it
-reads the session metadata from the read API with the service token. A 200
+reads the session metadata from the read API with the caller's credential
+for that workspace. When relaygate signs upstream reads, that request
+carries `X-Relaygate-Assertion`. The fallback service token is not used, so
+one service token cannot attest a second workspace. A 200
 establishes that the session exists in that org, workspace and session. The
 response header `x-relayhistory-workspace-id` repeats the verified token
 workspace and must match this workspace. It does not prove the session id is

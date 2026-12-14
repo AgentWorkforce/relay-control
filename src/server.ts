@@ -58,7 +58,7 @@ import {
 } from "./analytics/lifecycle.js";
 import { createDelegationRetention } from "./delegation/retention.js";
 import { relaycastQuoteRedactor } from "./delegation/service.js";
-import { DIRECTORY_RENEW_INTERVAL_MS, renewWorkspaceDirectories } from "./sessions/directory-renewal.js";
+import { DIRECTORY_RENEW_INTERVAL_MS, DIRECTORY_RENEW_WORKSPACE_MS, renewWorkspaceDirectories } from "./sessions/directory-renewal.js";
 import { publishWorkspaceDirectory, workspaceDirectory } from "./sessions/group-share.js";
 
 const config = loadConfig();
@@ -366,31 +366,47 @@ void start().catch(async (error: unknown) => {
 /**
  * Republish each enabled workspace directory on the existing issuer-secret PUT.
  * An empty read API URL or secret does not start the timer, so a snapshot is
- * not advanced when it cannot be published. A failed tick leaves the previous lease.
+ * not advanced when it cannot be published. Each workspace has its own in-flight
+ * slot and its own time bound. A slow workspace does not skip the others.
+ * Renewal does not read the gid map. A failed workspace leaves its previous lease.
  */
 function startDirectoryRenewal(): ReturnType<typeof setInterval> | null {
   const api = config.sessionReadApi;
   if (!api.url || !api.secret) return null;
-  let renewing = false;
+  const inflight = new Set<string>();
   return setInterval(() => {
-    if (renewing) return;
-    renewing = true;
     void (async () => {
+      let rows: Array<{ workspace_id: string }>;
       try {
-        const { rows } = await database.query<{ workspace_id: string }>(
+        const selected = await database.query<{ workspace_id: string }>(
           "SELECT workspace_id FROM workspace_directory_heads ORDER BY workspace_id",
         );
-        const result = await renewWorkspaceDirectories({
-          workspaceIds: rows.map((row) => row.workspace_id),
-          snapshot: (workspaceId) => workspaceDirectory(database, workspaceId).snapshot(),
-          publish: (snapshot) => publishWorkspaceDirectory(config, snapshot),
-        });
-        if (result.failed.length > 0) console.error("[directory] lease renewal failed");
+        rows = selected.rows;
       } catch {
         console.error("[directory] lease renewal failed");
-      } finally {
-        renewing = false;
+        return;
       }
+      const due: string[] = [];
+      for (const row of rows) {
+        if (inflight.has(row.workspace_id)) continue;
+        inflight.add(row.workspace_id);
+        due.push(row.workspace_id);
+      }
+      await Promise.all(due.map(async (workspaceId) => {
+        try {
+          const result = await renewWorkspaceDirectories({
+            workspaceIds: [workspaceId],
+            timeoutMs: DIRECTORY_RENEW_WORKSPACE_MS,
+            snapshot: (id) => workspaceDirectory(database, id).snapshot(),
+            publish: (snapshot) => publishWorkspaceDirectory(config, snapshot, { leaseOnly: true }),
+          });
+          if (result.failed.length > 0) console.error("[directory] lease renewal failed", { workspaceId });
+        } catch {
+          console.error("[directory] lease renewal failed", { workspaceId });
+        } finally {
+          inflight.delete(workspaceId);
+        }
+      }));
     })();
   }, DIRECTORY_RENEW_INTERVAL_MS).unref();
 }

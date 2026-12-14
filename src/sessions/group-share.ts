@@ -264,10 +264,14 @@ function viewOf(body: unknown, workspaceId: string): DirectoryGroupView[] | null
   return groups;
 }
 
-/** Publish with the read API's issuer secret. A stale or unread directory does not change a session. */
+/**
+ * Publish with the read API's issuer secret. A stale or unread directory does not change a session.
+ * `leaseOnly` records the snapshot and does not read the gid map. Renewal uses that; a share does not.
+ */
 export async function publishWorkspaceDirectory(
   config: SelfhostConfig,
   snapshot: WorkspaceDirectory,
+  options?: { leaseOnly?: boolean },
 ): Promise<DirectoryPublish> {
   const api = config.sessionReadApi;
   if (!api?.url || !api.secret) return { outcome: "unavailable" };
@@ -291,6 +295,7 @@ export async function publishWorkspaceDirectory(
     if (!put.ok || !isRecord(putBody) || (putBody.outcome !== "applied" && putBody.outcome !== "unchanged")) {
       return { outcome: "unavailable" };
     }
+    if (options?.leaseOnly) return { outcome: "ok", groups: [], directoryVersion: snapshot.directoryVersion };
     const get = await fetch(new URL(`/internal/v1/directory?workspace=${encodeURIComponent(snapshot.workspaceId)}`, api.url), {
       redirect: "error",
       signal: AbortSignal.timeout(10_000),

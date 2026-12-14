@@ -58,7 +58,9 @@ test("directory renewal publishes without an access call and fails closed when p
     },
   });
   assert.deepEqual(published, { renewed: ["ws-a"], failed: ["ws-b"] });
-  assert.deepEqual(calls, ["snapshot:ws-a", "publish:ws-a", "snapshot:ws-b", "publish:ws-b"]);
+  assert.deepEqual(calls.filter((call) => call.startsWith("snapshot:")).sort(), ["snapshot:ws-a", "snapshot:ws-b"]);
+  assert.ok(calls.indexOf("snapshot:ws-a") < calls.indexOf("publish:ws-a"));
+  assert.ok(calls.indexOf("snapshot:ws-b") < calls.indexOf("publish:ws-b"));
 
   const dropped = await renewWorkspaceDirectories({
     workspaceIds: ["ws-c"],
@@ -66,6 +68,27 @@ test("directory renewal publishes without an access call and fails closed when p
     publish: async () => ({ outcome: "unavailable" }),
   });
   assert.deepEqual(dropped, { renewed: [], failed: ["ws-c"] });
+});
+
+test("a slow workspace does not hold renewal of a healthy one", async () => {
+  let release = () => {};
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const started = Date.now();
+  const result = await renewWorkspaceDirectories({
+    workspaceIds: ["ws-slow", "ws-healthy"],
+    timeoutMs: 40,
+    snapshot: async (workspaceId) => directorySnapshot(workspaceId, 4),
+    publish: async (snapshot) => {
+      if (snapshot.workspaceId === "ws-slow") await gate;
+      return { outcome: "ok", groups: [], directoryVersion: snapshot.directoryVersion };
+    },
+  });
+  const elapsed = Date.now() - started;
+  release();
+  assert.ok(elapsed < 1_000, `renewal waited ${elapsed}ms on the slow workspace`);
+  assert.deepEqual(result, { renewed: ["ws-healthy"], failed: ["ws-slow"] });
 });
 
 test("a group share changes one gid and leaves an exact read in place", () => {
