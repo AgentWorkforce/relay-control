@@ -845,14 +845,14 @@ test("dashboard: a group share writes nothing when the directory or the access c
   assert.equal(stale.status, 409);
   assert.equal(stale.body.error, "directory_stale");
   assert.equal(stale.body.directoryVersion, 1000);
-  assert.equal(env.gate.access.length, 0);
+  assert.deepEqual(env.gate.access.map((call) => call.method), ["GET"]);
 
   env.gate.noteDirectory(env.workspace.id, 0);
   env.gate.forced.set("PUT directory", "drop");
   const lost = await env.http("POST", env.route("/groups"), { body: { groupId: founders } });
   assert.equal(lost.status, 503);
   assert.equal(lost.body.error, "directory_unavailable");
-  assert.equal(env.gate.access.length, 0);
+  assert.deepEqual(env.gate.access.map((call) => call.method), ["GET", "GET"]);
   env.gate.forced.delete("PUT directory");
 
   env.gate.forced.set(`GET ${SESSION}`, 403);
@@ -860,5 +860,28 @@ test("dashboard: a group share writes nothing when the directory or the access c
   assert.equal(denied.status, 403);
   assert.equal(denied.body.error, "not_access_admin");
   assert.equal(env.gate.access.filter((call) => call.method === "PATCH").length, 0);
-  assert.ok(env.gate.directoryTrace.some((line) => line.startsWith("PUT ")));
+  const published = env.gate.directoryTrace.length;
+  const unknownGroup = "11111111-1111-4111-8111-111111111111";
+  const missing = await env.http("POST", env.route("/groups"), { body: { groupId: unknownGroup } });
+  assert.equal(missing.status, 403);
+  assert.equal(missing.body.error, "not_access_admin");
+  const listed = await env.http("GET", env.route("/groups"));
+  assert.equal(listed.status, 403);
+  assert.equal(listed.body.error, "not_access_admin");
+  const removed = await env.http("DELETE", env.route("/groups"), { body: { groupId: founders } });
+  assert.equal(removed.status, 403);
+  assert.equal(removed.body.error, "not_access_admin");
+  const malformed = await env.http("POST", env.route("/groups"), { body: { groupId: "grp_founders" } });
+  assert.equal(malformed.status, 403);
+  assert.equal(malformed.body.error, "not_access_admin");
+  env.gate.forced.set("GET s-missing", 403);
+  const absent = await env.http("POST", `/api/v1/workspaces/${env.workspace.id}/sessions/s-missing/access/groups`, {
+    body: { groupId: founders },
+  });
+  assert.equal(absent.status, 403);
+  assert.equal(absent.body.error, "not_access_admin");
+  const invalid = await env.http("GET", `/api/v1/workspaces/${env.workspace.id}/sessions/bad%0Aid/access/groups`);
+  assert.equal(invalid.status, 400);
+  assert.equal(invalid.body.error, "invalid_request");
+  assert.equal(env.gate.directoryTrace.length, published);
 });

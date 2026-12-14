@@ -6821,12 +6821,12 @@ paths:
         - bearerAuth: []
       operationId: listSessionGroupShares
       description: |
-        Directory groups currently on this session's ACL. Control publishes
-        the workspace directory first, then reads the access. The response
-        `groups` are `{groupId, gid, perm, state}`. There is no display name.
-        Policy groups that are not directory groups are omitted. relaygate
-        still requires a session access administrator before it looks the
-        session up.
+        Directory groups currently on this session's ACL. Control checks that
+        the caller is a session access administrator before it reads or
+        publishes the workspace directory. A denial does not publish and does
+        not say whether the session or a group exists. The response `groups`
+        are `{groupId, gid, perm, state}`. There is no display name. Policy
+        groups that are not directory groups are omitted.
       responses:
         "200":
           description: OK
@@ -6834,6 +6834,7 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/SessionGroupShareAnswer"
+        "400": { $ref: "#/components/responses/SessionAccessFailure" }
         "403": { $ref: "#/components/responses/SessionAccessFailure" }
         "404": { $ref: "#/components/responses/SessionAccessFailure" }
         "409": { $ref: "#/components/responses/SessionAccessFailure" }

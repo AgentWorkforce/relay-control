@@ -17,8 +17,10 @@ import {
  *
  * The group is the audience. Tags and organization teams grant nothing here.
  * Control does not allocate gids and does not store the session ACL. It
- * publishes the workspace directory, reads the gid relaygate allocated, then
- * replaces that one `{gid, perm: "r"}` entry at the current version. Mode and
+ * asks relaygate whether the caller may administer the session, and only then
+ * publishes the workspace directory, reads the gid relaygate allocated, and
+ * replaces that one `{gid, perm: "r"}` entry at the current version. A denial
+ * does not read or publish the directory. Mode and
  * the per-person list stay as they are. A session may carry several groups;
  * each call changes one.
  */
@@ -149,6 +151,12 @@ async function publishedGroups(deps: GroupShareDeps, snapshot: WorkspaceDirector
   return { outcome: "ok", groups: published.groups };
 }
 
+/** Relaygate answers 403 before it looks the session up. Stop there, before the directory. */
+async function requireAdmin(deps: GroupShareDeps, sessionId: string): Promise<GroupShareFailure | null> {
+  const current = await getAccess(deps, sessionId);
+  return current.outcome === "ok" ? null : current;
+}
+
 async function replaceOne(
   deps: GroupShareDeps,
   sessionId: string,
@@ -184,6 +192,8 @@ async function replaceOne(
 }
 
 export async function listSessionGroups(deps: GroupShareDeps, sessionId: string): Promise<GroupShareResult> {
+  const denied = await requireAdmin(deps, sessionId);
+  if (denied) return denied;
   const loaded = await loadDirectory(deps);
   if (loaded.outcome !== "ok") return loaded;
   const view = await publishedGroups(deps, loaded.snapshot);
@@ -194,12 +204,16 @@ export async function listSessionGroups(deps: GroupShareDeps, sessionId: string)
 }
 
 export async function shareSessionWithGroup(deps: GroupShareDeps, sessionId: string, body: Record<string, unknown>): Promise<GroupShareResult> {
+  const denied = await requireAdmin(deps, sessionId);
+  if (denied) return denied;
   const groupId = groupIdOf(body);
   if (typeof groupId !== "string") return groupId;
   return replaceOne(deps, sessionId, groupId, "grant");
 }
 
 export async function unshareSessionFromGroup(deps: GroupShareDeps, sessionId: string, body: Record<string, unknown>): Promise<GroupShareResult> {
+  const denied = await requireAdmin(deps, sessionId);
+  if (denied) return denied;
   const groupId = groupIdOf(body);
   if (typeof groupId !== "string") return groupId;
   return replaceOne(deps, sessionId, groupId, "revoke");

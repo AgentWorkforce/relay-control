@@ -366,7 +366,10 @@ that one `{gid, perm: "r"}`, and sends relaygate the full replacement at the
 current version. It does not change the mode or the per-person list. The
 session stays closed to everyone else only when its mode already says so.
 
-Before that write, Control publishes the workspace directory
+Control asks relaygate whether the caller is a session access administrator
+before it reads the workspace directory or publishes it. That check does not
+say whether the session or the group exists. A denial does not publish.
+Before the write, Control publishes the workspace directory
 (`PUT /internal/v1/directory` on the session read API, with the issuer secret)
 and reads the gid relaygate allocated. Relaygate owns that gid. A stale
 directory is 409 `directory_stale` and the session is not changed. If the
