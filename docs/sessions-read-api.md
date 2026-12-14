@@ -387,10 +387,20 @@ name. A desktop label reads `shared with` plus the group id, and removing
 that label is the DELETE. relaygate still requires a session access
 administrator, and checks that before it looks the session up. This route
 does not widen who can administer access. People who later join the group
-inherit the read. People who leave, and agents acting for them, lose it on
-the next request. A published membership also stops granting that read when
-its `validUntil` is missing or past, without another share and without a
-newer snapshot. A same-version republish does not extend that lease.
+inherit the read once a snapshot that includes them is published and its
+lease is open. Removing a person changes Control's directory rows and
+advances Control's directory version. That edit does not publish the
+snapshot. Until a newer snapshot is published, relaygate keeps enforcing the
+previous one. A removed member, and an agent acting for them, loses the read
+when that newer snapshot is published and enforced, or when the
+already-published snapshot's lease ends, whichever comes first. Relaygate
+grants nothing from a published snapshot whose `validUntil` is missing or
+past. That expiry needs no newer snapshot and no further share. A publish at
+the same directory version leaves `validUntil` unchanged: matching bytes are
+unchanged, and different bytes are rejected. Extending the lease takes a
+newer directory version. Control renews by advancing the version 30 seconds
+after the snapshot was issued, and the next publish of that version extends
+the lease.
 
 Every upstream call carries the acting person's own read token, minted for
 that person with reader kind `mcp` (tools), `browser` (cookie) or `device`

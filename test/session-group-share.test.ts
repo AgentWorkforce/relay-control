@@ -1,15 +1,32 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
+import { parse as parseYaml } from "yaml";
 import { nextGroupAcl } from "../src/sessions/group-share.js";
 
 test("the session access error schema names the directory outcomes", () => {
-  const spec = readFileSync(new URL("../openapi.yaml", import.meta.url), "utf8");
-  const schema = spec.slice(spec.indexOf("SessionAccessError:"), spec.indexOf("DashboardSessionCatalog:"));
-  for (const code of ["group_directory_unavailable", "unknown_group", "directory_stale", "directory_unavailable"]) {
-    assert.match(schema, new RegExp(code));
-  }
-  assert.match(schema, /directoryVersion:/);
+  const spec = parseYaml(readFileSync(new URL("../openapi.yaml", import.meta.url), "utf8")) as {
+    components: { schemas: { SessionAccessError: { properties: { error: { enum: string[] }; directoryVersion: unknown } } } };
+  };
+  const schema = spec.components.schemas.SessionAccessError;
+  assert.deepEqual(schema.properties.error.enum, [
+    "invalid_request",
+    "unknown_members",
+    "not_access_admin",
+    "csrf_rejected",
+    "forbidden",
+    "handoff_not_exchanged",
+    "not_found",
+    "session_access_not_configured",
+    "group_directory_unavailable",
+    "unknown_group",
+    "conflict",
+    "directory_stale",
+    "session_access_unavailable",
+    "directory_unavailable",
+    "session_access_outcome_unknown",
+  ]);
+  assert.ok(schema.properties.directoryVersion);
 });
 
 test("a group share changes one gid and leaves an exact read in place", () => {
