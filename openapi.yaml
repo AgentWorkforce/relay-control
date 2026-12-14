@@ -14355,12 +14355,15 @@ components:
       properties:
         error:
           type: string
-          enum: [invalid_request, unknown_members, not_access_admin, csrf_rejected, forbidden, handoff_not_exchanged, not_found, session_access_not_configured, conflict, session_access_unavailable, session_access_outcome_unknown]
+          enum: [invalid_request, unknown_members, not_access_admin, csrf_rejected, forbidden, handoff_not_exchanged, not_found, session_access_not_configured, group_directory_unavailable, unknown_group, conflict, directory_stale, session_access_unavailable, directory_unavailable, session_access_outcome_unknown]
         message:
           type: string
         currentVersion:
           type: [integer, "null"]
           description: With conflict.
+        directoryVersion:
+          type: [integer, "null"]
+          description: With directory_stale, the directory version relaygate already has.
         emails:
           type: array
           items:

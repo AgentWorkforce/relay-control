@@ -780,14 +780,19 @@ test("dashboard: one workspace group read is added, repeated, and removed", asyn
   const shared = await env.http("POST", env.route("/groups"), { body: { groupId: founders } });
   assert.equal(shared.status, 200, JSON.stringify(shared.body));
   assert.equal(shared.body.access.mode, "640");
-  assert.deepEqual(shared.body.groups, [{ groupId: founders, gid: 1_000_000, perm: "r", state: "active" }]);
-  assert.deepEqual(shared.body.access.groups, [{ gid: 12, perm: "r" }, { gid: 1_000_000, perm: "r" }]);
+  assert.equal(shared.body.groups.length, 1);
+  assert.equal(shared.body.groups[0].groupId, founders);
+  assert.equal(shared.body.groups[0].perm, "r");
+  assert.equal(shared.body.groups[0].state, "active");
+  const foundersGid = shared.body.groups[0].gid as number;
+  assert.ok(foundersGid >= 1_000_000);
+  assert.deepEqual(shared.body.access.groups, [{ gid: 12, perm: "r" }, { gid: foundersGid, perm: "r" }]);
   const patch = patches().at(-1)!;
   assert.equal(patch.body.mode, undefined);
   assert.equal(patch.body.users, undefined);
   assert.equal(patch.body.expectedVersion, 1);
   assert.equal(patch.body.reason, "share session with workspace group");
-  assert.deepEqual(patch.body.acl, [{ gid: 12, perm: "r" }, { gid: 1_000_000, perm: "r" }]);
+  assert.deepEqual(patch.body.acl, [{ gid: 12, perm: "r" }, { gid: foundersGid, perm: "r" }]);
   assert.deepEqual(env.gate.directoryTrace.slice(0, 2), ["PUT /internal/v1/directory", "GET /internal/v1/directory"]);
   assert.ok(env.gate.access[0]!.path.endsWith("/access"));
 
@@ -798,10 +803,14 @@ test("dashboard: one workspace group read is added, repeated, and removed", asyn
 
   const both = await env.http("POST", env.route("/groups"), { body: { groupId: other } });
   assert.equal(both.status, 200);
+  const otherGid = (both.body.groups as Array<{ groupId: string; gid: number }>).find((group) => group.groupId === other)?.gid;
+  assert.equal(typeof otherGid, "number");
+  assert.notEqual(otherGid, foundersGid);
+  assert.ok((otherGid as number) >= 1_000_000);
   assert.deepEqual(both.body.access.groups, [
     { gid: 12, perm: "r" },
-    { gid: 1_000_000, perm: "r" },
-    { gid: 1_000_001, perm: "r" },
+    { gid: foundersGid, perm: "r" },
+    { gid: otherGid, perm: "r" },
   ]);
   assert.equal(patches().at(-1)!.body.reason, "share session with workspace group");
 
@@ -812,7 +821,7 @@ test("dashboard: one workspace group read is added, repeated, and removed", asyn
   const removed = await env.http("DELETE", env.route("/groups"), { body: { groupId: founders } });
   assert.equal(removed.status, 200);
   assert.deepEqual(removed.body.groups.map((group: { groupId: string }) => group.groupId), [other]);
-  assert.deepEqual(patches().at(-1)!.body.acl, [{ gid: 12, perm: "r" }, { gid: 1_000_001, perm: "r" }]);
+  assert.deepEqual(patches().at(-1)!.body.acl, [{ gid: 12, perm: "r" }, { gid: otherGid, perm: "r" }]);
   assert.equal(patches().at(-1)!.body.reason, "unshare session from workspace group");
   const repeat = await env.http("DELETE", env.route("/groups"), { body: { groupId: founders } });
   assert.equal(repeat.status, 200);

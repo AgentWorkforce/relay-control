@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import test from "node:test";
 import { nextGroupAcl } from "../src/sessions/group-share.js";
+
+test("the session access error schema names the directory outcomes", () => {
+  const spec = readFileSync(new URL("../openapi.yaml", import.meta.url), "utf8");
+  const schema = spec.slice(spec.indexOf("SessionAccessError:"), spec.indexOf("DashboardSessionCatalog:"));
+  for (const code of ["group_directory_unavailable", "unknown_group", "directory_stale", "directory_unavailable"]) {
+    assert.match(schema, new RegExp(code));
+  }
+  assert.match(schema, /directoryVersion:/);
+});
 
 test("a group share changes one gid and leaves an exact read in place", () => {
   const current = [{ gid: 12, perm: "r" as const }, { gid: 1_000_000, perm: "rw" as const }, { gid: 1_000_000, perm: "r" as const }];
