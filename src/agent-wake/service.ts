@@ -336,8 +336,17 @@ export function wakeEventFor(row: Pick<Row, "id" | "agent_name" | "agent_remote_
   if (from === row.agent_name || inner.agent_name === row.agent_name || data.agent_name === row.agent_name
     || senderId === row.agent_remote_id) return null;
   const recipients = Array.isArray(data.recipients) ? data.recipients : [];
-  const toAgent = data.to === row.agent_name || recipients.some(recipient => recipient === row.agent_name
-    || recipient === row.agent_remote_id || recipientMatches(record(recipient), row));
+  // The webhook is bound to the agent's immutable id. When Relaycast names
+  // recipients by id, only that id counts: a name (data.to or a recipient's
+  // agent_name) can belong to a later agent that reused it.
+  const recipientIds = recipients.flatMap(recipient => {
+    const id = str(record(recipient).agent_id) ?? str(record(recipient).id);
+    return id ? [id] : [];
+  });
+  const toAgent = recipientIds.length > 0
+    ? recipientIds.includes(row.agent_remote_id) || recipients.includes(row.agent_remote_id)
+    : data.to === row.agent_name || recipients.some(recipient => recipient === row.agent_name
+      || recipient === row.agent_remote_id || recipientMatches(record(recipient), row));
   const mentioned = mentions(row.agent_name, text);
   const conversationId = str(data.conversation_id);
   const chosen = channel !== null && row.channels.includes(channel);

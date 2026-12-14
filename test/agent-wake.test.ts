@@ -317,6 +317,15 @@ test("thread replies: a DM thread reply is relay.message; a channel reply wakes 
     { status: 200, body: { ok: true, delivered: true } });
   assert.deepEqual(await deliver(deps, id, recipientsOnly("m_stale", [{ agent_id: "agent-other", agent_name: AGENT, delivery_id: "d2" }])), skipped,
     "a recipient with this name but another agent id is not this agent");
+  const withTo = (msgId: string, recipients: unknown[]) => {
+    const event = recipientsOnly(msgId, recipients);
+    return { ...event, data: { ...event.data, to: AGENT } };
+  };
+  assert.deepEqual(await deliver(deps, id, withTo("m_reused", [{ agent_id: "agent-other", agent_name: AGENT, delivery_id: "d3" }])), skipped,
+    "data.to naming this agent does not override a recipient id for another agent that reused the name");
+  assert.deepEqual(await deliver(deps, id, withTo("m_both", [{ agent_id: "agent-other", agent_name: "someone-else", delivery_id: "d4" },
+    { agent_id: "agent-sales-1", agent_name: AGENT, delivery_id: "d5" }])), { status: 200, body: { ok: true, delivered: true } },
+    "a matching recipient id among several still wakes");
   state.getMessageFails = true;
   assert.equal((await deliver(deps, id, reply({ id: "r_retry", parent: "p_agent", channel: "general" }))).status, 503);
   const bodies = state.posted.map(sent => JSON.parse(sent.body) as { name: string; data: Record<string, unknown> });
@@ -325,6 +334,7 @@ test("thread replies: a DM thread reply is relay.message; a channel reply wakes 
     [CHANNEL_EVENT, "r_own", "thread", "p_agent"],
     [CHANNEL_EVENT, "r_listed", "channel", "p_other"],
     [DM_EVENT, "m_rcpt", null, null],
+    [DM_EVENT, "m_both", null, null],
   ]);
 });
 
