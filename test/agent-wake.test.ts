@@ -340,6 +340,13 @@ test("thread replies: a DM thread reply is relay.message; a channel reply wakes 
   assert.deepEqual(await deliver(deps, id, dmThread("m_room", { channel: "dm-room", parent: "p_other", recipients: [me] })), skipped,
     "a user channel named dm-* (no conversation_id) keeps the channel rules even when the agent is a member recipient");
   state.getMessageFails = true;
+  // A DM thread reply is a DM or nothing: a foreign recipient id that mentions the reused
+  // name, or in a thread the agent started, is skipped with no parent lookup (one would 503 here).
+  const foreignMention = dmThread("m_dmt_mention", { channel: "dm-pair2", parent: "p_agent", conversation: "c_8",
+    recipients: [{ agent_id: "agent-other", agent_name: AGENT, delivery_id: "d9" }] });
+  foreignMention.data.text = `@${AGENT} can you take this?`;
+  assert.deepEqual(await deliver(deps, id, foreignMention), skipped,
+    "a DM thread reply for another agent id never falls through to a mention, listed channel or parent wake");
   // No parent lookup for a DM thread reply addressed to the agent (a lookup would 503 here).
   assert.deepEqual(await deliver(deps, id, dmThread("m_dmt_live", { channel: "dm-pair1", parent: "p_human", conversation: "c_9", recipients: [me] })),
     { status: 200, body: { ok: true, delivered: true } }, "a live DM thread reply to the agent wakes it as relay.message");

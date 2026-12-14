@@ -333,6 +333,7 @@ function addressedTo(row: Pick<Row, "agent_name" | "agent_remote_id">, data: Rec
  * thread.reply on the conversation's own channel (dm-<pair> or group-dm-<id>)
  * with its conversation_id; that id, not the channel name, marks a DM, since a
  * user channel may also be named dm-* and lists every member as a recipient.
+ * It wakes the agent only as a DM addressed to it, and needs no parent lookup.
  */
 function dmThreadReply(delivery: ReturnType<typeof deliveryOf>): boolean {
   return delivery.type === "thread.reply" && (!delivery.channel || str(delivery.data.conversation_id) !== null);
@@ -345,7 +346,7 @@ function dmThreadReply(delivery: ReturnType<typeof deliveryOf>): boolean {
  */
 export function needsThreadParent(row: Pick<Row, "agent_name" | "agent_remote_id" | "channels">, event: Record<string, unknown>): string | null {
   const delivery = deliveryOf(event);
-  if (dmThreadReply(delivery) && addressedTo(row, delivery.data)) return null;
+  if (dmThreadReply(delivery)) return null;
   return delivery.type === "thread.reply" && delivery.channel && delivery.threadId
     && !row.channels.includes(delivery.channel) && !mentions(row.agent_name, delivery.text) ? delivery.threadId : null;
 }
@@ -371,7 +372,11 @@ export function wakeEventFor(row: Pick<Row, "id" | "agent_name" | "agent_remote_
   const chosen = channel !== null && row.channels.includes(channel);
   let name: typeof DM_EVENT | typeof CHANNEL_EVENT;
   let addressed: "mention" | "thread" | "channel" | null = null;
-  if ((type === "dm.received" || dmThreadReply(delivery)) && toAgent) name = DM_EVENT;
+  const dmThread = dmThreadReply(delivery);
+  // A DM thread reply is a DM or nothing: never a channel message by mention,
+  // a listed channel or a parent, so a foreign recipient id cannot fall through.
+  if (dmThread && !toAgent) return null;
+  if ((type === "dm.received" || dmThread) && toAgent) name = DM_EVENT;
   else if ((type === "message.created" || type === "thread.reply") && channel
     && (mentioned || chosen || (type === "thread.reply" && parentByAgent))) {
     name = CHANNEL_EVENT;
