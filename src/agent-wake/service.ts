@@ -311,11 +311,6 @@ function mentions(agent: string, text: string): boolean {
 }
 
 /**
- * Whether the receiver must look up a channel thread reply's parent: the
- * reply is in a channel the webhook does not list and does not mention the
- * agent, so it is for the agent only when the agent wrote the parent.
- */
-/**
  * Whether a delivery names this agent as a recipient. The webhook is bound to
  * the agent's immutable id: when Relaycast names recipients by id, only that
  * id counts, since a name (data.to or a recipient's agent_name) can belong to
@@ -334,17 +329,20 @@ function addressedTo(row: Pick<Row, "agent_name" | "agent_remote_id">, data: Rec
 }
 
 /**
- * A thread reply inside a DM or group DM. Relaycast sends these as
- * thread.reply with the conversation's channel (dm-<pair> or group-dm-<id>)
- * and, on the live path, its conversation_id. User channels may also be named
- * dm-*, so callers treat this as a DM only when the reply is addressed to the
- * agent; otherwise the channel rules apply.
+ * A thread reply inside a DM or group DM. Relaycast's webhook sends these as
+ * thread.reply on the conversation's own channel (dm-<pair> or group-dm-<id>)
+ * with its conversation_id; that id, not the channel name, marks a DM, since a
+ * user channel may also be named dm-* and lists every member as a recipient.
  */
 function dmThreadReply(delivery: ReturnType<typeof deliveryOf>): boolean {
-  return delivery.type === "thread.reply" && (!delivery.channel || str(delivery.data.conversation_id) !== null
-    || /^(group-)?dm-/.test(delivery.channel));
+  return delivery.type === "thread.reply" && (!delivery.channel || str(delivery.data.conversation_id) !== null);
 }
 
+/**
+ * Whether the receiver must look up a channel thread reply's parent: the
+ * reply is in a channel the webhook does not list and does not mention the
+ * agent, so it is for the agent only when the agent wrote the parent.
+ */
 export function needsThreadParent(row: Pick<Row, "agent_name" | "agent_remote_id" | "channels">, event: Record<string, unknown>): string | null {
   const delivery = deliveryOf(event);
   if (dmThreadReply(delivery) && addressedTo(row, delivery.data)) return null;
