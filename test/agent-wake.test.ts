@@ -61,6 +61,8 @@ async function fixture(t: TestContext) {
     messages: new Map<string, { agentId: string | null; agentName: string }>(),
     getAgentFails: false,
     getMessageFails: false,
+    /** getMessage calls (thread parent lookups) */
+    lookups: 0,
     deleteFails: new Set<string>(),
     posted: [] as Posted[],
     reply: (): Response | Promise<Response> => new Response("{}", { status: 200 }),
@@ -81,6 +83,7 @@ async function fixture(t: TestContext) {
       },
       getMessage: async (key, messageId) => {
         state.keys.add(key);
+        state.lookups += 1;
         if (state.getMessageFails) throw new Error("relaycast down");
         const message = state.messages.get(messageId);
         return message ? { id: messageId, agentName: message.agentName, agentId: message.agentId, threadId: null, channelId: "ch" } : null;
@@ -334,22 +337,35 @@ test("thread replies: a DM thread reply is relay.message; a channel reply wakes 
       ...(input.conversation ? { conversation_id: input.conversation } : {}) },
   });
   const me = { agent_id: "agent-sales-1", agent_name: AGENT, delivery_id: "d6" };
-  assert.deepEqual(await deliver(deps, id, dmThread("m_dmt_foreign", { channel: "dm-pair1", parent: "p_other", conversation: "c_9",
-    recipients: [{ agent_id: "agent-other", agent_name: AGENT, delivery_id: "d7" }] })), skipped,
-    "a DM thread reply for another agent id is not this agent's");
+  // A DM thread reply (conversation_id) is a DM or nothing. Addressed to another agent id
+  // (a later agent reusing the name), it is skipped with no parent lookup and no callback,
+  // even when it mentions the name, is on a listed channel or answers a parent the agent wrote.
+  const foreign = [{ agent_id: "agent-other", agent_name: AGENT, delivery_id: "d7" }];
+  const negatives = [
+    { label: "plain", event: dmThread("m_dmt_foreign", { channel: "dm-pair1", parent: "p_other", conversation: "c_9", recipients: foreign }) },
+    { label: "mention", event: dmThread("m_dmt_mention", { channel: "dm-pair2", parent: "p_other", conversation: "c_8", recipients: foreign }) },
+    { label: "listed channel", event: dmThread("m_dmt_listed", { channel: "sales", parent: "p_other", conversation: "c_7", recipients: foreign }) },
+    { label: "parent by the agent", event: dmThread("m_dmt_parent", { channel: "dm-pair3", parent: "p_agent", conversation: "c_6", recipients: foreign }) },
+  ];
+  negatives[1]!.event.data.text = `@${AGENT} can you take this?`;
+  for (const { label, event } of negatives) {
+    const [posted, lookups] = [state.posted.length, state.lookups];
+    assert.deepEqual(await deliver(deps, id, event), skipped, `foreign-id DM thread reply (${label}) is skipped`);
+    assert.equal(state.posted.length, posted, `foreign-id DM thread reply (${label}) posts no callback`);
+    assert.equal(state.lookups, lookups, `foreign-id DM thread reply (${label}) makes no parent lookup`);
+  }
+  // Control: a user channel named dm-* (no conversation_id) keeps the channel rules, parent
+  // lookup included, even when the agent is a member recipient.
+  const roomLookups = state.lookups;
   assert.deepEqual(await deliver(deps, id, dmThread("m_room", { channel: "dm-room", parent: "p_other", recipients: [me] })), skipped,
-    "a user channel named dm-* (no conversation_id) keeps the channel rules even when the agent is a member recipient");
+    "a user channel named dm-* keeps the channel rules even when the agent is a member recipient");
+  assert.equal(state.lookups, roomLookups + 1, "the dm-* user channel reply looks up its parent like any channel reply");
   state.getMessageFails = true;
-  // A DM thread reply is a DM or nothing: a foreign recipient id that mentions the reused
-  // name, or in a thread the agent started, is skipped with no parent lookup (one would 503 here).
-  const foreignMention = dmThread("m_dmt_mention", { channel: "dm-pair2", parent: "p_agent", conversation: "c_8",
-    recipients: [{ agent_id: "agent-other", agent_name: AGENT, delivery_id: "d9" }] });
-  foreignMention.data.text = `@${AGENT} can you take this?`;
-  assert.deepEqual(await deliver(deps, id, foreignMention), skipped,
-    "a DM thread reply for another agent id never falls through to a mention, listed channel or parent wake");
-  // No parent lookup for a DM thread reply addressed to the agent (a lookup would 503 here).
+  // Control: no parent lookup for a DM thread reply addressed to the agent (a lookup would 503 here).
+  const liveLookups = state.lookups;
   assert.deepEqual(await deliver(deps, id, dmThread("m_dmt_live", { channel: "dm-pair1", parent: "p_human", conversation: "c_9", recipients: [me] })),
     { status: 200, body: { ok: true, delivered: true } }, "a live DM thread reply to the agent wakes it as relay.message");
+  assert.equal(state.lookups, liveLookups, "a DM thread reply to the agent needs no parent lookup");
   assert.equal((await deliver(deps, id, reply({ id: "r_retry", parent: "p_agent", channel: "general" }))).status, 503);
   const bodies = state.posted.map(sent => JSON.parse(sent.body) as { name: string; data: Record<string, unknown> });
   assert.deepEqual(bodies.map(body => [body.name, body.data.messageId, body.data.addressed ?? null, body.data.threadId]), [
