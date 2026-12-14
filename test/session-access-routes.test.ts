@@ -8,6 +8,7 @@ import { AGENT_IDENTITY_TOOLS, SESSION_ACCESS_TOOLS, STAFF_READ_GRANT_TOOLS } fr
 import { agentIdentityAllows, staffReadGrantAllows } from "../src/mcp/routes.js";
 import { EXPORT_COLUMNS, insertReadAudit, type ReadAuditRecord } from "../src/mcp/read-audit.js";
 import { migrate } from "../src/migrations.js";
+import { WorkspaceGroupDirectory } from "../src/group-directory/store.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { close, listen, PGliteDatabase } from "./support/harness.js";
 
@@ -48,7 +49,19 @@ function relaygateStub() {
   /** Per-session metadata reads, and the sessions this reader may not read (404). */
   const metadata: Upstream[] = [];
   const unreadable = new Set<string>();
+  const directory = new Map<string, { version: number; body: string; groups: Map<string, { groupId: string; gid: number; state: "active" | "tombstoned" }> }>();
+  const directoryTrace: string[] = [];
+  let nextDirectoryGid = 1_000_000;
   let serial = 0;
+  const directoryCanonical = (value: Record<string, unknown>) => {
+    const groups = [...(value.groups as Array<{ groupId: string; state: "active" | "tombstoned" }>)]
+      .map((group) => ({ groupId: group.groupId, state: group.state }))
+      .sort((a, b) => a.groupId.localeCompare(b.groupId));
+    const members = [...(value.members as Array<{ userId: string; state: "active"; groupRefs: string[] }>)]
+      .map((member) => ({ userId: member.userId, state: member.state, groupRefs: [...member.groupRefs].sort() }))
+      .sort((a, b) => a.userId.localeCompare(b.userId));
+    return JSON.stringify({ groups, members });
+  };
   const policyOf = (sessionId: string) => {
     let policy = policies.get(sessionId);
     if (!policy) {
@@ -94,6 +107,60 @@ function relaygateStub() {
       else if (unreadable.has(sessionId)) res.statusCode = 404;
       else res.setHeader("x-relayhistory-workspace-id", url.searchParams.get("workspace") ?? "");
       res.end(JSON.stringify(res.statusCode === 200 ? { sessionId, source: "codex" } : { error: { code: "not_found" } }));
+      return;
+    }
+    if (url.pathname === "/internal/v1/directory") {
+      assert.equal(req.headers.authorization, `Bearer ${SECRET}`);
+      directoryTrace.push(`${req.method} ${url.pathname}`);
+      const force = forced.get(`${req.method} directory`);
+      if (force === "drop") {
+        req.socket.destroy();
+        return;
+      }
+      if (typeof force === "number") {
+        res.statusCode = force;
+        res.end(JSON.stringify(force === 409
+          ? { outcome: "stale", directoryVersion: 99 }
+          : { error: { code: "forced" } }));
+        return;
+      }
+      if (req.method === "GET") {
+        const workspaceId = url.searchParams.get("workspace") ?? "";
+        const row = directory.get(workspaceId);
+        const groups = [...(row?.groups.values() ?? [])].map((group) => ({ ...group }));
+        groups.sort((a, b) => a.groupId.localeCompare(b.groupId));
+        res.end(JSON.stringify({ workspaceId, directoryVersion: row?.version ?? null, groups }));
+        return;
+      }
+      if (req.method === "PUT") {
+        const workspaceId = String(body.workspaceId ?? "");
+        const version = Number(body.directoryVersion);
+        const canonical = directoryCanonical(body);
+        const current = directory.get(workspaceId);
+        if (current && (version < current.version || (version === current.version && current.body !== canonical))) {
+          res.statusCode = 409;
+          res.end(JSON.stringify({ outcome: "stale", directoryVersion: current.version }));
+          return;
+        }
+        if (current && version === current.version && current.body === canonical) {
+          res.end(JSON.stringify({ outcome: "unchanged" }));
+          return;
+        }
+        const groups = new Map(current?.groups ?? []);
+        for (const group of body.groups as Array<{ groupId: string; state: "active" | "tombstoned" }>) {
+          const existing = groups.get(group.groupId);
+          if (existing) existing.state = group.state;
+          else groups.set(group.groupId, { groupId: group.groupId, gid: nextDirectoryGid++, state: group.state });
+        }
+        for (const [groupId, group] of groups) {
+          if (!(body.groups as Array<{ groupId: string }>).some((item) => item.groupId === groupId)) group.state = "tombstoned";
+        }
+        directory.set(workspaceId, { version, body: canonical, groups });
+        res.end(JSON.stringify({ outcome: "applied" }));
+        return;
+      }
+      res.statusCode = 405;
+      res.end(JSON.stringify({ error: { code: "method" } }));
       return;
     }
     const match = /^\/v1\/sessions\/([^/]+)\/access(?:\/(reset|history))?$/.exec(url.pathname);
@@ -159,7 +226,10 @@ function relaygateStub() {
     });
     res.end(JSON.stringify(answer(sessionId, reset)));
   });
-  return { server, mints, access, forced, replies, policies, history, actor, metadata, unreadable };
+  const noteDirectory = (workspaceId: string, version: number) => {
+    directory.set(workspaceId, { version, body: "{\"seed\":true}", groups: new Map() });
+  };
+  return { server, mints, access, forced, replies, policies, history, actor, metadata, unreadable, directoryTrace, noteDirectory };
 }
 
 /**
@@ -683,4 +753,103 @@ test("read audit export: a non-administrator sees only the sessions its own read
   assert.equal(lines[0], [...EXPORT_COLUMNS, "restricted"].join(","));
   assert.deepEqual(lines.slice(1).map((line) => line.split(",").at(-1)), ["true", "true", "false"]);
   assert.equal(lines.join("\n").includes("fake-private"), false);
+});
+
+test("dashboard: one workspace group read is added, repeated, and removed", async (t) => {
+  const env = await setup(t);
+  const patches = () => env.gate.access.filter((call) => call.method === "PATCH");
+  const missing = await env.http("POST", env.route("/groups"), { body: { groupId: randomUUID() } });
+  assert.equal(missing.status, 404);
+  assert.equal(missing.body.error, "group_directory_unavailable");
+  assert.equal(env.gate.directoryTrace.length, 0);
+
+  const directory = new WorkspaceGroupDirectory(env.database, env.workspace.id);
+  await directory.enable();
+  const founders = await directory.createGroup();
+  const other = await directory.createGroup();
+  await directory.setMemberGroups(env.ownerId, [founders, other]);
+
+  const bad = await env.http("POST", env.route("/groups"), { body: { groupId: "grp_founders" } });
+  assert.equal(bad.status, 400);
+  assert.equal(bad.body.error, "invalid_request");
+  const csrf = await env.http("POST", env.route("/groups"), { body: { groupId: founders }, cookie: true });
+  assert.equal(csrf.status, 403);
+  assert.equal(csrf.body.error, "csrf_rejected");
+  assert.equal(patches().length, 0);
+
+  const shared = await env.http("POST", env.route("/groups"), { body: { groupId: founders } });
+  assert.equal(shared.status, 200, JSON.stringify(shared.body));
+  assert.equal(shared.body.access.mode, "640");
+  assert.deepEqual(shared.body.groups, [{ groupId: founders, gid: 1_000_000, perm: "r", state: "active" }]);
+  assert.deepEqual(shared.body.access.groups, [{ gid: 12, perm: "r" }, { gid: 1_000_000, perm: "r" }]);
+  const patch = patches().at(-1)!;
+  assert.equal(patch.body.mode, undefined);
+  assert.equal(patch.body.users, undefined);
+  assert.equal(patch.body.expectedVersion, 1);
+  assert.equal(patch.body.reason, "share session with workspace group");
+  assert.deepEqual(patch.body.acl, [{ gid: 12, perm: "r" }, { gid: 1_000_000, perm: "r" }]);
+  assert.deepEqual(env.gate.directoryTrace.slice(0, 2), ["PUT /internal/v1/directory", "GET /internal/v1/directory"]);
+  assert.ok(env.gate.access[0]!.path.endsWith("/access"));
+
+  const again = await env.http("POST", env.route("/groups"), { body: { groupId: founders } });
+  assert.equal(again.status, 200);
+  assert.equal(patches().length, 1, "a second grant does not write");
+  assert.equal(again.body.access.version, 2);
+
+  const both = await env.http("POST", env.route("/groups"), { body: { groupId: other } });
+  assert.equal(both.status, 200);
+  assert.deepEqual(both.body.access.groups, [
+    { gid: 12, perm: "r" },
+    { gid: 1_000_000, perm: "r" },
+    { gid: 1_000_001, perm: "r" },
+  ]);
+  assert.equal(patches().at(-1)!.body.reason, "share session with workspace group");
+
+  const listed = await env.http("GET", env.route("/groups"));
+  assert.equal(listed.status, 200);
+  assert.deepEqual(listed.body.groups.map((group: { groupId: string }) => group.groupId), [founders, other]);
+
+  const removed = await env.http("DELETE", env.route("/groups"), { body: { groupId: founders } });
+  assert.equal(removed.status, 200);
+  assert.deepEqual(removed.body.groups.map((group: { groupId: string }) => group.groupId), [other]);
+  assert.deepEqual(patches().at(-1)!.body.acl, [{ gid: 12, perm: "r" }, { gid: 1_000_001, perm: "r" }]);
+  assert.equal(patches().at(-1)!.body.reason, "unshare session from workspace group");
+  const repeat = await env.http("DELETE", env.route("/groups"), { body: { groupId: founders } });
+  assert.equal(repeat.status, 200);
+  assert.equal(patches().length, 3);
+
+  await directory.removeGroup(other);
+  const unshared = await env.http("DELETE", env.route("/groups"), { body: { groupId: other } });
+  assert.equal(unshared.status, 200);
+  assert.deepEqual(unshared.body.groups, []);
+  assert.deepEqual(patches().at(-1)!.body.acl, [{ gid: 12, perm: "r" }]);
+  assert.equal(unshared.body.access.mode, "640");
+});
+
+test("dashboard: a group share writes nothing when the directory or the access check fails", async (t) => {
+  const env = await setup(t);
+  const directory = new WorkspaceGroupDirectory(env.database, env.workspace.id);
+  await directory.enable();
+  const founders = await directory.createGroup();
+  env.gate.noteDirectory(env.workspace.id, 1000);
+  const stale = await env.http("POST", env.route("/groups"), { body: { groupId: founders } });
+  assert.equal(stale.status, 409);
+  assert.equal(stale.body.error, "directory_stale");
+  assert.equal(stale.body.directoryVersion, 1000);
+  assert.equal(env.gate.access.length, 0);
+
+  env.gate.noteDirectory(env.workspace.id, 0);
+  env.gate.forced.set("PUT directory", "drop");
+  const lost = await env.http("POST", env.route("/groups"), { body: { groupId: founders } });
+  assert.equal(lost.status, 503);
+  assert.equal(lost.body.error, "directory_unavailable");
+  assert.equal(env.gate.access.length, 0);
+  env.gate.forced.delete("PUT directory");
+
+  env.gate.forced.set(`GET ${SESSION}`, 403);
+  const denied = await env.http("POST", env.route("/groups"), { body: { groupId: founders } });
+  assert.equal(denied.status, 403);
+  assert.equal(denied.body.error, "not_access_admin");
+  assert.equal(env.gate.access.filter((call) => call.method === "PATCH").length, 0);
+  assert.ok(env.gate.directoryTrace.some((line) => line.startsWith("PUT ")));
 });

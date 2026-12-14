@@ -5,7 +5,10 @@ The offline source is `groupDirectorySource` in `src/group-directory/store.ts`.
 A trusted Control caller supplies capabilities for the workspaces its policy reader
 is authorized to read. The store constructor takes an internal Control workspace
 UUID. Never construct capabilities from unverified request parameters. The write
-methods are internal administration operations. This PR exposes no HTTP routes.
+methods are internal administration operations. The directory store has no
+admin HTTP routes of its own. Session share routes publish one snapshot to
+relaygate before they add or remove one group read
+(docs/sessions-read-api.md, "Share a session with a workspace group").
 
 ## Policy contract
 

@@ -354,6 +354,35 @@ Surfaces:
 | `set_session_access` | `PATCH .../access` | `PATCH /v1/sessions/{id}/access` |
 | `reset_session_access` | `POST .../access/reset` | `POST /v1/sessions/{id}/access/reset` |
 | `get_session_access_history` | `GET .../access/history?after=&limit=` | `GET /v1/sessions/{id}/access/history` |
+|  | `GET`, `POST` and `DELETE .../access/groups` | the current ACL, after publishing the workspace directory |
+
+### Share a session with a workspace group
+
+`GET`, `POST` and `DELETE /api/v1/workspaces/{ws}/sessions/{id}/access/groups`
+share one session with one workspace directory group. Tags grant no read.
+Organization teams grant no read. A session may be shared with several groups.
+Each call changes one group: Control reads the current ACL, adds or removes
+that one `{gid, perm: "r"}`, and sends relaygate the full replacement at the
+current version. It does not change the mode or the per-person list. The
+session stays closed to everyone else only when its mode already says so.
+
+Before that write, Control publishes the workspace directory
+(`PUT /internal/v1/directory` on the session read API, with the issuer secret)
+and reads the gid relaygate allocated. Relaygate owns that gid. A stale
+directory is 409 `directory_stale` and the session is not changed. If the
+directory cannot be published, the answer is 503 `directory_unavailable` and
+the session is not changed. A group that is not an active directory group
+cannot be granted (404 `unknown_group`). Removing a share accepts an active
+or tombstoned group. Granting the same group again does not write.
+
+The response is `{ access, groups }`. `groups` lists the directory groups
+currently on the ACL: `{ groupId, gid, perm, state }`. There is no display
+name. A desktop label reads `shared with` plus the group id, and removing
+that label is the DELETE. relaygate still requires a session access
+administrator, and checks that before it looks the session up. This route
+does not widen who can administer access. People who later join the group
+inherit the read. People who leave, and agents acting for them, lose it on
+the next request after the published snapshot.
 
 Every upstream call carries the acting person's own read token, minted for
 that person with reader kind `mcp` (tools), `browser` (cookie) or `device`

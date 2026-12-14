@@ -12,16 +12,27 @@ import {
   type AccessFailure,
   type AccessResult,
 } from "./access.js";
+import {
+  listSessionGroups,
+  publishWorkspaceDirectory,
+  shareSessionWithGroup,
+  unshareSessionFromGroup,
+  workspaceDirectory,
+  type GroupShareResult,
+} from "./group-share.js";
 import { accessViaDashboardReader, type HistoryIdentity } from "./history.js";
 
 /**
  * Dashboard session access routes (docs/sessions-read-api.md, "Session
  * access"):
  *
- *   GET   /api/v1/workspaces/:ws/sessions/:id/access
- *   PATCH /api/v1/workspaces/:ws/sessions/:id/access
- *   POST  /api/v1/workspaces/:ws/sessions/:id/access/reset
- *   GET   /api/v1/workspaces/:ws/sessions/:id/access/history
+ *   GET    /api/v1/workspaces/:ws/sessions/:id/access
+ *   PATCH  /api/v1/workspaces/:ws/sessions/:id/access
+ *   POST   /api/v1/workspaces/:ws/sessions/:id/access/reset
+ *   GET    /api/v1/workspaces/:ws/sessions/:id/access/history
+ *   GET    /api/v1/workspaces/:ws/sessions/:id/access/groups
+ *   POST   /api/v1/workspaces/:ws/sessions/:id/access/groups
+ *   DELETE /api/v1/workspaces/:ws/sessions/:id/access/groups
  *
  * Same authentication as the dashboard session reads (workspace member, user
  * token or the dashboard cookie), plus the same-origin check on a cookie
@@ -30,7 +41,7 @@ import { accessViaDashboardReader, type HistoryIdentity } from "./history.js";
  * kind `browser` for the cookie, `device` for a bearer). Nothing is stored.
  */
 
-const ACCESS_PATH = /^\/api\/v1\/workspaces\/([^/]+)\/sessions\/([^/]+)\/access(?:\/(reset|history))?$/;
+const ACCESS_PATH = /^\/api\/v1\/workspaces\/([^/]+)\/sessions\/([^/]+)\/access(?:\/(reset|history|groups))?$/;
 const CONTROL = /[\u0000-\u001f\u007f]/u;
 const COUNTER = /^\d{1,10}$/;
 
@@ -82,6 +93,28 @@ function failureBody(result: AccessFailure): Record<string, unknown> {
   return body;
 }
 
+function replyGroup(ctx: AccessRouteContext, result: GroupShareResult): void {
+  if (result.outcome === "ok") {
+    ctx.json(ctx.response, 200, result.value, true);
+    return;
+  }
+  if (result.outcome === "directory_stale") {
+    ctx.json(ctx.response, 409, {
+      error: "directory_stale", message: result.message, directoryVersion: result.directoryVersion,
+    }, true);
+    return;
+  }
+  if (result.outcome === "unknown_group" || result.outcome === "group_directory_unavailable") {
+    ctx.json(ctx.response, 404, { error: result.outcome, message: result.message }, true);
+    return;
+  }
+  if (result.outcome === "directory_unavailable") {
+    ctx.json(ctx.response, 503, { error: result.outcome, message: result.message }, true);
+    return;
+  }
+  reply(ctx, result, (value) => value);
+}
+
 function reply<T>(ctx: AccessRouteContext, result: AccessResult<T>, render: (value: T) => unknown): void {
   if (result.outcome === "ok") {
     ctx.json(ctx.response, 200, render(result.value), true);
@@ -121,8 +154,8 @@ function historyQuery(ctx: AccessRouteContext): { after?: number; limit?: number
 export async function handleSessionAccessRoutes(ctx: AccessRouteContext): Promise<boolean> {
   const match = ACCESS_PATH.exec(ctx.path);
   if (!match) return false;
-  const action = match[3] as "reset" | "history" | undefined;
-  const allowed = action === "reset" ? ["POST"] : action === "history" ? ["GET"] : ["GET", "PATCH"];
+  const action = match[3] as "reset" | "history" | "groups" | undefined;
+  const allowed = action === "reset" ? ["POST"] : action === "history" ? ["GET"] : action === "groups" ? ["GET", "POST", "DELETE"] : ["GET", "PATCH"];
   if (!allowed.includes(ctx.method)) return false;
   let workspaceId: string;
   try {
@@ -170,6 +203,23 @@ export async function handleSessionAccessRoutes(ctx: AccessRouteContext): Promis
         : []),
   };
 
+  if (action === "groups") {
+    const shareDeps = {
+      ...deps,
+      snapshot: () => workspaceDirectory(store.database, access.workspace.id).snapshot(),
+      publish: (snapshot: Parameters<typeof publishWorkspaceDirectory>[1]) => publishWorkspaceDirectory(config, snapshot),
+    };
+    if (ctx.method === "GET") {
+      replyGroup(ctx, await listSessionGroups(shareDeps, sessionId));
+      return true;
+    }
+    if (!ctx.readBody) throw ctx.httpError(400, "invalid_request", "Body required");
+    const body = await ctx.readBody();
+    replyGroup(ctx, ctx.method === "POST"
+      ? await shareSessionWithGroup(shareDeps, sessionId, body)
+      : await unshareSessionFromGroup(shareDeps, sessionId, body));
+    return true;
+  }
   if (action === "history") {
     const input = historyQuery(ctx);
     reply(ctx, await accessHistory(deps, sessionId, input), (value) => value);
