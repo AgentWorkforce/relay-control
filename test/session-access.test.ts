@@ -176,6 +176,26 @@ test("set: a stale directory version is directory_stale and is not a session con
   assert.equal(calls.length, 1);
 });
 
+test("set: an expired directory lease is directory_expired and is not a session conflict", async () => {
+  const { deps, calls } = stub(() => ({
+    kind: "response" as const,
+    status: 409,
+    body: { ok: false, error: { code: "relaygate_conflict" }, detail: "directory_expired", directoryVersion: 4 },
+  }));
+  const result = await setAccess(deps, SESSION, {
+    groups: [{ gid: 1_000_000, perm: "r" }],
+    reason: "share session with workspace group",
+    expectedVersion: 1,
+    workspaceId: "ws-1",
+    expectedDirectoryVersion: 4,
+  });
+  assert.equal(result.outcome, "directory_expired");
+  assert.ok(result.outcome === "directory_expired");
+  assert.equal(result.directoryVersion, 4);
+  assert.match(result.message, /Publish the directory and retry/);
+  assert.equal(calls.length, 1);
+});
+
 test("set: the nested error form of a 409 also carries the current version", async () => {
   const { deps } = stub(() => ({ kind: "response", status: 409, body: { error: { code: "conflict", currentVersion: 2 } } }));
   const result = await resetAccess(deps, SESSION, { reason: "back to defaults", expectedVersion: 1 });

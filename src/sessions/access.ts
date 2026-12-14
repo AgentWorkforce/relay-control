@@ -126,6 +126,7 @@ export type AccessFailure =
   | { outcome: "not_access_admin"; message: string }
   | { outcome: "conflict"; currentVersion: number | null; message: string }
   | { outcome: "directory_stale"; directoryVersion: number | null; message: string }
+  | { outcome: "directory_expired"; directoryVersion: number | null; message: string }
   | { outcome: "unknown_members"; emails: string[]; message: string }
   | { outcome: "invalid_request"; message: string }
   | { outcome: "unavailable"; message: string }
@@ -179,7 +180,7 @@ function invalid(message: string): AccessFailure {
   return { outcome: "invalid_request", message };
 }
 
-function failure(outcome: Exclude<AccessFailure["outcome"], "conflict" | "directory_stale" | "unknown_members" | "invalid_request">): AccessFailure {
+function failure(outcome: Exclude<AccessFailure["outcome"], "conflict" | "directory_stale" | "directory_expired" | "unknown_members" | "invalid_request">): AccessFailure {
   return { outcome, message: ACCESS_MESSAGES[outcome] };
 }
 
@@ -500,11 +501,19 @@ function mapFailure(reply: AccessReply, write: boolean): AccessFailure | null {
   if (status >= 200 && status < 300) return null;
   if (status === 404) return failure("not_found");
   if (status === 403) return failure("not_access_admin");
-  if (status === 409 && isRecord(body) && body.detail === "directory_stale") {
+  if (status === 409 && isRecord(body) && (body.detail === "directory_stale" || body.detail === "directory_expired")) {
     const version = body.directoryVersion;
+    const directoryVersion = typeof version === "number" && Number.isSafeInteger(version) && version >= 0 ? version : null;
+    if (body.detail === "directory_expired") {
+      return {
+        outcome: "directory_expired",
+        directoryVersion,
+        message: "The workspace directory lease has ended. Nothing was changed. Publish the directory and retry.",
+      };
+    }
     return {
       outcome: "directory_stale",
-      directoryVersion: typeof version === "number" && Number.isSafeInteger(version) && version >= 0 ? version : null,
+      directoryVersion,
       message: "The workspace directory changed before the session was updated. Nothing was changed.",
     };
   }

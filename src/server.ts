@@ -58,6 +58,8 @@ import {
 } from "./analytics/lifecycle.js";
 import { createDelegationRetention } from "./delegation/retention.js";
 import { relaycastQuoteRedactor } from "./delegation/service.js";
+import { DIRECTORY_RENEW_INTERVAL_MS, renewWorkspaceDirectories } from "./sessions/directory-renewal.js";
+import { publishWorkspaceDirectory, workspaceDirectory } from "./sessions/group-share.js";
 
 const config = loadConfig();
 // An unknown SELFHOST_FEATURES name stops startup.
@@ -232,6 +234,7 @@ const delegationRetention = createDelegationRetention({
   relaycastBinding: (workspaceId) => store.existingRelaycastBinding(workspaceId),
 });
 const providerCleanupAbort=new AbortController();
+let directoryRenewalTimer: ReturnType<typeof setInterval> | null = null;
 let providerCleanup: Promise<void> | undefined;
 const providerCleanupTimer = admin?.flowProviders ? setInterval(() => {
   if (!providerCleanup) providerCleanup = admin.flowProviders!.cleanup(providerCleanupAbort.signal)
@@ -304,6 +307,7 @@ async function start(): Promise<void> {
   server.listen(config.port, config.host);
   await once(server, "listening");
   if (bootstrapAbort.signal.aborted) return;
+  directoryRenewalTimer = startDirectoryRenewal();
   inboxMaintenance.start();
   console.log("[selfhost-api] listening", {
     host: config.host,
@@ -359,6 +363,38 @@ void start().catch(async (error: unknown) => {
   await inboxMaintenance.close();
 });
 
+/**
+ * Republish each enabled workspace directory on the existing issuer-secret PUT.
+ * An empty read API URL or secret does not start the timer, so a snapshot is
+ * not advanced when it cannot be published. A failed tick leaves the previous lease.
+ */
+function startDirectoryRenewal(): ReturnType<typeof setInterval> | null {
+  const api = config.sessionReadApi;
+  if (!api.url || !api.secret) return null;
+  let renewing = false;
+  return setInterval(() => {
+    if (renewing) return;
+    renewing = true;
+    void (async () => {
+      try {
+        const { rows } = await database.query<{ workspace_id: string }>(
+          "SELECT workspace_id FROM workspace_directory_heads ORDER BY workspace_id",
+        );
+        const result = await renewWorkspaceDirectories({
+          workspaceIds: rows.map((row) => row.workspace_id),
+          snapshot: (workspaceId) => workspaceDirectory(database, workspaceId).snapshot(),
+          publish: (snapshot) => publishWorkspaceDirectory(config, snapshot),
+        });
+        if (result.failed.length > 0) console.error("[directory] lease renewal failed");
+      } catch {
+        console.error("[directory] lease renewal failed");
+      } finally {
+        renewing = false;
+      }
+    })();
+  }, DIRECTORY_RENEW_INTERVAL_MS).unref();
+}
+
 async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   // One 10 s budget for the whole sequence: telemetry stop, analytics flush
   // (SHUTDOWN_DEADLINE_MS, at most 8 s), server.close and database.close.
@@ -366,6 +402,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   console.log("[selfhost-api] shutting down", { signal });
   const inboxStopped = inboxMaintenance.stop();
   if (providerCleanupTimer) clearInterval(providerCleanupTimer);
+  if (directoryRenewalTimer) clearInterval(directoryRenewalTimer);
   providerCleanupAbort.abort();
   // SQL is bounded too; never spend the entire shutdown budget waiting for pool acquisition.
   if (providerCleanup) await Promise.race([providerCleanup, delay(600,undefined,{ref:false})]);

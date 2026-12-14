@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { parse as parseYaml } from "yaml";
+import { renewWorkspaceDirectories } from "../src/sessions/directory-renewal.js";
 import { nextGroupAcl } from "../src/sessions/group-share.js";
 
 test("the session access error schema names the directory outcomes", () => {
@@ -22,11 +23,49 @@ test("the session access error schema names the directory outcomes", () => {
     "unknown_group",
     "conflict",
     "directory_stale",
+    "directory_expired",
     "session_access_unavailable",
     "directory_unavailable",
     "session_access_outcome_unknown",
   ]);
   assert.ok(schema.properties.directoryVersion);
+});
+
+function directorySnapshot(workspaceId: string, directoryVersion: number) {
+  const issuedAt = new Date().toISOString();
+  return {
+    workspaceId,
+    directoryVersion,
+    issuedAt,
+    validUntil: new Date(Date.now() + 60_000).toISOString(),
+    groups: [],
+    members: [],
+  };
+}
+
+test("directory renewal publishes without an access call and fails closed when publication is interrupted", async () => {
+  const calls: string[] = [];
+  const published = await renewWorkspaceDirectories({
+    workspaceIds: ["ws-a", "ws-b"],
+    snapshot: async (workspaceId) => {
+      calls.push(`snapshot:${workspaceId}`);
+      return directorySnapshot(workspaceId, 2);
+    },
+    publish: async (snapshot) => {
+      calls.push(`publish:${snapshot.workspaceId}`);
+      if (snapshot.workspaceId === "ws-b") throw new Error("interrupted");
+      return { outcome: "ok", groups: [], directoryVersion: snapshot.directoryVersion };
+    },
+  });
+  assert.deepEqual(published, { renewed: ["ws-a"], failed: ["ws-b"] });
+  assert.deepEqual(calls, ["snapshot:ws-a", "publish:ws-a", "snapshot:ws-b", "publish:ws-b"]);
+
+  const dropped = await renewWorkspaceDirectories({
+    workspaceIds: ["ws-c"],
+    snapshot: async (workspaceId) => directorySnapshot(workspaceId, 3),
+    publish: async () => ({ outcome: "unavailable" }),
+  });
+  assert.deepEqual(dropped, { renewed: [], failed: ["ws-c"] });
 });
 
 test("a group share changes one gid and leaves an exact read in place", () => {

@@ -6852,7 +6852,10 @@ paths:
         version in the same transaction as the ACL change. Mode and per-person
         grants are left unchanged. A second grant of the same group does not
         write. A stale directory is 409 `directory_stale` and nothing is
-        written to the session. A cookie-carried request needs an allowed Origin.
+        written to the session. A new grant from a snapshot whose lease has
+        ended is 409 `directory_expired` and nothing is written; publish the
+        directory and retry. Removing a grant still succeeds. A cookie-carried
+        request needs an allowed Origin.
       requestBody:
         required: true
         content:
@@ -14359,7 +14362,7 @@ components:
       properties:
         error:
           type: string
-          enum: [invalid_request, unknown_members, not_access_admin, csrf_rejected, forbidden, handoff_not_exchanged, not_found, session_access_not_configured, group_directory_unavailable, unknown_group, conflict, directory_stale, session_access_unavailable, directory_unavailable, session_access_outcome_unknown]
+          enum: [invalid_request, unknown_members, not_access_admin, csrf_rejected, forbidden, handoff_not_exchanged, not_found, session_access_not_configured, group_directory_unavailable, unknown_group, conflict, directory_stale, directory_expired, session_access_unavailable, directory_unavailable, session_access_outcome_unknown]
         message:
           type: string
         currentVersion:
@@ -14367,7 +14370,7 @@ components:
           description: With conflict.
         directoryVersion:
           type: [integer, "null"]
-          description: With directory_stale, the directory version relaygate already has.
+          description: With directory_stale or directory_expired, the directory version relaygate already has.
         emails:
           type: array
           items:
@@ -15516,7 +15519,7 @@ components:
         not_found (an administrator naming a session relaygate does not know),
         session_access_not_configured, group_directory_unavailable,
         unknown_group, or a workspace outside the tenant; 409 conflict with
-        currentVersion, or directory_stale; 503 session_access_unavailable or
+        currentVersion, directory_stale, or directory_expired; 503 session_access_unavailable or
         directory_unavailable; 504 session_access_outcome_unknown (a write
         whose answer was lost).
       content:

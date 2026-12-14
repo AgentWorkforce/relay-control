@@ -373,8 +373,19 @@ Before the write, Control publishes the workspace directory
 (`PUT /internal/v1/directory` on the session read API, with the issuer secret)
 and reads the gid relaygate allocated. Relaygate owns that gid. The ACL write
 names that authenticated workspace and the directory version just read.
-Relaygate compares the version in the same transaction as the ACL write. A
-newer directory is 409 `directory_stale` and the session is not changed. If the
+Relaygate compares the version in the same transaction as the ACL write. It
+does not take the session's workspace from that write. Before the write it
+reads the session metadata from the read API with the service token and
+requires the response header `x-relayhistory-workspace-id` to name this
+workspace. The first matching attestation is stored. A session with no
+attestation, or a workspace other than the one history names, is refused
+and the session is not changed. If that read fails, the answer is 503 and
+the session is not changed. A
+newer directory is 409 `directory_stale` and the session is not changed. A
+new or changed grant from a snapshot whose lease has ended is 409
+`directory_expired` and the session is not changed. Publish the directory
+and retry the grant. Removing a grant, including a reset, still succeeds
+after the lease ends. If the
 directory cannot be published, the answer is 503 `directory_unavailable` and
 the session is not changed. A group that is not an active directory group
 cannot be granted (404 `unknown_group`). Removing a share accepts an active
@@ -398,9 +409,12 @@ grants nothing from a published snapshot whose `validUntil` is missing or
 past. That expiry needs no newer snapshot and no further share. A publish at
 the same directory version leaves `validUntil` unchanged: matching bytes are
 unchanged, and different bytes are rejected. Extending the lease takes a
-newer directory version. Control renews by advancing the version 30 seconds
-after the snapshot was issued, and the next publish of that version extends
-the lease.
+newer directory version. Control republishes each enabled workspace about
+every 10 seconds with the same issuer-secret PUT, without an access-admin
+call, and only when the read API URL and secret are set. The snapshot
+advances the directory version 30 seconds after it was issued, and publishing
+that newer version extends the lease. A failed renewal does not extend the
+lease. Reads stop when the published lease ends.
 
 Every upstream call carries the acting person's own read token, minted for
 that person with reader kind `mcp` (tools), `browser` (cookie) or `device`

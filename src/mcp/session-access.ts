@@ -79,7 +79,7 @@ function answer<T>(result: AccessResult<T>, render: (value: T) => Record<string,
   }
   const data: Record<string, unknown> = { outcome: result.outcome, message: result.message };
   if (result.outcome === "conflict") data.current_version = result.currentVersion;
-  if (result.outcome === "directory_stale") data.directory_version = result.directoryVersion;
+  if (result.outcome === "directory_stale" || result.outcome === "directory_expired") data.directory_version = result.directoryVersion;
   if (result.outcome === "unknown_members") data.emails = result.emails;
   return { isError: true, structuredContent: data, content: [{ type: "text" as const, text: JSON.stringify(data) }] };
 }

@@ -886,6 +886,31 @@ test("dashboard: a newer directory revision does not change the session", async 
   assert.equal(policy.version, 1);
 });
 
+test("dashboard: an expired directory grant is directory_expired and does not change the session", async (t) => {
+  const env = await setup(t);
+  const directory = new WorkspaceGroupDirectory(env.database, env.workspace.id);
+  await directory.enable();
+  const founders = await directory.createGroup();
+  env.gate.replies.set(`PATCH ${SESSION}`, {
+    status: 409,
+    body: JSON.stringify({
+      ok: false,
+      error: { code: "relaygate_conflict" },
+      detail: "directory_expired",
+      directoryVersion: 4,
+    }),
+  });
+  const expired = await env.http("POST", env.route("/groups"), { body: { groupId: founders } });
+  assert.equal(expired.status, 409, JSON.stringify(expired.body));
+  assert.equal(expired.body.error, "directory_expired");
+  assert.equal(expired.body.directoryVersion, 4);
+  assert.match(expired.body.message, /Publish the directory and retry/);
+  const policy = env.gate.policies.get(SESSION);
+  assert.ok(policy);
+  assert.equal(policy.version, 1);
+  assert.deepEqual(policy.acl, [{ gid: 12, perm: "r" }]);
+});
+
 test("dashboard: a group share writes nothing when the directory or the access check fails", async (t) => {
   const env = await setup(t);
   const directory = new WorkspaceGroupDirectory(env.database, env.workspace.id);
