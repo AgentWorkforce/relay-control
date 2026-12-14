@@ -357,20 +357,19 @@ async function replace(
       [workspace.id, principal.userId, sourceId, rows.map(row => row.remoteId), workspace.relaycastWorkspaceId],
     );
     for (const row of rows) {
-      if (row.native_session) {
-        // A remote agent ID can survive reassignment to a different native
-        // chat. Lock its identity before invalidating links to the old chat.
-        const previous = await tx.query<{ id: string }>(
-          `SELECT id FROM desktop_relay_identities
-            WHERE workspace_id = $1 AND user_id = $2 AND source_id = $3 AND agent_remote_id = $4
-              AND native_session_id IS NOT NULL
-              AND (native_session_kind, native_session_id) IS DISTINCT FROM ($5::text, $6::text)
-            FOR UPDATE`,
-          [workspace.id, principal.userId, sourceId, row.remoteId, row.native_session.kind, row.native_session.id],
-        );
-        if (previous.rows[0]) {
-          await tx.query("DELETE FROM desktop_relay_session_bindings WHERE desktop_identity_id = $1", [previous.rows[0].id]);
-        }
+      const nativeKind = row.native_session?.kind ?? null;
+      const nativeId = row.native_session?.id ?? null;
+      // An omitted native session breaks continuity for existing links.
+      // Lock the changed row so a bind cannot race the invalidation.
+      const previous = await tx.query<{ id: string }>(
+        `SELECT id FROM desktop_relay_identities
+          WHERE workspace_id = $1 AND user_id = $2 AND source_id = $3 AND agent_remote_id = $4
+            AND (native_session_kind, native_session_id) IS DISTINCT FROM ($5::text, $6::text)
+          FOR UPDATE`,
+        [workspace.id, principal.userId, sourceId, row.remoteId, nativeKind, nativeId],
+      );
+      if (previous.rows[0]) {
+        await tx.query("DELETE FROM desktop_relay_session_bindings WHERE desktop_identity_id = $1", [previous.rows[0].id]);
       }
       await tx.query(
         `INSERT INTO desktop_relay_identities
@@ -394,7 +393,7 @@ async function replace(
         [
           workspace.id, workspace.organizationId, principal.userId, workspace.relaycastWorkspaceId, sourceId,
           row.name, row.remoteId, row.address, encryptSecret(row.token, keyring.active),
-          row.native_session?.kind ?? null, row.native_session?.id ?? null, randomUUID(),
+          nativeKind, nativeId, randomUUID(),
         ],
       );
     }

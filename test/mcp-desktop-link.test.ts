@@ -193,6 +193,27 @@ test("reassigning a native registration clears only its stale transport links", 
   assert.equal(structured(await join(f.client, replacement.address)).already_joined, false);
 });
 
+test("transport links cannot cross a gap in native metadata", async (t) => {
+  const f = await linkedDesktop(t);
+  const legacy = f.identity(f.chat);
+  const chat = { ...legacy, native_session: { kind: "codex", id: randomUUID() } };
+  const join = () => f.client.callTool({ name: "join_relay", arguments: { desktop_address: f.address } });
+  const status = () => f.client.callTool({ name: "relay_status" });
+  assert.equal((await f.sync([chat])).status, 200);
+  assert.equal(structured(await join()).joined, true);
+
+  assert.equal((await f.sync([legacy])).status, 200);
+  assert.equal(structured(await status()).joined, false);
+  assert.equal(structured(await join()).already_joined, false);
+  assert.equal((await f.sync([legacy])).status, 200);
+  assert.equal(structured(await status()).joined, true);
+
+  const replacement = { ...chat, native_session: { ...chat.native_session, id: randomUUID() } };
+  assert.equal((await f.sync([replacement])).status, 200);
+  assert.equal(structured(await status()).joined, false);
+  assert.equal(structured(await join()).already_joined, false);
+});
+
 test("desktop_address cannot be combined with name or description", async (t) => {
   const f = await linkedDesktop(t);
   for (const extra of [{ name: "owner-hosted" }, { description: "Reviews" }]) {
