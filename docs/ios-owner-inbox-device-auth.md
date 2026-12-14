@@ -90,10 +90,14 @@ do not rebuild that reference from the live staging database to hide drift.
 Migration `0120_ios_native_session_retirement.sql` repairs the persistent session
 requirement from `0117` without changing that migration or its ledger checksum.
 Consent and verifier completion remain persistent checks. A transition trigger
-also requires a linked session when a row is first inserted as, or enters,
-native `consumed` state. Later session deletion may null that link through the
-existing foreign key while preserving the proof receipt. The retired bearer
-cannot authenticate and the consumed device code cannot mint another session.
+also requires a linked session with the same approving user, organization and
+workspace when a row is first inserted as, or enters, native `consumed` state.
+The session is locked while that binding commits. Consumed native receipts
+cannot be reopened, reclassified or rebound. Clearing a link while its session
+exists is refused; later session deletion may null it through the existing
+foreign key while preserving the proof receipt. A retired receipt cannot be
+bound to another session. The retired bearer cannot authenticate and the
+consumed device code cannot mint another session.
 Complete this forward migration before serving the candidate. Reconcile the
 entire pending migration set, backup and approved staging scope with the operator;
 authorization for one filename is not authority to apply an unknown pending batch.

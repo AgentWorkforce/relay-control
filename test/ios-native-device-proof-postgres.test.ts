@@ -51,7 +51,10 @@ async function fixture(t: test.TestContext, beforeRepair = false) {
   const decide = (userCode: string) => store.decideDeviceAuthorization({ userCode, approve: true, ...person,
     sessionId: browser.sessionId, iosBrowserAccessToken: browser.accessToken });
   const collect = (deviceCode: string) => store.pollDeviceAuthorization(deviceCode, "device", undefined, verifier);
-  return { database, store, person, browser, start, decide, collect };
+  // Expected constraint refusals run on checked-out clients and roll back.
+  // pool.query(error) would discard an isolated, search-path-configured client.
+  const query = (sql: string, params: unknown[] = []) => database.transaction(tx => tx.query(sql, params));
+  return { database, query, store, person, browser, start, decide, collect };
 }
 
 test("forward native retirement migration preserves applied checksums, proof and replay refusal", options, async t => {
@@ -61,9 +64,9 @@ test("forward native retirement migration preserves applied checksums, proof and
   const issued = await e.collect(started.deviceCode);
   assert.equal(issued.kind, "issued");
   if (issued.kind !== "issued") return;
-  const ledger = () => e.database.query("SELECT name,checksum FROM control_schema_migrations ORDER BY name");
+  const ledger = () => e.query("SELECT name,checksum FROM control_schema_migrations ORDER BY name");
   const before = (await ledger()).rows;
-  await assert.rejects(e.database.query("DELETE FROM token_sessions WHERE id=$1", [issued.tokens.sessionId]),
+  await assert.rejects(e.query("DELETE FROM token_sessions WHERE id=$1", [issued.tokens.sessionId]),
     { code: "23514", constraint: "device_authorizations_ios_proof_check" });
   await migrate(e.database);
   const after = (await ledger()).rows;
@@ -71,18 +74,41 @@ test("forward native retirement migration preserves applied checksums, proof and
   assert.equal(after.filter(row => row.name === repair).length, 1);
   await migrate(e.database);
   assert.deepEqual((await ledger()).rows, after);
-  await e.database.query("DELETE FROM token_sessions WHERE id=$1", [issued.tokens.sessionId]);
-  const receipt = (await e.database.query(`SELECT status,api_token_session_id,ios_consented_at,ios_verified_at
-    FROM device_authorizations WHERE user_code=$1`, [started.userCode])).rows[0]!;
+  const receiptState = async () => (await e.query(`SELECT status,client_kind,api_token_session_id,
+    ios_consented_at,ios_verified_at FROM device_authorizations WHERE user_code=$1`, [started.userCode])).rows[0]!;
+  const linked = await receiptState();
+  for (const assignment of ["api_token_session_id=NULL", `api_token_session_id='${e.browser.sessionId}'`]) {
+    await assert.rejects(e.query(`UPDATE device_authorizations SET ${assignment} WHERE user_code=$1`, [started.userCode]),
+      { code: "23514", constraint: "device_authorizations_ios_consumed_session" });
+    assert.deepEqual(await receiptState(), linked);
+  }
+  for (const assignment of ["status='approved'", "status='pending'", "status='denied'", "status='expired'",
+    "client_kind=NULL", "client_kind='ordinary'"]) {
+    await assert.rejects(e.query(`UPDATE device_authorizations SET ${assignment} WHERE user_code=$1`, [started.userCode]),
+      { code: "23514", constraint: "device_authorizations_ios_consumed_terminal" });
+    assert.deepEqual(await receiptState(), linked);
+  }
+  await e.query("DELETE FROM token_sessions WHERE id=$1", [issued.tokens.sessionId]);
+  const receipt = await receiptState();
   assert.equal(receipt.status, "consumed");
   assert.equal(receipt.api_token_session_id, null);
   assert.ok(receipt.ios_consented_at);
   assert.ok(receipt.ios_verified_at);
+  for (const sessionId of [e.browser.sessionId, issued.tokens.sessionId]) {
+    await assert.rejects(e.query("UPDATE device_authorizations SET api_token_session_id=$2 WHERE user_code=$1",
+      [started.userCode, sessionId]), { code: "23514", constraint: "device_authorizations_ios_consumed_session" });
+    assert.deepEqual(await receiptState(), receipt);
+  }
+  for (const assignment of ["status='approved'", "client_kind=NULL"]) {
+    await assert.rejects(e.query(`UPDATE device_authorizations SET ${assignment} WHERE user_code=$1`, [started.userCode]),
+      { code: "23514", constraint: "device_authorizations_ios_consumed_terminal" });
+    assert.deepEqual(await receiptState(), receipt);
+  }
   for (const column of ["ios_consented_at", "ios_verified_at"]) {
-    await assert.rejects(e.database.query(`UPDATE device_authorizations SET ${column}=NULL WHERE user_code=$1`, [started.userCode]),
+    await assert.rejects(e.query(`UPDATE device_authorizations SET ${column}=NULL WHERE user_code=$1`, [started.userCode]),
       { code: "23514", constraint: "device_authorizations_ios_proof_check" });
   }
-  const sessions = () => e.database.query("SELECT count(*)::int AS n FROM token_sessions");
+  const sessions = () => e.query("SELECT count(*)::int AS n FROM token_sessions");
   const beforeReplay = (await sessions()).rows;
   assert.deepEqual(await e.collect(started.deviceCode), { kind: "error", error: "invalid_grant", intervalSeconds: 0 });
   assert.deepEqual((await sessions()).rows, beforeReplay);
@@ -92,12 +118,12 @@ test("forward native retirement migration preserves applied checksums, proof and
 test("native consumption requires atomic session linkage and verified proof; ordinary grants still retire", options, async t => {
   const e = await fixture(t);
   const started = await e.start();
-  await assert.rejects(e.database.query("UPDATE device_authorizations SET status='approved' WHERE user_code=$1", [started.userCode]),
+  await assert.rejects(e.query("UPDATE device_authorizations SET status='approved' WHERE user_code=$1", [started.userCode]),
     { code: "23514", constraint: "device_authorizations_ios_proof_check" });
   assert.equal(await e.decide(started.userCode), "approved");
-  await assert.rejects(e.database.query(`UPDATE device_authorizations SET status='consumed',ios_verified_at=clock_timestamp()
+  await assert.rejects(e.query(`UPDATE device_authorizations SET status='consumed',ios_verified_at=clock_timestamp()
     WHERE user_code=$1`, [started.userCode]), { code: "23514", constraint: "device_authorizations_ios_session_at_consumption" });
-  await assert.rejects(e.database.query(`INSERT INTO device_authorizations
+  await assert.rejects(e.query(`INSERT INTO device_authorizations
     (id,device_code_hash,user_code,status,interval_seconds,expires_at,client_kind,ios_code_challenge,ios_consented_at,ios_verified_at)
     VALUES($1,$2,$3,'consumed',0,clock_timestamp()+interval '1 minute','ios_native',$4,clock_timestamp(),clock_timestamp())`,
   [randomUUID(), hashSecret(randomUUID()), randomUUID(), challenge]),
@@ -112,7 +138,7 @@ test("native consumption requires atomic session linkage and verified proof; ord
       hashSecret(randomUUID()), hashSecret(randomUUID())]);
     await tx.query("UPDATE device_authorizations SET status='consumed',api_token_session_id=$2 WHERE user_code=$1", [started.userCode, tokenId]);
   }), { code: "23514", constraint: "device_authorizations_ios_proof_check" });
-  assert.equal((await e.database.query("SELECT id FROM token_sessions WHERE id=$1", [tokenId])).rows.length, 0);
+  assert.equal((await e.query("SELECT id FROM token_sessions WHERE id=$1", [tokenId])).rows.length, 0);
   assert.equal((await e.store.findDeviceAuthorization(started.userCode))!.status, "approved");
   assert.equal((await e.collect(started.deviceCode)).kind, "issued");
 
@@ -122,5 +148,48 @@ test("native consumption requires atomic session linkage and verified proof; ord
   assert.deepEqual(await e.collect(ordinary.deviceCode), { kind: "error", error: "invalid_grant", intervalSeconds: 0 });
   const plain = await e.store.pollDeviceAuthorization(ordinary.deviceCode);
   assert.equal(plain.kind, "issued");
-  if (plain.kind === "issued") await e.database.query("DELETE FROM token_sessions WHERE id=$1", [plain.tokens.sessionId]);
+  if (plain.kind === "issued") await e.query("DELETE FROM token_sessions WHERE id=$1", [plain.tokens.sessionId]);
+});
+
+test("initial native session linkage refuses another account, workspace or organization", options, async t => {
+  const e = await fixture(t);
+  const started = await e.start();
+  assert.equal(await e.decide(started.userCode), "approved");
+  const otherUser = randomUUID();
+  await e.query("INSERT INTO users(id,email,name) VALUES($1,$2,'Other person')", [otherUser, `ios-${otherUser}@fixture.test`]);
+  await e.query("INSERT INTO organization_memberships(organization_id,user_id,role) VALUES($1,$2,'member')",
+    [e.person.organizationId, otherUser]);
+  const otherWorkspace = randomUUID();
+  await e.query(`INSERT INTO workspaces(id,organization_id,name,relaycast_workspace_id,relaycast_api_key_ciphertext)
+    VALUES($1,$2,'Other workspace',$3,'x')`, [otherWorkspace, e.person.organizationId, `rc-${otherWorkspace}`]);
+  const otherOrganization = randomUUID();
+  const foreignWorkspace = randomUUID();
+  await e.query("INSERT INTO organizations(id,name) VALUES($1,'Other organization')", [otherOrganization]);
+  await e.query("INSERT INTO organization_memberships(organization_id,user_id,role) VALUES($1,$2,'owner')",
+    [otherOrganization, e.person.userId]);
+  await e.query(`INSERT INTO workspaces(id,organization_id,name,relaycast_workspace_id,relaycast_api_key_ciphertext)
+    VALUES($1,$2,'Foreign workspace',$3,'x')`, [foreignWorkspace, otherOrganization, `rc-${foreignWorkspace}`]);
+  const wrongIdentities = [
+    { ...e.person, userId: otherUser },
+    { ...e.person, workspaceId: otherWorkspace },
+    { ...e.person, organizationId: otherOrganization, workspaceId: foreignWorkspace },
+  ];
+  for (const person of wrongIdentities) {
+    const session = await e.database.transaction(tx => e.store.issueBrowserSession(tx, { ...person, label: "Wrong binding fixture" }));
+    await assert.rejects(e.query(`UPDATE device_authorizations SET status='consumed',
+      ios_verified_at=clock_timestamp(),api_token_session_id=$2 WHERE user_code=$1`, [started.userCode, session.sessionId]),
+    { code: "23514", constraint: "device_authorizations_ios_session_binding" });
+    await assert.rejects(e.query(`INSERT INTO device_authorizations
+      (id,device_code_hash,user_code,status,interval_seconds,expires_at,client_kind,ios_code_challenge,
+       ios_consented_at,ios_verified_at,approved_by_user_id,organization_id,workspace_id,api_token_session_id)
+      VALUES($1,$2,$3,'consumed',0,clock_timestamp()+interval '1 minute','ios_native',$4,
+        clock_timestamp(),clock_timestamp(),$5,$6,$7,$8)`,
+    [randomUUID(), hashSecret(randomUUID()), randomUUID(), challenge, e.person.userId,
+      e.person.organizationId, e.person.workspaceId, session.sessionId]),
+    { code: "23514", constraint: "device_authorizations_ios_session_binding" });
+    const grant = (await e.query(`SELECT status,api_token_session_id,ios_verified_at
+      FROM device_authorizations WHERE user_code=$1`, [started.userCode])).rows[0]!;
+    assert.deepEqual(grant, { status: "approved", api_token_session_id: null, ios_verified_at: null });
+  }
+  assert.equal((await e.collect(started.deviceCode)).kind, "issued");
 });
