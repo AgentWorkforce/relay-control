@@ -371,12 +371,15 @@ before it reads the workspace directory or publishes it. That check does not
 say whether the session or the group exists. A denial does not publish.
 Before the write, Control publishes the workspace directory
 (`PUT /internal/v1/directory` on the session read API, with the issuer secret)
-and reads the gid relaygate allocated. Relaygate owns that gid. A stale
-directory is 409 `directory_stale` and the session is not changed. If the
+and reads the gid relaygate allocated. Relaygate owns that gid. The ACL write
+names that authenticated workspace and the directory version just read.
+Relaygate compares the version in the same transaction as the ACL write. A
+newer directory is 409 `directory_stale` and the session is not changed. If the
 directory cannot be published, the answer is 503 `directory_unavailable` and
 the session is not changed. A group that is not an active directory group
 cannot be granted (404 `unknown_group`). Removing a share accepts an active
-or tombstoned group. Granting the same group again does not write.
+or tombstoned group. Each retired share can be removed on its own. Granting
+the same group again does not write.
 
 The response is `{ access, groups }`. `groups` lists the directory groups
 currently on the ACL: `{ groupId, gid, perm, state }`. There is no display
@@ -385,7 +388,9 @@ that label is the DELETE. relaygate still requires a session access
 administrator, and checks that before it looks the session up. This route
 does not widen who can administer access. People who later join the group
 inherit the read. People who leave, and agents acting for them, lose it on
-the next request after the published snapshot.
+the next request. A published membership also stops granting that read when
+its `validUntil` is missing or past, without another share and without a
+newer snapshot. A same-version republish does not extend that lease.
 
 Every upstream call carries the acting person's own read token, minted for
 that person with reader kind `mcp` (tools), `browser` (cookie) or `device`

@@ -19,7 +19,9 @@ import {
  * Control does not allocate gids and does not store the session ACL. It
  * asks relaygate whether the caller may administer the session, and only then
  * publishes the workspace directory, reads the gid relaygate allocated, and
- * replaces that one `{gid, perm: "r"}` entry at the current version. A denial
+ * replaces that one `{gid, perm: "r"}` entry at the current session version
+ * and the directory version just read. The workspace id is the authenticated
+ * workspace. A denial
  * does not read or publish the directory. Mode and
  * the per-person list stay as they are. A session may carry several groups;
  * each call changes one.
@@ -37,7 +39,7 @@ export type DirectoryGroupView = {
 };
 
 export type DirectoryPublish =
-  | { outcome: "ok"; groups: DirectoryGroupView[] }
+  | { outcome: "ok"; groups: DirectoryGroupView[]; directoryVersion: number }
   | { outcome: "stale"; directoryVersion: number | null }
   | { outcome: "unavailable" };
 
@@ -132,7 +134,7 @@ function knownGroup(snapshot: WorkspaceDirectory, groupId: string) {
 }
 
 async function publishedGroups(deps: GroupShareDeps, snapshot: WorkspaceDirectory): Promise<
-  { outcome: "ok"; groups: DirectoryGroupView[] } | GroupShareFailure
+  { outcome: "ok"; groups: DirectoryGroupView[]; directoryVersion: number } | GroupShareFailure
 > {
   let published: DirectoryPublish;
   try {
@@ -148,7 +150,7 @@ async function publishedGroups(deps: GroupShareDeps, snapshot: WorkspaceDirector
     };
   }
   if (published.outcome !== "ok") return unavailable("The workspace directory could not be published. Nothing was changed.");
-  return { outcome: "ok", groups: published.groups };
+  return { outcome: "ok", groups: published.groups, directoryVersion: published.directoryVersion };
 }
 
 /** Relaygate answers 403 before it looks the session up. Stop there, before the directory. */
@@ -186,6 +188,8 @@ async function replaceOne(
     groups: next.acl,
     reason: action === "grant" ? SHARE_REASON : UNSHARE_REASON,
     expectedVersion: current.value.version,
+    workspaceId: loaded.snapshot.workspaceId,
+    expectedDirectoryVersion: view.directoryVersion,
   });
   if (written.outcome !== "ok") return written;
   return { outcome: "ok", value: { access: written.value, groups: labels(written.value, view.groups) } };
@@ -292,9 +296,16 @@ export async function publishWorkspaceDirectory(
       signal: AbortSignal.timeout(10_000),
       headers: { authorization: `Bearer ${api.secret}`, accept: "application/json" },
     });
-    const groups = viewOf(await readJson(get), snapshot.workspaceId);
-    if (!get.ok || !groups) return { outcome: "unavailable" };
-    return { outcome: "ok", groups };
+    const listed = await readJson(get);
+    const groups = viewOf(listed, snapshot.workspaceId);
+    const directoryVersion = isRecord(listed) && Number.isSafeInteger(listed.directoryVersion) && (listed.directoryVersion as number) >= 0
+      ? listed.directoryVersion as number
+      : null;
+    if (!get.ok || !groups || directoryVersion === null) return { outcome: "unavailable" };
+    if (directoryVersion !== snapshot.directoryVersion) {
+      return { outcome: "stale", directoryVersion };
+    }
+    return { outcome: "ok", groups, directoryVersion };
   } catch {
     return { outcome: "unavailable" };
   }

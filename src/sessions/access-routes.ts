@@ -78,6 +78,7 @@ export const ACCESS_HTTP: Record<AccessFailure["outcome"], { status: number; err
   not_found: { status: 404, error: "not_found" },
   not_access_admin: { status: 403, error: "not_access_admin" },
   conflict: { status: 409, error: "conflict" },
+  directory_stale: { status: 409, error: "directory_stale" },
   unknown_members: { status: 400, error: "unknown_members" },
   invalid_request: { status: 400, error: "invalid_request" },
   unavailable: { status: 503, error: "session_access_unavailable" },
@@ -89,6 +90,7 @@ export const ACCESS_HTTP: Record<AccessFailure["outcome"], { status: number; err
 function failureBody(result: AccessFailure): Record<string, unknown> {
   const body: Record<string, unknown> = { error: ACCESS_HTTP[result.outcome].error, message: result.message };
   if (result.outcome === "conflict") body.currentVersion = result.currentVersion;
+  if (result.outcome === "directory_stale") body.directoryVersion = result.directoryVersion;
   if (result.outcome === "unknown_members") body.emails = result.emails;
   return body;
 }

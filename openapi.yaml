@@ -6847,7 +6847,9 @@ paths:
       description: |
         Grant one active workspace directory group `r` on this session.
         Control publishes the directory, reads the gid relaygate allocated,
-        and replaces the ACL with that one entry added. Mode and per-person
+        and replaces the ACL with that one entry added. The write names this
+        workspace and the directory version just read. Relaygate compares that
+        version in the same transaction as the ACL change. Mode and per-person
         grants are left unchanged. A second grant of the same group does not
         write. A stale directory is 409 `directory_stale` and nothing is
         written to the session. A cookie-carried request needs an allowed Origin.
@@ -6877,10 +6879,11 @@ paths:
       operationId: unshareSessionFromGroup
       description: |
         Remove one workspace directory group's entries from this session.
-        The group may be active or tombstoned. Other ACL entries stay.
-        Mode and per-person grants are left unchanged. Removing a group that
-        is not on the ACL does not write. A cookie-carried request needs an
-        allowed Origin.
+        The group may be active or tombstoned. Other ACL entries stay,
+        including another retired share. The write names this workspace and
+        the directory version just read. Mode and per-person grants are left
+        unchanged. Removing a group that is not on the ACL does not write.
+        A cookie-carried request needs an allowed Origin.
       requestBody:
         required: true
         content:

@@ -51,6 +51,7 @@ function relaygateStub() {
   const unreadable = new Set<string>();
   const directory = new Map<string, { version: number; body: string; groups: Map<string, { groupId: string; gid: number; state: "active" | "tombstoned" }> }>();
   const directoryTrace: string[] = [];
+  const directoryWrite = { bump: false };
   let nextDirectoryGid = 1_000_000;
   let serial = 0;
   const directoryCanonical = (value: Record<string, unknown>) => {
@@ -207,6 +208,31 @@ function relaygateStub() {
       res.end(JSON.stringify({ error: { code: "conflict", message: "stale" }, currentVersion: policy.version }));
       return;
     }
+    if (body.workspaceId !== undefined || body.expectedDirectoryVersion !== undefined) {
+      const workspaceId = typeof body.workspaceId === "string" ? body.workspaceId : "";
+      const expected = body.expectedDirectoryVersion;
+      if (!workspaceId || !Number.isSafeInteger(expected)) {
+        res.statusCode = 400;
+        res.end(JSON.stringify({ ok: false, error: { code: "relaygate_bad_request" }, detail: "directory workspace and version are required together" }));
+        return;
+      }
+      if (directoryWrite.bump) {
+        const held = directory.get(workspaceId);
+        if (held) held.version += 1;
+        directoryWrite.bump = false;
+      }
+      const row = directory.get(workspaceId);
+      if (!row || row.version !== expected) {
+        res.statusCode = 409;
+        res.end(JSON.stringify({
+          ok: false,
+          error: { code: "relaygate_conflict", message: "a concurrent request changed this; retry: directory_stale" },
+          detail: "directory_stale",
+          directoryVersion: row?.version ?? null,
+        }));
+        return;
+      }
+    }
     // relaygate records no before state for a session's first change.
     const first = !history.some((row) => row.session_id === sessionId);
     const before = first ? null : { mode: policy.mode, gid: 7, acl: policy.acl, users: policy.users, label: policy.label };
@@ -229,7 +255,7 @@ function relaygateStub() {
   const noteDirectory = (workspaceId: string, version: number) => {
     directory.set(workspaceId, { version, body: "{\"seed\":true}", groups: new Map() });
   };
-  return { server, mints, access, forced, replies, policies, history, actor, metadata, unreadable, directoryTrace, noteDirectory };
+  return { server, mints, access, forced, replies, policies, history, actor, metadata, unreadable, directoryTrace, directoryWrite, noteDirectory };
 }
 
 /**
@@ -791,6 +817,8 @@ test("dashboard: one workspace group read is added, repeated, and removed", asyn
   assert.equal(patch.body.mode, undefined);
   assert.equal(patch.body.users, undefined);
   assert.equal(patch.body.expectedVersion, 1);
+  assert.equal(patch.body.workspaceId, env.workspace.id);
+  assert.equal(typeof patch.body.expectedDirectoryVersion, "number");
   assert.equal(patch.body.reason, "share session with workspace group");
   assert.deepEqual(patch.body.acl, [{ gid: 12, perm: "r" }, { gid: foundersGid, perm: "r" }]);
   assert.deepEqual(env.gate.directoryTrace.slice(0, 2), ["PUT /internal/v1/directory", "GET /internal/v1/directory"]);
@@ -822,6 +850,8 @@ test("dashboard: one workspace group read is added, repeated, and removed", asyn
   assert.equal(removed.status, 200);
   assert.deepEqual(removed.body.groups.map((group: { groupId: string }) => group.groupId), [other]);
   assert.deepEqual(patches().at(-1)!.body.acl, [{ gid: 12, perm: "r" }, { gid: otherGid, perm: "r" }]);
+  assert.equal(patches().at(-1)!.body.workspaceId, env.workspace.id);
+  assert.equal(typeof patches().at(-1)!.body.expectedDirectoryVersion, "number");
   assert.equal(patches().at(-1)!.body.reason, "unshare session from workspace group");
   const repeat = await env.http("DELETE", env.route("/groups"), { body: { groupId: founders } });
   assert.equal(repeat.status, 200);
@@ -833,6 +863,27 @@ test("dashboard: one workspace group read is added, repeated, and removed", asyn
   assert.deepEqual(unshared.body.groups, []);
   assert.deepEqual(patches().at(-1)!.body.acl, [{ gid: 12, perm: "r" }]);
   assert.equal(unshared.body.access.mode, "640");
+});
+
+test("dashboard: a newer directory revision does not change the session", async (t) => {
+  const env = await setup(t);
+  const directory = new WorkspaceGroupDirectory(env.database, env.workspace.id);
+  await directory.enable();
+  const founders = await directory.createGroup();
+  env.gate.directoryWrite.bump = true;
+  const raced = await env.http("POST", env.route("/groups"), { body: { groupId: founders } });
+  assert.equal(raced.status, 409, JSON.stringify(raced.body));
+  assert.equal(raced.body.error, "directory_stale");
+  assert.equal(typeof raced.body.directoryVersion, "number");
+  const patch = env.gate.access.find((call) => call.method === "PATCH");
+  assert.ok(patch);
+  assert.equal(patch.body.workspaceId, env.workspace.id);
+  assert.equal(typeof patch.body.expectedDirectoryVersion, "number");
+  assert.ok((raced.body.directoryVersion as number) > (patch.body.expectedDirectoryVersion as number));
+  const policy = env.gate.policies.get(SESSION);
+  assert.ok(policy);
+  assert.deepEqual(policy.acl, [{ gid: 12, perm: "r" }]);
+  assert.equal(policy.version, 1);
 });
 
 test("dashboard: a group share writes nothing when the directory or the access check fails", async (t) => {
