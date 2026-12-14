@@ -1,3 +1,4 @@
+import { IOS_NATIVE_CLIENT } from "../auth/ios-native-proof.js";
 import { listPendingOwnerRequests } from "../human-inbox/inbox.js";
 import { ownerInbox, inboxClientBinding } from "../human-inbox/requests.js";
 import { InboxError, INBOX_REQUEST_ID, INBOX_CONFIRMATION_ID, type InboxActor } from "../human-inbox/engine.js";
@@ -163,7 +164,7 @@ export type DelegationRoutesInput = {
   internalServiceToken?: string | null;
 };
 
-type AuthMethod = "session" | "desktop_bearer";
+type AuthMethod = "session" | "desktop_bearer" | "ios_native_bearer";
 
 type Human = {
   principal: Principal;
@@ -506,6 +507,26 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
     )).rows[0] ?? null;
   }
 
+  /** A browser-consented and verifier-redeemed grant for this exact live session. */
+  async function iosNativeVerified(token: string, executor: SqlExecutor = input.database, lock = false): Promise<boolean> {
+    const proof = await executor.query(
+      `SELECT d.id FROM token_sessions s
+        JOIN device_authorizations d ON d.api_token_session_id = s.id
+         AND d.approved_by_user_id = s.user_id AND d.workspace_id = s.workspace_id
+         AND d.organization_id = s.organization_id
+        WHERE s.access_token_hash = $1 AND s.revoked_at IS NULL
+          AND s.access_token_expires_at > clock_timestamp() AND s.desktop_exchange_challenge IS NULL
+          AND s.provisioned_by_token_id IS NULL AND 'cli:auth' = ANY(s.scopes)
+          AND NOT ('mcp:desktop' = ANY(s.scopes)) AND d.client_kind = $2
+          AND d.status = 'consumed' AND d.approved_by_oauth_grant_id IS NULL
+          AND d.ios_code_challenge IS NOT NULL AND d.ios_consented_at IS NOT NULL AND d.ios_verified_at IS NOT NULL
+          AND (d.requested_workspace_id IS NULL OR d.requested_workspace_id = s.workspace_id)
+        ${lock ? "FOR SHARE OF s, d" : ""}`,
+      [hashSecret(token), IOS_NATIVE_CLIENT],
+    );
+    return proof.rows.length === 1;
+  }
+
   /** A redeemed browser-consent Desktop sign-in (Cloud's isVerifiedDesktopSignInBearer). */
   function desktopVerified(facts: SessionFacts | null, allowProvisioned: boolean): boolean {
     return Boolean(facts && facts.desktop_host_name && facts.desktop_verified_at && !facts.desktop_exchange_challenge
@@ -552,15 +573,18 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
 
   /** The credential half of human(): who the caller is, before any workspace lookup. */
   async function humanPrincipal(request: IncomingMessage, publicPath: string,
-    options: { write: boolean }): Promise<{ principal: Principal; authMethod: AuthMethod }> {
+    options: { write: boolean; allowIosNative?: boolean }): Promise<{ principal: Principal; authMethod: AuthMethod }> {
     const headerToken = bearer(request);
     let principal: Principal | null;
     let authMethod: AuthMethod;
     if (headerToken) {
       principal = await input.authenticateAccessToken(headerToken);
       if (!principal) return fail("unauthorized", "Unauthorized", 401);
-      if (!desktopVerified(await sessionFacts(headerToken), false)) fail("forbidden", "Forbidden", 403);
-      authMethod = "desktop_bearer";
+      if (desktopVerified(await sessionFacts(headerToken), false)) {
+        authMethod = "desktop_bearer";
+      } else if (options.allowIosNative && await iosNativeVerified(headerToken)) {
+        authMethod = "ios_native_bearer";
+      } else return fail("forbidden", "Forbidden", 403);
     } else {
       const cookie = publicPath.startsWith("/cloud/") ? controlSessionToken(request.headers.cookie) : null;
       principal = cookie ? await input.authenticateAccessToken(cookie) : null;
@@ -972,11 +996,12 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
         catch (error) { if (error instanceof InboxError) {if (error.status === 429) response.setHeader("retry-after","60");fail(error.code,error.message,error.status);} throw error; }
         return true;
       }
-      const { principal, authMethod } = await humanPrincipal(request, publicPath, { write: method !== "GET" });
+      const { principal, authMethod } = await humanPrincipal(request, publicPath, { write: method !== "GET", allowIosNative: true });
       if (principal.workspaceId !== workspaceId) fail("not_found", "Not found", 404);
       const token = bearer(request) ?? controlSessionToken(request.headers.cookie) ?? "";
       const actor: InboxActor = { kind: "owner", authMethod, client: inboxClientBinding(token),
         authorize: async tx => {
+          if (authMethod === "ios_native_bearer") return iosNativeVerified(token, tx as SqlExecutor, true);
           const facts = await sessionFacts(token, tx as SqlExecutor, true);
           return authMethod === "desktop_bearer" ? desktopVerified(facts, false)
             : Boolean(facts?.scopes.includes(ACCOUNT_SCOPE));
@@ -1026,8 +1051,8 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
     }
     if (sub === "inbox" || sub?.startsWith("inbox/questions/")) {
       if (method !== (sub === "inbox" ? "GET" : "POST")) fail("method_not_allowed", "Method not allowed", 405);
-      const { principal, authMethod } = await humanPrincipal(request, publicPath, { write: method === "POST" });
       const versionedInbox = sub === "inbox" && new URL(request.url ?? "/", "http://localhost").searchParams.get("inbox_version") === "1";
+      const { principal, authMethod } = await humanPrincipal(request, publicPath, { write: method === "POST", allowIosNative: versionedInbox });
       if (versionedInbox) {
         if (principal.workspaceId !== workspaceId) fail("not_found", "Not found", 404);
       } else await memberWorkspaceId(principal, workspaceId);
@@ -1041,6 +1066,7 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
           const credential = bearer(request) ?? controlSessionToken(request.headers.cookie) ?? "";
           const actor: InboxActor = { kind: "owner", authMethod, client: inboxClientBinding(credential),
             authorize: async tx => {
+              if (authMethod === "ios_native_bearer") return iosNativeVerified(credential, tx as SqlExecutor, true);
               const facts = await sessionFacts(credential, tx as SqlExecutor, true);
               return authMethod === "desktop_bearer" ? desktopVerified(facts, false) : Boolean(facts?.scopes.includes(ACCOUNT_SCOPE));
             } };
