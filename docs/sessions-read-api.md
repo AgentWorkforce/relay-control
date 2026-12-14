@@ -375,12 +375,16 @@ and reads the gid relaygate allocated. Relaygate owns that gid. The ACL write
 names that authenticated workspace and the directory version just read.
 Relaygate compares the version in the same transaction as the ACL write. It
 does not take the session's workspace from that write. Before the write it
-reads the session metadata from the read API with the service token and
-requires the response header `x-relayhistory-workspace-id` to name this
-workspace. The first matching attestation is stored. A session with no
-attestation, or a workspace other than the one history names, is refused
-and the session is not changed. If that read fails, the answer is 503 and
-the session is not changed. A
+reads the session metadata from the read API with the service token. A 200
+establishes that the session exists in that org, workspace and session. The
+response header `x-relayhistory-workspace-id` repeats the verified token
+workspace and must match this workspace. It does not prove the session id is
+unique across workspaces. Relaygate stores the binding only in the same
+transaction as a successful ACL write, after the version and lease checks. A
+stale or expired write stores nothing. A missing scoped read, or a binding
+already committed for another workspace, is refused and the session is not
+changed. If that read fails, the answer is 503 and the session is not
+changed. A
 newer directory is 409 `directory_stale` and the session is not changed. A
 new or changed grant from a snapshot whose lease has ended is 409
 `directory_expired` and the session is not changed. Publish the directory
