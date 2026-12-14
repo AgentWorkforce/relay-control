@@ -133,6 +133,7 @@ import { abandonEnvironmentCleanup, disconnectEnvironments, setupEnvironments } 
 import { disconnectReplicas, purgeMemberReplicas, releaseMemberReplicas, ReplicasError } from "./replicas/service.js";
 import { isAmpPath } from "./amp/routes.js";
 import { createEventsShimRoutes, isEventsShimPath } from "./events-shim/routes.js";
+import { createAgentWakeHandler, isAgentWakePath } from "./agent-wake/routes.js";
 import type { AgentLinkDeps } from "./events-shim/agent-link.js";
 import { PostgresEventsShimStore } from "./events-shim/store.js";
 import { purgeMemberAmp, releaseMemberAmp } from "./amp/service.js";
@@ -864,6 +865,18 @@ export function createApp(input: {
     agentRules,
     ...(cursorCloud ? { cursorCloud } : {}),
     ...(input.now ? { now: input.now } : {}),
+  });
+  // Agent wake webhooks (docs/agent-wake-webhooks.md): off unless callback origins are configured.
+  const agentWake = createAgentWakeHandler({
+    browserOrigins,
+    deps: config.agentWakeCallbackOrigins?.length ? {
+      database: store.database,
+      keyring: config.encryptionKeyring,
+      relaycast: createRelaycastClient({ internalOrigin: config.relaycastUrl, fetchImpl: input.messagingFetch }),
+      publicBaseUrl: config.publicBaseUrl,
+      callbackOrigins: config.agentWakeCallbackOrigins,
+      now: input.now ?? (() => new Date()),
+    } : null,
   });
   const desktopMcpCredentials = new DesktopMcpCredentials(store.database);
   // Events shim (docs/events-shim.md): webhook inboxes that wake an agent.
@@ -1707,6 +1720,10 @@ export function createApp(input: {
         return;
       }
       if (await replicas.handle(request, response, path, method, { workspaceAccess, bearer, json })) return;
+    }
+    // Agent wake webhooks: 404 before any authentication while off.
+    if (isAgentWakePath(path)) {
+      if (await agentWake(request, response, path, method, { workspaceAccess, bearer, json })) return;
     }
     // Events shim: 404 before any authentication while the feature is off.
     if (isEventsShimPath(path)) {
