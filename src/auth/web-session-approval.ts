@@ -191,6 +191,8 @@ export async function approveDeviceForWebSession(database: Database, input: {
       `UPDATE device_authorizations
           SET status = 'approved', approved_at = $2, approved_by_user_id = $3,
               organization_id = $4, workspace_id = $5, approved_via = $6, approved_by_oauth_grant_id = $7,
+              desktop_host_name = CASE WHEN desktop_proof_required THEN NULL ELSE desktop_host_name END,
+              desktop_consent_checked_at = CASE WHEN desktop_proof_required THEN clock_timestamp() END,
               updated_at = $2
         WHERE id = $1 AND status = 'pending' AND expires_at > $2
           AND web_session_id = $8 AND web_session_contested_at IS NULL

@@ -130,7 +130,7 @@ Relaycast retries after 30 s, 2 min, 10 min, 30 min, 1 h and 2 h. Any other
 
 ## Storage
 
-Migration 0115 adds `agent_wake_webhooks`. The callback (`{url, secret}`) and
+Migration 0119 adds `agent_wake_webhooks`. The callback (`{url, secret}`) and
 the receiver secret are encrypted with the keyring. The Relaycast subscription
 ids are kept so that delete can remove them. Deleting the workspace deletes
 its webhooks. Their Relaycast subscriptions then stay until they are deleted
