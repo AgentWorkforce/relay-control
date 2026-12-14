@@ -1,0 +1,126 @@
+import assert from "node:assert/strict";
+import { createHash, randomUUID } from "node:crypto";
+import { copyFile, mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+import pg from "pg";
+import { hashSecret } from "../src/crypto.js";
+import { PostgresDatabase } from "../src/database.js";
+import { defaultMigrationsDirectory, migrate } from "../src/migrations.js";
+import { ControlPlaneStore } from "../src/store.js";
+import { isolatedPostgresPool } from "./support/postgres.js";
+
+const postgresUrl = process.env.TEST_DATABASE_URL;
+const options = { skip: postgresUrl ? false : "TEST_DATABASE_URL not set (native proof retirement)", timeout: 60_000 };
+const verifier = "v".repeat(43);
+const challenge = createHash("sha256").update(verifier).digest("base64url");
+const repair = "0120_ios_native_session_retirement.sql";
+
+async function fixture(t: test.TestContext, beforeRepair = false) {
+  const admin = new pg.Pool({ connectionString: postgresUrl, max: 2 });
+  const schema = `ios_proof_${randomUUID().replaceAll("-", "")}`;
+  await admin.query(`CREATE SCHEMA "${schema}"`);
+  const pool = await isolatedPostgresPool(postgresUrl!, schema, 4);
+  const database = new PostgresDatabase(pool);
+  t.after(async () => {
+    try { await database.close(); } finally {
+      try { await admin.query(`DROP SCHEMA "${schema}" CASCADE`); } finally { await admin.end(); }
+    }
+  });
+  if (beforeRepair) {
+    const directory = await mkdtemp(join(tmpdir(), "ios-proof-before-repair-"));
+    t.after(() => rm(directory, { recursive: true, force: true }));
+    for (const name of await readdir(defaultMigrationsDirectory())) {
+      if (name.endsWith(".sql") && name !== repair) {
+        await copyFile(join(defaultMigrationsDirectory(), name), join(directory, name));
+      }
+    }
+    await migrate(database, directory);
+  } else await migrate(database);
+  const person = { userId: randomUUID(), organizationId: randomUUID(), workspaceId: randomUUID() };
+  await database.query("INSERT INTO users(id,email,name) VALUES($1,$2,'Person')", [person.userId, `ios-${person.userId}@fixture.test`]);
+  await database.query("INSERT INTO organizations(id,name) VALUES($1,'Fixture')", [person.organizationId]);
+  await database.query("INSERT INTO organization_memberships(organization_id,user_id,role) VALUES($1,$2,'owner')", [person.organizationId, person.userId]);
+  await database.query(`INSERT INTO workspaces(id,organization_id,name,relaycast_workspace_id,relaycast_api_key_ciphertext)
+    VALUES($1,$2,'Fixture',$3,'x')`, [person.workspaceId, person.organizationId, `rc-${person.workspaceId}`]);
+  const store = new ControlPlaneStore(database, { active: { id: "test", key: Buffer.alloc(32, 5) } }, 0);
+  const browser = await database.transaction(tx => store.issueBrowserSession(tx, { ...person, label: "Browser" }));
+  const start = () => store.startDeviceAuthorization(undefined, null,
+    { iosChallenge: challenge, requestedWorkspaceId: person.workspaceId });
+  const decide = (userCode: string) => store.decideDeviceAuthorization({ userCode, approve: true, ...person,
+    sessionId: browser.sessionId, iosBrowserAccessToken: browser.accessToken });
+  const collect = (deviceCode: string) => store.pollDeviceAuthorization(deviceCode, "device", undefined, verifier);
+  return { database, store, person, browser, start, decide, collect };
+}
+
+test("forward native retirement migration preserves applied checksums, proof and replay refusal", options, async t => {
+  const e = await fixture(t, true);
+  const started = await e.start();
+  assert.equal(await e.decide(started.userCode), "approved");
+  const issued = await e.collect(started.deviceCode);
+  assert.equal(issued.kind, "issued");
+  if (issued.kind !== "issued") return;
+  const ledger = () => e.database.query("SELECT name,checksum FROM control_schema_migrations ORDER BY name");
+  const before = (await ledger()).rows;
+  await assert.rejects(e.database.query("DELETE FROM token_sessions WHERE id=$1", [issued.tokens.sessionId]),
+    { code: "23514", constraint: "device_authorizations_ios_proof_check" });
+  await migrate(e.database);
+  const after = (await ledger()).rows;
+  assert.deepEqual(after.filter(row => row.name !== repair), before);
+  assert.equal(after.filter(row => row.name === repair).length, 1);
+  await migrate(e.database);
+  assert.deepEqual((await ledger()).rows, after);
+  await e.database.query("DELETE FROM token_sessions WHERE id=$1", [issued.tokens.sessionId]);
+  const receipt = (await e.database.query(`SELECT status,api_token_session_id,ios_consented_at,ios_verified_at
+    FROM device_authorizations WHERE user_code=$1`, [started.userCode])).rows[0]!;
+  assert.equal(receipt.status, "consumed");
+  assert.equal(receipt.api_token_session_id, null);
+  assert.ok(receipt.ios_consented_at);
+  assert.ok(receipt.ios_verified_at);
+  for (const column of ["ios_consented_at", "ios_verified_at"]) {
+    await assert.rejects(e.database.query(`UPDATE device_authorizations SET ${column}=NULL WHERE user_code=$1`, [started.userCode]),
+      { code: "23514", constraint: "device_authorizations_ios_proof_check" });
+  }
+  const sessions = () => e.database.query("SELECT count(*)::int AS n FROM token_sessions");
+  const beforeReplay = (await sessions()).rows;
+  assert.deepEqual(await e.collect(started.deviceCode), { kind: "error", error: "invalid_grant", intervalSeconds: 0 });
+  assert.deepEqual((await sessions()).rows, beforeReplay);
+  assert.equal(await e.store.authenticateAccessToken(issued.tokens.accessToken), null);
+});
+
+test("native consumption requires atomic session linkage and verified proof; ordinary grants still retire", options, async t => {
+  const e = await fixture(t);
+  const started = await e.start();
+  await assert.rejects(e.database.query("UPDATE device_authorizations SET status='approved' WHERE user_code=$1", [started.userCode]),
+    { code: "23514", constraint: "device_authorizations_ios_proof_check" });
+  assert.equal(await e.decide(started.userCode), "approved");
+  await assert.rejects(e.database.query(`UPDATE device_authorizations SET status='consumed',ios_verified_at=clock_timestamp()
+    WHERE user_code=$1`, [started.userCode]), { code: "23514", constraint: "device_authorizations_ios_session_at_consumption" });
+  await assert.rejects(e.database.query(`INSERT INTO device_authorizations
+    (id,device_code_hash,user_code,status,interval_seconds,expires_at,client_kind,ios_code_challenge,ios_consented_at,ios_verified_at)
+    VALUES($1,$2,$3,'consumed',0,clock_timestamp()+interval '1 minute','ios_native',$4,clock_timestamp(),clock_timestamp())`,
+  [randomUUID(), hashSecret(randomUUID()), randomUUID(), challenge]),
+  { code: "23514", constraint: "device_authorizations_ios_session_at_consumption" });
+  const tokenId = randomUUID();
+  await assert.rejects(e.database.transaction(async tx => {
+    await tx.query(`INSERT INTO token_sessions
+      (id,token_family_id,user_id,organization_id,workspace_id,scopes,access_token_hash,refresh_token_hash,
+       access_token_expires_at,refresh_token_expires_at)
+      VALUES($1,$2,$3,$4,$5,ARRAY['cli:auth'],$6,$7,clock_timestamp()+interval '1 hour',clock_timestamp()+interval '1 day')`,
+    [tokenId, randomUUID(), e.person.userId, e.person.organizationId, e.person.workspaceId,
+      hashSecret(randomUUID()), hashSecret(randomUUID())]);
+    await tx.query("UPDATE device_authorizations SET status='consumed',api_token_session_id=$2 WHERE user_code=$1", [started.userCode, tokenId]);
+  }), { code: "23514", constraint: "device_authorizations_ios_proof_check" });
+  assert.equal((await e.database.query("SELECT id FROM token_sessions WHERE id=$1", [tokenId])).rows.length, 0);
+  assert.equal((await e.store.findDeviceAuthorization(started.userCode))!.status, "approved");
+  assert.equal((await e.collect(started.deviceCode)).kind, "issued");
+
+  const ordinary = await e.store.startDeviceAuthorization("Ordinary");
+  assert.equal(await e.store.decideDeviceAuthorization({ userCode: ordinary.userCode, approve: true, ...e.person,
+    sessionId: e.browser.sessionId }), "approved");
+  assert.deepEqual(await e.collect(ordinary.deviceCode), { kind: "error", error: "invalid_grant", intervalSeconds: 0 });
+  const plain = await e.store.pollDeviceAuthorization(ordinary.deviceCode);
+  assert.equal(plain.kind, "issued");
+  if (plain.kind === "issued") await e.database.query("DELETE FROM token_sessions WHERE id=$1", [plain.tokens.sessionId]);
+});

@@ -1755,6 +1755,9 @@ export class ControlPlaneStore {
         return fail("invalid_grant");
       }
       const iosNative = row.client_kind === IOS_NATIVE_CLIENT;
+      // A proof-bearing exchange must not collect an unbound request written
+      // by an older start handler that ignored the native binding.
+      if (!iosNative && iosVerifier !== undefined) return fail("invalid_grant");
       if (iosNative && (row.desktop_proof_required || client !== "device" || !matchesIosDeviceVerifier(row.ios_code_challenge, iosVerifier))) {
         return fail("invalid_grant");
       }

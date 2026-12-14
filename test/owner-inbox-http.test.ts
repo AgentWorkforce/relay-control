@@ -44,6 +44,35 @@ test("owner confirmation HTTP admits only the owner's live browser or verified D
   assert.equal(inbox.status,200,inbox.raw);assert.equal(inbox.body.items.length,0);
 });
 
+test("ordinary device grants reject iOS verifiers without consuming or minting", async t => {
+  const env = await copilotDesktopSetup(t);
+  const browser = await env.browserSession();
+  const started = await request(env.origin, "/api/v1/auth/device/start", { method: "POST",
+    body: { client_name: "Ordinary device" } });
+  assert.equal(started.status, 201, started.raw);
+  const approved = await request(env.origin, "/cloud/api/v1/auth/device/approve", { method: "POST", cookie: browser,
+    headers: { origin: env.origin }, body: { action: "approve", user_code: started.body.user_code } });
+  assert.equal(approved.status, 200, approved.raw);
+  const grant = () => env.database.query(`SELECT status,last_polled_at,api_token_session_id
+    FROM device_authorizations WHERE user_code=$1`, [started.body.user_code]);
+  const sessions = () => env.database.query("SELECT count(*)::int AS n FROM token_sessions");
+  const beforeGrant = (await grant()).rows;
+  const beforeSessions = (await sessions()).rows;
+  for (const code_verifier of ["v".repeat(43), null, 7]) {
+    const refused = await request(env.origin, "/api/v1/auth/device/token", { method: "POST",
+      body: { device_code: started.body.device_code, code_verifier } });
+    assert.equal(refused.status, 400, refused.raw);
+    assert.equal(refused.body.error, "invalid_grant");
+    assert.deepEqual((await grant()).rows, beforeGrant);
+    assert.deepEqual((await sessions()).rows, beforeSessions);
+  }
+  const ordinary = await request(env.origin, "/api/v1/auth/device/token", { method: "POST",
+    body: { device_code: started.body.device_code } });
+  assert.equal(ordinary.status, 200, ordinary.raw);
+  assert.equal(ordinary.body.client_kind, undefined);
+  assert.equal((await grant()).rows[0]!.status, "consumed");
+});
+
 test("iOS device grant requires browser approval and its S256 verifier before owner inbox use", async t => {
   const env = await copilotDesktopSetup(t, {}, undefined, { approvalsPageEnabled: true });
   const browser = await env.browserSession();
@@ -109,15 +138,15 @@ test("iOS device grant requires browser approval and its S256 verifier before ow
     body: { device_code: started.body.device_code, code_verifier } });
   assert.equal((await exchange()).body.error, "invalid_grant");
   assert.equal((await exchange(challenge)).body.error, "invalid_grant");
-   const wrongProofField = await request(env.origin, "/api/v1/auth/device/token", { method: "POST",
-     body: { device_code: started.body.device_code, desktop_code_verifier: codeVerifier } });
-   assert.equal(wrongProofField.body.error, "invalid_grant", wrongProofField.raw);
-   const mixedProofFields = await request(env.origin, "/api/v1/auth/device/token", { method: "POST",
-     body: { device_code: started.body.device_code, code_verifier: codeVerifier, desktop_code_verifier: codeVerifier } });
-   assert.equal(mixedProofFields.status, 400, mixedProofFields.raw);
-   assert.equal(mixedProofFields.body.error, "invalid_request");
-   assert.deepEqual(await env.store.pollDeviceAuthorization(started.body.device_code, "browser", undefined, codeVerifier),
-     { kind: "error", error: "invalid_grant", intervalSeconds: 0 });
+  const wrongProofField = await request(env.origin, "/api/v1/auth/device/token", { method: "POST",
+    body: { device_code: started.body.device_code, desktop_code_verifier: codeVerifier } });
+  assert.equal(wrongProofField.body.error, "invalid_grant", wrongProofField.raw);
+  const mixedProofFields = await request(env.origin, "/api/v1/auth/device/token", { method: "POST",
+    body: { device_code: started.body.device_code, code_verifier: codeVerifier, desktop_code_verifier: codeVerifier } });
+  assert.equal(mixedProofFields.status, 400, mixedProofFields.raw);
+  assert.equal(mixedProofFields.body.error, "invalid_request");
+  assert.deepEqual(await env.store.pollDeviceAuthorization(started.body.device_code, "browser", undefined, codeVerifier),
+    { kind: "error", error: "invalid_grant", intervalSeconds: 0 });
   const redeemed = await exchange(codeVerifier);
   assert.equal(redeemed.status, 200, redeemed.raw);
   assert.equal(redeemed.body.client_kind, "ios_native");
@@ -148,6 +177,23 @@ test("iOS device grant requires browser approval and its S256 verifier before ow
   assert.equal(refreshed.status, 200, refreshed.raw);
   assert.equal((await request(env.origin, path, { token: bearer })).status, 401);
   assert.equal((await request(env.origin, path, { token: refreshed.body.accessToken })).status, 200);
+  const retiredBearer = String(refreshed.body.accessToken);
+  await env.database.query("DELETE FROM token_sessions WHERE access_token_hash=$1",
+    [createHash("sha256").update(retiredBearer).digest("hex")]);
+  const receipt = (await env.database.query(`SELECT status,api_token_session_id,ios_consented_at,ios_verified_at
+    FROM device_authorizations WHERE user_code=$1`, [started.body.user_code])).rows[0]!;
+  assert.equal(receipt.status, "consumed");
+  assert.equal(receipt.api_token_session_id, null);
+  assert.ok(receipt.ios_consented_at);
+  assert.ok(receipt.ios_verified_at);
+  const sessionsAfterRetirement = (await env.database.query("SELECT count(*)::int AS n FROM token_sessions")).rows;
+  assert.equal((await exchange(codeVerifier)).body.error, "invalid_grant");
+  assert.deepEqual((await env.database.query("SELECT count(*)::int AS n FROM token_sessions")).rows, sessionsAfterRetirement);
+  assert.equal((await request(env.origin, path, { token: retiredBearer })).status, 401);
+  assert.equal((await request(env.origin, `/cloud/api/v1/workspaces/${env.workspaceId}/delegates/inbox?inbox_version=1`,
+    { token: retiredBearer })).status, 401);
+  assert.equal((await request(env.origin, path + "/confirmations", { method: "POST", token: retiredBearer,
+    body: { decision: "answer", action_digest: item.body.action_digest, answer: "main" } })).status, 401);
 });
 
 test("owner inbox MCP decision links reject the other request kind", async t => {

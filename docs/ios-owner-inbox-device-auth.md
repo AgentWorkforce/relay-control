@@ -48,6 +48,11 @@ has not approved yet. `slow_down` sets a longer interval. A denied, expired or
 already consumed grant cannot issue a session. A missing or incorrect verifier
 returns `invalid_grant`.
 
+Supplying `code_verifier` for an ordinary, unbound device grant also returns
+`invalid_grant`, before polling state changes or token issuance. The ordinary
+grant remains available for collection without an iOS verifier. A native
+exchange must not silently downgrade a binding ignored by an older start writer.
+
 A successful HTTP 200 returns `access_token`, `refresh_token`, `token_type`,
 `access_token_expires_at`, `refresh_token_expires_at`, and `scope` in the
 normal token shape, plus `client_kind: "ios_native"` and the approved
@@ -81,6 +86,17 @@ already applied, adding `0117` afterwards gives the same column definitions
 with different physical column positions from a fresh, filename-ordered
 database. The import verifier's catalog manifest includes those positions;
 do not rebuild that reference from the live staging database to hide drift.
+
+Migration `0120_ios_native_session_retirement.sql` repairs the persistent session
+requirement from `0117` without changing that migration or its ledger checksum.
+Consent and verifier completion remain persistent checks. A transition trigger
+also requires a linked session when a row is first inserted as, or enters,
+native `consumed` state. Later session deletion may null that link through the
+existing foreign key while preserving the proof receipt. The retired bearer
+cannot authenticate and the consumed device code cannot mint another session.
+Complete this forward migration before serving the candidate. Reconcile the
+entire pending migration set, backup and approved staging scope with the operator;
+authorization for one filename is not authority to apply an unknown pending batch.
 
 Existing generic device sessions gain no Owner Inbox authority from this
 deployment. The person must complete a fresh native browser consent and
