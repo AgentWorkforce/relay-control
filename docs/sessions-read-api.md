@@ -386,7 +386,12 @@ unique across workspaces. Relaygate stores the binding only in the same
 transaction as a successful ACL write, after the version and lease checks. A
 stale or expired write stores nothing. A missing scoped read, or a binding
 already committed for another workspace, is refused and the session is not
-changed. If that read fails, the answer is 503 and the session is not
+changed. A later person or device read returns only that bound workspace's
+copy. Direct reads, lists, and searches drop a copy whose workspace evidence
+is missing or names another workspace. Directory gids from another workspace
+do not grant the read. Aggregates that require every owned session to be
+readable stay refused while those sessions are bound to more than one
+workspace. If that metadata read fails, the answer is 503 and the session is not
 changed. A
 newer directory is 409 `directory_stale` and the session is not changed. A
 new or changed grant from a snapshot whose lease has ended is 409
