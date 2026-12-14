@@ -326,7 +326,27 @@ test("thread replies: a DM thread reply is relay.message; a channel reply wakes 
   assert.deepEqual(await deliver(deps, id, withTo("m_both", [{ agent_id: "agent-other", agent_name: "someone-else", delivery_id: "d4" },
     { agent_id: "agent-sales-1", agent_name: AGENT, delivery_id: "d5" }])), { status: 200, body: { ok: true, delivered: true } },
     "a matching recipient id among several still wakes");
+  // Relaycast's own DM thread replies: thread.reply on the DM's channel (dm-<pair>),
+  // with conversation_id on the live path and without it on replay.
+  const dmThread = (msgId: string, input: { channel: string; parent: string; conversation?: string; recipients: unknown[] }) => ({
+    type: "thread.reply", workspace_id: "rc-1", timestamp: NOW.toISOString(),
+    data: { id: msgId, channel_name: input.channel, thread_id: input.parent, agent_id: "human-1", agent_name: "khaliq",
+      text: "Replying in your DM thread", recipients: input.recipients,
+      ...(input.conversation ? { conversation_id: input.conversation } : {}) },
+  });
+  const me = { agent_id: "agent-sales-1", agent_name: AGENT, delivery_id: "d6" };
+  assert.deepEqual(await deliver(deps, id, dmThread("m_dmt_foreign", { channel: "dm-pair1", parent: "p_other", conversation: "c_9",
+    recipients: [{ agent_id: "agent-other", agent_name: AGENT, delivery_id: "d7" }] })), skipped,
+    "a DM thread reply for another agent id is not this agent's");
+  assert.deepEqual(await deliver(deps, id, dmThread("m_room", { channel: "dm-room", parent: "p_other",
+    recipients: [{ agent_id: "agent-else", agent_name: "someone-else", delivery_id: "d8" }] })), skipped,
+    "a user channel named dm-* keeps the channel rules when the reply is not addressed to the agent");
   state.getMessageFails = true;
+  // No parent lookup for a DM thread reply addressed to the agent (a lookup would 503 here).
+  assert.deepEqual(await deliver(deps, id, dmThread("m_dmt_live", { channel: "dm-pair1", parent: "p_human", conversation: "c_9", recipients: [me] })),
+    { status: 200, body: { ok: true, delivered: true } }, "a live DM thread reply to the agent wakes it as relay.message");
+  assert.deepEqual(await deliver(deps, id, dmThread("m_dmt_replay", { channel: "dm-pair1", parent: "p_human", recipients: [me] })),
+    { status: 200, body: { ok: true, delivered: true } }, "a replayed DM thread reply (no conversation_id) wakes it too");
   assert.equal((await deliver(deps, id, reply({ id: "r_retry", parent: "p_agent", channel: "general" }))).status, 503);
   const bodies = state.posted.map(sent => JSON.parse(sent.body) as { name: string; data: Record<string, unknown> });
   assert.deepEqual(bodies.map(body => [body.name, body.data.messageId, body.data.addressed ?? null, body.data.threadId]), [
@@ -335,6 +355,8 @@ test("thread replies: a DM thread reply is relay.message; a channel reply wakes 
     [CHANNEL_EVENT, "r_listed", "channel", "p_other"],
     [DM_EVENT, "m_rcpt", null, null],
     [DM_EVENT, "m_both", null, null],
+    [DM_EVENT, "m_dmt_live", null, "p_human"],
+    [DM_EVENT, "m_dmt_replay", null, "p_human"],
   ]);
 });
 

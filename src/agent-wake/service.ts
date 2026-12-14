@@ -315,8 +315,39 @@ function mentions(agent: string, text: string): boolean {
  * reply is in a channel the webhook does not list and does not mention the
  * agent, so it is for the agent only when the agent wrote the parent.
  */
-export function needsThreadParent(row: Pick<Row, "agent_name" | "channels">, event: Record<string, unknown>): string | null {
+/**
+ * Whether a delivery names this agent as a recipient. The webhook is bound to
+ * the agent's immutable id: when Relaycast names recipients by id, only that
+ * id counts, since a name (data.to or a recipient's agent_name) can belong to
+ * a later agent that reused it. Name matching is for deliveries without ids.
+ */
+function addressedTo(row: Pick<Row, "agent_name" | "agent_remote_id">, data: Record<string, unknown>): boolean {
+  const recipients = Array.isArray(data.recipients) ? data.recipients : [];
+  const recipientIds = recipients.flatMap(recipient => {
+    const id = str(record(recipient).agent_id) ?? str(record(recipient).id);
+    return id ? [id] : [];
+  });
+  return recipientIds.length > 0
+    ? recipientIds.includes(row.agent_remote_id) || recipients.includes(row.agent_remote_id)
+    : data.to === row.agent_name || recipients.some(recipient => recipient === row.agent_name
+      || recipient === row.agent_remote_id || recipientMatches(record(recipient), row));
+}
+
+/**
+ * A thread reply inside a DM or group DM. Relaycast sends these as
+ * thread.reply with the conversation's channel (dm-<pair> or group-dm-<id>)
+ * and, on the live path, its conversation_id. User channels may also be named
+ * dm-*, so callers treat this as a DM only when the reply is addressed to the
+ * agent; otherwise the channel rules apply.
+ */
+function dmThreadReply(delivery: ReturnType<typeof deliveryOf>): boolean {
+  return delivery.type === "thread.reply" && (!delivery.channel || str(delivery.data.conversation_id) !== null
+    || /^(group-)?dm-/.test(delivery.channel));
+}
+
+export function needsThreadParent(row: Pick<Row, "agent_name" | "agent_remote_id" | "channels">, event: Record<string, unknown>): string | null {
   const delivery = deliveryOf(event);
+  if (dmThreadReply(delivery) && addressedTo(row, delivery.data)) return null;
   return delivery.type === "thread.reply" && delivery.channel && delivery.threadId
     && !row.channels.includes(delivery.channel) && !mentions(row.agent_name, delivery.text) ? delivery.threadId : null;
 }
@@ -330,29 +361,19 @@ export function needsThreadParent(row: Pick<Row, "agent_name" | "channels">, eve
  */
 export function wakeEventFor(row: Pick<Row, "id" | "agent_name" | "agent_remote_id" | "channels">, event: Record<string, unknown>,
   now: Date, parentByAgent = false) {
-  const { type, data, inner, messageId, from, senderId, text, channel, threadId } = deliveryOf(event);
+  const delivery = deliveryOf(event);
+  const { type, data, inner, messageId, from, senderId, text, channel, threadId } = delivery;
   if (!type || !messageId || !/^[A-Za-z0-9_-]{1,128}$/.test(messageId)) return null;
   // from_name can be a display name; the sender's agent name and id are checked too.
   if (from === row.agent_name || inner.agent_name === row.agent_name || data.agent_name === row.agent_name
     || senderId === row.agent_remote_id) return null;
-  const recipients = Array.isArray(data.recipients) ? data.recipients : [];
-  // The webhook is bound to the agent's immutable id. When Relaycast names
-  // recipients by id, only that id counts: a name (data.to or a recipient's
-  // agent_name) can belong to a later agent that reused it.
-  const recipientIds = recipients.flatMap(recipient => {
-    const id = str(record(recipient).agent_id) ?? str(record(recipient).id);
-    return id ? [id] : [];
-  });
-  const toAgent = recipientIds.length > 0
-    ? recipientIds.includes(row.agent_remote_id) || recipients.includes(row.agent_remote_id)
-    : data.to === row.agent_name || recipients.some(recipient => recipient === row.agent_name
-      || recipient === row.agent_remote_id || recipientMatches(record(recipient), row));
+  const toAgent = addressedTo(row, data);
   const mentioned = mentions(row.agent_name, text);
   const conversationId = str(data.conversation_id);
   const chosen = channel !== null && row.channels.includes(channel);
   let name: typeof DM_EVENT | typeof CHANNEL_EVENT;
   let addressed: "mention" | "thread" | "channel" | null = null;
-  if ((type === "dm.received" || (type === "thread.reply" && !channel)) && toAgent) name = DM_EVENT;
+  if ((type === "dm.received" || dmThreadReply(delivery)) && toAgent) name = DM_EVENT;
   else if ((type === "message.created" || type === "thread.reply") && channel
     && (mentioned || chosen || (type === "thread.reply" && parentByAgent))) {
     name = CHANNEL_EVENT;
