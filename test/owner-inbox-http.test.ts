@@ -158,11 +158,19 @@ test("iOS device grant requires browser approval and its S256 verifier before ow
     { question: "Which branch?", severity: "normal", idempotency_key: "ios-fixture" });
   const path = `/cloud/api/v1/workspaces/${env.workspaceId}/delegates/inbox/requests/${question.request_id}`;
   const bearer = String(redeemed.body.access_token);
-  assert.deepEqual((await env.store.authenticateAccessToken(bearer))!.scopes, ["owner-inbox:access"]);
+  assert.deepEqual((await env.store.authenticateAccessToken(bearer, { allowIosNative: true }))!.scopes, ["owner-inbox:access"]);
   const enrollment = await request(env.origin, "/api/v1/me/enrollment-keys", { method: "POST", token: bearer,
     body: { label: "iOS cannot enroll another device" } });
   assert.equal(enrollment.status, 403, enrollment.raw);
   assert.equal(enrollment.body.error, "insufficient_scope");
+  const memberWrite = await request(env.origin, `/api/v1/organizations/${env.orgId}/memberships`, {
+    method: "POST", token: bearer, body: { email: "native-cannot-administer@fixture.test", name: "Refused", role: "member" },
+  });
+  assert.equal(memberWrite.status, 403, memberWrite.raw);
+  assert.equal(await env.store.authenticateAccessToken(bearer), null, "generic consumers reject native credentials");
+  const who = await request(env.origin, "/api/v1/auth/whoami", { token: bearer });
+  assert.equal(who.status, 200, who.raw);
+  assert.deepEqual(who.body.scopes, ["owner-inbox:access"]);
   const item = await request(env.origin, path, { token: bearer });
   assert.equal(item.status, 200, item.raw);
   assert.equal((await request(env.origin, path.replace(env.workspaceId, env.otherWorkspaceId), { token: bearer })).status, 404);
@@ -180,7 +188,12 @@ test("iOS device grant requires browser approval and its S256 verifier before ow
   const refreshed = await request(env.origin, "/api/v1/auth/token/refresh", { method: "POST",
     body: { refreshToken: redeemed.body.refresh_token } });
   assert.equal(refreshed.status, 200, refreshed.raw);
-  assert.deepEqual((await env.store.authenticateAccessToken(refreshed.body.accessToken))!.scopes, ["owner-inbox:access"]);
+  assert.equal(await env.store.authenticateAccessToken(refreshed.body.accessToken), null);
+  assert.equal((await request(env.origin, `/api/v1/organizations/${env.orgId}/memberships`, {
+    method: "POST", token: refreshed.body.accessToken,
+    body: { email: "native-refreshed-cannot-administer@fixture.test", name: "Refused", role: "member" },
+  })).status, 403);
+  assert.deepEqual((await env.store.authenticateAccessToken(refreshed.body.accessToken, { allowIosNative: true }))!.scopes, ["owner-inbox:access"]);
   assert.equal((await request(env.origin, "/api/v1/me/enrollment-keys", {
     method: "POST", token: refreshed.body.accessToken, body: { label: "Still Inbox only" },
   })).status, 403);

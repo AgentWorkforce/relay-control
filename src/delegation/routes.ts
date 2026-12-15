@@ -139,7 +139,7 @@ export type DelegationRoutesInput = {
   signer: DelegationSigner | null;
   gateOnly: boolean;
   browserOrigins: readonly string[];
-  authenticateAccessToken: (token: string) => Promise<Principal | null>;
+  authenticateAccessToken: (token: string, options?: { allowIosNative?: boolean }) => Promise<Principal | null>;
   workspaceForUser: (workspaceId: string, userId: string) => Promise<{
     id: string; organizationId: string; relaycastWorkspaceId: string; relaycastApiKey: string; role: Principal["role"];
   } | null>;
@@ -584,7 +584,9 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
     let principal: Principal | null;
     let authMethod: AuthMethod;
     if (headerToken) {
-      principal = await input.authenticateAccessToken(headerToken);
+      // Recognize the credential class before applying this route's native
+      // admission flag; other delegation consumers retain the default denial.
+      principal = await input.authenticateAccessToken(headerToken, { allowIosNative: true });
       if (!principal) return fail("unauthorized", "Unauthorized", 401);
       if (desktopVerified(await sessionFacts(headerToken), false)) {
         authMethod = "desktop_bearer";

@@ -1850,8 +1850,12 @@ export class ControlPlaneStore {
     }
   }
 
-  async authenticateAccessToken(token: string): Promise<Principal | null> {
+  async authenticateAccessToken(token: string, options: { allowIosNative?: boolean } = {}): Promise<Principal | null> {
     const principal = await this.lookupAccessToken(token);
+    // Inbox-only credentials must opt into a matching authority adapter.
+    // Legacy person routes otherwise treat every authenticated owner/admin
+    // as an account-capable session, even when no CLI scope was issued.
+    if (principal?.scopes.includes(IOS_NATIVE_INBOX_SCOPE) && !options.allowIosNative) return null;
     if (principal) this.notifyAuthenticated(principal);
     return principal;
   }

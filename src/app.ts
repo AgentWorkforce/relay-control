@@ -1,4 +1,4 @@
-import { IOS_NATIVE_CLIENT, parseIosDeviceStart } from "./auth/ios-native-proof.js";
+import { IOS_NATIVE_CLIENT, IOS_NATIVE_INBOX_SCOPE, parseIosDeviceStart } from "./auth/ios-native-proof.js";
 import { authenticatedCaller, decideOpRequest, enrollmentPath, verifierPath, unavailable as opUnavailable, type OpAuthority } from "./op-intake.js";
 import { page } from "./identity/pages.js";
 import { revokeOrganizationMcpOAuthGrants } from "./mcp/oauth/revocations.js";
@@ -644,7 +644,7 @@ export function createApp(input: {
     signer: config.delegationSigning ? new DelegationSigner(config.delegationSigning) : null,
     gateOnly: Boolean(config.relaygatePublicUrl),
     browserOrigins,
-    authenticateAccessToken: (token) => store.authenticateAccessToken(token),
+    authenticateAccessToken: (token, options) => store.authenticateAccessToken(token, options),
     workspaceForUser: (workspaceId, userId) => store.workspaceForUser(workspaceId, userId),
     json,
     workflowOidc: workflowOidcVerifier({
@@ -937,8 +937,13 @@ export function createApp(input: {
     if (bootstrap && headerToken && secureEqual(token, config.bootstrapToken)) {
       return { kind: "bootstrap" };
     }
-    const principal = await store.authenticateAccessToken(token);
+    const principal = await store.authenticateAccessToken(token, { allowIosNative: true });
     if (!principal) throw new HttpError(401, "unauthorized", "Invalid or expired token");
+    const ownIdentity = request.method === "GET" &&
+      ["/api/v1/auth/whoami", "/cloud/api/v1/auth/whoami"].includes(requestPath);
+    if (principal.scopes.includes(IOS_NATIVE_INBOX_SCOPE) && !ownIdentity) {
+      throw new HttpError(403, "insufficient_scope", "This credential permits only Owner Inbox access");
+    }
     return { kind: "user", principal, token };
   }
 

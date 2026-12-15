@@ -113,3 +113,9 @@ Consent links use the configured dashboard origin; legacy routed consent links
 redirect there before checking the account cookie. Collection takes the same
 identity and user locks as password reset before locking the grant. Inbox
 authorization locks membership before the exact live session and receipt.
+
+Generic person authentication refuses native Inbox credentials by default. The
+native Inbox adapter explicitly admits them and rechecks the exact live proof.
+The HTTP identity endpoint may return their own workspace/profile metadata;
+refresh and self-revocation retain the existing token lifecycle. Native tokens
+cannot enter organization administration or workspace credential minting.
