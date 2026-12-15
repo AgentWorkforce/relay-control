@@ -5,6 +5,7 @@ import { loadDelegationSigning } from "../src/config.js";
 import { encryptSecret } from "../src/crypto.js";
 import type { SqlExecutor } from "../src/database.js";
 import { DelegationSigner, verifyDelegationJws } from "../src/delegation/jws.js";
+import { loadPolicy } from "../src/delegation/service.js";
 import {
   actionIsValid,
   actionsCovered,
@@ -16,7 +17,7 @@ import {
   tierDApprovalId,
   validTargetPattern,
 } from "../src/delegation/scope.js";
-import { copilotDesktopSetup } from "./support/copilot-desktop.js";
+import { BOOTSTRAP, copilotDesktopSetup } from "./support/copilot-desktop.js";
 import { request } from "./support/harness.js";
 import { RELAYCAST_INTERNAL_SECRET } from "./support/relaycast-world.js";
 import { readFileSync } from "node:fs";
@@ -276,11 +277,43 @@ test("signing key config: PEM, keyring or seed; kid defaults to the RFC 7638 thu
 // ---------------------------------------------------------------------------
 // Human-only enforcement and grant lifecycle
 
-test("human-only routes refuse agent, CLI and enrollment credentials; off by default", async (t) => {
+test("new workspaces allow claims by default and preserve an admin's opt-out", async (t) => {
+  const env = await setup(t);
+  const added = await request(env.origin, `/api/v1/organizations/${env.orgId}/memberships`, {
+    method: "POST", token: BOOTSTRAP, body: { email: "admin@example.test", name: "Admin", role: "admin" },
+  });
+  assert.equal(added.status, 200, added.raw);
+  const admin = await env.browserSession(added.body.userId);
+
+  const initial = await env.bearer("/delegates/policy");
+  assert.equal(initial.status, 200, initial.raw);
+  assert.equal(initial.body.delegation_enabled, true);
+  const allowed = await env.browser("/delegates/claims", "POST", {}, admin);
+  assert.equal(allowed.status, 201, allowed.raw);
+  const disabled = await env.browser("/delegates/policy", "PUT", { delegation_enabled: false }, admin);
+  assert.equal(disabled.status, 200, disabled.raw);
+
+  const created = await request(env.origin, `/cloud/api/v1/organizations/${env.orgId}/workspaces`, {
+    method: "POST", cookie: admin, headers: { origin: env.origin },
+    body: { name: "Additional workspace", relaycastApiKey: "rk_additional" },
+  });
+  assert.equal(created.status, 201, created.raw);
+  assert.equal((await loadPolicy(env.database, created.body.id)).delegation_enabled, true);
+
+  const policy = await env.bearer("/delegates/policy");
+  assert.equal(policy.status, 200, policy.raw);
+  assert.equal(policy.body.delegation_enabled, false);
+  const refused = await env.browser("/delegates/claims", "POST", {}, admin);
+  assert.equal(refused.status, 403, refused.raw);
+  assert.equal(refused.body.code, "not_enabled");
+});
+
+test("human-only routes refuse agent, CLI and enrollment credentials; legacy workspaces start disabled", async (t) => {
   const env = await setup(t);
   const recipient = await env.desktopIdentity("relay-coder");
 
-  // Default: delegation_enabled is off. GET works and says so; writes are refused.
+  // Model a workspace created before policies were seeded.
+  await env.database.query("DELETE FROM delegation_policies WHERE workspace_id = $1", [env.workspaceId]);
   const listed = await env.bearer("/delegates");
   assert.equal(listed.status, 200, listed.raw);
   assert.deepEqual(listed.body, { grants: [] });
@@ -439,13 +472,16 @@ test("policy GET: any member reads the stored policy or the defaults; others are
   const env = await setup(t);
   const defaults = { delegation_enabled: false, max_expiry_days: 90, allowed_classes: null, require_tier_o: [],
     code_owner_match: "any_path" };
-  // Unset: the defaults, by bearer and by browser session.
+  // A legacy workspace returns the fallback by bearer and browser session.
+  await env.database.query("DELETE FROM delegation_policies WHERE workspace_id = $1", [env.workspaceId]);
   const unset = await env.bearer("/delegates/policy");
   assert.equal(unset.status, 200, unset.raw);
   assert.deepEqual(unset.body, defaults);
   const sessionGet = (cookie: string) => request(env.origin, `/cloud${env.base}/delegates/policy`, { cookie });
   assert.deepEqual((await sessionGet(env.desktop.session)).body, defaults);
-  assert.equal((await env.database.query("SELECT 1 FROM delegation_policies")).rows.length, 0);
+  assert.deepEqual((await env.database.query(
+    "SELECT 1 FROM delegation_policies WHERE workspace_id = $1", [env.workspaceId],
+  )).rows, []);
 
   // PUT is unchanged: admin only, and it answers the stored policy with revoked_grants.
   const memberId = await env.addMember("reader@acme.test");

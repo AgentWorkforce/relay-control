@@ -5234,8 +5234,9 @@ paths:
       operationId: putDelegationPolicy
       tags: [Owner delegates]
       description: |
-        Human-only, workspace owner/admin. The
-        workspace switch (`delegation_enabled`, off by default) and limits.
+        Human-only, workspace owner/admin. Sets the workspace switch
+        (`delegation_enabled`) and limits. New workspaces start with delegation
+        enabled. Workspaces without a stored policy use the disabled fallback.
         The fields given are set; an omitted field keeps its stored value
         (the defaults `max_expiry_days` 90, `allowed_classes` null,
         `require_tier_o` [], `code_owner_match` any_path when no policy exists

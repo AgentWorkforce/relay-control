@@ -18,6 +18,7 @@ import {
 } from "./auth/web-session-approval.js";
 import { closeOpenTeamAssignmentInTx } from "./teams/store.js";
 import { lockRelaycastWorkspace } from "./relaycast-workspace-lock.js";
+import { insertWorkspace } from "./workspace-create.js";
 import { retireWorkspaceIdentitiesInTx } from "./replicas/service.js";
 import { DASHBOARD_DEVICE_CLIENT, isDeviceReservedClientName } from "./reserved-client-names.js";
 import {
@@ -446,18 +447,13 @@ export class ControlPlaneStore {
           throw new Error("relaycastApiKey does not match the existing Relaycast workspace binding");
         }
       }
-      await tx.query(
-        `INSERT INTO workspaces
-          (id, organization_id, name, relaycast_workspace_id, relaycast_api_key_ciphertext)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [
-          id,
-          input.organizationId,
-          name,
-          relaycastWorkspaceId,
-          encryptSecret(apiKey, this.encryptionKeyring.active),
-        ],
-      );
+      await insertWorkspace(tx, {
+        id,
+        organizationId: input.organizationId,
+        name,
+        relaycastWorkspaceId,
+        relaycastApiKeyCiphertext: encryptSecret(apiKey, this.encryptionKeyring.active),
+      });
     });
     return { id, organizationId: input.organizationId, name, relaycastWorkspaceId };
   }

@@ -76,8 +76,11 @@ key and move the old public key into the previous list.
 
 ## Enablement checklist
 
-Delegation is off by default. Before a workspace turns `delegation_enabled`
-on in production, check each of these (decided 2026-11-23):
+New workspaces start with delegation enabled. Workspaces without a stored
+policy use the disabled fallback. An organization owner or admin can set
+`delegation_enabled` to false for a workspace.
+
+Before using delegation in production, check each of these (decided 2026-11-23):
 
 - [ ] The real-Postgres delegation tests run in CI, not only locally (#286):
       they prove commit-safe audit paging, serialized consumption and the
