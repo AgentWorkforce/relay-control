@@ -296,6 +296,14 @@ member's `sh_at_` token held on the server. It accepts only a 200 JSON
 whether the member owned the copy. `GET /api/v1/capabilities` reports
 `session_upload_remove_own` only when the flag is on.
 
+The default History audience uses `SESSION_READ_API_URL` internally. An
+imported workspace uses its operator-allowlisted History origin instead, and
+Control refuses removal until that exact origin is additionally listed in
+`SELFHOST_OWN_UPLOAD_REMOVAL_ORIGINS`. Qualify each imported endpoint and its
+per-member fence before adding it; Control never sends its removal to the
+default pipeline. This list must be a subset of
+`SELFHOST_RELAYHISTORY_AUDIENCES`.
+
 The read API serves the recall contract that `src/sessions/routes.ts`
 proxies: `GET /v1/sessions`, `/v1/sessions/activity`,
 `/v1/sessions/:id/events`, `/v1/events?session=&q=`, `/v1/sessions/:id/turns`,

@@ -3586,8 +3586,17 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
           [...url.searchParams.keys()].some(key => key !== "source")) {
         throw new HttpError(400, "invalid_request", "Invalid session identity");
       }
+      const historyOrigin = workspaceHistoryOrigin(access.workspace, config.relayhistoryPublicUrl);
+      const defaultHistoryOrigin = canonicalRelayhistoryOrigin(config.relayhistoryPublicUrl);
+      // The default audience uses the private pipeline URL. Imported origins
+      // must be separately qualified and are never sent to the default one.
+      if (historyOrigin !== defaultHistoryOrigin &&
+          !config.ownUploadRemovalOrigins?.includes(historyOrigin)) {
+        throw new HttpError(503, "own_upload_removal_unavailable", "Removing the uploaded copy is temporarily unavailable");
+      }
+      const destination = historyOrigin === defaultHistoryOrigin ? config.relayhistoryUrl : historyOrigin;
       try {
-        await removeOwnUploadedCopy(config, {
+        await removeOwnUploadedCopy(destination, {
           organizationId: access.workspace.organizationId,
           workspaceId: access.workspace.id,
           token: access.token,

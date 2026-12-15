@@ -1,5 +1,4 @@
 import { createHash } from "node:crypto";
-import type { SelfhostConfig } from "../config.js";
 import { WORKSPACE_ATTESTATION_HEADER } from "./history.js";
 
 /** The pipeline owns the per-member fence and all uploaded-copy cleanup. */
@@ -15,10 +14,10 @@ export function deliveryAccountId(organizationId: string, workspaceId: string): 
 
 /** Forward only the acting member's server-held Control token, never a service or read token. */
 export async function removeOwnUploadedCopy(
-  config: SelfhostConfig,
+  destination: string,
   input: { organizationId: string; workspaceId: string; token: string; source: string; sessionId: string },
 ): Promise<void> {
-  const url = new URL("/v1/delivery/sessions/own-removal", config.relayhistoryUrl);
+  const url = new URL("/v1/delivery/sessions/own-removal", destination);
   let response: Response;
   try {
     response = await fetch(url, {

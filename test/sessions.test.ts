@@ -436,6 +436,39 @@ test("own uploaded-copy removal is disabled until the pipeline is qualified and 
   }
 });
 
+test("imported History removals require their own qualified origin and never hit the default pipeline", async (t) => {
+  const env = await setup(t);
+  const imported = await startHistory(t);
+  const token = await env.login(env.memberId, env.alpha);
+  env.config.ownUploadRemovalEnabled = true;
+  env.config.relayhistoryAudiences = [env.config.relayhistoryPublicUrl, imported.origin];
+  await env.database.query("UPDATE workspaces SET relayhistory_origin = $1 WHERE id = $2", [imported.origin, env.alpha]);
+  imported.setRemovalReply({ status: 200, attestation: env.alpha, body: { updated: true } });
+  const remove = async () => {
+    const response = await fetch(`${env.origin}/cloud/api/v1/workspaces/${env.alpha}/sessions/alpha-1?source=codex`, {
+      method: "DELETE",
+      headers: {
+        cookie: `agent_relay_session=${token}`,
+        origin: env.config.publicBaseUrl,
+        "x-confirm-removal": "remove-cloud-copy",
+      },
+    });
+    return response.status;
+  };
+  assert.equal(await remove(), 503);
+  assert.equal(env.history.removals.length, 0);
+  assert.equal(imported.removals.length, 0);
+  env.config.ownUploadRemovalOrigins = [imported.origin];
+  assert.equal(await remove(), 200);
+  assert.equal(env.history.removals.length, 0);
+  assert.deepEqual(imported.removals[0]?.body, {
+    account_id: `relayhistory:${createHash("sha256").update(JSON.stringify([env.organizationId, env.alpha])).digest("hex")}`,
+    source: "codex",
+    session_id: "alpha-1",
+  });
+  assert.equal(imported.removals[0]?.token, token);
+});
+
 test("session reads stay inside the caller's workspace", async (t) => {
   const env = await setup(t);
   const alphaToken = await env.login(env.ownerId, env.alpha);

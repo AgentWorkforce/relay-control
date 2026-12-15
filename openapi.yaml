@@ -6323,6 +6323,7 @@ paths:
         is qualified. This never invokes permanent session erasure. A browser
         cookie with rth:sync, same-origin provenance and confirmation are
         required; Control forwards its member-bound token only server-side.
+        Imported History origins require a separate qualified-origin allowlist.
       parameters:
         - name: source
           in: query

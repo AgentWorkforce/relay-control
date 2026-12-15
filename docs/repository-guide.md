@@ -209,6 +209,7 @@ is explicit. History is served only by the sessions pipeline: see
 | `SESSION_READ_API_PUBLIC_URL` | Public origin of the read API and ingest edge: read token audience, default introspection audience and the `baseUrl` returned to clients; bare HTTPS public DNS origin |
 | `SESSION_READ_API_SECRET` | At least 32 bytes (`_FILE` supported). Dedicated Control-to-reader handoff secret; never sent to clients |
 | `SELFHOST_OWN_UPLOAD_REMOVAL_ENABLED` | Default off. Enable only after the sessions pipeline's member-owned uploaded-copy removal endpoint and cross-origin fence are qualified ([contract](sessions-read-api.md#member-owned-uploaded-copy-removal-held)). |
+| `SELFHOST_OWN_UPLOAD_REMOVAL_ORIGINS` | Optional comma-separated imported History origins individually qualified for member-owned removal. Each must also be in `SELFHOST_RELAYHISTORY_AUDIENCES`; unset refuses removal for imported workspaces. |
 | `RELAYHISTORY_URL`, `RELAYHISTORY_PUBLIC_URL` | Optional aliases; if set they must equal `SESSION_READ_API_URL` and `SESSION_READ_API_PUBLIC_URL` |
 | `RELAYHISTORY_BACKEND` | Optional; unset or `native` (the only backend). Any other value refuses startup |
 | `RELAYCONTROL_INTROSPECT_SECRET` | At least 32 bytes (`_FILE` supported). Bearer for `POST /internal/v1/auth/introspect`, shared only with the sessions pipeline ingest edge (and relayfile) |
