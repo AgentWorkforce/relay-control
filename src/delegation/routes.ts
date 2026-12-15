@@ -508,7 +508,11 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
   }
 
   /** A browser-consented and verifier-redeemed grant for this exact live session. */
-  async function iosNativeVerified(token: string, executor: SqlExecutor = input.database, lock = false): Promise<boolean> {
+  async function iosNativeVerified(token: string, executor: SqlExecutor = input.database, lockedPrincipal?: Principal): Promise<boolean> {
+    // Removal locks membership before cascading to the session and receipt.
+    // Keep this parent lock in the native adapter so other actors retain
+    // their existing credential refusal precedence in the shared engine.
+    if (lockedPrincipal && !await memberRole(executor, lockedPrincipal.workspaceId, lockedPrincipal.userId, true)) return false;
     const proof = await executor.query(
       `SELECT d.id FROM token_sessions s
         JOIN device_authorizations d ON d.api_token_session_id = s.id
@@ -521,8 +525,10 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
           AND d.status = 'consumed' AND d.approved_by_oauth_grant_id IS NULL
           AND d.ios_code_challenge IS NOT NULL AND d.ios_consented_at IS NOT NULL AND d.ios_verified_at IS NOT NULL
           AND (d.requested_workspace_id IS NULL OR d.requested_workspace_id = s.workspace_id)
-        ${lock ? "FOR SHARE OF s, d" : ""}`,
-      [hashSecret(token), IOS_NATIVE_CLIENT, IOS_NATIVE_INBOX_SCOPE],
+        ${lockedPrincipal ? "AND s.user_id = $4 AND s.organization_id = $5 AND s.workspace_id = $6 AND s.id = $7" : ""}
+        ${lockedPrincipal ? "FOR SHARE OF s, d" : ""}`,
+      [hashSecret(token), IOS_NATIVE_CLIENT, IOS_NATIVE_INBOX_SCOPE,
+        ...(lockedPrincipal ? [lockedPrincipal.userId, lockedPrincipal.organizationId, lockedPrincipal.workspaceId, lockedPrincipal.sessionId] : [])],
     );
     return proof.rows.length === 1;
   }
@@ -1001,7 +1007,7 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       const token = bearer(request) ?? controlSessionToken(request.headers.cookie) ?? "";
       const actor: InboxActor = { kind: "owner", authMethod, client: inboxClientBinding(token),
         authorize: async tx => {
-          if (authMethod === "ios_native_bearer") return iosNativeVerified(token, tx as SqlExecutor, true);
+          if (authMethod === "ios_native_bearer") return iosNativeVerified(token, tx as SqlExecutor, principal);
           const facts = await sessionFacts(token, tx as SqlExecutor, true);
           return authMethod === "desktop_bearer" ? desktopVerified(facts, false)
             : Boolean(facts?.scopes.includes(ACCOUNT_SCOPE));
@@ -1066,7 +1072,7 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
           const credential = bearer(request) ?? controlSessionToken(request.headers.cookie) ?? "";
           const actor: InboxActor = { kind: "owner", authMethod, client: inboxClientBinding(credential),
             authorize: async tx => {
-              if (authMethod === "ios_native_bearer") return iosNativeVerified(credential, tx as SqlExecutor, true);
+              if (authMethod === "ios_native_bearer") return iosNativeVerified(credential, tx as SqlExecutor, principal);
               const facts = await sessionFacts(credential, tx as SqlExecutor, true);
               return authMethod === "desktop_bearer" ? desktopVerified(facts, false) : Boolean(facts?.scopes.includes(ACCOUNT_SCOPE));
             } };

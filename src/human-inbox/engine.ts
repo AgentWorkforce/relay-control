@@ -130,8 +130,7 @@ export class OwnerInbox {
   }
   private async authorize(tx: InboxSql, owner: InboxOwner, actor: InboxActor, human = false) {
     if (human && actor.kind !== "owner") throw new InboxError("human_confirmation_required", 403);
-    // Membership deletion cascades to credentials: take the parent lock first.
-    if (!await this.deps.member(tx, owner) || !await actor.authorize(tx)) throw new InboxError("not_found", 404);
+    if (!await actor.authorize(tx) || !await this.deps.member(tx, owner)) throw new InboxError("not_found", 404);
   }
   private async refusal(tx: InboxSql, owner: InboxOwner, id: string, actor: InboxActor, code: string, status: number) {
     // Call only after an authorized owner-scoped lookup; outsiders never
