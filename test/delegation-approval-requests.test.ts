@@ -223,7 +223,7 @@ test("a requester redeems its own approved request once, with environment and au
   t.after(() => other.close());
   structured(await other.callTool({ name: "join_relay", arguments: { name: "other-requester" } }));
   const foreign = f.env.world.agents.get("other-requester")!;
-  assert.equal((await redeem(foreign, PLAIN_MERGE)).body.reason, "no_approval");
+  assert.deepEqual((await redeem(foreign, PLAIN_MERGE)).body, { ok: false, reason: "no_approval" });
 
   const first = await redeem(agent, PLAIN_MERGE);
   assert.deepEqual(first.body, { ok: true, consumed: true, environment: "staging" });

@@ -2260,7 +2260,8 @@ async function redeemRequesterSelf(deps: DelegationDeps, input: RedeemInput, app
           approvalId: approval.id, grantId: grant?.id ?? null, event: "redeem.refused", reason }));
     }
     logRefused("redeem", { workspaceId: workspace.id, reason });
-    return { ok: false, reason, environment: approval.environment, ...(unmet ? { unmet } : {}) };
+    return { ok: false, reason, ...(verified ? { environment: approval.environment } : {}),
+      ...(unmet ? { unmet } : {}) };
   }
 }
 
