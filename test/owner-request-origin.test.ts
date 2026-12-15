@@ -9,7 +9,7 @@ const empty = { origin_session_id: null, origin_session_kind: null, origin_run_i
 const fields = (value: Record<string, unknown>) => Object.fromEntries(Object.keys(empty).map(key => [key, value[key]]));
 const merge = { class: "merge", target: "acme/web#7" };
 
-test("owner requests capture verified native context, expose it on every read, and preserve it on retry", async t => {
+test("owner requests capture verified context and isolate cross-workspace claims, reads and same-key retries", async t => {
   const env = await copilotDesktopSetup(t, {}, undefined, { approvalsPageEnabled: true });
   const parent = await env.desktopSignIn({ hostName: "origin-test" });
   await env.database.query("INSERT INTO delegation_policies(workspace_id,delegation_enabled) VALUES ($1,true)", [env.workspaceId]);
@@ -65,6 +65,50 @@ test("owner requests capture verified native context, expose it on every read, a
     assert.deepEqual(fields(created), empty);
     assert.deepEqual(fields(value(await call(tool, { request_id: created.request_id }, { token: cli, native: false }))), empty);
   }
+  // The same owner belongs to both workspaces: only workspace binding can isolate A here.
+  await env.database.query("INSERT INTO delegation_policies(workspace_id,delegation_enabled) VALUES ($1,true)", [env.otherWorkspaceId]);
+  const beforeA = await Promise.all([question, approval].map(async record =>
+    (await env.database.query(`SELECT * FROM ${record.kind === "question" ? "human_inbox_questions" : "delegation_approval_requests"} WHERE id=$1`, [record.request_id])).rows[0]));
+  const parentB = await env.desktopSignIn({ hostName: "origin-test-b", workspaceId: env.otherWorkspaceId });
+  const nativeB = desktopSecret();
+  const issuedB = await request(env.origin, tokensPath(env.otherWorkspaceId), { method: "POST", token: parentB.accessToken,
+    body: { provider: "codex", installationId: installationId(), accessToken: nativeB } });
+  assert.equal(issuedB.status, 201, issuedB.raw);
+  for (const [tool, args, created, readTool] of [
+    ["ask_owner_question", questionArgs, question, "get_owner_question"],
+    ["request_owner_approval", approvalArgs, approval, "get_owner_approval_request"],
+  ] as const) {
+    for (let replay = 0; replay < 2; replay++) {
+      const refused = await call(tool, { ...args, origin_session_id: sid }, { token: nativeB, sid });
+      assert.equal(refused.isError, true, JSON.stringify(refused));
+    }
+    const hidden = await call(readTool, { request_id: created.request_id }, { token: nativeB, sid });
+    assert.equal(hidden.isError, true);
+    for (const privateValue of [sid, questionArgs.question, merge.target]) assert.equal(JSON.stringify(hidden).includes(privateValue), false);
+  }
+  for (const table of ["human_inbox_questions", "delegation_approval_requests"]) {
+    assert.equal((await env.database.query(`SELECT id FROM ${table} WHERE workspace_id=$1`, [env.otherWorkspaceId])).rows.length, 0);
+  }
+  // An unverified B transport may create its own records; it cannot claim A's origin or replay A's row.
+  const cliB = await env.deviceLogin(env.ownerId, env.otherWorkspaceId);
+  value(await call("join_relay", { name: "workspace-b-origin-agent" }, { token: cliB, native: false }));
+  for (const [tool, args, created, readTool] of [
+    ["ask_owner_question", questionArgs, question, "get_owner_question"],
+    ["request_owner_approval", approvalArgs, approval, "get_owner_approval_request"],
+  ] as const) {
+    const claimed = { ...args, origin_session_id: sid, origin: { sessionId: sid, sessionKind: "codex", threadId: sid } };
+    const own = value(await call(tool, claimed, { token: cliB, native: false }));
+    assert.notEqual(own.request_id, created.request_id); assert.deepEqual(fields(own), empty);
+    const replay = value(await call(tool, claimed, { token: cliB, native: false }));
+    assert.equal(replay.request_id, own.request_id); assert.deepEqual(fields(replay), empty);
+    const hidden = await call(readTool, { request_id: created.request_id }, { token: cliB, native: false });
+    assert.equal(hidden.isError, true);
+    for (const privateValue of [sid, questionArgs.question, merge.target]) assert.equal(JSON.stringify(hidden).includes(privateValue), false);
+  }
+  const afterA = await Promise.all([question, approval].map(async record =>
+    (await env.database.query(`SELECT * FROM ${record.kind === "question" ? "human_inbox_questions" : "delegation_approval_requests"} WHERE id=$1`, [record.request_id])).rows[0]));
+  assert.deepEqual(afterA, beforeA, "B's rejected/native and unverified/same-key calls must never mutate A");
+
 });
 
 test("origin migration preserves existing approval and question rows with nullable attribution", async t => {
