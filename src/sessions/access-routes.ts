@@ -211,6 +211,7 @@ export async function handleSessionAccessRoutes(ctx: AccessRouteContext): Promis
       ...deps,
       snapshot: () => workspaceDirectory(store.database, access.workspace.id).snapshot(),
       publish: (snapshot: Parameters<typeof publishWorkspaceDirectory>[1]) => publishWorkspaceDirectory(config, snapshot),
+      groupNames: () => workspaceDirectory(store.database, access.workspace.id).groupNames(),
     };
     if (ctx.method === "GET") {
       replyGroup(ctx, await listSessionGroups(shareDeps, sessionId));

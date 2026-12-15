@@ -773,6 +773,18 @@ test("list, search, transcript, timing, and subagent catalog for the dashboard",
     cursor: "p2",
   });
 
+  assert.equal("incomplete" in events.body, false);
+  env.history.overrides.set("/v1/sessions/alpha-1/events", () => ({
+    status: 200,
+    headers: { "x-sessions-read-incomplete": "session_partial" },
+    body: { events: [], nextCursor: null },
+  }));
+  const partial = await call(env.origin, `${base}/sessions/alpha-1/events?source=codex`, { token });
+  assert.equal(partial.status, 200);
+  assert.equal(partial.headers.get("x-sessions-read-incomplete"), "session_partial");
+  assert.deepEqual(partial.body.incomplete, { reason: "session_partial" });
+  env.history.overrides.delete("/v1/sessions/alpha-1/events");
+
   const turns = await call(env.origin, `${base}/sessions/alpha-1/turns?source=codex`, { token });
   assert.equal(turns.status, 200);
   assert.deepEqual(turns.body, {

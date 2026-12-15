@@ -91,6 +91,28 @@ test("a slow workspace does not hold renewal of a healthy one", async () => {
   assert.deepEqual(result, { renewed: ["ws-healthy"], failed: ["ws-slow"] });
 });
 
+test("renewal waits for snapshot settlement before freeing its slot", async () => {
+  let release = () => {};
+  const locked = new Promise<ReturnType<typeof directorySnapshot>>((resolve) => {
+    release = () => resolve(directorySnapshot("ws-locked", 4));
+  });
+  let finished = false, published = false;
+  const renewal = renewWorkspaceDirectories({
+    workspaceIds: ["ws-locked"], timeoutMs: 20,
+    snapshot: async () => locked,
+    publish: async () => {
+      published = true;
+      return { outcome: "ok", groups: [], directoryVersion: 4 };
+    },
+  });
+  void renewal.then(() => { finished = true; });
+  await new Promise(resolve => setTimeout(resolve, 40));
+  assert.equal(finished, false, "the workspace remains in flight until its snapshot settles");
+  release();
+  assert.deepEqual(await renewal, { renewed: ["ws-locked"], failed: [] });
+  assert.equal(published, true);
+});
+
 test("a group share changes one gid and leaves an exact read in place", () => {
   const current = [{ gid: 12, perm: "r" as const }, { gid: 1_000_000, perm: "rw" as const }, { gid: 1_000_000, perm: "r" as const }];
   const collapsed = nextGroupAcl(current, 1_000_000, "grant");

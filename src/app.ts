@@ -1637,8 +1637,9 @@ export function createApp(input: {
         : { status: "not_ready", reason: readiness.reason, message: readiness.message, introspection, capabilities: current });
       return;
     }
-    if (method === "GET" && path === "/openapi.yaml") {
-      const location = resolve(dirname(fileURLToPath(import.meta.url)), "../openapi.yaml");
+    if (method === "GET" && (path === "/openapi.yaml" || path === "/docs/directory-groups-openapi.yaml")) {
+      const file = path === "/openapi.yaml" ? "../openapi.yaml" : "../docs/directory-groups-openapi.yaml";
+      const location = resolve(dirname(fileURLToPath(import.meta.url)), file);
       text(response, 200, await readFile(location, "utf8"), "application/yaml");
       return;
     }
