@@ -40,7 +40,7 @@ jobs:
   verify:
     environment: fast-path
     runs-on: blacksmith-4vcpu-ubuntu-2404
-    timeout-minutes: 20
+    timeout-minutes: 45
     outputs:
       sha: ${{ steps.sha.outputs.sha }}
     steps:
