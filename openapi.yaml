@@ -87,7 +87,9 @@ tags:
     description: |
       Owner-named trusted delegates (relay docs/design/owner-trusted-delegates.md
       §16): grants, claims, tier O approvals, attestation (EdDSA JWS), redeem
-      and audit. Off per workspace until an admin sets delegation_enabled.
+      and audit. Enabled for newly created workspaces. Workspaces without
+      a stored policy are disabled. Organization owners and admins can set
+      delegation_enabled per workspace.
       Same paths, bodies, status codes and shapes as Agent Relay Cloud
       (cloud#6501). Unlike the rest of this API, refusals use Cloud's
       delegation error body `{"error": "<message>", "code": "<code>"}`
@@ -4596,7 +4598,8 @@ paths:
         exactly `agent_id` (in this workspace's Relaycast workspace). The code
         is consumed atomically. Refused when the agent already has any
         Control binding. Rate limited per client address. Audited
-        `delegate.claimed`. Unavailable on gate-only installs.
+        `delegate.claimed`. The workspace policy is checked after both proofs
+        pass. Completion requires a Relaycast binding for the workspace.
       security: []
       requestBody:
         required: true
@@ -4623,11 +4626,11 @@ paths:
                   agent_id: { type: string }
                   owner_id: { type: string }
         "400": { description: "`invalid_request`" }
-        "403": { description: "`not_enabled` or `invalid_agent`" }
-        "404": { description: "`invalid_code`: unknown, expired or used code" }
+        "403": { description: "`not_enabled`: both proofs passed and delegation is disabled" }
+        "404": { description: "`invalid_code`: the pending code or agent workspace membership could not be proven" }
         "409": { description: "`already_bound`" }
         "429": { description: "`rate_limited`" }
-        "503": { description: "`unavailable`: Relaycast unreachable, or a gate-only install" }
+        "503": { description: "`unavailable`" }
   /api/v1/workspaces/{workspaceId}/delegates/approvals:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -5236,8 +5239,9 @@ paths:
       operationId: putDelegationPolicy
       tags: [Owner delegates]
       description: |
-        Human-only, workspace owner/admin. The
-        workspace switch (`delegation_enabled`, off by default) and limits.
+        Human-only, workspace owner/admin. Sets the workspace switch
+        (`delegation_enabled`) and limits. New workspaces start with delegation
+        enabled. Workspaces without a stored policy use the disabled fallback.
         The fields given are set; an omitted field keeps its stored value
         (the defaults `max_expiry_days` 90, `allowed_classes` null,
         `require_tier_o` [], `code_owner_match` any_path when no policy exists

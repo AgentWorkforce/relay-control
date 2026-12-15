@@ -12,7 +12,6 @@ import { request } from "./support/harness.js";
 test("owner confirmation HTTP admits only the owner's live browser or verified Desktop client", async t => {
   const env = await copilotDesktopSetup(t,{},undefined,{approvalsPageEnabled:true});
   const desktop = await env.desktopSignIn({hostName:"owner-client"});
-  await env.database.query("INSERT INTO delegation_policies(workspace_id,delegation_enabled) VALUES ($1,true)",[env.workspaceId]);
   const created = await openApprovalRequest(env.database,{workspaceId:env.workspaceId,ownerUserId:env.ownerId,
     authMethod:"mcp",origin:env.origin,requester:{agentId:"requester",name:"Requester"},
     request:{actions:[{class:"merge",target:"acme/web#7",conditions:[{type:"ci_green"}]}]}});
