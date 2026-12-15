@@ -3,8 +3,9 @@ info:
   title: Workspace directory groups (Control)
   version: 1.0.0
   description: |
-    Every operation requires a workspace owner or admin user token or dashboard
-    cookie. Group names are trimmed, 1–80 characters, and case-insensitively
+    Listing active groups requires a current workspace member user token or
+    dashboard cookie. Group detail, member lists, and every write require a
+    workspace owner or admin. Group names are trimmed, 1–80 characters, and case-insensitively
     unique among active groups in one workspace. Authority-changing writes
     publish the resulting directory revision immediately when the read API is
     configured. A name-only rename changes Control metadata without advancing
@@ -21,8 +22,8 @@ paths:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
     get:
-      summary: List active directory groups (workspace owner/admin)
-      description: Unpaginated; sorted by case-insensitive display_name, then id.
+      summary: List active directory groups (workspace member)
+      description: Unpaginated; sorted by case-insensitive display_name, then id. Non-members and tokens bound to another workspace cannot list groups.
       responses:
         '200':
           description: Active groups

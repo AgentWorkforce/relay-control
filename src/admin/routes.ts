@@ -537,7 +537,8 @@ export function createAdminModule(input: {
       if (!["GET", "POST", "PATCH", "DELETE"].includes(method)) return false;
       if (method === "DELETE") requireCookieOrigin(request, helpers);
       else if (method !== "GET") requireJsonWrite(request, helpers);
-      const access = await helpers.workspaceAccess(request, workspaceId, true);
+      const access = await helpers.workspaceAccess(request, workspaceId,
+        !(method === "GET" && directoryPath[1] === undefined));
       const directory = new WorkspaceGroupDirectory(database, access.workspace.id);
       let groupId: string | undefined;
       let memberId: string | undefined;

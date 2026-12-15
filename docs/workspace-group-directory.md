@@ -5,8 +5,9 @@ The offline source is `groupDirectorySource` in `src/group-directory/store.ts`.
 A trusted Control caller supplies capabilities for the workspaces its policy reader
 is authorized to read. The store constructor takes an internal Control workspace
 UUID. Never construct capabilities from unverified request parameters. The
-owner/admin-only `/api/v1/workspaces/{workspaceId}/directory/groups` routes
-(also mounted under `/cloud`) administer groups. The
+`/api/v1/workspaces/{workspaceId}/directory/groups` routes (also mounted under
+`/cloud`) let any current workspace member list active groups; group detail,
+member lists, and all writes require a workspace owner or admin. The
 [OpenAPI fragment](directory-groups-openapi.yaml) defines their contract.
 Session share routes publish one snapshot to
 relaygate before they add or remove one group read
@@ -26,7 +27,8 @@ gives active group gids to users, so effective session reads through that group
 cease when the tombstone is applied (or when the prior lease expires). An old
 session ACL entry may still name the retired gid; the session share DELETE route
 can remove that inert entry. New shares cannot use a retired ID.
-The unpaginated group list includes active groups only, ordered by
+The unpaginated group list is available to current workspace members and
+includes active groups only, ordered by
 case-insensitive name then ID. An owner/admin may still GET a retired group by
 ID to resolve its saved name; its detail includes `state: "tombstoned"` and an
 empty `members` array. Member objects use `user_id`. The members POST accepts

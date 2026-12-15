@@ -228,7 +228,7 @@ async function setup(t: test.TestContext, extra: Partial<SelfhostConfig> = {}, f
 
 const ANTHROPIC = "sk-ant-api03-very-secret-plaintext-value";
 
-test("directory group API is admin-only, validates names, and revokes membership on retirement", async t => {
+test("directory group list is member-readable; administration validates names and revokes membership on retirement", async t => {
   const ctx = await setup(t, { sessionReadApi: undefined });
   const published: Array<{ directoryVersion: number; groups: Array<{ groupId: string; state: string }>; members: Array<{ userId: string; groupRefs: string[] }> }> = [];
   const gate = createServer(async (incoming, response) => {
@@ -243,7 +243,11 @@ test("directory group API is admin-only, validates names, and revokes membership
   ctx.config.sessionReadApi = { url: gateOrigin, publicUrl: gateOrigin, secret: "test-read-secret" };
   const base = `/api/v1/workspaces/${ctx.workspaceId}/directory/groups`;
   const memberList = await request(ctx.origin, base, { token: ctx.member });
-  assert.equal(memberList.status, 403);
+  assert.equal(memberList.status, 200);
+  assert.deepEqual(memberList.body, { groups: [] });
+  assert.equal((await request(ctx.origin, base)).status, 401);
+  assert.equal((await request(ctx.origin,
+    `/api/v1/workspaces/${ctx.otherWorkspaceId}/directory/groups`, { token: ctx.member })).status, 404);
   const memberCreate = await request(ctx.origin, base, { method: "POST", token: ctx.member, body: { display_name: "Readers" } });
   assert.equal(memberCreate.status, 403);
   const unknownGroup = randomUUID();
@@ -282,6 +286,18 @@ test("directory group API is admin-only, validates names, and revokes membership
   assert.equal(list.body.groups[0].display_name, "Readers");
   assert.equal(list.body.groups[0].id, groupId);
   assert.equal(list.body.groups[0].state, "active");
+  const memberGroups = await request(ctx.origin, base, { token: ctx.member });
+  assert.equal(memberGroups.status, 200);
+  assert.deepEqual(memberGroups.body, list.body);
+  assert.equal((await request(ctx.origin, `${base}/${groupId}`, { token: ctx.member })).status, 403);
+  assert.equal((await request(ctx.origin, `${base}/${groupId}/members`, { token: ctx.member })).status, 403);
+  assert.equal((await request(ctx.origin, `${base}/${groupId}`, { method: "PATCH", token: ctx.member,
+    body: { display_name: "Forbidden" } })).status, 403);
+  assert.equal((await request(ctx.origin, `${base}/${groupId}`, { method: "DELETE", token: ctx.member })).status, 403);
+  assert.equal((await request(ctx.origin, `${base}/${groupId}/members`, { method: "POST", token: ctx.member,
+    body: { user_id: ctx.memberId } })).status, 403);
+  assert.equal((await request(ctx.origin, `${base}/${groupId}/members/${ctx.ownerId}`, {
+    method: "DELETE", token: ctx.member })).status, 403);
   const detail = await request(ctx.origin, `${base}/${groupId}`, { token: ctx.owner });
   assert.deepEqual(detail.body.group.members, [{ user_id: ctx.ownerId }]);
   const renamed = await request(ctx.origin, `${base}/${groupId}`, { method: "PATCH", token: ctx.owner,
@@ -319,6 +335,12 @@ test("directory group API is admin-only, validates names, and revokes membership
   assert.ok(published.every((item, index) => index === 0 || item.directoryVersion > published[index - 1]!.directoryVersion));
   assert.equal(published.at(-1)?.groups.find(group => group.groupId === groupId)?.state, "tombstoned");
   assert.ok(!published.at(-1)?.members.some(member => member.groupRefs.includes(groupId)));
+  const departed = await request(ctx.origin, `/api/v1/organizations/${ctx.organizationId}/memberships/${ctx.memberId}`, {
+    method: "DELETE", token: BOOTSTRAP,
+  });
+  assert.equal(departed.status, 204, departed.raw);
+  assert.ok([401, 404].includes((await request(ctx.origin, base, { token: ctx.member })).status),
+    "a token bound to this workspace does not survive removal from its organization");
 });
 
 test("GitLab OAuth is broker-only and cannot escape through token exports or runtime environment", async t => {
