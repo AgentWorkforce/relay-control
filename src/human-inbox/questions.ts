@@ -104,13 +104,17 @@ export async function openQuestion(database: Database, caller: QuestionCaller, r
       // Serialize retries for this agent and key across changes to the recipient.
       const key = JSON.stringify(["workspace-agent-question", caller.workspaceId, caller.agentIdentityId, input.idempotency_key]);
       await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [key]);
-      await lockWorkspaceQuestionAgent(tx, caller, requester.agentId);
       const [replay] = (await tx.query<QuestionRow>(`SELECT ${COLUMNS} FROM human_inbox_questions
         WHERE workspace_id=$1 AND requester_agent_id=$2 AND idempotency_key=$3 ORDER BY created_at, id LIMIT 1`,
       [caller.workspaceId, requester.agentId, input.idempotency_key])).rows;
-      if (replay) return replayQuestion(replay, await questionTime(tx, clock));
+      if (replay) {
+        await lockWorkspaceQuestionAgent(tx, caller, requester.agentId);
+        return replayQuestion(replay, await questionTime(tx, clock));
+      }
     }
     const owner = await lockQuestionOwner(tx, caller);
+    // Take the membership lock before the identity lock when both are needed.
+    if ("agentIdentityId" in caller) await lockWorkspaceQuestionAgent(tx, caller, requester.agentId);
     await lockInboxQuota(tx, owner);
     // Quota acquisition can wait: creation, expiry and replay status must use
     // the clock after that wait, as must the pending quota below.
