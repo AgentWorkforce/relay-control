@@ -14,6 +14,7 @@ import {
 } from "../mcp/copilot-attestation.js";
 import { MessagingHttpError } from "./http.js";
 import { createRelaycastClient, RelaycastCallError, type RelaycastClient } from "./relaycast.js";
+import { currentSpawnedNodeClaim, verifySpawnedDesktopActor } from "./spawned-desktop-actors.js";
 
 /**
  * Desktop identity sync, ported from Cloud's
@@ -69,6 +70,7 @@ export const CLAUDE_ATTESTATION_ASYNC_HANDOFF_CAPABILITY_VERSION = 1;
 export const DESKTOP_IDENTITY_CAPABILITIES = {
   native_session_identity: NATIVE_SESSION_IDENTITY_CAPABILITY_VERSION,
   codex_active_sender: 1,
+  spawned_native_session_identity: 1,
   claude_session_attestation: CLAUDE_SESSION_ATTESTATION_CAPABILITY_VERSION,
   copilot_session_attestation: COPILOT_SESSION_ATTESTATION_CAPABILITY_VERSION,
   cursor_session_attestation: CURSOR_SESSION_ATTESTATION_CAPABILITY_VERSION,
@@ -99,7 +101,10 @@ const identity = z.object({
   // Accepted for Cloud wire compatibility; self-host has no Claude web-session binding.
   web_session_id: z.string().max(200).optional(),
   native_session: nativeSession.optional(),
-}).strict().refine(value => value.address.startsWith(`${value.name}@`), { message: "address must belong to name" });
+  spawn_node_id: z.string().regex(/^[A-Za-z0-9._:-]{1,200}$/).optional(),
+}).strict().refine(value => value.address.startsWith(`${value.name}@`), { message: "address must belong to name" })
+  .refine(value => !value.spawn_node_id || (value.native_session?.kind === "codex" && !value.web_session_id),
+    { message: "a spawned identity requires a native Codex thread" });
 
 const attestationKey = z.object({
   kid: z.string().regex(/^[A-Za-z0-9_-]{22}$/),
@@ -156,7 +161,7 @@ class SyncError extends Error {
   }
 }
 
-type Verified = Identity & { remoteId: string };
+type Verified = Identity & { remoteId: string; nodeClaimId?: string };
 type Skipped = { agent_id: string; reason: "unverified" | "not_owned" | "invalid_codex_sender" };
 /** Why one identity was skipped: the public reason plus the failed check (logged only, never returned). */
 type SkipCause = { reason: Skipped["reason"]; check: string; status?: number };
@@ -226,7 +231,7 @@ async function verifyGated(
 }
 
 async function verify(
-  client: RelaycastClient, access: Access, items: Identity[], gate: RelaycastClient | undefined,
+  database: SqlExecutor, client: RelaycastClient, access: Access, items: Identity[], gate: RelaycastClient | undefined,
   log: DesktopIdentityLog | undefined, sourceId: string,
 ): Promise<{ verified: Verified[]; skipped: Skipped[] }> {
   const owner = ownerHash(access.principal.userId);
@@ -267,6 +272,26 @@ async function verify(
   };
   for (const item of items) {
     const native = item.native_session;
+    if (item.spawn_node_id) {
+      if (gate || native?.kind !== "codex" || registrations.get(native.id) !== 1 || senders.has(native.id)) {
+        skip(item, { reason: "unverified", check: "spawn_scope" });
+        continue;
+      }
+      const scope = { workspaceId: access.workspace.id, userId: access.principal.userId,
+        relayWorkspaceId: access.workspace.relaycastWorkspaceId };
+      const nodeClaimId = await currentSpawnedNodeClaim(database, scope, item.spawn_node_id);
+      if (!nodeClaimId) {
+        skip(item, { reason: "not_owned", check: "spawn_node_claim" });
+        continue;
+      }
+      if (!await verifySpawnedDesktopActor(client, access.workspace.relaycastApiKey, scope.relayWorkspaceId, item.spawn_node_id,
+        { agentId: item.agent_id, name: item.name, address: item.address, token: item.token })) {
+        skip(item, { reason: "unverified", check: "spawn_agent" });
+        continue;
+      }
+      verified.push({ ...item, remoteId: item.agent_id, nodeClaimId });
+      continue;
+    }
     if (native?.kind === "codex_sender") {
       const check = senders.get(native.id) !== 1 ? "codex_sender_ambiguous"
         : registrations.get(native.id) !== 1 ? "codex_sender_registration"
@@ -314,7 +339,7 @@ async function verify(
   }
   // The registration can fail credential verification even for a structurally
   // valid pair. Never store a sender with no admitted canonical registration.
-  const admitted = new Set(verified.flatMap(item => item.native_session?.kind === "codex" ? [item.native_session.id] : []));
+  const admitted = new Set(verified.flatMap(item => !item.nodeClaimId && item.native_session?.kind === "codex" ? [item.native_session.id] : []));
   for (let index = verified.length - 1; index >= 0; index--) {
     const item = verified[index]!;
     if (item.native_session?.kind === "codex_sender" && !admitted.has(item.native_session.id)) {
@@ -338,13 +363,24 @@ async function replace(
   await database.transaction(async (tx: SqlExecutor) => {
     // Serialize syncs for one owner+source.
     await tx.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`desktop-identities:${workspace.id}:${principal.userId}:${sourceId}`]);
-    if (rows.length > 0) {
+    const ordinary = rows.filter(row => !row.nodeClaimId);
+    await tx.query("DELETE FROM spawned_desktop_actors WHERE workspace_id=$1 AND user_id=$2 AND source_id=$3",
+      [workspace.id, principal.userId, sourceId]);
+    for (const row of rows) {
+      if (!row.nodeClaimId) continue;
+      await tx.query(`INSERT INTO spawned_desktop_actors
+        (node_claim_id, workspace_id, user_id, relaycast_workspace_id, source_id, thread_id, agent_id, name, address, token_ciphertext)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+      [row.nodeClaimId, workspace.id, principal.userId, workspace.relaycastWorkspaceId, sourceId,
+        row.native_session!.id, row.remoteId, row.name, row.address, encryptSecret(row.token, keyring.active)]);
+    }
+    if (ordinary.length > 0) {
       const conflict = await tx.query<{ id: string }>(
         `SELECT id FROM desktop_relay_identities
           WHERE relaycast_workspace_id = $1 AND agent_remote_id = ANY($2::text[])
             AND NOT (workspace_id = $3 AND user_id = $4 AND source_id = $5)
           LIMIT 1`,
-        [workspace.relaycastWorkspaceId, rows.map(row => row.remoteId), workspace.id, principal.userId, sourceId],
+        [workspace.relaycastWorkspaceId, ordinary.map(row => row.remoteId), workspace.id, principal.userId, sourceId],
       );
       if (conflict.rows.length > 0) {
         throw new SyncError(409, "identity_conflict", "That relay identity is already synced by another owner or desktop.");
@@ -354,9 +390,9 @@ async function replace(
       `DELETE FROM desktop_relay_identities
         WHERE workspace_id = $1 AND user_id = $2 AND source_id = $3
           AND NOT (agent_remote_id = ANY($4::text[]) AND relaycast_workspace_id = $5)`,
-      [workspace.id, principal.userId, sourceId, rows.map(row => row.remoteId), workspace.relaycastWorkspaceId],
+      [workspace.id, principal.userId, sourceId, ordinary.map(row => row.remoteId), workspace.relaycastWorkspaceId],
     );
-    for (const row of rows) {
+    for (const row of ordinary) {
       await tx.query(
         `INSERT INTO desktop_relay_identities
            (id, workspace_id, organization_id, user_id, relaycast_workspace_id, source_id, agent_name,
@@ -437,7 +473,7 @@ export async function syncDesktopIdentities(input: {
   if (!access.workspace.relaycastWorkspaceId || !access.workspace.relaycastApiKey) {
     throw new SyncError(409, "relay_not_connected", "This workspace is not connected to Agent Relay.");
   }
-  const { verified, skipped } = await verify(input.client, access, input.identities, input.gate, input.log, source);
+  const { verified, skipped } = await verify(input.database, input.client, access, input.identities, input.gate, input.log, source);
   const senderThreads = [...new Set(input.identities.flatMap(item =>
     item.native_session?.kind === "codex_sender" ? [item.native_session.id] : []))];
   await replace(input.database, input.keyring, access, source, verified, input.attestationKey, senderThreads);
@@ -536,15 +572,22 @@ export async function handleDesktopIdentityRoutes(
     const source = parsedSourceId.data;
     try {
       const rows = await deps.database.query<{ agent_remote_id: string }>(
-        `SELECT agent_remote_id FROM desktop_relay_identities
-          WHERE workspace_id = $1 AND user_id = $2 AND source_id = $3 AND relaycast_workspace_id = $4
-          ORDER BY created_at, agent_remote_id`,
+        `SELECT agent_remote_id FROM (
+           SELECT agent_remote_id, created_at FROM desktop_relay_identities
+            WHERE workspace_id=$1 AND user_id=$2 AND source_id=$3 AND relaycast_workspace_id=$4
+           UNION ALL
+           SELECT agent_id, NULL FROM spawned_desktop_actors
+            WHERE workspace_id=$1 AND user_id=$2 AND source_id=$3 AND relaycast_workspace_id=$4
+         ) actors ORDER BY created_at, agent_remote_id`,
         [access.workspace.id, access.principal.userId, source, access.workspace.relaycastWorkspaceId],
       );
       const links = await desktopIdentityLinks(deps.database, access.workspace.id, access.principal.userId, source);
       deps.json(response, 200, {
         identities: reportLinks(rows.rows.map(row => row.agent_remote_id), links),
-        capabilities: DESKTOP_IDENTITY_CAPABILITIES,
+        capabilities: {
+          ...DESKTOP_IDENTITY_CAPABILITIES,
+          spawned_native_session_identity: deps.relaygatePublicUrl ? undefined : 1,
+        },
       }, true);
     } catch {
       throw new MessagingHttpError(502, "upstream_unavailable", "Desktop identity links are unavailable");
