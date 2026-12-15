@@ -622,11 +622,12 @@ async function routeSessions(ctx: SessionRouteContext): Promise<boolean> {
         const byTime = Date.parse(String(left.ts)) - Date.parse(String(right.ts));
         return byTime || String(left.eventId).localeCompare(String(right.eventId));
       });
+      const members = await workspaceMembers(ctx, page.access.workspace.organizationId);
       if (page.incomplete) ctx.response.setHeader(READ_INCOMPLETE_HEADER, page.incomplete.reason);
       send({
         events,
         ...(page.incomplete ? { incomplete: page.incomplete } : {}),
-        members: await workspaceMembers(ctx, page.access.workspace.organizationId),
+        members,
         nextCursor: page.nextCursor,
         error: false,
       });
