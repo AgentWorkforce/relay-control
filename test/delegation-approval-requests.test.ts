@@ -249,6 +249,11 @@ test("an expired or denied request cannot self-redeem", async (t) => {
     { method: "POST", token: f.desktop.accessToken, body: { recipient_agent_id: agent.id, recipient_token: agent.token,
       approval_id: approvalId, action: PLAIN_MERGE } });
   assert.equal((await redeem(approved.body.approval_id)).body.reason, "expired");
+  const wrongAndExpired = await request(f.env.origin, `${f.base}/messaging/delegation/redeem`,
+    { method: "POST", token: f.desktop.accessToken, body: { recipient_agent_id: agent.id,
+      recipient_token: agent.token, approval_id: approved.body.approval_id, action: PLAIN_MERGE,
+      target_environment: "staging" } });
+  assert.equal(wrongAndExpired.body.reason, "expired");
   const denied = await f.ask({ actions: [PLAIN_MERGE] });
   assert.equal((await f.browser(`/delegates/approval-requests/${denied.request_id}`, "POST", { decision: "deny" })).body.status, "denied");
   assert.equal((await redeem("apv_deniedrequest1")).body.reason, "no_approval");

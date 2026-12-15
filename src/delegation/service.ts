@@ -2148,10 +2148,10 @@ async function redeemRequesterSelf(deps: DelegationDeps, input: RedeemInput, app
         request.owner_user_id !== approval.owner_user_id ||
         request.owner_user_id !== input.callerUserId || approval.tier !== "O") refuse("no_approval");
     verified = true;
-    if (input.targetEnvironment && input.targetEnvironment !== environment) refuse("wrong_environment");
     if (approvalEnvironment(request!.environment) !== environment) refuse("no_approval");
     if (approval.invalidated_at || legacySpentStamp(approval)) refuse("revoked");
     if (time(approval.expires_at) <= now.getTime()) refuse("expired");
+    if (input.targetEnvironment && input.targetEnvironment !== environment) refuse("wrong_environment");
     const action = approval.actions.find(item => item.class === input.action.class && item.target === input.action.target);
     if (!action) refuse("out_of_scope");
     if (!request!.actions.some(item => item.class === action!.class && item.target === action!.target)) refuse("out_of_scope");
@@ -2318,7 +2318,6 @@ export async function redeemApproval(deps: DelegationDeps, input: RedeemInput): 
     context.ownerUserId = approval!.owner_user_id;
     context.grantId = attested!.grant_id;
     context.environment = approvalEnvironment(approval!.environment);
-    if (input.targetEnvironment && input.targetEnvironment !== context.environment) refuse("wrong_environment");
     if (approval!.invalidated_at || legacySpentStamp(approval!)) refuse("revoked");
     const grant = (await deps.database.query<GrantRow>(
       "SELECT * FROM delegation_grants WHERE id = $1 AND workspace_id = $2", [attested!.grant_id, workspace.id],
@@ -2337,6 +2336,7 @@ export async function redeemApproval(deps: DelegationDeps, input: RedeemInput): 
     if (related) refuse(related);
     const proof = await reliedProof(prove, grant!);
     if (time(approval!.expires_at) <= now.getTime()) refuse("expired");
+    if (input.targetEnvironment && input.targetEnvironment !== context.environment) refuse("wrong_environment");
     const action = approval!.actions.find(item => item.class === input.action.class && item.target === input.action.target);
     if (!action) refuse("out_of_scope");
     const outOfScope = scopeRefusal([action!], grant!, policy, input.recipientAgentId);
