@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { dirname, resolve } from "node:path";
+import { dirname, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
 /**
@@ -57,7 +57,7 @@ export function loadAgentRules(directory = agentRulesDirectory(), options: { ver
       return { id: section.id, title: section.title, audiences: section.audiences, text: null, builtin: section.builtin };
     }
     const path = resolve(directory, section.file);
-    if (!path.startsWith(resolve(directory) + "/")) throw new Error(`agent-rules section ${section.id} is outside the bundle`);
+    if (!path.startsWith(resolve(directory) + sep)) throw new Error(`agent-rules section ${section.id} is outside the bundle`);
     return { id: section.id, title: section.title, audiences: section.audiences, text: readFileSync(path, "utf8").trim(), builtin: null };
   });
   if (sections[0]?.id !== "safety") throw new Error("agent-rules must start with the safety section");

@@ -87,7 +87,7 @@ with different physical column positions from a fresh, filename-ordered
 database. The import verifier's catalog manifest includes those positions;
 do not rebuild that reference from the live staging database to hide drift.
 
-Migration `0120_ios_native_session_retirement.sql` repairs the persistent session
+Migration `0121_ios_native_session_retirement.sql` repairs the persistent session
 requirement from `0117` without changing that migration or its ledger checksum.
 Consent and verifier completion remain persistent checks. A transition trigger
 also requires a linked session with the same approving user, organization and
@@ -106,3 +106,10 @@ Existing generic device sessions gain no Owner Inbox authority from this
 deployment. The person must complete a fresh native browser consent and
 PKCE exchange, then verify the workspace-scoped Inbox list/detail and
 prepare/confirm routes with the new bearer.
+
+Native exchanges issue only `owner-inbox:access`, including after refresh. They
+do not carry CLI, history or account scopes and cannot mint enrollment keys.
+Consent links use the configured dashboard origin; legacy routed consent links
+redirect there before checking the account cookie. Collection takes the same
+identity and user locks as password reset before locking the grant. Inbox
+authorization locks membership before the exact live session and receipt.

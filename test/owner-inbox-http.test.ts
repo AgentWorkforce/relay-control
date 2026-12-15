@@ -158,6 +158,11 @@ test("iOS device grant requires browser approval and its S256 verifier before ow
     { question: "Which branch?", severity: "normal", idempotency_key: "ios-fixture" });
   const path = `/cloud/api/v1/workspaces/${env.workspaceId}/delegates/inbox/requests/${question.request_id}`;
   const bearer = String(redeemed.body.access_token);
+  assert.deepEqual((await env.store.authenticateAccessToken(bearer))!.scopes, ["owner-inbox:access"]);
+  const enrollment = await request(env.origin, "/api/v1/me/enrollment-keys", { method: "POST", token: bearer,
+    body: { label: "iOS cannot enroll another device" } });
+  assert.equal(enrollment.status, 403, enrollment.raw);
+  assert.equal(enrollment.body.error, "insufficient_scope");
   const item = await request(env.origin, path, { token: bearer });
   assert.equal(item.status, 200, item.raw);
   assert.equal((await request(env.origin, path.replace(env.workspaceId, env.otherWorkspaceId), { token: bearer })).status, 404);
@@ -175,6 +180,10 @@ test("iOS device grant requires browser approval and its S256 verifier before ow
   const refreshed = await request(env.origin, "/api/v1/auth/token/refresh", { method: "POST",
     body: { refreshToken: redeemed.body.refresh_token } });
   assert.equal(refreshed.status, 200, refreshed.raw);
+  assert.deepEqual((await env.store.authenticateAccessToken(refreshed.body.accessToken))!.scopes, ["owner-inbox:access"]);
+  assert.equal((await request(env.origin, "/api/v1/me/enrollment-keys", {
+    method: "POST", token: refreshed.body.accessToken, body: { label: "Still Inbox only" },
+  })).status, 403);
   assert.equal((await request(env.origin, path, { token: bearer })).status, 401);
   assert.equal((await request(env.origin, path, { token: refreshed.body.accessToken })).status, 200);
   const retiredBearer = String(refreshed.body.accessToken);
@@ -213,4 +222,31 @@ test("owner inbox MCP decision links reject the other request kind", async t => 
     assert.equal(result.isError, true, name);
     assert.match(JSON.stringify(result.content), /invalid arguments/i, name);
   }
+});
+
+
+test("routed iOS consent uses the dashboard origin and redirects older API links before cookie checks", async t => {
+  const dashboard = "https://dashboard.fixture.test";
+  const routed = "https://edge.fixture.test";
+  const env = await copilotDesktopSetup(t, {}, undefined, { dashboardUrl: dashboard + "/", routedSiteOrigin: routed });
+  const browser = await env.browserSession();
+  const challenge = createHash("sha256").update("v".repeat(43)).digest("base64url");
+  const started = await request(env.origin, "/api/v1/auth/device/start", { method: "POST",
+    headers: { "x-original-host": new URL(routed).host },
+    body: { client_kind: "ios_native", code_challenge: challenge, code_challenge_method: "S256" } });
+  const verification = new URL(started.body.verification_uri_complete);
+  assert.equal(verification.origin, dashboard);
+  const path = verification.pathname + verification.search;
+  const redirected = await request(env.origin, path, { headers: { "x-original-host": new URL(routed).host } });
+  assert.equal(redirected.status, 303, redirected.raw);
+  const destination = new URL(redirected.headers.get("location")!);
+  assert.equal(destination.origin + destination.pathname, verification.origin + verification.pathname);
+  assert.deepEqual(Object.fromEntries(destination.searchParams), Object.fromEntries(verification.searchParams));
+  const page = await request(env.origin, path, { cookie: browser, headers: { host: new URL(dashboard).host } });
+  assert.equal(page.status, 200, page.raw);
+  assert.match(page.raw, /Approve Owner Inbox access/);
+  const approved = await request(env.origin, verification.pathname, { method: "POST", cookie: browser,
+    headers: { host: new URL(dashboard).host, origin: dashboard },
+    body: { action: "approve_ios_native", user_code: started.body.user_code, workspace_id: env.workspaceId } });
+  assert.equal(approved.status, 200, approved.raw);
 });

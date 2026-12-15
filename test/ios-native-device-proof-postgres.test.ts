@@ -5,7 +5,13 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import pg from "pg";
+import { setTimeout as delay } from "node:timers/promises";
+import { createServer } from "node:http";
+import { createApp } from "../src/app.js";
+import { close, listen, request } from "./support/harness.js";
+import { lockIdentity } from "../src/tenancy.js";
 import { hashSecret } from "../src/crypto.js";
+import type { SqlExecutor } from "../src/database.js";
 import { PostgresDatabase } from "../src/database.js";
 import { defaultMigrationsDirectory, migrate } from "../src/migrations.js";
 import { ControlPlaneStore } from "../src/store.js";
@@ -15,7 +21,7 @@ const postgresUrl = process.env.TEST_DATABASE_URL;
 const options = { skip: postgresUrl ? false : "TEST_DATABASE_URL not set (native proof retirement)", timeout: 60_000 };
 const verifier = "v".repeat(43);
 const challenge = createHash("sha256").update(verifier).digest("base64url");
-const repair = "0120_ios_native_session_retirement.sql";
+const repair = "0121_ios_native_session_retirement.sql";
 
 async function fixture(t: test.TestContext, beforeRepair = false) {
   const admin = new pg.Pool({ connectionString: postgresUrl, max: 2 });
@@ -54,7 +60,16 @@ async function fixture(t: test.TestContext, beforeRepair = false) {
   // Expected constraint refusals run on checked-out clients and roll back.
   // pool.query(error) would discard an isolated, search-path-configured client.
   const query = (sql: string, params: unknown[] = []) => database.transaction(tx => tx.query(sql, params));
-  return { database, query, store, person, browser, start, decide, collect };
+  const waitForBlocker = async (blocker: number) => {
+    for (const until = Date.now() + 10_000; Date.now() < until; await delay(10)) {
+      const waiting = await admin.query(`SELECT pid FROM pg_stat_activity
+        WHERE datname=current_database() AND wait_event_type='Lock'
+          AND $1::int=ANY(pg_blocking_pids(pid))`, [blocker]);
+      if (waiting.rows.length) return;
+    }
+    throw new Error("Native transaction did not reach the expected PostgreSQL lock");
+  };
+  return { database, query, pool, store, person, browser, start, decide, collect, waitForBlocker };
 }
 
 test("forward native retirement migration preserves applied checksums, proof and replay refusal", options, async t => {
@@ -192,4 +207,67 @@ test("initial native session linkage refuses another account, workspace or organ
     assert.deepEqual(grant, { status: "approved", api_token_session_id: null, ios_verified_at: null });
   }
   assert.equal((await e.collect(started.deviceCode)).kind, "issued");
+});
+
+
+test("password reset serialized before native collection leaves no live Inbox bearer", options, async t => {
+  const e = await fixture(t);
+  const started = await e.start();
+  assert.equal(await e.decide(started.userCode), "approved");
+  const reset = await e.pool.connect();
+  const resetTx: SqlExecutor = { query: reset.query.bind(reset),
+    exec: async sql => { await reset.query(sql); } };
+  try {
+    await reset.query("BEGIN");
+    const pid = (await reset.query("SELECT pg_backend_pid() AS pid")).rows[0]!.pid;
+    const email = (await reset.query("SELECT email FROM users WHERE id=$1", [e.person.userId])).rows[0]!.email;
+    await lockIdentity(resetTx, email);
+    const collecting = e.collect(started.deviceCode);
+    await e.waitForBlocker(pid);
+    // These are the same atomic revocations completeReset runs under lockIdentity.
+    await e.store.revokeAllForUser(resetTx, e.person.userId, "password_reset");
+    await e.store.voidPendingAuthorizationsForUser(resetTx, e.person.userId);
+    await reset.query("COMMIT");
+    assert.equal((await collecting).kind, "error");
+    const live = await e.query("SELECT id FROM token_sessions WHERE user_id=$1 AND revoked_at IS NULL", [e.person.userId]);
+    assert.equal(live.rows.length, 0);
+  } finally { await reset.query("ROLLBACK"); reset.release(); }
+});
+
+test("native Inbox authorization racing membership removal never locks the child before the member", options, async t => {
+  const e = await fixture(t);
+  const started = await e.start();
+  assert.equal(await e.decide(started.userCode), "approved");
+  const issued = await e.collect(started.deviceCode);
+  assert.equal(issued.kind, "issued");
+  if (issued.kind !== "issued") return;
+  const server = createServer();
+  const origin = await listen(server);
+  server.on("request", createApp({ store: e.store, config: {
+    databaseUrl: "unused", publicBaseUrl: origin, dashboardUrl: origin + "/",
+    relaycastUrl: "http://relaycast.invalid", relaycastPublicUrl: "https://relaycast.fixture.test",
+    relayhistoryUrl: "http://history.invalid", relayhistoryPublicUrl: "https://history.fixture.test",
+    sessionReadApi: { url: "http://history.invalid", publicUrl: "https://history.fixture.test", secret: "fixture-secret-".repeat(3) },
+    bootstrapToken: "fixture-bootstrap-".repeat(3), encryptionKeyring: { active: { id: "test", key: Buffer.alloc(32, 5) } },
+    internalServiceToken: null, oauthRedirectUrl: origin + "/callback", port: 0, host: "127.0.0.1",
+    approvalsPageEnabled: true,
+  } }));
+  t.after(() => close(server));
+  const removal = await e.pool.connect();
+  try {
+    await removal.query("BEGIN");
+    const pid = (await removal.query("SELECT pg_backend_pid() AS pid")).rows[0]!.pid;
+    // Hold the parent while initial (unlocked) HTTP authentication can still see it.
+    await removal.query("SELECT user_id FROM organization_memberships WHERE user_id=$1 FOR UPDATE", [e.person.userId]);
+    const inbox = request(origin, `/cloud/api/v1/workspaces/${e.person.workspaceId}/delegates/inbox?inbox_version=1`,
+      { token: issued.tokens.accessToken });
+    await e.waitForBlocker(pid);
+    // The previous lock order deadlocked this cascade against the locked receipt/session.
+    await removal.query("SET LOCAL lock_timeout='2s'");
+    await removal.query("DELETE FROM organization_memberships WHERE user_id=$1", [e.person.userId]);
+    await removal.query("COMMIT");
+    const response = await inbox;
+    assert.equal(response.status, 404, response.raw);
+    assert.equal(await e.store.authenticateAccessToken(issued.tokens.accessToken), null);
+  } finally { await removal.query("ROLLBACK"); removal.release(); }
 });

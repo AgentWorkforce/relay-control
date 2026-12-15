@@ -1,4 +1,4 @@
-import { IOS_NATIVE_CLIENT, IOS_NATIVE_CLIENT_NAME, matchesIosDeviceVerifier, validIosDeviceChallenge } from "./auth/ios-native-proof.js";
+import { IOS_NATIVE_CLIENT, IOS_NATIVE_CLIENT_NAME, IOS_NATIVE_INBOX_SCOPE, matchesIosDeviceVerifier, validIosDeviceChallenge } from "./auth/ios-native-proof.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { recordAudit, type AuditActor } from "./admin/audit.js";
 import { ProvisionError, type RelaycastProvisioner } from "./identity/bootstrap.js";
@@ -1698,7 +1698,7 @@ export class ControlPlaneStore {
       const proofOwner = (await tx.query<{ user_id: string; email: string; organization_id: string; workspace_id: string }>(
         `SELECT d.approved_by_user_id AS user_id, u.email, d.organization_id, d.workspace_id
          FROM device_authorizations d JOIN users u ON u.id = d.approved_by_user_id
-         WHERE d.device_code_hash = $1 AND d.desktop_proof_required`, [hashSecret(deviceCode)])).rows[0];
+         WHERE d.device_code_hash = $1 AND (d.desktop_proof_required OR d.client_kind = 'ios_native')`, [hashSecret(deviceCode)])).rows[0];
       if (proofOwner) {
         await lockIdentity(tx, proofOwner.email);
         await lockUser(tx, proofOwner.user_id);
@@ -1792,10 +1792,10 @@ export class ControlPlaneStore {
         return fail("invalid_grant");
       }
       if (row.desktop_proof_required && !row.desktop_consent_checked_at) return fail("invalid_grant");
-      if (row.desktop_proof_required && (!proofOwner ||
+      if ((row.desktop_proof_required || iosNative) && (!proofOwner ||
           proofOwner.user_id !== row.approved_by_user_id || proofOwner.organization_id !== row.organization_id ||
           proofOwner.workspace_id !== row.workspace_id)) return fail("authorization_pending");
-      if (row.desktop_proof_required) {
+      if (row.desktop_proof_required || iosNative) {
         const member = await tx.query(
           `SELECT 1 FROM organization_memberships m JOIN workspaces w ON w.organization_id=m.organization_id
            WHERE m.user_id=$1 AND m.organization_id=$2 AND w.id=$3`,
@@ -1820,7 +1820,7 @@ export class ControlPlaneStore {
       }, {
         scopes: client === "browser"
           ? (row.client_name === DASHBOARD_DEVICE_CLIENT ? ACCOUNT_SCOPES : BROWSER_SESSION_SCOPES)
-          : DEVICE_SCOPES,
+          : iosNative ? [IOS_NATIVE_INBOX_SCOPE] : DEVICE_SCOPES,
         ...(row.desktop_proof_required && row.desktop_host_name
           ? { desktopHostName: row.desktop_host_name, desktopVerified: true } : {}),
       });

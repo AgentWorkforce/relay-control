@@ -1636,8 +1636,9 @@ export function createApp(input: {
         : { status: "not_ready", reason: readiness.reason, message: readiness.message, introspection, capabilities: current });
       return;
     }
-    if (method === "GET" && path === "/openapi.yaml") {
-      const location = resolve(dirname(fileURLToPath(import.meta.url)), "../openapi.yaml");
+    if (method === "GET" && (path === "/openapi.yaml" || path === "/docs/directory-groups-openapi.yaml")) {
+      const file = path === "/openapi.yaml" ? "../openapi.yaml" : "../docs/directory-groups-openapi.yaml";
+      const location = resolve(dirname(fileURLToPath(import.meta.url)), file);
       text(response, 200, await readFile(location, "utf8"), "application/yaml");
       return;
     }
@@ -2263,7 +2264,9 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       // Under /cloud/api so it reaches this service on a shared dashboard
       // origin too (the ingress sends only /cloud/api and /login here). A GET
       // redirects to the dashboard's approval page.
-      const verification = `${apiSiteBaseUrl(request)}/cloud/api/v1/auth/device/approve`;
+      const verificationOrigin = iosDevice.kind === IOS_NATIVE_CLIENT
+        ? new URL(dashboardUrlFor(request)).origin : apiSiteBaseUrl(request);
+      const verification = `${verificationOrigin}/cloud/api/v1/auth/device/approve`;
       json(response, 201, {
         device_code: started.deviceCode,
         user_code: started.userCode,
@@ -2278,6 +2281,17 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
 
     if (method === "GET" && path === "/api/v1/auth/device/approve") {
       if (url.searchParams.get("client_kind") === IOS_NATIVE_CLIENT) {
+        const consentUrl = new URL("/cloud/api/v1/auth/device/approve", dashboardUrlFor(request));
+        // Old routed links must reach the approved browser origin before
+        // checking its host-only cookie or rendering a same-origin form.
+        if (requestHost(request) !== consentUrl.host.toLowerCase()) {
+          consentUrl.search = new URLSearchParams({ client_kind: IOS_NATIVE_CLIENT,
+            user_code: url.searchParams.get("user_code") ?? "" }).toString();
+          response.writeHead(303, { location: consentUrl.toString(), "cache-control": "no-store",
+            "referrer-policy": "no-referrer" });
+          response.end();
+          return;
+        }
         const sessionToken = publicPath.startsWith("/cloud/") ? controlSessionToken(request.headers.cookie) : null;
         const principal = sessionToken ? await store.authenticateAccessToken(sessionToken) : null;
         if (!principal?.scopes.includes(ACCOUNT_SCOPE)) {

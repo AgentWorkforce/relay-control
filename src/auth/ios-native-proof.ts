@@ -1,5 +1,6 @@
 import { createHash, timingSafeEqual } from "node:crypto";
 
+export const IOS_NATIVE_INBOX_SCOPE = "owner-inbox:access";
 export const IOS_NATIVE_CLIENT = "ios_native";
 export const IOS_NATIVE_CLIENT_NAME = "Agent Relay for iOS (Owner Inbox)";
 const CHALLENGE = /^[A-Za-z0-9_-]{43}$/u;

@@ -12,6 +12,7 @@ COPY src ./src
 COPY migrations ./migrations
 COPY agent-rules ./agent-rules
 COPY openapi.yaml README.md LICENSE NOTICE ./
+COPY docs/directory-groups-openapi.yaml ./docs/
 COPY LICENSES ./LICENSES
 RUN npm run build \
  && npm pack --pack-destination /tmp
