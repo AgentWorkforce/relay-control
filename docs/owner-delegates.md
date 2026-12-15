@@ -558,7 +558,8 @@ An approval is scoped to the environment of the control plane that minted it.
 `SELFHOST_ENVIRONMENT` sets that environment (for example `staging` or
 `production`; default `production`). A requester may explicitly select another
 `environment` in `request_owner_approval`; the owner sees that choice in
-the request. Redeem accepts `target_environment` and refuses
+the request. A direct redeem defaults to the issuing environment if
+`target_environment` is omitted. Redeem refuses
 `wrong_environment` when it differs from the approval's stored environment.
 The request read and redeem result return the stored environment.
 

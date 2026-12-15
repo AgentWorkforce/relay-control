@@ -270,17 +270,20 @@ test("one owner decision lets only the named acting agent redeem each staging ga
   structured(await other.callTool({ name: "join_relay", arguments: { name: "acting-agent" } }));
   const actor = f.env.world.agents.get("acting-agent")!;
   const forAgent = `acting-agent@cloud-${actor.id}`;
+  f.clock.fixedMs = Date.now();
   const actions = [
     { class: "release", target: `acme/web:land:staging:${"a".repeat(40)}` },
     PLAIN_MERGE,
     { class: "deploy", target: "staging:acme/web:migration:0120" },
-    { class: "deploy", target: "staging:acme/web:rollout" },
+    { class: "deploy", target: "staging:acme/web:rollout",
+      conditions: [{ type: "not_before", at: new Date(f.clock.fixedMs + 30_000).toISOString() }] },
   ];
   const input = { actions, for_agent: forAgent, environment: "staging", idempotency_key: "staged-rollout" };
   const asked = await f.ask(input);
   assert.deepEqual(asked.delegatee, { agent_id: actor.id, address: forAgent });
   assert.equal(asked.approval_id, null);
   assert.equal((await f.ask(input)).request_id, asked.request_id);
+  assert.match(toolError(await f.call("request_owner_approval", { ...input, for_agent: undefined })), /idempotency_conflict/);
   assert.match(toolError(await f.call("request_owner_approval", { ...input, for_agent: "acting-agent@wrong-machine" })), /invalid_delegatee/);
   const inbox = await f.browser("/delegates/inbox", "GET");
   assert.equal(inbox.body.items.length, 1);
@@ -299,8 +302,13 @@ test("one owner decision lets only the named acting agent redeem each staging ga
   assert.deepEqual((await redeem({ id: actor.id, token: filer.token }, actions[0])).body, { ok: false, reason: "not_pending" });
   assert.equal((await redeem(actor, actions[0], "production")).body.reason, "wrong_environment");
   assert.equal((await redeem(actor, { ...PLAIN_MERGE, target: "acme/web#8" })).body.reason, "out_of_scope");
-  for (const action of actions) {
-    assert.deepEqual((await redeem(actor, action)).body, { ok: true, consumed: true, environment: "staging" });
+  const refs = actions.map(({ class: kind, target }) => ({ class: kind, target }));
+  assert.equal((await redeem(actor, refs[3])).body.reason, "condition_unmet");
+  f.clock.offsetMs = 30_000;
+  for (const action of refs) {
+    const attempts = await Promise.all([redeem(actor, action), redeem(actor, action)]);
+    assert.equal(attempts.filter(result => result.body.ok && result.body.consumed).length, 1);
+    assert.equal(attempts.filter(result => result.body.reason === "consumed").length, 1);
     assert.equal((await redeem(actor, action)).body.reason, "consumed");
   }
   const { rows } = await f.env.database.query(

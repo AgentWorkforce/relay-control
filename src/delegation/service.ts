@@ -1593,10 +1593,15 @@ export function grantCovers(grant: Pick<GrantRow, "scopes" | "trust_rule_id">, a
 export function scopeRefusal(actions: readonly Action[], grant: GrantRow, policy: DelegationPolicy,
   recipientAgentId: string): ReasonCode | null {
   if (!grantFitsPolicy(grant, policy)) return "out_of_scope";
+  const general = scopeRefusalWithoutGrant(actions, policy, recipientAgentId);
+  if (general) return general;
+  return actions.some(action => !grantCovers(grant, action)) ? "out_of_scope" : null;
+}
+
+function scopeRefusalWithoutGrant(actions: readonly Action[], policy: DelegationPolicy, recipientAgentId: string): ReasonCode | null {
   for (const action of actions) {
     if (!actionIsValid(action)) return "out_of_scope";
     if (policy.allowed_classes && !policy.allowed_classes.includes(action.class)) return "out_of_scope";
-    if (!grantCovers(grant, action)) return "out_of_scope";
     // A prompt_approval or config_change names exactly the session it
     // applies to: this recipient.
     if ((action.class === "prompt_approval" || action.class === "config_change") &&
@@ -1729,9 +1734,8 @@ export function freshRefusal(state: DecisionState, input: { actions: readonly Ac
   if (!state.approval || state.approval.invalidated_at || legacySpentStamp(state.approval)) return "revoked";
   if (input.noGrant) {
     if (time(state.approval.expires_at) <= input.nowMs) return "expired";
-    if (state.policy.allowed_classes && input.actions.some(action => !state.policy.allowed_classes!.includes(action.class))) {
-      return "out_of_scope";
-    }
+    const outOfScope = scopeRefusalWithoutGrant(input.actions, state.policy, input.recipientAgentId);
+    if (outOfScope) return outOfScope;
     return state.policy.code_owner_match !== input.policy.code_owner_match ? "unavailable" : null;
   }
   if (!state.grant || state.grant.status === "revoked") return "revoked";
@@ -2137,6 +2141,7 @@ async function redeemApprovedRequest(deps: DelegationDeps, input: RedeemInput, a
   let verified = false;
   let grant: GrantRow | null = null;
   const environment = approvalEnvironment(approval.environment);
+  const targetEnvironment = input.targetEnvironment ?? issuingApprovalEnvironment();
   const delegatee = approval.delegatee_agent_id ?? null;
   const path = delegatee ? "delegatee" : "requester_self";
   try {
@@ -2155,14 +2160,16 @@ async function redeemApprovedRequest(deps: DelegationDeps, input: RedeemInput, a
     if (approvalEnvironment(request!.environment) !== environment) refuse("no_approval");
     if (approval.invalidated_at || legacySpentStamp(approval)) refuse("revoked");
     if (time(approval.expires_at) <= now.getTime()) refuse("expired");
-    if (input.targetEnvironment && input.targetEnvironment !== environment) refuse("wrong_environment");
+    if (targetEnvironment !== environment) refuse("wrong_environment");
     const action = approval.actions.find(item => item.class === input.action.class && item.target === input.action.target);
     if (!action) refuse("out_of_scope");
     if (!request!.actions.some(item => item.class === action!.class && item.target === action!.target)) refuse("out_of_scope");
     const prove = trustProver(deps, workspace, true);
     const found = liveGrant(await grantsFor(deps.database, workspace.id, approval.owner_user_id, input.recipientAgentId), now);
-    grant = typeof found === "string" ? await ruleBackedGrant(deps, workspace, prove, approval.owner_user_id,
-      input.recipientAgentId) : found;
+    if (typeof found === "string") {
+      if (found !== "not_delegate") refuse(found);
+      grant = await ruleBackedGrant(deps, workspace, prove, approval.owner_user_id, input.recipientAgentId);
+    } else grant = found;
     if (grant) {
       const unbound = await delegateStillBound(deps, workspace, grant, true, { prove });
       if (unbound) refuse(unbound);
@@ -2181,9 +2188,9 @@ async function redeemApprovedRequest(deps: DelegationDeps, input: RedeemInput, a
       const acting = await actingRefusal(deps, prove, { workspace, actingOwnerId: input.callerUserId,
         actingAgentId: input.recipientAgentId, grant, tier: "O", actions: [action!], now });
       if (acting) refuse(acting);
-    } else if ((policy.allowed_classes && !policy.allowed_classes.includes(action!.class)) ||
-        (action!.class === "config_change" && isUndelegableSetting(configTarget(action!.target)?.setting ?? ""))) {
-      refuse("out_of_scope");
+    } else {
+      const scope = scopeRefusalWithoutGrant([action!], policy, input.recipientAgentId);
+      if (scope) refuse(scope);
     }
     const checkedConditions: Condition[] = [...(action!.conditions ?? []),
       ...(grant?.trust_rule_id ? requiredConditionsOf(grant.scopes, action!.class)
@@ -2218,7 +2225,7 @@ async function redeemApprovedRequest(deps: DelegationDeps, input: RedeemInput, a
             approvalEnvironment(currentRequest.environment) !== approvalEnvironment(state.approval?.environment ?? null) ||
             state.approval?.tier !== "O") refuse("no_approval");
         if (!currentRequest!.actions.some(item => item.class === action!.class && item.target === action!.target)) refuse("out_of_scope");
-        if (input.targetEnvironment && input.targetEnvironment !== approvalEnvironment(state.approval!.environment)) refuse("wrong_environment");
+        if (targetEnvironment !== approvalEnvironment(state.approval!.environment)) refuse("wrong_environment");
         // A grant created while the earlier lookup ran must be considered on
         // a fresh call, rather than letting this one use owner identity alone.
         if (!grant && (await grantsFor(tx, workspace.id, approval.owner_user_id, input.recipientAgentId))
