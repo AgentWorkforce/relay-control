@@ -214,7 +214,13 @@ test("a requester redeems its own approved request once, with environment and au
         action, target_environment: targetEnvironment } });
 
   const wrong = await redeem(agent, PLAIN_MERGE, "production");
-  assert.deepEqual(wrong.body, { ok: false, reason: "wrong_environment", environment: "staging" });
+  assert.deepEqual(wrong.body, { ok: false, reason: "wrong_environment", environment: "staging",
+    target_environment: "production" });
+  const omittedTarget = await request(f.env.origin, `${f.base}/messaging/delegation/redeem`,
+    { method: "POST", token: f.desktop.accessToken, body: { recipient_agent_id: agent.id,
+      recipient_token: agent.token, approval_id: decided.body.approval_id, action: PLAIN_MERGE } });
+  assert.deepEqual(omittedTarget.body, { ok: false, reason: "wrong_environment", environment: "staging",
+    target_environment: "production" });
   assert.equal((await redeem(agent, { class: "merge", target: "acme/web#8" })).body.reason, "out_of_scope");
 
   const other = new Client({ name: "self-request-other", version: "1" });
@@ -234,6 +240,51 @@ test("a requester redeems its own approved request once, with environment and au
     [decided.body.approval_id])).rows;
   assert.deepEqual(audits.map(item => item.event), ["approval.self_attested", "approval.redeemed"]);
   assert.equal(audits[1]!.data.path, "requester_self");
+});
+
+test("a joined hosted requester redeems through MCP with exact identity and environment", async (t) => {
+  const f = await setup(t);
+  structured(await f.call("join_relay", { name: "hosted-redeemer" }));
+  const asked = await f.ask({ actions: [PLAIN_MERGE], environment: "staging" });
+  const approved = await f.browser(`/delegates/approval-requests/${asked.request_id}`, "POST", { decision: "approve" });
+  assert.equal(approved.status, 200, approved.raw);
+  const redeem = (args: Record<string, unknown> = {}) => f.call("redeem_owner_approval", {
+    request_id: asked.request_id, action: PLAIN_MERGE, ...args,
+  });
+  assert.deepEqual(structured(await redeem()), { ok: false, reason: "wrong_environment",
+    environment: "staging", target_environment: "production" });
+  assert.deepEqual(structured(await redeem({ target_environment: "staging" })),
+    { ok: true, consumed: true, environment: "staging" });
+  assert.equal(structured(await redeem({ target_environment: "staging" })).reason, "consumed");
+  const audit = (await f.env.database.query<{ data: Record<string, unknown> }>(
+    "SELECT data FROM delegation_audit_events WHERE event = 'approval.redeemed' AND approval_id = $1",
+    [approved.body.approval_id])).rows;
+  assert.equal(audit.length, 1);
+  assert.equal(audit[0]!.data.path, "requester_self");
+
+  const denied = await f.ask({ actions: [PLAIN_MERGE] });
+  assert.equal((await f.browser(`/delegates/approval-requests/${denied.request_id}`, "POST", { decision: "deny" })).status, 200);
+  assert.deepEqual(structured(await f.call("redeem_owner_approval", { request_id: denied.request_id,
+    action: PLAIN_MERGE })), { ok: false, reason: "no_approval" });
+
+  const other = new Client({ name: "other-hosted-redeemer", version: "1" });
+  await other.connect(new StreamableHTTPClientTransport(new URL(`${f.env.origin}${MCP_PATH}`),
+    { requestInit: { headers: { authorization: `Bearer ${f.cliToken}` } } }));
+  t.after(() => other.close());
+  structured(await other.callTool({ name: "join_relay", arguments: { name: "other-hosted-redeemer" } }));
+  assert.equal(toolError(await other.callTool({ name: "redeem_owner_approval", arguments: {
+    request_id: asked.request_id, action: PLAIN_MERGE, target_environment: "staging",
+  } })), APPROVAL_REQUEST_NOT_FOUND);
+
+  const raced = await f.ask({ actions: [PLAIN_MERGE] });
+  assert.equal((await f.browser(`/delegates/approval-requests/${raced.request_id}`, "POST", { decision: "approve" })).status, 200);
+  const results = await Promise.all([1, 2, 3, 4].map(() => f.call("redeem_owner_approval", {
+    request_id: raced.request_id, action: PLAIN_MERGE,
+  })));
+  const answers = results.map(structured);
+  assert.equal(answers.filter(answer => answer.ok === true).length, 1, JSON.stringify(answers));
+  assert.deepEqual(answers.filter(answer => answer.ok !== true).map(answer => answer.reason),
+    ["consumed", "consumed", "consumed"]);
 });
 
 test("an expired or denied request cannot self-redeem", async (t) => {

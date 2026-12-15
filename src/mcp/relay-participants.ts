@@ -2163,6 +2163,24 @@ function createRelayService(context: McpContext) {
       return found;
     },
 
+    /** The same caller-owned Relay identity and server-held token used for an approval request. */
+    async redeemOwnerApproval(input: { request_id: string; action: { class: import("../delegation/scope.js").ActionClass;
+      target: string }; target_environment?: import("../delegation/scope.js").ApprovalEnvironment }) {
+      const ownerUserId = approvalRequestOwner();
+      const desktopIdentity = managed ? await desktop() : await linkedDesktop();
+      const hosted = desktopIdentity ? null : await participant();
+      const agentId = desktopIdentity?.agentId ?? hosted?.row.agentRemoteId;
+      const token = desktopIdentity?.token ?? hosted?.token;
+      if (!agentId || !token) throw new RelayToolError(APPROVAL_REQUEST_NOT_FOUND);
+      const request = await approvalRequests.readApprovalRequest(database, { workspaceId, ownerUserId,
+        requestId: input.request_id, requesterAgentId: agentId });
+      if (!request) throw new RelayToolError(APPROVAL_REQUEST_NOT_FOUND);
+      if (request.status !== "approved" || !request.approval_id) return { ok: false as const, reason: "no_approval" as const };
+      if (!context.redeemOwnerApproval) return { ok: false as const, reason: "unavailable" as const };
+      return context.redeemOwnerApproval({ recipientAgentId: agentId, recipientToken: token,
+        approvalId: request.approval_id, action: input.action, targetEnvironment: input.target_environment });
+    },
+
     async askOwnerQuestion(input: Parameters<typeof humanInbox.openQuestion>[3] & { as?: string }) {
       if (!context.approvalsPageEnabled) {
         throw new RelayToolError("owner_inbox_unavailable: The owner decision inbox is disabled on this install. "

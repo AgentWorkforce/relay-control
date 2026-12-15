@@ -543,8 +543,10 @@ delegates/approvals` would. The requester never mints anything.
    actions (default 1-hour window from the approval, `single_use` as
    requested) and stores its `approval_id` on the request.
 5. The requester polls `get_owner_approval_request {request_id}`. Once it is
-   approved, that same token-proven Relay identity may redeem the `approval_id`
-   directly before acting. A different recipient still needs a delivered
+   approved, the same joined Relay identity calls `redeem_owner_approval
+   {request_id, action: {class, target}, target_environment?}` before acting.
+   A Desktop-verified caller may also use the Desktop bearer redeem route.
+   A different recipient still needs a delivered
    `owner_approval.approval_ref` and attestation. The requester self path
    checks a live grant when one exists; otherwise the owner's own-identity
    standing applies. All scope, standing, condition, expiry and single-use
@@ -556,6 +558,7 @@ An approval is scoped to the environment of the control plane that minted it.
 `environment` in `request_owner_approval`; the owner sees that choice in
 the request. Redeem accepts `target_environment` and refuses
 `wrong_environment` when it differs from the approval's stored environment.
+If omitted, `target_environment` means the issuing control plane's environment.
 The request read and redeem result return the stored environment.
 
 Rules:

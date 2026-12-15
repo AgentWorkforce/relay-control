@@ -5501,7 +5501,8 @@ paths:
         `own_owner` for a requester self-redeem.
         An approval is bound to its issuing environment unless the request
         explicitly selected another environment. A differing
-        `target_environment` receives `wrong_environment`.
+        `target_environment` receives `wrong_environment`; omitting it means
+        the issuing control plane's environment.
         Re-checks revocation, binding, scope and expiry, then evaluates the
         action's conditions: `not_before` here; GitHub conditions (`ci_green`,
         `head_sha`, `reviews_approved`, `mergeable`) are
@@ -5557,6 +5558,7 @@ paths:
                       ok: { const: false }
                       reason: { $ref: "#/components/schemas/DelegationReason" }
                       environment: { type: string, pattern: "^[a-z][a-z0-9-]{0,63}$" }
+                      target_environment: { type: string, pattern: "^[a-z][a-z0-9-]{0,63}$" }
                       unmet: { type: array, items: { $ref: "#/components/schemas/DelegationCondition" } }
         "400": { description: "`invalid_request`" }
         "401": { description: Missing or invalid credential }

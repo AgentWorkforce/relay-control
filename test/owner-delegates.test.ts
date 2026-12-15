@@ -98,10 +98,11 @@ async function setup(t: TestContext, options: { signing?: boolean; relaycastInte
   }
 
   async function redeem(recipient: { id: string; token: string }, approvalId: string, action: unknown,
-    token = desktop.accessToken) {
+    token = desktop.accessToken, targetEnvironment?: string) {
     return request(env.origin, `${base}/messaging/delegation/redeem`, {
       method: "POST", token,
-      body: { recipient_agent_id: recipient.id, recipient_token: recipient.token, approval_id: approvalId, action },
+      body: { recipient_agent_id: recipient.id, recipient_token: recipient.token, approval_id: approvalId, action,
+        ...(targetEnvironment ? { target_environment: targetEnvironment } : {}) },
     });
   }
 
@@ -761,6 +762,9 @@ test("redeem: single-use approvals are consumed once; replay and other recipient
   assert.equal(attested.body.verdict, "delegate", attested.raw);
   assert.equal(attested.body.claims.single_use, false); // approval-wide flag only by explicit choice; the action is single use per action
   const approvalId = attested.body.claims.approval_id as string;
+
+  assert.deepEqual((await env.redeem(recipient, approvalId, prod, env.desktop.accessToken, "staging")).body,
+    { ok: false, reason: "wrong_environment", environment: "production", target_environment: "staging" });
 
   // Out-of-approval action.
   const wrong = await env.redeem(recipient, approvalId, { class: "deploy", target: "web:prod" });

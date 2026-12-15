@@ -2116,7 +2116,8 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
 
 export type RedeemResult =
   | { ok: true; consumed: boolean; environment: ApprovalEnvironment; approver?: ApproverClaim }
-  | { ok: false; reason: ReasonCode; environment?: ApprovalEnvironment; unmet?: Condition[] };
+  | { ok: false; reason: ReasonCode; environment?: ApprovalEnvironment; target_environment?: ApprovalEnvironment;
+      unmet?: Condition[] };
 
 type RedeemInput = RecipientInput & {
   approvalId: string;
@@ -2151,7 +2152,7 @@ async function redeemRequesterSelf(deps: DelegationDeps, input: RedeemInput, app
     if (approvalEnvironment(request!.environment) !== environment) refuse("no_approval");
     if (approval.invalidated_at || legacySpentStamp(approval)) refuse("revoked");
     if (time(approval.expires_at) <= now.getTime()) refuse("expired");
-    if (input.targetEnvironment && input.targetEnvironment !== environment) refuse("wrong_environment");
+    if ((input.targetEnvironment ?? issuingApprovalEnvironment()) !== environment) refuse("wrong_environment");
     const action = approval.actions.find(item => item.class === input.action.class && item.target === input.action.target);
     if (!action) refuse("out_of_scope");
     if (!request!.actions.some(item => item.class === action!.class && item.target === action!.target)) refuse("out_of_scope");
@@ -2213,7 +2214,9 @@ async function redeemRequesterSelf(deps: DelegationDeps, input: RedeemInput, app
             approvalEnvironment(currentRequest.environment) !== approvalEnvironment(state.approval?.environment ?? null) ||
             state.approval?.tier !== "O") refuse("no_approval");
         if (!currentRequest!.actions.some(item => item.class === action!.class && item.target === action!.target)) refuse("out_of_scope");
-        if (input.targetEnvironment && input.targetEnvironment !== approvalEnvironment(state.approval!.environment)) refuse("wrong_environment");
+        if ((input.targetEnvironment ?? issuingApprovalEnvironment()) !== approvalEnvironment(state.approval!.environment)) {
+          refuse("wrong_environment");
+        }
         // A grant created while the earlier lookup ran must be considered on
         // a fresh call, rather than letting this one use owner identity alone.
         if (!grant && (await grantsFor(tx, workspace.id, approval.owner_user_id, input.recipientAgentId))
@@ -2267,6 +2270,7 @@ async function redeemRequesterSelf(deps: DelegationDeps, input: RedeemInput, app
     }
     logRefused("redeem", { workspaceId: workspace.id, reason });
     return { ok: false, reason, ...(verified ? { environment } : {}),
+      ...(reason === "wrong_environment" ? { target_environment: input.targetEnvironment ?? issuingApprovalEnvironment() } : {}),
       ...(unmet ? { unmet } : {}) };
   }
 }
@@ -2336,7 +2340,7 @@ export async function redeemApproval(deps: DelegationDeps, input: RedeemInput): 
     if (related) refuse(related);
     const proof = await reliedProof(prove, grant!);
     if (time(approval!.expires_at) <= now.getTime()) refuse("expired");
-    if (input.targetEnvironment && input.targetEnvironment !== context.environment) refuse("wrong_environment");
+    if ((input.targetEnvironment ?? issuingApprovalEnvironment()) !== context.environment) refuse("wrong_environment");
     const action = approval!.actions.find(item => item.class === input.action.class && item.target === input.action.target);
     if (!action) refuse("out_of_scope");
     const outOfScope = scopeRefusal([action!], grant!, policy, input.recipientAgentId);
@@ -2444,7 +2448,8 @@ export async function redeemApproval(deps: DelegationDeps, input: RedeemInput): 
     }).catch((auditError: unknown) => logAuditWriteFailed("redeem", auditError, { workspaceId: workspace.id,
       approvalId: input.approvalId, grantId: context.grantId ?? null, event: "redeem.refused", reason }));
     logRefused("redeem", { workspaceId: workspace.id, reason });
-    return { ok: false, reason, ...(reason === "wrong_environment" ? { environment: context.environment } : {}),
+    return { ok: false, reason, ...(reason === "wrong_environment"
+      ? { environment: context.environment, target_environment: input.targetEnvironment ?? issuingApprovalEnvironment() } : {}),
       ...(unmet ? { unmet } : {}) };
   }
 }
