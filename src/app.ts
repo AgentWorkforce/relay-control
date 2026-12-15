@@ -40,6 +40,7 @@ import { handleFlowsBroker } from "./flows-broker.js";
 import { FlowRunRelayfileCredentials } from "./flows/relayfile-credentials.js";
 import { relayLaunchCredentials } from "./mcp/relay-launch-credentials.js";
 import { handleSessionRoutes } from "./sessions/routes.js";
+import { removeOwnUploadedCopy, OwnUploadRemovalUnavailable } from "./sessions/own-upload-removal.js";
 import { parseClientTelemetry, recordClientTelemetry, recordsClientTelemetry } from "./sessions/client-telemetry.js";
 import { UsageRangeError, usageDates, usageDays, usageReport } from "./usage/routes.js";
 import {
@@ -568,6 +569,7 @@ export function createApp(input: {
       // Members may delete sessions they own (docs/session-erasure.md). Not a
       // per-session verdict: the pipeline proves ownership on every request.
       session_delete_own: sessionDeleteOwn,
+      session_upload_remove_own: config.ownUploadRemovalEnabled === true,
       // Session reads follow per-session access (docs/sessions-read-api.md#session-access).
       session_access: sessionAccessConfigured(config) && Boolean(config.relayhistoryUrl),
       // Desktop enrollment keys (docs/identity.md): always served.
@@ -3553,6 +3555,53 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
         json(response, 200, { runtime: body.runtime });
         return;
       }
+    }
+
+    // Remove only the acting member's uploaded History copy. The pipeline
+    // owns the durable per-member fence; this route never calls hard erase.
+    const ownUploadRemoval = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/sessions\/([^/]+)$/);
+    if (ownUploadRemoval && method === "DELETE") {
+      if (!config.ownUploadRemovalEnabled) {
+        throw new HttpError(503, "own_upload_removal_unavailable", "Removing the uploaded copy is temporarily unavailable");
+      }
+      // This is a browser action. Keep the sh_at token on the server, and
+      // require both same-origin provenance and an explicit UI confirmation.
+      if (bearer(request)) throw new HttpError(403, "forbidden", "Browser session required");
+      if (!cookieDeleteAllowed(request, browserOrigins)) {
+        throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
+      }
+      if (request.headers["x-confirm-removal"] !== "remove-cloud-copy") {
+        throw new HttpError(400, "confirmation_required", "Removal confirmation required");
+      }
+      const [workspaceId, sessionId] = ownUploadRemoval;
+      const access = await workspaceAccess(request, workspaceId!);
+      if (access.principal.pendingHandoff || !access.principal.scopes.includes("rth:sync")) {
+        throw new HttpError(403, "forbidden", "A signed-in session with upload scope is required");
+      }
+      const sources = url.searchParams.getAll("source");
+      const valid = (value: string | undefined): value is string =>
+        typeof value === "string" && value.trim().length > 0 && Buffer.byteLength(value, "utf8") <= 512 &&
+        !/[\u0000-\u001f\u007f]/u.test(value);
+      if (!valid(sessionId) || sources.length !== 1 || !valid(sources[0]) ||
+          [...url.searchParams.keys()].some(key => key !== "source")) {
+        throw new HttpError(400, "invalid_request", "Invalid session identity");
+      }
+      try {
+        await removeOwnUploadedCopy(config, {
+          organizationId: access.workspace.organizationId,
+          workspaceId: access.workspace.id,
+          token: access.token,
+          source: sources[0],
+          sessionId,
+        });
+      } catch (error) {
+        if (!(error instanceof OwnUploadRemovalUnavailable)) throw error;
+        // A backend refusal, outage, bad attestation or malformed ACK never
+        // claims removal and never reveals whether this member owns the copy.
+        throw new HttpError(503, "own_upload_removal_unavailable", "Removing the uploaded copy is temporarily unavailable");
+      }
+      json(response, 200, { updated: true }, true);
+      return;
     }
 
     if (await handleSessionRoutes({

@@ -90,6 +90,8 @@ export type SelfhostConfig = {
    * why it stays off by default without relaygate. Absent means false.
    */
   sessionReadApi: { url: string; publicUrl: string; secret: string; mintReaderKind?: boolean };
+  /** Default off until the pipeline's member-owned upload removal fence is qualified. */
+  ownUploadRemovalEnabled?: boolean;
   /** Session pipeline per-session erase; null keeps the hard-delete routes at 501. */
   sessionErasureApi?: { url: string; secret: string } | null;
   /** SESSION_READ_API_MCP_READS: MCP session reads use the read API. Default off. */
@@ -631,6 +633,7 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     relayhistoryUrl: sessionReadApi.url,
     relayhistoryPublicUrl: sessionReadApi.publicUrl,
     sessionReadApi,
+    ownUploadRemovalEnabled: env.SELFHOST_OWN_UPLOAD_REMOVAL_ENABLED === "true",
     relayfileControlBrokerSecret: loadBrokerSecret(env),
     chiefRelaySecret: loadChiefRelaySecret(env),
     delegationSigning: loadDelegationSigning(env),

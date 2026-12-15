@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type Server } from "node:http";
+import { createHash } from "node:crypto";
 import test, { type TestContext } from "node:test";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
@@ -67,6 +68,9 @@ const READ_API_SECRET = "session-read-secret-".repeat(2);
  */
 async function startHistory(t: TestContext) {
   const requests: UpstreamRequest[] = [];
+  const removals: Array<{ token: string | undefined; body: Record<string, unknown> }> = [];
+  let removalReply: { status: number; attestation?: string; body: unknown } =
+    { status: 200, body: { updated: true } };
   const tokens = new Map<string, string>();
   const sessions: Session[] = [];
   const overrides = new Map<string, (request: IncomingMessage, url: URL) => {
@@ -98,6 +102,14 @@ async function startHistory(t: TestContext) {
       response.statusCode = status;
       response.end(JSON.stringify(value));
     };
+    if (url.pathname === "/v1/delivery/sessions/own-removal") {
+      removals.push({ token, body });
+      if (removalReply.attestation !== "missing") {
+        response.setHeader("x-relayhistory-workspace-id", removalReply.attestation ?? "");
+      }
+      send(removalReply.status, removalReply.body);
+      return;
+    }
     if (url.pathname.startsWith("/internal/v1/session-read/sessions")) {
       const refreshing = url.pathname.endsWith("/refresh");
       if (request.method !== "POST" || token !== READ_API_SECRET) {
@@ -249,6 +261,8 @@ async function startHistory(t: TestContext) {
   return {
     origin,
     requests,
+    removals,
+    setRemovalReply(value: { status: number; attestation?: string; body: unknown }) { removalReply = value; },
     sessions,
     overrides,
     handoffs,
@@ -368,6 +382,59 @@ async function setup(
     database,
   };
 }
+
+test("own uploaded-copy removal is disabled until the pipeline is qualified and stays member bound", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.memberId, env.alpha);
+  const path = `/cloud/api/v1/workspaces/${env.alpha}/sessions/alpha-1?source=codex`;
+  const remove = async (target = path, headers: Record<string, string> = {}) => {
+    const response = await fetch(`${env.origin}${target}`, {
+      method: "DELETE",
+      headers: {
+        cookie: `agent_relay_session=${token}`,
+        origin: env.config.publicBaseUrl,
+        "x-confirm-removal": "remove-cloud-copy",
+        ...headers,
+      },
+    });
+    return { status: response.status, body: await response.json() as Record<string, unknown> };
+  };
+  assert.equal((await remove()).status, 503);
+  assert.equal(env.history.removals.length, 0);
+  const off = await call(env.origin, "/cloud/api/v1/capabilities", { token });
+  assert.equal(off.body.capabilities.session_upload_remove_own, false);
+
+  env.config.ownUploadRemovalEnabled = true;
+  env.history.setRemovalReply({ status: 200, attestation: env.alpha, body: { updated: true } });
+  assert.equal((await remove()).status, 200);
+  assert.deepEqual(env.history.removals[0], {
+    token,
+    body: {
+      account_id: `relayhistory:${createHash("sha256").update(JSON.stringify([env.organizationId, env.alpha])).digest("hex")}`,
+      source: "codex",
+      session_id: "alpha-1",
+    },
+  });
+  // Absent and already removed identities receive the same no-oracle ACK.
+  assert.deepEqual((await remove(`/cloud/api/v1/workspaces/${env.alpha}/sessions/absent?source=codex`)).body, { updated: true });
+  assert.equal((await remove(path, { origin: "https://foreign.example" })).status, 403);
+  assert.equal((await remove(path, { "x-confirm-removal": "" })).status, 400);
+  assert.equal((await remove(`/cloud/api/v1/workspaces/${env.beta}/sessions/alpha-1?source=codex`)).status, 404);
+  assert.equal((await remove(path, { authorization: `Bearer ${token}` })).status, 403);
+  assert.equal((await remove(`${path}&source=claude`)).status, 400);
+  assert.equal(env.history.removals.length, 2);
+
+  for (const reply of [
+    { status: 200, attestation: env.beta, body: { updated: true } },
+    { status: 200, attestation: env.alpha, body: { updated: false } },
+    { status: 503, attestation: env.alpha, body: { error: "unavailable" } },
+  ]) {
+    env.history.setRemovalReply(reply);
+    const result = await remove();
+    assert.equal(result.status, 503);
+    assert.equal(result.body.error, "own_upload_removal_unavailable");
+  }
+});
 
 test("session reads stay inside the caller's workspace", async (t) => {
   const env = await setup(t);

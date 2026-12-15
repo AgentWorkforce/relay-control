@@ -274,6 +274,28 @@ against AWS before an operator sets `SELFHOST_HISTORY_UPLOAD_DIRECT=on`; run
 
 ## Served views
 
+### Member-owned uploaded-copy removal (held)
+
+`SELFHOST_OWN_UPLOAD_REMOVAL_ENABLED` is off by default. Keep it off until the
+sessions pipeline qualifies `POST /v1/delivery/sessions/own-removal` with a
+verified member-bound `sh_at_` token carrying `rth:sync`, a durable per-member
+fence across every upload origin, and a workspace-attested `200 {"updated":true}`
+for owned, absent and already removed copies alike. The pipeline must leave
+teammates' uploads and local History untouched. This is separate from the
+permanent session erasure API.
+
+When enabled, Control serves `DELETE
+/cloud/api/v1/workspaces/{ws}/sessions/{sessionId}?source={source}` for a
+signed-in browser session. It checks live workspace membership, `rth:sync`,
+same-origin request provenance and `X-Confirm-Removal: remove-cloud-copy`.
+Control computes `account_id` from the authorized organization and workspace
+and sends exactly `{account_id,source,session_id}` to the pipeline with the
+member's `sh_at_` token held on the server. It accepts only a 200 JSON
+`updated:true` acknowledgement with the authorized workspace in
+`X-Relayhistory-Workspace-Id`. Failures never claim completion or reveal
+whether the member owned the copy. `GET /api/v1/capabilities` reports
+`session_upload_remove_own` only when the flag is on.
+
 The read API serves the recall contract that `src/sessions/routes.ts`
 proxies: `GET /v1/sessions`, `/v1/sessions/activity`,
 `/v1/sessions/:id/events`, `/v1/events?session=&q=`, `/v1/sessions/:id/turns`,
