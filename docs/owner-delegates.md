@@ -15,7 +15,8 @@ either.
 uses Cloud's delegation error body, `{"error": "<message>", "code": "<code>"}`,
 with `Cache-Control: no-store`. An unexpected failure is `503 unavailable`.
 
-**Off by default.** Nothing changes until a workspace owner or admin sets
+New workspaces start with delegation enabled. Workspaces without a stored
+policy use the disabled fallback. An organization owner or admin can set
 `delegation_enabled` with `PUT /api/v1/workspaces/{ws}/delegates/policy`.
 Attestation also needs a signing key (below).
 
@@ -75,10 +76,6 @@ To avoid even one refetch, publish the new public key first: add it to
 key and move the old public key into the previous list.
 
 ## Enablement checklist
-
-New workspaces start with delegation enabled. Workspaces without a stored
-policy use the disabled fallback. An organization owner or admin can set
-`delegation_enabled` to false for a workspace.
 
 Before using delegation in production, check each of these (decided 2026-11-23):
 
