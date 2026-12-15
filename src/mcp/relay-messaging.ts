@@ -230,6 +230,7 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
       "Poll the request by its request_id. Once approved, redeem one exact action with redeem_owner_approval as the same joined Relay identity. A Desktop-verified client may use the Desktop redeem route. Pass target_environment for the action's environment; if omitted, this control plane's environment applies. A different recipient sends the same actions in owner_approval with approval_ref and attests before redeeming.",
       "actions use the owner_approval action shapes: {class, target, conditions?}, one per class and target. The request is made as your own Agent Relay identity, to your own owner.",
       "On an install whose dashboard has no approvals page, this refuses with approvals_unavailable and requests nothing; ask your owner directly instead.",
+      "On a relaygate-only install, requester redemption is unavailable, so this tool also refuses with approvals_unavailable before filing a request.",
     ].join(" "),
     inputSchema: {
       actions: z.array(z.record(z.string(), z.unknown())).min(1).max(20).describe("The exact actions to approve, each {class, target, conditions?}."),
@@ -253,10 +254,11 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
   }, input => run(service => service.ownerApprovalRequest(input.request_id, input.as)));
 
   server.registerTool("redeem_owner_approval", {
-    description: "Redeem one exact action from your own approved request as the same joined Relay identity. Pass request_id, action {class, target}, and target_environment for a different environment. An omitted target_environment means this control plane. A single-use action redeems once; refusal returns a machine-readable reason. After reconnecting, join the participant you requested as before redeeming.",
+    description: "Redeem one exact action from your own approved request as the same joined Relay identity. Pass request_id, action {class, target}, and target_environment for a different environment. An omitted target_environment means this control plane. A single-use action redeems once; refusal returns a machine-readable reason. Pass as for the named hosted participant that filed the request, including after reconnecting.",
     inputSchema: { request_id: z.string().regex(/^apq_[A-Za-z0-9]{8,64}$/u),
       action: z.object({ class: actionClass, target: z.string().min(1).max(256) }).strict(),
-      target_environment: approvalEnvironmentSchema.optional() },
+      target_environment: approvalEnvironmentSchema.optional(),
+      as: as.describe("Optional. The hosted participant name used to file this request, such as a verified Cursor run.") },
     annotations: { ...annotations, readOnlyHint: false, destructiveHint: true, idempotentHint: false },
   }, input => run(service => service.redeemOwnerApproval(input)));
 

@@ -592,7 +592,7 @@ export function createMcpHandler(input: {
               const live = await query.query(
                 `SELECT 1 FROM mcp_oauth_grants g JOIN mcp_oauth_sessions s ON s.grant_id = g.id
                   WHERE g.id = $1 AND g.revoked_at IS NULL AND s.id = $2 AND s.access_token_hash = $3
-                    AND s.revoked_at IS NULL AND s.access_token_expires_at > now()
+                    AND s.revoked_at IS NULL AND s.access_token_expires_at > clock_timestamp()
                     AND g.user_id = $4 AND g.workspace_id = $5${lock}`,
                 [oauth.access.grantId, principal.sessionId, hashSecret(token), principal.userId, workspace.id]);
               return live.rows.length === 1;
@@ -604,10 +604,10 @@ export function createMcpHandler(input: {
                   WHERE s.access_token_hash = $1 AND s.id = $2 AND s.user_id = $3 AND s.workspace_id = $4
                     AND s.organization_id = $5 AND s.token_family_id = $6
                     AND c.provider = $7 AND 'mcp:desktop' = ANY(s.scopes)
-                    AND s.revoked_at IS NULL AND s.access_token_expires_at > now()
+                    AND s.revoked_at IS NULL AND s.access_token_expires_at > clock_timestamp()
                     AND p.user_id = s.user_id AND p.workspace_id = s.workspace_id
                     AND p.organization_id = s.organization_id
-                    AND p.revoked_at IS NULL AND p.refresh_token_expires_at > now()
+                    AND p.revoked_at IS NULL AND p.refresh_token_expires_at > clock_timestamp()
                     AND p.desktop_host_name IS NOT NULL AND p.desktop_verified_at IS NOT NULL${lock}`,
                 [hashSecret(token), principal.sessionId, principal.userId, workspace.id,
                   workspace.organizationId, principal.tokenFamilyId, provider]);
@@ -616,7 +616,7 @@ export function createMcpHandler(input: {
             const live = await query.query(
               `SELECT 1 FROM token_sessions s WHERE s.access_token_hash = $1 AND s.id = $2
                 AND s.user_id = $3 AND s.workspace_id = $4 AND s.revoked_at IS NULL
-                AND s.access_token_expires_at > now() AND 'cli:auth' = ANY(s.scopes)
+                AND s.access_token_expires_at > clock_timestamp() AND 'cli:auth' = ANY(s.scopes)
                 AND s.desktop_exchange_challenge IS NULL${lock}`,
               [hashSecret(token), principal.sessionId, principal.userId, workspace.id]);
             return live.rows.length === 1;

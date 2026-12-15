@@ -525,7 +525,7 @@ human session mints the tier O approval, exactly as `POST
 delegates/approvals` would. The requester never mints anything.
 
 1. The delegate calls the MCP tool `request_owner_approval {actions, note?,
-   single_use?, expires_in_minutes?}` and gets `{request_id, approve_url,
+   single_use?, expires_in_minutes?, environment?, as?}` and gets `{request_id, approve_url,
    status: "pending", expires_at, ...}`. Nothing is approved yet.
    On an install without `SELFHOST_APPROVALS_PAGE`, the tool refuses with
    `approvals_unavailable` and nothing is requested, because its dashboard
@@ -534,6 +534,10 @@ delegates/approvals` would. The requester never mints anything.
    a **Needs your input** inbox at `#/approvals`); an older dashboard has no
    such page. Set the flag once the deployed relay-webapp image includes it.
    Without it, the owner gives an `owner_approval` directly instead.
+   A relaygate-only install also refuses a new requester approval: its hosted
+   relaygate token cannot yet be verified for self-redemption. Existing
+   requests remain readable; the owner must carry out the action through
+   another supported authority path.
 2. It gives its owner the `approve_url`
    (`<origin>/dashboard/approvals/<request_id>?workspace=<workspace_id>`).
 3. The owner approves or denies with `POST
@@ -544,7 +548,9 @@ delegates/approvals` would. The requester never mints anything.
    requested) and stores its `approval_id` on the request.
 5. The requester polls `get_owner_approval_request {request_id}`. Once it is
    approved, the same joined Relay identity calls `redeem_owner_approval
-   {request_id, action: {class, target}, target_environment?}` before acting.
+   {request_id, action: {class, target}, target_environment?, as?}` before acting.
+   A named hosted participant, including a verified Cursor run, passes the
+   same `as` name used to file the request.
    A Desktop-verified caller may also use the Desktop bearer redeem route.
    A different recipient still needs a delivered
    `owner_approval.approval_ref` and attestation. The requester self path
@@ -560,6 +566,9 @@ the request. Redeem accepts `target_environment` and refuses
 `wrong_environment` when it differs from the approval's stored environment.
 If omitted, `target_environment` means the issuing control plane's environment.
 The request read and redeem result return the stored environment.
+Owner Inbox review cards display that environment and bind it into the
+confirmation digest. Release gates apply the same environment check to
+`target_environment` before consuming an approval.
 
 Rules:
 

@@ -7,6 +7,7 @@ import { copilotDesktopSetup, MCP_PATH } from "./support/copilot-desktop.js";
 import { request } from "./support/harness.js";
 import { setDelegationLogSinkForTesting } from "../src/delegation/observe.js";
 import { APPROVAL_REQUEST_NOT_FOUND } from "../src/mcp/relay-participants.js";
+import type { SqlExecutor } from "../src/database.js";
 
 // One-tap Tier O approval requests (Cloud's twin, cloud#6704): a delegate asks
 // its own owner; only the owner's decision in a human session mints.
@@ -242,6 +243,48 @@ test("a requester redeems its own approved request once, with environment and au
   assert.equal(audits[1]!.data.path, "requester_self");
 });
 
+test("Owner Inbox confirmation mints the environment the requester and owner reviewed", async t => {
+  const f = await setup(t);
+  structured(await f.call("join_relay", { name: "inbox-stage-requester" }));
+  const agent = f.env.world.agents.get("inbox-stage-requester")!;
+  const asked = await f.ask({ actions: [PLAIN_MERGE], environment: "staging" });
+  const path = `/delegates/inbox/requests/${asked.request_id}`;
+  const review = await f.browser(path, "GET");
+  assert.equal(review.status, 200, review.raw);
+  assert.equal(review.body.environment, "staging");
+  await f.env.database.query("UPDATE delegation_approval_requests SET environment = 'production' WHERE id = $1",
+    [asked.request_id]);
+  const changed = await f.browser(path, "GET");
+  assert.equal(changed.body.environment, "production");
+  assert.notEqual(changed.body.action_digest, review.body.action_digest);
+  assert.equal((await f.browser(`${path}/confirmations`, "POST", {
+    decision: "approve", action_digest: review.body.action_digest,
+  })).status, 409);
+  await f.env.database.query("UPDATE delegation_approval_requests SET environment = 'staging' WHERE id = $1",
+    [asked.request_id]);
+  const prepared = await f.browser(`${path}/confirmations`, "POST", {
+    decision: "approve", action_digest: review.body.action_digest,
+  });
+  assert.equal(prepared.status, 201, prepared.raw);
+  assert.equal(prepared.body.request.environment, "staging");
+  const confirmed = await f.browser(`${path}/confirmations/${prepared.body.confirmation_id}`, "POST", {
+    confirmation_token: prepared.body.confirmation_token, action_digest: prepared.body.action_digest,
+  });
+  assert.equal(confirmed.status, 200, confirmed.raw);
+  assert.equal(confirmed.body.environment, "staging");
+  const polled = structured(await f.call("get_owner_approval_request", { request_id: asked.request_id }));
+  assert.equal(polled.status, "approved");
+  const minted = (await f.env.database.query<{ environment: string }>(
+    "SELECT environment FROM delegation_approvals WHERE id = $1", [polled.approval_id])).rows[0];
+  assert.equal(minted?.environment, "staging");
+  const redeemed = await request(f.env.origin, `${f.base}/messaging/delegation/redeem`, {
+    method: "POST", token: f.desktop.accessToken, body: { recipient_agent_id: agent.id,
+      recipient_token: agent.token, approval_id: polled.approval_id, action: PLAIN_MERGE,
+      target_environment: "staging" },
+  });
+  assert.deepEqual(redeemed.body, { ok: true, consumed: true, environment: "staging" });
+});
+
 test("a joined hosted requester redeems through MCP with exact identity and environment", async (t) => {
   const f = await setup(t);
   structured(await f.call("join_relay", { name: "hosted-redeemer" }));
@@ -253,7 +296,7 @@ test("a joined hosted requester redeems through MCP with exact identity and envi
   });
   assert.deepEqual(structured(await redeem()), { ok: false, reason: "wrong_environment",
     environment: "staging", target_environment: "production" });
-  assert.deepEqual(structured(await redeem({ target_environment: "staging" })),
+  assert.deepEqual(structured(await redeem({ target_environment: "staging", as: "hosted-redeemer" })),
     { ok: true, consumed: true, environment: "staging" });
   assert.equal(structured(await redeem({ target_environment: "staging" })).reason, "consumed");
   const audit = (await f.env.database.query<{ data: Record<string, unknown> }>(
@@ -470,6 +513,8 @@ test("an omitted single-use flag replays a legacy approval request with its orig
     ...args, actions: [{ ...MERGE, target: "acme/web#8" }],
   })), /idempotency_conflict/);
   assert.match(toolError(await f.call("request_owner_approval", { ...args, single_use: true })), /idempotency_conflict/);
+  assert.match(toolError(await f.call("request_owner_approval", { ...args, environment: "staging" })),
+    /idempotency_conflict/);
   assert.deepEqual(await f.events(), events);
   assert.deepEqual(await f.approvals(), []);
 });
@@ -580,4 +625,131 @@ test("no-grant self redemption refuses foreign sessions and ambiguous approvals 
   assert.equal((await f.env.database.query("SELECT 1 FROM delegation_action_consumptions WHERE approval_id = $1", [id])).rows.length, 0);
   await f.env.database.query("UPDATE delegation_approval_requests SET approval_id = NULL WHERE id = $1", [other.request_id]);
   assert.equal((await redeem(actions[2])).body.ok, true);
+});
+
+test("self redemption retries when a grant appears after the first lookup", async t => {
+  const f = await setup(t);
+  structured(await f.call("join_relay", { name: "late-grant-requester" }));
+  const agent = f.env.world.agents.get("late-grant-requester")!;
+  const asked = await f.ask({ actions: [PLAIN_MERGE] });
+  const decided = await f.browser(`/delegates/approval-requests/${asked.request_id}`, "POST", { decision: "approve" });
+  assert.equal(decided.status, 200, decided.raw);
+  const originalQuery = f.env.database.query.bind(f.env.database);
+  let injected = false;
+  f.env.database.query = async <T extends Record<string, unknown>>(sql: string, params: unknown[] = []) => {
+    const result = await originalQuery<T>(sql, params);
+    if (!injected && sql.includes("FROM delegation_grants") && sql.includes("ORDER BY created_at DESC LIMIT 20")) {
+      injected = true;
+      await originalQuery(
+        `INSERT INTO delegation_grants (id, workspace_id, organization_id, owner_user_id, delegate_agent_id,
+           delegate_agent_name, scopes, expires_at, created_auth_method)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, now() + interval '1 hour', 'session')`,
+        [`dgr_${randomUUID().replaceAll("-", "")}`, f.env.workspaceId, f.env.orgId, f.env.ownerId,
+          agent.id, agent.name, JSON.stringify([{ class: "release", targets: ["*"] }])],
+      );
+    }
+    return result;
+  };
+  t.after(() => { f.env.database.query = originalQuery; });
+  const redeemed = await request(f.env.origin, `${f.base}/messaging/delegation/redeem`, {
+    method: "POST", token: f.desktop.accessToken, body: { recipient_agent_id: agent.id,
+      recipient_token: agent.token, approval_id: decided.body.approval_id, action: PLAIN_MERGE },
+  });
+  assert.equal(injected, true);
+  assert.equal(redeemed.body.reason, "unavailable");
+  assert.equal((await originalQuery("SELECT 1 FROM delegation_action_consumptions WHERE approval_id = $1",
+    [decided.body.approval_id])).rows.length, 0);
+});
+
+test("self redemption retries when a grant appears after the bearer check", async t => {
+  const f = await setup(t);
+  structured(await f.call("join_relay", { name: "bearer-grant-requester" }));
+  const agent = f.env.world.agents.get("bearer-grant-requester")!;
+  const asked = await f.ask({ actions: [PLAIN_MERGE] });
+  const decided = await f.browser(`/delegates/approval-requests/${asked.request_id}`, "POST", { decision: "approve" });
+  assert.equal(decided.status, 200, decided.raw);
+  const originalTransaction = f.env.database.transaction.bind(f.env.database);
+  let injected = false;
+  f.env.database.transaction = async <T>(run: (tx: SqlExecutor) => Promise<T>) => originalTransaction(async tx =>
+    run({ ...tx, query: async <R extends Record<string, unknown>>(sql: string, params: unknown[] = []) => {
+      const result = await tx.query<R>(sql, params);
+      if (!injected && sql.includes("FROM token_sessions") && sql.includes("FOR SHARE")) {
+        injected = true;
+        await tx.query(
+          `INSERT INTO delegation_grants (id, workspace_id, organization_id, owner_user_id, delegate_agent_id,
+             delegate_agent_name, scopes, expires_at, created_auth_method)
+           VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, now() + interval '1 hour', 'session')`,
+          [`dgr_${randomUUID().replaceAll("-", "")}`, f.env.workspaceId, f.env.orgId, f.env.ownerId,
+            agent.id, agent.name, JSON.stringify([{ class: "release", targets: ["*"] }])],
+        );
+      }
+      return result;
+    } }));
+  t.after(() => { f.env.database.transaction = originalTransaction; });
+  const redeemed = await request(f.env.origin, `${f.base}/messaging/delegation/redeem`, {
+    method: "POST", token: f.desktop.accessToken, body: { recipient_agent_id: agent.id,
+      recipient_token: agent.token, approval_id: decided.body.approval_id, action: PLAIN_MERGE },
+  });
+  assert.equal(injected, true);
+  assert.equal(redeemed.body.reason, "unavailable");
+  assert.equal((await f.env.database.query("SELECT 1 FROM delegation_action_consumptions WHERE approval_id = $1",
+    [decided.body.approval_id])).rows.length, 0);
+});
+
+test("self redemption re-proves the requester binding after the bearer check", async t => {
+  const f = await setup(t);
+  structured(await f.call("join_relay", { name: "late-binding-requester" }));
+  const agent = f.env.world.agents.get("late-binding-requester")!;
+  const otherUserId = await f.env.addMember("binding-other@acme.test");
+  const asked = await f.ask({ actions: [PLAIN_MERGE] });
+  const decided = await f.browser(`/delegates/approval-requests/${asked.request_id}`, "POST", { decision: "approve" });
+  assert.equal(decided.status, 200, decided.raw);
+  const originalTransaction = f.env.database.transaction.bind(f.env.database);
+  let injected = false;
+  f.env.database.transaction = async <T>(run: (tx: SqlExecutor) => Promise<T>) => originalTransaction(async tx =>
+    run({ ...tx, query: async <R extends Record<string, unknown>>(sql: string, params: unknown[] = []) => {
+      const result = await tx.query<R>(sql, params);
+      if (!injected && sql.includes("FROM token_sessions") && sql.includes("FOR SHARE")) {
+        injected = true;
+        await tx.query("UPDATE hosted_relay_participants SET user_id = $1 WHERE workspace_id = $2 AND agent_remote_id = $3",
+          [otherUserId, f.env.workspaceId, agent.id]);
+      }
+      return result;
+    } }));
+  t.after(() => { f.env.database.transaction = originalTransaction; });
+  const redeemed = await request(f.env.origin, `${f.base}/messaging/delegation/redeem`, {
+    method: "POST", token: f.desktop.accessToken, body: { recipient_agent_id: agent.id,
+      recipient_token: agent.token, approval_id: decided.body.approval_id, action: PLAIN_MERGE },
+  });
+  assert.equal(injected, true);
+  assert.equal(redeemed.body.reason, "not_pending");
+  assert.equal((await f.env.database.query("SELECT 1 FROM delegation_action_consumptions WHERE approval_id = $1",
+    [decided.body.approval_id])).rows.length, 0);
+});
+
+test("self redemption checks bearer expiry against wall time after a transaction wait", async t => {
+  const f = await setup(t);
+  structured(await f.call("join_relay", { name: "expiring-bearer-requester" }));
+  const asked = await f.ask({ actions: [PLAIN_MERGE] });
+  const decided = await f.browser(`/delegates/approval-requests/${asked.request_id}`, "POST", { decision: "approve" });
+  assert.equal(decided.status, 200, decided.raw);
+  await f.env.database.query(
+    "UPDATE token_sessions SET access_token_expires_at = clock_timestamp() + interval '3 seconds' WHERE access_token_hash = $1",
+    [createHash("sha256").update(f.cliToken).digest("hex")]);
+  const originalTransaction = f.env.database.transaction.bind(f.env.database);
+  let waited = false;
+  f.env.database.transaction = async <T>(run: (tx: SqlExecutor) => Promise<T>) => originalTransaction(async tx => {
+    if (!waited) {
+      waited = true;
+      await new Promise(resolve => setTimeout(resolve, 3_300));
+    }
+    return run(tx);
+  });
+  t.after(() => { f.env.database.transaction = originalTransaction; });
+  const redeemed = structured(await f.call("redeem_owner_approval", { request_id: asked.request_id,
+    action: PLAIN_MERGE }));
+  assert.equal(waited, true);
+  assert.equal(redeemed.reason, "not_pending");
+  assert.equal((await f.env.database.query("SELECT 1 FROM delegation_action_consumptions WHERE approval_id = $1",
+    [decided.body.approval_id])).rows.length, 0);
 });

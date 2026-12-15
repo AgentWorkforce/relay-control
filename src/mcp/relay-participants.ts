@@ -2130,6 +2130,11 @@ function createRelayService(context: McpContext) {
           + "dashboard has no approvals page for your owner to decide in. Nothing was requested. Ask your owner directly, "
           + "and have them give you an owner_approval.");
       }
+      if (gate) {
+        throw new RelayToolError("approvals_unavailable: This install routes hosted relay identities through relaygate, "
+          + "and cannot verify a requester token for owner approval redemption. Nothing was requested. "
+          + "Ask your owner to use another supported authority path until requester redemption is supported here.");
+      }
       const requests = approvalRequests;
       const owner = approvalRequestOwner();
       const { as, ...request } = input;
@@ -2165,13 +2170,15 @@ function createRelayService(context: McpContext) {
 
     /** The same caller-owned Relay identity and server-held token used for an approval request. */
     async redeemOwnerApproval(input: { request_id: string; action: { class: import("../delegation/scope.js").ActionClass;
-      target: string }; target_environment?: import("../delegation/scope.js").ApprovalEnvironment }) {
+      target: string }; target_environment?: import("../delegation/scope.js").ApprovalEnvironment; as?: string }) {
       const ownerUserId = approvalRequestOwner();
-      const desktopIdentity = managed ? await desktop() : await linkedDesktop();
-      const hosted = desktopIdentity ? null : await participant();
+      const selected = await existingRequesterIdentity(input.as);
+      if (!selected) throw new RelayToolError(APPROVAL_REQUEST_NOT_FOUND);
+      const desktopIdentity = managed ? await desktop() : input.as ? null : await linkedDesktop();
+      const hosted = desktopIdentity ? null : await participant(input.as);
       const agentId = desktopIdentity?.agentId ?? hosted?.row.agentRemoteId;
       const token = desktopIdentity?.token ?? hosted?.token;
-      if (!agentId || !token) throw new RelayToolError(APPROVAL_REQUEST_NOT_FOUND);
+      if (!agentId || !token || agentId !== selected.agentId) throw new RelayToolError(APPROVAL_REQUEST_NOT_FOUND);
       const request = await approvalRequests.readApprovalRequest(database, { workspaceId, ownerUserId,
         requestId: input.request_id, requesterAgentId: agentId });
       if (!request) throw new RelayToolError(APPROVAL_REQUEST_NOT_FOUND);

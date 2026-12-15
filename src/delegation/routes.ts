@@ -440,6 +440,7 @@ const gateBody = z.object({
 const gateRedeemBody = z.object({
   approval_id: z.string().regex(/^apv_[A-Za-z0-9]{8,64}$/u),
   action: z.object({ class: actionClass, target: z.string().min(1).max(256) }).strict(),
+  target_environment: approvalEnvironmentSchema.optional(),
   dry_run: z.boolean().optional(),
 }).strict();
 const GATE_ID = /^gate_[A-Za-z0-9]{8,64}$/u;
@@ -853,7 +854,7 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       // Status codes fail closed for a plain `curl -f` step (gateRedeemStatus); the body is unchanged.
       const result = await redeemThroughGate({ ...deps, gateOnly: deps.gateOnly || !binding }, {
         workspace, verifyOidc: async () => verified, oidcToken: token, approvalId: body.approval_id, action: body.action,
-        dryRun,
+        targetEnvironment: body.target_environment, dryRun,
         liveDefaultBranch: liveDefaultBranchFor(row.id),
       });
       json(gateRedeemStatus(result), result);
