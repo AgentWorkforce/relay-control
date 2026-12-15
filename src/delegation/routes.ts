@@ -46,7 +46,6 @@ import {
   getApprovalRequest, insertOwnerApproval, type ApprovalRequestRecord,
 } from "./approval-requests.js";
 import {
-  anyBinding,
   attestDelegation,
   AuditCursorError,
   auditView,
@@ -54,6 +53,7 @@ import {
   expireLapsed,
   grantFitsPolicy,
   grantView,
+  hasNonClaimBinding,
   listAuditPage,
   liveTrustRule,
   putTrustRule,
@@ -195,6 +195,7 @@ const fail = (code: string, error: string, status: number): never => {
 const UNAVAILABLE = () => fail("unavailable", "Delegation is unavailable", 503);
 const NOT_ENABLED = () => fail("not_enabled", "Delegation is off for this workspace", 403);
 const INVALID_CLAIM = () => fail("invalid_code", "Claim code is invalid or expired", 404);
+const CLAIM_CONFLICT = () => fail("already_bound", "The claim was used, or this agent is already claimed", 409);
 
 // Request bodies, strict as Cloud's lib/delegation/requests.ts.
 const rfc3339 = z.string().max(64).refine(validRfc3339, "must be RFC 3339 with a real date");
@@ -894,23 +895,26 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       const { claim, agent, relaycastWorkspaceId } = proof;
 
       await input.database.transaction(async (tx) => {
-        if (!await memberRole(tx, claim.workspace_id, claim.user_id)) return INVALID_CLAIM();
+        if (!await memberRole(tx, claim.workspace_id, claim.user_id, true)) return INVALID_CLAIM();
         // Serialize claim completion with policy changes.
         if (!(await loadPolicy(tx, claim.workspace_id, true)).delegation_enabled) return NOT_ENABLED();
-        if (await anyBinding(tx, claim.workspace_id, relaycastWorkspaceId, agent.id)) {
-          return fail("already_bound", "This agent already has a Control binding", 409);
+        if (await hasNonClaimBinding(tx, claim.workspace_id, relaycastWorkspaceId, agent.id)) {
+          return fail("already_bound", "This agent already has a workspace binding", 409);
         }
         const consumed = (await tx.query(
           `UPDATE delegation_claims SET consumed_at = now(), agent_id = $2
             WHERE id = $1 AND consumed_at IS NULL AND released_at IS NULL AND expires_at > now() RETURNING id`,
           [claim.id, agent.id],
         )).rows[0];
-        if (!consumed) return fail("already_bound", "The claim was used, or this agent is already claimed", 409);
-        await tx.query(
+        if (!consumed) return CLAIM_CONFLICT();
+        const binding = (await tx.query(
           `INSERT INTO delegation_agent_bindings (workspace_id, relaycast_workspace_id, agent_id, agent_name, user_id, claim_id)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
+           VALUES ($1, $2, $3, $4, $5, $6)
+           ON CONFLICT (relaycast_workspace_id, agent_id) DO NOTHING RETURNING agent_id`,
           [claim.workspace_id, relaycastWorkspaceId, agent.id, agent.name, claim.user_id, claim.id],
-        );
+        )).rows[0];
+        // Rolling back here keeps the pending code usable after a competing claim.
+        if (!binding) return CLAIM_CONFLICT();
         await recordDelegationAudit(tx, {
           workspaceId: claim.workspace_id, event: "delegate.claimed", ownerUserId: claim.user_id, actorAgentId: agent.id,
           authMethod: "agent_token", data: { agent_id: agent.id, claim_method: "code", claim_id: claim.id },

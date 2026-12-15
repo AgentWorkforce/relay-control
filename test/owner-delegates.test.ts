@@ -566,11 +566,20 @@ test("claims: single use, owner-bound, need the agent's own token", async (t) =>
   const replay = await complete({ code: started.body.code, agent_id: otherAgent.id, agent_token: otherAgent.token });
   assert.equal(replay.status, 404, replay.raw);
 
-  // An agent that already has an owner cannot be claimed again.
+  // Each binding conflict leaves the pending code usable.
   const second = await env.browser("/delegates/claims", "POST");
+  assert.equal(second.status, 201, second.raw);
+  const desktopAgent = await env.desktopIdentity("prebound-agent");
+  const initialAudit = await env.events("delegate.claimed");
+  const bound = await complete({ code: second.body.code, agent_id: desktopAgent.id, agent_token: desktopAgent.token });
+  assert.equal(bound.status, 409, bound.raw);
+  assert.deepEqual(bound.body, { code: "already_bound", error: "This agent already has a workspace binding" });
   const again = await complete({ code: second.body.code, agent_id: bot.id, agent_token: bot.token });
   assert.equal(again.status, 409, again.raw);
-  assert.equal(again.body.code, "already_bound");
+  assert.deepEqual(again.body, { code: "already_bound", error: "The claim was used, or this agent is already claimed" });
+  assert.deepEqual(await env.events("delegate.claimed"), initialAudit);
+  const secondDone = await complete({ code: second.body.code, agent_id: otherAgent.id, agent_token: otherAgent.token });
+  assert.equal(secondDone.status, 200, secondDone.raw);
 
   // Expired codes are refused.
   const third = await env.browser("/delegates/claims", "POST");
