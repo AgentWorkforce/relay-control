@@ -63,12 +63,13 @@ function error(result: Record<string, any>): string {
   return result.content[0].text;
 }
 
-test("a native spawned Codex agent can ask and reply only while its node claim is live", async t => {
+async function spawnedFixture(t: TestContext) {
   const f = await fixture(t, true, false, true);
   const node = "node_worker";
   const worker = f.env.world.addAgent("spawned-worker");
   const thread = randomUUID();
   const scoped = { ...f.identity(worker, "codex", thread), spawn_node_id: node };
+  let tokenProofs = 0;
   const handle = f.env.world.handle;
   f.env.world.handle = async (...args) => {
     const [method, path, , token] = args;
@@ -76,6 +77,7 @@ test("a native spawned Codex agent can ask and reply only while its node claim i
     if (method !== "GET" || !result || result.status !== 200) return result;
     const body = result.body as { ok: boolean; data: Record<string, unknown> };
     if (path === "/v1/agent" && token === worker.token) {
+      tokenProofs++;
       return { ...result, body: { ...body, data: { ...body.data, workspace_id: "rw_primary" } } };
     }
     if (path === `/v1/agents/${worker.name}`) {
@@ -95,7 +97,14 @@ test("a native spawned Codex agent can ask and reply only while its node claim i
   assert.equal((await f.sync([ordinary, scoped])).body.synced, 2);
   assert.equal((await f.env.database.query("SELECT 1 FROM desktop_relay_identities WHERE agent_remote_id=$1", [worker.id])).rows.length, 0);
 
-  const args = { question: "Which branch?", severity: "blocking", idempotency_key: "spawned-branch" };
+  return { ...f, worker, thread, claimId, scoped, ordinary, tokenProofs: () => tokenProofs };
+}
+
+const args = { question: "Which branch?", severity: "blocking", idempotency_key: "spawned-branch" };
+
+test("a native spawned Codex agent can ask and reply only while its node claim is live", async t => {
+  const f = await spawnedFixture(t);
+  const { worker, thread, claimId } = f;
   const question = value(await f.call("ask_owner_question", args, thread));
   assert.equal(question.requester.agent_id, worker.id);
   assert.equal(question.severity, "blocking");
@@ -111,6 +120,57 @@ test("a native spawned Codex agent can ask and reply only while its node claim i
   await f.env.database.query("DELETE FROM fleet_node_owners WHERE id=$1", [claimId]);
   assert.match(error(await f.call("ask_owner_question", args, thread)), /not synced/);
   assert.match(error(await f.call("send_relay_message", { to: "peer", text: "refuse" }, thread)), /not synced/);
+});
+
+test("a spawned Codex agent can cancel only its own pending questions while its claim is live", async t => {
+  const f = await spawnedFixture(t);
+  const request = async (key: string, thread = f.thread) => value(await f.call("ask_owner_question", {
+    ...args, idempotency_key: key,
+  }, thread)).request_id as string;
+  const ownQuestion = await request("cancel-own");
+  const otherQuestion = await request("cancel-other", f.sid);
+  const cancel = (request_id: string) => f.call("cancel_owner_request", { request_id }, f.thread);
+  assert.match(error(await cancel(otherQuestion)), /not_found/);
+  assert.equal(value(await cancel(ownQuestion)).status, "cancelled");
+  assert.equal(value(await f.call("get_owner_question", { request_id: ownQuestion }, f.thread)).status, "cancelled");
+  const proofs = f.tokenProofs();
+  assert.match(error(await cancel("apq_1234ABCD")), /Request not found/);
+  assert.equal(f.tokenProofs(), proofs, "approval cancellations never try the spawned lookup");
+
+  const pending = await request("cancel-after-release");
+  await f.env.database.query("DELETE FROM fleet_node_owners WHERE id=$1", [f.claimId]);
+  assert.match(error(await cancel(pending)), /Request not found/);
+  const state = await f.env.database.query("SELECT cancelled_at FROM human_inbox_questions WHERE id=$1", [pending]);
+  assert.deepEqual(state.rows, [{ cancelled_at: null }]);
+});
+
+test("a spawned Codex owner question refuses explicit sender selection", async t => {
+  const f = await spawnedFixture(t);
+  const proofs = f.tokenProofs();
+  for (const as of [f.original.name, f.worker.name]) {
+    assert.match(error(await f.call("ask_owner_question", { ...args, as }, f.thread)), /not synced/);
+  }
+  assert.equal(f.tokenProofs(), proofs);
+  assert.deepEqual((await f.env.database.query("SELECT id FROM human_inbox_questions")).rows, []);
+  assert.equal(value(await f.call("ask_owner_question", args, f.thread)).requester.agent_id, f.worker.id);
+});
+
+test("credential changes clear spawned Codex bindings in a retained sign-in", async t => {
+  const f = await spawnedFixture(t);
+  const principal = await f.env.store.authenticateAccessToken(f.parent.accessToken);
+  assert.ok(principal);
+  assert.equal(value(await f.call("ask_owner_question", args, f.thread)).requester.agent_id, f.worker.id);
+  const revoked = await f.env.database.transaction(tx =>
+    f.env.store.revokeForCredentialChange(tx, f.env.ownerId, "password_changed", principal.tokenFamilyId));
+  assert.equal(revoked.desktopRelayIdentities, 2, "ordinary and spawned Desktop bindings are counted");
+  assert.ok(await f.env.store.authenticateAccessToken(f.parent.accessToken), "the sign-in was retained");
+  assert.deepEqual((await f.env.database.query("SELECT id FROM fleet_node_owners WHERE id=$1", [f.claimId])).rows,
+    [{ id: f.claimId }]);
+  assert.deepEqual((await f.env.database.query("SELECT agent_id FROM spawned_desktop_actors WHERE user_id=$1", [f.env.ownerId])).rows, []);
+  assert.match(error(await f.call("ask_owner_question", args, f.thread)), /not synced/);
+  assert.match(error(await f.call("send_relay_message", { to: "peer", text: "refuse" }, f.thread)), /not synced/);
+  assert.equal((await f.sync([f.ordinary, f.scoped])).body.synced, 2);
+  assert.equal(value(await f.call("ask_owner_question", args, f.thread)).requester.agent_id, f.worker.id);
 });
 
 async function ordinaryClient(t: TestContext, f: Awaited<ReturnType<typeof fixture>>) {

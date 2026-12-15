@@ -625,17 +625,17 @@ function createRelayService(context: McpContext) {
     return linked;
   }
 
-  async function spawnedDesktop() {
+  async function spawnedDesktop(query: SqlExecutor = executor) {
     const native = desktopCall.nativeSession;
     if (!managed || gate || desktopCall.provider !== "codex" || native?.kind !== "codex") return null;
-    const actor = await resolveSpawnedDesktopActor({ database, keyring, client, workspaceId, userId,
+    const actor = await resolveSpawnedDesktopActor({ database: query, keyring, client, workspaceId, userId,
       relayWorkspaceId, threadId: native.id, workspaceKey: key });
     return actor && { ...actor, desktop: true as const, spawned: true as const };
   }
 
-  async function spawnedDesktopAfterMissing(error: unknown) {
+  async function spawnedDesktopAfterMissing(error: unknown, query: SqlExecutor = executor) {
     if (error instanceof RelayToolError && error.message === DESKTOP_IDENTITY_MESSAGES.notSynced) {
-      const actor = await spawnedDesktop();
+      const actor = await spawnedDesktop(query);
       if (actor) return actor;
     }
     throw error;
@@ -1776,7 +1776,7 @@ function createRelayService(context: McpContext) {
       if (error instanceof RelayToolError && error.message === CARD_NEEDS_IDENTITY) {
         throw new RelayToolError("An owner request is made as your own Agent Relay identity, and this MCP session has none yet. Call join_relay with desktop_address (from GET /whoami on the relay socket), or join_relay to create a hosted participant, then retry.");
       }
-      if (!allowSpawnedQuestion) throw error;
+      if (!allowSpawnedQuestion || as !== undefined) throw error;
       return spawnedDesktopAfterMissing(error).then(actor => ({
         agentId: actor.agentId, name: actor.name, linked: "desktop" as const, kind: DESKTOP_KIND,
       }));
@@ -1802,7 +1802,7 @@ function createRelayService(context: McpContext) {
     if (managed) {
       if (as) return null;
       const identity = await desktop().catch(error => allowSpawnedQuestion
-        ? spawnedDesktopAfterMissing(error).catch(none) : none(error));
+        ? spawnedDesktopAfterMissing(error, query).catch(none) : none(error));
       return identity ? { agentId: identity.agentId, name: identity.name } : null;
     }
     if (!as) {
@@ -2227,7 +2227,8 @@ function createRelayService(context: McpContext) {
 
     async cancelOwnerRequest(requestId: string, as?: string) {
       const ownerUserId = approvalRequestOwner();
-      const requester = await existingRequesterIdentity(as);
+      const allowSpawnedQuestion = requestId.startsWith("huq_");
+      const requester = await existingRequesterIdentity(as, executor, allowSpawnedQuestion);
       if (!requester) throw new RelayToolError("Request not found");
       const { ownerInbox } = await import("../human-inbox/requests.js");
       const { InboxError } = await import("../human-inbox/engine.js");
@@ -2235,13 +2236,12 @@ function createRelayService(context: McpContext) {
         return await ownerInbox(database, context.origin, context.now).cancel({ workspaceId, ownerUserId }, requestId, {
           kind: "requester", authMethod: "mcp", client: ownerHash(context.relay.sessionId ?? "mcp"), agentId: requester.agentId,
           authorize: async tx => {
-            if (!oauth) return true;
+            if (!oauth && !(managed && allowSpawnedQuestion)) return true;
             const query = tx as SqlExecutor;
-            await oauth.lock(query);
-            // The fence refreshes the live grant pin. Re-resolve through this
-            // transaction so an earlier actor cannot survive a changed pin or
-            // run binding. Never start a global DB read while holding it.
-            const live = await existingRequesterIdentity(as, query);
+            if (oauth) await oauth.lock(query);
+            // Re-resolve through this transaction so a changed OAuth pin or a
+            // released spawned node claim cannot authorize cancellation.
+            const live = await existingRequesterIdentity(as, query, allowSpawnedQuestion);
             return live?.agentId === requester.agentId;
           },
         });
