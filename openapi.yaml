@@ -6326,7 +6326,9 @@ paths:
         Default off until the sessions pipeline's member-owned removal fence
         is qualified. This never invokes permanent session erasure. A browser
         cookie with rth:sync, same-origin provenance and confirmation are
-        required; Control forwards its member-bound token only server-side.
+        required. X-Confirm-Removal-User-Id must match the authenticated user.id
+        shown by the confirmation preflight; Control forwards its member-bound
+        token only server-side.
         Imported History origins require a separate qualified-origin allowlist.
       parameters:
         - name: source
@@ -6337,6 +6339,11 @@ paths:
           in: header
           required: true
           schema: { type: string, enum: [remove-cloud-copy] }
+        - name: X-Confirm-Removal-User-Id
+          in: header
+          required: true
+          description: User id from the confirmed browser session preflight; mismatches are refused before contacting History.
+          schema: { type: string, format: uuid }
       responses:
         "200":
           description: The member-owned copy was removed, already removed, absent or not owned; no ownership oracle.
@@ -6351,6 +6358,7 @@ paths:
         "400": { description: Invalid identity or missing confirmation }
         "403": { description: Browser origin or scope refused }
         "404": { description: Workspace outside the authenticated tenant }
+        "409": { description: Confirmation belongs to a different signed-in member }
         "503": { description: Removal is disabled or the pipeline did not attest a completed removal }
   /cloud/api/v1/workspaces/{workspaceId}/sessions/{sessionId}/events:
     parameters:

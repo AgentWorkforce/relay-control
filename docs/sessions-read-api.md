@@ -288,6 +288,10 @@ When enabled, Control serves `DELETE
 /cloud/api/v1/workspaces/{ws}/sessions/{sessionId}?source={source}` for a
 signed-in browser session. It checks live workspace membership, `rth:sync`,
 same-origin request provenance and `X-Confirm-Removal: remove-cloud-copy`.
+It also requires `X-Confirm-Removal-User-Id` to equal the authenticated
+`user.id` from the browser session shown during confirmation. A cookie switch
+between the confirmation preflight and DELETE returns 409 before contacting
+History; the browser must obtain a fresh confirmation for the new member.
 Control computes `account_id` from the authorized organization and workspace
 and sends exactly `{account_id,source,session_id}` to the pipeline with the
 member's `sh_at_` token held on the server. It accepts only a 200 JSON

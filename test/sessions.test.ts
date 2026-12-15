@@ -389,16 +389,20 @@ async function setup(
 test("own uploaded-copy removal OpenAPI operation requires a browser cookie only", () => {
   const spec = parseYaml(readFileSync(new URL("../openapi.yaml", import.meta.url), "utf8")) as {
     security: unknown;
-    paths: Record<string, { delete?: { security?: unknown } }>;
+    paths: Record<string, { delete?: { security?: unknown; parameters?: Array<{ name: string; in?: string; required?: boolean }> } }>;
   };
   assert.deepEqual(spec.security, [{ bearerAuth: [] }]);
-  assert.deepEqual(spec.paths["/cloud/api/v1/workspaces/{workspaceId}/sessions/{sessionId}"]?.delete?.security,
-    [{ cookieAuth: [] }]);
+  const operation = spec.paths["/cloud/api/v1/workspaces/{workspaceId}/sessions/{sessionId}"]?.delete;
+  assert.deepEqual(operation?.security, [{ cookieAuth: [] }]);
+  const memberHeader = operation?.parameters?.find(parameter => parameter.name === "X-Confirm-Removal-User-Id");
+  assert.equal(memberHeader?.in, "header");
+  assert.equal(memberHeader?.required, true);
 });
 
 test("own uploaded-copy removal is disabled until the pipeline is qualified and stays member bound", async (t) => {
   const env = await setup(t);
   const token = await env.login(env.memberId, env.alpha);
+  const confirmedUserId = env.memberId;
   const path = `/cloud/api/v1/workspaces/${env.alpha}/sessions/alpha-1?source=codex`;
   const remove = async (target = path, headers: Record<string, string> = {}) => {
     const response = await fetch(`${env.origin}${target}`, {
@@ -407,6 +411,7 @@ test("own uploaded-copy removal is disabled until the pipeline is qualified and 
         cookie: `agent_relay_session=${token}`,
         origin: env.config.publicBaseUrl,
         "x-confirm-removal": "remove-cloud-copy",
+        "x-confirm-removal-user-id": confirmedUserId,
         ...headers,
       },
     });
@@ -433,6 +438,11 @@ test("own uploaded-copy removal is disabled until the pipeline is qualified and 
   assert.equal((await remove(path, { origin: "https://foreign.example" })).status, 403);
   assert.equal((await remove(path, { "x-confirm-removal": "" })).status, 400);
   assert.equal((await remove(`/cloud/api/v1/workspaces/${env.beta}/sessions/alpha-1?source=codex`)).status, 404);
+  const switchedToken = await env.login(env.ownerId, env.alpha);
+  const switched = await remove(path, { cookie: `agent_relay_session=${switchedToken}` });
+  assert.equal(switched.status, 409, "a changed browser cookie cannot act on the prior member's confirmation");
+  assert.equal(switched.body.error, "confirmation_stale");
+  assert.equal((await remove(path, { "x-confirm-removal-user-id": "" })).status, 409);
   assert.equal((await remove(path, { authorization: `Bearer ${token}` })).status, 403);
   const bearerOnly = await fetch(`${env.origin}${path}`, {
     method: "DELETE",
@@ -477,6 +487,7 @@ test("imported History removals require their own qualified origin and never hit
         cookie: `agent_relay_session=${token}`,
         origin: env.config.publicBaseUrl,
         "x-confirm-removal": "remove-cloud-copy",
+        "x-confirm-removal-user-id": env.memberId,
       },
     });
     return response.status;

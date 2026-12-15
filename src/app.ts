@@ -3566,7 +3566,8 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
         throw new HttpError(503, "own_upload_removal_unavailable", "Removing the uploaded copy is temporarily unavailable");
       }
       // This is a browser action. Keep the sh_at token on the server, and
-      // require both same-origin provenance and an explicit UI confirmation.
+      // require same-origin provenance and a confirmation bound to the member
+      // who saw the dialog, even if another tab changes the cookie afterward.
       if (bearer(request)) throw new HttpError(403, "forbidden", "Browser session required");
       if (!cookieDeleteAllowed(request, browserOrigins)) {
         throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
@@ -3578,6 +3579,9 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       const access = await workspaceAccess(request, workspaceId!);
       if (access.principal.pendingHandoff || !access.principal.scopes.includes("rth:sync")) {
         throw new HttpError(403, "forbidden", "A signed-in session with upload scope is required");
+      }
+      if (request.headers["x-confirm-removal-user-id"] !== access.principal.userId) {
+        throw new HttpError(409, "confirmation_stale", "Sign-in changed; confirm removal again");
       }
       const sources = url.searchParams.getAll("source");
       const valid = (value: string | undefined): value is string =>
