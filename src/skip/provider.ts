@@ -65,6 +65,15 @@ export function skipProvider(env = process.env): SkipProvider {
   };
   if (voiceKey) {
     provider.start = async input => {
+      const style = {
+        standard: "",
+        pirate: "Use a light pirate tone.",
+        noir: "Use a measured noir detective style.",
+        hype: "Use upbeat, energetic phrasing.",
+        narrator: "Speak like a calm narrator.",
+      }[input.persona ?? "standard"];
+      const introduction = input.agent === "skip" ? "You are Skip." : "You are the voice of the Relay agent " + input.agent + ".";
+
       let budget = 6000;
       const history = [];
       for (const turn of [...input.history].reverse()) {
@@ -81,7 +90,8 @@ export function skipProvider(env = process.env): SkipProvider {
         body: JSON.stringify({
           session: {
             model: "gpt-live-1.1", store: false, delegation: { type: "client" },
-            instructions: "You are Skip. Delegate work and factual questions to the client. Voice alone never approves an action.",
+            instructions: [introduction, style, "Delegate work and factual questions to the client. Voice alone never approves an action."].filter(Boolean).join(" "),
+            ...(input.voice ? { audio: { output: { voice: input.voice } } } : {}),
             input: history.map(({ role, text }) => ({ type: "message", role, content: [{ type: role === "user" ? "input_text" : "output_text", text }] })),
           },
           transport: { type: "webrtc", sdp: input.sdp },

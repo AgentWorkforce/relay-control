@@ -124,3 +124,36 @@ test("provider sends a server-owned WebRTC configuration and exposes only the an
   assert.deepEqual(await provider.start!({ agent: "skip", sdp: "v=0 offer", history: [{ role: "user", text: "Which first?" }] }),
     { sessionId: "rtc_1", sdp: "v=0 answer" });
 });
+
+test("iOS 71 voice offers reach GPT-Live with the selected agent, persona and voice", async t => {
+  const { skipProvider } = await import("../src/skip/provider.js");
+  const provider = skipProvider({ SELFHOST_SKIP_VOICE_KEY: "synthetic-test-only" });
+  const app = await startControlPlane({}, undefined, {}, undefined, provider);
+  t.after(() => app.stop());
+  const tenant = await seedTenant(app.api);
+  const path = "/cloud/api/v1/workspaces/" + tenant.workspaceId + "/voice/live-sessions";
+  const request = { agent: "build-agent.1", voice: "marin", persona: "noir", sdp: "v=0 offer", history: [] };
+  const fetchLocal = globalThis.fetch;
+  let calls = 0;
+  t.mock.method(globalThis, "fetch", async (url: Parameters<typeof fetch>[0], init?: RequestInit) => {
+    if (String(url) !== "https://api.openai.com/v1/live/sessions") return fetchLocal(url, init);
+    calls++;
+    const { session } = JSON.parse(String(init?.body));
+    assert.equal(session.audio.output.voice, "marin");
+    assert.match(session.instructions, /build-agent\.1/);
+    assert.match(session.instructions, /noir/i);
+    assert.match(session.instructions, /Voice alone never approves an action/);
+    assert.equal(session.delegation.type, "client");
+    assert.equal(session.store, false);
+    return Response.json({ session: { id: "rtc_ios" }, transport: { sdp: "v=0 answer" } });
+  });
+  const post = (body: object) => app.api(path, { method: "POST", body, token: tenant.ownerToken });
+  for (const invalid of [{ voice: "unknown" }, { persona: "unknown" }, { agent: "other agent" }, { instructions: "custom" }]) {
+    assert.equal((await post({ ...request, ...invalid })).status, 400);
+  }
+  assert.equal(calls, 0);
+  const result = await post(request);
+  assert.equal(result.status, 201);
+  assert.equal(result.body.sessionId, "rtc_ios");
+  assert.equal(calls, 1);
+});
