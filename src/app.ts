@@ -1,3 +1,4 @@
+import { IOS_NATIVE_CLIENT, IOS_NATIVE_INBOX_SCOPE, parseIosDeviceStart } from "./auth/ios-native-proof.js";
 import { authenticatedCaller, decideOpRequest, enrollmentPath, verifierPath, unavailable as opUnavailable, type OpAuthority } from "./op-intake.js";
 import { page } from "./identity/pages.js";
 import { revokeOrganizationMcpOAuthGrants } from "./mcp/oauth/revocations.js";
@@ -643,7 +644,7 @@ export function createApp(input: {
     signer: config.delegationSigning ? new DelegationSigner(config.delegationSigning) : null,
     gateOnly: Boolean(config.relaygatePublicUrl),
     browserOrigins,
-    authenticateAccessToken: (token) => store.authenticateAccessToken(token),
+    authenticateAccessToken: (token, options) => store.authenticateAccessToken(token, options),
     workspaceForUser: (workspaceId, userId) => store.workspaceForUser(workspaceId, userId),
     json,
     workflowOidc: workflowOidcVerifier({
@@ -936,8 +937,13 @@ export function createApp(input: {
     if (bootstrap && headerToken && secureEqual(token, config.bootstrapToken)) {
       return { kind: "bootstrap" };
     }
-    const principal = await store.authenticateAccessToken(token);
+    const principal = await store.authenticateAccessToken(token, { allowIosNative: true });
     if (!principal) throw new HttpError(401, "unauthorized", "Invalid or expired token");
+    const ownIdentity = request.method === "GET" &&
+      ["/api/v1/auth/whoami", "/cloud/api/v1/auth/whoami"].includes(requestPath);
+    if (principal.scopes.includes(IOS_NATIVE_INBOX_SCOPE) && !ownIdentity) {
+      throw new HttpError(403, "insufficient_scope", "This credential permits only Owner Inbox access");
+    }
     return { kind: "user", principal, token };
   }
 
@@ -2227,6 +2233,8 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
         "Too many device authorization requests",
       );
       const body = await requestObject(request);
+      const iosDevice = parseIosDeviceStart(body);
+      if (iosDevice.kind === "invalid") throw new HttpError(400, "invalid_request", "iOS sign-in requires an S256 challenge");
       const clientName = stringField(body, "client_name", false);
       if (clientName && isDeviceReservedClientName(clientName.trim())) {
         throw new HttpError(400, "invalid_request", "client_name is reserved");
@@ -2255,17 +2263,21 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
           ...(desktop.kind === "desktop" ? { desktopProof: desktop.proof } : {}),
           ...(webSessionId ? { webSessionId, clientIp: clientIp(request) } : {}),
           ...(requestedWorkspaceId ? { requestedWorkspaceId } : {}),
+          ...(iosDevice.kind === IOS_NATIVE_CLIENT ? { iosChallenge: iosDevice.challenge } : {}),
         },
       );
       // Under /cloud/api so it reaches this service on a shared dashboard
       // origin too (the ingress sends only /cloud/api and /login here). A GET
       // redirects to the dashboard's approval page.
-      const verification = `${apiSiteBaseUrl(request)}/cloud/api/v1/auth/device/approve`;
+      const verificationOrigin = iosDevice.kind === IOS_NATIVE_CLIENT
+        ? new URL(dashboardUrlFor(request)).origin : apiSiteBaseUrl(request);
+      const verification = `${verificationOrigin}/cloud/api/v1/auth/device/approve`;
       json(response, 201, {
         device_code: started.deviceCode,
         user_code: started.userCode,
-        verification_uri: verification,
-        verification_uri_complete: `${verification}?user_code=${encodeURIComponent(started.userCode)}`,
+        verification_uri: iosDevice.kind === IOS_NATIVE_CLIENT ? `${verification}?client_kind=${IOS_NATIVE_CLIENT}` : verification,
+        verification_uri_complete: `${verification}?user_code=${encodeURIComponent(started.userCode)}${iosDevice.kind === IOS_NATIVE_CLIENT
+          ? `&client_kind=${IOS_NATIVE_CLIENT}` : ""}`,
         expires_in: Math.max(0, Math.floor((Date.parse(started.expiresAt) - Date.now()) / 1_000)),
         interval: started.intervalSeconds,
       }, true);
@@ -2273,6 +2285,64 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
     }
 
     if (method === "GET" && path === "/api/v1/auth/device/approve") {
+      if (url.searchParams.get("client_kind") === IOS_NATIVE_CLIENT) {
+        const consentUrl = new URL("/cloud/api/v1/auth/device/approve", dashboardUrlFor(request));
+        // Old routed links must reach the approved browser origin before
+        // checking its host-only cookie or rendering a same-origin form.
+        if (requestHost(request) !== consentUrl.host.toLowerCase()) {
+          consentUrl.search = new URLSearchParams({ client_kind: IOS_NATIVE_CLIENT,
+            user_code: url.searchParams.get("user_code") ?? "" }).toString();
+          response.writeHead(303, { location: consentUrl.toString(), "cache-control": "no-store",
+            "referrer-policy": "no-referrer" });
+          response.end();
+          return;
+        }
+        const sessionToken = publicPath.startsWith("/cloud/") ? controlSessionToken(request.headers.cookie) : null;
+        const principal = sessionToken ? await store.authenticateAccessToken(sessionToken) : null;
+        if (!principal?.scopes.includes(ACCOUNT_SCOPE)) {
+          const next = "/cloud/api/v1/auth/device/approve?" + new URLSearchParams({
+            client_kind: IOS_NATIVE_CLIENT, user_code: url.searchParams.get("user_code") ?? "",
+          });
+          response.writeHead(303, { location: `/login?next=${encodeURIComponent(next)}`, "cache-control": "no-store",
+            "referrer-policy": "no-referrer" });
+          response.end();
+          return;
+        }
+        const workspaces = await store.memberWorkspaces(principal.userId);
+        const workspaceOptions = workspaces.map(workspace =>
+          `<option value="${html(workspace.id)}"${workspace.id === principal.workspaceId ? " selected" : ""}>${html(workspace.name)} (${html(workspace.organizationName)})</option>`
+        ).join("");
+        response.setHeader("cache-control", "no-store");
+        response.setHeader("referrer-policy", "no-referrer");
+        response.setHeader("content-security-policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'");
+        text(response, 200, page("Approve Owner Inbox access", `<h1>Approve Owner Inbox access</h1>
+<p>Approving lets the iOS app answer questions and approve or deny Owner Inbox requests in the selected workspace.</p>
+<p>The device must present the verifier from this sign-in. Only approve if you started the sign-in and the code matches your device.</p>
+<form id="consent">
+<label for="user_code">Device code</label>
+<input id="user_code" value="${html(url.searchParams.get("user_code")?.slice(0, 32) ?? "")}" required maxlength="16" autocomplete="off">
+<label for="workspace">Workspace</label>
+<select id="workspace" required>${workspaceOptions}</select>
+<button type="submit">Approve Owner Inbox access</button>
+</form>
+<p id="status" role="status"></p>`, `const form=document.getElementById("consent");
+const status=document.getElementById("status");
+form.addEventListener("submit",async ev=>{
+ev.preventDefault();
+const button=form.querySelector("button");
+button.disabled=true;
+try {
+const r=await fetch(location.pathname,{method:"POST",credentials:"same-origin",headers:{"content-type":"application/json"},
+body:JSON.stringify({action:"approve_ios_native",user_code:document.getElementById("user_code").value,
+workspace_id:document.getElementById("workspace").value})});
+if(r.ok){form.hidden=true;status.textContent="Approved. Return to the iOS app.";return}
+const result=await r.json();
+status.textContent=result.message||"The approval could not be recorded.";
+} catch {status.textContent="Network error. Try again."}
+finally {button.disabled=false}
+});`), "text/html");
+        return;
+      }
       // verification_uri(_complete): a person opened it; send them to the
       // dashboard's approval page, which signs them in first if needed.
       response.writeHead(303, {
@@ -2302,8 +2372,14 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       }
       const body = await requestObject(request);
       const action = stringField(body, "action");
-      if (action !== "approve" && action !== "deny" && action !== "lookup") {
-        throw new HttpError(400, "invalid_request", "action must be lookup, approve, or deny");
+      if (action !== "approve" && action !== "approve_ios_native" && action !== "deny" && action !== "lookup") {
+        throw new HttpError(400, "invalid_request", "Unknown device approval action");
+      }
+      const iosConsent = action === "approve_ios_native";
+      const iosBrowserAccessToken = iosConsent && auth.kind === "user" && !bearer(request) && auth.principal.scopes.includes(ACCOUNT_SCOPE)
+        ? controlSessionToken(request.headers.cookie) : null;
+      if (iosConsent && !iosBrowserAccessToken) {
+        throw new HttpError(403, "native_consent_required", "Approve Owner Inbox access from an account browser session");
       }
       const userCode = stringField(body, "user_code")!;
       if (action === "lookup") {
@@ -2326,6 +2402,7 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
           user_code: found.userCode,
           client_name: found.clientName,
           desktop_host_name: found.desktopHostName,
+          ...(found.clientKind ? { client_kind: found.clientKind } : {}),
           // One of several requests started for the same Claude Code on the web
           // session at once: the dashboard warns before the person approves.
           contested: found.contested,
@@ -2354,7 +2431,7 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
         auth.principal.scopes.includes(ACCOUNT_SCOPE) && !auth.principal.pendingHandoff && !auth.principal.handoff;
       const result = await store.decideDeviceAuthorization({
         userCode,
-        approve: action === "approve",
+        approve: action === "approve" || iosConsent,
         userId,
         workspaceId,
         ...(auth.kind === "user" ? { sessionId: auth.principal.sessionId } : {}),
@@ -2362,9 +2439,13 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
         ...(desktopBrowser && auth.kind === "user" ? { desktopBrowserCredentialHash: hashSecret(auth.token) } : {}),
         desktopConsentHost: action === "approve" && body.desktop_consent === true && typeof body.desktop_host_name === "string"
           ? body.desktop_host_name : null,
+        ...(iosBrowserAccessToken ? { iosBrowserAccessToken } : {}),
       });
       const errors: Record<string, [number, string]> = {
         session_revoked: [401, "Sign in again"],
+        native_consent_required: [403, "Approve Owner Inbox access from an account browser session"],
+        wrong_client_kind: [400, "This code is not an iOS Owner Inbox request"],
+        workspace_mismatch: [403, "This device requested a different workspace"],
         not_found: [404, "Device authorization not found"],
         expired: [410, "Device authorization expired"],
         already_decided: [409, "Device authorization already decided"],
@@ -2396,7 +2477,8 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       if (body.desktop_code_verifier !== undefined && body.code_verifier !== undefined) {
         throw new HttpError(400, "invalid_request", "A token request cannot combine native proof bindings");
       }
-      const result = await store.pollDeviceAuthorization(stringField(body, "device_code")!, "device", body.desktop_code_verifier);
+      const result = await store.pollDeviceAuthorization(stringField(body, "device_code")!, "device",
+        body.desktop_code_verifier, body.code_verifier);
       if (result.kind === "error") {
         json(response, 400, {
           error: result.error,
@@ -2413,6 +2495,7 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
         access_token_expires_at: result.tokens.accessTokenExpiresAt,
         refresh_token_expires_at: result.tokens.refreshTokenExpiresAt,
         scope: result.tokens.scopes.join(" "),
+        ...(result.iosWorkspaceId ? { client_kind: IOS_NATIVE_CLIENT, workspace_id: result.iosWorkspaceId } : {}),
         // Hosted Cloud's shape: the API base is the site's /cloud mount, and
         // Desktop refuses a sign-in whose api_url is anything else.
         api_url: `${apiSiteBaseUrl(request)}/cloud`,

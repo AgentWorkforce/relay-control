@@ -1,6 +1,6 @@
 # Reviewed target schema and verification scope
 
-`schema-manifest.json` is a committed reference built from all 118 checked-in
+`schema-manifest.json` is a committed reference built from all 120 checked-in
 Control migrations (including Codex sender adoption, Skip task grants, Grok
 routine receipts, the workspace group directory and the device web-session
 binding, operator-approved OP runtime authority, human inbox requests,
@@ -12,7 +12,7 @@ Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 164 tables and 2,978 logical catalogue objects.
+The mandatory inventory has 164 tables and 2,986 logical catalogue objects.
 
 0114 adds 2 catalogue objects for member own-session erase attribution: the
 `session_erasures.actor_pending` column and the `session_erasures_pending_not_completed`
@@ -158,3 +158,11 @@ and retirement checks. The 2,974
 prior catalogue entries and 117 prior migration hashes were compared to the
 candidate generated in a fresh disposable PostgreSQL 15 cluster. No prior
 object was removed; the named function is the sole changed definition.
+
+
+0121 adds the native session retirement guard after main's 0120 directory group
+names migration. The manifest was regenerated in a fresh synthetic PostgreSQL
+15 cluster. All existing migration hashes are preserved; the renamed native
+retirement migration retains its original checksum. Native proof adds eight
+catalogue objects relative to main; desktop column positions reflect the
+preceding 0117 columns. No earlier migration was changed.
