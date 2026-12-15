@@ -34,9 +34,9 @@ export const voiceLiveVoices = [
 ] as const;
 /** Speaking styles whose text the server owns (provider.ts). Clients send only the id. */
 export const voicePersonas = ["standard", "pirate", "noir", "hype", "narrator"] as const;
-/** An optional choice from a fixed list. An unknown value is dropped, not refused, so newer clients keep working. */
+/** An optional choice from a fixed list. An unknown string of any length is dropped, not refused, so newer clients keep working. */
 const choice = <T extends string>(values: readonly T[]) =>
-  z.string().max(64).nullish().transform(v => (values as readonly string[]).includes(v ?? "") ? v as T : undefined);
+  z.string().nullish().transform(v => (values as readonly string[]).includes(v ?? "") ? v as T : undefined);
 /** Same shape as a Relay agent name in messaging, as Cloud's voice broker accepts. */
 const agentName = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 // Clients cap history turns at 2000 graphemes; keep the newest 2000 code points

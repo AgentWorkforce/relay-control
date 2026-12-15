@@ -137,10 +137,16 @@ test("iOS 71 voice offers reach GPT-Live with the selected agent, persona and vo
   const request = { agent: "build-agent.1", voice: "marin", persona: "noir", sdp: "v=0 offer", history: [] };
   const fetchLocal = globalThis.fetch;
   let calls = 0;
+  let expectDefaults = false;
   t.mock.method(globalThis, "fetch", async (url: Parameters<typeof fetch>[0], init?: RequestInit) => {
     if (String(url) !== "https://api.openai.com/v1/live/sessions") return fetchLocal(url, init);
     calls++;
     const { session } = JSON.parse(String(init?.body));
+    if (expectDefaults) {
+      assert.equal(session.audio, undefined);
+      assert.doesNotMatch(session.instructions, /Speaking style|xxx/);
+      return Response.json({ session: { id: `rtc_default_${calls}` }, transport: { sdp: "v=0 answer" } });
+    }
     assert.equal(session.audio.output.voice, "marin");
     assert.match(session.instructions, /build-agent\.1/);
     assert.match(session.instructions, /hard-boiled 1940s detective/);
@@ -159,6 +165,16 @@ test("iOS 71 voice offers reach GPT-Live with the selected agent, persona and vo
   assert.equal(result.status, 201);
   assert.equal(result.body.sessionId, "rtc_ios");
   assert.equal(calls, 1);
+
+  // Unknown choices reach GPT-Live as the defaults: no voice override and no speaking style.
+  await app.database.query("UPDATE skip_voice_calls SET ended_at=now() WHERE provider_id=$1", ["rtc_ios"]);
+  for (const length of [64, 65]) {
+    const unknown = "x".repeat(length);
+    expectDefaults = true;
+    assert.equal((await post({ ...request, voice: unknown, persona: unknown })).status, 201);
+    await app.database.query("UPDATE skip_voice_calls SET ended_at=now() WHERE provider_id=$1", [`rtc_default_${calls}`]);
+  }
+  assert.equal(calls, 3);
 });
 
 test("voice start accepts the iOS contract: a named agent, voice, persona and unknown fields", async t => {
@@ -200,12 +216,21 @@ test("voice start accepts the iOS contract: a named agent, voice, persona and un
   assert.equal((await post({ agent: "skip", sdp: "v=0 offer", voice: null, persona: null })).status, 201);
   assert.deepEqual(seen[3], { agent: "skip", sdp: "v=0 offer", voice: undefined, persona: undefined, history: [] });
   await end("rtc_4");
+  for (const field of ["voice", "persona"]) {
+    for (const length of [64, 65]) {
+      const result = await post({ agent: "skip", sdp: "v=0 offer", [field]: "x".repeat(length) });
+      assert.equal(result.status, 201, `${field} of ${length} characters`);
+      assert.equal((seen.at(-1) as Record<string, unknown>)[field], undefined);
+      await end(result.body.sessionId);
+    }
+    assert.equal((await post({ ...ios, [field]: 7 })).status, 400, `non-string ${field}`);
+  }
 
   for (const agent of ["", " builder", "builder agent", "a".repeat(129), "-lead", 7]) {
     assert.equal((await post({ ...ios, agent })).status, 400, `agent ${JSON.stringify(agent)}`);
   }
   assert.equal((await post({ ...ios, sdp: " " })).status, 400);
-  assert.equal(seen.length, 4);
+  assert.equal(seen.length, 8);
 });
 
 test("provider voices a named agent with the chosen voice and persona", async t => {
