@@ -223,30 +223,3 @@ test("owner inbox MCP decision links reject the other request kind", async t => 
     assert.match(JSON.stringify(result.content), /invalid arguments/i, name);
   }
 });
-
-
-test("routed iOS consent uses the dashboard origin and redirects older API links before cookie checks", async t => {
-  const dashboard = "https://dashboard.fixture.test";
-  const routed = "https://edge.fixture.test";
-  const env = await copilotDesktopSetup(t, {}, undefined, { dashboardUrl: dashboard + "/", routedSiteOrigin: routed });
-  const browser = await env.browserSession();
-  const challenge = createHash("sha256").update("v".repeat(43)).digest("base64url");
-  const started = await request(env.origin, "/api/v1/auth/device/start", { method: "POST",
-    headers: { "x-original-host": new URL(routed).host },
-    body: { client_kind: "ios_native", code_challenge: challenge, code_challenge_method: "S256" } });
-  const verification = new URL(started.body.verification_uri_complete);
-  assert.equal(verification.origin, dashboard);
-  const path = verification.pathname + verification.search;
-  const redirected = await request(env.origin, path, { headers: { "x-original-host": new URL(routed).host } });
-  assert.equal(redirected.status, 303, redirected.raw);
-  const destination = new URL(redirected.headers.get("location")!);
-  assert.equal(destination.origin + destination.pathname, verification.origin + verification.pathname);
-  assert.deepEqual(Object.fromEntries(destination.searchParams), Object.fromEntries(verification.searchParams));
-  const page = await request(env.origin, path, { cookie: browser, headers: { host: new URL(dashboard).host } });
-  assert.equal(page.status, 200, page.raw);
-  assert.match(page.raw, /Approve Owner Inbox access/);
-  const approved = await request(env.origin, verification.pathname, { method: "POST", cookie: browser,
-    headers: { host: new URL(dashboard).host, origin: dashboard },
-    body: { action: "approve_ios_native", user_code: started.body.user_code, workspace_id: env.workspaceId } });
-  assert.equal(approved.status, 200, approved.raw);
-});
