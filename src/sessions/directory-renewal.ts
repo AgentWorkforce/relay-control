@@ -4,7 +4,7 @@ import type { DirectoryPublish } from "./group-share.js";
 /** A poll this often leaves at least 20 seconds of a 60-second lease after the 30-second renewal. */
 export const DIRECTORY_RENEW_INTERVAL_MS = 10_000;
 
-/** One workspace's snapshot and publish. Longer than the 10-second PUT abort, shorter than the lease. */
+/** Caps the publish; the snapshot uses a shorter PostgreSQL statement and lock timeout. */
 export const DIRECTORY_RENEW_WORKSPACE_MS = 12_000;
 
 export type DirectoryRenewal = {
@@ -39,7 +39,10 @@ export async function renewWorkspaceDirectories(input: {
   const timeoutMs = input.timeoutMs ?? DIRECTORY_RENEW_WORKSPACE_MS;
   const outcomes = await Promise.all(input.workspaceIds.map(async (workspaceId) => {
     try {
-      const snapshot = await bounded(input.snapshot(workspaceId), timeoutMs);
+      // The snapshot transaction has a PostgreSQL-side deadline. Do not race
+      // its client promise: a disconnected client can settle before the server
+      // releases its lock wait, and the caller must retain the workspace slot.
+      const snapshot = await input.snapshot(workspaceId);
       const published = await bounded(input.publish(snapshot), timeoutMs);
       return published.outcome === "ok" ? (["renewed", workspaceId] as const) : (["failed", workspaceId] as const);
     } catch {
