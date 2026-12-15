@@ -58,7 +58,7 @@ Aliases below illustrate the opaque IDs emitted by the Control database.
   advances that workspace's durable counter, including cascaded membership removal.
   The source locks the workspace head while materializing one revision. Repeated
   reads of a current version yield identical contents and timestamps. The first read at or after age 30 seconds renews the 60-second lease and
-  advances the version. Control performs that read about every 10 seconds for each enabled workspace and publishes it with the issuer secret, without an access-admin call. Each workspace renews on its own time bound. A slow workspace does not hold the others, and renewal does not read the gid map. It does not start that timer when the read API URL or secret is unset. A failed publish does not extend the lease. Earlier reads of an unchanged directory are byte-stable. Versions may skip numbers.
+  advances the version. Control performs that read about every 10 seconds for each enabled workspace and publishes it with the issuer secret, without an access-admin call. Each workspace renews on its own time bound. A slow workspace does not hold the others, and renewal does not read the gid map. It does not start that timer when the read API URL or secret is unset. A failed publish does not extend the lease. Earlier reads of an unchanged directory are byte-stable. Versions may skip numbers. Renewal snapshots use PostgreSQL statement and lock timeouts, and retain their per-workspace in-flight slot until the transaction ends.
 - IDs are opaque. Explicit workspace enrollment requires current Control organization
   membership. Group assignment requires a member and a live group in the same
   workspace. Revoking organization membership deletes enrollment and assignments.

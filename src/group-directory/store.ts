@@ -255,8 +255,13 @@ export class WorkspaceGroupDirectory {
   }
 
   /** A refresh advances version so the same version always has identical bytes. */
-  async snapshot(signal?: AbortSignal): Promise<WorkspaceDirectory> {
+  async snapshot(options: { queryTimeoutMs?: number } = {}): Promise<WorkspaceDirectory> {
     return this.db.transaction(async tx => {
+      if (options.queryTimeoutMs !== undefined) {
+        const deadline = `${options.queryTimeoutMs}ms`;
+        await tx.query("SELECT set_config('statement_timeout', $1, true), set_config('lock_timeout', $1, true)",
+          [deadline]);
+      }
       await this.lock(tx);
       await tx.query(
         `UPDATE workspace_directory_heads SET version = version + 1, issued_at = clock_timestamp()
@@ -284,7 +289,7 @@ export class WorkspaceGroupDirectory {
         groups: groups.rows.map(row => ({ groupId: row.group_id, state: row.active ? "active" : "tombstoned" })),
         members: members.rows.map(row => ({ userId: row.user_id, state: "active", groupRefs: row.refs })),
       };
-    }, signal);
+    });
   }
 }
 

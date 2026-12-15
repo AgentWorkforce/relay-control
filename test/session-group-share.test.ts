@@ -91,18 +91,15 @@ test("a slow workspace does not hold renewal of a healthy one", async () => {
   assert.deepEqual(result, { renewed: ["ws-healthy"], failed: ["ws-slow"] });
 });
 
-test("snapshot timeout waits for transaction settlement before freeing its slot", async () => {
+test("renewal waits for snapshot settlement before freeing its slot", async () => {
   let release = () => {};
   const locked = new Promise<ReturnType<typeof directorySnapshot>>((resolve) => {
     release = () => resolve(directorySnapshot("ws-locked", 4));
   });
-  let aborted = false, finished = false, published = false;
+  let finished = false, published = false;
   const renewal = renewWorkspaceDirectories({
     workspaceIds: ["ws-locked"], timeoutMs: 20,
-    snapshot: async (_id, signal) => {
-      signal.addEventListener("abort", () => { aborted = true; });
-      return locked;
-    },
+    snapshot: async () => locked,
     publish: async () => {
       published = true;
       return { outcome: "ok", groups: [], directoryVersion: 4 };
@@ -110,11 +107,10 @@ test("snapshot timeout waits for transaction settlement before freeing its slot"
   });
   void renewal.then(() => { finished = true; });
   await new Promise(resolve => setTimeout(resolve, 40));
-  assert.equal(aborted, true);
   assert.equal(finished, false, "the workspace remains in flight until its snapshot settles");
   release();
-  assert.deepEqual(await renewal, { renewed: [], failed: ["ws-locked"] });
-  assert.equal(published, false);
+  assert.deepEqual(await renewal, { renewed: ["ws-locked"], failed: [] });
+  assert.equal(published, true);
 });
 
 test("a group share changes one gid and leaves an exact read in place", () => {

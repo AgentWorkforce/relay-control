@@ -4,7 +4,7 @@ import type { DirectoryPublish } from "./group-share.js";
 /** A poll this often leaves at least 20 seconds of a 60-second lease after the 30-second renewal. */
 export const DIRECTORY_RENEW_INTERVAL_MS = 10_000;
 
-/** One workspace's snapshot and publish. Longer than the 10-second PUT abort, shorter than the lease. */
+/** Caps the publish; the snapshot uses a shorter PostgreSQL statement and lock timeout. */
 export const DIRECTORY_RENEW_WORKSPACE_MS = 12_000;
 
 export type DirectoryRenewal = {
@@ -24,20 +24,6 @@ function bounded<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
   });
 }
 
-async function boundedSnapshot<T>(work: (signal: AbortSignal) => Promise<T>, timeoutMs: number): Promise<T> {
-  const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(new Error("directory renewal timed out")), timeoutMs);
-  try {
-    // Wait for the transaction to end after abort before the caller frees its
-    // workspace slot. A late query must not overlap the next renewal attempt.
-    const snapshot = await work(controller.signal);
-    controller.signal.throwIfAborted();
-    return snapshot;
-  } finally {
-    clearTimeout(timer);
-  }
-}
-
 /**
  * Refresh workspace directory leases without an access-admin call.
  * Each workspace runs on its own, so a slow peer does not hold the others.
@@ -46,14 +32,17 @@ async function boundedSnapshot<T>(work: (signal: AbortSignal) => Promise<T>, tim
  */
 export async function renewWorkspaceDirectories(input: {
   workspaceIds: readonly string[];
-  snapshot: (workspaceId: string, signal: AbortSignal) => Promise<WorkspaceDirectory>;
+  snapshot: (workspaceId: string) => Promise<WorkspaceDirectory>;
   publish: (snapshot: WorkspaceDirectory) => Promise<DirectoryPublish>;
   timeoutMs?: number;
 }): Promise<DirectoryRenewal> {
   const timeoutMs = input.timeoutMs ?? DIRECTORY_RENEW_WORKSPACE_MS;
   const outcomes = await Promise.all(input.workspaceIds.map(async (workspaceId) => {
     try {
-      const snapshot = await boundedSnapshot(signal => input.snapshot(workspaceId, signal), timeoutMs);
+      // The snapshot transaction has a PostgreSQL-side deadline. Do not race
+      // its client promise: a disconnected client can settle before the server
+      // releases its lock wait, and the caller must retain the workspace slot.
+      const snapshot = await input.snapshot(workspaceId);
       const published = await bounded(input.publish(snapshot), timeoutMs);
       return published.outcome === "ok" ? (["renewed", workspaceId] as const) : (["failed", workspaceId] as const);
     } catch {
