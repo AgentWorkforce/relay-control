@@ -555,3 +555,29 @@ test("a reconnected agent polls read-only with as; every not-found case answers 
   assert.match(denied[0]!, /"same_owner":true/);
   assert.doesNotMatch(denied[0]!, /private reason|acme\/web|apv_/);
 });
+
+test("no-grant self redemption refuses foreign sessions and ambiguous approvals without consuming", async t => {
+  const f = await setup(t);
+  structured(await f.call("join_relay", { name: "scope-requester" }));
+  const agent = f.env.world.agents.get("scope-requester")!;
+  const foreign = randomUUID();
+  const actions = [
+    { class: "prompt_approval", target: `${foreign}:req_42:approve` },
+    { class: "config_change", target: `${foreign}:sandbox=workspace-write` },
+    { class: "prompt_approval", target: `${agent.id}:req_42:approve` },
+  ];
+  const asked = await f.ask({ actions });
+  const decided = await f.browser(`/delegates/approval-requests/${asked.request_id}`, "POST", { decision: "approve" });
+  assert.equal(decided.status, 200, decided.raw);
+  const id = decided.body.approval_id;
+  const redeem = (action: unknown) => request(f.env.origin, `${f.base}/messaging/delegation/redeem`,
+    { method: "POST", token: f.desktop.accessToken, body: { recipient_agent_id: agent.id,
+      recipient_token: agent.token, approval_id: id, action } });
+  for (const action of actions.slice(0, 2)) assert.equal((await redeem(action)).body.reason, "out_of_scope");
+  const other = await f.ask({ actions: [PLAIN_MERGE] });
+  await f.env.database.query("UPDATE delegation_approval_requests SET approval_id = $1 WHERE id = $2", [id, other.request_id]);
+  assert.equal((await redeem(actions[2])).body.reason, "no_approval");
+  assert.equal((await f.env.database.query("SELECT 1 FROM delegation_action_consumptions WHERE approval_id = $1", [id])).rows.length, 0);
+  await f.env.database.query("UPDATE delegation_approval_requests SET approval_id = NULL WHERE id = $1", [other.request_id]);
+  assert.equal((await redeem(actions[2])).body.ok, true);
+});

@@ -1588,6 +1588,12 @@ export function grantCovers(grant: Pick<GrantRow, "scopes" | "trust_rule_id">, a
   return grant.trust_rule_id ? systemScopesCover(grant.scopes, action) : actionsCovered(grant.scopes, [action]);
 }
 
+function outsideOwnSession(action: Action, recipientAgentId: string): boolean {
+  return ((action.class === "prompt_approval" || action.class === "config_change") &&
+    !action.target.startsWith(`${recipientAgentId}:`)) ||
+    (action.class === "config_change" && isUndelegableSetting(configTarget(action.target)?.setting ?? ""));
+}
+
 /** Why an action list is outside the grant or the policy, or null (Cloud's scopeRefusal). */
 export function scopeRefusal(actions: readonly Action[], grant: GrantRow, policy: DelegationPolicy,
   recipientAgentId: string): ReasonCode | null {
@@ -1596,14 +1602,7 @@ export function scopeRefusal(actions: readonly Action[], grant: GrantRow, policy
     if (!actionIsValid(action)) return "out_of_scope";
     if (policy.allowed_classes && !policy.allowed_classes.includes(action.class)) return "out_of_scope";
     if (!grantCovers(grant, action)) return "out_of_scope";
-    // A prompt_approval or config_change names exactly the session it
-    // applies to: this recipient.
-    if ((action.class === "prompt_approval" || action.class === "config_change") &&
-        !action.target.startsWith(`${recipientAgentId}:`)) return "out_of_scope";
-    // The recipient's own delegation settings are never delegable (§5.3).
-    if (action.class === "config_change" && isUndelegableSetting(configTarget(action.target)?.setting ?? "")) {
-      return "out_of_scope";
-    }
+    if (outsideOwnSession(action, recipientAgentId)) return "out_of_scope";
   }
   return null;
 }
@@ -1727,6 +1726,7 @@ export function freshRefusal(state: DecisionState, input: { actions: readonly Ac
   if (!state.policy.delegation_enabled) return "not_enabled";
   if (!state.approval || state.approval.invalidated_at || legacySpentStamp(state.approval)) return "revoked";
   if (input.noGrant) {
+    if (input.actions.some(action => outsideOwnSession(action, input.recipientAgentId))) return "out_of_scope";
     if (time(state.approval.expires_at) <= input.nowMs) return "expired";
     if (state.policy.allowed_classes && input.actions.some(action => !state.policy.allowed_classes!.includes(action.class))) {
       return "out_of_scope";
@@ -2138,12 +2138,13 @@ async function redeemRequesterSelf(deps: DelegationDeps, input: RedeemInput, app
   let grant: GrantRow | null = null;
   const environment = approvalEnvironment(approval.environment);
   try {
-    const request = (await deps.database.query<{ id: string; status: string; requester_agent_id: string;
+    const matches = (await deps.database.query<{ id: string; status: string; requester_agent_id: string;
       owner_user_id: string; cancelled_at: Date | null; environment: ApprovalEnvironment | null; actions: Action[] }>(
       `SELECT id, status, requester_agent_id, owner_user_id::text AS owner_user_id, cancelled_at, environment, actions
-         FROM delegation_approval_requests WHERE workspace_id = $1 AND approval_id = $2`,
+         FROM delegation_approval_requests WHERE workspace_id = $1 AND approval_id = $2 LIMIT 2`,
       [workspace.id, approval.id],
-    )).rows[0];
+    )).rows;
+    const request = matches.length === 1 ? matches[0] : undefined;
     if (!request || request.status !== "approved" || request.cancelled_at ||
         request.requester_agent_id !== input.recipientAgentId ||
         request.owner_user_id !== approval.owner_user_id ||
@@ -2179,7 +2180,7 @@ async function redeemRequesterSelf(deps: DelegationDeps, input: RedeemInput, app
         actingAgentId: input.recipientAgentId, grant, tier: "O", actions: [action!], now });
       if (acting) refuse(acting);
     } else if ((policy.allowed_classes && !policy.allowed_classes.includes(action!.class)) ||
-        (action!.class === "config_change" && isUndelegableSetting(configTarget(action!.target)?.setting ?? ""))) {
+        outsideOwnSession(action!, input.recipientAgentId)) {
       refuse("out_of_scope");
     }
     const checkedConditions: Condition[] = [...(action!.conditions ?? []),
@@ -2203,12 +2204,13 @@ async function redeemRequesterSelf(deps: DelegationDeps, input: RedeemInput, app
       async (state, tx) => {
         // The request was locked before membership and approval. Decision and
         // cancellation must still be current when consumption commits.
-        const currentRequest = (await tx.query<{ status: string; requester_agent_id: string; owner_user_id: string;
+        const lockedMatches = (await tx.query<{ id: string; status: string; requester_agent_id: string; owner_user_id: string;
           approval_id: string | null; cancelled_at: Date | null; environment: ApprovalEnvironment | null; actions: Action[] }>(
-          `SELECT status, requester_agent_id, owner_user_id::text AS owner_user_id, approval_id, cancelled_at, environment, actions
-             FROM delegation_approval_requests WHERE workspace_id = $1 AND approval_id = $2`,
-          [workspace.id, approval.id])).rows[0];
-        if (!currentRequest || currentRequest.status !== "approved" || currentRequest.cancelled_at ||
+          `SELECT id, status, requester_agent_id, owner_user_id::text AS owner_user_id, approval_id, cancelled_at, environment, actions
+             FROM delegation_approval_requests WHERE workspace_id = $1 AND approval_id = $2 LIMIT 2`,
+          [workspace.id, approval.id])).rows;
+        const currentRequest = lockedMatches.length === 1 ? lockedMatches[0] : undefined;
+        if (!currentRequest || currentRequest.id !== request!.id || currentRequest.status !== "approved" || currentRequest.cancelled_at ||
             currentRequest.requester_agent_id !== input.recipientAgentId ||
             currentRequest.owner_user_id !== input.callerUserId || currentRequest.approval_id !== approval.id ||
             approvalEnvironment(currentRequest.environment) !== approvalEnvironment(state.approval?.environment ?? null) ||
