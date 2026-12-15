@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { ownerRequestOriginView, type OwnerRequestOrigin } from "./origin.js";
 import type { Database, SqlExecutor } from "../database.js";
 import { memberRole, mintId, recordDelegationAudit } from "../delegation/service.js";
 import { enforceInboxCreationRate, enqueueInboxAlerts, InboxError, lockInboxQuota } from "./engine.js";
@@ -19,8 +20,12 @@ export const questionInputSchema = z.object({
 export const answerInputSchema = z.object({ answer: z.string().trim().min(1).max(4_000) }).strict();
 
 type Owner = { workspaceId: string; ownerUserId: string };
-type Requester = { agentId: string; name: string };
+type Requester = { agentId: string; name: string; origin?: OwnerRequestOrigin };
 type QuestionRow = {
+  origin_session_id: string | null;
+  origin_session_kind: string | null;
+  origin_run_id: string | null;
+  origin_thread_id: string | null;
   id: string;
   requester_agent_id: string;
   requester_agent_name: string;
@@ -32,7 +37,7 @@ type QuestionRow = {
   expires_at: Date | string | null;
   cancelled_at: Date | string | null;
 };
-const COLUMNS = "id, requester_agent_id, requester_agent_name, question, severity, answer, created_at, answered_at, expires_at, cancelled_at";
+const COLUMNS = "origin_session_id, origin_session_kind, origin_run_id, origin_thread_id, id, requester_agent_id, requester_agent_name, question, severity, answer, created_at, answered_at, expires_at, cancelled_at";
 
 async function questionTime(executor: SqlExecutor, clock?: () => Date): Promise<Date> {
   if (clock) return clock();
@@ -44,6 +49,7 @@ function view(row: QuestionRow, now: Date) {
   const expiresAt = row.expires_at === null ? null : new Date(row.expires_at);
   const status = row.cancelled_at ? "cancelled" : row.answer !== null ? "answered" : expiresAt && expiresAt <= now ? "expired" : "pending";
   return {
+    ...ownerRequestOriginView(row),
     kind: "question" as const,
     request_id: row.id,
     requester: { agent_id: row.requester_agent_id, name: row.requester_agent_name },
@@ -88,12 +94,13 @@ export async function openQuestion(database: Database, owner: Owner, requester: 
     if (Number(quota.total) >= 200 || Number(quota.per_agent) >= 20) throw new InboxError("pending_question_limit", 429);
     const inserted = (await tx.query<QuestionRow>(
       `INSERT INTO human_inbox_questions
-        (id, workspace_id, owner_user_id, requester_agent_id, requester_agent_name, question, severity, idempotency_key, created_at, expires_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        (id, workspace_id, owner_user_id, requester_agent_id, requester_agent_name, question, severity, idempotency_key, created_at, expires_at, origin_session_id, origin_session_kind, origin_run_id, origin_thread_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
        ON CONFLICT (workspace_id, owner_user_id, requester_agent_id, idempotency_key) DO NOTHING
        RETURNING ${COLUMNS}`,
       [mintId("huq"), owner.workspaceId, owner.ownerUserId, requester.agentId, requester.name,
-        input.question, input.severity, input.idempotency_key, now, expiresAt],
+        input.question, input.severity, input.idempotency_key, now, expiresAt, requester.origin?.sessionId ?? null, requester.origin?.sessionKind ?? null,
+        requester.origin?.runId ?? null, requester.origin?.threadId ?? null],
     )).rows[0];
     if (inserted) {
       await tx.query("UPDATE human_inbox_questions SET inbox_version=$2 WHERE id=$1", [inserted.id, input.inbox_version ?? 0]);
