@@ -615,7 +615,6 @@ export function createAdminModule(input: {
           only(body, ["display_name"]);
           const group = await directory.renameGroup(groupId, body.display_name);
           if (!group) throw new AdminHttpError(404, "group_not_found", "Group not found");
-          await publish();
           json(response, 200, { group });
           return true;
         }

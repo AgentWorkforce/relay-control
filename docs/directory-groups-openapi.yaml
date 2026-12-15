@@ -5,8 +5,10 @@ info:
   description: |
     Every operation requires a workspace owner or admin user token or dashboard
     cookie. Group names are trimmed, 1–80 characters, and case-insensitively
-    unique among active groups in one workspace. Writes publish the resulting
-    directory revision immediately when the read API is configured. A 503
+    unique among active groups in one workspace. Authority-changing writes
+    publish the resulting directory revision immediately when the read API is
+    configured. A name-only rename changes Control metadata without advancing
+    the Gate directory version. A 503
     directory_publish_failed means the database change was saved; read the
     resource and wait for periodic publication before retrying a mutation.
     DELETE retires the group, revokes all memberships, and tombstones it for

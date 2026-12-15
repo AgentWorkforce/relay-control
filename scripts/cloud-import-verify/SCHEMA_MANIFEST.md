@@ -151,7 +151,8 @@ It is expand only (a new table; no existing object changes).
 
 0120 adds three columns and a case-insensitive partial unique index to
 `workspace_directory_groups`, and changes `advance_workspace_directory()` to
-permit name updates while retaining identity and retirement checks. The 2,974
+permit name updates without a directory version bump while retaining identity
+and retirement checks. The 2,974
 prior catalogue entries and 117 prior migration hashes were compared to the
 candidate generated in a fresh disposable PostgreSQL 15 cluster. No prior
 object was removed; the named function is the sole changed definition.

@@ -271,6 +271,8 @@ test("directory group API is admin-only, validates names, and revokes membership
   const renamed = await request(ctx.origin, `${base}/${groupId}`, { method: "PATCH", token: ctx.owner,
     body: { display_name: "Editors" } });
   assert.equal(renamed.status, 200, renamed.raw);
+  assert.deepEqual(await directory.snapshot(), first, "a name-only rename does not change Gate bytes or version");
+  assert.equal(published.length, 1, "a name-only rename is not published to Gate");
   const added = await request(ctx.origin, `${base}/${groupId}/members`, { method: "POST", token: ctx.owner,
     body: { user_id: ctx.memberId } });
   assert.equal(added.status, 200, added.raw);
@@ -297,7 +299,7 @@ test("directory group API is admin-only, validates names, and revokes membership
   assert.equal(tombstone.body.group.display_name, "Editors");
   assert.deepEqual(tombstone.body.group.members, []);
   assert.deepEqual((await request(ctx.origin, base, { token: ctx.owner })).body.groups, []);
-  assert.equal(published.length, 5);
+  assert.equal(published.length, 4);
   assert.ok(published.every((item, index) => index === 0 || item.directoryVersion > published[index - 1]!.directoryVersion));
   assert.equal(published.at(-1)?.groups.find(group => group.groupId === groupId)?.state, "tombstoned");
   assert.ok(!published.at(-1)?.members.some(member => member.groupRefs.includes(groupId)));

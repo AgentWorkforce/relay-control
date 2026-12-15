@@ -15,8 +15,10 @@ relaygate before they add or remove one group read
 Names are trimmed, 1–80 characters, unique among active groups in one workspace
 without case distinction. Existing unnamed groups display their ID. Group IDs
 never change and are the authority sent to relaygate; names stay in Control.
-Creating, renaming, assigning, removing and retiring a group advance the durable
-directory version. Admin writes immediately publish a snapshot when the read API
+Creating, assigning, removing and retiring a group advance the durable
+directory version. Renaming changes Control metadata only and does not advance
+the Gate directory version or alter its canonical snapshot bytes. Authority
+changing admin writes immediately publish a snapshot when the read API
 is configured; if publication fails, the write remains saved and the API returns
 503 `directory_publish_failed`, with periodic renewal as a retry. Retiring a
 group removes its assignments and publishes it as tombstoned. Relaygate only
