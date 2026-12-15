@@ -583,16 +583,20 @@ export function createAdminModule(input: {
         if (members && !memberId && method === "GET") {
           const userIds = await directory.listMembers(groupId);
           if (!userIds) throw new AdminHttpError(404, "group_not_found", "Group not found");
-          json(response, 200, { user_ids: userIds });
+          json(response, 200, { members: userIds.map(user_id => ({ user_id })), user_ids: userIds });
           return true;
         }
         if (members && !memberId && method === "POST") {
           const body = await helpers.requestObject(request);
-          only(body, ["user_ids"]);
-          if (!Array.isArray(body.user_ids) || body.user_ids.some(id => typeof id !== "string")) {
-            throw new AdminHttpError(400, "invalid_request", "user_ids must be a list of user UUIDs");
+          only(body, ["user_id", "user_ids"]);
+          if ((body.user_id === undefined) === (body.user_ids === undefined)) {
+            throw new AdminHttpError(400, "invalid_request", "Send user_id or user_ids");
           }
-          const group = await directory.addMembers(groupId, body.user_ids as string[]);
+          const userIds = body.user_id === undefined ? body.user_ids : [body.user_id];
+          if (!Array.isArray(userIds) || userIds.some(id => typeof id !== "string")) {
+            throw new AdminHttpError(400, "invalid_request", "user_id or user_ids must contain user UUIDs");
+          }
+          const group = await directory.addMembers(groupId, userIds as string[]);
           if (!group) throw new AdminHttpError(404, "group_not_found", "Group not found");
           await publish();
           json(response, 200, { group });
@@ -602,7 +606,8 @@ export function createAdminModule(input: {
         if (method === "GET") {
           const group = await directory.getGroup(groupId);
           if (!group) throw new AdminHttpError(404, "group_not_found", "Group not found");
-          json(response, 200, { group });
+          const userIds = await directory.listMembers(groupId);
+          json(response, 200, { group: { ...group, members: (userIds ?? []).map(user_id => ({ user_id })) } });
           return true;
         }
         if (method === "PATCH") {

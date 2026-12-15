@@ -24,6 +24,12 @@ gives active group gids to users, so effective session reads through that group
 cease when the tombstone is applied (or when the prior lease expires). An old
 session ACL entry may still name the retired gid; the session share DELETE route
 can remove that inert entry. New shares cannot use a retired ID.
+The unpaginated group list includes active groups only, ordered by
+case-insensitive name then ID. An owner/admin may still GET a retired group by
+ID to resolve its saved name; its detail includes `state: "tombstoned"` and an
+empty `members` array. Member objects use `user_id`. The members POST accepts
+either one `user_id` or a batch `user_ids`; GET returns both `members` and
+`user_ids` for callers using the earlier batch contract.
 
 ## Policy contract
 

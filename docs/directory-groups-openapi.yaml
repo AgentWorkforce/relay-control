@@ -19,7 +19,8 @@ paths:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
     get:
-      summary: List directory groups (workspace owner/admin)
+      summary: List active directory groups (workspace owner/admin)
+      description: Unpaginated; sorted by case-insensitive display_name, then id.
       responses:
         '200':
           description: Active groups
@@ -49,9 +50,9 @@ paths:
       - $ref: "#/components/parameters/WorkspaceId"
       - $ref: "#/components/parameters/GroupId"
     get:
-      summary: Get a directory group
+      summary: Get a directory group, including a retired group
       responses:
-        '200': { $ref: '#/components/responses/GroupAnswer' }
+        '200': { $ref: '#/components/responses/GroupDetailAnswer' }
     patch:
       summary: Rename a directory group
       requestBody:
@@ -73,7 +74,7 @@ paths:
       - $ref: "#/components/parameters/WorkspaceId"
       - $ref: "#/components/parameters/GroupId"
     get:
-      summary: List member user IDs
+      summary: List group members
       responses:
         '200':
           description: Member IDs
@@ -82,6 +83,7 @@ paths:
               schema:
                 type: object
                 properties:
+                  members: { type: array, items: { $ref: '#/components/schemas/DirectoryGroupMember' } }
                   user_ids: { type: array, items: { type: string, format: uuid } }
     post:
       summary: Add organization members to a group
@@ -89,10 +91,15 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              required: [user_ids]
-              properties:
-                user_ids: { type: array, minItems: 1, items: { type: string, format: uuid } }
+              oneOf:
+                - type: object
+                  required: [user_id]
+                  properties:
+                    user_id: { type: string, format: uuid }
+                - type: object
+                  required: [user_ids]
+                  properties:
+                    user_ids: { type: array, minItems: 1, items: { type: string, format: uuid } }
       responses:
         '200': { $ref: '#/components/responses/GroupAnswer' }
   /api/v1/workspaces/{workspaceId}/directory/groups/{groupId}/members/{userId}:
@@ -113,16 +120,36 @@ components:
     GroupId: { name: groupId, in: path, required: true, schema: { type: string, format: uuid } }
     UserId: { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
   schemas:
+    DirectoryGroupMember:
+      type: object
+      required: [user_id]
+      properties:
+        user_id: { type: string, format: uuid }
     DirectoryGroup:
       type: object
-      required: [id, display_name, member_count, created_at, updated_at]
+      required: [id, display_name, state, member_count, created_at, updated_at]
       properties:
         id: { type: string, format: uuid }
         display_name: { type: string }
+        state: { type: string, enum: [active, tombstoned] }
         member_count: { type: integer, minimum: 0 }
         created_at: { type: string, format: date-time }
         updated_at: { type: string, format: date-time }
   responses:
+    GroupDetailAnswer:
+      description: Directory group, including members
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              group:
+                allOf:
+                  - $ref: '#/components/schemas/DirectoryGroup'
+                  - type: object
+                    required: [members]
+                    properties:
+                      members: { type: array, items: { $ref: '#/components/schemas/DirectoryGroupMember' } }
     GroupAnswer:
       description: Directory group
       content:

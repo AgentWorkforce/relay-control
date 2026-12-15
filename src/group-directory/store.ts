@@ -20,6 +20,7 @@ export function displayName(value: unknown): string {
 export type DirectoryGroupRecord = {
   id: string;
   display_name: string;
+  state: "active" | "tombstoned";
   member_count: number;
   created_at: string;
   updated_at: string;
@@ -67,16 +68,17 @@ export class WorkspaceGroupDirectory {
     if (rows.length) throw new DirectoryError("name_in_use", "A directory group with that display_name already exists");
   }
 
-  private async record(tx: SqlExecutor, groupId: string): Promise<DirectoryGroupRecord | null> {
-    const { rows } = await tx.query<{ group_id: string; display_name: string | null; member_count: string; created_at: Date | string; updated_at: Date | string }>(
-      `SELECT g.group_id, g.display_name, count(a.user_id)::text AS member_count, g.created_at, g.updated_at
+  private async record(tx: SqlExecutor, groupId: string, includeRetired = false): Promise<DirectoryGroupRecord | null> {
+    const { rows } = await tx.query<{ group_id: string; display_name: string | null; active: boolean; member_count: string; created_at: Date | string; updated_at: Date | string }>(
+      `SELECT g.group_id, g.display_name, g.active, count(a.user_id)::text AS member_count, g.created_at, g.updated_at
          FROM workspace_directory_groups g LEFT JOIN workspace_directory_assignments a
            ON a.workspace_id = g.workspace_id AND a.group_id = g.group_id
-        WHERE g.workspace_id = $1 AND g.group_id = $2 AND g.active
-        GROUP BY g.workspace_id, g.group_id`, [this.workspaceId, groupId],
+        WHERE g.workspace_id = $1 AND g.group_id = $2 AND (g.active OR $3::boolean)
+        GROUP BY g.workspace_id, g.group_id`, [this.workspaceId, groupId, includeRetired],
     );
     const row = rows[0];
     return row ? { id: row.group_id, display_name: row.display_name ?? row.group_id,
+      state: row.active ? "active" : "tombstoned",
       member_count: Number(row.member_count), created_at: new Date(row.created_at).toISOString(),
       updated_at: new Date(row.updated_at).toISOString() } : null;
   }
@@ -92,7 +94,7 @@ export class WorkspaceGroupDirectory {
 
   async getGroup(groupId: string): Promise<DirectoryGroupRecord | null> {
     if (!UUID.test(groupId)) return null;
-    return this.record(this.db, groupId);
+    return this.record(this.db, groupId, true);
   }
 
   async groupNames(): Promise<Record<string, string>> {

@@ -264,12 +264,19 @@ test("directory group API is admin-only, validates names, and revokes membership
   assert.equal(duplicate.status, 409, duplicate.raw);
   const list = await request(ctx.origin, base, { token: ctx.owner });
   assert.equal(list.body.groups[0].display_name, "Readers");
+  assert.equal(list.body.groups[0].id, groupId);
+  assert.equal(list.body.groups[0].state, "active");
+  const detail = await request(ctx.origin, `${base}/${groupId}`, { token: ctx.owner });
+  assert.deepEqual(detail.body.group.members, [{ user_id: ctx.ownerId }]);
   const renamed = await request(ctx.origin, `${base}/${groupId}`, { method: "PATCH", token: ctx.owner,
     body: { display_name: "Editors" } });
   assert.equal(renamed.status, 200, renamed.raw);
   const added = await request(ctx.origin, `${base}/${groupId}/members`, { method: "POST", token: ctx.owner,
-    body: { user_ids: [ctx.memberId] } });
+    body: { user_id: ctx.memberId } });
   assert.equal(added.status, 200, added.raw);
+  const members = await request(ctx.origin, `${base}/${groupId}/members`, { token: ctx.owner });
+  assert.deepEqual(members.body, { members: [{ user_id: ctx.ownerId }, { user_id: ctx.memberId }].sort((a, b) => a.user_id.localeCompare(b.user_id)),
+    user_ids: [ctx.ownerId, ctx.memberId].sort() });
   const second = await directory.snapshot();
   assert.ok(second.directoryVersion > first.directoryVersion);
   assert.ok(second.members.find(m => m.userId === ctx.memberId)?.groupRefs.includes(groupId));
@@ -284,7 +291,12 @@ test("directory group API is admin-only, validates names, and revokes membership
   assert.ok(last.directoryVersion > third.directoryVersion);
   assert.equal(last.groups.find(g => g.groupId === groupId)?.state, "tombstoned");
   assert.ok(!last.members.find(m => m.userId === ctx.ownerId)?.groupRefs.includes(groupId));
-  assert.equal((await request(ctx.origin, `${base}/${groupId}`, { token: ctx.owner })).status, 404);
+  const tombstone = await request(ctx.origin, `${base}/${groupId}`, { token: ctx.owner });
+  assert.equal(tombstone.status, 200);
+  assert.equal(tombstone.body.group.state, "tombstoned");
+  assert.equal(tombstone.body.group.display_name, "Editors");
+  assert.deepEqual(tombstone.body.group.members, []);
+  assert.deepEqual((await request(ctx.origin, base, { token: ctx.owner })).body.groups, []);
   assert.equal(published.length, 5);
   assert.ok(published.every((item, index) => index === 0 || item.directoryVersion > published[index - 1]!.directoryVersion));
   assert.equal(published.at(-1)?.groups.find(group => group.groupId === groupId)?.state, "tombstoned");
