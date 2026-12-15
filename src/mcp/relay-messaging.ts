@@ -232,6 +232,7 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
       "One owner decision grants one approval_id. Call redeem_owner_approval with the same request_id immediately before each exact action, or use the Desktop redemption endpoint with the approval_id. Each action is single use. Pass target_environment when the action runs in a different environment.",
       "actions use the owner_approval action shapes: {class, target, conditions?}, one per class and target. The request is made as your own Agent Relay identity, to your own owner.",
       "On an install whose dashboard has no approvals page, this refuses with approvals_unavailable and requests nothing; ask your owner directly instead.",
+      "On a relaygate-only install, requester redemption is unavailable, so this tool also refuses with approvals_unavailable before filing a request.",
     ].join(" "),
     inputSchema: {
       actions: z.array(z.record(z.string(), z.unknown())).min(1).max(20).describe("The exact actions to approve, each {class, target, conditions?}."),
@@ -256,10 +257,11 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
   }, input => run(service => service.ownerApprovalRequest(input.request_id, input.as)));
 
   server.registerTool("redeem_owner_approval", {
-    description: "Redeem one exact action from an approved request you filed for yourself or that names your joined identity in for_agent. Pass request_id, action {class, target}, and target_environment for a different environment. An omitted target_environment means this control plane. Each action from the same approval can be redeemed once. After reconnecting, join the acting participant before redeeming.",
+    description: "Redeem one exact action from an approved request you filed for yourself or that names your joined identity in for_agent. Pass request_id, action {class, target}, and target_environment for a different environment. An omitted target_environment means this control plane. Each action from the same approval can be redeemed once. Pass as to redeem as your named hosted acting participant, including after reconnecting.",
     inputSchema: { request_id: z.string().regex(/^apq_[A-Za-z0-9]{8,64}$/u),
       action: z.object({ class: actionClass, target: z.string().min(1).max(256) }).strict(),
-      target_environment: approvalEnvironmentSchema.optional() },
+      target_environment: approvalEnvironmentSchema.optional(),
+      as: as.describe("Optional. Your hosted acting participant name, such as a verified Cursor run.") },
     annotations: { ...annotations, readOnlyHint: false, destructiveHint: true, idempotentHint: false },
   }, input => run(service => service.redeemOwnerApproval(input)));
 

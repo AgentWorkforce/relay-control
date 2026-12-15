@@ -3,7 +3,8 @@ import type { SqlExecutor } from "../database.js";
 import { GITHUB_ACTIONS_OIDC_ISSUER, OidcKeysUnavailable, type WorkflowClaims, type WorkflowOidcVerifier } from "./oidc.js";
 import { logAuditWriteFailed, logRefused, logRepositoryMismatch, logUnavailable } from "./observe.js";
 import type { TrustProof } from "./trust.js";
-import { actionIsValid, canonicalAction, releaseTargetSha, type Action, type ActionClass, type Condition, type ReasonCode } from "./scope.js";
+import { actionIsValid, approvalEnvironment, canonicalAction, issuingApprovalEnvironment, releaseTargetSha,
+  type Action, type ActionClass, type ApprovalEnvironment, type Condition, type ReasonCode } from "./scope.js";
 import {
   actionConsumed,
   consumeAction,
@@ -201,6 +202,7 @@ export async function redeemThroughGate(deps: DelegationDeps, input: {
   oidcToken: string;
   approvalId: string;
   action: { class: ActionClass; target: string };
+  targetEnvironment?: ApprovalEnvironment;
   dryRun?: boolean;
   /**
    * The repository's default branch read live from GitHub (the workspace's
@@ -376,6 +378,9 @@ export async function redeemThroughGate(deps: DelegationDeps, input: {
     // only ever re-redeem the very action it consumed, and only while the
     // approval is unexpired, in standing and its conditions still hold.
     if (time(approval.expires_at) <= now.getTime()) return await refuse("expired");
+    if ((input.targetEnvironment ?? issuingApprovalEnvironment()) !== approvalEnvironment(approval.environment)) {
+      return await refuse("wrong_environment");
+    }
     // The gate's owner stands where a recipient's owner would (§5.4); with
     // overlapping gates, the first whose owner is still a member and has
     // standing serves.
@@ -410,7 +415,7 @@ export async function redeemThroughGate(deps: DelegationDeps, input: {
     // The relay and OIDC calls above take time: the policy, approval, grant,
     // memberships and clock as they are now decide, not the ones read before.
     const fresh = await currentGateAuthority(deps, workspace, approval.id, action, standingGate.owner_user_id,
-      deps.now().getTime(), !dryRun, reliedChain);
+      deps.now().getTime(), !dryRun, input.targetEnvironment ?? issuingApprovalEnvironment(), reliedChain);
     if (fresh) return await refuse(fresh);
 
     if (dryRun) {
@@ -445,6 +450,9 @@ export async function redeemThroughGate(deps: DelegationDeps, input: {
       // Refusals and consumptions are kept apart: a refusal reason (even
       // "consumed") can never read as a successful first consumption.
       if (stale) return { refused: stale };
+      if ((input.targetEnvironment ?? issuingApprovalEnvironment()) !== approvalEnvironment(state.approval!.environment)) {
+        return { refused: "wrong_environment" as const };
+      }
       // Qualification (an org owner or admin), not only membership, as read
       // from the share-locked membership row: a demotion that committed after
       // the plain read decides (#278 review).
@@ -546,7 +554,8 @@ export async function consumeForGateRun(tx: SqlExecutor, input: { workspaceId: s
  * allowed. Null when all hold.
  */
 async function currentGateAuthority(deps: DelegationDeps, workspace: DelegationWorkspace, approvalId: string, action: Action,
-  gateOwnerId: string, atMs: number, durable: boolean, reliedChain: TrustProof | null = null): Promise<ReasonCode | null> {
+  gateOwnerId: string, atMs: number, durable: boolean, targetEnvironment: ApprovalEnvironment,
+  reliedChain: TrustProof | null = null): Promise<ReasonCode | null> {
   const executor = deps.database;
   const workspaceId = workspace.id;
   const policy = await loadPolicy(executor, workspaceId);
@@ -556,6 +565,7 @@ async function currentGateAuthority(deps: DelegationDeps, workspace: DelegationW
   )).rows[0];
   if (!approval || approval.invalidated_at) return "revoked";
   if (time(approval.expires_at) <= atMs) return "expired";
+  if (targetEnvironment !== approvalEnvironment(approval.environment)) return "wrong_environment";
   if (approval.tier === "D") {
     const grant = approval.grant_id ? (await executor.query<GrantRow>(
       "SELECT * FROM delegation_grants WHERE id = $1 AND workspace_id = $2", [approval.grant_id, workspaceId],

@@ -525,7 +525,7 @@ human session mints the tier O approval, exactly as `POST
 delegates/approvals` would. The requester never mints anything.
 
 1. The agent calls the MCP tool `request_owner_approval {actions, for_agent?,
-   environment?, note?, single_use?, expires_in_minutes?}` and gets `{request_id, approve_url,
+   environment?, note?, single_use?, expires_in_minutes?, as?}` and gets `{request_id, approve_url,
    status: "pending", expires_at, ...}`. Nothing is approved yet.
    On an install without `SELFHOST_APPROVALS_PAGE`, the tool refuses with
    `approvals_unavailable` and nothing is requested, because its dashboard
@@ -534,6 +534,9 @@ delegates/approvals` would. The requester never mints anything.
    a **Needs your input** inbox at `#/approvals`); an older dashboard has no
    such page. Set the flag once the deployed relay-webapp image includes it.
    Without it, the owner gives an `owner_approval` directly instead.
+   Requester redemption requires a control plane that can verify the acting
+   agent's Relay token. A relaygate-only install returns `approvals_unavailable`
+   for new requests until it can verify that token.
 2. The owner opens the request in **Needs your input** or follows its
    `approve_url`. When a lead files for another agent of its owner, it sets
    `for_agent` to the acting agent's exact `name@machine` and shares the
@@ -546,7 +549,8 @@ delegates/approvals` would. The requester never mints anything.
    at the earlier of one hour after approval and the request deadline.
 5. The acting agent polls `get_owner_approval_request {request_id}`. Before each
    exact action it calls `redeem_owner_approval` with that `request_id`, or uses
-   the same `approval_id` through the Desktop bearer redeem route.
+   the same `approval_id` through the Desktop bearer redeem route. A named
+   hosted participant may pass its own name in `as`.
    Each successful redeem consumes that action only. With
    `for_agent`, redemption requires the named agent's token and records the
    `delegatee` audit path. An agent-bound approval uses direct Relay
@@ -563,6 +567,9 @@ the request. A direct redeem defaults to the issuing environment if
 `target_environment` is omitted. Redeem refuses
 `wrong_environment` when it differs from the approval's stored environment.
 The request read and redeem result return the stored environment.
+Owner Inbox review cards display the environment and the named acting agent.
+The confirmation digest includes both. Release gates check `target_environment`
+before consumption.
 
 Rules:
 

@@ -222,6 +222,7 @@ export async function openApprovalRequest(database: Database, input: { workspace
       // Before single-use became mandatory, an omitted flag was fingerprinted
       // as false. Return that row with its original terms on the same input.
       const legacyMatch = !input.delegatee && existing?.single_use === false && input.request.single_use === undefined &&
+        input.request.environment === undefined &&
         existing.request_fingerprint === digest([actions, note, false, minutes, severity]);
       const previousMatch = !input.delegatee && existing?.environment === null && input.request.environment === undefined &&
         existing.request_fingerprint === digest([actions, note, singleUse, minutes, severity]);

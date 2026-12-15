@@ -5081,7 +5081,10 @@ paths:
         workspace's audit log; a key outage with no cached keys is
         `unavailable`. Then the normal redeem checks run (approval, grant,
         delegate binding, scope, policy, tier O, revocation, expiry, the gate
-        owner's standing, conditions). A `release` target must name exactly
+        owner's standing, conditions). `target_environment`, when supplied,
+        must match the approval's environment; omitted means this control
+        plane's environment. A mismatch is `wrong_environment` and consumes
+        nothing. A `release` target must name exactly
         one release (§11a.2); any other approval is malformed.
 
         Single use is per action, `(approval_id, class, target)`, not per
@@ -5121,6 +5124,7 @@ paths:
                   properties:
                     class: { $ref: "#/components/schemas/DelegationActionClass" }
                     target: { type: string, maxLength: 256 }
+                target_environment: { type: string, pattern: "^[a-z][a-z0-9-]{0,63}$" }
                 dry_run: { type: boolean }
       responses:
         "200":
@@ -12441,6 +12445,7 @@ components:
         status: { type: string, enum: [pending, approved, denied, answered, expired, cancelled] }
         severity: { type: string, enum: [blocking, urgent, normal] }
         requester: { type: object, required: [agent_id, name], properties: { agent_id: {type: string}, name: {type: string} } }
+        delegatee: { $ref: "#/components/schemas/DelegationApprovalDelegatee" }
         action_digest: { type: string, pattern: "^[a-f0-9]{64}$" }
         approve_url: { type: string, format: uri }
         created_at: { type: string, format: date-time }
@@ -12448,6 +12453,7 @@ components:
         question: { type: string }
         answer: { type: [string, "null"], description: Human-owner projection only; review consent never grants answer sharing. }
         actions: { type: array, items: { $ref: "#/components/schemas/DelegationActionRef" } }
+        environment: { type: string, pattern: "^[a-z][a-z0-9-]{0,63}$", description: Effective environment for an approval request; included in its confirmation digest. }
         single_use: { type: boolean }
         replacement_required: { type: boolean }
     OwnerInboxPrepare:
@@ -12646,17 +12652,18 @@ components:
           properties:
             agent_id: { type: string }
             name: { type: string }
-        delegatee:
-          type: object
-          description: "Present for requests filed on behalf of an exact acting agent. Only that identity can redeem."
-          required: [agent_id, address]
-          properties:
-            agent_id: { type: string }
-            address: { type: string }
+        delegatee: { $ref: "#/components/schemas/DelegationApprovalDelegatee" }
         approval_id: { type: [string, "null"], description: "The minted Tier O approval once approved. The acting agent redeems this ID separately for each action." }
         expires_at: { type: string, format: date-time }
         created_at: { type: string, format: date-time }
         decided_at: { type: [string, "null"], format: date-time }
+    DelegationApprovalDelegatee:
+      type: object
+      description: "Present for requests filed on behalf of an exact acting agent. Only that identity can redeem."
+      required: [agent_id, address]
+      properties:
+        agent_id: { type: string }
+        address: { type: string }
     DelegateGrant:
       type: object
       required: [grant_id, owner_id, delegate_agent_id, scopes, require_tier_o, expires_at, status, created_at,
