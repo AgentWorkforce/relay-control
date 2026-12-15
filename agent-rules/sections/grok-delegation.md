@@ -7,8 +7,10 @@ control plane's environment by default, or an explicit `environment` in the
 request. Redeem with the intended `target_environment`. File one request for
 all exact actions the acting agent needs. When filing for another agent of
 your owner, use its exact Relay address in `for_agent` and send it the
-`request_id`. The acting agent polls the request and redeems the same
-`approval_id` once per action before acting. Existing repository gates apply.
+`request_id`. The acting agent polls the request and calls
+`redeem_owner_approval` with that ID before each action. A verified Desktop
+caller may redeem the same underlying `approval_id` over HTTP. Existing
+repository gates apply.
 
 1. Identify the repo that owns the work first. If the repo is not known or
    more than one repo could own it, ask the person which repo before spawning.

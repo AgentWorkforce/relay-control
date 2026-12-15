@@ -25,6 +25,8 @@ import type { CustomerSupportConnection } from "./customer-support.js";
 import type { GrokRoutines } from "./grok-routines.js";
 import type { AgentRules } from "../agent-rules/service.js";
 import type { RelayLaunchCheck } from "./relay-launch-check.js";
+import type { ActionClass, ApprovalEnvironment } from "../delegation/scope.js";
+import type { RedeemResult } from "../delegation/service.js";
 
 export type McpWorkspace = {
   id: string;
@@ -119,6 +121,9 @@ export type McpContext = {
      */
     gateClient?: RelaycastClient;
   };
+  /** Redeem the exact approved action as this authenticated MCP request's own Relay identity. */
+  redeemOwnerApproval?: (input: { recipientAgentId: string; recipientToken: string; approvalId: string;
+    action: { class: ActionClass; target: string }; targetEnvironment?: ApprovalEnvironment }) => Promise<RedeemResult>;
   /** Amp control (SELFHOST_AMP_ENABLED); absent when the feature is off. */
   amp?: AmpDeps;
   /** Replicas agents (SELFHOST_REPLICAS_ENABLED); absent when the feature is off. */

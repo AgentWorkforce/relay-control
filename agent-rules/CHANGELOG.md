@@ -4,10 +4,16 @@ Each version is immutable. Bump `version` in `manifest.json` (CalVer
 `YYYY.MM.N`) and add an entry here in the same PR as any section change;
 `test/agent-rules.test.ts` fails otherwise.
 
-## 2026.12.1
+## 2026.12.2
 
 - Leads can file a single owner approval request for the acting agent. The
   acting agent redeems one approval ID separately for each covered action.
+
+## 2026.12.1
+
+- Explains that a joined requester redeems its approved action with
+  `redeem_owner_approval`, and that an omitted target environment means the
+  issuing control plane's environment.
 
 ## 2026.12.0
 

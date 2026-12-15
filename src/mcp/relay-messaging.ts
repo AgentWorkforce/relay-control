@@ -7,6 +7,7 @@ import { setCardInputSchema } from "./relay-agent-cards.js";
 import { CHANNEL_REPLIES_PER_POST, ownerHash, relayFailure, relayService, type RelayToolOperation } from "./relay-participants.js";
 import { workspaceLeaderSelfEnabled } from "./workspace-leader-rollout.js";
 import { approvalDelegateeAddress } from "../delegation/approval-requests.js";
+import { actionClass, approvalEnvironmentSchema } from "../delegation/scope.js";
 
 /**
  * The relay_messaging tool group, ported from Cloud's `lib/mcp/relay-tools.ts`
@@ -228,7 +229,7 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
     description: [
       "Ask your owner to approve exact actions (a Tier O approval request). This grants nothing: it returns a request_id and an approve_url to give your owner, who approves or denies in their own signed-in Agent Relay session. Nothing is approved until they do.",
       "Use for_agent to file for another agent of your owner and give that agent the request_id. The filer and that agent can poll it. Without for_agent, the authenticated requester may redeem directly. With for_agent, only that named agent may redeem.",
-      "An owner decision grants one approval_id. Redeem that id separately for each exact action immediately before it runs. Each action is single use.",
+      "One owner decision grants one approval_id. Call redeem_owner_approval with the same request_id immediately before each exact action, or use the Desktop redemption endpoint with the approval_id. Each action is single use. Pass target_environment when the action runs in a different environment.",
       "actions use the owner_approval action shapes: {class, target, conditions?}, one per class and target. The request is made as your own Agent Relay identity, to your own owner.",
       "On an install whose dashboard has no approvals page, this refuses with approvals_unavailable and requests nothing; ask your owner directly instead.",
     ].join(" "),
@@ -253,6 +254,14 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
       as: as.describe("Optional. Your own hosted participant name, for example after reconnecting. This read joins, renews and changes nothing.") },
     annotations,
   }, input => run(service => service.ownerApprovalRequest(input.request_id, input.as)));
+
+  server.registerTool("redeem_owner_approval", {
+    description: "Redeem one exact action from an approved request you filed for yourself or that names your joined identity in for_agent. Pass request_id, action {class, target}, and target_environment for a different environment. An omitted target_environment means this control plane. Each action from the same approval can be redeemed once. After reconnecting, join the acting participant before redeeming.",
+    inputSchema: { request_id: z.string().regex(/^apq_[A-Za-z0-9]{8,64}$/u),
+      action: z.object({ class: actionClass, target: z.string().min(1).max(256) }).strict(),
+      target_environment: approvalEnvironmentSchema.optional() },
+    annotations: { ...annotations, readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+  }, input => run(service => service.redeemOwnerApproval(input)));
 
   server.registerTool("ask_owner_question", {
     description: "Put a question in your owner's private Agent Relay inbox. Blocking means dependent work is stopped. Urgent means an answer is time-sensitive. Normal is for other requests. Returns request_id and status. Set expires_in_minutes for a deadline returned as expires_at. A retry with the same key and lifetime preserves the deadline. A different lifetime conflicts, including adding or removing one. Use a new key to ask again after expiry.",

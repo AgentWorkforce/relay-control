@@ -541,12 +541,13 @@ delegates/approvals` would. The requester never mints anything.
 3. The owner approves or denies with `POST
    /delegates/approval-requests/{request_id} {decision: "approve" | "deny"}`
    (`GET` reads it), from the browser session or a verified Desktop bearer.
-4. On approve, Control mints a tier O approval for exactly the requested
-   actions (default 1-hour window from the approval, `single_use` as
-   requested) and stores its `approval_id` on the request.
-5. The acting agent polls `get_owner_approval_request {request_id}`. It redeems
-   the same `approval_id` separately for each exact action immediately before
-   executing it. Each successful redeem consumes that action only. With
+4. On approve, Control mints a Tier O approval for exactly the requested
+   actions and stores its `approval_id` on the request. The approval expires
+   at the earlier of one hour after approval and the request deadline.
+5. The acting agent polls `get_owner_approval_request {request_id}`. Before each
+   exact action it calls `redeem_owner_approval` with that `request_id`, or uses
+   the same `approval_id` through the Desktop bearer redeem route.
+   Each successful redeem consumes that action only. With
    `for_agent`, redemption requires the named agent's token and records the
    `delegatee` audit path. An agent-bound approval uses direct Relay
    redemption. The direct path checks a live grant when one exists and

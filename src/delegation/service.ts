@@ -1589,6 +1589,12 @@ export function grantCovers(grant: Pick<GrantRow, "scopes" | "trust_rule_id">, a
   return grant.trust_rule_id ? systemScopesCover(grant.scopes, action) : actionsCovered(grant.scopes, [action]);
 }
 
+function outsideOwnSession(action: Action, recipientAgentId: string): boolean {
+  return ((action.class === "prompt_approval" || action.class === "config_change") &&
+    !action.target.startsWith(`${recipientAgentId}:`)) ||
+    (action.class === "config_change" && isUndelegableSetting(configTarget(action.target)?.setting ?? ""));
+}
+
 /** Why an action list is outside the grant or the policy, or null (Cloud's scopeRefusal). */
 export function scopeRefusal(actions: readonly Action[], grant: GrantRow, policy: DelegationPolicy,
   recipientAgentId: string): ReasonCode | null {
@@ -1602,14 +1608,7 @@ function scopeRefusalWithoutGrant(actions: readonly Action[], policy: Delegation
   for (const action of actions) {
     if (!actionIsValid(action)) return "out_of_scope";
     if (policy.allowed_classes && !policy.allowed_classes.includes(action.class)) return "out_of_scope";
-    // A prompt_approval or config_change names exactly the session it
-    // applies to: this recipient.
-    if ((action.class === "prompt_approval" || action.class === "config_change") &&
-        !action.target.startsWith(`${recipientAgentId}:`)) return "out_of_scope";
-    // The recipient's own delegation settings are never delegable (§5.3).
-    if (action.class === "config_change" && isUndelegableSetting(configTarget(action.target)?.setting ?? "")) {
-      return "out_of_scope";
-    }
+    if (outsideOwnSession(action, recipientAgentId)) return "out_of_scope";
   }
   return null;
 }
@@ -2121,7 +2120,8 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
 
 export type RedeemResult =
   | { ok: true; consumed: boolean; environment: ApprovalEnvironment; approver?: ApproverClaim }
-  | { ok: false; reason: ReasonCode; environment?: ApprovalEnvironment; unmet?: Condition[] };
+  | { ok: false; reason: ReasonCode; environment?: ApprovalEnvironment; target_environment?: ApprovalEnvironment;
+      unmet?: Condition[] };
 
 type RedeemInput = RecipientInput & {
   approvalId: string;
@@ -2145,12 +2145,13 @@ async function redeemApprovedRequest(deps: DelegationDeps, input: RedeemInput, a
   const delegatee = approval.delegatee_agent_id ?? null;
   const path = delegatee ? "delegatee" : "requester_self";
   try {
-    const request = (await deps.database.query<{ id: string; status: string; requester_agent_id: string;
+    const matches = (await deps.database.query<{ id: string; status: string; requester_agent_id: string;
       delegatee_agent_id: string | null; owner_user_id: string; cancelled_at: Date | null; environment: ApprovalEnvironment | null; actions: Action[] }>(
       `SELECT id, status, requester_agent_id, delegatee_agent_id, owner_user_id::text AS owner_user_id, cancelled_at, environment, actions
-         FROM delegation_approval_requests WHERE workspace_id = $1 AND approval_id = $2`,
+         FROM delegation_approval_requests WHERE workspace_id = $1 AND approval_id = $2 LIMIT 2`,
       [workspace.id, approval.id],
-    )).rows[0];
+    )).rows;
+    const request = matches.length === 1 ? matches[0] : undefined;
     if (!request || request.status !== "approved" || request.cancelled_at ||
         request.delegatee_agent_id !== delegatee ||
         (delegatee ?? request.requester_agent_id) !== input.recipientAgentId ||
@@ -2213,12 +2214,14 @@ async function redeemApprovedRequest(deps: DelegationDeps, input: RedeemInput, a
       async (state, tx) => {
         // The request was locked before membership and approval. Decision and
         // cancellation must still be current when consumption commits.
-        const currentRequest = (await tx.query<{ status: string; requester_agent_id: string; delegatee_agent_id: string | null; owner_user_id: string;
-          approval_id: string | null; cancelled_at: Date | null; environment: ApprovalEnvironment | null; actions: Action[] }>(
-          `SELECT status, requester_agent_id, delegatee_agent_id, owner_user_id::text AS owner_user_id, approval_id, cancelled_at, environment, actions
-             FROM delegation_approval_requests WHERE workspace_id = $1 AND approval_id = $2`,
-          [workspace.id, approval.id])).rows[0];
-        if (!currentRequest || currentRequest.status !== "approved" || currentRequest.cancelled_at ||
+        const lockedMatches = (await tx.query<{ id: string; status: string; requester_agent_id: string;
+          delegatee_agent_id: string | null; owner_user_id: string; approval_id: string | null;
+          cancelled_at: Date | null; environment: ApprovalEnvironment | null; actions: Action[] }>(
+          `SELECT id, status, requester_agent_id, delegatee_agent_id, owner_user_id::text AS owner_user_id, approval_id, cancelled_at, environment, actions
+             FROM delegation_approval_requests WHERE workspace_id = $1 AND approval_id = $2 LIMIT 2`,
+          [workspace.id, approval.id])).rows;
+        const currentRequest = lockedMatches.length === 1 ? lockedMatches[0] : undefined;
+        if (!currentRequest || currentRequest.id !== request!.id || currentRequest.status !== "approved" || currentRequest.cancelled_at ||
             currentRequest.delegatee_agent_id !== delegatee || (state.approval?.delegatee_agent_id ?? null) !== delegatee ||
             (delegatee ?? currentRequest.requester_agent_id) !== input.recipientAgentId ||
             currentRequest.owner_user_id !== input.callerUserId || currentRequest.approval_id !== approval.id ||
@@ -2279,6 +2282,7 @@ async function redeemApprovedRequest(deps: DelegationDeps, input: RedeemInput, a
     }
     logRefused("redeem", { workspaceId: workspace.id, reason });
     return { ok: false, reason, ...(verified ? { environment } : {}),
+      ...(reason === "wrong_environment" ? { target_environment: input.targetEnvironment ?? issuingApprovalEnvironment() } : {}),
       ...(unmet ? { unmet } : {}) };
   }
 }
@@ -2349,7 +2353,7 @@ export async function redeemApproval(deps: DelegationDeps, input: RedeemInput): 
     if (related) refuse(related);
     const proof = await reliedProof(prove, grant!);
     if (time(approval!.expires_at) <= now.getTime()) refuse("expired");
-    if (input.targetEnvironment && input.targetEnvironment !== context.environment) refuse("wrong_environment");
+    if ((input.targetEnvironment ?? issuingApprovalEnvironment()) !== context.environment) refuse("wrong_environment");
     const action = approval!.actions.find(item => item.class === input.action.class && item.target === input.action.target);
     if (!action) refuse("out_of_scope");
     const outOfScope = scopeRefusal([action!], grant!, policy, input.recipientAgentId);
@@ -2457,7 +2461,8 @@ export async function redeemApproval(deps: DelegationDeps, input: RedeemInput): 
     }).catch((auditError: unknown) => logAuditWriteFailed("redeem", auditError, { workspaceId: workspace.id,
       approvalId: input.approvalId, grantId: context.grantId ?? null, event: "redeem.refused", reason }));
     logRefused("redeem", { workspaceId: workspace.id, reason });
-    return { ok: false, reason, ...(reason === "wrong_environment" ? { environment: context.environment } : {}),
+    return { ok: false, reason, ...(reason === "wrong_environment"
+      ? { environment: context.environment, target_environment: input.targetEnvironment ?? issuingApprovalEnvironment() } : {}),
       ...(unmet ? { unmet } : {}) };
   }
 }
