@@ -2145,8 +2145,12 @@ async function redeemRequesterSelf(deps: DelegationDeps, input: RedeemInput, app
       current.source === initialBinding.source;
   };
   const grantAppeared = async (tx: SqlExecutor) => !grant &&
-    (await grantsFor(tx, workspace.id, approval.owner_user_id, input.recipientAgentId))
-      .some(row => row.status === "active" && time(row.expires_at) > deps.now().getTime());
+    (await tx.query<{ present: boolean }>(
+      `SELECT EXISTS (SELECT 1 FROM delegation_grants
+        WHERE workspace_id = $1 AND owner_user_id = $2 AND delegate_agent_id = $3
+          AND status = 'active' AND expires_at > $4) AS present`,
+      [workspace.id, approval.owner_user_id, input.recipientAgentId, deps.now()],
+    )).rows[0]?.present === true;
   try {
     const matches = (await deps.database.query<{ id: string; status: string; requester_agent_id: string;
       owner_user_id: string; cancelled_at: Date | null; environment: ApprovalEnvironment | null; actions: Action[] }>(

@@ -627,7 +627,7 @@ test("no-grant self redemption refuses foreign sessions and ambiguous approvals 
   assert.equal((await redeem(actions[2])).body.ok, true);
 });
 
-test("self redemption retries when a grant appears after the first lookup", async t => {
+test("self redemption retries when an active grant appears behind 20 prior grant rows", async t => {
   const f = await setup(t);
   structured(await f.call("join_relay", { name: "late-grant-requester" }));
   const agent = f.env.world.agents.get("late-grant-requester")!;
@@ -642,8 +642,17 @@ test("self redemption retries when a grant appears after the first lookup", asyn
       injected = true;
       await originalQuery(
         `INSERT INTO delegation_grants (id, workspace_id, organization_id, owner_user_id, delegate_agent_id,
-           delegate_agent_name, scopes, expires_at, created_auth_method)
-         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, now() + interval '1 hour', 'session')`,
+           delegate_agent_name, scopes, expires_at, created_auth_method, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7::jsonb, now() + interval '1 hour', 'session', now() - interval '1 hour')`,
+        [`dgr_${randomUUID().replaceAll("-", "")}`, f.env.workspaceId, f.env.orgId, f.env.ownerId,
+          agent.id, agent.name, JSON.stringify([{ class: "release", targets: ["*"] }])],
+      );
+      await originalQuery(
+        `INSERT INTO delegation_grants (id, workspace_id, organization_id, owner_user_id, delegate_agent_id,
+           delegate_agent_name, scopes, expires_at, created_auth_method, created_at, status)
+         SELECT $1 || '_' || n::text, $2, $3, $4, $5, $6, $7::jsonb,
+           now() + interval '1 hour', 'session', now(), 'revoked'
+         FROM generate_series(1, 20) AS n`,
         [`dgr_${randomUUID().replaceAll("-", "")}`, f.env.workspaceId, f.env.orgId, f.env.ownerId,
           agent.id, agent.name, JSON.stringify([{ class: "release", targets: ["*"] }])],
       );
