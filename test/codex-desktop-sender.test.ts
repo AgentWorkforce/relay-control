@@ -9,14 +9,14 @@ import { bindDesktopSession } from "../src/messaging/desktop-identities.js";
 import { copilotDesktopSetup, desktopSecret, identitiesPath, installationId, MCP_PATH, tokensPath } from "./support/copilot-desktop.js";
 import { request } from "./support/harness.js";
 
-async function fixture(t: TestContext, provider = false, withSender = true) {
+async function fixture(t: TestContext, provider = false, withSender = true, spawnedName?: string) {
   const env = await copilotDesktopSetup(t);
-  const parent = await env.desktopSignIn({ hostName: "sf-mini" });
+  const parent = await env.desktopSignIn({ hostName: spawnedName ? "mac-desktop" : "sf-mini" });
   const sourceId = randomUUID();
   const sid = randomUUID();
   const owned = { source: "relay-desktop", owner_hash: createHash("sha256").update(env.ownerId).digest("hex") };
   const original = env.world.addAgent("codex-original", { ...owned });
-  const current = env.world.addAgent("codex-current", { ...owned, alias_of: original.name });
+  const current = env.world.addAgent(spawnedName ?? "codex-current", { ...owned, alias_of: original.name });
   original.metadata.renamed_to = current.name;
   env.world.addAgent("peer");
   env.world.addAgent("other-peer");
@@ -40,12 +40,12 @@ async function fixture(t: TestContext, provider = false, withSender = true) {
     });
     assert.equal(registered.status, 201, registered.raw);
   }
-  const call = async (name: string, args: Record<string, unknown> = {}, threadId = sid, token = bearer) => {
+  const call = async (name: string, args: Record<string, unknown> = {}, threadId: string | null = sid, token = bearer) => {
     const response = await fetch(`${env.origin}${MCP_PATH}`, {
       method: "POST", headers: { authorization: `Bearer ${token}`, "content-type": "application/json",
         accept: "application/json, text/event-stream", ...(provider ? {} : { "X-Agent-Relay-Desktop": "1" }) },
       body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
-        params: { name, arguments: args, _meta: { threadId } } }),
+        params: { name, arguments: args, ...(threadId === null ? {} : { _meta: { threadId } }) } }),
     });
     const body = await response.json() as Record<string, any>;
     assert.equal(response.status, 200, JSON.stringify(body));
@@ -96,6 +96,28 @@ test("Skip contradiction: an unsynced address never recommends the same-name sen
   await assert.rejects(bindDesktopSession(f.env.database, { workspaceId: f.env.workspaceId, userId: f.env.ownerId,
     identityId: row.id, sessionHash: "sender-role-race" }), /reserved for its native chat/);
 });
+
+for (const spawnedName of ["escalation-docs-rollout", "skip-charter-review"]) {
+  test(`spawned macOS ${spawnedName}: alias linking cannot replace native proof or an unsynced registration`, async t => {
+    const f = await fixture(t, true, true, spawnedName);
+    const senderAddress = f.identity(f.current, "codex_sender").address;
+    const originalAddress = f.identity(f.original, "codex").address;
+    const { client } = await ordinaryClient(t, f);
+    assert.equal(value(await client.callTool({ name: "join_relay", arguments: { desktop_address: senderAddress } })).address, originalAddress);
+    assert.equal(value(await f.call("join_relay", { desktop_address: senderAddress })).address, senderAddress);
+    const ordinarySend = value(await client.callTool({ name: "send_relay_message", arguments: { to: "peer", text: "ordinary registered identity" } }));
+    assert.equal(ordinarySend.from_address, originalAddress);
+    const beforeManagedMessages = f.env.world.messages.size;
+    // A managed child cannot turn a caller-supplied address into native proof.
+    assert.match(error(await f.call("join_relay", { desktop_address: senderAddress }, null)), /cannot verify/);
+    assert.match(error(await f.call("send_relay_message", { to: "peer", text: "must not send" }, null)), /verif/i);
+    assert.equal(f.env.world.messages.size, beforeManagedMessages);
+    await f.env.database.query("DELETE FROM desktop_relay_identities WHERE agent_remote_id=$1", [f.original.id]);
+    assert.match(error(await f.call("join_relay", { desktop_address: senderAddress })), /not synced/);
+    assert.match(error(await client.callTool({ name: "join_relay", arguments: { desktop_address: senderAddress } })), /original Desktop registration.*not synced/);
+    assert.equal((await f.env.database.query("SELECT 1 FROM hosted_relay_participants")).rows.length, 0);
+  });
+}
 
 for (const fault of ["missing", "thread", "source", "owner", "workspace", "relay", "duplicate-original", "duplicate-sender",
   "alias-of", "renamed-to", "sender-forwarding", "token", "original-token"] as const) {
