@@ -194,6 +194,7 @@ const fail = (code: string, error: string, status: number): never => {
 };
 const UNAVAILABLE = () => fail("unavailable", "Delegation is unavailable", 503);
 const NOT_ENABLED = () => fail("not_enabled", "Delegation is off for this workspace", 403);
+const INVALID_CLAIM = () => fail("invalid_code", "Claim code is invalid or expired", 404);
 
 // Request bodies, strict as Cloud's lib/delegation/requests.ts.
 const rfc3339 = z.string().max(64).refine(validRfc3339, "must be RFC 3339 with a real date");
@@ -632,6 +633,31 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
     return policy;
   }
 
+  async function verifyClaim(workspaceId: string, body: z.infer<typeof claimCompleteBody>) {
+    if (input.gateOnly || !UUID.test(workspaceId)) return null;
+
+    const claim = (await input.database.query<{ id: string; user_id: string; workspace_id: string }>(
+      `SELECT id, user_id, workspace_id FROM delegation_claims
+        WHERE workspace_id = $1 AND code_hash = $2
+          AND consumed_at IS NULL AND released_at IS NULL AND expires_at > now()`,
+      [workspaceId, sha256Hex(body.code)],
+    )).rows[0];
+    if (!claim || !await memberRole(input.database, claim.workspace_id, claim.user_id)) return null;
+
+    // Check the existing Relaycast binding without provisioning one.
+    const binding = await input.relaycastBinding(claim.workspace_id);
+    if (!binding) return null;
+    const { relaycastWorkspaceId, relaycastApiKey } = binding;
+    const agent = await input.relaycast.authenticatedAgent(body.agent_token);
+    if (!agent || agent.id !== body.agent_id || (agent.workspaceId && agent.workspaceId !== relaycastWorkspaceId)) {
+      return null;
+    }
+    // Verify the same live agent in this workspace's Relaycast roster.
+    const local = await input.relaycast.getRosterAgent(relaycastApiKey, agent.name);
+    if (!local || local.id !== agent.id || local.status === "released") return null;
+    return { claim, agent, relaycastWorkspaceId };
+  }
+
   function parse<T>(schema: z.ZodType<T>, body: unknown, error: string): T {
     const parsed = schema.safeParse(body);
     return parsed.success ? parsed.data : fail("invalid_request", error, 400);
@@ -861,67 +887,36 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       if (method !== "POST") fail("method_not_allowed", "Method not allowed", 405);
       input.rateLimit(response, `delegation-claim:${input.clientKey(request)}`, CLAIM_COMPLETE_RATE);
       const body = parse(claimCompleteBody, await readJson(request), "Invalid claim");
-      const workspace = (await input.database.query<{ id: string; relaycast_workspace_id: string | null }>(
-        "SELECT id, relaycast_workspace_id FROM workspaces WHERE id::text = $1", [workspaceId],
-      )).rows[0];
-      if (!workspace) return NOT_ENABLED();
-      await requireEnabled(workspace.id);
-      // Unknown, used and expired codes look the same.
-      const claim = (await input.database.query<{ id: string; user_id: string }>(
-        `SELECT id, user_id FROM delegation_claims
-          WHERE workspace_id = $1 AND code_hash = $2 AND consumed_at IS NULL AND released_at IS NULL AND expires_at > now()`,
-        [workspace.id, sha256Hex(body.code)],
-      )).rows[0];
-      if (!claim) return fail("invalid_code", "Claim code is invalid or expired", 404);
-      if (input.gateOnly || !workspace.relaycast_workspace_id) {
-        return fail("unavailable", "Messaging is not provisioned for this workspace", 503);
-      }
-      const relaycastWorkspaceId = workspace.relaycast_workspace_id;
-      let agent;
-      try {
-        agent = await input.relaycast.authenticatedAgent(body.agent_token);
-      } catch (error) {
-        if (!(error instanceof RelaycastCallError) || ![401, 403, 404].includes(error.status)) return UNAVAILABLE();
-        agent = null;
-      }
-      if (!agent || agent.id !== body.agent_id || (agent.workspaceId && agent.workspaceId !== relaycastWorkspaceId)) {
-        return fail("invalid_agent", "The agent token does not prove this agent id", 403);
-      }
-      const proven = agent;
-      // A token proves its own agent, not which relay workspace it lives in:
-      // the agent must also exist, with the same id, in this workspace's relay.
-      const binding = await input.relaycastBinding(workspace.id);
-      const local = binding ? await input.relaycast.getRosterAgent(binding.relaycastApiKey, proven.name).catch(() => null) : null;
-      if (!local || local.id !== proven.id || local.status === "released") {
-        fail("invalid_agent", "The agent is not part of this workspace's relay", 403);
-      }
-      if (!await memberRole(input.database, workspace.id, claim.user_id)) {
-        fail("invalid_code", "Claim code is invalid or expired", 404);
-      }
-      if (await anyBinding(input.database, workspace.id, relaycastWorkspaceId, proven.id)) {
-        fail("already_bound", "This agent already has a Control binding", 409);
-      }
-      const bound = await input.database.transaction(async (tx) => {
-        if (await anyBinding(tx, workspace.id, relaycastWorkspaceId, proven.id)) return false;
+      // Keep the same refusal for any incomplete proof, including unavailable
+      // Relaycast verification. Report policy only once both proofs pass.
+      const proof = await verifyClaim(workspaceId, body).catch(() => null);
+      if (!proof) return INVALID_CLAIM();
+      const { claim, agent, relaycastWorkspaceId } = proof;
+
+      await input.database.transaction(async (tx) => {
+        if (!await memberRole(tx, claim.workspace_id, claim.user_id)) return INVALID_CLAIM();
+        // Serialize claim completion with policy changes.
+        if (!(await loadPolicy(tx, claim.workspace_id, true)).delegation_enabled) return NOT_ENABLED();
+        if (await anyBinding(tx, claim.workspace_id, relaycastWorkspaceId, agent.id)) {
+          return fail("already_bound", "This agent already has a Control binding", 409);
+        }
         const consumed = (await tx.query(
           `UPDATE delegation_claims SET consumed_at = now(), agent_id = $2
             WHERE id = $1 AND consumed_at IS NULL AND released_at IS NULL AND expires_at > now() RETURNING id`,
-          [claim.id, proven.id],
+          [claim.id, agent.id],
         )).rows[0];
-        if (!consumed) return false;
+        if (!consumed) return fail("already_bound", "The claim was used, or this agent is already claimed", 409);
         await tx.query(
           `INSERT INTO delegation_agent_bindings (workspace_id, relaycast_workspace_id, agent_id, agent_name, user_id, claim_id)
            VALUES ($1, $2, $3, $4, $5, $6)`,
-          [workspace.id, relaycastWorkspaceId, proven.id, proven.name, claim.user_id, claim.id],
+          [claim.workspace_id, relaycastWorkspaceId, agent.id, agent.name, claim.user_id, claim.id],
         );
         await recordDelegationAudit(tx, {
-          workspaceId: workspace.id, event: "delegate.claimed", ownerUserId: claim.user_id, actorAgentId: proven.id,
-          authMethod: "agent_token", data: { agent_id: proven.id, claim_method: "code", claim_id: claim.id },
+          workspaceId: claim.workspace_id, event: "delegate.claimed", ownerUserId: claim.user_id, actorAgentId: agent.id,
+          authMethod: "agent_token", data: { agent_id: agent.id, claim_method: "code", claim_id: claim.id },
         });
-        return true;
       });
-      if (!bound) fail("already_bound", "The claim was used, or this agent is already claimed", 409);
-      json(200, { claim_id: claim.id, agent_id: proven.id, owner_id: claim.user_id });
+      json(200, { claim_id: claim.id, agent_id: agent.id, owner_id: claim.user_id });
       return true;
     }
 

@@ -153,9 +153,11 @@ code is `dlg_` followed by 24 random bytes in base64url. It is valid for 10
 minutes and stored only as its SHA-256. `claims/complete` answers
 `{claim_id, agent_id, owner_id}`. It refuses with:
 
-- `404 invalid_code` for an unknown, used or expired code;
-- `403 invalid_agent` when the token does not prove `agent_id`;
-- `409 already_bound`.
+- `404 invalid_code` when the pending code or the agent's Relaycast workspace
+  membership cannot be proven.
+- `403 not_enabled` when both proofs pass and delegation is disabled.
+- `409 already_bound` when the agent already has a binding or claim completion
+  loses a race.
 
 ## Grants
 

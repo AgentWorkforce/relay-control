@@ -555,13 +555,6 @@ test("claims: single use, owner-bound, need the agent's own token", async (t) =>
   const complete = (body: Record<string, unknown>) =>
     request(env.origin, `${env.base}/delegates/claims/complete`, { method: "POST", body });
 
-  const wrongToken = await complete({ code: started.body.code, agent_id: bot.id, agent_token: "at_not_a_real_token" });
-  assert.equal(wrongToken.status, 403, wrongToken.raw);
-  assert.equal(wrongToken.body.code, "invalid_agent");
-  assert.equal(typeof wrongToken.body.error, "string");
-  const otherAgent = env.world.addAgent("impostor");
-  const mismatch = await complete({ code: started.body.code, agent_id: bot.id, agent_token: otherAgent.token });
-  assert.equal(mismatch.body.code, "invalid_agent");
   const badCode = await complete({ code: "dlg_AAAABBBBCCCCDDDDEEEEFFFF", agent_id: bot.id, agent_token: bot.token });
   assert.equal(badCode.status, 404, badCode.raw);
   assert.equal(badCode.body.code, "invalid_code");
@@ -569,6 +562,7 @@ test("claims: single use, owner-bound, need the agent's own token", async (t) =>
   const done = await complete({ code: started.body.code, agent_id: bot.id, agent_token: bot.token });
   assert.equal(done.status, 200, done.raw);
   assert.deepEqual(done.body, { claim_id: started.body.claim_id, agent_id: bot.id, owner_id: env.ownerId });
+  const otherAgent = env.world.addAgent("other-claim-agent");
   const replay = await complete({ code: started.body.code, agent_id: otherAgent.id, agent_token: otherAgent.token });
   assert.equal(replay.status, 404, replay.raw);
 
@@ -583,6 +577,75 @@ test("claims: single use, owner-bound, need the agent's own token", async (t) =>
   await env.database.query("UPDATE delegation_claims SET expires_at = now() - interval '1 second' WHERE id = $1", [third.body.claim_id]);
   const fresh = env.world.addAgent("late-bot");
   assert.equal((await complete({ code: third.body.code, agent_id: fresh.id, agent_token: fresh.token })).status, 404);
+});
+
+test("claim completion requires both proofs before revealing policy or changing state", async (t) => {
+  const env = await setup(t);
+  const agent = env.world.addAgent("claim-agent");
+  const otherAgent = env.world.addAgent("other-agent");
+  const started = await env.browser("/delegates/claims", "POST");
+  assert.equal(started.status, 201, started.raw);
+  const proof = { code: started.body.code, agent_id: agent.id, agent_token: agent.token };
+  const complete = (workspaceId: string, body: typeof proof) =>
+    request(env.origin, `/api/v1/workspaces/${workspaceId}/delegates/claims/complete`, { method: "POST", body });
+  const refuse = async (workspaceId: string, body: typeof proof) => {
+    const response = await complete(workspaceId, body);
+    assert.equal(response.status, 404, response.raw);
+    assert.deepEqual(response.body, { code: "invalid_code", error: "Claim code is invalid or expired" });
+    assert.equal(response.headers.get("cache-control"), "no-store");
+  };
+  const state = async () => ({
+    claims: (await env.database.query("SELECT * FROM delegation_claims ORDER BY id")).rows,
+    bindings: (await env.database.query("SELECT * FROM delegation_agent_bindings")).rows,
+    audit: await env.events(),
+  });
+
+  const invalidCode = { ...proof, code: "dlg_AAAABBBBCCCCDDDDEEEEFFFF" };
+  const invalidToken = { ...proof, agent_token: "at_not_a_real_token" };
+  const pending = await state();
+  const relayRequests = env.world.bodies.length;
+  await refuse(env.workspaceId, invalidCode);
+  await refuse(env.otherWorkspaceId, proof);
+  await refuse(randomUUID(), proof);
+  await refuse("invalid-workspace", proof);
+  assert.equal(env.world.bodies.length, relayRequests);
+  await refuse(env.workspaceId, invalidToken);
+  await refuse(env.workspaceId, { ...proof, agent_token: otherAgent.token });
+  env.world.failNext("GET", "/v1/agent", 503);
+  await refuse(env.workspaceId, proof);
+  env.world.failNext("GET", "/v1/agents/claim-agent", 404);
+  await refuse(env.workspaceId, proof);
+  assert.deepEqual(await state(), pending);
+
+  await env.enable({ delegation_enabled: false });
+  const disabled = await state();
+  await refuse(env.workspaceId, invalidCode);
+  await refuse(env.workspaceId, invalidToken);
+  const provenDisabled = await complete(env.workspaceId, proof);
+  assert.equal(provenDisabled.status, 403, provenDisabled.raw);
+  assert.deepEqual(provenDisabled.body, { code: "not_enabled", error: "Delegation is off for this workspace" });
+  assert.deepEqual(await state(), disabled);
+
+  await env.database.query("DELETE FROM delegation_policies WHERE workspace_id = $1", [env.workspaceId]);
+  await refuse(env.workspaceId, invalidToken);
+  assert.deepEqual(await state(), disabled);
+
+  await env.enable();
+  const formerMember = await env.addMember("former-member@example.test");
+  const formerSession = await env.browserSession(formerMember);
+  const formerClaim = await env.browser("/delegates/claims", "POST", {}, formerSession);
+  assert.equal(formerClaim.status, 201, formerClaim.raw);
+  await env.database.query("DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2",
+    [env.orgId, formerMember]);
+  const beforeFormerClaim = await state();
+  const beforeFormerRelayRequests = env.world.bodies.length;
+  await refuse(env.workspaceId, { ...proof, code: formerClaim.body.code });
+  assert.equal(env.world.bodies.length, beforeFormerRelayRequests);
+  assert.deepEqual(await state(), beforeFormerClaim);
+
+  const done = await complete(env.workspaceId, proof);
+  assert.equal(done.status, 200, done.raw);
+  assert.deepEqual(done.body, { claim_id: started.body.claim_id, agent_id: agent.id, owner_id: env.ownerId });
 });
 
 // ---------------------------------------------------------------------------
@@ -1567,9 +1630,22 @@ test("the owner redacts one message's quote; Relaycast is asked, and a failure s
 test("routes that run before any caller is proven never provision a Relaycast binding", async (t) => {
   const env = await setup(t);
   await env.enable();
+  const agent = env.world.addAgent("claim-agent");
+  const started = await env.browser("/delegates/claims", "POST");
+  assert.equal(started.status, 201, started.raw);
   // Unbind the primary workspace, as an imported workspace starts out.
   await env.database.query(
     "UPDATE workspaces SET relaycast_workspace_id = NULL, relaycast_api_key_ciphertext = NULL WHERE id = $1", [env.workspaceId]);
+  const refused = await request(env.origin, `${env.base}/delegates/claims/complete`, {
+    method: "POST", body: { code: started.body.code, agent_id: agent.id, agent_token: agent.token },
+  });
+  assert.equal(refused.status, 404, refused.raw);
+  assert.deepEqual(refused.body, { code: "invalid_code", error: "Claim code is invalid or expired" });
+  assert.deepEqual((await env.database.query(
+    "SELECT consumed_at, agent_id FROM delegation_claims WHERE id = $1", [started.body.claim_id],
+  )).rows, [{ consumed_at: null, agent_id: null }]);
+  assert.deepEqual((await env.database.query("SELECT * FROM delegation_agent_bindings")).rows, []);
+  assert.deepEqual(await env.events("delegate.claimed"), []);
   // An unknown approval is 404 before anything else; a known one reaches the binding lookup (503 here).
   const withdraw = (approvalId: string) => request(env.origin, `${env.base}/messaging/delegation/withdraw`, { method: "POST",
     body: { delegate_agent_id: "ag_x", delegate_token: "at_not_a_real_token", approval_id: approvalId } });
