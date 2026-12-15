@@ -6320,6 +6320,8 @@ paths:
     delete:
       operationId: removeOwnUploadedSessionCopy
       summary: Remove the signed-in member's uploaded History copy
+      security:
+        - cookieAuth: []
       description: |
         Default off until the sessions pipeline's member-owned removal fence
         is qualified. This never invokes permanent session erasure. A browser

@@ -1,7 +1,9 @@
 import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type Server } from "node:http";
 import { createHash } from "node:crypto";
+import { readFileSync } from "node:fs";
 import test, { type TestContext } from "node:test";
+import { parse as parseYaml } from "yaml";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { migrate } from "../src/migrations.js";
@@ -384,6 +386,16 @@ async function setup(
   };
 }
 
+test("own uploaded-copy removal OpenAPI operation requires a browser cookie only", () => {
+  const spec = parseYaml(readFileSync(new URL("../openapi.yaml", import.meta.url), "utf8")) as {
+    security: unknown;
+    paths: Record<string, { delete?: { security?: unknown } }>;
+  };
+  assert.deepEqual(spec.security, [{ bearerAuth: [] }]);
+  assert.deepEqual(spec.paths["/cloud/api/v1/workspaces/{workspaceId}/sessions/{sessionId}"]?.delete?.security,
+    [{ cookieAuth: [] }]);
+});
+
 test("own uploaded-copy removal is disabled until the pipeline is qualified and stays member bound", async (t) => {
   const env = await setup(t);
   const token = await env.login(env.memberId, env.alpha);
@@ -422,6 +434,15 @@ test("own uploaded-copy removal is disabled until the pipeline is qualified and 
   assert.equal((await remove(path, { "x-confirm-removal": "" })).status, 400);
   assert.equal((await remove(`/cloud/api/v1/workspaces/${env.beta}/sessions/alpha-1?source=codex`)).status, 404);
   assert.equal((await remove(path, { authorization: `Bearer ${token}` })).status, 403);
+  const bearerOnly = await fetch(`${env.origin}${path}`, {
+    method: "DELETE",
+    headers: {
+      authorization: `Bearer ${token}`,
+      origin: env.config.publicBaseUrl,
+      "x-confirm-removal": "remove-cloud-copy",
+    },
+  });
+  assert.equal(bearerOnly.status, 403);
   assert.equal((await remove(`${path}&source=claude`)).status, 400);
   assert.equal(env.history.removals.length, 2);
 
