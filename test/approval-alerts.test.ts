@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
-import { PostgresDatabase } from "../src/database.js";
+import { PostgresDatabase, type Database } from "../src/database.js";
 import { migrate } from "../src/migrations.js";
 import { openApprovalRequest } from "../src/delegation/approval-requests.js";
 import { openQuestion } from "../src/human-inbox/questions.js";
@@ -11,7 +11,7 @@ import { PGliteDatabase } from "./support/harness.js";
 for (const backend of ["pglite", "postgres"] as const) test(`${backend}: approvals alert at every severity only after new creation commits`, {
   skip: backend === "postgres" && !process.env.TEST_DATABASE_URL ? "TEST_DATABASE_URL is not set" : false,
 }, async t => {
-  const db = backend === "postgres" ? new PostgresDatabase(process.env.TEST_DATABASE_URL!) : new PGliteDatabase();
+  const db: Database = backend === "postgres" ? new PostgresDatabase(process.env.TEST_DATABASE_URL!) : new PGliteDatabase();
   t.after(() => db.close());
   await migrate(db);
   const owner = { workspaceId: randomUUID(), ownerUserId: randomUUID() }, org = randomUUID();
