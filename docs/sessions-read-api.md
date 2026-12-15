@@ -295,6 +295,10 @@ member's `sh_at_` token held on the server. It accepts only a 200 JSON
 `X-Relayhistory-Workspace-Id`. Failures never claim completion or reveal
 whether the member owned the copy. `GET /api/v1/capabilities` reports
 `session_upload_remove_own` only when the flag is on.
+Control makes one upstream attempt per request. A pipeline 503 may provide a
+`Retry-After` value; Control forwards it only when it is a positive delay of
+at most 300 seconds. The browser must wait before a manual retry and prevent
+concurrent submissions.
 
 The default History audience uses `SESSION_READ_API_URL` internally. An
 imported workspace uses its operator-allowlisted History origin instead, and

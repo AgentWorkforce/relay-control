@@ -3607,6 +3607,9 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
         if (!(error instanceof OwnUploadRemovalUnavailable)) throw error;
         // A backend refusal, outage, bad attestation or malformed ACK never
         // claims removal and never reveals whether this member owns the copy.
+        if (error.retryAfterSeconds !== null) {
+          response.setHeader("retry-after", String(error.retryAfterSeconds));
+        }
         throw new HttpError(503, "own_upload_removal_unavailable", "Removing the uploaded copy is temporarily unavailable");
       }
       json(response, 200, { updated: true }, true);

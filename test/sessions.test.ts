@@ -69,7 +69,7 @@ const READ_API_SECRET = "session-read-secret-".repeat(2);
 async function startHistory(t: TestContext) {
   const requests: UpstreamRequest[] = [];
   const removals: Array<{ token: string | undefined; body: Record<string, unknown> }> = [];
-  let removalReply: { status: number; attestation?: string; body: unknown } =
+  let removalReply: { status: number; attestation?: string; retryAfter?: string; body: unknown } =
     { status: 200, body: { updated: true } };
   const tokens = new Map<string, string>();
   const sessions: Session[] = [];
@@ -107,6 +107,7 @@ async function startHistory(t: TestContext) {
       if (removalReply.attestation !== "missing") {
         response.setHeader("x-relayhistory-workspace-id", removalReply.attestation ?? "");
       }
+      if (removalReply.retryAfter) response.setHeader("retry-after", removalReply.retryAfter);
       send(removalReply.status, removalReply.body);
       return;
     }
@@ -262,7 +263,7 @@ async function startHistory(t: TestContext) {
     origin,
     requests,
     removals,
-    setRemovalReply(value: { status: number; attestation?: string; body: unknown }) { removalReply = value; },
+    setRemovalReply(value: { status: number; attestation?: string; retryAfter?: string; body: unknown }) { removalReply = value; },
     sessions,
     overrides,
     handoffs,
@@ -397,7 +398,7 @@ test("own uploaded-copy removal is disabled until the pipeline is qualified and 
         ...headers,
       },
     });
-    return { status: response.status, body: await response.json() as Record<string, unknown> };
+    return { status: response.status, body: await response.json() as Record<string, unknown>, retryAfter: response.headers.get("retry-after") };
   };
   assert.equal((await remove()).status, 503);
   assert.equal(env.history.removals.length, 0);
@@ -434,6 +435,10 @@ test("own uploaded-copy removal is disabled until the pipeline is qualified and 
     assert.equal(result.status, 503);
     assert.equal(result.body.error, "own_upload_removal_unavailable");
   }
+  env.history.setRemovalReply({ status: 503, retryAfter: "12", body: { error: "unavailable" } });
+  assert.equal((await remove()).retryAfter, "12");
+  env.history.setRemovalReply({ status: 503, retryAfter: "9999", body: { error: "unavailable" } });
+  assert.equal((await remove()).retryAfter, null);
 });
 
 test("imported History removals require their own qualified origin and never hit the default pipeline", async (t) => {

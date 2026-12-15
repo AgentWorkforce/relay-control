@@ -3,9 +3,19 @@ import { WORKSPACE_ATTESTATION_HEADER } from "./history.js";
 
 /** The pipeline owns the per-member fence and all uploaded-copy cleanup. */
 export class OwnUploadRemovalUnavailable extends Error {
-  constructor(readonly reason: "upstream" | "attestation" | "acknowledgement") {
+  constructor(
+    readonly reason: "upstream" | "attestation" | "acknowledgement",
+    readonly retryAfterSeconds: number | null = null,
+  ) {
     super("Uploaded copy removal is unavailable");
   }
+}
+
+function retryAfterSeconds(value: string | null): number | null {
+  if (!value) return null;
+  const seconds = /^\d+$/.test(value) ? Number(value) :
+    Math.ceil((Date.parse(value) - Date.now()) / 1_000);
+  return Number.isSafeInteger(seconds) && seconds > 0 && seconds <= 300 ? seconds : null;
 }
 
 export function deliveryAccountId(organizationId: string, workspaceId: string): string {
@@ -39,8 +49,10 @@ export async function removeOwnUploadedCopy(
     throw new OwnUploadRemovalUnavailable("upstream");
   }
   if (response.status !== 200) {
+    const retryAfter = response.status === 503
+      ? retryAfterSeconds(response.headers.get("retry-after")) : null;
     await response.body?.cancel().catch(() => {});
-    throw new OwnUploadRemovalUnavailable("upstream");
+    throw new OwnUploadRemovalUnavailable("upstream", retryAfter);
   }
   if (response.headers.get(WORKSPACE_ATTESTATION_HEADER) !== input.workspaceId) {
     await response.body?.cancel().catch(() => {});
