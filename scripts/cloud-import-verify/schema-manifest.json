@@ -119,7 +119,7 @@
     {"name":"0114_session_erasures_actor_pending.sql","sha256":"97a5d55f5666d59ec54619d09c0ac12cf3dcae297818cf49243c09180f039f29"},
     {"name":"0118_desktop_device_proof.sql","sha256":"ebad10d9b1503558b7fd5a1aa6174f7561c9200f9cddd360793ca673b55de40a"},
     {"name":"0119_agent_wake_webhooks.sql","sha256":"c0f5870405e3cb15e5bddf8002e21969356c14119500429dd44928fe5ede5950"},
-    {"name":"0120_delegation_approval_environment.sql","sha256":"e72b71a4e271941ecdc2568ce2fffeddfc5c792fe0dee812dafd57f4dd477239"}
+    {"name":"0120_delegation_approval_environment.sql","sha256":"c616f00a1160ce8eb490c6d5e61ce29e58e02bccf117c1d0c1360bbbe797836d"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -357,7 +357,7 @@
     {"kind":"column","name":"public.delegation_approval_requests.created_at","definition":{"collation":null,"default":"now()","generated":"","identity":"","not_null":true,"position":12,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.delegation_approval_requests.decided_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":13,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.delegation_approval_requests.decided_auth_method","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":14,"type":"text"}},
-    {"kind":"column","name":"public.delegation_approval_requests.environment","definition":{"collation":"pg_catalog.default","default":"'production'::text","generated":"","identity":"","not_null":true,"position":20,"type":"text"}},
+    {"kind":"column","name":"public.delegation_approval_requests.environment","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":20,"type":"text"}},
     {"kind":"column","name":"public.delegation_approval_requests.expires_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":11,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.delegation_approval_requests.id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"text"}},
     {"kind":"column","name":"public.delegation_approval_requests.inbox_expired_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":18,"type":"timestamp with time zone"}},
@@ -374,7 +374,7 @@
     {"kind":"column","name":"public.delegation_approvals.actions","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":7,"type":"jsonb"}},
     {"kind":"column","name":"public.delegation_approvals.consumed_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":11,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.delegation_approvals.created_at","definition":{"collation":null,"default":"now()","generated":"","identity":"","not_null":true,"position":12,"type":"timestamp with time zone"}},
-    {"kind":"column","name":"public.delegation_approvals.environment","definition":{"collation":"pg_catalog.default","default":"'production'::text","generated":"","identity":"","not_null":true,"position":13,"type":"text"}},
+    {"kind":"column","name":"public.delegation_approvals.environment","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":13,"type":"text"}},
     {"kind":"column","name":"public.delegation_approvals.expires_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":9,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.delegation_approvals.grant_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":5,"type":"text"}},
     {"kind":"column","name":"public.delegation_approvals.id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"text"}},
@@ -3102,5 +3102,5 @@
   "optional":{
 
   },
-  "sha256":"f1146c91cafc8d75dfff30b896d2a6d6377334099b86ea8d6b9108da9dd325f1"
+  "sha256":"efbac2e0515e40b0d36665f2bb28c401bcc28795703500ac394b7d430fb7f087"
 }

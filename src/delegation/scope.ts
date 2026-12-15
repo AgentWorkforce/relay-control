@@ -80,13 +80,18 @@ export const REASON_CODES = [
 ] as const;
 export type ReasonCode = typeof REASON_CODES[number];
 
-export const approvalEnvironmentSchema = z.enum(["staging", "production"]);
+export const approvalEnvironmentSchema = z.string().regex(/^[a-z][a-z0-9-]{0,63}$/u);
 export type ApprovalEnvironment = z.infer<typeof approvalEnvironmentSchema>;
 
 /** The issuing control plane's configured environment. */
 export function issuingApprovalEnvironment(env: Record<string, string | undefined> = process.env): ApprovalEnvironment {
   const value = env.SELFHOST_ENVIRONMENT ?? "production";
   return approvalEnvironmentSchema.parse(value);
+}
+
+/** An approval minted before environments were stored belongs to this plane. */
+export function approvalEnvironment(stored: string | null): ApprovalEnvironment {
+  return stored ?? issuingApprovalEnvironment();
 }
 
 export const MAX_CONDITIONS = 5;

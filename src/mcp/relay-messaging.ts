@@ -237,7 +237,8 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
       severity: severitySchema.optional().describe("Inbox priority. Use blocking if dependent work is stopped, urgent for a time-sensitive decision, or normal."),
       idempotency_key: inboxKeySchema.optional().describe("Reuse for retries of this exact request."),
       expires_in_minutes: z.number().int().optional().describe("How long your owner has to decide: 1 to 1440 minutes, default 60. An issued approval lasts at most one hour and never beyond this original deadline."),
-      environment: z.enum(["staging", "production"]).optional().describe("Target environment for this approval. Defaults to this control plane's SELFHOST_ENVIRONMENT."),
+      environment: z.string().regex(/^[a-z][a-z0-9-]{0,63}$/u).optional()
+        .describe("Target environment for this approval. Defaults to this control plane's SELFHOST_ENVIRONMENT."),
       as: as.describe("Request as your own hosted participant by name (e.g. a Cursor cloud agent run); omitted, your session's own identity."),
     },
     annotations: { ...annotations, readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },

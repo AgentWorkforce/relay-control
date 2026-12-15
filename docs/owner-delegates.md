@@ -551,8 +551,8 @@ delegates/approvals` would. The requester never mints anything.
    checks run at redeem.
 
 An approval is scoped to the environment of the control plane that minted it.
-`SELFHOST_ENVIRONMENT` sets that environment to `staging` or `production`
-(default `production`). A requester may explicitly select another
+`SELFHOST_ENVIRONMENT` sets that environment (for example `staging` or
+`production`; default `production`). A requester may explicitly select another
 `environment` in `request_owner_approval`; the owner sees that choice in
 the request. Redeem accepts `target_environment` and refuses
 `wrong_environment` when it differs from the approval's stored environment.

@@ -254,6 +254,24 @@ test("an expired or denied request cannot self-redeem", async (t) => {
   assert.equal((await redeem("apv_deniedrequest1")).body.reason, "no_approval");
 });
 
+test("pre-environment request and approval rows resolve to this control plane", async (t) => {
+  const f = await setup(t);
+  structured(await f.call("join_relay", { name: "legacy-requester" }));
+  const agent = f.env.world.agents.get("legacy-requester")!;
+  const asked = await f.ask({ actions: [PLAIN_MERGE] });
+  const approved = await f.browser(`/delegates/approval-requests/${asked.request_id}`, "POST", { decision: "approve" });
+  assert.equal(approved.status, 200, approved.raw);
+  await f.env.database.query("UPDATE delegation_approval_requests SET environment = NULL WHERE id = $1", [asked.request_id]);
+  await f.env.database.query("UPDATE delegation_approvals SET environment = NULL WHERE id = $1", [approved.body.approval_id]);
+  assert.equal(structured(await f.call("get_owner_approval_request", { request_id: asked.request_id })).environment, "production");
+  const redeemed = await request(f.env.origin, `${f.base}/messaging/delegation/redeem`, {
+    method: "POST", token: f.desktop.accessToken,
+    body: { recipient_agent_id: agent.id, recipient_token: agent.token, approval_id: approved.body.approval_id,
+      action: PLAIN_MERGE, target_environment: "production" },
+  });
+  assert.deepEqual(redeemed.body, { ok: true, consumed: true, environment: "production" });
+});
+
 test("requests are validated field by field and against the policy before anything is recorded", async (t) => {
   const f = await setup(t);
   await f.call("join_relay", { name: "owner-bot" });

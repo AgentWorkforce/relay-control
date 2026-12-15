@@ -8,7 +8,7 @@ import { loadPolicy, memberRole, mintId, recordDelegationAudit, type DelegationP
 import { logRefused } from "./observe.js";
 import {
   APPROVAL_DEFAULT_MS, APPROVAL_MAX_MS, MAX_ACTIONS, actionSchema, canonicalAction, configTarget, isUndelegableSetting,
-  approvalEnvironmentSchema, issuingApprovalEnvironment, type Action, type ApprovalEnvironment,
+  approvalEnvironmentSchema, approvalEnvironment, issuingApprovalEnvironment, type Action, type ApprovalEnvironment,
 } from "./scope.js";
 
 /**
@@ -80,7 +80,7 @@ type ApprovalRequestRow = {
   requester_agent_id: string;
   requester_agent_name: string;
   actions: Action[];
-  environment: ApprovalEnvironment;
+  environment: ApprovalEnvironment | null;
   note: string | null;
   single_use: boolean;
   severity: Severity;
@@ -115,7 +115,8 @@ const COLUMNS = `id, workspace_id, owner_user_id::text AS owner_user_id, request
 
 function recordFrom(row: ApprovalRequestRow): ApprovalRequestRecord {
   return { id: row.id, workspaceId: row.workspace_id, ownerUserId: row.owner_user_id, requesterAgentId: row.requester_agent_id,
-    requesterAgentName: row.requester_agent_name, actions: row.actions, environment: row.environment, note: row.note, singleUse: row.single_use, severity: row.severity,
+    requesterAgentName: row.requester_agent_name, actions: row.actions, environment: approvalEnvironment(row.environment),
+    note: row.note, singleUse: row.single_use, severity: row.severity,
     status: row.cancelled_at ? "cancelled" : row.status, approvalId: row.approval_id, expiresAt: new Date(row.expires_at), createdAt: new Date(row.created_at),
     decidedAt: row.decided_at === null ? null : new Date(row.decided_at) };
 }
@@ -205,7 +206,7 @@ export async function openApprovalRequest(database: Database, input: { workspace
       // as false. Return that row with its original terms on the same input.
       const legacyMatch = existing?.single_use === false && input.request.single_use === undefined &&
         existing.request_fingerprint === digest([actions, note, false, minutes, severity]);
-      const previousMatch = existing?.environment === "production" && input.request.environment === undefined &&
+      const previousMatch = existing?.environment === null && input.request.environment === undefined &&
         existing.request_fingerprint === digest([actions, note, singleUse, minutes, severity]);
       if (!key || !existing || (existing.request_fingerprint !== fingerprint && !legacyMatch && !previousMatch)) {
         throw new ApprovalRequestRefused("idempotency_conflict", "This request key was used for a different approval request");
@@ -320,7 +321,7 @@ export async function decideApprovalRequest(database: Database, input: { workspa
     }
     const approvalId = input.decision === "approve" ? await insertOwnerApproval(tx, { workspaceId: input.workspaceId,
       ownerUserId: input.userId, actions: row.actions, singleUse: row.single_use,
-      environment: row.environment,
+      environment: approvalEnvironment(row.environment),
       expiresAt: new Date(Math.min(new Date(row.expires_at).getTime(), now.getTime() + APPROVAL_DEFAULT_MS)), actorUserId: input.userId, authMethod: input.authMethod,
       requestId: row.id }) : null;
     const decided = (await tx.query<ApprovalRequestRow>(

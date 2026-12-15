@@ -5525,7 +5525,7 @@ paths:
                 recipient_agent_id: { type: string, minLength: 1, maxLength: 200 }
                 recipient_token: { type: string, minLength: 12, maxLength: 512 }
                 approval_id: { type: string, pattern: "^apv_[A-Za-z0-9]{8,64}$" }
-                target_environment: { type: string, enum: [staging, production] }
+                target_environment: { type: string, pattern: "^[a-z][a-z0-9-]{0,63}$" }
                 action:
                   type: object
                   additionalProperties: false
@@ -5545,7 +5545,7 @@ paths:
                     properties:
                       ok: { const: true }
                       consumed: { type: boolean }
-                      environment: { type: string, enum: [staging, production] }
+                      environment: { type: string, pattern: "^[a-z][a-z0-9-]{0,63}$" }
                       checked:
                         type: object
                         description: Cloud only, for PR targets. relay-control never returns it.
@@ -5556,7 +5556,7 @@ paths:
                     properties:
                       ok: { const: false }
                       reason: { $ref: "#/components/schemas/DelegationReason" }
-                      environment: { type: string, enum: [staging, production] }
+                      environment: { type: string, pattern: "^[a-z][a-z0-9-]{0,63}$" }
                       unmet: { type: array, items: { $ref: "#/components/schemas/DelegationCondition" } }
         "400": { description: "`invalid_request`" }
         "401": { description: Missing or invalid credential }
@@ -12624,7 +12624,7 @@ components:
         request_id: { type: string, pattern: "^apq_[A-Za-z0-9]{8,64}$" }
         status: { type: string, enum: [pending, approved, denied, expired, cancelled] }
         actions: { type: array, items: { $ref: "#/components/schemas/DelegationActionRef" } }
-        environment: { type: string, enum: [staging, production] }
+        environment: { type: string, pattern: "^[a-z][a-z0-9-]{0,63}$" }
         note: { type: [string, "null"] }
         severity: { type: string, enum: [blocking, urgent, normal] }
         single_use: { type: boolean }
