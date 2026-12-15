@@ -354,6 +354,79 @@ Surfaces:
 | `set_session_access` | `PATCH .../access` | `PATCH /v1/sessions/{id}/access` |
 | `reset_session_access` | `POST .../access/reset` | `POST /v1/sessions/{id}/access/reset` |
 | `get_session_access_history` | `GET .../access/history?after=&limit=` | `GET /v1/sessions/{id}/access/history` |
+|  | `GET`, `POST` and `DELETE .../access/groups` | the current ACL, after publishing the workspace directory |
+
+### Share a session with a workspace group
+
+`GET`, `POST` and `DELETE /api/v1/workspaces/{ws}/sessions/{id}/access/groups`
+share one session with one workspace directory group. Tags grant no read.
+Organization teams grant no read. A session may be shared with several groups.
+Each call changes one group: Control reads the current ACL, adds or removes
+that one `{gid, perm: "r"}`, and sends relaygate the full replacement at the
+current version. It does not change the mode or the per-person list. The
+session stays closed to everyone else only when its mode already says so.
+
+Control asks relaygate whether the caller is a session access administrator
+before it reads the workspace directory or publishes it. That check does not
+say whether the session or the group exists. A denial does not publish.
+Before the write, Control publishes the workspace directory
+(`PUT /internal/v1/directory` on the session read API, with the issuer secret)
+and reads the gid relaygate allocated. Relaygate owns that gid. The ACL write
+names that authenticated workspace and the directory version just read.
+Relaygate compares the version in the same transaction as the ACL write. It
+does not take the session's workspace from that write. Before the write it
+reads the session metadata from the read API with the caller's credential
+for that workspace. When relaygate signs upstream reads, that request
+carries `X-Relaygate-Assertion`. The fallback service token is not used, so
+one service token cannot attest a second workspace. A 200
+establishes that the session exists in that org, workspace and session. The
+response header `x-relayhistory-workspace-id` repeats the verified token
+workspace and must match this workspace. It does not prove the session id is
+unique across workspaces. Relaygate stores the binding only in the same
+transaction as a successful ACL write, after the version and lease checks. A
+stale or expired write stores nothing. A missing scoped read, or a binding
+already committed for another workspace, is refused and the session is not
+changed. A later person or device read returns only that bound workspace's
+copy. Direct reads, lists, and searches drop a copy whose workspace evidence
+is missing or names another workspace. Directory gids from another workspace
+do not grant the read. Aggregates that require every owned session to be
+readable stay refused while those sessions are bound to more than one
+workspace. If that metadata read fails, the answer is 503 and the session is not
+changed. A
+newer directory is 409 `directory_stale` and the session is not changed. A
+new or changed grant from a snapshot whose lease has ended is 409
+`directory_expired` and the session is not changed. Publish the directory
+and retry the grant. Removing a grant, including a reset, still succeeds
+after the lease ends. If the
+directory cannot be published, the answer is 503 `directory_unavailable` and
+the session is not changed. A group that is not an active directory group
+cannot be granted (404 `unknown_group`). Removing a share accepts an active
+or tombstoned group. Each retired share can be removed on its own. Granting
+the same group again does not write.
+
+The response is `{ access, groups }`. `groups` lists the directory groups
+currently on the ACL: `{ groupId, gid, perm, state }`. There is no display
+name. A desktop label reads `shared with` plus the group id, and removing
+that label is the DELETE. relaygate still requires a session access
+administrator, and checks that before it looks the session up. This route
+does not widen who can administer access. People who later join the group
+inherit the read once a snapshot that includes them is published and its
+lease is open. Removing a person changes Control's directory rows and
+advances Control's directory version. That edit does not publish the
+snapshot. Until a newer snapshot is published, relaygate keeps enforcing the
+previous one. A removed member, and an agent acting for them, loses the read
+when that newer snapshot is published and enforced, or when the
+already-published snapshot's lease ends, whichever comes first. Relaygate
+grants nothing from a published snapshot whose `validUntil` is missing or
+past. That expiry needs no newer snapshot and no further share. A publish at
+the same directory version leaves `validUntil` unchanged: matching bytes are
+unchanged, and different bytes are rejected. Extending the lease takes a
+newer directory version. Control republishes each enabled workspace about
+every 10 seconds with the same issuer-secret PUT, without an access-admin
+call, and only when the read API URL and secret are set. The snapshot
+advances the directory version 30 seconds after it was issued, and publishing
+that newer version extends the lease. A failed renewal does not extend the
+lease. Reads stop when the published lease ends.
 
 Every upstream call carries the acting person's own read token, minted for
 that person with reader kind `mcp` (tools), `browser` (cookie) or `device`

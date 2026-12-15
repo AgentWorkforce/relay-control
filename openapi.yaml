@@ -6811,6 +6811,101 @@ paths:
         "409": { $ref: "#/components/responses/SessionAccessFailure" }
         "503": { $ref: "#/components/responses/SessionAccessFailure" }
         "504": { $ref: "#/components/responses/SessionAccessFailure" }
+  /cloud/api/v1/workspaces/{workspaceId}/sessions/{sessionId}/access/groups:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - $ref: "#/components/parameters/SessionId"
+    get:
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      operationId: listSessionGroupShares
+      description: |
+        Directory groups currently on this session's ACL. Control checks that
+        the caller is a session access administrator before it reads or
+        publishes the workspace directory. A denial does not publish and does
+        not say whether the session or a group exists. The response `groups`
+        are `{groupId, gid, perm, state}`. There is no display name. Policy
+        groups that are not directory groups are omitted.
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionGroupShareAnswer"
+        "400": { $ref: "#/components/responses/SessionAccessFailure" }
+        "403": { $ref: "#/components/responses/SessionAccessFailure" }
+        "404": { $ref: "#/components/responses/SessionAccessFailure" }
+        "409": { $ref: "#/components/responses/SessionAccessFailure" }
+        "503": { $ref: "#/components/responses/SessionAccessFailure" }
+    post:
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      operationId: shareSessionWithGroup
+      description: |
+        Grant one active workspace directory group `r` on this session.
+        Control publishes the directory, reads the gid relaygate allocated,
+        and replaces the ACL with that one entry added. The write names this
+        workspace and the directory version just read. Relaygate compares that
+        version in the same transaction as the ACL change. Mode and per-person
+        grants are left unchanged. A second grant of the same group does not
+        write. A stale directory is 409 `directory_stale` and nothing is
+        written to the session. A new grant from a snapshot whose lease has
+        ended is 409 `directory_expired` and nothing is written; publish the
+        directory and retry. Removing a grant still succeeds. A cookie-carried
+        request needs an allowed Origin.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SessionGroupShareChange"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionGroupShareAnswer"
+        "400": { $ref: "#/components/responses/SessionAccessFailure" }
+        "403": { $ref: "#/components/responses/SessionAccessFailure" }
+        "404": { $ref: "#/components/responses/SessionAccessFailure" }
+        "409": { $ref: "#/components/responses/SessionAccessFailure" }
+        "503": { $ref: "#/components/responses/SessionAccessFailure" }
+        "504": { $ref: "#/components/responses/SessionAccessFailure" }
+    delete:
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      operationId: unshareSessionFromGroup
+      description: |
+        Remove one workspace directory group's entries from this session.
+        The group may be active or tombstoned. Other ACL entries stay,
+        including another retired share. The write names this workspace and
+        the directory version just read. Mode and per-person grants are left
+        unchanged. Removing a group that is not on the ACL does not write.
+        A cookie-carried request needs an allowed Origin.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SessionGroupShareChange"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionGroupShareAnswer"
+        "400": { $ref: "#/components/responses/SessionAccessFailure" }
+        "403": { $ref: "#/components/responses/SessionAccessFailure" }
+        "404": { $ref: "#/components/responses/SessionAccessFailure" }
+        "409": { $ref: "#/components/responses/SessionAccessFailure" }
+        "503": { $ref: "#/components/responses/SessionAccessFailure" }
+        "504": { $ref: "#/components/responses/SessionAccessFailure" }
   /cloud/api/v1/workspaces/{workspaceId}/sessions/{sessionId}/access/reset:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -14121,6 +14216,42 @@ components:
       properties:
         access:
           $ref: "#/components/schemas/SessionAccessPolicy"
+    SessionGroupShareChange:
+      type: object
+      additionalProperties: false
+      required: [groupId]
+      properties:
+        groupId:
+          type: string
+          format: uuid
+          description: A workspace directory group id. Not an organization team.
+    SessionGroupShare:
+      type: object
+      required: [groupId, gid, perm, state]
+      properties:
+        groupId:
+          type: string
+          format: uuid
+        gid:
+          type: integer
+          description: The gid relaygate allocated for this group. Never reused.
+        perm:
+          type: string
+          enum: [r, w, rw]
+        state:
+          type: string
+          enum: [active, tombstoned]
+    SessionGroupShareAnswer:
+      type: object
+      required: [access, groups]
+      properties:
+        access:
+          $ref: "#/components/schemas/SessionAccessPolicy"
+        groups:
+          type: array
+          description: Directory groups currently on the ACL. The label text is "shared with" plus groupId.
+          items:
+            $ref: "#/components/schemas/SessionGroupShare"
     SessionAccessChange:
       type: object
       additionalProperties: false
@@ -14231,12 +14362,15 @@ components:
       properties:
         error:
           type: string
-          enum: [invalid_request, unknown_members, not_access_admin, csrf_rejected, forbidden, handoff_not_exchanged, not_found, session_access_not_configured, conflict, session_access_unavailable, session_access_outcome_unknown]
+          enum: [invalid_request, unknown_members, not_access_admin, csrf_rejected, forbidden, handoff_not_exchanged, not_found, session_access_not_configured, group_directory_unavailable, unknown_group, conflict, directory_stale, directory_expired, session_access_unavailable, directory_unavailable, session_access_outcome_unknown]
         message:
           type: string
         currentVersion:
           type: [integer, "null"]
           description: With conflict.
+        directoryVersion:
+          type: [integer, "null"]
+          description: With directory_stale or directory_expired, the directory version relaygate already has.
         emails:
           type: array
           items:
@@ -15383,9 +15517,11 @@ components:
         session is looked up, so it says nothing about whether the session
         exists), csrf_rejected, forbidden or handoff_not_exchanged; 404
         not_found (an administrator naming a session relaygate does not know),
-        session_access_not_configured or a workspace outside the tenant; 409
-        conflict with currentVersion; 503 session_access_unavailable; 504
-        session_access_outcome_unknown (a write whose answer was lost).
+        session_access_not_configured, group_directory_unavailable,
+        unknown_group, or a workspace outside the tenant; 409 conflict with
+        currentVersion, directory_stale, or directory_expired; 503 session_access_unavailable or
+        directory_unavailable; 504 session_access_outcome_unknown (a write
+        whose answer was lost).
       content:
         application/json:
           schema: { $ref: "#/components/schemas/SessionAccessError" }

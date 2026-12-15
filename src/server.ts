@@ -58,6 +58,8 @@ import {
 } from "./analytics/lifecycle.js";
 import { createDelegationRetention } from "./delegation/retention.js";
 import { relaycastQuoteRedactor } from "./delegation/service.js";
+import { DIRECTORY_RENEW_INTERVAL_MS, DIRECTORY_RENEW_WORKSPACE_MS, renewWorkspaceDirectories } from "./sessions/directory-renewal.js";
+import { publishWorkspaceDirectory, workspaceDirectory } from "./sessions/group-share.js";
 
 const config = loadConfig();
 // An unknown SELFHOST_FEATURES name stops startup.
@@ -232,6 +234,7 @@ const delegationRetention = createDelegationRetention({
   relaycastBinding: (workspaceId) => store.existingRelaycastBinding(workspaceId),
 });
 const providerCleanupAbort=new AbortController();
+let directoryRenewalTimer: ReturnType<typeof setInterval> | null = null;
 let providerCleanup: Promise<void> | undefined;
 const providerCleanupTimer = admin?.flowProviders ? setInterval(() => {
   if (!providerCleanup) providerCleanup = admin.flowProviders!.cleanup(providerCleanupAbort.signal)
@@ -304,6 +307,7 @@ async function start(): Promise<void> {
   server.listen(config.port, config.host);
   await once(server, "listening");
   if (bootstrapAbort.signal.aborted) return;
+  directoryRenewalTimer = startDirectoryRenewal();
   inboxMaintenance.start();
   console.log("[selfhost-api] listening", {
     host: config.host,
@@ -359,6 +363,54 @@ void start().catch(async (error: unknown) => {
   await inboxMaintenance.close();
 });
 
+/**
+ * Republish each enabled workspace directory on the existing issuer-secret PUT.
+ * An empty read API URL or secret does not start the timer, so a snapshot is
+ * not advanced when it cannot be published. Each workspace has its own in-flight
+ * slot and its own time bound. A slow workspace does not skip the others.
+ * Renewal does not read the gid map. A failed workspace leaves its previous lease.
+ */
+function startDirectoryRenewal(): ReturnType<typeof setInterval> | null {
+  const api = config.sessionReadApi;
+  if (!api.url || !api.secret) return null;
+  const inflight = new Set<string>();
+  return setInterval(() => {
+    void (async () => {
+      let rows: Array<{ workspace_id: string }>;
+      try {
+        const selected = await database.query<{ workspace_id: string }>(
+          "SELECT workspace_id FROM workspace_directory_heads ORDER BY workspace_id",
+        );
+        rows = selected.rows;
+      } catch {
+        console.error("[directory] lease renewal failed");
+        return;
+      }
+      const due: string[] = [];
+      for (const row of rows) {
+        if (inflight.has(row.workspace_id)) continue;
+        inflight.add(row.workspace_id);
+        due.push(row.workspace_id);
+      }
+      await Promise.all(due.map(async (workspaceId) => {
+        try {
+          const result = await renewWorkspaceDirectories({
+            workspaceIds: [workspaceId],
+            timeoutMs: DIRECTORY_RENEW_WORKSPACE_MS,
+            snapshot: (id) => workspaceDirectory(database, id).snapshot(),
+            publish: (snapshot) => publishWorkspaceDirectory(config, snapshot, { leaseOnly: true }),
+          });
+          if (result.failed.length > 0) console.error("[directory] lease renewal failed", { workspaceId });
+        } catch {
+          console.error("[directory] lease renewal failed", { workspaceId });
+        } finally {
+          inflight.delete(workspaceId);
+        }
+      }));
+    })();
+  }, DIRECTORY_RENEW_INTERVAL_MS).unref();
+}
+
 async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   // One 10 s budget for the whole sequence: telemetry stop, analytics flush
   // (SHUTDOWN_DEADLINE_MS, at most 8 s), server.close and database.close.
@@ -366,6 +418,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   console.log("[selfhost-api] shutting down", { signal });
   const inboxStopped = inboxMaintenance.stop();
   if (providerCleanupTimer) clearInterval(providerCleanupTimer);
+  if (directoryRenewalTimer) clearInterval(directoryRenewalTimer);
   providerCleanupAbort.abort();
   // SQL is bounded too; never spend the entire shutdown budget waiting for pool acquisition.
   if (providerCleanup) await Promise.race([providerCleanup, delay(600,undefined,{ref:false})]);
