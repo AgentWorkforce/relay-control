@@ -4,11 +4,26 @@ Control owns the workspace, its human member IDs, group IDs and assignments.
 The offline source is `groupDirectorySource` in `src/group-directory/store.ts`.
 A trusted Control caller supplies capabilities for the workspaces its policy reader
 is authorized to read. The store constructor takes an internal Control workspace
-UUID. Never construct capabilities from unverified request parameters. The write
-methods are internal administration operations. The directory store has no
-admin HTTP routes of its own. Session share routes publish one snapshot to
+UUID. Never construct capabilities from unverified request parameters. The
+owner/admin-only `/api/v1/workspaces/{workspaceId}/directory/groups` routes
+(also mounted under `/cloud`) administer groups. The
+[OpenAPI fragment](directory-groups-openapi.yaml) defines their contract.
+Session share routes publish one snapshot to
 relaygate before they add or remove one group read
 (docs/sessions-read-api.md, "Share a session with a workspace group").
+
+Names are trimmed, 1–80 characters, unique among active groups in one workspace
+without case distinction. Existing unnamed groups display their ID. Group IDs
+never change and are the authority sent to relaygate; names stay in Control.
+Creating, renaming, assigning, removing and retiring a group advance the durable
+directory version. Admin writes immediately publish a snapshot when the read API
+is configured; if publication fails, the write remains saved and the API returns
+503 `directory_publish_failed`, with periodic renewal as a retry. Retiring a
+group removes its assignments and publishes it as tombstoned. Relaygate only
+gives active group gids to users, so effective session reads through that group
+cease when the tombstone is applied (or when the prior lease expires). An old
+session ACL entry may still name the retired gid; the session share DELETE route
+can remove that inert entry. New shares cannot use a retired ID.
 
 ## Policy contract
 

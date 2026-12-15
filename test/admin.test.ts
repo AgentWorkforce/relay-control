@@ -18,6 +18,7 @@ import type { FetchLike } from "../src/admin/connections.js";
 import { migrate } from "../src/migrations.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { close, listen, PGliteDatabase, request } from "./support/harness.js";
+import { WorkspaceGroupDirectory } from "../src/group-directory/store.js";
 
 const BOOTSTRAP = "bootstrap-token-that-is-at-least-32-bytes";
 const SERVICE = "internal-service-token-that-is-at-least-32-bytes";
@@ -219,12 +220,76 @@ async function setup(t: test.TestContext, extra: Partial<SelfhostConfig> = {}, f
     workspaceId,
     otherWorkspaceId: workspaces[1]!,
     ownerId: org.body.owner.id as string,
+    memberId: member.body.userId as string,
     owner: await deviceToken(controlOrigin, org.body.owner.id, workspaceId),
     member: await deviceToken(controlOrigin, member.body.userId, workspaceId),
   };
 }
 
 const ANTHROPIC = "sk-ant-api03-very-secret-plaintext-value";
+
+test("directory group API is admin-only, validates names, and revokes membership on retirement", async t => {
+  const ctx = await setup(t, { sessionReadApi: undefined });
+  const published: Array<{ directoryVersion: number; groups: Array<{ groupId: string; state: string }>; members: Array<{ userId: string; groupRefs: string[] }> }> = [];
+  const gate = createServer(async (incoming, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of incoming) chunks.push(Buffer.from(chunk));
+    published.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ outcome: "applied" }));
+  });
+  const gateOrigin = await listen(gate);
+  t.after(() => close(gate));
+  ctx.config.sessionReadApi = { url: gateOrigin, publicUrl: gateOrigin, secret: "test-read-secret" };
+  const base = `/api/v1/workspaces/${ctx.workspaceId}/directory/groups`;
+  const memberList = await request(ctx.origin, base, { token: ctx.member });
+  assert.equal(memberList.status, 403);
+  const memberCreate = await request(ctx.origin, base, { method: "POST", token: ctx.member, body: { display_name: "Readers" } });
+  assert.equal(memberCreate.status, 403);
+  for (const name of [" Readers", "", "x".repeat(81), "A\nB"]) {
+    const bad = await request(ctx.origin, base, { method: "POST", token: ctx.owner, body: { display_name: name } });
+    assert.equal(bad.status, 400, bad.raw);
+  }
+  const directory = new WorkspaceGroupDirectory(ctx.database, ctx.workspaceId);
+  const before = await request(ctx.origin, base, { token: ctx.owner });
+  assert.deepEqual(before.body.groups, []);
+  const created = await request(ctx.origin, base, { method: "POST", token: ctx.owner,
+    body: { display_name: "Readers", user_ids: [ctx.ownerId] } });
+  assert.equal(created.status, 201, created.raw);
+  const groupId = created.body.group.id as string;
+  assert.equal(created.body.group.member_count, 1);
+  const first = await directory.snapshot();
+  assert.ok(first.members.find(m => m.userId === ctx.ownerId)?.groupRefs.includes(groupId));
+  const duplicate = await request(ctx.origin, base, { method: "POST", token: ctx.owner, body: { display_name: "READERS" } });
+  assert.equal(duplicate.status, 409, duplicate.raw);
+  const list = await request(ctx.origin, base, { token: ctx.owner });
+  assert.equal(list.body.groups[0].display_name, "Readers");
+  const renamed = await request(ctx.origin, `${base}/${groupId}`, { method: "PATCH", token: ctx.owner,
+    body: { display_name: "Editors" } });
+  assert.equal(renamed.status, 200, renamed.raw);
+  const added = await request(ctx.origin, `${base}/${groupId}/members`, { method: "POST", token: ctx.owner,
+    body: { user_ids: [ctx.memberId] } });
+  assert.equal(added.status, 200, added.raw);
+  const second = await directory.snapshot();
+  assert.ok(second.directoryVersion > first.directoryVersion);
+  assert.ok(second.members.find(m => m.userId === ctx.memberId)?.groupRefs.includes(groupId));
+  const removed = await request(ctx.origin, `${base}/${groupId}/members/${ctx.memberId}`, { method: "DELETE", token: ctx.owner });
+  assert.equal(removed.status, 204, removed.raw);
+  const third = await directory.snapshot();
+  assert.ok(third.directoryVersion > second.directoryVersion);
+  assert.ok(!third.members.find(m => m.userId === ctx.memberId)?.groupRefs.includes(groupId));
+  const retired = await request(ctx.origin, `${base}/${groupId}`, { method: "DELETE", token: ctx.owner });
+  assert.equal(retired.status, 204, retired.raw);
+  const last = await directory.snapshot();
+  assert.ok(last.directoryVersion > third.directoryVersion);
+  assert.equal(last.groups.find(g => g.groupId === groupId)?.state, "tombstoned");
+  assert.ok(!last.members.find(m => m.userId === ctx.ownerId)?.groupRefs.includes(groupId));
+  assert.equal((await request(ctx.origin, `${base}/${groupId}`, { token: ctx.owner })).status, 404);
+  assert.equal(published.length, 5);
+  assert.ok(published.every((item, index) => index === 0 || item.directoryVersion > published[index - 1]!.directoryVersion));
+  assert.equal(published.at(-1)?.groups.find(group => group.groupId === groupId)?.state, "tombstoned");
+  assert.ok(!published.at(-1)?.members.some(member => member.groupRefs.includes(groupId)));
+});
 
 test("GitLab OAuth is broker-only and cannot escape through token exports or runtime environment", async t => {
   const ctx = await setup(t); const secret = "fixture-broad-gitlab-token";

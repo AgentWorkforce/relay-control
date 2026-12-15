@@ -1,0 +1,133 @@
+openapi: 3.1.0
+info:
+  title: Workspace directory groups (Control)
+  version: 1.0.0
+  description: |
+    Every operation requires a workspace owner or admin user token or dashboard
+    cookie. Group names are trimmed, 1–80 characters, and case-insensitively
+    unique among active groups in one workspace. Writes publish the resulting
+    directory revision immediately when the read API is configured. A 503
+    directory_publish_failed means the database change was saved; read the
+    resource and wait for periodic publication before retrying a mutation.
+    DELETE retires the group, revokes all memberships, and tombstones it for
+    relaygate. Old session ACL entries may remain but grant no effective read.
+security:
+  - bearerAuth: []
+  - cookieAuth: []
+paths:
+  /api/v1/workspaces/{workspaceId}/directory/groups:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    get:
+      summary: List directory groups (workspace owner/admin)
+      responses:
+        '200':
+          description: Active groups
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  groups:
+                    type: array
+                    items: { $ref: '#/components/schemas/DirectoryGroup' }
+    post:
+      summary: Create a directory group (workspace owner/admin)
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [display_name]
+              properties:
+                display_name: { type: string, minLength: 1, maxLength: 80 }
+                user_ids: { type: array, items: { type: string, format: uuid } }
+      responses:
+        '201': { $ref: '#/components/responses/GroupAnswer' }
+  /api/v1/workspaces/{workspaceId}/directory/groups/{groupId}:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - $ref: "#/components/parameters/GroupId"
+    get:
+      summary: Get a directory group
+      responses:
+        '200': { $ref: '#/components/responses/GroupAnswer' }
+    patch:
+      summary: Rename a directory group
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [display_name]
+              properties:
+                display_name: { type: string, minLength: 1, maxLength: 80 }
+      responses:
+        '200': { $ref: '#/components/responses/GroupAnswer' }
+    delete:
+      summary: Retire a group and revoke its effective session reads
+      responses:
+        '204': { description: Group retired }
+  /api/v1/workspaces/{workspaceId}/directory/groups/{groupId}/members:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - $ref: "#/components/parameters/GroupId"
+    get:
+      summary: List member user IDs
+      responses:
+        '200':
+          description: Member IDs
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  user_ids: { type: array, items: { type: string, format: uuid } }
+    post:
+      summary: Add organization members to a group
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [user_ids]
+              properties:
+                user_ids: { type: array, minItems: 1, items: { type: string, format: uuid } }
+      responses:
+        '200': { $ref: '#/components/responses/GroupAnswer' }
+  /api/v1/workspaces/{workspaceId}/directory/groups/{groupId}/members/{userId}:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - $ref: "#/components/parameters/GroupId"
+      - $ref: "#/components/parameters/UserId"
+    delete:
+      summary: Remove one member from a group
+      responses:
+        '204': { description: Member removed }
+components:
+  securitySchemes:
+    bearerAuth: { type: http, scheme: bearer }
+    cookieAuth: { type: apiKey, in: cookie, name: agent_relay_session }
+  parameters:
+    WorkspaceId: { name: workspaceId, in: path, required: true, schema: { type: string, format: uuid } }
+    GroupId: { name: groupId, in: path, required: true, schema: { type: string, format: uuid } }
+    UserId: { name: userId, in: path, required: true, schema: { type: string, format: uuid } }
+  schemas:
+    DirectoryGroup:
+      type: object
+      required: [id, display_name, member_count, created_at, updated_at]
+      properties:
+        id: { type: string, format: uuid }
+        display_name: { type: string }
+        member_count: { type: integer, minimum: 0 }
+        created_at: { type: string, format: date-time }
+        updated_at: { type: string, format: date-time }
+  responses:
+    GroupAnswer:
+      description: Directory group
+      content:
+        application/json:
+          schema:
+            type: object
+            properties:
+              group: { $ref: '#/components/schemas/DirectoryGroup' }
