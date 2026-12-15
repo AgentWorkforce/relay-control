@@ -119,7 +119,7 @@
     {"name":"0114_session_erasures_actor_pending.sql","sha256":"97a5d55f5666d59ec54619d09c0ac12cf3dcae297818cf49243c09180f039f29"},
     {"name":"0118_desktop_device_proof.sql","sha256":"ebad10d9b1503558b7fd5a1aa6174f7561c9200f9cddd360793ca673b55de40a"},
     {"name":"0119_agent_wake_webhooks.sql","sha256":"c0f5870405e3cb15e5bddf8002e21969356c14119500429dd44928fe5ede5950"},
-    {"name":"0120_directory_group_names.sql","sha256":"9b0a313149bbd24e7ca231b64ab4e9e6e2d0932e36f64d6fd49f0bffb47b0062"}
+    {"name":"0120_directory_group_names.sql","sha256":"a74165a68c9e71501f2e22de668044ce1111bed5bfd982aef59fafd9f69d0c4f"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -3104,5 +3104,5 @@
   "optional":{
 
   },
-  "sha256":"fb28ed320b699c6bf209181833fc04ace9fc7af6ec326caf4e15149d148b03d3"
+  "sha256":"3c5a6a3f074301bc2d4ec34af5e2c91ee0e9dffe476b7ca508a512121ddc3431"
 }

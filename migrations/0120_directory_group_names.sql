@@ -7,8 +7,8 @@ CREATE UNIQUE INDEX workspace_directory_groups_active_name
   ON workspace_directory_groups(workspace_id, lower(display_name))
   WHERE active AND display_name IS NOT NULL;
 
--- Names are Control metadata. A rename still advances the durable directory
--- revision so one revision cannot represent two different group records.
+-- Names are Control metadata and are absent from the Gate snapshot.
+-- A rename does not advance the directory revision or clear issued_at.
 CREATE OR REPLACE FUNCTION advance_workspace_directory() RETURNS trigger LANGUAGE plpgsql AS $$
 BEGIN
   IF TG_OP = 'UPDATE' THEN
