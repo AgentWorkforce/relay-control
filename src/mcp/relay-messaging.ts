@@ -226,7 +226,7 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
   server.registerTool("request_owner_approval", {
     description: [
       "Ask your owner to approve exact actions (a Tier O approval request). This grants nothing: it returns a request_id and an approve_url to give your owner, who approves or denies in their own signed-in Agent Relay session. Nothing is approved until they do.",
-      "Poll the request by its request_id. Once it is approved, send the same actions in owner_approval with approval_ref set to its approval_id; the recipient's Agent Relay then verifies and redeems it as any owner approval.",
+      "Poll the request by its request_id. Once approved, the same authenticated requester may redeem its approval_id directly before acting. A different recipient sends the same actions in owner_approval with approval_ref and attests before redeeming.",
       "actions use the owner_approval action shapes: {class, target, conditions?}, one per class and target. The request is made as your own Agent Relay identity, to your own owner.",
       "On an install whose dashboard has no approvals page, this refuses with approvals_unavailable and requests nothing; ask your owner directly instead.",
     ].join(" "),
@@ -237,6 +237,7 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
       severity: severitySchema.optional().describe("Inbox priority. Use blocking if dependent work is stopped, urgent for a time-sensitive decision, or normal."),
       idempotency_key: inboxKeySchema.optional().describe("Reuse for retries of this exact request."),
       expires_in_minutes: z.number().int().optional().describe("How long your owner has to decide: 1 to 1440 minutes, default 60. An issued approval lasts at most one hour and never beyond this original deadline."),
+      environment: z.enum(["staging", "production"]).optional().describe("Target environment for this approval. Defaults to this control plane's SELFHOST_ENVIRONMENT."),
       as: as.describe("Request as your own hosted participant by name (e.g. a Cursor cloud agent run); omitted, your session's own identity."),
     },
     annotations: { ...annotations, readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },

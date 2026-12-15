@@ -12,6 +12,7 @@ import {
   loadRuntimeDatabaseRole,
   loadSharingModeOverrideRoles,
 } from "../src/config.js";
+import { issuingApprovalEnvironment } from "../src/delegation/scope.js";
 
 const completeEnv = {
   DATABASE_URL: "postgres://control:secret@postgres/control",
@@ -26,6 +27,12 @@ const completeEnv = {
   SELFHOST_ENCRYPTION_KEY_ID: "test-key",
   SELFHOST_ENCRYPTION_KEY: "00".repeat(32),
 };
+
+test("approval environment defaults to production and rejects unknown control-plane values", () => {
+  assert.equal(issuingApprovalEnvironment(completeEnv), "production");
+  assert.equal(issuingApprovalEnvironment({ ...completeEnv, SELFHOST_ENVIRONMENT: "staging" }), "staging");
+  assert.throws(() => loadConfig({ ...completeEnv, SELFHOST_ENVIRONMENT: "preview" }));
+});
 
 test("customer support uses an optional complete dedicated service connection, never a customer allowlist", () => {
   assert.equal(loadConfig(completeEnv).customerSupport, null);

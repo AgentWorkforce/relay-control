@@ -30,6 +30,7 @@ import {
   GRANT_DEFAULT_DAYS,
   GRANT_MAX_DAYS,
   highRisk,
+  approvalEnvironmentSchema,
   mintActionsSchema,
   sha256Hex,
   validConfigPattern,
@@ -337,6 +338,7 @@ const redeemBody = z.object({
   ...recipientFields,
   approval_id: z.string().regex(/^apv_[A-Za-z0-9]{8,64}$/u),
   action: z.object({ class: actionClass, target: z.string().min(1).max(256) }).strict(),
+  target_environment: approvalEnvironmentSchema.optional(),
 }).strict();
 const withdrawBody = z.object({
   delegate_agent_id: z.string().min(1).max(200),
@@ -801,6 +803,7 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
         const body = parse(redeemBody, await readJson(request), "Invalid request");
         json(200, await redeemApproval(deps, { ...common, recipientAgentId: body.recipient_agent_id,
           recipientToken: body.recipient_token, approvalId: body.approval_id, action: body.action,
+          targetEnvironment: body.target_environment,
           authMethod: "desktop_bearer", stillAuthorized: caller.stillAuthorized }));
         return true;
       }

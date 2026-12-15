@@ -423,9 +423,10 @@ use as a whole, and only that choice sets the claims' `single_use` (a
 delegate's approval always has `single_use: false`). A multi-use action is
 re-checked on every redeem and never consumed. Control:
 
-- requires an earlier attestation of that approval to this recipient
-  (otherwise `no_approval`), and re-checks standing under that attestation's
-  `accept`;
+- requires an earlier attestation of that approval to this recipient, or an
+  approved owner approval request made by this exact token-proven agent
+  (otherwise `no_approval`), and re-checks standing under the attestation's
+  `accept` or `own_owner` for requester self-redeem;
 - re-checks revocation, the delegate's binding, scope, policy and expiry;
 - evaluates conditions:
   - `not_before` is checked here.
@@ -541,11 +542,21 @@ delegates/approvals` would. The requester never mints anything.
 4. On approve, Control mints a tier O approval for exactly the requested
    actions (default 1-hour window from the approval, `single_use` as
    requested) and stores its `approval_id` on the request.
-5. The delegate polls `get_owner_approval_request {request_id}`. Once it is
-   approved, the delegate sends the actions with `owner_approval.approval_ref`
-   set to the `approval_id`, and attest and redeem decide as for any tier O
-   approval: that still needs a live grant and the owner's standing, and
-   redeem still runs right before acting.
+5. The requester polls `get_owner_approval_request {request_id}`. Once it is
+   approved, that same token-proven Relay identity may redeem the `approval_id`
+   directly before acting. A different recipient still needs a delivered
+   `owner_approval.approval_ref` and attestation. The requester self path
+   checks a live grant when one exists; otherwise the owner's own-identity
+   standing applies. All scope, standing, condition, expiry and single-use
+   checks run at redeem.
+
+An approval is scoped to the environment of the control plane that minted it.
+`SELFHOST_ENVIRONMENT` sets that environment to `staging` or `production`
+(default `production`). A requester may explicitly select another
+`environment` in `request_owner_approval`; the owner sees that choice in
+the request. Redeem accepts `target_environment` and refuses
+`wrong_environment` when it differs from the approval's stored environment.
+The request read and redeem result return the stored environment.
 
 Rules:
 
@@ -1110,7 +1121,8 @@ Turning `delegation_enabled` off makes every attestation and redeem
 
 - `grant.created`, `grant.updated`, `grant.revoked`
 - `delegate.claimed`
-- `approval.minted` (with `request_id` when it decides an approval request), `approval.attested`, `approval.refused`
+- `approval.minted` (with `request_id` when it decides an approval request), `approval.attested`,
+  `approval.self_attested` (the requester self path's durable proof), `approval.refused`
 - `approval_request.requested`, `approval_request.approved`, `approval_request.denied`, `approval_request.expired`
 - `approval.redeemed`, `redeem.refused`
 - `policy.updated`, `target_owners.updated`

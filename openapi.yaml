@@ -5494,9 +5494,14 @@ paths:
         a single-use approval (`release`, every `deploy`, `secret_change`,
         `destructive`, `spend`, `config_change`, or a tier O approval minted
         single-use) redeems once, and redeeming one never consumes another.
-        Requires an earlier attestation of this approval to this recipient
-        (otherwise `no_approval`); standing is re-checked under that
-        attestation's `accept`.
+        Requires an earlier attestation of this approval to this recipient,
+        or an approved owner approval request made by this exact token-proven
+        requester. Other agents without attestation receive `no_approval`.
+        Standing is re-checked under the attestation's `accept` or
+        `own_owner` for a requester self-redeem.
+        An approval is bound to its issuing environment unless the request
+        explicitly selected another environment. A differing
+        `target_environment` receives `wrong_environment`.
         Re-checks revocation, binding, scope and expiry, then evaluates the
         action's conditions: `not_before` here; GitHub conditions (`ci_green`,
         `head_sha`, `reviews_approved`, `mergeable`) are
@@ -5520,6 +5525,7 @@ paths:
                 recipient_agent_id: { type: string, minLength: 1, maxLength: 200 }
                 recipient_token: { type: string, minLength: 12, maxLength: 512 }
                 approval_id: { type: string, pattern: "^apv_[A-Za-z0-9]{8,64}$" }
+                target_environment: { type: string, enum: [staging, production] }
                 action:
                   type: object
                   additionalProperties: false
@@ -5535,10 +5541,11 @@ paths:
               schema:
                 oneOf:
                   - type: object
-                    required: [ok, consumed]
+                    required: [ok, consumed, environment]
                     properties:
                       ok: { const: true }
                       consumed: { type: boolean }
+                      environment: { type: string, enum: [staging, production] }
                       checked:
                         type: object
                         description: Cloud only, for PR targets. relay-control never returns it.
@@ -5549,6 +5556,7 @@ paths:
                     properties:
                       ok: { const: false }
                       reason: { $ref: "#/components/schemas/DelegationReason" }
+                      environment: { type: string, enum: [staging, production] }
                       unmet: { type: array, items: { $ref: "#/components/schemas/DelegationCondition" } }
         "400": { description: "`invalid_request`" }
         "401": { description: Missing or invalid credential }
@@ -12460,7 +12468,7 @@ components:
       enum: [merge, pr_ops, deploy, release, secret_change, destructive, spend, external_comms, prompt_approval, config_change]
     DelegationReason:
       type: string
-      enum: [not_enabled, not_delegate, no_approval, out_of_scope, expired, revoked, recipient_policy, tier_o_required,
+      enum: [not_enabled, not_delegate, no_approval, out_of_scope, wrong_environment, expired, revoked, recipient_policy, tier_o_required,
         consumed, not_pending, unavailable, condition_unmet, condition_unavailable, predates_grant, gate_unknown, oidc_invalid,
         gate_mismatch, target_prefix, sha_mismatch, repository_mismatch, gate_owner_unqualified, identity_mismatch,
         protected_path, self_approval, unattributed_commit, unattributable_target]
@@ -12611,11 +12619,12 @@ components:
         answered_at: { type: [string, "null"], format: date-time }
     DelegationApprovalRequest:
       type: object
-      required: [request_id, status, actions, note, severity, single_use, requester, approval_id, expires_at, created_at, decided_at]
+      required: [request_id, status, actions, environment, note, severity, single_use, requester, approval_id, expires_at, created_at, decided_at]
       properties:
         request_id: { type: string, pattern: "^apq_[A-Za-z0-9]{8,64}$" }
         status: { type: string, enum: [pending, approved, denied, expired, cancelled] }
         actions: { type: array, items: { $ref: "#/components/schemas/DelegationActionRef" } }
+        environment: { type: string, enum: [staging, production] }
         note: { type: [string, "null"] }
         severity: { type: string, enum: [blocking, urgent, normal] }
         single_use: { type: boolean }

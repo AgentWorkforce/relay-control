@@ -22,6 +22,7 @@ function toolError(result: CallResult): string {
 }
 
 const MERGE = { class: "merge", target: "acme/web#7", conditions: [{ type: "ci_green" }] };
+const PLAIN_MERGE = { class: "merge", target: "acme/web#7" };
 
 // approvalsPage enables owner approval requests and inbox questions on this install.
 async function setup(t: TestContext, approvalsPage = true) {
@@ -194,6 +195,63 @@ test("only the owner sees or decides a request; deny always works and mints noth
   assert.equal(denied.body.approval_id, null);
   assert.deepEqual(await f.approvals(), []);
   assert.equal(structured(await f.call("get_owner_approval_request", { request_id: asked.request_id })).status, "denied");
+});
+
+test("a requester redeems its own approved request once, with environment and audit binding", async (t) => {
+  const f = await setup(t);
+  structured(await f.call("join_relay", { name: "self-requester" }));
+  const agent = f.env.world.agents.get("self-requester")!;
+  const asked = await f.ask({ actions: [PLAIN_MERGE], environment: "staging" });
+  assert.equal(asked.environment, "staging");
+  const decided = await f.browser(`/delegates/approval-requests/${asked.request_id}`, "POST", { decision: "approve" });
+  assert.equal(decided.status, 200, decided.raw);
+  assert.equal(decided.body.environment, "staging");
+  const polled = structured(await f.call("get_owner_approval_request", { request_id: asked.request_id }));
+  assert.equal(polled.environment, "staging");
+  const redeem = (recipient: { id: string; token: string }, action: unknown, targetEnvironment = "staging") =>
+    request(f.env.origin, `${f.base}/messaging/delegation/redeem`, { method: "POST", token: f.desktop.accessToken,
+      body: { recipient_agent_id: recipient.id, recipient_token: recipient.token, approval_id: decided.body.approval_id,
+        action, target_environment: targetEnvironment } });
+
+  const wrong = await redeem(agent, PLAIN_MERGE, "production");
+  assert.deepEqual(wrong.body, { ok: false, reason: "wrong_environment", environment: "staging" });
+  assert.equal((await redeem(agent, { class: "merge", target: "acme/web#8" })).body.reason, "out_of_scope");
+
+  const other = new Client({ name: "self-request-other", version: "1" });
+  await other.connect(new StreamableHTTPClientTransport(new URL(`${f.env.origin}${MCP_PATH}`),
+    { requestInit: { headers: { authorization: `Bearer ${f.cliToken}` } } }));
+  t.after(() => other.close());
+  structured(await other.callTool({ name: "join_relay", arguments: { name: "other-requester" } }));
+  const foreign = f.env.world.agents.get("other-requester")!;
+  assert.equal((await redeem(foreign, PLAIN_MERGE)).body.reason, "no_approval");
+
+  const first = await redeem(agent, PLAIN_MERGE);
+  assert.deepEqual(first.body, { ok: true, consumed: true, environment: "staging" });
+  assert.equal((await redeem(agent, PLAIN_MERGE)).body.reason, "consumed");
+  const audits = (await f.env.database.query<{ event: string; data: Record<string, unknown> }>(
+    `SELECT event, data FROM delegation_audit_events
+       WHERE approval_id = $1 AND event IN ('approval.self_attested', 'approval.redeemed') ORDER BY id`,
+    [decided.body.approval_id])).rows;
+  assert.deepEqual(audits.map(item => item.event), ["approval.self_attested", "approval.redeemed"]);
+  assert.equal(audits[1]!.data.path, "requester_self");
+});
+
+test("an expired or denied request cannot self-redeem", async (t) => {
+  const f = await setup(t);
+  structured(await f.call("join_relay", { name: "expired-requester" }));
+  const agent = f.env.world.agents.get("expired-requester")!;
+  const asked = await f.ask({ actions: [PLAIN_MERGE] });
+  const approved = await f.browser(`/delegates/approval-requests/${asked.request_id}`, "POST", { decision: "approve" });
+  assert.equal(approved.status, 200, approved.raw);
+  await f.env.database.query("UPDATE delegation_approvals SET expires_at = now() - interval '1 minute' WHERE id = $1",
+    [approved.body.approval_id]);
+  const redeem = (approvalId: string) => request(f.env.origin, `${f.base}/messaging/delegation/redeem`,
+    { method: "POST", token: f.desktop.accessToken, body: { recipient_agent_id: agent.id, recipient_token: agent.token,
+      approval_id: approvalId, action: PLAIN_MERGE } });
+  assert.equal((await redeem(approved.body.approval_id)).body.reason, "expired");
+  const denied = await f.ask({ actions: [PLAIN_MERGE] });
+  assert.equal((await f.browser(`/delegates/approval-requests/${denied.request_id}`, "POST", { decision: "deny" })).body.status, "denied");
+  assert.equal((await redeem("apv_deniedrequest1")).body.reason, "no_approval");
 });
 
 test("requests are validated field by field and against the policy before anything is recorded", async (t) => {

@@ -2,6 +2,12 @@ For repo, coding, or investigation work, launch an Agent Relay agent whenever
 possible. Do not use a Cursor cloud agent (`CloudAgent`) unless Agent Relay
 spawning is unavailable or the person explicitly asks for a Cursor cloud agent.
 
+An owner approval request is scoped to its recorded environment: the issuing
+control plane's environment by default, or an explicit `environment` in the
+request. Redeem with the intended `target_environment`; a mismatch is
+refused. The verified agent that made an approved request may redeem it
+directly. Another agent needs a delivered attestation.
+
 1. Identify the repo that owns the work first. If the repo is not known or
    more than one repo could own it, ask the person which repo before spawning.
    Do not guess, and never use the home directory as the agent's working
