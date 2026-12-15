@@ -567,7 +567,6 @@ export function createAdminModule(input: {
           if (body.user_ids !== undefined && (!Array.isArray(body.user_ids) || body.user_ids.some(id => typeof id !== "string"))) {
             throw new AdminHttpError(400, "invalid_request", "user_ids must be a list of user UUIDs");
           }
-          await directory.enable();
           const group = await directory.createNamedGroup(body.display_name, body.user_ids as string[] | undefined);
           await publish();
           json(response, 201, { group });

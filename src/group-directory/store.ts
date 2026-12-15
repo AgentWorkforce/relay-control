@@ -11,7 +11,7 @@ export class DirectoryError extends Error {
 }
 
 export function displayName(value: unknown): string {
-  if (typeof value !== "string" || value !== value.trim() || value.length < 1 || value.length > 80 || /[\u0000-\u001f\u007f]/u.test(value)) {
+  if (typeof value !== "string" || value !== value.trim() || [...value].length < 1 || [...value].length > 80 || /[\u0000-\u001f\u007f]/u.test(value)) {
     throw new DirectoryError("invalid_request", "display_name must be trimmed, 1 to 80 characters, without control characters");
   }
   return value;
@@ -51,12 +51,16 @@ export class WorkspaceGroupDirectory {
     );
   }
 
-  private async lock(tx: SqlExecutor): Promise<void> {
+  private async lockIfExists(tx: SqlExecutor): Promise<boolean> {
     const { rows } = await tx.query(
       "SELECT version FROM workspace_directory_heads WHERE workspace_id = $1 FOR UPDATE",
       [this.workspaceId],
     );
-    if (!rows.length) throw new Error("workspace_directory_unavailable");
+    return rows.length > 0;
+  }
+
+  private async lock(tx: SqlExecutor): Promise<void> {
+    if (!await this.lockIfExists(tx)) throw new Error("workspace_directory_unavailable");
   }
 
   private async nameAvailable(tx: SqlExecutor, name: string, except?: string): Promise<void> {
@@ -111,6 +115,7 @@ export class WorkspaceGroupDirectory {
       throw new DirectoryError("invalid_request", "user_ids must be distinct user UUIDs (at most 500)");
     }
     return this.db.transaction(async tx => {
+      await tx.query("INSERT INTO workspace_directory_heads(workspace_id) VALUES ($1) ON CONFLICT DO NOTHING", [this.workspaceId]);
       await this.lock(tx);
       await this.nameAvailable(tx, value);
       const { rows } = await tx.query<{ group_id: string }>(
@@ -127,7 +132,7 @@ export class WorkspaceGroupDirectory {
     const value = displayName(name);
     if (!UUID.test(groupId)) return null;
     return this.db.transaction(async tx => {
-      await this.lock(tx);
+      if (!await this.lockIfExists(tx)) return null;
       const current = await this.record(tx, groupId);
       if (!current) return null;
       await this.nameAvailable(tx, value, groupId);
@@ -164,7 +169,7 @@ export class WorkspaceGroupDirectory {
       throw new DirectoryError("invalid_request", "user_ids must be a nonempty list of distinct user UUIDs (at most 500)");
     }
     return this.db.transaction(async tx => {
-      await this.lock(tx);
+      if (!await this.lockIfExists(tx)) return null;
       if (!await this.record(tx, groupId)) return null;
       await this.addMembersInTransaction(tx, groupId, userIds);
       return this.record(tx, groupId);
@@ -183,7 +188,7 @@ export class WorkspaceGroupDirectory {
   async removeGroupMember(groupId: string, userId: string): Promise<boolean> {
     if (!UUID.test(groupId) || !UUID.test(userId)) return false;
     return this.db.transaction(async tx => {
-      await this.lock(tx);
+      if (!await this.lockIfExists(tx)) return false;
       if (!await this.record(tx, groupId)) return false;
       const { rows } = await tx.query(
         "DELETE FROM workspace_directory_assignments WHERE workspace_id = $1 AND group_id = $2 AND user_id = $3 RETURNING user_id",
@@ -208,7 +213,7 @@ export class WorkspaceGroupDirectory {
   async removeGroup(groupId: string): Promise<boolean> {
     if (!UUID.test(groupId)) return false;
     return this.db.transaction(async tx => {
-      await this.lock(tx);
+      if (!await this.lockIfExists(tx)) return false;
       if (!await this.record(tx, groupId)) return false;
       await tx.query("DELETE FROM workspace_directory_assignments WHERE workspace_id = $1 AND group_id = $2",
         [this.workspaceId, groupId]);

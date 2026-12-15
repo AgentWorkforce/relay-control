@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import test from "node:test";
 import { createApp } from "../src/app.js";
@@ -246,13 +246,29 @@ test("directory group API is admin-only, validates names, and revokes membership
   assert.equal(memberList.status, 403);
   const memberCreate = await request(ctx.origin, base, { method: "POST", token: ctx.member, body: { display_name: "Readers" } });
   assert.equal(memberCreate.status, 403);
-  for (const name of [" Readers", "", "x".repeat(81), "A\nB"]) {
+  const unknownGroup = randomUUID();
+  assert.equal((await request(ctx.origin, `${base}/${unknownGroup}`, { method: "PATCH", token: ctx.owner,
+    body: { display_name: "Missing" } })).status, 404);
+  assert.equal((await request(ctx.origin, `${base}/${unknownGroup}`, { method: "DELETE", token: ctx.owner })).status, 404);
+  assert.equal((await request(ctx.origin, `${base}/${unknownGroup}/members`, { method: "POST", token: ctx.owner,
+    body: { user_id: ctx.ownerId } })).status, 404);
+  assert.equal((await request(ctx.origin, `${base}/${unknownGroup}/members/${ctx.ownerId}`, { method: "DELETE", token: ctx.owner })).status, 404);
+  for (const name of [" Readers", "", "x".repeat(81), "😀".repeat(81), "A\nB"]) {
     const bad = await request(ctx.origin, base, { method: "POST", token: ctx.owner, body: { display_name: name } });
     assert.equal(bad.status, 400, bad.raw);
   }
+  const unknownMember = await request(ctx.origin, base, { method: "POST", token: ctx.owner,
+    body: { display_name: "Readers", user_ids: [randomUUID()] } });
+  assert.equal(unknownMember.status, 404, unknownMember.raw);
+  const absentHead = await ctx.database.query("SELECT 1 FROM workspace_directory_heads WHERE workspace_id = $1", [ctx.workspaceId]);
+  assert.equal(absentHead.rows.length, 0, "invalid first writes do not enable the directory");
   const directory = new WorkspaceGroupDirectory(ctx.database, ctx.workspaceId);
   const before = await request(ctx.origin, base, { token: ctx.owner });
   assert.deepEqual(before.body.groups, []);
+  const unicode = await request(ctx.origin, base, { method: "POST", token: ctx.owner,
+    body: { display_name: "😀".repeat(41) } });
+  assert.equal(unicode.status, 201, unicode.raw);
+  assert.equal((await request(ctx.origin, `${base}/${unicode.body.group.id}`, { method: "DELETE", token: ctx.owner })).status, 204);
   const created = await request(ctx.origin, base, { method: "POST", token: ctx.owner,
     body: { display_name: "Readers", user_ids: [ctx.ownerId] } });
   assert.equal(created.status, 201, created.raw);
@@ -272,7 +288,7 @@ test("directory group API is admin-only, validates names, and revokes membership
     body: { display_name: "Editors" } });
   assert.equal(renamed.status, 200, renamed.raw);
   assert.deepEqual(await directory.snapshot(), first, "a name-only rename does not change Gate bytes or version");
-  assert.equal(published.length, 1, "a name-only rename is not published to Gate");
+  assert.equal(published.length, 3, "a name-only rename is not published to Gate");
   const added = await request(ctx.origin, `${base}/${groupId}/members`, { method: "POST", token: ctx.owner,
     body: { user_id: ctx.memberId } });
   assert.equal(added.status, 200, added.raw);
@@ -299,7 +315,7 @@ test("directory group API is admin-only, validates names, and revokes membership
   assert.equal(tombstone.body.group.display_name, "Editors");
   assert.deepEqual(tombstone.body.group.members, []);
   assert.deepEqual((await request(ctx.origin, base, { token: ctx.owner })).body.groups, []);
-  assert.equal(published.length, 4);
+  assert.equal(published.length, 6);
   assert.ok(published.every((item, index) => index === 0 || item.directoryVersion > published[index - 1]!.directoryVersion));
   assert.equal(published.at(-1)?.groups.find(group => group.groupId === groupId)?.state, "tombstoned");
   assert.ok(!published.at(-1)?.members.some(member => member.groupRefs.includes(groupId)));
