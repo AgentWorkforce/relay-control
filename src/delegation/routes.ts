@@ -102,6 +102,7 @@ import {
 } from "./service.js";
 import { trustPathFingerprint } from "./trust.js";
 import { secureEqual } from "../crypto.js";
+import { ensurePersonIdentity, type MessagingDeps } from "../messaging/identity.js";
 
 /**
  * HTTP surface for owner-named trusted delegates (relay
@@ -135,6 +136,7 @@ export type DelegationRoutesInput = {
   /** Server-held key for keyed quote digests (§8). */
   quoteKey: Buffer;
   relaycast: RelaycastClient;
+  messaging?: MessagingDeps;
   signer: DelegationSigner | null;
   gateOnly: boolean;
   browserOrigins: readonly string[];
@@ -984,6 +986,33 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       const owner = { workspaceId, ownerUserId: principal.userId };
       try {
         if (parts.length === 1 && method === "GET") json(200, await service.get(owner, requestId, actor));
+        else if (parts.length === 2 && parts[1] === "follow-ups" && method === "POST") {
+          const body = parse(z.object({ text: z.string().trim().min(1).max(4_000),
+            idempotency_key: z.string().min(8).max(128).regex(/^[A-Za-z0-9_-]+$/u) }).strict(),
+          await readJson(request), "Invalid follow-up");
+          input.rateLimit(response, `owner-inbox-follow-up:${principal.userId}`, AGENT_ROUTE_RATE);
+          const item = await service.get(owner, requestId, actor);
+          if (!item.reply_target) fail("origin_unavailable", "This request has no verified originating session", 409);
+          const messaging = input.messaging;
+          if (!messaging) return fail("unavailable", "Owner messaging is unavailable", 503);
+          const workspace = await input.workspaceForUser(workspaceId, principal.userId);
+          if (!workspace) return fail("not_found", "Not found", 404);
+          const recipient = await input.relaycast.getRosterAgent(workspace.relaycastApiKey, item.requester.name);
+          if (!recipient || recipient.id !== item.requester.agent_id || recipient.status === "released") {
+            return fail("origin_unavailable", "The originating session is no longer reachable", 409);
+          }
+          const sender = await ensurePersonIdentity(messaging, { workspaceId, organizationId: workspace.organizationId,
+            relaycastWorkspaceId: workspace.relaycastWorkspaceId, relaycastApiKey: workspace.relaycastApiKey,
+            user: principal });
+          try {
+            const sent = await input.relaycast.sendDirectMessage({ token: sender.token, to: item.requester.name,
+              text: body.text, idempotencyKey: `owner-follow-up:${workspaceId}:${principal.userId}:${requestId}:${body.idempotency_key}` });
+            json(201, { request_id: requestId, reply_target: item.reply_target, message_id: sent.message.id });
+          } catch (error) {
+            if (error instanceof RelaycastCallError && error.status === 404) fail("origin_unavailable", "The originating session is no longer reachable", 409);
+            throw error;
+          }
+        }
         else if (parts.length === 2 && parts[1] === "confirmations" && method === "POST") {
           const body = parse(z.object({ decision: z.enum(["approve", "deny", "answer"]), action_digest: z.string().regex(/^[a-f0-9]{64}$/u),
             answer: z.string().trim().min(1).max(4000).optional() }).strict(), await readJson(request), "Invalid confirmation");

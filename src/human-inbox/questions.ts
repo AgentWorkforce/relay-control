@@ -11,6 +11,7 @@ export const inboxKeySchema = z.string().trim().min(1).max(128).describe("Stable
 export const questionIdSchema = z.string().regex(/^huq_[A-Za-z0-9]{8,64}$/u);
 export const questionInputSchema = z.object({
   question: z.string().trim().min(1).max(4_000),
+  why: z.string().trim().min(1).max(2_000).optional().describe("Your reason for asking, shown as untrusted text to the owner."),
   severity: severitySchema,
   idempotency_key: inboxKeySchema,
   inbox_version: z.literal(1).optional().describe("Opt into the version 1 lifetime: default 60 minutes, maximum 1440. Legacy callers retain their original deadline contract."),
@@ -30,6 +31,7 @@ type QuestionRow = {
   requester_agent_id: string;
   requester_agent_name: string;
   question: string;
+  why: string | null;
   severity: Severity;
   answer: string | null;
   created_at: Date | string;
@@ -37,7 +39,7 @@ type QuestionRow = {
   expires_at: Date | string | null;
   cancelled_at: Date | string | null;
 };
-const COLUMNS = "origin_session_id, origin_session_kind, origin_run_id, origin_thread_id, id, requester_agent_id, requester_agent_name, question, severity, answer, created_at, answered_at, expires_at, cancelled_at";
+const COLUMNS = "origin_session_id, origin_session_kind, origin_run_id, origin_thread_id, id, requester_agent_id, requester_agent_name, question, why, severity, answer, created_at, answered_at, expires_at, cancelled_at";
 
 async function questionTime(executor: SqlExecutor, clock?: () => Date): Promise<Date> {
   if (clock) return clock();
@@ -54,6 +56,7 @@ function view(row: QuestionRow, now: Date) {
     request_id: row.id,
     requester: { agent_id: row.requester_agent_id, name: row.requester_agent_name },
     question: row.question,
+    why: row.why,
     severity: row.severity,
     status,
     answer: row.answer,
@@ -83,7 +86,7 @@ export async function openQuestion(database: Database, owner: Owner, requester: 
     [owner.workspaceId, owner.ownerUserId, requester.agentId, input.idempotency_key])).rows[0];
     if (replay) {
       const previousLifetime = replay.expires_at === null ? null : new Date(replay.expires_at).getTime() - new Date(replay.created_at).getTime();
-      if (replay.question !== input.question || replay.severity !== input.severity || previousLifetime !== lifetime) throw new InboxKeyConflict();
+      if (replay.question !== input.question || replay.why !== (input.why ?? null) || replay.severity !== input.severity || previousLifetime !== lifetime) throw new InboxKeyConflict();
       return view(replay, now);
     }
     await enforceInboxCreationRate(tx,owner,requester.agentId);
@@ -94,12 +97,12 @@ export async function openQuestion(database: Database, owner: Owner, requester: 
     if (Number(quota.total) >= 200 || Number(quota.per_agent) >= 20) throw new InboxError("pending_question_limit", 429);
     const inserted = (await tx.query<QuestionRow>(
       `INSERT INTO human_inbox_questions
-        (id, workspace_id, owner_user_id, requester_agent_id, requester_agent_name, question, severity, idempotency_key, created_at, expires_at, origin_session_id, origin_session_kind, origin_run_id, origin_thread_id)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
+        (id, workspace_id, owner_user_id, requester_agent_id, requester_agent_name, question, why, severity, idempotency_key, created_at, expires_at, origin_session_id, origin_session_kind, origin_run_id, origin_thread_id)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15)
        ON CONFLICT (workspace_id, owner_user_id, requester_agent_id, idempotency_key) DO NOTHING
        RETURNING ${COLUMNS}`,
       [mintId("huq"), owner.workspaceId, owner.ownerUserId, requester.agentId, requester.name,
-        input.question, input.severity, input.idempotency_key, now, expiresAt, requester.origin?.sessionId ?? null, requester.origin?.sessionKind ?? null,
+        input.question, input.why ?? null, input.severity, input.idempotency_key, now, expiresAt, requester.origin?.sessionId ?? null, requester.origin?.sessionKind ?? null,
         requester.origin?.runId ?? null, requester.origin?.threadId ?? null],
     )).rows[0];
     if (inserted) {
@@ -115,7 +118,7 @@ export async function openQuestion(database: Database, owner: Owner, requester: 
          WHERE workspace_id = $1 AND owner_user_id = $2 AND requester_agent_id = $3 AND idempotency_key = $4 FOR SHARE`,
       [owner.workspaceId, owner.ownerUserId, requester.agentId, input.idempotency_key],
     )).rows[0];
-    if (!existing || existing.question !== input.question || existing.severity !== input.severity) throw new InboxKeyConflict();
+    if (!existing || existing.question !== input.question || existing.why !== (input.why ?? null) || existing.severity !== input.severity) throw new InboxKeyConflict();
     const existingLifetime = existing.expires_at === null ? null
       : new Date(existing.expires_at).getTime() - new Date(existing.created_at).getTime();
     if (existingLifetime !== lifetime) throw new InboxKeyConflict();

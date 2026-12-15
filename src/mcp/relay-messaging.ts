@@ -230,15 +230,16 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
       "actions use the owner_approval action shapes: {class, target, conditions?}, one per class and target. The request is made as your own Agent Relay identity, to your own owner.",
       "On an install whose dashboard has no approvals page, this refuses with approvals_unavailable and requests nothing; ask your owner directly instead.",
     ].join(" "),
-    inputSchema: {
+    inputSchema: z.object({
       actions: z.array(z.record(z.string(), z.unknown())).min(1).max(20).describe("The exact actions to approve, each {class, target, conditions?}."),
       note: z.string().optional().describe("Why you need it, shown to your owner (at most 500 characters). Never put your owner's words here."),
+      why: z.string().trim().min(1).max(2_000).optional().describe("Your reason for requesting this decision, shown as untrusted text to the owner."),
       single_use: z.literal(true).optional().describe("Every new request is single use; false is refused."),
       severity: severitySchema.optional().describe("Inbox priority. Use blocking if dependent work is stopped, urgent for a time-sensitive decision, or normal."),
       idempotency_key: inboxKeySchema.optional().describe("Reuse for retries of this exact request."),
       expires_in_minutes: z.number().int().optional().describe("How long your owner has to decide: 1 to 1440 minutes, default 60. An issued approval lasts at most one hour and never beyond this original deadline."),
       as: as.describe("Request as your own hosted participant by name (e.g. a Cursor cloud agent run); omitted, your session's own identity."),
-    },
+    }).strict(),
     annotations: { ...annotations, readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
   }, input => run(service => service.requestOwnerApproval(input)));
 
@@ -251,7 +252,7 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
 
   server.registerTool("ask_owner_question", {
     description: "Put a question in your owner's private Agent Relay inbox. Blocking means dependent work is stopped. Urgent means an answer is time-sensitive. Normal is for other requests. Returns request_id and status. Set expires_in_minutes for a deadline returned as expires_at. A retry with the same key and lifetime preserves the deadline. A different lifetime conflicts, including adding or removing one. Use a new key to ask again after expiry.",
-    inputSchema: { ...questionInputSchema.shape, as },
+    inputSchema: z.object({ ...questionInputSchema.shape, as }).strict(),
     annotations: { ...annotations, readOnlyHint: false },
   }, input => run(service => service.askOwnerQuestion(input)));
 

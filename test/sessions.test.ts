@@ -1420,6 +1420,35 @@ test("recorded summaries preserve provenance and workspace isolation through the
   assert.equal(env.history.requests.length, count);
 });
 
+test("owner origin lookup uses stored session ID after agent leaves roster and denies other workspaces and people", async t => {
+  const env = await setup(t);
+  const id = "apq_whylookup123";
+  await env.database.query(`INSERT INTO delegation_approval_requests
+    (id,workspace_id,owner_user_id,requester_agent_id,requester_agent_name,actions,single_use,expires_at,
+     origin_session_id,origin_session_kind,origin_thread_id)
+    VALUES ($1,$2,$3,'released-agent','retired-agent','[]'::jsonb,true,now()+interval '1 hour',$4,'codex',$4)`,
+  [id, env.alpha, env.ownerId, "alpha-1"]);
+  const owner = await env.login(env.ownerId, env.alpha);
+  const member = await env.login(env.memberId, env.alpha);
+  const path = `/cloud/api/v1/workspaces/${env.alpha}/sessions/alpha-1/owner-origin`;
+  const ready = { status: "ready", kind: "short", summary: "Recorded session", model: "recorded-model",
+    builtAt: "2026-11-02T18:00:00Z", state: null };
+  env.history.overrides.set("/v1/sessions/alpha-1/summary", () => ({ body: { summary: ready } }));
+  const found = await call(env.origin, path, { token: owner });
+  assert.equal(found.status, 200);
+  assert.equal(found.body.status, "available");
+  assert.equal(found.body.session_id, "alpha-1");
+  assert.match(found.body.session_url, /\/dashboard\/sessions\/alpha-1\?source=codex/);
+  assert.deepEqual(found.body.summary, ready);
+  assert.equal((await call(env.origin, path, { token: member })).status, 404);
+  assert.equal((await call(env.origin, path.replace(env.alpha, env.beta), { token: owner })).status, 404);
+  env.history.overrides.set("/v1/sessions/alpha-1/summary", () => ({ status: 404, body: { error: "missing" } }));
+  const missing = await call(env.origin, path, { token: owner });
+  assert.equal(missing.status, 200);
+  assert.equal(missing.body.status, "unavailable");
+  assert.equal(missing.body.session_url, null);
+});
+
 test("recorded summaries fail closed on missing provenance, tenant attestation and read API errors", async (t) => {
   const env = await setup(t);
   const token = await env.login(env.ownerId, env.alpha);

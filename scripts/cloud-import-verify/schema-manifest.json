@@ -119,7 +119,8 @@
     {"name":"0114_session_erasures_actor_pending.sql","sha256":"97a5d55f5666d59ec54619d09c0ac12cf3dcae297818cf49243c09180f039f29"},
     {"name":"0118_desktop_device_proof.sql","sha256":"ebad10d9b1503558b7fd5a1aa6174f7561c9200f9cddd360793ca673b55de40a"},
     {"name":"0119_agent_wake_webhooks.sql","sha256":"c0f5870405e3cb15e5bddf8002e21969356c14119500429dd44928fe5ede5950"},
-    {"name":"0121_owner_request_origin.sql","sha256":"ac991613cadfba87a25c0156b02021c75f998eb96a78942a98fb9124da87149e"}
+    {"name":"0121_owner_request_origin.sql","sha256":"ac991613cadfba87a25c0156b02021c75f998eb96a78942a98fb9124da87149e"},
+    {"name":"0122_owner_request_why.sql","sha256":"ad53412d25660a97435d1b66168cc76db719e39d6e077db52220db29510a1938"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -373,6 +374,7 @@
     {"kind":"column","name":"public.delegation_approval_requests.severity","definition":{"collation":"pg_catalog.default","default":"'normal'::text","generated":"","identity":"","not_null":true,"position":15,"type":"text"}},
     {"kind":"column","name":"public.delegation_approval_requests.single_use","definition":{"collation":null,"default":"false","generated":"","identity":"","not_null":true,"position":8,"type":"boolean"}},
     {"kind":"column","name":"public.delegation_approval_requests.status","definition":{"collation":"pg_catalog.default","default":"'pending'::text","generated":"","identity":"","not_null":true,"position":9,"type":"text"}},
+    {"kind":"column","name":"public.delegation_approval_requests.why","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":24,"type":"text"}},
     {"kind":"column","name":"public.delegation_approval_requests.workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
     {"kind":"column","name":"public.delegation_approvals.actions","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":7,"type":"jsonb"}},
     {"kind":"column","name":"public.delegation_approvals.consumed_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":11,"type":"timestamp with time zone"}},
@@ -975,6 +977,7 @@
     {"kind":"column","name":"public.human_inbox_questions.requester_agent_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":4,"type":"text"}},
     {"kind":"column","name":"public.human_inbox_questions.requester_agent_name","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":5,"type":"text"}},
     {"kind":"column","name":"public.human_inbox_questions.severity","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
+    {"kind":"column","name":"public.human_inbox_questions.why","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":20,"type":"text"}},
     {"kind":"column","name":"public.human_inbox_questions.workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
     {"kind":"column","name":"public.human_inbox_quota_locks.owner_user_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
     {"kind":"column","name":"public.human_inbox_quota_locks.workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
@@ -3108,5 +3111,5 @@
   "optional":{
 
   },
-  "sha256":"818d480fcbf2c3aa855f8d3710b057d058a16a1479cf1ad25ed88f33081a3461"
+  "sha256":"f344aee55aed517be0b62d2d287e27ff56322af4784d774cdb19b87abe7ae735"
 }
