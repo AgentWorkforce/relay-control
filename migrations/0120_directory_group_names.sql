@@ -4,8 +4,8 @@ ALTER TABLE workspace_directory_groups
   ADD COLUMN updated_at timestamptz NOT NULL DEFAULT now();
 
 CREATE UNIQUE INDEX workspace_directory_groups_active_name
-  ON workspace_directory_groups(workspace_id, lower(display_name))
-  WHERE active AND display_name IS NOT NULL;
+  ON workspace_directory_groups(workspace_id, lower(coalesce(display_name, group_id::text)))
+  WHERE active;
 
 -- Names are Control metadata and are absent from the Gate snapshot.
 -- A rename does not advance the directory revision or clear issued_at.

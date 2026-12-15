@@ -150,8 +150,10 @@ the PostgreSQL 15 synthetic harness, never from a production or rehearsal target
 It is expand only (a new table; no existing object changes).
 
 0120 adds three columns and a case-insensitive partial unique index to
-`workspace_directory_groups`, and changes `advance_workspace_directory()` to
-permit name updates without a directory version bump while retaining identity
+`workspace_directory_groups`. The index uses the group ID when an older group
+has no display name, matching the name shown by the API. It also changes
+`advance_workspace_directory()` to permit name updates without a directory
+version bump while retaining identity
 and retirement checks. The 2,974
 prior catalogue entries and 117 prior migration hashes were compared to the
 candidate generated in a fresh disposable PostgreSQL 15 cluster. No prior

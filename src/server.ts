@@ -397,7 +397,7 @@ function startDirectoryRenewal(): ReturnType<typeof setInterval> | null {
           const result = await renewWorkspaceDirectories({
             workspaceIds: [workspaceId],
             timeoutMs: DIRECTORY_RENEW_WORKSPACE_MS,
-            snapshot: (id) => workspaceDirectory(database, id).snapshot(),
+            snapshot: (id, signal) => workspaceDirectory(database, id).snapshot(signal),
             publish: (snapshot) => publishWorkspaceDirectory(config, snapshot, { leaseOnly: true }),
           });
           if (result.failed.length > 0) console.error("[directory] lease renewal failed", { workspaceId });

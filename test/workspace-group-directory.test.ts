@@ -142,3 +142,21 @@ test("name-only rename preserves raw head; retiring an empty group invalidates i
   assert.equal(next.groups.find(row => row.groupId === group.id)?.state, "tombstoned");
   assert.equal((await directory.getGroup(group.id))?.display_name, "Editors");
 });
+
+test("legacy group ID fallback reserves its displayed name until retirement", async t => {
+  const db = new PGliteDatabase();
+  t.after(() => db.close());
+  await migrate(db);
+  const org = randomUUID(), workspace = randomUUID();
+  await db.query("INSERT INTO organizations(id,name) VALUES ($1,'fixture')", [org]);
+  await db.query(`INSERT INTO workspaces(id,organization_id,name,relaycast_workspace_id,relaycast_api_key_ciphertext)
+    VALUES ($1,$2,'workspace',$3,'fixture')`, [workspace, org, workspace]);
+  const directory = new WorkspaceGroupDirectory(db, workspace);
+  await directory.enable();
+  const legacyId = await directory.createGroup();
+  await assert.rejects(directory.createNamedGroup(legacyId.toUpperCase()), /already exists/);
+  const named = await directory.createNamedGroup("Editors");
+  await assert.rejects(directory.renameGroup(named.id, legacyId), /already exists/);
+  assert.equal(await directory.removeGroup(legacyId), true);
+  assert.equal((await directory.renameGroup(named.id, legacyId.toUpperCase()))?.display_name, legacyId.toUpperCase());
+});

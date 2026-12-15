@@ -66,7 +66,8 @@ export class WorkspaceGroupDirectory {
   private async nameAvailable(tx: SqlExecutor, name: string, except?: string): Promise<void> {
     const { rows } = await tx.query(
       `SELECT 1 FROM workspace_directory_groups WHERE workspace_id = $1 AND active
-         AND lower(display_name) = lower($2) AND ($3::uuid IS NULL OR group_id <> $3::uuid)`,
+         AND lower(coalesce(display_name, group_id::text)) = lower($2)
+         AND ($3::uuid IS NULL OR group_id <> $3::uuid)`,
       [this.workspaceId, name, except ?? null],
     );
     if (rows.length) throw new DirectoryError("name_in_use", "A directory group with that display_name already exists");
@@ -254,7 +255,7 @@ export class WorkspaceGroupDirectory {
   }
 
   /** A refresh advances version so the same version always has identical bytes. */
-  async snapshot(): Promise<WorkspaceDirectory> {
+  async snapshot(signal?: AbortSignal): Promise<WorkspaceDirectory> {
     return this.db.transaction(async tx => {
       await this.lock(tx);
       await tx.query(
@@ -283,7 +284,7 @@ export class WorkspaceGroupDirectory {
         groups: groups.rows.map(row => ({ groupId: row.group_id, state: row.active ? "active" : "tombstoned" })),
         members: members.rows.map(row => ({ userId: row.user_id, state: "active", groupRefs: row.refs })),
       };
-    });
+    }, signal);
   }
 }
 

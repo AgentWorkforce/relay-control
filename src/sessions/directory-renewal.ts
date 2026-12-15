@@ -24,6 +24,20 @@ function bounded<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
   });
 }
 
+async function boundedSnapshot<T>(work: (signal: AbortSignal) => Promise<T>, timeoutMs: number): Promise<T> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(new Error("directory renewal timed out")), timeoutMs);
+  try {
+    // Wait for the transaction to end after abort before the caller frees its
+    // workspace slot. A late query must not overlap the next renewal attempt.
+    const snapshot = await work(controller.signal);
+    controller.signal.throwIfAborted();
+    return snapshot;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
 /**
  * Refresh workspace directory leases without an access-admin call.
  * Each workspace runs on its own, so a slow peer does not hold the others.
@@ -32,14 +46,14 @@ function bounded<T>(work: Promise<T>, timeoutMs: number): Promise<T> {
  */
 export async function renewWorkspaceDirectories(input: {
   workspaceIds: readonly string[];
-  snapshot: (workspaceId: string) => Promise<WorkspaceDirectory>;
+  snapshot: (workspaceId: string, signal: AbortSignal) => Promise<WorkspaceDirectory>;
   publish: (snapshot: WorkspaceDirectory) => Promise<DirectoryPublish>;
   timeoutMs?: number;
 }): Promise<DirectoryRenewal> {
   const timeoutMs = input.timeoutMs ?? DIRECTORY_RENEW_WORKSPACE_MS;
   const outcomes = await Promise.all(input.workspaceIds.map(async (workspaceId) => {
     try {
-      const snapshot = await bounded(input.snapshot(workspaceId), timeoutMs);
+      const snapshot = await boundedSnapshot(signal => input.snapshot(workspaceId, signal), timeoutMs);
       const published = await bounded(input.publish(snapshot), timeoutMs);
       return published.outcome === "ok" ? (["renewed", workspaceId] as const) : (["failed", workspaceId] as const);
     } catch {

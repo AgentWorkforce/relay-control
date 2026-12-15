@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import test from "node:test";
+import { parse as parseYaml } from "yaml";
 import { createApp } from "../src/app.js";
 import { createAdminModule } from "../src/admin/routes.js";
 import {
@@ -227,6 +228,25 @@ async function setup(t: test.TestContext, extra: Partial<SelfhostConfig> = {}, f
 }
 
 const ANTHROPIC = "sk-ant-api03-very-secret-plaintext-value";
+
+test("distributed directory OpenAPI references resolve from the served specification", async t => {
+  const ctx = await setup(t);
+  const primary = await request(ctx.origin, "/openapi.yaml");
+  const fragment = await request(ctx.origin, "/docs/directory-groups-openapi.yaml");
+  assert.equal(primary.status, 200);
+  assert.equal(fragment.status, 200);
+  const spec = parseYaml(primary.raw) as { paths: Record<string, { $ref?: string }> };
+  const directory = parseYaml(fragment.raw) as Record<string, any>;
+  const paths = Object.entries(spec.paths).filter(([path]) => path.startsWith("/cloud/api/v1/workspaces/{workspaceId}/directory/groups"));
+  assert.equal(paths.length, 4);
+  for (const [, item] of paths) {
+    const [file, pointer] = (item.$ref ?? "").split("#");
+    assert.equal(file, "./docs/directory-groups-openapi.yaml");
+    const target = pointer?.split("/").slice(1).reduce<any>((value, segment) =>
+      value?.[segment.replace(/~1/g, "/").replace(/~0/g, "~")], directory);
+    assert.ok(target, `unresolved directory reference: ${item.$ref}`);
+  }
+});
 
 test("directory group list is member-readable; administration validates names and revokes membership on retirement", async t => {
   const ctx = await setup(t, { sessionReadApi: undefined });
