@@ -622,14 +622,16 @@ test("unjoined workspace agent answers and replay stay stable across creator dep
   assert.equal(env.bearers.length, before);
 
   await env.database.query("DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [env.organizationId, creator]);
-  const stranded = { ...first, status: "owner_unavailable" };
-  assert.deepEqual((await ask(actor.accessToken, input)).structuredContent, stranded);
+  const blockedReplay = await ask(actor.accessToken, input);
+  assert.equal(blockedReplay.isError, true);
+  assert.match(blockedReplay.content[0].text, /recipient_unavailable/);
+  assert.equal((await poll(actor.accessToken, first.request_id)).isError, true);
   const fallbackInput = { ...input, severity: "blocking", idempotency_key: "branch-2", expires_in_minutes: 30 };
   const [created, duplicate] = await Promise.all([ask(actor.accessToken, fallbackInput), ask(actor.accessToken, fallbackInput)]);
   const second = created.structuredContent;
   assert.deepEqual(duplicate.structuredContent, second);
   assert.equal(second.severity, "blocking");
-  assert.deepEqual((await poll(actor.accessToken, first.request_id)).structuredContent, stranded);
+  assert.equal(Date.parse(second.expires_at) - Date.parse(second.created_at), 30 * 60_000);
   assert.equal((await poll(actor.accessToken, second.request_id)).structuredContent.request_id, second.request_id);
   const answered = await answerQuestion(env.database, { workspaceId: env.workspaceId, ownerUserId: env.ownerId },
     second.request_id, "trunk", "session");
@@ -637,12 +639,25 @@ test("unjoined workspace agent answers and replay stay stable across creator dep
   assert.equal(answered?.answer, "trunk");
   await env.database.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'admin')",
     [env.organizationId, creator]);
+  assert.deepEqual((await ask(actor.accessToken, input)).structuredContent, first);
   assert.equal(await answerQuestion(env.database, { workspaceId: env.workspaceId, ownerUserId: creator },
     second.request_id, "main", "session"), null);
   assert.deepEqual((await poll(actor.accessToken, second.request_id)).structuredContent, answered);
   assert.deepEqual((await ask(actor.accessToken, fallbackInput)).structuredContent, answered);
-  assert.equal((await ask(actor.accessToken, { ...fallbackInput, expires_in_minutes: 31 })).isError, true);
+  for (const mismatch of [{ question: "Which tag?" }, { expires_in_minutes: 31 }]) {
+    const conflict = await ask(actor.accessToken, { ...fallbackInput, ...mismatch });
+    assert.equal(conflict.isError, true);
+    assert.match(conflict.content[0].text, /idempotency_conflict/);
+  }
   const third = (await ask(actor.accessToken, { ...input, idempotency_key: "branch-3" })).structuredContent;
+  await env.database.query("DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [env.organizationId, env.ownerId]);
+  assert.equal((await poll(actor.accessToken, second.request_id)).isError, true);
+  const blockedAnswerReplay = await ask(actor.accessToken, fallbackInput);
+  assert.equal(blockedAnswerReplay.isError, true);
+  assert.match(blockedAnswerReplay.content[0].text, /recipient_unavailable/);
+  await env.database.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'owner')",
+    [env.organizationId, env.ownerId]);
+  assert.deepEqual((await poll(actor.accessToken, second.request_id)).structuredContent, answered);
   const audit = (await env.database.query<{ actor_user_id: string | null; auth_method: string; owner_user_id: string; data: Record<string, unknown> }>(
     `SELECT actor_user_id, auth_method, owner_user_id, data FROM delegation_audit_events
       WHERE actor_agent_id=$1 AND event='human_inbox.requested' ORDER BY id`, [actorId])).rows;

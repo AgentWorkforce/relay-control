@@ -253,7 +253,7 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
   }, input => run(service => service.askOwnerQuestion(input)));
 
   server.registerTool("get_owner_question", {
-    description: "Read a private inbox question you sent to your owner. Status is pending, answered, cancelled, or expired. For a workspace agent token, owner_unavailable means the original recipient has left and the question is still unanswered. Use a new idempotency key to ask again if you still need a decision.",
+    description: "Read a private inbox question you sent to your owner. Status is pending, answered, cancelled, or expired. Workspace agent tokens can read a question while its original recipient retains access to the workspace.",
     inputSchema: { request_id: questionIdSchema, as },
     annotations,
   }, input => run(service => service.ownerQuestion(input.request_id, input.as)));

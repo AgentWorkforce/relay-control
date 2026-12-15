@@ -2189,6 +2189,7 @@ function createRelayService(context: McpContext) {
         if (error instanceof InboxError) throw new RelayToolError(`${error.code}: ${error.code === "inbox_request_rate_limit" ? "Too many new requests; retry after one minute." : error.status === 429 ? "Too many pending questions; wait for a decision or cancel an existing question." : "Invalid question lifetime."}`);
         if (error instanceof humanInbox.InboxKeyConflict) throw new RelayToolError("idempotency_conflict: This request key was used for a different question, severity or lifetime.");
         if (error instanceof humanInbox.InboxMembershipGone) throw new RelayToolError("You are not a current member of this workspace.");
+        if (error instanceof humanInbox.InboxQuestionRecipientUnavailable) throw new RelayToolError("recipient_unavailable: The original recipient no longer has access to this workspace. Use a new key if you still need a decision.");
         if (error instanceof humanInbox.InboxQuestionOwnerUnavailable) throw new RelayToolError("No current workspace owner is available to receive this question.");
         throw error;
       }

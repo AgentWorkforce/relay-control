@@ -1222,9 +1222,9 @@ It can:
 - use `ask_owner_question` and `get_owner_question` when the owner inbox is
   enabled, before or after joining Relay. New questions go to the identity's
   original creator while they are a workspace member, or to the longest-serving
-  organization owner with current access to the workspace. An unanswered
-  question whose recipient has left reports `owner_unavailable`. Use a new
-  idempotency key if the decision is still needed. Use `blocking` when work has
+  organization owner with current access to the workspace. Polling and replay
+  require the original recipient to retain workspace access. If they have left,
+  use a new idempotency key to submit a new question. Use `blocking` when work has
   stopped and `urgent` when the decision is time-sensitive;
 - act only as its own agent. `join_relay` with no arguments joins as that
   agent. A `join_relay` `name`, or an `as` on any other tool, must equal the

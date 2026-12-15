@@ -60,17 +60,11 @@ function view(row: QuestionRow, now: Date) {
   };
 }
 
-async function workspaceQuestionView(tx: SqlExecutor, workspaceId: string, question: QuestionRow, receipt: ReturnType<typeof view>) {
-  if (receipt.status !== "pending") return receipt;
-  // Read membership without reversing the create path's membership/identity lock order.
-  return await memberRole(tx, workspaceId, question.owner_user_id)
-    ? receipt : { ...receipt, status: "owner_unavailable" as const };
-}
-
 export class InboxKeyConflict extends Error {}
 export class InboxMembershipGone extends Error {}
 export class InboxQuestionExpired extends Error {}
 export class InboxQuestionOwnerUnavailable extends Error {}
+export class InboxQuestionRecipientUnavailable extends InboxQuestionOwnerUnavailable {}
 
 async function lockWorkspaceQuestionAgent(tx: SqlExecutor, caller: WorkspaceQuestionAgent, agentId: string) {
   if (agentId !== caller.agentIdentityId) throw new InboxQuestionOwnerUnavailable();
@@ -115,11 +109,12 @@ export async function openQuestion(database: Database, caller: QuestionCaller, r
       await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [key]);
       const [replay] = (await tx.query<QuestionRow>(`SELECT ${COLUMNS} FROM human_inbox_questions
         WHERE workspace_id=$1 AND requester_agent_id=$2 AND idempotency_key=$3 ORDER BY created_at, id LIMIT 1`,
-      [caller.workspaceId, requester.agentId, input.idempotency_key])).rows;
+      [caller.workspaceId, caller.agentIdentityId, input.idempotency_key])).rows;
       if (replay) {
         await lockWorkspaceQuestionAgent(tx, caller, requester.agentId);
-        const receipt = replayQuestion(replay, await questionTime(tx, clock));
-        return workspaceQuestionView(tx, caller.workspaceId, replay, receipt);
+        // Recheck the stored recipient without locking membership after the identity lock.
+        if (!await memberRole(tx, caller.workspaceId, replay.owner_user_id)) throw new InboxQuestionRecipientUnavailable();
+        return replayQuestion(replay, await questionTime(tx, clock));
       }
     }
     const { creatorUserId, ...owner } = await lockQuestionOwner(tx, caller);
@@ -192,9 +187,8 @@ export async function readQuestion(database: Database, caller: QuestionCaller, r
            AND requester_agent_id = $3 AND id = $4 FOR SHARE`,
       [caller.workspaceId, ownerUserId, requesterAgentId, questionId],
     )).rows[0];
-    if (!row) return null;
-    const receipt = view(row, await questionTime(tx, clock));
-    return "agentIdentityId" in caller ? workspaceQuestionView(tx, caller.workspaceId, row, receipt) : receipt;
+    if (!row || ("agentIdentityId" in caller && !await memberRole(tx, caller.workspaceId, row.owner_user_id))) return null;
+    return view(row, await questionTime(tx, clock));
   });
 }
 
