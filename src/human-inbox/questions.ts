@@ -19,7 +19,8 @@ export const questionInputSchema = z.object({
 export const answerInputSchema = z.object({ answer: z.string().trim().min(1).max(4_000) }).strict();
 
 type Owner = { workspaceId: string; ownerUserId: string };
-type QuestionCaller = Owner | { workspaceId: string; organizationId: string; agentIdentityId: string };
+type WorkspaceQuestionAgent = { workspaceId: string; organizationId: string; agentIdentityId: string };
+type QuestionCaller = Owner | WorkspaceQuestionAgent;
 type Requester = { agentId: string; name: string };
 type QuestionRow = {
   id: string;
@@ -63,6 +64,13 @@ export class InboxMembershipGone extends Error {}
 export class InboxQuestionExpired extends Error {}
 export class InboxQuestionOwnerUnavailable extends Error {}
 
+async function lockWorkspaceQuestionAgent(tx: SqlExecutor, caller: WorkspaceQuestionAgent, agentId: string) {
+  if (agentId !== caller.agentIdentityId) throw new InboxQuestionOwnerUnavailable();
+  const { rows } = await tx.query("SELECT id FROM agent_identities WHERE id=$1 AND workspace_id=$2 AND organization_id=$3 FOR SHARE",
+    [caller.agentIdentityId, caller.workspaceId, caller.organizationId]);
+  if (!rows.length) throw new InboxQuestionOwnerUnavailable();
+}
+
 async function lockQuestionOwner(tx: SqlExecutor, caller: QuestionCaller): Promise<Owner> {
   if ("ownerUserId" in caller) {
     if (!await memberRole(tx, caller.workspaceId, caller.ownerUserId, true)) throw new InboxMembershipGone();
@@ -86,7 +94,22 @@ export async function openQuestion(database: Database, caller: QuestionCaller, r
   input: z.infer<typeof questionInputSchema>, clock?: () => Date) {
   if (input.inbox_version === 1 && (input.expires_in_minutes ?? 60) > 1440) throw new InboxError("invalid_expiry", 400);
   const lifetime = input.expires_in_minutes === undefined ? input.inbox_version === 1 ? 3_600_000 : null : input.expires_in_minutes * 60_000;
+  function replayQuestion(replay: QuestionRow, now: Date) {
+    const previousLifetime = replay.expires_at === null ? null : new Date(replay.expires_at).getTime() - new Date(replay.created_at).getTime();
+    if (replay.question !== input.question || replay.severity !== input.severity || previousLifetime !== lifetime) throw new InboxKeyConflict();
+    return view(replay, now);
+  }
   const result=await database.transaction(async tx => {
+    if ("agentIdentityId" in caller) {
+      // Serialize retries for this agent and key across changes to the recipient.
+      const key = JSON.stringify(["workspace-agent-question", caller.workspaceId, caller.agentIdentityId, input.idempotency_key]);
+      await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [key]);
+      await lockWorkspaceQuestionAgent(tx, caller, requester.agentId);
+      const [replay] = (await tx.query<QuestionRow>(`SELECT ${COLUMNS} FROM human_inbox_questions
+        WHERE workspace_id=$1 AND requester_agent_id=$2 AND idempotency_key=$3 ORDER BY created_at, id LIMIT 1`,
+      [caller.workspaceId, requester.agentId, input.idempotency_key])).rows;
+      if (replay) return replayQuestion(replay, await questionTime(tx, clock));
+    }
     const owner = await lockQuestionOwner(tx, caller);
     await lockInboxQuota(tx, owner);
     // Quota acquisition can wait: creation, expiry and replay status must use
@@ -96,11 +119,7 @@ export async function openQuestion(database: Database, caller: QuestionCaller, r
     const replay = (await tx.query<QuestionRow>(`SELECT ${COLUMNS} FROM human_inbox_questions
       WHERE workspace_id=$1 AND owner_user_id=$2 AND requester_agent_id=$3 AND idempotency_key=$4`,
     [owner.workspaceId, owner.ownerUserId, requester.agentId, input.idempotency_key])).rows[0];
-    if (replay) {
-      const previousLifetime = replay.expires_at === null ? null : new Date(replay.expires_at).getTime() - new Date(replay.created_at).getTime();
-      if (replay.question !== input.question || replay.severity !== input.severity || previousLifetime !== lifetime) throw new InboxKeyConflict();
-      return view(replay, now);
-    }
+    if (replay) return replayQuestion(replay, now);
     await enforceInboxCreationRate(tx,owner,requester.agentId);
     const quota = (await tx.query<{ total: string; per_agent: string }>(`SELECT count(*)::text AS total,
       count(*) FILTER (WHERE requester_agent_id=$3)::text AS per_agent FROM human_inbox_questions
@@ -118,7 +137,7 @@ export async function openQuestion(database: Database, caller: QuestionCaller, r
     )).rows[0];
     if (inserted) {
       await tx.query("UPDATE human_inbox_questions SET inbox_version=$2 WHERE id=$1", [inserted.id, input.inbox_version ?? 0]);
-      await recordDelegationAudit(tx, { ...owner, event: "human_inbox.requested", actorUserId: owner.ownerUserId,
+      await recordDelegationAudit(tx, { ...owner, event: "human_inbox.requested", actorUserId: "agentIdentityId" in caller ? null : owner.ownerUserId,
         actorAgentId: requester.agentId, authMethod: "mcp", data: { request_id: inserted.id, kind: "question", severity: input.severity,
           client: "mcp", expires_at: expiresAt?.toISOString() ?? null } });
       await enqueueInboxAlerts(tx, owner, inserted.id, input.severity);
@@ -129,11 +148,8 @@ export async function openQuestion(database: Database, caller: QuestionCaller, r
          WHERE workspace_id = $1 AND owner_user_id = $2 AND requester_agent_id = $3 AND idempotency_key = $4 FOR SHARE`,
       [owner.workspaceId, owner.ownerUserId, requester.agentId, input.idempotency_key],
     )).rows[0];
-    if (!existing || existing.question !== input.question || existing.severity !== input.severity) throw new InboxKeyConflict();
-    const existingLifetime = existing.expires_at === null ? null
-      : new Date(existing.expires_at).getTime() - new Date(existing.created_at).getTime();
-    if (existingLifetime !== lifetime) throw new InboxKeyConflict();
-    return view(existing, await questionTime(tx, clock));
+    if (!existing) throw new InboxKeyConflict();
+    return replayQuestion(existing, await questionTime(tx, clock));
   });
   if(input.severity!=="normal")signalInboxAlerts();
   return result;
@@ -141,11 +157,16 @@ export async function openQuestion(database: Database, caller: QuestionCaller, r
 
 export async function readQuestion(database: Database, caller: QuestionCaller, requesterAgentId: string, questionId: string, clock?: () => Date) {
   return database.transaction(async tx => {
-    const owner = await lockQuestionOwner(tx, caller);
+    let ownerUserId: string | null = null;
+    if ("agentIdentityId" in caller) {
+      if (caller.agentIdentityId !== requesterAgentId) return null;
+      await lockWorkspaceQuestionAgent(tx, caller, requesterAgentId);
+    } else ownerUserId = (await lockQuestionOwner(tx, caller)).ownerUserId;
     const row = (await tx.query<QuestionRow>(
       `SELECT ${COLUMNS} FROM human_inbox_questions
-         WHERE workspace_id = $1 AND owner_user_id = $2 AND requester_agent_id = $3 AND id = $4 FOR SHARE`,
-      [owner.workspaceId, owner.ownerUserId, requesterAgentId, questionId],
+         WHERE workspace_id = $1 AND ($2::uuid IS NULL OR owner_user_id = $2)
+           AND requester_agent_id = $3 AND id = $4 FOR SHARE`,
+      [caller.workspaceId, ownerUserId, requesterAgentId, questionId],
     )).rows[0];
     return row ? view(row, await questionTime(tx, clock)) : null;
   });

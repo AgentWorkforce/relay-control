@@ -9,6 +9,7 @@ import { createAdminModule } from "../src/admin/routes.js";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { encryptSecret } from "../src/crypto.js";
+import { answerQuestion } from "../src/human-inbox/questions.js";
 import { AGENT_IDENTITY_TOOLS } from "../src/mcp/catalog.js";
 import { pkceS256 } from "../src/mcp/oauth/protocol.js";
 import { HOSTED_SOURCE, ownerHash } from "../src/mcp/relay-participants.js";
@@ -621,10 +622,21 @@ test("unjoined workspace identities can escalate to their creator or the current
   assert.equal(env.bearers.length, before);
 
   await env.database.query("DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [env.organizationId, creator]);
-  const second = (await ask(actor.accessToken, { ...input, severity: "blocking", idempotency_key: "branch-2" })).structuredContent;
+  assert.equal((await ask(actor.accessToken, input)).structuredContent.request_id, first.request_id);
+  const fallbackInput = { ...input, severity: "blocking", idempotency_key: "branch-2" };
+  const second = (await ask(actor.accessToken, fallbackInput)).structuredContent;
   assert.equal(second.severity, "blocking");
-  assert.equal((await poll(actor.accessToken, first.request_id)).isError, true);
+  assert.equal((await poll(actor.accessToken, first.request_id)).structuredContent.request_id, first.request_id);
   assert.equal((await poll(actor.accessToken, second.request_id)).structuredContent.request_id, second.request_id);
+  await env.database.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'admin')",
+    [env.organizationId, creator]);
+  const answered = await answerQuestion(env.database, { workspaceId: env.workspaceId, ownerUserId: env.ownerId },
+    second.request_id, "trunk", "session");
+  assert.deepEqual((await poll(actor.accessToken, second.request_id)).structuredContent, answered);
+  assert.deepEqual((await ask(actor.accessToken, fallbackInput)).structuredContent, answered);
+  const audit = (await env.database.query(`SELECT actor_user_id, owner_user_id FROM delegation_audit_events
+    WHERE actor_agent_id=$1 AND event='human_inbox.requested' ORDER BY created_at, id`, [actorId])).rows;
+  assert.deepEqual(audit.map(row => [row.actor_user_id, row.owner_user_id]), [[null, creator], [null, env.ownerId]]);
   const { rows } = await env.database.query(
     "SELECT request_id, owner_user_id, destination FROM human_inbox_outbox ORDER BY request_id, destination");
   assert.deepEqual(rows.filter(row => row.request_id === first.request_id).map(row => [row.owner_user_id, row.destination]),
