@@ -2171,6 +2171,9 @@ async function redeemRequesterSelf(deps: DelegationDeps, input: RedeemInput, app
         const target = approverTargetRefusal(grant, action!);
         if (target) refuse(target);
       }
+      const acting = await actingRefusal(deps, prove, { workspace, actingOwnerId: input.callerUserId,
+        actingAgentId: input.recipientAgentId, grant, tier: "O", actions: [action!], now });
+      if (acting) refuse(acting);
     } else if (policy.allowed_classes && !policy.allowed_classes.includes(action!.class)) {
       refuse("out_of_scope");
     }
@@ -2212,11 +2215,21 @@ async function redeemRequesterSelf(deps: DelegationDeps, input: RedeemInput, app
         const stale = freshRefusal(state, { actions: [action!], tier: "O", policy,
           recipientAgentId: input.recipientAgentId, nowMs: deps.now().getTime(), noGrant: !grant });
         if (stale) refuse(stale);
+        if (grant) {
+          const actingNow = await actingRefusalLocked(tx, { workspace, actingOwnerId: input.callerUserId,
+            actingAgentId: input.recipientAgentId, grant, tier: "O", actions: [action!], now: deps.now() });
+          if (actingNow) refuse(actingNow);
+        }
         if (input.stillAuthorized && !await input.stillAuthorized(tx)) refuse("not_pending");
         if (!await standingFor(tx, workspace.id, standingInput)) refuse("recipient_policy");
         const late = freshRefusal(state, { actions: [action!], tier: "O", policy,
           recipientAgentId: input.recipientAgentId, nowMs: deps.now().getTime(), noGrant: !grant });
         if (late) refuse(late);
+        if (grant) {
+          const actingLate = await actingRefusalLocked(tx, { workspace, actingOwnerId: input.callerUserId,
+            actingAgentId: input.recipientAgentId, grant, tier: "O", actions: [action!], now: deps.now() });
+          if (actingLate) refuse(actingLate);
+        }
         if (singleUse && !await consumeAction(tx, { approvalId: approval.id, workspaceId: workspace.id,
           action: action!, consumedBy: input.recipientAgentId })) refuse("consumed");
         // This durable audit event is the self path's attestation equivalent.
