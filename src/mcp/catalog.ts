@@ -56,7 +56,7 @@ export const RELAY_TOOLS = ["list_relay_agents", "get_relay_agent_card", "set_re
  * cloud#6704 c2ddd8ed).
  */
 export const APPROVAL_REQUEST_TOOLS: readonly string[] = ["request_owner_approval", "get_owner_approval_request"];
-const PERSON_ONLY_RELAY_TOOLS = [...APPROVAL_REQUEST_TOOLS, "ask_owner_question", "get_owner_question", "cancel_owner_request"];
+const PERSON_ONLY_RELAY_TOOLS = [...APPROVAL_REQUEST_TOOLS, "cancel_owner_request"];
 const AGENT_IDENTITY_RELAY_TOOLS: readonly string[] = RELAY_TOOLS.filter(tool => !PERSON_ONLY_RELAY_TOOLS.includes(tool));
 /** Directory reads do not act as the managed chat, so they survive a missing synced Desktop identity. */
 const RELAY_DIRECTORY_TOOLS = ["list_relay_agents", "get_relay_agent_card"] as const;

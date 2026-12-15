@@ -39,7 +39,7 @@ const sha256 = (value: string) => createHash("sha256").update(value).digest("hex
 
 type Minted = { id: string; accessToken: string } & Record<string, any>;
 
-async function setup(t: TestContext, options: { mcpOAuth?: boolean } = {}) {
+async function setup(t: TestContext, options: { mcpOAuth?: boolean; approvalsPageEnabled?: boolean } = {}) {
   const database = new PGliteDatabase();
   await migrate(database);
   const control = createServer();
@@ -62,6 +62,7 @@ async function setup(t: TestContext, options: { mcpOAuth?: boolean } = {}) {
     dashboardUrl: `${origin}/dashboard/`,
     port: 0,
     host: "127.0.0.1",
+    approvalsPageEnabled: options.approvalsPageEnabled,
     ...(options.mcpOAuth ? { mcpOAuth: { enabled: true, unavailable: null, eventsEnabled: false, pumpEnabled: false, oidc: null } } : {}),
   };
 
@@ -597,6 +598,41 @@ test("admission: header bearer on the shared-sessions facade only, live, unexpir
     "UPDATE workspace_api_tokens SET purpose = 'agent-runtime', agent_name = NULL WHERE id = $1", [agent.id]));
 });
 
+test("unjoined workspace identities can escalate to their creator or the current workspace owner", async t => {
+  const env = await setup(t, { approvalsPageEnabled: true });
+  const creator = await env.addMember("creator@example.test", "admin");
+  const creatorToken = await env.deviceToken(creator, env.workspaceId);
+  const actor = await env.mintAgent("escalation-bot", {}, env.workspaceId, creatorToken);
+  const actorId = await env.identityOf(actor.id);
+  const other = await env.mintAgent("other-bot");
+  const before = env.bearers.length;
+  const input = { question: "Which branch?", severity: "urgent", idempotency_key: "branch" };
+  const ask = async (token: string, args: Record<string, unknown>) =>
+    (await env.call(token, "ask_owner_question", args)).body.result;
+  const poll = async (token: string, request_id: string) =>
+    (await env.call(token, "get_owner_question", { request_id })).body.result;
+  const first = (await ask(actor.accessToken, input)).structuredContent;
+  assert.equal(first.severity, "urgent");
+  assert.equal(first.requester.agent_id, actorId);
+  assert.equal((await ask(actor.accessToken, input)).structuredContent.request_id, first.request_id);
+  assert.equal((await ask(actor.accessToken, { ...input, as: "other-bot" })).isError, true);
+  assert.equal((await poll(other.accessToken, first.request_id)).isError, true);
+  assert.equal((await poll(actor.accessToken, first.request_id)).structuredContent.request_id, first.request_id);
+  assert.equal(env.bearers.length, before);
+
+  await env.database.query("DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [env.organizationId, creator]);
+  const second = (await ask(actor.accessToken, { ...input, severity: "blocking", idempotency_key: "branch-2" })).structuredContent;
+  assert.equal(second.severity, "blocking");
+  assert.equal((await poll(actor.accessToken, first.request_id)).isError, true);
+  assert.equal((await poll(actor.accessToken, second.request_id)).structuredContent.request_id, second.request_id);
+  const { rows } = await env.database.query(
+    "SELECT request_id, owner_user_id, destination FROM human_inbox_outbox ORDER BY request_id, destination");
+  assert.deepEqual(rows.filter(row => row.request_id === first.request_id).map(row => [row.owner_user_id, row.destination]),
+    [[creator, "desktop"], [creator, "mobile"]]);
+  assert.deepEqual(rows.filter(row => row.request_id === second.request_id).map(row => [row.owner_user_id, row.destination]),
+    [[env.ownerId, "desktop"], [env.ownerId, "mobile"]]);
+});
+
 test("the fence: tools/list is the allowlist and an unlisted call is refused before dispatch", async (t) => {
   const env = await setup(t);
   const { accessToken: token } = await env.mintAgent("fence-bot");
@@ -614,6 +650,7 @@ test("the fence: tools/list is the allowlist and an unlisted call is refused bef
   assert.deepEqual(available, ["capability_discovery", "relay_messaging"]);
   // Owner approval requests ask a person: an agent identity has none, so it is not offered them (as Cloud).
   assert.ok(!tools.includes("request_owner_approval") && !tools.includes("get_owner_approval_request"));
+  assert.ok(tools.includes("ask_owner_question") && tools.includes("get_owner_question"));
   const messaging = report.groups.find((group: any) => group.id === "relay_messaging");
   assert.ok(!messaging.tools.includes("request_owner_approval"));
   const reads = report.groups.find((group: any) => group.id === "shared_session_reads");

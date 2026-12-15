@@ -19,6 +19,7 @@ export const questionInputSchema = z.object({
 export const answerInputSchema = z.object({ answer: z.string().trim().min(1).max(4_000) }).strict();
 
 type Owner = { workspaceId: string; ownerUserId: string };
+type QuestionCaller = Owner | { workspaceId: string; organizationId: string; agentIdentityId: string };
 type Requester = { agentId: string; name: string };
 type QuestionRow = {
   id: string;
@@ -60,13 +61,33 @@ function view(row: QuestionRow, now: Date) {
 export class InboxKeyConflict extends Error {}
 export class InboxMembershipGone extends Error {}
 export class InboxQuestionExpired extends Error {}
+export class InboxQuestionOwnerUnavailable extends Error {}
 
-export async function openQuestion(database: Database, owner: Owner, requester: Requester,
+async function lockQuestionOwner(tx: SqlExecutor, caller: QuestionCaller): Promise<Owner> {
+  if ("ownerUserId" in caller) {
+    if (!await memberRole(tx, caller.workspaceId, caller.ownerUserId, true)) throw new InboxMembershipGone();
+    return caller;
+  }
+  // Keep the original creator across token rotations. If they have left,
+  // pick the longest-serving current workspace owner, with a stable tie-break.
+  const [owner] = (await tx.query<{ user_id: string }>(
+    `SELECT m.user_id FROM agent_identities a
+       JOIN organization_memberships m ON m.organization_id = a.organization_id
+      WHERE a.id = $1 AND a.workspace_id = $2 AND a.organization_id = $3
+        AND (m.user_id = a.created_by_user_id OR m.role = 'owner')
+      ORDER BY (m.user_id IS DISTINCT FROM a.created_by_user_id), m.created_at, m.user_id
+      LIMIT 1 FOR SHARE OF m`, [caller.agentIdentityId, caller.workspaceId, caller.organizationId],
+  )).rows;
+  if (!owner) throw new InboxQuestionOwnerUnavailable();
+  return { workspaceId: caller.workspaceId, ownerUserId: owner.user_id };
+}
+
+export async function openQuestion(database: Database, caller: QuestionCaller, requester: Requester,
   input: z.infer<typeof questionInputSchema>, clock?: () => Date) {
   if (input.inbox_version === 1 && (input.expires_in_minutes ?? 60) > 1440) throw new InboxError("invalid_expiry", 400);
   const lifetime = input.expires_in_minutes === undefined ? input.inbox_version === 1 ? 3_600_000 : null : input.expires_in_minutes * 60_000;
   const result=await database.transaction(async tx => {
-    if (!await memberRole(tx, owner.workspaceId, owner.ownerUserId, true)) throw new InboxMembershipGone();
+    const owner = await lockQuestionOwner(tx, caller);
     await lockInboxQuota(tx, owner);
     // Quota acquisition can wait: creation, expiry and replay status must use
     // the clock after that wait, as must the pending quota below.
@@ -118,9 +139,9 @@ export async function openQuestion(database: Database, owner: Owner, requester: 
   return result;
 }
 
-export async function readQuestion(database: Database, owner: Owner, requesterAgentId: string, questionId: string, clock?: () => Date) {
+export async function readQuestion(database: Database, caller: QuestionCaller, requesterAgentId: string, questionId: string, clock?: () => Date) {
   return database.transaction(async tx => {
-    if (!await memberRole(tx, owner.workspaceId, owner.ownerUserId, true)) throw new InboxMembershipGone();
+    const owner = await lockQuestionOwner(tx, caller);
     const row = (await tx.query<QuestionRow>(
       `SELECT ${COLUMNS} FROM human_inbox_questions
          WHERE workspace_id = $1 AND owner_user_id = $2 AND requester_agent_id = $3 AND id = $4 FOR SHARE`,

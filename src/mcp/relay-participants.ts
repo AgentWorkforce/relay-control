@@ -1809,6 +1809,17 @@ function createRelayService(context: McpContext) {
     return context.principal.userId;
   }
 
+  function questionCaller() {
+    if (agentMissing) throw new RelayToolError(AGENT_IDENTITY_UNAVAILABLE);
+    return agent ? { workspaceId, organizationId, agentIdentityId: agent.id }
+      : { workspaceId, ownerUserId: context.principal.userId };
+  }
+
+  function workspaceQuestionRequester(as?: string) {
+    if (!agent || (as !== undefined && as.toLowerCase() !== agent.name.toLowerCase())) return null;
+    return { agentId: agent.id, name: agent.name };
+  }
+
   async function ownCardIdentity(as?: string): Promise<CardIdentity> {
     if (managed) {
       await managedActorOnly(as);
@@ -2168,15 +2179,17 @@ function createRelayService(context: McpContext) {
         throw new RelayToolError("owner_inbox_unavailable: The owner decision inbox is disabled on this install. "
           + "Report the blocker and continue any independent work.");
       }
-      const ownerUserId = approvalRequestOwner();
+      const caller = questionCaller();
       const { as, ...question } = input;
-      const requester = await requesterIdentity(as);
+      const requester = agent ? workspaceQuestionRequester(as) : await requesterIdentity(as);
+      if (!requester) throw new RelayToolError(agentIdentityOnly(agent!.name));
       try {
-        return await humanInbox.openQuestion(database, { workspaceId, ownerUserId }, requester, question, context.now);
+        return await humanInbox.openQuestion(database, caller, requester, question, context.now);
       } catch (error) {
         if (error instanceof InboxError) throw new RelayToolError(`${error.code}: ${error.code === "inbox_request_rate_limit" ? "Too many new requests; retry after one minute." : error.status === 429 ? "Too many pending questions; wait for a decision or cancel an existing question." : "Invalid question lifetime."}`);
         if (error instanceof humanInbox.InboxKeyConflict) throw new RelayToolError("idempotency_conflict: This request key was used for a different question, severity or lifetime.");
         if (error instanceof humanInbox.InboxMembershipGone) throw new RelayToolError("You are not a current member of this workspace.");
+        if (error instanceof humanInbox.InboxQuestionOwnerUnavailable) throw new RelayToolError("No current workspace owner is available to receive this question.");
         throw error;
       }
     },
@@ -2207,14 +2220,14 @@ function createRelayService(context: McpContext) {
     },
 
     async ownerQuestion(requestId: string, as?: string) {
-      const ownerUserId = approvalRequestOwner();
-      const requester = await existingRequesterIdentity(as);
+      const caller = questionCaller();
+      const requester = agent ? workspaceQuestionRequester(as) : await existingRequesterIdentity(as);
       let question;
       try {
-        question = requester ? await humanInbox.readQuestion(database, { workspaceId, ownerUserId }, requester.agentId, requestId, context.now) : null;
+        question = requester ? await humanInbox.readQuestion(database, caller, requester.agentId, requestId, context.now) : null;
       } catch (error) {
         if (error instanceof humanInbox.InboxMembershipGone) throw new RelayToolError("You are not a current member of this workspace.");
-        throw error;
+        if (!(error instanceof humanInbox.InboxQuestionOwnerUnavailable)) throw error;
       }
       if (!question) throw new RelayToolError("No question with that id was made by you to your owner in this workspace.");
       return question;
