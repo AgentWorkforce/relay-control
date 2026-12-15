@@ -3,6 +3,7 @@ import * as humanInbox from "../human-inbox/questions.js";
 import { DAY_MS } from "./chatgpt-events/protocol.js";
 import { MAX_CHAT_NAMES, pruneChatSessions } from "./chatgpt-events/identities.js";
 import { isBindingOwnedIdentity } from "../messaging/binding-identities.js";
+import { resolveSpawnedDesktopActor } from "../messaging/spawned-desktop-actors.js";
 import { createHash, randomUUID } from "node:crypto";
 import { agentIdentityOwnerRef } from "../admin/api-tokens.js";
 import { recordAudit } from "../admin/audit.js";
@@ -460,7 +461,8 @@ function leaderFailureDetails(error: unknown): {
  * installs): its token is an rg_ token, and every call it makes, reads
  * included, goes through relaygate.
  */
-type Identity = { name: string; token: string; released?: boolean; desktop?: boolean; gated?: boolean; factory?: boolean; capy?: boolean; capyGrant?: boolean };
+type Identity = { name: string; token: string; released?: boolean; desktop?: boolean; gated?: boolean; factory?: boolean; capy?: boolean; capyGrant?: boolean;
+  spawned?: true };
 type DesktopActor = LinkedDesktopIdentity & { desktop: true };
 /**
  * `remotePresent` and the ownership checks come from the token or, when
@@ -623,6 +625,22 @@ function createRelayService(context: McpContext) {
     return linked;
   }
 
+  async function spawnedDesktop() {
+    const native = desktopCall.nativeSession;
+    if (!managed || gate || desktopCall.provider !== "codex" || native?.kind !== "codex") return null;
+    const actor = await resolveSpawnedDesktopActor({ database, keyring, client, workspaceId, userId,
+      relayWorkspaceId, threadId: native.id, workspaceKey: key });
+    return actor && { ...actor, desktop: true as const, spawned: true as const };
+  }
+
+  async function spawnedDesktopAfterMissing(error: unknown) {
+    if (error instanceof RelayToolError && error.message === DESKTOP_IDENTITY_MESSAGES.notSynced) {
+      const actor = await spawnedDesktop();
+      if (actor) return actor;
+    }
+    throw error;
+  }
+
   type CodexSenderReason = keyof typeof CODEX_SENDER_GUIDANCE;
   const codexSenderGuidance = (reason?: CodexSenderReason) => CODEX_SENDER_GUIDANCE[reason ?? "codex_sender_not_synced"];
   let directLinked: Promise<{ sender: DesktopActor | null; original: DesktopActor | null; reason?: CodexSenderReason; identityFailure?: RelayRefusalError }> | undefined;
@@ -673,6 +691,14 @@ function createRelayService(context: McpContext) {
       return { sender, original };
     })();
     return directLinked;
+  }
+
+  async function messagingDesktop() {
+    try {
+      return await directDesktop();
+    } catch (error) {
+      return { sender: await spawnedDesktopAfterMissing(error), original: null, reason: undefined, identityFailure: undefined };
+    }
   }
 
   /** Re-checks a stored identity with Relaycast; failures become tool errors. */
@@ -1629,13 +1655,13 @@ function createRelayService(context: McpContext) {
 
   /** Native provider identities never become participant rows. Only send opts into Capy. */
   async function hostedActor<T>(as: string | undefined, fn: (identity: Identity, original?: DesktopActor) => Promise<T>,
-    options: { factory?: boolean; capy?: boolean; direct?: boolean; reply?: boolean; create?: boolean; leadership?: boolean } = {}): Promise<T> {
+    options: { factory?: boolean; capy?: boolean; direct?: boolean; reply?: boolean; create?: boolean; leadership?: boolean; spawnedDm?: boolean } = {}): Promise<T> {
     const viaCapy = options.capy === true && capyFallback(as);
     const viaFactory = !viaCapy && options.factory === true && factoryFallback(as);
     if (managed) {
       await managedActorOnly(as);
       if (options.direct) {
-        const { sender, original, reason, identityFailure } = await directDesktop();
+        const { sender, original, reason, identityFailure } = await (options.spawnedDm ? messagingDesktop() : directDesktop());
         if (options.leadership && identityFailure) throw identityFailure;
         const identity = sender ?? (options.reply || reason === "legacy_original" ? original : null);
         if (!identity) throw options.create === false
@@ -1745,12 +1771,15 @@ function createRelayService(context: McpContext) {
    * set_relay_agent_card writes, `as` selecting the caller's own participant
    * (e.g. a joined Cursor cloud agent run), never someone else's.
    */
-  async function requesterIdentity(as?: string): Promise<CardIdentity> {
+  async function requesterIdentity(as?: string, allowSpawnedQuestion = false): Promise<CardIdentity> {
     return ownCardIdentity(as).catch((error: unknown) => {
       if (error instanceof RelayToolError && error.message === CARD_NEEDS_IDENTITY) {
         throw new RelayToolError("An owner request is made as your own Agent Relay identity, and this MCP session has none yet. Call join_relay with desktop_address (from GET /whoami on the relay socket), or join_relay to create a hosted participant, then retry.");
       }
-      throw error;
+      if (!allowSpawnedQuestion) throw error;
+      return spawnedDesktopAfterMissing(error).then(actor => ({
+        agentId: actor.agentId, name: actor.name, linked: "desktop" as const, kind: DESKTOP_KIND,
+      }));
     });
   }
 
@@ -1765,14 +1794,15 @@ function createRelayService(context: McpContext) {
    * old one) finds the identity its request was made as. Null when there is
    * none, so every not-found case answers the same.
    */
-  async function existingRequesterIdentity(as?: string, query: SqlExecutor = executor): Promise<{ agentId: string; name: string } | null> {
+  async function existingRequesterIdentity(as?: string, query: SqlExecutor = executor, allowSpawnedQuestion = false): Promise<{ agentId: string; name: string } | null> {
     const none = (error: unknown) => {
       if (error instanceof RelayToolError) return null;
       throw error;
     };
     if (managed) {
       if (as) return null;
-      const identity = await desktop().catch(none);
+      const identity = await desktop().catch(error => allowSpawnedQuestion
+        ? spawnedDesktopAfterMissing(error).catch(none) : none(error));
       return identity ? { agentId: identity.agentId, name: identity.name } : null;
     }
     if (!as) {
@@ -2181,7 +2211,7 @@ function createRelayService(context: McpContext) {
       }
       const caller = questionCaller();
       const { as, ...question } = input;
-      const requester = agent ? workspaceQuestionRequester(as) : await requesterIdentity(as);
+      const requester = agent ? workspaceQuestionRequester(as) : await requesterIdentity(as, true);
       if (!requester) throw new RelayToolError(agentIdentityOnly(agent!.name));
       try {
         return await humanInbox.openQuestion(database, caller, requester, question, context.now);
@@ -2222,7 +2252,7 @@ function createRelayService(context: McpContext) {
 
     async ownerQuestion(requestId: string, as?: string) {
       const caller = questionCaller();
-      const requester = agent ? workspaceQuestionRequester(as) : await existingRequesterIdentity(as);
+      const requester = agent ? workspaceQuestionRequester(as) : await existingRequesterIdentity(as, executor, true);
       let question;
       try {
         question = requester ? await humanInbox.readQuestion(database, caller, requester.agentId, requestId, context.now) : null;
@@ -2555,6 +2585,7 @@ function createRelayService(context: McpContext) {
       const people = await context.members();
       const early = gate ? null : await recipient(input.to, people);
       return hostedActor(input.as, async (identity, original) => {
+        if (identity.spawned && input.owner_approval) throw new RelayToolError("A spawned Desktop identity cannot relay owner approvals.");
         const peer = early ?? await recipient(input.to, people, directory(identity));
         const findParent = async (actor: Identity) => {
           const found = await conversation(actor.token, actor.name, peer.name, clientFor(actor));
@@ -2588,6 +2619,12 @@ function createRelayService(context: McpContext) {
           const current = await capyActor(identity.name,identity.capyGrant);
           if (!current || current.token !== identity.token) throw new RelayToolError(NO_PARTICIPANT_MESSAGE);
         }
+        if (identity.spawned) {
+          const current = await spawnedDesktop();
+          if (!current || current.token !== identity.token || current.name !== identity.name) {
+            throw new RelayToolError(DESKTOP_IDENTITY_MESSAGES.notSynced);
+          }
+        }
         let sent;
         if (input.reply_to) {
           sent = await clientFor(identity).replyToMessage({ token: identity.token, parentId: input.reply_to, text: input.text, idempotencyKey });
@@ -2614,7 +2651,7 @@ function createRelayService(context: McpContext) {
             : identity.capy ? { reply_guidance: CAPY_REPLY_GUIDANCE }
             : identity.factory ? { reply_guidance: FACTORY_REPLY_GUIDANCE }
             : { reply_guidance: HOSTED_REPLY_GUIDANCE, desktop_relay_guidance: DESKTOP_RELAY_GUIDANCE }) };
-      }, { factory: true, capy: true, direct: true, reply: Boolean(input.reply_to) });
+      }, { factory: true, capy: true, direct: true, reply: Boolean(input.reply_to), spawnedDm: true });
     },
 
     async messageStatus(input: { message_id: string; as?: string; as_person?: boolean }) {
@@ -2627,7 +2664,7 @@ function createRelayService(context: McpContext) {
       }
       const viaCapy = capyFallback(input.as);
       const viaFactory = !viaCapy && factoryFallback(input.as);
-      const direct = managed ? await directDesktop() : null;
+      const direct = managed ? await messagingDesktop() : null;
       let identity = permitted ?? (direct ? direct.sender ?? direct.original
         : (input.as ? null : await linkedDesktop())
           ?? await participant(input.as, { allowMissing: viaCapy || viaFactory })
@@ -2656,7 +2693,7 @@ function createRelayService(context: McpContext) {
       const peerName = input.agent.includes("@") && !gate ? (await explicitAgent(input.agent))?.name : input.agent;
       if (!peerName) throw new RelayToolError("Unknown or stale machine address in this workspace.");
       await managedActorOnly(input.as);
-      const direct = managed ? await directDesktop() : null;
+      const direct = managed ? await messagingDesktop() : null;
       let hosted: Identity | null = direct ? direct.sender ?? direct.original
         : (input.as ? null : await linkedDesktop())
           ?? await participant(input.as, { allowMissing: factoryFallback(input.as) })

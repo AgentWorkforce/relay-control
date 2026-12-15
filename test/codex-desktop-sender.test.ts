@@ -9,8 +9,8 @@ import { bindDesktopSession } from "../src/messaging/desktop-identities.js";
 import { copilotDesktopSetup, desktopSecret, identitiesPath, installationId, MCP_PATH, tokensPath } from "./support/copilot-desktop.js";
 import { request } from "./support/harness.js";
 
-async function fixture(t: TestContext, provider = false, withSender = true) {
-  const env = await copilotDesktopSetup(t);
+async function fixture(t: TestContext, provider = false, withSender = true, approvalsPageEnabled = false) {
+  const env = await copilotDesktopSetup(t, {}, undefined, { approvalsPageEnabled });
   const parent = await env.desktopSignIn({ hostName: "sf-mini" });
   const sourceId = randomUUID();
   const sid = randomUUID();
@@ -62,6 +62,56 @@ function error(result: Record<string, any>): string {
   assert.equal(result.isError, true, JSON.stringify(result));
   return result.content[0].text;
 }
+
+test("a native spawned Codex agent can ask and reply only while its node claim is live", async t => {
+  const f = await fixture(t, true, false, true);
+  const node = "node_worker";
+  const worker = f.env.world.addAgent("spawned-worker");
+  const thread = randomUUID();
+  const scoped = { ...f.identity(worker, "codex", thread), spawn_node_id: node };
+  const handle = f.env.world.handle;
+  f.env.world.handle = async (...args) => {
+    const [method, path, , token] = args;
+    const result = await handle(...args);
+    if (method !== "GET" || !result || result.status !== 200) return result;
+    const body = result.body as { ok: boolean; data: Record<string, unknown> };
+    if (path === "/v1/agent" && token === worker.token) {
+      return { ...result, body: { ...body, data: { ...body.data, workspace_id: "rw_primary" } } };
+    }
+    if (path === `/v1/agents/${worker.name}`) {
+      return { ...result, body: { ...body, data: { ...body.data, origin_node_id: node } } };
+    }
+    return result;
+  };
+  const ordinary = f.identity(f.original, "codex");
+  const unclaimed = await f.sync([ordinary, scoped]);
+  assert.equal(unclaimed.body.synced, 1);
+  assert.deepEqual(unclaimed.body.skipped, [{ agent_id: worker.id, reason: "not_owned" }]);
+  const claimId = randomUUID();
+  await f.env.database.query(`INSERT INTO fleet_node_owners
+    (id, workspace_id, organization_id, relaycast_workspace_id, node_id, node_name, user_id)
+    SELECT $1, id, organization_id, relaycast_workspace_id, $2, 'test-node', $3 FROM workspaces WHERE id=$4`,
+  [claimId, node, f.env.ownerId, f.env.workspaceId]);
+  assert.equal((await f.sync([ordinary, scoped])).body.synced, 2);
+  assert.equal((await f.env.database.query("SELECT 1 FROM desktop_relay_identities WHERE agent_remote_id=$1", [worker.id])).rows.length, 0);
+
+  const args = { question: "Which branch?", severity: "blocking", idempotency_key: "spawned-branch" };
+  const question = value(await f.call("ask_owner_question", args, thread));
+  assert.equal(question.requester.agent_id, worker.id);
+  assert.equal(question.severity, "blocking");
+  assert.equal(value(await f.call("get_owner_question", { request_id: question.request_id }, thread)).request_id, question.request_id);
+  assert.match(error(await f.call("ask_owner_question", args, randomUUID())), /not synced/);
+  assert.match(error(await f.call("set_relay_agent_card", { skills: [], description: "refuse" }, thread)), /not synced/);
+  assert.match(error(await f.call("send_relay_message", { to: "peer", text: "refuse",
+    owner_approval: { actions: [{ class: "merge", target: "acme/repo#1" }] } }, thread)), /cannot relay owner approvals/);
+  const parent = f.env.world.sendAs("peer", worker.name, "Ready?");
+  const sent = value(await f.call("send_relay_message", { to: "peer", text: "Ready", reply_to: parent.message.id }, thread));
+  assert.equal(sent.from, worker.name);
+  assert.equal(sent.conversation_id, parent.conversation_id);
+  await f.env.database.query("DELETE FROM fleet_node_owners WHERE id=$1", [claimId]);
+  assert.match(error(await f.call("ask_owner_question", args, thread)), /not synced/);
+  assert.match(error(await f.call("send_relay_message", { to: "peer", text: "refuse" }, thread)), /not synced/);
+});
 
 async function ordinaryClient(t: TestContext, f: Awaited<ReturnType<typeof fixture>>) {
   const accessToken = await f.env.deviceLogin();
