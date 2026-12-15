@@ -24,6 +24,7 @@ import { admissionConnectorKind, connectorKind, usedRedirectUrisSql } from "./oa
 import { LAUNCH_ROLE_REFUSAL } from "./catalog.js";
 import { RECEIPT_GUIDANCE } from "../messaging/delivery-status.js";
 import * as approvalRequests from "../delegation/approval-requests.js";
+import { resolveBinding } from "../delegation/service.js";
 import type { z } from "zod";
 import { ownerApprovalSchema } from "../delegation/scope.js";
 import { MCP_OAUTH_RETIRING_MESSAGE, McpOAuthAgentRetiring, retiringIdentity } from "./oauth/retirement.js";
@@ -2137,8 +2138,20 @@ function createRelayService(context: McpContext) {
       if (!parsed.success) throw new RelayToolError(`invalid_request: ${requests.approvalRequestIssue(parsed.error)}. Nothing was requested.`);
       const identity = await requesterIdentity(as);
       try {
+        let delegatee: { agentId: string; address: string } | undefined;
+        if (parsed.data.for_agent) {
+          const target = await explicitAgent(parsed.data.for_agent,
+            identity.gated && gate ? { via: gate, credential: identity.gated.token } : directory());
+          const binding = target && target.status !== "released" && isListedRelayAgent(target) && target.id !== identity.agentId
+            ? await resolveBinding(database, workspaceId, relayWorkspaceId, target.id, false) : null;
+          if (!binding || binding.userId !== owner || binding.name !== target?.name ||
+              (binding.address && binding.address !== parsed.data.for_agent)) {
+            throw new requests.ApprovalRequestRefused("invalid_delegatee", "Use the exact address of another agent belonging to your owner in this workspace");
+          }
+          delegatee = { agentId: binding.agentId, address: parsed.data.for_agent };
+        }
         return await requests.openApprovalRequest(database, { workspaceId, ownerUserId: owner, authMethod: "hosted_mcp",
-          requester: { agentId: identity.agentId, name: identity.name }, request: parsed.data, origin: context.origin });
+          requester: { agentId: identity.agentId, name: identity.name }, delegatee, request: parsed.data, origin: context.origin });
       } catch (error) {
         if (error instanceof InboxError) throw new RelayToolError(`${error.code}: Too many new requests; retry after one minute. Nothing was requested.`);
         if (error instanceof requests.ApprovalRequestRefused) throw new RelayToolError(`${error.code}: ${error.message}. Nothing was requested.`);
@@ -2148,10 +2161,8 @@ function createRelayService(context: McpContext) {
     },
 
     /**
-     * Reads one approval request this identity made to the caller's own
-     * owner: its status, and the approval_id once approved. A request another
-     * of the owner's agents made is not visible (an OAuth grant acts only as
-     * its approved agent). A read: it joins, renews or pins nothing.
+     * Reads a request this identity filed or is named to act on. An OAuth
+     * grant acts only as its approved agent. This joins, renews or pins nothing.
      */
     async ownerApprovalRequest(requestId: string, as?: string) {
       const ownerUserId = approvalRequestOwner();

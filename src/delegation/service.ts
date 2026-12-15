@@ -334,6 +334,7 @@ export type ApprovalRow = {
   message_id: string | null;
   actions: Action[];
   environment: ApprovalEnvironment | null;
+  delegatee_agent_id?: string | null;
   single_use: boolean;
   expires_at: Date | string;
   invalidated_at: Date | string | null;
@@ -1921,7 +1922,7 @@ export async function attestDelegation(deps: DelegationDeps, input: RecipientInp
         "SELECT * FROM delegation_approvals WHERE id = $1 AND workspace_id = $2",
         [approval.approval_ref, workspace.id],
       )).rows[0];
-      if (!minted || minted.tier !== "O" || minted.owner_user_id !== approval.owner_id) refuse("no_approval");
+      if (!minted || minted.delegatee_agent_id || minted.tier !== "O" || minted.owner_user_id !== approval.owner_id) refuse("no_approval");
       if (minted!.invalidated_at || legacySpentStamp(minted!)) refuse("revoked");
       // A tier O approval belongs to the grant's owner (§6.2).
       if (minted!.owner_user_id !== grant.owner_user_id) refuse("no_approval");
@@ -2127,24 +2128,27 @@ type RedeemInput = RecipientInput & {
 };
 
 /**
- * An approved request made by this exact, token-proven agent is an alternate
- * attestation path. It never applies to an approval another agent requested.
+ * A request approved for this exact, token-proven agent supplies authority
+ * for the direct path. The named delegatee takes precedence over the filer.
  */
-async function redeemRequesterSelf(deps: DelegationDeps, input: RedeemInput, approval: ApprovalRow,
+async function redeemApprovedRequest(deps: DelegationDeps, input: RedeemInput, approval: ApprovalRow,
   policy: DelegationPolicy, now: Date): Promise<RedeemResult> {
   const { workspace } = input;
   let verified = false;
   let grant: GrantRow | null = null;
   const environment = approvalEnvironment(approval.environment);
+  const delegatee = approval.delegatee_agent_id ?? null;
+  const path = delegatee ? "delegatee" : "requester_self";
   try {
     const request = (await deps.database.query<{ id: string; status: string; requester_agent_id: string;
-      owner_user_id: string; cancelled_at: Date | null; environment: ApprovalEnvironment | null; actions: Action[] }>(
-      `SELECT id, status, requester_agent_id, owner_user_id::text AS owner_user_id, cancelled_at, environment, actions
+      delegatee_agent_id: string | null; owner_user_id: string; cancelled_at: Date | null; environment: ApprovalEnvironment | null; actions: Action[] }>(
+      `SELECT id, status, requester_agent_id, delegatee_agent_id, owner_user_id::text AS owner_user_id, cancelled_at, environment, actions
          FROM delegation_approval_requests WHERE workspace_id = $1 AND approval_id = $2`,
       [workspace.id, approval.id],
     )).rows[0];
     if (!request || request.status !== "approved" || request.cancelled_at ||
-        request.requester_agent_id !== input.recipientAgentId ||
+        request.delegatee_agent_id !== delegatee ||
+        (delegatee ?? request.requester_agent_id) !== input.recipientAgentId ||
         request.owner_user_id !== approval.owner_user_id ||
         request.owner_user_id !== input.callerUserId || approval.tier !== "O") refuse("no_approval");
     verified = true;
@@ -2202,13 +2206,14 @@ async function redeemRequesterSelf(deps: DelegationDeps, input: RedeemInput, app
       async (state, tx) => {
         // The request was locked before membership and approval. Decision and
         // cancellation must still be current when consumption commits.
-        const currentRequest = (await tx.query<{ status: string; requester_agent_id: string; owner_user_id: string;
+        const currentRequest = (await tx.query<{ status: string; requester_agent_id: string; delegatee_agent_id: string | null; owner_user_id: string;
           approval_id: string | null; cancelled_at: Date | null; environment: ApprovalEnvironment | null; actions: Action[] }>(
-          `SELECT status, requester_agent_id, owner_user_id::text AS owner_user_id, approval_id, cancelled_at, environment, actions
+          `SELECT status, requester_agent_id, delegatee_agent_id, owner_user_id::text AS owner_user_id, approval_id, cancelled_at, environment, actions
              FROM delegation_approval_requests WHERE workspace_id = $1 AND approval_id = $2`,
           [workspace.id, approval.id])).rows[0];
         if (!currentRequest || currentRequest.status !== "approved" || currentRequest.cancelled_at ||
-            currentRequest.requester_agent_id !== input.recipientAgentId ||
+            currentRequest.delegatee_agent_id !== delegatee || (state.approval?.delegatee_agent_id ?? null) !== delegatee ||
+            (delegatee ?? currentRequest.requester_agent_id) !== input.recipientAgentId ||
             currentRequest.owner_user_id !== input.callerUserId || currentRequest.approval_id !== approval.id ||
             approvalEnvironment(currentRequest.environment) !== approvalEnvironment(state.approval?.environment ?? null) ||
             state.approval?.tier !== "O") refuse("no_approval");
@@ -2242,12 +2247,12 @@ async function redeemRequesterSelf(deps: DelegationDeps, input: RedeemInput, app
         await recordDelegationAudit(tx, { workspaceId: workspace.id, event: "approval.self_attested",
           actorUserId: input.callerUserId, actorAgentId: input.recipientAgentId, authMethod: input.authMethod,
           ownerUserId: approval.owner_user_id, grantId: grant?.id ?? null, approvalId: approval.id,
-          recipientAgentId: input.recipientAgentId, data: { request_id: request!.id, accept: "own_owner" } });
+          recipientAgentId: input.recipientAgentId, data: { request_id: request!.id, accept: "own_owner", path } });
         await recordDelegationAudit(tx, { workspaceId: workspace.id, event: "approval.redeemed",
           actorUserId: input.callerUserId, authMethod: input.authMethod, ownerUserId: approval.owner_user_id,
           grantId: grant?.id ?? null, approvalId: approval.id, recipientAgentId: input.recipientAgentId,
           data: { action: input.action, consumed: singleUse, conditions: checkedConditions, tier: "O",
-            path: "requester_self", request_id: request!.id, environment } });
+            path, request_id: request!.id, environment } });
       });
     return { ok: true, consumed: singleUse, environment };
   } catch (error) {
@@ -2261,7 +2266,7 @@ async function redeemRequesterSelf(deps: DelegationDeps, input: RedeemInput, app
       await recordDelegationAudit(deps.database, { workspaceId: workspace.id, event: "redeem.refused",
         actorUserId: input.callerUserId, authMethod: input.authMethod, ownerUserId: approval.owner_user_id,
         grantId: grant?.id ?? null, approvalId: approval.id, recipientAgentId: input.recipientAgentId,
-        reason, data: { action: input.action, path: "requester_self", ...(unmet ? { unmet } : {}) } })
+        reason, data: { action: input.action, path, ...(unmet ? { unmet } : {}) } })
         .catch(auditError => logAuditWriteFailed("redeem", auditError, { workspaceId: workspace.id,
           approvalId: approval.id, grantId: grant?.id ?? null, event: "redeem.refused", reason }));
     }
@@ -2306,6 +2311,7 @@ export async function redeemApproval(deps: DelegationDeps, input: RedeemInput): 
       [input.approvalId, workspace.id],
     )).rows[0];
     if (!approval) refuse("no_approval");
+    if (approval!.delegatee_agent_id) return redeemApprovedRequest(deps, input, approval!, policy, now);
     // Only a recipient Control attested this approval to may redeem it.
     const attested = (await deps.database.query<{ grant_id: string; accept: string }>(
       `SELECT grant_id, accept FROM delegation_attestations
@@ -2313,7 +2319,7 @@ export async function redeemApproval(deps: DelegationDeps, input: RedeemInput): 
         ORDER BY issued_at DESC LIMIT 1`,
       [workspace.id, input.approvalId, input.recipientAgentId],
     )).rows[0];
-    if (!attested) return redeemRequesterSelf(deps, input, approval!, policy, now);
+    if (!attested) return redeemApprovedRequest(deps, input, approval!, policy, now);
     context.attested = true;
     context.ownerUserId = approval!.owner_user_id;
     context.grantId = attested!.grant_id;

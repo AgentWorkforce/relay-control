@@ -4,9 +4,11 @@ spawning is unavailable or the person explicitly asks for a Cursor cloud agent.
 
 An owner approval request is scoped to its recorded environment: the issuing
 control plane's environment by default, or an explicit `environment` in the
-request. Redeem with the intended `target_environment`; a mismatch is
-refused. The verified agent that made an approved request may redeem it
-directly. Another agent needs a delivered attestation.
+request. Redeem with the intended `target_environment`. File one request for
+all exact actions the acting agent needs. When filing for another agent of
+your owner, use its exact Relay address in `for_agent` and send it the
+`request_id`. The acting agent polls the request and redeems the same
+`approval_id` once per action before acting. Existing repository gates apply.
 
 1. Identify the repo that owns the work first. If the repo is not known or
    more than one repo could own it, ask the person which repo before spawning.

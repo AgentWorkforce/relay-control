@@ -524,8 +524,8 @@ its own owner to approve exact actions, and only the owner's decision in a
 human session mints the tier O approval, exactly as `POST
 delegates/approvals` would. The requester never mints anything.
 
-1. The delegate calls the MCP tool `request_owner_approval {actions, note?,
-   single_use?, expires_in_minutes?}` and gets `{request_id, approve_url,
+1. The agent calls the MCP tool `request_owner_approval {actions, for_agent?,
+   environment?, note?, single_use?, expires_in_minutes?}` and gets `{request_id, approve_url,
    status: "pending", expires_at, ...}`. Nothing is approved yet.
    On an install without `SELFHOST_APPROVALS_PAGE`, the tool refuses with
    `approvals_unavailable` and nothing is requested, because its dashboard
@@ -534,21 +534,25 @@ delegates/approvals` would. The requester never mints anything.
    a **Needs your input** inbox at `#/approvals`); an older dashboard has no
    such page. Set the flag once the deployed relay-webapp image includes it.
    Without it, the owner gives an `owner_approval` directly instead.
-2. It gives its owner the `approve_url`
-   (`<origin>/dashboard/approvals/<request_id>?workspace=<workspace_id>`).
+2. The owner opens the request in **Needs your input** or follows its
+   `approve_url`. When a lead files for another agent of its owner, it sets
+   `for_agent` to the acting agent's exact `name@machine` and shares the
+   `request_id` with that agent. The owner sees both identities.
 3. The owner approves or denies with `POST
    /delegates/approval-requests/{request_id} {decision: "approve" | "deny"}`
    (`GET` reads it), from the browser session or a verified Desktop bearer.
 4. On approve, Control mints a tier O approval for exactly the requested
    actions (default 1-hour window from the approval, `single_use` as
    requested) and stores its `approval_id` on the request.
-5. The requester polls `get_owner_approval_request {request_id}`. Once it is
-   approved, that same token-proven Relay identity may redeem the `approval_id`
-   directly before acting. A different recipient still needs a delivered
-   `owner_approval.approval_ref` and attestation. The requester self path
-   checks a live grant when one exists; otherwise the owner's own-identity
-   standing applies. All scope, standing, condition, expiry and single-use
-   checks run at redeem.
+5. The acting agent polls `get_owner_approval_request {request_id}`. It redeems
+   the same `approval_id` separately for each exact action immediately before
+   executing it. Each successful redeem consumes that action only. With
+   `for_agent`, redemption requires the named agent's token and records the
+   `delegatee` audit path. An agent-bound approval uses direct Relay
+   redemption. The direct path checks a live grant when one exists and
+   applies the same standing, conditions, environment, revocation and expiry
+   checks as a request filed by the acting agent. Repository gates still
+   apply to each action.
 
 An approval is scoped to the environment of the control plane that minted it.
 `SELFHOST_ENVIRONMENT` sets that environment (for example `staging` or
@@ -565,14 +569,12 @@ Rules:
   the session's hosted participant) to the caller's own user. Cross-user
   requests are not supported, so no member can push approval prompts at
   someone else. `as` selects the caller's own participant (for example a
-  joined Cursor cloud agent run), as on `set_relay_agent_card`. A request is
-  read back only by the identity that made it: another of the owner's agents
-  (another OAuth grant's approved agent, say) cannot read its note, actions
-  or approval id. The poll is a read: it finds that identity only if it
+  joined Cursor cloud agent run), as on `set_relay_agent_card`. The filer and
+  the exact agent named in `for_agent` can poll. The poll finds the caller's identity only if it
   already exists, and it renews, re-enrols, renames or pins nothing. A
   hosted agent that reconnected to a new MCP session (its participant still
-  bound to the old one) polls with `as` set to the hosted name it made the
-  request as. On a gate-only install the poll reads only as a participant
+  bound to the old one) polls with `as` set to its hosted name.
+  On a gate-only install the poll reads only as a participant
   relaygate already admitted this hosted client for, and an OAuth grant not
   yet pinned to an agent never reads as one being retired after a
   disconnect, as for every other call. A missing id, another identity's

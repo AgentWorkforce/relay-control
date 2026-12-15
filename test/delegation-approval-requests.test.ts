@@ -259,6 +259,56 @@ test("an expired or denied request cannot self-redeem", async (t) => {
   assert.equal((await redeem("apv_deniedrequest1")).body.reason, "no_approval");
 });
 
+test("one owner decision lets only the named acting agent redeem each staging gate once", async (t) => {
+  const f = await setup(t);
+  structured(await f.call("join_relay", { name: "lead-bot" }));
+  const filer = f.env.world.agents.get("lead-bot")!;
+  const other = new Client({ name: "acting-agent-test", version: "1" });
+  await other.connect(new StreamableHTTPClientTransport(new URL(`${f.env.origin}${MCP_PATH}`),
+    { requestInit: { headers: { authorization: `Bearer ${f.cliToken}` } } }));
+  t.after(() => other.close());
+  structured(await other.callTool({ name: "join_relay", arguments: { name: "acting-agent" } }));
+  const actor = f.env.world.agents.get("acting-agent")!;
+  const forAgent = `acting-agent@cloud-${actor.id}`;
+  const actions = [
+    { class: "release", target: `acme/web:land:staging:${"a".repeat(40)}` },
+    PLAIN_MERGE,
+    { class: "deploy", target: "staging:acme/web:migration:0120" },
+    { class: "deploy", target: "staging:acme/web:rollout" },
+  ];
+  const input = { actions, for_agent: forAgent, environment: "staging", idempotency_key: "staged-rollout" };
+  const asked = await f.ask(input);
+  assert.deepEqual(asked.delegatee, { agent_id: actor.id, address: forAgent });
+  assert.equal(asked.approval_id, null);
+  assert.equal((await f.ask(input)).request_id, asked.request_id);
+  assert.match(toolError(await f.call("request_owner_approval", { ...input, for_agent: "acting-agent@wrong-machine" })), /invalid_delegatee/);
+  const inbox = await f.browser("/delegates/inbox", "GET");
+  assert.equal(inbox.body.items.length, 1);
+  assert.deepEqual(inbox.body.items[0].delegatee, asked.delegatee);
+  const decided = await f.browser(`/delegates/approval-requests/${asked.request_id}`, "POST", { decision: "approve" });
+  assert.equal(decided.status, 200, decided.raw);
+  const poll = structured(await other.callTool({ name: "get_owner_approval_request", arguments: { request_id: asked.request_id } }));
+  assert.equal(poll.approval_id, decided.body.approval_id);
+  assert.equal((await f.approvals()).length, 1);
+
+  const redeem = (recipient: { id: string; token: string }, action: unknown, environment = "staging") =>
+    request(f.env.origin, `${f.base}/messaging/delegation/redeem`, { method: "POST", token: f.desktop.accessToken,
+      body: { recipient_agent_id: recipient.id, recipient_token: recipient.token, approval_id: poll.approval_id,
+        action, target_environment: environment } });
+  assert.deepEqual((await redeem(filer, actions[0])).body, { ok: false, reason: "no_approval" });
+  assert.deepEqual((await redeem({ id: actor.id, token: filer.token }, actions[0])).body, { ok: false, reason: "not_pending" });
+  assert.equal((await redeem(actor, actions[0], "production")).body.reason, "wrong_environment");
+  assert.equal((await redeem(actor, { ...PLAIN_MERGE, target: "acme/web#8" })).body.reason, "out_of_scope");
+  for (const action of actions) {
+    assert.deepEqual((await redeem(actor, action)).body, { ok: true, consumed: true, environment: "staging" });
+    assert.equal((await redeem(actor, action)).body.reason, "consumed");
+  }
+  const { rows } = await f.env.database.query(
+    "SELECT data->>'path' AS path, recipient_agent_id FROM delegation_audit_events WHERE approval_id = $1 AND event = 'approval.redeemed'",
+    [poll.approval_id]);
+  assert.deepEqual(rows, actions.map(() => ({ path: "delegatee", recipient_agent_id: actor.id })));
+});
+
 test("pre-environment request and approval rows resolve to this control plane", async (t) => {
   const f = await setup(t);
   structured(await f.call("join_relay", { name: "legacy-requester" }));

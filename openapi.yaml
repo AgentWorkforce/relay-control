@@ -12642,7 +12642,14 @@ components:
           properties:
             agent_id: { type: string }
             name: { type: string }
-        approval_id: { type: [string, "null"], description: "The minted tier O approval once approved; send it as `owner_approval.approval_ref`." }
+        delegatee:
+          type: object
+          description: "Present for requests filed on behalf of an exact acting agent. Only that identity can redeem."
+          required: [agent_id, address]
+          properties:
+            agent_id: { type: string }
+            address: { type: string }
+        approval_id: { type: [string, "null"], description: "The minted Tier O approval once approved. The acting agent redeems this ID separately for each action." }
         expires_at: { type: string, format: date-time }
         created_at: { type: string, format: date-time }
         decided_at: { type: [string, "null"], format: date-time }

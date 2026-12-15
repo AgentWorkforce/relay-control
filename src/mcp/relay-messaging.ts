@@ -6,6 +6,7 @@ import type { McpContext } from "./context.js";
 import { setCardInputSchema } from "./relay-agent-cards.js";
 import { CHANNEL_REPLIES_PER_POST, ownerHash, relayFailure, relayService, type RelayToolOperation } from "./relay-participants.js";
 import { workspaceLeaderSelfEnabled } from "./workspace-leader-rollout.js";
+import { approvalDelegateeAddress } from "../delegation/approval-requests.js";
 
 /**
  * The relay_messaging tool group, ported from Cloud's `lib/mcp/relay-tools.ts`
@@ -226,12 +227,14 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
   server.registerTool("request_owner_approval", {
     description: [
       "Ask your owner to approve exact actions (a Tier O approval request). This grants nothing: it returns a request_id and an approve_url to give your owner, who approves or denies in their own signed-in Agent Relay session. Nothing is approved until they do.",
-      "Poll the request by its request_id. Once approved, the same authenticated requester may redeem its approval_id directly before acting. A different recipient sends the same actions in owner_approval with approval_ref and attests before redeeming.",
+      "Use for_agent to file for another agent of your owner and give that agent the request_id. The filer and that agent can poll it. Without for_agent, the authenticated requester may redeem directly. With for_agent, only that named agent may redeem.",
+      "An owner decision grants one approval_id. Redeem that id separately for each exact action immediately before it runs. Each action is single use.",
       "actions use the owner_approval action shapes: {class, target, conditions?}, one per class and target. The request is made as your own Agent Relay identity, to your own owner.",
       "On an install whose dashboard has no approvals page, this refuses with approvals_unavailable and requests nothing; ask your owner directly instead.",
     ].join(" "),
     inputSchema: {
       actions: z.array(z.record(z.string(), z.unknown())).min(1).max(20).describe("The exact actions to approve, each {class, target, conditions?}."),
+      for_agent: approvalDelegateeAddress.optional().describe("Exact name@machine address of another acting agent of your owner in this workspace."),
       note: z.string().optional().describe("Why you need it, shown to your owner (at most 500 characters). Never put your owner's words here."),
       single_use: z.literal(true).optional().describe("Every new request is single use; false is refused."),
       severity: severitySchema.optional().describe("Inbox priority. Use blocking if dependent work is stopped, urgent for a time-sensitive decision, or normal."),
@@ -245,9 +248,9 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
   }, input => run(service => service.requestOwnerApproval(input)));
 
   server.registerTool("get_owner_approval_request", {
-    description: "Read one of your approval requests: status pending, approved, denied or expired, and the approval_id once your owner approved. Only requests this identity made to your own owner are visible. Poll it; Agent Relay does not message you when it changes.",
+    description: "Read a request you filed or one naming this identity in for_agent. Poll the request_id for its status and the approval_id once your owner approves.",
     inputSchema: { request_id: z.string().regex(/^apq_[A-Za-z0-9]{8,64}$/u),
-      as: as.describe("Optional. The hosted participant name you made the request as, e.g. after reconnecting to a new session; omitted, your session's own identity. Read-only: it joins, renews or changes nothing.") },
+      as: as.describe("Optional. Your own hosted participant name, for example after reconnecting. This read joins, renews and changes nothing.") },
     annotations,
   }, input => run(service => service.ownerApprovalRequest(input.request_id, input.as)));
 
