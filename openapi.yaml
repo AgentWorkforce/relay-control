@@ -6813,6 +6813,14 @@ paths:
         "409": { $ref: "#/components/responses/SessionAccessFailure" }
         "503": { $ref: "#/components/responses/SessionAccessFailure" }
         "504": { $ref: "#/components/responses/SessionAccessFailure" }
+  /cloud/api/v1/workspaces/{workspaceId}/directory/groups:
+    $ref: "./docs/directory-groups-openapi.yaml#/paths/~1api~1v1~1workspaces~1{workspaceId}~1directory~1groups"
+  /cloud/api/v1/workspaces/{workspaceId}/directory/groups/{groupId}:
+    $ref: "./docs/directory-groups-openapi.yaml#/paths/~1api~1v1~1workspaces~1{workspaceId}~1directory~1groups~1{groupId}"
+  /cloud/api/v1/workspaces/{workspaceId}/directory/groups/{groupId}/members:
+    $ref: "./docs/directory-groups-openapi.yaml#/paths/~1api~1v1~1workspaces~1{workspaceId}~1directory~1groups~1{groupId}~1members"
+  /cloud/api/v1/workspaces/{workspaceId}/directory/groups/{groupId}/members/{userId}:
+    $ref: "./docs/directory-groups-openapi.yaml#/paths/~1api~1v1~1workspaces~1{workspaceId}~1directory~1groups~1{groupId}~1members~1{userId}"
   /cloud/api/v1/workspaces/{workspaceId}/sessions/{sessionId}/access/groups:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -6827,7 +6835,7 @@ paths:
         the caller is a session access administrator before it reads or
         publishes the workspace directory. A denial does not publish and does
         not say whether the session or a group exists. The response `groups`
-        are `{groupId, gid, perm, state}`. There is no display name. Policy
+        are `{groupId, group_id, display_name, gid, perm, state}`. Policy
         groups that are not directory groups are omitted.
       responses:
         "200":
@@ -14229,11 +14237,17 @@ components:
           description: A workspace directory group id. Not an organization team.
     SessionGroupShare:
       type: object
-      required: [groupId, gid, perm, state]
+      required: [groupId, group_id, display_name, gid, perm, state]
       properties:
         groupId:
           type: string
           format: uuid
+        group_id:
+          type: string
+          format: uuid
+        display_name:
+          type: string
+          description: Control group name, or group ID for a legacy unnamed group.
         gid:
           type: integer
           description: The gid relaygate allocated for this group. Never reused.
@@ -14251,7 +14265,7 @@ components:
           $ref: "#/components/schemas/SessionAccessPolicy"
         groups:
           type: array
-          description: Directory groups currently on the ACL. The label text is "shared with" plus groupId.
+          description: Directory groups currently on the ACL. The label text is "shared with" plus display_name.
           items:
             $ref: "#/components/schemas/SessionGroupShare"
     SessionAccessChange:

@@ -405,15 +405,19 @@ or tombstoned group. Each retired share can be removed on its own. Granting
 the same group again does not write.
 
 The response is `{ access, groups }`. `groups` lists the directory groups
-currently on the ACL: `{ groupId, gid, perm, state }`. There is no display
-name. A desktop label reads `shared with` plus the group id, and removing
-that label is the DELETE. relaygate still requires a session access
+currently on the ACL: `{ groupId, group_id, display_name, gid, perm, state }`.
+`groupId` remains the share request key; `group_id` and `display_name` support
+Desktop labels. A legacy unnamed group uses its ID as the display name, and a
+tombstoned group retains its saved name on GET. A desktop label reads
+`shared with` plus `display_name`, and removing that label is the DELETE.
+relaygate still requires a session access
 administrator, and checks that before it looks the session up. This route
 does not widen who can administer access. People who later join the group
 inherit the read once a snapshot that includes them is published and its
 lease is open. Removing a person changes Control's directory rows and
-advances Control's directory version. That edit does not publish the
-snapshot. Until a newer snapshot is published, relaygate keeps enforcing the
+advances Control's directory version. The admin API immediately publishes a
+new snapshot when the read API is configured; periodic renewal retries failed
+publication. Until a newer snapshot is published, relaygate keeps enforcing the
 previous one. A removed member, and an agent acting for them, loses the read
 when that newer snapshot is published and enforced, or when the
 already-published snapshot's lease ends, whichever comes first. Relaygate

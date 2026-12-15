@@ -45,6 +45,8 @@ export type DirectoryPublish =
 
 export type SharedGroup = {
   groupId: string;
+  group_id: string;
+  display_name: string;
   gid: number;
   perm: Perm;
   state: "active" | "tombstoned";
@@ -66,6 +68,7 @@ export type GroupShareDeps = AccessDeps & {
   snapshot: () => Promise<WorkspaceDirectory>;
   /** Publish that snapshot and return the gids relaygate allocated. Does not change a session. */
   publish: (snapshot: WorkspaceDirectory) => Promise<DirectoryPublish>;
+  groupNames?: () => Promise<Record<string, string>>;
 };
 
 function invalid(message: string): AccessFailure {
@@ -95,7 +98,7 @@ export function nextGroupAcl(
   return { changed: true, acl };
 }
 
-function labels(access: AccessPolicy, view: readonly DirectoryGroupView[]): SharedGroup[] {
+function labels(access: AccessPolicy, view: readonly DirectoryGroupView[], names: Record<string, string>): SharedGroup[] {
   const byGid = new Map(view.map((group) => [group.gid, group]));
   const seen = new Set<number>();
   const groups: SharedGroup[] = [];
@@ -103,9 +106,17 @@ function labels(access: AccessPolicy, view: readonly DirectoryGroupView[]): Shar
     const group = byGid.get(entry.gid);
     if (!group || seen.has(group.gid)) continue;
     seen.add(group.gid);
-    groups.push({ groupId: group.groupId, gid: group.gid, perm: entry.perm, state: group.state });
+    groups.push({ groupId: group.groupId, group_id: group.groupId,
+      display_name: names[group.groupId] ?? group.groupId,
+      gid: group.gid, perm: entry.perm, state: group.state });
   }
   return groups;
+}
+
+async function namedLabels(deps: GroupShareDeps, access: AccessPolicy, view: readonly DirectoryGroupView[]): Promise<SharedGroup[]> {
+  let names: Record<string, string> = {};
+  try { names = await deps.groupNames?.() ?? {}; } catch { /* The group ID remains a safe label. */ }
+  return labels(access, view, names);
 }
 
 function groupIdOf(body: Record<string, unknown>): string | AccessFailure {
@@ -183,7 +194,7 @@ async function replaceOne(
   if (current.outcome !== "ok") return current;
   const next = nextGroupAcl(current.value.groups, allocated.gid, action);
   if ("outcome" in next) return next;
-  if (!next.changed) return { outcome: "ok", value: { access: current.value, groups: labels(current.value, view.groups) } };
+  if (!next.changed) return { outcome: "ok", value: { access: current.value, groups: await namedLabels(deps, current.value, view.groups) } };
   const written = await setAccess(deps, sessionId, {
     groups: next.acl,
     reason: action === "grant" ? SHARE_REASON : UNSHARE_REASON,
@@ -192,7 +203,7 @@ async function replaceOne(
     expectedDirectoryVersion: view.directoryVersion,
   });
   if (written.outcome !== "ok") return written;
-  return { outcome: "ok", value: { access: written.value, groups: labels(written.value, view.groups) } };
+  return { outcome: "ok", value: { access: written.value, groups: await namedLabels(deps, written.value, view.groups) } };
 }
 
 export async function listSessionGroups(deps: GroupShareDeps, sessionId: string): Promise<GroupShareResult> {
@@ -204,7 +215,7 @@ export async function listSessionGroups(deps: GroupShareDeps, sessionId: string)
   if (view.outcome !== "ok") return view;
   const current = await getAccess(deps, sessionId);
   if (current.outcome !== "ok") return current;
-  return { outcome: "ok", value: { access: current.value, groups: labels(current.value, view.groups) } };
+  return { outcome: "ok", value: { access: current.value, groups: await namedLabels(deps, current.value, view.groups) } };
 }
 
 export async function shareSessionWithGroup(deps: GroupShareDeps, sessionId: string, body: Record<string, unknown>): Promise<GroupShareResult> {

@@ -791,7 +791,7 @@ test("dashboard: one workspace group read is added, repeated, and removed", asyn
 
   const directory = new WorkspaceGroupDirectory(env.database, env.workspace.id);
   await directory.enable();
-  const founders = await directory.createGroup();
+  const founders = (await directory.createNamedGroup("Founders")).id;
   const other = await directory.createGroup();
   await directory.setMemberGroups(env.ownerId, [founders, other]);
 
@@ -808,6 +808,8 @@ test("dashboard: one workspace group read is added, repeated, and removed", asyn
   assert.equal(shared.body.access.mode, "640");
   assert.equal(shared.body.groups.length, 1);
   assert.equal(shared.body.groups[0].groupId, founders);
+  assert.equal(shared.body.groups[0].group_id, founders);
+  assert.equal(shared.body.groups[0].display_name, "Founders");
   assert.equal(shared.body.groups[0].perm, "r");
   assert.equal(shared.body.groups[0].state, "active");
   const foundersGid = shared.body.groups[0].gid as number;
@@ -845,6 +847,7 @@ test("dashboard: one workspace group read is added, repeated, and removed", asyn
   const listed = await env.http("GET", env.route("/groups"));
   assert.equal(listed.status, 200);
   assert.deepEqual(listed.body.groups.map((group: { groupId: string }) => group.groupId), [founders, other]);
+  assert.deepEqual(listed.body.groups.map((group: { display_name: string }) => group.display_name), ["Founders", other]);
 
   const removed = await env.http("DELETE", env.route("/groups"), { body: { groupId: founders } });
   assert.equal(removed.status, 200);
