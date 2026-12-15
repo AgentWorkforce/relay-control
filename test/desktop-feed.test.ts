@@ -1399,12 +1399,13 @@ test("streams: a cancelled download destroys the upstream body", async (t) => {
   const published = await world.call(`${FEED}/releases/2026.11.0/publish`, { token: publisher, profile: "acme", body: { latest: true } });
   const held: PassThrough[] = [];
   world.storage.held = held;
-  const request = httpGet(`${world.origin}${FEED}/assets/${published.json.manifest.assets[0].id}`, {
-    headers: { authorization: `Bearer ${token}`, "x-agent-relay-profile": "acme" },
+  const response = await new Promise<IncomingMessage>((resolve, reject) => {
+    httpGet(`${world.origin}${FEED}/assets/${published.json.manifest.assets[0].id}`, {
+      agent: false,
+      headers: { authorization: `Bearer ${token}`, "x-agent-relay-profile": "acme" },
+    }, resolve).on("error", reject);
   });
-  request.on("error", () => undefined);
-  await new Promise((resolve) => request.once("response", resolve));
-  request.destroy();
+  response.destroy();
   for (let attempt = 0; attempt < 200 && !held[0]?.destroyed; attempt += 1) {
     await new Promise((resolve) => setTimeout(resolve, 10));
   }
