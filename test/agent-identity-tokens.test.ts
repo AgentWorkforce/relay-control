@@ -650,14 +650,6 @@ test("unjoined workspace agent answers and replay stay stable across creator dep
     assert.match(conflict.content[0].text, /idempotency_conflict/);
   }
   const third = (await ask(actor.accessToken, { ...input, idempotency_key: "branch-3" })).structuredContent;
-  await env.database.query("DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [env.organizationId, env.ownerId]);
-  assert.equal((await poll(actor.accessToken, second.request_id)).isError, true);
-  const blockedAnswerReplay = await ask(actor.accessToken, fallbackInput);
-  assert.equal(blockedAnswerReplay.isError, true);
-  assert.match(blockedAnswerReplay.content[0].text, /recipient_unavailable/);
-  await env.database.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'owner')",
-    [env.organizationId, env.ownerId]);
-  assert.deepEqual((await poll(actor.accessToken, second.request_id)).structuredContent, answered);
   const audit = (await env.database.query<{ actor_user_id: string | null; auth_method: string; owner_user_id: string; data: Record<string, unknown> }>(
     `SELECT actor_user_id, auth_method, owner_user_id, data FROM delegation_audit_events
       WHERE actor_agent_id=$1 AND event='human_inbox.requested' ORDER BY id`, [actorId])).rows;
@@ -678,6 +670,39 @@ test("unjoined workspace agent answers and replay stay stable across creator dep
     assert.deepEqual(rows.filter(row => row.request_id === question.request_id).map(row => [row.owner_user_id, row.destination]),
       [[recipient, "desktop"], [recipient, "mobile"]]);
   }
+});
+
+test("withholds an answered workspace-agent question after its recipient leaves", async t => {
+  const env = await setup(t, { approvalsPageEnabled: true });
+  const creator = await env.addMember("creator@example.test", "admin");
+  const token = await env.deviceToken(creator, env.workspaceId);
+  const actor = await env.mintAgent("review-bot", {}, env.workspaceId, token);
+  const input = { question: "Which branch?", severity: "blocking", idempotency_key: "answered-branch", expires_in_minutes: 30 };
+  const ask = async () => (await env.call(actor.accessToken, "ask_owner_question", input)).body.result;
+  const opened = (await ask()).structuredContent;
+  const poll = async () => (await env.call(actor.accessToken, "get_owner_question", { request_id: opened.request_id })).body.result;
+  const answered = await answerQuestion(env.database, { workspaceId: env.workspaceId, ownerUserId: creator },
+    opened.request_id, "trunk", "session");
+  assert.equal(answered?.status, "answered");
+  assert.equal(answered?.answer, "trunk");
+  assert.deepEqual((await poll()).structuredContent, answered);
+  const snapshot = async () => ({
+    questions: (await env.database.query("SELECT * FROM human_inbox_questions ORDER BY id")).rows,
+    alerts: (await env.database.query("SELECT * FROM human_inbox_outbox ORDER BY id")).rows,
+    audit: (await env.database.query("SELECT * FROM delegation_audit_events ORDER BY id")).rows,
+  });
+  const before = await snapshot();
+  assert.equal(before.alerts.length, 2);
+
+  await env.database.query("DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [env.organizationId, creator]);
+  const unavailable = await poll();
+  assert.equal(unavailable.isError, true);
+  assert.doesNotMatch(JSON.stringify(unavailable), /trunk/);
+  const replay = await ask();
+  assert.equal(replay.isError, true);
+  assert.match(replay.content[0].text, /recipient_unavailable/);
+  assert.doesNotMatch(JSON.stringify(replay), /trunk/);
+  assert.deepEqual(await snapshot(), before);
 });
 
 test("the fence: tools/list is the allowlist and an unlisted call is refused before dispatch", async (t) => {
