@@ -1220,9 +1220,11 @@ It can:
   `post_relay_channel`, `read_relay_channel`) and `describe_capabilities`,
   which reports `auth_mode: "agent_identity"`;
 - use `ask_owner_question` and `get_owner_question` when the owner inbox is
-  enabled, before or after joining Relay. Questions go to the identity's
-  original creator while they are a workspace member, or to the
-  longest-serving current workspace owner. Use `blocking` when work has
+  enabled, before or after joining Relay. New questions go to the identity's
+  original creator while they are a workspace member, or to the longest-serving
+  organization owner with current access to the workspace. An unanswered
+  question whose recipient has left reports `owner_unavailable`. Use a new
+  idempotency key if the decision is still needed. Use `blocking` when work has
   stopped and `urgent` when the decision is time-sensitive;
 - act only as its own agent. `join_relay` with no arguments joins as that
   agent. A `join_relay` `name`, or an `as` on any other tool, must equal the

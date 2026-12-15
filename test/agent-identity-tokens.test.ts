@@ -599,7 +599,7 @@ test("admission: header bearer on the shared-sessions facade only, live, unexpir
     "UPDATE workspace_api_tokens SET purpose = 'agent-runtime', agent_name = NULL WHERE id = $1", [agent.id]));
 });
 
-test("unjoined workspace identities can escalate to their creator or the current workspace owner", async t => {
+test("unjoined workspace agent answers and replay stay stable across creator departure and rejoin", async t => {
   const env = await setup(t, { approvalsPageEnabled: true });
   const creator = await env.addMember("creator@example.test", "admin");
   const creatorToken = await env.deviceToken(creator, env.workspaceId);
@@ -622,27 +622,47 @@ test("unjoined workspace identities can escalate to their creator or the current
   assert.equal(env.bearers.length, before);
 
   await env.database.query("DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [env.organizationId, creator]);
-  assert.equal((await ask(actor.accessToken, input)).structuredContent.request_id, first.request_id);
-  const fallbackInput = { ...input, severity: "blocking", idempotency_key: "branch-2" };
-  const second = (await ask(actor.accessToken, fallbackInput)).structuredContent;
+  const stranded = { ...first, status: "owner_unavailable" };
+  assert.deepEqual((await ask(actor.accessToken, input)).structuredContent, stranded);
+  const fallbackInput = { ...input, severity: "blocking", idempotency_key: "branch-2", expires_in_minutes: 30 };
+  const [created, duplicate] = await Promise.all([ask(actor.accessToken, fallbackInput), ask(actor.accessToken, fallbackInput)]);
+  const second = created.structuredContent;
+  assert.deepEqual(duplicate.structuredContent, second);
   assert.equal(second.severity, "blocking");
-  assert.equal((await poll(actor.accessToken, first.request_id)).structuredContent.request_id, first.request_id);
+  assert.deepEqual((await poll(actor.accessToken, first.request_id)).structuredContent, stranded);
   assert.equal((await poll(actor.accessToken, second.request_id)).structuredContent.request_id, second.request_id);
-  await env.database.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'admin')",
-    [env.organizationId, creator]);
   const answered = await answerQuestion(env.database, { workspaceId: env.workspaceId, ownerUserId: env.ownerId },
     second.request_id, "trunk", "session");
+  assert.equal(answered?.status, "answered");
+  assert.equal(answered?.answer, "trunk");
+  await env.database.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'admin')",
+    [env.organizationId, creator]);
+  assert.equal(await answerQuestion(env.database, { workspaceId: env.workspaceId, ownerUserId: creator },
+    second.request_id, "main", "session"), null);
   assert.deepEqual((await poll(actor.accessToken, second.request_id)).structuredContent, answered);
   assert.deepEqual((await ask(actor.accessToken, fallbackInput)).structuredContent, answered);
-  const audit = (await env.database.query(`SELECT actor_user_id, owner_user_id FROM delegation_audit_events
-    WHERE actor_agent_id=$1 AND event='human_inbox.requested' ORDER BY created_at, id`, [actorId])).rows;
-  assert.deepEqual(audit.map(row => [row.actor_user_id, row.owner_user_id]), [[null, creator], [null, env.ownerId]]);
+  assert.equal((await ask(actor.accessToken, { ...fallbackInput, expires_in_minutes: 31 })).isError, true);
+  const third = (await ask(actor.accessToken, { ...input, idempotency_key: "branch-3" })).structuredContent;
+  const audit = (await env.database.query<{ actor_user_id: string | null; auth_method: string; owner_user_id: string; data: Record<string, unknown> }>(
+    `SELECT actor_user_id, auth_method, owner_user_id, data FROM delegation_audit_events
+      WHERE actor_agent_id=$1 AND event='human_inbox.requested' ORDER BY id`, [actorId])).rows;
+  assert.deepEqual(audit.map(row => [row.actor_user_id, row.auth_method, row.owner_user_id, row.data.request_id,
+    row.data.recipient_route, row.data.previous_owner_user_id]), [
+    [null, "agent_identity", creator, first.request_id, "creator", undefined],
+    [null, "agent_identity", env.ownerId, second.request_id, "workspace_owner", creator],
+    [null, "agent_identity", creator, third.request_id, "creator", env.ownerId],
+  ]);
+  const { rows: answerAudit } = await env.database.query(`SELECT actor_user_id, owner_user_id, recipient_agent_id, data
+    FROM delegation_audit_events WHERE event='human_inbox.question_answered'`);
+  assert.deepEqual(answerAudit, [{ actor_user_id: env.ownerId, owner_user_id: env.ownerId, recipient_agent_id: actorId,
+    data: { request_id: second.request_id } }]);
   const { rows } = await env.database.query(
     "SELECT request_id, owner_user_id, destination FROM human_inbox_outbox ORDER BY request_id, destination");
-  assert.deepEqual(rows.filter(row => row.request_id === first.request_id).map(row => [row.owner_user_id, row.destination]),
-    [[creator, "desktop"], [creator, "mobile"]]);
-  assert.deepEqual(rows.filter(row => row.request_id === second.request_id).map(row => [row.owner_user_id, row.destination]),
-    [[env.ownerId, "desktop"], [env.ownerId, "mobile"]]);
+  assert.equal(rows.length, 6);
+  for (const [question, recipient] of [[first, creator], [second, env.ownerId], [third, creator]]) {
+    assert.deepEqual(rows.filter(row => row.request_id === question.request_id).map(row => [row.owner_user_id, row.destination]),
+      [[recipient, "desktop"], [recipient, "mobile"]]);
+  }
 });
 
 test("the fence: tools/list is the allowlist and an unlisted call is refused before dispatch", async (t) => {

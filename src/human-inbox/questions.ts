@@ -24,6 +24,7 @@ type QuestionCaller = Owner | WorkspaceQuestionAgent;
 type Requester = { agentId: string; name: string };
 type QuestionRow = {
   id: string;
+  owner_user_id: string;
   requester_agent_id: string;
   requester_agent_name: string;
   question: string;
@@ -34,7 +35,7 @@ type QuestionRow = {
   expires_at: Date | string | null;
   cancelled_at: Date | string | null;
 };
-const COLUMNS = "id, requester_agent_id, requester_agent_name, question, severity, answer, created_at, answered_at, expires_at, cancelled_at";
+const COLUMNS = "id, owner_user_id, requester_agent_id, requester_agent_name, question, severity, answer, created_at, answered_at, expires_at, cancelled_at";
 
 async function questionTime(executor: SqlExecutor, clock?: () => Date): Promise<Date> {
   if (clock) return clock();
@@ -59,6 +60,13 @@ function view(row: QuestionRow, now: Date) {
   };
 }
 
+async function workspaceQuestionView(tx: SqlExecutor, workspaceId: string, question: QuestionRow, receipt: ReturnType<typeof view>) {
+  if (receipt.status !== "pending") return receipt;
+  // Read membership without reversing the create path's membership/identity lock order.
+  return await memberRole(tx, workspaceId, question.owner_user_id)
+    ? receipt : { ...receipt, status: "owner_unavailable" as const };
+}
+
 export class InboxKeyConflict extends Error {}
 export class InboxMembershipGone extends Error {}
 export class InboxQuestionExpired extends Error {}
@@ -71,15 +79,15 @@ async function lockWorkspaceQuestionAgent(tx: SqlExecutor, caller: WorkspaceQues
   if (!rows.length) throw new InboxQuestionOwnerUnavailable();
 }
 
-async function lockQuestionOwner(tx: SqlExecutor, caller: QuestionCaller): Promise<Owner> {
+async function lockQuestionOwner(tx: SqlExecutor, caller: QuestionCaller): Promise<Owner & { creatorUserId?: string | null }> {
   if ("ownerUserId" in caller) {
     if (!await memberRole(tx, caller.workspaceId, caller.ownerUserId, true)) throw new InboxMembershipGone();
     return caller;
   }
   // Keep the original creator across token rotations. If they have left,
   // pick the longest-serving current workspace owner, with a stable tie-break.
-  const [owner] = (await tx.query<{ user_id: string }>(
-    `SELECT m.user_id FROM agent_identities a
+  const [owner] = (await tx.query<{ user_id: string; created_by_user_id: string | null }>(
+    `SELECT m.user_id, a.created_by_user_id FROM agent_identities a
        JOIN organization_memberships m ON m.organization_id = a.organization_id
       WHERE a.id = $1 AND a.workspace_id = $2 AND a.organization_id = $3
         AND (m.user_id = a.created_by_user_id OR m.role = 'owner')
@@ -87,7 +95,7 @@ async function lockQuestionOwner(tx: SqlExecutor, caller: QuestionCaller): Promi
       LIMIT 1 FOR SHARE OF m`, [caller.agentIdentityId, caller.workspaceId, caller.organizationId],
   )).rows;
   if (!owner) throw new InboxQuestionOwnerUnavailable();
-  return { workspaceId: caller.workspaceId, ownerUserId: owner.user_id };
+  return { workspaceId: caller.workspaceId, ownerUserId: owner.user_id, creatorUserId: owner.created_by_user_id };
 }
 
 export async function openQuestion(database: Database, caller: QuestionCaller, requester: Requester,
@@ -99,20 +107,22 @@ export async function openQuestion(database: Database, caller: QuestionCaller, r
     if (replay.question !== input.question || replay.severity !== input.severity || previousLifetime !== lifetime) throw new InboxKeyConflict();
     return view(replay, now);
   }
-  const result=await database.transaction(async tx => {
+  let notify = "ownerUserId" in caller && input.severity !== "normal";
+  const result = await database.transaction(async tx => {
     if ("agentIdentityId" in caller) {
-      // Serialize retries for this agent and key across changes to the recipient.
-      const key = JSON.stringify(["workspace-agent-question", caller.workspaceId, caller.agentIdentityId, input.idempotency_key]);
+      // Serialize this agent's requests so routing receipts have one order.
+      const key = JSON.stringify(["workspace-agent-question", caller.workspaceId, caller.agentIdentityId]);
       await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [key]);
       const [replay] = (await tx.query<QuestionRow>(`SELECT ${COLUMNS} FROM human_inbox_questions
         WHERE workspace_id=$1 AND requester_agent_id=$2 AND idempotency_key=$3 ORDER BY created_at, id LIMIT 1`,
       [caller.workspaceId, requester.agentId, input.idempotency_key])).rows;
       if (replay) {
         await lockWorkspaceQuestionAgent(tx, caller, requester.agentId);
-        return replayQuestion(replay, await questionTime(tx, clock));
+        const receipt = replayQuestion(replay, await questionTime(tx, clock));
+        return workspaceQuestionView(tx, caller.workspaceId, replay, receipt);
       }
     }
-    const owner = await lockQuestionOwner(tx, caller);
+    const { creatorUserId, ...owner } = await lockQuestionOwner(tx, caller);
     // Take the membership lock before the identity lock when both are needed.
     if ("agentIdentityId" in caller) await lockWorkspaceQuestionAgent(tx, caller, requester.agentId);
     await lockInboxQuota(tx, owner);
@@ -141,10 +151,20 @@ export async function openQuestion(database: Database, caller: QuestionCaller, r
     )).rows[0];
     if (inserted) {
       await tx.query("UPDATE human_inbox_questions SET inbox_version=$2 WHERE id=$1", [inserted.id, input.inbox_version ?? 0]);
+      const data: Record<string, unknown> = { request_id: inserted.id, kind: "question", severity: input.severity,
+        client: "mcp", expires_at: expiresAt?.toISOString() ?? null };
+      if ("agentIdentityId" in caller) {
+        const [previous] = (await tx.query<{ owner_user_id: string | null }>(`SELECT owner_user_id FROM delegation_audit_events
+          WHERE workspace_id=$1 AND actor_agent_id=$2 AND event='human_inbox.requested' AND data->>'kind'='question'
+          ORDER BY id DESC LIMIT 1`, [owner.workspaceId, requester.agentId])).rows;
+        const previousOwner = previous?.owner_user_id ?? creatorUserId;
+        data.recipient_route = owner.ownerUserId === creatorUserId ? "creator" : "workspace_owner";
+        if (previousOwner && previousOwner !== owner.ownerUserId) data.previous_owner_user_id = previousOwner;
+      }
       await recordDelegationAudit(tx, { ...owner, event: "human_inbox.requested", actorUserId: "agentIdentityId" in caller ? null : owner.ownerUserId,
-        actorAgentId: requester.agentId, authMethod: "mcp", data: { request_id: inserted.id, kind: "question", severity: input.severity,
-          client: "mcp", expires_at: expiresAt?.toISOString() ?? null } });
+        actorAgentId: requester.agentId, authMethod: "agentIdentityId" in caller ? "agent_identity" : "mcp", data });
       await enqueueInboxAlerts(tx, owner, inserted.id, input.severity);
+      notify = input.severity !== "normal";
       return view(inserted, now);
     }
     const existing = (await tx.query<QuestionRow>(
@@ -155,7 +175,7 @@ export async function openQuestion(database: Database, caller: QuestionCaller, r
     if (!existing) throw new InboxKeyConflict();
     return replayQuestion(existing, await questionTime(tx, clock));
   });
-  if(input.severity!=="normal")signalInboxAlerts();
+  if (notify) signalInboxAlerts();
   return result;
 }
 
@@ -172,7 +192,9 @@ export async function readQuestion(database: Database, caller: QuestionCaller, r
            AND requester_agent_id = $3 AND id = $4 FOR SHARE`,
       [caller.workspaceId, ownerUserId, requesterAgentId, questionId],
     )).rows[0];
-    return row ? view(row, await questionTime(tx, clock)) : null;
+    if (!row) return null;
+    const receipt = view(row, await questionTime(tx, clock));
+    return "agentIdentityId" in caller ? workspaceQuestionView(tx, caller.workspaceId, row, receipt) : receipt;
   });
 }
 
@@ -211,7 +233,8 @@ export async function answerQuestion(database: Database, owner: Owner, questionI
       [...params, answer, now],
     )).rows[0];
     await recordDelegationAudit(tx, { workspaceId: owner.workspaceId, event: "human_inbox.question_answered",
-      actorUserId: owner.ownerUserId, ownerUserId: owner.ownerUserId, authMethod, data: { request_id: questionId } });
+      actorUserId: owner.ownerUserId, ownerUserId: owner.ownerUserId, recipientAgentId: existing.requester_agent_id,
+      authMethod, data: { request_id: questionId } });
     return view(updated!, now);
   });
 }
