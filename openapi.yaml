@@ -12271,8 +12271,8 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/SessionShareError" }
-        "413":
-          description: too_large; the stored session exceeds the transcript proof bound.
+        "422":
+          description: unverifiable_origin, too_large, or workspace_not_verified; the transcript proof permanently refuses creation.
           content:
             application/json:
               schema: { $ref: "#/components/schemas/SessionShareError" }
@@ -15105,8 +15105,21 @@ components:
           type: boolean
           description: True when the session access routes are configured (SESSION_READ_MINT_INCLUDE_READER_KIND and SESSION_READ_API_MCP_READS on, and a History URL configured), so the dashboard may offer per-session access management. Configuration availability only; it grants nothing, and the routes still check rth:read and relaygate still decides who administers each session.
         session_shares:
-          type: boolean
-          description: True only when SESSION_SHARES_ENABLED=true and the owner-scoped share-transcript backend is configured and supported. A missing route makes it false. Default false.
+          type: object
+          additionalProperties: false
+          required: [enabled, link_origins]
+          description: The default-off one-session share capability. Link origins are exact origins accepted by open_share; no wildcard or URL path is included. The list is empty when disabled.
+          properties:
+            enabled:
+              type: boolean
+              description: True only when SESSION_SHARES_ENABLED=true and the owner-scoped share-transcript backend is configured and supported. A missing route makes it false.
+            link_origins:
+              type: array
+              uniqueItems: true
+              items:
+                type: string
+                format: uri
+                pattern: '^https?://[^/?#]+$'
         enrollment_keys:
           type: boolean
           description: Always true. POST /api/v1/auth/enrollment/token exchanges desktop enrollment keys.
@@ -17048,7 +17061,7 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/SessionShareError" }
     SessionShareForbidden:
-      description: 403 not_session_owner, unverifiable_origin, workspace_not_verified, credential_refused or csrf_rejected. None grants access.
+      description: 403 not_session_owner, credential_refused or csrf_rejected. None grants access.
       content:
         application/json:
           schema: { $ref: "#/components/schemas/SessionShareError" }
