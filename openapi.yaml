@@ -12412,7 +12412,7 @@ paths:
       description: |
         Server derives owner, source, session, organization and workspace only
         from the saved share row. Rechecks expiry, revocation, owner membership,
-        session access and erasure/fence on every read. Expired and revoked shares, or shares whose owner left, answer 410. Any current upstream proof refusal answers 422 share_not_available without revoking the row; a temporary not_found can recover. V1 serves the transcript only;
+        session access and erasure/fence on every read. Expired and revoked shares, or shares whose owner left, answer 410. An explicit upstream withdrawn verdict ends the stored share and also answers 410; other proof refusals answer 422 share_not_available without revoking the row, and a temporary not_found can recover. V1 serves the transcript only;
         title, summaries and analysis are not available. Redacts credentials from all untrusted text; no-store. Detail proof reads have a per-user rate limit and all proof reads have four in-flight slots per reader and sixteen per process. Unknown IDs and other people's shares are indistinguishable.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       responses:
@@ -12463,7 +12463,7 @@ paths:
       description: |
         Same event page shape and incomplete-coverage handling as dashboard
         transcript reads. Cursor only selects a page within the saved share's
-        session; caller cannot select source, session or workspace. Expired and revoked shares, or shares whose owner left, answer 410; any current upstream proof refusal answers 422 share_not_available without revoking the row. Credentials
+        session; caller cannot select source, session or workspace. Expired and revoked shares, shares whose owner left, and an explicit upstream withdrawn verdict answer 410; other proof refusals answer 422 share_not_available without revoking the row. Credentials
         are redacted from transcript and tool call text. uploadState is always unknown:
         the proven Pipeline read cannot establish whether another upload will arrive. REST and MCP pages share a 120-per-minute per-user limit; proof reads also have four in-flight slots per reader and sixteen per process. No-store.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
@@ -17406,7 +17406,7 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/SessionShareError" }
     SessionShareNotAvailable:
-      description: 422 share_not_available for a saved share whose current owner-scoped transcript proof refuses for any reason, including a single event over four MiB. The row remains stored; this does not claim the link was revoked.
+      description: 422 share_not_available for a saved share whose current owner-scoped transcript proof refuses, except for an explicit withdrawn verdict, which ends the share. A single event over four MiB also returns 422. Other refusals leave the row stored.
       content:
         application/json:
           schema: { $ref: "#/components/schemas/SessionShareError" }

@@ -61,6 +61,12 @@ export class SessionShareService {
     if (!this.matches(identity, result.attested)) throw new AttestationMismatch();
     return result.data;
   }
+  /** Only an explicit, owner-scoped withdrawal verdict may end a stored link. */
+  private async endWithdrawn(row: ShareRow, saved: boolean): Promise<never> {
+    try { await this.rows.revoke(row.id, row.owner_user_id, row.owner_workspace_id); }
+    catch { throw unavailable(); }
+    throw saved ? ended("revoked") : absent();
+  }
   private async live(row: ShareRow, saved = false, readerUserId = row.owner_user_id): Promise<void> {
     if (!validShareSessionId(row.session_id)) throw saved ? proofRefusal() : absent();
     const status = shareStatus(row, this.now());
@@ -71,6 +77,7 @@ export class SessionShareService {
     catch (error) { if (rateLimited(error)) throw error; throw unavailable(); }
     if (verdict.outcome === "unsupported") throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
     if (verdict.outcome === "unavailable") throw unavailable();
+    if (verdict.outcome === "refused" && verdict.reason === "withdrawn") await this.endWithdrawn(row, saved);
     if (verdict.outcome === "refused") throw saved ? proofRefusal() : absent();
     if (!this.matches(this.identity(row), verdict.attested)) throw unavailable();
   }
@@ -287,6 +294,7 @@ export class SessionShareService {
     const page = raw as { events?: unknown; nextCursor?: unknown; error?: unknown; incomplete?: unknown;
       eligible?: unknown; reason?: unknown; sessionId?: unknown; source?: unknown; uploadState?: unknown;
       title?: unknown; summary?: unknown; analysis?: unknown };
+    if (page.eligible === false && page.reason === "withdrawn") await this.endWithdrawn(row, saved);
     if (page.eligible === false) throw saved ? proofRefusal() : absent();
     const pipelinePage = page.eligible === true;
     if (pipelinePage && (page.sessionId !== row.session_id || page.source !== row.source ||

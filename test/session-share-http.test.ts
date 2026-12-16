@@ -47,7 +47,7 @@ test("single-session links allow one unrelated org to read only that session and
   };
   const store = new ControlPlaneStore(db, keyring, 0, { tenancy: "multi" });
   let erased = false, unavailable = false, wrongAttestation = false, partial = false;
-  type RefusalReason = "not_found" | "not_owner" | "multiple_owners" | "too_large" | "unverifiable_origin" | "workspace_not_verified";
+  type RefusalReason = "not_found" | "not_owner" | "multiple_owners" | "too_large" | "unverifiable_origin" | "workspace_not_verified" | "withdrawn";
   let erasedReason: RefusalReason = "too_large";
   let pipelinePage = false, generationChanged = false, negativePage = false, oversizedPage = false;
   let negativeReason: RefusalReason = "too_large";
@@ -403,6 +403,26 @@ test("single-session links allow one unrelated org to read only that session and
   erased = false;
   assert.equal((await request(origin, `/api/v1/session-shares/received/${shareId}`, { token: recipientToken })).status,
     200, "a saved share detail recovers after an upstream not_found clears");
+  const withdrawnShare = await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares`, {
+    method: "POST", token: ownerToken, body: { sessionId: "own-session", source: "codex" },
+  });
+  assert.equal(withdrawnShare.status, 201);
+  const withdrawnToken = (withdrawnShare.body.url as string).split("/").at(-1)!;
+  const withdrawnId = withdrawnShare.body.share.id as string;
+  assert.equal((await request(origin, "/api/v1/session-shares/claim", {
+    method: "POST", token: recipientToken, body: { token: withdrawnToken },
+  })).status, 200);
+  erased = true; erasedReason = "withdrawn";
+  const withdrawnRead = await request(origin, `/api/v1/session-shares/received/${withdrawnId}`, { token: recipientToken });
+  assert.equal(withdrawnRead.status, 410);
+  assert.equal(withdrawnRead.body.error, "share_revoked");
+  const beforeWithdrawnPreview = seen.length;
+  const withdrawnPreview = await request(origin, `/cloud/shared/${withdrawnToken}`, { headers: { accept: "text/html" } });
+  assert.equal(withdrawnPreview.status, 404);
+  assert.match(withdrawnPreview.raw, /This link is no longer available/);
+  assert.doesNotMatch(withdrawnPreview.raw, /Shared by Owner/);
+  assert.equal(seen.length, beforeWithdrawnPreview, "signed-out preview does not call Pipeline");
+  erased = false;
   unavailable = true;
   assert.equal((await request(origin, `/api/v1/session-shares/received/${shareId}`, { token: recipientToken })).status, 503);
   const beforeOutagePreview = seen.length;
