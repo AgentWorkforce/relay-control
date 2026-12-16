@@ -56,6 +56,11 @@ tags:
       404 {"error":"Not found"} before authentication. Creating an inbox needs
       a signed-in person; every other route is capability-based: the token in
       the URL or the manage bearer. Inboxes expire after 7 idle days.
+  - name: agent-wake
+    description: |
+      Agent wake webhooks (docs/agent-wake-webhooks.md). Off unless
+      SELFHOST_AGENT_WAKE_CALLBACK_ORIGINS lists https origins; while off every
+      path answers 404 {"error":"Not found"} before authentication.
   - name: factory
     description: |
       Factory sessions (docs/factory-sessions.md). Every operation answers
@@ -82,7 +87,9 @@ tags:
     description: |
       Owner-named trusted delegates (relay docs/design/owner-trusted-delegates.md
       §16): grants, claims, tier O approvals, attestation (EdDSA JWS), redeem
-      and audit. Off per workspace until an admin sets delegation_enabled.
+      and audit. Enabled for newly created workspaces. Workspaces without
+      a stored policy are disabled. Organization owners and admins can set
+      delegation_enabled per workspace.
       Same paths, bodies, status codes and shapes as Agent Relay Cloud
       (cloud#6501). Unlike the rest of this API, refusals use Cloud's
       delegation error body `{"error": "<message>", "code": "<code>"}`
@@ -153,7 +160,7 @@ paths:
       - {$ref: "#/components/parameters/WorkspaceId"}
     post:
       operationId: workspaceSkipVoiceStart
-      summary: Exchange a WebRTC offer for a Skip voice session
+      summary: Exchange a WebRTC offer for a Relay agent voice session
       security: [{bearerAuth: []}]
       requestBody:
         required: true
@@ -164,7 +171,9 @@ paths:
               required: [sdp, agent]
               properties:
                 sdp: {type: string, maxLength: 65536}
-                agent: {enum: [skip]}
+                agent: {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'}
+                persona: {type: string, enum: [standard, pirate, noir, hype, narrator]}
+                voice: {type: string, enum: [alloy, ash, ballad, beacon, bossa, cedar, cinder, coral, delta, echo, gleam, marin, meridian, quartz, ripple, sage, shida, shimmer, stone, tempo, verse, vesper, willow]}
                 history: {type: array, maxItems: 20, items: {type: object, required: [role, text], properties: {role: {enum: [user, assistant]}, text: {type: string, maxLength: 2000}}}}
       responses:
         "201": {description: JSON sessionId, SDP answer and remainingSeconds}
@@ -1535,13 +1544,30 @@ paths:
                 client_name:
                   type: string
                   maxLength: 120
+                client_kind:
+                  const: ios_native
+                  description: Requests a browser-consented native Owner Inbox session.
+                code_challenge:
+                  type: string
+                  pattern: "^[A-Za-z0-9_-]{43}$"
+                  description: Required with client_kind ios_native. Base64url SHA-256 of the code verifier.
+                code_challenge_method:
+                  const: S256
+                  description: Required with client_kind ios_native.
                 desktop_host_name:
                   type: string
                   maxLength: 80
                   description: |
                     Agent Relay Desktop's machine name, shown on the approval
-                    page. Display data only. Desktop's PKCE fields
-                    (`desktop_code_challenge*`) are accepted and ignored.
+                    page. Required together with both Desktop challenge fields;
+                    partial or mixed native bindings are rejected. Normalized
+                    for display and explicitly consented by the browser owner.
+                desktop_code_challenge:
+                  type: string
+                  pattern: "^[A-Za-z0-9_-]{43}$"
+                  description: Base64url SHA-256 of the locally retained verifier.
+                desktop_code_challenge_method:
+                  const: S256
                 web_session_id:
                   type: string
                   pattern: "^cse_[A-Za-z0-9]{8,64}$"
@@ -1558,7 +1584,9 @@ paths:
                   description: |
                     The workspace the device asks to join. approve_relay_device
                     refuses when it differs from the OAuth connection's
-                    workspace; the approval page keeps its own picker.
+                    workspace. Proof-bound Desktop and ios_native approval
+                    refuse a different requested workspace; ordinary approval
+                    keeps its picker.
           application/x-www-form-urlencoded:
             schema:
               type: object
@@ -1612,11 +1640,21 @@ paths:
         (bearer, or the dashboard session cookie under `/cloud`) approves for
         that user and their session's workspace; `workspace_id` defaults to it
         and any other is `404`. The bootstrap bearer may approve for `user_id`
-        and `workspace_id`; this is the initial provisioning path.
+        and `workspace_id`; this is the initial provisioning path. An ios_native
+        approval uses the dedicated approve_ios_native action and the signed-in
+        account browser cookie. Bootstrap and
+        CLI bearers cannot approve that grant.
 
         Cookie requests must be `application/json` with an `Origin` of the API
         or dashboard origin (or `Sec-Fetch-Site: same-origin`), else `403
         csrf_rejected`. Users are limited to 30 calls per 5 minutes.
+
+        Verified Desktop authority requires an account-scoped browser cookie,
+        `desktop_consent: true` and the exact normalized host returned by lookup.
+        A valid ordinary approval without that consent (including CLI/bootstrap
+        bearers and MCP approval) clears the host, retains the S256 binding and
+        grants ordinary device scopes only. Invalid origin, expired/revoked
+        session or unauthorized workspace is refused, never downgraded to approval.
       requestBody:
         required: true
         content:
@@ -1626,7 +1664,7 @@ paths:
               required: [action, user_code]
               properties:
                 action:
-                  enum: [lookup, approve, deny]
+                  enum: [lookup, approve, approve_ios_native, deny]
                 user_code:
                   type: string
                 workspace_id:
@@ -1637,6 +1675,13 @@ paths:
                   type: string
                   format: uuid
                   description: Required with the bootstrap bearer; ignored for user bearers.
+                desktop_consent:
+                  type: boolean
+                  description: Explicit browser-owner consent to the displayed Desktop host.
+                desktop_host_name:
+                  type: string
+                  maxLength: 80
+                  description: Must match the displayed normalized lookup host verbatim to retain Desktop authority.
       responses:
         "200":
           description: Decision recorded, or the lookup result
@@ -4567,7 +4612,8 @@ paths:
         exactly `agent_id` (in this workspace's Relaycast workspace). The code
         is consumed atomically. Refused when the agent already has any
         Control binding. Rate limited per client address. Audited
-        `delegate.claimed`. Unavailable on gate-only installs.
+        `delegate.claimed`. The workspace policy is checked after both proofs
+        pass. Completion requires a Relaycast binding for the workspace.
       security: []
       requestBody:
         required: true
@@ -4594,11 +4640,11 @@ paths:
                   agent_id: { type: string }
                   owner_id: { type: string }
         "400": { description: "`invalid_request`" }
-        "403": { description: "`not_enabled` or `invalid_agent`" }
-        "404": { description: "`invalid_code`: unknown, expired or used code" }
+        "403": { description: "`not_enabled`: both proofs passed and delegation is disabled" }
+        "404": { description: "`invalid_code`: the pending code or agent workspace membership could not be proven" }
         "409": { description: "`already_bound`" }
         "429": { description: "`rate_limited`" }
-        "503": { description: "`unavailable`: Relaycast unreachable, or a gate-only install" }
+        "503": { description: "`unavailable`" }
   /api/v1/workspaces/{workspaceId}/delegates/approvals:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -4655,6 +4701,7 @@ paths:
         - cookieAuth: []
       parameters:
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 200, default: 100 } }
+        - { name: inbox_version, in: query, schema: { type: integer, enum: [1] }, description: Opt into digest-bound unified items; unversioned clients keep their existing shape. }
       responses:
         "200":
           description: Pending items
@@ -4679,6 +4726,120 @@ paths:
         "400": { description: Invalid limit }
         "401": { description: Missing or invalid credential }
         "403": { description: Human credential or workspace membership required }
+  /api/v1/workspaces/{workspaceId}/delegates/inbox/requests/{requestId}:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - name: requestId
+        in: path
+        required: true
+        schema: { type: string, pattern: "^(apq|huq)_[A-Za-z0-9]{8,64}$" }
+    get:
+      operationId: getOwnerInboxRequest
+      tags: [Owner delegates]
+      description: Read one owner-private item, including its terminal state.
+      security: [{bearerAuth: []}, {cookieAuth: []}]
+      responses:
+        "200":
+          description: Owner-scoped result
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OwnerInboxItem" }
+        "400": { description: Invalid request }
+        "401": { description: Missing or invalid credential }
+        "403": { description: Verified human proof or confirmation token refused }
+        "404": { description: Not found in this caller's workspace and owner scope }
+        "409": { description: Already decided, expired, stale action, or replacement required; refresh the item }
+        "429": { description: Confirmation preparation rate limit }
+        "503": { description: Inbox unavailable; no decision was fabricated }
+  /api/v1/workspaces/{workspaceId}/delegates/inbox/requests/{requestId}/confirmations:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - name: requestId
+        in: path
+        required: true
+        schema: { type: string, pattern: "^(apq|huq)_[A-Za-z0-9]{8,64}$" }
+    post:
+      operationId: prepareOwnerInboxConfirmation
+      tags: [Owner delegates]
+      description: Prepare a five-minute confirmation in the owner verified human client. No approval is minted.
+      security: [{bearerAuth: []}, {cookieAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/OwnerInboxPrepare" }
+      responses:
+        "201":
+          description: Owner-scoped result
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OwnerInboxConfirmation" }
+        "400": { description: Invalid request }
+        "401": { description: Missing or invalid credential }
+        "403": { description: Verified human proof or confirmation token refused }
+        "404": { description: Not found in this caller's workspace and owner scope }
+        "409": { description: Already decided, expired, stale action, or replacement required; refresh the item }
+        "429": { description: Confirmation preparation rate limit }
+        "503": { description: Inbox unavailable; no decision was fabricated }
+  /api/v1/workspaces/{workspaceId}/delegates/inbox/requests/{requestId}/confirmations/{confirmationId}:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - name: requestId
+        in: path
+        required: true
+        schema: { type: string, pattern: "^(apq|huq)_[A-Za-z0-9]{8,64}$" }
+      - name: confirmationId
+        in: path
+        required: true
+        schema: { type: string, pattern: "^icf_[a-f0-9]{32}$" }
+    post:
+      operationId: confirmOwnerInboxRequest
+      tags: [Owner delegates]
+      description: Atomically consume a client-bound confirmation and decide the exact request.
+      security: [{bearerAuth: []}, {cookieAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/OwnerInboxConfirm" }
+      responses:
+        "200":
+          description: Owner-scoped result
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OwnerInboxItem" }
+        "400": { description: Invalid request }
+        "401": { description: Missing or invalid credential }
+        "403": { description: Verified human proof or confirmation token refused }
+        "404": { description: Not found in this caller's workspace and owner scope }
+        "409": { description: Already decided, expired, stale action, or replacement required; refresh the item }
+        "429": { description: Confirmation preparation rate limit }
+        "503": { description: Inbox unavailable; no decision was fabricated }
+  /api/v1/workspaces/{workspaceId}/delegates/inbox/requests/{requestId}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - name: requestId
+        in: path
+        required: true
+        schema: { type: string, pattern: "^(apq|huq)_[A-Za-z0-9]{8,64}$" }
+    post:
+      operationId: cancelOwnerInboxRequest
+      tags: [Owner delegates]
+      description: Cancel a still-pending item as its immutable originating Relay identity.
+      security: [{bearerAuth: []}]
+      responses:
+        "200":
+          description: Owner-scoped result
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/OwnerInboxItem" }
+        "400": { description: Invalid request }
+        "401": { description: Missing or invalid credential }
+        "403": { description: Verified human proof or confirmation token refused }
+        "404": { description: Not found in this caller's workspace and owner scope }
+        "409": { description: Already decided, expired, stale action, or replacement required; refresh the item }
+        "429": { description: Confirmation preparation rate limit }
+        "503": { description: Inbox unavailable; no decision was fabricated }
   /api/v1/workspaces/{workspaceId}/delegates/inbox/reviewers/{grantId}:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -5092,8 +5253,9 @@ paths:
       operationId: putDelegationPolicy
       tags: [Owner delegates]
       description: |
-        Human-only, workspace owner/admin. The
-        workspace switch (`delegation_enabled`, off by default) and limits.
+        Human-only, workspace owner/admin. Sets the workspace switch
+        (`delegation_enabled`) and limits. New workspaces start with delegation
+        enabled. Workspaces without a stored policy use the disabled fallback.
         The fields given are set; an omitted field keeps its stored value
         (the defaults `max_expiry_days` 90, `allowed_classes` null,
         `require_tier_o` [], `code_owner_match` any_path when no policy exists
@@ -5782,7 +5944,11 @@ paths:
     delete:
       operationId: hardDeleteSession
       description: |
-        Organization owner/admin or bootstrap bearer. Permanently erases one
+        Organization owner/admin or bootstrap bearer for any session; a member
+        for a session they own only (Control sends the caller's user id to the
+        pipeline's owner-only erase route, which proves ownership; 403
+        `not_session_owner` otherwise, without saying whether the session
+        exists; 501 while `session_delete_own` is false). Permanently erases one
         session and its derived server-side artifacts through the session
         pipeline; membership is untouched. Idempotent: repeating it returns the
         same receipt. Audited as `session.hard_delete.requested` before any data
@@ -5801,7 +5967,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/SessionErasure" }
         "400": { description: "`invalid_session_id` or `invalid_session_target`" }
-        "403": { description: "Owner/admin role required, `operator_controls_not_entitled`, or cross-origin cookie request" }
+        "403": { description: "`not_session_owner` (a member, for a session they do not own or whose ownership cannot be proven), `operator_controls_not_entitled`, or cross-origin cookie request" }
         "404": { description: "Organization not found, or `workspace_not_found`" }
         "501": { description: "`not_implemented`: the session pipeline erase is not configured or not yet available" }
         "502": { description: "`session_erasure_failed` (carries the receipt as `erasure`) or `invalid_session_erasure_response`" }
@@ -5824,7 +5990,8 @@ paths:
     get:
       operationId: getSessionErasure
       description: |
-        Organization owner/admin or bootstrap bearer. The pipeline's erase
+        Organization owner/admin or bootstrap bearer; a member for a session
+        they own only (403 `not_session_owner` otherwise). The pipeline's erase
         receipt plus the audit record, for verifying a delete. Never gated by
         SELFHOST_OPERATOR_CONTROLS.
       responses:
@@ -5834,7 +6001,7 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/SessionErasure" }
         "400": { description: "`invalid_session_id` or `invalid_session_target`" }
-        "403": { description: Owner/admin role required }
+        "403": { description: "`not_session_owner`: a member, for a session they do not own" }
         "404": { description: "Organization not found, `workspace_not_found`, or `erasure_not_found`" }
         "501": { description: "`not_implemented`: the session pipeline erase is not configured or not yet available" }
         "502": { description: "`invalid_session_erasure_response`" }
@@ -5959,12 +6126,13 @@ paths:
                 key:
                   type: string
                   writeOnly: true
+                  description: For Devin, a current API v3 cog_ PAT or service-user key. Legacy apk_ and apk_user_ keys are unsupported. A PAT inherits its creator's permissions and organization memberships.
                 orgId:
                   type: string
-                  description: Required for Devin (Cognition organization ID).
+                  description: Required for Devin. Copy the organization ID from the top of Settings > Devin API; this selects the organization for validation and does not narrow the PAT's scope.
       responses:
         "200":
-          description: "{connection, environmentDiscovery?, environmentSetup?}: the validated connection hint and timestamp, never the key. For replicas (when SELFHOST_REPLICAS_ENABLED is on), every environment of the connected organization gets Relay by default, including ones discovered later on sync. A fresh connect (none before it, or after a disconnect) turns the default on and enables and registers every environment; a re-connect over an existing connection (key rotation) keeps the default and every opt-out and runs the sync semantics (environmentSetup.allEnvironments is the current default). environmentDiscovery is the discovery report ({status: ok|partial|failed, environments: [{environmentId, name, status: discovered|known}]}) and environmentSetup is {allEnvironments, environments: [per-environment enable and registration result, as POST .../replicas/environment-mcp]}. A connect whose provider organization is already connected in another workspace is refused with 403 organization_shared and saves nothing; concurrent first connects of one organization are serialized per organization, so exactly one wins. Other setup failures are reported there and never fail the connect; the connection is saved. A connection saved before that rule whose organization is connected elsewhere admits no token and enables nothing (a re-connect over it is refused with 403 organization_shared). Admins opt out per environment."
+          description: "{connection, environmentDiscovery?, environmentSetup?}: the validated connection hint and timestamp, never the key. For Devin, validation proves organization session-list access only; sending requires ManageOrgSessions and a real delivery test. For replicas (when SELFHOST_REPLICAS_ENABLED is on), every environment of the connected organization gets Relay by default, including ones discovered later on sync. A fresh connect (none before it, or after a disconnect) turns the default on and enables and registers every environment; a re-connect over an existing connection (key rotation) keeps the default and every opt-out and runs the sync semantics (environmentSetup.allEnvironments is the current default). environmentDiscovery is the discovery report ({status: ok|partial|failed, environments: [{environmentId, name, status: discovered|known}]}) and environmentSetup is {allEnvironments, environments: [per-environment enable and registration result, as POST .../replicas/environment-mcp]}. A connect whose provider organization is already connected in another workspace is refused with 403 organization_shared and saves nothing; concurrent first connects of one organization are serialized per organization, so exactly one wins. Other setup failures are reported there and never fail the connect; the connection is saved. A connection saved before that rule whose organization is connected elsewhere admits no token and enables nothing (a re-connect over it is refused with 403 organization_shared). Admins opt out per environment."
         "400":
           description: Invalid key, organization or field
         "403":
@@ -6663,6 +6831,109 @@ paths:
         "409": { $ref: "#/components/responses/SessionAccessFailure" }
         "503": { $ref: "#/components/responses/SessionAccessFailure" }
         "504": { $ref: "#/components/responses/SessionAccessFailure" }
+  /cloud/api/v1/workspaces/{workspaceId}/directory/groups:
+    $ref: "./docs/directory-groups-openapi.yaml#/paths/~1api~1v1~1workspaces~1{workspaceId}~1directory~1groups"
+  /cloud/api/v1/workspaces/{workspaceId}/directory/groups/{groupId}:
+    $ref: "./docs/directory-groups-openapi.yaml#/paths/~1api~1v1~1workspaces~1{workspaceId}~1directory~1groups~1{groupId}"
+  /cloud/api/v1/workspaces/{workspaceId}/directory/groups/{groupId}/members:
+    $ref: "./docs/directory-groups-openapi.yaml#/paths/~1api~1v1~1workspaces~1{workspaceId}~1directory~1groups~1{groupId}~1members"
+  /cloud/api/v1/workspaces/{workspaceId}/directory/groups/{groupId}/members/{userId}:
+    $ref: "./docs/directory-groups-openapi.yaml#/paths/~1api~1v1~1workspaces~1{workspaceId}~1directory~1groups~1{groupId}~1members~1{userId}"
+  /cloud/api/v1/workspaces/{workspaceId}/sessions/{sessionId}/access/groups:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - $ref: "#/components/parameters/SessionId"
+    get:
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      operationId: listSessionGroupShares
+      description: |
+        Directory groups currently on this session's ACL. Control checks that
+        the caller is a session access administrator before it reads or
+        publishes the workspace directory. A denial does not publish and does
+        not say whether the session or a group exists. The response `groups`
+        are `{groupId, group_id, display_name, gid, perm, state}`. Policy
+        groups that are not directory groups are omitted.
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionGroupShareAnswer"
+        "400": { $ref: "#/components/responses/SessionAccessFailure" }
+        "403": { $ref: "#/components/responses/SessionAccessFailure" }
+        "404": { $ref: "#/components/responses/SessionAccessFailure" }
+        "409": { $ref: "#/components/responses/SessionAccessFailure" }
+        "503": { $ref: "#/components/responses/SessionAccessFailure" }
+    post:
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      operationId: shareSessionWithGroup
+      description: |
+        Grant one active workspace directory group `r` on this session.
+        Control publishes the directory, reads the gid relaygate allocated,
+        and replaces the ACL with that one entry added. The write names this
+        workspace and the directory version just read. Relaygate compares that
+        version in the same transaction as the ACL change. Mode and per-person
+        grants are left unchanged. A second grant of the same group does not
+        write. A stale directory is 409 `directory_stale` and nothing is
+        written to the session. A new grant from a snapshot whose lease has
+        ended is 409 `directory_expired` and nothing is written; publish the
+        directory and retry. Removing a grant still succeeds. A cookie-carried
+        request needs an allowed Origin.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SessionGroupShareChange"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionGroupShareAnswer"
+        "400": { $ref: "#/components/responses/SessionAccessFailure" }
+        "403": { $ref: "#/components/responses/SessionAccessFailure" }
+        "404": { $ref: "#/components/responses/SessionAccessFailure" }
+        "409": { $ref: "#/components/responses/SessionAccessFailure" }
+        "503": { $ref: "#/components/responses/SessionAccessFailure" }
+        "504": { $ref: "#/components/responses/SessionAccessFailure" }
+    delete:
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      operationId: unshareSessionFromGroup
+      description: |
+        Remove one workspace directory group's entries from this session.
+        The group may be active or tombstoned. Other ACL entries stay,
+        including another retired share. The write names this workspace and
+        the directory version just read. Mode and per-person grants are left
+        unchanged. Removing a group that is not on the ACL does not write.
+        A cookie-carried request needs an allowed Origin.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SessionGroupShareChange"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionGroupShareAnswer"
+        "400": { $ref: "#/components/responses/SessionAccessFailure" }
+        "403": { $ref: "#/components/responses/SessionAccessFailure" }
+        "404": { $ref: "#/components/responses/SessionAccessFailure" }
+        "409": { $ref: "#/components/responses/SessionAccessFailure" }
+        "503": { $ref: "#/components/responses/SessionAccessFailure" }
+        "504": { $ref: "#/components/responses/SessionAccessFailure" }
   /cloud/api/v1/workspaces/{workspaceId}/sessions/{sessionId}/access/reset:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -7109,9 +7380,11 @@ paths:
         whose role changed, gets 403 `forbidden` and none of the page; an
         outage during that check is 502 and also drops the page.
 
-        Not configured means the `session_access` capability is off: session
-        access (read-token mints carrying the reader kind, and
-        SESSION_READ_API_MCP_READS) or the read API URL is not configured.
+        Requires the read API URL and SESSION_READ_API_MCP_READS. Normally
+        the `session_access` capability must be on. A direct Reader without
+        relaygate and with reader_kind minting disabled can opt in using
+        SESSION_READ_DIRECT_WORK_GROUPS=true. This enables only work-group
+        reads and leaves the session_access capability unchanged.
 
         A 200 is the Reader's page as sent. Every error uses
         `{"error":{"code","message","reason"?}}` (WorkGroupsError); only a 501
@@ -7163,8 +7436,8 @@ paths:
             a snake_case token of at most 64 characters
             (`work_group_viewer_scope_unavailable`,
             `work_group_cursor_unavailable`, ...); otherwise it is
-            `work_groups_not_configured`, which also answers when session
-            access or the Reader is not configured here or a legacy v1 read returns
+            `work_groups_not_configured`, which also answers when this
+            route or the Reader is not configured here or a legacy v1 read returns
             404. For v2, an ambiguous Reader 404 returns 502 upstream_failed.
           content:
             application/json:
@@ -11538,6 +11811,89 @@ paths:
           description: Wrong credential
         "413":
           description: payload_too_large (64 KiB)
+  /api/v1/workspaces/{workspaceId}/agent-wake-webhooks:
+    get:
+      operationId: listAgentWakeWebhooks
+      tags: [agent-wake]
+      summary: The workspace's agent wake webhooks. Owner or admin, signed in as a person (cli:auth). Secrets are never returned.
+      parameters:
+        - { name: workspaceId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: "{webhooks: [{id, agent, channels, url, status (creating, active or cleanup), created_by, created_at}]}"
+        "403":
+          description: Not a current owner or admin
+        "404":
+          description: Off, or workspace not found
+    post:
+      operationId: createAgentWakeWebhook
+      tags: [agent-wake]
+      summary: Wake a Relay agent's callback on its DMs, @mentions and the listed channels. Creates the Relaycast subscriptions with the workspace key.
+      parameters:
+        - { name: workspaceId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [agent, url, secret]
+              properties:
+                agent: { type: string, description: A Relay agent name in the workspace }
+                url: { type: string, description: https callback on an origin in SELFHOST_AGENT_WAKE_CALLBACK_ORIGINS }
+                secret: { type: string, description: "The subscriber's Standard Webhooks secret: whsec_ + base64 of 24 to 64 bytes" }
+                channels: { type: array, maxItems: 10, items: { type: string } }
+      responses:
+        "201":
+          description: "{id, agent, channels, url, status: active, created_at}"
+        "400":
+          description: invalid_request, invalid_agent, invalid_callback, invalid_secret or invalid_channels
+        "403":
+          description: Not a current owner or admin, or cross-origin cookie write
+        "404":
+          description: Off, workspace not found, or unknown_agent
+        "409":
+          description: limit_reached (10 per workspace) or relay_unavailable (no Relay workspace)
+        "502":
+          description: relay_subscription_failed, or relay_unavailable (Relaycast unreachable). Subscriptions already made are deleted; any that cannot be are kept on the webhook in cleanup
+  /api/v1/workspaces/{workspaceId}/agent-wake-webhooks/{hookId}:
+    delete:
+      operationId: deleteAgentWakeWebhook
+      tags: [agent-wake]
+      summary: Delete the webhook and its Relaycast subscriptions. Owner or admin.
+      parameters:
+        - { name: workspaceId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: hookId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: "{id, deleted: true} | {id, deleted: true, relaycast_subscriptions_left} (workspace rebound; subscriptions on the old Relaycast workspace must be removed there)"
+        "404":
+          description: Off, or no such webhook in this workspace
+        "502":
+          description: Relaycast could not delete a subscription; the webhook is kept with the ones left
+  /api/v1/agent-wake/relay-events/{hookId}:
+    post:
+      operationId: receiveAgentWakeRelayEvent
+      tags: [agent-wake]
+      summary: Relaycast delivery for one agent wake webhook, verified with Standard Webhooks v1. A matching message is forwarded to the callback as an MCP Events relay.message or relay.channel_message.
+      security: []
+      parameters:
+        - { name: hookId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: webhook-id, in: header, required: true, schema: { type: string } }
+        - { name: webhook-timestamp, in: header, required: true, schema: { type: string } }
+        - { name: webhook-signature, in: header, required: true, schema: { type: string } }
+      responses:
+        "200":
+          description: "{ok, delivered} | {ok, delivered: false, refused} (the callback refused with a 4xx) | {ok, delivered: false, agent_changed: true} (the name now belongs to another agent)"
+        "400":
+          description: Invalid event body
+        "401":
+          description: Bad or missing signature
+        "410":
+          description: Webhook gone or not active, creator no longer an owner or admin, workspace rebound, or origin no longer allowed
+        "503":
+          description: The callback failed or timed out, or Relaycast could not be reached to check the thread parent or the agent; Relaycast retries
   /api/v1/events-shim/shims:
     post:
       operationId: createEventsShim
@@ -11726,8 +12082,148 @@ paths:
           description: Unknown or expired MCP URL.
         "503":
           description: "`unavailable` (Relaycast refused or unreachable; retry-after 60) or `not_configured` (no RELAYCAST_INTERNAL_SECRET)."
+  /api/v1/workspaces/{workspaceId}/integrations/{provider}/flow-repositories:
+    parameters:
+      - { in: path, name: workspaceId, required: true, schema: { type: string, format: uuid } }
+      - { in: path, name: provider, required: true, schema: { enum: [github, gitlab] } }
+    post:
+      operationId: approveFlowRepository
+      summary: Approve a connected repository for member Flows runs
+      description: Owner/admin only; workflows opt-in requires a current owner. Pins numeric repository, connection and authorization revision.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FlowRepositoryApproval' }
+      responses:
+        '200': { description: Approved with numeric repositoryId }
+        '403': { description: Membership, workflow-owner or provider permission refused }
+        '503': { description: Provider unavailable }
+    delete:
+      operationId: revokeFlowRepositoryApproval
+      summary: Remove repository approval for subsequent admission and refresh
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: '#/components/schemas/FlowRepositoryApproval' }
+      responses:
+        '200': { description: Approval removed }
+        '403': { description: Owner/admin required }
+  /internal/v1/flows/credentials/membership:
+    post:
+      operationId: verifyFlowMembership
+      security: [{ flowBrokerAuth: [] }]
+      description: Service-only canonical provider authority. See docs/flow-provider-broker.md for each action. No /cloud alias. Off when the broker secret is unset. Repository grants pin canonical identity, numeric repository, connection and authorization revision. GitLab request and response bytes use base64; no broad token is returned.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Verified grant, limited credential, project response, membership or Slack binding/result }
+        '400': { description: Invalid action body or unsupported project operation }
+        '401': { description: Dedicated broker service credential required }
+        '403': { description: Canonical membership, provider permission or tenant binding refused }
+        '404': { description: Broker disabled or connection/recipient unavailable }
+        '409': { description: Authorization revision, pinned base or grant changed }
+        '503': { description: Provider unavailable or limited token could not be verified }
+  /internal/v1/flows/credentials/repository/admit:
+    post:
+      operationId: admitFlowRepository
+      security: [{ flowBrokerAuth: [] }]
+      description: Service-only canonical provider authority. See docs/flow-provider-broker.md for each action. No /cloud alias. Off when the broker secret is unset. Repository grants pin canonical identity, numeric repository, connection and authorization revision. GitLab request and response bytes use base64; no broad token is returned.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Verified grant, limited credential, project response, membership or Slack binding/result }
+        '400': { description: Invalid action body or unsupported project operation }
+        '401': { description: Dedicated broker service credential required }
+        '403': { description: Canonical membership, provider permission or tenant binding refused }
+        '404': { description: Broker disabled or connection/recipient unavailable }
+        '409': { description: Authorization revision, pinned base or grant changed }
+        '503': { description: Provider unavailable or limited token could not be verified }
+  /internal/v1/flows/credentials/repository/credential:
+    post:
+      operationId: issueFlowRepositoryCredential
+      security: [{ flowBrokerAuth: [] }]
+      description: Service-only canonical provider authority. See docs/flow-provider-broker.md for each action. No /cloud alias. Off when the broker secret is unset. Repository grants pin canonical identity, numeric repository, connection and authorization revision. GitLab request and response bytes use base64; no broad token is returned.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Verified grant, limited credential, project response, membership or Slack binding/result }
+        '400': { description: Invalid action body or unsupported project operation }
+        '401': { description: Dedicated broker service credential required }
+        '403': { description: Canonical membership, provider permission or tenant binding refused }
+        '404': { description: Broker disabled or connection/recipient unavailable }
+        '409': { description: Authorization revision, pinned base or grant changed }
+        '503': { description: Provider unavailable or limited token could not be verified }
+  /internal/v1/flows/credentials/repository/gitlab:
+    post:
+      operationId: proxyFlowGitlab
+      security: [{ flowBrokerAuth: [] }]
+      description: Service-only canonical provider authority. See docs/flow-provider-broker.md for each action. No /cloud alias. Off when the broker secret is unset. Repository grants pin canonical identity, numeric repository, connection and authorization revision. GitLab request and response bytes use base64; no broad token is returned.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Verified grant, limited credential, project response, membership or Slack binding/result }
+        '400': { description: Invalid action body or unsupported project operation }
+        '401': { description: Dedicated broker service credential required }
+        '403': { description: Canonical membership, provider permission or tenant binding refused }
+        '404': { description: Broker disabled or connection/recipient unavailable }
+        '409': { description: Authorization revision, pinned base or grant changed }
+        '503': { description: Provider unavailable or limited token could not be verified }
+  /internal/v1/flows/credentials/slack:
+    post:
+      operationId: executeFlowSlack
+      security: [{ flowBrokerAuth: [] }]
+      description: Service-only canonical provider authority. See docs/flow-provider-broker.md for each action. No /cloud alias. Off when the broker secret is unset. Repository grants pin canonical identity, numeric repository, connection and authorization revision. GitLab request and response bytes use base64; no broad token is returned.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Verified grant, limited credential, project response, membership or Slack binding/result }
+        '400': { description: Invalid action body or unsupported project operation }
+        '401': { description: Dedicated broker service credential required }
+        '403': { description: Canonical membership, provider permission or tenant binding refused }
+        '404': { description: Broker disabled or connection/recipient unavailable }
+        '409': { description: Authorization revision, pinned base or grant changed }
+        '503': { description: Provider unavailable or limited token could not be verified }
+  /internal/v1/flows/credentials/slack/workspace:
+    post:
+      operationId: resolveFlowSlackWorkspace
+      security: [{ flowBrokerAuth: [] }]
+      description: Service-only canonical provider authority. See docs/flow-provider-broker.md for each action. No /cloud alias. Off when the broker secret is unset. Repository grants pin canonical identity, numeric repository, connection and authorization revision. GitLab request and response bytes use base64; no broad token is returned.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { type: object }
+      responses:
+        '200': { description: Verified grant, limited credential, project response, membership or Slack binding/result }
+        '400': { description: Invalid action body or unsupported project operation }
+        '401': { description: Dedicated broker service credential required }
+        '403': { description: Canonical membership, provider permission or tenant binding refused }
+        '404': { description: Broker disabled or connection/recipient unavailable }
+        '409': { description: Authorization revision, pinned base or grant changed }
+        '503': { description: Provider unavailable or limited token could not be verified }
 components:
   securitySchemes:
+    flowBrokerAuth:
+      type: http
+      scheme: bearer
+      description: RELAYFILE_CONTROL_BROKER_SECRET only. Never a user session or worker token.
     customerSupportService:
       type: http
       scheme: bearer
@@ -11943,6 +12439,57 @@ components:
       description: A declared `expected_assets[].name`; one path segment.
       schema: { type: string, maxLength: 255, pattern: "^[A-Za-z0-9][A-Za-z0-9_+-]*(?:\\.[A-Za-z0-9_+-]+)*$" }
   schemas:
+    FlowRepositoryApproval:
+      type: object
+      required: [owner, repo]
+      properties:
+        owner: { type: string }
+        repo: { type: string }
+        workflows: { type: boolean, description: GitHub-only explicit workflow-file writes; requires owner }
+    OwnerInboxItem:
+      type: object
+      required: [kind, request_id, status, severity, requester, action_digest, approve_url, created_at, expires_at]
+      description: Unified v1 item. Only the human owner receives answers. Agent and OAuth reviewer projections omit answers and never carry confirmation capabilities.
+      properties:
+        kind: { type: string, enum: [approval, question] }
+        request_id: { type: string }
+        status: { type: string, enum: [pending, approved, denied, answered, expired, cancelled] }
+        severity: { type: string, enum: [blocking, urgent, normal] }
+        requester: { type: object, required: [agent_id, name], properties: { agent_id: {type: string}, name: {type: string} } }
+        action_digest: { type: string, pattern: "^[a-f0-9]{64}$" }
+        approve_url: { type: string, format: uri }
+        created_at: { type: string, format: date-time }
+        expires_at: { type: [string, "null"], format: date-time }
+        question: { type: string }
+        answer: { type: [string, "null"], description: Human-owner projection only; review consent never grants answer sharing. }
+        actions: { type: array, items: { $ref: "#/components/schemas/DelegationActionRef" } }
+        single_use: { type: boolean }
+        replacement_required: { type: boolean }
+    OwnerInboxPrepare:
+      type: object
+      additionalProperties: false
+      required: [decision, action_digest]
+      properties:
+        decision: { type: string, enum: [approve, deny, answer] }
+        action_digest: { type: string, pattern: "^[a-f0-9]{64}$" }
+        answer: { type: string, minLength: 1, maxLength: 4000 }
+    OwnerInboxConfirm:
+      type: object
+      additionalProperties: false
+      required: [confirmation_token, action_digest]
+      properties:
+        confirmation_token: { type: string, pattern: "^[a-f0-9]{64}$", description: Secret human-client capability; never put in a URL or agent response. }
+        action_digest: { type: string, pattern: "^[a-f0-9]{64}$" }
+    OwnerInboxConfirmation:
+      type: object
+      required: [confirmation_id, confirmation_token, expires_at, decision, action_digest, request]
+      properties:
+        confirmation_id: { type: string, pattern: "^icf_[a-f0-9]{32}$" }
+        confirmation_token: { type: string, pattern: "^[a-f0-9]{64}$" }
+        expires_at: { type: string, format: date-time }
+        decision: { type: string, enum: [approve, deny, answer] }
+        action_digest: { type: string, pattern: "^[a-f0-9]{64}$" }
+        request: { $ref: "#/components/schemas/OwnerInboxItem" }
     DelegationActionClass:
       type: string
       enum: [merge, pr_ops, deploy, release, secret_change, destructive, spend, external_comms, prompt_approval, config_change]
@@ -12093,7 +12640,7 @@ components:
             name: { type: string }
         question: { type: string }
         severity: { type: string, enum: [blocking, urgent, normal] }
-        status: { type: string, enum: [pending, answered] }
+        status: { type: string, enum: [pending, answered, expired, cancelled] }
         answer: { type: [string, "null"] }
         created_at: { type: string, format: date-time }
         answered_at: { type: [string, "null"], format: date-time }
@@ -12102,7 +12649,7 @@ components:
       required: [request_id, status, actions, note, severity, single_use, requester, approval_id, expires_at, created_at, decided_at]
       properties:
         request_id: { type: string, pattern: "^apq_[A-Za-z0-9]{8,64}$" }
-        status: { type: string, enum: [pending, approved, denied, expired] }
+        status: { type: string, enum: [pending, approved, denied, expired, cancelled] }
         actions: { type: array, items: { $ref: "#/components/schemas/DelegationActionRef" } }
         note: { type: [string, "null"] }
         severity: { type: string, enum: [blocking, urgent, normal] }
@@ -13111,7 +13658,7 @@ components:
         updatedAt: { type: string, format: date-time }
     FeatureCapabilities:
       type: object
-      required: [flows, relayfile, chief, usage, launch, usage_people, events_shim, teams, session_delete, session_access, enrollment_keys, enrollment_self_mint]
+      required: [flows, relayfile, chief, usage, launch, usage_people, events_shim, teams, session_delete, session_delete_own, session_access, enrollment_keys, enrollment_self_mint]
       additionalProperties: false
       description: Optional features selected by SELFHOST_FEATURES, plus configured operator capabilities. session_delete is derived from erase wiring, the operator-controls gate and a pipeline liveness probe, and session_access from session-read configuration, not SELFHOST_FEATURES.
       properties:
@@ -13125,7 +13672,10 @@ components:
         teams: { type: boolean }
         session_delete:
           type: boolean
-          description: True when the erase API URL and dedicated secret are configured, operator controls permit writes, and a cached probe shows the pipeline's erase route is enabled and accepts Control's secret (a GET for a sentinel key answers 404 erasure_not_found, or 200 with a valid receipt for that key). False when the pipeline answers 501, 401, any other status, or is unreachable. Not a per-session storage verdict; owner/admin authorization is still required for DELETE.
+          description: True when the erase API URL and dedicated secret are configured, operator controls permit writes, and a cached probe shows the pipeline's erase route is enabled and accepts Control's secret (a GET for a sentinel key answers 404 erasure_not_found, or 200 with a valid receipt for that key). False when the pipeline answers 501, 401, any other status, or is unreachable. Not a per-session storage verdict; DELETE still checks the caller (owner/admin for any session).
+        session_delete_own:
+          type: boolean
+          description: True when the erase API is configured, operator controls permit writes, and a cached probe of the pipeline's GET /internal/v1/session-erase/capabilities answers 200 with features.session_delete_own true. Members may then DELETE sessions they own; the pipeline proves ownership on every request. Any other answer, or an unreachable pipeline, is false. Not a per-session grant.
         session_access:
           type: boolean
           description: True when the session access routes are configured (SESSION_READ_MINT_INCLUDE_READER_KIND and SESSION_READ_API_MCP_READS on, and a History URL configured), so the dashboard may offer per-session access management. Configuration availability only; it grants nothing, and the routes still check rth:read and relaygate still decides who administers each session.
@@ -13187,6 +13737,20 @@ components:
           const: urn:ietf:params:oauth:grant-type:device_code
         device_code:
           type: string
+        desktop_code_verifier:
+          type: string
+          pattern: "^[A-Za-z0-9._~-]{43,128}$"
+          description: |
+            Required on every poll of a Desktop proof-bound grant, including
+            after ordinary approval without Desktop consent. Wrong/missing
+            proof or supplying it to an unbound legacy grant returns
+            invalid_grant without consuming the grant or minting a session.
+        code_verifier:
+          type: string
+          minLength: 43
+          maxLength: 128
+          pattern: "^[A-Za-z0-9._~-]+$"
+          description: Required to redeem an ios_native device grant.
     OAuthTokenPair:
       type: object
       required:
@@ -13212,6 +13776,13 @@ components:
           format: date-time
         scope:
           type: string
+        client_kind:
+          const: ios_native
+          description: Present on a redeemed native iOS grant.
+        workspace_id:
+          type: string
+          format: uuid
+          description: Approved workspace for the ios_native session.
         api_url:
           type: string
           format: uri
@@ -13226,6 +13797,9 @@ components:
           type: [string, "null"]
         desktop_host_name:
           type: [string, "null"]
+        client_kind:
+          const: ios_native
+          description: Present on an iOS Owner Inbox sign-in request.
         contested:
           type: boolean
           description: |
@@ -13699,6 +14273,48 @@ components:
       properties:
         access:
           $ref: "#/components/schemas/SessionAccessPolicy"
+    SessionGroupShareChange:
+      type: object
+      additionalProperties: false
+      required: [groupId]
+      properties:
+        groupId:
+          type: string
+          format: uuid
+          description: A workspace directory group id. Not an organization team.
+    SessionGroupShare:
+      type: object
+      required: [groupId, group_id, display_name, gid, perm, state]
+      properties:
+        groupId:
+          type: string
+          format: uuid
+        group_id:
+          type: string
+          format: uuid
+        display_name:
+          type: string
+          description: Control group name, or group ID for a legacy unnamed group.
+        gid:
+          type: integer
+          description: The gid relaygate allocated for this group. Never reused.
+        perm:
+          type: string
+          enum: [r, w, rw]
+        state:
+          type: string
+          enum: [active, tombstoned]
+    SessionGroupShareAnswer:
+      type: object
+      required: [access, groups]
+      properties:
+        access:
+          $ref: "#/components/schemas/SessionAccessPolicy"
+        groups:
+          type: array
+          description: Directory groups currently on the ACL. The label text is "shared with" plus display_name.
+          items:
+            $ref: "#/components/schemas/SessionGroupShare"
     SessionAccessChange:
       type: object
       additionalProperties: false
@@ -13809,12 +14425,15 @@ components:
       properties:
         error:
           type: string
-          enum: [invalid_request, unknown_members, not_access_admin, csrf_rejected, forbidden, handoff_not_exchanged, not_found, session_access_not_configured, conflict, session_access_unavailable, session_access_outcome_unknown]
+          enum: [invalid_request, unknown_members, not_access_admin, csrf_rejected, forbidden, handoff_not_exchanged, not_found, session_access_not_configured, group_directory_unavailable, unknown_group, conflict, directory_stale, directory_expired, session_access_unavailable, directory_unavailable, session_access_outcome_unknown]
         message:
           type: string
         currentVersion:
           type: [integer, "null"]
           description: With conflict.
+        directoryVersion:
+          type: [integer, "null"]
+          description: With directory_stale or directory_expired, the directory version relaygate already has.
         emails:
           type: array
           items:
@@ -14961,9 +15580,11 @@ components:
         session is looked up, so it says nothing about whether the session
         exists), csrf_rejected, forbidden or handoff_not_exchanged; 404
         not_found (an administrator naming a session relaygate does not know),
-        session_access_not_configured or a workspace outside the tenant; 409
-        conflict with currentVersion; 503 session_access_unavailable; 504
-        session_access_outcome_unknown (a write whose answer was lost).
+        session_access_not_configured, group_directory_unavailable,
+        unknown_group, or a workspace outside the tenant; 409 conflict with
+        currentVersion, directory_stale, or directory_expired; 503 session_access_unavailable or
+        directory_unavailable; 504 session_access_outcome_unknown (a write
+        whose answer was lost).
       content:
         application/json:
           schema: { $ref: "#/components/schemas/SessionAccessError" }

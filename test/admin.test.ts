@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import test from "node:test";
+import { parse as parseYaml } from "yaml";
 import { createApp } from "../src/app.js";
 import { createAdminModule } from "../src/admin/routes.js";
 import {
@@ -18,6 +19,7 @@ import type { FetchLike } from "../src/admin/connections.js";
 import { migrate } from "../src/migrations.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { close, listen, PGliteDatabase, request } from "./support/harness.js";
+import { WorkspaceGroupDirectory } from "../src/group-directory/store.js";
 
 const BOOTSTRAP = "bootstrap-token-that-is-at-least-32-bytes";
 const SERVICE = "internal-service-token-that-is-at-least-32-bytes";
@@ -178,7 +180,7 @@ async function setup(t: test.TestContext, extra: Partial<SelfhostConfig> = {}, f
     ...extra,
   };
   const store = new ControlPlaneStore(database, KEYRING, 0);
-  const admin = createAdminModule({ config, database, keyring: KEYRING, providers, ...(fetchImpl ? {fetchImpl} : {}) });
+  const admin = createAdminModule({ flowMembership:(workspaceId,userId)=>store.workspaceMembershipForUser(workspaceId,userId), config, database, keyring: KEYRING, providers, ...(fetchImpl ? {fetchImpl} : {}) });
   control.on("request", createApp({ config, store, admin }));
   t.after(async () => {
     await close(control);
@@ -210,6 +212,7 @@ async function setup(t: test.TestContext, extra: Partial<SelfhostConfig> = {}, f
   assert.equal(member.status, 200);
   const workspaceId = workspaces[0]!;
   return {
+    config,
     database,
     connections: admin.connections,
     mock,
@@ -218,12 +221,157 @@ async function setup(t: test.TestContext, extra: Partial<SelfhostConfig> = {}, f
     workspaceId,
     otherWorkspaceId: workspaces[1]!,
     ownerId: org.body.owner.id as string,
+    memberId: member.body.userId as string,
     owner: await deviceToken(controlOrigin, org.body.owner.id, workspaceId),
     member: await deviceToken(controlOrigin, member.body.userId, workspaceId),
   };
 }
 
 const ANTHROPIC = "sk-ant-api03-very-secret-plaintext-value";
+
+test("distributed directory OpenAPI references resolve from the served specification", async t => {
+  const ctx = await setup(t);
+  const primary = await request(ctx.origin, "/openapi.yaml");
+  const fragment = await request(ctx.origin, "/docs/directory-groups-openapi.yaml");
+  assert.equal(primary.status, 200);
+  assert.equal(fragment.status, 200);
+  const spec = parseYaml(primary.raw) as { paths: Record<string, { $ref?: string }> };
+  const directory = parseYaml(fragment.raw) as Record<string, any>;
+  const paths = Object.entries(spec.paths).filter(([path]) => path.startsWith("/cloud/api/v1/workspaces/{workspaceId}/directory/groups"));
+  assert.equal(paths.length, 4);
+  for (const [, item] of paths) {
+    const [file, pointer] = (item.$ref ?? "").split("#");
+    assert.equal(file, "./docs/directory-groups-openapi.yaml");
+    const target = pointer?.split("/").slice(1).reduce<any>((value, segment) =>
+      value?.[segment.replace(/~1/g, "/").replace(/~0/g, "~")], directory);
+    assert.ok(target, `unresolved directory reference: ${item.$ref}`);
+  }
+});
+
+test("directory group list is member-readable; administration validates names and revokes membership on retirement", async t => {
+  const ctx = await setup(t, { sessionReadApi: undefined });
+  const published: Array<{ directoryVersion: number; groups: Array<{ groupId: string; state: string }>; members: Array<{ userId: string; groupRefs: string[] }> }> = [];
+  const gate = createServer(async (incoming, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of incoming) chunks.push(Buffer.from(chunk));
+    published.push(JSON.parse(Buffer.concat(chunks).toString("utf8")));
+    response.writeHead(200, { "content-type": "application/json" });
+    response.end(JSON.stringify({ outcome: "applied" }));
+  });
+  const gateOrigin = await listen(gate);
+  t.after(() => close(gate));
+  ctx.config.sessionReadApi = { url: gateOrigin, publicUrl: gateOrigin, secret: "test-read-secret" };
+  const base = `/api/v1/workspaces/${ctx.workspaceId}/directory/groups`;
+  const memberList = await request(ctx.origin, base, { token: ctx.member });
+  assert.equal(memberList.status, 200);
+  assert.deepEqual(memberList.body, { groups: [] });
+  assert.equal((await request(ctx.origin, base)).status, 401);
+  assert.equal((await request(ctx.origin,
+    `/api/v1/workspaces/${ctx.otherWorkspaceId}/directory/groups`, { token: ctx.member })).status, 404);
+  const memberCreate = await request(ctx.origin, base, { method: "POST", token: ctx.member, body: { display_name: "Readers" } });
+  assert.equal(memberCreate.status, 403);
+  const unknownGroup = randomUUID();
+  assert.equal((await request(ctx.origin, `${base}/${unknownGroup}`, { method: "PATCH", token: ctx.owner,
+    body: { display_name: "Missing" } })).status, 404);
+  assert.equal((await request(ctx.origin, `${base}/${unknownGroup}`, { method: "DELETE", token: ctx.owner })).status, 404);
+  assert.equal((await request(ctx.origin, `${base}/${unknownGroup}/members`, { method: "POST", token: ctx.owner,
+    body: { user_id: ctx.ownerId } })).status, 404);
+  assert.equal((await request(ctx.origin, `${base}/${unknownGroup}/members/${ctx.ownerId}`, { method: "DELETE", token: ctx.owner })).status, 404);
+  for (const name of [" Readers", "", "x".repeat(81), "😀".repeat(81), "A\nB"]) {
+    const bad = await request(ctx.origin, base, { method: "POST", token: ctx.owner, body: { display_name: name } });
+    assert.equal(bad.status, 400, bad.raw);
+  }
+  const unknownMember = await request(ctx.origin, base, { method: "POST", token: ctx.owner,
+    body: { display_name: "Readers", user_ids: [randomUUID()] } });
+  assert.equal(unknownMember.status, 404, unknownMember.raw);
+  const absentHead = await ctx.database.query("SELECT 1 FROM workspace_directory_heads WHERE workspace_id = $1", [ctx.workspaceId]);
+  assert.equal(absentHead.rows.length, 0, "invalid first writes do not enable the directory");
+  const directory = new WorkspaceGroupDirectory(ctx.database, ctx.workspaceId);
+  const before = await request(ctx.origin, base, { token: ctx.owner });
+  assert.deepEqual(before.body.groups, []);
+  const unicode = await request(ctx.origin, base, { method: "POST", token: ctx.owner,
+    body: { display_name: "😀".repeat(41) } });
+  assert.equal(unicode.status, 201, unicode.raw);
+  assert.equal((await request(ctx.origin, `${base}/${unicode.body.group.id}`, { method: "DELETE", token: ctx.owner })).status, 204);
+  const created = await request(ctx.origin, base, { method: "POST", token: ctx.owner,
+    body: { display_name: "Readers", user_ids: [ctx.ownerId] } });
+  assert.equal(created.status, 201, created.raw);
+  const groupId = created.body.group.id as string;
+  assert.equal(created.body.group.member_count, 1);
+  const first = await directory.snapshot();
+  assert.ok(first.members.find(m => m.userId === ctx.ownerId)?.groupRefs.includes(groupId));
+  const duplicate = await request(ctx.origin, base, { method: "POST", token: ctx.owner, body: { display_name: "READERS" } });
+  assert.equal(duplicate.status, 409, duplicate.raw);
+  const list = await request(ctx.origin, base, { token: ctx.owner });
+  assert.equal(list.body.groups[0].display_name, "Readers");
+  assert.equal(list.body.groups[0].id, groupId);
+  assert.equal(list.body.groups[0].state, "active");
+  const memberGroups = await request(ctx.origin, base, { token: ctx.member });
+  assert.equal(memberGroups.status, 200);
+  assert.deepEqual(memberGroups.body, list.body);
+  assert.equal((await request(ctx.origin, `${base}/${groupId}`, { token: ctx.member })).status, 403);
+  assert.equal((await request(ctx.origin, `${base}/${groupId}/members`, { token: ctx.member })).status, 403);
+  assert.equal((await request(ctx.origin, `${base}/${groupId}`, { method: "PATCH", token: ctx.member,
+    body: { display_name: "Forbidden" } })).status, 403);
+  assert.equal((await request(ctx.origin, `${base}/${groupId}`, { method: "DELETE", token: ctx.member })).status, 403);
+  assert.equal((await request(ctx.origin, `${base}/${groupId}/members`, { method: "POST", token: ctx.member,
+    body: { user_id: ctx.memberId } })).status, 403);
+  assert.equal((await request(ctx.origin, `${base}/${groupId}/members/${ctx.ownerId}`, {
+    method: "DELETE", token: ctx.member })).status, 403);
+  const detail = await request(ctx.origin, `${base}/${groupId}`, { token: ctx.owner });
+  assert.deepEqual(detail.body.group.members, [{ user_id: ctx.ownerId }]);
+  const renamed = await request(ctx.origin, `${base}/${groupId}`, { method: "PATCH", token: ctx.owner,
+    body: { display_name: "Editors" } });
+  assert.equal(renamed.status, 200, renamed.raw);
+  assert.deepEqual(await directory.snapshot(), first, "a name-only rename does not change Gate bytes or version");
+  assert.equal(published.length, 3, "a name-only rename is not published to Gate");
+  const added = await request(ctx.origin, `${base}/${groupId}/members`, { method: "POST", token: ctx.owner,
+    body: { user_id: ctx.memberId } });
+  assert.equal(added.status, 200, added.raw);
+  const members = await request(ctx.origin, `${base}/${groupId}/members`, { token: ctx.owner });
+  assert.deepEqual(members.body, { members: [{ user_id: ctx.ownerId }, { user_id: ctx.memberId }].sort((a, b) => a.user_id.localeCompare(b.user_id)),
+    user_ids: [ctx.ownerId, ctx.memberId].sort() });
+  const second = await directory.snapshot();
+  assert.ok(second.directoryVersion > first.directoryVersion);
+  assert.ok(second.members.find(m => m.userId === ctx.memberId)?.groupRefs.includes(groupId));
+  const removed = await request(ctx.origin, `${base}/${groupId}/members/${ctx.memberId}`, { method: "DELETE", token: ctx.owner });
+  assert.equal(removed.status, 204, removed.raw);
+  const third = await directory.snapshot();
+  assert.ok(third.directoryVersion > second.directoryVersion);
+  assert.ok(!third.members.find(m => m.userId === ctx.memberId)?.groupRefs.includes(groupId));
+  const retired = await request(ctx.origin, `${base}/${groupId}`, { method: "DELETE", token: ctx.owner });
+  assert.equal(retired.status, 204, retired.raw);
+  const last = await directory.snapshot();
+  assert.ok(last.directoryVersion > third.directoryVersion);
+  assert.equal(last.groups.find(g => g.groupId === groupId)?.state, "tombstoned");
+  assert.ok(!last.members.find(m => m.userId === ctx.ownerId)?.groupRefs.includes(groupId));
+  const tombstone = await request(ctx.origin, `${base}/${groupId}`, { token: ctx.owner });
+  assert.equal(tombstone.status, 200);
+  assert.equal(tombstone.body.group.state, "tombstoned");
+  assert.equal(tombstone.body.group.display_name, "Editors");
+  assert.deepEqual(tombstone.body.group.members, []);
+  assert.deepEqual((await request(ctx.origin, base, { token: ctx.owner })).body.groups, []);
+  assert.equal(published.length, 6);
+  assert.ok(published.every((item, index) => index === 0 || item.directoryVersion > published[index - 1]!.directoryVersion));
+  assert.equal(published.at(-1)?.groups.find(group => group.groupId === groupId)?.state, "tombstoned");
+  assert.ok(!published.at(-1)?.members.some(member => member.groupRefs.includes(groupId)));
+  const departed = await request(ctx.origin, `/api/v1/organizations/${ctx.organizationId}/memberships/${ctx.memberId}`, {
+    method: "DELETE", token: BOOTSTRAP,
+  });
+  assert.equal(departed.status, 204, departed.raw);
+  assert.ok([401, 404].includes((await request(ctx.origin, base, { token: ctx.member })).status),
+    "a token bound to this workspace does not survive removal from its organization");
+});
+
+test("GitLab OAuth is broker-only and cannot escape through token exports or runtime environment", async t => {
+  const ctx = await setup(t); const secret = "fixture-broad-gitlab-token";
+  await ctx.database.query(`INSERT INTO integration_connections(id,workspace_id,provider,auth_mode,status,credentials_ciphertext,token_type,metadata)
+    VALUES(gen_random_uuid(),$1,'gitlab','oauth2','ready',$2,'Bearer','{}')`, [ctx.workspaceId, encryptSecret(JSON.stringify({ accessToken: secret }), KEYRING.active)]);
+  const token = await request(ctx.origin, `/internal/v1/workspaces/${ctx.workspaceId}/integrations/gitlab/token`, { method: "POST", token: SERVICE, body: {} });
+  assert.equal(token.status, 403); assert.equal(token.body.error, "repository_grant_required"); assert.ok(!token.raw.includes(secret));
+  const environment = await request(ctx.origin, `/internal/v1/workspaces/${ctx.workspaceId}/environment?includeIntegrations=1`, { token: SERVICE });
+  assert.equal(environment.status, 200); assert.ok(!environment.raw.includes(secret)); assert.ok(!("WORKFORCE_INTEGRATION_GITLAB_TOKEN" in environment.body.env));
+});
 
 test("env vars: admin-only writes, write-only values, encryption at rest, runtime read", async (t) => {
   const ctx = await setup(t);
@@ -1120,4 +1268,22 @@ test("cookie writes to secrets and coding agents apply the same origin check as 
   });
   assert.equal(bearerAgent.status, 201);
   assert.equal((await request(ctx.origin, `${base}/cloud-agents/${bearerAgent.body.id}`, { method: "DELETE", token: ctx.owner })).status, 200);
+});
+
+
+test("Flow repository approval DELETE checks cookie Origin before mutating policy", async t => {
+  const ctx=await setup(t,{},async()=>new Response("{}",{status:200}));
+  const route=`/api/v1/workspaces/${ctx.workspaceId}/integrations/github/flow-repositories`;
+  for (const headers of [{origin:"https://elsewhere.example"},{}] as Array<Record<string,string>>) {
+    const result=await request(ctx.origin,route,{method:"DELETE",cookie:`agent_relay_session=${ctx.owner}`,headers,body:{owner:"example",repo:"project"}});
+    assert.equal(result.status,403); assert.equal(result.body.error,"csrf_rejected");
+  }
+});
+
+
+test("Flow repository policy requires canonical membership and is disabled without its resolver", async t=>{
+  const ctx=await setup(t);const route=`/api/v1/workspaces/${ctx.workspaceId}/integrations/github/flow-repositories`;
+  assert.equal((await request(ctx.origin,route,{method:"DELETE",token:ctx.member,body:{owner:"example",repo:"project"}})).status,403);
+  assert.equal((await request(ctx.origin,route,{method:"DELETE",token:ctx.owner,body:{owner:"example",repo:"project"}})).status,200);
+  assert.equal(createAdminModule({config:ctx.config,database:ctx.database,keyring:KEYRING}).flowProviders,undefined);
 });

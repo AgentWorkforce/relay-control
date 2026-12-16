@@ -1,3 +1,4 @@
+import { IOS_NATIVE_CLIENT, IOS_NATIVE_INBOX_SCOPE, parseIosDeviceStart } from "./auth/ios-native-proof.js";
 import { authenticatedCaller, decideOpRequest, enrollmentPath, verifierPath, unavailable as opUnavailable, type OpAuthority } from "./op-intake.js";
 import { page } from "./identity/pages.js";
 import { revokeOrganizationMcpOAuthGrants } from "./mcp/oauth/revocations.js";
@@ -24,7 +25,7 @@ import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import { delegationQuoteSecret, SELFHOST_API_VERSION, type SelfhostConfig } from "./config.js";
 import { browserOriginsFor } from "./site-origins.js";
-import { secureEqual } from "./crypto.js";
+import { hashSecret, secureEqual } from "./crypto.js";
 import type { SqlExecutor } from "./database.js";
 import { adminErrorResponse, type AdminModule } from "./admin/routes.js";
 import { ApiTokenStore, ENROLLMENT_KEY_PREFIX, type AgentIdentityRosterCheck } from "./admin/api-tokens.js";
@@ -58,6 +59,7 @@ import {
 import { mcpReaderMarker, readerKindOf, readSessionRequest, readRefreshRequest, requestReadSession, SessionReadError } from "./session-read.js";
 import { readWorkGroups, workGroupsCursor, workGroupsError, workGroupsUnsupported, type WorkGroupsOutcome } from "./session-intel-work-groups.js";
 import { bearer } from "./auth/bearer.js";
+import { desktopDeviceStart } from "./auth/desktop-device-proof.js";
 import { z } from "zod";
 import {
   acceptedAudiences,
@@ -132,6 +134,7 @@ import { abandonEnvironmentCleanup, disconnectEnvironments, setupEnvironments } 
 import { disconnectReplicas, purgeMemberReplicas, releaseMemberReplicas, ReplicasError } from "./replicas/service.js";
 import { isAmpPath } from "./amp/routes.js";
 import { createEventsShimRoutes, isEventsShimPath } from "./events-shim/routes.js";
+import { createAgentWakeHandler, isAgentWakePath } from "./agent-wake/routes.js";
 import type { AgentLinkDeps } from "./events-shim/agent-link.js";
 import { PostgresEventsShimStore } from "./events-shim/store.js";
 import { purgeMemberAmp, releaseMemberAmp } from "./amp/service.js";
@@ -175,7 +178,10 @@ import { isListedRelayAgent } from "./mcp/team-activity.js";
 import {
   erasureTarget,
   eraseSession,
+  OPERATOR_SCOPE,
+  ownerEraseUnavailable,
   readSessionErasure,
+  type ErasureScope,
   requireErasureApi,
   SessionErasureError,
   SessionErasureProbe,
@@ -312,8 +318,8 @@ async function bodyText(request: IncomingMessage, maxBytes = DEFAULT_BODY_LIMIT_
   return Buffer.concat(chunks).toString("utf8");
 }
 
-async function requestObject(request: IncomingMessage): Promise<JsonObject> {
-  const raw = await bodyText(request);
+async function requestObject(request: IncomingMessage, maxBytes?: number): Promise<JsonObject> {
+  const raw = await bodyText(request, maxBytes);
   if (!raw.trim()) return {};
   const contentType = request.headers["content-type"]?.split(";")[0]?.trim();
   if (contentType === "application/x-www-form-urlencoded") {
@@ -540,19 +546,37 @@ export function createApp(input: {
         log: (message, fields) => console.warn(`[selfhost-api] ${message}`, fields),
       })
     : null;
+  // Does the pipeline offer the owner-only erase a member's DELETE uses?
+  // Read from its feature endpoint, never inferred from the owner route.
+  const ownerErasureProbe = config.sessionErasureApi
+    ? new SessionErasureProbe(config.sessionErasureApi, {
+        feature: "owner",
+        log: (message, fields) => console.warn(`[selfhost-api] ${message}`, fields),
+      })
+    : null;
   // Installation wiring, not an opt-in SELFHOST_FEATURES name or a grant to
   // the caller. DELETE still checks organization role and the operator gate.
   // `wait` false (readiness) never waits on the erase probe.
-  const capabilities = async (wait = true) => ({
-    ...features,
-    session_delete: erasureProbe !== null && operatorControlsEntitled() && await erasureProbe.live(wait),
-    // Session reads follow per-session access (docs/sessions-read-api.md#session-access).
-    session_access: sessionAccessConfigured(config) && Boolean(config.relayhistoryUrl),
-    // Desktop enrollment keys (docs/identity.md): always served.
-    enrollment_keys: true,
-    // Member self-mint at POST /api/v1/me/enrollment-keys (SELFHOST_ENROLLMENT_SELF_RENEWAL).
-    enrollment_self_mint: config.enrollmentSelfRenewal !== false,
-  });
+  const capabilities = async (wait = true) => {
+    // Both probes start together, so a cold read waits at most one probe bound.
+    const [sessionDelete, sessionDeleteOwn] = await Promise.all([
+      erasureProbe !== null && operatorControlsEntitled() ? erasureProbe.live(wait) : false,
+      ownerErasureProbe !== null && operatorControlsEntitled() ? ownerErasureProbe.live(wait) : false,
+    ]);
+    return {
+      ...features,
+      session_delete: sessionDelete,
+      // Members may delete sessions they own (docs/session-erasure.md). Not a
+      // per-session verdict: the pipeline proves ownership on every request.
+      session_delete_own: sessionDeleteOwn,
+      // Session reads follow per-session access (docs/sessions-read-api.md#session-access).
+      session_access: sessionAccessConfigured(config) && Boolean(config.relayhistoryUrl),
+      // Desktop enrollment keys (docs/identity.md): always served.
+      enrollment_keys: true,
+      // Member self-mint at POST /api/v1/me/enrollment-keys (SELFHOST_ENROLLMENT_SELF_RENEWAL).
+      enrollment_self_mint: config.enrollmentSelfRenewal !== false,
+    };
+  };
   // Usage page counters: written only while the `usage` feature is selected.
   const usage = new UsageStore(store.database, () => input.now?.() ?? new Date());
   const desktopReleases = config.desktopReleasesRepo
@@ -620,7 +644,7 @@ export function createApp(input: {
     signer: config.delegationSigning ? new DelegationSigner(config.delegationSigning) : null,
     gateOnly: Boolean(config.relaygatePublicUrl),
     browserOrigins,
-    authenticateAccessToken: (token) => store.authenticateAccessToken(token),
+    authenticateAccessToken: (token, options) => store.authenticateAccessToken(token, options),
     workspaceForUser: (workspaceId, userId) => store.workspaceForUser(workspaceId, userId),
     json,
     workflowOidc: workflowOidcVerifier({
@@ -843,6 +867,18 @@ export function createApp(input: {
     ...(cursorCloud ? { cursorCloud } : {}),
     ...(input.now ? { now: input.now } : {}),
   });
+  // Agent wake webhooks (docs/agent-wake-webhooks.md): off unless callback origins are configured.
+  const agentWake = createAgentWakeHandler({
+    browserOrigins,
+    deps: config.agentWakeCallbackOrigins?.length ? {
+      database: store.database,
+      keyring: config.encryptionKeyring,
+      relaycast: createRelaycastClient({ internalOrigin: config.relaycastUrl, fetchImpl: input.messagingFetch }),
+      publicBaseUrl: config.publicBaseUrl,
+      callbackOrigins: config.agentWakeCallbackOrigins,
+      now: input.now ?? (() => new Date()),
+    } : null,
+  });
   const desktopMcpCredentials = new DesktopMcpCredentials(store.database);
   // Events shim (docs/events-shim.md): webhook inboxes that wake an agent.
   // Off unless the events_shim feature is selected; then every route but
@@ -901,8 +937,13 @@ export function createApp(input: {
     if (bootstrap && headerToken && secureEqual(token, config.bootstrapToken)) {
       return { kind: "bootstrap" };
     }
-    const principal = await store.authenticateAccessToken(token);
+    const principal = await store.authenticateAccessToken(token, { allowIosNative: true });
     if (!principal) throw new HttpError(401, "unauthorized", "Invalid or expired token");
+    const ownIdentity = request.method === "GET" &&
+      ["/api/v1/auth/whoami", "/cloud/api/v1/auth/whoami"].includes(requestPath);
+    if (principal.scopes.includes(IOS_NATIVE_INBOX_SCOPE) && !ownIdentity) {
+      throw new HttpError(403, "insufficient_scope", "This credential permits only Owner Inbox access");
+    }
     return { kind: "user", principal, token };
   }
 
@@ -967,10 +1008,11 @@ export function createApp(input: {
     ) {
       throw notFound();
     }
-    // Agent Relay Desktop also signs in by device code, naming its host; such
-    // a session carries no Desktop marker, so look at the device code itself.
+    // Preserve origin even after a valid ordinary approval clears the host.
+    // A Desktop device flow does not become a staff CLI credential by declining consent.
     const desktopDeviceCode = await store.database.query(
-      "SELECT 1 FROM device_authorizations WHERE api_token_session_id = $1 AND desktop_host_name IS NOT NULL",
+      `SELECT 1 FROM device_authorizations WHERE api_token_session_id = $1
+       AND (desktop_host_name IS NOT NULL OR desktop_proof_required)`,
       [principal.sessionId],
     );
     if (desktopDeviceCode.rows.length > 0) throw notFound();
@@ -1097,6 +1139,32 @@ export function createApp(input: {
       throw new HttpError(403, "forbidden", "Organization admin role required");
     }
     return auth;
+  }
+
+  /**
+   * A member erases only in the workspace their credential is bound to, and
+   * only one they still belong to, exactly as workspaceAccess binds member
+   * reads. The pipeline's owner check sees Control's service bearer, not the
+   * caller's token, so the binding must hold here.
+   */
+  async function memberWorkspaceBound(auth: Auth, workspaceId: string): Promise<void> {
+    if (auth.kind !== "user" || workspaceId !== auth.principal.workspaceId ||
+        !await store.workspaceForUser(workspaceId, auth.principal.userId)) {
+      throw new HttpError(404, "workspace_not_found", "Workspace not found");
+    }
+  }
+
+  /** Owners, admins and the bootstrap bearer erase as operators; anyone else only their own sessions. */
+  async function erasureScope(auth: Auth, organizationId: string): Promise<ErasureScope> {
+    if (auth.kind !== "user") return OPERATOR_SCOPE;
+    // An unexchanged Desktop sign-in handoff never authorizes a permanent erase.
+    if (auth.principal.pendingHandoff) {
+      throw new HttpError(403, "handoff_not_exchanged", "Exchange the sign-in handoff first");
+    }
+    const role = await store.memberRole(organizationId, auth.principal.userId);
+    // Removed since the access check: no erase, not even of their own sessions.
+    if (!role) throw new HttpError(404, "organization_not_found", "Organization not found");
+    return role === "owner" || role === "admin" ? OPERATOR_SCOPE : { kind: "owner", userId: auth.principal.userId };
   }
 
   // Standard installs: the node token proves the node against Relaycast; it
@@ -1573,8 +1641,9 @@ export function createApp(input: {
         : { status: "not_ready", reason: readiness.reason, message: readiness.message, introspection, capabilities: current });
       return;
     }
-    if (method === "GET" && path === "/openapi.yaml") {
-      const location = resolve(dirname(fileURLToPath(import.meta.url)), "../openapi.yaml");
+    if (method === "GET" && (path === "/openapi.yaml" || path === "/docs/directory-groups-openapi.yaml")) {
+      const file = path === "/openapi.yaml" ? "../openapi.yaml" : "../docs/directory-groups-openapi.yaml";
+      const location = resolve(dirname(fileURLToPath(import.meta.url)), file);
       text(response, 200, await readFile(location, "utf8"), "application/yaml");
       return;
     }
@@ -1658,6 +1727,10 @@ export function createApp(input: {
         return;
       }
       if (await replicas.handle(request, response, path, method, { workspaceAccess, bearer, json })) return;
+    }
+    // Agent wake webhooks: 404 before any authentication while off.
+    if (isAgentWakePath(path)) {
+      if (await agentWake(request, response, path, method, { workspaceAccess, bearer, json })) return;
     }
     // Events shim: 404 before any authentication while the feature is off.
     if (isEventsShimPath(path)) {
@@ -2160,10 +2233,14 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
         "Too many device authorization requests",
       );
       const body = await requestObject(request);
+      const iosDevice = parseIosDeviceStart(body);
+      if (iosDevice.kind === "invalid") throw new HttpError(400, "invalid_request", "iOS sign-in requires an S256 challenge");
       const clientName = stringField(body, "client_name", false);
       if (clientName && isDeviceReservedClientName(clientName.trim())) {
         throw new HttpError(400, "invalid_request", "client_name is reserved");
       }
+      const desktop = desktopDeviceStart(body);
+      if ("error" in desktop) throw new HttpError(400, "invalid_request", desktop.error);
       // A device in a Claude Code on the web container names its session
       // (CLAUDE_CODE_REMOTE_SESSION_ID), and optionally the workspace it
       // wants, so approve_relay_device from that same session can approve it.
@@ -2183,19 +2260,24 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
         clientName,
         sanitizeDesktopHostName(body.desktop_host_name),
         {
+          ...(desktop.kind === "desktop" ? { desktopProof: desktop.proof } : {}),
           ...(webSessionId ? { webSessionId, clientIp: clientIp(request) } : {}),
           ...(requestedWorkspaceId ? { requestedWorkspaceId } : {}),
+          ...(iosDevice.kind === IOS_NATIVE_CLIENT ? { iosChallenge: iosDevice.challenge } : {}),
         },
       );
       // Under /cloud/api so it reaches this service on a shared dashboard
       // origin too (the ingress sends only /cloud/api and /login here). A GET
       // redirects to the dashboard's approval page.
-      const verification = `${apiSiteBaseUrl(request)}/cloud/api/v1/auth/device/approve`;
+      const verificationOrigin = iosDevice.kind === IOS_NATIVE_CLIENT
+        ? new URL(dashboardUrlFor(request)).origin : apiSiteBaseUrl(request);
+      const verification = `${verificationOrigin}/cloud/api/v1/auth/device/approve`;
       json(response, 201, {
         device_code: started.deviceCode,
         user_code: started.userCode,
-        verification_uri: verification,
-        verification_uri_complete: `${verification}?user_code=${encodeURIComponent(started.userCode)}`,
+        verification_uri: iosDevice.kind === IOS_NATIVE_CLIENT ? `${verification}?client_kind=${IOS_NATIVE_CLIENT}` : verification,
+        verification_uri_complete: `${verification}?user_code=${encodeURIComponent(started.userCode)}${iosDevice.kind === IOS_NATIVE_CLIENT
+          ? `&client_kind=${IOS_NATIVE_CLIENT}` : ""}`,
         expires_in: Math.max(0, Math.floor((Date.parse(started.expiresAt) - Date.now()) / 1_000)),
         interval: started.intervalSeconds,
       }, true);
@@ -2203,6 +2285,64 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
     }
 
     if (method === "GET" && path === "/api/v1/auth/device/approve") {
+      if (url.searchParams.get("client_kind") === IOS_NATIVE_CLIENT) {
+        const consentUrl = new URL("/cloud/api/v1/auth/device/approve", dashboardUrlFor(request));
+        // Old routed links must reach the approved browser origin before
+        // checking its host-only cookie or rendering a same-origin form.
+        if (requestHost(request) !== consentUrl.host.toLowerCase()) {
+          consentUrl.search = new URLSearchParams({ client_kind: IOS_NATIVE_CLIENT,
+            user_code: url.searchParams.get("user_code") ?? "" }).toString();
+          response.writeHead(303, { location: consentUrl.toString(), "cache-control": "no-store",
+            "referrer-policy": "no-referrer" });
+          response.end();
+          return;
+        }
+        const sessionToken = publicPath.startsWith("/cloud/") ? controlSessionToken(request.headers.cookie) : null;
+        const principal = sessionToken ? await store.authenticateAccessToken(sessionToken) : null;
+        if (!principal?.scopes.includes(ACCOUNT_SCOPE)) {
+          const next = "/cloud/api/v1/auth/device/approve?" + new URLSearchParams({
+            client_kind: IOS_NATIVE_CLIENT, user_code: url.searchParams.get("user_code") ?? "",
+          });
+          response.writeHead(303, { location: `/login?next=${encodeURIComponent(next)}`, "cache-control": "no-store",
+            "referrer-policy": "no-referrer" });
+          response.end();
+          return;
+        }
+        const workspaces = await store.memberWorkspaces(principal.userId);
+        const workspaceOptions = workspaces.map(workspace =>
+          `<option value="${html(workspace.id)}"${workspace.id === principal.workspaceId ? " selected" : ""}>${html(workspace.name)} (${html(workspace.organizationName)})</option>`
+        ).join("");
+        response.setHeader("cache-control", "no-store");
+        response.setHeader("referrer-policy", "no-referrer");
+        response.setHeader("content-security-policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'");
+        text(response, 200, page("Approve Owner Inbox access", `<h1>Approve Owner Inbox access</h1>
+<p>Approving lets the iOS app answer questions and approve or deny Owner Inbox requests in the selected workspace.</p>
+<p>The device must present the verifier from this sign-in. Only approve if you started the sign-in and the code matches your device.</p>
+<form id="consent">
+<label for="user_code">Device code</label>
+<input id="user_code" value="${html(url.searchParams.get("user_code")?.slice(0, 32) ?? "")}" required maxlength="16" autocomplete="off">
+<label for="workspace">Workspace</label>
+<select id="workspace" required>${workspaceOptions}</select>
+<button type="submit">Approve Owner Inbox access</button>
+</form>
+<p id="status" role="status"></p>`, `const form=document.getElementById("consent");
+const status=document.getElementById("status");
+form.addEventListener("submit",async ev=>{
+ev.preventDefault();
+const button=form.querySelector("button");
+button.disabled=true;
+try {
+const r=await fetch(location.pathname,{method:"POST",credentials:"same-origin",headers:{"content-type":"application/json"},
+body:JSON.stringify({action:"approve_ios_native",user_code:document.getElementById("user_code").value,
+workspace_id:document.getElementById("workspace").value})});
+if(r.ok){form.hidden=true;status.textContent="Approved. Return to the iOS app.";return}
+const result=await r.json();
+status.textContent=result.message||"The approval could not be recorded.";
+} catch {status.textContent="Network error. Try again."}
+finally {button.disabled=false}
+});`), "text/html");
+        return;
+      }
       // verification_uri(_complete): a person opened it; send them to the
       // dashboard's approval page, which signs them in first if needed.
       response.writeHead(303, {
@@ -2232,8 +2372,14 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       }
       const body = await requestObject(request);
       const action = stringField(body, "action");
-      if (action !== "approve" && action !== "deny" && action !== "lookup") {
-        throw new HttpError(400, "invalid_request", "action must be lookup, approve, or deny");
+      if (action !== "approve" && action !== "approve_ios_native" && action !== "deny" && action !== "lookup") {
+        throw new HttpError(400, "invalid_request", "Unknown device approval action");
+      }
+      const iosConsent = action === "approve_ios_native";
+      const iosBrowserAccessToken = iosConsent && auth.kind === "user" && !bearer(request) && auth.principal.scopes.includes(ACCOUNT_SCOPE)
+        ? controlSessionToken(request.headers.cookie) : null;
+      if (iosConsent && !iosBrowserAccessToken) {
+        throw new HttpError(403, "native_consent_required", "Approve Owner Inbox access from an account browser session");
       }
       const userCode = stringField(body, "user_code")!;
       if (action === "lookup") {
@@ -2256,6 +2402,7 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
           user_code: found.userCode,
           client_name: found.clientName,
           desktop_host_name: found.desktopHostName,
+          ...(found.clientKind ? { client_kind: found.clientKind } : {}),
           // One of several requests started for the same Claude Code on the web
           // session at once: the dashboard warns before the person approves.
           contested: found.contested,
@@ -2280,15 +2427,25 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       const userId = auth.kind === "bootstrap"
         ? stringField(body, "user_id")!
         : auth.principal.userId;
+      const desktopBrowser = auth.kind === "user" && !bearer(request) &&
+        auth.principal.scopes.includes(ACCOUNT_SCOPE) && !auth.principal.pendingHandoff && !auth.principal.handoff;
       const result = await store.decideDeviceAuthorization({
         userCode,
-        approve: action === "approve",
+        approve: action === "approve" || iosConsent,
         userId,
         workspaceId,
         ...(auth.kind === "user" ? { sessionId: auth.principal.sessionId } : {}),
+        desktopBrowser,
+        ...(desktopBrowser && auth.kind === "user" ? { desktopBrowserCredentialHash: hashSecret(auth.token) } : {}),
+        desktopConsentHost: action === "approve" && body.desktop_consent === true && typeof body.desktop_host_name === "string"
+          ? body.desktop_host_name : null,
+        ...(iosBrowserAccessToken ? { iosBrowserAccessToken } : {}),
       });
       const errors: Record<string, [number, string]> = {
         session_revoked: [401, "Sign in again"],
+        native_consent_required: [403, "Approve Owner Inbox access from an account browser session"],
+        wrong_client_kind: [400, "This code is not an iOS Owner Inbox request"],
+        workspace_mismatch: [403, "This device requested a different workspace"],
         not_found: [404, "Device authorization not found"],
         expired: [410, "Device authorization expired"],
         already_decided: [409, "Device authorization already decided"],
@@ -2317,7 +2474,11 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       if (grantType !== "urn:ietf:params:oauth:grant-type:device_code") {
         throw new HttpError(400, "unsupported_grant_type", "Unsupported grant_type");
       }
-      const result = await store.pollDeviceAuthorization(stringField(body, "device_code")!);
+      if (body.desktop_code_verifier !== undefined && body.code_verifier !== undefined) {
+        throw new HttpError(400, "invalid_request", "A token request cannot combine native proof bindings");
+      }
+      const result = await store.pollDeviceAuthorization(stringField(body, "device_code")!, "device",
+        body.desktop_code_verifier, body.code_verifier);
       if (result.kind === "error") {
         json(response, 400, {
           error: result.error,
@@ -2334,6 +2495,7 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
         access_token_expires_at: result.tokens.accessTokenExpiresAt,
         refresh_token_expires_at: result.tokens.refreshTokenExpiresAt,
         scope: result.tokens.scopes.join(" "),
+        ...(result.iosWorkspaceId ? { client_kind: IOS_NATIVE_CLIENT, workspace_id: result.iosWorkspaceId } : {}),
         // Hosted Cloud's shape: the API base is the site's /cloud mount, and
         // Desktop refuses a sign-in whose api_url is anything else.
         api_url: `${apiSiteBaseUrl(request)}/cloud`,
@@ -3352,12 +3514,13 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       return;
     }
 
-    // Operator session hard delete (docs/session-erasure.md). Erases session
-    // data only: organization membership is never touched.
+    // Session hard delete (docs/session-erasure.md). Owners/admins erase any
+    // session; a member erases only their own, proven by the pipeline's
+    // owner-only route. Erases session data only: membership is never touched.
     const sessionErase = routeMatch(path, /^\/api\/v1\/organizations\/([^/]+)\/sessions\/([^/]+)$/);
     if (sessionErase && method === "DELETE") {
       const [organizationId, sessionId] = sessionErase as [string, string];
-      const auth = await organizationAccess(request, organizationId, true);
+      const auth = await organizationAccess(request, organizationId);
       if (!operatorControlsEntitled()) {
         throw new HttpError(403, "operator_controls_not_entitled", "Operator controls are not enabled for this installation");
       }
@@ -3366,11 +3529,17 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       }
       const api = requireErasureApi(config);
       const target = await erasureTarget(store.database, organizationId, sessionId, url.searchParams);
+      const scope = await erasureScope(auth, organizationId);
+      if (scope.kind === "owner") {
+        await memberWorkspaceBound(auth, target.workspaceId);
+        if (!await ownerErasureProbe?.live()) throw ownerEraseUnavailable();
+      }
       const result = await eraseSession(
         store.database,
         api,
         target,
         auth.kind === "user" ? { kind: "user", userId: auth.principal.userId } : { kind: "bootstrap" },
+        scope,
       );
       json(response, result.status === "in_progress" ? 202 : 200, result, true);
       return;
@@ -3379,10 +3548,16 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
     const sessionErasure = routeMatch(path, /^\/api\/v1\/organizations\/([^/]+)\/sessions\/([^/]+)\/erasure$/);
     if (sessionErasure && method === "GET") {
       const [organizationId, sessionId] = sessionErasure as [string, string];
-      await organizationAccess(request, organizationId, true);
+      const auth = await organizationAccess(request, organizationId);
       const api = requireErasureApi(config);
       const target = await erasureTarget(store.database, organizationId, sessionId, url.searchParams);
-      json(response, 200, await readSessionErasure(store.database, api, target), true);
+      // A member reads only through the owner route, which refuses a session they do not own.
+      const scope = await erasureScope(auth, organizationId);
+      if (scope.kind === "owner") {
+        await memberWorkspaceBound(auth, target.workspaceId);
+        if (!await ownerErasureProbe?.live()) throw ownerEraseUnavailable();
+      }
+      json(response, 200, await readSessionErasure(store.database, api, target, scope), true);
       return;
     }
 

@@ -606,7 +606,7 @@ export function createRelaycastClient(input: {
       status: "active" | "all",
       options: { includeStale?: boolean; signal?: AbortSignal } = {},
     ): Promise<RosterAgent[]> {
-      const query = new URLSearchParams({ status, ...(options.includeStale ? { include_stale: "true" } : {}) });
+      const query = new URLSearchParams({ status, ...(options.includeStale ? { include_stale: "1" } : {}) });
       const data = await labeled("list_agents", () =>
         call("GET", `/v1/agents?${query}`, workspaceKey, undefined, undefined, false, options.signal));
       if (!Array.isArray(data)) throw new RelaycastCallError(200, "", true);
@@ -733,7 +733,8 @@ export function createRelaycastClient(input: {
       events: string[];
       url: string;
       secret: string;
-      filter?: { mentions?: string; channel?: string };
+      /** recipients: message events with one of these recipient agent names or ids. */
+      filter?: { mentions?: string; channel?: string; recipients?: string[] };
     }): Promise<string> {
       const data = record(await labeled("create_subscription", () => call("POST", "/v1/subscriptions", workspaceKey, {
         events: input.events,

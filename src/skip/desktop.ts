@@ -27,7 +27,15 @@ const chatAnswer = z.object({
   actions: z.array(z.object({ type: z.literal("send_message"), agentId: id, message: z.string().min(1).max(8000) })).max(20),
 });
 const startInput = z.object({
-  agent: z.literal("skip"), sdp: z.string().min(1).max(65536).refine(s => Boolean(s.trim())),
+  // The agent is a spoken label. The client owns delegation and routes the call.
+  agent: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/),
+  persona: z.enum(["standard", "pirate", "noir", "hype", "narrator"]).optional(),
+  voice: z.enum([
+    "alloy", "ash", "ballad", "beacon", "bossa", "cedar", "cinder", "coral",
+    "delta", "echo", "gleam", "marin", "meridian", "quartz", "ripple", "sage",
+    "shida", "shimmer", "stone", "tempo", "verse", "vesper", "willow",
+  ]).optional(),
+  sdp: z.string().min(1).max(65536).refine(s => Boolean(s.trim())),
   history: z.array(z.object({ role, text: z.string().max(2000) }).strict()).max(20).default([]),
 }).strict();
 const usageInput = z.object({ seconds: z.number().finite().nonnegative() }).strict();

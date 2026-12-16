@@ -1,4 +1,7 @@
+import { IOS_NATIVE_CLIENT, IOS_NATIVE_INBOX_SCOPE } from "../auth/ios-native-proof.js";
 import { listPendingOwnerRequests } from "../human-inbox/inbox.js";
+import { ownerInbox, inboxClientBinding } from "../human-inbox/requests.js";
+import { InboxError, INBOX_REQUEST_ID, INBOX_CONFIRMATION_ID, type InboxActor } from "../human-inbox/engine.js";
 import { answerInputSchema, answerQuestion, InboxKeyConflict, InboxMembershipGone, InboxQuestionExpired, questionIdSchema } from "../human-inbox/questions.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
@@ -44,7 +47,6 @@ import {
   getApprovalRequest, insertOwnerApproval, type ApprovalRequestRecord,
 } from "./approval-requests.js";
 import {
-  anyBinding,
   attestDelegation,
   AuditCursorError,
   auditView,
@@ -52,6 +54,7 @@ import {
   expireLapsed,
   grantFitsPolicy,
   grantView,
+  hasNonClaimBinding,
   listAuditPage,
   liveTrustRule,
   putTrustRule,
@@ -136,7 +139,7 @@ export type DelegationRoutesInput = {
   signer: DelegationSigner | null;
   gateOnly: boolean;
   browserOrigins: readonly string[];
-  authenticateAccessToken: (token: string) => Promise<Principal | null>;
+  authenticateAccessToken: (token: string, options?: { allowIosNative?: boolean }) => Promise<Principal | null>;
   workspaceForUser: (workspaceId: string, userId: string) => Promise<{
     id: string; organizationId: string; relaycastWorkspaceId: string; relaycastApiKey: string; role: Principal["role"];
   } | null>;
@@ -161,7 +164,7 @@ export type DelegationRoutesInput = {
   internalServiceToken?: string | null;
 };
 
-type AuthMethod = "session" | "desktop_bearer";
+type AuthMethod = "session" | "desktop_bearer" | "ios_native_bearer";
 
 type Human = {
   principal: Principal;
@@ -192,6 +195,8 @@ const fail = (code: string, error: string, status: number): never => {
 };
 const UNAVAILABLE = () => fail("unavailable", "Delegation is unavailable", 503);
 const NOT_ENABLED = () => fail("not_enabled", "Delegation is off for this workspace", 403);
+const INVALID_CLAIM = () => fail("invalid_code", "Claim code is invalid or expired", 404);
+const CLAIM_CONFLICT = () => fail("already_bound", "The claim was used, or this agent is already claimed", 409);
 
 // Request bodies, strict as Cloud's lib/delegation/requests.ts.
 const rfc3339 = z.string().max(64).refine(validRfc3339, "must be RFC 3339 with a real date");
@@ -498,10 +503,36 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
     return (await executor.query<SessionFacts>(
       `SELECT created_at, desktop_host_name, desktop_verified_at, desktop_exchange_challenge,
               provisioned_by_token_id, scopes
-         FROM token_sessions WHERE access_token_hash = $1 AND revoked_at IS NULL AND access_token_expires_at > now()
+         FROM token_sessions WHERE access_token_hash = $1 AND revoked_at IS NULL AND access_token_expires_at > clock_timestamp()
          ${lock ? "FOR SHARE" : ""}`,
       [hashSecret(token)],
     )).rows[0] ?? null;
+  }
+
+  /** A browser-consented and verifier-redeemed grant for this exact live session. */
+  async function iosNativeVerified(token: string, executor: SqlExecutor = input.database, lockedPrincipal?: Principal): Promise<boolean> {
+    // Removal locks membership before cascading to the session and receipt.
+    // Keep this parent lock in the native adapter so other actors retain
+    // their existing credential refusal precedence in the shared engine.
+    if (lockedPrincipal && !await memberRole(executor, lockedPrincipal.workspaceId, lockedPrincipal.userId, true)) return false;
+    const proof = await executor.query(
+      `SELECT d.id FROM token_sessions s
+        JOIN device_authorizations d ON d.api_token_session_id = s.id
+         AND d.approved_by_user_id = s.user_id AND d.workspace_id = s.workspace_id
+         AND d.organization_id = s.organization_id
+        WHERE s.access_token_hash = $1 AND s.revoked_at IS NULL
+          AND s.access_token_expires_at > clock_timestamp() AND s.desktop_exchange_challenge IS NULL
+          AND s.provisioned_by_token_id IS NULL AND $3 = ANY(s.scopes)
+          AND NOT ('mcp:desktop' = ANY(s.scopes)) AND d.client_kind = $2
+          AND d.status = 'consumed' AND d.approved_by_oauth_grant_id IS NULL
+          AND d.ios_code_challenge IS NOT NULL AND d.ios_consented_at IS NOT NULL AND d.ios_verified_at IS NOT NULL
+          AND (d.requested_workspace_id IS NULL OR d.requested_workspace_id = s.workspace_id)
+        ${lockedPrincipal ? "AND s.user_id = $4 AND s.organization_id = $5 AND s.workspace_id = $6 AND s.id = $7" : ""}
+        ${lockedPrincipal ? "FOR SHARE OF s, d" : ""}`,
+      [hashSecret(token), IOS_NATIVE_CLIENT, IOS_NATIVE_INBOX_SCOPE,
+        ...(lockedPrincipal ? [lockedPrincipal.userId, lockedPrincipal.organizationId, lockedPrincipal.workspaceId, lockedPrincipal.sessionId] : [])],
+    );
+    return proof.rows.length === 1;
   }
 
   /** A redeemed browser-consent Desktop sign-in (Cloud's isVerifiedDesktopSignInBearer). */
@@ -550,15 +581,20 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
 
   /** The credential half of human(): who the caller is, before any workspace lookup. */
   async function humanPrincipal(request: IncomingMessage, publicPath: string,
-    options: { write: boolean }): Promise<{ principal: Principal; authMethod: AuthMethod }> {
+    options: { write: boolean; allowIosNative?: boolean }): Promise<{ principal: Principal; authMethod: AuthMethod }> {
     const headerToken = bearer(request);
     let principal: Principal | null;
     let authMethod: AuthMethod;
     if (headerToken) {
-      principal = await input.authenticateAccessToken(headerToken);
+      // Recognize the credential class before applying this route's native
+      // admission flag; other delegation consumers retain the default denial.
+      principal = await input.authenticateAccessToken(headerToken, { allowIosNative: true });
       if (!principal) return fail("unauthorized", "Unauthorized", 401);
-      if (!desktopVerified(await sessionFacts(headerToken), false)) fail("forbidden", "Forbidden", 403);
-      authMethod = "desktop_bearer";
+      if (desktopVerified(await sessionFacts(headerToken), false)) {
+        authMethod = "desktop_bearer";
+      } else if (options.allowIosNative && await iosNativeVerified(headerToken)) {
+        authMethod = "ios_native_bearer";
+      } else return fail("forbidden", "Forbidden", 403);
     } else {
       const cookie = publicPath.startsWith("/cloud/") ? controlSessionToken(request.headers.cookie) : null;
       principal = cookie ? await input.authenticateAccessToken(cookie) : null;
@@ -628,6 +664,31 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
     const policy = await loadPolicy(input.database, workspaceId);
     if (!policy.delegation_enabled) NOT_ENABLED();
     return policy;
+  }
+
+  async function verifyClaim(workspaceId: string, body: z.infer<typeof claimCompleteBody>) {
+    if (input.gateOnly || !UUID.test(workspaceId)) return null;
+
+    const claim = (await input.database.query<{ id: string; user_id: string; workspace_id: string }>(
+      `SELECT id, user_id, workspace_id FROM delegation_claims
+        WHERE workspace_id = $1 AND code_hash = $2
+          AND consumed_at IS NULL AND released_at IS NULL AND expires_at > now()`,
+      [workspaceId, sha256Hex(body.code)],
+    )).rows[0];
+    if (!claim || !await memberRole(input.database, claim.workspace_id, claim.user_id)) return null;
+
+    // Check the existing Relaycast binding without provisioning one.
+    const binding = await input.relaycastBinding(claim.workspace_id);
+    if (!binding) return null;
+    const { relaycastWorkspaceId, relaycastApiKey } = binding;
+    const agent = await input.relaycast.authenticatedAgent(body.agent_token);
+    if (!agent || agent.id !== body.agent_id || (agent.workspaceId && agent.workspaceId !== relaycastWorkspaceId)) {
+      return null;
+    }
+    // Verify the same live agent in this workspace's Relaycast roster.
+    const local = await input.relaycast.getRosterAgent(relaycastApiKey, agent.name);
+    if (!local || local.id !== agent.id || local.status === "released") return null;
+    return { claim, agent, relaycastWorkspaceId };
   }
 
   function parse<T>(schema: z.ZodType<T>, body: unknown, error: string): T {
@@ -859,67 +920,39 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       if (method !== "POST") fail("method_not_allowed", "Method not allowed", 405);
       input.rateLimit(response, `delegation-claim:${input.clientKey(request)}`, CLAIM_COMPLETE_RATE);
       const body = parse(claimCompleteBody, await readJson(request), "Invalid claim");
-      const workspace = (await input.database.query<{ id: string; relaycast_workspace_id: string | null }>(
-        "SELECT id, relaycast_workspace_id FROM workspaces WHERE id::text = $1", [workspaceId],
-      )).rows[0];
-      if (!workspace) return NOT_ENABLED();
-      await requireEnabled(workspace.id);
-      // Unknown, used and expired codes look the same.
-      const claim = (await input.database.query<{ id: string; user_id: string }>(
-        `SELECT id, user_id FROM delegation_claims
-          WHERE workspace_id = $1 AND code_hash = $2 AND consumed_at IS NULL AND released_at IS NULL AND expires_at > now()`,
-        [workspace.id, sha256Hex(body.code)],
-      )).rows[0];
-      if (!claim) return fail("invalid_code", "Claim code is invalid or expired", 404);
-      if (input.gateOnly || !workspace.relaycast_workspace_id) {
-        return fail("unavailable", "Messaging is not provisioned for this workspace", 503);
-      }
-      const relaycastWorkspaceId = workspace.relaycast_workspace_id;
-      let agent;
-      try {
-        agent = await input.relaycast.authenticatedAgent(body.agent_token);
-      } catch (error) {
-        if (!(error instanceof RelaycastCallError) || ![401, 403, 404].includes(error.status)) return UNAVAILABLE();
-        agent = null;
-      }
-      if (!agent || agent.id !== body.agent_id || (agent.workspaceId && agent.workspaceId !== relaycastWorkspaceId)) {
-        return fail("invalid_agent", "The agent token does not prove this agent id", 403);
-      }
-      const proven = agent;
-      // A token proves its own agent, not which relay workspace it lives in:
-      // the agent must also exist, with the same id, in this workspace's relay.
-      const binding = await input.relaycastBinding(workspace.id);
-      const local = binding ? await input.relaycast.getRosterAgent(binding.relaycastApiKey, proven.name).catch(() => null) : null;
-      if (!local || local.id !== proven.id || local.status === "released") {
-        fail("invalid_agent", "The agent is not part of this workspace's relay", 403);
-      }
-      if (!await memberRole(input.database, workspace.id, claim.user_id)) {
-        fail("invalid_code", "Claim code is invalid or expired", 404);
-      }
-      if (await anyBinding(input.database, workspace.id, relaycastWorkspaceId, proven.id)) {
-        fail("already_bound", "This agent already has a Control binding", 409);
-      }
-      const bound = await input.database.transaction(async (tx) => {
-        if (await anyBinding(tx, workspace.id, relaycastWorkspaceId, proven.id)) return false;
+      // Keep the same refusal for any incomplete proof, including unavailable
+      // Relaycast verification. Report policy only once both proofs pass.
+      const proof = await verifyClaim(workspaceId, body).catch(() => null);
+      if (!proof) return INVALID_CLAIM();
+      const { claim, agent, relaycastWorkspaceId } = proof;
+
+      await input.database.transaction(async (tx) => {
+        if (!await memberRole(tx, claim.workspace_id, claim.user_id, true)) return INVALID_CLAIM();
+        // Serialize claim completion with policy changes.
+        if (!(await loadPolicy(tx, claim.workspace_id, true)).delegation_enabled) return NOT_ENABLED();
+        if (await hasNonClaimBinding(tx, claim.workspace_id, relaycastWorkspaceId, agent.id)) {
+          return fail("already_bound", "This agent already has a workspace binding", 409);
+        }
         const consumed = (await tx.query(
           `UPDATE delegation_claims SET consumed_at = now(), agent_id = $2
             WHERE id = $1 AND consumed_at IS NULL AND released_at IS NULL AND expires_at > now() RETURNING id`,
-          [claim.id, proven.id],
+          [claim.id, agent.id],
         )).rows[0];
-        if (!consumed) return false;
-        await tx.query(
+        if (!consumed) return CLAIM_CONFLICT();
+        const binding = (await tx.query(
           `INSERT INTO delegation_agent_bindings (workspace_id, relaycast_workspace_id, agent_id, agent_name, user_id, claim_id)
-           VALUES ($1, $2, $3, $4, $5, $6)`,
-          [workspace.id, relaycastWorkspaceId, proven.id, proven.name, claim.user_id, claim.id],
-        );
+           VALUES ($1, $2, $3, $4, $5, $6)
+           ON CONFLICT (relaycast_workspace_id, agent_id) DO NOTHING RETURNING agent_id`,
+          [claim.workspace_id, relaycastWorkspaceId, agent.id, agent.name, claim.user_id, claim.id],
+        )).rows[0];
+        // Rolling back here keeps the pending code usable after a competing claim.
+        if (!binding) return CLAIM_CONFLICT();
         await recordDelegationAudit(tx, {
-          workspaceId: workspace.id, event: "delegate.claimed", ownerUserId: claim.user_id, actorAgentId: proven.id,
-          authMethod: "agent_token", data: { agent_id: proven.id, claim_method: "code", claim_id: claim.id },
+          workspaceId: claim.workspace_id, event: "delegate.claimed", ownerUserId: claim.user_id, actorAgentId: agent.id,
+          authMethod: "agent_token", data: { agent_id: agent.id, claim_method: "code", claim_id: claim.id },
         });
-        return true;
       });
-      if (!bound) fail("already_bound", "The claim was used, or this agent is already claimed", 409);
-      json(200, { claim_id: claim.id, agent_id: proven.id, owner_id: claim.user_id });
+      json(200, { claim_id: claim.id, agent_id: agent.id, owner_id: claim.user_id });
       return true;
     }
 
@@ -943,6 +976,60 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       const { principal } = await humanPrincipal(request, publicPath, { write: false });
       await memberWorkspaceId(principal, workspaceId);
       return fail("approver_grants_unavailable", "Approver grants aren't available on this install", 404);
+    }
+    if (sub?.startsWith("inbox/requests/")) {
+      const parts = sub.slice("inbox/requests/".length).split("/");
+      const requestId = parts[0]!;
+      if (!INBOX_REQUEST_ID.test(requestId)) fail("not_found", "Not found", 404);
+      const configuredOrigin = input.browserOrigins[0];
+      if (!configuredOrigin) fail("unavailable", "Owner inbox origin is not configured", 503);
+      const service = ownerInbox(input.database, configuredOrigin!, input.now);
+      if (parts.length === 2 && parts[1] === "cancel" && method === "POST") {
+        const token = bearer(request);
+        if (!token) fail("unauthorized", "Unauthorized", 401);
+        input.rateLimit(response, `owner-inbox-cancel:${input.clientKey(request)}`, AGENT_ROUTE_RATE);
+        const identity = await input.relaycast.authenticatedAgent(token!);
+        const binding = await input.relaycastBinding(workspaceId);
+        if (!binding || identity.workspaceId !== binding.relaycastWorkspaceId) fail("not_found", "Not found", 404);
+        const source = requestId.startsWith("apq_") ? "delegation_approval_requests" : "human_inbox_questions";
+        const row = (await input.database.query<{ owner_user_id: string }>(`SELECT owner_user_id::text FROM ${source}
+          WHERE workspace_id=$1 AND id=$2 AND requester_agent_id=$3`, [workspaceId, requestId, identity.id])).rows[0];
+        if (!row) fail("not_found", "Not found", 404);
+        const owner = { workspaceId, ownerUserId: row!.owner_user_id };
+        const actor: InboxActor = { kind: "requester", authMethod: "agent_token", client: inboxClientBinding(token!), agentId: identity.id,
+          authorize: async () => { const live = await input.relaycast.authenticatedAgent(token!);
+            return live.id === identity.id && live.workspaceId === binding!.relaycastWorkspaceId; } };
+        try { json(200, await service.cancel(owner, requestId, actor)); }
+        catch (error) { if (error instanceof InboxError) {if (error.status === 429) response.setHeader("retry-after","60");fail(error.code,error.message,error.status);} throw error; }
+        return true;
+      }
+      const { principal, authMethod } = await humanPrincipal(request, publicPath, { write: method !== "GET", allowIosNative: true });
+      if (principal.workspaceId !== workspaceId) fail("not_found", "Not found", 404);
+      const token = bearer(request) ?? controlSessionToken(request.headers.cookie) ?? "";
+      const actor: InboxActor = { kind: "owner", authMethod, client: inboxClientBinding(token),
+        authorize: async tx => {
+          if (authMethod === "ios_native_bearer") return iosNativeVerified(token, tx as SqlExecutor, principal);
+          const facts = await sessionFacts(token, tx as SqlExecutor, true);
+          return authMethod === "desktop_bearer" ? desktopVerified(facts, false)
+            : Boolean(facts?.scopes.includes(ACCOUNT_SCOPE));
+        } };
+      const owner = { workspaceId, ownerUserId: principal.userId };
+      try {
+        if (parts.length === 1 && method === "GET") json(200, await service.get(owner, requestId, actor));
+        else if (parts.length === 2 && parts[1] === "confirmations" && method === "POST") {
+          const body = parse(z.object({ decision: z.enum(["approve", "deny", "answer"]), action_digest: z.string().regex(/^[a-f0-9]{64}$/u),
+            answer: z.string().trim().min(1).max(4000).optional() }).strict(), await readJson(request), "Invalid confirmation");
+          json(201, await service.prepare(owner, requestId, actor, body));
+        } else if (parts.length === 3 && parts[1] === "confirmations" && method === "POST" && INBOX_CONFIRMATION_ID.test(parts[2]!)) {
+          const body = parse(z.object({ confirmation_token: z.string().regex(/^[a-f0-9]{64}$/u),
+            action_digest: z.string().regex(/^[a-f0-9]{64}$/u) }).strict(), await readJson(request), "Invalid confirmation");
+          json(200, await service.confirm(owner, requestId, parts[2]!, actor, body));
+        } else fail("method_not_allowed", "Method not allowed", 405);
+      } catch (error) {
+        if (error instanceof InboxError) {if (error.status === 429) response.setHeader("retry-after","60");fail(error.code,error.message,error.status);}
+        throw error;
+      }
+      return true;
     }
     if (sub?.startsWith("inbox/reviewers/")) {
       if (method !== "PUT") fail("method_not_allowed", "Method not allowed", 405);
@@ -971,14 +1058,29 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
     }
     if (sub === "inbox" || sub?.startsWith("inbox/questions/")) {
       if (method !== (sub === "inbox" ? "GET" : "POST")) fail("method_not_allowed", "Method not allowed", 405);
-      const { principal, authMethod } = await humanPrincipal(request, publicPath, { write: method === "POST" });
-      await memberWorkspaceId(principal, workspaceId);
+      const versionedInbox = sub === "inbox" && new URL(request.url ?? "/", "http://localhost").searchParams.get("inbox_version") === "1";
+      const { principal, authMethod } = await humanPrincipal(request, publicPath, { write: method === "POST", allowIosNative: versionedInbox });
+      if (versionedInbox) {
+        if (principal.workspaceId !== workspaceId) fail("not_found", "Not found", 404);
+      } else await memberWorkspaceId(principal, workspaceId);
       const owner = { workspaceId, ownerUserId: principal.userId };
       const at = now();
       if (sub === "inbox") {
         const parameters = new URL(request.url ?? "/", "http://localhost").searchParams;
         const limit = parse(z.coerce.number().int().min(1).max(200),
           parameters.get("limit") ?? 100, "Invalid inbox limit");
+        if (parameters.get("inbox_version") === "1") {
+          const credential = bearer(request) ?? controlSessionToken(request.headers.cookie) ?? "";
+          const actor: InboxActor = { kind: "owner", authMethod, client: inboxClientBinding(credential),
+            authorize: async tx => {
+              if (authMethod === "ios_native_bearer") return iosNativeVerified(credential, tx as SqlExecutor, principal);
+              const facts = await sessionFacts(credential, tx as SqlExecutor, true);
+              return authMethod === "desktop_bearer" ? desktopVerified(facts, false) : Boolean(facts?.scopes.includes(ACCOUNT_SCOPE));
+            } };
+          try { json(200, await ownerInbox(input.database, input.browserOrigins[0]!, input.now).list(owner, actor, limit)); }
+          catch (error) { if (error instanceof InboxError) fail(error.code,error.message,error.status); throw error; }
+          return true;
+        }
         const inbox = await input.database.transaction(async tx => {
           if (!await memberRole(tx, workspaceId, principal.userId, true)) fail("forbidden", "Forbidden", 403);
           return listPendingOwnerRequests(tx, owner, limit, at, input.now);

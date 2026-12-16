@@ -39,6 +39,13 @@ test("customer support uses an optional complete dedicated service connection, n
   assert.equal(loadConfig({ ...completeEnv, ...support, SELFHOST_CUSTOMER_SUPPORT_URL: "http://127.0.0.1:3000" }).customerSupport?.url, "http://127.0.0.1:3000");
 });
 
+test("direct work groups require an explicit opt-in and leave reader_kind off", () => {
+  assert.equal(loadConfig(completeEnv).directReaderWorkGroups, false);
+  const config = loadConfig({ ...completeEnv, SESSION_READ_DIRECT_WORK_GROUPS: "true" });
+  assert.equal(config.directReaderWorkGroups, true);
+  assert.equal(config.sessionReadApi.mintReaderKind, false);
+});
+
 test("SELFHOST_RELAYGATE_PUBLIC_URL is optional and must be a public https origin", () => {
   assert.equal(loadConfig(completeEnv).relaygatePublicUrl, null);
   // reader_kind goes into the read-token mint body only behind relaygate.
@@ -535,7 +542,7 @@ test("the Flows broker secret is optional and must be long enough", () => {
 });
 
 test("the approvals page is off unless SELFHOST_APPROVALS_PAGE opts in", () => {
-  // relay-web has no /dashboard/approvals page yet (relay-web#182), so request_owner_approval refuses by default.
+  // An older relay-web has no /dashboard/approvals page (it ships in relay-web#205), so request_owner_approval refuses by default.
   assert.equal(loadConfig(completeEnv).approvalsPageEnabled, false);
   for (const value of ["true", "1", " TRUE "]) {
     assert.equal(loadConfig({ ...completeEnv, SELFHOST_APPROVALS_PAGE: value }).approvalsPageEnabled, true, value);

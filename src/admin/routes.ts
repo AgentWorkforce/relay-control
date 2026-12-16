@@ -22,12 +22,15 @@ import {
 import { acceptedAudiences } from "../auth/introspect.js";
 import { listAudit, recordAudit, type AuditActor } from "./audit.js";
 import { ConnectionError, ConnectionStore, type FetchLike } from "./connections.js";
+import { FlowProviderBroker, FlowProviderError } from "../flow-provider-broker.js";
 import { EnvVarStore } from "./env-vars.js";
 import { CodingAgentError, CodingAgentStore } from "./coding-agents.js";
 import { handleCodingAgentRoute } from "./coding-agent-routes.js";
 import { CredentialBlobStore, credentialBackendFromEnv, type CredentialObjectBackend } from "./credential-blobs.js";
 import { SubscriptionLoginStore } from "./subscription-logins.js";
 import { EnvVarValidationError } from "./env-policy.js";
+import { DirectoryError, WorkspaceGroupDirectory } from "../group-directory/store.js";
+import { publishWorkspaceDirectory } from "../sessions/group-share.js";
 import {
   catalogEntry,
   DEFAULT_PROVIDERS,
@@ -73,6 +76,7 @@ export type RuntimeCredentialVerifier = (token: string) => Promise<
 >;
 
 export type AdminModule = {
+  flowProviders?: FlowProviderBroker;
   handle(
     request: IncomingMessage,
     response: ServerResponse,
@@ -193,6 +197,7 @@ export function createAdminModule(input: {
   runtimeCredentialVerifier?: RuntimeCredentialVerifier;
   /** Where subscription-login auth files are stored. Default: from env (Postgres fallback). */
   credentialBackend?: CredentialObjectBackend;
+  flowMembership?: (workspaceId: string, userId: string) => Promise<{ organizationId: string; role: "owner" | "admin" | "member" } | null>;
 }): AdminModule {
   const { config, database } = input;
   const providers = new ProviderRegistry(input.providers ?? DEFAULT_PROVIDERS);
@@ -206,6 +211,10 @@ export function createAdminModule(input: {
     config.operatorOAuthApps ?? {},
     config.githubApp ?? null,
   );
+  // A broker is enabled only with its required canonical membership resolver.
+  const flowProviders = input.flowMembership ? new FlowProviderBroker({ database, keyring: input.keyring, connections,
+    githubApp: config.githubApp ?? null, fetchImpl: input.fetchImpl,
+    membership: input.flowMembership }) : undefined;
 
   // The primary dashboard and every extra site's (SELFHOST_EXTRA_SITES).
   const dashboardOrigins = new Set([
@@ -469,6 +478,7 @@ export function createAdminModule(input: {
     if (internalToken && method === "POST") {
       const [workspaceId, provider] = internalToken as [string, string];
       const actor = await runtimeAccess(request, helpers, workspaceId, RUNTIME_INTEGRATIONS_SCOPE);
+      if (providers.get(provider)?.runtimeTokenPolicy === "broker_only") throw new AdminHttpError(403, "repository_grant_required", "Use a project-scoped Flows provider grant");
       const body = await helpers.requestObject(request);
       const token = await connections.runtimeToken({
         workspaceId,
@@ -521,6 +531,107 @@ export function createAdminModule(input: {
     const workspaceRoute = match(path, /^\/api\/v1\/workspaces\/([^/]+)\/(.+)$/);
     if (!workspaceRoute) return false;
     const [workspaceId, rest] = workspaceRoute as [string, string];
+
+    const directoryPath = /^directory\/groups(?:\/([^/]+)(?:\/members(?:\/([^/]+))?)?)?$/.exec(rest);
+    if (directoryPath) {
+      if (!["GET", "POST", "PATCH", "DELETE"].includes(method)) return false;
+      if (method === "DELETE") requireCookieOrigin(request, helpers);
+      else if (method !== "GET") requireJsonWrite(request, helpers);
+      const access = await helpers.workspaceAccess(request, workspaceId,
+        !(method === "GET" && directoryPath[1] === undefined));
+      const directory = new WorkspaceGroupDirectory(database, access.workspace.id);
+      let groupId: string | undefined;
+      let memberId: string | undefined;
+      try {
+        groupId = directoryPath[1] === undefined ? undefined : decodeURIComponent(directoryPath[1]);
+        memberId = directoryPath[2] === undefined ? undefined : decodeURIComponent(directoryPath[2]);
+      } catch { throw new AdminHttpError(400, "invalid_request", "Malformed path segment"); }
+      const members = rest.endsWith("/members") || memberId !== undefined;
+      const only = (body: JsonObject, allowed: readonly string[]) => {
+        const unknown = Object.keys(body).find(key => !allowed.includes(key));
+        if (unknown) throw new AdminHttpError(400, "invalid_request", `Unknown field: ${unknown}`);
+      };
+      const publish = async () => {
+        if (!config.sessionReadApi?.url || !config.sessionReadApi.secret) return;
+        const result = await publishWorkspaceDirectory(config, await directory.snapshot(), { leaseOnly: true });
+        if (result.outcome !== "ok") throw new AdminHttpError(503, "directory_publish_failed",
+          "The change was saved but the directory could not be published; retry the read after renewal");
+      };
+      try {
+        if (!groupId && method === "GET") {
+          json(response, 200, { groups: await directory.listGroups() });
+          return true;
+        }
+        if (!groupId && method === "POST") {
+          const body = await helpers.requestObject(request);
+          only(body, ["display_name", "user_ids"]);
+          if (body.user_ids !== undefined && (!Array.isArray(body.user_ids) || body.user_ids.some(id => typeof id !== "string"))) {
+            throw new AdminHttpError(400, "invalid_request", "user_ids must be a list of user UUIDs");
+          }
+          const group = await directory.createNamedGroup(body.display_name, body.user_ids as string[] | undefined);
+          await publish();
+          json(response, 201, { group });
+          return true;
+        }
+        if (!groupId) return false;
+        if (members && memberId && method === "DELETE") {
+          if (!await directory.removeGroupMember(groupId, memberId)) throw new AdminHttpError(404, "group_not_found", "Group not found");
+          await publish();
+          response.writeHead(204); response.end();
+          return true;
+        }
+        if (members && !memberId && method === "GET") {
+          const userIds = await directory.listMembers(groupId);
+          if (!userIds) throw new AdminHttpError(404, "group_not_found", "Group not found");
+          json(response, 200, { members: userIds.map(user_id => ({ user_id })), user_ids: userIds });
+          return true;
+        }
+        if (members && !memberId && method === "POST") {
+          const body = await helpers.requestObject(request);
+          only(body, ["user_id", "user_ids"]);
+          if ((body.user_id === undefined) === (body.user_ids === undefined)) {
+            throw new AdminHttpError(400, "invalid_request", "Send user_id or user_ids");
+          }
+          const userIds = body.user_id === undefined ? body.user_ids : [body.user_id];
+          if (!Array.isArray(userIds) || userIds.some(id => typeof id !== "string")) {
+            throw new AdminHttpError(400, "invalid_request", "user_id or user_ids must contain user UUIDs");
+          }
+          const group = await directory.addMembers(groupId, userIds as string[]);
+          if (!group) throw new AdminHttpError(404, "group_not_found", "Group not found");
+          await publish();
+          json(response, 200, { group });
+          return true;
+        }
+        if (members) return false;
+        if (method === "GET") {
+          const group = await directory.getGroup(groupId);
+          if (!group) throw new AdminHttpError(404, "group_not_found", "Group not found");
+          const userIds = await directory.listMembers(groupId);
+          json(response, 200, { group: { ...group, members: (userIds ?? []).map(user_id => ({ user_id })) } });
+          return true;
+        }
+        if (method === "PATCH") {
+          const body = await helpers.requestObject(request);
+          only(body, ["display_name"]);
+          const group = await directory.renameGroup(groupId, body.display_name);
+          if (!group) throw new AdminHttpError(404, "group_not_found", "Group not found");
+          json(response, 200, { group });
+          return true;
+        }
+        if (method === "DELETE") {
+          if (!await directory.removeGroup(groupId)) throw new AdminHttpError(404, "group_not_found", "Group not found");
+          await publish();
+          response.writeHead(204); response.end();
+          return true;
+        }
+      } catch (error) {
+        if (error instanceof DirectoryError) throw new AdminHttpError(
+          error.code === "invalid_request" ? 400 : error.code === "name_in_use" ? 409 : 404,
+          error.code, error.message);
+        throw error;
+      }
+      return false;
+    }
 
     // Coding agents (hosted: Settings > Connections > Coding agents).
     if (await handleCodingAgentRoute({
@@ -590,6 +701,21 @@ export function createAdminModule(input: {
         json(response, 200, record);
         return true;
       }
+    }
+
+    // Provider policy is canonical here, while flow runs live in relayfile-control.
+    const flowRepositories = match(rest, /^integrations\/(github|gitlab)\/flow-repositories$/);
+    if (flowRepositories && (method === "POST" || method === "DELETE")) {
+      requireCookieOrigin(request, helpers);
+      requireJsonWrite(request, helpers);
+      const access = await helpers.workspaceAccess(request, workspaceId, true);
+      const body = await helpers.requestObject(request);
+      if (!flowProviders) throw new AdminHttpError(503,"provider_broker_not_configured","Canonical membership is not configured");
+      json(response, 200, await flowProviders.allow({ workspaceId: access.workspace.id,
+        organizationId: access.workspace.organizationId, userId: access.principal.userId,
+        host: flowRepositories[0] as "github" | "gitlab", owner: body.owner as string, repo: body.repo as string,
+        ...(body.workflows === undefined ? {} : { workflows: body.workflows as boolean }) }, method === "POST"));
+      return true;
     }
 
     // Provider connections.
@@ -968,7 +1094,7 @@ export function createAdminModule(input: {
     return false;
   }
 
-  return { handle, envVars, connections, apiTokens, providers, codingAgents, logins, runtimeEnvironment };
+  return { handle, envVars, connections, apiTokens, providers, codingAgents, logins, runtimeEnvironment, flowProviders };
 }
 
 /** Maps admin-module errors to HTTP. Returns null for foreign errors. */
@@ -983,6 +1109,7 @@ export function adminErrorResponse(
     };
   }
   if (
+    error instanceof FlowProviderError ||
     error instanceof AdminHttpError ||
     error instanceof ConnectionError ||
     error instanceof CodingAgentError

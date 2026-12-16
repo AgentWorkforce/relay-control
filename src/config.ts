@@ -94,6 +94,8 @@ export type SelfhostConfig = {
   sessionErasureApi?: { url: string; secret: string } | null;
   /** SESSION_READ_API_MCP_READS: MCP session reads use the read API. Default off. */
   sessionReadMcpReads?: boolean;
+  /** Opt in to viewer-bound work groups on a direct Reader without reader_kind. */
+  directReaderWorkGroups?: boolean;
   /**
    * SESSION_READ_MINT_INCLUDE_ROLE: send the member's org role in the read API
    * mint/refresh bodies. Default off; enable only after the read API accepts it.
@@ -194,6 +196,12 @@ export type SelfhostConfig = {
    * the origin of relaycastPublicUrl.
    */
   eventsShimRelayOrigins?: string[] | null;
+  /**
+   * SELFHOST_AGENT_WAKE_CALLBACK_ORIGINS (docs/agent-wake-webhooks.md): the
+   * https origins an agent wake webhook may deliver to. Null or absent: the
+   * feature is off and its routes answer 404.
+   */
+  agentWakeCallbackOrigins?: string[] | null;
   /**
    * SELFHOST_RELAYGATE_PUBLIC_URL: the public https origin of relaygate, the
    * governance gateway that is the only public way into Relaycast on a
@@ -634,6 +642,7 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     customerSupport: loadCustomerSupportConfig(env),
     sessionErasureApi: loadSessionErasureApiConfig(env),
     sessionReadMcpReads: loadSessionReadMcpReads(env),
+    directReaderWorkGroups: env.SESSION_READ_DIRECT_WORK_GROUPS?.trim() === "true",
     sessionSearchAgentTokens: loadSessionSearchAgentTokens(env),
     sessionReadMintIncludeRole: loadSessionReadMintIncludeRole(env),
     ...introspection,
@@ -650,6 +659,7 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     ...optionalField("defaultSharingMode", loadDefaultSharingMode(env)),
     ...optionalField("sharingModeOverrideRoles", loadSharingModeOverrideRoles(env)),
     eventsShimRelayOrigins: loadEventsShimRelayOrigins(env),
+    agentWakeCallbackOrigins: loadHttpsOrigins(env, "SELFHOST_AGENT_WAKE_CALLBACK_ORIGINS"),
     relaygatePublicUrl,
     relayNodeSelfMint: loadRelayNodeSelfMint(env),
     spawnMemoryPolicy: loadSpawnMemoryPolicy(env),
@@ -1510,7 +1520,12 @@ export function loadEnrollmentSelfRenewal(env: Env = process.env): boolean {
 }
 
 export function loadEventsShimRelayOrigins(env: Env = process.env): string[] | null {
-  const raw = env.SELFHOST_EVENTS_SHIM_RELAY_ORIGINS?.trim();
+  return loadHttpsOrigins(env, "SELFHOST_EVENTS_SHIM_RELAY_ORIGINS");
+}
+
+/** A comma list of https origins (no credentials, path, query or fragment); null when unset or empty. */
+export function loadHttpsOrigins(env: Env, name: string): string[] | null {
+  const raw = env[name]?.trim();
   if (!raw) return null;
   const origins = new Set<string>();
   for (const value of raw.split(",").map((part) => part.trim()).filter(Boolean)) {
@@ -1518,13 +1533,13 @@ export function loadEventsShimRelayOrigins(env: Env = process.env): string[] | n
     try {
       url = new URL(value);
     } catch {
-      throw new Error("SELFHOST_EVENTS_SHIM_RELAY_ORIGINS must list absolute https origins");
+      throw new Error(`${name} must list absolute https origins`);
     }
     if (
       url.protocol !== "https:" || url.username || url.password || url.search || url.hash ||
       (url.pathname !== "" && url.pathname !== "/") || /[?#]/.test(value)
     ) {
-      throw new Error("SELFHOST_EVENTS_SHIM_RELAY_ORIGINS must list https origins without credentials, path, query, or fragment");
+      throw new Error(`${name} must list https origins without credentials, path, query, or fragment`);
     }
     origins.add(url.origin);
   }

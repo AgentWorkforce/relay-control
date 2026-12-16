@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import assert from "node:assert/strict";
 import test, { type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -318,6 +318,28 @@ test("the owner inbox prioritizes open questions and approvals and isolates owne
   structured(await otherAgent.callTool({ name: "join_relay", arguments: { name: "other-owner-bot" } }));
   assert.match(toolError(await otherAgent.callTool({ name: "get_owner_question", arguments: { request_id: item.request_id } })),
     /No question with that id was made by you/);
+});
+
+test("an omitted single-use flag replays a legacy approval request with its original terms", async (t) => {
+  const f = await setup(t);
+  await f.call("join_relay", { name: "owner-bot" });
+  const args = { actions: [MERGE], idempotency_key: "before-single-use" };
+  const created = await f.ask(args);
+  assert.equal(created.single_use, true);
+  const legacyFingerprint = createHash("sha256").update(JSON.stringify([[MERGE], null, false, 60, "normal"])).digest("hex");
+  await f.env.database.query("UPDATE delegation_approval_requests SET single_use=false, request_fingerprint=$2 WHERE id=$1",
+    [created.request_id, legacyFingerprint]);
+  const events = await f.events();
+  const replay = await f.ask(args);
+  assert.equal(replay.request_id, created.request_id);
+  assert.equal(replay.expires_at, created.expires_at);
+  assert.equal(replay.single_use, false);
+  assert.match(toolError(await f.call("request_owner_approval", {
+    ...args, actions: [{ ...MERGE, target: "acme/web#8" }],
+  })), /idempotency_conflict/);
+  assert.match(toolError(await f.call("request_owner_approval", { ...args, single_use: true })), /idempotency_conflict/);
+  assert.deepEqual(await f.events(), events);
+  assert.deepEqual(await f.approvals(), []);
 });
 
 
