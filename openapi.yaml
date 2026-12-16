@@ -12410,7 +12410,7 @@ paths:
       description: |
         Server derives owner, source, session, organization and workspace only
         from the saved share row. Rechecks expiry, revocation, owner membership,
-        session access and erasure/fence on every read. Expired and revoked shares, or shares whose owner left, answer 410. Any current upstream proof refusal answers 422 share_not_available without revoking the row. V1 serves the transcript only;
+        session access and erasure/fence on every read. Expired and revoked saved shares answer 410; upstream not_found, not_owner and multiple_owners also end a saved share with 410. Current too_large, unverifiable_origin and workspace_not_verified refusals answer 422 share_not_available without revoking the row. V1 serves the transcript only;
         title, summaries and analysis are not available. Redacts credentials from all untrusted text; no-store. Unknown IDs and other people's shares are indistinguishable.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       responses:
@@ -12460,7 +12460,7 @@ paths:
       description: |
         Same event page shape and incomplete-coverage handling as dashboard
         transcript reads. Cursor only selects a page within the saved share's
-        session; caller cannot select source, session or workspace. Expired and revoked shares, or shares whose owner left, answer 410; any current upstream proof refusal answers 422 share_not_available. Credentials
+        session; caller cannot select source, session or workspace. Expired and revoked saved shares answer 410, as do upstream not_found, not_owner and multiple_owners; current too_large, unverifiable_origin and workspace_not_verified refusals answer 422 share_not_available. Credentials
         are redacted from transcript and tool call text. uploadState is always unknown:
         the proven Pipeline read cannot establish whether another upload will arrive. No-store.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
@@ -12503,7 +12503,7 @@ paths:
         sign-in/connect instructions. Browser HTML uses a nonce CSP, escaped
         output, noindex and no-referrer; its button stores the token in sessionStorage and signs in if needed with a fixed /cloud/shared/continue return path, then claims,
         then navigates to /dashboard/shared/{shareId}. Markdown is the default
-        for agents, names the sharer, says the link offers one transcript, gives its expiry, and instructs a personal Agent Relay connection followed by open_share with part=transcript. JSON is available on request. Never log the token.
+        for agents, names the sharer, says the link offers one read-only transcript, gives its expiry, and instructs a personal Agent Relay connection followed by open_share with part=transcript. JSON is available on request. Never log the token.
       security: []
       parameters:
         - name: token
@@ -17084,7 +17084,7 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/SessionShareError" }
     SessionShareNotAvailable:
-      description: 422 share_not_available for a saved share whose current owner-scoped transcript proof refuses for any reason, including a single event over four MiB. The row remains stored; this does not claim the link was revoked.
+      description: 422 share_not_available for a saved share whose current owner-scoped transcript proof refuses with too_large, unverifiable_origin or workspace_not_verified, or whose single event exceeds four MiB. The row remains stored; this does not claim the link was revoked.
       content:
         application/json:
           schema: { $ref: "#/components/schemas/SessionShareError" }

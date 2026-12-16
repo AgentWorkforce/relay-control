@@ -12,7 +12,13 @@ export class ShareError extends Error {
 const absent = () => new ShareError(404, "not_found", "Share not found");
 const unavailable = () => new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
 const ended = (status: "expired" | "revoked") => new ShareError(410, `share_${status}`, "This share has ended");
-const shareNotAvailable = () => new ShareError(422, "share_not_available", "This session cannot be shared now");
+const proofRefusal = (reason: unknown): ShareError => {
+  if (["too_large", "unverifiable_origin", "workspace_not_verified"].includes(String(reason))) {
+    return new ShareError(422, "share_not_available", "This session cannot be shared now");
+  }
+  if (["not_found", "not_owner", "multiple_owners"].includes(String(reason))) return ended("revoked");
+  return unavailable();
+};
 const iso = (value: Date): string => value.toISOString();
 const displayName = (name: string | null): string => Array.from(redactShareText(name ?? "Unknown")
   .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, " ")
@@ -55,7 +61,7 @@ export class SessionShareService {
     catch { throw unavailable(); }
     if (verdict.outcome === "unsupported") throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
     if (verdict.outcome === "unavailable") throw unavailable();
-    if (verdict.outcome === "refused") throw saved ? shareNotAvailable() : absent();
+    if (verdict.outcome === "refused") throw saved ? proofRefusal(verdict.reason) : absent();
     if (!this.matches(this.identity(row), verdict.attested)) throw unavailable();
   }
 
@@ -215,7 +221,7 @@ export class SessionShareService {
     let raw: unknown;
     try { raw = await this.checkedRead(identity, this.deps.check.events(identity, upstreamCursor)); }
     catch (error) {
-      if (error instanceof ShareError && error.code === "too_large") throw saved ? shareNotAvailable() : absent();
+      if (error instanceof ShareError && error.code === "too_large") throw saved ? proofRefusal("too_large") : absent();
       if (error instanceof ShareError &&
           ((error.status === 409 && error.code === "share_generation_changed") || error.code === "share_unsupported")) throw error;
       throw unavailable();
@@ -224,7 +230,7 @@ export class SessionShareService {
     const page = raw as { events?: unknown; nextCursor?: unknown; error?: unknown; incomplete?: unknown;
       eligible?: unknown; reason?: unknown; sessionId?: unknown; source?: unknown; uploadState?: unknown;
       title?: unknown; summary?: unknown; analysis?: unknown };
-    if (page.eligible === false) throw saved ? shareNotAvailable() : absent();
+    if (page.eligible === false) throw saved ? proofRefusal(page.reason) : absent();
     const pipelinePage = page.eligible === true;
     if (pipelinePage && (page.sessionId !== row.session_id || page.source !== row.source ||
         page.uploadState !== "unknown" || page.title !== null ||
@@ -258,13 +264,15 @@ export class SessionShareService {
     received: Record<string, unknown>; page: Record<string, unknown>;
   }> {
     if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw absent();
-    const lookup = this.savedPageLimiter.consume(`share-page-user:${recipient.userId}`, 120, 60_000);
+    const lookup = this.savedPageLimiter.consume(`share-link-lookup:${recipient.userId}`, 120, 60_000);
     if (!lookup.allowed) throw new ShareError(429, "rate_limited", "Too many share opens");
     const matching = await this.rows.findByToken(token);
     if (!matching) throw absent();
     const existing = await this.rows.findReceived(matching.id, recipient.userId, recipient.workspaceId);
     if (existing) {
       const row = await this.storedSaved(existing.id, recipient.userId, recipient.workspaceId);
+      const permitted = this.savedPageLimiter.consume(`share-saved-page:${row.id}:${recipient.userId}`, 120, 60_000);
+      if (!permitted.allowed) throw new ShareError(429, "rate_limited", "Too many share pages");
       const page = await this.readPage(row, recipient.userId, cursor);
       const latest = await this.storedSaved(row.id, recipient.userId, recipient.workspaceId);
       const received = await this.receivedRow(latest);

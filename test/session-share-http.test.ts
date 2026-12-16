@@ -145,6 +145,7 @@ test("single-session links allow one unrelated org to read only that session and
   const agentPreview = await request(origin, `/cloud/shared/${token}`);
   assert.match(agentPreview.headers.get("content-type") ?? "", /text\/markdown/);
   assert.match(agentPreview.raw, /call open_share with this link and part=transcript/);
+  assert.match(agentPreview.raw, /Contents: transcript only, read-only\./);
   assert.match(agentPreview.raw, /Expires: \d{4}-\d{2}-\d{2}T/);
   assert.ok(!agentPreview.raw.includes("Title:"));
   assert.ok(!agentPreview.raw.includes("Summary unavailable"));
@@ -323,9 +324,9 @@ test("single-session links allow one unrelated org to read only that session and
   }
   for (const reason of ["not_found", "not_owner", "multiple_owners"] as const) {
     negativeReason = reason;
-    const refusedPage = await request(origin, `/api/v1/session-shares/received/${shareId}/events`, { token: recipientToken });
-    assert.equal(refusedPage.status, 422);
-    assert.equal(refusedPage.body.error, "share_not_available");
+    const endedPage = await request(origin, `/api/v1/session-shares/received/${shareId}/events`, { token: recipientToken });
+    assert.equal(endedPage.status, 410);
+    assert.equal(endedPage.body.error, "share_revoked");
   }
   negativeReason = "too_large";
   negativePage = false;
@@ -363,9 +364,9 @@ test("single-session links allow one unrelated org to read only that session and
   }
   for (const reason of ["not_found", "not_owner", "multiple_owners"] as const) {
     erasedReason = reason;
-    const refusedDetail = await request(origin, `/api/v1/session-shares/received/${shareId}`, { token: recipientToken });
-    assert.equal(refusedDetail.status, 422);
-    assert.equal(refusedDetail.body.error, "share_not_available");
+    const endedDetail = await request(origin, `/api/v1/session-shares/received/${shareId}`, { token: recipientToken });
+    assert.equal(endedDetail.status, 410);
+    assert.equal(endedDetail.body.error, "share_revoked");
   }
   erased = false; unavailable = true;
   assert.equal((await request(origin, `/api/v1/session-shares/received/${shareId}`, { token: recipientToken })).status, 503);
