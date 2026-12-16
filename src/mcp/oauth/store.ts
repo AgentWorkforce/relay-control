@@ -97,6 +97,8 @@ export class McpOAuthStore {
     issueIdToken?(input: { issuer:string; clientId:string; sectorIdentifier:string; userId:string;
       accessToken:string; nonce:string|null; now:Date }): string;
     now?: () => Date;
+    /** The Share migration may not be installed while Share is off. */
+    personalSignInColumn?: boolean;
     /** Refresh outcome sink; defaults to console info/warn. */
     logRefresh?(entry: McpOAuthRefreshLog): void;
   }) { this.sessions=new McpOAuthSessions(database,options); }
@@ -173,14 +175,15 @@ export class McpOAuthStore {
         throw new McpOAuthContinuationError("Select the existing connection to retain its wake subscriptions and settings.");
       }
       const createdAt = this.now();
+      const personalColumn = this.options.personalSignInColumn !== false;
       await tx.query(`INSERT INTO mcp_oauth_authorization_codes
         (code_hash,client_id,user_id,organization_id,workspace_id,agent_name,redirect_uri,code_challenge,
-         scopes,resource,oidc_nonce,grant_id,expires_at,created_at,redirect_uri_required,personal_sign_in)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
+         scopes,resource,oidc_nonce,grant_id,expires_at,created_at,redirect_uri_required${personalColumn ? ",personal_sign_in" : ""})
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15${personalColumn ? ",$16" : ""})`,
       [hashSecret(code), request.clientId, principal.userId, principal.organizationId, principal.workspaceId,
         principal.agentName, request.redirectUri, request.codeChallenge, request.scopes, request.resource,
         request.oidcNonce, continuationGrantId ?? null, new Date(createdAt.getTime() + CODE_TTL_SECONDS * 1000), createdAt, request.redirectUriRequired ?? true,
-        principal.personalSignIn === true]);
+        ...(personalColumn ? [principal.personalSignIn === true] : [])]);
     });
     return code;
   }

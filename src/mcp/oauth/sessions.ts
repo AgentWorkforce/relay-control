@@ -55,6 +55,7 @@ function record(row: SessionRow): McpOAuthSessionRecord {
 export class McpOAuthSessions {
   constructor(readonly database: Database, readonly options: {
     protocol: ReturnType<typeof createMcpOAuthProtocol>; tenancyMode: TenancyMode; now?: () => Date;
+    personalSignInColumn?: boolean;
   }) {}
 
   private now(): Date { return (this.options.now ?? (() => new Date()))(); }
@@ -82,13 +83,14 @@ export class McpOAuthSessions {
     const sessionId = randomUUID();
     const accessToken = opaqueToken(MCP_OAUTH_ACCESS_PREFIX), refreshToken = opaqueToken(MCP_OAUTH_REFRESH_PREFIX);
     const accessExpires = new Date(createdAt.getTime()+ACCESS_TTL_MS);
+    const personalColumn = this.options.personalSignInColumn !== false;
     await tx.query(`INSERT INTO mcp_oauth_sessions
       (id,grant_id,token_family_id,user_id,organization_id,workspace_id,scopes,access_token_hash,refresh_token_hash,
-       access_token_expires_at,refresh_token_expires_at,created_at,updated_at,parent_session_id,personal_sign_in)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12,$13,$14)`,
+       access_token_expires_at,refresh_token_expires_at,created_at,updated_at,parent_session_id${personalColumn ? ",personal_sign_in" : ""})
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$12,$13${personalColumn ? ",$14" : ""})`,
     [sessionId,owner.grantId,owner.tokenFamilyId,owner.userId,owner.organizationId,owner.workspaceId,scopes,
       hashSecret(accessToken),hashSecret(refreshToken),accessExpires,refreshExpires,createdAt,parentSessionId,
-      owner.personalSignIn === true]);
+      ...(personalColumn ? [owner.personalSignIn === true] : [])]);
     return { sessionId,tokenFamilyId:owner.tokenFamilyId,accessToken,refreshToken,
       accessTokenExpiresAt:accessExpires.toISOString(),refreshTokenExpiresAt:refreshExpires.toISOString(),scopes };
   }
@@ -185,7 +187,7 @@ export class McpOAuthSessions {
         AND m.organization_id=s.organization_id AND m.user_id=s.user_id
         AND w.id=s.workspace_id AND w.organization_id=s.organization_id
         AND ($9::text='multi' OR NOT EXISTS (SELECT 1 FROM organizations other WHERE other.id<>s.organization_id))
-      RETURNING s.id,s.scopes,s.personal_sign_in`,[hashSecret(refreshToken),refreshExpires,now,
+      RETURNING s.id,s.scopes${this.options.personalSignInColumn === false ? "" : ",s.personal_sign_in"}`,[hashSecret(refreshToken),refreshExpires,now,
       expected.grantId,expected.tokenFamilyId,expected.userId,expected.organizationId,expected.workspaceId,this.options.tenancyMode]);
     const anchor = result.rows[0];
     if (!anchor) return null;

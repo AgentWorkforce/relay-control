@@ -827,6 +827,7 @@ export function createApp(input: {
     clientAddress:request=>limiterKey(clientIp(request)),
     createStore:({protocol,issuer})=>new McpOAuthStore(store.database,{
       protocol,tenancyMode:store.tenancy,now:input.now,issueIdToken:issuer?.issueMcpOidcIdToken,
+      personalSignInColumn: input.sessionSharesEnabled === true,
       isGrokRoutine:(request,client)=>request.resourcePath==="/api/v1/mcp/relay-events" &&
         request.scopes.includes("relay:events") && isGrokRoutineKind(connectorKind({
           clientName:client.clientName,redirectUris:[request.redirectUri],

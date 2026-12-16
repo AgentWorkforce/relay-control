@@ -54,6 +54,25 @@ async function fixture(t:test.TestContext,redirectUris=["https://x.ai/callback"]
     advance:(ms:number)=>{ now=new Date(now.getTime()+ms); },signerFailure:(value:boolean)=>{ signerFails=value; } };
 }
 
+test("OAuth consent and refresh still work before the Share migration while Share is off",async t=>{
+  const f=await fixture(t);
+  await f.database.query("ALTER TABLE mcp_oauth_authorization_codes DROP COLUMN personal_sign_in");
+  await f.database.query("ALTER TABLE mcp_oauth_sessions DROP COLUMN personal_sign_in");
+  const oldSchema=new McpOAuthStore(f.database,{...f.store.options,personalSignInColumn:false});
+  const code=await oldSchema.createMcpOAuthAuthorizationCode(f.authorization(),{
+    ...f.owner,personalSignIn:true,
+  });
+  const first=issued(await oldSchema.exchangeMcpOAuthAuthorizationCode({code,clientId:f.client.clientId,
+    codeVerifier:VERIFIER,redirectUri:f.client.redirectUris[0],resource:undefined}));
+  const access=await oldSchema.sessions.resolveAccessToken(first.access_token,`${ORIGIN}/cloud${SHARED}`);
+  assert.equal(access?.principal.personalSignIn,false);
+  const renewed=issued(await oldSchema.refreshMcpOAuthToken({refreshToken:first.refresh_token,
+    clientId:f.client.clientId,resource:undefined}));
+  assert.match(renewed.access_token,/^mcp_at_/);
+  const later=await oldSchema.sessions.resolveAccessToken(renewed.access_token,`${ORIGIN}/cloud${SHARED}`);
+  assert.equal(later?.principal.personalSignIn,false);
+});
+
 test("code exchange creates only an OAuth pair with source TTL/scope and exact consumed-session receipt",async t=>{
   const f=await fixture(t),code=await f.create(),body=issued(await f.exchange(code));
   assert.match(body.access_token,/^mcp_at_/); assert.match(body.refresh_token,/^mcp_rt_/);
