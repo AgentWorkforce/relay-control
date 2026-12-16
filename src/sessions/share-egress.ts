@@ -430,7 +430,7 @@ function redactCutoffPairs(value: string): string {
   const names: Array<{ start: number; end: number; name: string }> = [];
   const nameField = /\\{0,4}"(?:name|key|header|headerName|field)\\{0,4}"[ \t]{0,16}:[ \t]{0,16}\\{0,4}"([^"\\\r\n]{1,64})/gi;
   for (let match = nameField.exec(value); match; match = nameField.exec(value)) {
-    if (secretField(match[1]!, "synthetic-secret")) names.push({ start: match.index, end: nameField.lastIndex, name: match[1]! });
+    names.push({ start: match.index, end: nameField.lastIndex, name: match[1]! });
   }
   if (!names.length) return value;
   const valueField = /\\{0,4}"(?:value|val|headerValue)\\{0,4}"[ \t]{0,16}:[ \t]{0,16}(\\{0,4})"/gi;
@@ -440,13 +440,6 @@ function redactCutoffPairs(value: string): string {
   for (let match = valueField.exec(value); match; match = valueField.exec(value)) {
     const start = valueField.lastIndex;
     while (nearby < names.length && names[nearby]!.end < match.index - 200) nearby++;
-    let related = false;
-    for (let index = nearby; index < names.length && names[index]!.start <= match.index + 200; index++) {
-      const name = names[index]!;
-      const between = value.slice(Math.min(name.end, start), Math.max(name.start, match.index));
-      if (!between.includes("}")) { related = true; break; }
-    }
-    if (!related) continue;
     const escapeLength = match[1]!.length;
     let end = start;
     while (end < value.length) {
@@ -459,6 +452,14 @@ function redactCutoffPairs(value: string): string {
       end++;
     }
     if (end <= start) continue;
+    const actualValue = value.slice(start, end);
+    let related = false;
+    for (let index = nearby; index < names.length && names[index]!.start <= match.index + 200; index++) {
+      const name = names[index]!;
+      const between = value.slice(Math.min(name.end, start), Math.max(name.start, match.index));
+      if (!between.includes("}") && secretField(name.name, actualValue)) { related = true; break; }
+    }
+    if (!related) continue;
     output.push(value.slice(from, start), "[credential]");
     from = end;
     valueField.lastIndex = end;
@@ -542,7 +543,8 @@ function sensitiveJsonLead(gap: string): boolean {
   if (/(?:^|[\s"'])?(?:Proxy-)?Authorization[ \t]{0,16}:[ \t]{0,16}(?:(?:token|Bearer|Basic)[ \t]{1,16})?$/i.test(tail)) return true;
   if (/(?:^|\s)--[a-z0-9_-]{0,32}(?:password|token|secret|api-key|cookie)(?:=|[ \t]{1,16})$/i.test(tail)) return true;
   const key = /(?:^|[\s"'])([A-Za-z0-9_-]{1,64})[ \t]{0,16}[:=][ \t]{0,16}$/i.exec(tail)?.[1];
-  return !!key && secretField(key, "synthetic-secret");
+  if (!key || /^(?:(?:primary|foreign|public|sort|partition|composite|unique)_key|max_tokens?|keys?)$/i.test(key)) return false;
+  return secretField(key, "synthetic-secret");
 }
 
 /** A second egress barrier: parse structured text before scrubbing leaf strings. */

@@ -530,6 +530,23 @@ test("cut-off pair values close only at their matching quote escape depth", () =
   }
 });
 
+test("schema keys before JSON and in cut-off pairs remain ordinary text", () => {
+  for (const plain of [
+    'schema primary_key: {"column":"id","table":"users"} tail',
+    'primary key: ["id"]',
+    'the key: [1, 2] is fine',
+    ...["primary_key", "foreign_key", "public_key", "sort_key", "partition_key",
+      "composite_key", "unique_key", "max_token", "max_tokens"].map(key =>
+      `${key}: {"column":"id"} tail`),
+    '{"name":"primary_key","value":"id"',
+    '{"value":"id","name":"foreign_key"',
+  ]) assert.equal(redactShareText(plain), plain);
+  const secret = "aB3".repeat(10);
+  assert.ok(!redactShareText(`primary_key: {"token":"${secret}"}`).includes(secret));
+  assert.ok(!redactShareText(`api_key: ["${secret}"]`).includes(secret));
+  assert.ok(!redactShareText(`{"name":"api_key","value":"${secret}`).includes(secret));
+});
+
 test("share scrubber removes each credential through transcript wrappers", () => {
   const synthetic = "aB3".repeat(12);
   const pem = `-----BEGIN PRIVATE KEY-----\n${"Ab3+".repeat(12)}`;
