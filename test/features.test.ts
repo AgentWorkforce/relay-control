@@ -42,7 +42,7 @@ test("SELFHOST_FEATURES: parsing, empty selects nothing, unknown names stop star
   assert.deepEqual(loadSelectedFeatures({}), DEFAULT_FEATURES);
   assert.deepEqual(DEFAULT_FEATURES, { ...NO_FEATURES, usage: true, usage_people: true });
   assert.deepEqual(loadSelectedFeatures({ SELFHOST_FEATURES: "" }), NO_FEATURES);
-  assert.deepEqual(loadSelectedFeatures({ SELFHOST_FEATURES: " Flows , ,chief," }), { flows: true, relayfile: false, chief: true, usage: false, launch: false, usage_people: false, events_shim: false, teams: false });
+  assert.deepEqual(loadSelectedFeatures({ SELFHOST_FEATURES: " Flows , ,chief," }), { flows: true, relayfile: false, chief: true, usage: false, launch: false, usage_people: false, events_shim: false, teams: false, connect: false });
   assert.throws(() => loadSelectedFeatures({ SELFHOST_FEATURES: "session_shares" }), /unknown feature "session_shares"/);
   assert.throws(() => loadSelectedFeatures({ SELFHOST_FEATURES: "flows,teleport" }), /unknown feature "teleport"/);
   assert.throws(() => loadSelectedFeatures({ SELFHOST_FEATURES: "session_delete" }), /unknown feature "session_delete"/);
@@ -57,7 +57,7 @@ test("GET /api/v1/capabilities: exact shape, any member, cookie alias, 401 witho
   const read = await cp.api("/api/v1/capabilities", { token: cp.tenant.memberToken });
   assert.equal(read.status, 200);
   assert.equal(read.headers.get("cache-control"), "no-store");
-  assert.deepEqual(read.body, { capabilities: { flows: true, relayfile: false, chief: true, usage: false, launch: false, usage_people: false, events_shim: false, teams: false, session_delete: false, session_delete_own: false, session_access: false, session_shares: false, session_share_link_origins: [], enrollment_keys: true, enrollment_self_mint: true } });
+  assert.deepEqual(read.body, { capabilities: { flows: true, relayfile: false, chief: true, usage: false, launch: false, usage_people: false, events_shim: false, teams: false, connect: false, session_delete: false, session_delete_own: false, session_access: false, session_shares: false, session_share_link_origins: [], enrollment_keys: true, enrollment_self_mint: true } });
 
   const cookie = await cp.api("/cloud/api/v1/capabilities", {
     headers: { cookie: `agent_relay_session=${cp.tenant.ownerToken}` },
@@ -74,6 +74,13 @@ test("SESSION_SHARES_ENABLED is default off and only literal true enables it", (
   assert.equal(sessionSharesEnabled({ SESSION_SHARES_ENABLED: "TRUE" }), false);
   assert.equal(sessionSharesEnabled({ SESSION_SHARES_ENABLED: " true " }), false);
   assert.equal(sessionSharesEnabled({ SESSION_SHARES_ENABLED: "true" }), true);
+});
+
+test("GET /api/v1/capabilities advertises Connect only when selected", async t => {
+  const enabled = await plane(t, testFeatures("connect"));
+  const response = await enabled.api("/api/v1/capabilities", { token: enabled.tenant.memberToken });
+  assert.equal(response.status, 200);
+  assert.equal(response.body.capabilities.connect, true);
 });
 
 test("the licence read is gone", async (t) => {
@@ -194,7 +201,7 @@ test("/readyz reports capabilities and no licence field", async (t) => {
   const ready = await cp.api("/readyz");
   assert.equal(ready.status, 200);
   assert.equal("license" in ready.body, false);
-  assert.deepEqual(ready.body.capabilities, { flows: true, relayfile: false, chief: true, usage: false, launch: false, usage_people: false, events_shim: false, teams: false, session_delete: false, session_delete_own: false, session_access: false, session_shares: false, session_share_link_origins: [], enrollment_keys: true, enrollment_self_mint: true });
+  assert.deepEqual(ready.body.capabilities, { flows: true, relayfile: false, chief: true, usage: false, launch: false, usage_people: false, events_shim: false, teams: false, connect: false, session_delete: false, session_delete_own: false, session_access: false, session_shares: false, session_share_link_origins: [], enrollment_keys: true, enrollment_self_mint: true });
 });
 
 

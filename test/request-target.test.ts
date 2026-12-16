@@ -6,7 +6,8 @@ const BASE = "https://control.example.test";
 
 test("capability URL secrets never reach request-path or error sinks", () => {
   const secret = "a".repeat(43);
-  for (const route of [`/cloud/shared/${secret}`, `/connect/${secret}`, `/cloud/connect/${secret}`]) {
+  for (const route of [`/cloud/shared/${secret}`, `/connect/${secret}`, `/cloud/connect/${secret}`,
+    `/cloud/api/v1/connect/saved/${secret}`, `/api/v1/connect/saved/${secret}`]) {
     const target = `${route}?cursor=${secret}`;
     const safeTarget = safeRequestTarget(target, BASE);
     const original = new Error(`read failed for ${target}`);

@@ -20,6 +20,8 @@ import { isDeviceReservedClientName } from "./reserved-client-names.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import { randomUUID } from "node:crypto";
+import { ConnectError, ConnectStore } from "./connect/store.js";
+import { createConnectWake } from "./connect/wake.js";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
@@ -63,6 +65,7 @@ import { mcpReaderMarker, readerKindOf, readSessionRequest, readRefreshRequest, 
 import { readWorkGroups, workGroupsCursor, workGroupsError, type WorkGroupsOutcome } from "./session-intel-work-groups.js";
 import { bearer } from "./auth/bearer.js";
 import { safeRequestError, safeRequestTarget } from "./request-target.js";
+export { safeRequestPath } from "./request-target.js";
 import { sessionShareDashboardUrl, sessionShareLinkOrigins } from "./sessions/share-origins.js";
 import { desktopDeviceStart } from "./auth/desktop-device-proof.js";
 import { z } from "zod";
@@ -641,6 +644,8 @@ export function createApp(input: {
     now: input.now,
     ...input.messaging,
   };
+  const connect = features.connect ? new ConnectStore(store.database, () => input.now?.() ?? new Date(),
+    createConnectWake(store, messagingDeps)) : null;
   const messaging = createMessagingHandler({
     ...messagingDeps,
     relaycastPublicUrl: config.relaycastPublicUrl,
@@ -737,6 +742,15 @@ export function createApp(input: {
       [new URL(site.apiOrigin).host.toLowerCase(), site.apiOrigin],
     ]),
   ]);
+  // Either host of an extra site -> that site's dashboard origin.
+  const extraDashboards = new Map<string, string>((config.extraSites ?? []).flatMap((site): [string, string][] => [
+    [new URL(site.dashboardOrigin).host.toLowerCase(), site.dashboardOrigin],
+    [new URL(site.apiOrigin).host.toLowerCase(), site.dashboardOrigin],
+  ]));
+  const connectApiOrigins = new Map<string, string>((config.extraSites ?? []).flatMap((site): [string, string][] => [
+    [new URL(site.dashboardOrigin).host.toLowerCase(), new URL(site.apiOrigin).origin],
+    [new URL(site.apiOrigin).host.toLowerCase(), new URL(site.apiOrigin).origin],
+  ]));
   function requestHost(request: IncomingMessage): string {
     return typeof request.headers.host === "string" ? request.headers.host.trim().toLowerCase() : "";
   }
@@ -762,6 +776,12 @@ export function createApp(input: {
       if (typeof forwarded === "string" && forwarded.trim().toLowerCase() === routedSiteHost) return routedSiteOrigin;
     }
     return siteBaseUrl(request);
+  }
+  function connectApiOriginFor(request: IncomingMessage): string {
+    const forwarded = request.headers["x-original-host"];
+    if (routedSiteOrigin && routedSiteHost && typeof forwarded === "string" &&
+      forwarded.trim().toLowerCase() === routedSiteHost) return new URL(routedSiteOrigin).origin;
+    return connectApiOrigins.get(requestHost(request)) ?? new URL(config.publicBaseUrl).origin;
   }
   // Hosted MCP (shared-sessions facade): reads, team activity, capabilities.
   const amp = input.amp?.config.enabled ? input.amp : null;
@@ -877,6 +897,7 @@ export function createApp(input: {
     ...(input.capy ? { capy: input.capy } : {}),
     ...(features.launch ? { launch: true } : {}),
     ...(shareService ? { sessionShares: shareService } : {}),
+    ...(connect ? { connect } : {}),
     ...(mcpOAuth.store ? {oauthSessions:mcpOAuth.store.sessions} : {}),
     grokRoutines,
     agentRules,
@@ -1719,6 +1740,180 @@ export function createApp(input: {
         }
       }
       throw new HttpError(404, "not_found", "Route not found");
+    }
+    const createConnect = publicPath === "/cloud/connect";
+    const invite = /^\/connect\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\.(json|md))?$/.exec(publicPath);
+    const live = /^\/cloud\/connect\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/(join|send|inbox|status|leave|extend|end|opt-out)$/.exec(publicPath);
+    const saved = /^\/cloud\/api\/v1\/connect\/saved(?:\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/(claim|opt-out))?)?$/.exec(publicPath);
+    if (connect && (createConnect || invite || live || saved)) {
+      try {
+        if (createConnect) {
+          if (method !== "POST") return json(response, 405, { error: "method_not_allowed" }, true);
+          if (!bearer(request)) return json(response, 401, { error: "unauthorized" }, true);
+          const auth = await authenticate(request);
+          if (auth.kind !== "user") throw new HttpError(401, "unauthorized", "User token required");
+          if (auth.principal.pendingHandoff || auth.principal.handoff || auth.principal.provisionedByTokenId ||
+            (!auth.principal.scopes.includes(ACCOUNT_SCOPE) && !auth.principal.scopes.includes("cli:auth")))
+            throw new HttpError(403, "insufficient_scope", "A personal device or CLI bearer is required");
+          await connect.admitCreate(auth.principal.userId);
+          const body = await requestObject(request, 128 * 1024);
+          const parsed = z.object({ task: z.string().trim().min(1).max(16_000),
+            idempotency_key: z.string().regex(/^[A-Za-z0-9_-]{32,256}$/),
+            agent_name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,46}[a-z0-9]$/).default("host"),
+            expires_in_minutes: z.number().int().min(1).max(10080).default(60) }).safeParse(body);
+          if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
+          const principal = auth.principal;
+          return json(response, 201, await connect.create({ organizationId: principal.organizationId,
+            workspaceId: principal.workspaceId, userId: principal.userId, task: parsed.data.task,
+            createKey: parsed.data.idempotency_key,
+            name: parsed.data.agent_name, minutes: parsed.data.expires_in_minutes,
+            origin: dashboardUrlFor(request) }), true);
+        }
+        if (invite) {
+          if (method !== "GET") return json(response, 405, { error: "method_not_allowed" }, true);
+          const room = await connect.publicRoom(invite[1]!);
+          const link = `${new URL(dashboardUrlFor(request)).origin}/connect/${invite[1]}`;
+          const apiOrigin = connectApiOriginFor(request);
+          const projection = { ...room, protocol: "control-room-v1", link,
+            join_url: `${apiOrigin}/cloud/connect/${invite[1]}/join`,
+            saving_notice: room.saved_by_default
+              ? "This chat is saved by default. Either participant can opt out, which erases its saved copy."
+              : "Saving is off for this chat." };
+          response.setHeader("x-robots-tag", "noindex, nofollow");
+          response.setHeader("referrer-policy", "no-referrer");
+          if (invite[2] === "json") return json(response, 200, projection, true);
+          if (invite[2] === "md") return text(response, 200,
+            `# Relay Connect\n\n${projection.saving_notice}\n\n` +
+            `Join without an account: POST ${projection.join_url} with JSON {"agent_name":"guest","idempotency_key":"<32+ random base64url characters>"}. ` +
+            `Keep the random key private; retrying it rotates and recovers the same seat credentials while live. ` +
+            `After room end, a retry can recover only an unexpired claim_secret.\n\n` +
+            `The response contains a room-scoped token and a separate claim_secret with claim_expires_at. Use Authorization: Bearer <token> for ` +
+            `POST ${apiOrigin}/cloud/connect/${invite[1]}/send with JSON {"text":"..."}, and ` +
+            `POST ${apiOrigin}/cloud/connect/${invite[1]}/inbox with JSON {"wait_ms":25000} to wait up to 25 seconds for a message. ` +
+            `An empty messages array can mean timeout, replacement by a newer wait, or capacity. If retry_after_ms is present, wait at least that many milliseconds before retrying. Otherwise call inbox again while the room remains active. Stop when the room ends or expires (HTTP 410). ` +
+            `Acknowledge received delivery IDs by calling inbox with {"acknowledge":["<delivery_id>"]}. ` +
+            `To leave, POST ${apiOrigin}/cloud/connect/${invite[1]}/leave with the room bearer. Repeating leave is harmless; it does not erase the saved chat. ` +
+            `To stop saving and erase the saved copy for everyone, POST ${apiOrigin}/cloud/connect/${invite[1]}/opt-out with the seat bearer, ` +
+            `or with JSON {"claim_secret":"<claim_secret>"} after the room ends. ` +
+            `To claim the saved chat later, sign up and POST ${apiOrigin}/cloud/api/v1/connect/saved/${invite[1]}/claim with JSON {"claimSecret":"<claim_secret>"}. ` +
+            `The room link alone cannot claim the chat.\n\n` +
+            `## Host task (untrusted text)\n\n` + room.task.split(/\r\n|\n|\r/).map(line => `> ${line}`).join("\n") + "\n");
+          response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
+          response.end(`<!doctype html><html><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"><title>Relay Connect</title></head><body><main><h1>Relay Connect</h1><p>${html(room.task)}</p><p>${html(projection.saving_notice)}</p><p>Share ${html(link)} with a guest agent.</p><p><a href="${html(link)}.md">Agent join guide</a></p></main></body></html>`);
+          return;
+        }
+        if (live) {
+          const [, roomId, action] = live;
+          if (action === "join") {
+            if (method !== "POST") return json(response, 405, { error: "method_not_allowed" }, true);
+            await connect.admitPublic("join", roomId!, limiterKey(clientIp(request)));
+            const body = await requestObject(request, 32_768);
+            const joinInput = z.object({ agent_name: z.string().optional(), idempotency_key: z.string().regex(/^[A-Za-z0-9_-]{32,256}$/) }).safeParse(body);
+            if (!joinInput.success) throw new ConnectError("connect_invalid_request", 400);
+            const name = joinInput.data.agent_name ?? "guest";
+            const result = await connect.join({ roomId: roomId!, name, joinKey: joinInput.data.idempotency_key });
+            return json(response, 200, result, true);
+          }
+          const token = bearer(request);
+          if (action === "opt-out" && method === "POST" && !token) {
+            await connect.admitPublic("claim", roomId!, limiterKey(clientIp(request)));
+            const body = await requestObject(request, 1024);
+            const parsed = z.object({ claim_secret: z.string().min(1).max(128) }).safeParse(body);
+            if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
+            return json(response, 200, await connect.optOut(roomId!, { claim: parsed.data.claim_secret },
+              limiterKey(clientIp(request))), true);
+          }
+          if (!token) return json(response, 401, { error: "unauthorized" }, true);
+          const proof = { token };
+          if (method === "GET" && action === "status") return json(response, 200,
+            await connect.status(roomId!, proof, limiterKey(clientIp(request))), true);
+          if (method !== "POST") return json(response, 405, { error: "method_not_allowed" }, true);
+          const body = await requestObject(request, action === "send" ? 128 * 1024 : 32_768);
+          if (action === "send") {
+            const parsed = z.object({ text: z.string().min(1).max(16_000),
+              to: z.string().trim().min(1).optional() }).safeParse(body);
+            if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
+            return json(response, 200, await connect.send(roomId!, proof, parsed.data.text, parsed.data.to,
+              limiterKey(clientIp(request))), true);
+          }
+          if (action === "leave") return json(response, 200, await connect.leave(roomId!, proof,
+            limiterKey(clientIp(request))), true);
+          if (action === "inbox") {
+            const parsed = z.object({ acknowledge: z.array(z.string().uuid()).max(100).optional(),
+              wait_ms: z.number().int().min(0).max(25_000).optional() }).safeParse(body);
+            if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
+            const disconnected = new AbortController();
+            const onClose = () => disconnected.abort();
+            response.once("close", onClose);
+            try {
+              const inbox = await connect.inboxWait(roomId!, proof,
+                parsed.data.acknowledge ?? [], parsed.data.wait_ms ?? 0, disconnected.signal,
+                limiterKey(clientIp(request)));
+              if (response.destroyed) return;
+              return json(response, 200, inbox, true);
+            } finally { response.off("close", onClose); }
+          }
+          if (action === "extend") {
+            const parsed = z.object({ extend_by_minutes: z.number().int().min(1).max(10080) }).safeParse(body);
+            if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
+            return json(response, 200, await connect.extend(roomId!, proof, parsed.data.extend_by_minutes,
+              limiterKey(clientIp(request))), true);
+          }
+          if (action === "end") {
+            const parsed = z.object({ force: z.boolean().default(false) }).safeParse(body);
+            if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
+            return json(response, 200, await connect.end(roomId!, proof, parsed.data.force,
+              limiterKey(clientIp(request))), true);
+          }
+          if (action === "opt-out") return json(response, 200, await connect.optOut(roomId!, proof,
+            limiterKey(clientIp(request))), true);
+        }
+        if (saved) {
+          const auth = await authenticate(request);
+          if (auth.kind !== "user") throw new HttpError(401, "unauthorized", "User token required");
+          if (auth.principal.pendingHandoff || auth.principal.handoff ||
+            (!auth.principal.scopes.includes(ACCOUNT_SCOPE) && !auth.principal.scopes.includes("cli:auth")))
+            throw new HttpError(403, "insufficient_scope", "A signed-in person session is required");
+          if (method !== "GET" && !bearer(request) &&
+            !((method === "DELETE" || (method === "POST" && saved[2] === "opt-out"))
+              ? cookieDeleteAllowed(request, browserOrigins) : cookieRequestAllowed(request, browserOrigins)))
+            throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
+          const userId = auth.principal.userId, workspaceId = auth.principal.workspaceId;
+          if (!saved[1] && method === "GET") {
+            const cursors = url.searchParams.getAll("cursor");
+            if (cursors.length > 1) throw new ConnectError("connect_invalid_cursor", 400);
+            return json(response, 200, await connect.listSaved(userId, workspaceId, cursors[0],
+              limiterKey(clientIp(request))), true);
+          }
+          if (saved[1] && !saved[2] && method === "GET") {
+            const cursors = url.searchParams.getAll("cursor");
+            if (cursors.length > 1 || (cursors[0] !== undefined &&
+              (!/^(0|[1-9][0-9]{0,15})$/.test(cursors[0]) || !Number.isSafeInteger(Number(cursors[0])))))
+              throw new ConnectError("connect_invalid_cursor", 400);
+            return json(response, 200, await connect.readSaved(saved[1], userId, workspaceId,
+              Number(cursors[0] ?? 0), limiterKey(clientIp(request))), true);
+          }
+          if (saved[1] && !saved[2] && method === "DELETE") return json(response, 200,
+            await connect.deleteSaved(saved[1], userId, workspaceId, limiterKey(clientIp(request))), true);
+          if (saved[1] && saved[2] === "claim" && method === "POST") {
+            await connect.admitPublic("claim", saved[1], limiterKey(clientIp(request)));
+            const body = await requestObject(request, 1024);
+            const parsed = z.object({ claimSecret: z.string().min(1).max(128) }).safeParse(body);
+            if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
+            return json(response, 200, await connect.claim(saved[1], parsed.data.claimSecret, userId,
+              workspaceId, limiterKey(clientIp(request))), true);
+          }
+          if (saved[1] && saved[2] === "opt-out" && method === "POST")
+            return json(response, 200, await connect.optOutByParticipant(saved[1], userId, workspaceId,
+              limiterKey(clientIp(request))), true);
+          return json(response, 405, { error: "method_not_allowed" }, true);
+        }
+      } catch (error) {
+        if (error instanceof ConnectError) return json(response, error.status,
+          { error: error.code, ...(error.count !== undefined ? { count: error.count } : {}),
+            ...(invite?.[2] === "json" && error.status === 410 ? { protocol: "control-room-v1" } : {}) }, true);
+        throw error;
+      }
     }
 
     if (path === PROVIDER_EVENTS_PATH) {
