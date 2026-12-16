@@ -47,10 +47,12 @@ export async function sendAsConnect(
   input: { to: string; address: string; text: string; idempotencyKey: string },
   authorized: (tx: SqlExecutor) => Promise<boolean>,
   signal?: AbortSignal,
+  onQueueStart?: () => void,
 ): Promise<{ from: string } | null> {
   const key = workspace.id;
   const previous = queues.get(key) ?? Promise.resolve();
   const task = previous.catch(() => undefined).then(async () => {
+    onQueueStart?.();
     for (let attempt = 0; attempt < 3; attempt++) {
       signal?.throwIfAborted();
       if (!(await authorized(deps.database))) return null;
@@ -73,11 +75,11 @@ export async function sendAsConnect(
     if (signal.aborted) abort();
   }) : undefined;
   const bounded = aborted ? Promise.race([task, aborted]) : task;
-  const tail = bounded.catch(() => undefined);
+  const tail = task.catch(() => undefined);
   queues.set(key, tail);
+  void tail.finally(() => { if (queues.get(key) === tail) queues.delete(key); });
   try { return await bounded; }
   finally {
     if (abort) signal?.removeEventListener("abort", abort);
-    if (queues.get(key) === tail) queues.delete(key);
   }
 }

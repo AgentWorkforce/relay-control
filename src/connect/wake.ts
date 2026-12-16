@@ -7,7 +7,8 @@ import type { ConnectWake } from "./store.js";
 
 /** A room-only hint sent inside the recipient's own workspace. */
 export function createConnectWake(store: ControlPlaneStore, deps: MessagingDeps) {
-  const dispatch = async (notice: ConnectWake, signal: AbortSignal): Promise<void> => {
+  const dispatch = async (notice: ConnectWake, signal: AbortSignal,
+    queue: { waiting: boolean }): Promise<void> => {
     const fetchImpl: typeof fetch = (input, init) => (deps.fetchImpl ?? fetch)(input, {
       ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal,
     });
@@ -22,6 +23,7 @@ export function createConnectWake(store: ControlPlaneStore, deps: MessagingDeps)
     const desktop = await verifyDesktopIdentity({ keyring: deps.keyring, client, ...(gate ? { gate } : {}),
       relaycastApiKey: workspace.relaycastApiKey, userId: notice.userId,
       relaycastWorkspaceId: workspace.relaycastWorkspaceId, row });
+    queue.waiting = true;
     const delivered = await sendAsConnect(
       { database: store.database, relaycast: client, gateOnly: Boolean(deps.relaygatePublicUrl) },
       { id: workspace.id, relaycastApiKey: workspace.relaycastApiKey },
@@ -45,15 +47,22 @@ export function createConnectWake(store: ControlPlaneStore, deps: MessagingDeps)
         return valid.rows.length > 0;
       },
       signal,
+      () => { queue.waiting = false; },
     );
     if (!delivered) throw new Error("connect_wake_unavailable");
   };
   return async (notice: ConnectWake): Promise<void> => {
     let timer: ReturnType<typeof setTimeout> | undefined;
     const controller = new AbortController();
+    const queue = { waiting: false };
     try {
-      await Promise.race([dispatch(notice, controller.signal), new Promise<never>((_, reject) => {
-        timer = setTimeout(() => { controller.abort(); reject(new Error("connect_wake_timeout")); }, 5_000);
+      await Promise.race([dispatch(notice, controller.signal, queue), new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          const error = Object.assign(new Error(queue.waiting ? "connect_wake_queue_timeout" : "connect_wake_timeout"),
+            { code: queue.waiting ? "connect_wake_queue_timeout" : "connect_wake_timeout" });
+          controller.abort(error);
+          reject(error);
+        }, 5_000);
       })]);
     } finally { if (timer) clearTimeout(timer); }
   };

@@ -54,9 +54,8 @@ CREATE UNIQUE INDEX relay_connect_live_name_idx ON relay_connect_seats(room_id, 
 CREATE INDEX relay_connect_live_binding_idx ON relay_connect_seats(binding_hash) WHERE binding_hash IS NOT NULL AND left_at IS NULL;
 CREATE INDEX relay_connect_guest_saved_idx ON relay_connect_seats(user_id, guest_workspace_id) WHERE user_id IS NOT NULL;
 CREATE INDEX relay_connect_wake_retry_idx ON relay_connect_seats(wake_retry_at)
-  WHERE wake_address IS NOT NULL AND left_at IS NULL AND wake_attempts < 3;
-CREATE INDEX relay_connect_wake_stale_idx ON relay_connect_seats(wake_started_at)
-  WHERE wake_pending AND wake_delivered_at IS NULL AND wake_address IS NOT NULL AND left_at IS NULL AND wake_attempts < 3;
+  WHERE wake_address IS NOT NULL AND left_at IS NULL AND wake_attempts < 3
+    AND NOT wake_pending AND wake_retry_at IS NOT NULL;
 CREATE UNIQUE INDEX relay_connect_join_replay_idx ON relay_connect_seats(room_id, join_key_hash) WHERE join_key_hash IS NOT NULL;
 
 CREATE TABLE relay_connect_messages (

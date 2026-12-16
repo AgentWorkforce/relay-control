@@ -122,7 +122,7 @@
     {"name":"0119_agent_wake_webhooks.sql","sha256":"c0f5870405e3cb15e5bddf8002e21969356c14119500429dd44928fe5ede5950"},
     {"name":"0120_directory_group_names.sql","sha256":"3440bf24ca18abab79bb6618a974fd01ab4ec866c48252a55f19ba4ac3240e25"},
     {"name":"0121_ios_native_session_retirement.sql","sha256":"3dee40925010722a39cf24e171f090afacc98bbc603cca6132b84436bf4ac484"},
-    {"name":"0124_relay_connect.sql","sha256":"b4162e51eecc2ec2d141c1b1a65364745476e51ea80e98377ab3ed4d1ce4143e"}
+    {"name":"0124_relay_connect.sql","sha256":"a0fd6a152d7c59a2284fcda80de0cdb41011dbb9a19f5f2b545e43e643630ac5"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -2939,8 +2939,7 @@
     {"kind":"index","name":"public.relay_connect_seats.relay_connect_live_name_idx","definition":{"definition":"CREATE UNIQUE INDEX relay_connect_live_name_idx ON public.relay_connect_seats USING btree (room_id, lower(name)) WHERE (left_at IS NULL)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.relay_connect_seats.relay_connect_one_host_idx","definition":{"definition":"CREATE UNIQUE INDEX relay_connect_one_host_idx ON public.relay_connect_seats USING btree (room_id) WHERE (role = 'host'::text)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.relay_connect_seats.relay_connect_seats_pkey","definition":{"definition":"CREATE UNIQUE INDEX relay_connect_seats_pkey ON public.relay_connect_seats USING btree (id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
-    {"kind":"index","name":"public.relay_connect_seats.relay_connect_wake_retry_idx","definition":{"definition":"CREATE INDEX relay_connect_wake_retry_idx ON public.relay_connect_seats USING btree (wake_retry_at) WHERE ((wake_address IS NOT NULL) AND (left_at IS NULL) AND (wake_attempts < 3))","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
-    {"kind":"index","name":"public.relay_connect_seats.relay_connect_wake_stale_idx","definition":{"definition":"CREATE INDEX relay_connect_wake_stale_idx ON public.relay_connect_seats USING btree (wake_started_at) WHERE (wake_pending AND (wake_delivered_at IS NULL) AND (wake_address IS NOT NULL) AND (left_at IS NULL) AND (wake_attempts < 3))","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
+    {"kind":"index","name":"public.relay_connect_seats.relay_connect_wake_retry_idx","definition":{"definition":"CREATE INDEX relay_connect_wake_retry_idx ON public.relay_connect_seats USING btree (wake_retry_at) WHERE ((wake_address IS NOT NULL) AND (left_at IS NULL) AND (wake_attempts < 3) AND (NOT wake_pending) AND (wake_retry_at IS NOT NULL))","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.relay_hosted_credentials.relay_hosted_credentials_pkey","definition":{"definition":"CREATE UNIQUE INDEX relay_hosted_credentials_pkey ON public.relay_hosted_credentials USING btree (id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.relay_hosted_credentials.relay_hosted_credentials_token_hash_key","definition":{"definition":"CREATE UNIQUE INDEX relay_hosted_credentials_token_hash_key ON public.relay_hosted_credentials USING btree (token_hash)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.relay_hosted_credentials.relay_hosted_credentials_workspace","definition":{"definition":"CREATE INDEX relay_hosted_credentials_workspace ON public.relay_hosted_credentials USING btree (workspace_id, created_at)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
@@ -3238,5 +3237,5 @@
   "optional":{
 
   },
-  "sha256":"770b0a1389e89fcf0526292e4c6bf0944e88bb5bc0deef02c0e929460382dbbc"
+  "sha256":"1398332663a8fc76dcf5ee5ec92212253a53b23899cad326b5d9e0db77eefc49"
 }

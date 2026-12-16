@@ -101,3 +101,44 @@ test("Connect wake has a five-second bound without a checked-out database transa
     workspaceId: "workspace", address: "address", generation: 1 }), /connect_wake_timeout/);
   assert.ok(Date.now() - started < 6_000);
 });
+
+test("an aborted queued wake does not consume its workspace sender turn", async () => {
+  const world = createRelaycastWorld([]);
+  const desktop = world.addAgent("desktop-owner", { source: "relay-desktop" });
+  let releaseFirst: (() => void) | undefined;
+  const firstHeld = new Promise<void>(resolve => { releaseFirst = resolve; });
+  let firstEntered = false;
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    const headers = new Headers(init?.headers);
+    if (url.pathname === "/v1/dm" && headers.get("idempotency-key") === "queued-first") {
+      firstEntered = true;
+      await firstHeld;
+    }
+    const result = await world.handle(init?.method ?? "GET", url.pathname, url.searchParams,
+      (headers.get("authorization") ?? "").replace(/^Bearer /, ""),
+      init?.body ? JSON.parse(String(init.body)) : null, headers.get("idempotency-key"));
+    return Response.json(result?.body ?? { ok: false }, { status: result?.status ?? 404 });
+  };
+  const relaycast = createRelaycastClient({ internalOrigin: "http://relaycast.test", fetchImpl });
+  const database = { query: async () => ({ rows: [] }) } as unknown as Database;
+  const deps = { database, relaycast, gateOnly: false };
+  const workspace = { id: "55555555-5555-4555-8555-555555555555", relaycastApiKey: "rk_live_connect_test" };
+  const base = { to: desktop.name, address: `${desktop.name}@cloud-${desktop.id}`, text: "Notice" };
+  const first = sendAsConnect(deps, workspace, { ...base, idempotencyKey: "queued-first" }, async () => true);
+  for (let i = 0; !firstEntered && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(firstEntered, true);
+  const controller = new AbortController();
+  let queuedStarted = false;
+  const second = sendAsConnect(deps, workspace, { ...base, idempotencyKey: "queued-second" },
+    async () => true, controller.signal, () => { queuedStarted = true; });
+  controller.abort(new Error("queue timeout"));
+  await assert.rejects(second, /queue timeout/);
+  assert.equal(queuedStarted, false, "the aborted call never reached the sender before timeout");
+  releaseFirst?.();
+  await first;
+  const third = await sendAsConnect(deps, workspace, { ...base, idempotencyKey: "queued-third" },
+    async () => true);
+  assert.equal(third?.from, "agent-relay-connect");
+  assert.equal([...world.messages.values()].length, 2);
+});

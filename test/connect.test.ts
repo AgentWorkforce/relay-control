@@ -11,6 +11,17 @@ import { testFeatures } from "./support/features.js";
 
 const joinKey = () => randomBytes(32).toString("base64url");
 
+test("wake retry index selects only nonpending due seats", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const indexes = await cp.database.query<{ indexname: string; indexdef: string }>(`SELECT indexname,indexdef
+    FROM pg_indexes WHERE schemaname='public' AND tablename='relay_connect_seats'
+      AND indexname LIKE 'relay_connect_wake_%'`);
+  assert.deepEqual(indexes.rows.map(row => row.indexname), ["relay_connect_wake_retry_idx"]);
+  assert.match(indexes.rows[0]!.indexdef, /NOT wake_pending/);
+  assert.match(indexes.rows[0]!.indexdef, /wake_retry_at IS NOT NULL/);
+});
+
 test("saved chat visibility follows addressed seats, presence, leave, and claim", async t => {
   const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
   t.after(() => cp.stop());
@@ -177,11 +188,14 @@ test("anonymous claim remains valid through a long room and thirty days after en
       FROM relay_connect_seats WHERE room_id=$1 AND role='guest'`, [host.connect_id]);
     assert.ok(seat.rows[0]!.claim_expires_at.getTime() >= Date.parse(extended.expires_at) + 30 * 86_400_000);
   }
+  const beforeEnd = await cp.database.query<{ claim_expires_at: Date }>(`SELECT claim_expires_at
+    FROM relay_connect_seats WHERE room_id=$1 AND role='guest'`, [host.connect_id]);
   await rooms.end(host.connect_id, { binding: "long-host" }, true);
   const replay = await rooms.join({ roomId: host.connect_id, name: "guest", joinKey: key });
   assert.match(replay.claim_secret ?? "", /^rc_claim_/);
-  const expected = clock.getTime() + 30 * 86_400_000;
-  assert.ok(Math.abs(Date.parse(replay.claim_expires_at!) - expected) < 2_000);
+  const expected = Math.max(clock.getTime() + 30 * 86_400_000,
+    beforeEnd.rows[0]!.claim_expires_at.getTime());
+  assert.equal(Date.parse(replay.claim_expires_at!), expected);
 });
 
 test("claim deadlines use elapsed hours across daylight saving changes", async t => {
@@ -208,16 +222,22 @@ test("claim deadlines use elapsed hours across daylight saving changes", async t
     FROM relay_connect_seats WHERE room_id=$1 AND role='guest'`, [extended.connect_id]);
   assert.equal(first.rows[0]?.claim_expires_at.getTime(), Date.parse(extension.expires_at) + 720 * 3_600_000);
   const ended = await make("end");
+  const endInitial = await cp.database.query<{ claim_expires_at: Date }>(`SELECT claim_expires_at
+    FROM relay_connect_seats WHERE room_id=$1 AND role='guest'`, [ended.connect_id]);
   await rooms.end(ended.connect_id, { binding: "dst-host-end" }, true);
   const second = await cp.database.query<{ claim_expires_at: Date }>(`SELECT claim_expires_at
     FROM relay_connect_seats WHERE room_id=$1 AND role='guest'`, [ended.connect_id]);
-  assert.equal(second.rows[0]?.claim_expires_at.getTime(), clock.getTime() + 720 * 3_600_000);
+  assert.equal(second.rows[0]?.claim_expires_at.getTime(),
+    Math.max(endInitial.rows[0]!.claim_expires_at.getTime(), clock.getTime() + 720 * 3_600_000));
   const expired = await make("expire");
+  const laterClaim = new Date(Date.parse(expired.expires_at) + 721 * 3_600_000);
+  await cp.database.query(`UPDATE relay_connect_seats SET claim_expires_at=$2
+    WHERE room_id=$1 AND role='guest'`, [expired.connect_id, laterClaim]);
   clock = new Date(Date.parse(expired.expires_at) + 1);
   await rooms.expire();
   const third = await cp.database.query<{ claim_expires_at: Date }>(`SELECT claim_expires_at
     FROM relay_connect_seats WHERE room_id=$1 AND role='guest'`, [expired.connect_id]);
-  assert.equal(third.rows[0]?.claim_expires_at.getTime(), Date.parse(expired.expires_at) + 720 * 3_600_000);
+  assert.equal(third.rows[0]?.claim_expires_at.getTime(), laterClaim.getTime());
 });
 
 test("Connect accepts 16,000 multibyte characters on create and send", async t => {
@@ -1350,6 +1370,97 @@ test("sweep retries a failed unread wake without another send and recovery reque
     "one message");
   clock = new Date(clock.getTime() + 61_000);
   assert.equal(await rooms.retryWakes(), 0, "a read inbox stops retries even before acknowledgement");
+});
+
+test("new sends revive exhausted wakes and refresh stale pending hints", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  let clock = new Date(), wakes = 0;
+  const rooms = new ConnectStore(cp.database, () => clock, async () => { wakes++; });
+  const host = await rooms.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
+    userId: owner.userId, binding: "revive-host", task: "Wake retry", name: "host", minutes: 60,
+    origin: cp.config.dashboardUrl });
+  await rooms.join({ roomId: host.connect_id, name: "guest", joinKey: joinKey(),
+    userId: tenant.memberUserId, workspaceId: tenant.workspaceId,
+    binding: "revive-guest", wakeAddress: "guest@desktop" });
+  await rooms.send(host.connect_id, { binding: "revive-host" }, "first");
+  assert.equal(wakes, 1);
+  clock = new Date(clock.getTime() + 121_000);
+  await rooms.send(host.connect_id, { binding: "revive-host" }, "stale delivered hint");
+  assert.equal(wakes, 2, "a stale pending hint retries even after the prior wake succeeded");
+  await cp.database.query(`UPDATE relay_connect_seats SET wake_attempts=3
+    WHERE room_id=$1 AND name='guest'`, [host.connect_id]);
+  await rooms.send(host.connect_id, { binding: "revive-host" }, "reset pending counter");
+  const pending = await cp.database.query<{ wake_attempts: number; wake_retry_at: Date }>(`SELECT
+    wake_attempts,wake_retry_at FROM relay_connect_seats WHERE room_id=$1 AND name='guest'`, [host.connect_id]);
+  assert.equal(pending.rows[0]?.wake_attempts, 0);
+  assert.ok(pending.rows[0]?.wake_retry_at);
+  await cp.database.query(`UPDATE relay_connect_seats SET wake_pending=false,wake_attempts=3,
+    wake_retry_at=$2 WHERE room_id=$1 AND name='guest'`,
+  [host.connect_id, new Date(clock.getTime() + 60_000)]);
+  await rooms.send(host.connect_id, { binding: "revive-host" }, "reset nonpending counter");
+  const nonpending = await cp.database.query<{ wake_attempts: number; wake_retry_at: Date }>(`SELECT
+    wake_attempts,wake_retry_at FROM relay_connect_seats WHERE room_id=$1 AND name='guest'`, [host.connect_id]);
+  assert.equal(nonpending.rows[0]?.wake_attempts, 0);
+  assert.equal(nonpending.rows[0]?.wake_retry_at.getTime(), clock.getTime() + 60_000);
+  assert.equal(wakes, 2, "a future retry time is preserved");
+});
+
+test("leave notices revive an exhausted stale host wake", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  let clock = new Date(), wakes = 0;
+  const rooms = new ConnectStore(cp.database, () => clock, async () => { wakes++; });
+  const host = await rooms.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
+    userId: owner.userId, binding: "leave-wake-host", wakeAddress: "host@desktop",
+    task: "Leave wake", name: "host", minutes: 60, origin: cp.config.dashboardUrl });
+  const first = await rooms.join({ roomId: host.connect_id, name: "first", joinKey: joinKey() });
+  await rooms.send(host.connect_id, { token: first.token }, "hello");
+  assert.equal(wakes, 1);
+  clock = new Date(clock.getTime() + 121_000);
+  await cp.database.query(`UPDATE relay_connect_seats SET wake_attempts=3 WHERE room_id=$1 AND role='host'`,
+    [host.connect_id]);
+  await rooms.leave(host.connect_id, { token: first.token });
+  assert.equal(wakes, 2, "leave retries the delivered but stale pending hint");
+  const seat = await cp.database.query<{ wake_attempts: number }>(`SELECT wake_attempts
+    FROM relay_connect_seats WHERE room_id=$1 AND role='host'`, [host.connect_id]);
+  assert.equal(seat.rows[0]?.wake_attempts, 1, "a new notice gets a fresh retry budget");
+});
+
+test("a wake that times out in its workspace queue keeps its retry budget", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  let clock = new Date(), wakes = 0;
+  const rooms = new ConnectStore(cp.database, () => clock, async () => {
+    wakes++;
+    throw Object.assign(new Error("queued timeout"), { code: "connect_wake_queue_timeout" });
+  });
+  const host = await rooms.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
+    userId: owner.userId, binding: "queue-host", task: "Queue", name: "host", minutes: 60,
+    origin: cp.config.dashboardUrl });
+  await rooms.join({ roomId: host.connect_id, name: "guest", joinKey: joinKey(),
+    userId: tenant.memberUserId, workspaceId: tenant.workspaceId,
+    binding: "queue-guest", wakeAddress: "guest@desktop" });
+  await rooms.send(host.connect_id, { binding: "queue-host" }, "first");
+  const before = await cp.database.query<{ wake_attempts: number; wake_retry_at: Date }>(`SELECT
+    wake_attempts,wake_retry_at FROM relay_connect_seats WHERE room_id=$1 AND name='guest'`, [host.connect_id]);
+  assert.equal(before.rows[0]?.wake_attempts, 0);
+  assert.ok(before.rows[0]?.wake_retry_at);
+  clock = new Date(clock.getTime() + 31_000);
+  assert.equal(await rooms.retryWakes(), 1);
+  const after = await cp.database.query<{ wake_attempts: number }>(`SELECT wake_attempts
+    FROM relay_connect_seats WHERE room_id=$1 AND name='guest'`, [host.connect_id]);
+  assert.equal(after.rows[0]?.wake_attempts, 0);
+  assert.equal(wakes, 2);
 });
 
 test("late wake failure cannot restore backoff after inbox clears the hint", async t => {

@@ -24,3 +24,17 @@ test("a stalled Connect cleanup does not block wake retries", async () => {
   assert.equal(pruned, 1);
   assert.deepEqual(failures, []);
 });
+
+test("pruning still runs and reports separately when expiry fails", async () => {
+  const failures: string[] = [];
+  let pruned = 0;
+  const tasks = connectMaintenanceTasks({
+    expire: async () => { throw new Error("expiry unavailable"); },
+    prune: async () => { pruned++; },
+    retryWakes: async () => undefined,
+  }, kind => failures.push(kind));
+  tasks.cleanup();
+  await setImmediate();
+  assert.equal(pruned, 1);
+  assert.deepEqual(failures, ["expiry"]);
+});
