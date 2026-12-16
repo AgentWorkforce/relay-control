@@ -134,6 +134,49 @@ test("Desktop handoff, exchange, provider credential and workspace switch retain
   }
 });
 
+test("a schema probe changing between source read and issuance never promotes a derived session", async t => {
+  const f = await provenanceFixture(t);
+  const racingStore = () => {
+    const store = new ControlPlaneStore(f.db,{ active: { id: "test", key: Buffer.alloc(32,7) } });
+    let probes = 0;
+    store.sharePersonalOriginAvailable = async () => ++probes > 1;
+    return store;
+  };
+  const marked = async (token: string) => (await f.db.query<{ non_personal_sign_in: boolean }>(
+    "SELECT non_personal_sign_in FROM token_sessions WHERE access_token_hash=$1", [hashSecret(token)])).rows[0]?.non_personal_sign_in;
+
+  const switchSource = await f.session(true);
+  const switched = await racingStore().switchAccountSession({ sessionId: switchSource.id, userId: f.userId,
+    workspaceId: f.workspaceId });
+  assert.ok(switched);
+  assert.equal(await marked(switched.accessToken), true, "workspace switch retains unknown source as nonpersonal");
+
+  const desktopSource = await f.session(true);
+  const desktop = await racingStore().issueDesktopSession({ userId: f.userId, organizationId: f.organizationId,
+    workspaceId: f.workspaceId, tokenFamilyId: randomUUID(), sourceSessionId: desktopSource.id });
+  assert.equal(await marked(desktop.accessToken), true, "Desktop issue retains unknown source as nonpersonal");
+
+  const handoffSource = await f.session(true);
+  const handoff = await racingStore().issueDesktopHandoff({ userId: f.userId, organizationId: f.organizationId,
+    workspaceId: f.workspaceId, codeChallenge: "c".repeat(43), sourceSessionId: handoffSource.id });
+  assert.equal(await marked(handoff.accessToken), true, "Desktop handoff retains unknown source as nonpersonal");
+  const exchanged = await racingStore().exchangeDesktopHandoff(handoff.accessToken, () => true);
+  assert.ok(exchanged);
+  assert.equal(await marked(exchanged.accessToken), true, "Desktop exchange retains unknown source as nonpersonal");
+
+  const providerSource = await f.session(true, ["cli:auth", "account", "desktop:workspaces"], true);
+  const providerToken = "cld_at_" + "r".repeat(43);
+  const issuer = new DesktopMcpCredentials(f.db, true);
+  await issuer.issue({ parentToken: providerSource.token, workspaceId: f.workspaceId, provider: "copilot",
+    installationId: randomUUID(), accessToken: providerToken });
+  let probes = 0;
+  const resolver = new DesktopMcpCredentials(f.db, async () => ++probes > 1);
+  const resolved = await resolver.resolve(providerToken);
+  assert.ok(resolved);
+  assert.equal(personalShareSignIn(resolved.principal, false), false,
+    "an unread provider parent origin cannot authorize share creation");
+});
+
 test("an enrolled approver and a pending handoff cannot mint a personal device session", async t => {
   const f = await provenanceFixture(t);
   const key = "sh_ek_" + "k".repeat(43);
@@ -187,7 +230,10 @@ test("native authentication and device approval still use the old schema while S
   await f.db.query("ALTER TABLE device_authorizations DROP COLUMN approved_by_personal_sign_in");
   await f.db.query("ALTER TABLE token_sessions DROP COLUMN non_personal_sign_in");
   const store = new ControlPlaneStore(f.db,{active:{id:"test",key:Buffer.alloc(32,7)}});
-  assert.ok(await store.authenticateAccessToken(parent.token));
+  const beforeMigration = await store.authenticateAccessToken(parent.token);
+  assert.ok(beforeMigration);
+  assert.equal(beforeMigration.nonPersonalSignIn, undefined,
+    "ordinary dashboard sessions keep pre-migration identity and password flows available");
   const started = await store.startDeviceAuthorization("agent-probe");
   assert.equal(await store.decideDeviceAuthorization({userCode:started.userCode,approve:true,
     userId:f.userId,workspaceId:f.workspaceId,sessionId:parent.id}),"approved");
