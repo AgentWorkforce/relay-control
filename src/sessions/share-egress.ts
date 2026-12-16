@@ -748,24 +748,46 @@ function shareTextRedactor(foreignIds: ReadonlySet<string>): (value: string) => 
 
 export function redactShareText(value: string, foreignIds: ReadonlySet<string> = new Set()): string {
   const output = shareTextRedactor(foreignIds)(value);
-  const projected = applyLegacyFloor(value, output, redactLegacyShareText(value, foreignIds));
+  const projected = applyLegacyFloor(value, output, redactLegacyShareText(value, foreignIds), identifierRedactor(foreignIds));
   return value.length >= 1_048_576 && projected.length > value.length * 2 ? CONTENT_HIDDEN : projected;
 }
 
 // Two cuts of the same text: whole words, and their parts between slashes.
 const FLOOR_WORDS = [
-  /(?:(?!--)[^\s"'`\\,;:=(){}[\]<>&?|]){4,}/g,
-  /(?:(?!--)[^\s"'`\\,;:=(){}[\]<>&?|/]){4,}/g,
+  /(?:(?!--)[^\s\x00-\x1f"'`\\,;:=(){}[\]<>&?|]){4,}/g,
+  /(?:(?!--)[^\s\x00-\x1f"'`\\,;:=(){}[\]<>&?|/]){4,}/g,
 ];
 
+const JSON_ESCAPE = /\\(?:u([0-9a-fA-F]{4})|(["\\/bfnrt]))/g;
+const JSON_ESCAPED: Record<string, string> = { b: "\b", f: "\f", n: "\n", r: "\r", t: "\t" };
+
+/** The text as written, and as each level of JSON decoding shows it. */
+function decodedForms(text: string): string[] {
+  const forms = [text];
+  while (forms.length <= SHARE_JSON_MAX_DEPTH + 1 && text.includes("\\")) {
+    const next = text.replace(JSON_ESCAPE, (_, hex: string | undefined, char: string) =>
+      hex ? String.fromCharCode(parseInt(hex, 16)) : JSON_ESCAPED[char] ?? char);
+    if (next === text) break;
+    forms.push(text = next);
+  }
+  return forms;
+}
+
 /** A word that main's rules hide everywhere in the original must not stay readable. */
-function applyLegacyFloor(value: string, output: string, legacy: string): string {
+function applyLegacyFloor(value: string, output: string, legacy: string, redactIds: (value: string) => string): string {
   if (legacy === value) return output;
+  // The output decodes JSON escapes and cuts words at hidden identifiers, so compare those forms too.
+  const originals = decodedForms(value).flatMap(form => { const cut = redactIds(form); return cut === form ? [form] : [form, cut]; });
+  const readable = decodedForms(legacy);
   for (const words of FLOOR_WORDS) {
-    const kept = new Set(legacy.match(words) ?? []);
+    const kept = new Set<string>();
+    for (const form of readable) for (const word of form.match(words) ?? []) kept.add(word);
     const missed = new Set<string>();
-    for (const word of value.match(words) ?? []) if (!kept.has(word)) missed.add(word);
-    if (missed.size) output = output.replace(words, word => missed.has(word) ? "[credential]" : word);
+    for (const form of originals) for (const word of form.match(words) ?? []) if (!kept.has(word)) missed.add(word);
+    // A word glued to a marker is the rest of a word the new rules hid only in part.
+    if (missed.size) output = output.replace(words, (word, offset: number) => missed.has(word) ||
+      !kept.has(word) && output.startsWith("[credential]", offset - 12) ? "[credential]"
+      : output[offset - 1] === "\\" && missed.has(word.slice(1)) ? `${word[0]}[credential]` : word);
   }
   return output;
 }

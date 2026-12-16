@@ -11,6 +11,30 @@ import { redactLegacyShareText } from "../src/sessions/share-egress-legacy.js";
 const own = { sessionId: "root-session", source: "codex" };
 const child = "child-session-secret";
 
+test("event projection preserves the credential floor across JSON escapes", () => {
+  const secret = "q7Zk2Lm9Xw4Rt8Vb";
+  const foreign = "foreign-session-secret-123";
+  const escaped = ["\\u0022", "\\u000a", "\\u003d", "\\n"];
+  const wrappers = [(text: string) => text, (text: string) => `log {"c":"${text}"} end`,
+    (text: string) => JSON.stringify({ output: `{"c":"${text}"}` })];
+  for (const escape of escaped) for (const wrap of wrappers) {
+    const content = wrap(`password=ab${escape}${secret}`);
+    if (redactLegacyShareText(content).includes(secret)) continue;
+    const event = projectShareEvent({ eventId: "e", ts: "2026-01-01T00:00:00Z",
+      sessionId: own.sessionId, source: own.source, content }, own, new Set());
+    assert.ok(event && !event.content?.includes(secret), `escaped credential leaked: ${content}`);
+  }
+  for (const content of [
+    JSON.stringify({ output: `token=ab\\u0022${foreign}tail` }),
+    `log {"output":"password=ab\\u0022${foreign}tail"} end`,
+  ]) {
+    const event = projectShareEvent({ eventId: "e", ts: "2026-01-01T00:00:00Z",
+      sessionId: own.sessionId, source: own.source, content }, own, new Set([foreign]));
+    assert.ok(event && !event.content?.includes(foreign), `foreign identifier leaked: ${content}`);
+    assert.ok(!event.content?.includes(`${foreign}tail`), `partly hidden value leaked: ${content}`);
+  }
+});
+
 test("transcript projection retains the legacy redaction floor across fixed fuzz seeds", () => {
   const secrets = ["Zq7SECRETzq91KmPtRw28", "hunter2", "p@ss!w0rd#9", "a/b+c9=="];
   const names = ["password", "API_KEY", "token", "Cookie", "Authorization", "--api-key", "--secret-key"];
