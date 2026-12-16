@@ -1311,6 +1311,7 @@ paths:
   /api/v1/workspaces/{workspaceId}/messaging/conversations/{agentName}:
     get:
       operationId: readPersonConversation
+      description: Fetching history does not acknowledge deliveries or advance read state.
       summary: Read the Relaycast conversation. Does not create an identity.
       parameters:
         - $ref: "#/components/parameters/WorkspaceId"

@@ -155,16 +155,8 @@ export function createMessagingHandler(input: MessagingDeps & {
     const page = conversation
       ? await relaycast.listMessages(identity.token, conversation.id, { before })
       : { messages: [], hasEarlier: false };
-    if (!before) {
-      try {
-        const deliveries = await relaycast.listDeliveries(identity.token);
-        await Promise.all(deliveries
-          .filter((delivery) => delivery.sender === peer)
-          .map((delivery) => relaycast.acknowledgeDelivery(identity.token, delivery.id).catch(() => undefined)));
-      } catch {
-        // The next read acknowledges anything still queued.
-      }
-    }
+    // A history fetch cannot prove which messages rendered. Leave delivery
+    // acknowledgement to the consuming client, independently of thread reads.
     return {
       you: identity.name,
       peer,

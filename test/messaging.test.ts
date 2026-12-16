@@ -22,6 +22,7 @@ type AgentRecord = {
 };
 
 type StoredMessage = {
+  threadId?: string | null;
   id: string;
   conversationId: string;
   sender: string;
@@ -37,7 +38,7 @@ type RelayState = {
   byKey: Map<string, StoredMessage>;
   refused: Set<string>;
   dropped: Set<string>;
-  deliveries: Array<{ id: string; sender: string }>;
+  deliveries: Array<{ id: string; sender: string; messageId?: string }>;
   acked: string[];
   registerCalls: number;
   dmCalls: number;
@@ -287,13 +288,13 @@ function createRelay(state: RelayState) {
       }
       const page = items.slice(-limit);
       sendJson(response, 200, {
-        data: page.map((message) => ({ id: message.id, text: message.text, agent_name: message.sender, created_at: message.createdAt })),
+        data: page.map((message) => ({ id: message.id, thread_id: message.threadId, text: message.text, agent_name: message.sender, created_at: message.createdAt })),
       });
       return;
     }
 
     if (request.method === "GET" && url.pathname === "/v1/deliveries") {
-      sendJson(response, 200, { data: state.deliveries.map((delivery) => ({ id: delivery.id, message: { agent_name: delivery.sender } })) });
+      sendJson(response, 200, { data: state.deliveries.map((delivery) => ({ id: delivery.id, message_id: delivery.messageId, message: { agent_name: delivery.sender } })) });
       return;
     }
 
@@ -573,7 +574,33 @@ test("person messaging round trip reads both authors and refuses the wrong calle
   assert.equal(thread.body.messages.length, 2);
   assert.equal(thread.body.messages.find((message: { text: string }) => message.text === "from helper").mine, false);
   assert.equal(thread.body.messages.find((message: { text: string }) => message.text === "hello").mine, true);
-  assert.deepEqual(fx.state.acked, ["del-helper"]);
+  assert.deepEqual(fx.state.acked, []);
+});
+
+test("person history leaves two unread threads queued across reply-only and older pages", async (t) => {
+  const fx = await harness(t);
+  const auth = { token: fx.accessToken };
+  const credential = await jsonRequest(fx.origin, credentialPath(fx.workspaceId), { ...auth, method: "POST" });
+  const dm = conversationId(credential.body.identity.name, "helper");
+  for (let i = 0; i < 52; i++) {
+    const id = String(100 + i);
+    const threadId = i < 2 ? null : String(100 + i % 2);
+    fx.state.messages.push({
+      id, threadId, conversationId: dm, sender: "helper", text: threadId ? "reply" : "root",
+      createdAt: new Date(i * 1000).toISOString(), idempotencyKey: "",
+    });
+    fx.state.deliveries.push({ id: "delivery-" + id, messageId: id, sender: "helper" });
+  }
+  const first = await jsonRequest(fx.origin, threadPath(fx.workspaceId, "helper", true), auth);
+  assert.equal(first.status, 200);
+  assert.equal(first.body.messages.length, 50);
+  assert.ok(first.body.messages.every((row: { text: string }) => row.text === "reply"));
+  assert.equal(first.body.earlier, "102");
+  assert.deepEqual(fx.state.acked, []);
+  const older = await jsonRequest(fx.origin, threadPath(fx.workspaceId, "helper") + "?before=102", auth);
+  assert.equal(older.status, 200);
+  assert.deepEqual(older.body.messages.map((row: { id: string }) => row.id), ["100", "101"]);
+  assert.deepEqual(fx.state.acked, []);
 });
 
 test("parallel duplicates make one upstream call, and a fingerprint mismatch does not", async (t) => {
