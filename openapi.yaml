@@ -7380,9 +7380,11 @@ paths:
         whose role changed, gets 403 `forbidden` and none of the page; an
         outage during that check is 502 and also drops the page.
 
-        Not configured means the `session_access` capability is off: session
-        access (read-token mints carrying the reader kind, and
-        SESSION_READ_API_MCP_READS) or the read API URL is not configured.
+        Requires the read API URL and SESSION_READ_API_MCP_READS. Normally
+        the `session_access` capability must be on. A direct Reader without
+        relaygate and with reader_kind minting disabled can opt in using
+        SESSION_READ_DIRECT_WORK_GROUPS=true. This enables only work-group
+        reads and leaves the session_access capability unchanged.
 
         A 200 is the Reader's page as sent. Every error uses
         `{"error":{"code","message","reason"?}}` (WorkGroupsError); only a 501
@@ -7429,8 +7431,8 @@ paths:
             a snake_case token of at most 64 characters
             (`work_group_viewer_scope_unavailable`,
             `work_group_cursor_unavailable`, ...); otherwise it is
-            `work_groups_not_configured`, which also answers when session
-            access or the Reader is not configured here or the Reader answers
+            `work_groups_not_configured`, which also answers when this
+            route or the Reader is not configured here or the Reader answers
             404.
           content:
             application/json:

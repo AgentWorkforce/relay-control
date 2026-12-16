@@ -5,6 +5,8 @@ assigned at release.
 
 ## Unreleased
 
+- Direct Readers can opt into workspace-bound session grouping with `SESSION_READ_DIRECT_WORK_GROUPS=true` when MCP reads are enabled and relaygate is absent. The default is off.
+
 - GPT-Live accepts iOS voice calls to named agents and uses the selected voice and speaking style.
 
 - Added: share one session with a workspace directory group (`GET`/`POST`/`DELETE /api/v1/workspaces/{id}/sessions/{id}/access/groups`). Each call publishes the workspace directory to relaygate and adds or removes one group `r` on the current session ACL. It does not change the mode or the per-person list, and it does not store an ACL in Control. Directory groups have stored display names returned as `display_name` in session group responses, with the group ID as a fallback for older unnamed groups. Joining the group later inherits the read; leaving drops it. Organization teams are not this grant. Migration 0120 adds directory group names and timestamps; the session ACL needs no Control migration.
