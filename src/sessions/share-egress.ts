@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { SHARE_ANALYSIS_ALLOWLIST } from "./share-analysis-allowlist.js";
+import { redactLegacyShareText } from "./share-egress-legacy.js";
 
 type RecordValue = Record<string, unknown>;
 const record = (value: unknown): value is RecordValue => !!value && typeof value === "object" && !Array.isArray(value);
@@ -16,7 +17,7 @@ export const SHARE_REDACT_TOKEN_PREFIXES = [
 type MatcherNode = { next: Map<string, number>; fail: number; longest: number };
 
 /** Build the foreign-ID matcher once, then scan each JSON leaf with it. */
-function identifierRedactor(identifiers: ReadonlySet<string>): (value: string) => string {
+function identifierRedactor(identifiers: ReadonlySet<string>, marker = "[other session]"): (value: string) => string {
   if (!identifiers.size) return value => value;
   const nodes: MatcherNode[] = [{ next: new Map(), fail: 0, longest: 0 }];
   for (const id of identifiers) {
@@ -65,7 +66,7 @@ function identifierRedactor(identifiers: ReadonlySet<string>): (value: string) =
     const output: string[] = [];
     let from = 0;
     for (const [start, end] of spans) {
-      output.push(value.slice(from, start), "[other session]");
+      output.push(value.slice(from, start), marker);
       from = end;
     }
     output.push(value.slice(from));
@@ -263,8 +264,8 @@ function redactCookieHeaders(value: string): string {
       ? value[match.index - 1] : null;
     let end = start;
     while (end < value.length) {
-      if (value[end] === "\n" || value[end] === "\r" || value.slice(end, end + 2) === "\\n" ||
-          value.slice(end, end + 2) === "\\r" || (quote && value[end] === quote && value[end - 1] !== "\\")) break;
+      if (value[end] === "\n" || value[end] === "\r" ||
+          (quote && value[end] === quote && value[end - 1] !== "\\")) break;
       end++;
     }
     if (end === start) continue;
@@ -378,7 +379,7 @@ function maskPlainHeaders(value: string): string {
         const quote = value[index - 1] === '"' || value[index - 1] === "'" ? value[index - 1] : null;
         let end = index + header.length;
         while (end < value.length) {
-          if (value[end] === "\n" || value[end] === "\r" || value.startsWith("\\n", end) || value.startsWith("\\r", end)) break;
+          if (value[end] === "\n" || value[end] === "\r") break;
           if (quote && value[end] === quote && value[end - 1] !== "\\") break;
           end++;
         }
@@ -716,7 +717,20 @@ function shareTextRedactor(foreignIds: ReadonlySet<string>): (value: string) => 
 }
 
 export function redactShareText(value: string, foreignIds: ReadonlySet<string> = new Set()): string {
-  return shareTextRedactor(foreignIds)(value);
+  const output = shareTextRedactor(foreignIds)(value);
+  if (value.length >= 1_048_576 && output.length > value.length * 2) return CONTENT_HIDDEN;
+  // Keep the pre-JSON rules as a floor. Both scrubbers inspect the original
+  // text, so an earlier structured rewrite cannot remove a legacy match.
+  const originalRuns = new Set(value.match(/[A-Za-z0-9_-]{12,}/g) ?? []);
+  if (!originalRuns.size) return output;
+  const outputRuns = new Set(output.match(/[A-Za-z0-9_-]{12,}/g) ?? []);
+  if (![...originalRuns].some(run => outputRuns.has(run))) return output;
+  const legacy = redactLegacyShareText(value, foreignIds);
+  const legacyRuns = new Set(legacy.match(/[A-Za-z0-9_-]{12,}/g) ?? []);
+  const missed = new Set<string>();
+  for (const run of originalRuns) if (outputRuns.has(run) && !legacyRuns.has(run)) missed.add(run);
+  if (missed.size > 5_000) return CONTENT_HIDDEN;
+  return missed.size ? identifierRedactor(missed, "[credential]")(output) : output;
 }
 
 export type ShareEvent = {

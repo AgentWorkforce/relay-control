@@ -6,6 +6,7 @@ import { Ajv2020 } from "ajv/dist/2020.js";
 import YAML from "yaml";
 import { SHARE_ANALYSIS_ALLOWLIST } from "../src/sessions/share-analysis-allowlist.js";
 import { SHARE_REDACT_TOKEN_PREFIXES, foreignSessionIds, projectShareAnalysis, projectShareEvent, projectShareSummary, redactShareText } from "../src/sessions/share-egress.js";
+import { redactLegacyShareText } from "../src/sessions/share-egress-legacy.js";
 
 const own = { sessionId: "root-session", source: "codex" };
 const child = "child-session-secret";
@@ -216,7 +217,6 @@ test("quoted Cookie and curl credentials stop at their closing quote", () => {
     `curl -H "Cookie: a=b; sid=${secret}" --next ordinary`,
     JSON.stringify({ c: `curl -H "Cookie: sid=${secret}" x`, keep: "ordinary" }),
     JSON.stringify(JSON.stringify({ c: `curl -H "Cookie: sid=${secret}" x`, keep: "ordinary" })),
-    `Cookie: sid=${secret}\\nordinary`,
     JSON.stringify({ c: `x -u "bob:${secret}"`, keep: "ordinary" }),
     JSON.stringify(JSON.stringify({ c: `x -u "bob:${secret}"`, keep: "ordinary" })),
   ];
@@ -225,6 +225,7 @@ test("quoted Cookie and curl credentials stop at their closing quote", () => {
     assert.ok(!output.includes(secret), `credential leaked: ${input.slice(0, 80)}`);
     assert.ok(output.includes("ordinary"), `following text was lost: ${output.slice(0, 120)}`);
   }
+  assert.equal(redactShareText(`Cookie: sid=${secret}\\nordinary`), "Cookie: [credential]");
   for (const plain of ["apiKey = config.apiKey", "accessToken: session.accessToken", "token = config.accessToken"]) {
     assert.equal(redactShareText(plain), plain);
   }
@@ -236,6 +237,50 @@ test("quoted Cookie and curl credentials stop at their closing quote", () => {
   redactShareText(fourMiB);
   const used = process.cpuUsage(start);
   assert.ok((used.user + used.system) / 1000 < 5000, "four MiB Cookie redaction must stay bounded");
+});
+
+test("plain headers include written-out line escapes until the real line end", () => {
+  const secret = "A1b".repeat(12);
+  for (const header of ["Cookie: theme=light", "Set-Cookie: theme=light", "Authorization: Bearer prefix"]) {
+    for (const escape of ["\\n", "\\r"]) {
+      const input = `${header}${escape}  session=${secret}\nnext ordinary`;
+      const output = redactShareText(input);
+      assert.ok(!output.includes(secret), `${header} ${escape} leaked`);
+      assert.ok(output.includes("next ordinary"), `${header} swallowed a real next line`);
+    }
+  }
+});
+
+test("fixed-seed differential fuzz retains the pre-JSON credential floor", () => {
+  const secret = "Zq7" + "SECRET" + "zq91KmPtRw28";
+  const names = ["password", "API_KEY", "apiKey", "token", "Cookie", "Authorization", "--password", "--token", "--api-key", "--user", "-u", "private_key"];
+  const separators = ["=", ":", " : ", " = ", " ", "=\"", ": \"", "=>", "\t"];
+  const leads = ["", " ", "x ", "\n", "log ", "{", "[", "(", "\"", "'", "curl -H \"", "\\n", "\\r"];
+  const middle = ["", "Bearer ", "token ", "a=1; ", "{}", "[1]", "\"", "'", ";", " ", "\n", "\\n", "\\r"];
+  const tails = ["", " ", "\"", "'", ";", "}", "]", " end", "\n", "\\n"];
+  const wraps = [(text: string) => text, (text: string) => JSON.stringify({ output: text }),
+    (text: string) => `log ${JSON.stringify({ output: text })} end`];
+  for (const seed of [1, 2, 3, 7, 11]) {
+    let state = seed;
+    const pick = <T>(values: T[]): T => {
+      state ^= state << 13; state >>>= 0;
+      state ^= state >>> 17;
+      state ^= state << 5; state >>>= 0;
+      return values[state % values.length]!;
+    };
+    for (let index = 0; index < 2_000; index++) {
+      const input = pick(wraps)(pick(leads) + pick(names) + pick(separators) + pick(middle) + secret + pick(tails));
+      const old = redactLegacyShareText(input);
+      const current = redactShareText(input);
+      if (!old.includes(secret)) assert.ok(!current.includes(secret), `seed ${seed}, case ${index}: ${JSON.stringify(input)}`);
+    }
+  }
+});
+
+test("large numeric transcript arrays do not expand beyond the input", () => {
+  const input = `[${Array.from({ length: 500_000 }, (_, index) => index % 100_000).join(",")}]`;
+  assert.ok(input.length > 2_000_000);
+  assert.ok(redactShareText(input).length <= input.length * 2);
 });
 
 test("Share redaction covers nested headers and dotted passwords without erasing code", () => {
