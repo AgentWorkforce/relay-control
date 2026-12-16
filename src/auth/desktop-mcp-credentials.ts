@@ -384,7 +384,8 @@ export class DesktopMcpCredentials {
         workspaceName: row.workspace_name,
         role: row.role,
         scopes: row.scopes,
-        ...(row.non_personal_sign_in ? { nonPersonalSignIn: true } : {}),
+        ...(personalColumns ? { nonPersonalSignIn: row.non_personal_sign_in }
+          : row.non_personal_sign_in ? { nonPersonalSignIn: true } : {}),
       },
     };
   }

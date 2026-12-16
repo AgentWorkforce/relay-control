@@ -10,7 +10,7 @@ const ORIGIN = "https://relay.example.test";
 const SHARED = "/api/v1/mcp/shared-sessions";
 const EVENTS = "/api/v1/mcp/relay-events";
 const client = { clientId: "mcpc_fake", clientName: "fake-client", redirectUris: ["https://client.example.test/cb"] };
-const principal = { userId: "fake-user", organizationId: "fake-org", workspaceId: "fake-workspace", scopes: ["account"] };
+const principal = { userId: "fake-user", organizationId: "fake-org", workspaceId: "fake-workspace", scopes: ["account"], nonPersonalSignIn: false };
 const params = { client_id: client.clientId, response_type: "code", redirect_uri: client.redirectUris[0]!,
   code_challenge: pkceS256("fake-verifier"), code_challenge_method: "S256", resource: `${ORIGIN}/cloud${SHARED}`, state: "" };
 const body = { params, decision: "approve", workspace_id: principal.workspaceId, agent_name: "fake-agent" };
@@ -82,6 +82,14 @@ test("OAuth consent from a derived browser session is not personal", async () =>
   assert.equal((await handlers.authorize(request())).status, 200);
   const call = calls.find(entry => entry.operation === "code")!.input as { owner: { personalSignIn: boolean } };
   assert.equal(call.owner.personalSignIn, false);
+});
+
+test("consent read before the origin column appears cannot record personal consent after it appears", async () => {
+  const stalePrincipal = { ...principal, nonPersonalSignIn: undefined };
+  const { handlers, calls } = harness({ session: { transport: "cookie", principal: stalePrincipal } });
+  assert.equal((await handlers.authorize(request())).status, 200);
+  const code = calls.find(entry => entry.operation === "code")!.input as { owner: { personalSignIn: boolean } };
+  assert.equal(code.owner.personalSignIn, false);
 });
 
 test("bearer, absent session, legacy scopes and both handoff classes cannot consent via browser headers", async () => {

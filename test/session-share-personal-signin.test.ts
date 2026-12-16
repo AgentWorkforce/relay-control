@@ -104,7 +104,7 @@ test("device approval retains the approver origin for device and browser tokens"
       assert.equal(polled.kind,"issued");
       if (polled.kind !== "issued") continue;
       const child = await f.principal(polled.tokens.accessToken);
-      assert.equal(child.nonPersonalSignIn,marked ? true : undefined);
+      assert.equal(child.nonPersonalSignIn,marked);
       assert.equal(personalShareSignIn(child,false),!marked);
     }
   }
@@ -119,18 +119,18 @@ test("Desktop handoff, exchange, provider credential and workspace switch retain
     const exchanged = await f.store.exchangeDesktopHandoff(handoff.accessToken, () => true);
     assert.ok(exchanged);
     const desktop = await f.principal(exchanged.accessToken);
-    assert.equal(desktop.nonPersonalSignIn,marked ? true : undefined);
+    assert.equal(desktop.nonPersonalSignIn,marked);
     const secret = "cld_at_" + (marked ? "q" : "r").repeat(43);
     const credentials = new DesktopMcpCredentials(f.db,true);
     await credentials.issue({parentToken:exchanged.accessToken,workspaceId:f.workspaceId,provider:"copilot",
       installationId:randomUUID(),accessToken:secret});
     const resolved = await credentials.resolve(secret);
-    assert.equal(resolved?.principal.nonPersonalSignIn,marked ? true : undefined);
+    assert.equal(resolved?.principal.nonPersonalSignIn,marked);
     assert.equal(personalShareSignIn(resolved!.principal,false),!marked);
     const browser = await f.session(marked);
     const switched = await f.store.switchAccountSession({sessionId:browser.id,userId:f.userId,workspaceId:f.workspaceId});
     assert.ok(switched);
-    assert.equal((await f.principal(switched.accessToken)).nonPersonalSignIn,marked ? true : undefined);
+    assert.equal((await f.principal(switched.accessToken)).nonPersonalSignIn,marked);
   }
 });
 
@@ -259,13 +259,13 @@ test("a personal sign-in and refresh while Share is off remain personal when it 
   assert.equal(polled.kind,"issued");
   if (polled.kind !== "issued") return;
   const issued = await f.principal(polled.tokens.accessToken);
-  assert.equal(issued.nonPersonalSignIn,undefined);
+  assert.equal(issued.nonPersonalSignIn,false);
   assert.equal(personalShareSignIn(issued,false),true);
   const refreshed = await offPod.refresh(polled.tokens.refreshToken);
   assert.ok(refreshed);
   offPod.enableSharePersonalOrigin();
   const after = await f.principal(refreshed.accessToken);
-  assert.equal(after.nonPersonalSignIn,undefined);
+  assert.equal(after.nonPersonalSignIn,false);
   assert.equal(personalShareSignIn(after,false),true);
 });
 

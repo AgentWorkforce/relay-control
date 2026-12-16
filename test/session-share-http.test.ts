@@ -112,9 +112,15 @@ test("single-session links allow one unrelated org to read only that session and
   for (const exchanged of [false, true]) {
     await db.query("UPDATE token_sessions SET desktop_exchanged_at=$2 WHERE access_token_hash=$1",
       [hashSecret(ownerToken), exchanged ? new Date() : null]);
-    const handoff = await request(origin, createPath, { method: "POST", token: ownerToken, body: createBody });
-    assert.equal(handoff.status, 403);
-    assert.equal(handoff.body.error, "personal_sign_in_required");
+    const workspaceForUser = store.workspaceForUser;
+    store.workspaceForUser = async () => { throw new Error("handoff reached workspace provisioning"); };
+    try {
+      const handoff = await request(origin, createPath, { method: "POST", token: ownerToken, body: createBody });
+      assert.equal(handoff.status, 403);
+      assert.equal(handoff.body.error, "personal_sign_in_required");
+    } finally {
+      store.workspaceForUser = workspaceForUser;
+    }
   }
   assert.equal(seen.length, 0, "refused credentials never read the transcript proof");
   await db.query("UPDATE token_sessions SET desktop_exchange_challenge=NULL,desktop_exchanged_at=NULL WHERE access_token_hash=$1",

@@ -1678,8 +1678,9 @@ export function createApp(input: {
       }
       const { principal } = auth;
       const shareCreation = method === "POST" && /^\/api\/v1\/workspaces\/[^/]+\/session-shares$/.test(path);
-      if ((principal.pendingHandoff || principal.handoff) && !shareCreation) {
-        throw new HttpError(403, "credential_refused", "A personal account is required");
+      if (principal.pendingHandoff || principal.handoff) {
+        throw new HttpError(403, shareCreation ? "personal_sign_in_required" : "credential_refused",
+          shareCreation ? "Sign in yourself to share a session" : "A personal account is required");
       }
       if (!principal.scopes.includes(ACCOUNT_SCOPE) && !principal.scopes.includes("cli:auth")) {
         throw new HttpError(403, "insufficient_scope", "Requires a cli:auth or account session");

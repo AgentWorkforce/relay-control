@@ -254,6 +254,7 @@ export class McpOAuthSessions {
       organizationId:row.organization_id,organizationName:row.organization_name,workspaceId:row.workspace_id,
       workspaceName:row.workspace_name,role:row.role,scopes,
       pendingHandoff:false,handoff:false,personalSignIn:row.personal_sign_in === true,
+      nonPersonalSignIn:row.personal_sign_in !== true,
     },grantId:row.grant_id,clientId:row.client_id,resource:row.resource,agentName:row.agent_name,agentRemoteId:row.agent_remote_id, ...(row.owner_inbox_read ? { ownerInboxRead: true } : {}) };
   }
 }

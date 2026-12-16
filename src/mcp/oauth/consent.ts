@@ -168,7 +168,7 @@ export function createMcpOAuthConsentHandlers(deps: {
     try {
       code = await deps.store.createMcpOAuthAuthorizationCode(authorization, {
         userId: principal.userId, organizationId: principal.organizationId, workspaceId: principal.workspaceId, agentName,
-        personalSignIn: !principal.provisionedByTokenId && !principal.nonPersonalSignIn && !principal.pendingHandoff && !principal.handoff,
+        personalSignIn: !principal.provisionedByTokenId && principal.nonPersonalSignIn === false && !principal.pendingHandoff && !principal.handoff,
       }, body.continue_grant_id ? body.continue_grant_id as string : undefined);
     } catch (error) {
       if (error instanceof McpOAuthAgentNameTakenError) return oauthJson({ error: error.code, error_description: error.message }, error.status);

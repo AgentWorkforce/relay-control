@@ -127,7 +127,7 @@ export function registerDeviceApprovalTool(server: McpServer, context: McpContex
         userCode, webSessionId, userId: context.principal.userId,
         organizationId: context.workspace.organizationId, workspaceId: context.workspace.id,
         oauthGrantId: oauth.access.grantId,
-        approverPersonalSignIn: context.principal.personalSignIn === true && !context.principal.nonPersonalSignIn,
+        approverPersonalSignIn: context.principal.personalSignIn === true && context.principal.nonPersonalSignIn === false,
         // The grant must still be live when the approval commits.
         fence: (tx) => oauth.lock(tx),
       });

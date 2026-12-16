@@ -57,8 +57,10 @@ test("Share MCP creation requires personal sign-in while list and revoke stay av
     { name: "provisioned OAuth grant", principal: { personalSignIn: false }, authMode: "oauth", allowed: false },
     { name: "marked OAuth token with device provenance", principal: { personalSignIn: true, provisionedByTokenId: "enrollment-key" }, authMode: "oauth", allowed: false },
     { name: "marked OAuth token derived from a device", principal: { personalSignIn: true, nonPersonalSignIn: true }, authMode: "oauth", allowed: false },
-    { name: "personal OAuth grant", principal: { personalSignIn: true }, authMode: "oauth", allowed: true },
-    { name: "personal device", principal: {}, authMode: "cli_login", allowed: true },
+    { name: "personal OAuth grant", principal: { personalSignIn: true, nonPersonalSignIn: false }, authMode: "oauth", allowed: true },
+    { name: "personal device", principal: { nonPersonalSignIn: false }, authMode: "cli_login", allowed: true },
+    { name: "unknown native origin", principal: {}, authMode: "cli_login", allowed: false },
+    { name: "unknown OAuth origin", principal: { personalSignIn: true }, authMode: "oauth", allowed: false },
   ];
   for (const item of cases) {
     const handlers = new Map<string, (input: Record<string, unknown>) => Promise<{ structuredContent: Record<string, unknown> }>>();

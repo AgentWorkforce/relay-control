@@ -1671,6 +1671,7 @@ export class ControlPlaneStore {
       const workspace = membership.rows[0];
       if (!workspace) return "not_member";
       let sessionExpiresAt: number | undefined;
+      // A direct server-operator approval is an explicit personal source.
       let approverPersonal = input.sessionId === undefined;
       if (input.sessionId !== undefined) {
         const live = await tx.query<{ scopes: string[]; access_token_expires_at: Date | string;
@@ -1683,7 +1684,7 @@ export class ControlPlaneStore {
           [input.sessionId, input.userId],
         );
         const session = live.rows[0];
-        approverPersonal = session?.personal_source === true;
+        approverPersonal = personalColumns && session?.personal_source === true;
         sessionExpiresAt = session ? new Date(session.access_token_expires_at).getTime() : undefined;
         if (!session || new Date(session.access_token_expires_at).getTime() <= Date.now() ||
             (input.desktopBrowser && (!session.scopes.includes(ACCOUNT_SCOPE) ||
@@ -1961,7 +1962,8 @@ export class ControlPlaneStore {
       pendingHandoff: row.pending_handoff === true,
       handoff: row.handoff === true,
       ...(row.provisioned_by_token_id ? { provisionedByTokenId: row.provisioned_by_token_id } : {}),
-      ...(row.non_personal_sign_in || (this.sharePersonalOriginRequired && !personalColumns) ? { nonPersonalSignIn: true } : {}),
+      ...(personalColumns ? { nonPersonalSignIn: row.non_personal_sign_in }
+        : this.sharePersonalOriginRequired ? { nonPersonalSignIn: true } : {}),
       ...(row.desktop_host_name ? { desktopHostName: row.desktop_host_name } : {}),
     };
   }
@@ -2180,7 +2182,7 @@ export class ControlPlaneStore {
       [sessionId, userId],
     );
     if (!live.rows[0]) throw new SourceSessionEnded("source session ended");
-    return live.rows[0].non_personal_sign_in === true;
+    return !personalColumns || live.rows[0].non_personal_sign_in === true;
   }
 
   /**
@@ -2288,7 +2290,7 @@ export class ControlPlaneStore {
         scopes: row.scopes,
         // Proven: consented host on the handoff plus the S256 verifier now.
         ...(row.desktop_host_name ? { desktopHostName: row.desktop_host_name, desktopVerified: true } : {}),
-        nonPersonalSignIn: row.non_personal_sign_in,
+        nonPersonalSignIn: !personalColumns || row.non_personal_sign_in,
       });
     });
   }
@@ -2490,7 +2492,7 @@ export class ControlPlaneStore {
         organizationId,
         workspaceId: input.workspaceId,
         label: session.label,
-      }, { scopes: ACCOUNT_SCOPES, nonPersonalSignIn: session.non_personal_sign_in });
+      }, { scopes: ACCOUNT_SCOPES, nonPersonalSignIn: !personalColumns || session.non_personal_sign_in });
       await tx.query(
         `UPDATE token_sessions
             SET revoked_at = now(), revoked_reason = 'workspace_switch', updated_at = now()
