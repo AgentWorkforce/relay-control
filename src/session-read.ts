@@ -108,6 +108,27 @@ export function readSessionBody(
   };
 }
 
+/** Read only the upstream error code, never its details or an unbounded body. Consumes the body. */
+export async function readSessionRefusalCode(response: Response): Promise<unknown> {
+  try {
+    const reader = response.body?.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    if (reader) {
+      try {
+        for (;;) {
+          const chunk = await reader.read();
+          if (chunk.done) break;
+          size += chunk.value.byteLength;
+          if (size > 4096) break;
+          chunks.push(chunk.value);
+        }
+      } finally { await reader.cancel(); }
+    }
+    return size <= 4096 ? (JSON.parse(Buffer.concat(chunks).toString("utf8")) as { error?: unknown }).error : undefined;
+  } catch { return undefined; }
+}
+
 /** The read API is the issuer. Control authorizes a single identity and validates its reply. */
 export async function requestReadSession(
   config: NonNullable<SelfhostConfig["sessionReadApi"]>,
@@ -129,24 +150,7 @@ export async function requestReadSession(
     });
     if (!response.ok) {
       if (options.shareCheck && (response.status === 403 || response.status === 404)) {
-        let code: unknown;
-        try {
-          const reader = response.body?.getReader();
-          const chunks: Uint8Array[] = [];
-          let size = 0;
-          if (reader) {
-            try {
-              for (;;) {
-                const chunk = await reader.read();
-                if (chunk.done) break;
-                size += chunk.value.byteLength;
-                if (size > 4096) break;
-                chunks.push(chunk.value);
-              }
-            } finally { await reader.cancel(); }
-          }
-          if (size <= 4096) code = (JSON.parse(Buffer.concat(chunks).toString("utf8")) as { error?: unknown }).error;
-        } catch { /* Unknown upstream failures remain temporary. */ }
+        const code = await readSessionRefusalCode(response);
         if ((response.status === 403 && code === "relaygate_denied") ||
             (response.status === 404 && code === "relaygate_route_not_proxied")) {
           throw new SessionReadError(502, String(code));

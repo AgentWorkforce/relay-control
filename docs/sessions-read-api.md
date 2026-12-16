@@ -104,7 +104,8 @@ For Relay Share behind relaygate, configure the gate to accept the `share`
 reader kind on the owner-scoped proof route, publish its read policy, and then
 enable Share in Control. A gate policy refusal (`relaygate_denied`) or an
 unproxied proof route (`relaygate_route_not_proxied`) reports
-`share_unsupported`; temporary gate or read-service failures report temporary
+`share_unsupported`. A policy refusal affects only that request; a missing
+route holds support checks for about 60 seconds. Temporary gate or read-service failures report temporary
 unavailability. Share's read credential is used only within Control.
 
 `SESSION_READ_MINT_INCLUDE_ROLE=true` (default false) adds `role` to both

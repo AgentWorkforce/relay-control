@@ -1,29 +1,10 @@
 import type { SelfhostConfig } from "../config.js";
-import { requestReadSession, SessionReadError } from "../session-read.js";
+import { readSessionRefusalCode, requestReadSession, SessionReadError } from "../session-read.js";
 import type { ControlPlaneStore } from "../store.js";
 import { ShareError } from "./share-service.js";
 import { validShareSessionId, type SessionShareCheck, type ShareCheckVerdict, type ShareSessionIdentity } from "./share-check.js";
 
 class SharePageOverflow extends Error {}
-async function refusalCode(response: Response): Promise<unknown> {
-  try {
-    const reader = response.body?.getReader();
-    const chunks: Uint8Array[] = [];
-    let size = 0;
-    if (reader) {
-      try {
-        for (;;) {
-          const part = await reader.read();
-          if (part.done) break;
-          size += part.value.byteLength;
-          if (size > 4096) break;
-          chunks.push(part.value);
-        }
-      } finally { await reader.cancel(); }
-    }
-    return size <= 4096 ? (JSON.parse(Buffer.concat(chunks).toString("utf8")) as { error?: unknown }).error : undefined;
-  } catch { return undefined; }
-}
 const inFlightByUser = new Map<string, number>();
 const inFlightByOwner = new Map<string, number>();
 let inFlightTotal = 0;
@@ -100,7 +81,7 @@ export class PipelineShareCheck implements SessionShareCheck {
     } catch (error) {
       if (error instanceof SessionReadError &&
           (error.code === "relaygate_denied" || error.code === "relaygate_route_not_proxied")) {
-        this.unsupportedUntil = this.now() + 60_000;
+        if (error.code === "relaygate_route_not_proxied") this.unsupportedUntil = this.now() + 60_000;
         throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
       }
       throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
@@ -116,7 +97,7 @@ export class PipelineShareCheck implements SessionShareCheck {
         headers: { authorization: `Bearer ${pair.accessToken}`, accept: "application/json", "cache-control": "no-store" } });
     } catch { throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable"); }
     if (response.status === 404 || response.status === 405 || response.status === 501) {
-      const routeMissing = response.status === 404 && await refusalCode(response) === "relaygate_route_not_proxied";
+      const routeMissing = response.status === 404 && await readSessionRefusalCode(response) === "relaygate_route_not_proxied";
       if (response.status !== 404 || routeMissing) this.unsupportedUntil = this.now() + 60_000;
       if (response.status !== 404) await response.body?.cancel();
       throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
@@ -126,8 +107,7 @@ export class PipelineShareCheck implements SessionShareCheck {
       throw new ShareError(409, "share_generation_changed", "Session changed; restart without a cursor");
     }
     if (!response.ok) {
-      if (response.status === 403 && await refusalCode(response) === "relaygate_denied") {
-        this.unsupportedUntil = this.now() + 60_000;
+      if (response.status === 403 && await readSessionRefusalCode(response) === "relaygate_denied") {
         throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
       }
       if (response.status !== 403) await response.body?.cancel();

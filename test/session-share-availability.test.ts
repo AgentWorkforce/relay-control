@@ -15,6 +15,7 @@ test("Share mints a fixed reader kind only in gate mode and classifies gate refu
   const owner = randomUUID(), organization = randomUUID(), workspace = randomUUID();
   const identity = { ownerUserId: owner, ownerOrganizationId: organization, ownerWorkspaceId: workspace,
     sessionId: "owned-session", source: "codex" };
+  const other = { ...identity, ownerUserId: randomUUID(), ownerOrganizationId: randomUUID(), ownerWorkspaceId: randomUUID() };
   const mintBodies: Record<string, unknown>[] = [];
   let mintFailure: { status: number; error: string } | undefined;
   const issuer = createServer(async (req, res) => {
@@ -23,7 +24,8 @@ test("Share mints a fixed reader kind only in gate mode and classifies gate refu
     mintBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
     res.setHeader("content-type", "application/json");
     if (mintFailure) { res.writeHead(mintFailure.status); res.end(JSON.stringify({ error: mintFailure.error })); return; }
-    res.end(JSON.stringify({ sessionId: "read-session", userId: owner, orgId: organization, workspaceId: workspace,
+    const minted = mintBodies.at(-1)!;
+    res.end(JSON.stringify({ sessionId: "read-session", userId: minted.userId, orgId: minted.orgId, workspaceId: minted.workspaceId,
       audience: issuerOrigin, scopes: ["rth:read"], accessToken: "rth_at_read_" + "a".repeat(43),
       accessTokenExpiresAt: new Date(Date.now() + 600_000).toISOString(), refreshToken: "rth_rt_read_" + "b".repeat(43),
       refreshTokenExpiresAt: new Date(Date.now() + 3_600_000).toISOString(), tokenType: "Bearer" }));
@@ -41,8 +43,10 @@ test("Share mints a fixed reader kind only in gate mode and classifies gate refu
     generation: "one", uploadState: "unknown", title: null,
     summary: { short: { status: "not_available" }, long: { status: "not_available" } },
     analysis: { status: "not_available" }, events: [], nextCursor: null });
-  const historyFetch = (async () => readFailure ? new Response(JSON.stringify({ error: readFailure.error }),
-    { status: readFailure.status }) : new Response(page, { headers: { "x-relayhistory-workspace-id": workspace } })) as typeof fetch;
+  const historyFetch = (async (url: string | URL | Request) => readFailure ? new Response(JSON.stringify({ error: readFailure.error }),
+    { status: readFailure.status }) : new Response(page, { headers: {
+      "x-relayhistory-workspace-id": new URL(url instanceof Request ? url.url : String(url)).searchParams.get("workspace")!,
+    } })) as typeof fetch;
   const check = new PipelineShareCheck(config, store, historyFetch);
   assert.equal(check.available(), true);
   assert.equal((await check.verify(identity, owner)).outcome, "owned_live_readable");
@@ -56,9 +60,13 @@ test("Share mints a fixed reader kind only in gate mode and classifies gate refu
   mintFailure = { status: 403, error: "relaygate_denied" };
   assert.equal((await check.verify(identity, owner)).outcome, "unsupported");
   mintFailure = undefined;
-  assert.equal(check.available(), false, "permanent gate refusal is held briefly");
+  assert.equal(check.available(), true, "one person's policy refusal does not disable Share globally");
+  assert.equal((await check.verify(other, other.ownerUserId, "create")).outcome, "owned_live_readable");
+  assert.equal((await check.events(other, null, other.ownerUserId)).data !== undefined, true);
   mintFailure = { status: 404, error: "relaygate_route_not_proxied" };
-  assert.equal((await new PipelineShareCheck(config, store, historyFetch).verify(identity, owner)).outcome, "unsupported");
+  const missingMintRoute = new PipelineShareCheck(config, store, historyFetch);
+  assert.equal((await missingMintRoute.verify(identity, owner)).outcome, "unsupported");
+  assert.equal(missingMintRoute.available(), false, "missing gate route affects the installation");
   mintFailure = { status: 503, error: "temporary" };
   const temporaryMint = new PipelineShareCheck(config, store, historyFetch);
   assert.equal((await temporaryMint.verify(identity, owner)).outcome, "unavailable");
@@ -67,8 +75,14 @@ test("Share mints a fixed reader kind only in gate mode and classifies gate refu
   const retry = new PipelineShareCheck(config, store, historyFetch);
   readFailure = { status: 403, error: "relaygate_denied" };
   assert.equal((await retry.verify(identity, owner)).outcome, "unsupported");
+  readFailure = undefined;
+  assert.equal(retry.available(), true, "one person's read-policy refusal does not disable Share globally");
+  assert.equal((await retry.verify(other, other.ownerUserId, "create")).outcome, "owned_live_readable");
+  assert.equal((await retry.events(other, null, other.ownerUserId)).data !== undefined, true);
   readFailure = { status: 404, error: "relaygate_route_not_proxied" };
-  assert.equal((await new PipelineShareCheck(config, store, historyFetch).verify(identity, owner)).outcome, "unsupported");
+  const missingReadRoute = new PipelineShareCheck(config, store, historyFetch);
+  assert.equal((await missingReadRoute.verify(identity, owner)).outcome, "unsupported");
+  assert.equal(missingReadRoute.available(), false);
   readFailure = { status: 503, error: "temporary" };
   const transient = new PipelineShareCheck(config, store, historyFetch);
   assert.equal((await transient.verify(identity, owner)).outcome, "unavailable");
