@@ -95,6 +95,8 @@ export type SelfhostConfig = {
   sessionErasureApi?: { url: string; secret: string } | null;
   /** SESSION_READ_API_MCP_READS: MCP session reads use the read API. Default off. */
   sessionReadMcpReads?: boolean;
+  /** Opt in to viewer-bound work groups on a direct Reader without reader_kind. */
+  directReaderWorkGroups?: boolean;
   /**
    * SESSION_READ_MINT_INCLUDE_ROLE: send the member's org role in the read API
    * mint/refresh bodies. Default off; enable only after the read API accepts it.
@@ -642,6 +644,7 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     customerSupport: loadCustomerSupportConfig(env),
     sessionErasureApi: loadSessionErasureApiConfig(env),
     sessionReadMcpReads: loadSessionReadMcpReads(env),
+    directReaderWorkGroups: env.SESSION_READ_DIRECT_WORK_GROUPS?.trim() === "true",
     sessionSearchAgentTokens: loadSessionSearchAgentTokens(env),
     sessionReadMintIncludeRole: loadSessionReadMintIncludeRole(env),
     ...introspection,

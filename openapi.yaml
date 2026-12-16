@@ -87,7 +87,9 @@ tags:
     description: |
       Owner-named trusted delegates (relay docs/design/owner-trusted-delegates.md
       §16): grants, claims, tier O approvals, attestation (EdDSA JWS), redeem
-      and audit. Off per workspace until an admin sets delegation_enabled.
+      and audit. Enabled for newly created workspaces. Workspaces without
+      a stored policy are disabled. Organization owners and admins can set
+      delegation_enabled per workspace.
       Same paths, bodies, status codes and shapes as Agent Relay Cloud
       (cloud#6501). Unlike the rest of this API, refusals use Cloud's
       delegation error body `{"error": "<message>", "code": "<code>"}`
@@ -1542,6 +1544,16 @@ paths:
                 client_name:
                   type: string
                   maxLength: 120
+                client_kind:
+                  const: ios_native
+                  description: Requests a browser-consented native Owner Inbox session.
+                code_challenge:
+                  type: string
+                  pattern: "^[A-Za-z0-9_-]{43}$"
+                  description: Required with client_kind ios_native. Base64url SHA-256 of the code verifier.
+                code_challenge_method:
+                  const: S256
+                  description: Required with client_kind ios_native.
                 desktop_host_name:
                   type: string
                   maxLength: 80
@@ -1572,8 +1584,9 @@ paths:
                   description: |
                     The workspace the device asks to join. approve_relay_device
                     refuses when it differs from the OAuth connection's
-                    workspace. Proof-bound Desktop approval also refuses a
-                    different workspace; ordinary approval keeps its picker.
+                    workspace. Proof-bound Desktop and ios_native approval
+                    refuse a different requested workspace; ordinary approval
+                    keeps its picker.
           application/x-www-form-urlencoded:
             schema:
               type: object
@@ -1627,7 +1640,10 @@ paths:
         (bearer, or the dashboard session cookie under `/cloud`) approves for
         that user and their session's workspace; `workspace_id` defaults to it
         and any other is `404`. The bootstrap bearer may approve for `user_id`
-        and `workspace_id`; this is the initial provisioning path.
+        and `workspace_id`; this is the initial provisioning path. An ios_native
+        approval uses the dedicated approve_ios_native action and the signed-in
+        account browser cookie. Bootstrap and
+        CLI bearers cannot approve that grant.
 
         Cookie requests must be `application/json` with an `Origin` of the API
         or dashboard origin (or `Sec-Fetch-Site: same-origin`), else `403
@@ -1648,7 +1664,7 @@ paths:
               required: [action, user_code]
               properties:
                 action:
-                  enum: [lookup, approve, deny]
+                  enum: [lookup, approve, approve_ios_native, deny]
                 user_code:
                   type: string
                 workspace_id:
@@ -4596,7 +4612,8 @@ paths:
         exactly `agent_id` (in this workspace's Relaycast workspace). The code
         is consumed atomically. Refused when the agent already has any
         Control binding. Rate limited per client address. Audited
-        `delegate.claimed`. Unavailable on gate-only installs.
+        `delegate.claimed`. The workspace policy is checked after both proofs
+        pass. Completion requires a Relaycast binding for the workspace.
       security: []
       requestBody:
         required: true
@@ -4623,11 +4640,11 @@ paths:
                   agent_id: { type: string }
                   owner_id: { type: string }
         "400": { description: "`invalid_request`" }
-        "403": { description: "`not_enabled` or `invalid_agent`" }
-        "404": { description: "`invalid_code`: unknown, expired or used code" }
+        "403": { description: "`not_enabled`: both proofs passed and delegation is disabled" }
+        "404": { description: "`invalid_code`: the pending code or agent workspace membership could not be proven" }
         "409": { description: "`already_bound`" }
         "429": { description: "`rate_limited`" }
-        "503": { description: "`unavailable`: Relaycast unreachable, or a gate-only install" }
+        "503": { description: "`unavailable`" }
   /api/v1/workspaces/{workspaceId}/delegates/approvals:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -5240,8 +5257,9 @@ paths:
       operationId: putDelegationPolicy
       tags: [Owner delegates]
       description: |
-        Human-only, workspace owner/admin. The
-        workspace switch (`delegation_enabled`, off by default) and limits.
+        Human-only, workspace owner/admin. Sets the workspace switch
+        (`delegation_enabled`) and limits. New workspaces start with delegation
+        enabled. Workspaces without a stored policy use the disabled fallback.
         The fields given are set; an omitted field keeps its stored value
         (the defaults `max_expiry_days` 90, `allowed_classes` null,
         `require_tier_o` [], `code_owner_match` any_path when no policy exists
@@ -7376,9 +7394,11 @@ paths:
         whose role changed, gets 403 `forbidden` and none of the page; an
         outage during that check is 502 and also drops the page.
 
-        Not configured means the `session_access` capability is off: session
-        access (read-token mints carrying the reader kind, and
-        SESSION_READ_API_MCP_READS) or the read API URL is not configured.
+        Requires the read API URL and SESSION_READ_API_MCP_READS. Normally
+        the `session_access` capability must be on. A direct Reader without
+        relaygate and with reader_kind minting disabled can opt in using
+        SESSION_READ_DIRECT_WORK_GROUPS=true. This enables only work-group
+        reads and leaves the session_access capability unchanged.
 
         A 200 is the Reader's page as sent. Every error uses
         `{"error":{"code","message","reason"?}}` (WorkGroupsError); only a 501
@@ -7425,8 +7445,8 @@ paths:
             a snake_case token of at most 64 characters
             (`work_group_viewer_scope_unavailable`,
             `work_group_cursor_unavailable`, ...); otherwise it is
-            `work_groups_not_configured`, which also answers when session
-            access or the Reader is not configured here or the Reader answers
+            `work_groups_not_configured`, which also answers when this
+            route or the Reader is not configured here or the Reader answers
             404.
           content:
             application/json:
@@ -13730,6 +13750,12 @@ components:
             after ordinary approval without Desktop consent. Wrong/missing
             proof or supplying it to an unbound legacy grant returns
             invalid_grant without consuming the grant or minting a session.
+        code_verifier:
+          type: string
+          minLength: 43
+          maxLength: 128
+          pattern: "^[A-Za-z0-9._~-]+$"
+          description: Required to redeem an ios_native device grant.
     OAuthTokenPair:
       type: object
       required:
@@ -13755,6 +13781,13 @@ components:
           format: date-time
         scope:
           type: string
+        client_kind:
+          const: ios_native
+          description: Present on a redeemed native iOS grant.
+        workspace_id:
+          type: string
+          format: uuid
+          description: Approved workspace for the ios_native session.
         api_url:
           type: string
           format: uri
@@ -13769,6 +13802,9 @@ components:
           type: [string, "null"]
         desktop_host_name:
           type: [string, "null"]
+        client_kind:
+          const: ios_native
+          description: Present on an iOS Owner Inbox sign-in request.
         contested:
           type: boolean
           description: |
