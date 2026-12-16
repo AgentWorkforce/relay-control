@@ -92,16 +92,17 @@ export function workGroupsCursor(query: URLSearchParams): string | undefined | n
  * read token, and refuses any reply whose X-Relayhistory-Workspace-Id is not
  * that workspace. There is no fallback to any broader read.
  *
- * "Not configured" is the `session_access` capability's condition
- * (sessionAccessConfigured plus a read API URL), so a 501 here agrees with
- * what GET /api/v1/capabilities advertises.
+ * Direct Readers can opt in to this read only. It still uses the existing
+ * person-bound token and membership checks. Session access stays separate.
  */
 export async function readWorkGroups(
   config: SelfhostConfig,
   identity: HistoryIdentity,
   cursor: string | undefined,
 ): Promise<WorkGroupsOutcome> {
-  if (!sessionAccessConfigured(config) || !config.sessionReadApi?.url || !config.relayhistoryUrl) {
+  const direct = config.directReaderWorkGroups && !config.relaygatePublicUrl &&
+    config.sessionReadMcpReads && config.sessionReadApi?.mintReaderKind === false;
+  if ((!direct && !sessionAccessConfigured(config)) || !config.sessionReadApi?.url || !config.relayhistoryUrl) {
     return workGroupsUnsupported();
   }
   const params = new URLSearchParams();

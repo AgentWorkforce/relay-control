@@ -311,7 +311,12 @@ async function readSessionEvents(
   if (read.status !== "ok" || !Array.isArray(read.body.events)) {
     throw upstreamShape("RelayHistory returned invalid events");
   }
-  return { access, events: read.body.events.map(eventItem), nextCursor: cursorOf(read.body) };
+  return {
+    access,
+    events: read.body.events.map(eventItem),
+    nextCursor: cursorOf(read.body),
+    incomplete: read.body.incomplete as { reason: string } | undefined,
+  };
 }
 
 /**
@@ -649,9 +654,12 @@ async function routeSessions(ctx: SessionRouteContext): Promise<boolean> {
         const byTime = Date.parse(String(left.ts)) - Date.parse(String(right.ts));
         return byTime || String(left.eventId).localeCompare(String(right.eventId));
       });
+      const members = await workspaceMembers(ctx, page.access.workspace.organizationId);
+      if (page.incomplete) ctx.response.setHeader(READ_INCOMPLETE_HEADER, page.incomplete.reason);
       send({
         events,
-        members: await workspaceMembers(ctx, page.access.workspace.organizationId),
+        ...(page.incomplete ? { incomplete: page.incomplete } : {}),
+        members,
         nextCursor: page.nextCursor,
         error: false,
       });

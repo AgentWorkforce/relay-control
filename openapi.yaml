@@ -87,7 +87,9 @@ tags:
     description: |
       Owner-named trusted delegates (relay docs/design/owner-trusted-delegates.md
       §16): grants, claims, tier O approvals, attestation (EdDSA JWS), redeem
-      and audit. Off per workspace until an admin sets delegation_enabled.
+      and audit. Enabled for newly created workspaces. Workspaces without
+      a stored policy are disabled. Organization owners and admins can set
+      delegation_enabled per workspace.
       Same paths, bodies, status codes and shapes as Agent Relay Cloud
       (cloud#6501). Unlike the rest of this API, refusals use Cloud's
       delegation error body `{"error": "<message>", "code": "<code>"}`
@@ -158,7 +160,7 @@ paths:
       - {$ref: "#/components/parameters/WorkspaceId"}
     post:
       operationId: workspaceSkipVoiceStart
-      summary: Exchange a WebRTC offer for a Skip voice session
+      summary: Exchange a WebRTC offer for a Relay agent voice session
       security: [{bearerAuth: []}]
       requestBody:
         required: true
@@ -169,7 +171,9 @@ paths:
               required: [sdp, agent]
               properties:
                 sdp: {type: string, maxLength: 65536}
-                agent: {enum: [skip]}
+                agent: {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'}
+                persona: {type: string, enum: [standard, pirate, noir, hype, narrator]}
+                voice: {type: string, enum: [alloy, ash, ballad, beacon, bossa, cedar, cinder, coral, delta, echo, gleam, marin, meridian, quartz, ripple, sage, shida, shimmer, stone, tempo, verse, vesper, willow]}
                 history: {type: array, maxItems: 20, items: {type: object, required: [role, text], properties: {role: {enum: [user, assistant]}, text: {type: string, maxLength: 2000}}}}
       responses:
         "201": {description: JSON sessionId, SDP answer and remainingSeconds}
@@ -1540,6 +1544,16 @@ paths:
                 client_name:
                   type: string
                   maxLength: 120
+                client_kind:
+                  const: ios_native
+                  description: Requests a browser-consented native Owner Inbox session.
+                code_challenge:
+                  type: string
+                  pattern: "^[A-Za-z0-9_-]{43}$"
+                  description: Required with client_kind ios_native. Base64url SHA-256 of the code verifier.
+                code_challenge_method:
+                  const: S256
+                  description: Required with client_kind ios_native.
                 desktop_host_name:
                   type: string
                   maxLength: 80
@@ -1570,8 +1584,9 @@ paths:
                   description: |
                     The workspace the device asks to join. approve_relay_device
                     refuses when it differs from the OAuth connection's
-                    workspace. Proof-bound Desktop approval also refuses a
-                    different workspace; ordinary approval keeps its picker.
+                    workspace. Proof-bound Desktop and ios_native approval
+                    refuse a different requested workspace; ordinary approval
+                    keeps its picker.
           application/x-www-form-urlencoded:
             schema:
               type: object
@@ -1625,7 +1640,10 @@ paths:
         (bearer, or the dashboard session cookie under `/cloud`) approves for
         that user and their session's workspace; `workspace_id` defaults to it
         and any other is `404`. The bootstrap bearer may approve for `user_id`
-        and `workspace_id`; this is the initial provisioning path.
+        and `workspace_id`; this is the initial provisioning path. An ios_native
+        approval uses the dedicated approve_ios_native action and the signed-in
+        account browser cookie. Bootstrap and
+        CLI bearers cannot approve that grant.
 
         Cookie requests must be `application/json` with an `Origin` of the API
         or dashboard origin (or `Sec-Fetch-Site: same-origin`), else `403
@@ -1646,7 +1664,7 @@ paths:
               required: [action, user_code]
               properties:
                 action:
-                  enum: [lookup, approve, deny]
+                  enum: [lookup, approve, approve_ios_native, deny]
                 user_code:
                   type: string
                 workspace_id:
@@ -4594,7 +4612,8 @@ paths:
         exactly `agent_id` (in this workspace's Relaycast workspace). The code
         is consumed atomically. Refused when the agent already has any
         Control binding. Rate limited per client address. Audited
-        `delegate.claimed`. Unavailable on gate-only installs.
+        `delegate.claimed`. The workspace policy is checked after both proofs
+        pass. Completion requires a Relaycast binding for the workspace.
       security: []
       requestBody:
         required: true
@@ -4621,11 +4640,11 @@ paths:
                   agent_id: { type: string }
                   owner_id: { type: string }
         "400": { description: "`invalid_request`" }
-        "403": { description: "`not_enabled` or `invalid_agent`" }
-        "404": { description: "`invalid_code`: unknown, expired or used code" }
+        "403": { description: "`not_enabled`: both proofs passed and delegation is disabled" }
+        "404": { description: "`invalid_code`: the pending code or agent workspace membership could not be proven" }
         "409": { description: "`already_bound`" }
         "429": { description: "`rate_limited`" }
-        "503": { description: "`unavailable`: Relaycast unreachable, or a gate-only install" }
+        "503": { description: "`unavailable`" }
   /api/v1/workspaces/{workspaceId}/delegates/approvals:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -5259,8 +5278,9 @@ paths:
       operationId: putDelegationPolicy
       tags: [Owner delegates]
       description: |
-        Human-only, workspace owner/admin. The
-        workspace switch (`delegation_enabled`, off by default) and limits.
+        Human-only, workspace owner/admin. Sets the workspace switch
+        (`delegation_enabled`) and limits. New workspaces start with delegation
+        enabled. Workspaces without a stored policy use the disabled fallback.
         The fields given are set; an omitted field keeps its stored value
         (the defaults `max_expiry_days` 90, `allowed_classes` null,
         `require_tier_o` [], `code_owner_match` any_path when no policy exists
@@ -6860,6 +6880,109 @@ paths:
         "409": { $ref: "#/components/responses/SessionAccessFailure" }
         "503": { $ref: "#/components/responses/SessionAccessFailure" }
         "504": { $ref: "#/components/responses/SessionAccessFailure" }
+  /cloud/api/v1/workspaces/{workspaceId}/directory/groups:
+    $ref: "./docs/directory-groups-openapi.yaml#/paths/~1api~1v1~1workspaces~1{workspaceId}~1directory~1groups"
+  /cloud/api/v1/workspaces/{workspaceId}/directory/groups/{groupId}:
+    $ref: "./docs/directory-groups-openapi.yaml#/paths/~1api~1v1~1workspaces~1{workspaceId}~1directory~1groups~1{groupId}"
+  /cloud/api/v1/workspaces/{workspaceId}/directory/groups/{groupId}/members:
+    $ref: "./docs/directory-groups-openapi.yaml#/paths/~1api~1v1~1workspaces~1{workspaceId}~1directory~1groups~1{groupId}~1members"
+  /cloud/api/v1/workspaces/{workspaceId}/directory/groups/{groupId}/members/{userId}:
+    $ref: "./docs/directory-groups-openapi.yaml#/paths/~1api~1v1~1workspaces~1{workspaceId}~1directory~1groups~1{groupId}~1members~1{userId}"
+  /cloud/api/v1/workspaces/{workspaceId}/sessions/{sessionId}/access/groups:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - $ref: "#/components/parameters/SessionId"
+    get:
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      operationId: listSessionGroupShares
+      description: |
+        Directory groups currently on this session's ACL. Control checks that
+        the caller is a session access administrator before it reads or
+        publishes the workspace directory. A denial does not publish and does
+        not say whether the session or a group exists. The response `groups`
+        are `{groupId, group_id, display_name, gid, perm, state}`. Policy
+        groups that are not directory groups are omitted.
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionGroupShareAnswer"
+        "400": { $ref: "#/components/responses/SessionAccessFailure" }
+        "403": { $ref: "#/components/responses/SessionAccessFailure" }
+        "404": { $ref: "#/components/responses/SessionAccessFailure" }
+        "409": { $ref: "#/components/responses/SessionAccessFailure" }
+        "503": { $ref: "#/components/responses/SessionAccessFailure" }
+    post:
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      operationId: shareSessionWithGroup
+      description: |
+        Grant one active workspace directory group `r` on this session.
+        Control publishes the directory, reads the gid relaygate allocated,
+        and replaces the ACL with that one entry added. The write names this
+        workspace and the directory version just read. Relaygate compares that
+        version in the same transaction as the ACL change. Mode and per-person
+        grants are left unchanged. A second grant of the same group does not
+        write. A stale directory is 409 `directory_stale` and nothing is
+        written to the session. A new grant from a snapshot whose lease has
+        ended is 409 `directory_expired` and nothing is written; publish the
+        directory and retry. Removing a grant still succeeds. A cookie-carried
+        request needs an allowed Origin.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SessionGroupShareChange"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionGroupShareAnswer"
+        "400": { $ref: "#/components/responses/SessionAccessFailure" }
+        "403": { $ref: "#/components/responses/SessionAccessFailure" }
+        "404": { $ref: "#/components/responses/SessionAccessFailure" }
+        "409": { $ref: "#/components/responses/SessionAccessFailure" }
+        "503": { $ref: "#/components/responses/SessionAccessFailure" }
+        "504": { $ref: "#/components/responses/SessionAccessFailure" }
+    delete:
+      security:
+        - cookieAuth: []
+        - bearerAuth: []
+      operationId: unshareSessionFromGroup
+      description: |
+        Remove one workspace directory group's entries from this session.
+        The group may be active or tombstoned. Other ACL entries stay,
+        including another retired share. The write names this workspace and
+        the directory version just read. Mode and per-person grants are left
+        unchanged. Removing a group that is not on the ACL does not write.
+        A cookie-carried request needs an allowed Origin.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SessionGroupShareChange"
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SessionGroupShareAnswer"
+        "400": { $ref: "#/components/responses/SessionAccessFailure" }
+        "403": { $ref: "#/components/responses/SessionAccessFailure" }
+        "404": { $ref: "#/components/responses/SessionAccessFailure" }
+        "409": { $ref: "#/components/responses/SessionAccessFailure" }
+        "503": { $ref: "#/components/responses/SessionAccessFailure" }
+        "504": { $ref: "#/components/responses/SessionAccessFailure" }
   /cloud/api/v1/workspaces/{workspaceId}/sessions/{sessionId}/access/reset:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -7306,9 +7429,11 @@ paths:
         whose role changed, gets 403 `forbidden` and none of the page; an
         outage during that check is 502 and also drops the page.
 
-        Not configured means the `session_access` capability is off: session
-        access (read-token mints carrying the reader kind, and
-        SESSION_READ_API_MCP_READS) or the read API URL is not configured.
+        Requires the read API URL and SESSION_READ_API_MCP_READS. Normally
+        the `session_access` capability must be on. A direct Reader without
+        relaygate and with reader_kind minting disabled can opt in using
+        SESSION_READ_DIRECT_WORK_GROUPS=true. This enables only work-group
+        reads and leaves the session_access capability unchanged.
 
         A 200 is the Reader's page as sent. Every error uses
         `{"error":{"code","message","reason"?}}` (WorkGroupsError); only a 501
@@ -7355,8 +7480,8 @@ paths:
             a snake_case token of at most 64 characters
             (`work_group_viewer_scope_unavailable`,
             `work_group_cursor_unavailable`, ...); otherwise it is
-            `work_groups_not_configured`, which also answers when session
-            access or the Reader is not configured here or the Reader answers
+            `work_groups_not_configured`, which also answers when this
+            route or the Reader is not configured here or the Reader answers
             404.
           content:
             application/json:
@@ -12373,7 +12498,7 @@ components:
         origin_session_id: { type: [string, "null"], readOnly: true, description: Verified originating native session; null for legacy or unverified calls. }
         origin_session_kind: { type: [string, "null"], readOnly: true }
         origin_run_id: { type: [string, "null"], readOnly: true, description: Verified run ID when available; otherwise null. }
-        origin_thread_id: { type: [string, "null"], readOnly: true, description: Native thread ID when available; currently the Codex session ID. }
+        origin_thread_id: { type: [string, "null"], readOnly: true, description: Verified native thread ID when available; currently null. }
         reply_target: { $ref: "#/components/schemas/OwnerRequestReplyTarget" }
         why: { type: [string, "null"], maxLength: 2000, description: Untrusted text supplied by the requesting agent; display as plain text. }
         kind: { type: string, enum: [approval, question] }
@@ -12566,7 +12691,7 @@ components:
         origin_session_id: { type: [string, "null"], readOnly: true, description: Verified originating native session; null for legacy or unverified calls. }
         origin_session_kind: { type: [string, "null"], readOnly: true }
         origin_run_id: { type: [string, "null"], readOnly: true, description: Verified run ID when available; otherwise null. }
-        origin_thread_id: { type: [string, "null"], readOnly: true, description: Native thread ID when available; currently the Codex session ID. }
+        origin_thread_id: { type: [string, "null"], readOnly: true, description: Verified native thread ID when available; currently null. }
         reply_target: { $ref: "#/components/schemas/OwnerRequestReplyTarget" }
         why: { type: [string, "null"], maxLength: 2000, description: Untrusted agent supplied display text. }
         kind: { type: string, enum: [question] }
@@ -12590,7 +12715,7 @@ components:
         origin_session_id: { type: [string, "null"], readOnly: true, description: Verified originating native session; null for legacy or unverified calls. }
         origin_session_kind: { type: [string, "null"], readOnly: true }
         origin_run_id: { type: [string, "null"], readOnly: true, description: Verified run ID when available; otherwise null. }
-        origin_thread_id: { type: [string, "null"], readOnly: true, description: Native thread ID when available; currently the Codex session ID. }
+        origin_thread_id: { type: [string, "null"], readOnly: true, description: Verified native thread ID when available; currently null. }
         reply_target: { $ref: "#/components/schemas/OwnerRequestReplyTarget" }
         why: { type: [string, "null"], maxLength: 2000, description: Untrusted agent supplied display text. }
         request_id: { type: string, pattern: "^apq_[A-Za-z0-9]{8,64}$" }
@@ -13684,6 +13809,12 @@ components:
             after ordinary approval without Desktop consent. Wrong/missing
             proof or supplying it to an unbound legacy grant returns
             invalid_grant without consuming the grant or minting a session.
+        code_verifier:
+          type: string
+          minLength: 43
+          maxLength: 128
+          pattern: "^[A-Za-z0-9._~-]+$"
+          description: Required to redeem an ios_native device grant.
     OAuthTokenPair:
       type: object
       required:
@@ -13709,6 +13840,13 @@ components:
           format: date-time
         scope:
           type: string
+        client_kind:
+          const: ios_native
+          description: Present on a redeemed native iOS grant.
+        workspace_id:
+          type: string
+          format: uuid
+          description: Approved workspace for the ios_native session.
         api_url:
           type: string
           format: uri
@@ -13723,6 +13861,9 @@ components:
           type: [string, "null"]
         desktop_host_name:
           type: [string, "null"]
+        client_kind:
+          const: ios_native
+          description: Present on an iOS Owner Inbox sign-in request.
         contested:
           type: boolean
           description: |
@@ -14196,6 +14337,48 @@ components:
       properties:
         access:
           $ref: "#/components/schemas/SessionAccessPolicy"
+    SessionGroupShareChange:
+      type: object
+      additionalProperties: false
+      required: [groupId]
+      properties:
+        groupId:
+          type: string
+          format: uuid
+          description: A workspace directory group id. Not an organization team.
+    SessionGroupShare:
+      type: object
+      required: [groupId, group_id, display_name, gid, perm, state]
+      properties:
+        groupId:
+          type: string
+          format: uuid
+        group_id:
+          type: string
+          format: uuid
+        display_name:
+          type: string
+          description: Control group name, or group ID for a legacy unnamed group.
+        gid:
+          type: integer
+          description: The gid relaygate allocated for this group. Never reused.
+        perm:
+          type: string
+          enum: [r, w, rw]
+        state:
+          type: string
+          enum: [active, tombstoned]
+    SessionGroupShareAnswer:
+      type: object
+      required: [access, groups]
+      properties:
+        access:
+          $ref: "#/components/schemas/SessionAccessPolicy"
+        groups:
+          type: array
+          description: Directory groups currently on the ACL. The label text is "shared with" plus display_name.
+          items:
+            $ref: "#/components/schemas/SessionGroupShare"
     SessionAccessChange:
       type: object
       additionalProperties: false
@@ -14306,12 +14489,15 @@ components:
       properties:
         error:
           type: string
-          enum: [invalid_request, unknown_members, not_access_admin, csrf_rejected, forbidden, handoff_not_exchanged, not_found, session_access_not_configured, conflict, session_access_unavailable, session_access_outcome_unknown]
+          enum: [invalid_request, unknown_members, not_access_admin, csrf_rejected, forbidden, handoff_not_exchanged, not_found, session_access_not_configured, group_directory_unavailable, unknown_group, conflict, directory_stale, directory_expired, session_access_unavailable, directory_unavailable, session_access_outcome_unknown]
         message:
           type: string
         currentVersion:
           type: [integer, "null"]
           description: With conflict.
+        directoryVersion:
+          type: [integer, "null"]
+          description: With directory_stale or directory_expired, the directory version relaygate already has.
         emails:
           type: array
           items:
@@ -15458,9 +15644,11 @@ components:
         session is looked up, so it says nothing about whether the session
         exists), csrf_rejected, forbidden or handoff_not_exchanged; 404
         not_found (an administrator naming a session relaygate does not know),
-        session_access_not_configured or a workspace outside the tenant; 409
-        conflict with currentVersion; 503 session_access_unavailable; 504
-        session_access_outcome_unknown (a write whose answer was lost).
+        session_access_not_configured, group_directory_unavailable,
+        unknown_group, or a workspace outside the tenant; 409 conflict with
+        currentVersion, directory_stale, or directory_expired; 503 session_access_unavailable or
+        directory_unavailable; 504 session_access_outcome_unknown (a write
+        whose answer was lost).
       content:
         application/json:
           schema: { $ref: "#/components/schemas/SessionAccessError" }

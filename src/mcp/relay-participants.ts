@@ -1753,9 +1753,10 @@ function createRelayService(context: McpContext) {
       }
       throw error;
     });
-    // ownCardIdentity has just proved the native chat's exact synced identity.
-    // A hosted transport header or an explicit desktop_address link proves no current chat.
-    const native = managed && (desktopCall.provider || desktopCall.nativeSourceId) ? desktopCall.nativeSession : undefined;
+    // Identity selection proves ownership of a synced chat, but unsigned provider
+    // metadata can name a sibling chat. Only a route-verified per-call source
+    // attestation proves origin; keep actor selection unchanged.
+    const native = managed && desktopCall.nativeSourceId ? desktopCall.nativeSession : undefined;
     if (native) return { ...identity, origin: { sessionId: native.id, sessionKind: native.kind,
       ...(native.kind === "codex" ? { threadId: native.id } : {}) } };
     return identity;

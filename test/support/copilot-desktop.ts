@@ -4,13 +4,14 @@ import { createServer } from "node:http";
 import type { TestContext } from "node:test";
 import { createApp } from "../../src/app.js";
 import type { SelfhostConfig } from "../../src/config.js";
+import type { Database } from "../../src/database.js";
 import { migrate } from "../../src/migrations.js";
 import { ControlPlaneStore } from "../../src/store.js";
 import { close, listen, PGliteDatabase, request } from "./harness.js";
 import { createRelaycastWorld, type RelaycastWorld } from "./relaycast-world.js";
 
 /**
- * A self-host control plane on PGlite with an in-process Relaycast world, and
+ * A self-host control plane with an in-process Relaycast world, and
  * the real Desktop browser sign-in (consent screen + S256 redemption) that
  * yields a verified Desktop parent. Shared by the Copilot / desktop-MCP tests.
  */
@@ -47,12 +48,18 @@ export type DesktopGate = { url: string; fetch: (relaycast: typeof fetch, world:
 
 export async function copilotDesktopSetup(t: TestContext,
   modules: Pick<Parameters<typeof createApp>[0], "capy" | "features" | "now" | "relaycastInternalSecret" | "delegationOidcFetch" | "delegationGithubFetch"> = {}, gate?: DesktopGate,
-  overrides: Partial<SelfhostConfig> = {}) {
-  const database = new PGliteDatabase();
+  overrides: Partial<SelfhostConfig> = {}, database: Database = new PGliteDatabase()) {
+  const control = createServer();
+  t.after(async () => {
+    try {
+      if (control.listening) await close(control);
+    } finally {
+      await database.close();
+    }
+  });
   await migrate(database);
   const roster: unknown[] = [];
   const world = createRelaycastWorld(roster);
-  const control = createServer();
   const origin = await listen(control);
   const config: SelfhostConfig = {
     databaseUrl: "unused-in-test",
@@ -75,10 +82,6 @@ export async function copilotDesktopSetup(t: TestContext,
   const store = new ControlPlaneStore(database, KEYRING, 0);
   const messagingFetch = gate ? gate.fetch(relaycastFetch(roster, world), world) : relaycastFetch(roster, world);
   control.on("request", createApp({ config, store, messagingFetch, ...modules }));
-  t.after(async () => {
-    await close(control);
-    await database.close();
-  });
   const org = await request(origin, "/api/v1/organizations", {
     method: "POST", token: BOOTSTRAP, body: { name: "Acme", ownerEmail: "owner@acme.test", ownerName: "Owner" },
   });
@@ -132,14 +135,14 @@ export async function copilotDesktopSetup(t: TestContext,
    * issued at once. Returns the one-time handoff bearer and, after the S256
    * redemption, the renewable session (the parent).
    */
-  async function desktopSignIn(options: { hostName?: string; userId?: string; exchange?: boolean } = {}) {
+  async function desktopSignIn(options: { hostName?: string; userId?: string; exchange?: boolean; workspaceId?: string } = {}) {
     const session = await browserSession(options.userId);
     const params = new URLSearchParams({
       redirect_uri: "http://127.0.0.1:5123/callback/STATE1", state: "STATE1", client: "desktop",
       workspace_selection: "desktop", code_challenge: CHALLENGE, code_challenge_method: "S256",
       // Browser sessions carry the account scope and this fixture has two
       // workspaces, so name one (otherwise the sign-in shows the picker).
-      workspace: workspaceId,
+      workspace: options.workspaceId ?? workspaceId,
       ...(options.hostName ? { desktop_host_name: options.hostName } : {}),
     });
     let location: string | null;
