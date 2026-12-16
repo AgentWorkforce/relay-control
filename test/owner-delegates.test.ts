@@ -1285,7 +1285,8 @@ test("push: opening a PR redeems, a branch push fails closed without GitHub, sha
   assert.deepEqual((await env.redeem(session, pushed.body.claims.approval_id, push)).body, { ok: false, reason: "condition_unavailable" });
 
   assert.equal((await attest("other/web:pr-open:feat/x")).body.reason, "out_of_scope");
-  for (const target of [`acme/web:main@${sha}`, `acme/web:refs/heads/main@${sha}`, "acme/web:pr-open:main", "acme/web:feat/x@abc"]) {
+  for (const target of [`acme/web:main@${sha}`, `acme/web:refs/heads/main@${sha}`, "acme/web:pr-open:main", "acme/web:feat/x@abc",
+    `acme/web:feat/a]b@${sha}`, "acme/web:pr-open:feat/a\u200bb"]) {
     assert.equal((await attest(target)).body.reason, "no_approval", target);
   }
   assert.equal((await attest(open.target, { conditions: [{ type: "ci_green" }] })).body.reason, "no_approval");

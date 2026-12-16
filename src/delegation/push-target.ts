@@ -31,7 +31,13 @@ export type PushTarget =
 const PUSH_REF = new RegExp(`^(${REPO_PART}):(.+)@(${SHA40})$`, "u");
 const PR_OPEN = new RegExp(`^(${REPO_PART}):pr-open:(.+)$`, "u");
 const WHOLE_BRANCH = new RegExp(`^${BRANCH}:$`, "u");
-const isBranch = (name: string) => WHOLE_BRANCH.test(`${name}:`) && !name.includes("->") &&
+/**
+ * Git allows these in a branch, but a delegate line cannot show them exactly
+ * (`]` would close it; the rest are invisible or reorder text), so the node
+ * refuses the whole approval. Refused here instead, when it is requested.
+ */
+const NOT_SHOWABLE = /[\]\u0080-\u009f\u00ad\u200b-\u200f\u2028-\u202e\u2060-\u2064\u2066-\u2069\ufeff]/u;
+const isBranch = (name: string) => WHOLE_BRANCH.test(`${name}:`) && !NOT_SHOWABLE.test(name) && !name.includes("->") &&
   // `git push origin refs/heads/main` pushes main: a qualified ref is not a branch name here.
   !/^(?:refs|heads|remotes|tags)\//iu.test(name);
 const SHARED_BRANCHES: ReadonlySet<string> = new Set(["main", "master", "trunk", "dev", "develop", "development",
