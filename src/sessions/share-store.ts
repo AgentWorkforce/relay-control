@@ -25,6 +25,7 @@ export type ReceiptListRow = ReceiptRow & { cursor_at: string };
 
 export const shareTokenHash = (token: string): string => createHash("sha256").update(token).digest("hex");
 export class ShareOwnerGone extends Error {}
+export class ShareSessionErased extends Error {}
 
 export function shareStatus(row: ShareRow, now = new Date()): "active" | "expired" | "revoked" {
   if (row.revoked_at) return "revoked";
@@ -63,7 +64,16 @@ export class SessionShareStore {
       [id, input.ownerUserId, input.ownerOrganizationId, input.ownerWorkspaceId,
         input.sessionId, input.source, shareTokenHash(token), input.expiresInDays],
     );
-    if (!rows.rows[0]) throw new ShareOwnerGone();
+    if (!rows.rows[0]) {
+      const erased = await this.db.query(
+        `SELECT 1 FROM session_erasures
+          WHERE organization_id=$1 AND workspace_id=$2 AND source=$3 AND session_id=$4
+            AND completed_at IS NOT NULL`,
+        [input.ownerOrganizationId, input.ownerWorkspaceId, input.source, input.sessionId],
+      );
+      if (erased.rows.length) throw new ShareSessionErased();
+      throw new ShareOwnerGone();
+    }
     return { share: rows.rows[0], token };
   }
 

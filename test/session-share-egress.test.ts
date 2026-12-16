@@ -164,6 +164,52 @@ test("share scrubber covers API headers and command credentials without erasing 
   assert.equal(redactShareText(`max_token: ${"aB3".repeat(6)}`).includes("aB3".repeat(6)), false);
 });
 
+test("JSON headers, argument arrays and escaped CLI flags hide values without swallowing adjacent fields", () => {
+  const secret = "A1b".repeat(10);
+  const cases = [
+    JSON.stringify({ c: `x --token "${secret}"`, keep: "ordinary" }),
+    JSON.stringify({ c: `line\n--token "${secret}"`, keep: "ordinary" }),
+    JSON.stringify({ Cookie: `sid=${secret}`, keep: "ordinary" }),
+    JSON.stringify({ "Set-Cookie": [`sid=${secret}`, `other=${secret}`], keep: "ordinary" }),
+    JSON.stringify({ Authorization: `token ${secret}`, keep: "ordinary" }),
+    JSON.stringify({ argv: ["--token", secret], keep: "ordinary" }),
+    JSON.stringify({ c: `--user "name:${secret}"`, keep: "ordinary" }),
+    ...["--github-token", "--access-token", "--db-password", "--client-secret", "--aws-secret"]
+      .flatMap(flag => [JSON.stringify({ c: `${flag} "${secret}"`, keep: "ordinary" }),
+        JSON.stringify({ argv: [flag, secret], keep: "ordinary" })]),
+  ];
+  for (const input of cases) {
+    const output = redactShareText(input);
+    assert.ok(!output.includes(secret), `JSON credential leaked: ${input.slice(0, 60)}`);
+    assert.ok(output.includes('"keep":"ordinary"'), `adjacent JSON field was lost: ${output.slice(0, 80)}`);
+  }
+  for (const nested of [
+    JSON.stringify(JSON.stringify({ Cookie: `sid=${secret}`, keep: "ordinary" })),
+    JSON.stringify(JSON.stringify({ "Set-Cookie": [`sid=${secret}`], keep: "ordinary" })),
+    JSON.stringify(JSON.stringify({ Authorization: `token ${secret}`, keep: "ordinary" })),
+    JSON.stringify(JSON.stringify({ c: `--token "${secret}"`, keep: "ordinary" })),
+    JSON.stringify(JSON.stringify({ argv: ["--token", secret], keep: "ordinary" })),
+  ]) {
+    const output = redactShareText(nested);
+    assert.ok(!output.includes(secret), `escaped JSON credential leaked: ${nested.slice(0, 70)}`);
+    assert.ok(output.includes("ordinary"), `escaped JSON field after credential was lost: ${output.slice(0, 120)}`);
+  }
+  assert.ok(!redactShareText(`API_KEY=abcdef.ghijkl`).includes("abcdef.ghijkl"));
+  assert.ok(!redactShareText("token: abc123").includes("abc123"));
+  assert.ok(!redactShareText("curl -u 1234:98765432").includes("1234:98765432"));
+  for (const plain of ["docker run -u 1000:1000", "docker exec sample -u 1000:1000",
+    "token = config.accessToken", "secret = get_access_token", "primary_key: id"]) {
+    assert.equal(redactShareText(plain), plain);
+  }
+  const hostile = JSON.stringify({ c: `line\n--token "${secret}"`, keep: "ordinary" });
+  const fourMiB = hostile.repeat(Math.ceil(4 * 1024 * 1024 / hostile.length)).slice(0, 4 * 1024 * 1024);
+  redactShareText(fourMiB.slice(0, 4096));
+  const start = process.cpuUsage();
+  redactShareText(fourMiB);
+  const used = process.cpuUsage(start);
+  assert.ok((used.user + used.system) / 1000 < 5000, "four MiB JSON redaction must stay bounded");
+});
+
 test("share scrubber removes each credential through transcript wrappers", () => {
   const synthetic = "aB3".repeat(12);
   const pem = `-----BEGIN PRIVATE KEY-----\n${"Ab3+".repeat(12)}`;

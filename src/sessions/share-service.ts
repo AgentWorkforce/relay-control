@@ -3,7 +3,7 @@ import { RateLimiter } from "../auth/device-approval.js";
 import type { ControlPlaneStore } from "../store.js";
 import { projectShareEvent, redactShareText, foreignSessionIds } from "./share-egress.js";
 import { validShareSessionId, type SessionShareCheck, type ShareSessionIdentity } from "./share-check.js";
-import { SessionShareStore, ShareOwnerGone, shareStatus, shareTokenHash, type ReceiptRow, type ShareRow } from "./share-store.js";
+import { SessionShareStore, ShareOwnerGone, ShareSessionErased, shareStatus, shareTokenHash, type ReceiptRow, type ShareRow } from "./share-store.js";
 
 export class ShareError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) { super(message); }
@@ -108,6 +108,7 @@ export class SessionShareService {
       ownerOrganizationId: owner.organizationId, ownerWorkspaceId: owner.workspaceId,
       sessionId: input.sessionId, source: input.source, expiresInDays: input.expiresInDays }); }
     catch (error) {
+      if (error instanceof ShareSessionErased) throw absent();
       if (error instanceof ShareOwnerGone) throw new ShareError(403, "not_session_owner", "Cannot share this session");
       throw error;
     }
