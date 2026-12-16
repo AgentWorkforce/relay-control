@@ -6,6 +6,7 @@ import { RelaycastCallError, type RelaycastClient, type RemoteAgent } from "../m
 const NAME = "agent-relay-connect";
 const PERSONA = "Relay Connect";
 const SOURCE = "control-connect-notice";
+const queues = new Map<string, Promise<unknown>>();
 
 const metadata = (workspaceId: string) => ({ source: SOURCE, role: "connect", workspace_id: workspaceId });
 const owned = (agent: RemoteAgent, workspaceId: string) =>
@@ -45,10 +46,38 @@ export async function sendAsConnect(
   workspace: { id: string; relaycastApiKey: string },
   input: { to: string; address: string; text: string; idempotencyKey: string },
   authorized: (tx: SqlExecutor) => Promise<boolean>,
+  signal?: AbortSignal,
 ): Promise<{ from: string } | null> {
-  if (!(await authorized(deps.database))) return null;
-  const sender = await acquire(deps.relaycast, workspace.relaycastApiKey, workspace.id, deps.gateOnly);
-  if (!(await authorized(deps.database))) return null;
-  await deps.relaycast.sendDirectMessage({ token: sender.token, ...input });
-  return { from: sender.name };
+  const key = workspace.id;
+  const previous = queues.get(key) ?? Promise.resolve();
+  const task = previous.catch(() => undefined).then(async () => {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      signal?.throwIfAborted();
+      if (!(await authorized(deps.database))) return null;
+      const sender = await acquire(deps.relaycast, workspace.relaycastApiKey, workspace.id, deps.gateOnly);
+      if (!(await authorized(deps.database))) return null;
+      try {
+        await deps.relaycast.sendDirectMessage({ token: sender.token, ...input });
+        return { from: sender.name };
+      } catch (error) {
+        if (!(error instanceof RelaycastCallError && error.status === 401 && attempt < 2)) throw error;
+        await new Promise(resolve => setTimeout(resolve, 25 + Math.floor(Math.random() * 50)));
+      }
+    }
+    throw new Error("connect_wake_unavailable");
+  });
+  let abort: (() => void) | undefined;
+  const aborted = signal ? new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason ?? new Error("connect_wake_timeout"));
+    signal.addEventListener("abort", abort, { once: true });
+    if (signal.aborted) abort();
+  }) : undefined;
+  const bounded = aborted ? Promise.race([task, aborted]) : task;
+  const tail = bounded.catch(() => undefined);
+  queues.set(key, tail);
+  try { return await bounded; }
+  finally {
+    if (abort) signal?.removeEventListener("abort", abort);
+    if (queues.get(key) === tail) queues.delete(key);
+  }
 }

@@ -44,6 +44,7 @@ export function createConnectWake(store: ControlPlaneStore, deps: MessagingDeps)
             notice.address, workspace.relaycastWorkspaceId, row.id]);
         return valid.rows.length > 0;
       },
+      signal,
     );
     if (!delivered) throw new Error("connect_wake_unavailable");
   };

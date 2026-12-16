@@ -4,6 +4,7 @@ import { request as httpRequest } from "node:http";
 import test from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import { safeRequestPath } from "../src/app.js";
 import { ConnectStore } from "../src/connect/store.js";
 import { seedTenant, startControlPlane } from "./flows-helpers.js";
 import { testFeatures } from "./support/features.js";
@@ -36,6 +37,14 @@ test("saved chat visibility follows addressed seats, presence, leave, and claim"
     ["first only", "to first, not host"]);
   assert.deepEqual((await read(tenant.memberUserId, tenant.otherWorkspaceId)).filter(text => text.includes("only") || text.includes("not host")),
     ["second only", "to first, not host"]);
+  await rooms.deleteSaved(host.connect_id, owner.userId, tenant.workspaceId);
+  await rooms.deleteSaved(host.connect_id, tenant.memberUserId, tenant.workspaceId);
+  const retained = await cp.database.query<{ text: string }>(`SELECT text FROM relay_connect_saved_messages
+    WHERE room_id=$1 ORDER BY seq`, [host.connect_id]);
+  assert.ok(!retained.rows.some(row => row.text === "first only"),
+    "a directed message is erased when all of its entitled seats delete their copies");
+  assert.ok(retained.rows.some(row => row.text === "second only"),
+    "another participant's copy remains available");
 });
 
 test("per-seat message quota and send rate limit preserve the room budget", async t => {
@@ -65,6 +74,15 @@ test("per-seat message quota and send rate limit preserve the room budget", asyn
     (SELECT count(*)::text FROM relay_connect_saved_messages WHERE room_id=r.id) AS count
     FROM relay_connect_rooms r WHERE r.id=$1`, [host.connect_id]);
   assert.deepEqual(erased.rows[0], { task: "", count: "0" });
+  await rooms.leave(host.connect_id, { token: guest.token });
+  const before = await cp.database.query<{ n: string; seq: string }>(`SELECT
+    (SELECT count(*)::text FROM relay_connect_messages WHERE room_id=r.id) AS n,
+    next_message_seq::text AS seq FROM relay_connect_rooms r WHERE id=$1`, [host.connect_id]);
+  await rooms.send(host.connect_id, { binding: "quota-host" }, "nobody receives this");
+  const after = await cp.database.query<{ n: string; seq: string }>(`SELECT
+    (SELECT count(*)::text FROM relay_connect_messages WHERE room_id=r.id) AS n,
+    next_message_seq::text AS seq FROM relay_connect_rooms r WHERE id=$1`, [host.connect_id]);
+  assert.deepEqual(after.rows[0], before.rows[0], "an unsaved message with no recipients leaves no row");
 });
 
 test("Connect accepts 16,000 multibyte characters on create and send", async t => {
@@ -124,9 +142,10 @@ test("bogus room bearers do not take room locks or block another room", async t 
     rooms.send(locked.connect_id, { token: `bad-${i}` }, "untrusted")));
   assert.equal(transactions, 0, "bad bearers are refused before a room transaction");
   assert.ok(bogus.every(result => result.status === "rejected"));
-  assert.ok(bogus.some(result => result.status === "rejected" &&
-    (result.reason as { code?: string }).code === "connect_rate_limited"));
-  const publicAdmissions = await Promise.allSettled(Array.from({ length: 12 }, () =>
+  assert.ok(bogus.every(result => result.status === "rejected" &&
+    (result.reason as { code?: string }).code === "connect_unauthorized"));
+  assert.equal((rooms as unknown as { sentAt: Map<string, unknown> }).sentAt.size, 0);
+  const publicAdmissions = await Promise.allSettled(Array.from({ length: 21 }, () =>
     rooms.admitPublic("join", locked.connect_id, "192.0.2.48")));
   assert.ok(publicAdmissions.some(result => result.status === "rejected" &&
     (result.reason as { code?: string }).code === "connect_rate_limited"));
@@ -135,6 +154,79 @@ test("bogus room bearers do not take room locks or block another room", async t 
   await assert.rejects(rooms.send(locked.connect_id, { binding: "locked-host" }, "retry"),
     { code: "connect_busy", status: 503 });
   assert.equal((await rooms.status(other.connect_id, { binding: "other-host" })).role, "host");
+});
+
+test("guest host-only calls fail before a transaction and opt-out respects seat admission", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const setup = new ConnectStore(cp.database);
+  const host = await setup.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
+    userId: owner.userId, binding: "admission-host", task: "Admission", name: "host", minutes: 60,
+    origin: cp.config.dashboardUrl });
+  const guest = await setup.join({ roomId: host.connect_id, name: "guest", joinKey: joinKey() });
+  let entered = 0;
+  let unblock!: () => void;
+  const blocked = new Promise<void>(resolve => { unblock = resolve; });
+  const db = new Proxy(cp.database, { get(target, property) {
+    if (property === "transaction") return async (run: Parameters<typeof target.transaction>[0]) => {
+      entered++;
+      await blocked;
+      return target.transaction(run);
+    };
+    return Reflect.get(target, property);
+  } });
+  const rooms = new ConnectStore(db);
+  try {
+    await assert.rejects(rooms.extend(host.connect_id, { token: guest.token }, 10),
+      { code: "connect_unauthorized" });
+    await assert.rejects(rooms.end(host.connect_id, { token: guest.token }, true),
+      { code: "connect_unauthorized" });
+    assert.equal(entered, 0, "role checks happen before any locked transaction");
+    const attempts = Array.from({ length: 12 }, () => rooms.optOut(host.connect_id, { token: guest.token }));
+    const settledPromise = Promise.allSettled(attempts);
+    for (let i = 0; entered < 2 && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(entered, 2, "at most two calls reach the database for one seat");
+    unblock();
+    const settled = await settledPromise;
+    assert.ok(settled.some(result => result.status === "rejected" &&
+      (result.reason as { code?: string }).code === "connect_rate_limited"));
+  } finally { unblock(); }
+});
+
+test("saved-read slots belong to room seats rather than one user's unrelated rooms", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const setup = new ConnectStore(cp.database);
+  const rooms = await Promise.all(["one", "two", "three"].map(name => setup.create({
+    organizationId: tenant.organizationId, workspaceId: tenant.workspaceId, userId: owner.userId,
+    binding: `read-${name}`, task: name, name: "host", minutes: 60, origin: cp.config.dashboardUrl,
+  })));
+  let entered = 0;
+  let unblock!: () => void;
+  const blocked = new Promise<void>(resolve => { unblock = resolve; });
+  const db = new Proxy(cp.database, { get(target, property) {
+    if (property === "transaction") return async (run: Parameters<typeof target.transaction>[0]) => {
+      entered++;
+      await blocked;
+      return target.transaction(run);
+    };
+    return Reflect.get(target, property);
+  } });
+  try {
+    const admitted = new ConnectStore(db);
+    const reads = Promise.allSettled(rooms.map(room => admitted.readSaved(
+      room.connect_id, owner.userId, tenant.workspaceId)));
+    for (let i = 0; entered < 3 && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 10));
+    assert.equal(entered, 3);
+    unblock();
+    assert.ok((await reads).every(result => result.status === "fulfilled"));
+  } finally { unblock(); }
 });
 
 test("twelve parallel waits respect a two-waiter pod cap", async t => {
@@ -192,6 +284,8 @@ test("end clears four thousand unread deliveries within a bounded time", async t
 });
 
 test("unexpected Connect errors do not log the invitation path", async t => {
+  assert.equal(safeRequestPath("/cloud/shared/private-invite-token"), "connect-or-share");
+  assert.equal(safeRequestPath("/cloud/api/v1/connect/saved/private-saved-id"), "connect-or-share");
   const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
   t.after(() => cp.stop());
   const id = "b6f1c94d-a843-4c5e-af19-89e0d93b64c7";
@@ -449,9 +543,56 @@ test("saved Connect chats paginate and reject invalid cursors", async t => {
   assert.equal((await cp.api(`/cloud/api/v1/connect/saved?cursor=${invalidDate}`, { token: tenant.ownerToken })).status, 400);
 });
 
+test("prune clears an unowned ended task and locks its room before seats", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const setup = new ConnectStore(cp.database);
+  const host = await setup.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
+    userId: owner.userId, binding: "prune-host", task: "Erase after ownership ends", name: "host", minutes: 60,
+    origin: cp.config.dashboardUrl });
+  const guest = await setup.join({ roomId: host.connect_id, name: "guest", joinKey: joinKey() });
+  await setup.end(host.connect_id, { binding: "prune-host" }, true);
+  await cp.database.query(`UPDATE relay_connect_seats SET claim_expires_at=now()-interval '1 day'
+    WHERE room_id=$1 AND role='guest'`, [host.connect_id]);
+  await cp.database.query(`DELETE FROM organization_memberships WHERE organization_id=$1 AND user_id=$2`,
+    [tenant.organizationId, owner.userId]);
+  const transactions: string[][] = [];
+  const measured = new Proxy(cp.database, { get(target, property) {
+    if (property === "transaction") return (run: (tx: any) => Promise<unknown>) =>
+      target.transaction(tx => {
+        const statements: string[] = []; transactions.push(statements);
+        return run(new Proxy(tx, { get(executor, key) {
+          if (key === "query") return (sql: string, params?: unknown[]) => {
+            statements.push(sql); return executor.query(sql, params);
+          };
+          return Reflect.get(executor, key);
+        } }));
+      });
+    return Reflect.get(target, property);
+  } });
+  await new ConnectStore(measured).prune();
+  const task = await cp.database.query<{ task: string }>(`SELECT task FROM relay_connect_rooms WHERE id=$1`,
+    [host.connect_id]);
+  assert.equal(task.rows[0]?.task, "");
+  for (const statements of transactions) {
+    const seatMutation = statements.findIndex(sql => /^\s*UPDATE relay_connect_seats/i.test(sql));
+    if (seatMutation < 0) continue;
+    const roomLock = statements.findIndex(sql => /FROM relay_connect_rooms.*FOR UPDATE/i.test(sql));
+    assert.ok(roomLock >= 0 && roomLock < seatMutation, "room lock precedes seat mutation");
+  }
+  void guest;
+});
+
 test("saved message pages stay bounded and recheck opt-out", async t => {
   const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
   t.after(() => cp.stop());
+  // This test opens and closes its own socket for each page. Other parallel tests
+  // also stop HTTP servers, so a reused idle socket can fail with ECONNRESET.
+  const api: typeof cp.api = (path, options) => cp.api(path,
+    { ...options, headers: { ...options?.headers, connection: "close" } });
   const tenant = await seedTenant(cp.api);
   const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
   assert.ok(owner);
@@ -464,18 +605,18 @@ test("saved message pages stay bounded and recheck opt-out", async t => {
     if (i === 60) clock = new Date(clock.getTime() + 61_000);
     await rooms.send(host.connect_id, { binding: "paged-host" }, `Message ${i}`);
   }
-  const first = await cp.api(`/cloud/api/v1/connect/saved/${host.connect_id}`, { token: tenant.ownerToken });
+  const first = await api(`/cloud/api/v1/connect/saved/${host.connect_id}`, { token: tenant.ownerToken });
   assert.equal(first.status, 200);
   assert.equal(first.body.messages.length, 100);
   assert.equal(first.body.nextCursor, 100);
-  const second = await cp.api(`/cloud/api/v1/connect/saved/${host.connect_id}?cursor=${first.body.nextCursor}`,
+  const second = await api(`/cloud/api/v1/connect/saved/${host.connect_id}?cursor=${first.body.nextCursor}`,
     { token: tenant.ownerToken });
   assert.equal(second.body.messages.length, 1);
   assert.equal(second.body.nextCursor, null);
-  assert.equal((await cp.api(`/cloud/api/v1/connect/saved/${host.connect_id}?cursor=nope`,
+  assert.equal((await api(`/cloud/api/v1/connect/saved/${host.connect_id}?cursor=nope`,
     { token: tenant.ownerToken })).status, 400);
   await rooms.optOut(host.connect_id, { binding: "paged-host" });
-  assert.equal((await cp.api(`/cloud/api/v1/connect/saved/${host.connect_id}?cursor=${first.body.nextCursor}`,
+  assert.equal((await api(`/cloud/api/v1/connect/saved/${host.connect_id}?cursor=${first.body.nextCursor}`,
     { token: tenant.ownerToken })).status, 404);
 
   const large = await rooms.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
@@ -484,7 +625,7 @@ test("saved message pages stay bounded and recheck opt-out", async t => {
   for (let i = 0; i < 6; i++) await rooms.send(large.connect_id, { binding: "large-host" }, "\u0001".repeat(16_000));
   let cursor: number | null = 0, seen = 0;
   while (cursor !== null) {
-    const page = await cp.api(`/cloud/api/v1/connect/saved/${large.connect_id}?cursor=${cursor}`,
+    const page = await api(`/cloud/api/v1/connect/saved/${large.connect_id}?cursor=${cursor}`,
       { token: tenant.ownerToken });
     assert.equal(page.status, 200);
     assert.ok(Buffer.byteLength(page.text) <= 256 * 1024);
@@ -527,13 +668,20 @@ test("a personal CLI bearer creates a room and both room bearers long poll", asy
   assert.notEqual(recovered.body.token, lost.body.token);
   assert.equal((await cp.api(`/cloud/connect/${lost.body.connect_id}/status`, { token: lost.body.token })).status, 403);
   assert.equal((await cp.api(`/cloud/connect/${lost.body.connect_id}/status`, { token: recovered.body.token })).status, 200);
+  assert.equal((await cp.api(`/cloud/connect/${lost.body.connect_id}/opt-out`, { method: "POST",
+    token: recovered.body.token, body: {} })).status, 200);
+  const afterOptOut = await cp.api(`/cloud/connect`, { method: "POST", token: tenant.ownerToken,
+    body: { task: "Lost response", idempotency_key: retryKey } });
+  assert.equal(afterOptOut.status, 201, "task erasure does not change the create request identity");
+  assert.equal(afterOptOut.body.connect_id, lost.body.connect_id);
+  assert.equal(afterOptOut.body.task, "");
   assert.equal((await cp.api(`/cloud/connect`, { method: "POST", token: tenant.ownerToken,
     body: { task: "Missing client key" } })).status, 400);
   assert.equal((await cp.api(`/cloud/connect`, { method: "POST", token: tenant.ownerToken,
     body: { task: "Changed task", idempotency_key: retryKey } })).status, 409);
   assert.equal((await cp.api(`/cloud/connect`, { method: "POST", token: tenant.ownerToken,
     body: { task: "Lost response", idempotency_key: retryKey, expires_in_minutes: 61 } })).status, 409);
-  assert.equal((await cp.api(`/cloud/connect/${lost.body.connect_id}/status`, { token: recovered.body.token })).status, 200);
+  assert.equal((await cp.api(`/cloud/connect/${lost.body.connect_id}/status`, { token: afterOptOut.body.token })).status, 200);
   assert.equal((await cp.api(`/cloud/connect`, { method: "POST",
     headers: { cookie: `agent_relay_session=${account.accessToken}` },
     body: { task: "Cookie alone" } })).status, 401);
@@ -1058,7 +1206,11 @@ test("a stuck wake is bounded and a stale pending wake can retry", async t => {
     userId: tenant.memberUserId, workspaceId: tenant.otherWorkspaceId,
     binding: "stuck-guest", wakeAddress: "guest@machine" });
   const start = Date.now();
-  await rooms.send(host.connect_id, { binding: "stuck-host" }, "first");
+  const firstSend = rooms.send(host.connect_id, { binding: "stuck-host" }, "first");
+  for (let i = 0; count === 0 && i < 100; i++) await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal((rooms as unknown as { inFlight: Map<string, number> }).inFlight.get(`room:${host.connect_id}`),
+    undefined, "the committed send releases its room slot before wake delivery");
+  await firstSend;
   assert.ok(Date.now() - start < 3000, "the message send does not wait on an unresponsive wake");
   assert.equal(count, 1);
   await rooms.send(host.connect_id, { binding: "stuck-host" }, "second");

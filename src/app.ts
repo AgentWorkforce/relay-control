@@ -292,6 +292,12 @@ function html(value: string): string {
     .replaceAll("'", "&#39;");
 }
 
+/** Never include a room, invite, or saved-copy identifier in an error log. */
+export function safeRequestPath(path: string): string {
+  return /\/(?:connect|share|shared|session-share(?:-links|s)?|s)(?:\/|$)/.test(path)
+    ? "connect-or-share" : path;
+}
+
 export function normalizeRoutePath(path: string): string {
   if (path === "/cloud/api/v1") return "/api/v1";
   return path.startsWith("/cloud/api/v1/")
@@ -1648,7 +1654,8 @@ export function createApp(input: {
             const body = await requestObject(request, 1024);
             const parsed = z.object({ claim_secret: z.string().min(1).max(128) }).safeParse(body);
             if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
-            return json(response, 200, await connect.optOut(roomId!, { claim: parsed.data.claim_secret }), true);
+            return json(response, 200, await connect.optOut(roomId!, { claim: parsed.data.claim_secret },
+              limiterKey(clientIp(request))), true);
           }
           if (!token) return json(response, 401, { error: "unauthorized" }, true);
           const proof = { token };
@@ -1682,14 +1689,17 @@ export function createApp(input: {
           if (action === "extend") {
             const parsed = z.object({ extend_by_minutes: z.number().int().min(1).max(10080) }).safeParse(body);
             if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
-            return json(response, 200, await connect.extend(roomId!, proof, parsed.data.extend_by_minutes), true);
+            return json(response, 200, await connect.extend(roomId!, proof, parsed.data.extend_by_minutes,
+              limiterKey(clientIp(request))), true);
           }
           if (action === "end") {
             const parsed = z.object({ force: z.boolean().default(false) }).safeParse(body);
             if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
-            return json(response, 200, await connect.end(roomId!, proof, parsed.data.force), true);
+            return json(response, 200, await connect.end(roomId!, proof, parsed.data.force,
+              limiterKey(clientIp(request))), true);
           }
-          if (action === "opt-out") return json(response, 200, await connect.optOut(roomId!, proof), true);
+          if (action === "opt-out") return json(response, 200, await connect.optOut(roomId!, proof,
+            limiterKey(clientIp(request))), true);
         }
         if (saved) {
           const auth = await authenticate(request);
@@ -1716,14 +1726,17 @@ export function createApp(input: {
             return json(response, 200, await connect.readSaved(saved[1], userId, workspaceId,
               Number(cursors[0] ?? 0), limiterKey(clientIp(request))), true);
           }
-          if (saved[1] && !saved[2] && method === "DELETE") return json(response, 200, await connect.deleteSaved(saved[1], userId, workspaceId), true);
+          if (saved[1] && !saved[2] && method === "DELETE") return json(response, 200,
+            await connect.deleteSaved(saved[1], userId, workspaceId, limiterKey(clientIp(request))), true);
           if (saved[1] && saved[2] === "claim" && method === "POST") {
             await connect.admitPublic("claim", saved[1], limiterKey(clientIp(request)));
             const body = await requestObject(request, 1024);
-            return json(response, 200, await connect.claim(saved[1], String(body.claimSecret ?? ""), userId, workspaceId), true);
+            return json(response, 200, await connect.claim(saved[1], String(body.claimSecret ?? ""), userId,
+              workspaceId, limiterKey(clientIp(request))), true);
           }
           if (saved[1] && saved[2] === "opt-out" && method === "POST")
-            return json(response, 200, await connect.optOutByParticipant(saved[1], userId, workspaceId), true);
+            return json(response, 200, await connect.optOutByParticipant(saved[1], userId, workspaceId,
+              limiterKey(clientIp(request))), true);
           return json(response, 405, { error: "method_not_allowed" }, true);
         }
       } catch (error) {
@@ -4357,8 +4370,7 @@ finally {button.disabled=false}
         return;
       }
       const failurePath = new URL(request.url ?? "/", config.publicBaseUrl).pathname;
-      const loggedPath = /\/(?:connect|share|session-share(?:-links|s)?|s)(?:\/|$)/.test(failurePath)
-        ? "connect-or-share" : failurePath;
+      const loggedPath = safeRequestPath(failurePath);
       telemetry?.observeError(error, { path: loggedPath, status: 500 });
       console.error("[selfhost-api] request failed", {
         method: request.method,

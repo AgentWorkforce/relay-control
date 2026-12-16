@@ -12300,6 +12300,8 @@ paths:
       responses:
         "200": { description: Saving disabled and saved copy erased; claim_expires_at is null }
         "403": { description: Credential invalid or expired }
+        "429": { description: connect_rate_limited; retry after concurrent requests complete }
+        "503": { description: connect_busy; retry after a room lock timeout }
   /cloud/connect/{connectId}/leave:
     post:
       operationId: leaveConnectRoom
@@ -12395,6 +12397,29 @@ paths:
       responses:
         "200": { description: Room ended }
         "409": { description: connect_unread with count of pending deliveries; retry with force only after deciding to discard them }
+        "429": { description: connect_rate_limited; retry after concurrent requests complete }
+        "503": { description: connect_busy; retry after a room lock timeout }
+  /cloud/connect/{connectId}/extend:
+    post:
+      operationId: extendConnectRoom
+      summary: Host extends an active room within the configured lifetime limit.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [extend_by_minutes]
+              properties:
+                extend_by_minutes: { type: integer, minimum: 1, maximum: 10080 }
+      responses:
+        "200": { description: Updated room expiry }
+        "403": { description: Host seat required }
+        "410": { description: Room ended or expired }
+        "429": { description: connect_rate_limited; retry after concurrent requests complete }
         "503": { description: connect_busy; retry after a room lock timeout }
   /cloud/api/v1/connect/saved:
     get:
@@ -12467,6 +12492,8 @@ paths:
         "200": { description: Access removed }
         "403": { description: Cookie Origin check failed }
         "404": { description: Chat unavailable to this participant }
+        "429": { description: connect_rate_limited; retry after concurrent requests complete }
+        "503": { description: connect_busy; retry after a room lock timeout }
   /cloud/api/v1/connect/saved/{connectId}/opt-out:
     post:
       operationId: optOutSavedConnectChat
@@ -12478,6 +12505,8 @@ paths:
         "200": { description: Saving disabled and saved copy erased }
         "403": { description: Cookie Origin check failed }
         "404": { description: Chat unavailable to this participant }
+        "429": { description: connect_rate_limited; retry after concurrent requests complete }
+        "503": { description: connect_busy; retry after a room lock timeout }
   /cloud/api/v1/connect/saved/{connectId}/claim:
     post:
       operationId: claimSavedConnectChat
@@ -12498,6 +12527,7 @@ paths:
         "200": { description: Guest chat claimed }
         "403": { description: Invalid, used or ineligible claim }
         "429": { description: Claim rate limited }
+        "503": { description: connect_busy; retry after a room lock timeout }
 components:
   securitySchemes:
     flowBrokerAuth:

@@ -122,7 +122,7 @@
     {"name":"0119_agent_wake_webhooks.sql","sha256":"c0f5870405e3cb15e5bddf8002e21969356c14119500429dd44928fe5ede5950"},
     {"name":"0120_directory_group_names.sql","sha256":"3440bf24ca18abab79bb6618a974fd01ab4ec866c48252a55f19ba4ac3240e25"},
     {"name":"0121_ios_native_session_retirement.sql","sha256":"3dee40925010722a39cf24e171f090afacc98bbc603cca6132b84436bf4ac484"},
-    {"name":"0124_relay_connect.sql","sha256":"59f6473d9abcdfda2c5cf7fd8216ece5a98f77c419cb7e5521f43737fb8e4b01"}
+    {"name":"0124_relay_connect.sql","sha256":"ea513d24954e5c8f881fbaa3fe6003a512032389359157d8daaa37b42c55ca85"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -1328,19 +1328,20 @@
     {"kind":"column","name":"public.relay_connect_public_limits.bucket_hash","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"text"}},
     {"kind":"column","name":"public.relay_connect_public_limits.operation","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"text"}},
     {"kind":"column","name":"public.relay_connect_public_limits.window_start","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":3,"type":"timestamp with time zone"}},
-    {"kind":"column","name":"public.relay_connect_rooms.cleaned_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":14,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.relay_connect_rooms.cleaned_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":15,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.relay_connect_rooms.create_key_hash","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":5,"type":"text"}},
-    {"kind":"column","name":"public.relay_connect_rooms.created_at","definition":{"collation":null,"default":"now()","generated":"","identity":"","not_null":true,"position":11,"type":"timestamp with time zone"}},
-    {"kind":"column","name":"public.relay_connect_rooms.ended_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":13,"type":"timestamp with time zone"}},
-    {"kind":"column","name":"public.relay_connect_rooms.expires_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":12,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.relay_connect_rooms.create_request_hash","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":6,"type":"text"}},
+    {"kind":"column","name":"public.relay_connect_rooms.created_at","definition":{"collation":null,"default":"now()","generated":"","identity":"","not_null":true,"position":12,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.relay_connect_rooms.ended_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":14,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.relay_connect_rooms.expires_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":13,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.relay_connect_rooms.host_user_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":4,"type":"uuid"}},
     {"kind":"column","name":"public.relay_connect_rooms.id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
-    {"kind":"column","name":"public.relay_connect_rooms.initial_minutes","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"integer"}},
-    {"kind":"column","name":"public.relay_connect_rooms.next_message_seq","definition":{"collation":null,"default":"1","generated":"","identity":"","not_null":true,"position":10,"type":"bigint"}},
+    {"kind":"column","name":"public.relay_connect_rooms.initial_minutes","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":7,"type":"integer"}},
+    {"kind":"column","name":"public.relay_connect_rooms.next_message_seq","definition":{"collation":null,"default":"1","generated":"","identity":"","not_null":true,"position":11,"type":"bigint"}},
     {"kind":"column","name":"public.relay_connect_rooms.organization_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
-    {"kind":"column","name":"public.relay_connect_rooms.save_enabled","definition":{"collation":null,"default":"true","generated":"","identity":"","not_null":true,"position":9,"type":"boolean"}},
-    {"kind":"column","name":"public.relay_connect_rooms.state","definition":{"collation":"pg_catalog.default","default":"'active'::text","generated":"","identity":"","not_null":true,"position":8,"type":"text"}},
-    {"kind":"column","name":"public.relay_connect_rooms.task","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":7,"type":"text"}},
+    {"kind":"column","name":"public.relay_connect_rooms.save_enabled","definition":{"collation":null,"default":"true","generated":"","identity":"","not_null":true,"position":10,"type":"boolean"}},
+    {"kind":"column","name":"public.relay_connect_rooms.state","definition":{"collation":"pg_catalog.default","default":"'active'::text","generated":"","identity":"","not_null":true,"position":9,"type":"text"}},
+    {"kind":"column","name":"public.relay_connect_rooms.task","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":8,"type":"text"}},
     {"kind":"column","name":"public.relay_connect_rooms.workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":3,"type":"uuid"}},
     {"kind":"column","name":"public.relay_connect_saved_messages.created_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.relay_connect_saved_messages.is_system","definition":{"collation":null,"default":"false","generated":"","identity":"","not_null":true,"position":4,"type":"boolean"}},
@@ -3232,5 +3233,5 @@
   "optional":{
 
   },
-  "sha256":"934f38b786e29786264b03552099f56d64c5208c097bb4279e675b9b47497f0e"
+  "sha256":"833430df865dbbdf3c502acffc70488abf7a207eff38e11b6535156deacd2bcf"
 }

@@ -5,6 +5,7 @@ CREATE TABLE relay_connect_rooms (
   workspace_id uuid,
   host_user_id uuid REFERENCES users(id) ON DELETE SET NULL,
   create_key_hash text,
+  create_request_hash text,
   initial_minutes integer NOT NULL CHECK (initial_minutes BETWEEN 1 AND 10080),
   task text NOT NULL CHECK (length(task) <= 16000),
   state text NOT NULL DEFAULT 'active' CHECK (state IN ('active', 'ended', 'expired')),
