@@ -278,6 +278,29 @@ test("is rate limited per user and workspace", async (t) => {
   assert.ok(Number(limited.headers.get("retry-after")) > 0);
 });
 
+test("direct Reader opt-in keeps the caller binding without reader_kind and requires MCP reads", async (t) => {
+  const env = await setup(t);
+  env.config.sessionReadApi.mintReaderKind = false;
+  env.config.directReaderWorkGroups = true;
+  env.config.relaygatePublicUrl = "https://gate.example.test";
+  assertError(await env.get(), 501, "unsupported_by_backend", "work_groups_not_configured");
+  env.config.relaygatePublicUrl = null;
+  env.config.sessionReadMcpReads = false;
+  assertError(await env.get(), 501, "unsupported_by_backend", "work_groups_not_configured");
+  assert.equal(env.calls.length, 0);
+  env.config.sessionReadMcpReads = true;
+  env.reply(page("page-one"));
+  const answer = await env.get();
+  assert.equal(answer.status, 200, answer.raw);
+  const mint = JSON.parse(env.calls[0]!.raw);
+  assert.equal("reader_kind" in mint, false);
+  assert.equal(mint.userId, env.org.owner.id);
+  assert.equal(mint.orgId, env.org.id);
+  assert.equal(mint.workspaceId, env.alpha.id);
+  assert.deepEqual(mint.scopes, ["rth:read"]);
+  assert.equal(env.readerCalls()[0]!.authorization, `Bearer ${READ_TOKEN}`);
+});
+
 test("answers 501 work_groups_not_configured when session access or the Reader is not configured", async (t) => {
   const unsetters: Record<string, (config: SelfhostConfig) => void> = {
     sessionReadApi: (config) => { (config as Record<string, unknown>).sessionReadApi = undefined; },

@@ -14,7 +14,7 @@ test("owner requests capture verified context and isolate cross-workspace claims
   const env = await copilotDesktopSetup(t, {}, undefined, { approvalsPageEnabled: true });
   const parent = await env.desktopSignIn({ hostName: "origin-test" });
   const signer = await copilotSigner();
-  await env.database.query("INSERT INTO delegation_policies(workspace_id,delegation_enabled) VALUES ($1,true)", [env.workspaceId]);
+  await env.database.query("INSERT INTO delegation_policies(workspace_id,delegation_enabled) VALUES ($1,true) ON CONFLICT (workspace_id) DO UPDATE SET delegation_enabled=true", [env.workspaceId]);
   const sid = randomUUID(), source = randomUUID(), token = desktopSecret();
   const agent = env.world.addAgent("origin-agent", { source: "relay-desktop", owner_hash: createHash("sha256").update(env.ownerId).digest("hex"), session_id: "spoofed-metadata" });
   const synced = await request(env.origin, identitiesPath(env.workspaceId), { method: "PUT", token: parent.accessToken,
@@ -71,7 +71,7 @@ test("owner requests capture verified context and isolate cross-workspace claims
     assert.deepEqual(fields(value(await call(tool, { request_id: created.request_id }, { token: cli, native: false }))), empty);
   }
   // The same owner belongs to both workspaces: only workspace binding can isolate A here.
-  await env.database.query("INSERT INTO delegation_policies(workspace_id,delegation_enabled) VALUES ($1,true)", [env.otherWorkspaceId]);
+  await env.database.query("INSERT INTO delegation_policies(workspace_id,delegation_enabled) VALUES ($1,true) ON CONFLICT (workspace_id) DO UPDATE SET delegation_enabled=true", [env.otherWorkspaceId]);
   const beforeA = await Promise.all([question, approval].map(async record =>
     (await env.database.query(`SELECT * FROM ${record.kind === "question" ? "human_inbox_questions" : "delegation_approval_requests"} WHERE id=$1`, [record.request_id])).rows[0]));
   const parentB = await env.desktopSignIn({ hostName: "origin-test-b", workspaceId: env.otherWorkspaceId });
@@ -119,7 +119,7 @@ test("owner requests capture verified context and isolate cross-workspace claims
 test("unsigned provider claims for either of the same owner's synced chats never establish origin", async t => {
   const env = await copilotDesktopSetup(t, {}, undefined, { approvalsPageEnabled: true });
   const parent = await env.desktopSignIn({ hostName: "unsigned-origin" });
-  await env.database.query("INSERT INTO delegation_policies(workspace_id,delegation_enabled) VALUES ($1,true)", [env.workspaceId]);
+  await env.database.query("INSERT INTO delegation_policies(workspace_id,delegation_enabled) VALUES ($1,true) ON CONFLICT (workspace_id) DO UPDATE SET delegation_enabled=true", [env.workspaceId]);
   const identities = [0, 1].map(index => {
     const agent = env.world.addAgent(`unsigned-chat-${index}`, { source: "relay-desktop",
       owner_hash: createHash("sha256").update(env.ownerId).digest("hex") });

@@ -18,9 +18,9 @@ jobs:
     needs: owner-inbox-parity
     if: always()
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
-    # The full suite can consume 30 minutes on a busy runner even with zero
-    # failing tests. Leave room for the final ledger check and job cleanup.
-    timeout-minutes: 40
+    # The growing suite can exceed 30 minutes on a slower runner while tests are
+    # still passing; allow it to finish rather than cancelling mid-suite.
+    timeout-minutes: 45
     steps:
       - name: Require paired inbox validation
         env:

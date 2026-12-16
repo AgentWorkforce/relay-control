@@ -127,6 +127,75 @@ test("set: 409 is a conflict with the current version and is never retried", asy
   assert.equal(calls.length, 1);
 });
 
+test("set: a group share sends the workspace and the directory version", async () => {
+  const { deps, calls } = stub(() => ok(policyBody(2)));
+  const result = await setAccess(deps, SESSION, {
+    groups: [{ gid: 1_000_000, perm: "r" }],
+    reason: "share session with workspace group",
+    expectedVersion: 1,
+    workspaceId: "ws-1",
+    expectedDirectoryVersion: 4,
+  });
+  assert.equal(result.outcome, "ok");
+  assert.deepEqual(calls[0]!.body, {
+    acl: [{ gid: 1_000_000, perm: "r" }],
+    expectedVersion: 1,
+    reason: "share session with workspace group",
+    workspaceId: "ws-1",
+    expectedDirectoryVersion: 4,
+  });
+});
+
+test("set: directory workspace and version are required together", async () => {
+  const { deps, calls } = stub(() => ok(policyBody(1)));
+  const result = await setAccess(deps, SESSION, {
+    groups: [{ gid: 1_000_000, perm: "r" }],
+    reason: "share session with workspace group",
+    workspaceId: "ws-1",
+  });
+  assert.equal(result.outcome, "invalid_request");
+  assert.equal(calls.length, 0);
+});
+
+test("set: a stale directory version is directory_stale and is not a session conflict", async () => {
+  const { deps, calls } = stub(() => ({
+    kind: "response" as const,
+    status: 409,
+    body: { ok: false, error: { code: "relaygate_conflict" }, detail: "directory_stale", directoryVersion: 8 },
+  }));
+  const result = await setAccess(deps, SESSION, {
+    groups: [{ gid: 1_000_000, perm: "r" }],
+    reason: "share session with workspace group",
+    expectedVersion: 1,
+    workspaceId: "ws-1",
+    expectedDirectoryVersion: 4,
+  });
+  assert.equal(result.outcome, "directory_stale");
+  assert.ok(result.outcome === "directory_stale");
+  assert.equal(result.directoryVersion, 8);
+  assert.equal(calls.length, 1);
+});
+
+test("set: an expired directory lease is directory_expired and is not a session conflict", async () => {
+  const { deps, calls } = stub(() => ({
+    kind: "response" as const,
+    status: 409,
+    body: { ok: false, error: { code: "relaygate_conflict" }, detail: "directory_expired", directoryVersion: 4 },
+  }));
+  const result = await setAccess(deps, SESSION, {
+    groups: [{ gid: 1_000_000, perm: "r" }],
+    reason: "share session with workspace group",
+    expectedVersion: 1,
+    workspaceId: "ws-1",
+    expectedDirectoryVersion: 4,
+  });
+  assert.equal(result.outcome, "directory_expired");
+  assert.ok(result.outcome === "directory_expired");
+  assert.equal(result.directoryVersion, 4);
+  assert.match(result.message, /Publish the directory and retry/);
+  assert.equal(calls.length, 1);
+});
+
 test("set: the nested error form of a 409 also carries the current version", async () => {
   const { deps } = stub(() => ({ kind: "response", status: 409, body: { error: { code: "conflict", currentVersion: 2 } } }));
   const result = await resetAccess(deps, SESSION, { reason: "back to defaults", expectedVersion: 1 });

@@ -1,3 +1,4 @@
+import { IOS_NATIVE_CLIENT, IOS_NATIVE_CLIENT_NAME, IOS_NATIVE_INBOX_SCOPE, matchesIosDeviceVerifier, validIosDeviceChallenge } from "./auth/ios-native-proof.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { recordAudit, type AuditActor } from "./admin/audit.js";
 import { ProvisionError, type RelaycastProvisioner } from "./identity/bootstrap.js";
@@ -18,6 +19,7 @@ import {
 } from "./auth/web-session-approval.js";
 import { closeOpenTeamAssignmentInTx } from "./teams/store.js";
 import { lockRelaycastWorkspace } from "./relaycast-workspace-lock.js";
+import { insertWorkspace } from "./workspace-create.js";
 import { retireWorkspaceIdentitiesInTx } from "./replicas/service.js";
 import { DASHBOARD_DEVICE_CLIENT, isDeviceReservedClientName } from "./reserved-client-names.js";
 import {
@@ -446,18 +448,13 @@ export class ControlPlaneStore {
           throw new Error("relaycastApiKey does not match the existing Relaycast workspace binding");
         }
       }
-      await tx.query(
-        `INSERT INTO workspaces
-          (id, organization_id, name, relaycast_workspace_id, relaycast_api_key_ciphertext)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [
-          id,
-          input.organizationId,
-          name,
-          relaycastWorkspaceId,
-          encryptSecret(apiKey, this.encryptionKeyring.active),
-        ],
-      );
+      await insertWorkspace(tx, {
+        id,
+        organizationId: input.organizationId,
+        name,
+        relaycastWorkspaceId,
+        relaycastApiKeyCiphertext: encryptSecret(apiKey, this.encryptionKeyring.active),
+      });
     });
     return { id, organizationId: input.organizationId, name, relaycastWorkspaceId };
   }
@@ -1418,6 +1415,7 @@ export class ControlPlaneStore {
     reserved?: boolean;
     /** Validated S256 binding; never inferred from a client name or host alone. */
     desktopProof?: DesktopDeviceProof;
+    iosChallenge?: string;
     /** The claude.ai/code session this device runs in (validated by the route), for approve_relay_device. */
     webSessionId?: string | null;
     /** Requested workspace, honored by MCP and proof-bound Desktop approval. */
@@ -1435,9 +1433,13 @@ export class ControlPlaneStore {
         desktop.hostName !== sanitizeDesktopHostName(desktop.hostName) || desktop.hostName !== desktopHostName)) {
       throw new Error("Invalid Desktop device proof");
     }
+    if (options.iosChallenge !== undefined &&
+        (!validIosDeviceChallenge(options.iosChallenge) || desktopHostName || desktop || options.webSessionId || options.reserved)) {
+      throw new Error("Invalid iOS device proof");
+    }
     const deviceCode = opaqueToken("sh_dc_");
     const expiresAt = new Date(Date.now() + DEVICE_CODE_TTL_MS);
-    const client = clientName ? cleanName(clientName, "clientName") : null;
+    const client = options.iosChallenge ? IOS_NATIVE_CLIENT_NAME : clientName ? cleanName(clientName, "clientName") : null;
     if (client !== null && isDeviceReservedClientName(client) && !options.reserved) {
       throw new ReservedClientNameError("client_name is reserved");
     }
@@ -1453,8 +1455,8 @@ export class ControlPlaneStore {
             `INSERT INTO device_authorizations
               (id, device_code_hash, user_code, client_name, interval_seconds, expires_at,
                desktop_host_name, web_session_id, requested_workspace_id, web_session_contested_at,
-               desktop_proof_required, desktop_code_challenge)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $10::boolean THEN now() END, $11, $12)`,
+               desktop_proof_required, desktop_code_challenge, client_kind, ios_code_challenge)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, CASE WHEN $10::boolean THEN now() END, $11, $12, $13, $14)`,
             [
               randomUUID(),
               hashSecret(deviceCode),
@@ -1468,6 +1470,8 @@ export class ControlPlaneStore {
               collided > 0,
               Boolean(desktop),
               desktop?.challenge ?? null,
+              options.iosChallenge ? IOS_NATIVE_CLIENT : null,
+              options.iosChallenge ?? null,
             ],
           );
           return collided;
@@ -1500,6 +1504,7 @@ export class ControlPlaneStore {
     userCode: string;
     clientName: string | null;
     desktopHostName: string | null;
+    clientKind: string | null;
     /** A second request was started for the same Claude Code on the web session while this one was pending. */
     contested: boolean;
     status: "pending" | "approved" | "denied" | "expired" | "consumed";
@@ -1511,11 +1516,12 @@ export class ControlPlaneStore {
       user_code: string;
       client_name: string | null;
       desktop_host_name: string | null;
+      client_kind: string | null;
       status: "pending" | "approved" | "denied" | "expired" | "consumed";
       expires_at: Date | string;
       web_session_contested_at: Date | string | null;
     }>(
-      `SELECT user_code, client_name, desktop_host_name, status, expires_at, web_session_contested_at
+      `SELECT user_code, client_name, desktop_host_name, status, expires_at, web_session_contested_at, client_kind
          FROM device_authorizations WHERE user_code = $1`,
       [userCode],
     );
@@ -1528,6 +1534,7 @@ export class ControlPlaneStore {
       userCode: row.user_code,
       clientName: row.client_name,
       desktopHostName: row.desktop_host_name,
+      clientKind: row.client_kind,
       contested: !lapsed && row.status === "pending" && Boolean(row.web_session_contested_at),
       status: lapsed ? "expired" : row.status,
       expiresAt: expiresAt.toISOString(),
@@ -1570,17 +1577,25 @@ export class ControlPlaneStore {
     /** Digest of the cookie authenticated by the route, never a replacement credential. */
     desktopBrowserCredentialHash?: string;
     desktopConsentHost?: string | null;
-  }): Promise<"approved" | "denied" | "not_found" | "expired" | "already_decided" | "not_member" | "session_revoked"> {
+    iosBrowserAccessToken?: string;
+  }): Promise<"native_consent_required" | "wrong_client_kind" | "workspace_mismatch" | "approved" | "denied" | "not_found" | "expired" | "already_decided" | "not_member" | "session_revoked"> {
     const userCode = normalizeUserCode(input.userCode);
     if (!userCode) return "not_found";
-    const found = await this.database.query<{ status: string; expires_at: Date | string }>(
-      "SELECT status, expires_at FROM device_authorizations WHERE user_code = $1",
+    const found = await this.database.query<{ status: string; expires_at: Date | string;
+      client_kind: string | null; requested_workspace_id: string | null }>(
+      "SELECT status, expires_at, client_kind, requested_workspace_id FROM device_authorizations WHERE user_code = $1",
       [userCode],
     );
     const current = found.rows[0];
     if (!current) return "not_found";
     if (new Date(current.expires_at).getTime() <= Date.now()) return "expired";
     if (current.status !== "pending") return "already_decided";
+    if (input.iosBrowserAccessToken && current.client_kind !== IOS_NATIVE_CLIENT) return "wrong_client_kind";
+    const nativeApproval = input.approve && current.client_kind === IOS_NATIVE_CLIENT;
+    if (nativeApproval) {
+      if (!input.iosBrowserAccessToken || !input.sessionId) return "native_consent_required";
+      if (current.requested_workspace_id && current.requested_workspace_id !== input.workspaceId) return "workspace_mismatch";
+    }
 
     return this.database.transaction(async (tx) => {
       const person = await tx.query<{ email: string }>("SELECT email FROM users WHERE id = $1", [input.userId]);
@@ -1640,13 +1655,28 @@ export class ControlPlaneStore {
             SET status = $2, approved_at = now(), approved_by_user_id = $3,
                 organization_id = $4, workspace_id = $5, updated_at = now(),
                 desktop_host_name = CASE WHEN desktop_proof_required THEN $6 ELSE desktop_host_name END,
-                desktop_consent_checked_at = CASE WHEN desktop_proof_required THEN clock_timestamp() END
+                desktop_consent_checked_at = CASE WHEN desktop_proof_required THEN clock_timestamp() END,
+                ios_consented_at = CASE WHEN client_kind = 'ios_native' AND $2 = 'approved' THEN clock_timestamp() END
           WHERE user_code = $1 AND status = 'pending' AND expires_at > clock_timestamp()
+            AND (client_kind IS DISTINCT FROM 'ios_native' OR $2 = 'denied' OR
+              ($7::boolean AND (requested_workspace_id IS NULL OR requested_workspace_id = $5)))
           RETURNING id`,
-        [userCode, input.approve ? "approved" : "denied", input.userId, workspace.organization_id, workspace.id, desktopHost],
+        [userCode, input.approve ? "approved" : "denied", input.userId, workspace.organization_id, workspace.id,
+          desktopHost, nativeApproval],
       );
       if (!result.rows[0]) return "already_decided";
+      if (nativeApproval) {
+        const liveBrowser = await tx.query(`SELECT id FROM token_sessions
+          WHERE id=$1 AND user_id=$2 AND access_token_hash=$3 AND revoked_at IS NULL
+            AND access_token_expires_at > clock_timestamp() AND $4=ANY(scopes)
+            AND desktop_exchange_challenge IS NULL`,
+        [input.sessionId, input.userId, hashSecret(input.iosBrowserAccessToken!), ACCOUNT_SCOPE]);
+        if (liveBrowser.rows.length !== 1) throw new SourceSessionEnded("iOS consent browser session ended");
+      }
       return input.approve ? "approved" : "denied";
+    }).catch(error => {
+      if (error instanceof SourceSessionEnded) return "session_revoked" as const;
+      throw error;
     });
   }
 
@@ -1656,15 +1686,15 @@ export class ControlPlaneStore {
    * attempt was started by GET /login (DASHBOARD_DEVICE_CLIENT), otherwise
    * BROWSER_SESSION_SCOPES. Neither browser case carries rth:acquire.
    */
-  async pollDeviceAuthorization(deviceCode: string, client: "device" | "browser" = "device", desktopCodeVerifier?: unknown): Promise<
-    | { kind: "issued"; tokens: IssuedTokens }
+  async pollDeviceAuthorization(deviceCode: string, client: "device" | "browser" = "device", desktopCodeVerifier?: unknown, iosVerifier?: unknown): Promise<
+    | { kind: "issued"; tokens: IssuedTokens; iosWorkspaceId?: string }
     | { kind: "error"; error: string; intervalSeconds: number }
   > {
     return this.database.transaction(async (tx) => {
       const proofOwner = (await tx.query<{ user_id: string; email: string; organization_id: string; workspace_id: string }>(
         `SELECT d.approved_by_user_id AS user_id, u.email, d.organization_id, d.workspace_id
          FROM device_authorizations d JOIN users u ON u.id = d.approved_by_user_id
-         WHERE d.device_code_hash = $1 AND d.desktop_proof_required`, [hashSecret(deviceCode)])).rows[0];
+         WHERE d.device_code_hash = $1 AND (d.desktop_proof_required OR d.client_kind = 'ios_native')`, [hashSecret(deviceCode)])).rows[0];
       if (proofOwner) {
         await lockIdentity(tx, proofOwner.email);
         await lockUser(tx, proofOwner.user_id);
@@ -1696,10 +1726,14 @@ export class ControlPlaneStore {
         desktop_code_challenge: string | null;
         desktop_consent_checked_at: Date | string | null;
         desktop_host_name: string | null;
+        client_kind: string | null;
+        ios_code_challenge: string | null;
+        ios_consented_at: Date | string | null;
       }>(
         `SELECT id, status, client_name, interval_seconds, last_polled_at, expires_at,
                 approved_by_user_id, organization_id, workspace_id, approved_by_oauth_grant_id,
-                desktop_proof_required, desktop_code_challenge, desktop_consent_checked_at, desktop_host_name
+                desktop_proof_required, desktop_code_challenge, desktop_consent_checked_at, desktop_host_name,
+                client_kind, ios_code_challenge, ios_consented_at
            FROM device_authorizations
           WHERE device_code_hash = $1 FOR UPDATE`,
         [hashSecret(deviceCode)],
@@ -1708,12 +1742,19 @@ export class ControlPlaneStore {
       if (!row) return { kind: "error", error: "invalid_grant", intervalSeconds: 5 };
       const fail = (error: string, intervalSeconds = row.interval_seconds) =>
         ({ kind: "error" as const, error, intervalSeconds });
+      if (desktopCodeVerifier !== undefined && iosVerifier !== undefined) return fail("invalid_grant");
       if (row.desktop_proof_required) {
         if (client !== "device" || !row.desktop_code_challenge ||
             !desktopDeviceProofMatches(row.desktop_code_challenge, desktopCodeVerifier)) return fail("invalid_grant");
       } else if (desktopCodeVerifier !== undefined) {
-        // An older start writer may have ignored the binding. Never downgrade
-        // a proof-bearing exchange to collection of that unbound request.
+        // Never downgrade a proof-bearing exchange to an unbound grant.
+        return fail("invalid_grant");
+      }
+      const iosNative = row.client_kind === IOS_NATIVE_CLIENT;
+      // A proof-bearing exchange must not collect an unbound request written
+      // by an older start handler that ignored the native binding.
+      if (!iosNative && iosVerifier !== undefined) return fail("invalid_grant");
+      if (iosNative && (row.desktop_proof_required || client !== "device" || !matchesIosDeviceVerifier(row.ios_code_challenge, iosVerifier))) {
         return fail("invalid_grant");
       }
       if (row.status === "consumed") return fail("invalid_grant");
@@ -1747,10 +1788,10 @@ export class ControlPlaneStore {
         return fail("invalid_grant");
       }
       if (row.desktop_proof_required && !row.desktop_consent_checked_at) return fail("invalid_grant");
-      if (row.desktop_proof_required && (!proofOwner ||
+      if ((row.desktop_proof_required || iosNative) && (!proofOwner ||
           proofOwner.user_id !== row.approved_by_user_id || proofOwner.organization_id !== row.organization_id ||
           proofOwner.workspace_id !== row.workspace_id)) return fail("authorization_pending");
-      if (row.desktop_proof_required) {
+      if (row.desktop_proof_required || iosNative) {
         const member = await tx.query(
           `SELECT 1 FROM organization_memberships m JOIN workspaces w ON w.organization_id=m.organization_id
            WHERE m.user_id=$1 AND m.organization_id=$2 AND w.id=$3`,
@@ -1761,6 +1802,7 @@ export class ControlPlaneStore {
       // connector is live, serialized with that connector's revocation. An
       // approval that landed between the unlocked read and the row lock has a
       // grant this transaction did not lock: refuse rather than mint past it.
+      if (iosNative && (!row.ios_consented_at || row.approved_by_oauth_grant_id)) return fail("invalid_grant");
       if (row.approved_by_oauth_grant_id !== linkedGrant) return fail("authorization_pending");
       if (row.approved_by_oauth_grant_id && !grantLive) {
         await tx.query("UPDATE device_authorizations SET status = 'denied', updated_at = now() WHERE id = $1 AND status = 'approved'", [row.id]);
@@ -1774,18 +1816,19 @@ export class ControlPlaneStore {
       }, {
         scopes: client === "browser"
           ? (row.client_name === DASHBOARD_DEVICE_CLIENT ? ACCOUNT_SCOPES : BROWSER_SESSION_SCOPES)
-          : DEVICE_SCOPES,
+          : iosNative ? [IOS_NATIVE_INBOX_SCOPE] : DEVICE_SCOPES,
         ...(row.desktop_proof_required && row.desktop_host_name
           ? { desktopHostName: row.desktop_host_name, desktopVerified: true } : {}),
       });
       await tx.query(
         `UPDATE device_authorizations
             SET status = 'consumed', api_token_session_id = $2, updated_at = now(),
-                desktop_proof_verified_at = CASE WHEN desktop_proof_required THEN clock_timestamp() END
+                desktop_proof_verified_at = CASE WHEN desktop_proof_required THEN clock_timestamp() END,
+                ios_verified_at = CASE WHEN $3::boolean THEN clock_timestamp() END
           WHERE id = $1 AND status = 'approved'`,
-        [row.id, tokens.sessionId],
+        [row.id, tokens.sessionId, iosNative],
       );
-      return { kind: "issued", tokens };
+      return { kind: "issued", tokens, ...(iosNative ? { iosWorkspaceId: row.workspace_id } : {}) };
     });
   }
 
@@ -1803,8 +1846,12 @@ export class ControlPlaneStore {
     }
   }
 
-  async authenticateAccessToken(token: string): Promise<Principal | null> {
+  async authenticateAccessToken(token: string, options: { allowIosNative?: boolean } = {}): Promise<Principal | null> {
     const principal = await this.lookupAccessToken(token);
+    // Inbox-only credentials must opt into a matching authority adapter.
+    // Legacy person routes otherwise treat every authenticated owner/admin
+    // as an account-capable session, even when no CLI scope was issued.
+    if (principal?.scopes.includes(IOS_NATIVE_INBOX_SCOPE) && !options.allowIosNative) return null;
     if (principal) this.notifyAuthenticated(principal);
     return principal;
   }
