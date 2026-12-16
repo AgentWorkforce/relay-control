@@ -210,6 +210,34 @@ test("JSON headers, argument arrays and escaped CLI flags hide values without sw
   assert.ok((used.user + used.system) / 1000 < 5000, "four MiB JSON redaction must stay bounded");
 });
 
+test("quoted Cookie and curl credentials stop at their closing quote", () => {
+  const secret = "A1b".repeat(10);
+  const cases = [
+    `curl -H "Cookie: a=b; sid=${secret}" --next ordinary`,
+    JSON.stringify({ c: `curl -H "Cookie: sid=${secret}" x`, keep: "ordinary" }),
+    JSON.stringify(JSON.stringify({ c: `curl -H "Cookie: sid=${secret}" x`, keep: "ordinary" })),
+    `Cookie: sid=${secret}\\nordinary`,
+    JSON.stringify({ c: `x -u "bob:${secret}"`, keep: "ordinary" }),
+    JSON.stringify(JSON.stringify({ c: `x -u "bob:${secret}"`, keep: "ordinary" })),
+  ];
+  for (const input of cases) {
+    const output = redactShareText(input);
+    assert.ok(!output.includes(secret), `credential leaked: ${input.slice(0, 80)}`);
+    assert.ok(output.includes("ordinary"), `following text was lost: ${output.slice(0, 120)}`);
+  }
+  for (const plain of ["apiKey = config.apiKey", "accessToken: session.accessToken", "token = config.accessToken"]) {
+    assert.equal(redactShareText(plain), plain);
+  }
+  assert.ok(!redactShareText("API_KEY=abcdef.ghijkl").includes("abcdef.ghijkl"));
+  const hostile = `curl -H "Cookie: sid=${secret}" ordinary`;
+  const fourMiB = hostile.repeat(Math.ceil(4 * 1024 * 1024 / hostile.length)).slice(0, 4 * 1024 * 1024);
+  redactShareText(fourMiB.slice(0, 4096));
+  const start = process.cpuUsage();
+  redactShareText(fourMiB);
+  const used = process.cpuUsage(start);
+  assert.ok((used.user + used.system) / 1000 < 5000, "four MiB Cookie redaction must stay bounded");
+});
+
 test("share scrubber removes each credential through transcript wrappers", () => {
   const synthetic = "aB3".repeat(12);
   const pem = `-----BEGIN PRIVATE KEY-----\n${"Ab3+".repeat(12)}`;
