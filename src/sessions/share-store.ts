@@ -20,6 +20,8 @@ export type ReceiptRow = ShareRow & {
   recipient_workspace_id: string;
   saved_at: Date;
 };
+export type ShareListRow = ShareRow & { cursor_at: string };
+export type ReceiptListRow = ReceiptRow & { cursor_at: string };
 
 export const shareTokenHash = (token: string): string => createHash("sha256").update(token).digest("hex");
 export class ShareOwnerGone extends Error {}
@@ -99,10 +101,10 @@ export class SessionShareStore {
   }
 
   async listCreated(userId: string, workspaceId: string, sessionId: string | undefined,
-    limit: number, before?: { at: Date; id: string }): Promise<ShareRow[]> {
-    const rows = await this.db.query<ShareRow>(
+    limit: number, before?: { at: string; id: string }): Promise<ShareListRow[]> {
+    const rows = await this.db.query<ShareListRow>(
       `SELECT id, owner_user_id, owner_organization_id, owner_workspace_id,
-              session_id, source, title, created_at, expires_at, revoked_at
+              session_id, source, title, created_at, created_at::text AS cursor_at, expires_at, revoked_at
          FROM session_shares
         WHERE owner_user_id=$1 AND owner_workspace_id=$2 AND ($3::text IS NULL OR session_id=$3)
           AND ($4::timestamptz IS NULL OR (created_at,id)<($4::timestamptz,$5::uuid))
@@ -113,12 +115,12 @@ export class SessionShareStore {
   }
 
   async listReceived(userId: string, workspaceId: string,
-    limit: number, before?: { at: Date; id: string }): Promise<ReceiptRow[]> {
-    const rows = await this.db.query<ReceiptRow>(
+    limit: number, before?: { at: string; id: string }): Promise<ReceiptListRow[]> {
+    const rows = await this.db.query<ReceiptListRow>(
       `SELECT s.id, s.owner_user_id, s.owner_organization_id, s.owner_workspace_id,
               s.session_id, s.source, s.title, s.created_at, s.expires_at, s.revoked_at,
               r.recipient_user_id, r.recipient_organization_id, r.recipient_workspace_id,
-              r.saved_at
+              r.saved_at, r.saved_at::text AS cursor_at
          FROM session_share_receipts r JOIN session_shares s ON s.id=r.share_id
         WHERE r.recipient_user_id=$1 AND r.recipient_workspace_id=$2
           AND ($3::timestamptz IS NULL OR (r.saved_at,r.share_id)<($3::timestamptz,$4::uuid))
@@ -148,7 +150,7 @@ export class SessionShareStore {
     const rows = await this.db.query<{ recipient_user_id: string; name: string; saved_at: Date }>(
       `SELECT r.recipient_user_id, u.name, r.saved_at
          FROM session_share_receipts r JOIN users u ON u.id=r.recipient_user_id
-        WHERE r.share_id=$1 ORDER BY r.saved_at`, [shareId],
+        WHERE r.share_id=$1 ORDER BY r.saved_at,r.recipient_user_id LIMIT 100`, [shareId],
     );
     return rows.rows.map(row => ({ userId: row.recipient_user_id, name: row.name, savedAt: row.saved_at.toISOString() }));
   }
@@ -166,5 +168,40 @@ export class SessionShareStore {
   async ownerName(userId: string): Promise<string | null> {
     const rows = await this.db.query<{ name: string }>(`SELECT name FROM users WHERE id=$1`, [userId]);
     return rows.rows[0]?.name ?? null;
+  }
+
+  async createdListExtras(ids: string[]): Promise<{
+    opens: Map<string, { openCount: number; lastOpenedAt: string | null }>;
+    savedBy: Map<string, Array<{ userId: string; name: string; savedAt: string }>>;
+  }> {
+    const openRows = await this.db.query<{ share_id: string; open_count: string; last_opened_at: Date | null }>(
+      `SELECT share_id, count(DISTINCT recipient_user_id)::text AS open_count,
+              max(first_opened_at) AS last_opened_at
+         FROM session_share_opens WHERE share_id=ANY($1::uuid[]) GROUP BY share_id`, [ids]);
+    const savedRows = await this.db.query<{ share_id: string; recipient_user_id: string; name: string; saved_at: Date }>(
+      `SELECT r.share_id,r.recipient_user_id,u.name,r.saved_at
+         FROM (SELECT share_id,recipient_user_id,saved_at,
+                      row_number() OVER (PARTITION BY share_id ORDER BY saved_at,recipient_user_id) AS rn
+                 FROM session_share_receipts WHERE share_id=ANY($1::uuid[])) r
+         JOIN users u ON u.id=r.recipient_user_id WHERE r.rn<=100
+        ORDER BY r.share_id,r.saved_at,r.recipient_user_id`, [ids]);
+    const opens = new Map(openRows.rows.map(row => [row.share_id,
+      { openCount: Number(row.open_count), lastOpenedAt: row.last_opened_at?.toISOString() ?? null }]));
+    const savedBy = new Map<string, Array<{ userId: string; name: string; savedAt: string }>>();
+    for (const row of savedRows.rows) {
+      const people = savedBy.get(row.share_id) ?? [];
+      people.push({ userId: row.recipient_user_id, name: row.name, savedAt: row.saved_at.toISOString() });
+      savedBy.set(row.share_id, people);
+    }
+    return { opens, savedBy };
+  }
+
+  async receivedListPeople(ids: string[]): Promise<Map<string, { name: string; ownerActive: boolean }>> {
+    const rows = await this.db.query<{ share_id: string; name: string; owner_active: boolean }>(
+      `SELECT s.id AS share_id,u.name,(m.user_id IS NOT NULL) AS owner_active
+         FROM session_shares s JOIN users u ON u.id=s.owner_user_id
+         LEFT JOIN organization_memberships m ON m.organization_id=s.owner_organization_id AND m.user_id=s.owner_user_id
+        WHERE s.id=ANY($1::uuid[])`, [ids]);
+    return new Map(rows.rows.map(row => [row.share_id, { name: row.name, ownerActive: row.owner_active }]));
   }
 }

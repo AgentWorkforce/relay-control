@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync } from "node:fs";
+import { performance } from "node:perf_hooks";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import YAML from "yaml";
 import { SHARE_ANALYSIS_ALLOWLIST } from "../src/sessions/share-analysis-allowlist.js";
@@ -8,6 +9,32 @@ import { foreignSessionIds, projectShareAnalysis, projectShareEvent, projectShar
 
 const own = { sessionId: "root-session", source: "codex" };
 const child = "child-session-secret";
+
+test("share text scrubber stays bounded on hostile four MiB inputs and covers link and credential forms", () => {
+  const cases = [
+    "http://".repeat(600_000).slice(0, 4 * 1024 * 1024),
+    "-----BEGIN PRIVATE KEY-----".repeat(170_000).slice(0, 4 * 1024 * 1024),
+    ('{"url":"https://example.test/path","next":"http://example.test/a"},').repeat(80_000).slice(0, 4 * 1024 * 1024),
+  ];
+  for (const hostile of cases) {
+    const started = performance.now();
+    redactShareText(hostile);
+    assert.ok(performance.now() - started < 500, "four MiB of hostile text must scrub in under 500 ms");
+  }
+  const secrets = [
+    "https://elsewhere.test/cloud/shared/AbCd0123456789_-", "https://elsewhere.test/connect/connect-id-123",
+    "https://elsewhere.test/cloud/connect/connect-id-456", "sh_wrk_enr_abcdefghijklmnop",
+    "https:\\/\\/elsewhere.test\\/cloud\\/shared\\/AbCd0123456789_-",
+    "rth_at_abcdefghijklmnop", "rc_seat_abcdefghijklmnop", "rc_claim_abcdefghijklmnop",
+    "github_pat_abcdefghijklmnop", "xoxb-abcdefghijklmnop", "rk_live_abcdefghijklmnop", "sk_live_abcdefghijklmnop",
+    "AWS_SECRET_ACCESS_KEY=abcdefghijklmnop", '"password":"json-secret-value"', "apiKey=abcdefghijklmnop",
+    "abcdefghijk.abcdefghijk.abcdefghijk",
+  ];
+  for (const secret of secrets) assert.ok(!redactShareText(secret).includes(secret), `failed to scrub ${secret.slice(0, 18)}`);
+  assert.equal(redactShareText("https://example.test/path?token=abc123"), "[credential-bearing remote]");
+  assert.equal(projectShareEvent({ eventId: "one", ts: "2026-12-16T00:00:00Z" },
+    { sessionId: own.sessionId, source: "sh_at_abcdefghijklmnop" }, new Set())?.source, "[credential]");
+});
 
 test("foreign analysis evidence makes the result unavailable without revealing a child session", () => {
   const raw = {

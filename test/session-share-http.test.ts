@@ -100,6 +100,19 @@ test("single-session links allow one unrelated org to read only that session and
   assert.equal(created.headers.get("cache-control"), "no-store");
   const shareId = created.body.share.id as string;
   const token = created.body.url.split("/").at(-1)!;
+  for (const sessionId of [".", "..", "a/b", "a\\b", "bad\nline"]) {
+    const invalid = await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares`, {
+      method: "POST", token: ownerToken, body: { sessionId, source: "codex" },
+    });
+    assert.equal(invalid.status, 400);
+    assert.equal(invalid.body.error, "invalid_request");
+  }
+  assert.equal((await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares/not-a-uuid`,
+    { method: "DELETE", token: ownerToken })).status, 404);
+  for (const suffix of ["", "/events"] as const) assert.equal((await request(origin,
+    `/api/v1/session-shares/received/not-a-uuid${suffix}`, { token: recipientToken })).status, 404);
+  assert.equal((await request(origin, "/api/v1/session-shares/received/not-a-uuid",
+    { method: "DELETE", token: recipientToken })).status, 404);
   assert.equal(new URL(sessionShareDashboardUrl(config, "extra-api.test")).origin, "https://extra-dashboard.test");
   const wrongOwner = await request(origin, `/api/v1/workspaces/${recipientWs}/session-shares`, {
     method: "POST", token: recipientToken, body: { sessionId: "own-session", source: "codex" },
@@ -208,6 +221,11 @@ test("single-session links allow one unrelated org to read only that session and
   const claim = await request(origin, "/api/v1/session-shares/claim", { method: "POST", token: recipientToken, body: { token } });
   assert.equal(claim.status, 200, claim.raw);
   assert.equal(claim.body.received.id, shareId);
+  await db.query("UPDATE session_shares SET session_id='..' WHERE id=$1", [shareId]);
+  assert.equal((await request(origin, `/api/v1/session-shares/received/${shareId}`, { token: recipientToken })).status, 422);
+  assert.equal((await request(origin, `/api/v1/session-shares/received/${shareId}/events`, { token: recipientToken })).status, 422);
+  assert.equal((await request(origin, `/cloud/shared/${token}`, { headers: { accept: "application/json" } })).status, 404);
+  await db.query("UPDATE session_shares SET session_id='own-session' WHERE id=$1", [shareId]);
   assert.equal(seen.length, readsStart + 1, "claim reads the owner proof once");
   assert.equal((await request(origin, "/api/v1/session-shares/claim", { method: "POST", token: recipientToken, body: { token } })).status, 200);
   assert.equal(seen.length, readsStart + 2, "an idempotent claim still rechecks once");

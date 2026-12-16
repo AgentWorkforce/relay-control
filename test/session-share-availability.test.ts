@@ -31,6 +31,15 @@ test("REST and MCP share saved-page limits while concurrent readers and link hol
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,now()+interval '1 day',now()+interval '1 day')`,
     [randomUUID(), randomUUID(), user, org, ws, ["account", "cli:auth"], hashSecret(token), hashSecret(randomUUID())]);
   }
+  const browserToken = "sh_at_" + "d".repeat(43), desktopToken = "sh_at_" + "e".repeat(43);
+  const restrictedToken = "sh_at_" + "f".repeat(43);
+  for (const [token, scopes] of [[browserToken, ["account"]],
+    [desktopToken, ["cli:auth"]], [restrictedToken, ["rth:read"]]] as const) {
+    await db.query(`INSERT INTO token_sessions(id,token_family_id,user_id,organization_id,workspace_id,scopes,
+      access_token_hash,refresh_token_hash,access_token_expires_at,refresh_token_expires_at)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,now()+interval '1 day',now()+interval '1 day')`,
+    [randomUUID(), randomUUID(), readerA, readerOrg, readerWs, scopes, hashSecret(token), hashSecret(randomUUID())]);
+  }
   const issuer = createServer(async (req, res) => {
     for await (const _ of req) { /* Drain the mint request. */ }
     res.writeHead(200, { "content-type": "application/json" });
@@ -65,6 +74,13 @@ test("REST and MCP share saved-page limits while concurrent readers and link hol
   const app = createServer(createApp({ config, store, sessionSharesEnabled: true,
     shareCheck: new PipelineShareCheck(config, store, historyFetch) }));
   const origin = await listen(app); t.after(() => close(app));
+  assert.equal((await request(origin, "/api/v1/session-shares/received", { token: browserToken })).status, 200);
+  assert.equal((await request(origin, "/cloud/api/v1/session-shares/received",
+    { cookie: `agent_relay_session=${browserToken}` })).status, 200);
+  assert.equal((await request(origin, "/api/v1/session-shares/received", { token: desktopToken })).status, 200);
+  const restricted = await request(origin, "/api/v1/session-shares/received", { token: restrictedToken });
+  assert.equal(restricted.status, 403);
+  assert.equal(restricted.body.error, "insufficient_scope");
   const created = await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares`, {
     method: "POST", token: ownerToken, body: { sessionId: "own-session", source: "codex" },
   });
@@ -131,4 +147,19 @@ test("REST and MCP share saved-page limits while concurrent readers and link hol
   assert.equal(excessiveDetail.status, 429);
   assert.equal(excessiveDetail.body.error, "rate_limited");
   assert.ok(Number(excessiveDetail.headers.get("retry-after")) >= 1);
+  for (let count = 0; count < 19; count++) assert.equal((await request(origin,
+    `/api/v1/workspaces/${ownerWs}/session-shares`, { method: "POST", token: ownerToken,
+      body: { sessionId: "own-session", source: "codex" } })).status, 201);
+  const excessiveCreate = await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares`, {
+    method: "POST", token: ownerToken, body: { sessionId: "own-session", source: "codex" },
+  });
+  assert.equal(excessiveCreate.status, 429);
+  assert.ok(Number(excessiveCreate.headers.get("retry-after")) >= 1);
+  for (let count = 0; count < 30; count++) assert.equal((await request(origin,
+    `/api/v1/workspaces/${ownerWs}/session-shares`, { token: ownerToken })).status, 200);
+  for (let count = 0; count < 30; count++) assert.equal((await request(origin,
+    "/api/v1/session-shares/received", { token: ownerToken })).status, 200);
+  const excessiveList = await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares`, { token: ownerToken });
+  assert.equal(excessiveList.status, 429);
+  assert.equal(excessiveList.body.error, "rate_limited");
 });

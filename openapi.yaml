@@ -12236,7 +12236,7 @@ paths:
         and service tokens. Verifies ownership from trusted session data. The URL
         is returned only by this operation and uses the selected dashboard origin. Browser cookie writes require the
         allowed-Origin check. Personal device and CLI bearer tokens are accepted
-        with their ordinary account scope. Tokens are never logged or stored in plaintext.
+        with `account` or `cli:auth` scope. Tokens are never logged or stored in plaintext. Session IDs must be one canonical path segment: dot segments, slashes, backslashes and control characters are refused. Creation is limited to 20 per person per minute and has separate in-flight slots.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       requestBody:
         required: true
@@ -12247,7 +12247,7 @@ paths:
               additionalProperties: false
               required: [sessionId, source]
               properties:
-                sessionId: { type: string, minLength: 1 }
+                sessionId: { type: string, minLength: 1, maxLength: 512, description: One canonical path segment; not a dot segment and contains no slash, backslash or control character. }
                 source: { type: string, minLength: 1 }
                 expiresInDays: { type: integer, minimum: 1, maximum: 30, default: 7 }
       responses:
@@ -12282,7 +12282,7 @@ paths:
     get:
       tags: [Session shares]
       operationId: listSessionShares
-      description: Shares created by the signed-in caller, using stored state only; no-store.
+      description: Shares created by the signed-in caller, using stored state only; no-store. Created and received lists share a 60-per-minute per-person limit. Cursor ordering retains database microseconds and ID; savedBy contains at most 100 people per share.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       parameters:
         - name: sessionId
@@ -12310,6 +12310,7 @@ paths:
         "401": { $ref: "#/components/responses/SessionShareUnauthenticated" }
         "403": { $ref: "#/components/responses/SessionShareForbidden" }
         "404": { $ref: "#/components/responses/SessionShareNotFound" }
+        "429": { $ref: "#/components/responses/SessionShareRateLimited" }
         "503": { $ref: "#/components/responses/SessionShareUnavailable" }
 
   /api/v1/workspaces/{workspaceId}/session-shares/{shareId}:
@@ -12373,7 +12374,7 @@ paths:
     get:
       tags: [Session shares]
       operationId: listReceivedSessionShares
-      description: Shares saved in the signed-in person's current workspace, using stored state only; retains expired and revoked rows with neutral titles; no-store.
+      description: Shares saved in the signed-in person's current workspace, using stored state only; retains expired and revoked rows with neutral titles; no-store. Created and received lists share a 60-per-minute per-person limit. Cursor ordering retains database microseconds and ID.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       parameters:
         - name: limit
@@ -12396,6 +12397,7 @@ paths:
                   nextCursor: { type: [string, "null"] }
         "401": { $ref: "#/components/responses/SessionShareUnauthenticated" }
         "403": { $ref: "#/components/responses/SessionShareForbidden" }
+        "429": { $ref: "#/components/responses/SessionShareRateLimited" }
         "503": { $ref: "#/components/responses/SessionShareUnavailable" }
 
   /api/v1/session-shares/received/{shareId}:
@@ -14010,6 +14012,7 @@ components:
           description: Time of the most recent recipient's first successful signed-in detail or MCP transcript open; never changed by preview bots or refreshes.
         savedBy:
           type: array
+          maxItems: 100
           items:
             type: object
             additionalProperties: false
@@ -15095,7 +15098,7 @@ components:
       required: [error]
       properties:
         error:
-          enum: [invalid_request, unauthorized, not_session_owner, credential_refused, csrf_rejected, not_found, session_not_uploaded, unverifiable_origin, too_large, workspace_not_verified, share_not_available, share_expired, share_revoked, share_generation_changed, rate_limited, session_shares_unavailable, share_unsupported]
+          enum: [invalid_request, unauthorized, not_session_owner, credential_refused, insufficient_scope, csrf_rejected, not_found, session_not_uploaded, unverifiable_origin, too_large, workspace_not_verified, share_not_available, share_expired, share_revoked, share_generation_changed, rate_limited, session_shares_unavailable, share_unsupported]
     FeatureCapabilities:
       type: object
       required: [flows, relayfile, chief, usage, launch, usage_people, events_shim, teams, session_delete, session_delete_own, session_access, session_shares, session_share_link_origins, enrollment_keys, enrollment_self_mint]
@@ -17091,7 +17094,7 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/SessionShareError" }
     SessionShareRateLimited:
-      description: 429 rate_limited; bounded public opens, claims, saved transcript pages, detail proofs and concurrent Pipeline reads.
+      description: 429 rate_limited; bounded public opens, claims, share creation and lists, saved transcript pages, detail proofs and concurrent Pipeline reads.
       headers:
         Retry-After:
           required: true

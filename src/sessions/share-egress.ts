@@ -27,14 +27,42 @@ export function foreignSessionIds(value: unknown, ownSessionId: string): Set<str
 export function redactShareText(value: string, foreignIds: ReadonlySet<string> = new Set()): string {
   let text = value;
   for (const id of foreignIds) if (id) text = text.replaceAll(id, "[other session]");
+  // Search for a key header once, then consume its matching footer (or the
+  // remainder if malformed). A lazy multiline regex rescans hostile prefixes.
+  const keyHeader = /-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----/g;
+  const parts: string[] = [];
+  let from = 0;
+  for (let match = keyHeader.exec(text); match; match = keyHeader.exec(text)) {
+    parts.push(text.slice(from, match.index), "[credential]");
+    const footer = match[0].replace("BEGIN", "END");
+    const end = text.indexOf(footer, keyHeader.lastIndex);
+    if (end < 0) { from = text.length; break; }
+    from = end + footer.length;
+    keyHeader.lastIndex = from;
+  }
+  if (parts.length) text = parts.concat(text.slice(from)).join("");
+
+  // Each URL is consumed once. No pattern searches to the end of a long URL
+  // and then backtracks to each earlier http:// candidate.
+  text = text.replace(/\b(?:https?|ssh|git):\/\/[^\s"'<>\\,]+/gi, url => {
+    const authorityStart = url.indexOf("://") + 3;
+    let authorityEnd = authorityStart;
+    while (authorityEnd < url.length && !"/?#".includes(url[authorityEnd]!)) authorityEnd++;
+    if (url.slice(authorityStart, authorityEnd).includes("@") ||
+        /[?&](?:token|key|password|secret|auth|api[_-]?key|access[_-]?token|refresh[_-]?token)=/i.test(url)) {
+      return "[credential-bearing remote]";
+    }
+    return url;
+  });
   return text
-    .replace(/\b(?:sh_(?:at|rt|wk|sr)_[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b/g, "[credential]")
-    .replace(/\bBearer\s+[A-Za-z0-9._~+/-]{12,}/gi, "Bearer [credential]")
-    .replace(/\b(?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret)\s*[:=]\s*(?:["']?)[^\s"',;]+/gi, "[credential]")
-    .replace(/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g, "[credential]")
-    .replace(/\b(?:https?:\/\/)[^\s/@:]+:[^\s/@]+@[^\s]+/gi, "[credential-bearing remote]")
-    .replace(/\b(?:https?|ssh|git):\/\/[^\s/@]+@[^\s]+/gi, "[credential-bearing remote]")
-    .replace(/\bhttps?:\/\/[^\s]+[?&](?:token|key|password|secret|auth)=[^\s&#]+/gi, "[credential-bearing remote]")
+    .replace(/(?:\/cloud\/shared\/|\/(?:cloud\/)?connect\/)[A-Za-z0-9_-]+/gi,
+      match => `${match.slice(0, match.lastIndexOf("/") + 1)}[redacted]`)
+    .replace(/(?:\\\/cloud\\\/shared\\\/|\\\/(?:cloud\\\/)?connect\\\/)[A-Za-z0-9_-]+/gi,
+      match => `${match.slice(0, match.lastIndexOf("\\/") + 2)}[redacted]`)
+    .replace(/\b(?:sh|rth|cld|mcp|rc)_[A-Za-z0-9_]{1,20}_[A-Za-z0-9_-]{8,}\b|\b(?:gh[pousr]_|github_pat_|sk-|rk_live_|sk_live_|xox[a-z]-)[A-Za-z0-9_-]{8,}\b|\bAKIA[0-9A-Z]{16}\b/g, "[credential]")
+    .replace(/\bBearer[ \t]{1,16}[A-Za-z0-9._~+/-]{12,}/gi, "Bearer [credential]")
+    .replace(/\b(?:AWS_SECRET_ACCESS_KEY|authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret|token)\b["']?[ \t]{0,16}[:=][ \t]{0,16}["']?[^\s"',;}]+/gi, "[credential]")
+    .replace(/\b[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[credential]")
     .replace(/(?:[A-Za-z]:\\Users\\[^\\\s"'<>]+|\/Users\/[^/\s"'<>]+|\/home\/[^/\s"'<>]+)/g, "~");
 }
 
@@ -60,7 +88,7 @@ export function projectShareEvent(value: unknown, identity: { sessionId: string;
   if (value.sessionId !== undefined && value.sessionId !== identity.sessionId) return null;
   if (value.source !== undefined && value.source !== identity.source) return null;
   const blocked = new Set([...foreignIds, ...privateIdentifiers(value)]);
-  const result: ShareEvent = { eventId: opaqueId(value.eventId), ts: value.ts, source: identity.source };
+  const result: ShareEvent = { eventId: opaqueId(value.eventId), ts: value.ts, source: redactShareText(identity.source, blocked) };
   for (const key of ["type", "kind", "role", "actorRole", "toolName", "toolStatus"] as const) {
     if (typeof value[key] === "string") result[key] = redactShareText(value[key] as string, blocked);
   }

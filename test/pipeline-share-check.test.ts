@@ -77,10 +77,19 @@ test("the production share adapter mints for the owner and reads only the proven
   const beforeRetries = reads.length;
   assert.deepEqual(await check.verify(owner, owner.ownerUserId), { outcome: "unavailable" });
   assert.equal(reads.length - beforeRetries, 3, "the unstable first page has a bounded restart");
+  const beforeInvalid = mints.length;
+  for (const sessionId of [".", "..", "a/b", "a\\b", "bad\nline"]) {
+    await assert.rejects(check.events({ ...owner, sessionId }, null, owner.ownerUserId),
+      (error: unknown) => error instanceof ShareError && error.status === 400);
+  }
+  assert.equal(mints.length, beforeInvalid, "invalid session IDs cannot mint a read token");
   status = 404;
   assert.deepEqual(await check.verify(owner, owner.ownerUserId), { outcome: "unsupported" });
-  assert.equal(check.available(), false);
+  assert.equal(check.available(), true, "an upstream 404 does not disable shares process-wide");
   assert.equal(reads.length, 12);
+  status = 405;
+  assert.deepEqual(await check.verify(owner, owner.ownerUserId), { outcome: "unsupported" });
+  assert.equal(check.available(), false, "a missing route method is held briefly");
   now += 60_001;
   assert.equal(check.available(), true, "a missing route is rechecked after the short support hold");
   status = 200;
@@ -102,10 +111,12 @@ test("share read slots cap each reader and the process until bodies finish, then
   const owner = { ownerUserId: "slot-owner", ownerOrganizationId: "slot-org", ownerWorkspaceId: "slot-ws",
     sessionId: "slot-session", source: "codex" };
   const issuer = createServer(async (request, response) => {
-    for await (const _ of request) { /* Drain the mint request. */ }
+    const chunks: Buffer[] = [];
+    for await (const chunk of request) chunks.push(Buffer.from(chunk));
+    const mint = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { userId: string; orgId: string; workspaceId: string };
     response.writeHead(200, { "content-type": "application/json" });
-    response.end(JSON.stringify({ sessionId: "read-session", userId: owner.ownerUserId, orgId: owner.ownerOrganizationId,
-      workspaceId: owner.ownerWorkspaceId, audience: origin, scopes: ["rth:read"],
+    response.end(JSON.stringify({ sessionId: "read-session", userId: mint.userId, orgId: mint.orgId,
+      workspaceId: mint.workspaceId, audience: origin, scopes: ["rth:read"],
       accessToken: "rth_at_read_" + "a".repeat(43), accessTokenExpiresAt: new Date(Date.now() + 600_000).toISOString(),
       refreshToken: "rth_rt_read_" + "b".repeat(43), refreshTokenExpiresAt: new Date(Date.now() + 3_600_000).toISOString(),
       tokenType: "Bearer" }));
@@ -163,21 +174,42 @@ test("share read slots cap each reader and the process until bodies finish, then
   }
 
   mode = "held";
-  const processReads = Array.from({ length: 4 }, (_, user) => Array.from({ length: 4 },
-    () => check.events(owner, null, `process-reader-${user}`))).flat();
-  await waitFor(21);
-  await assert.rejects(check.events(owner, null, "seventeenth-reader"), (error: unknown) =>
+  const ownerReads = [...Array.from({ length: 4 }, () => check.events(owner, null, "owner-reader-a")),
+    ...Array.from({ length: 2 }, () => check.events(owner, null, "owner-reader-b"))];
+  await waitFor(11);
+  await assert.rejects(check.events(owner, null, "owner-reader-c"), (error: unknown) =>
     error instanceof ShareError && error.status === 429);
   for (const controller of controllers.slice(5)) { controller.enqueue(new TextEncoder().encode(body)); controller.close(); }
+  await Promise.all(ownerReads);
+
+  const processReads = Array.from({ length: 4 }, (_, user) => Array.from({ length: 4 },
+    () => check.events({ ...owner, ownerUserId: `process-owner-${user}` }, null, `process-reader-${user}`))).flat();
+  await waitFor(27);
+  await assert.rejects(check.events(owner, null, "seventeenth-reader"), (error: unknown) =>
+    error instanceof ShareError && error.status === 429);
+  for (const controller of controllers.slice(11)) { controller.enqueue(new TextEncoder().encode(body)); controller.close(); }
   await Promise.all(processReads);
   mode = "success";
   await check.events(owner, null, "seventeenth-reader");
 
   mode = "held";
   const detailProofs = Array.from({ length: 4 }, () => check.verify(owner, "reader-a"));
-  await waitFor(25);
+  await waitFor(31);
   await assert.rejects(check.verify(owner, "reader-a"), (error: unknown) =>
     error instanceof ShareError && error.status === 429);
-  for (const controller of controllers.slice(21)) { controller.enqueue(new TextEncoder().encode(body)); controller.close(); }
+  for (const controller of controllers.slice(27)) { controller.enqueue(new TextEncoder().encode(body)); controller.close(); }
   assert.ok((await Promise.all(detailProofs)).every(verdict => verdict.outcome === "owned_live_readable"));
+
+  const creates = Array.from({ length: 4 }, (_, user) => check.verify(owner, `creator-${user}`, "create"));
+  await waitFor(35);
+  await assert.rejects(check.verify(owner, "creator-0", "create"), (error: unknown) =>
+    error instanceof ShareError && error.status === 429);
+  await assert.rejects(check.verify(owner, "creator-4", "create"), (error: unknown) =>
+    error instanceof ShareError && error.status === 429);
+  const readAlongsideCreates = check.events(owner, null, "separate-read");
+  await waitFor(36);
+  controllers[35]!.enqueue(new TextEncoder().encode(body)); controllers[35]!.close();
+  await readAlongsideCreates;
+  for (const controller of controllers.slice(31, 35)) { controller.enqueue(new TextEncoder().encode(body)); controller.close(); }
+  assert.ok((await Promise.all(creates)).every(verdict => verdict.outcome === "owned_live_readable"));
 });

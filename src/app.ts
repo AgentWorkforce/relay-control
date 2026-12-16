@@ -1653,6 +1653,9 @@ export function createApp(input: {
         throw new HttpError(403, "credential_refused", "A personal account is required");
       }
       const { principal } = auth;
+      if (!principal.scopes.includes(ACCOUNT_SCOPE) && !principal.scopes.includes("cli:auth")) {
+        throw new HttpError(403, "insufficient_scope", "Requires a cli:auth or account session");
+      }
       const workspace = await store.workspaceForUser(principal.workspaceId, principal.userId);
       if (!workspace || workspace.organizationId !== principal.organizationId) throw new HttpError(404, "not_found", "Share not found");
       const caller = { userId: principal.userId, organizationId: workspace.organizationId, workspaceId: workspace.id };
@@ -1661,16 +1664,21 @@ export function createApp(input: {
         if (created[1] !== workspace.id) throw new HttpError(404, "not_found", "Share not found");
         if (created[2]) {
           if (method !== "DELETE") throw new HttpError(404, "not_found", "Route not found");
+          if (!isUuid(created[2])) throw new HttpError(404, "not_found", "Share not found");
           await shareService.revoke(created[2], caller.userId, caller.workspaceId);
           response.writeHead(204); response.end(); return;
         }
         if (method === "GET") {
+          rateLimit(response, `session-share-list-user:${caller.userId}`, { limit: 60, windowMs: 60_000 },
+            "rate_limited", "Too many share lists. Try again shortly.");
           const rawLimit = url.searchParams.get("limit");
           const limit = rawLimit === null ? 25 : Number(rawLimit);
           return json(response, 200, await shareService.listCreated(caller.userId, caller.workspaceId,
             url.searchParams.get("sessionId") ?? undefined, limit, url.searchParams.get("cursor")), true);
         }
         if (method === "POST") {
+          rateLimit(response, `session-share-create-user:${caller.userId}`, { limit: 20, windowMs: 60_000 },
+            "rate_limited", "Too many share links created. Try again shortly.");
           const body = await requestObject(request, 4096);
           const sessionId = stringField(body, "sessionId")!;
           const source = stringField(body, "source")!;
@@ -1692,6 +1700,8 @@ export function createApp(input: {
         return json(response, 200, { received: await shareService.claim(claimToken, caller) }, true);
       }
       if (path === "/api/v1/session-shares/received" && method === "GET") {
+        rateLimit(response, `session-share-list-user:${caller.userId}`, { limit: 60, windowMs: 60_000 },
+          "rate_limited", "Too many share lists. Try again shortly.");
         const rawLimit = url.searchParams.get("limit");
         const limit = rawLimit === null ? 25 : Number(rawLimit);
         return json(response, 200, await shareService.listReceived(caller.userId, caller.workspaceId,
@@ -1700,6 +1710,7 @@ export function createApp(input: {
       const received = /^\/api\/v1\/session-shares\/received\/([^/]+)(\/events)?$/.exec(path);
       if (received) {
         const shareId = received[1]!;
+        if (!isUuid(shareId)) throw new HttpError(404, "not_found", "Share not found");
         if (received[2] && method === "GET") {
           const page = await shareService.events(shareId, caller.userId, caller.workspaceId, url.searchParams.get("cursor"));
           const incomplete = page.incomplete as { reason?: string } | undefined;

@@ -2,16 +2,31 @@ import type { SelfhostConfig } from "../config.js";
 import { requestReadSession } from "../session-read.js";
 import type { ControlPlaneStore } from "../store.js";
 import { ShareError } from "./share-service.js";
-import type { SessionShareCheck, ShareCheckVerdict, ShareSessionIdentity } from "./share-check.js";
+import { validShareSessionId, type SessionShareCheck, type ShareCheckVerdict, type ShareSessionIdentity } from "./share-check.js";
 
 class SharePageOverflow extends Error {}
 const inFlightByUser = new Map<string, number>();
+const inFlightByOwner = new Map<string, number>();
 let inFlightTotal = 0;
+const inFlightCreatesByUser = new Map<string, number>();
+let inFlightCreatesTotal = 0;
 
-function reserveRead(userId: string): () => void {
+function reserveRead(userId: string, ownerUserId: string, purpose: "read" | "create"): () => void {
+  if (purpose === "create") {
+    if ((inFlightCreatesByUser.get(userId) ?? 0) >= 1 || inFlightCreatesTotal >= 4) {
+      throw new ShareError(429, "rate_limited", "Too many session share creations");
+    }
+    inFlightCreatesByUser.set(userId, 1);
+    inFlightCreatesTotal++;
+    return () => { inFlightCreatesByUser.delete(userId); inFlightCreatesTotal--; };
+  }
   const count = inFlightByUser.get(userId) ?? 0;
-  if (count >= 4 || inFlightTotal >= 16) throw new ShareError(429, "rate_limited", "Too many session share reads");
+  const ownerCount = inFlightByOwner.get(ownerUserId) ?? 0;
+  if (count >= 4 || ownerCount >= 6 || inFlightTotal >= 16) {
+    throw new ShareError(429, "rate_limited", "Too many session share reads");
+  }
   inFlightByUser.set(userId, count + 1);
+  inFlightByOwner.set(ownerUserId, ownerCount + 1);
   inFlightTotal++;
   let released = false;
   return () => {
@@ -20,6 +35,9 @@ function reserveRead(userId: string): () => void {
     const remaining = (inFlightByUser.get(userId) ?? 1) - 1;
     if (remaining) inFlightByUser.set(userId, remaining);
     else inFlightByUser.delete(userId);
+    const ownerRemaining = (inFlightByOwner.get(ownerUserId) ?? 1) - 1;
+    if (ownerRemaining) inFlightByOwner.set(ownerUserId, ownerRemaining);
+    else inFlightByOwner.delete(ownerUserId);
     inFlightTotal--;
   };
 }
@@ -36,14 +54,17 @@ export class PipelineShareCheck implements SessionShareCheck {
       api.mintReaderKind !== true;
   }
 
-  private async page(identity: ShareSessionIdentity, cursor: string | null, limit: number, readerUserId: string): Promise<unknown> {
+  private async page(identity: ShareSessionIdentity, cursor: string | null, limit: number, readerUserId: string,
+    purpose: "read" | "create", deadline: AbortSignal): Promise<unknown> {
+    if (!validShareSessionId(identity.sessionId)) throw new ShareError(400, "invalid_request", "Invalid session ID");
     if (!this.available()) throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
-    const release = reserveRead(readerUserId);
-    try { return await this.fetchPage(identity, cursor, limit); }
+    if (deadline.aborted) throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
+    const release = reserveRead(readerUserId, identity.ownerUserId, purpose);
+    try { return await this.fetchPage(identity, cursor, limit, deadline); }
     finally { release(); }
   }
 
-  private async fetchPage(identity: ShareSessionIdentity, cursor: string | null, limit: number): Promise<unknown> {
+  private async fetchPage(identity: ShareSessionIdentity, cursor: string | null, limit: number, deadline: AbortSignal): Promise<unknown> {
     const role = await this.store.memberRole(identity.ownerOrganizationId, identity.ownerUserId);
     if (!role) return { eligible: false, reason: "not_owner" };
     const api = this.config.sessionReadApi!;
@@ -52,7 +73,7 @@ export class PipelineShareCheck implements SessionShareCheck {
     const pair = await requestReadSession(api, {
       userId: identity.ownerUserId, orgId: identity.ownerOrganizationId,
       workspaceId: identity.ownerWorkspaceId, role,
-    }, {}, { includeRole: this.config.sessionReadMintIncludeRole });
+    }, {}, { includeRole: this.config.sessionReadMintIncludeRole, signal: deadline });
     const url = new URL(`/v1/sessions/${encodeURIComponent(identity.sessionId)}/share-transcript`, this.config.relayhistoryUrl);
     url.searchParams.set("workspace", identity.ownerWorkspaceId);
     url.searchParams.set("source", identity.source);
@@ -60,11 +81,11 @@ export class PipelineShareCheck implements SessionShareCheck {
     if (cursor) url.searchParams.set("cursor", cursor);
     let response: Response;
     try {
-      response = await this.fetchImpl(url, { redirect: "error", signal: AbortSignal.timeout(15_000),
+      response = await this.fetchImpl(url, { redirect: "error", signal: deadline,
         headers: { authorization: `Bearer ${pair.accessToken}`, accept: "application/json", "cache-control": "no-store" } });
     } catch { throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable"); }
     if (response.status === 404 || response.status === 405 || response.status === 501) {
-      this.unsupportedUntil = this.now() + 60_000;
+      if (response.status !== 404) this.unsupportedUntil = this.now() + 60_000;
       await response.body?.cancel();
       throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
     }
@@ -149,9 +170,9 @@ export class PipelineShareCheck implements SessionShareCheck {
     return result;
   }
 
-  async verify(identity: ShareSessionIdentity, readerUserId: string): Promise<ShareCheckVerdict> {
+  async verify(identity: ShareSessionIdentity, readerUserId: string, purpose: "read" | "create" = "read"): Promise<ShareCheckVerdict> {
     let page: Record<string, unknown>;
-    try { page = await this.firstPage(identity, 1, readerUserId) as Record<string, unknown>; }
+    try { page = await this.firstPage(identity, 1, readerUserId, purpose, AbortSignal.timeout(15_000)) as Record<string, unknown>; }
     catch (error) {
       if (error instanceof ShareError && error.code === "share_unsupported") return { outcome: "unsupported" };
       if (error instanceof ShareError && error.code === "too_large") return { outcome: "refused", reason: "too_large" };
@@ -164,9 +185,10 @@ export class PipelineShareCheck implements SessionShareCheck {
   }
 
   async events(identity: ShareSessionIdentity, cursor: string | null, readerUserId: string): Promise<{ attested: ShareSessionIdentity; data: unknown }> {
+    const deadline = AbortSignal.timeout(15_000);
     for (const limit of [50, 10, 1]) {
       try {
-        return { attested: identity, data: cursor ? await this.page(identity, cursor, limit, readerUserId) : await this.firstPage(identity, limit, readerUserId) };
+        return { attested: identity, data: cursor ? await this.page(identity, cursor, limit, readerUserId, "read", deadline) : await this.firstPage(identity, limit, readerUserId, "read", deadline) };
       } catch (error) {
         if (!(error instanceof SharePageOverflow)) throw error;
       }
@@ -174,9 +196,10 @@ export class PipelineShareCheck implements SessionShareCheck {
     throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
   }
 
-  private async firstPage(identity: ShareSessionIdentity, limit: number, readerUserId: string): Promise<unknown> {
+  private async firstPage(identity: ShareSessionIdentity, limit: number, readerUserId: string,
+    purpose: "read" | "create", deadline: AbortSignal): Promise<unknown> {
     for (let attempt = 0; attempt < 3; attempt++) {
-      try { return await this.page(identity, null, limit, readerUserId); }
+      try { return await this.page(identity, null, limit, readerUserId, purpose, deadline); }
       catch (error) {
         if (!(error instanceof ShareError) || error.code !== "share_generation_changed") throw error;
       }

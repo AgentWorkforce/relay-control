@@ -113,7 +113,7 @@ export async function requestReadSession(
   config: NonNullable<SelfhostConfig["sessionReadApi"]>,
   identity: ReadIdentity,
   input: { label?: string } | { refreshToken: string },
-  options: { includeRole?: boolean } = {},
+  options: { includeRole?: boolean; signal?: AbortSignal } = {},
 ) {
   const refreshing = "refreshToken" in input;
   const path = refreshing ? "/internal/v1/session-read/sessions/refresh" : "/internal/v1/session-read/sessions";
@@ -123,7 +123,7 @@ export async function requestReadSession(
     response = await fetch(new URL(path, config.url), {
       method: "POST",
       redirect: "error",
-      signal: AbortSignal.timeout(10_000),
+      signal: options.signal ?? AbortSignal.timeout(10_000),
       headers: { authorization: `Bearer ${config.secret}`, "content-type": "application/json", accept: "application/json" },
       body: JSON.stringify(readSessionBody(config, identity, input, options)),
     });
