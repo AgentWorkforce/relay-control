@@ -764,10 +764,7 @@ function applyLegacyFloor(value: string, output: string, legacy: string): string
   for (const words of FLOOR_WORDS) {
     const kept = new Set(legacy.match(words) ?? []);
     const missed = new Set<string>();
-    for (const word of value.match(words) ?? []) {
-      if (!kept.has(word)) missed.add(word);
-      if (missed.size > 5_000) return CONTENT_HIDDEN;
-    }
+    for (const word of value.match(words) ?? []) if (!kept.has(word)) missed.add(word);
     if (missed.size) output = output.replace(words, word => missed.has(word) ? "[credential]" : word);
   }
   return output;
