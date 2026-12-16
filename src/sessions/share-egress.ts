@@ -88,7 +88,7 @@ const BASIC_AUTH = new RegExp(`${CREDENTIAL_BOUNDARY}authorization["']?[ \\t]{0,
 const BEARER = new RegExp(`${CREDENTIAL_BOUNDARY}Bearer[ \\t]{1,16}[A-Za-z0-9._~+/-]{12,}`, "gi");
 const KEY_VALUE = new RegExp(`${CREDENTIAL_BOUNDARY}([A-Za-z0-9_-]{0,48}(?:password|passwd|pwd|secret|token|key|authorization|_pass))(?:\\\\{0,4}["'])?[ \\t]{0,16}([:=])(?![=])[ \\t]{0,16}(\\\\{0,4}["']?)((?:\\\\(?!["'nrt])|[^\\s"',;}\\\\])+)`, "gi");
 const SECRET_FLAG_NAME = /^(?:--(?:[a-z0-9_-]{0,32}(?:password|token|secret|api-key|secret-key|access-key|cookie)|user)|-u)$/i;
-const SECRET_FLAG = /(?:^|\s)(--[a-z0-9_-]{0,32}(?:password|token|secret|api-key|secret-key|access-key|cookie)|--user|-u)(?==|[ \t])/gi;
+const SECRET_FLAG = /(?:^|[\s"'])(--[a-z0-9_-]{0,32}(?:password|token|secret|api-key|secret-key|access-key|cookie)|--user|-u)(?==|[ \t])/gi;
 const SECRET_FIELD = /(?:password|passwd|pwd|secret|token|key|authorization|_pass)$/i;
 const HEADER_FIELD = /^(?:cookie|set-cookie|authorization|proxy-authorization)$/i;
 const EXTRA_SECRET_FIELD = /^(?:connect_id|x-amz-signature|x-amz-security-token|pass|passphrase|credentials?|private[_-]?key)$/i;
@@ -132,22 +132,32 @@ function jsonInput(value: string): unknown {
 
 type JsonProjection = { value: unknown; changed: boolean };
 
+/** A bounded leaf can still contain structured text that needs a full walk. */
+function possiblyStructuredLeaf(value: string): boolean {
+  return value.includes('"') && (value.includes("{") || value.includes("["));
+}
+
 function redactJsonValue(value: unknown, depth: number, budget: { nodes: number }, redactIds: (value: string) => string): JsonProjection {
   budget.nodes++;
   if (depth > SHARE_JSON_MAX_DEPTH || budget.nodes > SHARE_JSON_MAX_NODES) {
-    if (typeof value === "string" && budget.nodes <= SHARE_JSON_MAX_NODES) {
+    if (typeof value === "string" && !possiblyStructuredLeaf(value)) {
       const redacted = redactPlainText(value, redactIds);
       return { value: redacted, changed: redacted !== value };
     }
     return { value: CONTENT_HIDDEN, changed: true };
   }
   if (typeof value === "string") {
+    if (depth === SHARE_JSON_MAX_DEPTH) {
+      if (possiblyStructuredLeaf(value)) return { value: CONTENT_HIDDEN, changed: true };
+      const redacted = redactPlainText(value, redactIds);
+      return { value: redacted, changed: redacted !== value };
+    }
     const nested = jsonInput(value);
     if (nested !== undefined) {
       const projected = redactJsonValue(nested, depth + 1, budget, redactIds);
       return projected.changed ? { value: JSON.stringify(projected.value), changed: true } : { value, changed: false };
     }
-    const redacted = depth < SHARE_JSON_MAX_DEPTH && (value.includes("{") || value.includes("["))
+    const redacted = (value.includes("{") || value.includes("["))
       ? redactEmbeddedJson(value, redactIds, budget, depth + 1)
       : redactPlainText(value, redactIds);
     return { value: redacted, changed: redacted !== value };
@@ -475,13 +485,13 @@ function redactCutoffPairs(value: string): string {
   return output.join("");
 }
 
-type EmbeddedRange = { start: number; end: number; children: EmbeddedRange[] };
+type EmbeddedRange = { start: number; end: number; children: EmbeddedRange[]; hidden?: boolean };
 
 /** Project balanced JSON inside logs without re-scanning every later opener. */
 function redactEmbeddedJson(value: string, redactIds: (value: string) => string,
   budget: { nodes: number }, depth: number): string {
   const roots: EmbeddedRange[] = [];
-  const stack: Array<{ start: number; opener: "{" | "["; children: EmbeddedRange[] }> = [];
+  const stack: Array<{ start: number; opener: "{" | "["; children: EmbeddedRange[]; hidden?: boolean }> = [];
   let head = 0;
   let quoted = false;
   let escaped = false;
@@ -509,15 +519,26 @@ function redactEmbeddedJson(value: string, redactIds: (value: string) => string,
     const frame = stack.length > head ? stack.at(-1) : undefined;
     if (!frame || (frame.opener === "{" ? char !== "}" : char !== "]")) continue;
     stack.pop();
-    if (++ranges > SHARE_JSON_MAX_NODES) break;
-    const range: EmbeddedRange = { start: frame.start, end: index + 1, children: frame.children };
-    if (stack.length > head) stack.at(-1)!.children.push(range);
+    const hidden = ++ranges > SHARE_JSON_MAX_NODES || frame.hidden;
+    const range: EmbeddedRange = { start: frame.start, end: index + 1,
+      children: hidden ? [] : frame.children, hidden };
+    if (stack.length > head) {
+      const parent = stack.at(-1)!;
+      if (hidden) parent.hidden = true;
+      else parent.children.push(range);
+    }
     else roots.push(range);
   }
   for (let index = head; index < stack.length; index++) roots.push(...stack[index]!.children);
   if (!roots.length) return redactPlainText(value, redactIds);
   const selected: Array<{ start: number; end: number; output: string }> = [];
   const visit = (range: EmbeddedRange, depth: number): void => {
+    if (range.hidden) {
+      const raw = value.slice(range.start, range.end);
+      selected.push({ start: range.start, end: range.end,
+        output: raw.includes('"') ? CONTENT_HIDDEN : /^[{}\[\],\s0-9:.+-]*$/.test(raw) ? raw : redactPlainText(raw, redactIds) });
+      return;
+    }
     const raw = value.slice(range.start, range.end);
     const parsed = jsonInput(raw);
     if (parsed !== undefined && typeof parsed !== "string") {
@@ -535,7 +556,9 @@ function redactEmbeddedJson(value: string, redactIds: (value: string) => string,
   let from = 0;
   for (const range of selected) {
     const gap = value.slice(from, range.start);
-    output.push(redactPlainText(gap, redactIds), sensitiveJsonLead(gap) ? "[credential]" : range.output);
+    const whitespaceOnly = /^[\s]*$/.test(gap);
+    output.push(whitespaceOnly ? gap : redactPlainText(gap, redactIds),
+      !whitespaceOnly && sensitiveJsonLead(gap) ? "[credential]" : range.output);
     from = range.end;
   }
   output.push(redactPlainText(value.slice(from), redactIds));

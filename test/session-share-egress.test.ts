@@ -330,7 +330,7 @@ test("Share JSON projection hides long credentials through six encoding layers",
   const many = JSON.stringify({ items: Array(50_100).fill("ordinary"), token: longSecret });
   const manyOutput = redactShareText(many);
   assert.ok(!manyOutput.includes(longSecret));
-  assert.ok(manyOutput.includes("[content hidden]"));
+  assert.ok(manyOutput.includes('"ordinary"'));
   JSON.parse(manyOutput);
 });
 
@@ -607,6 +607,40 @@ test("embedded JSON in many leaves and large leaves stays bounded", () => {
     else assert.ok(projected.length > 0);
     assert.ok((used.user + used.system) / 1000 < 3_000, `large ${part} leaf must stay bounded`);
   }
+});
+
+test("nested share text hides structured secrets at depth and value limits", () => {
+  for (const length of [12, 5_000]) {
+    const secret = "aB3".repeat(Math.ceil(length / 3)).slice(0, length);
+    const forms = [
+      `token=${secret}`,
+      JSON.stringify(["--token", secret]),
+      `-u bob:${secret}`,
+      JSON.stringify({ token: { value: secret } }),
+      `Cookie: sid=${secret}`,
+      JSON.stringify({ "Set-Cookie": [`sid=${secret}`] }),
+      `Authorization: token ${secret}`,
+    ];
+    for (const form of forms) {
+      let wrapped = form;
+      for (let depth = 0; depth <= 12; depth++) {
+        const output = redactShareText(wrapped);
+        assert.ok(!output.includes(secret), `leak at depth ${depth} for ${form.slice(0, 36)}`);
+        if (depth > 0 || /^[\[{]/.test(form)) assert.doesNotThrow(() => JSON.parse(output));
+        wrapped = depth % 2 === 0 ? JSON.stringify(wrapped) : JSON.stringify({ w: wrapped });
+      }
+    }
+  }
+  const secret = "aB3".repeat(10);
+  const overBudget = JSON.stringify([...Array.from({ length: 50_000 }, () => "ordinary"),
+    `Result: {"token":"${secret}"} tail`]);
+  const result = redactShareText(overBudget);
+  assert.ok(!result.includes(secret));
+  assert.ok(result.includes("[content hidden]"));
+  const manyRanges = '{"a":1} '.repeat(50_000) + `Result: {"value":"${secret}"} tail`;
+  const projectedRanges = redactShareText(manyRanges);
+  assert.ok(!projectedRanges.includes(secret));
+  assert.ok(projectedRanges.endsWith(" tail"));
 });
 
 test("share scrubber removes each credential through transcript wrappers", () => {
