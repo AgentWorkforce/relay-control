@@ -383,6 +383,20 @@ never be redeemed; it is refused at validation. A grant of `owner/repo`,
 `owner/repo#N` or `owner/*` covers every op on a covered PR. PR conditions and
 CODEOWNERS standing use the PR part.
 
+### push
+
+- **Approval target:** `owner/repo:<branch>@<40-hex sha>` (push that commit)
+  or `owner/repo:pr-open:<head>[-><base>]` (open a PR). The branch pushed, and
+  a PR's head, is never a shared branch such as `main`, `trunk` or `release/*`.
+- **Grant target:** `owner/repo` or `owner/*`, covering both operations.
+- **Conditions:** `not_before` only. Not single use by itself, but an approval
+  can be: one made through `request_owner_approval` always is, so a second
+  redeem answers `consumed`.
+- **Redeem:** opening a PR redeems. A branch push is always
+  `condition_unavailable` here: Cloud checks the live default branch and
+  protection first, and relay-control reads no GitHub state.
+- No preset and no legacy rule covers it: name it in a custom role or a grant.
+
 ### config_change (§5.1, §5.3)
 
 A session's own permissions, sandbox and configuration are delegable (§15,

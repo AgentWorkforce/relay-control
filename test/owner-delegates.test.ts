@@ -1260,6 +1260,45 @@ test("quote_retention_days is an org setting (1–3650, default 90) that every w
   assert.equal(byJti(events, recent).quote, null);
 });
 
+test("push: opening a PR redeems, a branch push fails closed without GitHub, shared branches are refused", async (t) => {
+  const env = await setup(t);
+  await env.enable();
+  const session = await env.desktopIdentity("relay-coder");
+  const bot = await env.claim("assistant");
+  for (const targets of [["acme/web#12"], ["acme/web:*"], ["*"], ["*/*"]]) {
+    const bad = await env.browser("/delegates", "POST", { delegate_agent_id: bot.id, scopes: [{ class: "push", targets }] });
+    assert.equal(bad.status, 400, `${targets} ${bad.raw}`);
+  }
+  await env.grant(bot.id, [{ class: "push", targets: ["acme/*"] }]);
+  const sha = "a".repeat(40);
+  const attest = (target: string, extra: Record<string, unknown> = {}) =>
+    env.attest(session, send(env, bot, session, env.approval([{ class: "push", target, ...extra }])));
+
+  const open = { class: "push", target: "acme/web:pr-open:feat/#12->main" };
+  const opened = await attest(open.target);
+  assert.equal(opened.body.verdict, "delegate", opened.raw);
+  assert.deepEqual((await env.redeem(session, opened.body.claims.approval_id, open)).body, { ok: true, consumed: false });
+
+  const push = { class: "push", target: `acme/web:feat/x@${sha}` };
+  const pushed = await attest(push.target);
+  assert.equal(pushed.body.verdict, "delegate", pushed.raw);
+  assert.deepEqual((await env.redeem(session, pushed.body.claims.approval_id, push)).body, { ok: false, reason: "condition_unavailable" });
+
+  assert.equal((await attest("other/web:pr-open:feat/x")).body.reason, "out_of_scope");
+  for (const target of [`acme/web:main@${sha}`, `acme/web:refs/heads/main@${sha}`, `acme/web:+main@${sha}`, "acme/web:pr-open:+main", "acme/web:pr-open:feat/x->+main", "acme/web:pr-open:main", "acme/web:feat/x@abc",
+    `acme/web:feat/a]b@${sha}`, "acme/web:pr-open:feat/a\u200bb", `acme/web:feat\u061cx@${sha}`, "acme/web:pr-open:feat\u{e0041}x"]) {
+    assert.equal((await attest(target)).body.reason, "no_approval", target);
+  }
+  assert.equal((await attest(open.target, { conditions: [{ type: "ci_green" }] })).body.reason, "no_approval");
+});
+
+test("push: a target-owners entry never stands in for CODEOWNERS", () => {
+  const push = (target: string) => resolveStanding({ approvalOwnerId: "ada", recipientOwnerId: "bob", accept: "code_owners",
+    actions: [{ class: "push", target }], targetOwners: [{ pattern: "acme/*", owner_ids: ["ada"] }, { pattern: "acme/web", owner_ids: ["ada"] }] });
+  assert.equal(push("acme/web:pr-open:feat/x"), null);
+  assert.equal(push(`acme/web:feat/x@${"a".repeat(40)}`), null);
+});
+
 test("deploy: a target-owners entry never stands in for CODEOWNERS when the target names a repo", () => {
   const standing = (target: string, pattern = target, recipientOwnerId = "bob") => resolveStanding({ approvalOwnerId: "ada",
     recipientOwnerId, accept: "code_owners", actions: [{ class: "deploy", target }], targetOwners: [{ pattern, owner_ids: ["ada"] }] });
