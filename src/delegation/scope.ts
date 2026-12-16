@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { z } from "zod";
+import { parsePushTarget } from "./push-target.js";
 
 /**
  * Owner-named trusted delegates: the v1 wire contract's data rules
@@ -10,9 +11,17 @@ import { z } from "zod";
 /** §16.1: the closed, protocol-versioned action classes. */
 export const ACTION_CLASSES = [
   "merge", "pr_ops", "deploy", "release", "secret_change", "destructive", "spend", "external_comms", "prompt_approval",
-  "config_change",
+  "config_change", "push",
 ] as const;
 export type ActionClass = typeof ACTION_CLASSES[number];
+/**
+ * What a legacy rule (no role) covers: the classes from before `push`. A class
+ * added later is never granted to a rule its owner set before it existed.
+ */
+export const LEGACY_RULE_CLASSES: readonly ActionClass[] = [
+  "merge", "pr_ops", "deploy", "release", "secret_change", "destructive", "spend", "external_comms", "prompt_approval",
+  "config_change",
+];
 
 /** One plain-language line per class, for the Delegates panel (GET delegates/roles), as Cloud's DELEGATION_CLASS_DESCRIPTIONS. */
 export const CLASS_DESCRIPTIONS: Record<ActionClass, string> = {
@@ -26,6 +35,7 @@ export const CLASS_DESCRIPTIONS: Record<ActionClass, string> = {
   external_comms: "Send messages outside the workspace, such as Slack or email.",
   prompt_approval: "Answer permission prompts in your own sessions.",
   config_change: "Change one setting of your own agent session.",
+  push: "Push one commit to a feature branch, or open a pull request from one. Never a main or protected branch.",
 };
 
 /**
@@ -172,7 +182,8 @@ export function isConcreteTarget(target: string): boolean {
 
 /** Whether an action is well formed: concrete target, and conditions valid for that target (§16.1). */
 export function actionIsValid(action: Pick<Action, "class" | "target" | "conditions">): boolean {
-  if (!isConcreteTarget(action.target)) return false;
+  // A push target holds a branch, whose own `#` or `/` is not a separator: its parser is the whole check.
+  if (action.class === "push" ? !parsePushTarget(action.target) : !isConcreteTarget(action.target)) return false;
   if (action.class === "prompt_approval" && !PROMPT_TARGET.test(action.target)) return false;
   if (action.class === "config_change" && !configTarget(action.target)) return false;
   if (action.class === "pr_ops" && !prOpsTarget(action.target)) return false;
@@ -185,9 +196,9 @@ export function actionIsValid(action: Pick<Action, "class" | "target" | "conditi
   if (conditions.length > MAX_CONDITIONS) return false;
   if (new Set(conditions.map(condition => condition.type)).size !== conditions.length) return false;
   // prompt_approval takes no conditions (the node applies it without a redeem);
-  // config_change takes `not_before` only.
+  // config_change and push take `not_before` only.
   if (action.class === "prompt_approval" && conditions.length) return false;
-  const prTarget = action.class !== "config_change" && PR_TARGET.test(repoPart(action));
+  const prTarget = action.class !== "config_change" && action.class !== "push" && PR_TARGET.test(repoPart(action));
   return conditions.every(condition => condition.type === "not_before" || prTarget);
 }
 
@@ -328,6 +339,11 @@ export function validConfigPattern(pattern: string): boolean {
   return pattern === "*" || /^[^\s:*#/=]{1,200}:\*$/u.test(pattern);
 }
 
+/** A push grant target names repos of one owner: `owner/repo` or `owner/*`, covering both operations. */
+export function validPushPattern(pattern: string): boolean {
+  return validTargetPattern(pattern) && /^[^/:#*]+\/[^/:#]+$/u.test(pattern);
+}
+
 /** Whether a grant pattern of `cls` covers `target` (or, with `subsumes`, another pattern). */
 export function classTargetCovered(cls: ActionClass, pattern: string, target: string, subsumes = false): boolean {
   if (cls === "config_change") {
@@ -340,6 +356,12 @@ export function classTargetCovered(cls: ActionClass, pattern: string, target: st
   if (cls === "pr_ops" && !subsumes) {
     const parsed = prOpsTarget(target);
     return parsed !== null && targetCovered(pattern, parsed.pr);
+  }
+  if (cls === "push") {
+    if (!validPushPattern(pattern)) return false;
+    if (subsumes) return validPushPattern(target) && targetCovered(pattern, target, true);
+    const parsed = parsePushTarget(target);
+    return parsed !== null && targetCovered(pattern, parsed.repo);
   }
   if (cls !== "prompt_approval") return targetCovered(pattern, target, subsumes);
   if (!validPromptPattern(pattern)) return false;

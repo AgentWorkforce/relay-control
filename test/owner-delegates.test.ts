@@ -1260,6 +1260,37 @@ test("quote_retention_days is an org setting (1–3650, default 90) that every w
   assert.equal(byJti(events, recent).quote, null);
 });
 
+test("push: opening a PR redeems, a branch push fails closed without GitHub, shared branches are refused", async (t) => {
+  const env = await setup(t);
+  await env.enable();
+  const session = await env.desktopIdentity("relay-coder");
+  const bot = await env.claim("assistant");
+  for (const targets of [["acme/web#12"], ["acme/web:*"], ["*"], ["*/*"]]) {
+    const bad = await env.browser("/delegates", "POST", { delegate_agent_id: bot.id, scopes: [{ class: "push", targets }] });
+    assert.equal(bad.status, 400, `${targets} ${bad.raw}`);
+  }
+  await env.grant(bot.id, [{ class: "push", targets: ["acme/*"] }]);
+  const sha = "a".repeat(40);
+  const attest = (target: string, extra: Record<string, unknown> = {}) =>
+    env.attest(session, send(env, bot, session, env.approval([{ class: "push", target, ...extra }])));
+
+  const open = { class: "push", target: "acme/web:pr-open:feat/#12->main" };
+  const opened = await attest(open.target);
+  assert.equal(opened.body.verdict, "delegate", opened.raw);
+  assert.deepEqual((await env.redeem(session, opened.body.claims.approval_id, open)).body, { ok: true, consumed: false });
+
+  const push = { class: "push", target: `acme/web:feat/x@${sha}` };
+  const pushed = await attest(push.target);
+  assert.equal(pushed.body.verdict, "delegate", pushed.raw);
+  assert.deepEqual((await env.redeem(session, pushed.body.claims.approval_id, push)).body, { ok: false, reason: "condition_unavailable" });
+
+  assert.equal((await attest("other/web:pr-open:feat/x")).body.reason, "out_of_scope");
+  for (const target of [`acme/web:main@${sha}`, `acme/web:refs/heads/main@${sha}`, "acme/web:pr-open:main", "acme/web:feat/x@abc"]) {
+    assert.equal((await attest(target)).body.reason, "no_approval", target);
+  }
+  assert.equal((await attest(open.target, { conditions: [{ type: "ci_green" }] })).body.reason, "no_approval");
+});
+
 test("config_change: one exact setting of the recipient's own session, single-use, own owner only", async (t) => {
   const env = await setup(t);
   await env.enable();
