@@ -85,14 +85,67 @@ const QUOTED_PASSWORD = /((?:[A-Za-z0-9_-]{0,48})?(?:password|passwd|pwd)(?:\\{0
 const BASIC_AUTH = new RegExp(`${CREDENTIAL_BOUNDARY}authorization["']?[ \\t]{0,16}[:=][ \\t]{0,16}["']?Basic[ \\t]{1,16}[A-Za-z0-9+/=_-]+`, "gi");
 const BEARER = new RegExp(`${CREDENTIAL_BOUNDARY}Bearer[ \\t]{1,16}[A-Za-z0-9._~+/-]{12,}`, "gi");
 const KEY_VALUE = new RegExp(`${CREDENTIAL_BOUNDARY}([A-Za-z0-9_-]{0,48}(?:password|passwd|pwd|secret|token|key|authorization|_pass))(?:\\\\{0,4}["'])?[ \\t]{0,16}([:=])(?![=])[ \\t]{0,16}(\\\\{0,4}["']?)((?:\\\\(?!["'nrt])|[^\\s"',;}\\\\])+)`, "gi");
-const CLI_SECRET_NAME = "[a-z-]{0,32}(?:password|token|secret|api-key)";
-const CLI_SECRET = new RegExp(String.raw`--(?:${CLI_SECRET_NAME})(?:=|[ \t]{1,16})(?:\\{0,4}"[^"\\\r\n]{1,4096}\\{0,4}"|'[^'\r\n]{1,4096}'|[^\s"',;]{1,4096})`, "gi");
-const JSON_ARGV_SECRET = new RegExp(String.raw`((?:\\{0,4}")--(?:${CLI_SECRET_NAME})(?:\\{0,4}")[ \t]{0,16},[ \t]{0,16}(?:\\{0,4}"))([^"\\\r\n]{1,4096})((?:\\{0,4}"))`, "gi");
-const JSON_HEADER_SECRET = /(\\{0,4}"(?:Cookie|Set-Cookie|Authorization)\\{0,4}"[ \t]{0,16}:[ \t]{0,16})(\\{0,4}"[^"\\\r\n]{1,4096}\\{0,4}"|\[[^\]\r\n]{1,4096}\])/gi;
+const CLI_SECRET_NAME = "(?:[a-z0-9_-]{0,32}(?:password|token|secret|api-key|secret-key|access-key|cookie)|user)";
+const CLI_SECRET = new RegExp(String.raw`--(?:${CLI_SECRET_NAME})(?:=|[ \t]{1,16})(?:\\{0,4}"[^"\r\n]{1,4096}\\{0,4}"|'[^'\r\n]{1,4096}'|[^\s"',;]{1,4096})`, "gi");
+const JSON_ARGV_SECRET = new RegExp(String.raw`((?:\\{0,4}")(?:--(?:${CLI_SECRET_NAME})|-u)(?:\\{0,4}")[ \t]{0,16},[ \t]{0,16}(?:\\{0,4}"))([^"\\\r\n]{1,4096})((?:\\{0,4}"))`, "gi");
+
+/** Redact JSON and dictionary header values while retaining their string or array delimiters. */
+function redactHeaderFields(value: string): string {
+  const fields = /(\\{0,4})(["'])(?:Cookie|Set-Cookie|Authorization)\1\2[ \t]{0,16}:[ \t]{0,16}/gi;
+  const output: string[] = [];
+  let from = 0;
+  for (let match = fields.exec(value); match; match = fields.exec(value)) {
+    const start = fields.lastIndex;
+    const delimiter = `${match[1]}${match[2]}`;
+    const limit = value.length;
+    let end = start;
+    let replacement: string | null = null;
+    if (value[start] === "[") {
+      let inString = false;
+      let stringQuote = "";
+      for (end = start + 1; end < limit; end++) {
+        const char = value[end]!;
+        if (char === '"' || char === "'") {
+          let slashes = 0;
+          for (let i = end - 1; i >= start && value[i] === "\\" && slashes <= 4; i--) slashes++;
+          if (slashes === match[1]!.length) {
+            if (!inString) { inString = true; stringQuote = char; }
+            else if (char === stringQuote) inString = false;
+          }
+        } else if (char === "]" && !inString) {
+          end++;
+          replacement = `[${delimiter}[credential]${delimiter}]`;
+          break;
+        }
+      }
+    } else if (value.startsWith(delimiter, start)) {
+      const contentStart = start + delimiter.length;
+      for (end = contentStart; end < limit; end++) {
+        if (value.startsWith(delimiter, end)) {
+          let slashes = 0;
+          for (let i = end - 1; i >= contentStart && value[i] === "\\" && slashes <= 4; i--) slashes++;
+          if (slashes !== 0) continue;
+          end += delimiter.length;
+          replacement = `${delimiter}[credential]${delimiter}`;
+          break;
+        }
+      }
+    }
+    if (!replacement && value[start] === "[") replacement = `[${delimiter}[credential]${delimiter}]`;
+    else if (!replacement && value.startsWith(delimiter, start)) replacement = `${delimiter}[credential]${delimiter}`;
+    if (!replacement) continue;
+    output.push(value.slice(from, start), replacement);
+    from = end;
+    fields.lastIndex = end;
+  }
+  if (!output.length) return value;
+  output.push(value.slice(from));
+  return output.join("");
+}
 
 /** Consume each cookie header once, stopping at its closing quote or line break. */
 function redactCookieHeaders(value: string): string {
-  const headers = /\b((?:Set-)?Cookie:)/gi;
+  const headers = /(?:\b|(?<=\\[nrt]))((?:Set-)?Cookie:)/gi;
   const output: string[] = [];
   let from = 0;
   for (let match = headers.exec(value); match; match = headers.exec(value)) {
@@ -101,8 +154,17 @@ function redactCookieHeaders(value: string): string {
     if (match.index > 0 && value[match.index - 1] === '"') {
       for (let i = match.index - 2; i >= 0 && value[i] === "\\" && slashCount < 4; i--) slashCount++;
     }
-    const quote = match.index > 0 && value[match.index - 1] === '"'
+    let quote: string | null = match.index > 0 && value[match.index - 1] === '"'
       ? `${"\\".repeat(slashCount)}"` : null;
+    if (!quote && /\\[nrt]$/.test(value.slice(Math.max(0, match.index - 2), match.index))) {
+      for (let i = match.index - 3; i >= Math.max(0, match.index - 256); i--) {
+        if (value[i] !== '"') continue;
+        let count = 0;
+        for (let j = i - 1; j >= 0 && value[j] === "\\" && count < 4; j--) count++;
+        quote = `${"\\".repeat(count)}"`;
+        break;
+      }
+    }
     const limit = Math.min(value.length, start + 4096);
     let end = start;
     while (end < limit) {
@@ -207,6 +269,7 @@ export function redactShareText(value: string, foreignIds: ReadonlySet<string> =
     }
     return url;
   });
+  text = redactHeaderFields(text);
   return redactCookieHeaders(text
     .replace(SHARE_LINK, (_, path: string) => `${path}[redacted]`)
     .replace(CONNECT_LINK, (_, path: string) => `${path}[redacted]`)
@@ -216,33 +279,29 @@ export function redactShareText(value: string, foreignIds: ReadonlySet<string> =
     .replace(BASIC_AUTH, "[credential]")
     .replace(BEARER, "Bearer [credential]")
     .replace(JSON_ARGV_SECRET, (_, lead: string, _value: string, end: string) => `${lead}[credential]${end}`)
-    .replace(JSON_HEADER_SECRET, (_, lead: string, value: string) => {
-      if (value.startsWith("[")) return `${lead}["[credential]"]`;
-      const escape = value.match(/^\\{0,4}/)?.[0] ?? "";
-      return `${lead}${escape}"[credential]${escape}"`;
-    })
     .replace(/(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))((?:x-)?api-key)[ \t]{0,16}:[ \t]{0,16}["']?[^\s"',;}]+/gi,
       (_, key: string) => `${key}: [credential]`)
-    .replace(CLI_SECRET, "[credential]")
+    .replace(CLI_SECRET, match => /^--max-tokens?(?:=|[ \t]+)\d{1,6}$/i.test(match) ? match : "[credential]")
     .replace(/(^|[ \t])(-u[ \t]{1,16})(\\{0,4}"[^"\\\r\n]{1,128}:[^"\\\r\n]{1,4096}\\{0,4}"|'[^':\r\n]{1,128}:[^'\r\n]{1,4096}'|[^\s:"',;]{1,128}:[^\s"',;]{1,4096})/g,
       (match, lead: string, flag: string, value: string, offset: number, input: string) => {
         const before = input.slice(Math.max(0, offset - 80), offset);
-        return /^\d{1,5}:\d{1,5}$/.test(value) && /(?:^|\s)docker\s+(?:run|exec)(?:\s+[^\r\n]{0,64})?$/.test(before)
+        return /^\d{1,5}:\d{1,5}$/.test(value) && /(?:^|\s)docker\s+(?:run|exec)(?:\s+[^\r\n]{0,64})?$/.test(before) && !/\bcurl\b/.test(before)
           ? match : `${lead}${flag}[credential]`;
       })
-    .replace(/--user(?:=|[ \t]{1,16})(\\{0,4}["'])?([A-Za-z0-9_.-]{1,128}):[^\s"',;\\]{1,4096}/gi,
-      (_, quote: string | undefined, user: string) => `--user ${quote ?? ""}${user}:[credential]`)
     .replace(/\bauthorization[ \t]{0,16}:[ \t]{0,16}token[ \t]{1,16}[^\s"',;}]+/gi, "Authorization: token [credential]")
     .replace(/(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))(?:X-Amz-Signature|X-Amz-Security-Token)=[^\s"',;}]+/gi, "[credential]")
     .replace(QUOTED_PASSWORD, (_, lead: string, quote: string) => `${lead}${quote}[credential]${quote}`)
     .replace(KEY_VALUE,
       (match, key: string, separator: string, quote: string, secret: string) => {
+        if (secret === "[credential]") return match;
         if ((!quote && /^[{[]/.test(secret)) ||
             (!quote && /^(?:token|secret)$/i.test(key) && /^[A-Za-z_$][A-Za-z0-9_$.]*\(/.test(secret)) ||
             /^(?:process\.env\.|os\.environ\b)/.test(secret) || /^(?:string|boolean|z\.string\(\))$/.test(secret)) return match;
         if (/^key$/i.test(key) && !quote && /^[a-z]{1,8}$/i.test(secret)) return match;
         if (!quote && /^(?:primary|foreign|public|sort|partition|composite|unique)_key$|^max_tokens?$/i.test(key) && secret.length < 16) return match;
-        if (!quote && /^[a-z]+(?:[A-Z][a-z0-9]*)*$/.test(key) && /^[A-Za-z_$]+(?:\??\.[A-Za-z_$]+)+$/.test(secret)) return match;
+        if (!quote && !/(?:password|passwd|pwd)$/i.test(key) &&
+            /^[a-z]+(?:[A-Z][a-z0-9]*)*$/.test(key) && /^[A-Za-z_$]+(?:\??\.[A-Za-z_$]+)+$/.test(secret) &&
+            /[A-Z_$]/.test(secret)) return match;
         if (/^(?:token|secret)$/i.test(key) && !quote && !match.startsWith(`${key}=`) &&
             ((secret.length < 12 && /^[A-Za-z_$]+$/.test(secret)) ||
               (secret.length < 24 && /^[A-Za-z_$.]+$/.test(secret) && /[A-Z_$.]/.test(secret)))) return match;

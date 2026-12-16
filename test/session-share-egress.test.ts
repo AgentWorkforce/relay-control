@@ -238,6 +238,52 @@ test("quoted Cookie and curl credentials stop at their closing quote", () => {
   assert.ok((used.user + used.system) / 1000 < 5000, "four MiB Cookie redaction must stay bounded");
 });
 
+test("Share redaction covers nested headers and dotted passwords without erasing code", () => {
+  const secret = "A1b".repeat(10);
+  for (const password of ["password=hello.world", "password: hello.world", "pwd=hello.world", "passwd=correct.horse.battery"]) {
+    assert.ok(!redactShareText(password).includes("world") && !redactShareText(password).includes("battery"), password);
+  }
+  for (const input of [
+    JSON.stringify(["-H", `Cookie: sid=${secret}`]),
+    JSON.stringify({ c: `GET /\nCookie: sid=${secret}`, keep: "ordinary" }),
+    JSON.stringify({ Cookie: `a="x"; sid=${secret}`, keep: "ordinary" }),
+    JSON.stringify(JSON.stringify({ Cookie: `a="x"; sid=${secret}`, keep: "ordinary" })),
+    JSON.stringify({ "Set-Cookie": ["a]b", `sid=${secret}`], keep: "ordinary" }),
+    JSON.stringify(JSON.stringify({ "Set-Cookie": ["a]b", `sid=${secret}`], keep: "ordinary" })),
+    `{'Cookie': 'sid=${secret}', 'keep':'ordinary'}`,
+    `{'Authorization': 'token ${secret}', 'keep':'ordinary'}`,
+    `--user "me:${secret} two words"`,
+    `--user "me@host:${secret}"`,
+    JSON.stringify({ c: `--user "me:${secret} two words"`, keep: "ordinary" }),
+    `x --password "a\\b${secret}"`,
+    JSON.stringify({ argv: ["-u", `me:${secret}`], keep: "ordinary" }),
+    JSON.stringify({ argv: ["--user", `me:${secret}`], keep: "ordinary" }),
+    `--access_token ${secret}`, `--secret-key ${secret}`, `--aws-secret-access-key ${secret}`,
+    `--s3-token ${secret}`, `--cookie "sid=${secret}"`,
+    `docker exec web curl -u 1234:${secret}`,
+  ]) {
+    const output = redactShareText(input);
+    assert.ok(!output.includes(secret), `credential leaked: ${input.slice(0, 90)}`);
+    if (input.includes("keep")) assert.ok(output.includes("ordinary"), `following text lost: ${output.slice(0, 100)}`);
+    if (input.startsWith('{"') || input.startsWith('["') || input.startsWith('"{')) {
+      const parsed = JSON.parse(output);
+      if (typeof parsed === "string") JSON.parse(parsed);
+    }
+  }
+  for (const plain of [
+    "apiKey: config.apiKey", "accessToken: session.accessToken", "const refreshToken = body.refreshToken",
+    "--max-token 4000", "docker run -u 1000:1000", "docker exec web -u 1000:1000",
+  ]) assert.equal(redactShareText(plain), plain);
+  for (const input of ["token=abcdef.ghijkl", "apikey=abcdef.ghijkl"]) {
+    assert.ok(!redactShareText(input).includes("abcdef.ghijkl"), input);
+  }
+  const malformed = '"Cookie": ['.repeat(Math.ceil(4 * 1024 * 1024 / 11)).slice(0, 4 * 1024 * 1024);
+  const start = process.cpuUsage();
+  redactShareText(malformed);
+  const used = process.cpuUsage(start);
+  assert.ok((used.user + used.system) / 1000 < 5000, "malformed header arrays must remain linear");
+});
+
 test("share scrubber removes each credential through transcript wrappers", () => {
   const synthetic = "aB3".repeat(12);
   const pem = `-----BEGIN PRIVATE KEY-----\n${"Ab3+".repeat(12)}`;
