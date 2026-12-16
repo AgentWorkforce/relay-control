@@ -661,7 +661,7 @@ export function createMcpHandler(input: {
     return true;
   }
 
-  return async function handle(request: IncomingMessage, response: ServerResponse, path: string, method: string): Promise<boolean> {
+  return Object.assign(async function handle(request: IncomingMessage, response: ServerResponse, path: string, method: string): Promise<boolean> {
     if (!matches(path)) return false;
     response.setHeader("x-correlation-id", randomUUID());
     try {
@@ -675,5 +675,21 @@ export function createMcpHandler(input: {
       else response.end();
       return true;
     }
-  };
+  }, {
+    taskContext(principal: Principal, workspace: McpWorkspace): McpContext {
+      return {
+        principal, workspace, role: workspace.role, authMode: "cli_login", origin: citationOrigin,
+        approvalsPageEnabled: false, endpointUrl: config.publicBaseUrl, desktopCall: { required: false },
+        launch: input.launch, members: async () => [], providers: async () => [],
+        readHistory: async () => { throw new Error("History unavailable"); },
+        relaycast: {
+          listAgents: status => relaycast.listAgents(workspace.relaycastApiKey, status),
+          listPresence: () => relaycast.listPresence(workspace.relaycastApiKey),
+        },
+        relay: { database: store.database, keyring: config.encryptionKeyring, client: relaycast,
+          sessionId: principal.sessionId, relaycastPublicUrl: config.relaycastPublicUrl,
+          relaygatePublicUrl: config.relaygatePublicUrl ?? undefined, gateClient, launchCheck, spawnMemoryPolicy: config.spawnMemoryPolicy },
+      };
+    },
+  });
 }

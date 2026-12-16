@@ -4,6 +4,10 @@ Notable changes to the self-hosted control plane. Dates and versions are
 assigned at release.
 
 ## Unreleased
+- Added workspace tasks and task-bound launches for Desktop and MCP under the launch feature. See [Relay tasks](docs/relay-tasks.md).
+
+- Added workspace tasks and task-bound launches for Desktop and MCP under the launch feature. See [Relay tasks](docs/relay-tasks.md).
+
 
 - Direct Readers can opt into workspace-bound session grouping with `SESSION_READ_DIRECT_WORK_GROUPS=true` when MCP reads are enabled and relaygate is absent. The default is off.
 

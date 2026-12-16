@@ -31,9 +31,10 @@ const MCP_PATH = "/api/v1/mcp/shared-sessions";
 const FIRST_KEY = "rk_live_first";
 const OTHER_KEY = "rk_live_other";
 
-function node(id: string, name: string, options: { kind?: "desktop" | "broker" | null; teammates?: boolean; live?: boolean;
+function node(id: string, name: string, options: { machine?: string; kind?: "desktop" | "broker" | null; teammates?: boolean; live?: boolean;
   harnesses?: string[]; max?: number; active?: number; memory?: { availableGiB: number; totalGiB: number }; profiles?: boolean } = {}) {
   const configured: Record<string, unknown> = {};
+  if (options.machine) configured.machine = options.machine;
   // A fresh relay-node sample (metadata.live) when the test gives one.
   const live = options.memory ? { live: { observed_at: new Date().toISOString(), resources: { cpus: 8, load_1m: 1,
     memory_available_bytes: options.memory.availableGiB * 1024 ** 3, memory_total_bytes: options.memory.totalGiB * 1024 ** 3 } } } : {};
@@ -137,7 +138,7 @@ async function setup(t: TestContext, options: { launch?: boolean; env?: Record<s
     t.after(() => client.close());
     return client;
   };
-  return { world, database, workspaceId, otherWorkspaceId: other.body.id as string, orgId, ownerId, claim, setRole, connect, deviceToken };
+  return { origin, ownerToken, world, database, workspaceId, otherWorkspaceId: other.body.id as string, orgId, ownerId, claim, setRole, connect, deviceToken };
 }
 
 type Env = Awaited<ReturnType<typeof setup>>;
@@ -1128,3 +1129,137 @@ test("target_node: an offline node with a padded stored name gets the padded-nam
   assert.match(byId.message, /has whitespace around its name/);
   assert.equal(sentTargets(env).length, 0);
 });
+
+test("Relay tasks share REST and MCP revisions, membership and date-only semantics", async t => {
+  const env = await setup(t);
+  const client = await env.connect();
+  await env.setRole("member");
+  const base = env.origin + "/cloud/api/v1/workspaces/rc-first";
+  const headers = { authorization: "Bearer " + env.ownerToken, "content-type": "application/json" };
+  const response = await fetch(base + "/tasks", {method:"POST",headers,body:JSON.stringify({title:"Review",due_at:"2026-12-17"})});
+  assert.equal(response.status,201);
+  assert.equal(response.headers.get("cache-control"),"no-store");
+  const {task} = await response.json() as Record<string,any>;
+  assert.equal(task.revision,0);
+  const list = data(await client.callTool({name:"list_relay_tasks",arguments:{timezone:"America/Los_Angeles"}}));
+  assert.equal(list.unassigned[0].due_at,"2026-12-17");
+  assert.equal(list.unassigned[0].id,task.id);
+  const changed = data(await client.callTool({name:"update_relay_task",arguments:{task_id:task.id,revision:0,owner:{kind:"person",user_id:env.ownerId}}}));
+  assert.equal(changed.task.owned,true);
+  const stale = await fetch(base+"/tasks/"+task.id,{method:"PATCH",headers,body:JSON.stringify({revision:0,status:"done"})});
+  assert.equal(stale.status,409);
+  assert.deepEqual(await stale.json(),{error:{code:"revision_conflict"}});
+  assert.equal((await fetch(base+"/spawn-targets",{headers})).status,403);
+  assert.equal((await fetch(base.replace("rc-first","rc-other")+"/tasks",{headers})).status,403);
+  assert.equal((await fetch(base+"/tasks?owned=1",{headers})).status,400);
+});
+
+test("Relay tasks deny excluded targets before binding and replay one receipt across clients",async t=>{
+  const env=await setup(t);
+  env.world.nodes.set(FIRST_KEY,[node("node-1","studio-desktop"),node("node-2","ip-10-private")]);
+  await env.claim("node-1");
+  await env.claim("node-2");
+  const client=await env.connect();
+  const {task}=data(await client.callTool({name:"create_relay_task",arguments:{title:"Review"}}));
+  const launchTask=(target_node:string)=>client.callTool({name:"spawn_relay_task_agent",arguments:{task_id:task.id,target_node,cli:"codex"}});
+  assert.equal((await launchTask("node-2")).isError,true);
+  assert.equal((await env.database.query("SELECT id FROM relay_spawns")).rows.length,0);
+  const first=data(await launchTask("node-1"));
+  assert.equal(first.task.spawn_id,first.spawn.spawn_id);
+  assert.equal(first.task.status,"in_progress");
+  const base=env.origin+"/api/v1/workspaces/"+env.workspaceId;
+  const headers={authorization:"Bearer "+env.ownerToken,"content-type":"application/json"};
+  const replay=await fetch(base+"/tasks/"+task.id+"/spawn",{method:"POST",headers,body:JSON.stringify({target_node:"node-1",cli:"codex"})});
+  assert.equal(replay.status,200);
+  assert.equal((await fetch(base+"/tasks/"+task.id+"/spawn",{headers})).status,403);
+  assert.equal((await fetch(base+"/tasks/"+task.id+"/release",{method:"POST",headers})).status,403);
+  assert.equal((await replay.json() as Record<string,any>).spawn.spawn_id,first.spawn.spawn_id);
+  assert.equal(env.world.bodies.filter(b=>b.path==="/v1/actions/spawn/invoke").length,1);
+  data(await client.callTool({name:"update_relay_task",arguments:{task_id:task.id,revision:first.task.revision,status:"done",owner:{kind:"person",user_id:env.ownerId}}}));
+  await env.database.query("UPDATE relay_spawns SET state='released' WHERE id=$1",[first.spawn.spawn_id]);
+  assert.deepEqual((await env.database.query("SELECT owner_user_id,status FROM relay_tasks")).rows,[{owner_user_id:env.ownerId,status:"done"}]);
+});
+
+test("Relay tasks paginate globally before grouping and leave reads unchanged", async t => {
+  const env = await setup(t);
+  const root = env.origin + "/cloud/api/v1/workspaces/rc-first/tasks";
+  const headers = { authorization: "Bearer " + env.ownerToken, "content-type": "application/json" };
+  for (const [title, due_at, owner] of [["last", null, null], ["first", "2001-01-01", {kind:"person",user_id:env.ownerId}], ["second","2001-01-02",null]]) {
+    assert.equal((await fetch(root,{headers,method:"POST",body:JSON.stringify({title,due_at,owner})})).status,201);
+  }
+  const page = async (query:string) => await (await fetch(root+"?limit=1&"+query,{headers})).json() as Record<string,any>;
+  const a = await page("overdue=true");
+  assert.equal(a.owned[0].title,"first");
+  const b = await page("cursor="+a.next_cursor);
+  assert.equal(b.unassigned[0].title,"second");
+  const c = await page("cursor="+b.next_cursor);
+  assert.equal(c.unassigned[0].title,"last");
+  assert.equal(c.next_cursor,null);
+  assert.equal((await page("cursor=bad")).error.code,"invalid_cursor");
+  assert.equal((await page("limit=201")).error.code,"invalid_input");
+  assert.equal((await env.database.query("SELECT count(*)::int AS n FROM relay_tasks WHERE revision<>0")).rows[0]!.n,0);
+});
+
+test("Relay tasks REST requester launches in_progress, refreshes and releases without implicit GET activity",async t=>{
+  const env=await setup(t);
+  env.world.nodes.set(FIRST_KEY,[node("node-1","studio-desktop")]);
+  await env.claim("node-1");
+  const base=env.origin+"/api/v1/workspaces/"+env.workspaceId;
+  const headers={authorization:"Bearer "+env.ownerToken,"content-type":"application/json"};
+  const call=async(path:string,method="GET",body?:unknown)=>{
+    const res=await fetch(base+path,{method,headers,body:JSON.stringify(body)});
+    return await res.json() as Record<string,any>;
+  };
+  assert.equal((await call("/spawn-targets?harness=codex")).targets[0].target_node,"node-1");
+  const root="/tasks/"+(await call("/tasks","POST",{title:"Run",status:"in_progress"})).task.id;
+  assert.equal((await call(root+"/spawn")).error.code,"spawn_not_started");
+  const launched=await call(root+"/spawn","POST",{cli:"codex",target_node:"node-1"});
+  assert.equal(launched.task.owner_kind,"agent");
+  const admin = randomUUID();
+  await env.database.query("INSERT INTO users (id,email,name) VALUES ($1,'otheradmin@example.test','Admin')",[admin]);
+  await env.database.query("INSERT INTO organization_memberships (organization_id,user_id,role) VALUES ($1,$2,'admin')",[env.orgId,admin]);
+  headers.authorization="Bearer "+await env.deviceToken(admin,env.workspaceId);
+  const before=env.world.bodies.length;
+  assert.equal((await call(root+"/spawn")).error.code,"spawn_not_owned");
+  assert.equal((await call(root+"/release","POST")).error.code,"spawn_not_owned");
+  assert.equal(env.world.bodies.length,before);
+  headers.authorization="Bearer "+await env.deviceToken(env.ownerId,env.workspaceId);
+  const count=env.world.bodies.length;
+  assert.equal((await call(root)).task.spawn_state,"accepted");
+  assert.equal((await call("/tasks")).owned[0].revision,launched.task.revision);
+  assert.equal(env.world.bodies.length,count);
+  await env.setRole("member");
+  assert.equal((await call(root+"/release","POST")).error.code,"forbidden");
+  await env.setRole("owner");
+  assert.equal((await call(root+"/spawn")).spawn.status,"ready");
+  const released=await call(root+"/release","POST");
+  assert.equal(released.spawn.status,"released");
+  assert.equal(released.task.owner_kind,null);
+});
+
+for (const deniedFirst of [true, false]) {
+  test(`Relay tasks resolve exact twins before policy and filter advice (denied first: ${deniedFirst})`, async t => {
+    const env = await setup(t);
+    const twins = [node("denied-id", "Twin", { machine: "ip-10-private" }), node("allowed-node", "twin")];
+    env.world.nodes.set(FIRST_KEY, deniedFirst ? twins : twins.reverse());
+    await env.claim("denied-id");
+    await env.claim("allowed-node");
+    const client = await env.connect();
+    const { task } = data(await client.callTool({ name: "create_relay_task", arguments: { title: "Resolve target" } }));
+    const spawn = (target_node: string) => client.callTool({ name: "spawn_relay_task_agent",
+      arguments: { task_id: task.id, cli: "codex", target_node } });
+    const picker = await fetch(env.origin + "/api/v1/workspaces/rc-first/spawn-targets",
+      { headers: { authorization: "Bearer " + env.ownerToken } });
+    assert.deepEqual((await picker.json() as { targets: { target_node: string }[] }).targets.map(t => t.target_node), ["allowed-node"]);
+    for (const name of ["missing", "TWIN"]) {
+      const refused = await spawn(name);
+      assert.equal(refused.isError, true);
+      assert.doesNotMatch(JSON.stringify(refused), /denied-id/);
+      assert.match(JSON.stringify(refused), /allowed-node/);
+    }
+    assert.match(JSON.stringify(await spawn("Twin")), /spawn_target_denied/);
+    assert.equal((await env.database.query("SELECT id FROM relay_spawns")).rows.length, 0);
+    assert.equal(data(await spawn("twin")).spawn.target_node, "allowed-node");
+    assert.equal(env.world.bodies.filter(b => b.path === "/v1/actions/spawn/invoke").length, 1);
+  });
+}

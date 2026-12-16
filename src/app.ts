@@ -125,6 +125,7 @@ import { GITHUB_ACTIONS_OIDC_ISSUER, workflowOidcVerifier } from "./delegation/o
 import { isBindingOwnedIdentity } from "./messaging/binding-identities.js";
 import type { McpContext } from "./mcp/context.js";
 import { createFactoryModule, mountFactoryRoutes, type FactoryModule } from "./factory/routes.js";
+import { taskService, taskFailure } from "./mcp/relay-tasks.js";
 import { createMcpHandler } from "./mcp/routes.js";
 import { createCustomerSupportNoticeHandler } from "./mcp/customer-support-notice.js";
 import type { AmpModule } from "./amp/module.js";
@@ -1564,6 +1565,42 @@ export function createApp(input: {
     const url = new URL(request.url ?? "/", config.publicBaseUrl);
     const publicPath = url.pathname.replace(/\/+$/, "") || "/";
     const path = normalizeRoutePath(publicPath);
+
+    const taskRoute = /^\/api\/v1\/workspaces\/([^/]+)\/(spawn-targets|tasks(?:\/([^/]+)(\/(?:spawn|release))?)?)$/.exec(path);
+    if (features.launch && taskRoute) {
+      try {
+        const principal = await enrollmentKeyOwner(request);
+        const workspace = await store.workspaceForUser(principal.workspaceId, principal.userId);
+        if (!workspace || principal.handoff || ![workspace.id, workspace.cloudRelayWorkspaceId, workspace.relaycastWorkspaceId].includes(taskRoute[1]!))
+          return json(response, 403, { error: { code: "forbidden" } }, true);
+        const service = taskService(mcp.taskContext(principal, workspace), bearer(request) ? "bearer" : "cookie");
+        const [, , route, id, spawn] = taskRoute;
+        const query: Record<string, unknown> = Object.fromEntries(url.searchParams);
+        if (id && ((method === "GET" && spawn === "/spawn") || (method === "POST" && spawn === "/release"))) {
+          return json(response, 200, await service.lifecycle(id, method === "GET" ? "status" : "release"), true);
+        }
+        if (method === "GET" && !spawn) {
+          for (const key of ["owned", "overdue"]) {
+            if (query[key] === "true" || query[key] === "false") query[key] = query[key] === "true";
+          }
+          const result = route === "spawn-targets" ? await service.targets(query)
+            : id ? await service.get(id, url.searchParams.get("timezone") ?? "UTC") : await service.list(query);
+          return json(response, 200, result, true);
+        }
+        if (route !== "spawn-targets" && (method === "POST" && (!id || spawn === "/spawn") || method === "PATCH" && id && !spawn)) {
+          const raw = await bodyText(request);
+          let data: unknown;
+          try { data = JSON.parse(raw); }
+          catch { return json(response, 400, { error: { code: "invalid_json" } }, true); }
+          const result = !id ? await service.create(data) : spawn ? await service.spawn(id, data) : await service.update(id, data);
+          return json(response, id ? 200 : 201, result, true);
+        }
+        return json(response, 405, { error: { code: "method_not_allowed" } }, true);
+      } catch (error) {
+        const failure = error instanceof HttpError ? { status: error.status, error: { code: error.code } } : taskFailure(error);
+        return json(response, failure.status, { error: failure.error }, true);
+      }
+    }
 
     if (path === PROVIDER_EVENTS_PATH) {
       const token = config.mcpOAuth?.providerEventsToken;
