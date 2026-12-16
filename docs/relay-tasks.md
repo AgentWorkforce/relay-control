@@ -1,6 +1,6 @@
 # Relay task API
 
-Control exposes these routes under both /api/v1 and /cloud/api/v1 when SELFHOST_FEATURES includes launch. Migration 0124 uses the existing 0041 launch journal. The wire contract tracks Cloud #7091 at f52bbdacc80f798f1e042af5c40914a5d9f87a48.
+Control exposes both /api/v1 and /cloud/api/v1 under SELFHOST_FEATURES launch. Migration 0124 reuses the 0041 journal. Contract pinned to AgentWorkforce/cloud#7091 at 556f3cbe4a486ebb6a97d3a49978d604db46860b.
 
 Workspace paths accept the same Cloud workspace ID or Desktop Relay workspace
 alias as the shared-session APIs. Login and current membership are required;
@@ -48,7 +48,7 @@ their unassigned/default value:
 immutable Relaycast ID; person ownership has a Cloud user UUID. `owned` is
 derived. `spawn_state` is the last observed hosted launch state:
 `reserved | accepted | unknown | ready | failed | releasing | released | null`.
-A synced Desktop native session ID fills `session_id` once discoverable.
+A synced Desktop native session ID is derived into `session_id` once discoverable; reads never update task revisions or provision Relay participants.
 
 `due_at` accepts and returns either `YYYY-MM-DD` (a calendar date, preserved
 across caller timezones), a UTC ISO timestamp, or null. Timestamp input may
@@ -62,14 +62,14 @@ defaulting to UTC.
 Under `/api/v1/workspaces/{ws}`:
 
 - `GET /tasks?owned=true&status=todo&due_before=2026-12-18&overdue=false&timezone=Europe/Oslo`
-  returns exactly `{"owned": [Task], "unassigned": [Task]}`. All filters are
+  returns exactly `{"owned": [Task], "unassigned": [Task], "next_cursor": null}` on the last page; `next_cursor` is an opaque string when more rows remain. All filters are
   optional; boolean values must be `true` or `false`. Each group sorts by
-  due date ascending, nulls last, with task ID as a stable tie breaker.
+  due date ascending, nulls last, with task ID as a stable tie breaker. `limit` defaults to 100 (maximum 200); pass the returned `next_cursor` as `cursor` until null. Pagination orders all matching tasks by due date/ID before splitting each page into the two sections. Filters execute in SQL, and each list page uses one joined query. `due_before` is an exclusive UTC-instant comparison, including UTC midnight for date-only values; timezone affects calendar-day flags only.
 - `POST /tasks` requires `title` (up to 512 UTF-8 bytes); `notes` is limited to 6000 UTF-8 bytes so the generated launch brief fits the existing launcher. Optional fields are `notes`, `due_at`,
   `status`, `owner`, `result_summary`, `result_url`, `label`.
-- `GET /tasks/{id}?timezone=Europe/Oslo` returns the task. For the original
-  launch connection it also attempts hosted spawn status refresh. Other
-  workspace clients see the last durable receipt.
+- `GET /tasks/{id}?timezone=Europe/Oslo` returns the last durable task and spawn state without network refresh or writes. Every authorized workspace client can read it.
+- `GET /tasks/{id}/spawn` explicitly refreshes the launch through the existing hosted status service. It returns `{"task": Task, "spawn": SpawnReceipt}`.
+- `POST /tasks/{id}/release` explicitly stops the verified launched agent through the existing hosted release service, with the same envelope. No body is required. Both lifecycle operations require current owner/admin role and the original requester's user and connection authority; other users or connections receive 403 `spawn_not_owned` before actor resolution. A task without a launch returns 409 `spawn_not_started`. REST launches use stable task authority across that requester's app sessions with the same authentication source. MCP launches retain their original MCP session or OAuth grant and use the existing MCP status/release tools.
 - `PATCH /tasks/{id}` accepts those same fields with mandatory integer
   `revision`. Stale revisions return 409. Ownership is set with
   `{"owner":{"kind":"person","user_id":"UUID"}}`,
@@ -102,7 +102,7 @@ existing hosted launch response shape:
 Optional receipt fields: `warning: "spawn_task_unconfirmed"`; `note` for
 reserved/unknown outcomes; `error` for a terminal structured spawn failure;
 `alternatives` on an initial terminal rejection. An accepted receipt assigns
-the agent and marks the task in progress. A failed launch leaves initial
+the agent and marks the task in progress, including tasks that were already unassigned and `in_progress`. Reservation records permission for the first automatic assignment; a later manual owner edit clears it, preventing readiness from undoing a manual unassignment. A failed launch leaves initial
 ownership/status unchanged. Later failure or release clears only ownership
 assigned by that spawn; a manual reassignment clears the spawn provenance.
 Completed status is preserved.
@@ -110,8 +110,7 @@ Completed status is preserved.
 The brief contains title, notes, due date, task ID, and instructions to report
 completion via `update_relay_task`. Idempotency key is exactly `task:{id}`.
 The task-to-spawn binding commits before remote dispatch and survives a lost
-receipt. A reserved/unknown receipt must be investigated through the existing
-hosted spawn tools; this endpoint never launches a replacement.
+receipt. For REST launches use the task status/release routes above; for MCP launches retain the original connection and use the existing hosted spawn tools. Ordinary task reads return last observed state. Lifecycle failures are logged with operation/type only. If the originating MCP session or grant is lost, recovery requires that connection's restoration or verified native machine-owner cleanup; no other caller silently borrows its credentials. Terminal failed/released receipts remain final: duplicate the task explicitly if another launch is wanted; no replacement or automatic retry is launched.
 
 ## Spawn targets
 
@@ -144,7 +143,7 @@ The `note`/`why` strings are explanatory, not enums. `kind` is
 With memory policy enabled targets additionally include `admissible` and
 `memory` using the existing hosted placement contract; `memory_policy` is
 omitted when off. Only `allowed:true` targets are listed.
-`relay_task_policies.denied_node_patterns` holds workspace glob patterns,
+`relay_task_policies.denied_node_patterns` holds workspace glob patterns for task launches and this task picker (it does not change the generic `spawn_relay_agent` policy),
 defaulting to `["ip-10-*"]`. Patterns match node ID, name or machine and are
 rechecked on launch. No automatic target selection or rerouting is added.
 
@@ -154,7 +153,7 @@ REST errors are `{"error":{"code":"..."}}`, with optional `message` for
 hosted launch refusals. Codes include `unauthorized` (401), `forbidden` (403),
 `invalid_input`/`invalid_json`/`owner_not_in_workspace` (400), `task_not_found` (404),
 `revision_conflict`/`task_changed`/`task_not_unassigned`/
-`spawn_target_denied` (409). Hosted admission refusals use the existing
+`spawn_target_denied`/`spawn_not_started` (409), `spawn_not_owned` (403), `spawn_conflict` (409), and `invalid_cursor`/`invalid_spawn_context` (400). Hosted admission refusals use the existing
 structured `{"error": HostedSpawnRefusal}` (409).
 
 MCP tools expose the same data as `structuredContent` plus JSON text:
@@ -162,3 +161,12 @@ MCP tools expose the same data as `structuredContent` plus JSON text:
 `spawn_relay_task_agent`. Update/spawn take `task_id`; all other field names
 match REST. They appear in `describe_capabilities` with the hosted launch
 tool group. A tool failure sets `isError:true` with structured error details.
+
+
+## Worker credentials and acceptance configuration
+
+The completion brief assumes the worker has the host's configured personal
+MCP connection (for Desktop, the retained CLI provider credential with
+`mcp:desktop`), or a personal MCP OAuth connection. A workspace agent-identity
+credential is deliberately insufficient for task mutations; this feature does
+not widen that authority. Control refuses pending or unexchanged handoffs. Local tests use disposable workspaces and a simulated fleet.

@@ -62,6 +62,8 @@ export const createTaskInput = fields.partial().extend({ title: fields.shape.tit
 export const updateTaskInput = fields.partial().extend({ revision: z.number().int().nonnegative() }).strict();
 export const listTaskInput = z
   .object({
+    limit: z.coerce.number().int().min(1).max(200).default(100),
+    cursor: z.string().max(1024).optional(),
     owned: z.boolean().optional(),
     status: fields.shape.status.optional(),
     due_before: due.unwrap().optional(),

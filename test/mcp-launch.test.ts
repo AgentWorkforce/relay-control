@@ -1170,9 +1170,68 @@ test("Relay tasks deny excluded targets before binding and replay one receipt ac
   const headers={authorization:"Bearer "+env.ownerToken,"content-type":"application/json"};
   const replay=await fetch(base+"/tasks/"+task.id+"/spawn",{method:"POST",headers,body:JSON.stringify({target_node:"node-1",cli:"codex"})});
   assert.equal(replay.status,200);
+  assert.equal((await fetch(base+"/tasks/"+task.id+"/spawn",{headers})).status,403);
+  assert.equal((await fetch(base+"/tasks/"+task.id+"/release",{method:"POST",headers})).status,403);
   assert.equal((await replay.json() as Record<string,any>).spawn.spawn_id,first.spawn.spawn_id);
   assert.equal(env.world.bodies.filter(b=>b.path==="/v1/actions/spawn/invoke").length,1);
   data(await client.callTool({name:"update_relay_task",arguments:{task_id:task.id,revision:first.task.revision,status:"done",owner:{kind:"person",user_id:env.ownerId}}}));
   await env.database.query("UPDATE relay_spawns SET state='released' WHERE id=$1",[first.spawn.spawn_id]);
   assert.deepEqual((await env.database.query("SELECT owner_user_id,status FROM relay_tasks")).rows,[{owner_user_id:env.ownerId,status:"done"}]);
+});
+
+test("Relay tasks paginate globally before grouping and leave reads unchanged", async t => {
+  const env = await setup(t);
+  const root = env.origin + "/cloud/api/v1/workspaces/rc-first/tasks";
+  const headers = { authorization: "Bearer " + env.ownerToken, "content-type": "application/json" };
+  for (const [title, due_at, owner] of [["last", null, null], ["first", "2001-01-01", {kind:"person",user_id:env.ownerId}], ["second","2001-01-02",null]]) {
+    assert.equal((await fetch(root,{headers,method:"POST",body:JSON.stringify({title,due_at,owner})})).status,201);
+  }
+  const page = async (query:string) => await (await fetch(root+"?limit=1&"+query,{headers})).json() as Record<string,any>;
+  const a = await page("overdue=true");
+  assert.equal(a.owned[0].title,"first");
+  const b = await page("cursor="+a.next_cursor);
+  assert.equal(b.unassigned[0].title,"second");
+  const c = await page("cursor="+b.next_cursor);
+  assert.equal(c.unassigned[0].title,"last");
+  assert.equal(c.next_cursor,null);
+  assert.equal((await page("cursor=bad")).error.code,"invalid_cursor");
+  assert.equal((await page("limit=201")).error.code,"invalid_input");
+  assert.equal((await env.database.query("SELECT count(*)::int AS n FROM relay_tasks WHERE revision<>0")).rows[0]!.n,0);
+});
+
+test("Relay tasks REST requester launches in_progress, refreshes and releases without implicit GET activity",async t=>{
+  const env=await setup(t);
+  env.world.nodes.set(FIRST_KEY,[node("node-1","studio-desktop")]);
+  await env.claim("node-1");
+  const base=env.origin+"/api/v1/workspaces/"+env.workspaceId;
+  const headers={authorization:"Bearer "+env.ownerToken,"content-type":"application/json"};
+  const call=async(path:string,method="GET",body?:unknown)=>{
+    const res=await fetch(base+path,{method,headers,body:JSON.stringify(body)});
+    return await res.json() as Record<string,any>;
+  };
+  assert.equal((await call("/spawn-targets?harness=codex")).targets[0].target_node,"node-1");
+  const root="/tasks/"+(await call("/tasks","POST",{title:"Run",status:"in_progress"})).task.id;
+  assert.equal((await call(root+"/spawn")).error.code,"spawn_not_started");
+  const launched=await call(root+"/spawn","POST",{cli:"codex",target_node:"node-1"});
+  assert.equal(launched.task.owner_kind,"agent");
+  const admin = randomUUID();
+  await env.database.query("INSERT INTO users (id,email,name) VALUES ($1,'otheradmin@example.test','Admin')",[admin]);
+  await env.database.query("INSERT INTO organization_memberships (organization_id,user_id,role) VALUES ($1,$2,'admin')",[env.orgId,admin]);
+  headers.authorization="Bearer "+await env.deviceToken(admin,env.workspaceId);
+  const before=env.world.bodies.length;
+  assert.equal((await call(root+"/spawn")).error.code,"spawn_not_owned");
+  assert.equal((await call(root+"/release","POST")).error.code,"spawn_not_owned");
+  assert.equal(env.world.bodies.length,before);
+  headers.authorization="Bearer "+await env.deviceToken(env.ownerId,env.workspaceId);
+  const count=env.world.bodies.length;
+  assert.equal((await call(root)).task.spawn_state,"accepted");
+  assert.equal((await call("/tasks")).owned[0].revision,launched.task.revision);
+  assert.equal(env.world.bodies.length,count);
+  await env.setRole("member");
+  assert.equal((await call(root+"/release","POST")).error.code,"forbidden");
+  await env.setRole("owner");
+  assert.equal((await call(root+"/spawn")).spawn.status,"ready");
+  const released=await call(root+"/release","POST");
+  assert.equal(released.spawn.status,"released");
+  assert.equal(released.task.owner_kind,null);
 });

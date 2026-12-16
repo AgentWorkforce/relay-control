@@ -3,7 +3,7 @@ import { z } from "zod";
 import type { SqlExecutor } from "../database.js";
 import type { McpContext } from "./context.js";
 import { relaySpawnDeps, relaySpawnService, RelaySpawnAdmissionError, taskReceipt } from "./relay-spawn.js";
-import { RelayToolError } from "./relay-participants.js";
+import { ownerHash, RelayToolError } from "./relay-participants.js";
 import {
   createTaskInput,
   updateTaskInput,
@@ -43,7 +43,7 @@ function view(row: Row, timezone = "UTC") {
   };
 }
 type NodeInfo = { target_node: string; name: string; machine: string };
-export function taskService(context: McpContext) {
+export function taskService(context: McpContext, source?: "bearer" | "cookie") {
   const db = context.relay.database;
   const ws = context.workspace.id,
     user = context.principal.userId;
@@ -70,15 +70,6 @@ export function taskService(context: McpContext) {
     const current = await role(tx, user);
     if (!current || (admin && current !== "admin" && current !== "owner")) throw new RelayTaskError(403, "forbidden");
     return current;
-  }
-  async function linkSession(tx: SqlExecutor, row: Row): Promise<Row> {
-    if (row.session_id || !row.synced_session) return row;
-    const linked = await tx.query<Row>(
-      `UPDATE relay_tasks SET session_id=$3,revision=revision+1,updated_at=now()
-      WHERE workspace_id=$1 AND id=$2 AND revision=$4 AND session_id IS NULL RETURNING *`,
-      [ws, row.id, row.synced_session, row.revision],
-    );
-    return linked.rows[0] ? { ...row, ...linked.rows[0] } : read(tx, row.id);
   }
   async function read(tx: SqlExecutor, id: string, lock = false) {
     const row = (
@@ -145,42 +136,99 @@ export function taskService(context: McpContext) {
     const patterns = row ? z.array(z.string()).parse(row.denied_node_patterns) : ["ip-10-*"];
     return (node: NodeInfo) => deniedTaskNode([node.target_node, node.name, node.machine], patterns);
   }
-  async function get(id: string, timezone = "UTC", refresh = true) {
+  const authority = (id: string) =>
+    source
+      ? ownerHash(JSON.stringify(["task-rest", source, id]))
+      : context.oauth
+        ? ownerHash(JSON.stringify([context.authMode, context.oauth.access.grantId]))
+        : ownerHash(JSON.stringify(["task-mcp", context.authMode, context.relay.sessionId]));
+  async function get(id: string, timezone = "UTC") {
     const zone = taskTimezone.parse(timezone);
-    const { row, current } = await db.transaction(async (tx) => ({
-      current: await authorize(tx),
-      row: await read(tx, id),
-    }));
-    if (refresh && row.spawn_id && (current === "admin" || current === "owner")) {
-      try {
-        await relaySpawnService(context, relaySpawnDeps(context)).status(row.spawn_id);
-      } catch {
-        /* A different connection can only see the durable state. */
-      }
-      return { task: view(await linkSession(db, await read(db, id)), zone) };
-    }
-    return { task: view(await linkSession(db, row), zone) };
+    return db.transaction(async (tx) => {
+      await authorize(tx);
+      return { task: view(await read(tx, id), zone) };
+    });
   }
   return {
     get,
+    async lifecycle(id: string, operation: "status" | "release") {
+      const { spawnId, taskAuthority } = await db.transaction(async (tx) => {
+        await authorize(tx, true);
+        const row = await read(tx, id);
+        if (!row.spawn_id) throw new RelayTaskError(409, "spawn_not_started");
+        const taskAuthority = authority(row.id);
+        const owned = await tx.query(
+          `SELECT 1 FROM relay_spawns WHERE workspace_id=$1 AND id=$2 AND user_id=$3
+          AND authority_hash=$4 AND relaycast_workspace_id=$5`,
+          [ws, row.spawn_id, user, taskAuthority, context.workspace.relaycastWorkspaceId],
+        );
+        if (!owned.rows.length) throw new RelayTaskError(403, "spawn_not_owned");
+        return { spawnId: row.spawn_id, taskAuthority };
+      });
+      const service = relaySpawnService(context, { ...relaySpawnDeps(context), taskAuthority });
+      try {
+        const spawn = await service[operation](spawnId);
+        return { ...(await get(id)), spawn };
+      } catch (error) {
+        console.warn("Task lifecycle failed", operation, error instanceof RelayToolError ? "refusal" : "unavailable");
+        if (error instanceof RelayToolError) throw new RelayTaskError(409, "spawn_conflict");
+        throw error;
+      }
+    },
     create: (raw: unknown) => write(raw),
     update: (id: string, raw: unknown) => write(raw, id),
     async list(raw: unknown) {
       const filter = listTaskInput.parse(raw);
       return db.transaction(async (tx) => {
         await authorize(tx);
-        const rows = await tx.query<Row>(select + " ORDER BY t.due_at ASC NULLS LAST,t.id", [ws]);
-        for (const row of rows.rows) Object.assign(row, await linkSession(tx, row));
-        const tasks = rows.rows
-          .filter((r) => !filter.due_before || (r.due_at && +new Date(r.due_at) < Date.parse(filter.due_before)))
-          .map((r) => view(r, filter.timezone))
-          .filter(
-            (t) =>
-              (filter.owned === undefined || filter.owned === t.owned) &&
-              (!filter.status || t.status === filter.status) &&
-              (filter.overdue === undefined || filter.overdue === t.overdue),
-          );
-        return { owned: tasks.filter((t) => t.owned), unassigned: tasks.filter((t) => !t.owned) };
+        const args: unknown[] = [ws];
+        const bind = (value: unknown) => "$" + args.push(value);
+        const where: string[] = [];
+        if (filter.owned !== undefined) where.push(filter.owned ? "t.owner_kind IS NOT NULL" : "t.owner_kind IS NULL");
+        if (filter.status) where.push("t.status=" + bind(filter.status));
+        if (filter.due_before) where.push("t.due_at<" + bind(new Date(filter.due_before)));
+        if (filter.overdue !== undefined) {
+          const zone = bind(filter.timezone);
+          where.push(`(t.status<>'done' AND t.due_at IS NOT NULL AND
+            (t.due_at AT TIME ZONE (CASE WHEN t.due_date_only THEN 'UTC' ELSE ${zone}::text END))::date
+            < (now() AT TIME ZONE ${zone}::text)::date)=${bind(filter.overdue)}`);
+        }
+        if (filter.cursor) {
+          try {
+            const cursor = z
+              .object({ id: taskId, due_at: z.string().datetime().nullable() })
+              .strict()
+              .parse(JSON.parse(Buffer.from(filter.cursor, "base64url").toString("utf8")));
+            const key = bind(cursor.id);
+            where.push(
+              cursor.due_at === null
+                ? `(t.due_at IS NULL AND t.id>${key})`
+                : `(t.due_at IS NULL OR (t.due_at,t.id)>(${bind(new Date(cursor.due_at))},${key}))`,
+            );
+          } catch {
+            throw new RelayTaskError(400, "invalid_cursor");
+          }
+        }
+        const { rows } = await tx.query<Row>(
+          select +
+            where.map((v) => " AND " + v).join("") +
+            " ORDER BY t.due_at ASC NULLS LAST,t.id LIMIT " +
+            bind(filter.limit + 1),
+          args,
+        );
+        const page = rows.slice(0, filter.limit),
+          last = page.at(-1);
+        const tasks = page.map((row) => view(row, filter.timezone));
+        const next_cursor =
+          rows.length > filter.limit && last
+            ? Buffer.from(
+                JSON.stringify({
+                  due_at: last.due_at ? new Date(last.due_at).toISOString() : null,
+                  id: last.id,
+                }),
+              ).toString("base64url")
+            : null;
+        return { owned: tasks.filter((t) => t.owned), unassigned: tasks.filter((t) => !t.owned), next_cursor };
       });
     },
     async targets(raw: unknown) {
@@ -217,6 +265,7 @@ export function taskService(context: McpContext) {
         );
         if (!bound.rows.length) throw new RelayTaskError(409, "task_changed");
       });
+      deps.taskAuthority = authority(row.id);
       deps.taskKey = "task:" + row.id;
       deps.checkTaskTarget = async (target) => {
         if ((await policy(db))(target)) throw new RelayTaskError(409, "spawn_target_denied");
@@ -233,7 +282,7 @@ export function taskService(context: McpContext) {
         { ...input, name: "task-" + row.id, task },
         deps.taskKey,
       );
-      return { ...(await get(row.id, "UTC", false)), spawn };
+      return { ...(await get(row.id)), spawn };
     },
   };
 }

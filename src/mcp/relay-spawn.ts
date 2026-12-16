@@ -328,6 +328,7 @@ export const taskReceipt = (row: Record<string, unknown>) => result(rowFrom(row)
 
 export type RelaySpawnDeps = {
   taskKey?: string;
+  taskAuthority?: string;
   checkTaskTarget?: (target: PlacedTarget) => Promise<void>;
   client: RelaycastClient;
   workspaceKey: string;
@@ -366,13 +367,13 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
     if (!context.oauth && !sessionId) throw new RelayToolError("Initialize MCP and retain Mcp-Session-Id before starting agents.");
     // Property order is part of the idempotency hash: keep it.
     return { workspaceId: context.workspace.id, userId, relaycastWorkspaceId: actor.relaycastWorkspaceId, actorId: actor.id,
-      authorityHash: ownerHash(JSON.stringify(context.oauth
+      authorityHash: deps.taskAuthority ?? ownerHash(JSON.stringify(context.oauth
         ? [context.authMode, context.oauth.access.grantId]
         // Native: no session id and no auth mode, so a later session of the same person derives the same owner.
         : NATIVE_AUTHORITY)) };
   }
   /** OAuth compares the grant authority; a native connection is matched by its launcher actor instead. */
-  const ownership: SpawnLookup = { compareAuthority: Boolean(context.oauth) };
+  const ownership: SpawnLookup = { compareAuthority: Boolean(context.oauth || deps.taskAuthority) };
   const run = <T>(fn: (actor: SpawnActor, owned: SpawnOwner) => Promise<T>): Promise<T> => {
     if (!context.oauth) authorize();
     return deps.withActor(actor => { authorize(); return fn(actor, owner(actor)); });
@@ -380,6 +381,12 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
   async function lookup(owned: SpawnOwner, id: string): Promise<SpawnRow> {
     if (!z.string().uuid().safeParse(id).success) throw new RelayToolError("Use a spawn_id returned by spawn_relay_agent.");
     const row = await deps.store.find(owned, id, ownership);
+    // Task launches retain their originating authority even on native sessions.
+    if (row && !ownership.compareAuthority && row.authorityHash !== owned.authorityHash) {
+      const bound = await context.relay.database.query("SELECT 1 FROM relay_tasks WHERE workspace_id=$1 AND spawn_id=$2",[owned.workspaceId,id]);
+      if (bound.rows.length && row.authorityHash !== ownerHash(JSON.stringify(["task-mcp",context.authMode,sessionId])))
+        throw new RelayToolError("Task launch belongs to another connection.");
+    }
     if (!row) {
       throw new RelayToolError(context.oauth ? "This launch is not owned by this connection in the current workspace."
         : "This launch was not started by you in the current workspace.");

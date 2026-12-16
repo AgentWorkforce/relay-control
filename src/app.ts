@@ -1566,16 +1566,19 @@ export function createApp(input: {
     const publicPath = url.pathname.replace(/\/+$/, "") || "/";
     const path = normalizeRoutePath(publicPath);
 
-    const taskRoute = /^\/api\/v1\/workspaces\/([^/]+)\/(spawn-targets|tasks(?:\/([^/]+)(\/spawn)?)?)$/.exec(path);
+    const taskRoute = /^\/api\/v1\/workspaces\/([^/]+)\/(spawn-targets|tasks(?:\/([^/]+)(\/(?:spawn|release))?)?)$/.exec(path);
     if (features.launch && taskRoute) {
       try {
         const principal = await enrollmentKeyOwner(request);
         const workspace = await store.workspaceForUser(principal.workspaceId, principal.userId);
         if (!workspace || principal.handoff || ![workspace.id, workspace.cloudRelayWorkspaceId, workspace.relaycastWorkspaceId].includes(taskRoute[1]!))
           return json(response, 403, { error: { code: "forbidden" } }, true);
-        const service = taskService(mcp.taskContext(principal, workspace));
+        const service = taskService(mcp.taskContext(principal, workspace), bearer(request) ? "bearer" : "cookie");
         const [, , route, id, spawn] = taskRoute;
         const query: Record<string, unknown> = Object.fromEntries(url.searchParams);
+        if (id && ((method === "GET" && spawn === "/spawn") || (method === "POST" && spawn === "/release"))) {
+          return json(response, 200, await service.lifecycle(id, method === "GET" ? "status" : "release"), true);
+        }
         if (method === "GET" && !spawn) {
           for (const key of ["owned", "overdue"]) {
             if (query[key] === "true" || query[key] === "false") query[key] = query[key] === "true";
@@ -1584,7 +1587,7 @@ export function createApp(input: {
             : id ? await service.get(id, url.searchParams.get("timezone") ?? "UTC") : await service.list(query);
           return json(response, 200, result, true);
         }
-        if (route !== "spawn-targets" && (method === "POST" && (!id || spawn) || method === "PATCH" && id && !spawn)) {
+        if (route !== "spawn-targets" && (method === "POST" && (!id || spawn === "/spawn") || method === "PATCH" && id && !spawn)) {
           const raw = await bodyText(request);
           let data: unknown;
           try { data = JSON.parse(raw); }
