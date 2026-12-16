@@ -88,7 +88,7 @@ test("REST and MCP share saved-page limits while concurrent readers and link hol
     await db.query(`INSERT INTO token_sessions(id,token_family_id,user_id,organization_id,workspace_id,scopes,
       access_token_hash,refresh_token_hash,access_token_expires_at,refresh_token_expires_at)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,now()+interval '1 day',now()+interval '1 day')`,
-    [randomUUID(), randomUUID(), user, org, ws, ["account", "cli:auth"], hashSecret(token), hashSecret(randomUUID())]);
+    [randomUUID(), randomUUID(), user, org, ws, ["account", "cli:auth", "rth:read"], hashSecret(token), hashSecret(randomUUID())]);
   }
   const browserToken = "sh_at_" + "d".repeat(43), desktopToken = "sh_at_" + "e".repeat(43);
   const restrictedToken = "sh_at_" + "f".repeat(43);

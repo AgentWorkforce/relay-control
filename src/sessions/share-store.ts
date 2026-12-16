@@ -53,8 +53,12 @@ export class SessionShareStore {
       `INSERT INTO session_shares
         (id, owner_user_id, owner_organization_id, owner_workspace_id, session_id, source, token_hash, expires_at)
        SELECT $1,$2,$3,$4,$5,$6,$7, now() + ($8::int * interval '1 day')
-         FROM organization_memberships
-        WHERE organization_id=$3 AND user_id=$2 FOR SHARE
+         FROM organization_memberships m
+        WHERE m.organization_id=$3 AND m.user_id=$2
+          AND NOT EXISTS (SELECT 1 FROM session_erasures e
+            WHERE e.organization_id=$3 AND e.workspace_id=$4 AND e.source=$6
+              AND e.session_id=$5 AND e.completed_at IS NOT NULL)
+        FOR SHARE OF m
        RETURNING id, owner_user_id, owner_organization_id, owner_workspace_id, session_id, source, title, created_at, expires_at, revoked_at`,
       [id, input.ownerUserId, input.ownerOrganizationId, input.ownerWorkspaceId,
         input.sessionId, input.source, shareTokenHash(token), input.expiresInDays],
@@ -86,14 +90,19 @@ export class SessionShareStore {
   }
 
   async claim(share: ShareRow, recipient: { userId: string; organizationId: string; workspaceId: string }): Promise<ReceiptRow | null> {
-    await this.db.query(
+    const permitted = await this.db.query<{ share_id: string }>(
       `INSERT INTO session_share_receipts
          (share_id, recipient_user_id, recipient_organization_id, recipient_workspace_id)
-       SELECT id, $2, $3, $4 FROM session_shares
-        WHERE id=$1 AND revoked_at IS NULL AND expires_at>now()
-       ON CONFLICT (share_id, recipient_user_id, recipient_workspace_id) DO NOTHING`,
+       SELECT s.id, $2, $3, $4 FROM session_shares s
+       JOIN organization_memberships m ON m.organization_id=$3 AND m.user_id=$2
+        WHERE s.id=$1 AND s.revoked_at IS NULL AND s.expires_at>now()
+       FOR SHARE OF m
+       ON CONFLICT (share_id, recipient_user_id, recipient_workspace_id)
+         DO UPDATE SET saved_at=session_share_receipts.saved_at
+       RETURNING share_id`,
       [share.id, recipient.userId, recipient.organizationId, recipient.workspaceId],
     );
+    if (!permitted.rows.length) return null;
     return this.findReceived(share.id, recipient.userId, recipient.workspaceId);
   }
 

@@ -15,12 +15,15 @@ const failure = (error: unknown) => answer({ error: error instanceof ShareError 
 export function registerSessionShareTools(server: McpServer, context: McpContext): void {
   const service = context.sessionShares!;
   const owner = { userId: context.principal.userId, organizationId: context.workspace.organizationId, workspaceId: context.workspace.id };
+  const allowed = () => context.shareScope?.() === true;
+  const refused = () => failure(new ShareError(403, "insufficient_scope", "Session shares require a history-readable personal connection"));
   server.registerTool("create_share", {
     description: "Only when your person asked: create a read-only link exposing exactly one session transcript until it expires. Tell the person what it exposes and its expiry. Supply sessionId and source unless this call carries verified native session proof. The URL is returned only now.",
     inputSchema: { sessionId: z.string().min(1).max(512).optional(), source: z.string().min(1).max(64).optional(),
       expiresInDays: z.number().int().min(1).max(30).optional() },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   }, async input => {
+    if (!allowed()) return refused();
     const native = context.desktopCall.nativeSourceId && context.desktopCall.nativeSession;
     const sessionId = input.sessionId ?? (native ? native.id : null);
     const source = input.source ?? (native ? native.kind : null);
@@ -38,6 +41,7 @@ export function registerSessionShareTools(server: McpServer, context: McpContext
       createdCursor: z.string().max(2048).optional(), receivedCursor: z.string().max(2048).optional() },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async input => {
+    if (!allowed()) return refused();
     try {
       const { created, received } = await service.listBoth(owner.userId, owner.workspaceId,
         input.sessionId, input.limit ?? 25, input.createdCursor ?? null, input.receivedCursor ?? null);
@@ -52,6 +56,7 @@ export function registerSessionShareTools(server: McpServer, context: McpContext
     inputSchema: { shareId: z.string().uuid() },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: true, openWorldHint: false },
   }, async input => {
+    if (!allowed()) return refused();
     try { await service.revoke(input.shareId, owner.userId, owner.workspaceId); return answer({ revoked: true }); }
     catch (error) { return failure(error); }
   });
@@ -62,6 +67,7 @@ export function registerSessionShareTools(server: McpServer, context: McpContext
       cursor: z.string().max(8192).optional() },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async input => {
+    if (!allowed()) return refused();
     let token: string;
     try {
       const parsed = new URL(input.url);

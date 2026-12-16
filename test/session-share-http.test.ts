@@ -1,7 +1,10 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import { createServer, get as httpGet } from "node:http";
 import test from "node:test";
+import { Ajv2020 } from "ajv/dist/2020.js";
+import YAML from "yaml";
 import { createApp } from "../src/app.js";
 import { ShareError } from "../src/sessions/share-service.js";
 import type { SelfhostConfig } from "../src/config.js";
@@ -31,7 +34,7 @@ test("single-session links allow one unrelated org to read only that session and
     await db.query(`INSERT INTO token_sessions(id,token_family_id,user_id,organization_id,workspace_id,scopes,
       access_token_hash,refresh_token_hash,access_token_expires_at,refresh_token_expires_at)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,now()+interval '1 day',now()+interval '1 day')`,
-      [randomUUID(), randomUUID(), user, org, ws, ["account", "cli:auth"], hashSecret(token), hashSecret(randomUUID())]);
+      [randomUUID(), randomUUID(), user, org, ws, ["account", "cli:auth", "rth:read"], hashSecret(token), hashSecret(randomUUID())]);
   }
   const config: SelfhostConfig = {
     databaseUrl: "unused", publicBaseUrl: "https://control.test", dashboardUrl: "https://dashboard.test/",
@@ -127,6 +130,10 @@ test("single-session links allow one unrelated org to read only that session and
   });
   assert.equal(pendingUpload.status, 409);
   assert.equal(pendingUpload.body.error, "session_not_uploaded");
+  const contract = YAML.parse(readFileSync(new URL("../openapi.yaml", import.meta.url), "utf8"));
+  const validShareError = new Ajv2020({ strict: false, validateFormats: false })
+    .compile(contract.components.schemas.SessionShareError);
+  assert.equal(validShareError(pendingUpload.body), true, JSON.stringify(validShareError.errors));
   for (const [sessionId, status, code] of [
     ["unverifiable", 422, "unverifiable_origin"],
     ["too-large", 422, "too_large"],

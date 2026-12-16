@@ -588,7 +588,8 @@ export function createMcpHandler(input: {
       ...(oauth && input.capyPermits ? { capyPermits: input.capyPermits } : {}),
       ...(input.launch && personOnly ? { launch: true } : {}),
       ...(sessionAccess ? { sessionAccess } : {}),
-      ...(personOnly && input.sessionShares ? { sessionShares: input.sessionShares } : {}),
+      ...(personOnly && input.sessionShares && historyReadable(principal, token)
+        ? { sessionShares: input.sessionShares, shareScope: () => historyReadable(principal, token) } : {}),
       readAudit: { database: store.database, handled: new Set<string>(), ...(input.now ? { now: input.now } : {}) },
     };
     if (oauth && input.cursorCloud) context.cursorCloud = input.cursorCloud;

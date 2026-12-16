@@ -12248,7 +12248,7 @@ paths:
               required: [sessionId, source]
               properties:
                 sessionId: { type: string, minLength: 1, maxLength: 512, description: One canonical path segment; not a dot segment and contains no slash, backslash or control character. }
-                source: { type: string, minLength: 1 }
+                source: { type: string, minLength: 1, maxLength: 64 }
                 expiresInDays: { type: integer, minimum: 1, maximum: 30, default: 7 }
       responses:
         "201":
@@ -15099,6 +15099,7 @@ components:
       properties:
         error:
           enum: [invalid_request, unauthorized, not_session_owner, credential_refused, insufficient_scope, csrf_rejected, not_found, session_not_uploaded, unverifiable_origin, too_large, workspace_not_verified, share_not_available, share_expired, share_revoked, share_generation_changed, rate_limited, session_shares_unavailable, share_unsupported]
+        message: { type: string }
     FeatureCapabilities:
       type: object
       required: [flows, relayfile, chief, usage, launch, usage_people, events_shim, teams, session_delete, session_delete_own, session_access, session_shares, session_share_link_origins, enrollment_keys, enrollment_self_mint]

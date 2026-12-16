@@ -112,7 +112,9 @@ export class SessionShareService {
       throw error;
     }
     const { share, token } = created;
-    return { share: await this.createdRow(share), url: new URL(`/cloud/shared/${token}`, linkBaseUrl).toString() };
+    return { share: await this.createdRow(share, {
+      opens: { openCount: 0, lastOpenedAt: null }, savedBy: [],
+    }), url: new URL(`/cloud/shared/${token}`, linkBaseUrl).toString() };
   }
 
   private async createdRow(row: ShareRow, extras?: {
@@ -245,10 +247,15 @@ export class SessionShareService {
     const permitted = this.savedPageLimiter.consume(`share-detail-user:${userId}`, 120, 60_000);
     if (!permitted.allowed) throw new ShareError(429, "rate_limited", "Too many share details");
     const row = await this.saved(shareId, userId, workspaceId);
-    // Mark only a successful signed-in detail view, once per recipient.
+    const prepared = await this.receivedRow(row);
+    if (prepared.status === "expired" || prepared.status === "revoked") throw ended(prepared.status);
+    // Complete awaited preparation before counting; the last stored read also
+    // catches a revoked share or removed receipt while the proof was in flight.
     await this.rows.markOpened(row.id, userId, workspaceId);
-    const received = await this.receivedRow(row);
-    if (received.status === "expired" || received.status === "revoked") throw ended(received.status);
+    const latest = await this.storedSaved(shareId, userId, workspaceId);
+    const received = await this.receivedRow(latest, {
+      name: (prepared.sharedBy as { name: string }).name, ownerActive: true,
+    });
     return { received, shortSummary: { status: "not_available" },
       longSummary: { status: "not_available" }, analysis: { status: "not_available" } };
   }
@@ -332,6 +339,7 @@ export class SessionShareService {
       const received = await this.receivedRow(latest);
       if (received.status !== "active") throw ended("revoked");
       await this.rows.markOpened(latest.id, recipient.userId, recipient.workspaceId);
+      await this.storedSaved(latest.id, recipient.userId, recipient.workspaceId);
       return { received, page };
     }
     const row = await this.claimCandidate(token, recipient);
@@ -343,6 +351,7 @@ export class SessionShareService {
     const received = await this.receivedRow(saved);
     if (received.status !== "active" || !await this.ownerActive(saved)) throw absent();
     await this.rows.markOpened(saved.id, recipient.userId, recipient.workspaceId);
+    await this.storedSaved(saved.id, recipient.userId, recipient.workspaceId);
     return { received, page };
   }
 

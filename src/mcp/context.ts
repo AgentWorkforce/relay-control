@@ -142,6 +142,8 @@ export type McpContext = {
   sessionAccess?: AccessDeps;
   /** One-session link service, admitted only for a person when the feature and check are available. */
   sessionShares?: SessionShareService;
+  /** Recheck the admitted connection's history scope before each share tool call. */
+  shareScope?: () => boolean;
   /** Internal native send resolver; absent until a complete Capy module is mounted. */
   capy?: Pick<CapyBindings, "agentFor">;
   /** Explicit exact-grant reply permits; never the native resolver or a persona pin. */
