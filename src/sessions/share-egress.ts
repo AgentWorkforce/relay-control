@@ -89,11 +89,16 @@ const SECRET_FLAG_NAME = /^(?:--(?:[a-z0-9_-]{0,32}(?:password|token|secret|api-
 const SECRET_FLAG = /(?:^|\s)(--[a-z0-9_-]{0,32}(?:password|token|secret|api-key|secret-key|access-key|cookie)|--user|-u)(?==|[ \t])/gi;
 const SECRET_FIELD = /(?:password|passwd|pwd|secret|token|key|authorization|_pass)$/i;
 const HEADER_FIELD = /^(?:cookie|set-cookie|authorization|proxy-authorization)$/i;
+const EXTRA_SECRET_FIELD = /^(?:connect_id|x-amz-signature|x-amz-security-token|pass|passphrase|credentials?|private[_-]?key)$/i;
 const SHARE_JSON_MAX_DEPTH = 8;
 const SHARE_JSON_MAX_NODES = 50_000;
 const CONTENT_HIDDEN = "[content hidden]";
 
 function secretField(key: string, value: unknown): boolean {
+  if (value === null || value === "") return false;
+  if (/^room$/i.test(key) && typeof value === "string" &&
+      /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)) return true;
+  if (EXTRA_SECRET_FIELD.test(key)) return typeof value === "string" || Array.isArray(value);
   if (HEADER_FIELD.test(key)) return true;
   if (key.length > 64 || !SECRET_FIELD.test(key)) return false;
   if (/^(?:primary|foreign|public|sort|partition|composite|unique)_key$|^max_tokens?$/i.test(key) &&
@@ -140,7 +145,8 @@ function redactJsonValue(value: unknown, depth: number, budget: { nodes: number 
   if (Array.isArray(value)) {
     let changed = false;
     const result = value.map((item, index) => {
-      if (index > 0 && typeof value[index - 1] === "string" && secretFlag(value[index - 1])) {
+      if (index > 0 && typeof value[index - 1] === "string" &&
+          (secretFlag(value[index - 1]) || secretField(value[index - 1], item))) {
         changed = true;
         return "[credential]";
       }
@@ -153,10 +159,27 @@ function redactJsonValue(value: unknown, depth: number, budget: { nodes: number 
   if (record(value)) {
     let changed = false;
     const result: RecordValue = Object.create(null) as RecordValue;
+    const namedField = Object.prototype.hasOwnProperty.call(value, "value")
+      ? Object.entries(value).find(([key, item]) => /^(?:name|key|header)$/i.test(key) && typeof item === "string")?.[1]
+      : undefined;
     for (const [key, item] of Object.entries(value)) {
-      if (secretField(key, item)) { result[key] = "[credential]"; changed = true; continue; }
+      const projectedKey = redactPlainText(key, foreignIds);
+      let outputKey = projectedKey;
+      if (Object.prototype.hasOwnProperty.call(result, outputKey)) {
+        let suffix = 2;
+        while (Object.prototype.hasOwnProperty.call(result, `${projectedKey} (${suffix})`)) suffix++;
+        outputKey = `${projectedKey} (${suffix})`;
+      }
+      changed ||= outputKey !== key;
+      const pairName = typeof namedField === "string" && /^(?:name|key|header)$/i.test(key) && item === namedField;
+      const pairedValue = /^value$/i.test(key) && typeof namedField === "string" && secretField(namedField, item);
+      if (pairedValue || (!pairName && secretField(key, item))) {
+        result[outputKey] = "[credential]";
+        changed = true;
+        continue;
+      }
       const projected = redactJsonValue(item, depth + 1, budget, foreignIds);
-      result[key] = projected.value;
+      result[outputKey] = projected.value;
       changed ||= projected.changed;
     }
     return { value: changed ? result : value, changed };

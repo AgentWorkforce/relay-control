@@ -334,6 +334,62 @@ test("Share JSON projection hides long credentials through six encoding layers",
   JSON.parse(manyOutput);
 });
 
+test("Share JSON projection scrubs object keys and named values without dropping neighbours", () => {
+  const token = `ghp_${"A1b".repeat(12)}`;
+  const otherToken = `ghp_${"B2c".repeat(12)}`;
+  const session = "foreign-session-id-123";
+  const link = `https://example.test/cloud/shared/${"A1b".repeat(12)}`;
+  const uuid = "00000000-0000-4000-8000-000000000123";
+  const oldRuleFixtures = [
+    `/Users/sara/project/file.ts`, session, token, link,
+    `https://example.test/connect/${uuid}`, `sh_at_${"A1b".repeat(12)}`,
+    `rc_seat_${"A1b".repeat(12)}`, `eyJabcdefgh.${"A1b".repeat(12)}.${"A1b".repeat(12)}`,
+    `postgres://app:${"A1b".repeat(12)}@db.example.test/x`,
+    `password=${"A1b".repeat(12)}`, `api_key=${"A1b".repeat(12)}`,
+    `Bearer ${"A1b".repeat(12)}`, `Authorization: Basic ${"A1b".repeat(12)}`,
+    `-----BEGIN PRIVATE KEY-----\n${"A1b+".repeat(12)}`,
+  ];
+  const cases: Array<[Record<string, unknown>, string, ReadonlySet<string>]> = [
+    ...oldRuleFixtures.flatMap(secret => [
+      [{ [secret]: "value", keep: "ordinary" }, secret, new Set([session])],
+      [{ output: secret, keep: "ordinary" }, secret, new Set([session])],
+    ] as Array<[Record<string, unknown>, string, ReadonlySet<string>]>),
+    ...(["connect_id", "room", "api-key", "x-api-key", "X-Amz-Signature", "X-Amz-Security-Token",
+      "pass", "passphrase", "credential", "credentials", "private_key"] as const)
+      .map(key => [{ [key]: key === "connect_id" || key === "room" ? uuid : token, keep: "ordinary" },
+        key === "connect_id" || key === "room" ? uuid : token, new Set()] as [Record<string, unknown>, string, ReadonlySet<string>]),
+    ...[
+      { name: "Authorization", value: token, keep: "ordinary" },
+      { key: "DB_PASSWORD", value: token, keep: "ordinary" },
+      { header: "Cookie", value: token, keep: "ordinary" },
+      { pair: ["Cookie", token], keep: "ordinary" },
+      { rawHeaders: ["Cookie", token, "User-Agent", "ordinary"], keep: "ordinary" },
+    ].map(value => [value, token, new Set()] as [Record<string, unknown>, string, ReadonlySet<string>]),
+  ];
+  for (const [container, secret, foreignIds] of cases) {
+    let encoded = JSON.stringify(container);
+    for (let layers = 0; layers <= 6; layers++) {
+      const output = redactShareText(encoded, foreignIds);
+      assert.ok(!output.includes(secret), `leaked ${secret.slice(0, 18)} through ${layers} layers`);
+      let parsed: unknown = JSON.parse(output);
+      for (let i = 0; i < layers; i++) parsed = JSON.parse(parsed as string);
+      assert.equal((parsed as Record<string, unknown>).keep, "ordinary");
+      encoded = JSON.stringify(encoded);
+    }
+  }
+  const collisions = JSON.parse(redactShareText(JSON.stringify({ [token]: 1, [otherToken]: 2 })));
+  assert.equal(collisions["[credential]"], 1);
+  assert.equal(collisions["[credential] (2)"], 2);
+  const named = JSON.parse(redactShareText(JSON.stringify({ key: "DB_PASSWORD", value: token })));
+  assert.equal(named.key, "DB_PASSWORD");
+  assert.equal(named.value, "[credential]");
+  assert.ok(!redactShareText(JSON.stringify({ passphrase: { output: token } })).includes(token));
+  for (const safe of [
+    { token: null, Cookie: "", keep: "ordinary" },
+    { passphrase: { type: "string" }, keep: "ordinary" },
+  ]) assert.equal(redactShareText(JSON.stringify(safe)), JSON.stringify(safe));
+});
+
 test("share scrubber removes each credential through transcript wrappers", () => {
   const synthetic = "aB3".repeat(12);
   const pem = `-----BEGIN PRIVATE KEY-----\n${"Ab3+".repeat(12)}`;
