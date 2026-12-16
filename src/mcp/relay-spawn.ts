@@ -14,7 +14,7 @@ import type { RelayLaunchCheck } from "./relay-launch-check.js";
 import { relayLaunchCredentials, type RelayLaunchCredentials } from "./relay-launch-credentials.js";
 import { ownerHash, relayFailure, relayService, RelayToolError, type SpawnActor } from "./relay-participants.js";
 import {
-  alternativesFor, notAllowedMessage, rankTargets, type PlacedTarget, type PlacementRanking, type SpawnNodeOwner,
+  alternativesFor, notAllowedMessage, rankTargets, spawnPlacement, type PlacedTarget, type PlacementRanking, type SpawnNodeOwner,
 } from "./spawn-placement/index.js";
 
 /**
@@ -329,6 +329,7 @@ export const taskReceipt = (row: Record<string, unknown>) => result(rowFrom(row)
 export type RelaySpawnDeps = {
   taskKey?: string;
   taskAuthority?: string;
+  taskDenied?: (target: Pick<PlacedTarget, "target_node" | "name" | "machine">) => boolean;
   checkTaskTarget?: (target: PlacedTarget) => Promise<void>;
   client: RelaycastClient;
   workspaceKey: string;
@@ -357,6 +358,10 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
   deps: RelaySpawnDeps) {
   const userId = context.principal.userId;
   const sessionId = context.relay.sessionId;
+  // Keep the full roster for identity resolution. Restrict only recommendations and the resolved launch.
+  const recommendable = (node: RelaySpawnTarget) => !deps.taskDenied || !deps.taskDenied({
+    target_node: node.id, name: node.name, machine: spawnPlacement(node.raw).machine ?? node.name,
+  });
 
   function authorize(): void {
     const role = context.oauth ? context.oauth.access.principal.role : context.role;
@@ -441,7 +446,7 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
       if (!parsed.success) throw new RelayToolError("Invalid input. harness is a harness id: lowercase letters, digits and hyphens, at most 32 characters.");
       if (context.oauth) await context.relay.database.transaction(tx => context.oauth!.lock(tx));
       authorize();
-      const targets = (await deps.client.listSpawnTargets(deps.workspaceKey)).filter(eligible);
+      const targets = (await deps.client.listSpawnTargets(deps.workspaceKey)).filter(eligible).filter(recommendable);
       const ranking = rankTargets(targets, await deps.owners(targets.map(target => target.id)), userId,
         await placementOptions(parsed.data.harness ?? null));
       return {
@@ -476,7 +481,7 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
           // advice, so an unreachable roster must not block receipt recovery. The receipt already names its node:
           // that id is excluded, however target_node was spelled.
           const alternatives = await (async () => {
-            const live = (await deps.client.listSpawnTargets(deps.workspaceKey)).filter(eligible);
+            const live = (await deps.client.listSpawnTargets(deps.workspaceKey)).filter(eligible).filter(recommendable);
             const ranking = rankTargets(live, await deps.owners(live.map(item => item.id)), userId, await placementOptions(input.cli));
             const recorded = ranking.targets.find(item => item.target_node === previous.nodeId);
             return alternativesFor({ ...ranking, ranked: ranking.ranked.filter(entry => !padded(entry.candidate.placed) &&
@@ -528,7 +533,7 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
         const owners = await deps.owners([...online.filter(eligible), ...(target ? [target] : []), ...(offline ? [offline] : [])]
           .map(item => item.id));
         const options = await placementOptions(input.cli);
-        const ranking: PlacementRanking = rankTargets(online.filter(eligible), owners, userId, options);
+        const ranking: PlacementRanking = rankTargets(online.filter(eligible).filter(recommendable), owners, userId, options);
         // A padded name is never offered: it would be refused the same way.
         const offered: PlacementRanking = { ...ranking, ranked: ranking.ranked.filter(entry => !padded(entry.candidate.placed) &&
           (!input.approval_profile || online.find(node => node.id === entry.candidate.id)?.approvalProfilesSupported)) };
@@ -562,9 +567,9 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
         if (ambiguous) {
           // Several nodes share the normalized key (for example case variants), live or offline. Relaycast keeps stored names
           // unique and selects by the exact trimmed name, so each of their ids reaches exactly one machine.
-          throw refuse("spawn_target_unavailable", undefined, undefined, undefined, { retryable: false, valid_targets: validTargets(online),
+          throw refuse("spawn_target_unavailable", undefined, undefined, undefined, { retryable: false, valid_targets: validTargets(online.filter(recommendable)),
             message: `target_node "${requested}" matches no node id and the names of ${named.length} nodes; ` +
-              `pass one of their ids as target_node: ${listTargets(named)}` });
+              `pass one of their ids as target_node: ${listTargets(named.filter(recommendable))}` });
         }
         if (unconfirmed) {
           throw refuse("spawn_target_unavailable", undefined, undefined, undefined, { retryable: unread === "failed",
@@ -579,9 +584,9 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
         if (!known) {
           // Neither an id nor a live name: say what the caller could pass instead. Retrying the same value will not
           // help, unless offline nodes could not be read: then it may be an offline node's id, and a retry can tell.
-          const valid = listTargets(listable(online));
+          const valid = listTargets(listable(online.filter(recommendable)));
           throw refuse("spawn_target_unavailable", undefined, undefined, undefined, { retryable: unread === "failed",
-            valid_targets: validTargets(online), message: unread === "failed"
+            valid_targets: validTargets(online.filter(recommendable)), message: unread === "failed"
               ? `target_node "${requested}" matches no live node id or name, and offline nodes could not be read to check whether ` +
                 `it is an offline node's id. Try again, or pass one of these live ids and names: ${valid}`
               : unread === "partial"
@@ -590,6 +595,7 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
                 : `target_node "${requested}" matches no live node id or name; valid ids and names: ${valid}` });
         }
         const placed = ranking.targets.find(item => item.target_node === known.id) ?? rankTargets([known], owners, userId, options).targets[0]!;
+        await deps.checkTaskTarget?.(placed);
         if (!placed.allowed) throw refuse("spawn_target_not_allowed", known, placed);
         // The launch goes out by name and Relaycast trims it, so a padded name cannot select its own node.
         // Offline too, by id or by name: renaming, not waiting, is what helps.
@@ -607,7 +613,6 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
               "this server reads, so it cannot be checked for this launch. Try again, or pass the id of a node from list_relay_spawn_targets." });
         }
         if (!target || !target.live) throw refuse("spawn_target_offline", known, placed);
-        await deps.checkTaskTarget?.(placed);
         if (!target.handlersLive || target.stale || target.name === "self") throw refuse("spawn_target_unavailable", target, placed);
         if (!target.capabilities.includes(`spawn:${input.cli}`)) throw refuse("spawn_harness_unavailable", target, placed);
         if (input.approval_profile && !target.approvalProfilesSupported) {

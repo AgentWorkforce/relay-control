@@ -236,7 +236,7 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
         await authorize(tx, true);
         return policy(tx);
       });
-      const result = await relaySpawnService(context, relaySpawnDeps(context)).targets(raw);
+      const result = await relaySpawnService(context, { ...relaySpawnDeps(context), taskDenied: denied }).targets(raw);
       return { ...result, targets: result.targets.filter((t) => t.allowed && !denied(t)) };
     },
     async spawn(id: string, raw: unknown) {
@@ -267,8 +267,10 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
       });
       deps.taskAuthority = authority(row.id);
       deps.taskKey = "task:" + row.id;
+      const denied = await policy(db);
+      deps.taskDenied = denied;
       deps.checkTaskTarget = async (target) => {
-        if ((await policy(db))(target)) throw new RelayTaskError(409, "spawn_target_denied");
+        if (denied(target)) throw new RelayTaskError(409, "spawn_target_denied");
         selected = target;
       };
       const task = [

@@ -31,9 +31,10 @@ const MCP_PATH = "/api/v1/mcp/shared-sessions";
 const FIRST_KEY = "rk_live_first";
 const OTHER_KEY = "rk_live_other";
 
-function node(id: string, name: string, options: { kind?: "desktop" | "broker" | null; teammates?: boolean; live?: boolean;
+function node(id: string, name: string, options: { machine?: string; kind?: "desktop" | "broker" | null; teammates?: boolean; live?: boolean;
   harnesses?: string[]; max?: number; active?: number; memory?: { availableGiB: number; totalGiB: number }; profiles?: boolean } = {}) {
   const configured: Record<string, unknown> = {};
+  if (options.machine) configured.machine = options.machine;
   // A fresh relay-node sample (metadata.live) when the test gives one.
   const live = options.memory ? { live: { observed_at: new Date().toISOString(), resources: { cpus: 8, load_1m: 1,
     memory_available_bytes: options.memory.availableGiB * 1024 ** 3, memory_total_bytes: options.memory.totalGiB * 1024 ** 3 } } } : {};
@@ -1235,3 +1236,30 @@ test("Relay tasks REST requester launches in_progress, refreshes and releases wi
   assert.equal(released.spawn.status,"released");
   assert.equal(released.task.owner_kind,null);
 });
+
+for (const deniedFirst of [true, false]) {
+  test(`Relay tasks resolve exact twins before policy and filter advice (denied first: ${deniedFirst})`, async t => {
+    const env = await setup(t);
+    const twins = [node("denied-id", "Twin", { machine: "ip-10-private" }), node("allowed-node", "twin")];
+    env.world.nodes.set(FIRST_KEY, deniedFirst ? twins : twins.reverse());
+    await env.claim("denied-id");
+    await env.claim("allowed-node");
+    const client = await env.connect();
+    const { task } = data(await client.callTool({ name: "create_relay_task", arguments: { title: "Resolve target" } }));
+    const spawn = (target_node: string) => client.callTool({ name: "spawn_relay_task_agent",
+      arguments: { task_id: task.id, cli: "codex", target_node } });
+    const picker = await fetch(env.origin + "/api/v1/workspaces/rc-first/spawn-targets",
+      { headers: { authorization: "Bearer " + env.ownerToken } });
+    assert.deepEqual((await picker.json() as { targets: { target_node: string }[] }).targets.map(t => t.target_node), ["allowed-node"]);
+    for (const name of ["missing", "TWIN"]) {
+      const refused = await spawn(name);
+      assert.equal(refused.isError, true);
+      assert.doesNotMatch(JSON.stringify(refused), /denied-id/);
+      assert.match(JSON.stringify(refused), /allowed-node/);
+    }
+    assert.match(JSON.stringify(await spawn("Twin")), /spawn_target_denied/);
+    assert.equal((await env.database.query("SELECT id FROM relay_spawns")).rows.length, 0);
+    assert.equal(data(await spawn("twin")).spawn.target_node, "allowed-node");
+    assert.equal(env.world.bodies.filter(b => b.path === "/v1/actions/spawn/invoke").length, 1);
+  });
+}

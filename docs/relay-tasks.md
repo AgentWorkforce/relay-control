@@ -1,6 +1,6 @@
 # Relay task API
 
-Control exposes both /api/v1 and /cloud/api/v1 under SELFHOST_FEATURES launch. Migration 0124 reuses the 0041 journal. Contract pinned to AgentWorkforce/cloud#7091 at 556f3cbe4a486ebb6a97d3a49978d604db46860b.
+Control exposes both /api/v1 and /cloud/api/v1 under SELFHOST_FEATURES launch. Migration 0124 reuses the 0041 journal. Contract pinned to AgentWorkforce/cloud#7091 at 41ac0f34116a260d1e0510f544b35ac2112d75a6.
 
 Workspace paths accept the same Cloud workspace ID or Desktop Relay workspace
 alias as the shared-session APIs. Login and current membership are required;
