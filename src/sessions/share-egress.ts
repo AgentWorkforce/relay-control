@@ -447,11 +447,15 @@ function redactCutoffPairs(value: string): string {
       if (!between.includes("}")) { related = true; break; }
     }
     if (!related) continue;
-    const escape = match[1]!;
+    const escapeLength = match[1]!.length;
     let end = start;
     while (end < value.length) {
       if (value[end] === "\n" || value[end] === "\r") break;
-      if (value.startsWith(`${escape}"`, end)) break;
+      if (value[end] === '"') {
+        let slashes = 0;
+        while (end - slashes - 1 >= start && value[end - slashes - 1] === "\\") slashes++;
+        if (slashes === escapeLength) { end -= slashes; break; }
+      }
       end++;
     }
     if (end <= start) continue;

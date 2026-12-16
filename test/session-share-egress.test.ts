@@ -510,6 +510,26 @@ test("credential labels own embedded JSON and cut-off name/value pairs", () => {
   ]) assert.ok(!redactShareText(value).includes(secret), value);
 });
 
+test("cut-off pair values close only at their matching quote escape depth", () => {
+  const secret = "aB3".repeat(10);
+  for (const depth of [0, 1, 3]) {
+    const quote = `${"\\".repeat(depth)}"`;
+    const innerQuote = `${"\\".repeat(depth + 1)}"`;
+    const fields = `${quote}name${quote}:${quote}Authorization${quote}`;
+    const neighbour = `${quote}keep${quote}:${quote}ordinary${quote}`;
+    for (const value of [
+      `a${innerQuote}b${secret}`,
+      `a${secret}${innerQuote}b`,
+      `a${secret}${innerQuote}`,
+    ]) {
+      const input = `{${quote}value${quote}:${quote}${value}${quote},${fields},${neighbour}`;
+      const output = redactShareText(input);
+      assert.ok(!output.includes(secret), `escape depth ${depth}: ${input}`);
+      assert.ok(output.includes(neighbour), `ordinary neighbour survives at escape depth ${depth}`);
+    }
+  }
+});
+
 test("share scrubber removes each credential through transcript wrappers", () => {
   const synthetic = "aB3".repeat(12);
   const pem = `-----BEGIN PRIVATE KEY-----\n${"Ab3+".repeat(12)}`;
