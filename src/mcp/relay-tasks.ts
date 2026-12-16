@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
+import { RelaycastCallError } from "../messaging/relaycast.js";
 import type { SqlExecutor } from "../database.js";
 import type { McpContext } from "./context.js";
 import { relaySpawnDeps, relaySpawnService, RelaySpawnAdmissionError, taskReceipt } from "./relay-spawn.js";
@@ -171,7 +172,6 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
         return { ...(await get(id)), spawn };
       } catch (error) {
         console.warn("Task lifecycle failed", operation, error instanceof RelayToolError ? "refusal" : "unavailable");
-        if (error instanceof RelayToolError) throw new RelayTaskError(409, "spawn_conflict");
         throw error;
       }
     },
@@ -290,8 +290,16 @@ export function taskFailure(error: unknown) {
   if (error instanceof RelaySpawnAdmissionError) return { status: 409, error: error.details };
   if (error instanceof RelayTaskError) return { status: error.status, error: { code: error.code } };
   if (error instanceof z.ZodError) return { status: 400, error: { code: "invalid_input" } };
-  if (error instanceof RelayToolError) return { status: 409, error: { code: "spawn_refused", message: error.message } };
-  return { status: 500, error: { code: "internal_error" } };
+  if (error instanceof RelayToolError) {
+    const message = error.message;
+    if (message === "This idempotency key already describes a different launch.")
+      return { status: 409, error: { code: "spawn_conflict", message } };
+    if (message.startsWith("Initialize MCP and retain Mcp-Session-Id"))
+      return { status: 400, error: { code: "invalid_spawn_context", message } };
+    return { status: 403, error: { code: "spawn_refused", message } };
+  }
+  if (error instanceof RelaycastCallError) return { status: 503, error: { code: "relay_unavailable" } };
+  return { status: 500, error: { code: "task_operation_failed" } };
 }
 export function registerTaskTools(server: McpServer, context: McpContext) {
   const service = taskService(context);
