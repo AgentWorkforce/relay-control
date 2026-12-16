@@ -6,7 +6,7 @@ import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { hashSecret } from "../src/crypto.js";
 import { migrate } from "../src/migrations.js";
-import { mcpReaderMarker, readSessionBody } from "../src/session-read.js";
+import { mcpReaderMarker, readSessionBody, readSessionRefusalCode } from "../src/session-read.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { close, listen, PGliteDatabase, request } from "./support/harness.js";
 
@@ -271,5 +271,16 @@ test("Share reader kind is fixed in internal mint and refresh bodies", () => {
   for (const kind of ["browser", "device", "mcp"] as const) {
     assert.deepEqual(readSessionBody(api, { ...identity, readerKind: kind }, { label: "x" }),
       { ...base, reader_kind: kind, label: "x" });
+  }
+});
+
+test("bounded relaygate refusal parsing accepts string codes only", async () => {
+  for (const body of ["relaygate_denied", '"relaygate_denied"', '{"error":"relaygate_denied"}',
+    '{"error":{"code":"relaygate_denied"}}']) {
+    assert.equal(await readSessionRefusalCode(new Response(body)), "relaygate_denied");
+  }
+  for (const body of ['{"error":123}', '{"error":{"code":123}}', '{"error":["relaygate_denied"]}',
+    '{"error":{"code":{"value":"relaygate_denied"}}}']) {
+    assert.equal(await readSessionRefusalCode(new Response(body)), undefined);
   }
 });

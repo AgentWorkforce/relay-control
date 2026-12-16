@@ -109,7 +109,7 @@ export function readSessionBody(
 }
 
 /** Read only the upstream error code, never its details or an unbounded body. Consumes the body. */
-export async function readSessionRefusalCode(response: Response): Promise<unknown> {
+export async function readSessionRefusalCode(response: Response): Promise<string | undefined> {
   try {
     const reader = response.body?.getReader();
     const chunks: Uint8Array[] = [];
@@ -125,7 +125,18 @@ export async function readSessionRefusalCode(response: Response): Promise<unknow
         }
       } finally { await reader.cancel(); }
     }
-    return size <= 4096 ? (JSON.parse(Buffer.concat(chunks).toString("utf8")) as { error?: unknown }).error : undefined;
+    if (size > 4096) return undefined;
+    const text = Buffer.concat(chunks).toString("utf8").trim();
+    let parsed: unknown;
+    try { parsed = JSON.parse(text); }
+    catch { return /^[a-z][a-z0-9_]{0,127}$/.test(text) ? text : undefined; }
+    if (typeof parsed === "string") return parsed;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+    const error = (parsed as { error?: unknown }).error;
+    if (typeof error === "string") return error;
+    if (!error || typeof error !== "object" || Array.isArray(error)) return undefined;
+    const code = (error as { code?: unknown }).code;
+    return typeof code === "string" ? code : undefined;
   } catch { return undefined; }
 }
 

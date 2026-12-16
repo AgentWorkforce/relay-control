@@ -16,14 +16,31 @@ test("Share mints a fixed reader kind only in gate mode and classifies gate refu
   const identity = { ownerUserId: owner, ownerOrganizationId: organization, ownerWorkspaceId: workspace,
     sessionId: "owned-session", source: "codex" };
   const other = { ...identity, ownerUserId: randomUUID(), ownerOrganizationId: randomUUID(), ownerWorkspaceId: randomUUID() };
+  const db = new PGliteDatabase(); t.after(() => db.close()); await migrate(db);
+  const keyring = { active: { id: "test", key: Buffer.alloc(32, 7) } };
+  const ownerToken = "sh_at_" + "z".repeat(43);
+  await db.query("INSERT INTO users(id,email,name) VALUES ($1,'owner@example.test','Owner'),($2,'other@example.test','Other')",
+    [owner, other.ownerUserId]);
+  await db.query("INSERT INTO organizations(id,name) VALUES ($1,'Owner org'),($2,'Other org')",
+    [organization, other.ownerOrganizationId]);
+  await db.query(`INSERT INTO workspaces(id,organization_id,name,relaycast_workspace_id,relaycast_api_key_ciphertext)
+    VALUES ($1,$2,'Owner workspace','rc-owner',$5),($3,$4,'Other workspace','rc-other',$5)`,
+    [workspace, organization, other.ownerWorkspaceId, other.ownerOrganizationId, encryptSecret("key", keyring.active)]);
+  await db.query("INSERT INTO organization_memberships(organization_id,user_id,role) VALUES ($1,$2,'member'),($3,$4,'member')",
+    [organization, owner, other.ownerOrganizationId, other.ownerUserId]);
+  await db.query(`INSERT INTO token_sessions(id,token_family_id,user_id,organization_id,workspace_id,scopes,
+    access_token_hash,refresh_token_hash,access_token_expires_at,refresh_token_expires_at,non_personal_sign_in)
+    VALUES ($1,$2,$3,$4,$5,ARRAY['account']::text[],$6,$7,now()+interval '1 day',now()+interval '1 day',false)`,
+    [randomUUID(), randomUUID(), owner, organization, workspace, hashSecret(ownerToken), hashSecret(randomUUID())]);
   const mintBodies: Record<string, unknown>[] = [];
-  let mintFailure: { status: number; error: string } | undefined;
+  let mintFailure: { status: number; error: string | { code: string }; plain?: boolean } | undefined;
   const issuer = createServer(async (req, res) => {
     const chunks: Buffer[] = [];
     for await (const chunk of req) chunks.push(Buffer.from(chunk));
     mintBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
     res.setHeader("content-type", "application/json");
-    if (mintFailure) { res.writeHead(mintFailure.status); res.end(JSON.stringify({ error: mintFailure.error })); return; }
+    if (mintFailure) { res.writeHead(mintFailure.status);
+      res.end(mintFailure.plain ? mintFailure.error as string : JSON.stringify({ error: mintFailure.error })); return; }
     const minted = mintBodies.at(-1)!;
     res.end(JSON.stringify({ sessionId: "read-session", userId: minted.userId, orgId: minted.orgId, workspaceId: minted.workspaceId,
       audience: issuerOrigin, scopes: ["rth:read"], accessToken: "rth_at_read_" + "a".repeat(43),
@@ -35,15 +52,16 @@ test("Share mints a fixed reader kind only in gate mode and classifies gate refu
     relaycastUrl: "http://relaycast.test", relaycastPublicUrl: "https://relaycast.test", relayhistoryUrl: issuerOrigin,
     sessionReadApi: { url: issuerOrigin, publicUrl: issuerOrigin, secret: "issuer-secret", mintReaderKind: true },
     relayhistoryPublicUrl: issuerOrigin, bootstrapToken: "bootstrap-token-that-is-at-least-32-bytes",
-    encryptionKeyring: { active: { id: "test", key: Buffer.alloc(32, 7) } }, internalServiceToken: null,
+    encryptionKeyring: keyring, internalServiceToken: null,
     oauthRedirectUrl: "https://control.test/callback", port: 3000, host: "127.0.0.1" };
-  const store = { memberRole: async () => "member" } as unknown as ControlPlaneStore;
-  let readFailure: { status: number; error: string } | undefined;
+  const store = new ControlPlaneStore(db, keyring, 0, { tenancy: "multi" });
+  let readFailure: { status: number; error: string | { code: string }; plain?: boolean } | undefined;
   const page = JSON.stringify({ sessionId: identity.sessionId, source: identity.source, eligible: true,
     generation: "one", uploadState: "unknown", title: null,
     summary: { short: { status: "not_available" }, long: { status: "not_available" } },
     analysis: { status: "not_available" }, events: [], nextCursor: null });
-  const historyFetch = (async (url: string | URL | Request) => readFailure ? new Response(JSON.stringify({ error: readFailure.error }),
+  const historyFetch = (async (url: string | URL | Request) => readFailure ? new Response(
+    readFailure.plain ? readFailure.error as string : JSON.stringify({ error: readFailure.error }),
     { status: readFailure.status }) : new Response(page, { headers: {
       "x-relayhistory-workspace-id": new URL(url instanceof Request ? url.url : String(url)).searchParams.get("workspace")!,
     } })) as typeof fetch;
@@ -57,32 +75,46 @@ test("Share mints a fixed reader kind only in gate mode and classifies gate refu
   assert.deepEqual(mintBodies[1], { userId: owner, orgId: organization, workspaceId: workspace,
     audience: issuerOrigin, scopes: ["rth:read"] });
   config.sessionReadApi!.mintReaderKind = true;
-  mintFailure = { status: 403, error: "relaygate_denied" };
+  mintFailure = { status: 403, error: "relaygate_denied", plain: true };
   assert.equal((await check.verify(identity, owner)).outcome, "unsupported");
   mintFailure = undefined;
   assert.equal(check.available(), true, "one person's policy refusal does not disable Share globally");
   assert.equal((await check.verify(other, other.ownerUserId, "create")).outcome, "owned_live_readable");
   assert.equal((await check.events(other, null, other.ownerUserId)).data !== undefined, true);
-  mintFailure = { status: 404, error: "relaygate_route_not_proxied" };
+  mintFailure = { status: 404, error: { code: "relaygate_route_not_proxied" } };
   const missingMintRoute = new PipelineShareCheck(config, store, historyFetch);
   assert.equal((await missingMintRoute.verify(identity, owner)).outcome, "unsupported");
   assert.equal(missingMintRoute.available(), false, "missing gate route affects the installation");
+  const mintApp = createServer(createApp({ config, store, sessionSharesEnabled: true, shareCheck: missingMintRoute }));
+  const mintOrigin = await listen(mintApp); t.after(() => close(mintApp));
+  assert.equal((await request(mintOrigin, "/api/v1/capabilities", { token: ownerToken })).body.capabilities.session_shares, false);
+  mintFailure = { status: 404, error: "relaygate_route_not_proxied", plain: true };
+  const plainMissingMintRoute = new PipelineShareCheck(config, store, historyFetch);
+  assert.equal((await plainMissingMintRoute.verify(identity, owner)).outcome, "unsupported");
+  assert.equal(plainMissingMintRoute.available(), false);
   mintFailure = { status: 503, error: "temporary" };
   const temporaryMint = new PipelineShareCheck(config, store, historyFetch);
   assert.equal((await temporaryMint.verify(identity, owner)).outcome, "unavailable");
   assert.equal(temporaryMint.available(), true);
   mintFailure = undefined;
   const retry = new PipelineShareCheck(config, store, historyFetch);
-  readFailure = { status: 403, error: "relaygate_denied" };
+  readFailure = { status: 403, error: "relaygate_denied", plain: true };
   assert.equal((await retry.verify(identity, owner)).outcome, "unsupported");
   readFailure = undefined;
   assert.equal(retry.available(), true, "one person's read-policy refusal does not disable Share globally");
   assert.equal((await retry.verify(other, other.ownerUserId, "create")).outcome, "owned_live_readable");
   assert.equal((await retry.events(other, null, other.ownerUserId)).data !== undefined, true);
-  readFailure = { status: 404, error: "relaygate_route_not_proxied" };
+  readFailure = { status: 404, error: { code: "relaygate_route_not_proxied" } };
   const missingReadRoute = new PipelineShareCheck(config, store, historyFetch);
   assert.equal((await missingReadRoute.verify(identity, owner)).outcome, "unsupported");
   assert.equal(missingReadRoute.available(), false);
+  const readApp = createServer(createApp({ config, store, sessionSharesEnabled: true, shareCheck: missingReadRoute }));
+  const readOrigin = await listen(readApp); t.after(() => close(readApp));
+  assert.equal((await request(readOrigin, "/api/v1/capabilities", { token: ownerToken })).body.capabilities.session_shares, false);
+  readFailure = { status: 404, error: "relaygate_route_not_proxied", plain: true };
+  const plainMissingReadRoute = new PipelineShareCheck(config, store, historyFetch);
+  assert.equal((await plainMissingReadRoute.verify(identity, owner)).outcome, "unsupported");
+  assert.equal(plainMissingReadRoute.available(), false);
   readFailure = { status: 503, error: "temporary" };
   const transient = new PipelineShareCheck(config, store, historyFetch);
   assert.equal((await transient.verify(identity, owner)).outcome, "unavailable");
