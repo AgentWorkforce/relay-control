@@ -17,7 +17,8 @@ test("share text scrubber stays bounded on hostile four MiB inputs and covers li
     "http://".repeat(600_000).slice(0, 4 * mib),
     "-----BEGIN PRIVATE KEY-----".repeat(170_000).slice(0, 4 * mib),
     ('{"url":"https://example.test/path","next":"http://example.test/a"},').repeat(80_000).slice(0, 4 * mib),
-    ...["a-", "eyJabcdefgh-", "abcdefgh.", "sh_a_", "token=", "/home/", "abcdef0123456789_-"].map(part => part.repeat(Math.ceil(4 * mib / part.length)).slice(0, 4 * mib)),
+    ...["a-", "eyJabcdefgh-", "abcdefgh.", "sh_a_", "token=", "/home/", "abcdef0123456789_-",
+      "-eyJ", "sh_at_", "sh_at_abc-", "-sk-", "Basic "].map(part => part.repeat(Math.ceil(4 * mib / part.length)).slice(0, 4 * mib)),
   ];
   redactShareText("http://example.test a- eyJabcdefgh- token=abc");
   for (const hostile of cases) {
@@ -59,6 +60,30 @@ test("share text scrubber stays bounded on hostile four MiB inputs and covers li
   assert.equal(redactShareText("https://example.test/path?token=abc123"), "[credential-bearing remote]");
   assert.equal(projectShareEvent({ eventId: "one", ts: "2026-12-16T00:00:00Z" },
     { sessionId: own.sessionId, source: "sh_at_abcdefghijklmnop" }, new Set())?.source, "[credential]");
+});
+
+test("share scrubber catches secrets beside punctuation, in JSON and in URL paths", () => {
+  const secrets = [
+    `ghp_${"A".repeat(24)}`, `github_pat_${"A".repeat(24)}`, `sk-${"A".repeat(24)}`,
+    `sk_live_${"A".repeat(24)}`, `rk_live_${"A".repeat(24)}`, `xoxb-${"A".repeat(24)}`,
+    `AKIA${"A".repeat(16)}`, `sh_at_${"A".repeat(24)}`, `rc_seat_${"A".repeat(24)}`,
+    `eyJabcdefgh.${"A".repeat(24)}.${"A".repeat(24)}`,
+  ];
+  for (const secret of secrets) {
+    for (const surrounding of [
+      secret, `${secret}.`, `${secret}...`, `${secret}.txt`, `-${secret}`, `.${secret}`,
+      `key-${secret}`, `MY_${secret}`, `{"value":"${secret}"}`, `https://example.test/path/${secret}/tail`,
+    ]) {
+      assert.ok(!redactShareText(surrounding).includes(secret), `leaked ${secret.slice(0, 12)} in ${surrounding.slice(0, 32)}`);
+    }
+  }
+  for (const secret of [
+    "token=abcdef123456789012", `secret = ${"a".repeat(26)}`,
+    "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+  ]) assert.ok(!redactShareText(secret).includes(secret), `leaked ${secret.slice(0, 20)}`);
+  for (const plain of [
+    "token = getAccessToken()", "the basic authentication flow", "risk-management-configuration-file",
+  ]) assert.equal(redactShareText(plain), plain);
 });
 
 test("share scrubber preserves ordinary identifiers and tracks issued token prefixes", () => {

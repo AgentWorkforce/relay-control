@@ -70,14 +70,23 @@ function redactIdentifiers(value: string, identifiers: ReadonlySet<string>): str
   return output.join("");
 }
 
-function credentialRun(run: string): boolean {
-  if (SHARE_REDACT_TOKEN_PREFIXES.some(prefix => run.startsWith(prefix) && run.length - prefix.length >= 16)) return true;
-  if (/^(?:gh[pousr]_|github_pat_)[A-Za-z0-9_-]{16,}$/.test(run) ||
-      /^(?:sk-|rk_live_|sk_live_|xox[a-z]-)[A-Za-z0-9_-]{8,}$/.test(run) ||
-      /^AKIA[0-9A-Z]{16}$/.test(run)) return true;
-  if (!run.startsWith("eyJ")) return false;
+const PREFIXED = new RegExp(`(?<![A-Za-z0-9])(?:(?:${[...SHARE_REDACT_TOKEN_PREFIXES,
+  "gh[pousr]_", "github_pat_", "rk_live_", "sk_live_"].join("|")})[A-Za-z0-9_-]{16,}|(?:sk-|xox[a-z]-)[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}(?![0-9A-Z]))`, "g");
+const B64 = /^[A-Za-z0-9_-]{8,}$/;
+
+/** Hide an eyJ header.payload.signature wherever it sits inside a token run. */
+function hideJwts(run: string): string {
+  if (!run.includes("eyJ")) return run;
   const parts = run.split(".");
-  return parts.length === 3 && parts.every(part => part.length >= 8 && /^[A-Za-z0-9_-]+$/.test(part));
+  const out: string[] = [];
+  for (let i = 0; i < parts.length; i++) {
+    const at = parts[i]!.search(/(?<![A-Za-z0-9])eyJ/);
+    if (at >= 0 && parts[i]!.length - at >= 8 && B64.test(parts[i + 1] ?? "") && B64.test(parts[i + 2] ?? "")) {
+      out.push(parts[i]!.slice(0, at) + "[credential]");
+      i += 2;
+    } else out.push(parts[i]!);
+  }
+  return out.join(".");
 }
 
 /** Explicit identifiers discovered in foreign-session metadata or evidence. */
@@ -134,12 +143,15 @@ export function redactShareText(value: string, foreignIds: ReadonlySet<string> =
       match => `${match.slice(0, match.lastIndexOf("/") + 1)}[redacted]`)
     .replace(/(?:\\\/cloud\\\/shared\\\/|\\\/(?:cloud\\\/)?connect\\\/)[A-Za-z0-9_-]+/gi,
       match => `${match.slice(0, match.lastIndexOf("\\/") + 2)}[redacted]`)
-    .replace(/[A-Za-z0-9_.-]+/g, run => credentialRun(run) ? "[credential]" : run)
+    .replace(PREFIXED, "[credential]")
+    .replace(/[A-Za-z0-9_.-]+/g, hideJwts)
+    .replace(/\bauthorization["']?[ \t]{0,16}[:=][ \t]{0,16}["']?Basic[ \t]{1,16}[A-Za-z0-9+/=_-]+/gi, "[credential]")
     .replace(/\bBearer[ \t]{1,16}[A-Za-z0-9._~+/-]{12,}/gi, "Bearer [credential]")
     .replace(/\b(AWS_SECRET_ACCESS_KEY|authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret|token)\b["']?[ \t]{0,16}[:=][ \t]{0,16}(["']?)([^\s"',;}]+)/gi,
       (match, key: string, quote: string, secret: string) =>
         /^(?:token|secret)$/i.test(key) && !quote &&
-        (secret.length < 12 || /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(secret)) ? match : "[credential]")
+        (secret.length < 12 || (secret.length < 24 && /^[A-Za-z_$]+$/.test(secret)) ||
+          /^[A-Za-z_$][A-Za-z0-9_$.]*\(/.test(secret)) ? match : "[credential]")
     .replace(/(?:[A-Za-z]:\\Users\\[^\\\s"'<>]+|\/Users\/[^/\s"'<>]+|\/home\/[^/\s"'<>]+)/g, "~");
 }
 
