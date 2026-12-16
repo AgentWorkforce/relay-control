@@ -5,7 +5,7 @@ import { loadDelegationSigning } from "../src/config.js";
 import { encryptSecret } from "../src/crypto.js";
 import type { SqlExecutor } from "../src/database.js";
 import { DelegationSigner, verifyDelegationJws } from "../src/delegation/jws.js";
-import { loadPolicy } from "../src/delegation/service.js";
+import { loadPolicy, resolveStanding } from "../src/delegation/service.js";
 import {
   actionIsValid,
   actionsCovered,
@@ -1289,6 +1289,13 @@ test("push: opening a PR redeems, a branch push fails closed without GitHub, sha
     assert.equal((await attest(target)).body.reason, "no_approval", target);
   }
   assert.equal((await attest(open.target, { conditions: [{ type: "ci_green" }] })).body.reason, "no_approval");
+});
+
+test("push: a target-owners entry never stands in for CODEOWNERS", () => {
+  const push = (target: string) => resolveStanding({ approvalOwnerId: "ada", recipientOwnerId: "bob", accept: "code_owners",
+    actions: [{ class: "push", target }], targetOwners: [{ pattern: "acme/*", owner_ids: ["ada"] }, { pattern: "acme/web", owner_ids: ["ada"] }] });
+  assert.equal(push("acme/web:pr-open:feat/x"), null);
+  assert.equal(push(`acme/web:feat/x@${"a".repeat(40)}`), null);
 });
 
 test("config_change: one exact setting of the recipient's own session, single-use, own owner only", async (t) => {

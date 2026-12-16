@@ -163,6 +163,7 @@ export function prOpsTarget(target: string): { pr: string; op: string } | null {
 
 /** The PR or repo an action's target names, for PR conditions and CODEOWNERS standing. */
 export function repoPart(action: Pick<Action, "class" | "target">): string {
+  if (action.class === "push") return parsePushTarget(action.target)?.repo ?? action.target;
   return action.class === "pr_ops" ? prOpsTarget(action.target)?.pr ?? action.target : action.target;
 }
 /** `<agent id>:<setting>=<value>`: a config_change action target, exact, no `*` (§16.1), as Cloud's CONFIG_TARGET. */
