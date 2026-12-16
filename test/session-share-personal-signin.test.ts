@@ -5,6 +5,8 @@ import { join } from "node:path";
 import test from "node:test";
 import { hashSecret } from "../src/crypto.js";
 import { DesktopMcpCredentials } from "../src/auth/desktop-mcp-credentials.js";
+import { createMcpOAuthProtocol } from "../src/mcp/oauth/protocol.js";
+import { McpOAuthSessions } from "../src/mcp/oauth/sessions.js";
 import { defaultMigrationsDirectory, migrate } from "../src/migrations.js";
 import { personalShareSignIn } from "../src/sessions/share-personal-signin.js";
 import { ControlPlaneStore, DASHBOARD_DEVICE_CLIENT } from "../src/store.js";
@@ -259,7 +261,7 @@ test("missing approval mark is not treated as personal", async t => {
   if (polled.kind === "issued") assert.equal((await f.principal(polled.tokens.accessToken)).nonPersonalSignIn,true);
 });
 
-test("schema detection retries after a negative result while the process stays up", async t => {
+test("schema detection retries and native, Desktop MCP and OAuth writers use appearing columns", async t => {
   const f = await provenanceFixture(t);
   for (const table of ["mcp_oauth_authorization_codes", "mcp_oauth_sessions"]) {
     await f.db.query(`ALTER TABLE ${table} DROP COLUMN personal_sign_in`);
@@ -268,6 +270,9 @@ test("schema detection retries after a negative result while the process stays u
   await f.db.query("ALTER TABLE token_sessions DROP COLUMN non_personal_sign_in");
   let now = 1_000;
   const store = new ControlPlaneStore(f.db,{active:{id:"test",key:Buffer.alloc(32,7)}},5,{originNow:()=>now});
+  const credentials = new DesktopMcpCredentials(f.db,tx=>store.sharePersonalOriginAvailable(tx));
+  const oauth = new McpOAuthSessions(f.db,{protocol:createMcpOAuthProtocol({publicOrigin:"https://control.test"}),
+    tenancyMode:"single",personalSignInColumn:tx=>store.sharePersonalOriginAvailable(tx)});
   store.enableSharePersonalOrigin();
   assert.equal(await store.sharePersonalOriginAvailable(),false);
   assert.equal((await store.readiness()).ready,false);
@@ -277,4 +282,23 @@ test("schema detection retries after a negative result while the process stays u
   now += 30_001;
   assert.equal(await store.sharePersonalOriginAvailable(),true);
   assert.equal((await store.readiness()).ready,true);
+  const parent = await f.session(false,["cli:auth","account","desktop:workspaces"],true);
+  const childToken = "cld_at_" + "c".repeat(43);
+  await credentials.issue({parentToken:parent.token,workspaceId:f.workspaceId,provider:"copilot",
+    installationId:randomUUID(),accessToken:childToken});
+  const childMark = await f.db.query<{non_personal_sign_in:boolean}>(`SELECT non_personal_sign_in
+    FROM token_sessions WHERE access_token_hash=$1`,[hashSecret(childToken)]);
+  assert.equal(childMark.rows[0]?.non_personal_sign_in,false,"Desktop MCP writes the personal mark after migration appears");
+  const clientId = `mcpc_${randomUUID()}`, grantId = randomUUID(), tokenFamilyId = randomUUID();
+  await f.db.query("INSERT INTO mcp_oauth_clients(client_id,redirect_uris) VALUES ($1,$2)",
+    [clientId,["https://example.test/callback"]]);
+  await f.db.query(`INSERT INTO mcp_oauth_grants
+    (id,client_id,user_id,organization_id,workspace_id,agent_name,scopes,resource,token_family_id)
+    VALUES ($1,$2,$3,$4,$5,'agent-probe',ARRAY['relay:mcp']::text[],'https://control.test/mcp',$6)`,
+    [grantId,clientId,f.userId,f.organizationId,f.workspaceId,tokenFamilyId]);
+  const issued = await f.db.transaction(tx=>oauth.issue(tx,{grantId,tokenFamilyId,userId:f.userId,
+    organizationId:f.organizationId,workspaceId:f.workspaceId,scopes:["relay:mcp"],personalSignIn:true}));
+  const oauthMark = await f.db.query<{personal_sign_in:boolean}>(`SELECT personal_sign_in
+    FROM mcp_oauth_sessions WHERE id=$1`,[issued.sessionId]);
+  assert.equal(oauthMark.rows[0]?.personal_sign_in,true,"OAuth writes the personal mark after migration appears");
 });
