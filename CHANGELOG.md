@@ -5,6 +5,8 @@ assigned at release.
 
 ## Unreleased
 
+- Fixed: a release target (`owner/repo:…`) is now governed by its repository when another person's approval is checked for code-owner standing, as in Cloud. Control reads no CODEOWNERS, so a `target-owners` entry no longer gives standing over a release. Only the recipient's own owner, or at a release gate the gate's own owner, can approve one. No migration.
+
 - Direct Readers can opt into workspace-bound session grouping with `SESSION_READ_DIRECT_WORK_GROUPS=true` when MCP reads are enabled and relaygate is absent. The default is off.
 
 - GPT-Live accepts iOS voice calls to named agents and uses the selected voice and speaking style.
