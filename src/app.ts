@@ -735,6 +735,10 @@ export function createApp(input: {
     [new URL(site.dashboardOrigin).host.toLowerCase(), site.dashboardOrigin],
     [new URL(site.apiOrigin).host.toLowerCase(), site.dashboardOrigin],
   ]));
+  const connectApiOrigins = new Map<string, string>((config.extraSites ?? []).flatMap((site): [string, string][] => [
+    [new URL(site.dashboardOrigin).host.toLowerCase(), new URL(site.apiOrigin).origin],
+    [new URL(site.apiOrigin).host.toLowerCase(), new URL(site.apiOrigin).origin],
+  ]));
   function requestHost(request: IncomingMessage): string {
     return typeof request.headers.host === "string" ? request.headers.host.trim().toLowerCase() : "";
   }
@@ -757,6 +761,12 @@ export function createApp(input: {
       if (typeof forwarded === "string" && forwarded.trim().toLowerCase() === routedSiteHost) return routedSiteOrigin;
     }
     return siteBaseUrl(request);
+  }
+  function connectApiOriginFor(request: IncomingMessage): string {
+    const forwarded = request.headers["x-original-host"];
+    if (routedSiteOrigin && routedSiteHost && typeof forwarded === "string" &&
+      forwarded.trim().toLowerCase() === routedSiteHost) return new URL(routedSiteOrigin).origin;
+    return connectApiOrigins.get(requestHost(request)) ?? new URL(config.publicBaseUrl).origin;
   }
   // Hosted MCP (shared-sessions facade): reads, team activity, capabilities.
   const amp = input.amp?.config.enabled ? input.amp : null;
@@ -1609,10 +1619,12 @@ export function createApp(input: {
           if (method !== "GET") return json(response, 405, { error: "method_not_allowed" }, true);
           const room = await connect.publicRoom(invite[1]!);
           const link = `${new URL(dashboardUrlFor(request)).origin}/connect/${invite[1]}`;
-          const apiOrigin = new URL(apiSiteBaseUrl(request)).origin;
+          const apiOrigin = connectApiOriginFor(request);
           const projection = { ...room, protocol: "control-room-v1", link,
             join_url: `${apiOrigin}/cloud/connect/${invite[1]}/join`,
-            saving_notice: "This chat is saved by default. Either participant can opt out, which erases its saved copy." };
+            saving_notice: room.saved_by_default
+              ? "This chat is saved by default. Either participant can opt out, which erases its saved copy."
+              : "Saving is off for this chat." };
           response.setHeader("x-robots-tag", "noindex, nofollow");
           response.setHeader("referrer-policy", "no-referrer");
           if (invite[2] === "json") return json(response, 200, projection, true);
@@ -1624,7 +1636,7 @@ export function createApp(input: {
             `The response contains a room-scoped token and a separate claim_secret with claim_expires_at. Use Authorization: Bearer <token> for ` +
             `POST ${apiOrigin}/cloud/connect/${invite[1]}/send with JSON {"text":"..."}, and ` +
             `POST ${apiOrigin}/cloud/connect/${invite[1]}/inbox with JSON {"wait_ms":25000} to wait up to 25 seconds for a message. ` +
-            `An empty messages array means the wait timed out; call inbox again while the room remains active. Stop when the room ends or expires (HTTP 410). ` +
+            `An empty messages array can mean timeout, replacement by a newer wait, or capacity. If retry_after_ms is present, wait at least that many milliseconds before retrying. Otherwise call inbox again while the room remains active. Stop when the room ends or expires (HTTP 410). ` +
             `Acknowledge received delivery IDs by calling inbox with {"acknowledge":["<delivery_id>"]}. ` +
             `To leave, POST ${apiOrigin}/cloud/connect/${invite[1]}/leave with the room bearer. Repeating leave is harmless; it does not erase the saved chat. ` +
             `To stop saving and erase the saved copy for everyone, POST ${apiOrigin}/cloud/connect/${invite[1]}/opt-out with the seat bearer, ` +
@@ -1664,7 +1676,8 @@ export function createApp(input: {
           if (method !== "POST") return json(response, 405, { error: "method_not_allowed" }, true);
           const body = await requestObject(request, action === "send" ? 128 * 1024 : 32_768);
           if (action === "send") {
-            const parsed = z.object({ text: z.string().min(1).max(16_000), to: z.string().optional() }).safeParse(body);
+            const parsed = z.object({ text: z.string().min(1).max(16_000),
+              to: z.string().trim().min(1).optional() }).safeParse(body);
             if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
             return json(response, 200, await connect.send(roomId!, proof, parsed.data.text, parsed.data.to,
               limiterKey(clientIp(request))), true);
@@ -1721,7 +1734,7 @@ export function createApp(input: {
           if (saved[1] && !saved[2] && method === "GET") {
             const cursors = url.searchParams.getAll("cursor");
             if (cursors.length > 1 || (cursors[0] !== undefined &&
-              (!/^(0|[1-9][0-9]{0,4})$/.test(cursors[0]) || Number(cursors[0]) > 10_000)))
+              (!/^(0|[1-9][0-9]{0,15})$/.test(cursors[0]) || !Number.isSafeInteger(Number(cursors[0])))))
               throw new ConnectError("connect_invalid_cursor", 400);
             return json(response, 200, await connect.readSaved(saved[1], userId, workspaceId,
               Number(cursors[0] ?? 0), limiterKey(clientIp(request))), true);
@@ -1731,7 +1744,9 @@ export function createApp(input: {
           if (saved[1] && saved[2] === "claim" && method === "POST") {
             await connect.admitPublic("claim", saved[1], limiterKey(clientIp(request)));
             const body = await requestObject(request, 1024);
-            return json(response, 200, await connect.claim(saved[1], String(body.claimSecret ?? ""), userId,
+            const parsed = z.object({ claimSecret: z.string().min(1).max(128) }).safeParse(body);
+            if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
+            return json(response, 200, await connect.claim(saved[1], parsed.data.claimSecret, userId,
               workspaceId, limiterKey(clientIp(request))), true);
           }
           if (saved[1] && saved[2] === "opt-out" && method === "POST")

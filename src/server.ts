@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { ownerInbox } from "./human-inbox/requests.js";
 import { ConnectStore } from "./connect/store.js";
+import { createConnectWake } from "./connect/wake.js";
 import { createInboxAlertJob } from "./human-inbox/alert-job.js";
 import { createInboxMaintenance } from "./human-inbox/maintenance.js";
 import { decryptSecret } from "./crypto.js";
@@ -237,7 +238,10 @@ const delegationRetention = createDelegationRetention({
 const providerCleanupAbort=new AbortController();
 let directoryRenewalTimer: ReturnType<typeof setInterval> | null = null;
 let connectExpiryTimer: ReturnType<typeof setInterval> | null = null;
-const connectStore = features.connect ? new ConnectStore(database) : null;
+const connectStore = features.connect ? new ConnectStore(database, () => new Date(), createConnectWake(store, {
+  database, keyring: config.encryptionKeyring, relaycastUrl: config.relaycastUrl,
+  relaygatePublicUrl: config.relaygatePublicUrl,
+})) : null;
 let providerCleanup: Promise<void> | undefined;
 const providerCleanupTimer = admin?.flowProviders ? setInterval(() => {
   if (!providerCleanup) providerCleanup = admin.flowProviders!.cleanup(providerCleanupAbort.signal)
@@ -316,7 +320,8 @@ async function start(): Promise<void> {
     connectExpiryTimer = setInterval(() => {
       if (running) return;
       running = true;
-      void connectStore.expire().then(() => connectStore.prune()).catch(() => console.error("[connect] expiry sweep failed"))
+      void connectStore.expire().then(() => connectStore.prune()).then(() => connectStore.retryWakes())
+        .catch(() => console.error("[connect] expiry sweep failed"))
         .finally(() => { running = false; });
     }, 60_000);
     connectExpiryTimer.unref();

@@ -12333,7 +12333,7 @@ paths:
               required: [text]
               properties:
                 text: { type: string, minLength: 1, maxLength: 16000 }
-                to: { type: string, description: Optional current seat name }
+                to: { type: string, minLength: 1, description: Optional nonempty current seat name; an empty value is 400 and never broadcasts }
       responses:
         "200": { description: Message ID, sequence, addressed deliveries and send time }
         "403": { description: Room seat bearer refused }
@@ -12457,7 +12457,7 @@ paths:
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
-        - { name: cursor, in: query, required: false, description: Next message sequence from the previous page., schema: { type: integer, minimum: 0, maximum: 10000 } }
+        - { name: cursor, in: query, required: false, description: Next message sequence from the previous page., schema: { type: integer, minimum: 0, maximum: 9007199254740991 } }
       responses:
         "200":
           description: Bounded page of saved messages only, never underlying sessions. Authorization is rechecked on every page.
