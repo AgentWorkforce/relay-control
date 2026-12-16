@@ -420,6 +420,26 @@ function telemetryWithObserver(observeError: TelemetryModule["observeError"]): T
   return { observeError, observeRequest: () => {}, handle: async () => false } as unknown as TelemetryModule;
 }
 
+test("a failed capability-link request redacts its token from every app error sink", async t => {
+  const token = "a".repeat(43);
+  const errors: unknown[] = [];
+  const requests: unknown[] = [];
+  const telemetry = {
+    observeError: (error: unknown, context: unknown) => errors.push({ error: String(error), context }),
+    observeRequest: (request: unknown) => requests.push(request),
+    handle: async () => { throw new Error(`failed /cloud/shared/${token}`); },
+  } as unknown as TelemetryModule;
+  const env = await setup(t, telemetry);
+  const log = t.mock.method(console, "error", () => {});
+  const response = await fetch(`${env.origin}/cloud/shared/${token}?cursor=${token}`);
+  assert.equal(response.status, 500);
+  const body = await response.text();
+  const captured = JSON.stringify({ errors, requests, logs: log.mock.calls.map(call => call.arguments), body });
+  assert.ok(!captured.includes(token));
+  assert.ok(!captured.includes("cursor="));
+  assert.match(captured, /\/cloud\/shared\/\[redacted\]/);
+});
+
 test("MCP telemetry failures and writable error names never leak or change the response", async t => {
   const observed = t.mock.fn((_error: unknown, _context: { path: string; status: number }) => { throw Error("SECRET observer failure"); });
   const env = await setup(t, telemetryWithObserver(observed));

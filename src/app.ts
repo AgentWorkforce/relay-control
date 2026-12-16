@@ -59,6 +59,7 @@ import {
 import { mcpReaderMarker, readerKindOf, readSessionRequest, readRefreshRequest, requestReadSession, SessionReadError } from "./session-read.js";
 import { readWorkGroups, workGroupsCursor, workGroupsError, type WorkGroupsOutcome } from "./session-intel-work-groups.js";
 import { bearer } from "./auth/bearer.js";
+import { safeRequestError, safeRequestTarget } from "./request-target.js";
 import { desktopDeviceStart } from "./auth/desktop-device-proof.js";
 import { z } from "zod";
 import {
@@ -1123,7 +1124,7 @@ export function createApp(input: {
           organizationId,
           actor: { kind: "bootstrap" },
           action: "bootstrap.access",
-          target: `${request.method ?? "GET"} ${new URL(request.url ?? "/", config.publicBaseUrl).pathname}`,
+          target: `${request.method ?? "GET"} ${safeRequestTarget(request.url, config.publicBaseUrl)}`,
         });
       }
       return auth;
@@ -1918,7 +1919,7 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
               `default-src 'none'; style-src 'unsafe-inline'; form-action ${[...formActionSources, pickerLoopback].join(" ")}; base-uri 'none'; frame-ancestors 'none'`,
           });
           response.end(desktopWorkspacePickerPage({
-            action: publicPath,
+            action: safeRequestTarget(request.url, config.publicBaseUrl),
             params: pickerParams,
             workspaces: workspaces.map((workspace) => ({
               id: workspace.id,
@@ -1991,7 +1992,7 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
             `default-src 'none'; style-src 'unsafe-inline'; form-action ${[...formActionSources, loopbackOrigin].join(" ")}; base-uri 'none'; frame-ancestors 'none'`,
         });
         response.end(desktopConsentPage({
-          action: publicPath,
+          action: safeRequestTarget(request.url, config.publicBaseUrl),
           params: consentParams,
           hostName: login.desktopHostName,
           workspaceName: target.workspaceName,
@@ -4070,12 +4071,12 @@ finally {button.disabled=false}
   }
 
   const handler = (request: IncomingMessage, response: ServerResponse): void => {
+    const safeTarget = safeRequestTarget(request.url, config.publicBaseUrl);
     // telemetry lane: aggregate usage per feature area (no bodies or queries).
     if (telemetry) {
-      const routePath = new URL(request.url ?? "/", config.publicBaseUrl).pathname;
       response.once("finish", () => telemetry.observeRequest({
         method: request.method ?? "GET",
-        path: routePath,
+        path: safeTarget,
         status: response.statusCode,
       }));
     }
@@ -4088,6 +4089,7 @@ finally {button.disabled=false}
     }
     void handle(request, response, writeJson).catch((error: unknown) => {
       const json = writeJson;
+      const reportError = safeRequestError(error, safeTarget);
       if (response.headersSent) {
         response.end();
         return;
@@ -4137,8 +4139,8 @@ finally {button.disabled=false}
         return;
       }
       if (error instanceof UpstreamError) {
-        telemetry?.observeError(error, {
-          path: new URL(request.url ?? "/", config.publicBaseUrl).pathname,
+        telemetry?.observeError(reportError, {
+          path: safeTarget,
           status: error.status ?? 502,
           component: "relayhistory",
         });
@@ -4187,14 +4189,14 @@ finally {button.disabled=false}
         }, true);
         return;
       }
-      telemetry?.observeError(error, {
-        path: new URL(request.url ?? "/", config.publicBaseUrl).pathname,
+      telemetry?.observeError(reportError, {
+        path: safeTarget,
         status: 500,
       });
       console.error("[selfhost-api] request failed", {
         method: request.method,
-        path: request.url,
-        error: error instanceof Error ? error.message : String(error),
+        path: safeTarget,
+        error: reportError instanceof Error ? reportError.message : String(reportError),
       });
       json(response, 500, { error: "internal", message: "Internal server error" }, true);
     });
