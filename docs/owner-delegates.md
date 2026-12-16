@@ -387,7 +387,9 @@ CODEOWNERS standing use the PR part.
   or `owner/repo:pr-open:<head>[-><base>]` (open a PR). The branch pushed, and
   a PR's head, is never a shared branch such as `main`, `trunk` or `release/*`.
 - **Grant target:** `owner/repo` or `owner/*`, covering both operations.
-- **Conditions:** `not_before` only. Not single use.
+- **Conditions:** `not_before` only. Not single use by itself, but an approval
+  can be: one made through `request_owner_approval` always is, so a second
+  redeem answers `consumed`.
 - **Redeem:** opening a PR redeems. A branch push is always
   `condition_unavailable` here: Cloud checks the live default branch and
   protection first, and relay-control reads no GitHub state.
