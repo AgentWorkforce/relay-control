@@ -12410,7 +12410,7 @@ paths:
       description: |
         Server derives owner, source, session, organization and workspace only
         from the saved share row. Rechecks expiry, revocation, owner membership,
-        session access and erasure/fence on every read. Expired and revoked saved shares answer 410; a current upstream proof refusal answers 422 share_not_available without revoking the row. V1 serves the transcript only;
+        session access and erasure/fence on every read. Expired and revoked shares, or shares whose owner left, answer 410. Any current upstream proof refusal answers 422 share_not_available without revoking the row. V1 serves the transcript only;
         title, summaries and analysis are not available. Redacts credentials from all untrusted text; no-store. Unknown IDs and other people's shares are indistinguishable.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       responses:
@@ -12460,7 +12460,7 @@ paths:
       description: |
         Same event page shape and incomplete-coverage handling as dashboard
         transcript reads. Cursor only selects a page within the saved share's
-        session; caller cannot select source, session or workspace. Expired and revoked saved shares answer 410; a current upstream proof refusal answers 422 share_not_available. Credentials
+        session; caller cannot select source, session or workspace. Expired and revoked shares, or shares whose owner left, answer 410; any current upstream proof refusal answers 422 share_not_available. Credentials
         are redacted from transcript and tool call text. uploadState is always unknown:
         the proven Pipeline read cannot establish whether another upload will arrive. No-store.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
@@ -12498,12 +12498,12 @@ paths:
       tags: [Session shares]
       operationId: openPublicSessionShare
       description: |
-        Control-served public link on a configured dashboard origin, rate limited and no-store. A configured API-origin request redirects to its dashboard before rendering. Unauthenticated
+        Control-served public link on a configured dashboard origin, rate limited per token and per address, and no-store. A configured API-origin request redirects to its dashboard before rendering. The preview uses only stored share state and current owner membership, without a Pipeline read, so it does not promise that transcript content remains available. Unauthenticated
         output contains only a null title, sharer display name capped at 120 characters, unavailable short summary and
         sign-in/connect instructions. Browser HTML uses a nonce CSP, escaped
         output, noindex and no-referrer; its button stores the token in sessionStorage and signs in if needed with a fixed /cloud/shared/continue return path, then claims,
         then navigates to /dashboard/shared/{shareId}. Markdown is the default
-        for agents and JSON is available on request. Never log the token.
+        for agents, names the sharer, says the link offers one transcript, gives its expiry, and instructs a personal Agent Relay connection followed by open_share with part=transcript. JSON is available on request. Never log the token.
       security: []
       parameters:
         - name: token
@@ -14001,11 +14001,11 @@ components:
         openCount:
           type: integer
           minimum: 0
-          description: Number of distinct signed-in recipients who have successfully opened detail at least once; preview bots, owner views and repeated refreshes do not increment it.
+          description: Number of distinct signed-in recipients who have successfully opened detail or an MCP transcript page at least once; preview bots, owner views and repeated refreshes do not increment it.
         lastOpenedAt:
           type: [string, "null"]
           format: date-time
-          description: Time of the most recent recipient's first successful signed-in detail open; never changed by preview bots or refreshes.
+          description: Time of the most recent recipient's first successful signed-in detail or MCP transcript open; never changed by preview bots or refreshes.
         savedBy:
           type: array
           items:
@@ -15482,7 +15482,7 @@ components:
         ranking:
           const: hybrid
     SessionShareEventPage:
-      description: Read-only one-session transcript projection. Text is untrusted and credential-redacted; event identifiers are opaque. No workspace member or machine metadata is included. Control normally requests at most 50 events; an oversized response retries at 10 then 1 event.
+      description: Read-only one-session transcript projection. Text is untrusted and credential-redacted; event identifiers are opaque. No workspace member or machine metadata is included. Control normally requests at most 50 events; a response over one MiB retries at 10 then 1 event. The single-event response can reach four MiB; above that, a saved reader gets 422 share_not_available.
       type: object
       additionalProperties: false
       required: [events, error, nextCursor, uploadState]
@@ -17084,7 +17084,7 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/SessionShareError" }
     SessionShareNotAvailable:
-      description: 422 share_not_available for a saved share whose current owner-scoped transcript proof refuses access. The row remains stored; this does not claim the link was revoked.
+      description: 422 share_not_available for a saved share whose current owner-scoped transcript proof refuses for any reason, including a single event over four MiB. The row remains stored; this does not claim the link was revoked.
       content:
         application/json:
           schema: { $ref: "#/components/schemas/SessionShareError" }

@@ -12,6 +12,7 @@ export class ShareError extends Error {
 const absent = () => new ShareError(404, "not_found", "Share not found");
 const unavailable = () => new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
 const ended = (status: "expired" | "revoked") => new ShareError(410, `share_${status}`, "This share has ended");
+const shareNotAvailable = () => new ShareError(422, "share_not_available", "This session cannot be shared now");
 const iso = (value: Date): string => value.toISOString();
 const displayName = (name: string | null): string => Array.from(redactShareText(name ?? "Unknown")
   .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, " ")
@@ -22,6 +23,7 @@ class AttestationMismatch extends Error {}
 export class SessionShareService {
   readonly rows: SessionShareStore;
   private readonly claimLimiter = new RateLimiter();
+  private readonly savedPageLimiter = new RateLimiter();
   constructor(private readonly deps: {
     store: ControlPlaneStore; check: SessionShareCheck; keyring: EncryptionKeyring;
     dashboardUrl: string; now?: () => Date;
@@ -53,8 +55,7 @@ export class SessionShareService {
     catch { throw unavailable(); }
     if (verdict.outcome === "unsupported") throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
     if (verdict.outcome === "unavailable") throw unavailable();
-    if (verdict.outcome === "refused") throw saved
-      ? new ShareError(422, "share_not_available", "This session cannot be shared now") : absent();
+    if (verdict.outcome === "refused") throw saved ? shareNotAvailable() : absent();
     if (!this.matches(this.identity(row), verdict.attested)) throw unavailable();
   }
 
@@ -214,6 +215,7 @@ export class SessionShareService {
     let raw: unknown;
     try { raw = await this.checkedRead(identity, this.deps.check.events(identity, upstreamCursor)); }
     catch (error) {
+      if (error instanceof ShareError && error.code === "too_large") throw saved ? shareNotAvailable() : absent();
       if (error instanceof ShareError &&
           ((error.status === 409 && error.code === "share_generation_changed") || error.code === "share_unsupported")) throw error;
       throw unavailable();
@@ -222,8 +224,7 @@ export class SessionShareService {
     const page = raw as { events?: unknown; nextCursor?: unknown; error?: unknown; incomplete?: unknown;
       eligible?: unknown; reason?: unknown; sessionId?: unknown; source?: unknown; uploadState?: unknown;
       title?: unknown; summary?: unknown; analysis?: unknown };
-    if (page.eligible === false) throw saved
-      ? new ShareError(422, "share_not_available", "This session cannot be shared now") : absent();
+    if (page.eligible === false) throw saved ? shareNotAvailable() : absent();
     const pipelinePage = page.eligible === true;
     if (pipelinePage && (page.sessionId !== row.session_id || page.source !== row.source ||
         page.uploadState !== "unknown" || page.title !== null ||
@@ -256,9 +257,23 @@ export class SessionShareService {
   async openTranscript(token: string, recipient: { userId: string; organizationId: string; workspaceId: string }, cursor: string | null): Promise<{
     received: Record<string, unknown>; page: Record<string, unknown>;
   }> {
+    if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw absent();
+    const lookup = this.savedPageLimiter.consume(`share-page-user:${recipient.userId}`, 120, 60_000);
+    if (!lookup.allowed) throw new ShareError(429, "rate_limited", "Too many share opens");
+    const matching = await this.rows.findByToken(token);
+    if (!matching) throw absent();
+    const existing = await this.rows.findReceived(matching.id, recipient.userId, recipient.workspaceId);
+    if (existing) {
+      const row = await this.storedSaved(existing.id, recipient.userId, recipient.workspaceId);
+      const page = await this.readPage(row, recipient.userId, cursor);
+      const latest = await this.storedSaved(row.id, recipient.userId, recipient.workspaceId);
+      const received = await this.receivedRow(latest);
+      if (received.status !== "active") throw ended("revoked");
+      await this.rows.markOpened(latest.id, recipient.userId, recipient.workspaceId);
+      return { received, page };
+    }
     const row = await this.claimCandidate(token, recipient);
-    const wasSaved = Boolean(await this.rows.findReceived(row.id, recipient.userId, recipient.workspaceId));
-    const page = await this.readPage(row, recipient.userId, cursor, wasSaved);
+    const page = await this.readPage(row, recipient.userId, cursor, false);
     const latest = await this.rows.findByToken(token);
     if (!latest || shareStatus(latest, this.now()) !== "active" ||
         !await this.deps.store.memberRole(latest.owner_organization_id, latest.owner_user_id)) throw absent();
@@ -267,21 +282,23 @@ export class SessionShareService {
     const received = await this.receivedRow(saved);
     if (received.status !== "active" ||
         !await this.deps.store.memberRole(saved.owner_organization_id, saved.owner_user_id)) throw absent();
+    await this.rows.markOpened(saved.id, recipient.userId, recipient.workspaceId);
     return { received, page };
   }
 
-  async preview(token: string): Promise<{ title: null; sharedBy: { name: string }; shortSummary: null; instructions: string }> {
+  async preview(token: string): Promise<{ title: null; sharedBy: { name: string }; shortSummary: null; instructions: string; expiresAt: string }> {
     if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw absent();
     const row = await this.rows.findByToken(token);
     if (!row) throw absent();
-    await this.live(row);
+    if (shareStatus(row, this.now()) !== "active" ||
+        !await this.deps.store.memberRole(row.owner_organization_id, row.owner_user_id)) throw absent();
     const latest = await this.rows.findByToken(token);
     if (!latest) throw absent();
     if (shareStatus(latest, this.now()) !== "active" ||
         !await this.deps.store.memberRole(latest.owner_organization_id, latest.owner_user_id)) throw absent();
     const name = await this.rows.ownerName(row.owner_user_id);
     return { title: null, sharedBy: { name: displayName(name) },
-      shortSummary: null,
-      instructions: "Connect Agent Relay, then call open_share with this link to read the stored transcript." };
+      shortSummary: null, expiresAt: iso(latest.expires_at),
+      instructions: "Connect Agent Relay with a personal account, then call open_share with this link and part=transcript to check whether the stored session is still available." };
   }
 }

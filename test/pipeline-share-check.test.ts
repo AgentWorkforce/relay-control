@@ -15,6 +15,7 @@ test("the production share adapter mints for the owner and reads only the proven
   let status = 200;
   let refusal: string | null = null;
   let overflow = false;
+  let hugeSingle = false;
   let workspaceHeader = owner.ownerWorkspaceId;
   const server = createServer(async (request, response) => {
     if (request.url === "/internal/v1/session-read/sessions") {
@@ -36,6 +37,9 @@ test("the production share adapter mints for the owner and reads only the proven
     response.writeHead(200, { "content-type": "application/json", "x-relayhistory-workspace-id": workspaceHeader });
     if (overflow && Number(new URL(request.url ?? "/", origin).searchParams.get("limit")) > 1) {
       response.end("x".repeat(1_048_600)); return;
+    }
+    if (hugeSingle && Number(new URL(request.url ?? "/", origin).searchParams.get("limit")) === 1) {
+      response.end("x".repeat(4_194_400)); return;
     }
     if (refusal) { response.end(JSON.stringify({ sessionId: owner.sessionId, source: owner.source, eligible: false, reason: refusal })); return; }
     response.end(JSON.stringify({ sessionId: owner.sessionId, source: owner.source, eligible: true, generation: "one",
@@ -88,4 +92,8 @@ test("the production share adapter mints for the owner and reads only the proven
   const unproxied = new PipelineShareCheck(config, store);
   assert.deepEqual(await unproxied.verify(owner), { outcome: "unsupported" });
   assert.equal(unproxied.available(), false);
+  status = 200; overflow = true; hugeSingle = true;
+  assert.deepEqual(await check.verify(owner), { outcome: "refused", reason: "too_large" });
+  await assert.rejects(check.events(owner, null), (error: unknown) =>
+    error instanceof ShareError && error.status === 422 && error.code === "too_large");
 });

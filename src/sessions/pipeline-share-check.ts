@@ -90,13 +90,17 @@ export class PipelineShareCheck implements SessionShareCheck {
           const item = await reader.read();
           if (item.done) break;
           size += item.value.byteLength;
-          if (size > 1_048_576) throw new SharePageOverflow();
+          if (size > (limit === 1 ? 4_194_304 : 1_048_576)) {
+            if (limit === 1) throw new ShareError(422, "too_large", "Session transcript page is too large");
+            throw new SharePageOverflow();
+          }
           chunks.push(item.value);
         }
       } finally { await reader.cancel(); }
       body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     } catch (error) {
-      if (error instanceof SharePageOverflow) throw error;
+      if (error instanceof SharePageOverflow ||
+          (error instanceof ShareError && error.code === "too_large")) throw error;
       throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
     }
     if (!body || typeof body !== "object" || Array.isArray(body)) throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
@@ -126,6 +130,7 @@ export class PipelineShareCheck implements SessionShareCheck {
     try { page = await this.firstPage(identity, 1) as Record<string, unknown>; }
     catch (error) {
       if (error instanceof ShareError && error.code === "share_unsupported") return { outcome: "unsupported" };
+      if (error instanceof ShareError && error.code === "too_large") return { outcome: "refused", reason: "too_large" };
       return { outcome: "unavailable" };
     }
     if (page.eligible !== true) return { outcome: "refused", reason: page.reason as

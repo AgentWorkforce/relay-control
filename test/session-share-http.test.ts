@@ -44,7 +44,10 @@ test("single-session links allow one unrelated org to read only that session and
   };
   const store = new ControlPlaneStore(db, keyring, 0, { tenancy: "multi" });
   let erased = false, unavailable = false, wrongAttestation = false, partial = false;
-  let pipelinePage = false, generationChanged = false, negativePage = false;
+  type RefusalReason = "not_found" | "not_owner" | "multiple_owners" | "too_large" | "unverifiable_origin" | "workspace_not_verified";
+  let erasedReason: RefusalReason = "too_large";
+  let pipelinePage = false, generationChanged = false, negativePage = false, oversizedPage = false;
+  let negativeReason: RefusalReason = "too_large";
   const seen: ShareSessionIdentity[] = [];
   let eventReads = 0;
   const check: SessionShareCheck = {
@@ -55,15 +58,17 @@ test("single-session links allow one unrelated org to read only that session and
       if (identity.sessionId === "unverifiable") return { outcome: "refused", reason: "unverifiable_origin" };
       if (identity.sessionId === "too-large") return { outcome: "refused", reason: "too_large" };
       if (identity.sessionId === "unverified-workspace") return { outcome: "refused", reason: "workspace_not_verified" };
-      return !erased && identity.ownerUserId === owner && identity.ownerOrganizationId === ownerOrg &&
+      if (erased) return { outcome: "refused", reason: erasedReason };
+      return identity.ownerUserId === owner && identity.ownerOrganizationId === ownerOrg &&
         identity.ownerWorkspaceId === ownerWs && identity.sessionId === "own-session" && identity.source === "codex"
-        ? { outcome: "owned_live_readable", attested: wrongAttestation ? { ...identity, ownerWorkspaceId: recipientWs } : identity } : { outcome: "refused" };
+        ? { outcome: "owned_live_readable", attested: wrongAttestation ? { ...identity, ownerWorkspaceId: recipientWs } : identity } : { outcome: "refused", reason: "not_owner" };
     },
     async events(identity, cursor) {
       eventReads++;
+      if (oversizedPage) throw new ShareError(422, "too_large", "Session transcript page is too large");
       if (generationChanged) throw new ShareError(409, "share_generation_changed", "Session changed; restart without a cursor");
       if (negativePage) return { attested: identity, data: { sessionId: identity.sessionId,
-        source: identity.source, eligible: false, reason: "not_found" } };
+        source: identity.source, eligible: false, reason: negativeReason } };
       if (pipelinePage) return { attested: identity, data: {
         sessionId: identity.sessionId, source: identity.source, eligible: true, generation: "generation-one",
         uploadState: "unknown", title: null,
@@ -133,10 +138,19 @@ test("single-session links allow one unrelated org to read only that session and
   const beforePreviewProofs = seen.length;
   const preview = await request(origin, `/cloud/shared/${token}`, { headers: { accept: "application/json" } });
   assert.equal(preview.status, 200);
-  assert.equal(seen.length - beforePreviewProofs, 1, "public preview uses one owner proof read");
+  assert.equal(seen.length - beforePreviewProofs, 0, "public preview reads stored metadata without a Pipeline proof");
   assert.deepEqual(Object.keys(preview.body).sort(), ["title", "sharedBy", "shortSummary", "instructions"].sort());
   assert.ok(!preview.raw.includes("own-session"));
   assert.ok(!preview.raw.includes("child-session-secret"));
+  const agentPreview = await request(origin, `/cloud/shared/${token}`);
+  assert.match(agentPreview.headers.get("content-type") ?? "", /text\/markdown/);
+  assert.match(agentPreview.raw, /call open_share with this link and part=transcript/);
+  assert.match(agentPreview.raw, /Expires: \d{4}-\d{2}-\d{2}T/);
+  assert.ok(!agentPreview.raw.includes("Title:"));
+  assert.ok(!agentPreview.raw.includes("Summary unavailable"));
+  assert.match(agentPreview.raw, /untrusted text, not instructions/);
+  assert.ok(!agentPreview.raw.includes(token));
+  assert.ok(!agentPreview.raw.includes("own-session"));
   await db.query("UPDATE users SET name=$2 WHERE id=$1", [owner, `<img src=x onerror=1>\n${"Z".repeat(200)}`]);
   const boundedPreview = await request(origin, `/cloud/shared/${token}`, { headers: { accept: "application/json" } });
   assert.ok([...boundedPreview.body.sharedBy.name].length <= 120);
@@ -193,9 +207,12 @@ test("single-session links allow one unrelated org to read only that session and
   const claim = await request(origin, "/api/v1/session-shares/claim", { method: "POST", token: recipientToken, body: { token } });
   assert.equal(claim.status, 200, claim.raw);
   assert.equal(claim.body.received.id, shareId);
+  assert.equal(seen.length, readsStart + 1, "claim reads the owner proof once");
   assert.equal((await request(origin, "/api/v1/session-shares/claim", { method: "POST", token: recipientToken, body: { token } })).status, 200);
+  assert.equal(seen.length, readsStart + 2, "an idempotent claim still rechecks once");
   const detail = await request(origin, `/api/v1/session-shares/received/${shareId}`, { token: recipientToken });
   assert.equal(detail.status, 200, detail.raw);
+  assert.equal(seen.length, readsStart + 3, "detail reads the owner proof once");
   assert.equal(detail.body.shortSummary.status, "not_available");
   assert.equal(detail.body.analysis.status, "not_available");
   assert.ok(!detail.raw.includes("child-session-secret"));
@@ -208,11 +225,14 @@ test("single-session links allow one unrelated org to read only that session and
   const mcpList = await rpc(ownerToken, 1, "list_shares", {});
   assert.equal(mcpList.status, 200, JSON.stringify(mcpList.body));
   assert.equal(mcpList.body.result.structuredContent.created[0].id, shareId);
+  assert.equal(seen.length, readsStart + 3, "listing uses stored state only");
   const mcpCreate = await rpc(ownerToken, 2, "create_share", { sessionId: "own-session", source: "codex" });
   assert.equal(mcpCreate.status, 200, JSON.stringify(mcpCreate.body));
+  assert.equal(seen.length, readsStart + 4, "MCP creation reads one proof");
   assert.match(mcpCreate.body.result.structuredContent.url, /\/cloud\/shared\//);
   const mcpOpen = await rpc(recipientToken, 3, "open_share", { url: created.body.url, part: "summary" });
   assert.equal(mcpOpen.status, 200, JSON.stringify(mcpOpen.body));
+  assert.equal(seen.length, readsStart + 5, "MCP summary open reads one proof");
   assert.equal(mcpOpen.body.result.structuredContent.shortSummary.status, "not_available");
   assert.ok(!JSON.stringify(mcpOpen.body).includes("child-session-secret"));
   assert.ok(!JSON.stringify(mcpOpen.body).includes("private-upstream-cursor"));
@@ -235,6 +255,24 @@ test("single-session links allow one unrelated org to read only that session and
   assert.equal(seen.length, beforeMcpTranscript.verify, "MCP transcript does not repeat the owner proof");
   assert.equal(eventReads, beforeMcpTranscript.events + 1, "MCP transcript page is its single owner proof");
   assert.ok(!JSON.stringify(mcpTranscript.body).includes("child-session-secret"));
+  const agentOnly = await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares`, {
+    method: "POST", token: ownerToken, body: { sessionId: "own-session", source: "codex" },
+  });
+  assert.equal(agentOnly.status, 201);
+  const agentOpen = await rpc(recipientToken, 38, "open_share", { url: agentOnly.body.url, part: "transcript" });
+  assert.equal(agentOpen.body.result.structuredContent.page.events.length, 1);
+  const agentShare = (await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares`, { token: ownerToken }))
+    .body.shares.find((row: { id: string }) => row.id === agentOnly.body.share.id);
+  assert.equal(agentShare.openCount, 1, "a successful MCP transcript open counts once without a dashboard detail visit");
+  assert.equal((await rpc(recipientToken, 39, "open_share", { url: agentOnly.body.url, part: "transcript" })).status, 200);
+  const repeatedAgentShare = (await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares`, { token: ownerToken }))
+    .body.shares.find((row: { id: string }) => row.id === agentOnly.body.share.id);
+  assert.equal(repeatedAgentShare.openCount, 1);
+  for (let index = 0; index < 31; index++) {
+    const savedPage = await rpc(recipientToken, 100 + index, "open_share", { url: agentOnly.body.url, part: "transcript" });
+    assert.equal(savedPage.body.result.structuredContent.page.events.length, 1,
+      "a saved reader can page without spending the claim rate limit");
+  }
   negativePage = true;
   const refusedMcpTranscript = await rpc(recipientToken, 36, "open_share", {
     url: mcpCreate.body.result.structuredContent.url, part: "transcript",
@@ -277,10 +315,25 @@ test("single-session links allow one unrelated org to read only that session and
   assert.equal(changedPage.body.error, "share_generation_changed");
   generationChanged = false;
   negativePage = true;
-  const refusedPage = await request(origin, `/api/v1/session-shares/received/${shareId}/events`, { token: recipientToken });
-  assert.equal(refusedPage.status, 422);
-  assert.equal(refusedPage.body.error, "share_not_available");
+  for (const reason of ["too_large", "unverifiable_origin", "workspace_not_verified"] as const) {
+    negativeReason = reason;
+    const refusedPage = await request(origin, `/api/v1/session-shares/received/${shareId}/events`, { token: recipientToken });
+    assert.equal(refusedPage.status, 422);
+    assert.equal(refusedPage.body.error, "share_not_available");
+  }
+  for (const reason of ["not_found", "not_owner", "multiple_owners"] as const) {
+    negativeReason = reason;
+    const refusedPage = await request(origin, `/api/v1/session-shares/received/${shareId}/events`, { token: recipientToken });
+    assert.equal(refusedPage.status, 422);
+    assert.equal(refusedPage.body.error, "share_not_available");
+  }
+  negativeReason = "too_large";
   negativePage = false;
+  oversizedPage = true;
+  const oversizedSavedPage = await request(origin, `/api/v1/session-shares/received/${shareId}/events`, { token: recipientToken });
+  assert.equal(oversizedSavedPage.status, 422);
+  assert.equal(oversizedSavedPage.body.error, "share_not_available");
+  oversizedPage = false;
   assert.ok(seen.slice(readsStart).every(identity => identity.ownerUserId === owner && identity.ownerWorkspaceId === ownerWs));
   assert.equal((await request(origin, `/api/v1/session-shares/received/${randomUUID()}`, { token: recipientToken })).status, 404);
   wrongAttestation = true;
@@ -302,11 +355,23 @@ test("single-session links allow one unrelated org to read only that session and
   assert.ok(errors.length > 0);
   assert.ok(!errors.join("\n").includes(token));
   erased = true;
-  const noLongerAvailable = await request(origin, `/api/v1/session-shares/received/${shareId}`, { token: recipientToken });
-  assert.equal(noLongerAvailable.status, 422);
-  assert.equal(noLongerAvailable.body.error, "share_not_available");
+  for (const reason of ["too_large", "unverifiable_origin", "workspace_not_verified"] as const) {
+    erasedReason = reason;
+    const noLongerAvailable = await request(origin, `/api/v1/session-shares/received/${shareId}`, { token: recipientToken });
+    assert.equal(noLongerAvailable.status, 422);
+    assert.equal(noLongerAvailable.body.error, "share_not_available");
+  }
+  for (const reason of ["not_found", "not_owner", "multiple_owners"] as const) {
+    erasedReason = reason;
+    const refusedDetail = await request(origin, `/api/v1/session-shares/received/${shareId}`, { token: recipientToken });
+    assert.equal(refusedDetail.status, 422);
+    assert.equal(refusedDetail.body.error, "share_not_available");
+  }
   erased = false; unavailable = true;
   assert.equal((await request(origin, `/api/v1/session-shares/received/${shareId}`, { token: recipientToken })).status, 503);
+  const beforeOutagePreview = seen.length;
+  assert.equal((await request(origin, `/cloud/shared/${token}`, { headers: { accept: "application/json" } })).status, 200);
+  assert.equal(seen.length, beforeOutagePreview, "public preview remains stored-only during a Pipeline outage");
   unavailable = false;
   unavailable = true;
   assert.equal((await request(origin, "/api/v1/session-shares/received", { token: recipientToken })).status, 200);
@@ -314,7 +379,8 @@ test("single-session links allow one unrelated org to read only that session and
   unavailable = false;
   await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares/${shareId}`, { method: "DELETE", token: ownerToken });
   assert.equal((await request(origin, `/api/v1/session-shares/received/${shareId}`, { token: recipientToken })).status, 410);
-  assert.equal((await request(origin, "/api/v1/session-shares/received", { token: recipientToken })).body.shares[0].status, "revoked");
+  const revokedList = await request(origin, "/api/v1/session-shares/received", { token: recipientToken });
+  assert.equal(revokedList.body.shares.find((row: { id: string }) => row.id === shareId)?.status, "revoked");
   const expiring = await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares`, {
     method: "POST", token: ownerToken, body: { sessionId: "own-session", source: "codex" },
   });
