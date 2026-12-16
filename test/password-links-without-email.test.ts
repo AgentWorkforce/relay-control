@@ -322,6 +322,22 @@ test("invite link with SMTP working: invites and registration are still emailed;
 
 // ---- owner-generated reset links ------------------------------------------------------------
 
+test("a dashboard session can create a reset link before the Share sign-in migration", async t => {
+  const ctx = await noSmtp(t);
+  for (const table of ["mcp_oauth_authorization_codes", "mcp_oauth_sessions"]) {
+    await ctx.database.query(`ALTER TABLE ${table} DROP COLUMN personal_sign_in`);
+  }
+  await ctx.database.query("ALTER TABLE device_authorizations DROP COLUMN approved_by_personal_sign_in");
+  await ctx.database.query("ALTER TABLE token_sessions DROP COLUMN non_personal_sign_in");
+  const owner = await ownerCookie(ctx);
+  const org = await organizationId(ctx);
+  await join(ctx, owner, "before-share-migration@acme.test");
+  const memberId = await userId(ctx, "before-share-migration@acme.test");
+  const created = await call(ctx.origin, resetLinkPath(org, memberId), { cookie: owner, json: {} });
+  assert.equal(created.status, 201, created.text);
+  assert.ok(resetToken(created.body.resetUrl));
+});
+
 test("reset link without SMTP: an owner creates one; the member sets a new password; every session is revoked; single use", async (t) => {
   const ctx = await noSmtp(t);
   const owner = await ownerCookie(ctx);
