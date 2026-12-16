@@ -83,7 +83,7 @@ const QUERY_SECRET_VALUE = /[?&](token|key|password|secret|auth|api[_-]?key|acce
 const SHARE_LINK = /((?:\/|\\{1,2}\/|%2f|%252f)?cloud(?:\/|\\{1,2}\/|%2f|%252f)shared(?:\/|\\{1,2}\/|%2f|%252f))([A-Za-z0-9_-]{16,})/gi;
 const CONNECT_LINK = /((?:\/|\\{1,2}\/|%2f|%252f)?(?:cloud(?:\/|\\{1,2}\/|%2f|%252f))?connect(?:\/|\\{1,2}\/|%2f|%252f))([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi;
 const ANSI_JWT = /(\x1b\[[0-9;]{1,16}m)eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g;
-const QUOTED_PASSWORD_START = /((?:[A-Za-z0-9_-]{0,48})?(?:password|passwd|pwd)(?:\\{0,4}["'])?[ \t]{0,16}[:=][ \t]{0,16}\\{0,4})(["'])/gi;
+const QUOTED_CREDENTIAL_START = /(?<![A-Za-z0-9_-])([A-Za-z0-9_-]{1,64})(?:\\{0,4}["'])?[ \t]{0,16}[:=][ \t]{0,16}(\\{0,4})(["'])/gi;
 const BASIC_AUTH = new RegExp(`${CREDENTIAL_BOUNDARY}authorization["']?[ \\t]{0,16}[:=][ \\t]{0,16}["']?Basic[ \\t]{1,16}[A-Za-z0-9+/=_-]+`, "gi");
 const BEARER = new RegExp(`${CREDENTIAL_BOUNDARY}Bearer[ \\t]{1,16}[A-Za-z0-9._~+/-]{12,}`, "gi");
 const KEY_VALUE = new RegExp(`${CREDENTIAL_BOUNDARY}([A-Za-z0-9_-]{0,48}(?:password|passwd|pwd|secret|token|key|authorization|_pass))(?:\\\\{0,4}["'])?[ \\t]{0,16}([:=])(?![=])[ \\t]{0,16}(\\\\{0,4}["']?)((?:\\\\(?!["'nrt])|[^\\s"',;}\\\\])+)`, "gi");
@@ -94,7 +94,8 @@ const HEADER_FIELD = /^(?:cookie|set-cookie|authorization|proxy-authorization)$/
 const EXTRA_SECRET_FIELD = /^(?:connect_id|x-amz-signature|x-amz-security-token|pass|passphrase|credentials?|private[_-]?key)$/i;
 const PAIR_NAME_FIELD = /^(?:name|key|header|headerName|field)$/i;
 const PAIR_VALUE_FIELD = /^(?:value|val|headerValue)$/i;
-const ARRAY_CREDENTIAL_NAME = /^(?:(?:[A-Za-z0-9]+[_-])+(?:password|passwd|pwd|secret|token|key|authorization|pass)|password|passwd|pwd|secret|token|key|authorization|pass|(?:api|access|refresh|client)(?:Key|Token|Secret))$/i;
+const COMPOUND_ARRAY_CREDENTIAL_NAME = /^(?:(?:[A-Za-z0-9]+[_-])+(?:password|passwd|pwd|secret|token|key|authorization|pass)|(?:api|access|refresh|client)(?:Key|Token|Secret))$/i;
+const BARE_ARRAY_CREDENTIAL_NAME = /^(?:password|passwd|pwd|secret|token|key|authorization|pass)$/i;
 const SHARE_JSON_MAX_DEPTH = 8;
 const SHARE_JSON_MAX_NODES = 50_000;
 const CONTENT_HIDDEN = "[content hidden]";
@@ -202,9 +203,11 @@ function redactJsonValue(value: unknown, depth: number, budget: { nodes: number 
         (value[1] === "run" || value[1] === "exec" || value[1] === "compose" && value[2] === "run") &&
         typeof item === "string" && /^\d{1,5}:\d{1,5}$/.test(item);
       if (index > 0 && typeof value[index - 1] === "string" &&
-          !dockerUser && (secretFlag(value[index - 1]) || value.length === 2 &&
+          !dockerUser && (secretFlag(value[index - 1]) ||
             (HEADER_FIELD.test(value[index - 1]) || EXTRA_SECRET_FIELD.test(value[index - 1]) ||
-              ARRAY_CREDENTIAL_NAME.test(value[index - 1])) && secretField(value[index - 1], item))) {
+              COMPOUND_ARRAY_CREDENTIAL_NAME.test(value[index - 1]) ||
+              value.length === 2 && BARE_ARRAY_CREDENTIAL_NAME.test(value[index - 1])) &&
+            secretField(value[index - 1], item))) {
         changed = true;
         return "[credential]";
       }
@@ -296,21 +299,26 @@ function redactSingleQuotedFields(value: string): string {
   return output.join("");
 }
 
-/** A quoted password can span a whole stored event; never expose its tail. */
-function redactQuotedPasswords(value: string): string {
+/** A quoted credential can contain JSON, commas, spaces or brackets. */
+function redactQuotedCredentials(value: string): string {
   const output: string[] = [];
   let from = 0;
-  QUOTED_PASSWORD_START.lastIndex = 0;
-  for (let match = QUOTED_PASSWORD_START.exec(value); match; match = QUOTED_PASSWORD_START.exec(value)) {
-    let end = QUOTED_PASSWORD_START.lastIndex;
+  QUOTED_CREDENTIAL_START.lastIndex = 0;
+  for (let match = QUOTED_CREDENTIAL_START.exec(value); match; match = QUOTED_CREDENTIAL_START.exec(value)) {
+    const start = QUOTED_CREDENTIAL_START.lastIndex;
+    let end = start;
     while (end < value.length) {
-      if (value[end] === match[2] && value[end - 1] !== "\\") break;
+      if (value[end] === match[3]) {
+        let slashes = 0;
+        while (end - slashes - 1 >= start && value[end - slashes - 1] === "\\") slashes++;
+        if (slashes === match[2]!.length) { end -= slashes; break; }
+      }
       end++;
     }
-    output.push(value.slice(from, match.index), `${match[1]}${match[2]}[credential]`);
-    if (end < value.length) { output.push(match[2]!); end++; }
+    if (!secretField(match[1]!, value.slice(start, end))) continue;
+    output.push(value.slice(from, start), "[credential]");
     from = end;
-    QUOTED_PASSWORD_START.lastIndex = end;
+    QUOTED_CREDENTIAL_START.lastIndex = end;
   }
   if (!output.length) return value;
   output.push(value.slice(from));
@@ -448,7 +456,7 @@ export function foreignSessionIds(value: unknown, ownSessionId: string): Set<str
 
 /** Plain transcript text and cut-off JSON still need a bounded credential scan. */
 function redactPlainText(value: string, redactIds: (value: string) => string): string {
-  let text = redactCutoffPairs(redactIds(value));
+  let text = maskPlainHeaders(redactCutoffPairs(redactIds(value)));
   // A lone quoted header is documentation, not key material. Check a bounded
   // preview before looking for a footer, so repeated headers remain linear.
   const keyHeader = /-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----/g;
@@ -482,7 +490,7 @@ function redactPlainText(value: string, redactIds: (value: string) => string): s
     }
     return url;
   });
-  text = redactQuotedPasswords(redactCommandSecrets(redactSingleQuotedFields(text)));
+  text = redactQuotedCredentials(redactCommandSecrets(redactSingleQuotedFields(text)));
   text = text.replace(/("(?:Cookie|Set-Cookie|Authorization|Proxy-Authorization)"[ \t]{0,16}:)[^\r\n]*/gi,
     (_, key: string) => `${key}[credential]`);
   return redactCookieHeaders(text
@@ -568,7 +576,7 @@ type EmbeddedRange = { start: number; end: number; children: EmbeddedRange[]; hi
 /** Project balanced JSON inside logs without re-scanning every later opener. */
 function redactEmbeddedJson(value: string, redactIds: (value: string) => string,
   budget: { nodes: number }, depth: number): string {
-  value = maskPlainHeaders(redactQuotedPasswords(value));
+  value = maskPlainHeaders(redactQuotedCredentials(value));
   const roots: EmbeddedRange[] = [];
   const stack: Array<{ start: number; opener: "{" | "["; children: EmbeddedRange[]; hidden?: boolean }> = [];
   let head = 0;

@@ -674,6 +674,9 @@ test("shared JSON keeps ordinary pairs and numeric Docker users", () => {
   for (const raw of [
     `["Cookie","sid=${secret}"]`,
     `["GITHUB_TOKEN","${secret}"]`,
+    `["Host","x","API_KEY","${secret}"]`,
+    `["Host","x","access_token","${secret}"]`,
+    `["Host","x","Authorization","${secret}","A","b"]`,
     `["curl","-u","bob:${secret}"]`,
   ]) assert.ok(!redactShareText(raw).includes(secret));
 });
@@ -688,6 +691,61 @@ test("hostile public keys and deep transcript fields fail closed", () => {
   const projected = projectShareEvent(event, own, new Set());
   assert.ok(projected);
   assert.ok(!JSON.stringify(projected).includes('"toString":"x"'));
+});
+
+test("credential values stay hidden across headers, assignments, arrays and wrappers", () => {
+  const secret = "hunter2TAILzz9";
+  const values = [secret, `a{}${secret}`, `a{"b":1}${secret}`, `[1]${secret}`, `}{${secret}`,
+    `a]${secret}[`, `{"t":"${secret}"}`, `a,${secret}`, `x {"a":[1]} ${secret}`];
+  const contexts: Array<(value: string) => string> = [
+    value => `password="${value.replace(/"/g, '\\"')}" end`,
+    value => `password='${value}' end`,
+    value => `Cookie: a=1; p=${value}; z=${secret}`,
+    value => `Set-Cookie: p=${value}; Path=/`,
+    value => `Authorization: Bearer ${value}`,
+    value => `curl -H 'Cookie: p=${value}' https://x.y`,
+    value => `curl -H "Authorization: Bearer ${value.replace(/"/g, '\\"')}" u`,
+    value => JSON.stringify({ password: value }),
+    value => JSON.stringify({ headers: [{ name: "Cookie", value }] }),
+    value => JSON.stringify({ headers: ["Cookie", value] }),
+    value => JSON.stringify({ headers: ["Accept", "x", "Cookie", value] }),
+    value => JSON.stringify({ rawHeaders: ["Host", "x", "Authorization", value, "A", "b"] }),
+    value => JSON.stringify({ argv: ["cli", "--token", value, "x"] }),
+    value => JSON.stringify({ argv: ["curl", "-u", value, "x"] }),
+    value => `{"password":${JSON.stringify(value)},"password":null}`,
+    value => `{"a":{"password":${JSON.stringify(value)}},"a":1}`,
+    value => `{"p\\u0061ssword":${JSON.stringify(value)},"password":null}`,
+    value => `export API_TOKEN="${value.replace(/"/g, '\\"')}"`,
+  ];
+  const wrappers: Array<(value: string) => string> = [
+    value => value,
+    value => JSON.stringify({ output: value }),
+    value => `log ${JSON.stringify({ o: value })} z`,
+    value => `a\n${value}\nb`,
+  ];
+  let count = 0;
+  contexts.forEach((context, contextIndex) => values.forEach((value, valueIndex) =>
+    wrappers.forEach((wrap, wrapperIndex) => {
+      const output = redactShareText(wrap(context(value)));
+      assert.ok(!output.includes(secret), `case ${contextIndex}/${valueIndex}/${wrapperIndex}`);
+      count++;
+    })));
+  assert.equal(count, 648);
+  for (const ordinary of [
+    '{"animals":["monkey","giraffe","elephant"]}',
+    '{"argv":["docker","exec","-u","1000:1000","x"]}',
+    'plain {"a":1} text',
+    '{"rows":[["id","key","value"],["1","ab","cd"]]}',
+    '{"public_key":"id"}',
+  ]) assert.equal(redactShareText(ordinary), ordinary);
+  assert.equal(redactShareText('{"a":1,"a":2}'), "[content hidden]");
+  for (const part of ["[", '{"a":1} ', '{"', 'password="{', 'Cookie: {', '{"a":1,"a":2} ', '"\\']) {
+    const input = part.repeat(Math.floor(4 * 1024 * 1024 / part.length));
+    const start = process.cpuUsage();
+    redactShareText(input);
+    const used = process.cpuUsage(start);
+    assert.ok((used.user + used.system) / 1000 < 2_000, `${part} must remain bounded`);
+  }
 });
 
 test("share scrubber removes each credential through transcript wrappers", () => {
