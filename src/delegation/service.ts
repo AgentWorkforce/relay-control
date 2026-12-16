@@ -1251,7 +1251,7 @@ export async function loadTargetOwners(executor: SqlExecutor, workspaceId: strin
  * owner always has standing. Under `code_owners`, another person must be a
  * code owner of each target:
  *
- * - Repo targets (`owner/repo`, `owner/repo#N`) resolve from CODEOWNERS
+ * - Repo targets (`owner/repo`, `owner/repo#N`, any release, a deploy of `owner/repo:env`) resolve from CODEOWNERS
  *   through a verified, linked GitHub account. relay-control has no verified
  *   person-to-GitHub link, so they fail closed.
  * - Other targets use the admin target-owners table: an entry whose
