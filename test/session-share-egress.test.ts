@@ -284,6 +284,56 @@ test("Share redaction covers nested headers and dotted passwords without erasing
   assert.ok((used.user + used.system) / 1000 < 5000, "malformed header arrays must remain linear");
 });
 
+test("Share JSON projection hides long credentials through six encoding layers", () => {
+  const longSecret = "A1b".repeat(1_667);
+  for (const secret of [longSecret, `sh_at_${"A1b".repeat(12)}`, `eyJabcdefgh.${"A1b".repeat(12)}.${"A1b".repeat(12)}`]) {
+    const containers: Array<Record<string, unknown>> = [
+      { Cookie: `sid=${secret}`, keep: "ordinary" },
+      { "Set-Cookie": [`a]b`, `sid=${secret}`], keep: "ordinary" },
+      { Authorization: `Bearer ${secret}`, keep: "ordinary" },
+      { "Proxy-Authorization": `Basic ${secret}`, keep: "ordinary" },
+      { argv: ["--token", secret], keep: "ordinary" },
+      { command: `--token "${secret}"`, keep: "ordinary" },
+      { password: secret, keep: "ordinary" },
+    ];
+    for (const container of containers) {
+      let encoded = JSON.stringify(container);
+      for (let layers = 0; layers <= 6; layers++) {
+        const output = redactShareText(encoded);
+        assert.ok(!output.includes(secret), `credential leaked through ${layers} JSON layers`);
+        let parsed: unknown = JSON.parse(output);
+        for (let i = 0; i < layers; i++) parsed = JSON.parse(parsed as string);
+        assert.equal((parsed as Record<string, unknown>).keep, "ordinary");
+        encoded = JSON.stringify(encoded);
+      }
+    }
+  }
+  for (const text of [
+    `--token "${longSecret}" ordinary`,
+    `curl -H 'Cookie: sid=${longSecret}' --next ordinary`,
+    `curl -u "user:${longSecret}" --next ordinary`,
+    `password="${longSecret} with spaces" ordinary`,
+  ]) {
+    const output = redactShareText(text);
+    assert.ok(!output.includes(longSecret));
+    assert.ok(output.includes("ordinary"));
+  }
+  const unchanged = ' { "note" : "ordinary", "keep" : 1 } ';
+  assert.equal(redactShareText(unchanged), unchanged);
+  assert.ok(!redactShareText(JSON.stringify({ output: child, keep: "ordinary" }), new Set([child])).includes(child));
+  assert.ok(!redactShareText(`{"Cookie":"sid=${longSecret}`).includes(longSecret));
+  let deep: unknown = { token: longSecret };
+  for (let i = 0; i < 10; i++) deep = { nested: deep };
+  const deepOutput = redactShareText(JSON.stringify(deep));
+  assert.ok(!deepOutput.includes(longSecret));
+  assert.ok(deepOutput.includes("[content hidden]"));
+  const many = JSON.stringify({ items: Array(50_100).fill("ordinary"), token: longSecret });
+  const manyOutput = redactShareText(many);
+  assert.ok(!manyOutput.includes(longSecret));
+  assert.ok(manyOutput.includes("[content hidden]"));
+  JSON.parse(manyOutput);
+});
+
 test("share scrubber removes each credential through transcript wrappers", () => {
   const synthetic = "aB3".repeat(12);
   const pem = `-----BEGIN PRIVATE KEY-----\n${"Ab3+".repeat(12)}`;

@@ -81,66 +81,87 @@ const QUERY_SECRET_VALUE = /[?&](token|key|password|secret|auth|api[_-]?key|acce
 const SHARE_LINK = /((?:\/|\\{1,2}\/|%2f|%252f)?cloud(?:\/|\\{1,2}\/|%2f|%252f)shared(?:\/|\\{1,2}\/|%2f|%252f))([A-Za-z0-9_-]{16,})/gi;
 const CONNECT_LINK = /((?:\/|\\{1,2}\/|%2f|%252f)?(?:cloud(?:\/|\\{1,2}\/|%2f|%252f))?connect(?:\/|\\{1,2}\/|%2f|%252f))([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi;
 const ANSI_JWT = /(\x1b\[[0-9;]{1,16}m)eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g;
-const QUOTED_PASSWORD = /((?:[A-Za-z0-9_-]{0,48})?(?:password|passwd|pwd)(?:\\{0,4}["'])?[ \t]{0,16}[:=][ \t]{0,16}\\{0,4})(["'])([^\r\n]{1,256}?)\2/gi;
+const QUOTED_PASSWORD_START = /((?:[A-Za-z0-9_-]{0,48})?(?:password|passwd|pwd)(?:\\{0,4}["'])?[ \t]{0,16}[:=][ \t]{0,16}\\{0,4})(["'])/gi;
 const BASIC_AUTH = new RegExp(`${CREDENTIAL_BOUNDARY}authorization["']?[ \\t]{0,16}[:=][ \\t]{0,16}["']?Basic[ \\t]{1,16}[A-Za-z0-9+/=_-]+`, "gi");
 const BEARER = new RegExp(`${CREDENTIAL_BOUNDARY}Bearer[ \\t]{1,16}[A-Za-z0-9._~+/-]{12,}`, "gi");
 const KEY_VALUE = new RegExp(`${CREDENTIAL_BOUNDARY}([A-Za-z0-9_-]{0,48}(?:password|passwd|pwd|secret|token|key|authorization|_pass))(?:\\\\{0,4}["'])?[ \\t]{0,16}([:=])(?![=])[ \\t]{0,16}(\\\\{0,4}["']?)((?:\\\\(?!["'nrt])|[^\\s"',;}\\\\])+)`, "gi");
-const CLI_SECRET_NAME = "(?:[a-z0-9_-]{0,32}(?:password|token|secret|api-key|secret-key|access-key|cookie)|user)";
-const CLI_SECRET = new RegExp(String.raw`--(?:${CLI_SECRET_NAME})(?:=|[ \t]{1,16})(?:\\{0,4}"[^"\r\n]{1,4096}\\{0,4}"|'[^'\r\n]{1,4096}'|[^\s"',;]{1,4096})`, "gi");
-const JSON_ARGV_SECRET = new RegExp(String.raw`((?:\\{0,4}")(?:--(?:${CLI_SECRET_NAME})|-u)(?:\\{0,4}")[ \t]{0,16},[ \t]{0,16}(?:\\{0,4}"))([^"\\\r\n]{1,4096})((?:\\{0,4}"))`, "gi");
+const SECRET_FLAG_NAME = /^(?:--(?:[a-z0-9_-]{0,32}(?:password|token|secret|api-key|secret-key|access-key|cookie)|user)|-u)$/i;
+const SECRET_FLAG = /(?:^|\s)(--[a-z0-9_-]{0,32}(?:password|token|secret|api-key|secret-key|access-key|cookie)|--user|-u)(?==|[ \t])/gi;
+const SECRET_FIELD = /(?:password|passwd|pwd|secret|token|key|authorization|_pass)$/i;
+const HEADER_FIELD = /^(?:cookie|set-cookie|authorization|proxy-authorization)$/i;
+const SHARE_JSON_MAX_DEPTH = 8;
+const SHARE_JSON_MAX_NODES = 50_000;
+const CONTENT_HIDDEN = "[content hidden]";
 
-/** Redact JSON and dictionary header values while retaining their string or array delimiters. */
-function redactHeaderFields(value: string): string {
-  const fields = /(\\{0,4})(["'])(?:Cookie|Set-Cookie|Authorization)\1\2[ \t]{0,16}:[ \t]{0,16}/gi;
-  const output: string[] = [];
-  let from = 0;
-  for (let match = fields.exec(value); match; match = fields.exec(value)) {
-    const start = fields.lastIndex;
-    const delimiter = `${match[1]}${match[2]}`;
-    const limit = value.length;
-    let end = start;
-    let replacement: string | null = null;
-    if (value[start] === "[") {
-      let inString = false;
-      let stringQuote = "";
-      for (end = start + 1; end < limit; end++) {
-        const char = value[end]!;
-        if (char === '"' || char === "'") {
-          let slashes = 0;
-          for (let i = end - 1; i >= start && value[i] === "\\" && slashes <= 4; i--) slashes++;
-          if (slashes === match[1]!.length) {
-            if (!inString) { inString = true; stringQuote = char; }
-            else if (char === stringQuote) inString = false;
-          }
-        } else if (char === "]" && !inString) {
-          end++;
-          replacement = `[${delimiter}[credential]${delimiter}]`;
-          break;
-        }
-      }
-    } else if (value.startsWith(delimiter, start)) {
-      const contentStart = start + delimiter.length;
-      for (end = contentStart; end < limit; end++) {
-        if (value.startsWith(delimiter, end)) {
-          let slashes = 0;
-          for (let i = end - 1; i >= contentStart && value[i] === "\\" && slashes <= 4; i--) slashes++;
-          if (slashes !== 0) continue;
-          end += delimiter.length;
-          replacement = `${delimiter}[credential]${delimiter}`;
-          break;
-        }
-      }
-    }
-    if (!replacement && value[start] === "[") replacement = `[${delimiter}[credential]${delimiter}]`;
-    else if (!replacement && value.startsWith(delimiter, start)) replacement = `${delimiter}[credential]${delimiter}`;
-    if (!replacement) continue;
-    output.push(value.slice(from, start), replacement);
-    from = end;
-    fields.lastIndex = end;
+function secretField(key: string, value: unknown): boolean {
+  if (HEADER_FIELD.test(key)) return true;
+  if (key.length > 64 || !SECRET_FIELD.test(key)) return false;
+  if (/^(?:primary|foreign|public|sort|partition|composite|unique)_key$|^max_tokens?$/i.test(key) &&
+      String(value).length < 16) return false;
+  if (record(value) && value.type === "string" && Object.keys(value).every(field =>
+    ["type", "description", "required"].includes(field))) return false;
+  if (typeof value === "string") {
+    if (/^(?:string|boolean|z\.string\(\)|process\.env\.[\w]+|os\.environ[\w.]+)$/.test(value)) return false;
+    if (/^key$/i.test(key) && /^[a-z]{1,8}$/i.test(value)) return false;
+    if (!/(?:password|passwd|pwd)$/i.test(key) && /^[a-z]+(?:[A-Z][a-z0-9]*)*$/.test(key) &&
+        /^[A-Za-z_$]+(?:\??\.[A-Za-z_$]+)+$/.test(value) && /[A-Z_$]/.test(value)) return false;
   }
-  if (!output.length) return value;
-  output.push(value.slice(from));
-  return output.join("");
+  return true;
+}
+
+function secretFlag(flag: string): boolean {
+  return SECRET_FLAG_NAME.test(flag) && !/^--max-tokens?$/i.test(flag);
+}
+
+function jsonInput(value: string): unknown {
+  if (!/^[ \t\r\n]*[\[{\"]/.test(value)) return undefined;
+  try {
+    const parsed: unknown = JSON.parse(value);
+    return typeof parsed === "string" || Array.isArray(parsed) || record(parsed) ? parsed : undefined;
+  } catch { return undefined; }
+}
+
+type JsonProjection = { value: unknown; changed: boolean };
+
+function redactJsonValue(value: unknown, depth: number, budget: { nodes: number }, foreignIds: ReadonlySet<string>): JsonProjection {
+  budget.nodes++;
+  if (depth > SHARE_JSON_MAX_DEPTH || budget.nodes > SHARE_JSON_MAX_NODES) {
+    return { value: CONTENT_HIDDEN, changed: true };
+  }
+  if (typeof value === "string") {
+    const nested = jsonInput(value);
+    if (nested !== undefined) {
+      const projected = redactJsonValue(nested, depth + 1, budget, foreignIds);
+      return projected.changed ? { value: JSON.stringify(projected.value), changed: true } : { value, changed: false };
+    }
+    const redacted = redactPlainText(value, foreignIds);
+    return { value: redacted, changed: redacted !== value };
+  }
+  if (Array.isArray(value)) {
+    let changed = false;
+    const result = value.map((item, index) => {
+      if (index > 0 && typeof value[index - 1] === "string" && secretFlag(value[index - 1])) {
+        changed = true;
+        return "[credential]";
+      }
+      const projected = redactJsonValue(item, depth + 1, budget, foreignIds);
+      changed ||= projected.changed;
+      return projected.value;
+    });
+    return { value: changed ? result : value, changed };
+  }
+  if (record(value)) {
+    let changed = false;
+    const result: RecordValue = Object.create(null) as RecordValue;
+    for (const [key, item] of Object.entries(value)) {
+      if (secretField(key, item)) { result[key] = "[credential]"; changed = true; continue; }
+      const projected = redactJsonValue(item, depth + 1, budget, foreignIds);
+      result[key] = projected.value;
+      changed ||= projected.changed;
+    }
+    return { value: changed ? result : value, changed };
+  }
+  return { value, changed: false };
 }
 
 /** Consume each cookie header once, stopping at its closing quote or line break. */
@@ -150,32 +171,97 @@ function redactCookieHeaders(value: string): string {
   let from = 0;
   for (let match = headers.exec(value); match; match = headers.exec(value)) {
     const start = headers.lastIndex;
-    let slashCount = 0;
-    if (match.index > 0 && value[match.index - 1] === '"') {
-      for (let i = match.index - 2; i >= 0 && value[i] === "\\" && slashCount < 4; i--) slashCount++;
-    }
-    let quote: string | null = match.index > 0 && value[match.index - 1] === '"'
-      ? `${"\\".repeat(slashCount)}"` : null;
-    if (!quote && /\\[nrt]$/.test(value.slice(Math.max(0, match.index - 2), match.index))) {
-      for (let i = match.index - 3; i >= Math.max(0, match.index - 256); i--) {
-        if (value[i] !== '"') continue;
-        let count = 0;
-        for (let j = i - 1; j >= 0 && value[j] === "\\" && count < 4; j--) count++;
-        quote = `${"\\".repeat(count)}"`;
-        break;
-      }
-    }
-    const limit = Math.min(value.length, start + 4096);
+    const quote = match.index > 0 && (value[match.index - 1] === '"' || value[match.index - 1] === "'")
+      ? value[match.index - 1] : null;
     let end = start;
-    while (end < limit) {
+    while (end < value.length) {
       if (value[end] === "\n" || value[end] === "\r" || value.slice(end, end + 2) === "\\n" ||
-          value.slice(end, end + 2) === "\\r" || (quote && value.startsWith(quote, end))) break;
+          value.slice(end, end + 2) === "\\r" || (quote && value[end] === quote && value[end - 1] !== "\\")) break;
       end++;
     }
     if (end === start) continue;
     output.push(value.slice(from, match.index), `${match[1]} [credential]`);
     from = end;
     headers.lastIndex = end;
+  }
+  if (!output.length) return value;
+  output.push(value.slice(from));
+  return output.join("");
+}
+
+/** Single-quoted dictionaries are not JSON, but their header values are private. */
+function redactSingleQuotedFields(value: string): string {
+  const fields = /'(?:Cookie|Set-Cookie|Authorization|Proxy-Authorization)'[ \t]{0,16}:[ \t]{0,16}'/gi;
+  const output: string[] = [];
+  let from = 0;
+  for (let match = fields.exec(value); match; match = fields.exec(value)) {
+    let end = fields.lastIndex;
+    while (end < value.length) {
+      if (value[end] === "'" && value[end - 1] !== "\\") break;
+      end++;
+    }
+    output.push(value.slice(from, fields.lastIndex), "[credential]");
+    from = end;
+    fields.lastIndex = end;
+  }
+  if (!output.length) return value;
+  output.push(value.slice(from));
+  return output.join("");
+}
+
+/** A quoted password can span a whole stored event; never expose its tail. */
+function redactQuotedPasswords(value: string): string {
+  const output: string[] = [];
+  let from = 0;
+  QUOTED_PASSWORD_START.lastIndex = 0;
+  for (let match = QUOTED_PASSWORD_START.exec(value); match; match = QUOTED_PASSWORD_START.exec(value)) {
+    let end = QUOTED_PASSWORD_START.lastIndex;
+    while (end < value.length) {
+      if (value[end] === match[2] && value[end - 1] !== "\\") break;
+      end++;
+    }
+    output.push(value.slice(from, match.index), `${match[1]}${match[2]}[credential]`);
+    if (end < value.length) { output.push(match[2]!); end++; }
+    from = end;
+    QUOTED_PASSWORD_START.lastIndex = end;
+  }
+  if (!output.length) return value;
+  output.push(value.slice(from));
+  return output.join("");
+}
+
+/** Redact command values without a fixed length cap or a search from every flag candidate. */
+function redactCommandSecrets(value: string): string {
+  SECRET_FLAG.lastIndex = 0;
+  const output: string[] = [];
+  let from = 0;
+  for (let match = SECRET_FLAG.exec(value); match; match = SECRET_FLAG.exec(value)) {
+    const flag = match[1]!;
+    let end = SECRET_FLAG.lastIndex;
+    if (value[end] === "=") end++;
+    else while (value[end] === " " || value[end] === "\t") end++;
+    if (end >= value.length || !secretFlag(flag)) continue;
+    const start = end;
+    const quote = value[end] === '"' || value[end] === "'" ? value[end++] : null;
+    if (quote) {
+      while (end < value.length) {
+        if (value[end] === quote && value[end - 1] !== "\\") { end++; break; }
+        end++;
+      }
+    } else {
+      while (end < value.length && !/[\s"',;]/.test(value[end]!)) end++;
+    }
+    if (end === start) continue;
+    const raw = value.slice(start, end);
+    if (flag.toLowerCase() === "-u") {
+      if (!raw.includes(":")) continue;
+      const before = value.slice(Math.max(0, match.index - 80), match.index);
+      if (/^\d{1,5}:\d{1,5}$/.test(raw) &&
+          /(?:^|\s)docker\s+(?:run|exec)(?:\s+[^\r\n]{0,64})?$/.test(before) && !/\bcurl\b/.test(before)) continue;
+    }
+    output.push(value.slice(from, match.index), match[0].slice(0, -flag.length), "[credential]");
+    from = end;
+    SECRET_FLAG.lastIndex = end;
   }
   if (!output.length) return value;
   output.push(value.slice(from));
@@ -233,8 +319,8 @@ export function foreignSessionIds(value: unknown, ownSessionId: string): Set<str
   return found;
 }
 
-/** A second egress barrier: ingest scrubs strings individually and cannot see assembled secrets. */
-export function redactShareText(value: string, foreignIds: ReadonlySet<string> = new Set()): string {
+/** Plain transcript text and cut-off JSON still need a bounded credential scan. */
+function redactPlainText(value: string, foreignIds: ReadonlySet<string>): string {
   let text = redactIdentifiers(value, foreignIds);
   // A lone quoted header is documentation, not key material. Check a bounded
   // preview before looking for a footer, so repeated headers remain linear.
@@ -269,7 +355,9 @@ export function redactShareText(value: string, foreignIds: ReadonlySet<string> =
     }
     return url;
   });
-  text = redactHeaderFields(text);
+  text = redactQuotedPasswords(redactCommandSecrets(redactSingleQuotedFields(text)));
+  text = text.replace(/("(?:Cookie|Set-Cookie|Authorization|Proxy-Authorization)"[ \t]{0,16}:)[^\r\n]*/gi,
+    (_, key: string) => `${key}[credential]`);
   return redactCookieHeaders(text
     .replace(SHARE_LINK, (_, path: string) => `${path}[redacted]`)
     .replace(CONNECT_LINK, (_, path: string) => `${path}[redacted]`)
@@ -278,19 +366,10 @@ export function redactShareText(value: string, foreignIds: ReadonlySet<string> =
     .replace(/[A-Za-z0-9_.-]+/g, hideJwts)
     .replace(BASIC_AUTH, "[credential]")
     .replace(BEARER, "Bearer [credential]")
-    .replace(JSON_ARGV_SECRET, (_, lead: string, _value: string, end: string) => `${lead}[credential]${end}`)
     .replace(/(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))((?:x-)?api-key)[ \t]{0,16}:[ \t]{0,16}["']?[^\s"',;}]+/gi,
       (_, key: string) => `${key}: [credential]`)
-    .replace(CLI_SECRET, match => /^--max-tokens?(?:=|[ \t]+)\d{1,6}$/i.test(match) ? match : "[credential]")
-    .replace(/(^|[ \t])(-u[ \t]{1,16})(\\{0,4}"[^"\\\r\n]{1,128}:[^"\\\r\n]{1,4096}\\{0,4}"|'[^':\r\n]{1,128}:[^'\r\n]{1,4096}'|[^\s:"',;]{1,128}:[^\s"',;]{1,4096})/g,
-      (match, lead: string, flag: string, value: string, offset: number, input: string) => {
-        const before = input.slice(Math.max(0, offset - 80), offset);
-        return /^\d{1,5}:\d{1,5}$/.test(value) && /(?:^|\s)docker\s+(?:run|exec)(?:\s+[^\r\n]{0,64})?$/.test(before) && !/\bcurl\b/.test(before)
-          ? match : `${lead}${flag}[credential]`;
-      })
     .replace(/\bauthorization[ \t]{0,16}:[ \t]{0,16}token[ \t]{1,16}[^\s"',;}]+/gi, "Authorization: token [credential]")
     .replace(/(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))(?:X-Amz-Signature|X-Amz-Security-Token)=[^\s"',;}]+/gi, "[credential]")
-    .replace(QUOTED_PASSWORD, (_, lead: string, quote: string) => `${lead}${quote}[credential]${quote}`)
     .replace(KEY_VALUE,
       (match, key: string, separator: string, quote: string, secret: string) => {
         if (secret === "[credential]") return match;
@@ -311,6 +390,14 @@ export function redactShareText(value: string, foreignIds: ReadonlySet<string> =
     .replace(/(?:[A-Za-z]:\\{1,2}Users\\{1,2}[^\\\s"'<>]+|\/Users\/[^/\s"'<>]+|\/home\/[^/\s"'<>]+|-Users-[^-\/\\\s"'<>]+)/g, "~")
     .replace(/(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))connect_id["']?[ \t]{0,16}[:=][ \t]{0,16}["']?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "connect_id=[redacted]")
     .replace(/\broom[ \t]{1,16}[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "room [redacted]"));
+}
+
+/** A second egress barrier: parse structured text before scrubbing leaf strings. */
+export function redactShareText(value: string, foreignIds: ReadonlySet<string> = new Set()): string {
+  const parsed = jsonInput(value);
+  if (parsed === undefined) return redactPlainText(value, foreignIds);
+  const projected = redactJsonValue(parsed, 0, { nodes: 0 }, foreignIds);
+  return projected.changed ? JSON.stringify(projected.value) : value;
 }
 
 export type ShareEvent = {
