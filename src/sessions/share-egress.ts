@@ -202,7 +202,7 @@ export function redactShareText(value: string, foreignIds: ReadonlySet<string> =
         if (!quote && /^(?:primary|foreign|public|sort|partition|composite|unique)_key$|^max_tokens?$/i.test(key) && secret.length < 16) return match;
         if (!quote && !/(?:password|passwd|pwd)$/i.test(key) && /^[A-Za-z_$]+(?:\??\.[A-Za-z_$]+)+$/.test(secret)) return match;
         if (/^(?:token|secret)$/i.test(key) && !quote && !match.startsWith(`${key}=`) &&
-            (secret.length < 12 || /[A-Z_$.]/.test(secret))) return match;
+            (secret.length < 12 || (secret.length < 24 && /^[A-Za-z_$.]+$/.test(secret) && /[A-Z_$.]/.test(secret)))) return match;
         if (/^password$/i.test(key) && separator === ":" && !quote && /^(?:string|click)$/i.test(secret)) return match;
         return "[credential]";
       })
