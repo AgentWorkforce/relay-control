@@ -89,10 +89,10 @@ const BASIC_AUTH = new RegExp(`${CREDENTIAL_BOUNDARY}authorization["']?[ \\t]{0,
 const BEARER = new RegExp(`${CREDENTIAL_BOUNDARY}Bearer[ \\t]{1,16}[A-Za-z0-9._~+/-]{12,}`, "gi");
 const KEY_VALUE = new RegExp(`${CREDENTIAL_BOUNDARY}([A-Za-z0-9_-]{0,48}(?:password|passwd|pwd|secret|token|key|authorization|_pass))(?:\\\\{0,4}["'])?[ \\t]{0,16}([:=])(?![=])[ \\t]{0,16}(\\\\{0,4}["']?)((?:\\\\(?!["'nrt])|[^\\s"',;}\\\\])+)`, "gi");
 const SECRET_FLAG_NAME = /^(?:--(?:[a-z0-9_-]{0,32}(?:password|token|secret|api-key|secret-key|access-key|cookie)|user)|-u)$/i;
-const SECRET_FLAG = /(?:^|[\s"'])(--[a-z0-9_-]{0,32}(?:password|token|secret|api-key|secret-key|access-key|cookie)|--user|-u)(?==|[ \t])/gi;
+const SECRET_FLAG = /(--[a-z0-9_-]{0,32}(?:password|token|secret|api-key|secret-key|access-key|cookie)|--user|(?<![A-Za-z0-9_-])-u)(?==|[ \t])/gi;
 const SECRET_FIELD = /(?:password|passwd|pwd|secret|token|key|authorization|_pass)$/i;
-const HEADER_FIELD = /^(?:cookie|set-cookie|authorization|proxy-authorization)$/i;
-const EXTRA_SECRET_FIELD = /^(?:connect_id|x-amz-signature|x-amz-security-token|pass|passphrase|credentials?|private[_-]?key)$/i;
+const HEADER_FIELD = /^(?:cookie|set-cookie|authorization|proxy-authorization):?$/i;
+const EXTRA_SECRET_FIELD = /^(?:(?:[A-Za-z0-9_-]*[_-])?connect_id|x-amz-signature|x-amz-security-token|pass|passphrase|credentials?|private[_-]?key)$/i;
 const PAIR_NAME_FIELD = /^(?:name|key|header|headerName|field)$/i;
 const PAIR_VALUE_FIELD = /^(?:value|val|headerValue)$/i;
 const COMPOUND_ARRAY_CREDENTIAL_NAME = /^(?:(?:[A-Za-z0-9]+[_-])+(?:password|passwd|pwd|secret|token|key|authorization|pass)|(?:api|access|refresh|client)(?:Key|Token|Secret))$/i;
@@ -107,16 +107,12 @@ function secretField(key: string, value: unknown): boolean {
       /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(value)) return true;
   if (EXTRA_SECRET_FIELD.test(key)) return typeof value === "string" || Array.isArray(value);
   if (HEADER_FIELD.test(key)) return true;
-  if (key.length > 64 || !SECRET_FIELD.test(key)) return false;
-  const primitiveLength = typeof value === "string" ? value.length
-    : typeof value === "number" || typeof value === "boolean" ? String(value).length : Infinity;
-  if (/^(?:primary|foreign|public|sort|partition|composite|unique)_key$|^max_tokens?$/i.test(key) &&
-      primitiveLength < 16) return false;
+  if (!SECRET_FIELD.test(key.slice(-64))) return false;
+  // The earlier egress barrier hid even short key values. Keep that floor.
   if (record(value) && value.type === "string" && Object.keys(value).every(field =>
     ["type", "description", "required"].includes(field))) return false;
   if (typeof value === "string") {
     if (/^(?:string|boolean|z\.string\(\)|process\.env\.[\w]+|os\.environ[\w.]+)$/.test(value)) return false;
-    if (/^key$/i.test(key) && /^[a-z]{1,8}$/i.test(value)) return false;
   }
   return true;
 }
@@ -163,14 +159,32 @@ function hasDuplicateJsonKeys(value: string): boolean {
 }
 
 type JsonProjection = { value: unknown; changed: boolean };
+type JsonBudget = { nodes: number; keyOpen?: "header" | "body" };
+const KEY_OPEN = /-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----(?![\s\S]*-----END )/;
+
+/** A PEM split across JSON strings still belongs to the same secret. */
+function splitKeyLeaf(value: string, budget: JsonBudget): boolean {
+  if (budget.keyOpen) {
+    if (/-----END [A-Z ]{0,32}PRIVATE KEY-----/.test(value)) { budget.keyOpen = undefined; return true; }
+    if (/^[\sA-Za-z0-9+/=]+$/.test(value) &&
+        (budget.keyOpen === "body" || /[A-Za-z0-9+/=]{16,}/.test(value))) {
+      budget.keyOpen = "body";
+      return true;
+    }
+  }
+  if (value.includes("-----BEGIN ") && KEY_OPEN.test(value)) budget.keyOpen = "header";
+  return false;
+}
 
 /** A bounded leaf can still contain structured text that needs a full walk. */
 function possiblyStructuredLeaf(value: string): boolean {
   return value.includes('"') && (value.includes("{") || value.includes("["));
 }
 
-function redactJsonValue(value: unknown, depth: number, budget: { nodes: number }, redactIds: (value: string) => string): JsonProjection {
+function redactJsonValue(value: unknown, depth: number, budget: JsonBudget, redactIds: (value: string) => string): JsonProjection {
   budget.nodes++;
+  if (typeof value === "string" && splitKeyLeaf(value, budget)) return { value: "[credential]", changed: true };
+  if (typeof value === "number" && redactIds(String(value)) !== String(value)) return { value: "[other session]", changed: true };
   if (depth > SHARE_JSON_MAX_DEPTH || budget.nodes > SHARE_JSON_MAX_NODES) {
     if (typeof value === "string" && !possiblyStructuredLeaf(value)) {
       const redacted = redactPlainText(value, redactIds);
@@ -237,7 +251,8 @@ function redactJsonValue(value: unknown, depth: number, budget: { nodes: number 
       }
       usedKeys.add(outputKey);
       changed ||= outputKey !== key;
-      const pairName = PAIR_NAME_FIELD.test(key) && typeof item === "string" && namedFields.includes(item);
+      const pairName = PAIR_NAME_FIELD.test(key) && key.toLowerCase() !== "key" &&
+        typeof item === "string" && namedFields.includes(item);
       const pairedValue = PAIR_VALUE_FIELD.test(key) && namedFields.some(name => secretField(name, item));
       if (pairedValue || (!pairName && secretField(key, item))) {
         result[outputKey] = "[credential]";
@@ -265,7 +280,8 @@ function redactCookieHeaders(value: string): string {
     let end = start;
     while (end < value.length) {
       if (value[end] === "\n" || value[end] === "\r" ||
-          (quote && value[end] === quote && value[end - 1] !== "\\")) break;
+          (quote && value[end] === quote && value[end - 1] !== "\\" &&
+            /^[\s,)\]}]?$/.test(value[end + 1] ?? ""))) break;
       end++;
     }
     if (end === start) continue;
@@ -380,7 +396,8 @@ function maskPlainHeaders(value: string): string {
         let end = index + header.length;
         while (end < value.length) {
           if (value[end] === "\n" || value[end] === "\r") break;
-          if (quote && value[end] === quote && value[end - 1] !== "\\") break;
+          if (quote && value[end] === quote && value[end - 1] !== "\\" &&
+              /^[\s,)\]}]?$/.test(value[end + 1] ?? "")) break;
           end++;
         }
         output.push(value.slice(from, index), `${header} [credential]`);
@@ -494,6 +511,14 @@ export function foreignSessionIds(value: unknown, ownSessionId: string): Set<str
 /** Plain transcript text and cut-off JSON still need a bounded credential scan. */
 function redactPlainText(value: string, redactIds: (value: string) => string): string {
   let text = redactQuotedFlagValues(maskPlainHeaders(redactCutoffPairs(redactIds(value))));
+  text = text.replace(/\b([A-Za-z_$][A-Za-z0-9_$]*\[(?:\d+|["'][A-Za-z_-]+["'])\])([ \t]*[:=][ \t]*)(["']?[^\s,;"']+["']?)/g,
+    (match, label: string, separator: string) => {
+      const container = label.slice(0, label.indexOf("["));
+      const field = /\[["']([A-Za-z_-]+)["']\]/.exec(label)?.[1];
+      return (
+      /(?:tokens?|secrets?|passwords?)$/i.test(container) || field && secretField(field, "synthetic-secret")
+        ? `${label}${separator}[credential]` : match);
+    });
   // A lone quoted header is documentation, not key material. Check a bounded
   // preview before looking for a footer, so repeated headers remain linear.
   const keyHeader = /-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----/g;
@@ -596,7 +621,9 @@ function redactCutoffPairs(value: string): string {
     for (let index = nearby; index < names.length && names[index]!.start <= match.index + 200; index++) {
       const name = names[index]!;
       const between = value.slice(Math.min(name.end, start), Math.max(name.start, match.index));
-      if (!between.includes("}") && secretField(name.name, actualValue)) { related = true; break; }
+      const ordinarySchema = /^(?:primary|foreign|public|sort|partition|composite|unique)_key$|^max_tokens?$/i.test(name.name) &&
+        actualValue.length < 16;
+      if (!between.includes("}") && !ordinarySchema && secretField(name.name, actualValue)) { related = true; break; }
     }
     if (!related) continue;
     output.push(value.slice(from, start), "[credential]");
@@ -612,7 +639,7 @@ type EmbeddedRange = { start: number; end: number; children: EmbeddedRange[]; hi
 
 /** Project balanced JSON inside logs without re-scanning every later opener. */
 function redactEmbeddedJson(value: string, redactIds: (value: string) => string,
-  budget: { nodes: number }, depth: number): string {
+  budget: JsonBudget, depth: number): string {
   value = maskPlainHeaders(redactQuotedCredentials(redactQuotedFlagValues(value)));
   const roots: EmbeddedRange[] = [];
   const stack: Array<{ start: number; opener: "{" | "["; children: EmbeddedRange[]; hidden?: boolean }> = [];
@@ -655,7 +682,7 @@ function redactEmbeddedJson(value: string, redactIds: (value: string) => string,
   }
   for (let index = head; index < stack.length; index++) roots.push(...stack[index]!.children);
   if (!roots.length) return redactPlainText(value, redactIds);
-  const selected: Array<{ start: number; end: number; output: string }> = [];
+  const selected: Array<{ start: number; end: number; output: string; parsed?: unknown }> = [];
   const visit = (range: EmbeddedRange, depth: number): void => {
     if (range.hidden) {
       const raw = value.slice(range.start, range.end);
@@ -664,6 +691,8 @@ function redactEmbeddedJson(value: string, redactIds: (value: string) => string,
       return;
     }
     const raw = value.slice(range.start, range.end);
+    if (raw.startsWith("[") && range.start > 0 && /[A-Za-z0-9_$]/.test(value[range.start - 1]!)) return;
+    if (!raw.includes('"') && !sensitiveJsonLead(value.slice(Math.max(0, range.start - 160), range.start))) return;
     const parsed = jsonInput(raw);
     if (parsed !== undefined && typeof parsed !== "string") {
       if (hasDuplicateJsonKeys(raw)) {
@@ -672,7 +701,7 @@ function redactEmbeddedJson(value: string, redactIds: (value: string) => string,
       }
       const projected = redactJsonValue(parsed, depth, budget, redactIds);
       selected.push({ start: range.start, end: range.end,
-        output: projected.changed ? JSON.stringify(projected.value) : raw });
+        output: projected.changed ? JSON.stringify(projected.value) : raw, parsed });
       return;
     }
     if (depth < 3) for (const child of range.children) visit(child, depth + 1);
@@ -686,7 +715,7 @@ function redactEmbeddedJson(value: string, redactIds: (value: string) => string,
     const gap = value.slice(from, range.start);
     const whitespaceOnly = /^[\s]*$/.test(gap);
     output.push(whitespaceOnly ? gap : redactPlainText(gap, redactIds),
-      !whitespaceOnly && sensitiveJsonLead(gap) ? "[credential]" : range.output);
+      !whitespaceOnly && sensitiveJsonLead(gap, range.parsed) ? "[credential]" : range.output);
     from = range.end;
   }
   output.push(redactPlainText(value.slice(from), redactIds));
@@ -694,13 +723,14 @@ function redactEmbeddedJson(value: string, redactIds: (value: string) => string,
 }
 
 /** A credential label immediately before a structured value owns that value. */
-function sensitiveJsonLead(gap: string): boolean {
+function sensitiveJsonLead(gap: string, parsed?: unknown): boolean {
   const tail = gap.slice(-160);
   if (/(?:^|[\s"'])(?:Set-)?Cookie[ \t]{0,16}:[ \t]{0,16}$/i.test(tail)) return true;
   if (/(?:^|[\s"'])?(?:Proxy-)?Authorization[ \t]{0,16}:[ \t]{0,16}(?:(?:token|Bearer|Basic)[ \t]{1,16})?$/i.test(tail)) return true;
   if (/(?:^|\s)--[a-z0-9_-]{0,32}(?:password|token|secret|api-key|cookie)(?:=|[ \t]{1,16})$/i.test(tail)) return true;
-  const key = /(?:^|[\s"'])([A-Za-z0-9_-]{1,64})[ \t]{0,16}[:=][ \t]{0,16}$/i.exec(tail)?.[1];
+  const key = /(?:^|[\s"'])([A-Za-z0-9_-]{1,64})(?:\\{0,4}["'])?[ \t]{0,16}[:=][ \t]{0,16}$/i.exec(tail)?.[1];
   if (!key || /^(?:(?:primary|foreign|public|sort|partition|composite|unique)_key|max_tokens?|keys?)$/i.test(key)) return false;
+  if (record(parsed) && parsed.type === "string" && !secretField(key, parsed)) return false;
   return secretField(key, "synthetic-secret");
 }
 
@@ -721,15 +751,13 @@ export function redactShareText(value: string, foreignIds: ReadonlySet<string> =
   if (value.length >= 1_048_576 && output.length > value.length * 2) return CONTENT_HIDDEN;
   // Keep the pre-JSON rules as a floor. Both scrubbers inspect the original
   // text, so an earlier structured rewrite cannot remove a legacy match.
-  const originalRuns = new Set(value.match(/[A-Za-z0-9_-]{12,}/g) ?? []);
-  if (!originalRuns.size) return output;
-  const outputRuns = new Set(output.match(/[A-Za-z0-9_-]{12,}/g) ?? []);
-  if (![...originalRuns].some(run => outputRuns.has(run))) return output;
+  const originalRuns = new Set(value.match(/[A-Za-z0-9_]{8,}/g) ?? []);
+  const outputRuns = new Set(output.match(/[A-Za-z0-9_]{8,}/g) ?? []);
   const legacy = redactLegacyShareText(value, foreignIds);
-  const legacyRuns = new Set(legacy.match(/[A-Za-z0-9_-]{12,}/g) ?? []);
+  const legacyRuns = new Set(legacy.match(/[A-Za-z0-9_]{8,}/g) ?? []);
   const missed = new Set<string>();
   for (const run of originalRuns) if (outputRuns.has(run) && !legacyRuns.has(run)) missed.add(run);
-  if (missed.size > 5_000) return CONTENT_HIDDEN;
+  if (missed.size > 5_000 || [...missed].reduce((size, fragment) => size + fragment.length, 0) > 1_000_000) return CONTENT_HIDDEN;
   return missed.size ? identifierRedactor(missed, "[credential]")(output) : output;
 }
 
