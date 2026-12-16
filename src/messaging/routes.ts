@@ -392,11 +392,15 @@ export function createMessagingHandler(input: MessagingDeps & {
       if (!conversation[4] && method !== "GET") throw new MessagingHttpError(405, "method_not_allowed", "Read only");
       const identity = await findPersonIdentity(deps, person);
       if (!identity) throw new MessagingHttpError(404, "not_found", "Conversation unavailable");
+      const body = method === "POST" ? await requestBody(request) : undefined;
+      const run = (current: PersonIdentity) => personThread(relaycast, deps, current, {
+        workspaceId, peer, userId: access.principal.userId, relaycastWorkspaceId: access.workspace.relaycastWorkspaceId,
+      }, conversation[4], new URL(request.url ?? "/", "http://localhost").searchParams, body);
       try {
-        const result = await personThread(relaycast, deps, identity, {
-          workspaceId, peer, userId: access.principal.userId, relaycastWorkspaceId: access.workspace.relaycastWorkspaceId,
-        }, conversation[4], new URL(request.url ?? "/", "http://localhost").searchParams,
-        method === "POST" ? await requestBody(request) : undefined);
+        const result = await run(identity).catch(async error => {
+          if (!isRefusedToken(error)) throw error;
+          return run(await recoverPersonIdentity(deps, person, identity));
+        });
         helpers.json(response, result.status, result.body, true);
       } catch (error) {
         if (error instanceof RelaycastCallError) throw new MessagingHttpError(503, "thread_unavailable", "Thread unavailable");

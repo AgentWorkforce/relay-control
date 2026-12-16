@@ -1,6 +1,6 @@
 import { MessagingHttpError, SEND_UNCERTAIN_MESSAGE } from "./http.js";
-import { claimSend, finishSend, type MessagingDeps, type PersonIdentity } from "./identity.js";
-import { type createRelaycastClient } from "./relaycast.js";
+import { claimSend, finishSend, waitForSend, isRefusedToken, type MessagingDeps, type PersonIdentity } from "./identity.js";
+import { RelaycastCallError, type createRelaycastClient } from "./relaycast.js";
 
 type Client = ReturnType<typeof createRelaycastClient>;
 const numeric = (s: unknown): s is string => typeof s === "string" && /^[1-9][0-9]{0,24}$/.test(s);
@@ -17,7 +17,6 @@ function project(value: unknown, you: string) {
   const { id, thread_id, reply_to_message_id, agent_name, text, created_at } = m;
   if (!numeric(id) || (thread_id !== null && !numeric(thread_id)) ||
       (reply_to_message_id !== null && !numeric(reply_to_message_id)) ||
-      (thread_id !== null && !numeric(reply_to_message_id)) ||
       typeof agent_name !== "string" || typeof text !== "string" || typeof created_at !== "string") unavailable();
   const count = thread_id === null ? m.reply_count : 0;
   const last = thread_id === null ? m.last_reply_at : null;
@@ -94,17 +93,35 @@ export async function personThread(client: Client, deps: MessagingDeps, identity
   if (thread_id !== root || !numeric(reply_to) || typeof text !== "string" || !text.trim() ||
       text.length > 16000 || typeof clientMessageId !== "string" || !/^[A-Za-z0-9_-]{8,64}$/.test(clientMessageId)) invalid();
   await proof(root, 1);
-  if (reply_to !== root) await proof(reply_to, 1);
+  if (reply_to !== root) {
+    const parent = await proof(reply_to, 1);
+    if (parent.message.reply_to_message_id === null) invalid();
+  }
   const claim = { ...scope, text, clientMessageId, threadScope: JSON.stringify([dm.id, root, reply_to]) };
-  const result = await claimSend(deps, claim);
+  let result = await claimSend(deps, claim);
+  if (result.kind === "wait") {
+    await waitForSend(deps, claim);
+    // Recheck the fingerprint under the journal lock before any retry.
+    result = await claimSend(deps, claim);
+  }
+  if (result.kind === "rejected") missing();
   let id = result.claim.relay_message_id;
   if (result.kind === "dispatch") {
     try {
-      const sent = row(await client.personReply(token, reply_to, text, clientMessageId));
+      const sent = row(await client.personReply(token, reply_to, text, `${scope.userId}:${clientMessageId}`));
       if (sent.conversation_id !== dm.id || sent.thread_id !== root || sent.reply_to_message_id !== reply_to || !numeric(sent.id)) unavailable();
       id = sent.id;
       await finishSend(deps, { ...claim, status: "accepted", conversationId: dm.id, relayMessageId: id });
-    } catch {
+    } catch (error) {
+      if (error instanceof RelaycastCallError && !error.outcomeUnknown && error.code !== "idempotency_key_reused") {
+        if (error.status === 404 || error.code === "agent_not_found" || error.code === "not_found") {
+          await finishSend(deps, { ...claim, status: "rejected", terminalCode: "not_found" });
+          missing();
+        }
+        await finishSend(deps, { ...claim, status: "retryable" });
+        if (isRefusedToken(error)) throw error;
+        throw new MessagingHttpError(502, "upstream_unavailable", "The relay refused this send. Try again shortly.");
+      }
       await finishSend(deps, { ...claim, status: "uncertain" });
       throw new MessagingHttpError(502, "send_uncertain", SEND_UNCERTAIN_MESSAGE);
     }

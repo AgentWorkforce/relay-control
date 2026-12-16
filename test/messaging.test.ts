@@ -32,6 +32,9 @@ type StoredMessage = {
 };
 
 type RelayState = {
+  replyStatuses?: number[];
+  legacyReply?: boolean;
+  refuseRead?: boolean;
   agents: Map<string, AgentRecord>;
   tokenOwner: Map<string, string>;
   messages: StoredMessage[];
@@ -286,9 +289,11 @@ function createRelay(state: RelayState) {
         const index = items.findIndex((message) => message.id === before);
         items = index >= 0 ? items.slice(0, index) : [];
       }
-      const page = items.slice(-limit);
+      const after = url.searchParams.get("after");
+      if (after) items = items.filter(item => BigInt(item.id) > BigInt(after));
+      const page = items.slice(-limit).reverse();
       sendJson(response, 200, {
-        data: page.map((message) => ({ id: message.id, thread_id: message.threadId, text: message.text, agent_name: message.sender, created_at: message.createdAt })),
+        data: page.map((message) => ({ id: message.id, thread_id: message.threadId, reply_to_message_id: null, reply_count: 0, last_reply_at: null, text: message.text, agent_name: message.sender, created_at: message.createdAt })),
       });
       return;
     }
@@ -297,16 +302,27 @@ function createRelay(state: RelayState) {
     if (replies) {
       const id = replies[1]!;
       const message = (key: string, root: string | null) => ({
-        id: key, thread_id: root, reply_to_message_id: root, text: "fixture", agent_name: "helper",
+        id: key, thread_id: root, reply_to_message_id: state.legacyReply ? null : root, text: "fixture", agent_name: "helper",
         created_at: "2026-01-01T00:00:00Z", conversation_id: key === "9" ? "foreign" : state.messages[0]?.conversationId,
         reply_count: 1, last_reply_at: null,
       });
       if (request.method === "POST") {
         state.dmCalls++;
+        const status = state.replyStatuses?.shift() ?? 201;
+        if (status !== 201) {
+          sendJson(response, status, { error: { code: "refused" } });
+          return;
+        }
+        await new Promise(resolve => setTimeout(resolve, 50));
         sendJson(response, 201, { data: { ...message("4", "1"), reply_to_message_id: id } });
       } else {
+        if (state.refuseRead) {
+          state.refuseRead = false;
+          sendJson(response, 401, { error: { code: "unauthorized" } });
+          return;
+        }
         sendJson(response, 200, { data: { parent: message(id, id === "2" ? "1" : null),
-          replies: id === "1" ? [message("2", "1")] : [] } });
+          replies: id === "1" && !url.searchParams.has("after") ? [message("2", "1")] : [] } });
       }
       return;
     }
@@ -621,6 +637,48 @@ test("person thread proves DM and root before nested send, replay and read witho
   assert.deepEqual(fx.state.acked, []);
 });
 
+test("thread journal waits, retries definitive refusals and fences ambiguous or rejected sends", async (t) => {
+  const fx = await harness(t);
+  const auth = { token: fx.accessToken };
+  const credential = await jsonRequest(fx.origin, credentialPath(fx.workspaceId), { ...auth, method: "POST" });
+  fx.state.messages.push({ id: "1", conversationId: conversationId(credential.body.identity.name, "helper"),
+    sender: "helper", text: "root", createdAt: new Date().toISOString(), idempotencyKey: "" });
+  const path = threadPath(fx.workspaceId, "helper") + "/threads/1";
+  const post = (clientMessageId: string, reply_to = "1") => jsonRequest(fx.origin, path, {
+    ...auth, method: "POST", body: { thread_id: "1", reply_to, text: "test", clientMessageId },
+  });
+  fx.state.legacyReply = true;
+  fx.state.refuseRead = true;
+  const legacy = await jsonRequest(fx.origin, path, auth);
+  assert.equal(legacy.status, 200);
+  assert.equal(legacy.body.replies[0].reply_to_message_id, null);
+  assert.equal(fx.state.takeoverCalls, 1);
+  assert.equal((await post("legacy-reply", "2")).status, 400);
+  assert.equal(fx.state.dmCalls, 0);
+  fx.state.legacyReply = false;
+  const both = await Promise.all([post("concurrent"), post("concurrent")]);
+  assert.deepEqual(both.map(r => r.status).sort(), [200, 201]);
+  assert.equal(fx.state.dmCalls, 1);
+  for (const status of [400, 422, 429]) {
+    fx.state.replyStatuses = [status];
+    const key = "retryable-" + status;
+    assert.equal((await post(key)).body.error, "upstream_unavailable");
+    assert.equal((await post(key)).status, 201);
+  }
+  for (const status of [404, 500]) {
+    fx.state.replyStatuses = [status];
+    const calls: number = fx.state.dmCalls;
+    for (let i = 0; i < 2; i++) {
+      const answer = await post("terminal-" + status);
+      assert.equal(answer.body.error, status === 404 ? "not_found" : "send_uncertain");
+    }
+    assert.equal(fx.state.dmCalls, calls + 1);
+  }
+  fx.state.replyStatuses = [401];
+  assert.equal((await post("rotated-post")).status, 201);
+  assert.equal(fx.state.takeoverCalls, 2);
+});
+
 test("person history leaves two unread threads queued across reply-only and older pages", async (t) => {
   const fx = await harness(t);
   const auth = { token: fx.accessToken };
@@ -640,6 +698,16 @@ test("person history leaves two unread threads queued across reply-only and olde
   assert.equal(first.body.messages.length, 50);
   assert.ok(first.body.messages.every((row: { text: string }) => row.text === "reply"));
   assert.equal(first.body.earlier, "102");
+  const roots = threadPath(fx.workspaceId, "helper", true) + "/roots";
+  const page = await jsonRequest(fx.origin, roots + "?limit=1", auth);
+  assert.equal(page.status, 200);
+  assert.equal(page.body.messages[0].id, "101");
+  assert.equal(page.body.earlier, "101");
+  const bounded = await jsonRequest(fx.origin, roots + "?before=102&after=100", auth);
+  assert.deepEqual(bounded.body.messages.map((m: {id: string}) => m.id), ["101"]);
+  assert.equal(bounded.body.earlier, null);
+  const end = await jsonRequest(fx.origin, roots + "?before=101", auth);
+  assert.deepEqual(end.body.messages.map((m: {id: string}) => m.id), ["100"]);
   assert.deepEqual(fx.state.acked, []);
   const older = await jsonRequest(fx.origin, threadPath(fx.workspaceId, "helper") + "?before=102", auth);
   assert.equal(older.status, 200);

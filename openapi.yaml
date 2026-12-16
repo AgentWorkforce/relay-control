@@ -1380,6 +1380,102 @@ paths:
           description: clientMessageId reused for a different recipient or text
         "502":
           description: upstream_unavailable, or send_uncertain when delivery may already have happened. The same clientMessageId is not dispatched again.
+  /api/v1/workspaces/{workspaceId}/messaging/conversations/{agentName}/roots:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - {name: agentName, in: path, required: true, schema: {type: string}}
+    get:
+      operationId: listPersonDmRoots
+      summary: Read roots newest first without acknowledging deliveries
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
+        - {name: after, in: query, description: Exclusive lower bound, schema: {type: string}}
+        - {name: before, in: query, description: Exclusive upper bound, schema: {type: string}}
+      responses:
+        "200":
+          description: Follow earlier as before even on empty pages until null.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [you, peer, messages, earlier]
+                properties:
+                  you: {type: string}
+                  peer: {type: string}
+                  earlier: {type: [string, "null"]}
+                  messages: {type: array, items: {$ref: "#/components/schemas/PersonThreadMessage"}}
+        "400": {description: Invalid request or inconsistent thread}
+        "403": {description: Person access refused}
+        "404": {description: Conversation or message unavailable}
+        "503": {description: Required upstream support unavailable}
+  /api/v1/workspaces/{workspaceId}/messaging/conversations/{agentName}/threads/{root}:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - {name: agentName, in: path, required: true, schema: {type: string}}
+      - {name: root, in: path, required: true, schema: {type: string, pattern: "^[1-9][0-9]{0,24}$"}}
+    get:
+      operationId: readPersonDmThread
+      summary: Read one thread in ascending order without acknowledging deliveries
+      parameters:
+        - {name: limit, in: query, schema: {type: integer, minimum: 1, maximum: 100, default: 50}}
+        - {name: after, in: query, description: Exclusive lower bound, schema: {type: string}}
+      responses:
+        "200":
+          description: Continue with next_after as after until null.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [root, replies, next_after]
+                properties:
+                  root: {$ref: "#/components/schemas/PersonThreadMessage"}
+                  replies: {type: array, items: {$ref: "#/components/schemas/PersonThreadMessage"}}
+                  next_after: {type: [string, "null"]}
+        "400": {description: Invalid request or inconsistent thread}
+        "403": {description: Person access refused}
+        "404": {description: Conversation or message unavailable}
+        "503": {description: Required upstream support unavailable}
+    post:
+      operationId: replyToPersonDmThread
+      description: Require the path root and immediate parent in the same DM. A legacy reply without parent evidence cannot be a nested target.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text, clientMessageId, thread_id, reply_to]
+              properties:
+                text: {type: string, minLength: 1, maxLength: 16000}
+                clientMessageId: {type: string, pattern: "^[A-Za-z0-9_-]{8,64}$"}
+                thread_id: {type: string}
+                reply_to: {type: string}
+      responses:
+        "201":
+          description: Accepted
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/PersonThreadSend"}
+        "200":
+          description: Replay of accepted message
+          content:
+            application/json:
+              schema: {$ref: "#/components/schemas/PersonThreadSend"}
+        "409": {description: Client message ID conflict}
+        "502": {description: Definitive refusal permits same-key retry. Never redispatch send_uncertain.}
+        "400": {description: Invalid request or inconsistent thread}
+        "403": {description: Person access refused}
+        "404": {description: Conversation or message unavailable}
+        "503": {description: Required upstream support unavailable}
+  /api/v1/workspaces/{workspaceId}/messaging/conversations/{agentName}/events:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - {name: agentName, in: path, required: true, schema: {type: string}}
+    get:
+      operationId: personDmEventsUnavailable
+      summary: Reserved signed-in event stream
+      responses:
+        "503": {description: Person stream unavailable. No fallback.}
   /healthz:
     get:
       security: []
@@ -12438,6 +12534,24 @@ components:
       description: A declared `expected_assets[].name`; one path segment.
       schema: { type: string, maxLength: 255, pattern: "^[A-Za-z0-9][A-Za-z0-9_+-]*(?:\\.[A-Za-z0-9_+-]+)*$" }
   schemas:
+    PersonThreadMessage:
+      type: object
+      required: [id, sender, text, mine, createdAt, thread_id, reply_to_message_id, reply_count, last_reply_at]
+      properties:
+        id: {type: string}
+        sender: {type: string}
+        text: {type: string}
+        mine: {type: boolean}
+        createdAt: {type: [string, "null"]}
+        thread_id: {type: [string, "null"], description: Canonical root ID or null on a root}
+        reply_to_message_id: {type: [string, "null"], description: Immediate parent if recorded. Older replies can have a null parent.}
+        reply_count: {type: integer, minimum: 0}
+        last_reply_at: {type: [string, "null"]}
+    PersonThreadSend:
+      type: object
+      required: [message]
+      properties:
+        message: {$ref: "#/components/schemas/PersonThreadMessage"}
     FlowRepositoryApproval:
       type: object
       required: [owner, repo]
