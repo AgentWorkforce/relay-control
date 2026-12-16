@@ -78,11 +78,15 @@ export async function sendAsConnect(
   let releaseTail: (() => void) | undefined;
   const abandoned = signal ? new Promise<void>(resolve => { releaseTail = resolve; }) : undefined;
   let releaseTimer: ReturnType<typeof setTimeout> | undefined;
+  let tailDone = false;
   const aborted = signal ? new Promise<never>((_, reject) => {
     abort = () => {
       reject(signal.reason ?? new Error("connect_wake_timeout"));
-      releaseTimer = setTimeout(() => releaseTail?.(), 2_000);
-      releaseTimer.unref();
+      void previous.catch(() => undefined).then(() => {
+        if (tailDone) return;
+        releaseTimer = setTimeout(() => releaseTail?.(), 2_000);
+        releaseTimer.unref();
+      });
     };
     signal.addEventListener("abort", abort, { once: true });
     if (signal.aborted) abort();
@@ -91,6 +95,7 @@ export async function sendAsConnect(
   const tail = abandoned ? Promise.race([task.catch(() => undefined), abandoned]) : task.catch(() => undefined);
   queues.set(key, tail);
   void tail.finally(() => {
+    tailDone = true;
     if (releaseTimer) clearTimeout(releaseTimer);
     if (queues.get(key) === tail) queues.delete(key);
   });

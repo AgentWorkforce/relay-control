@@ -161,6 +161,50 @@ test("an aborted queued wake does not consume its workspace sender turn", async 
   assert.equal([...world.messages.values()].length, 2);
 });
 
+test("an aborted queued wake does not release a healthy slow send ahead of it", async () => {
+  const world = createRelaycastWorld([]);
+  const desktop = world.addAgent("desktop-owner", { source: "relay-desktop" });
+  let active = 0, peak = 0;
+  let firstEntered!: () => void;
+  const insideFirst = new Promise<void>(resolve => { firstEntered = resolve; });
+  const fetchImpl: typeof fetch = async (input, init) => {
+    const url = new URL(input instanceof Request ? input.url : String(input));
+    const headers = new Headers(init?.headers);
+    if (url.pathname === "/v1/dm") {
+      active++;
+      peak = Math.max(peak, active);
+      if (headers.get("idempotency-key") === "slow-first") {
+        firstEntered();
+        await new Promise(resolve => setTimeout(resolve, 3_500));
+      }
+    }
+    try {
+      const result = await world.handle(init?.method ?? "GET", url.pathname, url.searchParams,
+        (headers.get("authorization") ?? "").replace(/^Bearer /, ""),
+        init?.body ? JSON.parse(String(init.body)) : null, headers.get("idempotency-key"));
+      return Response.json(result?.body ?? { ok: false }, { status: result?.status ?? 404 });
+    } finally {
+      if (url.pathname === "/v1/dm") active--;
+    }
+  };
+  const deps = { database: wakeDatabase(), relaycast: createRelaycastClient({
+    internalOrigin: "http://relaycast.test", fetchImpl }), gateOnly: false };
+  const workspace = { id: "77777777-7777-4777-8777-777777777777", relaycastApiKey: "rk_live_connect_test" };
+  const base = { to: desktop.name, address: `${desktop.name}@cloud-${desktop.id}`, text: "Notice" };
+  const first = sendAsConnect(deps, workspace, { ...base, idempotencyKey: "slow-first" }, async () => true);
+  await insideFirst;
+  const controller = new AbortController();
+  const queued = sendAsConnect(deps, workspace, { ...base, idempotencyKey: "slow-aborted" },
+    async () => true, controller.signal);
+  await new Promise(resolve => setTimeout(resolve, 200));
+  controller.abort(new Error("queue timeout"));
+  await assert.rejects(queued, /queue timeout/);
+  const third = sendAsConnect(deps, workspace, { ...base, idempotencyKey: "slow-third" }, async () => true);
+  await Promise.all([first, third]);
+  assert.equal(peak, 1, "the third notice waits for the healthy slow send");
+  assert.deepEqual([...world.messages.values()].map(message => message.text), ["Notice", "Notice"]);
+});
+
 test("a stuck authorized check releases its workspace sender queue after abort", async () => {
   const world = createRelaycastWorld([]);
   const desktop = world.addAgent("desktop-owner", { source: "relay-desktop" });
