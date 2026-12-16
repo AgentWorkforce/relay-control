@@ -48,6 +48,7 @@ test("transcript projection keeps only rendered fields and redacts credentials, 
   assert.ok(serialized.includes("~/private/project"));
   assert.equal(redactShareText("project/src/file.ts 00000000-0000-4000-8000-000000000001"),
     "project/src/file.ts 00000000-0000-4000-8000-000000000001");
+  assert.equal(redactShareText("ssh://secret-token@example.test/repo.git"), "[credential-bearing remote]");
   assert.equal(projectShareEvent({ ...event, sessionId: child }, own, forbidden), null);
 });
 

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { migrate } from "../src/migrations.js";
-import { SessionShareStore, shareStatus, shareTokenHash } from "../src/sessions/share-store.js";
+import { SessionShareStore, ShareOwnerGone, shareStatus, shareTokenHash } from "../src/sessions/share-store.js";
 import { PGliteDatabase } from "./support/harness.js";
 
 test("a single-session share stores only a token hash and a cross-org claim cannot widen membership", async t => {
@@ -49,4 +49,8 @@ test("a single-session share stores only a token hash and a cross-org claim cann
   await store.removeReceived(created.share.id, recipient, recipientWorkspace);
   assert.equal((await store.listReceived(recipient, recipientWorkspace, 25)).length, 0);
   assert.equal((await store.opens(created.share.id)).openCount, 1, "removing a saved share retains its real open");
+  await db.query("DELETE FROM organization_memberships WHERE organization_id=$1 AND user_id=$2", [ownerOrg, owner]);
+  await assert.rejects(store.create({ ownerUserId: owner, ownerOrganizationId: ownerOrg,
+    ownerWorkspaceId: ownerWorkspace, sessionId: "one-session", source: "codex", expiresInDays: 7 }), ShareOwnerGone,
+  "the insert refuses an owner who departed after the proof read");
 });

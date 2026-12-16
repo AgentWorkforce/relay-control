@@ -3,7 +3,7 @@ import { RateLimiter } from "../auth/device-approval.js";
 import type { ControlPlaneStore } from "../store.js";
 import { projectShareEvent, redactShareText, foreignSessionIds } from "./share-egress.js";
 import type { SessionShareCheck, ShareSessionIdentity } from "./share-check.js";
-import { SessionShareStore, shareStatus, shareTokenHash, type ReceiptRow, type ShareRow } from "./share-store.js";
+import { SessionShareStore, ShareOwnerGone, shareStatus, shareTokenHash, type ReceiptRow, type ShareRow } from "./share-store.js";
 
 export class ShareError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) { super(message); }
@@ -67,9 +67,15 @@ export class SessionShareService {
     if (verdict.outcome !== "owned_live_readable" || !this.matches(identity, verdict.attested)) {
       throw new ShareError(403, "not_session_owner", "Cannot share this session");
     }
-    const { share, token } = await this.rows.create({ ownerUserId: owner.userId,
+    let created: Awaited<ReturnType<SessionShareStore["create"]>>;
+    try { created = await this.rows.create({ ownerUserId: owner.userId,
       ownerOrganizationId: owner.organizationId, ownerWorkspaceId: owner.workspaceId,
-      sessionId: input.sessionId, source: input.source, expiresInDays: input.expiresInDays });
+      sessionId: input.sessionId, source: input.source, expiresInDays: input.expiresInDays }); }
+    catch (error) {
+      if (error instanceof ShareOwnerGone) throw new ShareError(403, "not_session_owner", "Cannot share this session");
+      throw error;
+    }
+    const { share, token } = created;
     return { share: await this.createdRow(share), url: new URL(`/cloud/shared/${token}`, this.deps.publicBaseUrl).toString() };
   }
 

@@ -22,6 +22,7 @@ export type ReceiptRow = ShareRow & {
 };
 
 export const shareTokenHash = (token: string): string => createHash("sha256").update(token).digest("hex");
+export class ShareOwnerGone extends Error {}
 
 export function shareStatus(row: ShareRow, now = new Date()): "active" | "expired" | "revoked" {
   if (row.revoked_at) return "revoked";
@@ -40,12 +41,15 @@ export class SessionShareStore {
     const rows = await this.db.query<ShareRow>(
       `INSERT INTO session_shares
         (id, owner_user_id, owner_organization_id, owner_workspace_id, session_id, source, token_hash, expires_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7, now() + ($8::int * interval '1 day'))
+       SELECT $1,$2,$3,$4,$5,$6,$7, now() + ($8::int * interval '1 day')
+         FROM organization_memberships
+        WHERE organization_id=$3 AND user_id=$2 FOR SHARE
        RETURNING id, owner_user_id, owner_organization_id, owner_workspace_id, session_id, source, title, created_at, expires_at, revoked_at`,
       [id, input.ownerUserId, input.ownerOrganizationId, input.ownerWorkspaceId,
         input.sessionId, input.source, shareTokenHash(token), input.expiresInDays],
     );
-    return { share: rows.rows[0]!, token };
+    if (!rows.rows[0]) throw new ShareOwnerGone();
+    return { share: rows.rows[0], token };
   }
 
   async findByToken(token: string): Promise<ShareRow | null> {

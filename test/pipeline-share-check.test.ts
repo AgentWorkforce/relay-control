@@ -50,10 +50,13 @@ test("the production share adapter mints for the owner and reads only the proven
   assert.ok(reads[0]?.includes("limit=1"));
   status = 409;
   await assert.rejects(check.events(owner, "cursor"), (error: unknown) => error instanceof ShareError && error.code === "share_generation_changed");
+  const beforeRetries = reads.length;
+  assert.deepEqual(await check.verify(owner), { outcome: "unavailable" });
+  assert.equal(reads.length - beforeRetries, 3, "the unstable first page has a bounded restart");
   status = 404;
   assert.deepEqual(await check.verify(owner), { outcome: "unsupported" });
   assert.equal(check.available(), false);
-  assert.equal(reads.length, 4);
+  assert.equal(reads.length, 7);
   const kindRequired = new PipelineShareCheck({ ...config, sessionReadApi: { ...config.sessionReadApi!, mintReaderKind: true } }, store);
   assert.equal(kindRequired.available(), false);
   assert.deepEqual(await kindRequired.verify(owner), { outcome: "unsupported" });

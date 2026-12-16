@@ -33,6 +33,7 @@ export function redactShareText(value: string, foreignIds: ReadonlySet<string> =
     .replace(/\b(?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret)\s*[:=]\s*(?:["']?)[^\s"',;]+/gi, "[credential]")
     .replace(/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g, "[credential]")
     .replace(/\b(?:https?:\/\/)[^\s/@:]+:[^\s/@]+@[^\s]+/gi, "[credential-bearing remote]")
+    .replace(/\b(?:https?|ssh|git):\/\/[^\s/@]+@[^\s]+/gi, "[credential-bearing remote]")
     .replace(/\bhttps?:\/\/[^\s]+[?&](?:token|key|password|secret|auth)=[^\s&#]+/gi, "[credential-bearing remote]")
     .replace(/(?:[A-Za-z]:\\Users\\[^\\\s"'<>]+|\/Users\/[^/\s"'<>]+|\/home\/[^/\s"'<>]+)/g, "~");
 }
