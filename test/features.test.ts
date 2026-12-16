@@ -4,7 +4,7 @@ import test, { type TestContext } from "node:test";
 import { createAdminModule } from "../src/admin/routes.js";
 import { createApp } from "../src/app.js";
 import type { ChiefBackend } from "../src/chief/routes.js";
-import { DEFAULT_FEATURES, gateCredentialVerifier, loadSelectedFeatures, NO_FEATURES, type SelectedFeatures } from "../src/features.js";
+import { DEFAULT_FEATURES, gateCredentialVerifier, loadSelectedFeatures, NO_FEATURES, sessionSharesEnabled, type SelectedFeatures } from "../src/features.js";
 import { apiClient, BOOTSTRAP, close, listen, seedTenant, startControlPlane } from "./flows-helpers.js";
 import { testFeatures } from "./support/features.js";
 import { lazyFlowsStore } from "../src/flows/lazy.js";
@@ -42,8 +42,8 @@ test("SELFHOST_FEATURES: parsing, empty selects nothing, unknown names stop star
   assert.deepEqual(loadSelectedFeatures({}), DEFAULT_FEATURES);
   assert.deepEqual(DEFAULT_FEATURES, { ...NO_FEATURES, usage: true, usage_people: true });
   assert.deepEqual(loadSelectedFeatures({ SELFHOST_FEATURES: "" }), NO_FEATURES);
-  assert.deepEqual(loadSelectedFeatures({ SELFHOST_FEATURES: " Flows , ,chief," }), { flows: true, relayfile: false, chief: true, usage: false, launch: false, usage_people: false, events_shim: false, teams: false, session_shares: false });
-  assert.equal(loadSelectedFeatures({ SELFHOST_FEATURES: "session_shares" }).session_shares, true);
+  assert.deepEqual(loadSelectedFeatures({ SELFHOST_FEATURES: " Flows , ,chief," }), { flows: true, relayfile: false, chief: true, usage: false, launch: false, usage_people: false, events_shim: false, teams: false });
+  assert.throws(() => loadSelectedFeatures({ SELFHOST_FEATURES: "session_shares" }), /unknown feature "session_shares"/);
   assert.throws(() => loadSelectedFeatures({ SELFHOST_FEATURES: "flows,teleport" }), /unknown feature "teleport"/);
   assert.throws(() => loadSelectedFeatures({ SELFHOST_FEATURES: "session_delete" }), /unknown feature "session_delete"/);
 });
@@ -68,11 +68,12 @@ test("GET /api/v1/capabilities: exact shape, any member, cookie alias, 401 witho
     "the session cookie is scoped to /cloud");
 });
 
-test("selecting session_shares keeps its capability off until owner proof exists", async t => {
-  const cp = await plane(t, testFeatures("session_shares"));
-  const read = await cp.api("/api/v1/capabilities", { token: cp.tenant.memberToken });
-  assert.equal(read.status, 200);
-  assert.equal(read.body.capabilities.session_shares, false);
+test("SESSION_SHARES_ENABLED is default off and only literal true enables it", () => {
+  assert.equal(sessionSharesEnabled({}), false);
+  assert.equal(sessionSharesEnabled({ SESSION_SHARES_ENABLED: "false" }), false);
+  assert.equal(sessionSharesEnabled({ SESSION_SHARES_ENABLED: "TRUE" }), false);
+  assert.equal(sessionSharesEnabled({ SESSION_SHARES_ENABLED: " true " }), false);
+  assert.equal(sessionSharesEnabled({ SESSION_SHARES_ENABLED: "true" }), true);
 });
 
 test("the licence read is gone", async (t) => {

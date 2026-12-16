@@ -132,8 +132,8 @@ tags:
         addressed by alias. A private key stored in Postgres is not a fallback.
   - name: Session shares
     description: |
-      One-session read-only links, default off (select session_shares in
-      SELFHOST_FEATURES). The MCP group offers create_share, list_shares, revoke_share and
+      One-session read-only links, default off (set SESSION_SHARES_ENABLED=true).
+      The MCP group offers create_share, list_shares, revoke_share and
       open_share(url, part=summary|analysis|transcript, cursor). create_share
       may default to the caller's session only from verified native session
       context; otherwise it requires sessionId and source. Agent output marks
@@ -15057,7 +15057,7 @@ components:
       type: object
       required: [flows, relayfile, chief, usage, launch, usage_people, events_shim, teams, session_delete, session_delete_own, session_access, session_shares, enrollment_keys, enrollment_self_mint]
       additionalProperties: false
-      description: Optional features selected by SELFHOST_FEATURES, plus configured operator capabilities. session_delete is derived from erase wiring, the operator-controls gate and a pipeline liveness probe, and session_access from session-read configuration, not SELFHOST_FEATURES.
+      description: Optional features selected by SELFHOST_FEATURES, plus configured operator capabilities. session_delete is derived from erase wiring, the operator-controls gate and a pipeline liveness probe; session_access comes from session-read configuration, and session_shares from SESSION_SHARES_ENABLED plus the authoritative check backend.
       properties:
         flows: { type: boolean }
         relayfile: { type: boolean }
@@ -15078,7 +15078,7 @@ components:
           description: True when the session access routes are configured (SESSION_READ_MINT_INCLUDE_READER_KIND and SESSION_READ_API_MCP_READS on, and a History URL configured), so the dashboard may offer per-session access management. Configuration availability only; it grants nothing, and the routes still check rth:read and relaygate still decides who administers each session.
         session_shares:
           type: boolean
-          description: True only when session_shares is selected in SELFHOST_FEATURES and the authoritative share-check backend is available. Default false.
+          description: True only when SESSION_SHARES_ENABLED=true and the authoritative share-check backend is available. Default false.
         enrollment_keys:
           type: boolean
           description: Always true. POST /api/v1/auth/enrollment/token exchanges desktop enrollment keys.

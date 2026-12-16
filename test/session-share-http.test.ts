@@ -5,7 +5,6 @@ import test from "node:test";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { encryptSecret, hashSecret } from "../src/crypto.js";
-import { NO_FEATURES } from "../src/features.js";
 import { migrate } from "../src/migrations.js";
 import type { SessionShareCheck, ShareSessionIdentity, ShareCheckVerdict } from "../src/sessions/share-check.js";
 import { ControlPlaneStore } from "../src/store.js";
@@ -64,7 +63,7 @@ test("single-session links allow one unrelated org to read only that session and
       content: "Hello from own-session and child-session-secret" }], nextCursor: cursor ? null : "private-upstream-cursor",
       ...(partial ? { incomplete: { reason: "session_partial" } } : {}) } }; },
   };
-  const app = createServer(createApp({ config, store, features: { ...NO_FEATURES, session_shares: true }, shareCheck: check }));
+  const app = createServer(createApp({ config, store, sessionSharesEnabled: true, shareCheck: check }));
   const origin = await listen(app);
   t.after(() => close(app));
   assert.equal((await request(origin, "/api/v1/capabilities", { token: ownerToken })).body.capabilities.session_shares, true);
@@ -224,7 +223,7 @@ test("session-share routes stay hidden while the feature is off", async t => {
   assert.equal((await request(origin, "/api/v1/session-shares/received")).status, 404);
   assert.equal((await request(origin, `/cloud/shared/${"a".repeat(43)}`)).status, 404);
   const selected = createServer(createApp({ config, store: new ControlPlaneStore(db, keyring),
-    features: { ...NO_FEATURES, session_shares: true } }));
+    sessionSharesEnabled: true }));
   const selectedOrigin = await listen(selected); t.after(() => close(selected));
   assert.equal((await request(selectedOrigin, `/cloud/shared/${"a".repeat(43)}`)).status, 503);
 });

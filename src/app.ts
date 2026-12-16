@@ -458,6 +458,8 @@ export function createApp(input: {
   skipProvider?: SkipProvider;
   /** SELFHOST_FEATURES selection (src/features.ts). Unset = core only. */
   features?: SelectedFeatures;
+  /** Default-off SESSION_SHARES_ENABLED selection, independent of SELFHOST_FEATURES. */
+  sessionSharesEnabled?: boolean;
   /** Authoritative owner/live-session check. Absent in production until Pipeline provides it. */
   shareCheck?: SessionShareCheck;
   /** Amp control (src/amp). Absent or disabled: every Amp route answers 404 before auth. */
@@ -529,7 +531,7 @@ export function createApp(input: {
   const { config, store, admin, telemetry, identity } = input;
   const desktopSkip = new DesktopSkip(store.database, input.skipProvider ?? {});
   const features = input.features ?? NO_FEATURES;
-  const shareService = features.session_shares && input.shareCheck
+  const shareService = input.sessionSharesEnabled && input.shareCheck
     ? new SessionShareService({ store, check: input.shareCheck, keyring: config.encryptionKeyring,
       publicBaseUrl: config.publicBaseUrl, now: input.now }) : null;
   const workspaceHistoryOrigin = (
@@ -1583,7 +1585,7 @@ export function createApp(input: {
       path.startsWith("/api/v1/session-shares/received/") ||
       /^\/api\/v1\/workspaces\/[^/]+\/session-shares(?:\/[^/]+)?$/.test(path);
     if (sharePublic || shareApi) {
-      if (!features.session_shares) throw new HttpError(404, "not_found", "Route not found");
+      if (!input.sessionSharesEnabled) throw new HttpError(404, "not_found", "Route not found");
       if (!shareService) throw new HttpError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
       response.setHeader("cache-control", "no-store");
       if (sharePublic) {

@@ -7,7 +7,6 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ApiTokenStore } from "../src/admin/api-tokens.js";
 import { createApp } from "../src/app.js";
-import { NO_FEATURES } from "../src/features.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { migrate } from "../src/migrations.js";
 import { ControlPlaneStore } from "../src/store.js";
@@ -236,7 +235,7 @@ async function setup(t: TestContext, telemetry?: TelemetryModule, shares = false
   };
   const store = new ControlPlaneStore(database, config.encryptionKeyring, 0);
   const control = createServer(createApp({ config, store, messagingFetch: fakeRelaycast(relay), telemetry,
-    ...(shares ? { features: { ...NO_FEATURES, session_shares: true }, shareCheck: {
+    ...(shares ? { sessionSharesEnabled: true, shareCheck: {
       async verify() { return { outcome: "unavailable" as const }; },
       async summary() { throw Error(); }, async analysis() { throw Error(); }, async events() { throw Error(); },
     } } : {}),

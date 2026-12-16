@@ -1,6 +1,6 @@
 # One-session share links
 
-`SELFHOST_FEATURES=session_shares` selects the Relay Share routes and MCP group. It is off by default. Selection alone is not enough: Control advertises `capabilities.session_shares: true` only when an authoritative `SessionShareCheck` adapter is installed. The current production build has no such adapter, so issuance and reads remain unavailable even when the feature is selected.
+`SESSION_SHARES_ENABLED=true` selects the Relay Share routes and MCP group. It is off by default; only the literal value `true` enables it. Selection alone is not enough: Control advertises `capabilities.session_shares: true` only when an authoritative `SessionShareCheck` adapter is installed. The current production build has no such adapter, so issuance and reads remain unavailable even when the flag is selected.
 
 The required Pipeline check must bind the authenticated owner user, organization, workspace, canonical session ID and source. At issuance and every content read it must prove the owner still owns and can read that session, and that the session has not been erased or fenced. A readable metadata endpoint or a missing erasure receipt does not prove this. The adapter must mint and use a read token for the **owner** identity, retain workspace attestation and incomplete-coverage metadata, and fail closed on ambiguity or outage. The recipient's account, workspace and URL never select a Pipeline session. No recipient workspace or relaygate grant is widened.
 
