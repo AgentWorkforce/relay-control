@@ -26,6 +26,7 @@ import type { GrokRoutines } from "./grok-routines.js";
 import type { AgentRules } from "../agent-rules/service.js";
 import type { RelayLaunchCheck } from "./relay-launch-check.js";
 import type { SessionShareService } from "../sessions/share-service.js";
+import type { ConnectStore } from "../connect/store.js";
 
 export type McpWorkspace = {
   id: string;
@@ -133,6 +134,8 @@ export type McpContext = {
   webhookInbox?: AgentLinkDeps;
   /** Agent launch tools (SELFHOST_FEATURES launch); false or absent when the feature is off. */
   launch?: boolean;
+  /** Isolated Connect rooms, selected by SELFHOST_FEATURES. */
+  connect?: { store: ConnectStore; publicOrigin: string };
   /** Factory sessions (SELFHOST_FACTORY_ENABLED); absent when the feature is off. */
   factory?: FactoryMcpDeps;
   /**

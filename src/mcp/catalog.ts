@@ -78,8 +78,7 @@ const EVENT_TOOLS = ["get_event", "get_recent_events", "relay_events_status",
   "use_relay_identity", "list_relay_identities", "release_relay_identity"] as const;
 const INBOX_APP_TOOLS = ["relay_inbox", "relay_inbox_tab", "relay_inbox_refresh", "relay_inbox_conversation"] as const;
 const EVENTS_SETTINGS_TOOLS = ["settings.read", "settings.update"] as const;
-const CONNECT_TOOLS = ["create_connect", "host_connect_agent", "join_connect", "connect_send", "connect_inbox", "connect_status",
-  "extend_connect", "create_connect_observer", "list_connect_observers", "revoke_connect_observer", "end_connect"] as const;
+const CONNECT_TOOLS = ["create_connect", "join_connect", "recover_connect", "connect_send", "connect_inbox", "connect_status", "leave_connect", "extend_connect", "connect_opt_out", "end_connect"] as const;
 export const OWNER_INBOX_REVIEW_TOOLS = ["list_owner_requests", "get_owner_request", "approve_owner_request", "deny_owner_request", "answer_owner_question"] as const;
 export const CAPABILITY_DISCOVERY_TOOL = "describe_capabilities";
 /** A Claude Code on the web session approving its own device sign-in (Cloud #6898/#6902). */
@@ -149,7 +148,7 @@ function enabledRelayTools(tools: readonly string[]): readonly string[] {
 }
 
 /** The self-host shared-sessions plan, in registration order. */
-export function planToolGroups(options: { providerManagement?: boolean; amp?: boolean; factory?: boolean; replicas?: boolean; webhookInbox?: boolean; launch?: boolean; capyPermits?: boolean; grokRoutines?: boolean; grokEvents?: boolean; agentRules?: boolean; sessionAccess?: boolean; sessionShares?: boolean; staffReadGrant?: boolean; agentIdentity?: boolean; slashy?: boolean;
+export function planToolGroups(options: { providerManagement?: boolean; amp?: boolean; factory?: boolean; replicas?: boolean; webhookInbox?: boolean; launch?: boolean; connect?: boolean; capyPermits?: boolean; grokRoutines?: boolean; grokEvents?: boolean; agentRules?: boolean; sessionAccess?: boolean; sessionShares?: boolean; staffReadGrant?: boolean; agentIdentity?: boolean; slashy?: boolean;
   /** An OAuth connection whose request named a valid Claude Code on the web session (X-Agent-Relay-Web-Session). */
   deviceApproval?: boolean; ownerInboxReview?: boolean } = {}): ToolPlanEntry[] {
   // A staff read grant (docs/staff-read-grants.md) reaches the shared-session
@@ -167,6 +166,7 @@ export function planToolGroups(options: { providerManagement?: boolean; amp?: bo
   // Launch tools exist only when SELFHOST_FEATURES selects launch; role and
   // connection kind are checked on every call.
   if (options.launch) groups.push("hosted_launch");
+  if (options.connect) groups.push("connect");
   // Amp tools exist only when SELFHOST_AMP_ENABLED is on.
   if (options.providerManagement && options.amp) groups.push("amp");
   // Factory tools exist only when SELFHOST_FACTORY_ENABLED is on.
@@ -275,6 +275,7 @@ export function describeCapabilities(input: {
   replicas?: boolean;
   webhookInbox?: boolean;
   launch?: boolean;
+  connect?: boolean;
   capyPermits?: boolean;
   customerSupport?: boolean;
   grokRoutines?: boolean;
@@ -299,7 +300,7 @@ export function describeCapabilities(input: {
 }): CapabilityReport {
   const launchRole = input.role === "owner" || input.role === "admin";
   const canLaunch = Boolean(input.launch) && launchRole;
-  const planned = new Map(planToolGroups({ providerManagement: input.providerManagement, amp: input.amp, factory: input.factory, replicas: input.replicas, webhookInbox: input.webhookInbox, launch: input.launch,
+  const planned = new Map(planToolGroups({ providerManagement: input.providerManagement, amp: input.amp, factory: input.factory, replicas: input.replicas, webhookInbox: input.webhookInbox, launch: input.launch, connect: input.connect,
     capyPermits: input.capyPermits && input.authMode === "oauth", grokRoutines: input.grokRoutines, grokEvents: input.grokEvents, agentRules: input.agentRules, sessionAccess: input.sessionAccess, sessionShares: input.sessionShares,
     staffReadGrant: input.authMode === "staff_read_grant", agentIdentity: input.authMode === "agent_identity",
     slashy: input.slashy && input.authMode === "oauth",
@@ -387,7 +388,8 @@ export function describeCapabilities(input: {
         how_to_enable: input.nativeAuthorityHowToEnable ?? "Reconnect this chat from Agent Relay Desktop and wait for its identity to sync, then retry.",
         call_requirements: "Agent directory reads remain available. Acting as this managed chat requires its synced Desktop identity." };
     }
-    if (item) return { ...base, status: "available", tools: [...item.tools], ...(id === "customer_support"
+    if (item) return { ...base, status: "available", tools: [...item.tools], ...(id === "connect"
+      ? { call_requirements: "Rooms are isolated and saved by default. Hosted agents and observer links are not available in this first slice." } : {}), ...(id === "customer_support"
       ? { call_requirements: "Available to all signed-in customers. Current credentials and workspace membership are checked before sending and before returning an answer." } : {}) };
     if (id === "grok_events" && !item) return { ...base, status: "unavailable", tools: [...definition.tools],
       reason: "Grok Bot routine events serve Grok Bot connections only, on a server with SELFHOST_GROK_ROUTINES_CLOUD_COPY on.",
@@ -417,14 +419,9 @@ export function describeCapabilities(input: {
     if (id === "session_shares") return { ...base, status: "unavailable", tools: [...definition.tools],
       reason: "One-session sharing is disabled here or this connection lacks session history read permission.",
       how_to_enable: "An operator sets SESSION_SHARES_ENABLED=true and configures the owner-scoped session read API; connect with a personal history-readable sign-in or an OAuth grant with relay:history." };
-    if (id === "connect") {
-      // Connect rooms have no self-host implementation yet. The hosted edition
-      // serves them; a public hosted invite is joined from Agent Relay Desktop,
-      // which never goes through this server.
-      return { ...base, status: "unavailable", tools: [...definition.tools],
-        reason: "Relay Connect rooms are not available on this self-hosted installation.",
-        how_to_enable: "There is no setting for this on the self-hosted server. Joining a public hosted Connect invite from Agent Relay Desktop is separate and does not use this server." };
-    }
+    if (id === "connect" && !input.connect) return { ...base, status: "unavailable", tools: [...definition.tools],
+      reason: "Relay Connect is off on this installation.",
+      how_to_enable: "An operator adds connect to SELFHOST_FEATURES (chart selectedFeatures)." };
     return { ...base, status: "unavailable", tools: [...definition.tools],
       reason: `${definition.title} are not part of the self-hosted Agent Relay edition.`,
       how_to_enable: "Use the hosted Agent Relay Cloud for these tools." };

@@ -1,6 +1,6 @@
 # Reviewed target schema and verification scope
 
-`schema-manifest.json` is a committed reference built from all 120 checked-in
+`schema-manifest.json` is a committed reference built from all 123 checked-in
 Control migrations (including Codex sender adoption, Skip task grants, Grok
 routine receipts, the workspace group directory and the device web-session
 binding, operator-approved OP runtime authority, human inbox requests,
@@ -12,7 +12,16 @@ Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 164 tables and 2,986 logical catalogue objects.
+The mandatory inventory has 174 tables and 3,155 logical catalogue objects.
+
+0123 precedes 0124 in the combined inventory. Relative to 0123, 0124 adds seven
+isolated Relay Connect tables and 122 catalogue objects. Its room
+host and workspace foreign keys retain a claimed guest copy when the host
+account or workspace is deleted, its binding index permits multiple
+room-scoped seats for one MCP connection, and guest access is bound to the
+workspace used at join or claim. The candidate was captured from the
+disposable PostgreSQL 15 harness; all prior
+required objects and migration hashes remain unchanged.
 
 0114 adds 2 catalogue objects for member own-session erase attribution: the
 `session_erasures.actor_pending` column and the `session_erasures_pending_not_completed`
@@ -71,8 +80,8 @@ in `pg_constraint`. CI's harness job installs PostgreSQL 15 for this reason.
 0125 adds the `personal_sign_in` boolean to OAuth authorization codes and sessions,
 `non_personal_sign_in` to native token sessions, and the approval origin to device
 authorizations. The candidate generated in a disposable PostgreSQL 15 cluster adds
-exactly those four column definitions and the migration hash; all 3,029 prior catalogue entries
-and 121 prior migration hashes remain unchanged.
+exactly those four column definitions and the migration hash; all 3,151 prior catalogue entries
+and 122 prior migration hashes remain unchanged.
 
 Every `verifyImport` report contains normalized `scope` (lowercase, sorted,
 deduplicated UUIDs, or `orgIds:null` for all) and `sourceOrganizationCensus`.

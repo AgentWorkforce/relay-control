@@ -593,10 +593,9 @@ test("describe_capabilities reports the served groups and the bound workspace", 
   assert.equal(messaging.reason, undefined);
   const connectRooms = data.groups.find((group: any) => group.id === "connect");
   assert.equal(connectRooms.status, "unavailable");
-  assert.equal(connectRooms.tools.length, 11);
-  assert.equal(connectRooms.reason, "Relay Connect rooms are not available on this self-hosted installation.");
-  assert.match(connectRooms.how_to_enable, /no setting for this on the self-hosted server/);
-  assert.match(connectRooms.how_to_enable, /Joining a public hosted Connect invite from Agent Relay Desktop is separate/);
+  assert.equal(connectRooms.tools.length, 10);
+  assert.equal(connectRooms.reason, "Relay Connect is off on this installation.");
+  assert.match(connectRooms.how_to_enable, /adds connect to SELFHOST_FEATURES/);
   assert(!connectRooms.reason.includes("edition"));
 });
 
@@ -619,6 +618,16 @@ test("describe_capabilities reports provider opt-in and owner or admin restricti
   const capy = oauth.groups.find(group => group.id === "capy_binding");
   assert.equal(capy?.status, "unavailable");
   assert.match(capy.how_to_enable ?? "", /\?tool_profile=provider-management/);
+});
+
+test("describe_capabilities advertises only the implemented Connect tools when enabled", () => {
+  const report = describeCapabilities({ endpointUrl: "https://relay.example.test/mcp", authMode: "cli_login",
+    scopes: ["cli:auth"], workspaceId: "workspace", role: "owner", providers: [], connect: true });
+  const connect = report.groups.find(group => group.id === "connect");
+  assert.equal(connect?.status, "available");
+  assert.deepEqual(connect?.tools, ["create_connect", "join_connect", "recover_connect", "connect_send",
+    "connect_inbox", "connect_status", "leave_connect", "extend_connect", "connect_opt_out", "end_connect"]);
+  assert.match(connect.call_requirements ?? "", /Hosted agents and observer links are not available/);
 });
 
 test("describe_capabilities does not advertise managed relay tools without a synced native identity", () => {
