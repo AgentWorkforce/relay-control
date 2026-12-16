@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 import { ownerInbox } from "./human-inbox/requests.js";
 import { ConnectStore } from "./connect/store.js";
+import { connectMaintenanceTasks } from "./connect/maintenance.js";
 import { createConnectWake } from "./connect/wake.js";
 import { createInboxAlertJob } from "./human-inbox/alert-job.js";
 import { createInboxMaintenance } from "./human-inbox/maintenance.js";
@@ -238,6 +239,7 @@ const delegationRetention = createDelegationRetention({
 const providerCleanupAbort=new AbortController();
 let directoryRenewalTimer: ReturnType<typeof setInterval> | null = null;
 let connectExpiryTimer: ReturnType<typeof setInterval> | null = null;
+let connectWakeTimer: ReturnType<typeof setInterval> | null = null;
 const connectStore = features.connect ? new ConnectStore(database, () => new Date(), createConnectWake(store, {
   database, keyring: config.encryptionKeyring, relaycastUrl: config.relaycastUrl,
   relaygatePublicUrl: config.relaygatePublicUrl,
@@ -316,15 +318,12 @@ async function start(): Promise<void> {
   if (bootstrapAbort.signal.aborted) return;
   directoryRenewalTimer = startDirectoryRenewal();
   if (connectStore) {
-    let running = false;
-    connectExpiryTimer = setInterval(() => {
-      if (running) return;
-      running = true;
-      void connectStore.expire().then(() => connectStore.prune()).then(() => connectStore.retryWakes())
-        .catch(() => console.error("[connect] expiry sweep failed"))
-        .finally(() => { running = false; });
-    }, 60_000);
+    const sweeps = connectMaintenanceTasks(connectStore, kind =>
+      console.error(`[connect] ${kind} sweep failed`));
+    connectExpiryTimer = setInterval(sweeps.cleanup, 60_000);
     connectExpiryTimer.unref();
+    connectWakeTimer = setInterval(sweeps.wake, 60_000);
+    connectWakeTimer.unref();
   }
   inboxMaintenance.start();
   console.log("[selfhost-api] listening", {
@@ -440,6 +439,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   if (providerCleanupTimer) clearInterval(providerCleanupTimer);
   if (directoryRenewalTimer) clearInterval(directoryRenewalTimer);
   if (connectExpiryTimer) clearInterval(connectExpiryTimer);
+  if (connectWakeTimer) clearInterval(connectWakeTimer);
   providerCleanupAbort.abort();
   // SQL is bounded too; never spend the entire shutdown budget waiting for pool acquisition.
   if (providerCleanup) await Promise.race([providerCleanup, delay(600,undefined,{ref:false})]);
