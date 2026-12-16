@@ -324,12 +324,18 @@ test("single-session links allow one unrelated org to read only that session and
   }
   for (const reason of ["not_found", "not_owner", "multiple_owners"] as const) {
     negativeReason = reason;
-    const endedPage = await request(origin, `/api/v1/session-shares/received/${shareId}/events`, { token: recipientToken });
-    assert.equal(endedPage.status, 410);
-    assert.equal(endedPage.body.error, "share_revoked");
+    const refusedPage = await request(origin, `/api/v1/session-shares/received/${shareId}/events`, { token: recipientToken });
+    assert.equal(refusedPage.status, 422);
+    assert.equal(refusedPage.body.error, "share_not_available");
   }
-  negativeReason = "too_large";
+  negativeReason = "not_found";
+  assert.equal((await request(origin, `/api/v1/session-shares/received/${shareId}/events`, { token: recipientToken })).status, 422);
   negativePage = false;
+  const recoveredPage = await request(origin, `/api/v1/session-shares/received/${shareId}/events`, { token: recipientToken });
+  assert.equal(recoveredPage.status, 200, "a saved share reads again after an upstream not_found clears");
+  assert.equal((await request(origin, "/api/v1/session-shares/received", { token: recipientToken })).body.shares
+    .find((row: { id: string }) => row.id === shareId)?.status, "active");
+  negativeReason = "too_large";
   oversizedPage = true;
   const oversizedSavedPage = await request(origin, `/api/v1/session-shares/received/${shareId}/events`, { token: recipientToken });
   assert.equal(oversizedSavedPage.status, 422);
@@ -364,11 +370,16 @@ test("single-session links allow one unrelated org to read only that session and
   }
   for (const reason of ["not_found", "not_owner", "multiple_owners"] as const) {
     erasedReason = reason;
-    const endedDetail = await request(origin, `/api/v1/session-shares/received/${shareId}`, { token: recipientToken });
-    assert.equal(endedDetail.status, 410);
-    assert.equal(endedDetail.body.error, "share_revoked");
+    const refusedDetail = await request(origin, `/api/v1/session-shares/received/${shareId}`, { token: recipientToken });
+    assert.equal(refusedDetail.status, 422);
+    assert.equal(refusedDetail.body.error, "share_not_available");
   }
-  erased = false; unavailable = true;
+  erasedReason = "not_found";
+  assert.equal((await request(origin, `/api/v1/session-shares/received/${shareId}`, { token: recipientToken })).status, 422);
+  erased = false;
+  assert.equal((await request(origin, `/api/v1/session-shares/received/${shareId}`, { token: recipientToken })).status,
+    200, "a saved share detail recovers after an upstream not_found clears");
+  unavailable = true;
   assert.equal((await request(origin, `/api/v1/session-shares/received/${shareId}`, { token: recipientToken })).status, 503);
   const beforeOutagePreview = seen.length;
   assert.equal((await request(origin, `/cloud/shared/${token}`, { headers: { accept: "application/json" } })).status, 200);

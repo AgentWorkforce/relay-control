@@ -13,13 +13,7 @@ const absent = () => new ShareError(404, "not_found", "Share not found");
 const unavailable = () => new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
 const rateLimited = (error: unknown): error is ShareError => error instanceof ShareError && error.status === 429;
 const ended = (status: "expired" | "revoked") => new ShareError(410, `share_${status}`, "This share has ended");
-const proofRefusal = (reason: unknown): ShareError => {
-  if (["too_large", "unverifiable_origin", "workspace_not_verified"].includes(String(reason))) {
-    return new ShareError(422, "share_not_available", "This session cannot be shared now");
-  }
-  if (["not_found", "not_owner", "multiple_owners"].includes(String(reason))) return ended("revoked");
-  return unavailable();
-};
+const proofRefusal = () => new ShareError(422, "share_not_available", "This session cannot be shared now");
 const iso = (value: Date): string => value.toISOString();
 const displayName = (name: string | null): string => Array.from(redactShareText(name ?? "Unknown")
   .replace(/[\u0000-\u001f\u007f\u202a-\u202e\u2066-\u2069]/g, " ")
@@ -62,7 +56,7 @@ export class SessionShareService {
     catch (error) { if (rateLimited(error)) throw error; throw unavailable(); }
     if (verdict.outcome === "unsupported") throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
     if (verdict.outcome === "unavailable") throw unavailable();
-    if (verdict.outcome === "refused") throw saved ? proofRefusal(verdict.reason) : absent();
+    if (verdict.outcome === "refused") throw saved ? proofRefusal() : absent();
     if (!this.matches(this.identity(row), verdict.attested)) throw unavailable();
   }
 
@@ -225,7 +219,7 @@ export class SessionShareService {
     try { raw = await this.checkedRead(identity, this.deps.check.events(identity, upstreamCursor, userId)); }
     catch (error) {
       if (rateLimited(error)) throw error;
-      if (error instanceof ShareError && error.code === "too_large") throw saved ? proofRefusal("too_large") : absent();
+      if (error instanceof ShareError && error.code === "too_large") throw saved ? proofRefusal() : absent();
       if (error instanceof ShareError &&
           ((error.status === 409 && error.code === "share_generation_changed") || error.code === "share_unsupported")) throw error;
       throw unavailable();
@@ -234,7 +228,7 @@ export class SessionShareService {
     const page = raw as { events?: unknown; nextCursor?: unknown; error?: unknown; incomplete?: unknown;
       eligible?: unknown; reason?: unknown; sessionId?: unknown; source?: unknown; uploadState?: unknown;
       title?: unknown; summary?: unknown; analysis?: unknown };
-    if (page.eligible === false) throw saved ? proofRefusal(page.reason) : absent();
+    if (page.eligible === false) throw saved ? proofRefusal() : absent();
     const pipelinePage = page.eligible === true;
     if (pipelinePage && (page.sessionId !== row.session_id || page.source !== row.source ||
         page.uploadState !== "unknown" || page.title !== null ||
