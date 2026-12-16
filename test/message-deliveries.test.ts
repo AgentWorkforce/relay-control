@@ -38,7 +38,7 @@ test("unsupported and invisible receipts remain unconfirmed; authorization and o
 });
 
 test("malformed or mismatched receipt data cannot produce a confirmation", async () => {
-  for (const data of [{ message_id: "other", deliveries: [] }, { message_id: "123", deliveries: [{ id: "1", agent_id: "2", status: "acked", state: "read" }] },
+  for (const data of [{ message_id: "other", deliveries: [] }, { message_id: "123", deliveries: [{ id: "1", agent_id: "2", status: "acked", state: 42 }] },
     { message_id: "123", deliveries: [{ id: "1", agent_id: "2", status: "delivered", state: ["delivered"] }] }]) {
     const client = createRelaycastClient({ internalOrigin: "https://cast.example.test", fetchImpl: async () => Response.json({ ok: true, data }) });
     await assert.rejects(client.getMessageDeliveries("actor", "123"), RelaycastCallError);
@@ -78,4 +78,23 @@ test("sender status and DM send bind explicit consumption to the same message, d
     }
   }
   assert.deepEqual(receiptSummary(null), { deliveredAt: null, readAt: null, readStatus: "unknown" });
+});
+
+test("legacy and unknown states preserve acceptance but never imply Read or issue writes", async () => {
+  const accepted = "2026-12-16T01:00:00Z";
+  const calls: string[] = [];
+  const client = createRelaycastClient({ internalOrigin: "https://cast.example.test", fetchImpl: async (url, init) => {
+    calls.push(String(init?.method) + " " + new URL(String(url)).pathname);
+    return Response.json({ ok: true, data: { message_id: "123",
+      deliveries: [undefined, null, "read"].map((state, i) => ({
+        id: String(i), agent_id: "789", status: "acked", state, accepted_at: accepted, read_at: accepted,
+      })) } });
+  } });
+  const rows = await client.getMessageDeliveries("sender", "123");
+  assert.equal(rows?.length, 3);
+  for (const row of rows ?? []) {
+    assert.equal(row.state, null);
+    assert.deepEqual(receiptSummary(row), { deliveredAt: accepted, readAt: null, readStatus: "unknown" });
+  }
+  assert.deepEqual(calls, ["GET /v1/messages/123/deliveries"]);
 });
