@@ -15,7 +15,7 @@ else is core and always on.
 | `launch` | The shared-sessions MCP endpoint serves the agent launch tools ([agent-launch.md](agent-launch.md)) |
 | `events_shim` | Webhook inboxes that wake an agent serve under `/api/v1/events-shim` ([events-shim.md](events-shim.md)). While off every such path answers 404 before authentication, not 403 |
 | `teams` | Organization teams routes serve under `/api/v1/organizations/{organizationId}/teams`, and `GET .../memberships` items carry `teamId` ([teams.md](teams.md)). Off by default. Member removal closes the member's team assignment whether or not it is selected |
-| `session_shares` | Selects one-session read-only links. Off by default. The capability remains false until the authoritative owner and fence check is available; selection alone grants no session access. |
+| `session_shares` | Selects one-session read-only links. Off by default. The capability remains false until the authoritative owner and fence check is available; selection alone grants no session access. See [session-shares.md](session-shares.md). |
 
 ## Reading it
 

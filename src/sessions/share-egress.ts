@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { SHARE_ANALYSIS_ALLOWLIST } from "./share-analysis-allowlist.js";
 
 type RecordValue = Record<string, unknown>;
 const record = (value: unknown): value is RecordValue => !!value && typeof value === "object" && !Array.isArray(value);
@@ -29,8 +30,13 @@ export function redactShareText(value: string, foreignIds: ReadonlySet<string> =
   return text
     .replace(/\b(?:sh_(?:at|rt|wk|sr)_[A-Za-z0-9_-]{16,}|gh[pousr]_[A-Za-z0-9_]{16,}|sk-[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16})\b/g, "[credential]")
     .replace(/\bBearer\s+[A-Za-z0-9._~+/-]{12,}/gi, "Bearer [credential]")
+    .replace(/\b(?:authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret)\s*[:=]\s*(?:["']?)[^\s"',;]+/gi, "[credential]")
+    .replace(/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g, "[credential]")
     .replace(/\b(?:https?:\/\/)[^\s/@:]+:[^\s/@]+@[^\s]+/gi, "[credential-bearing remote]")
+    .replace(/\bhttps?:\/\/[^\s]+[?&](?:token|key|password|secret|auth)=[^\s&#]+/gi, "[credential-bearing remote]")
     .replace(/(?:[A-Za-z]:\\Users\\|\/Users\/|\/home\/)[^\s"'<>]+/g, "[private path]")
+    .replace(/\b(?:ses_|(?:(?:parent|child)[-_])?(?:session|thread|conversation|resume)[-_])[A-Za-z0-9_-]{6,}\b/gi, "[identifier]")
+    .replace(/(^|[\s"'(])(?:~\/|\.\.?\/)?[A-Za-z0-9_.-]+\/(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+(?=$|[\s"'),;])/gm, "$1[private path]")
     .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/gi, "[identifier]");
 }
 
@@ -73,10 +79,12 @@ export type ShareSummary =
   | { status: "ready"; summary: string; model: string; builtAt: string }
   | { status: "empty" | "unavailable" };
 
-export function projectShareSummary(value: unknown, foreignIds: ReadonlySet<string>): ShareSummary {
+export function projectShareSummary(value: unknown, foreignIds: ReadonlySet<string>, ownSessionId?: string): ShareSummary {
   if (!record(value)) return { status: "unavailable" };
+  if (ownSessionId && foreignSessionIds(value, ownSessionId).size > 0) return { status: "unavailable" };
   if (value.status === "empty") return { status: "empty" };
-  if (value.status !== "ready" || typeof value.summary !== "string" || typeof value.model !== "string" ||
+  if (value.status !== "ready" || typeof value.summary !== "string" || !value.summary.trim() ||
+      typeof value.model !== "string" || !value.model.trim() ||
       typeof value.builtAt !== "string" || !Number.isFinite(Date.parse(value.builtAt))) return { status: "unavailable" };
   return { status: "ready", summary: redactShareText(value.summary, foreignIds),
     model: redactShareText(value.model, foreignIds), builtAt: value.builtAt };
@@ -94,14 +102,34 @@ export function projectShareAnalysis(value: unknown, identity: { sessionId: stri
   }
   const foreign = foreignSessionIds(value, identity.sessionId);
   if (foreign.size > 0) return { status: "unavailable" };
-  const clone = JSON.parse(JSON.stringify(value)) as RecordValue;
+  // Schema-derived allow-list, applied recursively before any value reaches a
+  // recipient. Future Pipeline fields cannot silently cross this boundary.
+  const allow = (item: unknown, rule: unknown): unknown => {
+    if (rule === true) {
+      if (item === null || typeof item === "number" || typeof item === "boolean") return item;
+      return typeof item === "string" ? redactShareText(item) : undefined;
+    }
+    if (Array.isArray(rule)) return Array.isArray(item) ? item.map(entry => allow(entry, rule[0])) : undefined;
+    if (!record(rule) || !record(item)) return undefined;
+    return Object.fromEntries(Object.entries(rule).flatMap(([key, child]) => {
+      if (!Object.hasOwn(item, key)) return [];
+      const projected = allow(item[key], child);
+      return projected === undefined ? [] : [[key, projected]];
+    }));
+  };
+  const clone = allow(value, SHARE_ANALYSIS_ALLOWLIST) as RecordValue;
+  if (!record(clone) || !record(clone.analysis)) return { status: "unavailable" };
   const analysis = clone.analysis as RecordValue;
   const evidence = analysis.evidence;
   if (record(evidence) && Array.isArray(evidence.references)) {
-    delete evidence.relatedSessionIds;
     const referenceIds = new Map<string, string>();
-    for (const ref of evidence.references) {
+    const rawEvidence = (value.analysis as RecordValue).evidence as RecordValue;
+    if (!record(rawEvidence) || !Array.isArray(rawEvidence.references) || rawEvidence.references.length !== evidence.references.length) {
+      return { status: "unavailable" };
+    }
+    for (const ref of rawEvidence.references) {
       if (!record(ref) || typeof ref.id !== "string" || ref.sessionId !== identity.sessionId ||
+          (ref.source !== undefined && ref.source !== identity.source) ||
           typeof ref.kind !== "string" || typeof ref.summary !== "string" ||
           (ref.detail !== null && typeof ref.detail !== "string") ||
           (ref.at !== null && typeof ref.at !== "string") || typeof ref.truncated !== "boolean") {
@@ -109,15 +137,13 @@ export function projectShareAnalysis(value: unknown, identity: { sessionId: stri
       }
       referenceIds.set(ref.id, opaqueId(ref.id));
     }
-    evidence.references = evidence.references.map((ref: RecordValue) => ({
+    evidence.references = (evidence.references as RecordValue[]).map((ref) => ({
       id: referenceIds.get(ref.id as string), kind: ref.kind,
       at: ref.at, summary: redactShareText(ref.summary as string, foreign),
       detail: typeof ref.detail === "string" ? redactShareText(ref.detail, foreign) : null,
-      truncated: ref.truncated, isError: ref.isError,
-      toolCallId: typeof ref.toolCallId === "string" ? referenceIds.get(ref.toolCallId) ?? null : null,
+      truncated: ref.truncated, isError: ref.isError ?? null,
+      toolCallId: typeof ref.toolCallId === "string" ? opaqueId(ref.toolCallId) : null,
     }));
-    delete evidence.diagnostics;
-    delete evidence.sourceStamp;
     let unsupportedClaim = false;
     const rewriteClaims = (item: unknown): unknown => {
       if (Array.isArray(item)) return item.map(rewriteClaims);
@@ -129,12 +155,20 @@ export function projectShareAnalysis(value: unknown, identity: { sessionId: stri
               if (!mapped) unsupportedClaim = true;
               return mapped;
             }).filter(Boolean)
+          : key === "triggerEvidenceId" && typeof entry === "string"
+            ? referenceIds.get(entry) ?? (unsupportedClaim = true, null)
+          : (key === "supersededBy" || key === "id") && typeof entry === "string"
+            ? opaqueId(entry)
           : rewriteClaims(entry)]));
     };
     clone.analysis = rewriteClaims(analysis);
     if (unsupportedClaim) return { status: "unavailable" };
   } else {
     return { status: "unavailable" };
+  }
+  const projected = clone.analysis as RecordValue;
+  if (record(projected.metrics) && Array.isArray(projected.metrics.filesChanged)) {
+    for (const file of projected.metrics.filesChanged) if (record(file) && typeof file.path === "string") file.path = "[file]";
   }
   const scrub = (item: unknown): unknown => {
     if (typeof item === "string") return redactShareText(item, foreign);

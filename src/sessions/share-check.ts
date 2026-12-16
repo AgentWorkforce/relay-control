@@ -12,13 +12,13 @@ export type ShareSessionIdentity = {
 };
 
 export type ShareCheckVerdict =
-  | { outcome: "owned_live_readable"; title: string }
+  | { outcome: "owned_live_readable"; title: string; attested: ShareSessionIdentity }
   | { outcome: "refused" }
   | { outcome: "unavailable" };
 
 export interface SessionShareCheck {
   verify(identity: ShareSessionIdentity): Promise<ShareCheckVerdict>;
-  summary(identity: ShareSessionIdentity, kind: "short" | "long"): Promise<unknown>;
-  analysis(identity: ShareSessionIdentity): Promise<unknown>;
-  events(identity: ShareSessionIdentity, cursor: string | null): Promise<unknown>;
+  summary(identity: ShareSessionIdentity, kind: "short" | "long"): Promise<{ attested: ShareSessionIdentity; data: unknown }>;
+  analysis(identity: ShareSessionIdentity): Promise<{ attested: ShareSessionIdentity; data: unknown }>;
+  events(identity: ShareSessionIdentity, cursor: string | null): Promise<{ attested: ShareSessionIdentity; data: unknown }>;
 }

@@ -25,6 +25,7 @@ import type { CustomerSupportConnection } from "./customer-support.js";
 import type { GrokRoutines } from "./grok-routines.js";
 import type { AgentRules } from "../agent-rules/service.js";
 import type { RelayLaunchCheck } from "./relay-launch-check.js";
+import type { SessionShareService } from "../sessions/share-service.js";
 
 export type McpWorkspace = {
   id: string;
@@ -135,6 +136,8 @@ export type McpContext = {
    * person's own exchanged session with rth:read; see sessionAccessDeps.
    */
   sessionAccess?: AccessDeps;
+  /** One-session link service, admitted only for a person when the feature and check are available. */
+  sessionShares?: SessionShareService;
   /** Internal native send resolver; absent until a complete Capy module is mounted. */
   capy?: Pick<CapyBindings, "agentFor">;
   /** Explicit exact-grant reply permits; never the native resolver or a persona pin. */

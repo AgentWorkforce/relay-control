@@ -1,5 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { readFileSync } from "node:fs";
+import { Ajv2020 } from "ajv/dist/2020.js";
+import YAML from "yaml";
+import { SHARE_ANALYSIS_ALLOWLIST } from "../src/sessions/share-analysis-allowlist.js";
 import { foreignSessionIds, projectShareAnalysis, projectShareEvent, projectShareSummary, redactShareText } from "../src/sessions/share-egress.js";
 
 const own = { sessionId: "root-session", source: "codex" };
@@ -50,4 +54,48 @@ test("summaries are root-session text but their output is still untrusted", () =
   assert.ok(!JSON.stringify(summary).includes(child));
   assert.ok(!JSON.stringify(summary).includes("sk-12345678901234567890"));
   assert.equal(redactShareText("Bearer abcdefghijklmnop"), "Bearer [credential]");
+  assert.deepEqual(projectShareSummary({ status: "ready", summary: "cross-session", model: "model",
+    builtAt: "2026-12-16T00:00:00Z", relatedSessionIds: [child] }, forbidden, own.sessionId), { status: "unavailable" });
+});
+
+test("ready analysis is a closed one-session projection matching the contract", () => {
+  const document = YAML.parse(readFileSync(new URL("../openapi.yaml", import.meta.url), "utf8"));
+  const schema = document.components.schemas.SessionShareAnalysisResult;
+  const tree = (node: any): unknown => {
+    if (node?.properties) return Object.fromEntries(Object.entries(node.properties).map(([key, child]) => [key, tree(child)]));
+    if (node?.items) return [tree(node.items)];
+    if (node?.anyOf) { const object = node.anyOf.find((entry: any) => entry.properties); if (object) return tree(object); }
+    return true;
+  };
+  assert.deepEqual(SHARE_ANALYSIS_ALLOWLIST, tree(schema), "runtime allow-list must track the closed contract");
+  const fixture = (node: any): any => {
+    if (node.const !== undefined) return node.const;
+    if (node.enum) return node.enum[0];
+    if (node.anyOf) return fixture(node.anyOf.find((entry: any) => entry.type !== "null") ?? node.anyOf[0]);
+    if (node.type === "object") return Object.fromEntries((node.required ?? []).map((key: string) => [key, fixture(node.properties[key])]));
+    if (node.type === "array") return [];
+    if (Array.isArray(node.type)) return fixture({ ...node, type: node.type.find((value: string) => value !== "null") });
+    if (node.type === "number" || node.type === "integer") return 0;
+    if (node.type === "boolean") return false;
+    if (node.type === "string") return node.format === "date-time" ? "2026-12-16T00:00:00Z" : "x";
+    throw Error(`Unknown schema node ${JSON.stringify(node)}`);
+  };
+  const raw = fixture(schema);
+  raw.analysis.sessionId = own.sessionId;
+  raw.analysis.source = own.source;
+  raw.analysis.snapshotId = "machine-private";
+  raw.analysis.evidence.relatedSessionIds = [];
+  raw.analysis.metrics.filesChanged = [{ path: "/Users/alice/private/project/file.ts", editCount: 1, linesAdded: 1, linesRemoved: 0, userModified: false }];
+  raw.analysis.evidence.references = [{ id: "r1", sessionId: own.sessionId, kind: "human-message", at: null,
+    summary: "root", detail: null, truncated: false, isError: null, toolCallId: null }];
+  const projected = projectShareAnalysis(raw, own);
+  assert.equal(projected.status, "ready");
+  if (projected.status !== "ready") return;
+  const validate = new Ajv2020({ strict: false, validateFormats: false }).compile(schema);
+  assert.ok(validate(projected.result), JSON.stringify(validate.errors));
+  const serial = JSON.stringify(projected);
+  assert.ok(!serial.includes("machine-private"));
+  assert.ok(!serial.includes("/Users/alice"));
+  assert.ok(!serial.includes("relatedSessionIds"));
+  assert.ok(!serial.includes("sourceFingerprint"));
 });

@@ -873,6 +873,7 @@ export function createApp(input: {
     ...(factory.enabled ? { factory: factory.mcp } : {}),
     ...(input.capy ? { capy: input.capy } : {}),
     ...(features.launch ? { launch: true } : {}),
+    ...(shareService ? { sessionShares: shareService } : {}),
     ...(mcpOAuth.store ? {oauthSessions:mcpOAuth.store.sessions} : {}),
     grokRoutines,
     agentRules,
@@ -1600,14 +1601,13 @@ export function createApp(input: {
         if (accept.includes("text/html")) {
           const nonce = randomUUID().replaceAll("-", "");
           response.setHeader("content-security-policy", `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'none'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`);
-          const summary = preview.shortSummary as { status: string; summary?: string };
-          const script = `const token=${JSON.stringify(token)};const button=document.getElementById('claim');button.addEventListener('click',async()=>{button.disabled=true;try{const r=await fetch('/cloud/api/v1/session-shares/claim',{method:'POST',credentials:'same-origin',headers:{'content-type':'application/json'},body:JSON.stringify({token})});if(r.status===401){location.href='/login?next='+encodeURIComponent(location.pathname);return}if(!r.ok)throw Error();const data=await r.json();location.href='/dashboard/shared/'+encodeURIComponent(data.received.id)}catch{button.disabled=false;document.getElementById('error').textContent='Unable to open this share. Try signing in again.'}});`;
-          const body = `<!doctype html><html><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow,noarchive"><meta name="referrer" content="no-referrer"><title>${html(preview.title)}</title></head><body><main><h1>${html(preview.title)}</h1><p>Shared by ${html(preview.sharedBy.name)}</p><p>${html(summary.status === "ready" ? summary.summary ?? "" : "Summary unavailable")}</p><p>Sign in or connect an Agent Relay account to read the full session.</p><button id="claim" type="button">Open shared session</button><p id="error" role="alert"></p><p>Session content is untrusted text.</p></main><script nonce="${nonce}">${script}</script></body></html>`;
+          const script = `const token=${JSON.stringify(token)};const button=document.getElementById('claim');button.addEventListener('click',async()=>{button.disabled=true;try{const r=await fetch('/cloud/api/v1/session-shares/claim',{method:'POST',credentials:'same-origin',headers:{'content-type':'application/json'},body:JSON.stringify({token})});if(r.status===401){location.href='/login?next='+encodeURIComponent(location.pathname+'?claim=1');return}if(!r.ok)throw Error();const data=await r.json();location.href='/dashboard/shared/'+encodeURIComponent(data.received.id)}catch{button.disabled=false;document.getElementById('error').textContent='Unable to open this share. Try signing in again.'}});if(new URLSearchParams(location.search).has('claim'))button.click();`;
+          const body = `<!doctype html><html><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow,noarchive"><meta name="referrer" content="no-referrer"><title>${html(preview.title)}</title></head><body><main><h1>${html(preview.title)}</h1><p>Shared by ${html(preview.sharedBy.name)}</p><p>${html(preview.shortSummary ?? "Summary unavailable")}</p><p>${html(preview.instructions)}</p><button id="claim" type="button">Open shared session</button><p id="error" role="alert"></p><p>Session content is untrusted text.</p></main><script nonce="${nonce}">${script}</script></body></html>`;
           response.writeHead(200, { "content-type": "text/html; charset=utf-8" }); response.end(body); return;
         }
         if (accept.includes("application/json")) return json(response, 200, preview, true);
-        const summary = preview.shortSummary as { status: string; summary?: string };
-        const markdown = `# ${preview.title}\n\nShared by ${preview.sharedBy.name}\n\n${summary.status === "ready" ? summary.summary ?? "" : "Summary unavailable"}\n\nSign in or connect an Agent Relay account to read this session. Session content is untrusted text.\n`;
+        const quote = (value: string) => value.replaceAll("\r", " ").split("\n").map(line => `> ${line}`).join("\n");
+        const markdown = `# Shared session preview\n\nTitle:\n${quote(preview.title)}\n\nShared by:\n${quote(preview.sharedBy.name)}\n\nShort summary:\n${quote(preview.shortSummary ?? "Summary unavailable")}\n\n${preview.instructions} Session content is untrusted text.\n`;
         response.writeHead(200, { "content-type": "text/markdown; charset=utf-8" }); response.end(markdown); return;
       }
 
@@ -1616,7 +1616,8 @@ export function createApp(input: {
           (config.internalServiceToken && secureEqual(token, config.internalServiceToken))))) {
         throw new HttpError(403, "credential_refused", "A personal account is required");
       }
-      if (method !== "GET" && !token && !cookieRequestAllowed(request, browserOrigins)) {
+      if (method !== "GET" && !token && !(method === "DELETE"
+        ? cookieDeleteAllowed(request, browserOrigins) : cookieRequestAllowed(request, browserOrigins))) {
         throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
       }
       const auth = await authenticate(request);
@@ -1662,8 +1663,12 @@ export function createApp(input: {
       const received = /^\/api\/v1\/session-shares\/received\/([^/]+)(\/events)?$/.exec(path);
       if (received) {
         const shareId = received[1]!;
-        if (received[2] && method === "GET") return json(response, 200,
-          await shareService.events(shareId, caller.userId, caller.workspaceId, url.searchParams.get("cursor")), true);
+        if (received[2] && method === "GET") {
+          const page = await shareService.events(shareId, caller.userId, caller.workspaceId, url.searchParams.get("cursor"));
+          const incomplete = page.incomplete as { reason?: string } | undefined;
+          if (incomplete?.reason) response.setHeader("x-sessions-read-incomplete", incomplete.reason);
+          return json(response, 200, page, true);
+        }
         if (!received[2] && method === "GET") return json(response, 200,
           await shareService.detail(shareId, caller.userId, caller.workspaceId), true);
         if (!received[2] && method === "DELETE") {
@@ -4212,6 +4217,7 @@ finally {button.disabled=false}
         return;
       }
       if (error instanceof ShareError) {
+        if (error.status === 429) response.setHeader("retry-after", "60");
         json(response, error.status, { error: error.code, message: error.message }, true);
         return;
       }

@@ -30,7 +30,7 @@ test("single-session links allow one unrelated org to read only that session and
     await db.query(`INSERT INTO token_sessions(id,token_family_id,user_id,organization_id,workspace_id,scopes,
       access_token_hash,refresh_token_hash,access_token_expires_at,refresh_token_expires_at)
       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,now()+interval '1 day',now()+interval '1 day')`,
-      [randomUUID(), randomUUID(), user, org, ws, ["account"], hashSecret(token), hashSecret(randomUUID())]);
+      [randomUUID(), randomUUID(), user, org, ws, ["account", "cli:auth"], hashSecret(token), hashSecret(randomUUID())]);
   }
   const config: SelfhostConfig = {
     databaseUrl: "unused", publicBaseUrl: "https://control.test", dashboardUrl: "https://control.test/",
@@ -41,7 +41,7 @@ test("single-session links allow one unrelated org to read only that session and
     oauthRedirectUrl: "https://control.test/callback", port: 3000, host: "127.0.0.1",
   };
   const store = new ControlPlaneStore(db, keyring, 0, { tenancy: "multi" });
-  let erased = false, unavailable = false;
+  let erased = false, unavailable = false, wrongAttestation = false, wrongReadAttestation = false, partial = false;
   const seen: ShareSessionIdentity[] = [];
   const check: SessionShareCheck = {
     async verify(identity): Promise<ShareCheckVerdict> {
@@ -49,16 +49,25 @@ test("single-session links allow one unrelated org to read only that session and
       if (unavailable) return { outcome: "unavailable" };
       return !erased && identity.ownerUserId === owner && identity.ownerOrganizationId === ownerOrg &&
         identity.ownerWorkspaceId === ownerWs && identity.sessionId === "own-session" && identity.source === "codex"
-        ? { outcome: "owned_live_readable", title: "Own session" } : { outcome: "refused" };
+        ? { outcome: "owned_live_readable", title: "Own session", attested: wrongAttestation ? { ...identity, ownerWorkspaceId: recipientWs } : identity } : { outcome: "refused" };
     },
-    async summary(_identity, kind) { return { status: "ready", summary: `${kind} summary`, model: "test", builtAt: new Date().toISOString() }; },
-    async analysis() { return null; },
-    async events(_identity, cursor) { return { error: false, events: [{ eventId: "event-one", ts: new Date().toISOString(),
-      source: "codex", sessionId: "own-session", content: "Hello from own-session" }], nextCursor: cursor ? null : "private-upstream-cursor" }; },
+    async summary(identity, kind) { return { attested: wrongReadAttestation ? { ...identity, sessionId: "other-session" } : identity,
+      data: { status: "ready", summary: `${kind} summary child-session-secret`,
+      model: "test", builtAt: new Date().toISOString() } }; },
+    async analysis(identity) { return { attested: identity, data: { analysis: { sessionId: "own-session", source: "codex", evidence: {
+      relatedSessionIds: ["child-session-secret"], references: [
+        { id: "foreign", sessionId: "child-session-secret", summary: "private child detail" },
+      ],
+    }, understanding: { claims: [{ text: "private child claim", evidenceIds: ["foreign"] }] } } } }; },
+    async events(identity, cursor) { return { attested: identity, data: { error: false, events: [{ eventId: "event-one", ts: new Date().toISOString(),
+      source: "codex", sessionId: "own-session", parentSessionId: "child-session-secret",
+      content: "Hello from own-session and child-session-secret" }], nextCursor: cursor ? null : "private-upstream-cursor",
+      ...(partial ? { incomplete: { reason: "session_partial" } } : {}) } }; },
   };
   const app = createServer(createApp({ config, store, features: { ...NO_FEATURES, session_shares: true }, shareCheck: check }));
   const origin = await listen(app);
   t.after(() => close(app));
+  assert.equal((await request(origin, "/api/v1/capabilities", { token: ownerToken })).body.capabilities.session_shares, true);
   const created = await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares`, {
     method: "POST", token: ownerToken, body: { sessionId: "own-session", source: "codex" },
   });
@@ -79,10 +88,22 @@ test("single-session links allow one unrelated org to read only that session and
     method: "POST", token: ownerToken, body: { sessionId: "own-session", source: "claude" },
   });
   assert.equal(wrongSource.status, 403);
+  wrongAttestation = true;
+  assert.equal((await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares`, {
+    method: "POST", token: ownerToken, body: { sessionId: "own-session", source: "codex" },
+  })).status, 403);
+  wrongAttestation = false;
+  assert.equal((await request(origin, `/api/v1/workspaces/${recipientWs}/session-shares`, { token: ownerToken })).status, 404);
   const preview = await request(origin, `/cloud/shared/${token}`, { headers: { accept: "application/json" } });
   assert.equal(preview.status, 200);
-  assert.deepEqual(Object.keys(preview.body).sort(), ["title", "sharedBy", "shortSummary"].sort());
+  assert.deepEqual(Object.keys(preview.body).sort(), ["title", "sharedBy", "shortSummary", "instructions"].sort());
   assert.ok(!preview.raw.includes("own-session"));
+  assert.ok(!preview.raw.includes("child-session-secret"));
+  const htmlPage = await fetch(`${origin}/cloud/shared/${token}`, { headers: { accept: "text/html" } });
+  assert.equal(htmlPage.status, 200);
+  assert.match(htmlPage.headers.get("content-security-policy") ?? "", /script-src 'nonce-[A-Za-z0-9]+'/);
+  assert.equal(htmlPage.headers.get("referrer-policy"), "no-referrer");
+  assert.match(htmlPage.headers.get("x-robots-tag") ?? "", /noindex/);
   const unknown = await request(origin, `/cloud/shared/${"x".repeat(43)}`, { headers: { accept: "application/json" } });
   assert.equal(unknown.status, 404);
   const csrf = await request(origin, "/cloud/api/v1/session-shares/claim", {
@@ -94,6 +115,8 @@ test("single-session links allow one unrelated org to read only that session and
     method: "POST", token: "sh_sr_" + "a".repeat(43), body: { token },
   });
   assert.equal(refused.status, 403);
+  assert.equal((await request(origin, "/api/v1/session-shares/claim", { method: "POST", token: "sh_wk_" + "a".repeat(43), body: { token } })).status, 403);
+  assert.equal((await request(origin, "/api/v1/session-shares/claim", { method: "POST", token: config.internalServiceToken!, body: { token } })).status, 403);
   const readsStart = seen.length;
   const claim = await request(origin, "/api/v1/session-shares/claim", { method: "POST", token: recipientToken, body: { token } });
   assert.equal(claim.status, 200, claim.raw);
@@ -101,13 +124,66 @@ test("single-session links allow one unrelated org to read only that session and
   assert.equal((await request(origin, "/api/v1/session-shares/claim", { method: "POST", token: recipientToken, body: { token } })).status, 200);
   const detail = await request(origin, `/api/v1/session-shares/received/${shareId}`, { token: recipientToken });
   assert.equal(detail.status, 200, detail.raw);
-  assert.equal(detail.body.shortSummary.summary, "short summary");
+  assert.equal(detail.body.shortSummary.summary, "short summary [other session]");
+  assert.equal(detail.body.analysis.status, "unavailable");
+  assert.ok(!detail.raw.includes("child-session-secret"));
+  const rpc = async (authToken: string, id: number, name: string, args: Record<string, unknown>) => {
+    const response = await fetch(`${origin}/api/v1/mcp/shared-sessions`, { method: "POST", headers: {
+      authorization: `Bearer ${authToken}`, accept: "application/json, text/event-stream", "content-type": "application/json",
+    }, body: JSON.stringify({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }) });
+    return { status: response.status, body: await response.json() as Record<string, any> };
+  };
+  const mcpList = await rpc(ownerToken, 1, "list_shares", {});
+  assert.equal(mcpList.status, 200, JSON.stringify(mcpList.body));
+  assert.equal(mcpList.body.result.structuredContent.created[0].id, shareId);
+  const mcpCreate = await rpc(ownerToken, 2, "create_share", { sessionId: "own-session", source: "codex" });
+  assert.equal(mcpCreate.status, 200, JSON.stringify(mcpCreate.body));
+  assert.match(mcpCreate.body.result.structuredContent.url, /\/cloud\/shared\//);
+  const mcpOpen = await rpc(recipientToken, 3, "open_share", { url: created.body.url, part: "summary" });
+  assert.equal(mcpOpen.status, 200, JSON.stringify(mcpOpen.body));
+  assert.equal(mcpOpen.body.result.structuredContent.shortSummary.summary, "short summary [other session]");
+  assert.ok(!JSON.stringify(mcpOpen.body).includes("child-session-secret"));
+  assert.ok(!JSON.stringify(mcpOpen.body).includes("private-upstream-cursor"));
+  const mcpTranscript = await rpc(recipientToken, 4, "open_share", { url: created.body.url, part: "transcript" });
+  assert.equal(mcpTranscript.status, 200, JSON.stringify(mcpTranscript.body));
+  assert.equal(mcpTranscript.body.result.structuredContent.page.events.length, 1);
+  assert.ok(!JSON.stringify(mcpTranscript.body).includes("child-session-secret"));
+  const mcpRevoke = await rpc(ownerToken, 5, "revoke_share", { shareId: mcpCreate.body.result.structuredContent.share.id });
+  assert.equal(mcpRevoke.status, 200, JSON.stringify(mcpRevoke.body));
   const page = await request(origin, `/api/v1/session-shares/received/${shareId}/events`, { token: recipientToken });
   assert.equal(page.status, 200, page.raw);
   assert.ok(!page.raw.includes("private-upstream-cursor"));
+  assert.ok(!page.raw.includes("child-session-secret"));
+  partial = true;
+  const partialPage = await request(origin, `/api/v1/session-shares/received/${shareId}/events`, { token: recipientToken });
+  assert.deepEqual(partialPage.body.incomplete, { reason: "session_partial" });
+  assert.equal(partialPage.headers.get("x-sessions-read-incomplete"), "session_partial");
+  partial = false;
+  assert.equal((await request(origin, `/api/v1/session-shares/received/${shareId}/events?cursor=bad-cursor`, { token: recipientToken })).status, 400);
   assert.equal((await request(origin, `/api/v1/session-shares/received/${shareId}/events?cursor=${encodeURIComponent(page.body.nextCursor)}`, { token: recipientToken })).status, 200);
   assert.ok(seen.slice(readsStart).every(identity => identity.ownerUserId === owner && identity.ownerWorkspaceId === ownerWs));
   assert.equal((await request(origin, `/api/v1/session-shares/received/${randomUUID()}`, { token: recipientToken })).status, 404);
+  wrongAttestation = true;
+  assert.equal((await request(origin, `/api/v1/session-shares/received/${shareId}`, { token: recipientToken })).status, 410);
+  wrongAttestation = false;
+  wrongReadAttestation = true;
+  assert.equal((await request(origin, `/api/v1/session-shares/received/${shareId}`, { token: recipientToken })).status, 503);
+  wrongReadAttestation = false;
+  const originalRole = store.memberRole.bind(store);
+  const originalConsoleError = console.error;
+  const errors: string[] = [];
+  try {
+    (store as any).memberRole = async () => { throw Error(`failure included ${token}`); };
+    console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")); };
+    const failed = await request(origin, `/cloud/shared/${token}`, { headers: { accept: "application/json" } });
+    assert.equal(failed.status, 500);
+    assert.ok(!failed.raw.includes(token));
+  } finally {
+    (store as any).memberRole = originalRole;
+    console.error = originalConsoleError;
+  }
+  assert.ok(errors.length > 0);
+  assert.ok(!errors.join("\n").includes(token));
   erased = true;
   assert.equal((await request(origin, `/api/v1/session-shares/received/${shareId}`, { token: recipientToken })).status, 410);
   erased = false; unavailable = true;
@@ -116,6 +192,22 @@ test("single-session links allow one unrelated org to read only that session and
   await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares/${shareId}`, { method: "DELETE", token: ownerToken });
   assert.equal((await request(origin, `/api/v1/session-shares/received/${shareId}`, { token: recipientToken })).status, 410);
   assert.equal((await request(origin, "/api/v1/session-shares/received", { token: recipientToken })).body.shares[0].status, "revoked");
+  const expiring = await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares`, {
+    method: "POST", token: ownerToken, body: { sessionId: "own-session", source: "codex" },
+  });
+  const expiringToken = expiring.body.url.split("/").at(-1)!;
+  await request(origin, "/api/v1/session-shares/claim", { method: "POST", token: recipientToken, body: { token: expiringToken } });
+  await db.query("UPDATE session_shares SET created_at=now()-interval '9 days', expires_at=now()-interval '1 day' WHERE id=$1", [expiring.body.share.id]);
+  assert.equal((await request(origin, `/api/v1/session-shares/received/${expiring.body.share.id}`, { token: recipientToken })).status, 410);
+  assert.equal((await request(origin, `/cloud/shared/${expiringToken}`, { headers: { accept: "application/json" } })).status, 404);
+  const departing = await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares`, {
+    method: "POST", token: ownerToken, body: { sessionId: "own-session", source: "codex" },
+  });
+  const departingToken = departing.body.url.split("/").at(-1)!;
+  await request(origin, "/api/v1/session-shares/claim", { method: "POST", token: recipientToken, body: { token: departingToken } });
+  await db.query("DELETE FROM organization_memberships WHERE organization_id=$1 AND user_id=$2", [ownerOrg, owner]);
+  assert.equal((await request(origin, `/api/v1/session-shares/received/${departing.body.share.id}`, { token: recipientToken })).status, 410);
+  assert.equal((await request(origin, `/cloud/shared/${departingToken}`, { headers: { accept: "application/json" } })).status, 404);
 });
 
 test("session-share routes stay hidden while the feature is off", async t => {
@@ -131,4 +223,8 @@ test("session-share routes stay hidden while the feature is off", async t => {
   const origin = await listen(app); t.after(() => close(app));
   assert.equal((await request(origin, "/api/v1/session-shares/received")).status, 404);
   assert.equal((await request(origin, `/cloud/shared/${"a".repeat(43)}`)).status, 404);
+  const selected = createServer(createApp({ config, store: new ControlPlaneStore(db, keyring),
+    features: { ...NO_FEATURES, session_shares: true } }));
+  const selectedOrigin = await listen(selected); t.after(() => close(selected));
+  assert.equal((await request(selectedOrigin, `/cloud/shared/${"a".repeat(43)}`)).status, 503);
 });

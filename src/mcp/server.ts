@@ -16,6 +16,7 @@ import { registerRelayMessaging } from "./relay-messaging.js";
 import { registerRelaySpawnTools } from "./relay-spawn.js";
 import { DESKTOP_CHAT_RELAY_GUIDANCE, RELAY_COORDINATION_GUIDANCE } from "./relay-participants.js";
 import { registerSharedSessionReads } from "./shared-session-reads.js";
+import { registerSessionShareTools } from "./session-shares.js";
 import { registerTeamActivity } from "./team-activity.js";
 import { registerRelayfactsTools } from "./relayfacts.js";
 import { registerCustomerSupportTool } from "./customer-support.js";
@@ -98,11 +99,12 @@ export function buildMcpServer(context: McpContext): McpServer {
   const capyPermits = Boolean(context.oauth && context.capyPermits);
   const sessionAccess = context.sessionAccess;
   registerToolPlan(planToolGroups({ providerManagement: context.providerManagement, amp: Boolean(amp), factory: Boolean(factory), replicas: Boolean(replicas), webhookInbox: Boolean(webhookInbox), launch,capyPermits, grokRoutines: Boolean(context.grokRoutines), grokEvents: Boolean(context.grokRoutines?.cloudCopy), agentRules: Boolean(context.agentRules),
-    sessionAccess: Boolean(sessionAccess), staffReadGrant: context.authMode === "staff_read_grant", agentIdentity: context.authMode === "agent_identity",
+    sessionAccess: Boolean(sessionAccess), sessionShares: Boolean(context.sessionShares), staffReadGrant: context.authMode === "staff_read_grant", agentIdentity: context.authMode === "agent_identity",
     slashy: Boolean(context.oauth && context.slashy),
     deviceApproval: Boolean(context.oauth && context.webSessionId),
     ownerInboxReview: Boolean(context.oauth?.access.ownerInboxRead) }), {
     shared_session_reads: () => registerSharedSessionReads(server, context),
+    ...(context.sessionShares ? { session_shares: () => registerSessionShareTools(server, context) } : {}),
     team_activity: () => registerTeamActivity(server, context),
     relayfacts: () => registerRelayfactsTools(server, context),
     relay_messaging: () => registerRelayMessaging(server, context),

@@ -70,6 +70,7 @@ const CAPY_BINDING_TOOLS = ["bind_capy_thread", "unbind_capy_thread"] as const;
 const CAPY_SPAWN_TOOLS = ["list_capy_projects", "spawn_capy_thread", "get_capy_thread_spawn"] as const;
 export const SHARED_SESSION_READ_TOOLS = ["open_shared_sessions", "search_shared_sessions", "get_shared_session",
   "get_shared_session_context", "list_session_timings", "list_session_summaries", "get_session_summary"] as const;
+export const SESSION_SHARE_TOOLS = ["create_share", "list_shares", "revoke_share", "open_share"] as const;
 /** Read-only proxies for the read API's /v1/relayfacts routes (relayfacts.ts). */
 export const RELAYFACTS_TOOLS = ["relayfacts_list", "relayfacts_get"] as const;
 const SCREEN_TOOLS = ["show_ui", "show_ui_guide"] as const;
@@ -99,7 +100,7 @@ export const SESSION_ACCESS_TOOLS = ["get_session_access", "set_session_access",
   "get_session_access_history"] as const;
 
 export type ToolGroupId =
-  | "shared_session_reads" | "team_activity" | "relayfacts" | "relay_messaging" | "hosted_launch" | "replicas" | "amp" | "factory" | "webhook_inbox" | "capy_binding"
+  | "shared_session_reads" | "session_shares" | "team_activity" | "relayfacts" | "relay_messaging" | "hosted_launch" | "replicas" | "amp" | "factory" | "webhook_inbox" | "capy_binding"
   | "customer_support" | "capy_launch" | "connect" | "events" | "grok_routines" | "grok_events" | "agent_rules" | "slashy_inbox" | "relay_inbox_app" | "screens" | "events_settings"
   | "session_access" | "device_approval" | "owner_inbox_review" | "capability_discovery";
 
@@ -113,6 +114,7 @@ type GroupDefinition = {
 /** Every group, in the order describe_capabilities reports them (Cloud's order). */
 export const TOOL_GROUPS: Readonly<Record<ToolGroupId, GroupDefinition>> = {
   shared_session_reads: { title: "Shared session search and transcripts", tools: SHARED_SESSION_READ_TOOLS },
+  session_shares: { title: "One-session share links", tools: SESSION_SHARE_TOOLS },
   team_activity: { title: "Workspace team activity", tools: ["list_team_activity"] },
   relayfacts: { title: "Relayfacts topics", tools: RELAYFACTS_TOOLS },
   relay_messaging: { title: "Relay messaging and channels", tools: RELAY_TOOLS },
@@ -147,7 +149,7 @@ function enabledRelayTools(tools: readonly string[]): readonly string[] {
 }
 
 /** The self-host shared-sessions plan, in registration order. */
-export function planToolGroups(options: { providerManagement?: boolean; amp?: boolean; factory?: boolean; replicas?: boolean; webhookInbox?: boolean; launch?: boolean; capyPermits?: boolean; grokRoutines?: boolean; grokEvents?: boolean; agentRules?: boolean; sessionAccess?: boolean; staffReadGrant?: boolean; agentIdentity?: boolean; slashy?: boolean;
+export function planToolGroups(options: { providerManagement?: boolean; amp?: boolean; factory?: boolean; replicas?: boolean; webhookInbox?: boolean; launch?: boolean; capyPermits?: boolean; grokRoutines?: boolean; grokEvents?: boolean; agentRules?: boolean; sessionAccess?: boolean; sessionShares?: boolean; staffReadGrant?: boolean; agentIdentity?: boolean; slashy?: boolean;
   /** An OAuth connection whose request named a valid Claude Code on the web session (X-Agent-Relay-Web-Session). */
   deviceApproval?: boolean; ownerInboxReview?: boolean } = {}): ToolPlanEntry[] {
   // A staff read grant (docs/staff-read-grants.md) reaches the shared-session
@@ -161,6 +163,7 @@ export function planToolGroups(options: { providerManagement?: boolean; amp?: bo
     return [{ group: "relay_messaging", tools: enabledRelayTools(AGENT_IDENTITY_RELAY_TOOLS) }, { group: "capability_discovery", tools: TOOL_GROUPS.capability_discovery.tools }];
   }
   const groups: ToolGroupId[] = ["shared_session_reads", "team_activity", "relayfacts", "relay_messaging", "customer_support"];
+  if (options.sessionShares) groups.push("session_shares");
   // Launch tools exist only when SELFHOST_FEATURES selects launch; role and
   // connection kind are checked on every call.
   if (options.launch) groups.push("hosted_launch");
@@ -284,6 +287,7 @@ export function describeCapabilities(input: {
   webSession?: boolean;
   /** Whether this connection was given the session access tools (see planToolGroups). */
   sessionAccess?: boolean;
+  sessionShares?: boolean;
   /** The owner's explicit read-only inbox consent for this OAuth connection. */
   ownerInboxReview?: boolean;
   /** Whether a managed native call resolves to its synced Desktop identity. */
@@ -296,7 +300,7 @@ export function describeCapabilities(input: {
   const launchRole = input.role === "owner" || input.role === "admin";
   const canLaunch = Boolean(input.launch) && launchRole;
   const planned = new Map(planToolGroups({ providerManagement: input.providerManagement, amp: input.amp, factory: input.factory, replicas: input.replicas, webhookInbox: input.webhookInbox, launch: input.launch,
-    capyPermits: input.capyPermits && input.authMode === "oauth", grokRoutines: input.grokRoutines, grokEvents: input.grokEvents, agentRules: input.agentRules, sessionAccess: input.sessionAccess,
+    capyPermits: input.capyPermits && input.authMode === "oauth", grokRoutines: input.grokRoutines, grokEvents: input.grokEvents, agentRules: input.agentRules, sessionAccess: input.sessionAccess, sessionShares: input.sessionShares,
     staffReadGrant: input.authMode === "staff_read_grant", agentIdentity: input.authMode === "agent_identity",
     slashy: input.slashy && input.authMode === "oauth",
     deviceApproval: input.authMode === "oauth" && Boolean(input.webSession),

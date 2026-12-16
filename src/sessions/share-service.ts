@@ -1,8 +1,9 @@
 import { decryptSecret, encryptSecret, type EncryptionKeyring } from "../crypto.js";
+import { RateLimiter } from "../auth/device-approval.js";
 import type { ControlPlaneStore } from "../store.js";
 import { projectShareAnalysis, projectShareEvent, projectShareSummary, redactShareText, foreignSessionIds } from "./share-egress.js";
 import type { SessionShareCheck, ShareSessionIdentity } from "./share-check.js";
-import { SessionShareStore, shareStatus, type ReceiptRow, type ShareRow } from "./share-store.js";
+import { SessionShareStore, shareStatus, shareTokenHash, type ReceiptRow, type ShareRow } from "./share-store.js";
 
 export class ShareError extends Error {
   constructor(readonly status: number, readonly code: string, message: string) { super(message); }
@@ -12,10 +13,12 @@ const absent = () => new ShareError(404, "not_found", "Share not found");
 const unavailable = () => new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
 const ended = (status: "expired" | "revoked") => new ShareError(410, `share_${status}`, "This share has ended");
 const iso = (value: Date): string => value.toISOString();
+class AttestationMismatch extends Error {}
 
 /** A stored share row is the sole source of the owner and session identity. */
 export class SessionShareService {
   readonly rows: SessionShareStore;
+  private readonly claimLimiter = new RateLimiter();
   constructor(private readonly deps: {
     store: ControlPlaneStore; check: SessionShareCheck; keyring: EncryptionKeyring;
     publicBaseUrl: string; now?: () => Date;
@@ -26,16 +29,29 @@ export class SessionShareService {
     return { ownerUserId: row.owner_user_id, ownerOrganizationId: row.owner_organization_id,
       ownerWorkspaceId: row.owner_workspace_id, sessionId: row.session_id, source: row.source };
   }
+  private matches(expected: ShareSessionIdentity, actual: ShareSessionIdentity | undefined): boolean {
+    return !!actual && actual.ownerUserId === expected.ownerUserId &&
+      actual.ownerOrganizationId === expected.ownerOrganizationId &&
+      actual.ownerWorkspaceId === expected.ownerWorkspaceId &&
+      actual.sessionId === expected.sessionId && actual.source === expected.source;
+  }
+  private async checkedRead<T>(identity: ShareSessionIdentity, call: Promise<{ attested: ShareSessionIdentity; data: T }>): Promise<T> {
+    const result = await call;
+    if (!this.matches(identity, result.attested)) throw new AttestationMismatch();
+    return result.data;
+  }
   private async live(row: ShareRow, saved = false): Promise<void> {
     const status = shareStatus(row, this.now());
     if (status !== "active") throw saved ? ended(status) : absent();
-    const membership = await this.deps.store.workspaceForUser(row.owner_workspace_id, row.owner_user_id);
-    if (!membership || membership.organizationId !== row.owner_organization_id) throw saved ? ended("revoked") : absent();
+    const role = await this.deps.store.memberRole(row.owner_organization_id, row.owner_user_id);
+    if (!role) throw saved ? ended("revoked") : absent();
     let verdict: Awaited<ReturnType<SessionShareCheck["verify"]>>;
     try { verdict = await this.deps.check.verify(this.identity(row)); }
     catch { throw unavailable(); }
     if (verdict.outcome === "unavailable") throw unavailable();
-    if (verdict.outcome !== "owned_live_readable") throw saved ? ended("revoked") : absent();
+    if (verdict.outcome !== "owned_live_readable" || !this.matches(this.identity(row), verdict.attested)) {
+      throw saved ? ended("revoked") : absent();
+    }
   }
 
   private async effectiveStatus(row: ShareRow): Promise<"active" | "expired" | "revoked"> {
@@ -56,7 +72,9 @@ export class SessionShareService {
     let verdict: Awaited<ReturnType<SessionShareCheck["verify"]>>;
     try { verdict = await this.deps.check.verify(identity); } catch { throw unavailable(); }
     if (verdict.outcome === "unavailable") throw unavailable();
-    if (verdict.outcome !== "owned_live_readable") throw new ShareError(403, "not_session_owner", "Cannot share this session");
+    if (verdict.outcome !== "owned_live_readable" || !this.matches(identity, verdict.attested)) {
+      throw new ShareError(403, "not_session_owner", "Cannot share this session");
+    }
     const { share, token } = await this.rows.create({ ownerUserId: owner.userId,
       ownerOrganizationId: owner.organizationId, ownerWorkspaceId: owner.workspaceId,
       sessionId: input.sessionId, source: input.source, title: redactShareText(verdict.title), expiresInDays: input.expiresInDays });
@@ -87,6 +105,9 @@ export class SessionShareService {
   }
   async claim(token: string, recipient: { userId: string; organizationId: string; workspaceId: string }): Promise<Record<string, unknown>> {
     if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw absent();
+    const byToken = this.claimLimiter.consume(`share-token:${shareTokenHash(token)}`, 30, 60_000);
+    const byUser = this.claimLimiter.consume(`share-user:${recipient.userId}`, 60, 60_000);
+    if (!byToken.allowed || !byUser.allowed) throw new ShareError(429, "rate_limited", "Too many claim attempts");
     const row = await this.rows.findByToken(token);
     if (!row) throw absent();
     await this.live(row);
@@ -107,16 +128,21 @@ export class SessionShareService {
     const row = await this.saved(shareId, userId, workspaceId);
     const identity = this.identity(row);
     const [short, long, analysis] = await Promise.allSettled([
-      this.deps.check.summary(identity, "short"), this.deps.check.summary(identity, "long"), this.deps.check.analysis(identity),
+      this.checkedRead(identity, this.deps.check.summary(identity, "short")),
+      this.checkedRead(identity, this.deps.check.summary(identity, "long")),
+      this.checkedRead(identity, this.deps.check.analysis(identity)),
     ]);
+    if ([short, long, analysis].some(result => result.status === "rejected" && result.reason instanceof AttestationMismatch)) throw unavailable();
     const foreign = new Set<string>([
       ...short.status === "fulfilled" ? foreignSessionIds(short.value, row.session_id) : [],
       ...long.status === "fulfilled" ? foreignSessionIds(long.value, row.session_id) : [],
       ...analysis.status === "fulfilled" ? foreignSessionIds(analysis.value, row.session_id) : [],
     ]);
-    const shortSummary = short.status === "fulfilled" ? projectShareSummary(short.value, foreign) : { status: "unavailable" };
-    const longSummary = long.status === "fulfilled" ? projectShareSummary(long.value, foreign) : { status: "unavailable" };
+    const shortSummary = short.status === "fulfilled" ? projectShareSummary(short.value, foreign, row.session_id) : { status: "unavailable" };
+    const longSummary = long.status === "fulfilled" ? projectShareSummary(long.value, foreign, row.session_id) : { status: "unavailable" };
     const projectedAnalysis = analysis.status === "fulfilled" ? projectShareAnalysis(analysis.value, identity) : { status: "unavailable" };
+    // A revoke, erasure or departure during Pipeline reads ends this response.
+    await this.saved(shareId, userId, workspaceId);
     // Mark only a successful signed-in detail view, once per recipient.
     await this.rows.markOpened(row.id, userId, workspaceId);
     return { received: await this.receivedRow(row), shortSummary, longSummary, analysis: projectedAnalysis };
@@ -134,30 +160,42 @@ export class SessionShareService {
   async events(shareId: string, userId: string, workspaceId: string, cursor: string | null): Promise<Record<string, unknown>> {
     const row = await this.saved(shareId, userId, workspaceId);
     const identity = this.identity(row);
+    const upstreamCursor = this.decodeCursor(cursor, shareId, userId);
     let raw: unknown;
-    try { raw = await this.deps.check.events(identity, this.decodeCursor(cursor, shareId, userId)); } catch { throw unavailable(); }
+    try { raw = await this.checkedRead(identity, this.deps.check.events(identity, upstreamCursor)); }
+    catch { throw unavailable(); }
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw unavailable();
     const page = raw as { events?: unknown; nextCursor?: unknown; error?: unknown; incomplete?: unknown };
     if (page.error !== false || !Array.isArray(page.events) ||
         (page.nextCursor !== null && page.nextCursor !== undefined && typeof page.nextCursor !== "string")) throw unavailable();
-    if (page.incomplete) throw unavailable();
+    const incomplete = page.incomplete;
+    if (incomplete !== undefined && (!incomplete || typeof incomplete !== "object" || Array.isArray(incomplete) ||
+        !["session_partial", "session_partial_unbounded"].includes((incomplete as { reason?: string }).reason ?? ""))) throw unavailable();
     const foreign = foreignSessionIds(page.events, row.session_id);
     const events = page.events.map(value => projectShareEvent(value, identity, foreign));
     if (events.some(value => value === null)) throw unavailable();
     const nextCursor = page.nextCursor ? encryptSecret(JSON.stringify({ shareId, userId, cursor: page.nextCursor }), this.deps.keyring.active) : null;
-    return { events, error: false, nextCursor };
+    await this.saved(shareId, userId, workspaceId);
+    return { events, error: false, nextCursor,
+      ...(incomplete ? { incomplete: { reason: (incomplete as { reason: string }).reason } } : {}) };
   }
 
-  async preview(token: string): Promise<{ title: string; sharedBy: { name: string }; shortSummary: unknown }> {
+  async preview(token: string): Promise<{ title: string; sharedBy: { name: string }; shortSummary: string | null; instructions: string }> {
     if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw absent();
     const row = await this.rows.findByToken(token);
     if (!row) throw absent();
     await this.live(row);
     const identity = this.identity(row);
     let short: unknown;
-    try { short = await this.deps.check.summary(identity, "short"); } catch { short = null; }
+    try { short = await this.checkedRead(identity, this.deps.check.summary(identity, "short")); }
+    catch (error) { if (error instanceof AttestationMismatch) throw unavailable(); short = null; }
+    const latest = await this.rows.findByToken(token);
+    if (!latest) throw absent();
+    await this.live(latest);
     const name = await this.rows.ownerName(row.owner_user_id);
+    const summary = projectShareSummary(short, foreignSessionIds(short, row.session_id), row.session_id);
     return { title: redactShareText(row.title), sharedBy: { name: redactShareText(name ?? "Unknown") },
-      shortSummary: projectShareSummary(short, foreignSessionIds(short, row.session_id)) };
+      shortSummary: summary.status === "ready" ? summary.summary : null,
+      instructions: "Sign in or connect an Agent Relay account to read the full session." };
   }
 }
