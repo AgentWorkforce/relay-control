@@ -135,6 +135,10 @@ type JsonProjection = { value: unknown; changed: boolean };
 function redactJsonValue(value: unknown, depth: number, budget: { nodes: number }, redactIds: (value: string) => string): JsonProjection {
   budget.nodes++;
   if (depth > SHARE_JSON_MAX_DEPTH || budget.nodes > SHARE_JSON_MAX_NODES) {
+    if (typeof value === "string" && budget.nodes <= SHARE_JSON_MAX_NODES) {
+      const redacted = redactPlainText(value, redactIds);
+      return { value: redacted, changed: redacted !== value };
+    }
     return { value: CONTENT_HIDDEN, changed: true };
   }
   if (typeof value === "string") {
@@ -143,7 +147,9 @@ function redactJsonValue(value: unknown, depth: number, budget: { nodes: number 
       const projected = redactJsonValue(nested, depth + 1, budget, redactIds);
       return projected.changed ? { value: JSON.stringify(projected.value), changed: true } : { value, changed: false };
     }
-    const redacted = redactPlainText(value, redactIds);
+    const redacted = depth < SHARE_JSON_MAX_DEPTH && (value.includes("{") || value.includes("["))
+      ? redactEmbeddedJson(value, redactIds, budget, depth + 1)
+      : redactPlainText(value, redactIds);
     return { value: redacted, changed: redacted !== value };
   }
   if (Array.isArray(value)) {
@@ -472,7 +478,8 @@ function redactCutoffPairs(value: string): string {
 type EmbeddedRange = { start: number; end: number; children: EmbeddedRange[] };
 
 /** Project balanced JSON inside logs without re-scanning every later opener. */
-function redactEmbeddedJson(value: string, redactIds: (value: string) => string): string {
+function redactEmbeddedJson(value: string, redactIds: (value: string) => string,
+  budget: { nodes: number }, depth: number): string {
   const roots: EmbeddedRange[] = [];
   const stack: Array<{ start: number; opener: "{" | "["; children: EmbeddedRange[] }> = [];
   let head = 0;
@@ -509,13 +516,12 @@ function redactEmbeddedJson(value: string, redactIds: (value: string) => string)
   }
   for (let index = head; index < stack.length; index++) roots.push(...stack[index]!.children);
   if (!roots.length) return redactPlainText(value, redactIds);
-  const budget = { nodes: 0 };
   const selected: Array<{ start: number; end: number; output: string }> = [];
   const visit = (range: EmbeddedRange, depth: number): void => {
     const raw = value.slice(range.start, range.end);
     const parsed = jsonInput(raw);
     if (parsed !== undefined && typeof parsed !== "string") {
-      const projected = redactJsonValue(parsed, 0, budget, redactIds);
+      const projected = redactJsonValue(parsed, depth, budget, redactIds);
       selected.push({ start: range.start, end: range.end,
         output: projected.changed ? JSON.stringify(projected.value) : raw });
       return;
@@ -552,7 +558,7 @@ function shareTextRedactor(foreignIds: ReadonlySet<string>): (value: string) => 
   const redactIds = identifierRedactor(foreignIds);
   return value => {
     const parsed = jsonInput(value);
-    if (parsed === undefined) return redactEmbeddedJson(value, redactIds);
+    if (parsed === undefined) return redactEmbeddedJson(value, redactIds, { nodes: 0 }, 0);
     const projected = redactJsonValue(parsed, 0, { nodes: 0 }, redactIds);
     return projected.changed ? JSON.stringify(projected.value) : value;
   };

@@ -547,6 +547,68 @@ test("schema keys before JSON and in cut-off pairs remain ordinary text", () => 
   assert.ok(!redactShareText(`{"name":"api_key","value":"${secret}`).includes(secret));
 });
 
+test("embedded text redacts identically through JSON string wrappers", () => {
+  const secret = "aB3".repeat(10);
+  const cases: Array<{ text: string; secret?: string }> = [
+    { text: `Result: {"Cookie":"sid=${secret}","keep":"ordinary"} tail`, secret },
+    { text: `log [{"Name":"Cookie","Value":"${secret}"}] end`, secret },
+    { text: `Cookie: {"a":"${secret}"} tail`, secret },
+    { text: `Authorization: token ["${secret}"] tail`, secret },
+    { text: `--token ["${secret}"] tail`, secret },
+    { text: `TOKEN=["${secret}"] tail`, secret },
+    { text: `password: {"v":"${secret}"} tail`, secret },
+    { text: `{"Name":"Cookie","Value":"${secret}`, secret },
+    { text: `{"value":"${secret}","name":"Authorization"`, secret },
+    { text: `\x1b[32mPASS\x1b[0m range [1, 2) grep '\\['` },
+    { text: "src/connect/store.ts" },
+    { text: "mcp__github__create_issue" },
+    { text: 'schema primary_key: {"column":"id","table":"users"} tail' },
+    { text: 'primary key: ["id"]' },
+    { text: 'the key: [1, 2] is fine' },
+    { text: '{"name":"primary_key","value":"id"' },
+    { text: `primary_key: {"token":"${secret}"}`, secret },
+    { text: `api_key: ["${secret}"]`, secret },
+    { text: `password=${secret}`, secret },
+    { text: `Bearer ${secret}`, secret },
+    { text: `https://example.test/cloud/shared/${secret}`, secret },
+  ];
+  const wrappers: Array<{ name: string; wrap: (value: string) => string; unwrap: (value: string) => string }> = [
+    { name: "JSON string", wrap: JSON.stringify, unwrap: value => JSON.parse(value) as string },
+    { name: "output", wrap: value => JSON.stringify({ output: value }),
+      unwrap: value => (JSON.parse(value) as { output: string }).output },
+    { name: "content", wrap: value => JSON.stringify([{ content: [{ text: value }] }]),
+      unwrap: value => (JSON.parse(value) as Array<{ content: Array<{ text: string }> }>)[0]!.content[0]!.text },
+    { name: "double encoded", wrap: value => JSON.stringify(JSON.stringify(value)),
+      unwrap: value => JSON.parse(JSON.parse(value) as string) as string },
+  ];
+  for (const entry of cases) {
+    const expected = redactShareText(entry.text);
+    if (entry.secret) assert.ok(!expected.includes(entry.secret), entry.text);
+    for (const wrapper of wrappers) {
+      const output = redactShareText(wrapper.wrap(entry.text));
+      assert.equal(wrapper.unwrap(output), expected, `${wrapper.name}: ${entry.text}`);
+    }
+  }
+});
+
+test("embedded JSON in many leaves and large leaves stays bounded", () => {
+  const many = JSON.stringify(Array.from({ length: 50_000 }, () => '{"a":1} x'));
+  let start = process.cpuUsage();
+  JSON.parse(redactShareText(many));
+  let used = process.cpuUsage(start);
+  assert.ok((used.user + used.system) / 1000 < 3_000, "many embedded JSON leaves must stay bounded");
+  for (const part of ["[", '{"a":1} ']) {
+    const leaf = part.repeat(Math.ceil(4 * 1024 * 1024 / part.length)).slice(0, 4 * 1024 * 1024);
+    start = process.cpuUsage();
+    const output = redactShareText(JSON.stringify({ output: leaf }));
+    used = process.cpuUsage(start);
+    const projected = (JSON.parse(output) as { output: string }).output;
+    if (part === "[") assert.equal(projected, leaf);
+    else assert.ok(projected.length > 0);
+    assert.ok((used.user + used.system) / 1000 < 3_000, `large ${part} leaf must stay bounded`);
+  }
+});
+
 test("share scrubber removes each credential through transcript wrappers", () => {
   const synthetic = "aB3".repeat(12);
   const pem = `-----BEGIN PRIVATE KEY-----\n${"Ab3+".repeat(12)}`;
