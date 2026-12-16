@@ -427,6 +427,10 @@ export function createMessagingHandler(input: MessagingDeps & {
     } catch {
       throw new MessagingHttpError(400, "invalid_message", "Invalid request body");
     }
+    // A legacy send must never silently turn an explicit thread reply into a top-level DM.
+    if (payload.thread_id != null || payload.threadId != null) {
+      throw new MessagingHttpError(400, "invalid_message", "This endpoint only sends top-level messages.");
+    }
     const text = typeof payload.text === "string" ? payload.text.trim() : "";
     const clientMessageId = payload.clientMessageId;
     if (!text || text.length > MAX_MESSAGE_CHARS || typeof clientMessageId !== "string" || !CLIENT_MESSAGE_ID.test(clientMessageId)) {

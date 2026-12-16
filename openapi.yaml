@@ -1349,6 +1349,7 @@ paths:
           description: Malformed path or cursor
     post:
       operationId: sendPersonMessage
+      description: Sends a top-level DM. A non-null thread_id or threadId is refused before dispatch.
       parameters:
         - $ref: "#/components/parameters/WorkspaceId"
         - name: agentName
@@ -1370,6 +1371,8 @@ paths:
           description: Message accepted by Relaycast
         "200":
           description: Same clientMessageId, recipient, and text already accepted
+        "400":
+          description: invalid_message for malformed input or an explicit thread target
         "404":
           description: recipient_not_found
         "409":

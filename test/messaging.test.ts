@@ -469,6 +469,26 @@ function threadPath(workspaceId: string, peer: string, cloud = false): string {
   return `${cloud ? "/cloud" : ""}/api/v1/workspaces/${workspaceId}/messaging/conversations/${peer}`;
 }
 
+test("person messaging refuses explicit thread targets before top-level delivery", async (t) => {
+  const fx = await harness(t);
+  for (const cloud of [false, true]) {
+    for (const target of [{ thread_id: "root", reply_to: "parent" }, { threadId: "root" }, { thread_id: "" }]) {
+      const result = await jsonRequest(fx.origin, threadPath(fx.workspaceId, "helper", cloud), {
+        method: "POST", token: fx.accessToken,
+        body: { text: "reply", clientMessageId: "thread-msg-1", ...target },
+      });
+      assert.equal(result.status, 400);
+      assert.equal(result.body.error, "invalid_message");
+    }
+  }
+  assert.equal(fx.state.registerCalls, 0);
+  const sent = await jsonRequest(fx.origin, threadPath(fx.workspaceId, "helper"), {
+    method: "POST", token: fx.accessToken,
+    body: { text: "ordinary", clientMessageId: "thread-msg-1", thread_id: null },
+  });
+  assert.equal(sent.status, 201);
+});
+
 test("person messaging round trip reads both authors and refuses the wrong caller", async (t) => {
   const fx = await harness(t);
   const agentTokens = new ApiTokenStore(fx.database);
