@@ -52,3 +52,30 @@ test("receipt errors never echo provider credentials or private URLs", async () 
   assert.equal(JSON.stringify(data).includes("secret-token"), false);
   assert.equal(JSON.stringify(data).includes("private.example.test"), false);
 });
+
+import { receiptSummary } from "../src/messaging/delivery-status.js";
+
+test("sender status and DM send bind explicit consumption to the same message, delivery and recipient", async () => {
+  const accepted = "2026-12-16T01:00:00Z";
+  const read = "2026-12-16T01:01:00Z";
+  const evidence = { message_id: "123", delivery_id: "456", recipient_agent_id: "789", evidence_id: "e",
+    adapter: "native", session_id: "s", turn_id: null, source_at: null, source_authority: null,
+    observed_at: read, recorded_at: read, kind: "explicit_consume", extra: "withheld" };
+  for (const consume of [evidence, undefined, { ...evidence, message_id: "other" }, { ...evidence, delivery_id: "other" },
+    { ...evidence, recipient_agent_id: "other" }, { ...evidence, kind: "native_accepted" }, { ...evidence, recorded_at: "bad" }]) {
+    const delivery = { id: "456", agent_id: "789", status: "acked", state: "consumed", accepted_at: accepted,
+      read_at: read, acked_at: read, settlement: { ...evidence, kind: "native_accepted", recorded_at: accepted }, explicit_consume: consume };
+    const client = createRelaycastClient({ internalOrigin: "https://cast.example.test", fetchImpl: async url =>
+      Response.json({ ok: true, data: String(url).endsWith("/dm") ? { conversation_id: "c", message: { id: "123" }, delivery }
+        : { message_id: "123", deliveries: [delivery] } }) });
+    const [status] = (await client.getMessageDeliveries("sender", "123"))!;
+    assert.equal(status?.settlement?.recorded_at, accepted);
+    const sent = await client.sendDirectMessage({ token: "sender", recipientId: "789", to: "receiver", text: "test", idempotencyKey: "key" });
+    for (const row of [sent.delivery, status]) {
+      assert.deepEqual(receiptSummary(row), { deliveredAt: accepted, readAt: consume === evidence ? read : null,
+        readStatus: consume === evidence ? "read" : "unknown" });
+      assert.equal(JSON.stringify(row ?? null).includes("withheld"), false);
+    }
+  }
+  assert.deepEqual(receiptSummary(null), { deliveredAt: null, readAt: null, readStatus: "unknown" });
+});

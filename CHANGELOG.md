@@ -4,6 +4,8 @@ Notable changes to the self-hosted control plane. Dates and versions are
 assigned at release.
 
 ## Unreleased
+- MCP sends and message status now report recipient acceptance and explicit consumption separately. ACKs alone leave Read unknown.
+
 
 - Direct Readers can opt into workspace-bound session grouping with `SESSION_READ_DIRECT_WORK_GROUPS=true` when MCP reads are enabled and relaygate is absent. The default is off.
 
