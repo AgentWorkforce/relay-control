@@ -119,6 +119,8 @@ export type Principal = {
    * `provisioning`); absent for every other session.
    */
   provisionedByTokenId?: string;
+  /** OAuth only: the grant was consented from the person's own sign-in. */
+  personalSignIn?: boolean;
   /**
    * The Desktop host name on the session row: set for an Agent Relay Desktop
    * sign-in with host consent (PKCE handoff and its redeemed pair) and for a

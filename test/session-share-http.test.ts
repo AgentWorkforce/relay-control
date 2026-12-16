@@ -93,6 +93,32 @@ test("single-session links allow one unrelated org to read only that session and
   assert.equal(shareCapabilities.session_shares, true);
   assert.deepEqual(shareCapabilities.session_share_link_origins,
     ["https://control.test", "https://dashboard.test", "https://extra-dashboard.test", "https://extra-api.test"]);
+  const enrollmentKey = randomUUID();
+  await db.query(`INSERT INTO workspace_api_tokens
+    (id,workspace_id,label,purpose,scopes,token_hash,token_prefix,user_id,expires_at)
+    VALUES ($1,$2,'Test enrollment','desktop-enrollment',ARRAY[]::text[],$3,'sh_ek_',$4,now()+interval '1 day')`,
+    [enrollmentKey, ownerWs, hashSecret(randomUUID()), owner]);
+  const createPath = `/api/v1/workspaces/${ownerWs}/session-shares`;
+  const createBody = { sessionId: "own-session", source: "codex" };
+  await db.query("UPDATE token_sessions SET provisioned_by_token_id=$2 WHERE access_token_hash=$1",
+    [hashSecret(ownerToken), enrollmentKey]);
+  const enrolled = await request(origin, createPath, { method: "POST", token: ownerToken, body: createBody });
+  assert.equal(enrolled.status, 403);
+  assert.equal(enrolled.body.error, "personal_sign_in_required");
+  assert.equal((await request(origin, createPath, { token: ownerToken })).status, 200,
+    "an enrolled session can still list shares");
+  await db.query("UPDATE token_sessions SET provisioned_by_token_id=NULL,desktop_exchange_challenge='proof' WHERE access_token_hash=$1",
+    [hashSecret(ownerToken)]);
+  for (const exchanged of [false, true]) {
+    await db.query("UPDATE token_sessions SET desktop_exchanged_at=$2 WHERE access_token_hash=$1",
+      [hashSecret(ownerToken), exchanged ? new Date() : null]);
+    const handoff = await request(origin, createPath, { method: "POST", token: ownerToken, body: createBody });
+    assert.equal(handoff.status, 403);
+    assert.equal(handoff.body.error, "personal_sign_in_required");
+  }
+  assert.equal(seen.length, 0, "refused credentials never read the transcript proof");
+  await db.query("UPDATE token_sessions SET desktop_exchange_challenge=NULL,desktop_exchanged_at=NULL WHERE access_token_hash=$1",
+    [hashSecret(ownerToken)]);
   const created = await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares`, {
     method: "POST", token: ownerToken, body: { sessionId: "own-session", source: "codex" },
   });
@@ -133,6 +159,7 @@ test("single-session links allow one unrelated org to read only that session and
   const contract = YAML.parse(readFileSync(new URL("../openapi.yaml", import.meta.url), "utf8"));
   const validShareError = new Ajv2020({ strict: false, validateFormats: false })
     .compile(contract.components.schemas.SessionShareError);
+  assert.equal(validShareError(enrolled.body), true, JSON.stringify(validShareError.errors));
   assert.equal(validShareError(pendingUpload.body), true, JSON.stringify(validShareError.errors));
   for (const [sessionId, status, code] of [
     ["unverifiable", 422, "unverifiable_origin"],
@@ -224,6 +251,13 @@ test("single-session links allow one unrelated org to read only that session and
   assert.equal(refused.status, 403);
   assert.equal((await request(origin, "/api/v1/session-shares/claim", { method: "POST", token: "sh_wk_" + "a".repeat(43), body: { token } })).status, 403);
   assert.equal((await request(origin, "/api/v1/session-shares/claim", { method: "POST", token: config.internalServiceToken!, body: { token } })).status, 403);
+  const recipientKey = randomUUID();
+  await db.query(`INSERT INTO workspace_api_tokens
+    (id,workspace_id,label,purpose,scopes,token_hash,token_prefix,user_id,expires_at)
+    VALUES ($1,$2,'Recipient enrollment','desktop-enrollment',ARRAY[]::text[],$3,'sh_ek_',$4,now()+interval '1 day')`,
+    [recipientKey, recipientWs, hashSecret(randomUUID()), recipient]);
+  await db.query("UPDATE token_sessions SET provisioned_by_token_id=$2 WHERE access_token_hash=$1",
+    [hashSecret(recipientToken), recipientKey]);
   const readsStart = seen.length;
   const claim = await request(origin, "/api/v1/session-shares/claim", { method: "POST", token: recipientToken, body: { token } });
   assert.equal(claim.status, 200, claim.raw);
@@ -242,6 +276,8 @@ test("single-session links allow one unrelated org to read only that session and
   assert.equal(detail.body.shortSummary.status, "not_available");
   assert.equal(detail.body.analysis.status, "not_available");
   assert.ok(!detail.raw.includes("child-session-secret"));
+  await db.query("UPDATE token_sessions SET provisioned_by_token_id=NULL WHERE access_token_hash=$1",
+    [hashSecret(recipientToken)]);
   const rpc = async (authToken: string, id: number, name: string, args: Record<string, unknown>) => {
     const response = await fetch(`${origin}/api/v1/mcp/shared-sessions`, { method: "POST", headers: {
       authorization: `Bearer ${authToken}`, accept: "application/json, text/event-stream", "content-type": "application/json",
@@ -413,7 +449,12 @@ test("single-session links allow one unrelated org to read only that session and
   assert.equal((await request(origin, "/api/v1/session-shares/received", { token: recipientToken })).status, 200);
   assert.equal((await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares`, { token: ownerToken })).status, 200);
   unavailable = false;
-  await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares/${shareId}`, { method: "DELETE", token: ownerToken });
+  await db.query("UPDATE token_sessions SET provisioned_by_token_id=$2 WHERE access_token_hash=$1",
+    [hashSecret(ownerToken), enrollmentKey]);
+  const enrolledRevocation = await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares/${shareId}`,
+    { method: "DELETE", token: ownerToken });
+  assert.equal(enrolledRevocation.status, 204, "an enrolled session can still revoke a share");
+  await db.query("UPDATE token_sessions SET provisioned_by_token_id=NULL WHERE access_token_hash=$1", [hashSecret(ownerToken)]);
   assert.equal((await request(origin, `/api/v1/session-shares/received/${shareId}`, { token: recipientToken })).status, 410);
   const revokedList = await request(origin, "/api/v1/session-shares/received", { token: recipientToken });
   assert.equal(revokedList.body.shares.find((row: { id: string }) => row.id === shareId)?.status, "revoked");

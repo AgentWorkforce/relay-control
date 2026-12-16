@@ -65,7 +65,15 @@ test("consent binds code to the authenticated tenant, ignoring user/org fields a
   assert.equal(redirect.searchParams.get("iss"), `${ORIGIN}/cloud`);
   const call = calls.find(call => call.operation === "code")!.input as { owner: unknown };
   assert.deepEqual(call.owner, { userId: principal.userId, organizationId: principal.organizationId,
-    workspaceId: principal.workspaceId, agentName: "fake-agent" });
+    workspaceId: principal.workspaceId, agentName: "fake-agent", personalSignIn: true });
+});
+
+test("OAuth consent records whether the browser session was provisioned", async () => {
+  const { handlers, calls } = harness({ session: { transport: "cookie",
+    principal: { ...principal, provisionedByTokenId: "enrollment-key" } } });
+  assert.equal((await handlers.authorize(request())).status, 200);
+  const call = calls.find(entry => entry.operation === "code")!.input as { owner: { personalSignIn: boolean } };
+  assert.equal(call.owner.personalSignIn, false);
 });
 
 test("bearer, absent session, legacy scopes and both handoff classes cannot consent via browser headers", async () => {

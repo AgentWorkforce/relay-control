@@ -12237,6 +12237,7 @@ paths:
         is returned only by this operation and uses the selected dashboard origin. Browser cookie writes require the
         allowed-Origin check. Personal device and CLI bearer tokens are accepted
         with `account` or `cli:auth` scope. Tokens are never logged or stored in plaintext. Session IDs must be one canonical path segment: dot segments, slashes, backslashes and control characters are refused. REST and MCP creation share a 20-per-person-per-minute budget and creation has separate in-flight slots.
+        Creation requires the person's own sign-in. A device session issued from an enrollment key, a Desktop handoff, or an OAuth grant without recorded personal consent returns 403 `personal_sign_in_required`; the person can sign in themselves and try again. This restriction does not affect reading, saving, listing or revoking shares.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       requestBody:
         required: true
@@ -15098,7 +15099,7 @@ components:
       required: [error]
       properties:
         error:
-          enum: [invalid_request, unauthorized, not_session_owner, credential_refused, insufficient_scope, csrf_rejected, not_found, session_not_uploaded, unverifiable_origin, too_large, workspace_not_verified, share_not_available, share_expired, share_revoked, share_generation_changed, rate_limited, session_shares_unavailable, share_unsupported]
+          enum: [invalid_request, unauthorized, not_session_owner, credential_refused, insufficient_scope, personal_sign_in_required, csrf_rejected, not_found, session_not_uploaded, unverifiable_origin, too_large, workspace_not_verified, share_not_available, share_expired, share_revoked, share_generation_changed, rate_limited, session_shares_unavailable, share_unsupported]
         message: { type: string }
     FeatureCapabilities:
       type: object

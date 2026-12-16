@@ -18,7 +18,7 @@ const CODE_TTL_SECONDS = 120;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 export type McpOAuthOwner = { userId: string; organizationId: string; workspaceId: string };
-export type McpOAuthConsentPrincipal = McpOAuthOwner & { agentName: string };
+export type McpOAuthConsentPrincipal = McpOAuthOwner & { agentName: string; personalSignIn?: boolean };
 export type McpOAuthClient = { clientId: string; clientName: string | null; redirectUris: string[]; createdAt: Date };
 export type McpOAuthGrant = McpOAuthOwner & { id:string;clientId:string;clientName:string|null;agentName:string;
   agentRemoteId:string|null;scopes:string[];resource:string;setupHandoffId:string|null;tokenFamilyId:string;
@@ -39,7 +39,7 @@ type CodeRow = {
   code_hash: string; client_id: string; user_id: string; organization_id: string; workspace_id: string;
   agent_name: string; redirect_uri: string; redirect_uri_required: boolean; code_challenge: string; scopes: string[]; resource: string;
   oidc_nonce: string | null; grant_id: string | null; issued_session_id: string | null;
-  expires_at: Date | string; consumed_at: Date | string | null;
+  expires_at: Date | string; consumed_at: Date | string | null; personal_sign_in: boolean;
 };
 export type McpOAuthTokenResponse = { access_token: string; token_type: "Bearer"; expires_in: number;
   refresh_token: string; scope: string; id_token?: string };
@@ -175,11 +175,12 @@ export class McpOAuthStore {
       const createdAt = this.now();
       await tx.query(`INSERT INTO mcp_oauth_authorization_codes
         (code_hash,client_id,user_id,organization_id,workspace_id,agent_name,redirect_uri,code_challenge,
-         scopes,resource,oidc_nonce,grant_id,expires_at,created_at,redirect_uri_required)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+         scopes,resource,oidc_nonce,grant_id,expires_at,created_at,redirect_uri_required,personal_sign_in)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16)`,
       [hashSecret(code), request.clientId, principal.userId, principal.organizationId, principal.workspaceId,
         principal.agentName, request.redirectUri, request.codeChallenge, request.scopes, request.resource,
-        request.oidcNonce, continuationGrantId ?? null, new Date(createdAt.getTime() + CODE_TTL_SECONDS * 1000), createdAt, request.redirectUriRequired ?? true]);
+        request.oidcNonce, continuationGrantId ?? null, new Date(createdAt.getTime() + CODE_TTL_SECONDS * 1000), createdAt, request.redirectUriRequired ?? true,
+        principal.personalSignIn === true]);
     });
     return code;
   }
@@ -277,7 +278,8 @@ export class McpOAuthStore {
         [grantId,row.client_id,client.clientName,row.user_id,row.organization_id,row.workspace_id,row.agent_name,row.scopes,row.resource,
           setupHandoff(input.code),tokenFamilyId,now,chatgptEvents]);
       }
-      const tokens=await this.sessions.issue(tx,{ ...context,grantId,tokenFamilyId,scopes:row.scopes });
+      const tokens=await this.sessions.issue(tx,{ ...context,grantId,tokenFamilyId,scopes:row.scopes,
+        personalSignIn:row.personal_sign_in === true });
       await tx.query(`UPDATE mcp_oauth_authorization_codes SET consumed_at=$2,grant_id=$3,issued_session_id=$4 WHERE code_hash=$1`,
         [codeHash,now,grantId,tokens.sessionId]);
       const idToken=row.scopes.includes("openid")?this.options.issueIdToken!({ issuer:this.options.protocol.mcpOAuthIssuer(),

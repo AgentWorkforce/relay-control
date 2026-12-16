@@ -46,3 +46,38 @@ test("Share MCP tools require the same history permission for visibility and eve
     }
   }
 });
+
+test("Share MCP creation requires personal sign-in while list and revoke stay available", async () => {
+  const cases: Array<{ name: string; principal: Partial<Principal>; authMode: "oauth" | "cli_login"; allowed: boolean }> = [
+    { name: "enrolled device", principal: { provisionedByTokenId: "enrollment-key" }, authMode: "cli_login", allowed: false },
+    { name: "pending handoff", principal: { pendingHandoff: true }, authMode: "cli_login", allowed: false },
+    { name: "handoff", principal: { handoff: true }, authMode: "cli_login", allowed: false },
+    { name: "old OAuth grant", principal: {}, authMode: "oauth", allowed: false },
+    { name: "provisioned OAuth grant", principal: { personalSignIn: false }, authMode: "oauth", allowed: false },
+    { name: "marked OAuth token with device provenance", principal: { personalSignIn: true, provisionedByTokenId: "enrollment-key" }, authMode: "oauth", allowed: false },
+    { name: "personal OAuth grant", principal: { personalSignIn: true }, authMode: "oauth", allowed: true },
+    { name: "personal device", principal: {}, authMode: "cli_login", allowed: true },
+  ];
+  for (const item of cases) {
+    const handlers = new Map<string, (input: Record<string, unknown>) => Promise<{ structuredContent: Record<string, unknown> }>>();
+    const server = { registerTool(name: string, _options: unknown,
+      handler: (input: Record<string, unknown>) => Promise<{ structuredContent: Record<string, unknown> }>) {
+      handlers.set(name, handler);
+    } } as unknown as McpServer;
+    let creates = 0;
+    const service = { async create() { creates++; return { share: { id: "share" }, url: "https://example.test/cloud/shared/link" }; },
+      async listBoth() { return { created: { shares: [], nextCursor: null }, received: { shares: [], nextCursor: null } }; },
+      async revoke() { return; },
+    } as unknown as SessionShareService;
+    const context = { principal: { userId: "person", ...item.principal }, workspace: { organizationId: "org", id: "workspace" },
+      authMode: item.authMode, desktopCall: {}, shareScope: () => true, sessionShares: service,
+    } as unknown as McpContext;
+    registerSessionShareTools(server, context);
+    const created = await handlers.get("create_share")!({ sessionId: "one", source: "codex" });
+    assert.equal(created.structuredContent.error, item.allowed ? undefined : "personal_sign_in_required", item.name);
+    assert.equal(creates, item.allowed ? 1 : 0, item.name);
+    assert.deepEqual((await handlers.get("list_shares")!({})).structuredContent.created, [], item.name);
+    assert.equal((await handlers.get("revoke_share")!({ shareId: "00000000-0000-4000-8000-000000000001" })).structuredContent.revoked,
+      true, item.name);
+  }
+});

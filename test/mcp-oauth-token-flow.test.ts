@@ -69,6 +69,22 @@ test("code exchange creates only an OAuth pair with source TTL/scope and exact c
   assert.equal((await f.database.query("SELECT id FROM token_sessions")).rows.length,0);
 });
 
+test("OAuth personal consent survives token rotation; older and provisioned grants fail closed",async t=>{
+  const f=await fixture(t);
+  const personalCode=await f.store.createMcpOAuthAuthorizationCode(f.authorization(),
+    { ...f.owner,personalSignIn:true });
+  const first=issued(await f.exchange(personalCode));
+  assert.equal((await f.store.sessions.resolveAccessToken(first.access_token,`${ORIGIN}/cloud${SHARED}`))?.principal.personalSignIn,true);
+  const rotated=issued(await f.store.refreshMcpOAuthToken({ refreshToken:first.refresh_token,
+    clientId:f.client.clientId,resource:undefined }));
+  assert.equal((await f.store.sessions.resolveAccessToken(rotated.access_token,`${ORIGIN}/cloud${SHARED}`))?.principal.personalSignIn,true);
+
+  const oldCode=await f.store.createMcpOAuthAuthorizationCode(f.authorization(),
+    { ...f.owner,agentName:"older-agent" });
+  const old=issued(await f.exchange(oldCode));
+  assert.equal((await f.store.sessions.resolveAccessToken(old.access_token,`${ORIGIN}/cloud${SHARED}`))?.principal.personalSignIn,false);
+});
+
 test("client/redirect/resource/PKCE errors cannot burn a code or revoke the legitimate pair",async t=>{
   const f=await fixture(t),code=await f.create();
   const invalid:Array<Record<string,string>>=[{ clientId:"mcpc_fake_other" },{ redirectUri:"https://evil.example.test/cb" },
@@ -107,6 +123,17 @@ test("Events continuation retains grant/family; old-code replay retires only its
   assert.equal(await f.count("revocations"),0);
   assert.equal((await f.store.refreshMcpOAuthToken({ refreshToken:old.refresh_token,clientId:f.client.clientId,resource:undefined })).ok,false);
   assert.ok(await f.store.sessions.resolveAccessToken(next.access_token,request.resource));
+});
+
+test("personal re-consent does not promote an older OAuth token in the same grant",async t=>{
+  const f=await fixture(t),request={ resource:`${ORIGIN}/cloud${EVENTS}`,scope:"relay:events" };
+  const oldCode=await f.create(request),old=issued(await f.exchange(oldCode)),id=await f.grantId(oldCode);
+  const newCode=await f.store.createMcpOAuthAuthorizationCode(
+    f.authorization({ ...request,scope:"relay:events relay:mcp relay:agents" }),
+    { ...f.owner,personalSignIn:true },id);
+  const newer=issued(await f.exchange(newCode));
+  assert.equal((await f.store.sessions.resolveAccessToken(old.access_token,request.resource))?.principal.personalSignIn,false);
+  assert.equal((await f.store.sessions.resolveAccessToken(newer.access_token,request.resource))?.principal.personalSignIn,true);
 });
 
 test("legacy continued grant without marker/receipt never revokes unrelated continued pairs",async t=>{
@@ -555,8 +582,12 @@ const GOOGLE_CALLBACK="https://oauth-redirect.googleusercontent.com/r/fake-proje
 const MINUTE=60*1000,DAY=24*60*MINUTE;
 
 /** A delivered pair for a client whose only callback is a Google Connected Apps callback. */
-async function stableRefresh(t:test.TestContext,request:Record<string,string>={},redirectUris=[GOOGLE_CALLBACK]) {
-  const f=await fixture(t,redirectUris),code=await f.create(request),first=issued(await f.exchange(code)),id=await f.grantId(code);
+async function stableRefresh(t:test.TestContext,request:Record<string,string>={},redirectUris=[GOOGLE_CALLBACK],personalSignIn=false) {
+  const f=await fixture(t,redirectUris);
+  const code=personalSignIn
+    ? await f.store.createMcpOAuthAuthorizationCode(f.authorization(request),{...f.owner,personalSignIn:true})
+    : await f.create(request);
+  const first=issued(await f.exchange(code)),id=await f.grantId(code);
   const resource=request.resource??`${ORIGIN}/cloud${SHARED}`;
   const refresh=(token=first.refresh_token,clientId=f.client.clientId,resourceParam:string|undefined=undefined)=>
     f.store.refreshMcpOAuthToken({ refreshToken:token,clientId,resource:resourceParam });
@@ -569,6 +600,13 @@ async function stableRefresh(t:test.TestContext,request:Record<string,string>={}
   const retired=async()=>(await f.database.query<{ n:number }>("SELECT count(*)::int AS n FROM mcp_oauth_retired_refresh_tokens")).rows[0]!.n;
   return { ...f,code,first,id,resource,refresh,resolve,anchor,children,retired };
 }
+
+test("stable OAuth refresh carries personal consent to its access sibling",async t=>{
+  const f=await stableRefresh(t,{},[GOOGLE_CALLBACK],true);
+  const second=issued(await f.refresh());
+  assert.equal((await f.resolve(f.first.access_token))?.principal.personalSignIn,true);
+  assert.equal((await f.resolve(second.access_token))?.principal.personalSignIn,true);
+});
 
 test("a Google Connected Apps client keeps its refresh token, extends its expiry and gets an access sibling per refresh",async t=>{
   const f=await stableRefresh(t),root=await f.anchor(),initialExpiry=root.refresh_token_expires_at.getTime();

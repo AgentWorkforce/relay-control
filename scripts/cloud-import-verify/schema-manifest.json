@@ -122,7 +122,8 @@
     {"name":"0119_agent_wake_webhooks.sql","sha256":"c0f5870405e3cb15e5bddf8002e21969356c14119500429dd44928fe5ede5950"},
     {"name":"0120_directory_group_names.sql","sha256":"3440bf24ca18abab79bb6618a974fd01ab4ec866c48252a55f19ba4ac3240e25"},
     {"name":"0121_ios_native_session_retirement.sql","sha256":"3dee40925010722a39cf24e171f090afacc98bbc603cca6132b84436bf4ac484"},
-    {"name":"0123_session_shares.sql","sha256":"2467a656c29516f3aad10df60d2e3d91cbab3e17fd9539776242617c491a1f74"}
+    {"name":"0123_session_shares.sql","sha256":"2467a656c29516f3aad10df60d2e3d91cbab3e17fd9539776242617c491a1f74"},
+    {"name":"0125_share_oauth_personal_signin.sql","sha256":"ab2ab1473a4892dedd555c7f8085a75bcbf1b422e7a0f200c2951afe47de5a48"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -1092,6 +1093,7 @@
     {"kind":"column","name":"public.mcp_oauth_authorization_codes.issued_session_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":13,"type":"uuid"}},
     {"kind":"column","name":"public.mcp_oauth_authorization_codes.oidc_nonce","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":11,"type":"text"}},
     {"kind":"column","name":"public.mcp_oauth_authorization_codes.organization_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":4,"type":"uuid"}},
+    {"kind":"column","name":"public.mcp_oauth_authorization_codes.personal_sign_in","definition":{"collation":null,"default":"false","generated":"","identity":"","not_null":true,"position":18,"type":"boolean"}},
     {"kind":"column","name":"public.mcp_oauth_authorization_codes.redirect_uri","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":7,"type":"text"}},
     {"kind":"column","name":"public.mcp_oauth_authorization_codes.redirect_uri_required","definition":{"collation":null,"default":"true","generated":"","identity":"","not_null":true,"position":17,"type":"boolean"}},
     {"kind":"column","name":"public.mcp_oauth_authorization_codes.resource","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":10,"type":"text"}},
@@ -1158,6 +1160,7 @@
     {"kind":"column","name":"public.mcp_oauth_sessions.last_refreshed_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":16,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.mcp_oauth_sessions.organization_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":5,"type":"uuid"}},
     {"kind":"column","name":"public.mcp_oauth_sessions.parent_session_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":18,"type":"uuid"}},
+    {"kind":"column","name":"public.mcp_oauth_sessions.personal_sign_in","definition":{"collation":null,"default":"false","generated":"","identity":"","not_null":true,"position":19,"type":"boolean"}},
     {"kind":"column","name":"public.mcp_oauth_sessions.refresh_token_expires_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":11,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.mcp_oauth_sessions.refresh_token_hash","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":9,"type":"text"}},
     {"kind":"column","name":"public.mcp_oauth_sessions.revoked_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":12,"type":"timestamp with time zone"}},
@@ -3158,5 +3161,5 @@
   "optional":{
 
   },
-  "sha256":"dc0c3887932132865edde66c06e76c6e5ddf2f293e36fef03b092b2764d959fe"
+  "sha256":"380443b18ce2d544896b17600618d530e447ee998d32df1536fbbb33fdcbb209"
 }

@@ -10,6 +10,7 @@ import { APP_BASE_PATH, MCP_EVENTS_SCOPE, type AuthorizationRequest, type create
 export type McpConsentPrincipal = {
   userId: string; organizationId: string; workspaceId: string;
   role?: string | null; scopes: readonly string[]; pendingHandoff?: boolean; handoff?: boolean;
+  provisionedByTokenId?: string;
 };
 export type McpConsentSession = { transport: "cookie" | "bearer"; principal: McpConsentPrincipal };
 type ConsentClient = { clientId: string; clientName: string | null; redirectUris: string[] };
@@ -20,7 +21,7 @@ type TenantOwner = Pick<McpConsentPrincipal, "userId" | "organizationId" | "work
 
 export interface McpOAuthConsentStore {
   getMcpOAuthClient(clientId: string | undefined): Promise<ConsentClient | null>;
-  createMcpOAuthAuthorizationCode(request: AuthorizationRequest, principal: TenantOwner & { agentName: string }, continuationGrantId?: string): Promise<string>;
+  createMcpOAuthAuthorizationCode(request: AuthorizationRequest, principal: TenantOwner & { agentName: string; personalSignIn: boolean }, continuationGrantId?: string): Promise<string>;
   listConnectedAgentNames(owner: TenantOwner): Promise<Array<{ workspaceId: string; agentName: string }>>;
 }
 
@@ -167,6 +168,7 @@ export function createMcpOAuthConsentHandlers(deps: {
     try {
       code = await deps.store.createMcpOAuthAuthorizationCode(authorization, {
         userId: principal.userId, organizationId: principal.organizationId, workspaceId: principal.workspaceId, agentName,
+        personalSignIn: !principal.provisionedByTokenId && !principal.pendingHandoff && !principal.handoff,
       }, body.continue_grant_id ? body.continue_grant_id as string : undefined);
     } catch (error) {
       if (error instanceof McpOAuthAgentNameTakenError) return oauthJson({ error: error.code, error_description: error.message }, error.status);
