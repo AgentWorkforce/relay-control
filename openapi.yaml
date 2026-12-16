@@ -12435,7 +12435,7 @@ paths:
       parameters:
         - name: cursor
           in: query
-          schema: { type: string, maxLength: 4096 }
+          schema: { type: string, maxLength: 8192 }
       responses:
         "200":
           description: Transcript page

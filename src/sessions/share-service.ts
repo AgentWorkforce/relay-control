@@ -113,7 +113,9 @@ export class SessionShareService {
     await this.live(row);
     const saved = await this.rows.claim(row, { userId: recipient.userId, organizationId: recipient.organizationId, workspaceId: recipient.workspaceId });
     if (!saved) throw absent();
-    return this.receivedRow(saved);
+    const received = await this.receivedRow(saved);
+    if (received.status !== "active") throw absent();
+    return received;
   }
   async removeReceived(shareId: string, userId: string, workspaceId: string): Promise<void> {
     await this.rows.removeReceived(shareId, userId, workspaceId);
@@ -145,12 +147,14 @@ export class SessionShareService {
     await this.saved(shareId, userId, workspaceId);
     // Mark only a successful signed-in detail view, once per recipient.
     await this.rows.markOpened(row.id, userId, workspaceId);
-    return { received: await this.receivedRow(row), shortSummary, longSummary, analysis: projectedAnalysis };
+    const received = await this.receivedRow(row);
+    if (received.status === "expired" || received.status === "revoked") throw ended(received.status);
+    return { received, shortSummary, longSummary, analysis: projectedAnalysis };
   }
 
   private decodeCursor(value: string | null, shareId: string, userId: string): string | null {
     if (!value) return null;
-    if (value.length > 4096) throw new ShareError(400, "invalid_request", "Invalid cursor");
+    if (value.length > 8192) throw new ShareError(400, "invalid_request", "Invalid cursor");
     try {
       const payload = JSON.parse(decryptSecret(value, this.deps.keyring)) as { shareId?: string; userId?: string; cursor?: unknown };
       if (payload.shareId !== shareId || payload.userId !== userId || typeof payload.cursor !== "string") throw Error();

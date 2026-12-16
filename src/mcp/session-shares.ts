@@ -53,7 +53,7 @@ export function registerSessionShareTools(server: McpServer, context: McpContext
   server.registerTool("open_share", {
     description: "Save and read a one-session link into your current workspace. part selects summary, analysis or a transcript page. A cursor continues only this share.",
     inputSchema: { url: z.string().url().max(2048), part: z.enum(["summary", "analysis", "transcript"]),
-      cursor: z.string().max(4096).optional() },
+      cursor: z.string().max(8192).optional() },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async input => {
     let token: string;
