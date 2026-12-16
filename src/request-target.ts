@@ -1,5 +1,13 @@
 import { createHash } from "node:crypto";
 
+/** One redaction list for all capability-bearing paths used by logs, audit and telemetry. */
+export function safeRequestPath(pathname: string): string {
+  return pathname
+    .replace(/^\/cloud\/shared\/[^/]+(?=\/|$)/, "/cloud/shared/[redacted]")
+    .replace(/^\/(cloud\/)?connect\/[^/]+(?=\/|$)/, "/$1connect/[redacted]")
+    .replace(/^\/((?:cloud\/)?api\/v1\/connect\/saved)\/[^/]+(?=\/|$)/, "/$1/[redacted]");
+}
+
 /** Safe pathname for logging, audit and telemetry. Never includes a query string. */
 export function safeRequestTarget(target: string | undefined, baseUrl: string): string {
   let pathname: string;
@@ -8,11 +16,7 @@ export function safeRequestTarget(target: string | undefined, baseUrl: string): 
   } catch {
     return "[invalid request target]";
   }
-  // These path segments are bearer capabilities. Keep the route recognizable
-  // without retaining the secret in an audit row, metric or error report.
-  return pathname
-    .replace(/^\/cloud\/shared\/[^/]+(?=\/|$)/, "/cloud/shared/[redacted]")
-    .replace(/^\/(cloud\/)?connect\/[^/]+(?=\/|$)/, "/$1connect/[redacted]");
+  return safeRequestPath(pathname);
 }
 
 /** Error messages from a capability URL may themselves contain its token. */
