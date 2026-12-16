@@ -11,8 +11,9 @@ export class PipelineShareCheck implements SessionShareCheck {
     private readonly fetchImpl: typeof fetch = fetch) {}
 
   available(): boolean {
-    return this.supported && !!this.config.relayhistoryUrl && !!this.config.sessionReadApi &&
-      this.config.sessionReadApi.mintReaderKind !== true;
+    const api = this.config.sessionReadApi;
+    return this.supported && !!this.config.relayhistoryUrl && !!api?.url && !!api.publicUrl && !!api.secret &&
+      api.mintReaderKind !== true;
   }
 
   private async page(identity: ShareSessionIdentity, cursor: string | null, limit: number): Promise<unknown> {
