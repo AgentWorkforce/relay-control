@@ -120,6 +120,9 @@ export async function approveDeviceForWebSession(database: Database, input: {
   oauthGrantId: string;
   /** Device session refresh lifetime: a session counts as signed in this long after approval. */
   signedInWindowMs: number;
+  /** A token-level OAuth consent proof; missing means not personal. */
+  approverPersonalSignIn?: boolean;
+  sharePersonalOriginEnabled?: boolean;
   /** Runs first inside the approval transaction; throws when the caller's credential is no longer live. */
   fence?: (tx: SqlExecutor) => Promise<void>;
   now?: () => Date;
@@ -194,11 +197,13 @@ export async function approveDeviceForWebSession(database: Database, input: {
               desktop_host_name = CASE WHEN desktop_proof_required THEN NULL ELSE desktop_host_name END,
               desktop_consent_checked_at = CASE WHEN desktop_proof_required THEN clock_timestamp() END,
               updated_at = $2
+              ${input.sharePersonalOriginEnabled ? ", approved_by_personal_sign_in = $9" : ""}
         WHERE id = $1 AND status = 'pending' AND expires_at > $2
           AND web_session_id = $8 AND web_session_contested_at IS NULL
         RETURNING id`,
       [existing.id, now, input.userId, input.organizationId, input.workspaceId,
-        WEB_SESSION_APPROVAL_CHANNEL, input.oauthGrantId, webSessionId],
+        WEB_SESSION_APPROVAL_CHANNEL, input.oauthGrantId, webSessionId,
+        ...(input.sharePersonalOriginEnabled ? [input.approverPersonalSignIn === true] : [])],
     );
     if (!updated.rows[0]) return "lost" as const;
     // Durable audit, in the same transaction as the approval. Never a code or the raw session id.

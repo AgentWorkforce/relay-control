@@ -103,6 +103,7 @@ export type McpContext = {
   /** relay_messaging: the participant store, its key envelope, and the Relaycast client. */
   relay: {
     database: Database;
+    sharePersonalOriginEnabled?: boolean;
     keyring: EncryptionKeyring;
     client: RelaycastClient;
     /** The Mcp-Session-Id header, when the client sent one. */

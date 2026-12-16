@@ -50,11 +50,13 @@ test("Share MCP tools require the same history permission for visibility and eve
 test("Share MCP creation requires personal sign-in while list and revoke stay available", async () => {
   const cases: Array<{ name: string; principal: Partial<Principal>; authMode: "oauth" | "cli_login"; allowed: boolean }> = [
     { name: "enrolled device", principal: { provisionedByTokenId: "enrollment-key" }, authMode: "cli_login", allowed: false },
+    { name: "derived device", principal: { nonPersonalSignIn: true }, authMode: "cli_login", allowed: false },
     { name: "pending handoff", principal: { pendingHandoff: true }, authMode: "cli_login", allowed: false },
     { name: "handoff", principal: { handoff: true }, authMode: "cli_login", allowed: false },
     { name: "old OAuth grant", principal: {}, authMode: "oauth", allowed: false },
     { name: "provisioned OAuth grant", principal: { personalSignIn: false }, authMode: "oauth", allowed: false },
     { name: "marked OAuth token with device provenance", principal: { personalSignIn: true, provisionedByTokenId: "enrollment-key" }, authMode: "oauth", allowed: false },
+    { name: "marked OAuth token derived from a device", principal: { personalSignIn: true, nonPersonalSignIn: true }, authMode: "oauth", allowed: false },
     { name: "personal OAuth grant", principal: { personalSignIn: true }, authMode: "oauth", allowed: true },
     { name: "personal device", principal: {}, authMode: "cli_login", allowed: true },
   ];

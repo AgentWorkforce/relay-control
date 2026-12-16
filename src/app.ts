@@ -531,6 +531,7 @@ export function createApp(input: {
     | "deviceRequestTimeoutMs" | "signOutRevokeTimeoutMs" | "warn">;
 }): AppHandler {
   const { config, store, admin, telemetry, identity } = input;
+  if (input.sessionSharesEnabled) store.enableSharePersonalOrigin();
   const desktopSkip = new DesktopSkip(store.database, input.skipProvider ?? {});
   const features = input.features ?? NO_FEATURES;
   const shareService = input.sessionSharesEnabled && input.shareCheck
@@ -897,7 +898,7 @@ export function createApp(input: {
       now: input.now ?? (() => new Date()),
     } : null,
   });
-  const desktopMcpCredentials = new DesktopMcpCredentials(store.database);
+  const desktopMcpCredentials = new DesktopMcpCredentials(store.database, store.sharePersonalOriginEnabled);
   // Events shim (docs/events-shim.md): webhook inboxes that wake an agent.
   // Off unless the events_shim feature is selected; then every route but
   // create is capability-based (the token in the URL or the manage bearer).

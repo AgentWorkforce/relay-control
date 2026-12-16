@@ -68,9 +68,10 @@ for example `/usr/lib/postgresql/15/bin`). A different major reports unexpected
 objects and is not a schema change; 18, for example, records NOT NULL constraints
 in `pg_constraint`. CI's harness job installs PostgreSQL 15 for this reason.
 
-0125 adds the `personal_sign_in` boolean to OAuth authorization codes and sessions.
-The candidate generated in a disposable PostgreSQL 15 cluster adds exactly those
-two column definitions and the migration hash; all 3,029 prior catalogue entries
+0125 adds the `personal_sign_in` boolean to OAuth authorization codes and sessions,
+`non_personal_sign_in` to native token sessions, and the approval origin to device
+authorizations. The candidate generated in a disposable PostgreSQL 15 cluster adds
+exactly those four column definitions and the migration hash; all 3,029 prior catalogue entries
 and 121 prior migration hashes remain unchanged.
 
 Every `verifyImport` report contains normalized `scope` (lowercase, sorted,
