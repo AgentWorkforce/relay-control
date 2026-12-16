@@ -1286,7 +1286,7 @@ test("push: opening a PR redeems, a branch push fails closed without GitHub, sha
 
   assert.equal((await attest("other/web:pr-open:feat/x")).body.reason, "out_of_scope");
   for (const target of [`acme/web:main@${sha}`, `acme/web:refs/heads/main@${sha}`, "acme/web:pr-open:main", "acme/web:feat/x@abc",
-    `acme/web:feat/a]b@${sha}`, "acme/web:pr-open:feat/a\u200bb"]) {
+    `acme/web:feat/a]b@${sha}`, "acme/web:pr-open:feat/a\u200bb", `acme/web:feat\u061cx@${sha}`, "acme/web:pr-open:feat\u{e0041}x"]) {
     assert.equal((await attest(target)).body.reason, "no_approval", target);
   }
   assert.equal((await attest(open.target, { conditions: [{ type: "ci_green" }] })).body.reason, "no_approval");
