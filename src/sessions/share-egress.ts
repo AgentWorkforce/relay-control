@@ -748,17 +748,29 @@ function shareTextRedactor(foreignIds: ReadonlySet<string>): (value: string) => 
 
 export function redactShareText(value: string, foreignIds: ReadonlySet<string> = new Set()): string {
   const output = shareTextRedactor(foreignIds)(value);
-  if (value.length >= 1_048_576 && output.length > value.length * 2) return CONTENT_HIDDEN;
-  // Keep the pre-JSON rules as a floor. Both scrubbers inspect the original
-  // text, so an earlier structured rewrite cannot remove a legacy match.
-  const originalRuns = new Set(value.match(/[A-Za-z0-9_]{8,}/g) ?? []);
-  const outputRuns = new Set(output.match(/[A-Za-z0-9_]{8,}/g) ?? []);
-  const legacy = redactLegacyShareText(value, foreignIds);
-  const legacyRuns = new Set(legacy.match(/[A-Za-z0-9_]{8,}/g) ?? []);
-  const missed = new Set<string>();
-  for (const run of originalRuns) if (outputRuns.has(run) && !legacyRuns.has(run)) missed.add(run);
-  if (missed.size > 5_000 || [...missed].reduce((size, fragment) => size + fragment.length, 0) > 1_000_000) return CONTENT_HIDDEN;
-  return missed.size ? identifierRedactor(missed, "[credential]")(output) : output;
+  const projected = applyLegacyFloor(value, output, redactLegacyShareText(value, foreignIds));
+  return value.length >= 1_048_576 && projected.length > value.length * 2 ? CONTENT_HIDDEN : projected;
+}
+
+// Two cuts of the same text: whole words, and their parts between slashes.
+const FLOOR_WORDS = [
+  /(?:(?!--)[^\s"'`\\,;:=(){}[\]<>&?|]){4,}/g,
+  /(?:(?!--)[^\s"'`\\,;:=(){}[\]<>&?|/]){4,}/g,
+];
+
+/** A word that main's rules hide everywhere in the original must not stay readable. */
+function applyLegacyFloor(value: string, output: string, legacy: string): string {
+  if (legacy === value) return output;
+  for (const words of FLOOR_WORDS) {
+    const kept = new Set(legacy.match(words) ?? []);
+    const missed = new Set<string>();
+    for (const word of value.match(words) ?? []) {
+      if (!kept.has(word)) missed.add(word);
+      if (missed.size > 5_000) return CONTENT_HIDDEN;
+    }
+    if (missed.size) output = output.replace(words, word => missed.has(word) ? "[credential]" : word);
+  }
+  return output;
 }
 
 export type ShareEvent = {
@@ -785,7 +797,7 @@ export function projectShareEvent(value: unknown, identity: { sessionId: string;
   const blocked = new Set([...foreignIds, ...privateIdentifiers(value)]);
   let redact: ((text: string) => string) | undefined;
   const safeRedact = (text: string): string => {
-    try { redact ??= shareTextRedactor(blocked); return redact(text); }
+    try { redact ??= item => redactShareText(item, blocked); return redact(text); }
     catch { return CONTENT_HIDDEN; }
   };
   const result: ShareEvent = { eventId: opaqueId(value.eventId), ts: value.ts, source: safeRedact(identity.source) };

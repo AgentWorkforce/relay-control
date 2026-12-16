@@ -11,6 +11,44 @@ import { redactLegacyShareText } from "../src/sessions/share-egress-legacy.js";
 const own = { sessionId: "root-session", source: "codex" };
 const child = "child-session-secret";
 
+test("transcript projection retains the legacy redaction floor across fixed fuzz seeds", () => {
+  const secrets = ["Zq7SECRETzq91KmPtRw28", "hunter2", "p@ss!w0rd#9", "a/b+c9=="];
+  const names = ["password", "API_KEY", "token", "Cookie", "Authorization", "--api-key", "--secret-key"];
+  const separators = ["=", ":", " : ", " = ", " \"", ": \"", "=>", "\t"];
+  const leads = ["", "log ", "[", "(", "'", "curl -H \"", "export ", "\\n"];
+  const middles = ["", "Bearer ", "Basic ", "a=1; ", "{}", "[1]", "\"", "'", "\\r"];
+  const tails = ["", " ", "\"", "'", ";", "}", "]", " end", "\\n"];
+  const wraps = [(value: string) => value, (value: string) => JSON.stringify({ output: value }),
+    (value: string) => `log ${JSON.stringify({ output: value })} tail`];
+  for (const seed of [1, 2, 3]) {
+    let state = seed;
+    const pick = <T>(items: readonly T[]): T => {
+      state ^= state << 13; state >>>= 0;
+      state ^= state >>> 17;
+      state ^= state << 5; state >>>= 0;
+      return items[state % items.length]!;
+    };
+    for (const secret of secrets) {
+      for (let index = 0; index < 2_000; index++) {
+        const text = pick(wraps)(`${pick(leads)}${pick(names)}${pick(separators)}${pick(middles)}${secret}${pick(tails)}`);
+        if (redactLegacyShareText(text).includes(secret)) continue;
+        const projected = projectShareEvent({ eventId: "e", ts: "2026-01-01T00:00:00Z",
+          sessionId: own.sessionId, source: own.source, content: text }, own, new Set());
+        assert.ok(projected && !projected.content?.includes(secret), `legacy regression for seed ${seed}: ${text}`);
+      }
+    }
+  }
+});
+
+test("the transcript egress floor cannot grow a large page beyond twice its input", () => {
+  const content = "pwd=a ".repeat(200_000);
+  const projected = projectShareEvent({ eventId: "e", ts: "2026-01-01T00:00:00Z",
+    sessionId: own.sessionId, source: own.source, content }, own, new Set());
+  assert.ok(projected && typeof projected.content === "string");
+  assert.ok(projected.content.length <= content.length * 2);
+  assert.ok(!projected.content.includes("pwd=a"));
+});
+
 test("share text scrubber stays bounded on hostile one MiB inputs and covers link and credential forms", () => {
   const mib = 1024 * 1024;
   const cases = [
