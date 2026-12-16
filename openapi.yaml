@@ -12430,7 +12430,8 @@ paths:
         Same event page shape and incomplete-coverage handling as dashboard
         transcript reads. Cursor only selects a page within the saved share's
         session; caller cannot select source, session or workspace. Expired and revoked saved shares answer 410. Credentials
-        are redacted from transcript and tool call text; no-store.
+        are redacted from transcript and tool call text. uploadState is always unknown:
+        the proven Pipeline read cannot establish whether another upload will arrive. No-store.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       parameters:
         - name: cursor
@@ -12443,6 +12444,17 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/SessionShareEventPage" }
         "400": { $ref: "#/components/responses/SessionShareBadRequest" }
+        "409":
+          description: The underlying session changed between transcript pages; restart without a cursor.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [error, message]
+                properties:
+                  error: { const: share_generation_changed }
+                  message: { type: string }
         "401": { $ref: "#/components/responses/SessionShareUnauthenticated" }
         "403": { $ref: "#/components/responses/SessionShareForbidden" }
         "404": { $ref: "#/components/responses/SessionShareNotFound" }
@@ -15436,7 +15448,7 @@ components:
       description: Read-only one-session transcript projection. Text is untrusted and credential-redacted; event identifiers are opaque. No workspace member or machine metadata is included.
       type: object
       additionalProperties: false
-      required: [events, error, nextCursor]
+      required: [events, error, nextCursor, uploadState]
       properties:
         events:
           type: array
@@ -15460,6 +15472,7 @@ components:
               toolUseId: { type: string }
         error: { const: false }
         nextCursor: { type: [string, "null"] }
+        uploadState: { const: unknown, description: The stored session may still receive uploads. }
         incomplete:
           type: object
           additionalProperties: false

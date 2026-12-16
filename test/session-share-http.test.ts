@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import test from "node:test";
 import { createApp } from "../src/app.js";
+import { ShareError } from "../src/sessions/share-service.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { encryptSecret, hashSecret } from "../src/crypto.js";
 import { migrate } from "../src/migrations.js";
@@ -41,6 +42,7 @@ test("single-session links allow one unrelated org to read only that session and
   };
   const store = new ControlPlaneStore(db, keyring, 0, { tenancy: "multi" });
   let erased = false, unavailable = false, wrongAttestation = false, wrongReadAttestation = false, partial = false;
+  let pipelinePage = false, generationChanged = false;
   const seen: ShareSessionIdentity[] = [];
   const check: SessionShareCheck = {
     async verify(identity): Promise<ShareCheckVerdict> {
@@ -58,7 +60,18 @@ test("single-session links allow one unrelated org to read only that session and
         { id: "foreign", sessionId: "child-session-secret", summary: "private child detail" },
       ],
     }, understanding: { claims: [{ text: "private child claim", evidenceIds: ["foreign"] }] } } } }; },
-    async events(identity, cursor) { return { attested: identity, data: { error: false, events: [{ eventId: "event-one", ts: new Date().toISOString(),
+    async events(identity, cursor) {
+      if (generationChanged) throw new ShareError(409, "share_generation_changed", "Session changed; restart without a cursor");
+      if (pipelinePage) return { attested: identity, data: {
+        sessionId: identity.sessionId, source: identity.source, eligible: true, generation: "generation-one",
+        uploadState: "unknown", title: null,
+        summary: { short: { status: "not_available" }, long: { status: "not_available" } },
+        analysis: { status: "not_available" },
+        events: [{ eventId: "event-one", ts: new Date().toISOString(), kind: "message", type: "message",
+          actorName: "Agent", actorRole: "assistant", toolName: null, toolStatus: null,
+          content: "One proven session", contentTruncated: false }], nextCursor: cursor ? null : "private-upstream-cursor",
+      } };
+      return { attested: identity, data: { error: false, events: [{ eventId: "event-one", ts: new Date().toISOString(),
       source: "codex", sessionId: "own-session", parentSessionId: "child-session-secret",
       content: "Hello from own-session and child-session-secret" }], nextCursor: cursor ? null : "private-upstream-cursor",
       ...(partial ? { incomplete: { reason: "session_partial" } } : {}) } }; },
@@ -151,6 +164,7 @@ test("single-session links allow one unrelated org to read only that session and
   assert.equal(mcpRevoke.status, 200, JSON.stringify(mcpRevoke.body));
   const page = await request(origin, `/api/v1/session-shares/received/${shareId}/events`, { token: recipientToken });
   assert.equal(page.status, 200, page.raw);
+  assert.equal(page.body.uploadState, "unknown");
   assert.ok(!page.raw.includes("private-upstream-cursor"));
   assert.ok(!page.raw.includes("child-session-secret"));
   partial = true;
@@ -160,6 +174,18 @@ test("single-session links allow one unrelated org to read only that session and
   partial = false;
   assert.equal((await request(origin, `/api/v1/session-shares/received/${shareId}/events?cursor=bad-cursor`, { token: recipientToken })).status, 400);
   assert.equal((await request(origin, `/api/v1/session-shares/received/${shareId}/events?cursor=${encodeURIComponent(page.body.nextCursor)}`, { token: recipientToken })).status, 200);
+  pipelinePage = true;
+  const provenPage = await request(origin, `/api/v1/session-shares/received/${shareId}/events`, { token: recipientToken });
+  assert.equal(provenPage.status, 200, provenPage.raw);
+  assert.equal(provenPage.body.uploadState, "unknown");
+  assert.equal(provenPage.body.events[0].content, "One proven session");
+  assert.ok(!provenPage.raw.includes("private-upstream-cursor"));
+  pipelinePage = false;
+  generationChanged = true;
+  const changedPage = await request(origin, `/api/v1/session-shares/received/${shareId}/events`, { token: recipientToken });
+  assert.equal(changedPage.status, 409);
+  assert.equal(changedPage.body.error, "share_generation_changed");
+  generationChanged = false;
   assert.ok(seen.slice(readsStart).every(identity => identity.ownerUserId === owner && identity.ownerWorkspaceId === ownerWs));
   assert.equal((await request(origin, `/api/v1/session-shares/received/${randomUUID()}`, { token: recipientToken })).status, 404);
   wrongAttestation = true;

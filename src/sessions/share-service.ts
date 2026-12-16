@@ -167,10 +167,28 @@ export class SessionShareService {
     const upstreamCursor = this.decodeCursor(cursor, shareId, userId);
     let raw: unknown;
     try { raw = await this.checkedRead(identity, this.deps.check.events(identity, upstreamCursor)); }
-    catch { throw unavailable(); }
+    catch (error) {
+      if (error instanceof ShareError && error.status === 409 && error.code === "share_generation_changed") throw error;
+      throw unavailable();
+    }
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw unavailable();
-    const page = raw as { events?: unknown; nextCursor?: unknown; error?: unknown; incomplete?: unknown };
-    if (page.error !== false || !Array.isArray(page.events) ||
+    const page = raw as { events?: unknown; nextCursor?: unknown; error?: unknown; incomplete?: unknown;
+      eligible?: unknown; reason?: unknown; sessionId?: unknown; source?: unknown; uploadState?: unknown;
+      title?: unknown; summary?: unknown; analysis?: unknown };
+    if (page.eligible === false) {
+      if (["not_found", "not_owner", "multiple_owners"].includes(String(page.reason))) throw ended("revoked");
+      throw unavailable();
+    }
+    const pipelinePage = page.eligible === true;
+    if (pipelinePage && (page.sessionId !== row.session_id || page.source !== row.source ||
+        page.uploadState !== "unknown" || page.title !== null ||
+        !page.summary || typeof page.summary !== "object" ||
+        (page.summary as { short?: { status?: unknown }; long?: { status?: unknown } }).short?.status !== "not_available" ||
+        (page.summary as { short?: { status?: unknown }; long?: { status?: unknown } }).long?.status !== "not_available" ||
+        !page.analysis || typeof page.analysis !== "object" ||
+        (page.analysis as { status?: unknown }).status !== "not_available")) throw unavailable();
+    if (!pipelinePage && page.error !== false) throw unavailable();
+    if (!Array.isArray(page.events) ||
         (page.nextCursor !== null && page.nextCursor !== undefined && typeof page.nextCursor !== "string")) throw unavailable();
     const incomplete = page.incomplete;
     if (incomplete !== undefined && (!incomplete || typeof incomplete !== "object" || Array.isArray(incomplete) ||
@@ -180,7 +198,7 @@ export class SessionShareService {
     if (events.some(value => value === null)) throw unavailable();
     const nextCursor = page.nextCursor ? encryptSecret(JSON.stringify({ shareId, userId, cursor: page.nextCursor }), this.deps.keyring.active) : null;
     await this.saved(shareId, userId, workspaceId);
-    return { events, error: false, nextCursor,
+    return { events, error: false, nextCursor, uploadState: "unknown",
       ...(incomplete ? { incomplete: { reason: (incomplete as { reason: string }).reason } } : {}) };
   }
 
