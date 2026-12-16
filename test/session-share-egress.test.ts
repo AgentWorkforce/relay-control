@@ -450,6 +450,42 @@ test("foreign ID matching is reused for a large JSON value and transcript page",
   assert.ok(!JSON.stringify(events).includes(privateId));
 });
 
+test("JSON embedded in prose and JSON lines is projected without losing surrounding text", () => {
+  const secret = "A1b".repeat(10);
+  const embedded = `log [{"Name":"Cookie","Value":"sid=${secret}"}] end`;
+  const embeddedOutput = redactShareText(embedded);
+  assert.ok(!embeddedOutput.includes(secret));
+  assert.ok(embeddedOutput.startsWith("log ["));
+  assert.ok(embeddedOutput.endsWith("] end"));
+  const result = `Result: {"Cookie":"sid=${secret}","keep":"ordinary"} tail`;
+  const resultOutput = redactShareText(result);
+  assert.ok(!resultOutput.includes(secret));
+  assert.ok(resultOutput.includes('"keep":"ordinary"'));
+  assert.ok(resultOutput.endsWith(" tail"));
+  const lines = Array.from({ length: 100 }, (_, index) =>
+    JSON.stringify({ Cookie: `sid=${secret}`, keep: `line-${index}` })).join("\n");
+  const linesOutput = redactShareText(lines);
+  assert.ok(!linesOutput.includes(secret));
+  assert.equal(linesOutput.split("\n").length, 100);
+  assert.ok(linesOutput.includes('"keep":"line-99"'));
+  for (const plain of ["{b} [c]", 'if (a) { b["token"] }']) {
+    assert.equal(redactShareText(plain), plain);
+  }
+  assert.ok(!redactShareText(`Result: {"Cookie":"sid=${secret}`).includes(secret));
+  for (const pattern of ["{", "[", "}{", "[{"]) {
+    const hostile = pattern.repeat(Math.ceil(4 * 1024 * 1024 / pattern.length)).slice(0, 4 * 1024 * 1024);
+    const start = process.cpuUsage();
+    redactShareText(hostile);
+    const used = process.cpuUsage(start);
+    assert.ok((used.user + used.system) / 1000 < 2_000, `unbalanced ${JSON.stringify(pattern)} must stay bounded`);
+  }
+  const repeated = '{"a":1} '.repeat(Math.ceil(4 * 1024 * 1024 / 8)).slice(0, 4 * 1024 * 1024);
+  const start = process.cpuUsage();
+  redactShareText(repeated);
+  const used = process.cpuUsage(start);
+  assert.ok((used.user + used.system) / 1000 < 2_000, "repeated JSON snippets must stay bounded");
+});
+
 test("share scrubber removes each credential through transcript wrappers", () => {
   const synthetic = "aB3".repeat(12);
   const pem = `-----BEGIN PRIVATE KEY-----\n${"Ab3+".repeat(12)}`;

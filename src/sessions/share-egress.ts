@@ -425,12 +425,72 @@ function redactPlainText(value: string, redactIds: (value: string) => string): s
     .replace(/\broom[ \t]{1,16}[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "room [redacted]"));
 }
 
+type EmbeddedRange = { start: number; end: number; children: EmbeddedRange[] };
+
+/** Project balanced JSON inside logs without re-scanning every later opener. */
+function redactEmbeddedJson(value: string, redactIds: (value: string) => string): string {
+  const roots: EmbeddedRange[] = [];
+  const stack: Array<{ start: number; opener: "{" | "["; children: EmbeddedRange[] }> = [];
+  let quoted = false;
+  let escaped = false;
+  let ranges = 0;
+  for (let index = 0; index < value.length; index++) {
+    const char = value[index]!;
+    if (quoted) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') quoted = false;
+      continue;
+    }
+    if (stack.length && char === '"') { quoted = true; continue; }
+    if (char === "{" || char === "[") {
+      if (stack.length >= 64) return CONTENT_HIDDEN;
+      stack.push({ start: index, opener: char, children: [] });
+      continue;
+    }
+    if (char !== "}" && char !== "]") continue;
+    const frame = stack.at(-1);
+    if (!frame || (frame.opener === "{" ? char !== "}" : char !== "]")) continue;
+    stack.pop();
+    if (++ranges > SHARE_JSON_MAX_NODES) return CONTENT_HIDDEN;
+    const range: EmbeddedRange = { start: frame.start, end: index + 1, children: frame.children };
+    if (stack.length) stack.at(-1)!.children.push(range);
+    else roots.push(range);
+  }
+  for (const frame of stack) roots.push(...frame.children);
+  if (!roots.length) return redactPlainText(value, redactIds);
+  const budget = { nodes: 0 };
+  const selected: Array<{ start: number; end: number; output: string }> = [];
+  const visit = (range: EmbeddedRange, depth: number): void => {
+    const raw = value.slice(range.start, range.end);
+    const parsed = jsonInput(raw);
+    if (parsed !== undefined && typeof parsed !== "string") {
+      const projected = redactJsonValue(parsed, 0, budget, redactIds);
+      selected.push({ start: range.start, end: range.end,
+        output: projected.changed ? JSON.stringify(projected.value) : raw });
+      return;
+    }
+    if (depth < 3) for (const child of range.children) visit(child, depth + 1);
+  };
+  for (const root of roots) visit(root, 0);
+  if (!selected.length) return redactPlainText(value, redactIds);
+  selected.sort((left, right) => left.start - right.start);
+  const output: string[] = [];
+  let from = 0;
+  for (const range of selected) {
+    output.push(redactPlainText(value.slice(from, range.start), redactIds), range.output);
+    from = range.end;
+  }
+  output.push(redactPlainText(value.slice(from), redactIds));
+  return output.join("");
+}
+
 /** A second egress barrier: parse structured text before scrubbing leaf strings. */
 function shareTextRedactor(foreignIds: ReadonlySet<string>): (value: string) => string {
   const redactIds = identifierRedactor(foreignIds);
   return value => {
     const parsed = jsonInput(value);
-    if (parsed === undefined) return redactPlainText(value, redactIds);
+    if (parsed === undefined) return redactEmbeddedJson(value, redactIds);
     const projected = redactJsonValue(parsed, 0, { nodes: 0 }, redactIds);
     return projected.changed ? JSON.stringify(projected.value) : value;
   };
