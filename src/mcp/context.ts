@@ -46,6 +46,8 @@ export type McpContext = {
   role: WorkspaceRole;
   /** Site origin citations link to (the dashboard or public origin the request arrived on). */
   origin: string;
+  /** Exact public origins this installation accepts for one-session share links. */
+  shareLinkOrigins?: readonly string[];
   /** Owners can decide approval requests and answer inbox questions on this install. */
   approvalsPageEnabled: boolean;
   /** The URL this request was served at. */

@@ -63,6 +63,7 @@ import { mcpReaderMarker, readerKindOf, readSessionRequest, readRefreshRequest, 
 import { readWorkGroups, workGroupsCursor, workGroupsError, type WorkGroupsOutcome } from "./session-intel-work-groups.js";
 import { bearer } from "./auth/bearer.js";
 import { safeRequestError, safeRequestTarget } from "./request-target.js";
+import { sessionShareLinkOrigins } from "./sessions/share-origins.js";
 import { desktopDeviceStart } from "./auth/desktop-device-proof.js";
 import { z } from "zod";
 import {
@@ -574,6 +575,7 @@ export function createApp(input: {
       erasureProbe !== null && operatorControlsEntitled() ? erasureProbe.live(wait) : false,
       ownerErasureProbe !== null && operatorControlsEntitled() ? ownerErasureProbe.live(wait) : false,
     ]);
+    const shareEnabled = Boolean(shareService && (input.shareCheck?.available?.() ?? true));
     return {
       ...features,
       session_delete: sessionDelete,
@@ -584,7 +586,7 @@ export function createApp(input: {
       session_access: sessionAccessConfigured(config) && Boolean(config.relayhistoryUrl),
       // Share checks require an authoritative Pipeline owner and fence verdict.
       // Selection alone cannot advertise an unavailable share implementation.
-      session_shares: Boolean(shareService && (input.shareCheck?.available?.() ?? true)),
+      session_shares: { enabled: shareEnabled, link_origins: shareEnabled ? sessionShareLinkOrigins(config) : [] },
       // Desktop enrollment keys (docs/identity.md): always served.
       enrollment_keys: true,
       // Member self-mint at POST /api/v1/me/enrollment-keys (SELFHOST_ENROLLMENT_SELF_RENEWAL).

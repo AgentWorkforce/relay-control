@@ -34,6 +34,7 @@ test("single-session links allow one unrelated org to read only that session and
   }
   const config: SelfhostConfig = {
     databaseUrl: "unused", publicBaseUrl: "https://control.test", dashboardUrl: "https://control.test/",
+    extraSites: [{ dashboardOrigin: "https://extra-dashboard.test", apiOrigin: "https://extra-api.test" }],
     relaycastUrl: "http://relaycast.test", relaycastPublicUrl: "https://relaycast.test", relayhistoryUrl: "https://history.test",
     sessionReadApi: { url: "https://history.test", publicUrl: "https://history.test", secret: "test-secret-that-is-long-enough" },
     relayhistoryPublicUrl: "https://history.test", bootstrapToken: "bootstrap-token-that-is-at-least-32-bytes",
@@ -75,7 +76,8 @@ test("single-session links allow one unrelated org to read only that session and
   const app = createServer(createApp({ config, store, sessionSharesEnabled: true, shareCheck: check }));
   const origin = await listen(app);
   t.after(() => close(app));
-  assert.equal((await request(origin, "/api/v1/capabilities", { token: ownerToken })).body.capabilities.session_shares, true);
+  assert.deepEqual((await request(origin, "/api/v1/capabilities", { token: ownerToken })).body.capabilities.session_shares,
+    { enabled: true, link_origins: ["https://control.test", "https://extra-dashboard.test"] });
   const created = await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares`, {
     method: "POST", token: ownerToken, body: { sessionId: "own-session", source: "codex" },
   });
@@ -99,9 +101,9 @@ test("single-session links allow one unrelated org to read only that session and
   assert.equal(pendingUpload.status, 409);
   assert.equal(pendingUpload.body.error, "session_not_uploaded");
   for (const [sessionId, status, code] of [
-    ["unverifiable", 403, "unverifiable_origin"],
-    ["too-large", 413, "too_large"],
-    ["unverified-workspace", 403, "workspace_not_verified"],
+    ["unverifiable", 422, "unverifiable_origin"],
+    ["too-large", 422, "too_large"],
+    ["unverified-workspace", 422, "workspace_not_verified"],
   ] as const) {
     const refusedCreate = await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares`, {
       method: "POST", token: ownerToken, body: { sessionId, source: "codex" },
@@ -181,6 +183,10 @@ test("single-session links allow one unrelated org to read only that session and
   const wrongSite = await rpc(recipientToken, 33, "open_share", { url: `https://elsewhere.test/cloud/shared/${token}`, part: "transcript" });
   assert.equal(wrongSite.body.result.structuredContent.error, "wrong_site");
   assert.equal(wrongSite.body.result.structuredContent.host, "elsewhere.test");
+  const extraSite = await rpc(recipientToken, 34, "open_share", {
+    url: `https://extra-dashboard.test/cloud/shared/${token}`, part: "summary",
+  });
+  assert.equal(extraSite.body.result.structuredContent.shortSummary.status, "not_available");
   const mcpTranscript = await rpc(recipientToken, 4, "open_share", { url: created.body.url, part: "transcript" });
   assert.equal(mcpTranscript.status, 200, JSON.stringify(mcpTranscript.body));
   assert.equal(mcpTranscript.body.result.structuredContent.page.events.length, 1);

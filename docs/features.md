@@ -19,7 +19,7 @@ else is core and always on.
 ## Reading it
 
 - `GET /api/v1/capabilities` (also `/cloud/api/v1/capabilities`): any signed-in
-  member. Returns `{ "capabilities": { "flows": bool, "relayfile": bool, "chief": bool, "usage": bool, "launch": bool, "usage_people": bool, "events_shim": bool, "teams": bool, "session_delete": bool, "session_delete_own": bool, "session_access": bool, "session_shares": bool, "enrollment_keys": true, "enrollment_self_mint": bool } }` (`enrollment_keys` is always true; `enrollment_self_mint` is false only when `SELFHOST_ENROLLMENT_SELF_RENEWAL=false`; see [identity.md](identity.md#desktop-enrollment-keys)).
+  member. Returns `{ "capabilities": { "flows": bool, "relayfile": bool, "chief": bool, "usage": bool, "launch": bool, "usage_people": bool, "events_shim": bool, "teams": bool, "session_delete": bool, "session_delete_own": bool, "session_access": bool, "session_shares": { "enabled": bool, "link_origins": string[] }, "enrollment_keys": true, "enrollment_self_mint": bool } }` (`enrollment_keys` is always true; `enrollment_self_mint` is false only when `SELFHOST_ENROLLMENT_SELF_RENEWAL=false`; see [identity.md](identity.md#desktop-enrollment-keys)).
 - `/readyz` includes the same `capabilities` object.
 
 `session_delete` is derived from configuration, not selected by `SELFHOST_FEATURES`:
@@ -48,10 +48,10 @@ absence as false. See [sessions-read-api.md](sessions-read-api.md#session-access
 
 `session_shares` is a derived capability, not a `SELFHOST_FEATURES` selection.
 `SESSION_SHARES_ENABLED=true` selects the default-off Share routes and MCP group.
-The capability is true only when this flag is set and the owner-scoped
+The capability has `enabled: true` only when this flag is set and the owner-scoped
 share-transcript read is configured and supported. A missing route or a
 reader-kind requirement makes the installation unsupported; the capability
-stays false and creation returns `share_unsupported`.
+stays disabled with empty `link_origins` and creation returns `share_unsupported`.
 
 ## Refusals
 

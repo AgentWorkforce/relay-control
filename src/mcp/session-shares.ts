@@ -69,7 +69,7 @@ export function registerSessionShareTools(server: McpServer, context: McpContext
       const parsed = new URL(input.url);
       const match = /^\/cloud\/shared\/([A-Za-z0-9_-]{43})$/.exec(parsed.pathname);
       if (!match || !["https:", "http:"].includes(parsed.protocol) || parsed.search || parsed.hash) throw Error();
-      if (parsed.origin !== new URL(context.origin).origin) return answer({ error: "wrong_site", host: parsed.host,
+      if (!(context.shareLinkOrigins ?? [new URL(context.origin).origin]).includes(parsed.origin)) return answer({ error: "wrong_site", host: parsed.host,
         message: "This share belongs to another site. Connect that site's Agent Relay before opening it." }, true);
       token = match[1]!;
     } catch { return answer({ error: "invalid_request", message: "Expected a Relay Share URL" }, true); }
