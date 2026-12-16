@@ -7,6 +7,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { ApiTokenStore } from "../src/admin/api-tokens.js";
 import { createApp } from "../src/app.js";
+import { NO_FEATURES } from "../src/features.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { migrate } from "../src/migrations.js";
 import { ControlPlaneStore } from "../src/store.js";
@@ -208,7 +209,7 @@ function fakeRelaycast(state: {
 
 const PUBLIC_ORIGIN = "https://control.internal.example";
 
-async function setup(t: TestContext, telemetry?: TelemetryModule) {
+async function setup(t: TestContext, telemetry?: TelemetryModule, shares = false) {
   const historyAudience = "https://history.selfhosted.test";
   const history = await startHistory(t);
   const agents: unknown[] = [];
@@ -234,7 +235,12 @@ async function setup(t: TestContext, telemetry?: TelemetryModule) {
     host: "127.0.0.1",
   };
   const store = new ControlPlaneStore(database, config.encryptionKeyring, 0);
-  const control = createServer(createApp({ config, store, messagingFetch: fakeRelaycast(relay), telemetry }));
+  const control = createServer(createApp({ config, store, messagingFetch: fakeRelaycast(relay), telemetry,
+    ...(shares ? { features: { ...NO_FEATURES, session_shares: true }, shareCheck: {
+      async verify() { return { outcome: "unavailable" as const }; },
+      async summary() { throw Error(); }, async analysis() { throw Error(); }, async events() { throw Error(); },
+    } } : {}),
+  }));
   const origin = await listen(control);
   t.after(async () => {
     await close(control);
@@ -427,9 +433,10 @@ test("a failed capability-link request redacts its token from every app error si
   const telemetry = {
     observeError: (error: unknown, context: unknown) => errors.push({ error: String(error), context }),
     observeRequest: (request: unknown) => requests.push(request),
-    handle: async () => { throw new Error(`failed /cloud/shared/${token}`); },
+    handle: async () => false,
   } as unknown as TelemetryModule;
-  const env = await setup(t, telemetry);
+  const env = await setup(t, telemetry, true);
+  t.mock.method(env.database, "query", async () => { throw new Error(`failed /cloud/shared/${token}`); });
   const log = t.mock.method(console, "error", () => {});
   const response = await fetch(`${env.origin}/cloud/shared/${token}?cursor=${token}`);
   assert.equal(response.status, 500);
