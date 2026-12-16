@@ -159,17 +159,21 @@ function redactJsonValue(value: unknown, depth: number, budget: { nodes: number 
   if (record(value)) {
     let changed = false;
     const result: RecordValue = Object.create(null) as RecordValue;
+    const usedKeys = new Set<string>();
+    const nextSuffix = new Map<string, number>();
     const namedField = Object.prototype.hasOwnProperty.call(value, "value")
       ? Object.entries(value).find(([key, item]) => /^(?:name|key|header)$/i.test(key) && typeof item === "string")?.[1]
       : undefined;
     for (const [key, item] of Object.entries(value)) {
       const projectedKey = redactPlainText(key, foreignIds);
       let outputKey = projectedKey;
-      if (Object.prototype.hasOwnProperty.call(result, outputKey)) {
-        let suffix = 2;
-        while (Object.prototype.hasOwnProperty.call(result, `${projectedKey} (${suffix})`)) suffix++;
+      if (usedKeys.has(outputKey)) {
+        let suffix = nextSuffix.get(projectedKey) ?? 2;
+        while (usedKeys.has(`${projectedKey} (${suffix})`)) suffix++;
         outputKey = `${projectedKey} (${suffix})`;
+        nextSuffix.set(projectedKey, suffix + 1);
       }
+      usedKeys.add(outputKey);
       changed ||= outputKey !== key;
       const pairName = typeof namedField === "string" && /^(?:name|key|header)$/i.test(key) && item === namedField;
       const pairedValue = /^value$/i.test(key) && typeof namedField === "string" && secretField(namedField, item);

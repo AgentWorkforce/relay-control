@@ -390,6 +390,20 @@ test("Share JSON projection scrubs object keys and named values without dropping
   ]) assert.equal(redactShareText(JSON.stringify(safe)), JSON.stringify(safe));
 });
 
+test("forty thousand colliding JSON keys retain every value in under one second", () => {
+  const original = Object.fromEntries(Array.from({ length: 40_000 }, (_, index) => [`/Users/u${index}`, index]));
+  const input = JSON.stringify(original);
+  const start = process.cpuUsage();
+  const output = redactShareText(input);
+  const used = process.cpuUsage(start);
+  assert.ok((used.user + used.system) / 1000 < 1000, "key suffixing must be linear");
+  const projected = JSON.parse(output) as Record<string, number>;
+  assert.equal(Object.keys(projected).length, 40_000);
+  for (let index = 0; index < 40_000; index++) {
+    assert.equal(projected[index === 0 ? "~" : `~ (${index + 1})`], index);
+  }
+});
+
 test("share scrubber removes each credential through transcript wrappers", () => {
   const synthetic = "aB3".repeat(12);
   const pem = `-----BEGIN PRIVATE KEY-----\n${"Ab3+".repeat(12)}`;
