@@ -1,25 +1,50 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { performance } from "node:perf_hooks";
+import { join } from "node:path";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import YAML from "yaml";
 import { SHARE_ANALYSIS_ALLOWLIST } from "../src/sessions/share-analysis-allowlist.js";
-import { foreignSessionIds, projectShareAnalysis, projectShareEvent, projectShareSummary, redactShareText } from "../src/sessions/share-egress.js";
+import { SHARE_REDACT_TOKEN_PREFIXES, foreignSessionIds, projectShareAnalysis, projectShareEvent, projectShareSummary, redactShareText } from "../src/sessions/share-egress.js";
 
 const own = { sessionId: "root-session", source: "codex" };
 const child = "child-session-secret";
 
 test("share text scrubber stays bounded on hostile four MiB inputs and covers link and credential forms", () => {
+  const mib = 1024 * 1024;
   const cases = [
-    "http://".repeat(600_000).slice(0, 4 * 1024 * 1024),
-    "-----BEGIN PRIVATE KEY-----".repeat(170_000).slice(0, 4 * 1024 * 1024),
-    ('{"url":"https://example.test/path","next":"http://example.test/a"},').repeat(80_000).slice(0, 4 * 1024 * 1024),
+    "http://".repeat(600_000).slice(0, 4 * mib),
+    "-----BEGIN PRIVATE KEY-----".repeat(170_000).slice(0, 4 * mib),
+    ('{"url":"https://example.test/path","next":"http://example.test/a"},').repeat(80_000).slice(0, 4 * mib),
+    ...["a-", "eyJabcdefgh-", "abcdefgh.", "sh_a_", "token=", "/home/", "abcdef0123456789_-"].map(part => part.repeat(Math.ceil(4 * mib / part.length)).slice(0, 4 * mib)),
   ];
+  redactShareText("http://example.test a- eyJabcdefgh- token=abc");
   for (const hostile of cases) {
-    const started = performance.now();
-    redactShareText(hostile);
-    assert.ok(performance.now() - started < 500, "four MiB of hostile text must scrub in under 500 ms");
+    const half = hostile.slice(0, mib / 2);
+    const double = hostile.slice(0, mib);
+    redactShareText(hostile); // Warm up the shape before measuring growth.
+    const halfTimes: number[] = [];
+    const doubleTimes: number[] = [];
+    const wallTimes: number[] = [];
+    for (let run = 0; run < 3; run++) {
+      const halfStart = process.cpuUsage();
+      redactShareText(half);
+      const halfUsage = process.cpuUsage(halfStart);
+      halfTimes.push((halfUsage.user + halfUsage.system) / 1000);
+      const doubleStart = process.cpuUsage();
+      redactShareText(double);
+      const doubleUsage = process.cpuUsage(doubleStart);
+      doubleTimes.push((doubleUsage.user + doubleUsage.system) / 1000);
+      const wallStart = performance.now();
+      redactShareText(hostile);
+      wallTimes.push(performance.now() - wallStart);
+    }
+    const halfMs = Math.min(...halfTimes);
+    const doubleMs = Math.min(...doubleTimes);
+    const wallMs = Math.min(...wallTimes);
+    assert.ok(wallMs < 500, `four MiB of hostile text must scrub in under 500 ms (${wallMs.toFixed(1)} ms)`);
+    assert.ok(doubleMs < Math.max(halfMs * 3, 30), `scrubber growth must be near-linear for ${hostile.slice(0, 18)} (${halfMs.toFixed(1)} to ${doubleMs.toFixed(1)} ms)`);
   }
   const secrets = [
     "https://elsewhere.test/cloud/shared/AbCd0123456789_-", "https://elsewhere.test/connect/connect-id-123",
@@ -28,12 +53,57 @@ test("share text scrubber stays bounded on hostile four MiB inputs and covers li
     "rth_at_abcdefghijklmnop", "rc_seat_abcdefghijklmnop", "rc_claim_abcdefghijklmnop",
     "github_pat_abcdefghijklmnop", "xoxb-abcdefghijklmnop", "rk_live_abcdefghijklmnop", "sk_live_abcdefghijklmnop",
     "AWS_SECRET_ACCESS_KEY=abcdefghijklmnop", '"password":"json-secret-value"', "apiKey=abcdefghijklmnop",
-    "abcdefghijk.abcdefghijk.abcdefghijk",
+    "eyJabcdefgh.abcdefghijk.abcdefghijk",
   ];
   for (const secret of secrets) assert.ok(!redactShareText(secret).includes(secret), `failed to scrub ${secret.slice(0, 18)}`);
   assert.equal(redactShareText("https://example.test/path?token=abc123"), "[credential-bearing remote]");
   assert.equal(projectShareEvent({ eventId: "one", ts: "2026-12-16T00:00:00Z" },
     { sessionId: own.sessionId, source: "sh_at_abcdefghijklmnop" }, new Set())?.source, "[credential]");
+});
+
+test("share scrubber preserves ordinary identifiers and tracks issued token prefixes", () => {
+  for (const plain of [
+    "mcp__github__create_issue", "mcp__claude_ai_Gmail__authenticate", "configuration.something.otherThings",
+    "document.documentElement.scrollHeight", "sh_run_integration_tests", "rc_load_configuration",
+    "agent-relay-desktop.installer.manifest", "const token: string", "const secret: value",
+  ]) assert.equal(redactShareText(plain), plain);
+
+  const sourceRoot = new URL("../src/", import.meta.url).pathname;
+  const issued = new Set<string>();
+  const visit = (directory: string): void => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) { visit(path); continue; }
+      if (!entry.name.endsWith(".ts")) continue;
+      const source = readFileSync(path, "utf8");
+      for (const match of source.matchAll(/(?:opaqueToken\(|[A-Z_]*(?:TOKEN|CREDENTIAL|KEY)_PREFIX\s*=)\s*["']((?:sh|rth|cld|mcp|rc)_[a-z_]+_)["']/g)) {
+        issued.add(match[1]!);
+      }
+    }
+  };
+  visit(sourceRoot);
+  for (const prefix of issued) {
+    if (prefix === "sh_run_") continue; // Public run IDs are not credentials.
+    assert.ok(SHARE_REDACT_TOKEN_PREFIXES.some(known => prefix.startsWith(known)), `new issued prefix needs a share scrub rule: ${prefix}`);
+  }
+  for (const prefix of SHARE_REDACT_TOKEN_PREFIXES) {
+    assert.equal(redactShareText(`${prefix}${"A".repeat(32)}`), "[credential]", prefix);
+  }
+});
+
+test("foreign identifier replacement scales with text and identifier count", () => {
+  assert.equal(redactShareText("abcde", new Set(["bc", "abcde"])), "[other session]");
+  const ids = new Set(Array.from({ length: 128 }, (_, index) => `child-session-${index.toString().padStart(4, "0")}`));
+  const text = "ordinary transcript words and child-session-0127. ".repeat(100_000).slice(0, 4 * 1024 * 1024);
+  const startHalf = performance.now();
+  redactShareText(text.slice(0, text.length / 2), ids);
+  const halfMs = performance.now() - startHalf;
+  const startFull = performance.now();
+  const redacted = redactShareText(text, ids);
+  const fullMs = performance.now() - startFull;
+  assert.ok(!redacted.includes("child-session-0127"));
+  assert.ok(fullMs < 500, `four MiB with foreign IDs must scrub in under 500 ms (${fullMs.toFixed(1)} ms)`);
+  assert.ok(fullMs < Math.max(halfMs * 3, 30), `foreign-ID growth must be near-linear (${halfMs.toFixed(1)} to ${fullMs.toFixed(1)} ms)`);
 });
 
 test("foreign analysis evidence makes the result unavailable without revealing a child session", () => {

@@ -4,6 +4,82 @@ import { SHARE_ANALYSIS_ALLOWLIST } from "./share-analysis-allowlist.js";
 type RecordValue = Record<string, unknown>;
 const record = (value: unknown): value is RecordValue => !!value && typeof value === "object" && !Array.isArray(value);
 
+/** Issued credential classes. Keep this list aligned with prefix issuers in src/. */
+export const SHARE_REDACT_TOKEN_PREFIXES = [
+  "sh_at_", "sh_rt_", "sh_wk_", "sh_sr_", "sh_ek_", "sh_wrk_enr_", "sh_wrk_",
+  "sh_inv_", "sh_pr_", "sh_clicred_", "sh_dc_", "sh_fr_", "sh_lt_", "sh_ht_",
+  "sh_dfi_", "sh_dfp_", "sh_el_", "sh_pv_", "sh_ps_", "sh_sk_", "sh_cb_",
+  "rth_at_", "rth_rt_", "cld_at_", "mcp_at_", "mcp_rt_", "rc_seat_", "rc_claim_",
+] as const;
+
+type MatcherNode = { next: Map<string, number>; fail: number; longest: number };
+
+/** Replace all known private identifiers in one pass through the text. */
+function redactIdentifiers(value: string, identifiers: ReadonlySet<string>): string {
+  if (!identifiers.size) return value;
+  const nodes: MatcherNode[] = [{ next: new Map(), fail: 0, longest: 0 }];
+  for (const id of identifiers) {
+    if (!id) continue;
+    let state = 0;
+    for (let index = 0; index < id.length; index++) {
+      const char = id[index]!;
+      let next = nodes[state]!.next.get(char);
+      if (next === undefined) {
+        next = nodes.length;
+        nodes[state]!.next.set(char, next);
+        nodes.push({ next: new Map(), fail: 0, longest: 0 });
+      }
+      state = next;
+    }
+    nodes[state]!.longest = Math.max(nodes[state]!.longest, id.length);
+  }
+  const queue: number[] = [];
+  for (const next of nodes[0]!.next.values()) queue.push(next);
+  for (let head = 0; head < queue.length; head++) {
+    const state = queue[head]!;
+    for (const [char, next] of nodes[state]!.next) {
+      let fallback = nodes[state]!.fail;
+      while (fallback && !nodes[fallback]!.next.has(char)) fallback = nodes[fallback]!.fail;
+      nodes[next]!.fail = nodes[fallback]!.next.get(char) ?? 0;
+      nodes[next]!.longest = Math.max(nodes[next]!.longest, nodes[nodes[next]!.fail]!.longest);
+      queue.push(next);
+    }
+  }
+  const spans: Array<[number, number]> = [];
+  let state = 0;
+  for (let index = 0; index < value.length; index++) {
+    const char = value[index]!;
+    while (state && !nodes[state]!.next.has(char)) state = nodes[state]!.fail;
+    state = nodes[state]!.next.get(char) ?? 0;
+    const length = nodes[state]!.longest;
+    if (!length) continue;
+    let start = index - length + 1;
+    while (spans.length && start <= spans.at(-1)![1]) {
+      start = Math.min(start, spans.pop()![0]);
+    }
+    spans.push([start, index + 1]);
+  }
+  if (!spans.length) return value;
+  const output: string[] = [];
+  let from = 0;
+  for (const [start, end] of spans) {
+    output.push(value.slice(from, start), "[other session]");
+    from = end;
+  }
+  output.push(value.slice(from));
+  return output.join("");
+}
+
+function credentialRun(run: string): boolean {
+  if (SHARE_REDACT_TOKEN_PREFIXES.some(prefix => run.startsWith(prefix) && run.length - prefix.length >= 16)) return true;
+  if (/^(?:gh[pousr]_|github_pat_)[A-Za-z0-9_-]{16,}$/.test(run) ||
+      /^(?:sk-|rk_live_|sk_live_|xox[a-z]-)[A-Za-z0-9_-]{8,}$/.test(run) ||
+      /^AKIA[0-9A-Z]{16}$/.test(run)) return true;
+  if (!run.startsWith("eyJ")) return false;
+  const parts = run.split(".");
+  return parts.length === 3 && parts.every(part => part.length >= 8 && /^[A-Za-z0-9_-]+$/.test(part));
+}
+
 /** Explicit identifiers discovered in foreign-session metadata or evidence. */
 export function foreignSessionIds(value: unknown, ownSessionId: string): Set<string> {
   const found = new Set<string>();
@@ -25,8 +101,7 @@ export function foreignSessionIds(value: unknown, ownSessionId: string): Set<str
 
 /** A second egress barrier: ingest scrubs strings individually and cannot see assembled secrets. */
 export function redactShareText(value: string, foreignIds: ReadonlySet<string> = new Set()): string {
-  let text = value;
-  for (const id of foreignIds) if (id) text = text.replaceAll(id, "[other session]");
+  let text = redactIdentifiers(value, foreignIds);
   // Search for a key header once, then consume its matching footer (or the
   // remainder if malformed). A lazy multiline regex rescans hostile prefixes.
   const keyHeader = /-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----/g;
@@ -59,10 +134,12 @@ export function redactShareText(value: string, foreignIds: ReadonlySet<string> =
       match => `${match.slice(0, match.lastIndexOf("/") + 1)}[redacted]`)
     .replace(/(?:\\\/cloud\\\/shared\\\/|\\\/(?:cloud\\\/)?connect\\\/)[A-Za-z0-9_-]+/gi,
       match => `${match.slice(0, match.lastIndexOf("\\/") + 2)}[redacted]`)
-    .replace(/\b(?:sh|rth|cld|mcp|rc)_[A-Za-z0-9_]{1,20}_[A-Za-z0-9_-]{8,}\b|\b(?:gh[pousr]_|github_pat_|sk-|rk_live_|sk_live_|xox[a-z]-)[A-Za-z0-9_-]{8,}\b|\bAKIA[0-9A-Z]{16}\b/g, "[credential]")
+    .replace(/[A-Za-z0-9_.-]+/g, run => credentialRun(run) ? "[credential]" : run)
     .replace(/\bBearer[ \t]{1,16}[A-Za-z0-9._~+/-]{12,}/gi, "Bearer [credential]")
-    .replace(/\b(?:AWS_SECRET_ACCESS_KEY|authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret|token)\b["']?[ \t]{0,16}[:=][ \t]{0,16}["']?[^\s"',;}]+/gi, "[credential]")
-    .replace(/\b[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\b/g, "[credential]")
+    .replace(/\b(AWS_SECRET_ACCESS_KEY|authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret|token)\b["']?[ \t]{0,16}[:=][ \t]{0,16}(["']?)([^\s"',;}]+)/gi,
+      (match, key: string, quote: string, secret: string) =>
+        /^(?:token|secret)$/i.test(key) && !quote &&
+        (secret.length < 12 || /^[A-Za-z_$][A-Za-z0-9_$]*$/.test(secret)) ? match : "[credential]")
     .replace(/(?:[A-Za-z]:\\Users\\[^\\\s"'<>]+|\/Users\/[^/\s"'<>]+|\/home\/[^/\s"'<>]+)/g, "~");
 }
 
