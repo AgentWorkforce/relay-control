@@ -137,7 +137,7 @@ async function setup(t: TestContext, options: { launch?: boolean; env?: Record<s
     t.after(() => client.close());
     return client;
   };
-  return { world, database, workspaceId, otherWorkspaceId: other.body.id as string, orgId, ownerId, claim, setRole, connect, deviceToken };
+  return { origin, ownerToken, world, database, workspaceId, otherWorkspaceId: other.body.id as string, orgId, ownerId, claim, setRole, connect, deviceToken };
 }
 
 type Env = Awaited<ReturnType<typeof setup>>;
@@ -1127,4 +1127,52 @@ test("target_node: an offline node with a padded stored name gets the padded-nam
   assert.equal(byId.retryable, false);
   assert.match(byId.message, /has whitespace around its name/);
   assert.equal(sentTargets(env).length, 0);
+});
+
+test("Relay tasks share REST and MCP revisions, membership and date-only semantics", async t => {
+  const env = await setup(t);
+  const client = await env.connect();
+  await env.setRole("member");
+  const base = env.origin + "/cloud/api/v1/workspaces/rc-first";
+  const headers = { authorization: "Bearer " + env.ownerToken, "content-type": "application/json" };
+  const response = await fetch(base + "/tasks", {method:"POST",headers,body:JSON.stringify({title:"Review",due_at:"2026-12-17"})});
+  assert.equal(response.status,201);
+  assert.equal(response.headers.get("cache-control"),"no-store");
+  const {task} = await response.json() as Record<string,any>;
+  assert.equal(task.revision,0);
+  const list = data(await client.callTool({name:"list_relay_tasks",arguments:{timezone:"America/Los_Angeles"}}));
+  assert.equal(list.unassigned[0].due_at,"2026-12-17");
+  assert.equal(list.unassigned[0].id,task.id);
+  const changed = data(await client.callTool({name:"update_relay_task",arguments:{task_id:task.id,revision:0,owner:{kind:"person",user_id:env.ownerId}}}));
+  assert.equal(changed.task.owned,true);
+  const stale = await fetch(base+"/tasks/"+task.id,{method:"PATCH",headers,body:JSON.stringify({revision:0,status:"done"})});
+  assert.equal(stale.status,409);
+  assert.deepEqual(await stale.json(),{error:{code:"revision_conflict"}});
+  assert.equal((await fetch(base+"/spawn-targets",{headers})).status,403);
+  assert.equal((await fetch(base.replace("rc-first","rc-other")+"/tasks",{headers})).status,403);
+  assert.equal((await fetch(base+"/tasks?owned=1",{headers})).status,400);
+});
+
+test("Relay tasks deny excluded targets before binding and replay one receipt across clients",async t=>{
+  const env=await setup(t);
+  env.world.nodes.set(FIRST_KEY,[node("node-1","studio-desktop"),node("node-2","ip-10-private")]);
+  await env.claim("node-1");
+  await env.claim("node-2");
+  const client=await env.connect();
+  const {task}=data(await client.callTool({name:"create_relay_task",arguments:{title:"Review"}}));
+  const launchTask=(target_node:string)=>client.callTool({name:"spawn_relay_task_agent",arguments:{task_id:task.id,target_node,cli:"codex"}});
+  assert.equal((await launchTask("node-2")).isError,true);
+  assert.equal((await env.database.query("SELECT id FROM relay_spawns")).rows.length,0);
+  const first=data(await launchTask("node-1"));
+  assert.equal(first.task.spawn_id,first.spawn.spawn_id);
+  assert.equal(first.task.status,"in_progress");
+  const base=env.origin+"/api/v1/workspaces/"+env.workspaceId;
+  const headers={authorization:"Bearer "+env.ownerToken,"content-type":"application/json"};
+  const replay=await fetch(base+"/tasks/"+task.id+"/spawn",{method:"POST",headers,body:JSON.stringify({target_node:"node-1",cli:"codex"})});
+  assert.equal(replay.status,200);
+  assert.equal((await replay.json() as Record<string,any>).spawn.spawn_id,first.spawn.spawn_id);
+  assert.equal(env.world.bodies.filter(b=>b.path==="/v1/actions/spawn/invoke").length,1);
+  data(await client.callTool({name:"update_relay_task",arguments:{task_id:task.id,revision:first.task.revision,status:"done",owner:{kind:"person",user_id:env.ownerId}}}));
+  await env.database.query("UPDATE relay_spawns SET state='released' WHERE id=$1",[first.spawn.spawn_id]);
+  assert.deepEqual((await env.database.query("SELECT owner_user_id,status FROM relay_tasks")).rows,[{owner_user_id:env.ownerId,status:"done"}]);
 });

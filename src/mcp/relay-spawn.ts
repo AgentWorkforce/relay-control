@@ -165,7 +165,7 @@ function assertSpawnPatch(row: SpawnRow, patch: SpawnPatch): void {
 }
 
 export function spawnStore(database: { query: SqlExecutor["query"]; transaction<T>(run: (tx: SqlExecutor) => Promise<T>): Promise<T> },
-  options: { beforeReserve?: (tx: SqlExecutor) => Promise<void> } = {}) {
+  options: { afterReserve?: (tx: SqlExecutor, id: string) => Promise<void>; beforeReserve?: (tx: SqlExecutor) => Promise<void> } = {}) {
   async function find(owner: SpawnOwner, id: string, lookup: SpawnLookup = COMPARE_AUTHORITY): Promise<SpawnRow | null> {
     const { clause, params } = ownedClause(owner, lookup);
     const result = await database.query(`SELECT ${COLUMNS} FROM relay_spawns WHERE ${clause} AND id = $${params.length + 1}`,
@@ -201,6 +201,7 @@ export function spawnStore(database: { query: SqlExecutor["query"]; transaction<
           [row.id, row.workspaceId, row.userId, row.authorityHash, row.relaycastWorkspaceId, row.actorId, row.idempotencyHash,
             row.requestHash, row.agentName, row.cli, row.nodeId, row.state, JSON.stringify(row.audit)],
         );
+        await options.afterReserve?.(tx, row.id);
         return { row: rowFrom(inserted.rows[0]!), created: true };
       });
     },
@@ -323,7 +324,11 @@ function result(row: SpawnRow) {
   };
 }
 
+export const taskReceipt = (row: Record<string, unknown>) => result(rowFrom(row));
+
 export type RelaySpawnDeps = {
+  taskKey?: string;
+  checkTaskTarget?: (target: PlacedTarget) => Promise<void>;
   client: RelaycastClient;
   workspaceKey: string;
   store: SpawnStore;
@@ -450,7 +455,7 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
       }
       const input: SpawnInput = parsed.data;
       return run(async (actor, owned) => {
-        const key = input.idempotency_key ?? (sessionId ? ownerHash(JSON.stringify([sessionId, requestId])) : randomUUID());
+        const key = deps.taskKey ?? input.idempotency_key ?? (sessionId ? ownerHash(JSON.stringify([sessionId, requestId])) : randomUUID());
         const launch = { name: input.name, cli: input.cli, task: input.task, target_node: input.target_node,
           ...(input.worker_cwd ? { worker_cwd: input.worker_cwd } : {}),
           ...(input.approval_profile ? { approval_profile: input.approval_profile } : {}) };
@@ -595,6 +600,7 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
               "this server reads, so it cannot be checked for this launch. Try again, or pass the id of a node from list_relay_spawn_targets." });
         }
         if (!target || !target.live) throw refuse("spawn_target_offline", known, placed);
+        await deps.checkTaskTarget?.(placed);
         if (!target.handlersLive || target.stale || target.name === "self") throw refuse("spawn_target_unavailable", target, placed);
         if (!target.capabilities.includes(`spawn:${input.cli}`)) throw refuse("spawn_harness_unavailable", target, placed);
         if (input.approval_profile && !target.approvalProfilesSupported) {
@@ -708,17 +714,18 @@ function correlated(row: SpawnRow, agent: { id: string; name: string; address: s
 // ---------------------------------------------------------------------------
 // Dependencies and tools.
 
-export function relaySpawnDeps(context: McpContext): RelaySpawnDeps {
+export function relaySpawnDeps(context: McpContext, afterReserve?: (tx: SqlExecutor, id: string) => Promise<void>): RelaySpawnDeps {
   const { database, client } = context.relay;
   const workspaceId = context.workspace.id;
   const relaycastWorkspaceId = context.workspace.relaycastWorkspaceId;
   return {
     client,
     workspaceKey: context.workspace.relaycastApiKey,
-    store: spawnStore(database, context.oauth ? { beforeReserve: async tx => {
+    store: spawnStore(database, { afterReserve, beforeReserve: async tx => {
+      if (!context.oauth) return;
       await context.oauth!.lock(tx);
       if (!["owner", "admin"].includes(context.oauth!.access.principal.role ?? "")) throw new RelayToolError(LAUNCH_ROLE_REFUSAL);
-    } } : {}),
+    } }),
     async owners(nodeIds) {
       if (nodeIds.length === 0) return new Map();
       // Only this workspace's claims on this workspace's relay; the membership FK drops a departed owner's claim.
