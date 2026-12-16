@@ -5,6 +5,7 @@ import test from "node:test";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { migrate } from "../src/migrations.js";
+import { loadPolicy } from "../src/delegation/service.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { loadIdentityConfig, type IdentityConfig } from "../src/identity/config.js";
 import { OidcClient, type FetchLike, type OidcError } from "../src/identity/oidc.js";
@@ -407,6 +408,7 @@ test("bootstrap: creates org, owner and Relaycast-bound workspace once (idempote
   assert.equal(workspaces.body.workspaces.length, 1);
   assert.equal(workspaces.body.workspaces[0].name, "Default");
   assert.equal(workspaces.body.workspaces[0].relaycastWorkspaceId, "243577773879731");
+  assert.equal((await loadPolicy(ctx.database, workspaces.body.workspaces[0].id)).delegation_enabled, true);
   assert.equal(ctx.relaycast.state.creates, 1);
 
   // A restart repeats nothing.
@@ -1404,6 +1406,7 @@ test("multi: personalOrgSignupEnabled kill switch overrides the env default; nul
   const personal = await call(ctx.origin, "/cloud/api/auth/session", { cookie: first.cookie });
   assert.equal(personal.body.currentOrganization.name, "First Person's Workspace");
   assert.equal(personal.body.currentOrganization.role, "owner");
+  assert.equal((await loadPolicy(ctx.database, personal.body.currentWorkspace.id)).delegation_enabled, true);
   assert.equal(ctx.relaycast.state.creates, creates + 1);
 
   // Only the bootstrap bearer may change the switches.
@@ -1446,6 +1449,7 @@ test("multi: selfServeOrganizationsEnabled kill switch overrides the env default
   assert.equal(created.status, 201, created.text);
   assert.equal(created.body.name, "Side Project");
   assert.equal(created.body.workspace.name, "Default");
+  assert.equal((await loadPolicy(ctx.database, created.body.workspace.id)).delegation_enabled, true);
   const owners = await ctx.database.query<{ role: string }>(
     "SELECT role FROM organization_memberships WHERE organization_id = $1", [created.body.id],
   );
@@ -1700,8 +1704,8 @@ test("multi: a Relaycast workspace is released without verification when the bod
   assert(person.cookie);
   const me = (await whoami(ctx.origin, person.cookie)).body;
 
-  // The body throws on the first query after INSERT INTO workspaces,
-  // before the callback returns: the transaction rolls back before COMMIT.
+  // Fail after both inserts so rollback must remove the workspace and policy.
+  const insertedPolicyWorkspaceIds: string[] = [];
   let verifications = 0;
   const VERIFY = /SELECT 1 FROM workspaces WHERE relaycast_workspace_id/;
   const failing: typeof ctx.database = Object.create(ctx.database);
@@ -1710,13 +1714,17 @@ test("multi: a Relaycast workspace is released without verification when the bod
     return ctx.database.query(sql, params);
   }) as never;
   failing.transaction = ((run: Parameters<typeof ctx.database.transaction>[0]) => ctx.database.transaction((tx) => {
-    let insertedWorkspace = false;
+    let insertedPolicy = false;
     const watched = Object.create(tx) as typeof tx;
-    watched.query = (sql: string, params?: unknown[]) => {
+    watched.query = async <R extends Record<string, unknown>>(sql: string, params?: unknown[]) => {
       if (VERIFY.test(sql)) verifications += 1;
-      if (insertedWorkspace) return Promise.reject(new Error("body failed after binding"));
-      if (/INSERT INTO workspaces/.test(sql)) insertedWorkspace = true;
-      return tx.query(sql, params);
+      if (insertedPolicy) throw new Error("body failed after binding");
+      const result = await tx.query<R>(sql, params);
+      if (/INSERT INTO delegation_policies/.test(sql)) {
+        insertedPolicy = true;
+        insertedPolicyWorkspaceIds.push(String(params?.[0]));
+      }
+      return result;
     };
     return run(watched);
   })) as never;
@@ -1756,6 +1764,11 @@ test("multi: a Relaycast workspace is released without verification when the bod
   assert.deepEqual(provisioned.created, ["rw_1", "rw_2"]);
   assert.deepEqual(provisioned.removed, ["rw_1", "rw_2"]);
   assert.equal(await bound("rw_2"), 0);
+  assert.equal(insertedPolicyWorkspaceIds.length, 2);
+  assert.deepEqual((await ctx.database.query(
+    "SELECT workspace_id FROM delegation_policies WHERE workspace_id = ANY($1::uuid[])",
+    [insertedPolicyWorkspaceIds],
+  )).rows, []);
   assert.equal(verifications, 0, "a pre-commit rollback releases without a verification read");
 });
 

@@ -215,6 +215,7 @@ test("the 90-day cap exemption is keyed on the rule link, never on the date", ()
 test("trust-rule routes: people only, idempotent PUT, not while off, admins act on another owner, one-click DELETE", async (t) => {
   const env = await setup(t);
   assert.deepEqual((await env.bearer("/delegates/trust-rule")).body, { rule: null, covered: [], shadowed: [] });
+  await env.enable({ delegation_enabled: false });
   const off = await env.browser("/delegates/trust-rule", "PUT", {});
   assert.deepEqual([off.status, off.body.code], [403, "not_enabled"]);
   await env.enable();

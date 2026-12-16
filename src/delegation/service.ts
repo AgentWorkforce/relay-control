@@ -466,14 +466,13 @@ export async function connectorRootProven(prove: TrustProver, ownerUserId: strin
   return proof && proof.path.root.kind === "connector" && !proof.path.hops.length ? proof : null;
 }
 
-/** Whether any Control binding (of anyone) names this agent id. */
-export async function anyBinding(executor: SqlExecutor, workspaceId: string, relaycastWorkspaceId: string,
+/** Whether any identity or spawn binding names this agent id. */
+export async function hasNonClaimBinding(executor: SqlExecutor, workspaceId: string, relaycastWorkspaceId: string,
   agentId: string): Promise<boolean> {
   const rows = (await executor.query(
     `SELECT 1 FROM desktop_relay_identities WHERE relaycast_workspace_id = $2 AND agent_remote_id = $3
      UNION ALL SELECT 1 FROM hosted_relay_participants WHERE relaycast_workspace_id = $2 AND agent_remote_id = $3
      UNION ALL SELECT 1 FROM relay_spawns WHERE workspace_id = $1 AND relaycast_workspace_id = $2 AND worker_id = $3
-     UNION ALL SELECT 1 FROM delegation_agent_bindings WHERE relaycast_workspace_id = $2 AND agent_id = $3
      UNION ALL SELECT 1 FROM person_identities WHERE relaycast_workspace_id = $2 AND agent_remote_id = $3
      LIMIT 1`,
     [workspaceId, relaycastWorkspaceId, agentId],
@@ -2152,8 +2151,12 @@ async function redeemApprovedRequest(deps: DelegationDeps, input: RedeemInput, a
       current.source === initialBinding.source;
   };
   const grantAppeared = async (tx: SqlExecutor) => !grant &&
-    (await grantsFor(tx, workspace.id, approval.owner_user_id, input.recipientAgentId))
-      .some(row => row.status === "active" && time(row.expires_at) > deps.now().getTime());
+    (await tx.query<{ present: boolean }>(
+      `SELECT EXISTS (SELECT 1 FROM delegation_grants
+        WHERE workspace_id = $1 AND owner_user_id = $2 AND delegate_agent_id = $3
+          AND status = 'active' AND expires_at > $4) AS present`,
+      [workspace.id, approval.owner_user_id, input.recipientAgentId, deps.now()],
+    )).rows[0]?.present === true;
   try {
     const matches = (await deps.database.query<{ id: string; status: string; requester_agent_id: string;
       delegatee_agent_id: string | null; owner_user_id: string; cancelled_at: Date | null; environment: ApprovalEnvironment | null; actions: Action[] }>(

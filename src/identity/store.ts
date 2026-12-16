@@ -3,6 +3,7 @@ import type { Database, SqlExecutor } from "../database.js";
 import { encryptSecret, hashSecret, opaqueToken, type EncryptionKeyring } from "../crypto.js";
 import { recordAudit, type AuditActor } from "../admin/audit.js";
 import type { IssuedTokens } from "../store.js";
+import { insertWorkspace } from "../workspace-create.js";
 import { asciiDomain, emailDomain, normalizeEmailAddress, type BootstrapConfig } from "./config.js";
 import {
   lockIdentity,
@@ -383,12 +384,13 @@ export class IdentityStore {
           "INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'owner')",
           [id, input.userId],
         );
-        await tx.query(
-          `INSERT INTO workspaces
-             (id, organization_id, name, relaycast_workspace_id, relaycast_api_key_ciphertext)
-           VALUES ($1, $2, 'Default', $3, $4)`,
-          [workspaceId, id, relaycast.id, encryptSecret(relaycast.apiKey, this.keyring.active)],
-        );
+        await insertWorkspace(tx, {
+          id: workspaceId,
+          organizationId: id,
+          name: "Default",
+          relaycastWorkspaceId: relaycast.id,
+          relaycastApiKeyCiphertext: encryptSecret(relaycast.apiKey, this.keyring.active),
+        });
         await recordAudit(tx, {
           organizationId: id,
           actor: { kind: "user", userId: input.userId },
@@ -667,12 +669,13 @@ export class IdentityStore {
       );
       if (existing.rows[0]) return null;
       const id = randomUUID();
-      await tx.query(
-        `INSERT INTO workspaces
-           (id, organization_id, name, relaycast_workspace_id, relaycast_api_key_ciphertext)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [id, input.organizationId, input.name, input.relaycastWorkspaceId, encryptSecret(input.relaycastApiKey, this.keyring.active)],
-      );
+      await insertWorkspace(tx, {
+        id,
+        organizationId: input.organizationId,
+        name: input.name,
+        relaycastWorkspaceId: input.relaycastWorkspaceId,
+        relaycastApiKeyCiphertext: encryptSecret(input.relaycastApiKey, this.keyring.active),
+      });
       await tx.query(
         "UPDATE installation_bootstrap SET workspace_id = $1, updated_at = now() WHERE installation_slot = 1",
         [id],
@@ -982,12 +985,13 @@ export class IdentityStore {
           "INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'owner')",
           [organizationId, user.id],
         );
-        await tx.query(
-          `INSERT INTO workspaces
-             (id, organization_id, name, relaycast_workspace_id, relaycast_api_key_ciphertext)
-           VALUES ($1, $2, 'Default', $3, $4)`,
-          [workspaceId, organizationId, relaycast.id, encryptSecret(relaycast.apiKey, this.keyring.active)],
-        );
+        await insertWorkspace(tx, {
+          id: workspaceId,
+          organizationId,
+          name: "Default",
+          relaycastWorkspaceId: relaycast.id,
+          relaycastApiKeyCiphertext: encryptSecret(relaycast.apiKey, this.keyring.active),
+        });
         inserted = true;
         context.roles.set(organizationId, "owner");
         context.joined = { role: "owner", via: "personal" };

@@ -412,3 +412,29 @@ test("an enrollment key exchange through the edge router gets the routed site, a
     assert.equal(exchanged.body.api_url, `${site}/cloud`);
   }
 });
+
+
+test("routed iOS consent uses the dashboard origin and redirects older API links before cookie checks", async t => {
+  const { origin, ownerId, workspaceId } = await setup(t, ROUTED);
+  const host = new URL(DASHBOARD_SITE).host;
+  const browser = await browserSession(origin, host, ownerId, workspaceId);
+  const challenge = createHash("sha256").update("v".repeat(43)).digest("base64url");
+  const started = await raw(origin, "/cloud/api/v1/auth/device/start", { host: new URL(API_SITE).host, method: "POST",
+    headers: ROUTER,
+    body: { client_kind: "ios_native", code_challenge: challenge, code_challenge_method: "S256" } });
+  const verification = new URL(started.body.verification_uri_complete);
+  assert.equal(verification.origin, DASHBOARD_SITE);
+  const path = verification.pathname + verification.search;
+  const redirected = await raw(origin, path, { host: new URL(API_SITE).host, headers: ROUTER });
+  assert.equal(redirected.status, 303, redirected.text);
+  const destination = new URL(String(redirected.headers.location));
+  assert.equal(destination.origin + destination.pathname, verification.origin + verification.pathname);
+  assert.deepEqual(Object.fromEntries(destination.searchParams), Object.fromEntries(verification.searchParams));
+  const page = await raw(origin, path, { host, cookie: browser });
+  assert.equal(page.status, 200, page.text);
+  assert.match(page.text, /Approve Owner Inbox access/);
+  const approved = await raw(origin, verification.pathname, { host, method: "POST", cookie: browser,
+    headers: { origin: DASHBOARD_SITE },
+    body: { action: "approve_ios_native", user_code: started.body.user_code, workspace_id: workspaceId } });
+  assert.equal(approved.status, 200, approved.text);
+});
