@@ -1299,6 +1299,31 @@ test("push: a target-owners entry never stands in for CODEOWNERS", () => {
   assert.equal(push(`acme/web:feat/x@${"a".repeat(40)}`), null);
 });
 
+test("deploy: a target-owners entry never stands in for CODEOWNERS when the target names a repo", () => {
+  const standing = (target: string, pattern = target, recipientOwnerId = "bob") => resolveStanding({ approvalOwnerId: "ada",
+    recipientOwnerId, accept: "code_owners", actions: [{ class: "deploy", target }], targetOwners: [{ pattern, owner_ids: ["ada"] }] });
+  for (const target of ["acme/web:prod", "acme/web:prod:eu"]) {
+    assert.equal(standing(target), null, target);
+    assert.equal(standing(target, "*"), null, target);
+    assert.equal(standing(target, target, "ada"), "own_owner", target);
+  }
+  // A service and environment name no repository: the table still decides.
+  assert.equal(standing("web:staging"), "code_owner");
+});
+
+test("release: a target-owners entry never stands in for CODEOWNERS", () => {
+  const sha = "a".repeat(40);
+  const standing = (cls: "release" | "deploy", target: string, recipientOwnerId = "bob") => resolveStanding({ approvalOwnerId: "ada",
+    recipientOwnerId, accept: "code_owners", actions: [{ class: cls, target }], targetOwners: [{ pattern: target, owner_ids: ["ada"] }] });
+  for (const target of [`acme/web:stable:v1.2.3:${sha}:123`, `acme/web:land:feature/#12:${sha}`, `acme/web:ios:testflight:42:${sha}`]) {
+    assert.equal(standing("release", target), null, target);
+    // The recipient's own owner still has standing over their own agent.
+    assert.equal(standing("release", target, "ada"), "own_owner", target);
+  }
+  // A target that names no repository still uses the table.
+  assert.equal(standing("deploy", "web:staging"), "code_owner");
+});
+
 test("config_change: one exact setting of the recipient's own session, single-use, own owner only", async (t) => {
   const env = await setup(t);
   await env.enable();

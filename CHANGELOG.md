@@ -7,6 +7,10 @@ assigned at release.
 
 - Added: the `push` delegation class, for opening a pull request (`owner/repo:pr-open:<head>[-><base>]`) or pushing a feature branch (`owner/repo:<branch>@<sha>`). Presets and legacy rules do not cover it. A branch push cannot be redeemed here, because relay-control does not read GitHub. No migration.
 
+- Fixed: a deploy target that starts with a repository (`owner/repo:prod`) is now governed by that repository when another person's approval is checked for code-owner standing, as in Cloud. A `target-owners` entry no longer gives standing over it; only the recipient's own owner can approve one. Targets that name no repository, such as `web:staging`, still use `target-owners`. No migration.
+
+- Fixed: a release target (`owner/repo:…`) is now governed by its repository when another person's approval is checked for code-owner standing, as in Cloud. Control reads no CODEOWNERS, so a `target-owners` entry no longer gives standing over a release. Only the recipient's own owner, or at a release gate the gate's own owner, can approve one. No migration.
+
 - Direct Readers can opt into workspace-bound session grouping with `SESSION_READ_DIRECT_WORK_GROUPS=true` when MCP reads are enabled and relaygate is absent. The default is off.
 
 - GPT-Live accepts iOS voice calls to named agents and uses the selected voice and speaking style.
