@@ -5,6 +5,8 @@ assigned at release.
 
 ## Unreleased
 
+- The Control user who owns a session can list, add, and remove workspace directory groups on it. Relaygate still refuses mode, per-person grants, policy groups, the owning group, the label, reset, and history for that owner. Anyone else, including a person who can read the session only through a group share, still receives 403 `not_access_admin` whether or not the session exists.
+
 - Direct Readers can opt into workspace-bound session grouping with `SESSION_READ_DIRECT_WORK_GROUPS=true` when MCP reads are enabled and relaygate is absent. The default is off.
 
 - GPT-Live accepts iOS voice calls to named agents and uses the selected voice and speaking style.
