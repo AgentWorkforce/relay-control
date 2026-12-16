@@ -71,7 +71,7 @@ function redactIdentifiers(value: string, identifiers: ReadonlySet<string>): str
   return output.join("");
 }
 
-const CREDENTIAL_BOUNDARY = String.raw`(?:(?<![A-Za-z0-9])|(?<=\\[nrt])|(?<=\x1b\[[0-9;]{1,16}m))`;
+const CREDENTIAL_BOUNDARY = String.raw`(?:(?<![A-Za-z0-9])|(?<=\\[nrt])|(?<=\\x1b\[[0-9;]{1,16}m)|(?<=\\u001b\[[0-9;]{1,16}m)|(?<=ESC\[[0-9;]{0,16}[mK])|(?<=%0[Aa])|(?<=%3[Dd])|(?<=\x1b\[[0-9;]{0,16}[mK]))`;
 const PREFIXED = new RegExp(`${CREDENTIAL_BOUNDARY}(?:(?:${[...SHARE_REDACT_TOKEN_PREFIXES,
   "gh[pousr]_", "github_pat_", "rk_live_", "sk_live_", "sk_test_", "rk_test_",
   "npm_", "hf_", "whsec_"].join("|")})[A-Za-z0-9_-]{16,}|(?:sk-|xox[a-z]-|glpat-)[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Z])|AIza[A-Za-z0-9_-]{20,})`, "g");
@@ -81,6 +81,10 @@ const QUERY_SECRET_VALUE = /[?&](token|key|password|secret|auth|api[_-]?key|acce
 const SHARE_LINK = /((?:\/|\\{1,2}\/|%2f|%252f)?cloud(?:\/|\\{1,2}\/|%2f|%252f)shared(?:\/|\\{1,2}\/|%2f|%252f))([A-Za-z0-9_-]{16,})/gi;
 const CONNECT_LINK = /((?:\/|\\{1,2}\/|%2f|%252f)?(?:cloud(?:\/|\\{1,2}\/|%2f|%252f))?connect(?:\/|\\{1,2}\/|%2f|%252f))([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi;
 const ANSI_JWT = /(\x1b\[[0-9;]{1,16}m)eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g;
+const QUOTED_PASSWORD = /((?:[A-Za-z0-9_-]{0,48})?(?:password|passwd|pwd)(?:\\{0,4}["'])?[ \t]{0,16}[:=][ \t]{0,16}\\{0,4})(["'])([^\r\n]{1,256}?)\2/gi;
+const BASIC_AUTH = new RegExp(`${CREDENTIAL_BOUNDARY}authorization["']?[ \\t]{0,16}[:=][ \\t]{0,16}["']?Basic[ \\t]{1,16}[A-Za-z0-9+/=_-]+`, "gi");
+const BEARER = new RegExp(`${CREDENTIAL_BOUNDARY}Bearer[ \\t]{1,16}[A-Za-z0-9._~+/-]{12,}`, "gi");
+const KEY_VALUE = new RegExp(`${CREDENTIAL_BOUNDARY}([A-Za-z0-9_-]{0,48}(?:password|passwd|pwd|secret|token|key|authorization))(?:\\\\{0,4}["'])?[ \\t]{0,16}([:=])(?![=])[ \\t]{0,16}(\\\\{0,4}["']?)((?:\\\\(?!["'nrt])|[^\\s"',;}\\\\])+)`, "gi");
 
 /** Hide an eyJ header.payload.signature wherever it sits inside a token run. */
 function hideJwts(run: string, offset: number, text: string): string {
@@ -90,8 +94,13 @@ function hideJwts(run: string, offset: number, text: string): string {
   for (let i = 0; i < parts.length; i++) {
     let at = parts[i]!.search(/(?<![A-Za-z0-9])eyJ/);
     if (i === 0 && at < 0 && /^[nrt]eyJ/.test(parts[i]!) && text[offset - 1] === "\\") at = 1;
-    if (i === 0 && at < 0 && parts[i]!.startsWith("meyJ") &&
-        /\x1b\[[0-9;]{1,16}$/.test(text.slice(Math.max(0, offset - 20), offset))) at = 1;
+    if (i === 0 && at < 0 && /^(?:0[Aa]|3[Dd])eyJ/.test(parts[i]!) && text[offset - 1] === "%") at = 2;
+    if (i === 0 && at < 0) {
+      const colour = /^([0-9;]{0,16}[mK])eyJ/.exec(parts[i]!);
+      if (colour && /(?:\x1b|\\x1b|\\u001b|ESC)\[$/.test(text.slice(Math.max(0, offset - 20), offset))) {
+        at = colour[1]!.length;
+      }
+    }
     if (at >= 0 && parts[i]!.length - at >= 8 && B64.test(parts[i + 1] ?? "") && B64.test(parts[i + 2] ?? "")) {
       out.push(parts[i]!.slice(0, at) + "[credential]");
       i += 2;
@@ -103,6 +112,7 @@ function hideJwts(run: string, offset: number, text: string): string {
 function credentialQuery(url: string): boolean {
   QUERY_SECRET_VALUE.lastIndex = 0;
   for (let match = QUERY_SECRET_VALUE.exec(url); match; match = QUERY_SECRET_VALUE.exec(url)) {
+    if (!match[2]) continue;
     if (match[1]!.toLowerCase() !== "key" || !/^[a-z]{1,8}$/i.test(match[2]!)) return true;
   }
   return false;
@@ -138,7 +148,7 @@ export function redactShareText(value: string, foreignIds: ReadonlySet<string> =
   for (let match = keyHeader.exec(text); match; match = keyHeader.exec(text)) {
     const footer = match[0].replace("BEGIN", "END");
     const preview = text.slice(keyHeader.lastIndex, keyHeader.lastIndex + 512);
-    const hasMaterial = /(?:\r?\n|\\[nrt])[ \t]*[A-Za-z0-9+/=]{64,}/.test(preview);
+    const hasMaterial = /[A-Za-z0-9+/=]{40,}/.test(preview);
     if (!hasMaterial && !preview.includes(footer)) continue;
     parts.push(text.slice(from, match.index), "[credential]");
     const end = text.indexOf(footer, keyHeader.lastIndex);
@@ -157,7 +167,8 @@ export function redactShareText(value: string, foreignIds: ReadonlySet<string> =
     const authority = url.slice(authorityStart, authorityEnd);
     const at = authority.lastIndexOf("@");
     const ordinaryGitRemote = /^(?:ssh|git):/i.test(url) && authority.slice(0, at) === "git";
-    if ((at >= 0 && !ordinaryGitRemote) || credentialQuery(url)) {
+    const nestedCredentialUrl = /[A-Za-z][A-Za-z0-9+.-]{0,20}:\/\/[^/\s?#]{0,1024}@/.test(url.slice(authorityEnd));
+    if ((at >= 0 && !ordinaryGitRemote) || nestedCredentialUrl || credentialQuery(url)) {
       return "[credential-bearing remote]";
     }
     return url;
@@ -168,15 +179,28 @@ export function redactShareText(value: string, foreignIds: ReadonlySet<string> =
     .replace(PREFIXED, "[credential]")
     .replace(ANSI_JWT, (_, lead: string) => `${lead}[credential]`)
     .replace(/[A-Za-z0-9_.-]+/g, hideJwts)
-    .replace(/(?:(?<![A-Za-z0-9])|(?<=\\[nrt])|(?<=\x1b\[[0-9;]{1,16}m))authorization["']?[ \t]{0,16}[:=][ \t]{0,16}["']?Basic[ \t]{1,16}[A-Za-z0-9+/=_-]+/gi, "[credential]")
-    .replace(/(?:(?<![A-Za-z0-9])|(?<=\\[nrt])|(?<=\x1b\[[0-9;]{1,16}m))Bearer[ \t]{1,16}[A-Za-z0-9._~+/-]{12,}/gi, "Bearer [credential]")
+    .replace(BASIC_AUTH, "[credential]")
+    .replace(BEARER, "Bearer [credential]")
+    .replace(/(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))((?:x-)?api-key)[ \t]{0,16}:[ \t]{0,16}["']?[^\s"',;}]+/gi,
+      (_, key: string) => `${key}: [credential]`)
+    .replace(/--password(?:=|[ \t]{1,16})(?:"[^"\r\n]{1,4096}"|'[^'\r\n]{1,4096}'|[^\s"',;]{1,4096})/gi, "--password [credential]")
+    .replace(/(^|[ \t])(-u[ \t]{1,16})(?:"[^":\r\n]{1,128}:[^"\r\n]{1,4096}"|'[^':\r\n]{1,128}:[^'\r\n]{1,4096}'|[^\s:"',;]{1,128}:[^\s"',;]{1,4096})/g,
+      (_, lead: string, flag: string) => `${lead}${flag}[credential]`)
+    .replace(/(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))(Cookie:[ \t]{0,16}session=)["']?[^\s"',;]+/gi,
+      (_, key: string) => `${key}[credential]`)
     .replace(/(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))(?:X-Amz-Signature|X-Amz-Security-Token)=[^\s"',;}]+/gi, "[credential]")
-    .replace(/(?:(?<![A-Za-z0-9])|(?<=\\[nrt])|(?<=\x1b\[[0-9;]{1,16}m))([A-Za-z_][A-Za-z0-9_]{0,63})(?:\\{0,4}["'])?[ \t]{0,16}([:=])(?![=])[ \t]{0,16}(\\{0,4}["']?)([^\s"',;}\\]+)/gi,
+    .replace(QUOTED_PASSWORD, (_, lead: string, quote: string) => `${lead}${quote}[credential]${quote}`)
+    .replace(KEY_VALUE,
       (match, key: string, separator: string, quote: string, secret: string) => {
-        const sensitive = /(?:password|passwd|pwd|secret|token|api_?key|secret_?key|authorization|private_?key|_key)$/i.test(key);
-        if (!sensitive || /^[{[]/.test(secret) || /^[A-Za-z_$][A-Za-z0-9_$.]*\(/.test(secret) ||
-            /^(?:process\.env\.|os\.environ\b)/.test(secret) || /^(?:string|boolean)$/.test(secret)) return match;
-        if (/^(?:token|secret)$/i.test(key) && !quote &&
+        if ((!quote && /^[{[]/.test(secret)) ||
+            (!quote && /^(?:token|secret)$/i.test(key) && /^[A-Za-z_$][A-Za-z0-9_$.]*\(/.test(secret)) ||
+            /^(?:process\.env\.|os\.environ\b)/.test(secret) || /^(?:string|boolean|z\.string\(\))$/.test(secret)) return match;
+        const knownCredentialName = /^(?:OPENAI_API_KEY|GITHUB_TOKEN|AWS_SESSION_TOKEN|AWS_SECRET_ACCESS_KEY|SECRET_KEY|CLIENT_SECRET|PRIVATE_KEY)$/i.test(key);
+        if (/^key$/i.test(key) && !quote && /^[a-z]{1,8}$/i.test(secret)) return match;
+        if (!knownCredentialName && /(?:_key|_token)$/i.test(key) && !quote &&
+            (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(secret) && !/\d/.test(secret) ||
+              secret.length < 16 && /^[A-Za-z0-9_$]+$/.test(secret))) return match;
+        if (/^(?:token|secret)$/i.test(key) && !quote && !match.startsWith(`${key}=`) &&
             (secret.length < 12 || (secret.length < 24 && /^[A-Za-z_$]+$/.test(secret)))) return match;
         if (/^password$/i.test(key) && separator === ":" && !quote && /^(?:string|click)$/i.test(secret)) return match;
         return "[credential]";

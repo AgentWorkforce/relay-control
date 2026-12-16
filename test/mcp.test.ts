@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { enableWorkspaceLeaderSelf } from "./support/workspace-leader-rollout.js";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import test, { type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -435,7 +435,15 @@ test("a failed capability-link request redacts its token from every app error si
     handle: async () => false,
   } as unknown as TelemetryModule;
   const env = await setup(t, telemetry, true);
-  t.mock.method(env.database, "query", async () => { throw new Error(`failed /cloud/shared/${token}`); });
+  await env.database.query(`INSERT INTO session_shares
+    (id,owner_user_id,owner_organization_id,owner_workspace_id,session_id,source,token_hash,expires_at)
+    VALUES ($1,$2,$3,$4,'own-session','codex',$5,now()+interval '1 day')`,
+  [randomUUID(), env.ownerId, env.orgId, env.workspaceId, createHash("sha256").update(token).digest("hex")]);
+  const query = env.database.query.bind(env.database);
+  t.mock.method(env.database, "query", async (sql: string, params?: unknown[]) => {
+    if (sql.includes("SELECT name FROM users")) throw new Error(`failed /cloud/shared/${token}`);
+    return query(sql, params);
+  });
   const log = t.mock.method(console, "error", () => {});
   const response = await fetch(`${env.origin}/cloud/shared/${token}?cursor=${token}`);
   assert.equal(response.status, 500);

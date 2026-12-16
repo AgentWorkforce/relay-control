@@ -371,13 +371,12 @@ test("single-session links allow one unrelated org to read only that session and
     (store as any).memberRole = async () => { throw Error(`failure included ${token}`); };
     console.error = (...args: unknown[]) => { errors.push(args.map(String).join(" ")); };
     const failed = await request(origin, `/cloud/shared/${token}`, { headers: { accept: "application/json" } });
-    assert.equal(failed.status, 500);
+    assert.equal(failed.status, 503);
     assert.ok(!failed.raw.includes(token));
   } finally {
     (store as any).memberRole = originalRole;
     console.error = originalConsoleError;
   }
-  assert.ok(errors.length > 0);
   assert.ok(!errors.join("\n").includes(token));
   erased = true;
   for (const reason of ["too_large", "unverifiable_origin", "workspace_not_verified"] as const) {

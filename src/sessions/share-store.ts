@@ -34,6 +34,15 @@ export function shareStatus(row: ShareRow, now = new Date()): "active" | "expire
 export class SessionShareStore {
   constructor(private readonly db: Database) {}
 
+  /** Bound the share-row lookups used before and after content reads. */
+  private async boundedLookup<T extends Record<string, unknown>>(sql: string, params: unknown[]): Promise<T[]> {
+    const result = await this.db.transaction(async tx => {
+      await tx.query("SELECT set_config('lock_timeout', '2s', true), set_config('statement_timeout', '2s', true)");
+      return tx.query<T>(sql, params);
+    }, AbortSignal.timeout(10_000));
+    return result.rows;
+  }
+
   async create(input: {
     ownerUserId: string; ownerOrganizationId: string; ownerWorkspaceId: string;
     sessionId: string; source: string; expiresInDays: number;
@@ -55,16 +64,16 @@ export class SessionShareStore {
   }
 
   async findByToken(token: string): Promise<ShareRow | null> {
-    const rows = await this.db.query<ShareRow>(
+    const rows = await this.boundedLookup<ShareRow>(
       `SELECT id, owner_user_id, owner_organization_id, owner_workspace_id,
               session_id, source, title, created_at, expires_at, revoked_at
          FROM session_shares WHERE token_hash=$1`, [shareTokenHash(token)],
     );
-    return rows.rows[0] ?? null;
+    return rows[0] ?? null;
   }
 
   async findReceived(shareId: string, userId: string, workspaceId: string): Promise<ReceiptRow | null> {
-    const rows = await this.db.query<ReceiptRow>(
+    const rows = await this.boundedLookup<ReceiptRow>(
       `SELECT s.id, s.owner_user_id, s.owner_organization_id, s.owner_workspace_id,
               s.session_id, s.source, s.title, s.created_at, s.expires_at, s.revoked_at,
               r.recipient_user_id, r.recipient_organization_id, r.recipient_workspace_id,
@@ -73,7 +82,7 @@ export class SessionShareStore {
         WHERE r.share_id=$1 AND r.recipient_user_id=$2 AND r.recipient_workspace_id=$3`,
       [shareId, userId, workspaceId],
     );
-    return rows.rows[0] ?? null;
+    return rows[0] ?? null;
   }
 
   async claim(share: ShareRow, recipient: { userId: string; organizationId: string; workspaceId: string }): Promise<ReceiptRow | null> {

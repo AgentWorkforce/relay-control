@@ -4,11 +4,70 @@ import { createServer } from "node:http";
 import test from "node:test";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
+import type { Database } from "../src/database.js";
 import { encryptSecret, hashSecret } from "../src/crypto.js";
 import { migrate } from "../src/migrations.js";
 import { PipelineShareCheck } from "../src/sessions/pipeline-share-check.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { close, listen, PGliteDatabase, request } from "./support/harness.js";
+
+test("stalled owner membership checks are bounded and release Pipeline read slots", async t => {
+  const owner = randomUUID(), organization = randomUUID(), workspace = randomUUID();
+  const statements: string[] = [];
+  const held: Array<() => void> = [];
+  let stall = true;
+  const db = {
+    transaction: async (run: (tx: { query: (sql: string) => Promise<{ rows: unknown[] }> }) => Promise<unknown>, signal: AbortSignal) => {
+      assert.ok(signal, "the same read deadline must reach the database transaction");
+      return run({ query: async (sql: string) => {
+        statements.push(sql);
+        if (sql.includes("organization_memberships")) {
+          if (stall) await new Promise<void>((_, reject) => held.push(() => reject(Error("statement timeout"))));
+          return { rows: [{ role: "member" }] };
+        }
+        return { rows: [] };
+      } });
+    },
+  } as unknown as Database;
+  const keyring = { active: { id: "test", key: Buffer.alloc(32, 7) } };
+  const store = new ControlPlaneStore(db, keyring);
+  const issuer = createServer(async (req, res) => {
+    for await (const _ of req) { /* Drain the mint request. */ }
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ sessionId: "read-session", userId: owner, orgId: organization, workspaceId: workspace,
+      audience: issuerOrigin, scopes: ["rth:read"], accessToken: "rth_at_read_" + "a".repeat(43),
+      accessTokenExpiresAt: new Date(Date.now() + 600_000).toISOString(), refreshToken: "rth_rt_read_" + "b".repeat(43),
+      refreshTokenExpiresAt: new Date(Date.now() + 3_600_000).toISOString(), tokenType: "Bearer" }));
+  });
+  const issuerOrigin = await listen(issuer); t.after(() => close(issuer));
+  const config: SelfhostConfig = { databaseUrl: "unused", publicBaseUrl: "https://control.test", dashboardUrl: "https://control.test/",
+    relaycastUrl: "http://relaycast.test", relaycastPublicUrl: "https://relaycast.test", relayhistoryUrl: issuerOrigin,
+    sessionReadApi: { url: issuerOrigin, publicUrl: issuerOrigin, secret: "issuer-secret", mintReaderKind: false },
+    relayhistoryPublicUrl: issuerOrigin, bootstrapToken: "bootstrap-token-that-is-at-least-32-bytes",
+    encryptionKeyring: keyring, internalServiceToken: null, oauthRedirectUrl: "https://control.test/callback",
+    port: 3000, host: "127.0.0.1" };
+  const identity = { ownerUserId: owner, ownerOrganizationId: organization, ownerWorkspaceId: workspace,
+    sessionId: "own-session", source: "codex" };
+  const payload = JSON.stringify({ sessionId: identity.sessionId, source: identity.source, eligible: true,
+    generation: "one", uploadState: "unknown", title: null,
+    summary: { short: { status: "not_available" }, long: { status: "not_available" } },
+    analysis: { status: "not_available" }, events: [], nextCursor: null });
+  const check = new PipelineShareCheck(config, store, (async () => new Response(payload, {
+    headers: { "x-relayhistory-workspace-id": workspace },
+  })) as typeof fetch);
+  const firstFour = Array.from({ length: 4 }, () => check.verify(identity, owner));
+  for (let attempt = 0; attempt < 100 && held.length < 4; attempt++) await new Promise(resolve => setTimeout(resolve, 1));
+  assert.equal(held.length, 4);
+  await assert.rejects(check.verify(identity, owner), (error: unknown) =>
+    !!error && typeof error === "object" && (error as { status?: number }).status === 429);
+  assert.ok(statements.filter(sql => sql.includes("set_config('lock_timeout', '2s'")).length >= 4,
+    "each membership query sets both transaction-local timeouts");
+  held.forEach(release => release());
+  assert.ok((await Promise.all(firstFour)).every(verdict => verdict.outcome === "unavailable"));
+  stall = false;
+  assert.deepEqual(await check.verify(identity, owner), { outcome: "owned_live_readable", attested: identity },
+    "a later read succeeds after the stalled queries end and their slots are released");
+});
 
 test("REST and MCP share saved-page limits while concurrent readers and link holders stay independent", async t => {
   const db = new PGliteDatabase(); t.after(() => db.close()); await migrate(db);
