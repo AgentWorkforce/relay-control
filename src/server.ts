@@ -30,7 +30,8 @@ import { IdentityStore } from "./identity/store.js";
 import { smtpMailer } from "./identity/mailer.js";
 import { createIdentityModule } from "./identity/routes.js";
 import { relaycastProvisioner, startBootstrap } from "./identity/bootstrap.js";
-import { FEATURES, gateCredentialVerifier, loadSelectedFeatures } from "./features.js";
+import { FEATURES, gateCredentialVerifier, loadSelectedFeatures, sessionSharesEnabled } from "./features.js";
+import { PipelineShareCheck } from "./sessions/pipeline-share-check.js";
 import { loadAmpConfig } from "./amp/config.js";
 import { createAmpModule } from "./amp/module.js";
 import { loadReplicasConfig } from "./replicas/config.js";
@@ -272,6 +273,9 @@ const app = createApp({
   identity,
   factory,
   features,
+  sessionSharesEnabled: sessionSharesEnabled(),
+  shareCheck: sessionSharesEnabled() && config.sessionReadApi && config.relayhistoryUrl &&
+    config.sessionReadApi.mintReaderKind !== true ? new PipelineShareCheck(config, store) : undefined,
   amp,
   replicas,
   providerProbes: buildProviderProbes({ factory, amp, config }),

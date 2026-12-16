@@ -32,6 +32,11 @@ const DISPLAY: Record<Feature, string> = {
   flows: "Flows", relayfile: "Relayfile", chief: "Chief", usage: "Usage", launch: "Agent launch", usage_people: "Usage people", events_shim: "Events shim", teams: "Teams",
 };
 
+/** Independent default-off Share gate; only the literal value true enables it. */
+export function sessionSharesEnabled(env: Record<string, string | undefined> = process.env): boolean {
+  return env.SESSION_SHARES_ENABLED === "true";
+}
+
 /** A 403 refusal for a feature route: `{ error, message, feature }`. */
 export class FeatureRefusedError extends Error {
   readonly status = 403;

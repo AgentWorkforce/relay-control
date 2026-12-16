@@ -43,6 +43,8 @@ import { customerSupportDesktop } from "./customer-support-notice.js";
 import { ownerLockFetch } from "./owner-lock-deadline.js";
 import { controlSessionToken } from "../auth/session-cookie.js";
 import { CLAUDE_WEB_SESSION_ID } from "../auth/web-session-approval.js";
+import type { SessionShareService } from "../sessions/share-service.js";
+import { sessionShareDashboardUrl, sessionShareLinkOrigins } from "../sessions/share-origins.js";
 
 /**
  * `POST /api/v1/mcp/shared-sessions` (also `/cloud/api/v1/...`, the path
@@ -177,6 +179,7 @@ export function createMcpHandler(input: {
   providerProbes?: ProviderProbes;
   /** SELFHOST_FEATURES launch: register the agent launch tools. */
   launch?: boolean;
+  sessionShares?: SessionShareService;
   /** Own credential resolver, used only at these MCP routes when the module is enabled. */
   oauthSessions?: McpOAuthSessions;
   grokRoutines?: GrokRoutines;
@@ -543,6 +546,8 @@ export function createMcpHandler(input: {
       // A grant or an agent identity holds no membership in the workspace.
       role: personOnly ? workspace.role : "none",
       origin: citationOrigin,
+      shareLinkOrigins: sessionShareLinkOrigins(config),
+      shareDashboardUrl: sessionShareDashboardUrl(config, request.headers.host),
       approvalsPageEnabled: config.approvalsPageEnabled === true,
       endpointUrl: `${site}${rawPath}${providerManagement ? `?${PROVIDER_MANAGEMENT_PROFILE}` : ""}`,
       providerManagement,
@@ -583,6 +588,8 @@ export function createMcpHandler(input: {
       ...(oauth && input.capyPermits ? { capyPermits: input.capyPermits } : {}),
       ...(input.launch && personOnly ? { launch: true } : {}),
       ...(sessionAccess ? { sessionAccess } : {}),
+      ...(personOnly && input.sessionShares && historyReadable(principal, token)
+        ? { sessionShares: input.sessionShares, shareScope: () => historyReadable(principal, token) } : {}),
       readAudit: { database: store.database, handled: new Set<string>(), ...(input.now ? { now: input.now } : {}) },
     };
     if (oauth && input.cursorCloud) context.cursorCloud = input.cursorCloud;

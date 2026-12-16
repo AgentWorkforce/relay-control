@@ -922,19 +922,28 @@ export class ControlPlaneStore {
         await retireCapyBindingsInTx(tx,{organizationId,userId},"capy_member_removed");
         // Teams: the open window closes with the membership, feature on or off.
         await closeOpenTeamAssignmentInTx(tx, { organizationId, userId });
+        await tx.query("DELETE FROM session_shares WHERE owner_organization_id=$1 AND owner_user_id=$2", [organizationId, userId]);
+        await tx.query("DELETE FROM session_share_receipts WHERE recipient_organization_id=$1 AND recipient_user_id=$2", [organizationId, userId]);
         await beforeCommit?.(tx, { organizationId, userId });
       }
       return deleted;
     });
   }
 
-  async memberRole(organizationId: string, userId: string): Promise<Principal["role"] | null> {
-    const result = await this.database.query<{ role: Principal["role"] }>(
-      `SELECT role FROM organization_memberships
-        WHERE organization_id = $1 AND user_id = $2`,
-      [organizationId, userId],
-    );
-    return result.rows[0]?.role ?? null;
+  async memberRole(organizationId: string, userId: string, signal?: AbortSignal): Promise<Principal["role"] | null> {
+    const lookup = async (db: SqlExecutor): Promise<Principal["role"] | null> => {
+      const result = await db.query<{ role: Principal["role"] }>(
+        `SELECT role FROM organization_memberships
+          WHERE organization_id = $1 AND user_id = $2`,
+        [organizationId, userId],
+      );
+      return result.rows[0]?.role ?? null;
+    };
+    if (!signal) return lookup(this.database);
+    return this.database.transaction(async tx => {
+      await tx.query("SELECT set_config('lock_timeout', '2s', true), set_config('statement_timeout', '2s', true)");
+      return lookup(tx);
+    }, signal);
   }
 
   async memberRoleByEmail(organizationId: string, email: string): Promise<Principal["role"] | null> {

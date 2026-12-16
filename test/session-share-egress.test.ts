@@ -1,0 +1,396 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { readFileSync, readdirSync } from "node:fs";
+import { join } from "node:path";
+import { Ajv2020 } from "ajv/dist/2020.js";
+import YAML from "yaml";
+import { SHARE_ANALYSIS_ALLOWLIST } from "../src/sessions/share-analysis-allowlist.js";
+import { SHARE_REDACT_TOKEN_PREFIXES, foreignSessionIds, projectShareAnalysis, projectShareEvent, projectShareSummary, redactShareText } from "../src/sessions/share-egress.js";
+
+const own = { sessionId: "root-session", source: "codex" };
+const child = "child-session-secret";
+
+test("share text scrubber stays bounded on hostile one MiB inputs and covers link and credential forms", () => {
+  const mib = 1024 * 1024;
+  const cases = [
+    "http://".repeat(150_000).slice(0, mib),
+    "-----BEGIN PRIVATE KEY-----".repeat(43_000).slice(0, mib),
+    ('{"url":"https://example.test/path","next":"http://example.test/a"},').repeat(20_000).slice(0, mib),
+    ...["a-", "eyJabcdefgh-", "abcdefgh.", "sh_a_", "token=", "/home/", "abcdef0123456789_-",
+      "-eyJ", "sh_at_", "sh_at_abc-", "-sk-", "Basic ", "\\npassword=", "postgres://",
+      "cloud%252Fshared%252F", "-----BEGIN PRIVATE KEY-----", "http://a:", "https://a.b/?x&",
+      "https://a.b/connect/", "password ", "password:", "password=\t\t", "secret=a(",
+      "token=aaaaaaaaaaaaaaaaaaaaaaa ", "eyJaaaaaaaa.", "eyJaaaaa.aaaaaaaa.", "xoxb-a ",
+      "authorization: Basic", "authorization:Basic \t", "\\/connect\\/", "/cloud/",
+      "C:\\Users\\", "AKIA", "Bearer ", "_eyJ", "sh_at_aaaaaaaaaaaaaaa."].map(part => part.repeat(Math.ceil(mib / part.length)).slice(0, mib)),
+  ];
+  redactShareText("http://example.test a- eyJabcdefgh- token=abc");
+  for (const hostile of cases) {
+    const half = hostile.slice(0, mib / 4);
+    const double = hostile.slice(0, mib / 2);
+    redactShareText(hostile); // Warm up the shape before measuring growth.
+    const halfTimes: number[] = [];
+    const doubleTimes: number[] = [];
+    for (let run = 0; run < 3; run++) {
+      const halfStart = process.cpuUsage();
+      redactShareText(half);
+      const halfUsage = process.cpuUsage(halfStart);
+      halfTimes.push((halfUsage.user + halfUsage.system) / 1000);
+      const doubleStart = process.cpuUsage();
+      redactShareText(double);
+      const doubleUsage = process.cpuUsage(doubleStart);
+      doubleTimes.push((doubleUsage.user + doubleUsage.system) / 1000);
+    }
+    const halfMs = Math.min(...halfTimes);
+    const doubleMs = Math.min(...doubleTimes);
+    assert.ok(doubleMs < Math.max(halfMs * 5, 100), `scrubber growth must stay bounded for ${hostile.slice(0, 18)} (${halfMs.toFixed(1)} to ${doubleMs.toFixed(1)} ms)`);
+  }
+  const secrets = [
+    "https://elsewhere.test/cloud/shared/AbCd0123456789_-", "https://elsewhere.test/connect/00000000-0000-4000-8000-000000000123",
+    "https://elsewhere.test/cloud/connect/00000000-0000-4000-8000-000000000456", "sh_wrk_enr_abcdefghijklmnop",
+    "https:\\/\\/elsewhere.test\\/cloud\\/shared\\/AbCd0123456789_-",
+    "rth_at_abcdefghijklmnop", "rc_seat_abcdefghijklmnop", "rc_claim_abcdefghijklmnop",
+    "github_pat_abcdefghijklmnop", "xoxb-abcdefghijklmnop", "rk_live_abcdefghijklmnop", "sk_live_abcdefghijklmnop",
+    "AWS_SECRET_ACCESS_KEY=abcdefghijklmnop", '"password":"json-secret-value"', "apiKey=abcdefghijklmnop",
+    "eyJabcdefgh.abcdefghijk.abcdefghijk",
+  ];
+  for (const secret of secrets) assert.ok(!redactShareText(secret).includes(secret), `failed to scrub ${secret.slice(0, 18)}`);
+  assert.equal(redactShareText("https://example.test/path?token=abc123"), "[credential-bearing remote]");
+  assert.equal(projectShareEvent({ eventId: "one", ts: "2026-12-16T00:00:00Z" },
+    { sessionId: own.sessionId, source: "sh_at_abcdefghijklmnop" }, new Set())?.source, "[credential]");
+});
+
+test("share scrubber catches secrets beside punctuation, in JSON and in URL paths", () => {
+  const secrets = [
+    `ghp_${"A".repeat(24)}`, `github_pat_${"A".repeat(24)}`, `sk-${"A".repeat(24)}`,
+    `sk_live_${"A".repeat(24)}`, `rk_live_${"A".repeat(24)}`, `xoxb-${"A".repeat(24)}`,
+    `AKIA${"A".repeat(16)}`, `sh_at_${"A".repeat(24)}`, `rc_seat_${"A".repeat(24)}`,
+    `eyJabcdefgh.${"A".repeat(24)}.${"A".repeat(24)}`,
+  ];
+  for (const secret of secrets) {
+    for (const surrounding of [
+      secret, `${secret}.`, `${secret}...`, `${secret}.txt`, `-${secret}`, `.${secret}`,
+      `key-${secret}`, `MY_${secret}`, `{"value":"${secret}"}`, `https://example.test/path/${secret}/tail`,
+    ]) {
+      assert.ok(!redactShareText(surrounding).includes(secret), `leaked ${secret.slice(0, 12)} in ${surrounding.slice(0, 32)}`);
+    }
+  }
+  for (const secret of [
+    "token=abcdef123456789012", `secret = ${"a".repeat(26)}`,
+    "Authorization: Basic dXNlcjpwYXNzd29yZA==",
+  ]) assert.ok(!redactShareText(secret).includes(secret), `leaked ${secret.slice(0, 20)}`);
+  for (const plain of [
+    "token = getAccessToken()", "the basic authentication flow", "risk-management-configuration-file",
+  ]) assert.equal(redactShareText(plain), plain);
+});
+
+test("share scrubber covers escaped and compound credentials without erasing ordinary text", () => {
+  const uuid = "00000000-0000-4000-8000-000000000123";
+  const access = `sh_at_${"A".repeat(24)}`;
+  const jwt = `eyJabcdefgh.${"A".repeat(24)}.${"A".repeat(24)}`;
+  const esc = (value: string) => JSON.stringify({ output: value });
+  const attackSecrets = [
+    `ghp_${"aB3".repeat(12)}`, access, `rc_seat_${"aB3".repeat(12)}`,
+    `sk-${"aB3".repeat(12)}`, jwt, `AKIA${"A1B2".repeat(4)}`,
+  ];
+  for (const secret of attackSecrets) {
+    for (const text of [esc(`line\n${secret}`), esc(`x\t${secret}`), `\x1b[32m${secret}\x1b[0m`]) {
+      assert.ok(!redactShareText(text).includes(secret), `leaked attack-list secret ${secret.slice(0, 8)}`);
+    }
+  }
+  for (const boundary of ["\\n", "\\r", "\\t", "\x1b[31m"]) {
+    for (const secret of [access, `password=${"A".repeat(20)}`, `Bearer ${"A".repeat(24)}`, jwt]) {
+      assert.ok(!redactShareText(`${boundary}${secret}`).includes(secret), `leaked after ${JSON.stringify(boundary)}`);
+    }
+  }
+  for (const secret of [
+    "DB_PASSWORD=abcdefghijk", "GITHUB_TOKEN=abcdefghijk", "OPENAI_API_KEY=abcdefghijk",
+    "SECRET_KEY=abcdefghijk", "CLIENT_SECRET=abcdefghijk", "AWS_SESSION_TOKEN=abcdefghijk",
+    "client_secret=abcdefghijk", "clientSecret=abcdefghijk", "private_key=abcdefghijk",
+    String.raw`\"password\":\"abcdefghijk\"`,
+    JSON.stringify(JSON.stringify({ password: "hun" + "ter2".repeat(2) })),
+    "postgres://user:password@host/db", "mysql://user:password@host/db",
+    "redis://user:password@host/db", "mongodb+srv://user:password@host/db",
+    "amqp://user:password@host/db",
+    `cloud%2Fshared%2F${"A".repeat(43)}`, `cloud%252Fshared%252F${"A".repeat(43)}`,
+    `cloud%2Fconnect%2F${uuid}`, `cloud%252Fconnect%252F${uuid}`,
+    `at_live_${"A".repeat(24)}`, `nt_live_${"A".repeat(24)}`,
+    `fk_live_${"A".repeat(24)}`, `wh_live_${"A".repeat(24)}`,
+    `ASIA${"A".repeat(16)}`, `AIza${"A".repeat(30)}`, `npm_${"A".repeat(24)}`,
+    `glpat-${"A".repeat(24)}`, `hf_${"A".repeat(24)}`,
+    `sk_test_${"A".repeat(24)}`, `rk_test_${"A".repeat(24)}`,
+    `whsec_${"A".repeat(24)}`, "X-Amz-Signature=abcdef0123456789",
+    "X-Amz-Security-Token=abcdef0123456789", "pwd=abcdefgh",
+    `connect_id=${uuid}`, `room ${uuid}`,
+  ]) assert.ok(!redactShareText(secret).includes(secret), `leaked ${secret.slice(0, 32)}`);
+  assert.ok(!redactShareText("-----BEGIN PRIVATE KEY-----\n" + "A".repeat(64)).includes("A".repeat(64)));
+  for (const plain of [
+    "src/connect/store.ts", "password: string", "password: z.string()", "Reset password: click",
+    '"-----BEGIN PRIVATE KEY-----" ordinary text', "the basic authentication flow",
+    "risk-management-configuration-file", "https://example.test/connect/connect-id-123",
+    "import x from './connect/sender.js'", "docs at https://docs.test/connect/getting-started",
+    '"password": { "type": "string" }', "if (password === other)", "secret: boolean",
+    "https://x.test/?key=home", "git@github.com:o/r.git", "https://medium.test/@jane/post",
+    "ssh://git@github.com/o/r.git", '"token": "string"', "task-management-for-everyone-today",
+    "disk-usage-of-the-whole-system", "risk-aaaaaaaaaaaaaaaaaaaaaaaa",
+    "token=process.env.GITHUB_TOKEN", "api_key=os.environ",
+  ]) assert.equal(redactShareText(plain), plain);
+  assert.equal(redactShareText("/home/runner/work"), "~/work");
+  const codeWithKeyHeader = "const k = s.startsWith('-----BEGIN PRIVATE KEY-----');\nreturn doThings();\nmore code";
+  assert.equal(redactShareText(codeWithKeyHeader), codeWithKeyHeader);
+  assert.ok(!redactShareText("C:\\Users\\alice\\project").includes("alice"));
+  assert.ok(!redactShareText(JSON.stringify("C:\\Users\\alice\\project")).includes("alice"));
+  assert.ok(!redactShareText("-Users-alice-project").includes("alice"));
+});
+
+test("share scrubber covers API headers and command credentials without erasing schema fields", () => {
+  const secret = "aB3".repeat(8);
+  for (const text of [
+    `x-api-key: ${secret}`, `api-key: ${secret}`, `\\napi-key: ${secret}`,
+    `--password ${secret}`, `--password=${secret}`, `--password "${secret} with spaces"`,
+    `curl -u user:${secret}`, `curl -u "user:${secret} with spaces"`,
+    `Cookie: session=${secret}`, `Cookie: session="${secret}"`,
+    `Cookie: session=${secret}; other=x`, `Set-Cookie: session=${secret}; Path=/`,
+    `--token ${secret}`, `--api-key ${secret}`, `--user alice:${secret}`,
+    `DB_PASS=${secret}`, `POSTGRES_PASS=${secret}`, `Authorization: token ${secret}`,
+    `API_KEY=a1b2c3d4e5f6`, `api_key=${secret}`, `access_token=${secret}`,
+    `STRIPE_KEY=${secret}`, `SLACK_TOKEN=${secret}`, `ADMIN_TOKEN=${secret}`,
+    `ENCRYPTION_KEY=${"a".repeat(24)}`,
+  ]) assert.ok(!redactShareText(text).includes(secret), `leaked credential in ${text.slice(0, 24)}`);
+  for (const plain of ["primary_key: id", "foreign_key: user_id", "max_token: 4096", "docs?token=", "docker run -u 1000:1000"]) {
+    assert.equal(redactShareText(plain), plain);
+  }
+  assert.equal(redactShareText(`primary_key: "${secret}"`).includes(secret), false);
+  assert.equal(redactShareText(`max_token: ${"aB3".repeat(6)}`).includes("aB3".repeat(6)), false);
+});
+
+test("share scrubber removes each credential through transcript wrappers", () => {
+  const synthetic = "aB3".repeat(12);
+  const pem = `-----BEGIN PRIVATE KEY-----\n${"Ab3+".repeat(12)}`;
+  const secrets = [
+    ...SHARE_REDACT_TOKEN_PREFIXES.map(prefix => `${prefix}${synthetic}`),
+    ...["ghp_", "gho_", "ghu_", "ghs_", "ghr_", "github_pat_", "sk-", "sk_live_",
+      "rk_live_", "sk_test_", "rk_test_", "xoxb-", "glpat-", "npm_", "hf_", "whsec_"].map(prefix => `${prefix}${synthetic}`),
+    `AKIA${"A1B2".repeat(4)}`, `ASIA${"A1B2".repeat(4)}`, `AIza${synthetic}`,
+    `eyJabcdefgh.${synthetic}.${synthetic}`, pem,
+    `postgres://app:${synthetic}@db.example.test/x`,
+    `password=${synthetic}`, `api_key=${synthetic}`,
+    `Bearer ${synthetic}`, `Authorization: Basic ${synthetic}`,
+  ];
+  const wrappers: Array<[string, (secret: string) => string]> = [
+    ["bare", secret => secret],
+    ["label", secret => `Error: ${secret}`],
+    ["assignment", secret => `--env=${secret}`],
+    ["JSON", secret => JSON.stringify({ output: secret })],
+    ["nested JSON", secret => JSON.stringify({ output: JSON.stringify({ command: secret }) })],
+    ["escaped newline", secret => `\\n${secret}`],
+    ["real newline", secret => `\n${secret}`],
+    ["colour", secret => `\x1b[32m${secret}\x1b[0m`],
+    ["quoted", secret => `"${secret}"`],
+    ["URL path", secret => `https://example.test/path/${secret}`],
+    ["punctuation", secret => `${secret}. , ; )`],
+    ["line number", secret => `42: ${secret}`],
+  ];
+  for (const secret of secrets) {
+    for (const [wrapper, surround] of wrappers) {
+      const text = surround(secret);
+      assert.ok(!redactShareText(text).includes(secret), `${wrapper} leaked ${secret.slice(0, 20)}`);
+    }
+  }
+  const assignments: Array<[string, string]> = [
+    ["token=abcdefghijklmnop", "abcdefghijklmnop"],
+    ["secret=abcdefghijklmnop", "abcdefghijklmnop"],
+    ["token = abcdefghijklmnop", "abcdefghijklmnop"],
+    ["secret = abcdefghijklmnop", "abcdefghijklmnop"],
+    ["token = Ab3dEf6hIj9kLm2nOp5q", "Ab3dEf6hIj9kLm2nOp5q"],
+    ["token: Ab3dEf6hIj9kLm2nOp5q", "Ab3dEf6hIj9kLm2nOp5q"],
+    ["secret = wJalrXUtnFEMIK7MDENGbPxRfiCY", "wJalrXUtnFEMIK7MDENGbPxRfiCY"],
+    ["secret: wJalrXUtnFEMIK7MDENGbPxRfiCY", "wJalrXUtnFEMIK7MDENGbPxRfiCY"],
+    ["token = abc123_def456ghi789", "abc123_def456ghi789"],
+    ["token: abc123_def456ghi789", "abc123_def456ghi789"],
+    [`password=hunter2(Zq9!xyzzy`, "Zq9"],
+    [`"password":"hunter2(Zq9xyzzy"`, "Zq9"],
+    [`"password":"{Zq9xyzzy"`, "Zq9"],
+    [String.raw`password=abc\Zq9xyzzy`, "Zq9"],
+    [`"password":"correct horse battery"`, "horse battery"],
+    [`Error: password=${synthetic}`, synthetic], [`note: secret=${synthetic}`, synthetic],
+    [`env: DB_PASSWORD=${synthetic}`, synthetic], [`{"output":"password=${synthetic}"}`, synthetic],
+    [`{"command":"GITHUB_TOKEN=${synthetic} gh pr list"}`, synthetic],
+    [`Cookie: session=${synthetic}; path=/`, synthetic], [`Set-Cookie: id=${synthetic}`, synthetic],
+    [`--token ${synthetic}`, synthetic], [`--api-key ${synthetic}`, synthetic],
+    [`--user alice:${synthetic}`, synthetic], [`DB_PASS=${synthetic}`, synthetic],
+    [`Authorization: token ${synthetic}`, synthetic],
+    ...["API_KEY", "api_key", "access_token", "STRIPE_KEY", "SLACK_TOKEN", "ADMIN_TOKEN", "ENCRYPTION_KEY"]
+      .map(key => [`${key}=${synthetic}`, synthetic] as [string, string]),
+    [`ENCRYPTION_KEY=${"a".repeat(24)}`, "a".repeat(24)],
+  ];
+  for (const [text, secret] of assignments) assert.ok(!redactShareText(text).includes(secret), text);
+  for (const boundary of [String.raw`\u001b[32m`, String.raw`\x1b[32m`, "ESC[K", "%3D", "%0A"]) {
+    const token = `sh_at_${synthetic}`;
+    assert.ok(!redactShareText(`${boundary}${token}`).includes(token), boundary);
+  }
+  for (const key of [
+    `-----BEGIN PRIVATE KEY-----\n> ${"Ab3+".repeat(12)}`,
+    `-----BEGIN PRIVATE KEY-----\n42\t${"Ab3+".repeat(12)}`,
+    `-----BEGIN PRIVATE KEY----- "${"Ab3+".repeat(12)}"`,
+  ]) assert.ok(!redactShareText(key).includes("Ab3+".repeat(12)), "PEM material leaked");
+
+  // These are ordinary code or documentation, even though they mention credentials.
+  const knownExceptions = [
+    "password: string", "password: z.string()", "Reset password: click",
+    "token = getAccessToken()", "token = someIdentifier", "secret = get_access_token",
+    "token = $accessToken", "secret = config.accessToken", "primary_key: id", "foreign_key: user_id",
+    "max_token: 4096", "docs?token=", "docker run -u 1000:1000", "the basic authentication flow",
+    "risk-management-configuration-file",
+  ];
+  for (const text of knownExceptions) assert.equal(redactShareText(text), text);
+});
+
+test("share scrubber preserves ordinary identifiers and tracks issued token prefixes", () => {
+  for (const plain of [
+    "mcp__github__create_issue", "mcp__claude_ai_Gmail__authenticate", "configuration.something.otherThings",
+    "document.documentElement.scrollHeight", "sh_run_integration_tests", "rc_load_configuration",
+    "agent-relay-desktop.installer.manifest", "const token: string", "const secret: value",
+  ]) assert.equal(redactShareText(plain), plain);
+
+  const sourceRoot = new URL("../src/", import.meta.url).pathname;
+  const issued = new Set<string>();
+  const visit = (directory: string): void => {
+    for (const entry of readdirSync(directory, { withFileTypes: true })) {
+      const path = join(directory, entry.name);
+      if (entry.isDirectory()) { visit(path); continue; }
+      if (!entry.name.endsWith(".ts")) continue;
+      const source = readFileSync(path, "utf8");
+      for (const match of source.matchAll(/(?:opaqueToken\(|[A-Z_]*(?:TOKEN|CREDENTIAL|KEY)_PREFIX\s*=)\s*["']((?:sh|rth|cld|mcp|rc)_[a-z_]+_)["']/g)) {
+        issued.add(match[1]!);
+      }
+      for (const match of source.matchAll(/\b((?:at|nt|fk|wh)_live_)/g)) issued.add(match[1]!);
+    }
+  };
+  visit(sourceRoot);
+  for (const prefix of ["at_live_", "nt_live_", "fk_live_", "wh_live_"]) {
+    assert.ok(SHARE_REDACT_TOKEN_PREFIXES.some(known => known === prefix), `live token family needs a share scrub rule: ${prefix}`);
+  }
+  for (const prefix of issued) {
+    if (prefix === "sh_run_") continue; // Public run IDs are not credentials.
+    assert.ok(SHARE_REDACT_TOKEN_PREFIXES.some(known => prefix.startsWith(known)), `new issued prefix needs a share scrub rule: ${prefix}`);
+  }
+  for (const prefix of SHARE_REDACT_TOKEN_PREFIXES) {
+    assert.equal(redactShareText(`${prefix}${"A".repeat(32)}`), "[credential]", prefix);
+  }
+});
+
+test("foreign identifier replacement scales with text and identifier count", () => {
+  assert.equal(redactShareText("abcde", new Set(["bc", "abcde"])), "[other session]");
+  const ids = new Set(Array.from({ length: 128 }, (_, index) => `child-session-${index.toString().padStart(4, "0")}`));
+  const text = "ordinary transcript words and child-session-0127. ".repeat(100_000).slice(0, 4 * 1024 * 1024);
+  const cpuMs = (input: string): number => {
+    const start = process.cpuUsage();
+    redactShareText(input, ids);
+    const used = process.cpuUsage(start);
+    return (used.user + used.system) / 1000;
+  };
+  redactShareText(text, ids);
+  const half = text.slice(0, text.length / 2);
+  const halfMs = Math.min(...Array.from({ length: 3 }, () => cpuMs(half)));
+  const fullMs = Math.min(...Array.from({ length: 3 }, () => cpuMs(text)));
+  const redacted = redactShareText(text, ids);
+  assert.ok(!redacted.includes("child-session-0127"));
+  assert.ok(fullMs < Math.max(halfMs * 5, 100), `foreign-ID growth must stay bounded (${halfMs.toFixed(1)} to ${fullMs.toFixed(1)} ms)`);
+});
+
+test("foreign analysis evidence makes the result unavailable without revealing a child session", () => {
+  const raw = {
+    schemaVersion: 1, analysisVersion: "v1", sourceFingerprint: "fingerprint", durationMs: 2,
+    analysis: {
+      sessionId: own.sessionId, source: own.source, title: "Parent with child-session-secret",
+      evidence: { relatedSessionIds: [child], references: [
+        { id: "r1", sessionId: own.sessionId, summary: "root" },
+        { id: "c1", sessionId: child, summary: "private child detail" },
+      ] },
+      understanding: { claims: [{ text: "Child did private work", evidenceIds: ["c1"] }] },
+    },
+  };
+  const projected = projectShareAnalysis(raw, own);
+  assert.deepEqual(projected, { status: "unavailable" });
+  assert.ok(!JSON.stringify(projected).includes(child));
+});
+
+test("transcript projection keeps only rendered fields and redacts credentials, IDs, paths and remotes", () => {
+  const event = {
+    eventId: "event-1", ts: "2026-12-16T00:00:00Z", sessionId: own.sessionId, source: own.source,
+    type: "tool_call", toolName: "Bash", toolStatus: "ok", actorName: "ctl:private-user", machineId: "machine-private",
+    userId: "user-private", projectId: "project-private", nativeResumeId: "resume-private",
+    parentSessionId: child, childSessionIds: ["another-child"],
+    repositoryRemote: "https://alice:secret@example.test/repo.git",
+    content: "machine-private user-private project-private resume-private child-session-secret another-child /Users/alice/private/project ghp_123456789012345678901234 https://alice:secret@example.test/repo.git",
+    toolCalls: [{ args: { token: "private-arg" } }], metadata: { child: "private-detail" },
+  };
+  const forbidden = foreignSessionIds(event, own.sessionId);
+  const projected = projectShareEvent(event, own, forbidden);
+  assert.ok(projected);
+  assert.deepEqual(Object.keys(projected).sort(), ["eventId", "ts", "source", "type", "toolName", "toolStatus", "actorName", "content"].sort());
+  assert.equal(projected.actorName, "Person");
+  const serialized = JSON.stringify(projected);
+  for (const secret of [child, "another-child", "machine-private", "user-private", "project-private", "resume-private", "/Users/alice", "ghp_123456789012345678901234", "alice:secret", "private-arg", "private-detail"]) {
+    assert.ok(!serialized.includes(secret), secret);
+  }
+  assert.ok(serialized.includes("~/private/project"));
+  assert.equal(redactShareText("project/src/file.ts 00000000-0000-4000-8000-000000000001"),
+    "project/src/file.ts 00000000-0000-4000-8000-000000000001");
+  assert.equal(redactShareText("ssh://secret-token@example.test/repo.git"), "[credential-bearing remote]");
+  assert.equal(projectShareEvent({ ...event, sessionId: child }, own, forbidden), null);
+});
+
+test("summaries are root-session text but their output is still untrusted", () => {
+  const forbidden = new Set([child]);
+  const summary = projectShareSummary({ status: "ready", summary: `Worked with ${child} and sk-12345678901234567890`, model: "model", builtAt: "2026-12-16T00:00:00Z" }, forbidden);
+  assert.equal(summary.status, "ready");
+  assert.ok(!JSON.stringify(summary).includes(child));
+  assert.ok(!JSON.stringify(summary).includes("sk-12345678901234567890"));
+  assert.equal(redactShareText("Bearer abcdefghijklmnop"), "Bearer [credential]");
+  assert.deepEqual(projectShareSummary({ status: "ready", summary: "cross-session", model: "model",
+    builtAt: "2026-12-16T00:00:00Z", relatedSessionIds: [child] }, forbidden, own.sessionId), { status: "unavailable" });
+});
+
+test("ready analysis is a closed one-session projection matching the contract", () => {
+  const document = YAML.parse(readFileSync(new URL("../openapi.yaml", import.meta.url), "utf8"));
+  const schema = document.components.schemas.SessionShareAnalysisResult;
+  const tree = (node: any): unknown => {
+    if (node?.properties) return Object.fromEntries(Object.entries(node.properties).map(([key, child]) => [key, tree(child)]));
+    if (node?.items) return [tree(node.items)];
+    if (node?.anyOf) { const object = node.anyOf.find((entry: any) => entry.properties); if (object) return tree(object); }
+    return true;
+  };
+  assert.deepEqual(SHARE_ANALYSIS_ALLOWLIST, tree(schema), "runtime allow-list must track the closed contract");
+  const fixture = (node: any): any => {
+    if (node.const !== undefined) return node.const;
+    if (node.enum) return node.enum[0];
+    if (node.anyOf) return fixture(node.anyOf.find((entry: any) => entry.type !== "null") ?? node.anyOf[0]);
+    if (node.type === "object") return Object.fromEntries((node.required ?? []).map((key: string) => [key, fixture(node.properties[key])]));
+    if (node.type === "array") return [];
+    if (Array.isArray(node.type)) return fixture({ ...node, type: node.type.find((value: string) => value !== "null") });
+    if (node.type === "number" || node.type === "integer") return 0;
+    if (node.type === "boolean") return false;
+    if (node.type === "string") return node.format === "date-time" ? "2026-12-16T00:00:00Z" : "x";
+    throw Error(`Unknown schema node ${JSON.stringify(node)}`);
+  };
+  const raw = fixture(schema);
+  raw.analysis.sessionId = own.sessionId;
+  raw.analysis.source = own.source;
+  raw.analysis.snapshotId = "machine-private";
+  raw.analysis.evidence.relatedSessionIds = [];
+  raw.analysis.metrics.filesChanged = [{ path: "/Users/alice/private/project/file.ts", editCount: 1, linesAdded: 1, linesRemoved: 0, userModified: false }];
+  raw.analysis.evidence.references = [{ id: "r1", sessionId: own.sessionId, kind: "human-message", at: null,
+    summary: "root", detail: null, truncated: false, isError: null, toolCallId: null }];
+  const projected = projectShareAnalysis(raw, own);
+  assert.equal(projected.status, "ready");
+  if (projected.status !== "ready") return;
+  const validate = new Ajv2020({ strict: false, validateFormats: false }).compile(schema);
+  assert.ok(validate(projected.result), JSON.stringify(validate.errors));
+  const serial = JSON.stringify(projected);
+  assert.ok(!serial.includes("machine-private"));
+  assert.ok(!serial.includes("/Users/alice"));
+  assert.ok(!serial.includes("relatedSessionIds"));
+  assert.ok(!serial.includes("sourceFingerprint"));
+});

@@ -72,6 +72,7 @@ export function registerCapabilityDiscovery(server: McpServer, context: McpConte
       webSession: Boolean(context.webSessionId),
       agentRules: Boolean(context.agentRules),
       sessionAccess: Boolean(context.sessionAccess),
+      sessionShares: Boolean(context.sessionShares),
       ownerInboxReview: Boolean(context.oauth?.access.ownerInboxRead),
       nativeAuthorityAvailable,
       nativeAuthorityReason,
