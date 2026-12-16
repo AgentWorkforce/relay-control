@@ -307,20 +307,24 @@ export class ControlPlaneStore {
   /** Positive schema detection is sticky; a negative result is retried after 30 seconds. */
   async sharePersonalOriginAvailable(executor: Pick<SqlExecutor, "query"> = this.database): Promise<boolean> {
     if (this.originColumnsPresent) return true;
-    if (this.originProbe) return this.originProbe;
     if (this.originCheckedAt && this.originNow() - this.originCheckedAt < 30_000) return false;
-    this.originProbe = (async () => {
-      const found = await executor.query<{ present: boolean }>(`SELECT count(*) = 4 AS present
-        FROM information_schema.columns WHERE table_schema = 'public' AND (
-          (table_name = 'token_sessions' AND column_name = 'non_personal_sign_in') OR
-          (table_name = 'device_authorizations' AND column_name = 'approved_by_personal_sign_in') OR
-          (table_name = 'mcp_oauth_authorization_codes' AND column_name = 'personal_sign_in') OR
-          (table_name = 'mcp_oauth_sessions' AND column_name = 'personal_sign_in'))`);
-      this.originColumnsPresent = found.rows[0]?.present === true;
-      this.originCheckedAt = this.originNow();
-      return this.originColumnsPresent;
-    })();
-    try { return await this.originProbe; } finally { this.originProbe = null; }
+    // A transaction asks on its own connection. Waiting there for another
+    // caller's query can deadlock the pool: that query may need a connection
+    // which only the waiting transactions can give back.
+    if (executor !== this.database) return this.probeOriginColumns(executor);
+    this.originProbe ??= this.probeOriginColumns(executor).finally(() => { this.originProbe = null; });
+    return this.originProbe;
+  }
+  private async probeOriginColumns(executor: Pick<SqlExecutor, "query">): Promise<boolean> {
+    const found = await executor.query<{ present: boolean }>(`SELECT count(*) = 4 AS present
+      FROM information_schema.columns WHERE table_schema = 'public' AND (
+        (table_name = 'token_sessions' AND column_name = 'non_personal_sign_in') OR
+        (table_name = 'device_authorizations' AND column_name = 'approved_by_personal_sign_in') OR
+        (table_name = 'mcp_oauth_authorization_codes' AND column_name = 'personal_sign_in') OR
+        (table_name = 'mcp_oauth_sessions' AND column_name = 'personal_sign_in'))`);
+    if (found.rows[0]?.present === true) this.originColumnsPresent = true;
+    this.originCheckedAt = this.originNow();
+    return this.originColumnsPresent;
   }
 
   async ready(): Promise<boolean> {

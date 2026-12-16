@@ -12,6 +12,26 @@ import { personalShareSignIn } from "../src/sessions/share-personal-signin.js";
 import { ControlPlaneStore, DASHBOARD_DEVICE_CLIENT } from "../src/store.js";
 import { PGliteDatabase } from "./support/harness.js";
 
+test("origin schema detection does not wait for a pooled query while transactions hold connections", async () => {
+  let releaseOutside: (() => void) | undefined;
+  let outsideStarted: (() => void) | undefined;
+  const started = new Promise<void>(resolve => { outsideStarted = resolve; });
+  const held = new Promise<void>(resolve => { releaseOutside = resolve; });
+  const database = { query: async () => { outsideStarted!(); await held; return { rows: [{ present: true }] }; } };
+  const store = new ControlPlaneStore(database as never, { active: { id: "test", key: Buffer.alloc(32, 7) } });
+  const outside = store.sharePersonalOriginAvailable();
+  await started;
+  let transactionQueries = 0;
+  const transaction = { query: async () => { transactionQueries++; return { rows: [{ present: true }] }; } };
+  try {
+    const inside = Promise.all(Array.from({ length: 10 }, () => store.sharePersonalOriginAvailable(transaction as never)));
+    assert.deepEqual(await Promise.race([inside, new Promise((_, reject) => setTimeout(() => reject(Error("transactions waited for the pooled query")), 1_000))]),
+      Array(10).fill(true));
+    assert.ok(transactionQueries > 0, "transactions query on their own connection");
+  } finally { releaseOutside!(); }
+  assert.equal(await outside, true);
+});
+
 test("native refresh keeps the enrollment mark and does not promote an issued device", async t => {
   const db = new PGliteDatabase(); t.after(() => db.close()); await migrate(db);
   const userId = randomUUID(), orgId = randomUUID(), workspaceId = randomUUID(), keyId = randomUUID();

@@ -72,7 +72,7 @@ test("Share MCP creation requires personal sign-in while list and revoke stay av
       async revoke() { return; },
     } as unknown as SessionShareService;
     const context = { principal: { userId: "person", ...item.principal }, workspace: { organizationId: "org", id: "workspace" },
-      authMode: item.authMode, desktopCall: {}, shareScope: () => true, sessionShares: service,
+      authMode: item.authMode, desktopCall: {}, relay: {}, shareScope: () => true, sessionShares: service,
     } as unknown as McpContext;
     registerSessionShareTools(server, context);
     const created = await handlers.get("create_share")!({ sessionId: "one", source: "codex" });

@@ -412,6 +412,23 @@ test("reset link: owners and admins only; admins only for members; account sessi
   assert.equal(cross.body.error, "member_of_other_organizations");
 });
 
+test("a non-personal account session cannot issue either kind of password link", async (t) => {
+  const ctx = await noSmtp(t);
+  const owner = await ownerCookie(ctx);
+  const org = await organizationId(ctx);
+  await join(ctx, owner, "marked-member@acme.test");
+  const memberId = await userId(ctx, "marked-member@acme.test");
+  const ownerToken = decodeURIComponent(owner.slice("agent_relay_session=".length));
+  await ctx.database.query("UPDATE token_sessions SET non_personal_sign_in=true WHERE access_token_hash=$1", [hashSecret(ownerToken)]);
+  const reset = await call(ctx.origin, resetLinkPath(org, memberId), { cookie: owner, json: {} });
+  assert.equal(reset.status, 403);
+  assert.equal(reset.body.error, "reauthentication_required");
+  const temporary = await call(ctx.origin, `/cloud/api/v1/organizations/${org}/memberships/${memberId}/temporary-password`,
+    { cookie: owner, json: {} });
+  assert.equal(temporary.status, 403);
+  assert.equal(temporary.body.error, "reauthentication_required");
+});
+
 test("reset link: belongs to its organization; refused at creation and at use when the person is (or is invited) elsewhere or has left", async (t) => {
   const ctx = await noSmtp(t, { SELFHOST_TENANCY: "multi", SELFHOST_AUTO_JOIN_DOMAINS: "" });
   const owner = await ownerCookie(ctx);
