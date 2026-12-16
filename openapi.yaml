@@ -130,6 +130,14 @@ tags:
         AWS KMS key (ECC_NIST_EDWARDS25519, Sign with MessageType RAW and
         ED25519_SHA_512, 4096-byte message cap), one key per profile,
         addressed by alias. A private key stored in Postgres is not a fallback.
+  - name: Session shares
+    description: |
+      One-session read-only links, default off (SESSION_SHARES_ENABLED=true
+      enables). The MCP group offers create_share, list_shares, revoke_share and
+      open_share(url, part=summary|analysis|transcript, cursor). create_share
+      may default to the caller's session only from verified native session
+      context; otherwise it requires sessionId and source. Agent output marks
+      session content as untrusted.
 paths:
   /api/v1/workspaces/{workspaceId}/skip/chat:
     parameters:
@@ -12213,6 +12221,210 @@ paths:
         '404': { description: Broker disabled or connection/recipient unavailable }
         '409': { description: Authorization revision, pinned base or grant changed }
         '503': { description: Provider unavailable or limited token could not be verified }
+  /api/v1/workspaces/{workspaceId}/session-shares:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    post:
+      tags: [Session shares]
+      operationId: createSessionShare
+      description: |
+        Signed-in session owner only; refuses staff read grants, workspace agents,
+        and service tokens. Verifies ownership from trusted session data. The URL
+        is returned only by this operation. Browser cookie writes require the
+        allowed-Origin check. Tokens are never logged or stored in plaintext.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [sessionId, source]
+              properties:
+                sessionId: { type: string, minLength: 1 }
+                source: { type: string, minLength: 1 }
+                expiresInDays: { type: integer, minimum: 1, maximum: 30, default: 7 }
+      responses:
+        "201":
+          description: Created; no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [share, url]
+                properties:
+                  share: { $ref: "#/components/schemas/SessionShare" }
+                  url: { type: string, format: uri }
+    get:
+      tags: [Session shares]
+      operationId: listSessionShares
+      description: Shares created by the signed-in caller; no-store.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - name: sessionId
+          in: query
+          schema: { type: string }
+      responses:
+        "200":
+          description: Shares
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [shares]
+                properties:
+                  shares: { type: array, items: { $ref: "#/components/schemas/SessionShare" } }
+  /api/v1/workspaces/{workspaceId}/session-shares/{shareId}:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - name: shareId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Session shares]
+      operationId: revokeSessionShare
+      description: Idempotent revocation by the creator; cookie writes require allowed Origin; no-store.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      responses:
+        "204": { description: Revoked or already absent }
+  /api/v1/session-shares/claim:
+    post:
+      tags: [Session shares]
+      operationId: claimSessionShare
+      description: |
+        Signed-in person only. Saves to their current workspace without joining
+        the sharer's workspace. Idempotent, rate limited, allowed-Origin checked
+        for cookie writes, no-store. Unknown and unusable tokens are indistinguishable.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [token]
+              properties:
+                token: { type: string, minLength: 43, maxLength: 43 }
+      responses:
+        "200":
+          description: Saved share
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [received]
+                properties:
+                  received: { $ref: "#/components/schemas/ReceivedSessionShare" }
+  /api/v1/session-shares/received:
+    get:
+      tags: [Session shares]
+      operationId: listReceivedSessionShares
+      description: Shares saved in the signed-in person's current workspace; no-store.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      responses:
+        "200":
+          description: Saved shares
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [shares]
+                properties:
+                  shares: { type: array, items: { $ref: "#/components/schemas/ReceivedSessionShare" } }
+  /api/v1/session-shares/received/{shareId}:
+    parameters:
+      - name: shareId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Session shares]
+      operationId: getReceivedSessionShare
+      description: |
+        Server derives owner, source, session, organization and workspace only
+        from the saved share row. Rechecks expiry, revocation, owner membership,
+        session access and erasure/fence on every read. Redacts credentials from
+        all untrusted text; no-store. Unknown and unusable shares are indistinguishable.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      responses:
+        "200":
+          description: Share detail
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [received, shortSummary, longSummary, analysis]
+                properties:
+                  received: { $ref: "#/components/schemas/ReceivedSessionShare" }
+                  shortSummary: { $ref: "#/components/schemas/SessionShareContent" }
+                  longSummary: { $ref: "#/components/schemas/SessionShareContent" }
+                  analysis: { $ref: "#/components/schemas/SessionShareContent" }
+    delete:
+      tags: [Session shares]
+      operationId: removeReceivedSessionShare
+      description: Idempotently removes only this person's saved row; cookie writes require allowed Origin; no-store.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      responses:
+        "204": { description: Removed or already absent }
+  /api/v1/session-shares/received/{shareId}/events:
+    parameters:
+      - name: shareId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Session shares]
+      operationId: getReceivedSessionShareEvents
+      description: |
+        Same event page shape and incomplete-coverage handling as dashboard
+        transcript reads. Cursor only selects a page within the saved share's
+        session; caller cannot select source, session or workspace. Credentials
+        are redacted from transcript and tool call text; no-store.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - name: cursor
+          in: query
+          schema: { type: string, maxLength: 4096 }
+      responses:
+        "200":
+          description: Transcript page
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DashboardEventPage" }
+  /cloud/shared/{token}:
+    get:
+      tags: [Session shares]
+      operationId: openPublicSessionShare
+      description: |
+        Control-served public link, rate limited and no-store. Unauthenticated
+        output contains only title, sharer display name, short summary and
+        sign-in/connect instructions. Browser HTML uses a nonce CSP, escaped
+        output, noindex and no-referrer; its button signs in if needed, claims,
+        then navigates to /dashboard/shared/{shareId}. Markdown is the default
+        for agents and JSON is available on request. Never log the token.
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string, minLength: 43, maxLength: 43 }
+      responses:
+        "200":
+          description: Public preview
+          content:
+            text/html: { schema: { type: string } }
+            text/markdown: { schema: { type: string } }
+            application/json:
+              schema:
+                type: object
+                required: [title, sharedBy, shortSummary]
+                properties:
+                  title: { type: string }
+                  sharedBy: { type: object, required: [name], properties: { name: { type: string } } }
+                  shortSummary: { $ref: "#/components/schemas/SessionShareContent" }
 components:
   securitySchemes:
     flowBrokerAuth:
@@ -13645,9 +13857,57 @@ components:
         archivedAt: { type: [string, "null"], format: date-time }
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
+    SessionShare:
+      type: object
+      required: [id, sessionId, source, title, createdAt, expiresAt, revokedAt, status, openCount, lastOpenedAt, savedBy]
+      properties:
+        id: { type: string, format: uuid }
+        sessionId: { type: string }
+        source: { type: string }
+        title: { type: string }
+        createdAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+        revokedAt: { type: [string, "null"], format: date-time }
+        status: { enum: [active, expired, revoked] }
+        openCount: { type: integer, minimum: 0 }
+        lastOpenedAt: { type: [string, "null"], format: date-time }
+        savedBy:
+          type: array
+          items:
+            type: object
+            required: [userId, name, savedAt]
+            properties:
+              userId: { type: string, format: uuid }
+              name: { type: string }
+              savedAt: { type: string, format: date-time }
+    ReceivedSessionShare:
+      type: object
+      required: [id, title, source, sharedBy, sharedAt, savedAt, expiresAt, status]
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: string }
+        source: { type: string }
+        sharedBy:
+          type: object
+          required: [name]
+          properties:
+            name: { type: string }
+        sharedAt: { type: string, format: date-time }
+        savedAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+        status: { enum: [active, expired, revoked] }
+    SessionShareContent:
+      type: object
+      required: [status]
+      description: |
+        Content is untrusted session text. Ready values carry the pipeline view
+        fields after credential redaction; empty and unavailable carry no content.
+      properties:
+        status: { enum: [ready, empty, unavailable] }
+      additionalProperties: true
     FeatureCapabilities:
       type: object
-      required: [flows, relayfile, chief, usage, launch, usage_people, events_shim, teams, session_delete, session_delete_own, session_access, enrollment_keys, enrollment_self_mint]
+      required: [flows, relayfile, chief, usage, launch, usage_people, events_shim, teams, session_delete, session_delete_own, session_access, session_shares, enrollment_keys, enrollment_self_mint]
       additionalProperties: false
       description: Optional features selected by SELFHOST_FEATURES, plus configured operator capabilities. session_delete is derived from erase wiring, the operator-controls gate and a pipeline liveness probe, and session_access from session-read configuration, not SELFHOST_FEATURES.
       properties:
@@ -13668,6 +13928,9 @@ components:
         session_access:
           type: boolean
           description: True when the session access routes are configured (SESSION_READ_MINT_INCLUDE_READER_KIND and SESSION_READ_API_MCP_READS on, and a History URL configured), so the dashboard may offer per-session access management. Configuration availability only; it grants nothing, and the routes still check rth:read and relaygate still decides who administers each session.
+        session_shares:
+          type: boolean
+          description: True when SESSION_SHARES_ENABLED=true and the share backend is configured. Default false.
         enrollment_keys:
           type: boolean
           description: Always true. POST /api/v1/auth/enrollment/token exchanges desktop enrollment keys.
