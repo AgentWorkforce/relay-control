@@ -116,8 +116,6 @@ function secretField(key: string, value: unknown): boolean {
   if (typeof value === "string") {
     if (/^(?:string|boolean|z\.string\(\)|process\.env\.[\w]+|os\.environ[\w.]+)$/.test(value)) return false;
     if (/^key$/i.test(key) && /^[a-z]{1,8}$/i.test(value)) return false;
-    if (!/(?:password|passwd|pwd)$/i.test(key) && /^[a-z]+(?:[A-Z][a-z0-9]*)*$/.test(key) &&
-        /^[A-Za-z_$]+(?:\??\.[A-Za-z_$]+)+$/.test(value) && /[A-Z_$]/.test(value)) return false;
   }
   return true;
 }

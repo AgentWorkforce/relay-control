@@ -681,6 +681,18 @@ test("shared JSON keeps ordinary pairs and numeric Docker users", () => {
   ]) assert.ok(!redactShareText(raw).includes(secret));
 });
 
+test("credential-named JSON fields hide dotted values", () => {
+  for (const key of ["apiKey", "password"]) {
+    const output = JSON.parse(redactShareText(JSON.stringify({ [key]: "Some.DottedName", keep: "ordinary" }))) as Record<string, string>;
+    assert.equal(output[key], "[credential]");
+    assert.equal(output.keep, "ordinary");
+  }
+  for (const literal of ["string", "boolean", "z.string()", "process.env.X", "os.environ.X"]) {
+    const raw = JSON.stringify({ apiKey: literal });
+    assert.equal(redactShareText(raw), raw);
+  }
+});
+
 test("hostile public keys and deep transcript fields fail closed", () => {
   assert.doesNotThrow(() => redactShareText('{"public_key":{"toString":"x"}}'));
   assert.equal(JSON.parse(redactShareText('{"public_key":{"toString":"x"}}')).public_key, "[credential]");
