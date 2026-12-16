@@ -15070,7 +15070,7 @@ components:
       required: [error]
       properties:
         error:
-          enum: [invalid_request, unauthorized, not_session_owner, credential_refused, csrf_rejected, not_found, share_expired, share_revoked, share_generation_changed, rate_limited, session_shares_unavailable]
+          enum: [invalid_request, unauthorized, not_session_owner, credential_refused, csrf_rejected, not_found, share_expired, share_revoked, share_generation_changed, rate_limited, session_shares_unavailable, share_unsupported]
     FeatureCapabilities:
       type: object
       required: [flows, relayfile, chief, usage, launch, usage_people, events_shim, teams, session_delete, session_delete_own, session_access, session_shares, enrollment_keys, enrollment_self_mint]
@@ -15096,7 +15096,7 @@ components:
           description: True when the session access routes are configured (SESSION_READ_MINT_INCLUDE_READER_KIND and SESSION_READ_API_MCP_READS on, and a History URL configured), so the dashboard may offer per-session access management. Configuration availability only; it grants nothing, and the routes still check rth:read and relaygate still decides who administers each session.
         session_shares:
           type: boolean
-          description: True only when SESSION_SHARES_ENABLED=true and the authoritative share-check backend is available. Default false.
+          description: True only when SESSION_SHARES_ENABLED=true and the owner-scoped share-transcript backend is configured and supported. A missing route makes it false. Default false.
         enrollment_keys:
           type: boolean
           description: Always true. POST /api/v1/auth/enrollment/token exchanges desktop enrollment keys.
@@ -15469,6 +15469,7 @@ components:
               type: { type: string }
               kind: { type: string }
               role: { type: string }
+              actorName: { type: string }
               actorRole: { type: string }
               content: { type: [string, "null"] }
               contentTruncated: { type: boolean }
@@ -17061,7 +17062,7 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/SessionShareError" }
     SessionShareUnavailable:
-      description: 503 session_shares_unavailable; owner proof or read backend unavailable. No data is released.
+      description: 503 session_shares_unavailable (temporary outage) or share_unsupported (the configured read service does not serve the transcript proof or requires a reader kind). No data is released, and existing links are not revoked by either error.
       content:
         application/json:
           schema: { $ref: "#/components/schemas/SessionShareError" }

@@ -8,7 +8,7 @@ CREATE TABLE session_shares (
   owner_workspace_id uuid NOT NULL,
   session_id text NOT NULL CHECK (length(session_id) BETWEEN 1 AND 512),
   source text NOT NULL CHECK (length(source) BETWEEN 1 AND 512),
-  title text NOT NULL,
+  title text,
   token_hash text NOT NULL UNIQUE CHECK (token_hash ~ '^[0-9a-f]{64}$'),
   created_at timestamptz NOT NULL DEFAULT now(),
   expires_at timestamptz NOT NULL,
@@ -32,7 +32,6 @@ CREATE TABLE session_share_receipts (
   recipient_organization_id uuid NOT NULL,
   recipient_workspace_id uuid NOT NULL,
   saved_at timestamptz NOT NULL DEFAULT now(),
-  first_opened_at timestamptz,
   PRIMARY KEY (share_id, recipient_user_id, recipient_workspace_id),
   CONSTRAINT session_share_receipts_workspace FOREIGN KEY (recipient_workspace_id, recipient_organization_id)
     REFERENCES workspaces(id, organization_id) ON DELETE CASCADE
@@ -40,3 +39,12 @@ CREATE TABLE session_share_receipts (
 
 CREATE INDEX session_share_receipts_recipient_saved
   ON session_share_receipts(recipient_user_id, recipient_workspace_id, saved_at DESC);
+
+-- A first successful signed-in open is retained when its recipient removes the
+-- share from their own list. User erasure still removes the recipient id.
+CREATE TABLE session_share_opens (
+  share_id uuid NOT NULL REFERENCES session_shares(id) ON DELETE CASCADE,
+  recipient_user_id uuid NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+  first_opened_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (share_id, recipient_user_id)
+);

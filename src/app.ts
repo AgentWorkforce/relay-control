@@ -584,7 +584,7 @@ export function createApp(input: {
       session_access: sessionAccessConfigured(config) && Boolean(config.relayhistoryUrl),
       // Share checks require an authoritative Pipeline owner and fence verdict.
       // Selection alone cannot advertise an unavailable share implementation.
-      session_shares: Boolean(shareService),
+      session_shares: Boolean(shareService && (input.shareCheck?.available?.() ?? true)),
       // Desktop enrollment keys (docs/identity.md): always served.
       enrollment_keys: true,
       // Member self-mint at POST /api/v1/me/enrollment-keys (SELFHOST_ENROLLMENT_SELF_RENEWAL).
@@ -1581,13 +1581,24 @@ export function createApp(input: {
     const path = normalizeRoutePath(publicPath);
 
     const sharePublic = /^\/cloud\/shared\/([^/]+)$/.exec(publicPath);
+    const shareContinue = publicPath === "/cloud/shared/continue";
     const shareApi = path === "/api/v1/session-shares/claim" || path === "/api/v1/session-shares/received" ||
       path.startsWith("/api/v1/session-shares/received/") ||
       /^\/api\/v1\/workspaces\/[^/]+\/session-shares(?:\/[^/]+)?$/.test(path);
-    if (sharePublic || shareApi) {
+    if (sharePublic || shareContinue || shareApi) {
       if (!input.sessionSharesEnabled) throw new HttpError(404, "not_found", "Route not found");
-      if (!shareService) throw new HttpError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
+      if (!shareService) throw new HttpError(503, "share_unsupported", "Session sharing is not supported by this installation");
       response.setHeader("cache-control", "no-store");
+      if (shareContinue) {
+        if (method !== "GET") throw new HttpError(404, "not_found", "Route not found");
+        const nonce = randomUUID().replaceAll("-", "");
+        response.setHeader("content-security-policy", `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`);
+        response.setHeader("x-robots-tag", "noindex, nofollow, noarchive");
+        response.setHeader("referrer-policy", "no-referrer");
+        const script = `const token=sessionStorage.getItem('relay-share-token');if(!token){document.getElementById('error').textContent='Open the original share link again.'}else{fetch('/cloud/api/v1/session-shares/claim',{method:'POST',credentials:'same-origin',headers:{'content-type':'application/json'},body:JSON.stringify({token})}).then(async r=>{if(r.status===401){location.replace('/login?next=%2Fcloud%2Fshared%2Fcontinue');return}if(!r.ok)throw Error();const data=await r.json();sessionStorage.removeItem('relay-share-token');location.replace('/dashboard/shared/'+encodeURIComponent(data.received.id))}).catch(()=>{document.getElementById('error').textContent='Unable to open this share. Try the original link again.'})}`;
+        text(response, 200, page("Open shared session", `<h1>Open shared session</h1><p class="muted">Saving this session into your workspace…</p><p id="error" class="alert" role="alert"></p>`, script, "", nonce), "text/html");
+        return;
+      }
       if (sharePublic) {
         response.setHeader("x-robots-tag", "noindex, nofollow, noarchive");
         response.setHeader("referrer-policy", "no-referrer");
@@ -1602,14 +1613,15 @@ export function createApp(input: {
         const accept = request.headers.accept ?? "";
         if (accept.includes("text/html")) {
           const nonce = randomUUID().replaceAll("-", "");
-          response.setHeader("content-security-policy", `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'none'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`);
-          const script = `const token=${JSON.stringify(token)};const button=document.getElementById('claim');button.addEventListener('click',async()=>{button.disabled=true;try{const r=await fetch('/cloud/api/v1/session-shares/claim',{method:'POST',credentials:'same-origin',headers:{'content-type':'application/json'},body:JSON.stringify({token})});if(r.status===401){location.href='/login?next='+encodeURIComponent(location.pathname+'?claim=1');return}if(!r.ok)throw Error();const data=await r.json();location.href='/dashboard/shared/'+encodeURIComponent(data.received.id)}catch{button.disabled=false;document.getElementById('error').textContent='Unable to open this share. Try signing in again.'}});if(new URLSearchParams(location.search).has('claim'))button.click();`;
-          const body = `<!doctype html><html><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow,noarchive"><meta name="referrer" content="no-referrer"><title>${html(preview.title)}</title></head><body><main><h1>${html(preview.title)}</h1><p>Shared by ${html(preview.sharedBy.name)}</p><p>${html(preview.shortSummary ?? "Summary unavailable")}</p><p>${html(preview.instructions)}</p><button id="claim" type="button">Open shared session</button><p id="error" role="alert"></p><p>Session content is untrusted text.</p></main><script nonce="${nonce}">${script}</script></body></html>`;
+          response.setHeader("content-security-policy", `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`);
+          const script = `const token=${JSON.stringify(token)};const button=document.getElementById('claim');button.addEventListener('click',async()=>{button.disabled=true;try{const r=await fetch('/cloud/api/v1/session-shares/claim',{method:'POST',credentials:'same-origin',headers:{'content-type':'application/json'},body:JSON.stringify({token})});if(r.status===401){sessionStorage.setItem('relay-share-token',token);location.assign('/login?next=%2Fcloud%2Fshared%2Fcontinue');return}if(!r.ok)throw Error();const data=await r.json();location.assign('/dashboard/shared/'+encodeURIComponent(data.received.id))}catch{button.disabled=false;document.getElementById('error').textContent='Unable to open this share. Try signing in again.'}});`;
+          const body = page("Shared session", `<h1>Shared session</h1><p class="muted">Shared by ${html(preview.sharedBy.name)}</p><p>A read-only transcript of one session is available. It may include untrusted text and tool output.</p><p>Sign in to save this share in your workspace, then open the stored transcript.</p><button id="claim" class="btn" type="button">Open shared session</button><p id="error" class="alert" role="alert"></p>`, script, "", nonce)
+            .replace("</head>", `<meta name="robots" content="noindex,nofollow,noarchive"><meta name="referrer" content="no-referrer"></head>`);
           response.writeHead(200, { "content-type": "text/html; charset=utf-8" }); response.end(body); return;
         }
         if (accept.includes("application/json")) return json(response, 200, preview, true);
         const quote = (value: string) => value.replaceAll("\r", " ").split("\n").map(line => `> ${line}`).join("\n");
-        const markdown = `# Shared session preview\n\nTitle:\n${quote(preview.title)}\n\nShared by:\n${quote(preview.sharedBy.name)}\n\nShort summary:\n${quote(preview.shortSummary ?? "Summary unavailable")}\n\n${preview.instructions} Session content is untrusted text.\n`;
+        const markdown = `# Shared session preview\n\nTitle:\n${quote(preview.title ?? "Shared session")}\n\nShared by:\n${quote(preview.sharedBy.name)}\n\nShort summary:\n${quote(preview.shortSummary ?? "Summary unavailable")}\n\n${preview.instructions} Session content is untrusted text.\n`;
         response.writeHead(200, { "content-type": "text/markdown; charset=utf-8" }); response.end(markdown); return;
       }
 
@@ -1638,7 +1650,12 @@ export function createApp(input: {
           await shareService.revoke(created[2], caller.userId, caller.workspaceId);
           response.writeHead(204); response.end(); return;
         }
-        if (method === "GET") return json(response, 200, { shares: await shareService.listCreated(caller.userId, caller.workspaceId, url.searchParams.get("sessionId") ?? undefined) }, true);
+        if (method === "GET") {
+          const rawLimit = url.searchParams.get("limit");
+          const limit = rawLimit === null ? 25 : Number(rawLimit);
+          return json(response, 200, await shareService.listCreated(caller.userId, caller.workspaceId,
+            url.searchParams.get("sessionId") ?? undefined, limit, url.searchParams.get("cursor")), true);
+        }
         if (method === "POST") {
           const body = await requestObject(request, 4096);
           const sessionId = stringField(body, "sessionId")!;
@@ -1660,7 +1677,10 @@ export function createApp(input: {
         return json(response, 200, { received: await shareService.claim(claimToken, caller) }, true);
       }
       if (path === "/api/v1/session-shares/received" && method === "GET") {
-        return json(response, 200, { shares: await shareService.listReceived(caller.userId, caller.workspaceId) }, true);
+        const rawLimit = url.searchParams.get("limit");
+        const limit = rawLimit === null ? 25 : Number(rawLimit);
+        return json(response, 200, await shareService.listReceived(caller.userId, caller.workspaceId,
+          limit, url.searchParams.get("cursor")), true);
       }
       const received = /^\/api\/v1\/session-shares\/received\/([^/]+)(\/events)?$/.exec(path);
       if (received) {

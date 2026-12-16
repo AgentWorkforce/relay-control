@@ -22,7 +22,7 @@ test("a single-session share stores only a token hash and a cross-org claim cann
 
   const store = new SessionShareStore(db);
   const created = await store.create({ ownerUserId: owner, ownerOrganizationId: ownerOrg,
-    ownerWorkspaceId: ownerWorkspace, sessionId: "one-session", source: "codex", title: "A session", expiresInDays: 7 });
+    ownerWorkspaceId: ownerWorkspace, sessionId: "one-session", source: "codex", expiresInDays: 7 });
   assert.match(created.token, /^[A-Za-z0-9_-]{43}$/);
   const persisted = await db.query<{ token_hash: string }>("SELECT token_hash FROM session_shares WHERE id=$1", [created.share.id]);
   assert.equal(persisted.rows[0]?.token_hash, shareTokenHash(created.token));
@@ -34,9 +34,9 @@ test("a single-session share stores only a token hash and a cross-org claim cann
   const first = await store.claim(created.share, recipientIdentity);
   const second = await store.claim(created.share, recipientIdentity);
   assert.equal(first?.saved_at.toISOString(), second?.saved_at.toISOString());
-  assert.equal((await store.listReceived(recipient, recipientWorkspace)).length, 1);
-  assert.equal((await store.listCreated(owner, ownerWorkspace, "one-session")).length, 1);
-  assert.equal((await store.listCreated(owner, ownerWorkspace, "another-session")).length, 0);
+  assert.equal((await store.listReceived(recipient, recipientWorkspace, 25)).length, 1);
+  assert.equal((await store.listCreated(owner, ownerWorkspace, "one-session", 25)).length, 1);
+  assert.equal((await store.listCreated(owner, ownerWorkspace, "another-session", 25)).length, 0);
   const membership = await db.query("SELECT 1 FROM organization_memberships WHERE organization_id=$1 AND user_id=$2", [ownerOrg, recipient]);
   assert.equal(membership.rows.length, 0);
 
@@ -47,5 +47,6 @@ test("a single-session share stores only a token hash and a cross-org claim cann
   assert.equal(shareStatus((await store.findByToken(created.token))!), "revoked");
   assert.equal(await store.claim(created.share, { ...recipientIdentity, workspaceId: ownerWorkspace }), null);
   await store.removeReceived(created.share.id, recipient, recipientWorkspace);
-  assert.equal((await store.listReceived(recipient, recipientWorkspace)).length, 0);
+  assert.equal((await store.listReceived(recipient, recipientWorkspace, 25)).length, 0);
+  assert.equal((await store.opens(created.share.id)).openCount, 1, "removing a saved share retains its real open");
 });

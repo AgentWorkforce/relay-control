@@ -136,6 +136,7 @@ export const CONTROL_TABLES: readonly string[] = [
   "run_steps",
   "session_erasures",
   "session_share_receipts",
+  "session_share_opens",
   "session_shares",
   "setup_keys",
   "skip_task_grant_heads",

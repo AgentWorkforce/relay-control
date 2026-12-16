@@ -922,6 +922,8 @@ export class ControlPlaneStore {
         await retireCapyBindingsInTx(tx,{organizationId,userId},"capy_member_removed");
         // Teams: the open window closes with the membership, feature on or off.
         await closeOpenTeamAssignmentInTx(tx, { organizationId, userId });
+        await tx.query("DELETE FROM session_shares WHERE owner_organization_id=$1 AND owner_user_id=$2", [organizationId, userId]);
+        await tx.query("DELETE FROM session_share_receipts WHERE recipient_organization_id=$1 AND recipient_user_id=$2", [organizationId, userId]);
         await beforeCommit?.(tx, { organizationId, userId });
       }
       return deleted;

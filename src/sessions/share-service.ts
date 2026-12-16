@@ -1,7 +1,7 @@
 import { decryptSecret, encryptSecret, type EncryptionKeyring } from "../crypto.js";
 import { RateLimiter } from "../auth/device-approval.js";
 import type { ControlPlaneStore } from "../store.js";
-import { projectShareAnalysis, projectShareEvent, projectShareSummary, redactShareText, foreignSessionIds } from "./share-egress.js";
+import { projectShareEvent, redactShareText, foreignSessionIds } from "./share-egress.js";
 import type { SessionShareCheck, ShareSessionIdentity } from "./share-check.js";
 import { SessionShareStore, shareStatus, shareTokenHash, type ReceiptRow, type ShareRow } from "./share-store.js";
 
@@ -48,19 +48,10 @@ export class SessionShareService {
     let verdict: Awaited<ReturnType<SessionShareCheck["verify"]>>;
     try { verdict = await this.deps.check.verify(this.identity(row)); }
     catch { throw unavailable(); }
+    if (verdict.outcome === "unsupported") throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
     if (verdict.outcome === "unavailable") throw unavailable();
     if (verdict.outcome !== "owned_live_readable" || !this.matches(this.identity(row), verdict.attested)) {
       throw saved ? ended("revoked") : absent();
-    }
-  }
-
-  private async effectiveStatus(row: ShareRow): Promise<"active" | "expired" | "revoked"> {
-    const status = shareStatus(row, this.now());
-    if (status !== "active") return status;
-    try { await this.live(row, true); return "active"; }
-    catch (error) {
-      if (error instanceof ShareError && error.status === 410) return "revoked";
-      throw error;
     }
   }
 
@@ -71,24 +62,51 @@ export class SessionShareService {
       ownerWorkspaceId: owner.workspaceId, sessionId: input.sessionId, source: input.source };
     let verdict: Awaited<ReturnType<SessionShareCheck["verify"]>>;
     try { verdict = await this.deps.check.verify(identity); } catch { throw unavailable(); }
+    if (verdict.outcome === "unsupported") throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
     if (verdict.outcome === "unavailable") throw unavailable();
     if (verdict.outcome !== "owned_live_readable" || !this.matches(identity, verdict.attested)) {
       throw new ShareError(403, "not_session_owner", "Cannot share this session");
     }
     const { share, token } = await this.rows.create({ ownerUserId: owner.userId,
       ownerOrganizationId: owner.organizationId, ownerWorkspaceId: owner.workspaceId,
-      sessionId: input.sessionId, source: input.source, title: redactShareText(verdict.title), expiresInDays: input.expiresInDays });
+      sessionId: input.sessionId, source: input.source, expiresInDays: input.expiresInDays });
     return { share: await this.createdRow(share), url: new URL(`/cloud/shared/${token}`, this.deps.publicBaseUrl).toString() };
   }
 
   private async createdRow(row: ShareRow): Promise<Record<string, unknown>> {
-    return { id: row.id, sessionId: row.session_id, source: row.source, title: redactShareText(row.title),
+    return { id: row.id, sessionId: row.session_id, source: row.source, title: null,
       createdAt: iso(row.created_at), expiresAt: iso(row.expires_at), revokedAt: row.revoked_at ? iso(row.revoked_at) : null,
-      status: await this.effectiveStatus(row), ...await this.rows.opens(row.id), savedBy: await this.rows.savedBy(row.id) };
+      status: shareStatus(row, this.now()), ...await this.rows.opens(row.id),
+      savedBy: (await this.rows.savedBy(row.id)).map(person => ({ ...person,
+        name: redactShareText(person.name).replace(/\s+/g, " ").trim() })) };
   }
 
-  async listCreated(userId: string, workspaceId: string, sessionId?: string): Promise<Record<string, unknown>[]> {
-    return Promise.all((await this.rows.listCreated(userId, workspaceId, sessionId)).map(row => this.createdRow(row)));
+  private listCursor(value: string | null, kind: "created" | "received", userId: string, workspaceId: string, sessionId?: string): { at: Date; id: string } | undefined {
+    if (!value) return undefined;
+    if (value.length > 2048) throw new ShareError(400, "invalid_request", "Invalid cursor");
+    try {
+      const parsed = JSON.parse(decryptSecret(value, this.deps.keyring)) as Record<string, unknown>;
+      if (parsed.kind !== kind || parsed.userId !== userId || parsed.workspaceId !== workspaceId ||
+          parsed.sessionId !== (sessionId ?? null) || typeof parsed.at !== "string" ||
+          !Number.isFinite(Date.parse(parsed.at)) || typeof parsed.id !== "string" ||
+          !/^[0-9a-f-]{36}$/i.test(parsed.id)) throw Error();
+      return { at: new Date(parsed.at), id: parsed.id };
+    } catch { throw new ShareError(400, "invalid_request", "Invalid cursor"); }
+  }
+  private nextListCursor(kind: "created" | "received", userId: string, workspaceId: string,
+    at: Date, id: string, sessionId?: string): string {
+    return encryptSecret(JSON.stringify({ kind, userId, workspaceId, sessionId: sessionId ?? null,
+      at: iso(at), id }), this.deps.keyring.active);
+  }
+  async listCreated(userId: string, workspaceId: string, sessionId?: string,
+    limit = 25, cursor: string | null = null): Promise<{ shares: Record<string, unknown>[]; nextCursor: string | null }> {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new ShareError(400, "invalid_request", "Invalid limit");
+    const rows = await this.rows.listCreated(userId, workspaceId, sessionId, limit + 1,
+      this.listCursor(cursor, "created", userId, workspaceId, sessionId));
+    const page = rows.slice(0, limit);
+    return { shares: await Promise.all(page.map(row => this.createdRow(row))),
+      nextCursor: rows.length > limit && page.length ? this.nextListCursor("created", userId, workspaceId,
+        page.at(-1)!.created_at, page.at(-1)!.id, sessionId) : null };
   }
   async revoke(shareId: string, userId: string, workspaceId: string): Promise<void> {
     await this.rows.revoke(shareId, userId, workspaceId);
@@ -96,12 +114,19 @@ export class SessionShareService {
 
   private async receivedRow(row: ReceiptRow): Promise<Record<string, unknown>> {
     const name = await this.rows.ownerName(row.owner_user_id);
-    return { id: row.id, title: redactShareText(row.title), source: row.source,
-      sharedBy: { name: redactShareText(name ?? "Unknown") }, sharedAt: iso(row.created_at), savedAt: iso(row.saved_at),
-      expiresAt: iso(row.expires_at), status: await this.effectiveStatus(row) };
+    return { id: row.id, title: null, source: row.source,
+      sharedBy: { name: redactShareText(name ?? "Unknown").replace(/\s+/g, " ").trim() }, sharedAt: iso(row.created_at), savedAt: iso(row.saved_at),
+      expiresAt: iso(row.expires_at), status: shareStatus(row, this.now()) };
   }
-  async listReceived(userId: string, workspaceId: string): Promise<Record<string, unknown>[]> {
-    return Promise.all((await this.rows.listReceived(userId, workspaceId)).map(row => this.receivedRow(row)));
+  async listReceived(userId: string, workspaceId: string,
+    limit = 25, cursor: string | null = null): Promise<{ shares: Record<string, unknown>[]; nextCursor: string | null }> {
+    if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new ShareError(400, "invalid_request", "Invalid limit");
+    const rows = await this.rows.listReceived(userId, workspaceId, limit + 1,
+      this.listCursor(cursor, "received", userId, workspaceId));
+    const page = rows.slice(0, limit);
+    return { shares: await Promise.all(page.map(row => this.receivedRow(row))),
+      nextCursor: rows.length > limit && page.length ? this.nextListCursor("received", userId, workspaceId,
+        page.at(-1)!.saved_at, page.at(-1)!.id) : null };
   }
   async claim(token: string, recipient: { userId: string; organizationId: string; workspaceId: string }): Promise<Record<string, unknown>> {
     if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw absent();
@@ -128,28 +153,12 @@ export class SessionShareService {
   }
   async detail(shareId: string, userId: string, workspaceId: string): Promise<Record<string, unknown>> {
     const row = await this.saved(shareId, userId, workspaceId);
-    const identity = this.identity(row);
-    const [short, long, analysis] = await Promise.allSettled([
-      this.checkedRead(identity, this.deps.check.summary(identity, "short")),
-      this.checkedRead(identity, this.deps.check.summary(identity, "long")),
-      this.checkedRead(identity, this.deps.check.analysis(identity)),
-    ]);
-    if ([short, long, analysis].some(result => result.status === "rejected" && result.reason instanceof AttestationMismatch)) throw unavailable();
-    const foreign = new Set<string>([
-      ...short.status === "fulfilled" ? foreignSessionIds(short.value, row.session_id) : [],
-      ...long.status === "fulfilled" ? foreignSessionIds(long.value, row.session_id) : [],
-      ...analysis.status === "fulfilled" ? foreignSessionIds(analysis.value, row.session_id) : [],
-    ]);
-    const shortSummary = short.status === "fulfilled" ? projectShareSummary(short.value, foreign, row.session_id) : { status: "unavailable" };
-    const longSummary = long.status === "fulfilled" ? projectShareSummary(long.value, foreign, row.session_id) : { status: "unavailable" };
-    const projectedAnalysis = analysis.status === "fulfilled" ? projectShareAnalysis(analysis.value, identity) : { status: "unavailable" };
-    // A revoke, erasure or departure during Pipeline reads ends this response.
-    await this.saved(shareId, userId, workspaceId);
     // Mark only a successful signed-in detail view, once per recipient.
     await this.rows.markOpened(row.id, userId, workspaceId);
     const received = await this.receivedRow(row);
     if (received.status === "expired" || received.status === "revoked") throw ended(received.status);
-    return { received, shortSummary, longSummary, analysis: projectedAnalysis };
+    return { received, shortSummary: { status: "not_available" },
+      longSummary: { status: "not_available" }, analysis: { status: "not_available" } };
   }
 
   private decodeCursor(value: string | null, shareId: string, userId: string): string | null {
@@ -202,22 +211,17 @@ export class SessionShareService {
       ...(incomplete ? { incomplete: { reason: (incomplete as { reason: string }).reason } } : {}) };
   }
 
-  async preview(token: string): Promise<{ title: string; sharedBy: { name: string }; shortSummary: string | null; instructions: string }> {
+  async preview(token: string): Promise<{ title: null; sharedBy: { name: string }; shortSummary: null; instructions: string }> {
     if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw absent();
     const row = await this.rows.findByToken(token);
     if (!row) throw absent();
     await this.live(row);
-    const identity = this.identity(row);
-    let short: unknown;
-    try { short = await this.checkedRead(identity, this.deps.check.summary(identity, "short")); }
-    catch (error) { if (error instanceof AttestationMismatch) throw unavailable(); short = null; }
     const latest = await this.rows.findByToken(token);
     if (!latest) throw absent();
     await this.live(latest);
     const name = await this.rows.ownerName(row.owner_user_id);
-    const summary = projectShareSummary(short, foreignSessionIds(short, row.session_id), row.session_id);
-    return { title: redactShareText(row.title), sharedBy: { name: redactShareText(name ?? "Unknown") },
-      shortSummary: summary.status === "ready" ? summary.summary : null,
-      instructions: "Sign in or connect an Agent Relay account to read the full session." };
+    return { title: null, sharedBy: { name: redactShareText(name ?? "Unknown").replace(/\s+/g, " ").trim() },
+      shortSummary: null,
+      instructions: "Connect Agent Relay, then call open_share with this link to read the stored transcript." };
   }
 }

@@ -1,0 +1,142 @@
+import type { SelfhostConfig } from "../config.js";
+import { requestReadSession } from "../session-read.js";
+import type { ControlPlaneStore } from "../store.js";
+import { ShareError } from "./share-service.js";
+import type { SessionShareCheck, ShareCheckVerdict, ShareSessionIdentity } from "./share-check.js";
+
+/** One owner-scoped Pipeline read per call. No credential or proof is cached. */
+export class PipelineShareCheck implements SessionShareCheck {
+  private supported = true;
+  constructor(private readonly config: SelfhostConfig, private readonly store: ControlPlaneStore,
+    private readonly fetchImpl: typeof fetch = fetch) {}
+
+  available(): boolean {
+    return this.supported && !!this.config.relayhistoryUrl && !!this.config.sessionReadApi &&
+      this.config.sessionReadApi.mintReaderKind !== true;
+  }
+
+  private async page(identity: ShareSessionIdentity, cursor: string | null, limit: number): Promise<unknown> {
+    if (!this.available()) throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
+    const role = await this.store.memberRole(identity.ownerOrganizationId, identity.ownerUserId);
+    if (!role) return { eligible: false, reason: "not_owner" };
+    const api = this.config.sessionReadApi!;
+    // The owner identity is reconstructed solely from the stored row. When
+    // mintReaderKind is false, no reader_kind field is sent to the issuer.
+    const pair = await requestReadSession(api, {
+      userId: identity.ownerUserId, orgId: identity.ownerOrganizationId,
+      workspaceId: identity.ownerWorkspaceId, role,
+    }, {}, { includeRole: this.config.sessionReadMintIncludeRole });
+    const url = new URL(`/v1/sessions/${encodeURIComponent(identity.sessionId)}/share-transcript`, this.config.relayhistoryUrl);
+    url.searchParams.set("workspace", identity.ownerWorkspaceId);
+    url.searchParams.set("source", identity.source);
+    url.searchParams.set("limit", String(limit));
+    if (cursor) url.searchParams.set("cursor", cursor);
+    let response: Response;
+    try {
+      response = await this.fetchImpl(url, { redirect: "error", signal: AbortSignal.timeout(15_000),
+        headers: { authorization: `Bearer ${pair.accessToken}`, accept: "application/json", "cache-control": "no-store" } });
+    } catch { throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable"); }
+    if (response.status === 404 || response.status === 405 || response.status === 501) {
+      this.supported = false;
+      await response.body?.cancel();
+      throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
+    }
+    if (response.status === 409) {
+      await response.body?.cancel();
+      throw new ShareError(409, "share_generation_changed", "Session changed; restart without a cursor");
+    }
+    if (!response.ok) {
+      // A proxy that has not admitted the new route reports this code rather
+      // than 404. Read only a bounded error body; never expose it to callers.
+      let routeError = false;
+      try {
+        const reader = response.body?.getReader();
+        const chunks: Uint8Array[] = [];
+        let size = 0;
+        if (reader) {
+          try {
+            for (;;) {
+              const part = await reader.read();
+              if (part.done) break;
+              size += part.value.byteLength;
+              if (size > 4096) break;
+              chunks.push(part.value);
+            }
+          } finally { await reader.cancel(); }
+        }
+        if (size <= 4096) routeError = Buffer.concat(chunks).toString("utf8").includes("relaygate_route_not_proxied");
+      } catch { /* A malformed upstream failure is still unavailable. */ }
+      if (routeError) {
+        this.supported = false;
+        throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
+      }
+      throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
+    }
+    if (response.headers.get("x-relayhistory-workspace-id") !== identity.ownerWorkspaceId) {
+      await response.body?.cancel();
+      throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
+    }
+    let body: unknown;
+    try {
+      const reader = response.body?.getReader();
+      if (!reader) throw Error();
+      const chunks: Uint8Array[] = [];
+      let size = 0;
+      try {
+        for (;;) {
+          const item = await reader.read();
+          if (item.done) break;
+          size += item.value.byteLength;
+          if (size > 4_194_304) throw Error();
+          chunks.push(item.value);
+        }
+      } finally { await reader.cancel(); }
+      body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+    } catch { throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable"); }
+    if (!body || typeof body !== "object" || Array.isArray(body)) throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
+    const result = body as Record<string, unknown>;
+    if (result.sessionId !== identity.sessionId || result.source !== identity.source || typeof result.eligible !== "boolean") {
+      throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
+    }
+    if (result.eligible === true) {
+      const summary = result.summary as Record<string, unknown> | undefined;
+      if (typeof result.generation !== "string" || !result.generation || result.uploadState !== "unknown" ||
+          result.title !== null || !summary || typeof summary !== "object" || Array.isArray(summary) ||
+          (summary.short as { status?: unknown } | undefined)?.status !== "not_available" ||
+          (summary.long as { status?: unknown } | undefined)?.status !== "not_available" ||
+          (result.analysis as { status?: unknown } | undefined)?.status !== "not_available" ||
+          !Array.isArray(result.events) ||
+          (result.nextCursor !== null && typeof result.nextCursor !== "string")) {
+        throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
+      }
+    } else if (!["not_found", "not_owner", "multiple_owners", "unverifiable_origin", "too_large", "workspace_not_verified"].includes(String(result.reason))) {
+      throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
+    }
+    return result;
+  }
+
+  async verify(identity: ShareSessionIdentity): Promise<ShareCheckVerdict> {
+    let page: Record<string, unknown>;
+    try { page = await this.firstPage(identity, 1) as Record<string, unknown>; }
+    catch (error) {
+      if (error instanceof ShareError && error.code === "share_unsupported") return { outcome: "unsupported" };
+      return { outcome: "unavailable" };
+    }
+    if (page.eligible !== true) return { outcome: "refused" };
+    return { outcome: "owned_live_readable", attested: identity };
+  }
+
+  async events(identity: ShareSessionIdentity, cursor: string | null): Promise<{ attested: ShareSessionIdentity; data: unknown }> {
+    return { attested: identity, data: cursor ? await this.page(identity, cursor, 200) : await this.firstPage(identity, 200) };
+  }
+
+  private async firstPage(identity: ShareSessionIdentity, limit: number): Promise<unknown> {
+    for (let attempt = 0; attempt < 3; attempt++) {
+      try { return await this.page(identity, null, limit); }
+      catch (error) {
+        if (!(error instanceof ShareError) || error.code !== "share_generation_changed") throw error;
+      }
+    }
+    throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
+  }
+}

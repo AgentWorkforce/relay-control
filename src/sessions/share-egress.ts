@@ -34,15 +34,12 @@ export function redactShareText(value: string, foreignIds: ReadonlySet<string> =
     .replace(/-----BEGIN (?:RSA |EC |OPENSSH )?PRIVATE KEY-----[\s\S]*?-----END (?:RSA |EC |OPENSSH )?PRIVATE KEY-----/g, "[credential]")
     .replace(/\b(?:https?:\/\/)[^\s/@:]+:[^\s/@]+@[^\s]+/gi, "[credential-bearing remote]")
     .replace(/\bhttps?:\/\/[^\s]+[?&](?:token|key|password|secret|auth)=[^\s&#]+/gi, "[credential-bearing remote]")
-    .replace(/(?:[A-Za-z]:\\Users\\|\/Users\/|\/home\/)[^\s"'<>]+/g, "[private path]")
-    .replace(/\b(?:ses_|(?:(?:parent|child)[-_])?(?:session|thread|conversation|resume)[-_])[A-Za-z0-9_-]{6,}\b/gi, "[identifier]")
-    .replace(/(^|[\s"'(])(?:~\/|\.\.?\/)?[A-Za-z0-9_.-]+\/(?:[A-Za-z0-9_.-]+\/)*[A-Za-z0-9_.-]+(?=$|[\s"'),;])/gm, "$1[private path]")
-    .replace(/\b[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}\b/gi, "[identifier]");
+    .replace(/(?:[A-Za-z]:\\Users\\[^\\\s"'<>]+|\/Users\/[^/\s"'<>]+|\/home\/[^/\s"'<>]+)/g, "~");
 }
 
 export type ShareEvent = {
   eventId: string; ts: string; source: string; type?: string; kind?: string;
-  role?: string; actorRole?: string; content?: string | null; contentTruncated?: boolean;
+  role?: string; actorName?: string; actorRole?: string; content?: string | null; contentTruncated?: boolean;
   toolName?: string; toolStatus?: string; messageId?: string; toolUseId?: string;
 };
 
@@ -66,6 +63,8 @@ export function projectShareEvent(value: unknown, identity: { sessionId: string;
   for (const key of ["type", "kind", "role", "actorRole", "toolName", "toolStatus"] as const) {
     if (typeof value[key] === "string") result[key] = redactShareText(value[key] as string, blocked);
   }
+  if (typeof value.actorName === "string") result.actorName = /^ctl:[^\s]+$/.test(value.actorName)
+    ? "Person" : redactShareText(value.actorName, blocked).replace(/\s+/g, " ").trim();
   if (typeof value.content === "string") result.content = redactShareText(value.content, blocked);
   else if (value.content === null) result.content = null;
   if (typeof value.contentTruncated === "boolean") result.contentTruncated = value.contentTruncated;

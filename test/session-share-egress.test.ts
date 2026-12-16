@@ -29,7 +29,7 @@ test("foreign analysis evidence makes the result unavailable without revealing a
 test("transcript projection keeps only rendered fields and redacts credentials, IDs, paths and remotes", () => {
   const event = {
     eventId: "event-1", ts: "2026-12-16T00:00:00Z", sessionId: own.sessionId, source: own.source,
-    type: "tool_call", toolName: "Bash", toolStatus: "ok", machineId: "machine-private",
+    type: "tool_call", toolName: "Bash", toolStatus: "ok", actorName: "ctl:private-user", machineId: "machine-private",
     userId: "user-private", projectId: "project-private", nativeResumeId: "resume-private",
     parentSessionId: child, childSessionIds: ["another-child"],
     repositoryRemote: "https://alice:secret@example.test/repo.git",
@@ -39,11 +39,15 @@ test("transcript projection keeps only rendered fields and redacts credentials, 
   const forbidden = foreignSessionIds(event, own.sessionId);
   const projected = projectShareEvent(event, own, forbidden);
   assert.ok(projected);
-  assert.deepEqual(Object.keys(projected).sort(), ["eventId", "ts", "source", "type", "toolName", "toolStatus", "content"].sort());
+  assert.deepEqual(Object.keys(projected).sort(), ["eventId", "ts", "source", "type", "toolName", "toolStatus", "actorName", "content"].sort());
+  assert.equal(projected.actorName, "Person");
   const serialized = JSON.stringify(projected);
   for (const secret of [child, "another-child", "machine-private", "user-private", "project-private", "resume-private", "/Users/alice", "ghp_123456789012345678901234", "alice:secret", "private-arg", "private-detail"]) {
     assert.ok(!serialized.includes(secret), secret);
   }
+  assert.ok(serialized.includes("~/private/project"));
+  assert.equal(redactShareText("project/src/file.ts 00000000-0000-4000-8000-000000000001"),
+    "project/src/file.ts 00000000-0000-4000-8000-000000000001");
   assert.equal(projectShareEvent({ ...event, sessionId: child }, own, forbidden), null);
 });
 

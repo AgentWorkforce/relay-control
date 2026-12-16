@@ -16,10 +16,10 @@ export function registerSessionShareTools(server: McpServer, context: McpContext
   const service = context.sessionShares!;
   const owner = { userId: context.principal.userId, organizationId: context.workspace.organizationId, workspaceId: context.workspace.id };
   server.registerTool("create_share", {
-    description: "Create a read-only link for exactly one session you own. Supply sessionId and source unless this call carries a verified native session proof. The URL is returned only now.",
+    description: "Only when your person asked: create a read-only link exposing exactly one session transcript until it expires. Tell the person what it exposes and its expiry. Supply sessionId and source unless this call carries verified native session proof. The URL is returned only now.",
     inputSchema: { sessionId: z.string().min(1).max(512).optional(), source: z.string().min(1).max(64).optional(),
       expiresInDays: z.number().int().min(1).max(30).optional() },
-    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
+    annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   }, async input => {
     const native = context.desktopCall.nativeSourceId && context.desktopCall.nativeSession;
     const sessionId = input.sessionId ?? (native ? native.id : null);
@@ -27,17 +27,25 @@ export function registerSessionShareTools(server: McpServer, context: McpContext
     if (!sessionId || !source || Boolean(input.sessionId) !== Boolean(input.source)) {
       return answer({ error: "invalid_request", message: "Supply sessionId and source together, or use a verified native session context." }, true);
     }
-    try { return answer({ ...await service.create(owner, { sessionId, source, expiresInDays: input.expiresInDays ?? 7 }), guidance }); }
+    try { return answer({ ...await service.create(owner, { sessionId, source, expiresInDays: input.expiresInDays ?? 7 }),
+      guidance: `${guidance} Give this link only to someone your person chose. It exposes the stored transcript until the returned expiresAt.` }); }
     catch (error) { return failure(error); }
   });
 
   server.registerTool("list_shares", {
     description: "List links you created and one-session links saved in your current workspace. Link tokens are never listed.",
-    inputSchema: { sessionId: z.string().min(1).max(512).optional() },
+    inputSchema: { sessionId: z.string().min(1).max(512).optional(), limit: z.number().int().min(1).max(100).optional(),
+      createdCursor: z.string().max(2048).optional(), receivedCursor: z.string().max(2048).optional() },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async input => {
-    try { return answer({ created: await service.listCreated(owner.userId, owner.workspaceId, input.sessionId),
-      received: await service.listReceived(owner.userId, owner.workspaceId), guidance }); }
+    try {
+      const [created, received] = await Promise.all([
+        service.listCreated(owner.userId, owner.workspaceId, input.sessionId, input.limit ?? 25, input.createdCursor ?? null),
+        service.listReceived(owner.userId, owner.workspaceId, input.limit ?? 25, input.receivedCursor ?? null),
+      ]);
+      return answer({ created: created.shares, received: received.shares,
+        createdNextCursor: created.nextCursor, receivedNextCursor: received.nextCursor, guidance });
+    }
     catch (error) { return failure(error); }
   });
 
@@ -61,6 +69,8 @@ export function registerSessionShareTools(server: McpServer, context: McpContext
       const parsed = new URL(input.url);
       const match = /^\/cloud\/shared\/([A-Za-z0-9_-]{43})$/.exec(parsed.pathname);
       if (!match || !["https:", "http:"].includes(parsed.protocol) || parsed.search || parsed.hash) throw Error();
+      if (parsed.origin !== new URL(context.origin).origin) return answer({ error: "wrong_site", host: parsed.host,
+        message: "This share belongs to another site. Connect that site's Agent Relay before opening it." }, true);
       token = match[1]!;
     } catch { return answer({ error: "invalid_request", message: "Expected a Relay Share URL" }, true); }
     try {

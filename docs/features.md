@@ -48,9 +48,10 @@ absence as false. See [sessions-read-api.md](sessions-read-api.md#session-access
 
 `session_shares` is a derived capability, not a `SELFHOST_FEATURES` selection.
 `SESSION_SHARES_ENABLED=true` selects the default-off Share routes and MCP group.
-The capability is true only when this flag is set **and** the share-check backend
-can prove the owner and current non-erased, unfenced state. Until that backend
-is available, the capability stays false even when the flag is set.
+The capability is true only when this flag is set and the owner-scoped
+share-transcript read is configured and supported. A missing route or a
+reader-kind requirement makes the installation unsupported; the capability
+stays false and creation returns `share_unsupported`.
 
 ## Refusals
 

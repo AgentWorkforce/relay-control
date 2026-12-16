@@ -338,6 +338,10 @@ const TARGET_WHERE = "organization_id = $1 AND workspace_id::text = $2 AND sourc
 async function withAudit(database: Database, target: ErasureTarget, receipt: ErasureReceipt): Promise<ErasureResult> {
   const key = [target.organizationId, target.workspaceId, target.source, target.sessionId];
   const row = await database.transaction(async (tx) => {
+    if (receipt.status === "completed" || receipt.status === "erased_unverified") {
+      await tx.query(`DELETE FROM session_shares
+        WHERE owner_organization_id=$1 AND owner_workspace_id=$2 AND source=$3 AND session_id=$4`, key);
+    }
     if (receipt.status === "completed") {
       const claimed = await tx.query<ErasureRow>(
         `UPDATE session_erasures SET completed_at = now()

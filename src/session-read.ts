@@ -79,7 +79,7 @@ export function readerKindOf(request: IncomingMessage, marker?: string): ReaderK
  * this request with (the membership row `workspaceForUser` reads).
  */
 export type ReadIdentity = {
-  userId: string; orgId: string; workspaceId: string; role: Principal["role"]; readerKind: ReaderKind;
+  userId: string; orgId: string; workspaceId: string; role: Principal["role"]; readerKind?: ReaderKind;
 };
 
 /**
@@ -99,6 +99,7 @@ export function readSessionBody(
   options: { includeRole?: boolean } = {},
 ): Record<string, unknown> {
   const { role, readerKind, ...ids } = identity;
+  if (config.mintReaderKind && !readerKind) throw new SessionReadError(502, "session_read_unavailable");
   return {
     ...ids,
     ...(options.includeRole ? { role } : {}),

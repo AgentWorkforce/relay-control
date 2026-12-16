@@ -237,7 +237,7 @@ async function setup(t: TestContext, telemetry?: TelemetryModule, shares = false
   const control = createServer(createApp({ config, store, messagingFetch: fakeRelaycast(relay), telemetry,
     ...(shares ? { sessionSharesEnabled: true, shareCheck: {
       async verify() { return { outcome: "unavailable" as const }; },
-      async summary() { throw Error(); }, async analysis() { throw Error(); }, async events() { throw Error(); },
+      async events() { throw Error(); },
     } } : {}),
   }));
   const origin = await listen(control);

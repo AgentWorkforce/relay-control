@@ -8,7 +8,7 @@ export type ShareRow = {
   owner_workspace_id: string;
   session_id: string;
   source: string;
-  title: string;
+  title: string | null;
   created_at: Date;
   expires_at: Date;
   revoked_at: Date | null;
@@ -19,7 +19,6 @@ export type ReceiptRow = ShareRow & {
   recipient_organization_id: string;
   recipient_workspace_id: string;
   saved_at: Date;
-  first_opened_at: Date | null;
 };
 
 export const shareTokenHash = (token: string): string => createHash("sha256").update(token).digest("hex");
@@ -34,17 +33,17 @@ export class SessionShareStore {
 
   async create(input: {
     ownerUserId: string; ownerOrganizationId: string; ownerWorkspaceId: string;
-    sessionId: string; source: string; title: string; expiresInDays: number;
+    sessionId: string; source: string; expiresInDays: number;
   }): Promise<{ share: ShareRow; token: string }> {
     const token = randomBytes(32).toString("base64url");
     const id = randomUUID();
     const rows = await this.db.query<ShareRow>(
       `INSERT INTO session_shares
-        (id, owner_user_id, owner_organization_id, owner_workspace_id, session_id, source, title, token_hash, expires_at)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8, now() + ($9::int * interval '1 day'))
+        (id, owner_user_id, owner_organization_id, owner_workspace_id, session_id, source, token_hash, expires_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7, now() + ($8::int * interval '1 day'))
        RETURNING id, owner_user_id, owner_organization_id, owner_workspace_id, session_id, source, title, created_at, expires_at, revoked_at`,
       [id, input.ownerUserId, input.ownerOrganizationId, input.ownerWorkspaceId,
-        input.sessionId, input.source, input.title, shareTokenHash(token), input.expiresInDays],
+        input.sessionId, input.source, shareTokenHash(token), input.expiresInDays],
     );
     return { share: rows.rows[0]!, token };
   }
@@ -63,7 +62,7 @@ export class SessionShareStore {
       `SELECT s.id, s.owner_user_id, s.owner_organization_id, s.owner_workspace_id,
               s.session_id, s.source, s.title, s.created_at, s.expires_at, s.revoked_at,
               r.recipient_user_id, r.recipient_organization_id, r.recipient_workspace_id,
-              r.saved_at, r.first_opened_at
+              r.saved_at
          FROM session_share_receipts r JOIN session_shares s ON s.id=r.share_id
         WHERE r.share_id=$1 AND r.recipient_user_id=$2 AND r.recipient_workspace_id=$3`,
       [shareId, userId, workspaceId],
@@ -85,34 +84,42 @@ export class SessionShareStore {
 
   async markOpened(shareId: string, userId: string, workspaceId: string): Promise<void> {
     await this.db.query(
-      `UPDATE session_share_receipts SET first_opened_at=now()
-        WHERE share_id=$1 AND recipient_user_id=$2 AND recipient_workspace_id=$3
-          AND first_opened_at IS NULL
-          AND EXISTS (SELECT 1 FROM session_shares s WHERE s.id=$1 AND s.revoked_at IS NULL AND s.expires_at>now())`,
+      `INSERT INTO session_share_opens (share_id, recipient_user_id)
+       SELECT s.id, $2 FROM session_shares s
+       JOIN session_share_receipts r ON r.share_id=s.id
+        WHERE s.id=$1 AND r.recipient_user_id=$2 AND r.recipient_workspace_id=$3
+          AND s.revoked_at IS NULL AND s.expires_at>now()
+       ON CONFLICT (share_id, recipient_user_id) DO NOTHING`,
       [shareId, userId, workspaceId],
     );
   }
 
-  async listCreated(userId: string, workspaceId: string, sessionId?: string): Promise<ShareRow[]> {
+  async listCreated(userId: string, workspaceId: string, sessionId: string | undefined,
+    limit: number, before?: { at: Date; id: string }): Promise<ShareRow[]> {
     const rows = await this.db.query<ShareRow>(
       `SELECT id, owner_user_id, owner_organization_id, owner_workspace_id,
               session_id, source, title, created_at, expires_at, revoked_at
          FROM session_shares
         WHERE owner_user_id=$1 AND owner_workspace_id=$2 AND ($3::text IS NULL OR session_id=$3)
-        ORDER BY created_at DESC`, [userId, workspaceId, sessionId ?? null],
+          AND ($4::timestamptz IS NULL OR (created_at,id)<($4::timestamptz,$5::uuid))
+        ORDER BY created_at DESC,id DESC LIMIT $6`,
+      [userId, workspaceId, sessionId ?? null, before?.at ?? null, before?.id ?? null, limit],
     );
     return rows.rows;
   }
 
-  async listReceived(userId: string, workspaceId: string): Promise<ReceiptRow[]> {
+  async listReceived(userId: string, workspaceId: string,
+    limit: number, before?: { at: Date; id: string }): Promise<ReceiptRow[]> {
     const rows = await this.db.query<ReceiptRow>(
       `SELECT s.id, s.owner_user_id, s.owner_organization_id, s.owner_workspace_id,
               s.session_id, s.source, s.title, s.created_at, s.expires_at, s.revoked_at,
               r.recipient_user_id, r.recipient_organization_id, r.recipient_workspace_id,
-              r.saved_at, r.first_opened_at
+              r.saved_at
          FROM session_share_receipts r JOIN session_shares s ON s.id=r.share_id
         WHERE r.recipient_user_id=$1 AND r.recipient_workspace_id=$2
-        ORDER BY r.saved_at DESC`, [userId, workspaceId],
+          AND ($3::timestamptz IS NULL OR (r.saved_at,r.share_id)<($3::timestamptz,$4::uuid))
+        ORDER BY r.saved_at DESC,r.share_id DESC LIMIT $5`,
+      [userId, workspaceId, before?.at ?? null, before?.id ?? null, limit],
     );
     return rows.rows;
   }
@@ -146,7 +153,7 @@ export class SessionShareStore {
     const rows = await this.db.query<{ open_count: string; last_opened_at: Date | null }>(
       `SELECT count(DISTINCT recipient_user_id)::text AS open_count,
               max(first_opened_at) AS last_opened_at
-         FROM session_share_receipts WHERE share_id=$1 AND first_opened_at IS NOT NULL`, [shareId],
+         FROM session_share_opens WHERE share_id=$1`, [shareId],
     );
     const row = rows.rows[0]!;
     return { openCount: Number(row.open_count), lastOpenedAt: row.last_opened_at?.toISOString() ?? null };
