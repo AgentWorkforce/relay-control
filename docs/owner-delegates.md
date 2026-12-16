@@ -351,8 +351,9 @@ stripped. The cut is at 80 characters on a code point boundary, so an emoji is n
 - `own_owner`: the approval's owner is the recipient's owner.
 - `code_owners` (the relay-node default): additionally a code owner of each
   action's target.
-  - **Repo targets** (`owner/repo`, `owner/repo#N`, and every `release`
-    target, which starts with its repo) need CODEOWNERS from
+  - **Repo targets** (`owner/repo`, `owner/repo#N`, every `release`
+    target, and a `deploy` target that starts with a repo, such as
+    `owner/repo:prod`) need CODEOWNERS from
     GitHub, read through a verified, linked GitHub account. relay-control has
     no verified person-to-GitHub link, so these **fail closed** with
     `recipient_policy`. When they are supported, the rules are Cloud's: a
