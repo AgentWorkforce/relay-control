@@ -132,8 +132,8 @@ tags:
         addressed by alias. A private key stored in Postgres is not a fallback.
   - name: Session shares
     description: |
-      One-session read-only links, default off (SESSION_SHARES_ENABLED=true
-      enables). The MCP group offers create_share, list_shares, revoke_share and
+      One-session read-only links, default off (select session_shares in
+      SELFHOST_FEATURES). The MCP group offers create_share, list_shares, revoke_share and
       open_share(url, part=summary|analysis|transcript, cursor). create_share
       may default to the caller's session only from verified native session
       context; otherwise it requires sessionId and source. Agent output marks
@@ -15241,7 +15241,7 @@ components:
           description: True when the session access routes are configured (SESSION_READ_MINT_INCLUDE_READER_KIND and SESSION_READ_API_MCP_READS on, and a History URL configured), so the dashboard may offer per-session access management. Configuration availability only; it grants nothing, and the routes still check rth:read and relaygate still decides who administers each session.
         session_shares:
           type: boolean
-          description: True when SESSION_SHARES_ENABLED=true and the share backend is configured. Default false.
+          description: True only when session_shares is selected in SELFHOST_FEATURES and the authoritative share-check backend is available. Default false.
         enrollment_keys:
           type: boolean
           description: Always true. POST /api/v1/auth/enrollment/token exchanges desktop enrollment keys.

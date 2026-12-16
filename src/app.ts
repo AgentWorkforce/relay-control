@@ -572,6 +572,9 @@ export function createApp(input: {
       session_delete_own: sessionDeleteOwn,
       // Session reads follow per-session access (docs/sessions-read-api.md#session-access).
       session_access: sessionAccessConfigured(config) && Boolean(config.relayhistoryUrl),
+      // Share checks require an authoritative Pipeline owner and fence verdict.
+      // Selection alone cannot advertise an unavailable share implementation.
+      session_shares: features.session_shares && false,
       // Desktop enrollment keys (docs/identity.md): always served.
       enrollment_keys: true,
       // Member self-mint at POST /api/v1/me/enrollment-keys (SELFHOST_ENROLLMENT_SELF_RENEWAL).
