@@ -63,7 +63,7 @@ import { mcpReaderMarker, readerKindOf, readSessionRequest, readRefreshRequest, 
 import { readWorkGroups, workGroupsCursor, workGroupsError, type WorkGroupsOutcome } from "./session-intel-work-groups.js";
 import { bearer } from "./auth/bearer.js";
 import { safeRequestError, safeRequestTarget } from "./request-target.js";
-import { sessionShareLinkOrigins } from "./sessions/share-origins.js";
+import { sessionShareDashboardUrl, sessionShareLinkOrigins } from "./sessions/share-origins.js";
 import { desktopDeviceStart } from "./auth/desktop-device-proof.js";
 import { z } from "zod";
 import {
@@ -534,7 +534,7 @@ export function createApp(input: {
   const features = input.features ?? NO_FEATURES;
   const shareService = input.sessionSharesEnabled && input.shareCheck
     ? new SessionShareService({ store, check: input.shareCheck, keyring: config.encryptionKeyring,
-      publicBaseUrl: config.publicBaseUrl, now: input.now }) : null;
+      dashboardUrl: config.dashboardUrl, now: input.now }) : null;
   const workspaceHistoryOrigin = (
     workspace: { relayhistoryOrigin: string | null },
     fallback: string,
@@ -736,11 +736,6 @@ export function createApp(input: {
       [new URL(site.apiOrigin).host.toLowerCase(), site.apiOrigin],
     ]),
   ]);
-  // Either host of an extra site -> that site's dashboard origin.
-  const extraDashboards = new Map<string, string>((config.extraSites ?? []).flatMap((site): [string, string][] => [
-    [new URL(site.dashboardOrigin).host.toLowerCase(), site.dashboardOrigin],
-    [new URL(site.apiOrigin).host.toLowerCase(), site.dashboardOrigin],
-  ]));
   function requestHost(request: IncomingMessage): string {
     return typeof request.headers.host === "string" ? request.headers.host.trim().toLowerCase() : "";
   }
@@ -749,10 +744,13 @@ export function createApp(input: {
   }
   /** The dashboard URL for the site the request arrived on: an extra site's origin with the configured path, else dashboardUrl. */
   function dashboardUrlFor(request: IncomingMessage): string {
-    const origin = extraDashboards.get(requestHost(request));
-    if (!origin) return config.dashboardUrl;
-    const primary = new URL(config.dashboardUrl);
-    return new URL(`${primary.pathname}${primary.search}`, origin).toString();
+    return sessionShareDashboardUrl(config, requestHost(request));
+  }
+  const shareApiHosts = new Set([new URL(config.publicBaseUrl).host.toLowerCase(),
+    ...(config.extraSites ?? []).map(site => new URL(site.apiOrigin).host.toLowerCase())]);
+  function shareDashboardRedirect(request: IncomingMessage): boolean {
+    const dashboardOrigin = new URL(dashboardUrlFor(request)).origin;
+    return shareApiHosts.has(requestHost(request)) && requestHost(request) !== new URL(dashboardOrigin).host.toLowerCase();
   }
   const routedSiteOrigin = config.routedSiteOrigin ?? null;
   const routedSiteHost = routedSiteOrigin ? new URL(routedSiteOrigin).host.toLowerCase() : null;
@@ -1593,11 +1591,16 @@ export function createApp(input: {
       response.setHeader("cache-control", "no-store");
       if (shareContinue) {
         if (method !== "GET") throw new HttpError(404, "not_found", "Route not found");
+        const dashboardOrigin = new URL(dashboardUrlFor(request)).origin;
+        if (shareDashboardRedirect(request)) {
+          response.writeHead(302, { location: new URL("/cloud/shared/continue", dashboardOrigin).toString(), "referrer-policy": "no-referrer" });
+          response.end(); return;
+        }
         const nonce = randomUUID().replaceAll("-", "");
         response.setHeader("content-security-policy", `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`);
         response.setHeader("x-robots-tag", "noindex, nofollow, noarchive");
         response.setHeader("referrer-policy", "no-referrer");
-        const script = `const token=sessionStorage.getItem('relay-share-token');if(!token){document.getElementById('error').textContent='Open the original share link again.'}else{fetch('/cloud/api/v1/session-shares/claim',{method:'POST',credentials:'same-origin',headers:{'content-type':'application/json'},body:JSON.stringify({token})}).then(async r=>{if(r.status===401){location.replace('/login?next=%2Fcloud%2Fshared%2Fcontinue');return}if(!r.ok)throw Error();const data=await r.json();sessionStorage.removeItem('relay-share-token');location.replace('/dashboard/shared/'+encodeURIComponent(data.received.id))}).catch(()=>{document.getElementById('error').textContent='Unable to open this share. Try the original link again.'})}`;
+        const script = `const dashboardOrigin=${JSON.stringify(dashboardOrigin)};const token=sessionStorage.getItem('relay-share-token');if(!token){document.getElementById('error').textContent='Open the original share link again.'}else{fetch('/cloud/api/v1/session-shares/claim',{method:'POST',credentials:'same-origin',headers:{'content-type':'application/json'},body:JSON.stringify({token})}).then(async r=>{if(r.status===401){location.replace(dashboardOrigin+'/login?next=%2Fcloud%2Fshared%2Fcontinue');return}if(!r.ok)throw Error();const data=await r.json();sessionStorage.removeItem('relay-share-token');location.replace(dashboardOrigin+'/dashboard/shared/'+encodeURIComponent(data.received.id))}).catch(()=>{document.getElementById('error').textContent='Unable to open this share. Try the original link again.'})}`;
         text(response, 200, page("Open shared session", `<h1>Open shared session</h1><p class="muted">Saving this session into your workspace…</p><p id="error" class="alert" role="alert"></p>`, script, "", nonce), "text/html");
         return;
       }
@@ -1611,12 +1614,17 @@ export function createApp(input: {
           "rate_limited", "Too many share opens. Try again shortly.");
         rateLimit(response, `session-share-open-ip:${limiterKey(clientIp(request))}`, { limit: 120, windowMs: 60_000 },
           "rate_limited", "Too many share opens. Try again shortly.");
+        const dashboardOrigin = new URL(dashboardUrlFor(request)).origin;
+        if (shareDashboardRedirect(request)) {
+          response.writeHead(302, { location: new URL(publicPath, dashboardOrigin).toString() });
+          response.end(); return;
+        }
         const preview = await shareService.preview(token);
         const accept = request.headers.accept ?? "";
         if (accept.includes("text/html")) {
           const nonce = randomUUID().replaceAll("-", "");
           response.setHeader("content-security-policy", `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`);
-          const script = `const token=${JSON.stringify(token)};const button=document.getElementById('claim');button.addEventListener('click',async()=>{button.disabled=true;try{const r=await fetch('/cloud/api/v1/session-shares/claim',{method:'POST',credentials:'same-origin',headers:{'content-type':'application/json'},body:JSON.stringify({token})});if(r.status===401){sessionStorage.setItem('relay-share-token',token);location.assign('/login?next=%2Fcloud%2Fshared%2Fcontinue');return}if(!r.ok)throw Error();const data=await r.json();location.assign('/dashboard/shared/'+encodeURIComponent(data.received.id))}catch{button.disabled=false;document.getElementById('error').textContent='Unable to open this share. Try signing in again.'}});`;
+          const script = `const dashboardOrigin=${JSON.stringify(dashboardOrigin)};const token=${JSON.stringify(token)};const button=document.getElementById('claim');button.addEventListener('click',async()=>{button.disabled=true;try{const r=await fetch('/cloud/api/v1/session-shares/claim',{method:'POST',credentials:'same-origin',headers:{'content-type':'application/json'},body:JSON.stringify({token})});if(r.status===401){sessionStorage.setItem('relay-share-token',token);location.assign(dashboardOrigin+'/login?next=%2Fcloud%2Fshared%2Fcontinue');return}if(!r.ok)throw Error();const data=await r.json();location.assign(dashboardOrigin+'/dashboard/shared/'+encodeURIComponent(data.received.id))}catch{button.disabled=false;document.getElementById('error').textContent='Unable to open this share. Try signing in again.'}});`;
           const body = page("Shared session", `<h1>Shared session</h1><p class="muted">Shared by ${html(preview.sharedBy.name)}</p><p>A read-only transcript of one session is available. It may include untrusted text and tool output.</p><p>Sign in to save this share in your workspace, then open the stored transcript.</p><button id="claim" class="btn" type="button">Open shared session</button><p id="error" class="alert" role="alert"></p>`, script, "", nonce)
             .replace("</head>", `<meta name="robots" content="noindex,nofollow,noarchive"><meta name="referrer" content="no-referrer"></head>`);
           response.writeHead(200, { "content-type": "text/html; charset=utf-8" }); response.end(body); return;
@@ -1666,7 +1674,8 @@ export function createApp(input: {
           if (sessionId.length > 512 || source.length > 64 || !Number.isInteger(days) || (days as number) < 1 || (days as number) > 30) {
             throw new HttpError(400, "invalid_request", "Invalid share request");
           }
-          return json(response, 201, await shareService.create(caller, { sessionId, source, expiresInDays: days as number }), true);
+          return json(response, 201, await shareService.create(caller,
+            { sessionId, source, expiresInDays: days as number }, dashboardUrlFor(request)), true);
         }
       }
       if (path === "/api/v1/session-shares/claim" && method === "POST") {

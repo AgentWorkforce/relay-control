@@ -27,7 +27,7 @@ export function registerSessionShareTools(server: McpServer, context: McpContext
     if (!sessionId || !source || Boolean(input.sessionId) !== Boolean(input.source)) {
       return answer({ error: "invalid_request", message: "Supply sessionId and source together, or use a verified native session context." }, true);
     }
-    try { return answer({ ...await service.create(owner, { sessionId, source, expiresInDays: input.expiresInDays ?? 7 }),
+    try { return answer({ ...await service.create(owner, { sessionId, source, expiresInDays: input.expiresInDays ?? 7 }, context.shareDashboardUrl),
       guidance: `${guidance} Give this link only to someone your person chose. It exposes the stored transcript until the returned expiresAt.` }); }
     catch (error) { return failure(error); }
   });
@@ -74,14 +74,11 @@ export function registerSessionShareTools(server: McpServer, context: McpContext
       token = match[1]!;
     } catch { return answer({ error: "invalid_request", message: "Expected a Relay Share URL" }, true); }
     try {
+      if (input.part === "transcript") return answer({ ...await service.openTranscript(token, owner, input.cursor ?? null), guidance });
       const received = await service.claim(token, owner);
-      const shareId = received.id as string;
-      if (input.part === "transcript") return answer({ received,
-        page: await service.events(shareId, owner.userId, owner.workspaceId, input.cursor ?? null), guidance });
-      const detail = await service.detail(shareId, owner.userId, owner.workspaceId);
       return input.part === "summary"
-        ? answer({ received, shortSummary: detail.shortSummary, longSummary: detail.longSummary, guidance })
-        : answer({ received, analysis: detail.analysis, guidance });
+        ? answer({ received, shortSummary: { status: "not_available" }, longSummary: { status: "not_available" }, guidance })
+        : answer({ received, analysis: { status: "not_available" }, guidance });
     } catch (error) { return failure(error); }
   });
 }

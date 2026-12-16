@@ -4,15 +4,17 @@ import type { ControlPlaneStore } from "../store.js";
 import { ShareError } from "./share-service.js";
 import type { SessionShareCheck, ShareCheckVerdict, ShareSessionIdentity } from "./share-check.js";
 
+class SharePageOverflow extends Error {}
+
 /** One owner-scoped Pipeline read per call. No credential or proof is cached. */
 export class PipelineShareCheck implements SessionShareCheck {
-  private supported = true;
+  private unsupportedUntil = 0;
   constructor(private readonly config: SelfhostConfig, private readonly store: ControlPlaneStore,
-    private readonly fetchImpl: typeof fetch = fetch) {}
+    private readonly fetchImpl: typeof fetch = fetch, private readonly now: () => number = Date.now) {}
 
   available(): boolean {
     const api = this.config.sessionReadApi;
-    return this.supported && !!this.config.relayhistoryUrl && !!api?.url && !!api.publicUrl && !!api.secret &&
+    return this.now() >= this.unsupportedUntil && !!this.config.relayhistoryUrl && !!api?.url && !!api.publicUrl && !!api.secret &&
       api.mintReaderKind !== true;
   }
 
@@ -38,7 +40,7 @@ export class PipelineShareCheck implements SessionShareCheck {
         headers: { authorization: `Bearer ${pair.accessToken}`, accept: "application/json", "cache-control": "no-store" } });
     } catch { throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable"); }
     if (response.status === 404 || response.status === 405 || response.status === 501) {
-      this.supported = false;
+      this.unsupportedUntil = this.now() + 60_000;
       await response.body?.cancel();
       throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
     }
@@ -68,7 +70,7 @@ export class PipelineShareCheck implements SessionShareCheck {
         if (size <= 4096) routeError = Buffer.concat(chunks).toString("utf8").includes("relaygate_route_not_proxied");
       } catch { /* A malformed upstream failure is still unavailable. */ }
       if (routeError) {
-        this.supported = false;
+        this.unsupportedUntil = this.now() + 60_000;
         throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
       }
       throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
@@ -88,12 +90,15 @@ export class PipelineShareCheck implements SessionShareCheck {
           const item = await reader.read();
           if (item.done) break;
           size += item.value.byteLength;
-          if (size > 4_194_304) throw Error();
+          if (size > 1_048_576) throw new SharePageOverflow();
           chunks.push(item.value);
         }
       } finally { await reader.cancel(); }
       body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
-    } catch { throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable"); }
+    } catch (error) {
+      if (error instanceof SharePageOverflow) throw error;
+      throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
+    }
     if (!body || typeof body !== "object" || Array.isArray(body)) throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
     const result = body as Record<string, unknown>;
     if (result.sessionId !== identity.sessionId || result.source !== identity.source || typeof result.eligible !== "boolean") {
@@ -129,7 +134,14 @@ export class PipelineShareCheck implements SessionShareCheck {
   }
 
   async events(identity: ShareSessionIdentity, cursor: string | null): Promise<{ attested: ShareSessionIdentity; data: unknown }> {
-    return { attested: identity, data: cursor ? await this.page(identity, cursor, 200) : await this.firstPage(identity, 200) };
+    for (const limit of [50, 10, 1]) {
+      try {
+        return { attested: identity, data: cursor ? await this.page(identity, cursor, limit) : await this.firstPage(identity, limit) };
+      } catch (error) {
+        if (!(error instanceof SharePageOverflow)) throw error;
+      }
+    }
+    throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
   }
 
   private async firstPage(identity: ShareSessionIdentity, limit: number): Promise<unknown> {

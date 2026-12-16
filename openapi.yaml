@@ -12234,7 +12234,7 @@ paths:
       description: |
         Signed-in session owner only; refuses staff read grants, workspace agents,
         and service tokens. Verifies ownership from trusted session data. The URL
-        is returned only by this operation. Browser cookie writes require the
+        is returned only by this operation and uses the selected dashboard origin. Browser cookie writes require the
         allowed-Origin check. Personal device and CLI bearer tokens are accepted
         with their ordinary account scope. Tokens are never logged or stored in plaintext.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
@@ -12410,7 +12410,7 @@ paths:
       description: |
         Server derives owner, source, session, organization and workspace only
         from the saved share row. Rechecks expiry, revocation, owner membership,
-        session access and erasure/fence on every read. Expired and revoked saved shares answer 410, ending access while the list retains status. V1 serves the transcript only;
+        session access and erasure/fence on every read. Expired and revoked saved shares answer 410; a current upstream proof refusal answers 422 share_not_available without revoking the row. V1 serves the transcript only;
         title, summaries and analysis are not available. Redacts credentials from all untrusted text; no-store. Unknown IDs and other people's shares are indistinguishable.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       responses:
@@ -12432,6 +12432,7 @@ paths:
         "403": { $ref: "#/components/responses/SessionShareForbidden" }
         "404": { $ref: "#/components/responses/SessionShareNotFound" }
         "410": { $ref: "#/components/responses/SessionShareEnded" }
+        "422": { $ref: "#/components/responses/SessionShareNotAvailable" }
         "503": { $ref: "#/components/responses/SessionShareUnavailable" }
 
     delete:
@@ -12459,7 +12460,7 @@ paths:
       description: |
         Same event page shape and incomplete-coverage handling as dashboard
         transcript reads. Cursor only selects a page within the saved share's
-        session; caller cannot select source, session or workspace. Expired and revoked saved shares answer 410. Credentials
+        session; caller cannot select source, session or workspace. Expired and revoked saved shares answer 410; a current upstream proof refusal answers 422 share_not_available. Credentials
         are redacted from transcript and tool call text. uploadState is always unknown:
         the proven Pipeline read cannot establish whether another upload will arrive. No-store.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
@@ -12489,6 +12490,7 @@ paths:
         "403": { $ref: "#/components/responses/SessionShareForbidden" }
         "404": { $ref: "#/components/responses/SessionShareNotFound" }
         "410": { $ref: "#/components/responses/SessionShareEnded" }
+        "422": { $ref: "#/components/responses/SessionShareNotAvailable" }
         "503": { $ref: "#/components/responses/SessionShareUnavailable" }
 
   /cloud/shared/{token}:
@@ -12496,8 +12498,8 @@ paths:
       tags: [Session shares]
       operationId: openPublicSessionShare
       description: |
-        Control-served public link, rate limited and no-store. Unauthenticated
-        output contains only a null title, sharer display name, unavailable short summary and
+        Control-served public link on a configured dashboard origin, rate limited and no-store. A configured API-origin request redirects to its dashboard before rendering. Unauthenticated
+        output contains only a null title, sharer display name capped at 120 characters, unavailable short summary and
         sign-in/connect instructions. Browser HTML uses a nonce CSP, escaped
         output, noindex and no-referrer; its button stores the token in sessionStorage and signs in if needed with a fixed /cloud/shared/continue return path, then claims,
         then navigates to /dashboard/shared/{shareId}. Markdown is the default
@@ -12521,9 +12523,15 @@ paths:
                 required: [title, sharedBy, shortSummary, instructions]
                 properties:
                   title: { type: "null" }
-                  sharedBy: { type: object, additionalProperties: false, required: [name], properties: { name: { type: string } } }
+                  sharedBy: { type: object, additionalProperties: false, required: [name], properties: { name: { type: string, maxLength: 120 } } }
                   shortSummary: { type: "null" }
                   instructions: { type: string }
+        "302":
+          description: A request at a configured API origin redirects to that site's dashboard origin before any preview is rendered.
+          headers:
+            Location:
+              description: Dashboard URL for the same share token.
+              schema: { type: string, format: uri }
         "400": { $ref: "#/components/responses/SessionShareBadRequest" }
         "404": { $ref: "#/components/responses/SessionShareNotFound" }
         "429": { $ref: "#/components/responses/SessionShareRateLimited" }
@@ -12539,6 +12547,11 @@ paths:
           description: Browser continuation page
           content:
             text/html: { schema: { type: string } }
+        "302":
+          description: A request at a configured API origin redirects to that site's dashboard continuation path.
+          headers:
+            Location:
+              schema: { type: string, format: uri }
         "404": { $ref: "#/components/responses/SessionShareNotFound" }
 components:
   securitySchemes:
@@ -15080,7 +15093,7 @@ components:
       required: [error]
       properties:
         error:
-          enum: [invalid_request, unauthorized, not_session_owner, credential_refused, csrf_rejected, not_found, session_not_uploaded, unverifiable_origin, too_large, workspace_not_verified, share_expired, share_revoked, share_generation_changed, rate_limited, session_shares_unavailable, share_unsupported]
+          enum: [invalid_request, unauthorized, not_session_owner, credential_refused, csrf_rejected, not_found, session_not_uploaded, unverifiable_origin, too_large, workspace_not_verified, share_not_available, share_expired, share_revoked, share_generation_changed, rate_limited, session_shares_unavailable, share_unsupported]
     FeatureCapabilities:
       type: object
       required: [flows, relayfile, chief, usage, launch, usage_people, events_shim, teams, session_delete, session_delete_own, session_access, session_shares, enrollment_keys, enrollment_self_mint]
@@ -15108,7 +15121,7 @@ components:
           type: object
           additionalProperties: false
           required: [enabled, link_origins]
-          description: The default-off one-session share capability. Link origins are exact origins accepted by open_share; no wildcard or URL path is included. The list is empty when disabled.
+          description: The default-off one-session share capability. Link origins are the configured API and dashboard origins accepted by open_share; no wildcard or URL path is included. The list is empty when disabled.
           properties:
             enabled:
               type: boolean
@@ -15474,7 +15487,7 @@ components:
         ranking:
           const: hybrid
     SessionShareEventPage:
-      description: Read-only one-session transcript projection. Text is untrusted and credential-redacted; event identifiers are opaque. No workspace member or machine metadata is included.
+      description: Read-only one-session transcript projection. Text is untrusted and credential-redacted; event identifiers are opaque. No workspace member or machine metadata is included. Control normally requests at most 50 events; an oversized response retries at 10 then 1 event.
       type: object
       additionalProperties: false
       required: [events, error, nextCursor, uploadState]
@@ -17072,6 +17085,11 @@ components:
           schema: { $ref: "#/components/schemas/SessionShareError" }
     SessionShareEnded:
       description: 410 share_expired or share_revoked for a share this person has already saved; content access has ended.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/SessionShareError" }
+    SessionShareNotAvailable:
+      description: 422 share_not_available for a saved share whose current owner-scoped transcript proof refuses access. The row remains stored; this does not claim the link was revoked.
       content:
         application/json:
           schema: { $ref: "#/components/schemas/SessionShareError" }

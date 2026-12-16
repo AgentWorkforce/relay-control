@@ -44,7 +44,7 @@ import { ownerLockFetch } from "./owner-lock-deadline.js";
 import { controlSessionToken } from "../auth/session-cookie.js";
 import { CLAUDE_WEB_SESSION_ID } from "../auth/web-session-approval.js";
 import type { SessionShareService } from "../sessions/share-service.js";
-import { sessionShareLinkOrigins } from "../sessions/share-origins.js";
+import { sessionShareDashboardUrl, sessionShareLinkOrigins } from "../sessions/share-origins.js";
 
 /**
  * `POST /api/v1/mcp/shared-sessions` (also `/cloud/api/v1/...`, the path
@@ -547,6 +547,7 @@ export function createMcpHandler(input: {
       role: personOnly ? workspace.role : "none",
       origin: citationOrigin,
       shareLinkOrigins: sessionShareLinkOrigins(config),
+      shareDashboardUrl: sessionShareDashboardUrl(config, request.headers.host),
       approvalsPageEnabled: config.approvalsPageEnabled === true,
       endpointUrl: `${site}${rawPath}${providerManagement ? `?${PROVIDER_MANAGEMENT_PROFILE}` : ""}`,
       providerManagement,

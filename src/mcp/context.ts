@@ -48,6 +48,8 @@ export type McpContext = {
   origin: string;
   /** Exact public origins this installation accepts for one-session share links. */
   shareLinkOrigins?: readonly string[];
+  /** Dashboard address selected for this request's configured site. */
+  shareDashboardUrl?: string;
   /** Owners can decide approval requests and answer inbox questions on this install. */
   approvalsPageEnabled: boolean;
   /** The URL this request was served at. */

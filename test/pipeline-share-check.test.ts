@@ -14,6 +14,8 @@ test("the production share adapter mints for the owner and reads only the proven
   const reads: string[] = [];
   let status = 200;
   let refusal: string | null = null;
+  let overflow = false;
+  let workspaceHeader = owner.ownerWorkspaceId;
   const server = createServer(async (request, response) => {
     if (request.url === "/internal/v1/session-read/sessions") {
       assert.equal(request.headers.authorization, "Bearer issuer-secret");
@@ -31,7 +33,10 @@ test("the production share adapter mints for the owner and reads only the proven
     reads.push(request.url ?? "");
     assert.equal(request.headers.authorization, `Bearer rth_at_read_${"a".repeat(43)}`);
     if (status !== 200) { response.writeHead(status); response.end(status === 502 ? JSON.stringify({ error: "relaygate_route_not_proxied" }) : ""); return; }
-    response.writeHead(200, { "content-type": "application/json", "x-relayhistory-workspace-id": owner.ownerWorkspaceId });
+    response.writeHead(200, { "content-type": "application/json", "x-relayhistory-workspace-id": workspaceHeader });
+    if (overflow && Number(new URL(request.url ?? "/", origin).searchParams.get("limit")) > 1) {
+      response.end("x".repeat(1_048_600)); return;
+    }
     if (refusal) { response.end(JSON.stringify({ sessionId: owner.sessionId, source: owner.source, eligible: false, reason: refusal })); return; }
     response.end(JSON.stringify({ sessionId: owner.sessionId, source: owner.source, eligible: true, generation: "one",
       uploadState: "unknown", title: null, summary: { short: { status: "not_available" }, long: { status: "not_available" } },
@@ -40,7 +45,8 @@ test("the production share adapter mints for the owner and reads only the proven
   const origin = await listen(server); t.after(() => close(server));
   const config = { relayhistoryUrl: origin, sessionReadApi: { url: origin, publicUrl: origin, secret: "issuer-secret", mintReaderKind: false } } as SelfhostConfig;
   const store = { memberRole: async () => "member" } as unknown as ControlPlaneStore;
-  const check = new PipelineShareCheck(config, store);
+  let now = 1_000;
+  const check = new PipelineShareCheck(config, store, fetch, () => now);
   assert.equal(check.available(), true);
   assert.deepEqual(await check.verify(owner), { outcome: "owned_live_readable", attested: owner });
   await check.events(owner, null);
@@ -50,6 +56,15 @@ test("the production share adapter mints for the owner and reads only the proven
   assert.ok(reads.every(path => path.startsWith(`/v1/sessions/${owner.sessionId}/share-transcript?`) &&
     path.includes(`workspace=${owner.ownerWorkspaceId}`) && path.includes(`source=${owner.source}`)));
   assert.ok(reads[0]?.includes("limit=1"));
+  workspaceHeader = "another-workspace";
+  assert.deepEqual(await check.verify(owner), { outcome: "unavailable" });
+  workspaceHeader = owner.ownerWorkspaceId;
+  overflow = true;
+  const beforeOverflow = reads.length;
+  await check.events(owner, null);
+  assert.deepEqual(reads.slice(beforeOverflow).map(path => new URL(path, origin).searchParams.get("limit")),
+    ["50", "10", "1"], "an oversized page retries with smaller limits only");
+  overflow = false;
   refusal = "not_found";
   assert.deepEqual(await check.verify(owner), { outcome: "refused", reason: "not_found" });
   refusal = null;
@@ -61,7 +76,11 @@ test("the production share adapter mints for the owner and reads only the proven
   status = 404;
   assert.deepEqual(await check.verify(owner), { outcome: "unsupported" });
   assert.equal(check.available(), false);
-  assert.equal(reads.length, 8);
+  assert.equal(reads.length, 12);
+  now += 60_001;
+  assert.equal(check.available(), true, "a missing route is rechecked after the short support hold");
+  status = 200;
+  assert.deepEqual(await check.verify(owner), { outcome: "owned_live_readable", attested: owner });
   const kindRequired = new PipelineShareCheck({ ...config, sessionReadApi: { ...config.sessionReadApi!, mintReaderKind: true } }, store);
   assert.equal(kindRequired.available(), false);
   assert.deepEqual(await kindRequired.verify(owner), { outcome: "unsupported" });
