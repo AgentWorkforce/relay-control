@@ -11,6 +11,7 @@ export class ShareError extends Error {
 
 const absent = () => new ShareError(404, "not_found", "Share not found");
 const unavailable = () => new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
+const rateLimited = (error: unknown): error is ShareError => error instanceof ShareError && error.status === 429;
 const ended = (status: "expired" | "revoked") => new ShareError(410, `share_${status}`, "This share has ended");
 const proofRefusal = (reason: unknown): ShareError => {
   if (["too_large", "unverifiable_origin", "workspace_not_verified"].includes(String(reason))) {
@@ -51,14 +52,14 @@ export class SessionShareService {
     if (!this.matches(identity, result.attested)) throw new AttestationMismatch();
     return result.data;
   }
-  private async live(row: ShareRow, saved = false): Promise<void> {
+  private async live(row: ShareRow, saved = false, readerUserId = row.owner_user_id): Promise<void> {
     const status = shareStatus(row, this.now());
     if (status !== "active") throw saved ? ended(status) : absent();
     const role = await this.deps.store.memberRole(row.owner_organization_id, row.owner_user_id);
     if (!role) throw saved ? ended("revoked") : absent();
     let verdict: Awaited<ReturnType<SessionShareCheck["verify"]>>;
-    try { verdict = await this.deps.check.verify(this.identity(row)); }
-    catch { throw unavailable(); }
+    try { verdict = await this.deps.check.verify(this.identity(row), readerUserId); }
+    catch (error) { if (rateLimited(error)) throw error; throw unavailable(); }
     if (verdict.outcome === "unsupported") throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
     if (verdict.outcome === "unavailable") throw unavailable();
     if (verdict.outcome === "refused") throw saved ? proofRefusal(verdict.reason) : absent();
@@ -71,7 +72,7 @@ export class SessionShareService {
     const identity: ShareSessionIdentity = { ownerUserId: owner.userId, ownerOrganizationId: owner.organizationId,
       ownerWorkspaceId: owner.workspaceId, sessionId: input.sessionId, source: input.source };
     let verdict: Awaited<ReturnType<SessionShareCheck["verify"]>>;
-    try { verdict = await this.deps.check.verify(identity); } catch { throw unavailable(); }
+    try { verdict = await this.deps.check.verify(identity, owner.userId); } catch (error) { if (rateLimited(error)) throw error; throw unavailable(); }
     if (verdict.outcome === "unsupported") throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
     if (verdict.outcome === "unavailable") throw unavailable();
     if (verdict.outcome === "refused" && verdict.reason === "not_found") {
@@ -161,7 +162,7 @@ export class SessionShareService {
   }
   private async claimCandidate(token: string, recipient: { userId: string; organizationId: string; workspaceId: string }): Promise<ShareRow> {
     if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw absent();
-    const byToken = this.claimLimiter.consume(`share-token:${shareTokenHash(token)}`, 30, 60_000);
+    const byToken = this.claimLimiter.consume(`share-token-user:${shareTokenHash(token)}:${recipient.userId}`, 30, 60_000);
     const byUser = this.claimLimiter.consume(`share-user:${recipient.userId}`, 60, 60_000);
     if (!byToken.allowed || !byUser.allowed) throw new ShareError(429, "rate_limited", "Too many claim attempts");
     const row = await this.rows.findByToken(token);
@@ -172,7 +173,7 @@ export class SessionShareService {
   }
   async claim(token: string, recipient: { userId: string; organizationId: string; workspaceId: string }): Promise<Record<string, unknown>> {
     const row = await this.claimCandidate(token, recipient);
-    await this.live(row);
+    await this.live(row, false, recipient.userId);
     const saved = await this.rows.claim(row, { userId: recipient.userId, organizationId: recipient.organizationId, workspaceId: recipient.workspaceId });
     if (!saved) throw absent();
     const received = await this.receivedRow(saved);
@@ -192,10 +193,12 @@ export class SessionShareService {
   }
   private async saved(shareId: string, userId: string, workspaceId: string): Promise<ReceiptRow> {
     const row = await this.storedSaved(shareId, userId, workspaceId);
-    await this.live(row, true);
+    await this.live(row, true, userId);
     return row;
   }
   async detail(shareId: string, userId: string, workspaceId: string): Promise<Record<string, unknown>> {
+    const permitted = this.savedPageLimiter.consume(`share-detail-user:${userId}`, 120, 60_000);
+    if (!permitted.allowed) throw new ShareError(429, "rate_limited", "Too many share details");
     const row = await this.saved(shareId, userId, workspaceId);
     // Mark only a successful signed-in detail view, once per recipient.
     await this.rows.markOpened(row.id, userId, workspaceId);
@@ -219,8 +222,9 @@ export class SessionShareService {
     const identity = this.identity(row);
     const upstreamCursor = this.decodeCursor(cursor, shareId, userId);
     let raw: unknown;
-    try { raw = await this.checkedRead(identity, this.deps.check.events(identity, upstreamCursor)); }
+    try { raw = await this.checkedRead(identity, this.deps.check.events(identity, upstreamCursor, userId)); }
     catch (error) {
+      if (rateLimited(error)) throw error;
       if (error instanceof ShareError && error.code === "too_large") throw saved ? proofRefusal("too_large") : absent();
       if (error instanceof ShareError &&
           ((error.status === 409 && error.code === "share_generation_changed") || error.code === "share_unsupported")) throw error;
@@ -253,7 +257,11 @@ export class SessionShareService {
       ...(incomplete ? { incomplete: { reason: (incomplete as { reason: string }).reason } } : {}) };
   }
   async events(shareId: string, userId: string, workspaceId: string, cursor: string | null): Promise<Record<string, unknown>> {
+    const lookup = this.savedPageLimiter.consume(`share-link-lookup:${userId}`, 120, 60_000);
+    if (!lookup.allowed) throw new ShareError(429, "rate_limited", "Too many share pages");
     const row = await this.storedSaved(shareId, userId, workspaceId);
+    const permitted = this.savedPageLimiter.consume(`share-saved-page:${row.id}:${userId}`, 120, 60_000);
+    if (!permitted.allowed) throw new ShareError(429, "rate_limited", "Too many share pages");
     const page = await this.readPage(row, userId, cursor);
     await this.storedSaved(shareId, userId, workspaceId);
     return page;

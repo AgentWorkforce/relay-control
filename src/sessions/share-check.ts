@@ -15,6 +15,6 @@ export type ShareCheckVerdict =
 
 export interface SessionShareCheck {
   available?(): boolean;
-  verify(identity: ShareSessionIdentity): Promise<ShareCheckVerdict>;
-  events(identity: ShareSessionIdentity, cursor: string | null): Promise<{ attested: ShareSessionIdentity; data: unknown }>;
+  verify(identity: ShareSessionIdentity, readerUserId: string): Promise<ShareCheckVerdict>;
+  events(identity: ShareSessionIdentity, cursor: string | null, readerUserId: string): Promise<{ attested: ShareSessionIdentity; data: unknown }>;
 }

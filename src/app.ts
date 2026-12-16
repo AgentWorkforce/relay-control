@@ -1613,7 +1613,7 @@ export function createApp(input: {
         const token = sharePublic[1]!;
         rateLimit(response, `session-share-open-ip:${limiterKey(clientIp(request))}`, { limit: 120, windowMs: 60_000 },
           "rate_limited", "Too many share opens. Try again shortly.");
-        rateLimit(response, capabilityRateLimitKey("session-share-open", token), { limit: 30, windowMs: 60_000 },
+        rateLimit(response, capabilityRateLimitKey("session-share-open", `${token}:${limiterKey(clientIp(request))}`), { limit: 30, windowMs: 60_000 },
           "rate_limited", "Too many share opens. Try again shortly.");
         const dashboardOrigin = new URL(dashboardUrlFor(request)).origin;
         if (shareDashboardRedirect(request)) {
@@ -1685,7 +1685,7 @@ export function createApp(input: {
       if (path === "/api/v1/session-shares/claim" && method === "POST") {
         const body = await requestObject(request, 4096);
         const claimToken = stringField(body, "token")!;
-        rateLimit(response, capabilityRateLimitKey("session-share-claim", claimToken), { limit: 20, windowMs: 60_000 },
+        rateLimit(response, capabilityRateLimitKey("session-share-claim", `${claimToken}:${caller.userId}`), { limit: 20, windowMs: 60_000 },
           "rate_limited", "Too many claim attempts. Try again shortly.");
         rateLimit(response, `session-share-claim-user:${caller.userId}`, { limit: 60, windowMs: 60_000 },
           "rate_limited", "Too many claim attempts. Try again shortly.");

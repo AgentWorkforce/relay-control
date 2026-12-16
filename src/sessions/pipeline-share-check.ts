@@ -5,6 +5,24 @@ import { ShareError } from "./share-service.js";
 import type { SessionShareCheck, ShareCheckVerdict, ShareSessionIdentity } from "./share-check.js";
 
 class SharePageOverflow extends Error {}
+const inFlightByUser = new Map<string, number>();
+let inFlightTotal = 0;
+
+function reserveRead(userId: string): () => void {
+  const count = inFlightByUser.get(userId) ?? 0;
+  if (count >= 4 || inFlightTotal >= 16) throw new ShareError(429, "rate_limited", "Too many session share reads");
+  inFlightByUser.set(userId, count + 1);
+  inFlightTotal++;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    const remaining = (inFlightByUser.get(userId) ?? 1) - 1;
+    if (remaining) inFlightByUser.set(userId, remaining);
+    else inFlightByUser.delete(userId);
+    inFlightTotal--;
+  };
+}
 
 /** One owner-scoped Pipeline read per call. No credential or proof is cached. */
 export class PipelineShareCheck implements SessionShareCheck {
@@ -18,8 +36,14 @@ export class PipelineShareCheck implements SessionShareCheck {
       api.mintReaderKind !== true;
   }
 
-  private async page(identity: ShareSessionIdentity, cursor: string | null, limit: number): Promise<unknown> {
+  private async page(identity: ShareSessionIdentity, cursor: string | null, limit: number, readerUserId: string): Promise<unknown> {
     if (!this.available()) throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
+    const release = reserveRead(readerUserId);
+    try { return await this.fetchPage(identity, cursor, limit); }
+    finally { release(); }
+  }
+
+  private async fetchPage(identity: ShareSessionIdentity, cursor: string | null, limit: number): Promise<unknown> {
     const role = await this.store.memberRole(identity.ownerOrganizationId, identity.ownerUserId);
     if (!role) return { eligible: false, reason: "not_owner" };
     const api = this.config.sessionReadApi!;
@@ -125,12 +149,13 @@ export class PipelineShareCheck implements SessionShareCheck {
     return result;
   }
 
-  async verify(identity: ShareSessionIdentity): Promise<ShareCheckVerdict> {
+  async verify(identity: ShareSessionIdentity, readerUserId: string): Promise<ShareCheckVerdict> {
     let page: Record<string, unknown>;
-    try { page = await this.firstPage(identity, 1) as Record<string, unknown>; }
+    try { page = await this.firstPage(identity, 1, readerUserId) as Record<string, unknown>; }
     catch (error) {
       if (error instanceof ShareError && error.code === "share_unsupported") return { outcome: "unsupported" };
       if (error instanceof ShareError && error.code === "too_large") return { outcome: "refused", reason: "too_large" };
+      if (error instanceof ShareError && error.status === 429) throw error;
       return { outcome: "unavailable" };
     }
     if (page.eligible !== true) return { outcome: "refused", reason: page.reason as
@@ -138,10 +163,10 @@ export class PipelineShareCheck implements SessionShareCheck {
     return { outcome: "owned_live_readable", attested: identity };
   }
 
-  async events(identity: ShareSessionIdentity, cursor: string | null): Promise<{ attested: ShareSessionIdentity; data: unknown }> {
+  async events(identity: ShareSessionIdentity, cursor: string | null, readerUserId: string): Promise<{ attested: ShareSessionIdentity; data: unknown }> {
     for (const limit of [50, 10, 1]) {
       try {
-        return { attested: identity, data: cursor ? await this.page(identity, cursor, limit) : await this.firstPage(identity, limit) };
+        return { attested: identity, data: cursor ? await this.page(identity, cursor, limit, readerUserId) : await this.firstPage(identity, limit, readerUserId) };
       } catch (error) {
         if (!(error instanceof SharePageOverflow)) throw error;
       }
@@ -149,9 +174,9 @@ export class PipelineShareCheck implements SessionShareCheck {
     throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
   }
 
-  private async firstPage(identity: ShareSessionIdentity, limit: number): Promise<unknown> {
+  private async firstPage(identity: ShareSessionIdentity, limit: number, readerUserId: string): Promise<unknown> {
     for (let attempt = 0; attempt < 3; attempt++) {
-      try { return await this.page(identity, null, limit); }
+      try { return await this.page(identity, null, limit, readerUserId); }
       catch (error) {
         if (!(error instanceof ShareError) || error.code !== "share_generation_changed") throw error;
       }

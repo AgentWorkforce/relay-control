@@ -12339,7 +12339,7 @@ paths:
       description: |
         Signed-in person only. Saves to their current workspace without joining
         the sharer's workspace. Idempotent, rate limited, allowed-Origin checked
-        for cookie writes, no-store. Unknown and unusable tokens are indistinguishable.
+        for cookie writes, no-store. Claims are limited per person and per link/person pair, so one holder cannot exhaust another holder's link quota. Unknown and unusable tokens are indistinguishable.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       requestBody:
         required: true
@@ -12411,7 +12411,7 @@ paths:
         Server derives owner, source, session, organization and workspace only
         from the saved share row. Rechecks expiry, revocation, owner membership,
         session access and erasure/fence on every read. Expired and revoked saved shares answer 410; upstream not_found, not_owner and multiple_owners also end a saved share with 410. Current too_large, unverifiable_origin and workspace_not_verified refusals answer 422 share_not_available without revoking the row. V1 serves the transcript only;
-        title, summaries and analysis are not available. Redacts credentials from all untrusted text; no-store. Unknown IDs and other people's shares are indistinguishable.
+        title, summaries and analysis are not available. Redacts credentials from all untrusted text; no-store. Detail proof reads have a per-user rate limit and all proof reads have four in-flight slots per reader and sixteen per process. Unknown IDs and other people's shares are indistinguishable.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       responses:
         "200":
@@ -12433,6 +12433,7 @@ paths:
         "404": { $ref: "#/components/responses/SessionShareNotFound" }
         "410": { $ref: "#/components/responses/SessionShareEnded" }
         "422": { $ref: "#/components/responses/SessionShareNotAvailable" }
+        "429": { $ref: "#/components/responses/SessionShareRateLimited" }
         "503": { $ref: "#/components/responses/SessionShareUnavailable" }
 
     delete:
@@ -12462,7 +12463,7 @@ paths:
         transcript reads. Cursor only selects a page within the saved share's
         session; caller cannot select source, session or workspace. Expired and revoked saved shares answer 410, as do upstream not_found, not_owner and multiple_owners; current too_large, unverifiable_origin and workspace_not_verified refusals answer 422 share_not_available. Credentials
         are redacted from transcript and tool call text. uploadState is always unknown:
-        the proven Pipeline read cannot establish whether another upload will arrive. No-store.
+        the proven Pipeline read cannot establish whether another upload will arrive. REST and MCP pages share a 120-per-minute per-user limit; proof reads also have four in-flight slots per reader and sixteen per process. No-store.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       parameters:
         - name: cursor
@@ -12491,6 +12492,7 @@ paths:
         "404": { $ref: "#/components/responses/SessionShareNotFound" }
         "410": { $ref: "#/components/responses/SessionShareEnded" }
         "422": { $ref: "#/components/responses/SessionShareNotAvailable" }
+        "429": { $ref: "#/components/responses/SessionShareRateLimited" }
         "503": { $ref: "#/components/responses/SessionShareUnavailable" }
 
   /cloud/shared/{token}:
@@ -12498,7 +12500,7 @@ paths:
       tags: [Session shares]
       operationId: openPublicSessionShare
       description: |
-        Control-served public link on a configured dashboard origin, rate limited per token and per address, and no-store. A configured API-origin request redirects to its dashboard before rendering. The preview uses only stored share state and current owner membership, without a Pipeline read, so it does not promise that transcript content remains available. Unauthenticated
+        Control-served public link on a configured dashboard origin, rate limited per link/address pair and per address, and no-store. A configured API-origin request redirects to its dashboard before rendering. The preview uses only stored share state and current owner membership, without a Pipeline read, so it does not promise that transcript content remains available. Unauthenticated
         output contains only a null title, sharer display name capped at 120 characters, unavailable short summary and
         sign-in/connect instructions. Browser HTML uses a nonce CSP, escaped
         output, noindex and no-referrer; its button stores the token in sessionStorage and signs in if needed with a fixed /cloud/shared/continue return path, then claims,
@@ -17089,7 +17091,7 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/SessionShareError" }
     SessionShareRateLimited:
-      description: 429 rate_limited; bounded public opens and claims.
+      description: 429 rate_limited; bounded public opens, claims, saved transcript pages, detail proofs and concurrent Pipeline reads.
       headers:
         Retry-After:
           required: true
