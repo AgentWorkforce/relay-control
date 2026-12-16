@@ -438,6 +438,28 @@ test("single-session links allow one unrelated org to read only that session and
   const departedList = await request(origin, "/api/v1/session-shares/received", { token: recipientToken });
   assert.equal(departedList.body.shares.find((row: { id: string }) => row.id === departing.body.share.id)?.status, "revoked");
   assert.equal((await request(origin, `/cloud/shared/${departingToken}`, { headers: { accept: "application/json" } })).status, 404);
+
+  // MCP and REST spend one service budget per person, including unsuccessful creations.
+  let refusedMcpCreates = 0;
+  for (let index = 0; index < 21; index++) {
+    const result = await rpc(recipientToken, 100 + index, "create_share", { sessionId: "own-session", source: "codex" });
+    if (result.body.result.structuredContent.error === "rate_limited") refusedMcpCreates++;
+  }
+  assert.ok(refusedMcpCreates >= 1, "MCP creation reaches the shared 20-per-minute budget");
+  const restCreateLimited = await request(origin, `/api/v1/workspaces/${recipientWs}/session-shares`, {
+    method: "POST", token: recipientToken, body: { sessionId: "own-session", source: "codex" },
+  });
+  assert.equal(restCreateLimited.status, 429);
+  assert.equal(restCreateLimited.body.error, "rate_limited");
+  let refusedMcpLists = 0;
+  for (let index = 0; index < 61; index++) {
+    const result = await rpc(recipientToken, 200 + index, "list_shares", {});
+    if (result.body.result.structuredContent.error === "rate_limited") refusedMcpLists++;
+  }
+  assert.ok(refusedMcpLists >= 1, "MCP listing reaches the shared 60-per-minute budget");
+  const restListLimited = await request(origin, "/api/v1/session-shares/received", { token: recipientToken });
+  assert.equal(restListLimited.status, 429);
+  assert.equal(restListLimited.body.error, "rate_limited");
 });
 
 test("session-share routes stay hidden while the feature is off", async t => {

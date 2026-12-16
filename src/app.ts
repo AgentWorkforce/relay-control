@@ -1669,16 +1669,12 @@ export function createApp(input: {
           response.writeHead(204); response.end(); return;
         }
         if (method === "GET") {
-          rateLimit(response, `session-share-list-user:${caller.userId}`, { limit: 60, windowMs: 60_000 },
-            "rate_limited", "Too many share lists. Try again shortly.");
           const rawLimit = url.searchParams.get("limit");
           const limit = rawLimit === null ? 25 : Number(rawLimit);
           return json(response, 200, await shareService.listCreated(caller.userId, caller.workspaceId,
             url.searchParams.get("sessionId") ?? undefined, limit, url.searchParams.get("cursor")), true);
         }
         if (method === "POST") {
-          rateLimit(response, `session-share-create-user:${caller.userId}`, { limit: 20, windowMs: 60_000 },
-            "rate_limited", "Too many share links created. Try again shortly.");
           const body = await requestObject(request, 4096);
           const sessionId = stringField(body, "sessionId")!;
           const source = stringField(body, "source")!;
@@ -1700,8 +1696,6 @@ export function createApp(input: {
         return json(response, 200, { received: await shareService.claim(claimToken, caller) }, true);
       }
       if (path === "/api/v1/session-shares/received" && method === "GET") {
-        rateLimit(response, `session-share-list-user:${caller.userId}`, { limit: 60, windowMs: 60_000 },
-          "rate_limited", "Too many share lists. Try again shortly.");
         const rawLimit = url.searchParams.get("limit");
         const limit = rawLimit === null ? 25 : Number(rawLimit);
         return json(response, 200, await shareService.listReceived(caller.userId, caller.workspaceId,

@@ -39,10 +39,8 @@ export function registerSessionShareTools(server: McpServer, context: McpContext
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, async input => {
     try {
-      const [created, received] = await Promise.all([
-        service.listCreated(owner.userId, owner.workspaceId, input.sessionId, input.limit ?? 25, input.createdCursor ?? null),
-        service.listReceived(owner.userId, owner.workspaceId, input.limit ?? 25, input.receivedCursor ?? null),
-      ]);
+      const { created, received } = await service.listBoth(owner.userId, owner.workspaceId,
+        input.sessionId, input.limit ?? 25, input.createdCursor ?? null, input.receivedCursor ?? null);
       return answer({ created: created.shares, received: received.shares,
         createdNextCursor: created.nextCursor, receivedNextCursor: received.nextCursor, guidance });
     }

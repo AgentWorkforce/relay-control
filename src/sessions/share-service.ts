@@ -25,6 +25,8 @@ export class SessionShareService {
   readonly rows: SessionShareStore;
   private readonly claimLimiter = new RateLimiter();
   private readonly savedPageLimiter = new RateLimiter();
+  private readonly createLimiter = new RateLimiter();
+  private readonly listLimiter = new RateLimiter();
   constructor(private readonly deps: {
     store: ControlPlaneStore; check: SessionShareCheck; keyring: EncryptionKeyring;
     dashboardUrl: string; now?: () => Date;
@@ -64,6 +66,9 @@ export class SessionShareService {
   async create(owner: { userId: string; organizationId: string; workspaceId: string }, input: {
     sessionId: string; source: string; expiresInDays: number;
   }, linkBaseUrl = this.deps.dashboardUrl): Promise<{ share: Record<string, unknown>; url: string }> {
+    if (!this.createLimiter.consume(`share-create-user:${owner.userId}`, 20, 60_000).allowed) {
+      throw new ShareError(429, "rate_limited", "Too many share links created. Try again shortly.");
+    }
     if (!validShareSessionId(input.sessionId)) throw new ShareError(400, "invalid_request", "Invalid session ID");
     const identity: ShareSessionIdentity = { ownerUserId: owner.userId, ownerOrganizationId: owner.organizationId,
       ownerWorkspaceId: owner.workspaceId, sessionId: input.sessionId, source: input.source };
@@ -126,7 +131,17 @@ export class SessionShareService {
     return encryptSecret(JSON.stringify({ kind, userId, workspaceId, sessionId: sessionId ?? null,
       at, id }), this.deps.keyring.active);
   }
+  private listBudget(userId: string): void {
+    if (!this.listLimiter.consume(`share-list-user:${userId}`, 60, 60_000).allowed) {
+      throw new ShareError(429, "rate_limited", "Too many share lists. Try again shortly.");
+    }
+  }
   async listCreated(userId: string, workspaceId: string, sessionId?: string,
+    limit = 25, cursor: string | null = null): Promise<{ shares: Record<string, unknown>[]; nextCursor: string | null }> {
+    this.listBudget(userId);
+    return this.listCreatedUnmetered(userId, workspaceId, sessionId, limit, cursor);
+  }
+  private async listCreatedUnmetered(userId: string, workspaceId: string, sessionId?: string,
     limit = 25, cursor: string | null = null): Promise<{ shares: Record<string, unknown>[]; nextCursor: string | null }> {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new ShareError(400, "invalid_request", "Invalid limit");
     const rows = await this.rows.listCreated(userId, workspaceId, sessionId, limit + 1,
@@ -155,6 +170,11 @@ export class SessionShareService {
   }
   async listReceived(userId: string, workspaceId: string,
     limit = 25, cursor: string | null = null): Promise<{ shares: Record<string, unknown>[]; nextCursor: string | null }> {
+    this.listBudget(userId);
+    return this.listReceivedUnmetered(userId, workspaceId, limit, cursor);
+  }
+  private async listReceivedUnmetered(userId: string, workspaceId: string,
+    limit = 25, cursor: string | null = null): Promise<{ shares: Record<string, unknown>[]; nextCursor: string | null }> {
     if (!Number.isInteger(limit) || limit < 1 || limit > 100) throw new ShareError(400, "invalid_request", "Invalid limit");
     const rows = await this.rows.listReceived(userId, workspaceId, limit + 1,
       this.listCursor(cursor, "received", userId, workspaceId));
@@ -164,6 +184,15 @@ export class SessionShareService {
       people.get(row.id) ?? { name: "Unknown", ownerActive: false }))),
       nextCursor: rows.length > limit && page.length ? this.nextListCursor("received", userId, workspaceId,
         page.at(-1)!.cursor_at, page.at(-1)!.id) : null };
+  }
+  async listBoth(userId: string, workspaceId: string, sessionId?: string, limit = 25,
+    createdCursor: string | null = null, receivedCursor: string | null = null) {
+    this.listBudget(userId);
+    const [created, received] = await Promise.all([
+      this.listCreatedUnmetered(userId, workspaceId, sessionId, limit, createdCursor),
+      this.listReceivedUnmetered(userId, workspaceId, limit, receivedCursor),
+    ]);
+    return { created, received };
   }
   private async claimCandidate(token: string, recipient: { userId: string; organizationId: string; workspaceId: string }): Promise<ShareRow> {
     if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw absent();

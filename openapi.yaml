@@ -12236,7 +12236,7 @@ paths:
         and service tokens. Verifies ownership from trusted session data. The URL
         is returned only by this operation and uses the selected dashboard origin. Browser cookie writes require the
         allowed-Origin check. Personal device and CLI bearer tokens are accepted
-        with `account` or `cli:auth` scope. Tokens are never logged or stored in plaintext. Session IDs must be one canonical path segment: dot segments, slashes, backslashes and control characters are refused. Creation is limited to 20 per person per minute and has separate in-flight slots.
+        with `account` or `cli:auth` scope. Tokens are never logged or stored in plaintext. Session IDs must be one canonical path segment: dot segments, slashes, backslashes and control characters are refused. REST and MCP creation share a 20-per-person-per-minute budget and creation has separate in-flight slots.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       requestBody:
         required: true
@@ -12282,7 +12282,7 @@ paths:
     get:
       tags: [Session shares]
       operationId: listSessionShares
-      description: Shares created by the signed-in caller, using stored state only; no-store. Created and received lists share a 60-per-minute per-person limit. Cursor ordering retains database microseconds and ID; savedBy contains at most 100 people per share.
+      description: Shares created by the signed-in caller, using stored state only; no-store. Created, received and MCP lists share a 60-per-minute per-person limit. Cursor ordering retains database microseconds and ID; savedBy contains at most 100 people per share.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       parameters:
         - name: sessionId
@@ -12374,7 +12374,7 @@ paths:
     get:
       tags: [Session shares]
       operationId: listReceivedSessionShares
-      description: Shares saved in the signed-in person's current workspace, using stored state only; retains expired and revoked rows with neutral titles; no-store. Created and received lists share a 60-per-minute per-person limit. Cursor ordering retains database microseconds and ID.
+      description: Shares saved in the signed-in person's current workspace, using stored state only; retains expired and revoked rows with neutral titles; no-store. Created, received and MCP lists share a 60-per-minute per-person limit. Cursor ordering retains database microseconds and ID.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       parameters:
         - name: limit

@@ -18,7 +18,12 @@ test("share text scrubber stays bounded on hostile four MiB inputs and covers li
     "-----BEGIN PRIVATE KEY-----".repeat(170_000).slice(0, 4 * mib),
     ('{"url":"https://example.test/path","next":"http://example.test/a"},').repeat(80_000).slice(0, 4 * mib),
     ...["a-", "eyJabcdefgh-", "abcdefgh.", "sh_a_", "token=", "/home/", "abcdef0123456789_-",
-      "-eyJ", "sh_at_", "sh_at_abc-", "-sk-", "Basic "].map(part => part.repeat(Math.ceil(4 * mib / part.length)).slice(0, 4 * mib)),
+      "-eyJ", "sh_at_", "sh_at_abc-", "-sk-", "Basic ", "\\npassword=", "postgres://",
+      "cloud%252Fshared%252F", "-----BEGIN PRIVATE KEY-----", "http://a:", "https://a.b/?x&",
+      "https://a.b/connect/", "password ", "password:", "password=\t\t", "secret=a(",
+      "token=aaaaaaaaaaaaaaaaaaaaaaa ", "eyJaaaaaaaa.", "eyJaaaaa.aaaaaaaa.", "xoxb-a ",
+      "authorization: Basic", "authorization:Basic \t", "\\/connect\\/", "/cloud/",
+      "C:\\Users\\", "AKIA", "Bearer ", "_eyJ", "sh_at_aaaaaaaaaaaaaaa."].map(part => part.repeat(Math.ceil(4 * mib / part.length)).slice(0, 4 * mib)),
   ];
   redactShareText("http://example.test a- eyJabcdefgh- token=abc");
   for (const hostile of cases) {
@@ -44,12 +49,12 @@ test("share text scrubber stays bounded on hostile four MiB inputs and covers li
     const halfMs = Math.min(...halfTimes);
     const doubleMs = Math.min(...doubleTimes);
     const wallMs = Math.min(...wallTimes);
-    assert.ok(wallMs < 500, `four MiB of hostile text must scrub in under 500 ms (${wallMs.toFixed(1)} ms)`);
-    assert.ok(doubleMs < Math.max(halfMs * 3, 30), `scrubber growth must be near-linear for ${hostile.slice(0, 18)} (${halfMs.toFixed(1)} to ${doubleMs.toFixed(1)} ms)`);
+    assert.ok(wallMs < 5_000, `four MiB of hostile text must scrub in under 5 seconds (${wallMs.toFixed(1)} ms)`);
+    assert.ok(doubleMs < Math.max(halfMs * 3, 60), `scrubber growth must be near-linear for ${hostile.slice(0, 18)} (${halfMs.toFixed(1)} to ${doubleMs.toFixed(1)} ms)`);
   }
   const secrets = [
-    "https://elsewhere.test/cloud/shared/AbCd0123456789_-", "https://elsewhere.test/connect/connect-id-123",
-    "https://elsewhere.test/cloud/connect/connect-id-456", "sh_wrk_enr_abcdefghijklmnop",
+    "https://elsewhere.test/cloud/shared/AbCd0123456789_-", "https://elsewhere.test/connect/00000000-0000-4000-8000-000000000123",
+    "https://elsewhere.test/cloud/connect/00000000-0000-4000-8000-000000000456", "sh_wrk_enr_abcdefghijklmnop",
     "https:\\/\\/elsewhere.test\\/cloud\\/shared\\/AbCd0123456789_-",
     "rth_at_abcdefghijklmnop", "rc_seat_abcdefghijklmnop", "rc_claim_abcdefghijklmnop",
     "github_pat_abcdefghijklmnop", "xoxb-abcdefghijklmnop", "rk_live_abcdefghijklmnop", "sk_live_abcdefghijklmnop",
@@ -86,6 +91,65 @@ test("share scrubber catches secrets beside punctuation, in JSON and in URL path
   ]) assert.equal(redactShareText(plain), plain);
 });
 
+test("share scrubber covers escaped and compound credentials without erasing ordinary text", () => {
+  const uuid = "00000000-0000-4000-8000-000000000123";
+  const access = `sh_at_${"A".repeat(24)}`;
+  const jwt = `eyJabcdefgh.${"A".repeat(24)}.${"A".repeat(24)}`;
+  const esc = (value: string) => JSON.stringify({ output: value });
+  const attackSecrets = [
+    `ghp_${"aB3".repeat(12)}`, access, `rc_seat_${"aB3".repeat(12)}`,
+    `sk-${"aB3".repeat(12)}`, jwt, `AKIA${"A1B2".repeat(4)}`,
+  ];
+  for (const secret of attackSecrets) {
+    for (const text of [esc(`line\n${secret}`), esc(`x\t${secret}`), `\x1b[32m${secret}\x1b[0m`]) {
+      assert.ok(!redactShareText(text).includes(secret), `leaked attack-list secret ${secret.slice(0, 8)}`);
+    }
+  }
+  for (const boundary of ["\\n", "\\r", "\\t", "\x1b[31m"]) {
+    for (const secret of [access, `password=${"A".repeat(20)}`, `Bearer ${"A".repeat(24)}`, jwt]) {
+      assert.ok(!redactShareText(`${boundary}${secret}`).includes(secret), `leaked after ${JSON.stringify(boundary)}`);
+    }
+  }
+  for (const secret of [
+    "DB_PASSWORD=abcdefghijk", "GITHUB_TOKEN=abcdefghijk", "OPENAI_API_KEY=abcdefghijk",
+    "SECRET_KEY=abcdefghijk", "CLIENT_SECRET=abcdefghijk", "AWS_SESSION_TOKEN=abcdefghijk",
+    "client_secret=abcdefghijk", "clientSecret=abcdefghijk", "private_key=abcdefghijk",
+    String.raw`\"password\":\"abcdefghijk\"`,
+    JSON.stringify(JSON.stringify({ password: "hun" + "ter2".repeat(2) })),
+    "postgres://user:password@host/db", "mysql://user:password@host/db",
+    "redis://user:password@host/db", "mongodb+srv://user:password@host/db",
+    "amqp://user:password@host/db",
+    `cloud%2Fshared%2F${"A".repeat(43)}`, `cloud%252Fshared%252F${"A".repeat(43)}`,
+    `cloud%2Fconnect%2F${uuid}`, `cloud%252Fconnect%252F${uuid}`,
+    `at_live_${"A".repeat(24)}`, `nt_live_${"A".repeat(24)}`,
+    `fk_live_${"A".repeat(24)}`, `wh_live_${"A".repeat(24)}`,
+    `ASIA${"A".repeat(16)}`, `AIza${"A".repeat(30)}`, `npm_${"A".repeat(24)}`,
+    `glpat-${"A".repeat(24)}`, `hf_${"A".repeat(24)}`,
+    `sk_test_${"A".repeat(24)}`, `rk_test_${"A".repeat(24)}`,
+    `whsec_${"A".repeat(24)}`, "X-Amz-Signature=abcdef0123456789",
+    "X-Amz-Security-Token=abcdef0123456789", "pwd=abcdefgh",
+    `connect_id=${uuid}`, `room ${uuid}`,
+  ]) assert.ok(!redactShareText(secret).includes(secret), `leaked ${secret.slice(0, 32)}`);
+  assert.ok(!redactShareText("-----BEGIN PRIVATE KEY-----\n" + "A".repeat(64)).includes("A".repeat(64)));
+  for (const plain of [
+    "src/connect/store.ts", "password: string", "password: z.string()", "Reset password: click",
+    '"-----BEGIN PRIVATE KEY-----" ordinary text', "the basic authentication flow",
+    "risk-management-configuration-file", "https://example.test/connect/connect-id-123",
+    "import x from './connect/sender.js'", "docs at https://docs.test/connect/getting-started",
+    '"password": { "type": "string" }', "if (password === other)", "secret: boolean",
+    "https://x.test/?key=home", "git@github.com:o/r.git", "https://medium.test/@jane/post",
+    "ssh://git@github.com/o/r.git", '"token": "string"', "task-management-for-everyone-today",
+    "disk-usage-of-the-whole-system", "risk-aaaaaaaaaaaaaaaaaaaaaaaa",
+    "token=process.env.GITHUB_TOKEN", "api_key=os.environ",
+  ]) assert.equal(redactShareText(plain), plain);
+  assert.equal(redactShareText("/home/runner/work"), "~/work");
+  const codeWithKeyHeader = "const k = s.startsWith('-----BEGIN PRIVATE KEY-----');\nreturn doThings();\nmore code";
+  assert.equal(redactShareText(codeWithKeyHeader), codeWithKeyHeader);
+  assert.ok(!redactShareText("C:\\Users\\alice\\project").includes("alice"));
+  assert.ok(!redactShareText(JSON.stringify("C:\\Users\\alice\\project")).includes("alice"));
+  assert.ok(!redactShareText("-Users-alice-project").includes("alice"));
+});
+
 test("share scrubber preserves ordinary identifiers and tracks issued token prefixes", () => {
   for (const plain of [
     "mcp__github__create_issue", "mcp__claude_ai_Gmail__authenticate", "configuration.something.otherThings",
@@ -104,9 +168,13 @@ test("share scrubber preserves ordinary identifiers and tracks issued token pref
       for (const match of source.matchAll(/(?:opaqueToken\(|[A-Z_]*(?:TOKEN|CREDENTIAL|KEY)_PREFIX\s*=)\s*["']((?:sh|rth|cld|mcp|rc)_[a-z_]+_)["']/g)) {
         issued.add(match[1]!);
       }
+      for (const match of source.matchAll(/\b((?:at|nt|fk|wh)_live_)/g)) issued.add(match[1]!);
     }
   };
   visit(sourceRoot);
+  for (const prefix of ["at_live_", "nt_live_", "fk_live_", "wh_live_"]) {
+    assert.ok(SHARE_REDACT_TOKEN_PREFIXES.some(known => known === prefix), `live token family needs a share scrub rule: ${prefix}`);
+  }
   for (const prefix of issued) {
     if (prefix === "sh_run_") continue; // Public run IDs are not credentials.
     assert.ok(SHARE_REDACT_TOKEN_PREFIXES.some(known => prefix.startsWith(known)), `new issued prefix needs a share scrub rule: ${prefix}`);

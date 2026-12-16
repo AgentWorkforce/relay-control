@@ -10,6 +10,7 @@ export const SHARE_REDACT_TOKEN_PREFIXES = [
   "sh_inv_", "sh_pr_", "sh_clicred_", "sh_dc_", "sh_fr_", "sh_lt_", "sh_ht_",
   "sh_dfi_", "sh_dfp_", "sh_el_", "sh_pv_", "sh_ps_", "sh_sk_", "sh_cb_",
   "rth_at_", "rth_rt_", "cld_at_", "mcp_at_", "mcp_rt_", "rc_seat_", "rc_claim_",
+  "at_live_", "nt_live_", "fk_live_", "wh_live_",
 ] as const;
 
 type MatcherNode = { next: Map<string, number>; fail: number; longest: number };
@@ -70,23 +71,41 @@ function redactIdentifiers(value: string, identifiers: ReadonlySet<string>): str
   return output.join("");
 }
 
-const PREFIXED = new RegExp(`(?<![A-Za-z0-9])(?:(?:${[...SHARE_REDACT_TOKEN_PREFIXES,
-  "gh[pousr]_", "github_pat_", "rk_live_", "sk_live_"].join("|")})[A-Za-z0-9_-]{16,}|(?:sk-|xox[a-z]-)[A-Za-z0-9_-]{16,}|AKIA[0-9A-Z]{16}(?![0-9A-Z]))`, "g");
+const CREDENTIAL_BOUNDARY = String.raw`(?:(?<![A-Za-z0-9])|(?<=\\[nrt])|(?<=\x1b\[[0-9;]{1,16}m))`;
+const PREFIXED = new RegExp(`${CREDENTIAL_BOUNDARY}(?:(?:${[...SHARE_REDACT_TOKEN_PREFIXES,
+  "gh[pousr]_", "github_pat_", "rk_live_", "sk_live_", "sk_test_", "rk_test_",
+  "npm_", "hf_", "whsec_"].join("|")})[A-Za-z0-9_-]{16,}|(?:sk-|xox[a-z]-|glpat-)[A-Za-z0-9_-]{16,}|(?:AKIA|ASIA)[0-9A-Z]{16}(?![0-9A-Z])|AIza[A-Za-z0-9_-]{20,})`, "g");
 const B64 = /^[A-Za-z0-9_-]{8,}$/;
+const URLS = new RegExp(String.raw`${CREDENTIAL_BOUNDARY}[A-Za-z][A-Za-z0-9+.-]{0,20}://[^\s"'<>\\,]+`, "gi");
+const QUERY_SECRET_VALUE = /[?&](token|key|password|secret|auth|api[_-]?key|access[_-]?token|refresh[_-]?token|X-Amz-Signature|X-Amz-Security-Token)=([^&#]*)/gi;
+const SHARE_LINK = /((?:\/|\\{1,2}\/|%2f|%252f)?cloud(?:\/|\\{1,2}\/|%2f|%252f)shared(?:\/|\\{1,2}\/|%2f|%252f))([A-Za-z0-9_-]{16,})/gi;
+const CONNECT_LINK = /((?:\/|\\{1,2}\/|%2f|%252f)?(?:cloud(?:\/|\\{1,2}\/|%2f|%252f))?connect(?:\/|\\{1,2}\/|%2f|%252f))([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})/gi;
+const ANSI_JWT = /(\x1b\[[0-9;]{1,16}m)eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}/g;
 
 /** Hide an eyJ header.payload.signature wherever it sits inside a token run. */
-function hideJwts(run: string): string {
+function hideJwts(run: string, offset: number, text: string): string {
   if (!run.includes("eyJ")) return run;
   const parts = run.split(".");
   const out: string[] = [];
   for (let i = 0; i < parts.length; i++) {
-    const at = parts[i]!.search(/(?<![A-Za-z0-9])eyJ/);
+    let at = parts[i]!.search(/(?<![A-Za-z0-9])eyJ/);
+    if (i === 0 && at < 0 && /^[nrt]eyJ/.test(parts[i]!) && text[offset - 1] === "\\") at = 1;
+    if (i === 0 && at < 0 && parts[i]!.startsWith("meyJ") &&
+        /\x1b\[[0-9;]{1,16}$/.test(text.slice(Math.max(0, offset - 20), offset))) at = 1;
     if (at >= 0 && parts[i]!.length - at >= 8 && B64.test(parts[i + 1] ?? "") && B64.test(parts[i + 2] ?? "")) {
       out.push(parts[i]!.slice(0, at) + "[credential]");
       i += 2;
     } else out.push(parts[i]!);
   }
   return out.join(".");
+}
+
+function credentialQuery(url: string): boolean {
+  QUERY_SECRET_VALUE.lastIndex = 0;
+  for (let match = QUERY_SECRET_VALUE.exec(url); match; match = QUERY_SECRET_VALUE.exec(url)) {
+    if (match[1]!.toLowerCase() !== "key" || !/^[a-z]{1,8}$/i.test(match[2]!)) return true;
+  }
+  return false;
 }
 
 /** Explicit identifiers discovered in foreign-session metadata or evidence. */
@@ -111,14 +130,17 @@ export function foreignSessionIds(value: unknown, ownSessionId: string): Set<str
 /** A second egress barrier: ingest scrubs strings individually and cannot see assembled secrets. */
 export function redactShareText(value: string, foreignIds: ReadonlySet<string> = new Set()): string {
   let text = redactIdentifiers(value, foreignIds);
-  // Search for a key header once, then consume its matching footer (or the
-  // remainder if malformed). A lazy multiline regex rescans hostile prefixes.
+  // A lone quoted header is documentation, not key material. Check a bounded
+  // preview before looking for a footer, so repeated headers remain linear.
   const keyHeader = /-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----/g;
   const parts: string[] = [];
   let from = 0;
   for (let match = keyHeader.exec(text); match; match = keyHeader.exec(text)) {
-    parts.push(text.slice(from, match.index), "[credential]");
     const footer = match[0].replace("BEGIN", "END");
+    const preview = text.slice(keyHeader.lastIndex, keyHeader.lastIndex + 512);
+    const hasMaterial = /(?:\r?\n|\\[nrt])[ \t]*[A-Za-z0-9+/=]{64,}/.test(preview);
+    if (!hasMaterial && !preview.includes(footer)) continue;
+    parts.push(text.slice(from, match.index), "[credential]");
     const end = text.indexOf(footer, keyHeader.lastIndex);
     if (end < 0) { from = text.length; break; }
     from = end + footer.length;
@@ -128,31 +150,40 @@ export function redactShareText(value: string, foreignIds: ReadonlySet<string> =
 
   // Each URL is consumed once. No pattern searches to the end of a long URL
   // and then backtracks to each earlier http:// candidate.
-  text = text.replace(/\b(?:https?|ssh|git):\/\/[^\s"'<>\\,]+/gi, url => {
+  text = text.replace(URLS, url => {
     const authorityStart = url.indexOf("://") + 3;
     let authorityEnd = authorityStart;
     while (authorityEnd < url.length && !"/?#".includes(url[authorityEnd]!)) authorityEnd++;
-    if (url.slice(authorityStart, authorityEnd).includes("@") ||
-        /[?&](?:token|key|password|secret|auth|api[_-]?key|access[_-]?token|refresh[_-]?token)=/i.test(url)) {
+    const authority = url.slice(authorityStart, authorityEnd);
+    const at = authority.lastIndexOf("@");
+    const ordinaryGitRemote = /^(?:ssh|git):/i.test(url) && authority.slice(0, at) === "git";
+    if ((at >= 0 && !ordinaryGitRemote) || credentialQuery(url)) {
       return "[credential-bearing remote]";
     }
     return url;
   });
   return text
-    .replace(/(?:\/cloud\/shared\/|\/(?:cloud\/)?connect\/)[A-Za-z0-9_-]+/gi,
-      match => `${match.slice(0, match.lastIndexOf("/") + 1)}[redacted]`)
-    .replace(/(?:\\\/cloud\\\/shared\\\/|\\\/(?:cloud\\\/)?connect\\\/)[A-Za-z0-9_-]+/gi,
-      match => `${match.slice(0, match.lastIndexOf("\\/") + 2)}[redacted]`)
+    .replace(SHARE_LINK, (_, path: string) => `${path}[redacted]`)
+    .replace(CONNECT_LINK, (_, path: string) => `${path}[redacted]`)
     .replace(PREFIXED, "[credential]")
+    .replace(ANSI_JWT, (_, lead: string) => `${lead}[credential]`)
     .replace(/[A-Za-z0-9_.-]+/g, hideJwts)
-    .replace(/\bauthorization["']?[ \t]{0,16}[:=][ \t]{0,16}["']?Basic[ \t]{1,16}[A-Za-z0-9+/=_-]+/gi, "[credential]")
-    .replace(/\bBearer[ \t]{1,16}[A-Za-z0-9._~+/-]{12,}/gi, "Bearer [credential]")
-    .replace(/\b(AWS_SECRET_ACCESS_KEY|authorization|api[_-]?key|access[_-]?token|refresh[_-]?token|password|secret|token)\b["']?[ \t]{0,16}[:=][ \t]{0,16}(["']?)([^\s"',;}]+)/gi,
-      (match, key: string, quote: string, secret: string) =>
-        /^(?:token|secret)$/i.test(key) && !quote &&
-        (secret.length < 12 || (secret.length < 24 && /^[A-Za-z_$]+$/.test(secret)) ||
-          /^[A-Za-z_$][A-Za-z0-9_$.]*\(/.test(secret)) ? match : "[credential]")
-    .replace(/(?:[A-Za-z]:\\Users\\[^\\\s"'<>]+|\/Users\/[^/\s"'<>]+|\/home\/[^/\s"'<>]+)/g, "~");
+    .replace(/(?:(?<![A-Za-z0-9])|(?<=\\[nrt])|(?<=\x1b\[[0-9;]{1,16}m))authorization["']?[ \t]{0,16}[:=][ \t]{0,16}["']?Basic[ \t]{1,16}[A-Za-z0-9+/=_-]+/gi, "[credential]")
+    .replace(/(?:(?<![A-Za-z0-9])|(?<=\\[nrt])|(?<=\x1b\[[0-9;]{1,16}m))Bearer[ \t]{1,16}[A-Za-z0-9._~+/-]{12,}/gi, "Bearer [credential]")
+    .replace(/(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))(?:X-Amz-Signature|X-Amz-Security-Token)=[^\s"',;}]+/gi, "[credential]")
+    .replace(/(?:(?<![A-Za-z0-9])|(?<=\\[nrt])|(?<=\x1b\[[0-9;]{1,16}m))([A-Za-z_][A-Za-z0-9_]{0,63})(?:\\{0,4}["'])?[ \t]{0,16}([:=])(?![=])[ \t]{0,16}(\\{0,4}["']?)([^\s"',;}\\]+)/gi,
+      (match, key: string, separator: string, quote: string, secret: string) => {
+        const sensitive = /(?:password|passwd|pwd|secret|token|api_?key|secret_?key|authorization|private_?key|_key)$/i.test(key);
+        if (!sensitive || /^[{[]/.test(secret) || /^[A-Za-z_$][A-Za-z0-9_$.]*\(/.test(secret) ||
+            /^(?:process\.env\.|os\.environ\b)/.test(secret) || /^(?:string|boolean)$/.test(secret)) return match;
+        if (/^(?:token|secret)$/i.test(key) && !quote &&
+            (secret.length < 12 || (secret.length < 24 && /^[A-Za-z_$]+$/.test(secret)))) return match;
+        if (/^password$/i.test(key) && separator === ":" && !quote && /^(?:string|click)$/i.test(secret)) return match;
+        return "[credential]";
+      })
+    .replace(/(?:[A-Za-z]:\\{1,2}Users\\{1,2}[^\\\s"'<>]+|\/Users\/[^/\s"'<>]+|\/home\/[^/\s"'<>]+|-Users-[^-\/\\\s"'<>]+)/g, "~")
+    .replace(/(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))connect_id["']?[ \t]{0,16}[:=][ \t]{0,16}["']?[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/gi, "connect_id=[redacted]")
+    .replace(/\broom[ \t]{1,16}[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "room [redacted]");
 }
 
 export type ShareEvent = {
