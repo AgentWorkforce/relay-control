@@ -6,7 +6,7 @@ CREATE TABLE relay_connect_rooms (
   host_user_id uuid REFERENCES users(id) ON DELETE SET NULL,
   create_key_hash text,
   initial_minutes integer NOT NULL CHECK (initial_minutes BETWEEN 1 AND 10080),
-  task text NOT NULL CHECK (length(task) BETWEEN 1 AND 16000),
+  task text NOT NULL CHECK (length(task) <= 16000),
   state text NOT NULL DEFAULT 'active' CHECK (state IN ('active', 'ended', 'expired')),
   save_enabled boolean NOT NULL DEFAULT true,
   next_message_seq bigint NOT NULL DEFAULT 1,
@@ -39,6 +39,8 @@ CREATE TABLE relay_connect_seats (
   wake_generation bigint NOT NULL DEFAULT 0,
   wake_started_at timestamptz,
   inbox_wait_generation bigint NOT NULL DEFAULT 0,
+  sent_count integer NOT NULL DEFAULT 0,
+  saved_deleted_at timestamptz,
   joined_at timestamptz NOT NULL DEFAULT now(),
   left_at timestamptz,
   last_seen_at timestamptz
@@ -68,6 +70,7 @@ CREATE TABLE relay_connect_deliveries (
   UNIQUE (seat_id, message_id)
 );
 CREATE INDEX relay_connect_deliveries_pending_idx ON relay_connect_deliveries(seat_id, acknowledged_at);
+CREATE INDEX relay_connect_deliveries_message_idx ON relay_connect_deliveries(message_id);
 
 -- Saved chat rows survive room expiry; opt-out deletes these rows and is terminal.
 CREATE TABLE relay_connect_saved_messages (
@@ -79,10 +82,18 @@ CREATE TABLE relay_connect_saved_messages (
   created_at timestamptz NOT NULL,
   PRIMARY KEY (room_id, seq)
 );
+CREATE TABLE relay_connect_saved_visibility (
+  room_id uuid NOT NULL,
+  seq bigint NOT NULL,
+  seat_id uuid NOT NULL REFERENCES relay_connect_seats(id) ON DELETE CASCADE,
+  PRIMARY KEY (room_id, seq, seat_id),
+  FOREIGN KEY (room_id, seq) REFERENCES relay_connect_saved_messages(room_id, seq) ON DELETE CASCADE
+);
+CREATE INDEX relay_connect_saved_visibility_seat_idx ON relay_connect_saved_visibility(seat_id, room_id, seq);
 
 CREATE TABLE relay_connect_public_limits (
   bucket_hash text NOT NULL,
-  operation text NOT NULL CHECK (operation IN ('join', 'claim', 'create')),
+  operation text NOT NULL CHECK (operation IN ('join', 'claim', 'create', 'send')),
   window_start timestamptz NOT NULL,
   attempts integer NOT NULL,
   PRIMARY KEY (bucket_hash, operation, window_start)

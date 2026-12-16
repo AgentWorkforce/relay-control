@@ -10,6 +10,264 @@ import { testFeatures } from "./support/features.js";
 
 const joinKey = () => randomBytes(32).toString("base64url");
 
+test("saved chat visibility follows addressed seats, presence, leave, and claim", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const rooms = new ConnectStore(cp.database);
+  const host = await rooms.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
+    userId: owner.userId, binding: "visible-host", task: "Private messages", name: "host", minutes: 60,
+    origin: cp.config.dashboardUrl });
+  const first = await rooms.join({ roomId: host.connect_id, name: "first", joinKey: joinKey() });
+  await rooms.send(host.connect_id, { binding: "visible-host" }, "first only", "first");
+  const second = await rooms.join({ roomId: host.connect_id, name: "second", joinKey: joinKey() });
+  await rooms.send(host.connect_id, { binding: "visible-host" }, "second only", "second");
+  await rooms.send(host.connect_id, { token: second.token }, "to first, not host", "first");
+  await rooms.leave(host.connect_id, { token: first.token });
+  await rooms.claim(host.connect_id, first.claim_secret!, tenant.memberUserId, tenant.workspaceId);
+  await rooms.claim(host.connect_id, second.claim_secret!, tenant.memberUserId, tenant.otherWorkspaceId);
+  const read = async (userId: string, workspaceId: string) =>
+    (await rooms.readSaved(host.connect_id, userId, workspaceId)).messages.map(row => row.text);
+  assert.deepEqual((await read(owner.userId, tenant.workspaceId)).filter(text => text.includes("only") || text.includes("not host")),
+    ["first only", "second only"]);
+  assert.deepEqual((await read(tenant.memberUserId, tenant.workspaceId)).filter(text => text.includes("only") || text.includes("not host")),
+    ["first only", "to first, not host"]);
+  assert.deepEqual((await read(tenant.memberUserId, tenant.otherWorkspaceId)).filter(text => text.includes("only") || text.includes("not host")),
+    ["second only", "to first, not host"]);
+});
+
+test("per-seat message quota and send rate limit preserve the room budget", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  let clock = new Date();
+  const rooms = new ConnectStore(cp.database, () => clock);
+  const host = await rooms.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
+    userId: owner.userId, binding: "quota-host", task: "Quota", name: "host", minutes: 60,
+    origin: cp.config.dashboardUrl });
+  const guest = await rooms.join({ roomId: host.connect_id, name: "guest", joinKey: joinKey() });
+  for (let i = 0; i < 60; i++) await rooms.send(host.connect_id, { binding: "quota-host" }, `message ${i}`);
+  await assert.rejects(rooms.send(host.connect_id, { binding: "quota-host" }, "rate"),
+    { code: "connect_rate_limited" });
+  clock = new Date(clock.getTime() + 61_000);
+  await cp.database.query(`UPDATE relay_connect_seats SET sent_count=1999 WHERE room_id=$1 AND role='host'`,
+    [host.connect_id]);
+  await rooms.send(host.connect_id, { binding: "quota-host" }, "final host message");
+  await assert.rejects(rooms.send(host.connect_id, { binding: "quota-host" }, "quota"),
+    { code: "connect_message_limit" });
+  await rooms.send(host.connect_id, { token: guest.token }, "guest still has quota");
+  await rooms.optOut(host.connect_id, { token: guest.token });
+  const erased = await cp.database.query<{ task: string; count: string }>(`SELECT r.task,
+    (SELECT count(*)::text FROM relay_connect_saved_messages WHERE room_id=r.id) AS count
+    FROM relay_connect_rooms r WHERE r.id=$1`, [host.connect_id]);
+  assert.deepEqual(erased.rows[0], { task: "", count: "0" });
+});
+
+test("Connect accepts 16,000 multibyte characters on create and send", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const text = "😀".repeat(8_000);
+  const created = await cp.api("/cloud/connect", { method: "POST", token: tenant.ownerToken,
+    body: { task: text, idempotency_key: joinKey() } });
+  assert.equal(created.status, 201);
+  const sent = await cp.api(`/cloud/connect/${created.body.connect_id}/send`, { method: "POST",
+    token: created.body.token, body: { text } });
+  assert.equal(sent.status, 200);
+});
+
+test("Connect host loses room authority when organization membership is removed", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const rooms = new ConnectStore(cp.database);
+  const host = await rooms.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
+    userId: owner.userId, binding: "removed-host", task: "Revocation", name: "host", minutes: 60,
+    origin: cp.config.dashboardUrl });
+  await cp.database.query(`DELETE FROM organization_memberships WHERE organization_id=$1 AND user_id=$2`,
+    [tenant.organizationId, owner.userId]);
+  await assert.rejects(rooms.status(host.connect_id, { binding: "removed-host" }), { code: "connect_unauthorized" });
+  await assert.rejects(rooms.send(host.connect_id, { binding: "removed-host" }, "no"),
+    { code: "connect_unauthorized" });
+});
+
+test("bogus room bearers do not take room locks or block another room", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const real = new ConnectStore(cp.database);
+  const locked = await real.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
+    userId: owner.userId, binding: "locked-host", task: "Locked", name: "host", minutes: 60,
+    origin: cp.config.dashboardUrl });
+  const other = await real.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
+    userId: owner.userId, binding: "other-host", task: "Other", name: "host", minutes: 60,
+    origin: cp.config.dashboardUrl });
+  let transactions = 0, lockedRoom = false;
+  const db = new Proxy(cp.database, { get(target, property) {
+    if (property === "transaction") return (...args: Parameters<typeof target.transaction>) => {
+      transactions++;
+      if (lockedRoom) return Promise.reject(Object.assign(new Error("lock timeout"), { code: "55P03" }));
+      return target.transaction(...args);
+    };
+    return Reflect.get(target, property);
+  } });
+  const rooms = new ConnectStore(db);
+  const bogus = await Promise.allSettled(Array.from({ length: 12 }, (_, i) =>
+    rooms.send(locked.connect_id, { token: `bad-${i}` }, "untrusted")));
+  assert.equal(transactions, 0, "bad bearers are refused before a room transaction");
+  assert.ok(bogus.every(result => result.status === "rejected"));
+  assert.ok(bogus.some(result => result.status === "rejected" &&
+    (result.reason as { code?: string }).code === "connect_rate_limited"));
+  const publicAdmissions = await Promise.allSettled(Array.from({ length: 12 }, () =>
+    rooms.admitPublic("join", locked.connect_id, "192.0.2.48")));
+  assert.ok(publicAdmissions.some(result => result.status === "rejected" &&
+    (result.reason as { code?: string }).code === "connect_rate_limited"));
+  assert.equal((await rooms.status(other.connect_id, { binding: "other-host" })).role, "host");
+  lockedRoom = true;
+  await assert.rejects(rooms.send(locked.connect_id, { binding: "locked-host" }, "retry"),
+    { code: "connect_busy", status: 503 });
+  assert.equal((await rooms.status(other.connect_id, { binding: "other-host" })).role, "host");
+});
+
+test("twelve parallel waits respect a two-waiter pod cap", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const rooms = new ConnectStore(cp.database, () => new Date(), undefined, 2);
+  const host = await rooms.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
+    userId: owner.userId, binding: "parallel-host", task: "Wait", name: "host", minutes: 60,
+    origin: cp.config.dashboardUrl });
+  const guests = await Promise.all(["one", "two", "three"].map(name =>
+    rooms.join({ roomId: host.connect_id, name, joinKey: joinKey() })));
+  const proofs = [{ binding: "parallel-host" }, ...guests.map(guest => ({ token: guest.token }))];
+  const waits = Array.from({ length: 12 }, (_, i) =>
+    rooms.inboxWait(host.connect_id, proofs[i % proofs.length]!, [], 1200));
+  const settled = Promise.allSettled(waits);
+  await new Promise(resolve => setTimeout(resolve, 150));
+  assert.ok((rooms as unknown as { waiters: Map<string, unknown> }).waiters.size <= 2);
+  const answers = await settled;
+  assert.ok(answers.some(answer => answer.status === "rejected" &&
+    (answer.reason as { code?: string }).code === "connect_rate_limited") ||
+    answers.some(answer => answer.status === "fulfilled" && answer.value.retry_after_ms === 1000));
+  assert.equal((rooms as unknown as { waiters: Map<string, unknown> }).waiters.size, 0);
+});
+
+test("end clears four thousand unread deliveries within a bounded time", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const rooms = new ConnectStore(cp.database);
+  const host = await rooms.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
+    userId: owner.userId, binding: "bulk-host", task: "Bulk", name: "host", minutes: 60,
+    origin: cp.config.dashboardUrl });
+  const guest = await rooms.join({ roomId: host.connect_id, name: "guest", joinKey: joinKey() });
+  const seat = await cp.database.query<{ id: string }>(`SELECT id FROM relay_connect_seats
+    WHERE room_id=$1 AND token_hash IS NOT NULL`, [host.connect_id]);
+  assert.ok(seat.rows[0]);
+  await cp.database.query(`INSERT INTO relay_connect_messages(id,room_id,seq,sender_seat_id,text)
+    SELECT gen_random_uuid(),$1,g,$2,'load' FROM generate_series(1,4000) g`,
+    [host.connect_id, seat.rows[0].id]);
+  await cp.database.query(`INSERT INTO relay_connect_deliveries(id,room_id,seat_id,message_id)
+    SELECT gen_random_uuid(),$1,$2,id FROM relay_connect_messages WHERE room_id=$1`,
+    [host.connect_id, seat.rows[0].id]);
+  assert.equal((await rooms.end(host.connect_id, { binding: "bulk-host" }).catch(error => error)).count, 4000);
+  const started = Date.now();
+  await rooms.end(host.connect_id, { binding: "bulk-host" }, true);
+  assert.ok(Date.now() - started < 10_000, "indexed delivery cleanup remains bounded");
+  assert.equal((await cp.database.query<{ n: string }>(`SELECT count(*)::text AS n FROM relay_connect_deliveries
+    WHERE room_id=$1`, [host.connect_id])).rows[0]?.n, "0");
+  void guest;
+});
+
+test("unexpected Connect errors do not log the invitation path", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const id = "b6f1c94d-a843-4c5e-af19-89e0d93b64c7";
+  const original = cp.database.query.bind(cp.database);
+  const report = console.error;
+  const logs: string[] = [];
+  (cp.database as typeof cp.database).query = async () => { throw new Error("forced database failure"); };
+  console.error = (...args: unknown[]) => { logs.push(JSON.stringify(args)); };
+  let status = 0;
+  try { status = (await cp.api(`/connect/${id}.json`)).status; }
+  finally { cp.database.query = original; console.error = report; }
+  assert.equal(status, 500);
+  assert.ok(logs.some(line => line.includes("connect-or-share")));
+  assert.ok(logs.every(line => !line.includes(id)));
+});
+
+test("status and saved reads use no room locks or writes", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const rooms = new ConnectStore(cp.database);
+  const host = await rooms.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
+    userId: owner.userId, binding: "reads-host", task: "Reads", name: "host", minutes: 60,
+    origin: cp.config.dashboardUrl });
+  await rooms.send(host.connect_id, { binding: "reads-host" }, "saved");
+  const statements: string[] = [];
+  const track = (sql: string) => { statements.push(sql); };
+  const measured = new Proxy(cp.database, { get(target, property) {
+    if (property === "query") return (sql: string, params?: unknown[]) => {
+      track(sql); return target.query(sql, params);
+    };
+    if (property === "transaction") return (run: (tx: any) => Promise<unknown>) =>
+      target.transaction(tx => run(new Proxy(tx, { get(executor, key) {
+        if (key === "query") return (sql: string, params?: unknown[]) => {
+          track(sql); return executor.query(sql, params);
+        };
+        return Reflect.get(executor, key);
+      } })));
+    return Reflect.get(target, property);
+  } });
+  const reader = new ConnectStore(measured);
+  assert.equal((await reader.status(host.connect_id, { binding: "reads-host" })).role, "host");
+  assert.equal((await reader.readSaved(host.connect_id, owner.userId, tenant.workspaceId)).messages.length, 1);
+  assert.ok(statements.length > 0);
+  assert.ok(statements.every(sql => !/\bFOR UPDATE\b|^\s*(UPDATE|INSERT|DELETE)\b/i.test(sql)));
+});
+
+test("expiry cleans one room per transaction", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  let clock = new Date();
+  const rooms = new ConnectStore(cp.database, () => clock);
+  const ids: string[] = [];
+  for (let i = 0; i < 3; i++) ids.push((await rooms.create({ organizationId: tenant.organizationId,
+    workspaceId: tenant.workspaceId, userId: owner.userId, binding: `batch-${i}`, task: "Expiring",
+    name: "host", minutes: 1, origin: cp.config.dashboardUrl })).connect_id);
+  clock = new Date(clock.getTime() + 61_000);
+  let transactions = 0;
+  const measured = new Proxy(cp.database, { get(target, property) {
+    if (property === "transaction") return (...args: Parameters<typeof target.transaction>) => {
+      transactions++; return target.transaction(...args);
+    };
+    return Reflect.get(target, property);
+  } });
+  assert.equal(await new ConnectStore(measured, () => clock).expire(3), 3);
+  assert.equal(transactions, 3);
+  const states = await cp.database.query<{ state: string }>(`SELECT state FROM relay_connect_rooms
+    WHERE id=ANY($1::uuid[])`, [ids]);
+  assert.ok(states.rows.every(row => row.state === "expired"));
+});
+
 test("Connect rooms isolate seats, save chat, permit guest claim and erase on opt-out", async t => {
   const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
   t.after(() => cp.stop());
@@ -157,6 +415,10 @@ test("Connect rooms isolate seats, save chat, permit guest claim and erase on op
   const pruned = await cp.database.query<{ n: string }>(`SELECT count(*)::text AS n FROM relay_connect_saved_messages WHERE room_id=$1`,
     [pending.connect_id]);
   assert.equal(pruned.rows[0]?.n, "0");
+  await rooms.end(pending.connect_id, { binding: "pending-host" }, true);
+  const erasedTask = await cp.database.query<{ task: string }>(`SELECT task FROM relay_connect_rooms WHERE id=$1`,
+    [pending.connect_id]);
+  assert.equal(erasedTask.rows[0]?.task, "");
 });
 
 test("saved Connect chats paginate and reject invalid cursors", async t => {
@@ -193,11 +455,15 @@ test("saved message pages stay bounded and recheck opt-out", async t => {
   const tenant = await seedTenant(cp.api);
   const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
   assert.ok(owner);
-  const rooms = new ConnectStore(cp.database);
+  let clock = new Date();
+  const rooms = new ConnectStore(cp.database, () => clock);
   const host = await rooms.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
     userId: owner.userId, binding: "paged-host", task: "Pages", name: "host", minutes: 60,
     origin: cp.config.dashboardUrl });
-  for (let i = 0; i < 101; i++) await rooms.send(host.connect_id, { binding: "paged-host" }, `Message ${i}`);
+  for (let i = 0; i < 101; i++) {
+    if (i === 60) clock = new Date(clock.getTime() + 61_000);
+    await rooms.send(host.connect_id, { binding: "paged-host" }, `Message ${i}`);
+  }
   const first = await cp.api(`/cloud/api/v1/connect/saved/${host.connect_id}`, { token: tenant.ownerToken });
   assert.equal(first.status, 200);
   assert.equal(first.body.messages.length, 100);

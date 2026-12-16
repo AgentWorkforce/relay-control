@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import type { Database } from "../src/database.js";
 import { sendAsConnect } from "../src/connect/sender.js";
+import { createConnectWake } from "../src/connect/wake.js";
 import { createRelaycastClient } from "../src/messaging/relaycast.js";
 import { isListedRelayAgent } from "../src/mcp/team-activity.js";
 import { createRelaycastWorld } from "./support/relaycast-world.js";
@@ -17,9 +18,8 @@ test("Connect wakes use their own sender and an exact Desktop address", async ()
       init?.body ? JSON.parse(String(init.body)) : null, headers.get("idempotency-key"));
     return Response.json(result?.body ?? { ok: false }, { status: result?.status ?? 404 });
   };
-  const database = { transaction: async <T>(run: (tx: unknown) => Promise<T>) => run({
-    query: async () => ({ rows: [] }),
-  }) } as unknown as Database;
+  const database = { transaction: async () => { throw new Error("wake held a database transaction"); },
+    query: async () => ({ rows: [] }) } as unknown as Database;
   const relaycast = createRelaycastClient({ internalOrigin: "http://relaycast.test", fetchImpl });
   const workspace = { id: "22222222-2222-4222-8222-222222222222", relaycastApiKey: "rk_live_connect_test" };
   const input = { to: desktop.name, address: `${desktop.name}@cloud-${desktop.id}`,
@@ -36,4 +36,16 @@ test("Connect wakes use their own sender and an exact Desktop address", async ()
   assert.equal(dm.body!.address, input.address);
   assert.equal(dm.body!.to, undefined);
   assert.equal([...world.messages.values()][0]?.agent_name, "agent-relay-connect");
+});
+
+test("Connect wake has a five-second bound without a checked-out database transaction", async () => {
+  const store = { workspaceForUser: async () => new Promise(() => undefined) } as unknown as
+    Parameters<typeof createConnectWake>[0];
+  const deps = { relaycastUrl: "http://relaycast.test", fetchImpl: fetch } as unknown as
+    Parameters<typeof createConnectWake>[1];
+  const wake = createConnectWake(store, deps);
+  const started = Date.now();
+  await assert.rejects(wake({ roomId: "room", seatId: "seat", userId: "user",
+    workspaceId: "workspace", address: "address", generation: 1 }), /connect_wake_timeout/);
+  assert.ok(Date.now() - started < 6_000);
 });

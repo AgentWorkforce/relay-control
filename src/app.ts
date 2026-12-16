@@ -1586,7 +1586,7 @@ export function createApp(input: {
             (!auth.principal.scopes.includes(ACCOUNT_SCOPE) && !auth.principal.scopes.includes("cli:auth")))
             throw new HttpError(403, "insufficient_scope", "A personal device or CLI bearer is required");
           await connect.admitCreate(auth.principal.userId);
-          const body = await requestObject(request, 32_768);
+          const body = await requestObject(request, 128 * 1024);
           const parsed = z.object({ task: z.string().trim().min(1).max(16_000),
             idempotency_key: z.string().regex(/^[A-Za-z0-9_-]{32,256}$/),
             agent_name: z.string().regex(/^[a-z0-9][a-z0-9-]{0,46}[a-z0-9]$/).default("host"),
@@ -1652,15 +1652,18 @@ export function createApp(input: {
           }
           if (!token) return json(response, 401, { error: "unauthorized" }, true);
           const proof = { token };
-          if (method === "GET" && action === "status") return json(response, 200, await connect.status(roomId!, proof), true);
+          if (method === "GET" && action === "status") return json(response, 200,
+            await connect.status(roomId!, proof, limiterKey(clientIp(request))), true);
           if (method !== "POST") return json(response, 405, { error: "method_not_allowed" }, true);
-          const body = await requestObject(request, 32_768);
+          const body = await requestObject(request, action === "send" ? 128 * 1024 : 32_768);
           if (action === "send") {
             const parsed = z.object({ text: z.string().min(1).max(16_000), to: z.string().optional() }).safeParse(body);
             if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
-            return json(response, 200, await connect.send(roomId!, proof, parsed.data.text, parsed.data.to), true);
+            return json(response, 200, await connect.send(roomId!, proof, parsed.data.text, parsed.data.to,
+              limiterKey(clientIp(request))), true);
           }
-          if (action === "leave") return json(response, 200, await connect.leave(roomId!, proof), true);
+          if (action === "leave") return json(response, 200, await connect.leave(roomId!, proof,
+            limiterKey(clientIp(request))), true);
           if (action === "inbox") {
             const parsed = z.object({ acknowledge: z.array(z.string().uuid()).max(100).optional(),
               wait_ms: z.number().int().min(0).max(25_000).optional() }).safeParse(body);
@@ -1670,7 +1673,8 @@ export function createApp(input: {
             response.once("close", onClose);
             try {
               const inbox = await connect.inboxWait(roomId!, proof,
-                parsed.data.acknowledge ?? [], parsed.data.wait_ms ?? 0, disconnected.signal);
+                parsed.data.acknowledge ?? [], parsed.data.wait_ms ?? 0, disconnected.signal,
+                limiterKey(clientIp(request)));
               if (response.destroyed) return;
               return json(response, 200, inbox, true);
             } finally { response.off("close", onClose); }
@@ -1701,14 +1705,16 @@ export function createApp(input: {
           if (!saved[1] && method === "GET") {
             const cursors = url.searchParams.getAll("cursor");
             if (cursors.length > 1) throw new ConnectError("connect_invalid_cursor", 400);
-            return json(response, 200, await connect.listSaved(userId, workspaceId, cursors[0]), true);
+            return json(response, 200, await connect.listSaved(userId, workspaceId, cursors[0],
+              limiterKey(clientIp(request))), true);
           }
           if (saved[1] && !saved[2] && method === "GET") {
             const cursors = url.searchParams.getAll("cursor");
             if (cursors.length > 1 || (cursors[0] !== undefined &&
               (!/^(0|[1-9][0-9]{0,4})$/.test(cursors[0]) || Number(cursors[0]) > 10_000)))
               throw new ConnectError("connect_invalid_cursor", 400);
-            return json(response, 200, await connect.readSaved(saved[1], userId, workspaceId, Number(cursors[0] ?? 0)), true);
+            return json(response, 200, await connect.readSaved(saved[1], userId, workspaceId,
+              Number(cursors[0] ?? 0), limiterKey(clientIp(request))), true);
           }
           if (saved[1] && !saved[2] && method === "DELETE") return json(response, 200, await connect.deleteSaved(saved[1], userId, workspaceId), true);
           if (saved[1] && saved[2] === "claim" && method === "POST") {
@@ -4350,13 +4356,13 @@ finally {button.disabled=false}
         }, true);
         return;
       }
-      telemetry?.observeError(error, {
-        path: new URL(request.url ?? "/", config.publicBaseUrl).pathname,
-        status: 500,
-      });
+      const failurePath = new URL(request.url ?? "/", config.publicBaseUrl).pathname;
+      const loggedPath = /\/(?:connect|share|session-share(?:-links|s)?|s)(?:\/|$)/.test(failurePath)
+        ? "connect-or-share" : failurePath;
+      telemetry?.observeError(error, { path: loggedPath, status: 500 });
       console.error("[selfhost-api] request failed", {
         method: request.method,
-        path: request.url,
+        path: loggedPath,
         error: error instanceof Error ? error.message : String(error),
       });
       json(response, 500, { error: "internal", message: "Internal server error" }, true);

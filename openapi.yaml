@@ -12217,7 +12217,7 @@ paths:
     post:
       operationId: createConnectRoom
       summary: Create a Connect room from a command line or personal device session.
-      description: Requires a personal bearer with account or cli:auth scope. Desktop handoff bearers, agent credentials and cookies are refused. Returns a separate room-scoped host bearer for all live room actions.
+      description: Requires a personal bearer with account or cli:auth scope. Desktop handoff bearers, agent credentials and cookies are refused. Returns a separate room-scoped host bearer for all live room actions. This route alone accepts a JSON body up to 128 KiB.
       security: [{ bearerAuth: [] }]
       requestBody:
         required: true
@@ -12281,6 +12281,7 @@ paths:
         "409": { description: Full room or duplicate name }
         "410": { description: Room ended or expired }
         "429": { description: Join rate limited }
+        "503": { description: connect_busy; retry after a room lock timeout }
   /cloud/connect/{connectId}/opt-out:
     post:
       operationId: connectGuestOptOut
@@ -12311,6 +12312,45 @@ paths:
         "200": { description: The guest left, with replay true on a repeated leave while the room remains active; includes claim_expires_at as an ISO timestamp or null }
         "403": { description: Host or invalid room bearer refused }
         "410": { description: Room ended or expired before a first or repeated leave; no live seat action is accepted after room end }
+        "429": { description: connect_rate_limited; retry after concurrent room or address requests complete }
+        "503": { description: connect_busy; retry after a room lock timeout }
+  /cloud/connect/{connectId}/send:
+    post:
+      operationId: sendConnectMessage
+      summary: Send a room message to current seats or one named current seat.
+      description: The sender and only the addressed seats see this message in their saved copies. Broadcasts reach seats present at send time. A seat may send at most 2,000 messages and 60 per minute; the room cap is 10,000. This route accepts a JSON body up to 128 KiB.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: { type: string, minLength: 1, maxLength: 16000 }
+                to: { type: string, description: Optional current seat name }
+      responses:
+        "200": { description: Message ID, sequence, addressed deliveries and send time }
+        "403": { description: Room seat bearer refused }
+        "409": { description: Seat or room message budget exhausted }
+        "410": { description: Room ended or expired }
+        "429": { description: connect_rate_limited; retry after the send minute or concurrent requests }
+        "503": { description: connect_busy; retry after a room lock timeout }
+  /cloud/connect/{connectId}/status:
+    get:
+      operationId: statusConnectRoom
+      summary: Read room task, expiry, current participants and saving state.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Current room status for this seat }
+        "403": { description: Room seat bearer or host membership refused }
+        "410": { description: Room ended or expired }
+        "429": { description: connect_rate_limited; retry after concurrent requests complete }
   /cloud/connect/{connectId}/inbox:
     post:
       operationId: connectInbox
@@ -12335,6 +12375,8 @@ paths:
         "200": { description: At most 100 pending room deliveries, or an empty set after the bounded wait. A capacity response includes retry_after_ms. }
         "403": { description: Room seat bearer refused }
         "410": { description: Room ended or expired while waiting }
+        "429": { description: connect_rate_limited; retry after concurrent room or address requests complete }
+        "503": { description: connect_busy; retry after a room lock timeout }
   /cloud/connect/{connectId}/end:
     post:
       operationId: endConnectRoom
@@ -12353,6 +12395,7 @@ paths:
       responses:
         "200": { description: Room ended }
         "409": { description: connect_unread with count of pending deliveries; retry with force only after deciding to discard them }
+        "503": { description: connect_busy; retry after a room lock timeout }
   /cloud/api/v1/connect/saved:
     get:
       operationId: listSavedConnectChats
@@ -12381,6 +12424,7 @@ paths:
                         createdAt: { type: string, format: date-time }
                         expiresAt: { type: string, format: date-time }
                         endedAt: { type: [string, "null"], format: date-time }
+        "429": { description: connect_rate_limited; retry after concurrent reads complete }
   /cloud/api/v1/connect/saved/{connectId}:
     get:
       operationId: readSavedConnectChat
@@ -12412,6 +12456,7 @@ paths:
                         text: { type: string }
                         createdAt: { type: string, format: date-time }
         "404": { description: Chat unavailable to this participant }
+        "429": { description: connect_rate_limited; retry after concurrent reads complete }
     delete:
       operationId: deleteSavedConnectChat
       summary: Remove the caller's access to a saved chat.

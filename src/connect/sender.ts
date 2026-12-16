@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import type { Database, SqlExecutor } from "../database.js";
-import { GATE_ONLY_PERSON_IDENTITY_NAME_PREFIX, withLock } from "../messaging/identity.js";
+import { GATE_ONLY_PERSON_IDENTITY_NAME_PREFIX } from "../messaging/identity.js";
 import { RelaycastCallError, type RelaycastClient, type RemoteAgent } from "../messaging/relaycast.js";
 
 const NAME = "agent-relay-connect";
@@ -46,10 +46,9 @@ export async function sendAsConnect(
   input: { to: string; address: string; text: string; idempotencyKey: string },
   authorized: (tx: SqlExecutor) => Promise<boolean>,
 ): Promise<{ from: string } | null> {
-  return withLock(deps.database, `${workspace.id}:${NAME}`, async tx => {
-    const sender = await acquire(deps.relaycast, workspace.relaycastApiKey, workspace.id, deps.gateOnly);
-    if (!(await authorized(tx))) return null;
-    await deps.relaycast.sendDirectMessage({ token: sender.token, ...input });
-    return { from: sender.name };
-  });
+  if (!(await authorized(deps.database))) return null;
+  const sender = await acquire(deps.relaycast, workspace.relaycastApiKey, workspace.id, deps.gateOnly);
+  if (!(await authorized(deps.database))) return null;
+  await deps.relaycast.sendDirectMessage({ token: sender.token, ...input });
+  return { from: sender.name };
 }

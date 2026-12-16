@@ -123,6 +123,7 @@ export const CONTROL_TABLES: readonly string[] = [
   "relay_connect_public_limits",
   "relay_connect_rooms",
   "relay_connect_saved_messages",
+  "relay_connect_saved_visibility",
   "relay_connect_seats",
   "relay_hosted_credentials",
   "relay_launch_credentials",

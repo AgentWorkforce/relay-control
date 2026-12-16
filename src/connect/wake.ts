@@ -7,10 +7,13 @@ import type { ConnectWake } from "./store.js";
 
 /** A room-only hint sent inside the recipient's own workspace. */
 export function createConnectWake(store: ControlPlaneStore, deps: MessagingDeps) {
-  const client = createRelaycastClient({ internalOrigin: deps.relaycastUrl, fetchImpl: deps.fetchImpl });
-  const gate = deps.relaygatePublicUrl
-    ? createRelaycastClient({ internalOrigin: deps.relaygatePublicUrl, fetchImpl: deps.fetchImpl }) : undefined;
-  return async (notice: ConnectWake): Promise<void> => {
+  const dispatch = async (notice: ConnectWake, signal: AbortSignal): Promise<void> => {
+    const fetchImpl: typeof fetch = (input, init) => (deps.fetchImpl ?? fetch)(input, {
+      ...init, signal: init?.signal ? AbortSignal.any([init.signal, signal]) : signal,
+    });
+    const client = createRelaycastClient({ internalOrigin: deps.relaycastUrl, fetchImpl });
+    const gate = deps.relaygatePublicUrl
+      ? createRelaycastClient({ internalOrigin: deps.relaygatePublicUrl, fetchImpl }) : undefined;
     const workspace = await store.workspaceForUser(notice.workspaceId, notice.userId);
     if (!workspace) throw new Error("connect_wake_unavailable");
     const row = await findDesktopIdentityByAddress(store.database, notice.workspaceId, notice.userId, notice.address);
@@ -43,5 +46,14 @@ export function createConnectWake(store: ControlPlaneStore, deps: MessagingDeps)
       },
     );
     if (!delivered) throw new Error("connect_wake_unavailable");
+  };
+  return async (notice: ConnectWake): Promise<void> => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const controller = new AbortController();
+    try {
+      await Promise.race([dispatch(notice, controller.signal), new Promise<never>((_, reject) => {
+        timer = setTimeout(() => { controller.abort(); reject(new Error("connect_wake_timeout")); }, 5_000);
+      })]);
+    } finally { if (timer) clearTimeout(timer); }
   };
 }
