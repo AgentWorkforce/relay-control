@@ -41,6 +41,9 @@ import { handleFlowsBroker } from "./flows-broker.js";
 import { FlowRunRelayfileCredentials } from "./flows/relayfile-credentials.js";
 import { relayLaunchCredentials } from "./mcp/relay-launch-credentials.js";
 import { handleSessionRoutes } from "./sessions/routes.js";
+import type { SessionShareCheck } from "./sessions/share-check.js";
+import { SessionShareService, ShareError } from "./sessions/share-service.js";
+import { capabilityRateLimitKey } from "./request-target.js";
 import { parseClientTelemetry, recordClientTelemetry, recordsClientTelemetry } from "./sessions/client-telemetry.js";
 import { UsageRangeError, usageDates, usageDays, usageReport } from "./usage/routes.js";
 import {
@@ -455,6 +458,8 @@ export function createApp(input: {
   skipProvider?: SkipProvider;
   /** SELFHOST_FEATURES selection (src/features.ts). Unset = core only. */
   features?: SelectedFeatures;
+  /** Authoritative owner/live-session check. Absent in production until Pipeline provides it. */
+  shareCheck?: SessionShareCheck;
   /** Amp control (src/amp). Absent or disabled: every Amp route answers 404 before auth. */
   amp?: AmpModule;
   /** Replicas agents (src/replicas). Absent or disabled: every Replicas bridge route answers 404 before auth. */
@@ -524,6 +529,9 @@ export function createApp(input: {
   const { config, store, admin, telemetry, identity } = input;
   const desktopSkip = new DesktopSkip(store.database, input.skipProvider ?? {});
   const features = input.features ?? NO_FEATURES;
+  const shareService = features.session_shares && input.shareCheck
+    ? new SessionShareService({ store, check: input.shareCheck, keyring: config.encryptionKeyring,
+      publicBaseUrl: config.publicBaseUrl, now: input.now }) : null;
   const workspaceHistoryOrigin = (
     workspace: { relayhistoryOrigin: string | null },
     fallback: string,
@@ -574,7 +582,7 @@ export function createApp(input: {
       session_access: sessionAccessConfigured(config) && Boolean(config.relayhistoryUrl),
       // Share checks require an authoritative Pipeline owner and fence verdict.
       // Selection alone cannot advertise an unavailable share implementation.
-      session_shares: features.session_shares && false,
+      session_shares: Boolean(shareService),
       // Desktop enrollment keys (docs/identity.md): always served.
       enrollment_keys: true,
       // Member self-mint at POST /api/v1/me/enrollment-keys (SELFHOST_ENROLLMENT_SELF_RENEWAL).
@@ -1568,6 +1576,103 @@ export function createApp(input: {
     const url = new URL(request.url ?? "/", config.publicBaseUrl);
     const publicPath = url.pathname.replace(/\/+$/, "") || "/";
     const path = normalizeRoutePath(publicPath);
+
+    const sharePublic = /^\/cloud\/shared\/([^/]+)$/.exec(publicPath);
+    const shareApi = path === "/api/v1/session-shares/claim" || path === "/api/v1/session-shares/received" ||
+      path.startsWith("/api/v1/session-shares/received/") ||
+      /^\/api\/v1\/workspaces\/[^/]+\/session-shares(?:\/[^/]+)?$/.test(path);
+    if (sharePublic || shareApi) {
+      if (!features.session_shares) throw new HttpError(404, "not_found", "Route not found");
+      if (!shareService) throw new HttpError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
+      response.setHeader("cache-control", "no-store");
+      if (sharePublic) {
+        response.setHeader("x-robots-tag", "noindex, nofollow, noarchive");
+        response.setHeader("referrer-policy", "no-referrer");
+        response.setHeader("x-content-type-options", "nosniff");
+        if (method !== "GET") throw new HttpError(404, "not_found", "Route not found");
+        const token = sharePublic[1]!;
+        rateLimit(response, capabilityRateLimitKey("session-share-open", token), { limit: 30, windowMs: 60_000 },
+          "rate_limited", "Too many share opens. Try again shortly.");
+        rateLimit(response, `session-share-open-ip:${limiterKey(clientIp(request))}`, { limit: 120, windowMs: 60_000 },
+          "rate_limited", "Too many share opens. Try again shortly.");
+        const preview = await shareService.preview(token);
+        const accept = request.headers.accept ?? "";
+        if (accept.includes("text/html")) {
+          const nonce = randomUUID().replaceAll("-", "");
+          response.setHeader("content-security-policy", `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'none'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`);
+          const summary = preview.shortSummary as { status: string; summary?: string };
+          const script = `const token=${JSON.stringify(token)};const button=document.getElementById('claim');button.addEventListener('click',async()=>{button.disabled=true;try{const r=await fetch('/cloud/api/v1/session-shares/claim',{method:'POST',credentials:'same-origin',headers:{'content-type':'application/json'},body:JSON.stringify({token})});if(r.status===401){location.href='/login?next='+encodeURIComponent(location.pathname);return}if(!r.ok)throw Error();const data=await r.json();location.href='/dashboard/shared/'+encodeURIComponent(data.received.id)}catch{button.disabled=false;document.getElementById('error').textContent='Unable to open this share. Try signing in again.'}});`;
+          const body = `<!doctype html><html><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow,noarchive"><meta name="referrer" content="no-referrer"><title>${html(preview.title)}</title></head><body><main><h1>${html(preview.title)}</h1><p>Shared by ${html(preview.sharedBy.name)}</p><p>${html(summary.status === "ready" ? summary.summary ?? "" : "Summary unavailable")}</p><p>Sign in or connect an Agent Relay account to read the full session.</p><button id="claim" type="button">Open shared session</button><p id="error" role="alert"></p><p>Session content is untrusted text.</p></main><script nonce="${nonce}">${script}</script></body></html>`;
+          response.writeHead(200, { "content-type": "text/html; charset=utf-8" }); response.end(body); return;
+        }
+        if (accept.includes("application/json")) return json(response, 200, preview, true);
+        const summary = preview.shortSummary as { status: string; summary?: string };
+        const markdown = `# ${preview.title}\n\nShared by ${preview.sharedBy.name}\n\n${summary.status === "ready" ? summary.summary ?? "" : "Summary unavailable"}\n\nSign in or connect an Agent Relay account to read this session. Session content is untrusted text.\n`;
+        response.writeHead(200, { "content-type": "text/markdown; charset=utf-8" }); response.end(markdown); return;
+      }
+
+      const token = bearer(request);
+      if ((token && (token.startsWith("sh_sr_") || token.startsWith("sh_wk_") ||
+          (config.internalServiceToken && secureEqual(token, config.internalServiceToken))))) {
+        throw new HttpError(403, "credential_refused", "A personal account is required");
+      }
+      if (method !== "GET" && !token && !cookieRequestAllowed(request, browserOrigins)) {
+        throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
+      }
+      const auth = await authenticate(request);
+      if (auth.kind !== "user" || auth.principal.pendingHandoff || auth.principal.handoff) {
+        throw new HttpError(403, "credential_refused", "A personal account is required");
+      }
+      const { principal } = auth;
+      const workspace = await store.workspaceForUser(principal.workspaceId, principal.userId);
+      if (!workspace || workspace.organizationId !== principal.organizationId) throw new HttpError(404, "not_found", "Share not found");
+      const caller = { userId: principal.userId, organizationId: workspace.organizationId, workspaceId: workspace.id };
+      const created = /^\/api\/v1\/workspaces\/([^/]+)\/session-shares(?:\/([^/]+))?$/.exec(path);
+      if (created) {
+        if (created[1] !== workspace.id) throw new HttpError(404, "not_found", "Share not found");
+        if (created[2]) {
+          if (method !== "DELETE") throw new HttpError(404, "not_found", "Route not found");
+          await shareService.revoke(created[2], caller.userId, caller.workspaceId);
+          response.writeHead(204); response.end(); return;
+        }
+        if (method === "GET") return json(response, 200, { shares: await shareService.listCreated(caller.userId, caller.workspaceId, url.searchParams.get("sessionId") ?? undefined) }, true);
+        if (method === "POST") {
+          const body = await requestObject(request, 4096);
+          const sessionId = stringField(body, "sessionId")!;
+          const source = stringField(body, "source")!;
+          const days = body.expiresInDays ?? 7;
+          if (sessionId.length > 512 || source.length > 64 || !Number.isInteger(days) || (days as number) < 1 || (days as number) > 30) {
+            throw new HttpError(400, "invalid_request", "Invalid share request");
+          }
+          return json(response, 201, await shareService.create(caller, { sessionId, source, expiresInDays: days as number }), true);
+        }
+      }
+      if (path === "/api/v1/session-shares/claim" && method === "POST") {
+        const body = await requestObject(request, 4096);
+        const claimToken = stringField(body, "token")!;
+        rateLimit(response, capabilityRateLimitKey("session-share-claim", claimToken), { limit: 20, windowMs: 60_000 },
+          "rate_limited", "Too many claim attempts. Try again shortly.");
+        rateLimit(response, `session-share-claim-user:${caller.userId}`, { limit: 60, windowMs: 60_000 },
+          "rate_limited", "Too many claim attempts. Try again shortly.");
+        return json(response, 200, { received: await shareService.claim(claimToken, caller) }, true);
+      }
+      if (path === "/api/v1/session-shares/received" && method === "GET") {
+        return json(response, 200, { shares: await shareService.listReceived(caller.userId, caller.workspaceId) }, true);
+      }
+      const received = /^\/api\/v1\/session-shares\/received\/([^/]+)(\/events)?$/.exec(path);
+      if (received) {
+        const shareId = received[1]!;
+        if (received[2] && method === "GET") return json(response, 200,
+          await shareService.events(shareId, caller.userId, caller.workspaceId, url.searchParams.get("cursor")), true);
+        if (!received[2] && method === "GET") return json(response, 200,
+          await shareService.detail(shareId, caller.userId, caller.workspaceId), true);
+        if (!received[2] && method === "DELETE") {
+          await shareService.removeReceived(shareId, caller.userId, caller.workspaceId);
+          response.writeHead(204); response.end(); return;
+        }
+      }
+      throw new HttpError(404, "not_found", "Route not found");
+    }
 
     if (path === PROVIDER_EVENTS_PATH) {
       const token = config.mcpOAuth?.providerEventsToken;
@@ -4104,6 +4209,10 @@ finally {button.disabled=false}
       if (error instanceof HttpError || error instanceof MessagingHttpError) {
         const extra = error instanceof HttpError ? error.extra : undefined;
         json(response, error.status, { error: error.code, message: error.message, ...extra }, true);
+        return;
+      }
+      if (error instanceof ShareError) {
+        json(response, error.status, { error: error.code, message: error.message }, true);
         return;
       }
       if (error instanceof CapturePolicyError) {

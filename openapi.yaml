@@ -12441,7 +12441,7 @@ paths:
           description: Transcript page
           content:
             application/json:
-              schema: { $ref: "#/components/schemas/DashboardEventPage" }
+              schema: { $ref: "#/components/schemas/SessionShareEventPage" }
         "400": { $ref: "#/components/responses/SessionShareBadRequest" }
         "401": { $ref: "#/components/responses/SessionShareUnauthenticated" }
         "403": { $ref: "#/components/responses/SessionShareForbidden" }
@@ -14051,65 +14051,60 @@ components:
               maxLength: 128
             backend:
               anyOf:
-              - type: object
-                properties:
-                  requestId:
-                    type: string
-                    maxLength: 1024
-                  model:
-                    type: string
-                    maxLength: 256
-                  inputTokens:
-                    type: number
-                    minimum: 0
-                  outputTokens:
-                    type: number
-                    minimum: 0
-                  totalTokens:
-                    type: number
-                    minimum: 0
-                  modelDurationMs:
-                    anyOf:
-                    - type: number
+                - type: object
+                  properties:
+                    requestId:
+                      type: string
+                      maxLength: 1024
+                    model:
+                      type: string
+                      maxLength: 256
+                    inputTokens:
+                      type: number
                       minimum: 0
-                    - type: 'null'
-                  totalDurationMs:
-                    anyOf:
-                    - type: number
+                    outputTokens:
+                      type: number
                       minimum: 0
-                    - type: 'null'
-                required:
-                - requestId
-                - model
-                - inputTokens
-                - outputTokens
-                - totalTokens
-                - modelDurationMs
-                - totalDurationMs
-                additionalProperties: false
-              - type: 'null'
+                    totalTokens:
+                      type: number
+                      minimum: 0
+                    modelDurationMs:
+                      anyOf:
+                        - type: number
+                          minimum: 0
+                        - type: "null"
+                    totalDurationMs:
+                      anyOf:
+                        - type: number
+                          minimum: 0
+                        - type: "null"
+                  required:
+                    - requestId
+                    - model
+                    - inputTokens
+                    - outputTokens
+                    - totalTokens
+                    - modelDurationMs
+                    - totalDurationMs
+                  additionalProperties: false
+                - type: "null"
             evidence:
               type: object
               properties:
                 capability:
                   type: string
                   enum:
-                  - full
-                  - partial
-                  - shallow_only
+                    - full
+                    - partial
+                    - shallow_only
                 discoveryState:
                   type: string
                   maxLength: 64
-                sourceStamp:
-                  anyOf:
-                  - type: string
-                    maxLength: 2048
-                  - type: 'null'
                 indexedThroughMs:
                   anyOf:
-                  - type: number
-                    minimum: 0
-                  - type: 'null'
+                    - type: number
+                      minimum: 0
+                    - type: "null"
                 rootEventCount:
                   type: integer
                   minimum: 0
@@ -14126,11 +14121,6 @@ components:
                   type: integer
                   minimum: 0
                   maximum: 9007199254740991
-                relatedSessionIds:
-                  type: array
-                  items:
-                    type: string
-                    maxLength: 512
                 unlinkedDelegationCount:
                   type: integer
                   minimum: 0
@@ -14146,82 +14136,49 @@ components:
                       id:
                         type: string
                         maxLength: 1024
-                      source:
-                        type: string
-                        maxLength: 64
                       kind:
                         type: string
                         enum:
-                        - human-message
-                        - delegated-instruction
-                        - assistant-message
-                        - tool-call
-                        - tool-result
-                        - file-edit
-                        - delegation
-                      sessionId:
-                        type: string
-                        maxLength: 512
+                          - human-message
+                          - delegated-instruction
+                          - assistant-message
+                          - tool-call
+                          - tool-result
+                          - file-edit
+                          - delegation
                       at:
                         anyOf:
-                        - type: string
-                          maxLength: 64
-                        - type: 'null'
+                          - type: string
+                            maxLength: 64
+                          - type: "null"
                       summary:
                         type: string
                         maxLength: 1200
                       detail:
                         anyOf:
-                        - type: string
-                          maxLength: 4000
-                        - type: 'null'
+                          - type: string
+                            maxLength: 4000
+                          - type: "null"
                       truncated:
                         type: boolean
                       isError:
                         type:
-                        - boolean
-                        - 'null'
+                          - boolean
+                          - "null"
                       toolCallId:
                         anyOf:
-                        - type: string
-                          maxLength: 1024
-                        - type: 'null'
-                      locator:
-                        type: object
-                        properties:
-                          eventUid:
-                            anyOf:
-                            - type: string
-                              maxLength: 512
-                            - type: 'null'
-                          toolUseId:
-                            anyOf:
-                            - type: string
-                              maxLength: 512
-                            - type: 'null'
-                          fileEditId:
-                            anyOf:
-                            - type: integer
-                              minimum: 0
-                              maximum: 9007199254740991
-                            - type: 'null'
-                        required:
-                        - eventUid
-                        - toolUseId
-                        - fileEditId
-                        additionalProperties: false
+                          - type: string
+                            maxLength: 1024
+                          - type: "null"
                     required:
-                    - id
-                    - source
-                    - kind
-                    - sessionId
-                    - at
-                    - summary
-                    - detail
-                    - truncated
-                    - isError
-                    - toolCallId
-                    - locator
+                      - id
+                      - kind
+                      - at
+                      - summary
+                      - detail
+                      - truncated
+                      - isError
+                      - toolCallId
                     additionalProperties: false
                 coverage:
                   type: object
@@ -14235,13 +14192,13 @@ components:
                           kind:
                             type: string
                             enum:
-                            - human-message
-                            - delegated-instruction
-                            - assistant-message
-                            - tool-call
-                            - tool-result
-                            - file-edit
-                            - delegation
+                              - human-message
+                              - delegated-instruction
+                              - assistant-message
+                              - tool-call
+                              - tool-result
+                              - file-edit
+                              - delegation
                           available:
                             type: integer
                             minimum: 0
@@ -14255,10 +14212,10 @@ components:
                             minimum: 0
                             maximum: 9007199254740991
                         required:
-                        - kind
-                        - available
-                        - included
-                        - truncated
+                          - kind
+                          - available
+                          - included
+                          - truncated
                         additionalProperties: false
                     metricsOmitted:
                       type: object
@@ -14280,10 +14237,10 @@ components:
                           minimum: 0
                           maximum: 9007199254740991
                       required:
-                      - models
-                      - tools
-                      - filesChanged
-                      - interactionPeriods
+                        - models
+                        - tools
+                        - filesChanged
+                        - interactionPeriods
                       additionalProperties: false
                     metricsShortened:
                       type: integer
@@ -14304,43 +14261,37 @@ components:
                       maximum: 9007199254740991
                     sourceStamp:
                       anyOf:
-                      - type: string
-                        maxLength: 2048
-                      - type: 'null'
+                        - type: string
+                          maxLength: 2048
+                        - type: "null"
                     indexedThroughMs:
                       anyOf:
-                      - type: number
-                        minimum: 0
-                      - type: 'null'
+                        - type: number
+                          minimum: 0
+                        - type: "null"
                   required:
-                  - byKind
-                  - metricsOmitted
-                  - metricsShortened
-                  - treeTruncated
-                  - unlinkedDelegationCount
-                  - hydrationStatus
-                  - diagnosticCount
-                  - sourceStamp
-                  - indexedThroughMs
+                    - byKind
+                    - metricsOmitted
+                    - metricsShortened
+                    - treeTruncated
+                    - unlinkedDelegationCount
+                    - hydrationStatus
+                    - diagnosticCount
+                    - sourceStamp
+                    - indexedThroughMs
                   additionalProperties: false
-                diagnostics:
-                  type: array
-                  items: {}
               required:
-              - capability
-              - discoveryState
-              - sourceStamp
-              - indexedThroughMs
-              - rootEventCount
-              - eventCount
-              - toolCallCount
-              - fileEditCount
-              - relatedSessionIds
-              - unlinkedDelegationCount
-              - treeTruncated
-              - references
-              - coverage
-              - diagnostics
+                - capability
+                - discoveryState
+                - indexedThroughMs
+                - rootEventCount
+                - eventCount
+                - toolCallCount
+                - fileEditCount
+                - unlinkedDelegationCount
+                - treeTruncated
+                - references
+                - coverage
               additionalProperties: false
             metrics:
               type: object
@@ -14369,16 +14320,16 @@ components:
                       minimum: 0
                     costUSD:
                       anyOf:
-                      - type: number
-                        minimum: 0
-                      - type: 'null'
+                        - type: number
+                          minimum: 0
+                        - type: "null"
                   required:
-                  - observed
-                  - inputTokens
-                  - outputTokens
-                  - cachedInputTokens
-                  - totalTokens
-                  - costUSD
+                    - observed
+                    - inputTokens
+                    - outputTokens
+                    - cachedInputTokens
+                    - totalTokens
+                    - costUSD
                   additionalProperties: false
                 tools:
                   type: array
@@ -14400,10 +14351,10 @@ components:
                           type: string
                           maxLength: 9007199254740991
                     required:
-                    - name
-                    - count
-                    - errorCount
-                    - targets
+                      - name
+                      - count
+                      - errorCount
+                      - targets
                     additionalProperties: false
                 filesChanged:
                   type: array
@@ -14418,24 +14369,24 @@ components:
                         minimum: 0
                       linesAdded:
                         anyOf:
-                        - type: number
-                          minimum: 0
-                        - type: 'null'
+                          - type: number
+                            minimum: 0
+                          - type: "null"
                       linesRemoved:
                         anyOf:
-                        - type: number
-                          minimum: 0
-                        - type: 'null'
+                          - type: number
+                            minimum: 0
+                          - type: "null"
                       userModified:
                         type:
-                        - boolean
-                        - 'null'
+                          - boolean
+                          - "null"
                     required:
-                    - path
-                    - editCount
-                    - linesAdded
-                    - linesRemoved
-                    - userModified
+                      - path
+                      - editCount
+                      - linesAdded
+                      - linesRemoved
+                      - userModified
                     additionalProperties: false
                 interactionPeriods:
                   type: array
@@ -14455,23 +14406,23 @@ components:
                         type: string
                         maxLength: 9007199254740991
                     required:
-                    - startedAt
-                    - endedAt
-                    - durationMs
-                    - triggerEvidenceId
+                      - startedAt
+                      - endedAt
+                      - durationMs
+                      - triggerEvidenceId
                     additionalProperties: false
                 longestInteractionPeriodMs:
                   anyOf:
-                  - type: number
-                    minimum: 0
-                  - type: 'null'
+                    - type: number
+                      minimum: 0
+                    - type: "null"
               required:
-              - models
-              - usage
-              - tools
-              - filesChanged
-              - interactionPeriods
-              - longestInteractionPeriodMs
+                - models
+                - usage
+                - tools
+                - filesChanged
+                - interactionPeriods
+                - longestInteractionPeriodMs
               additionalProperties: false
             understanding:
               type: object
@@ -14491,20 +14442,20 @@ components:
                     confidence:
                       type: string
                       enum:
-                      - high
-                      - medium
-                      - low
+                        - high
+                        - medium
+                        - low
                     basis:
                       type: string
                       enum:
-                      - observed
-                      - inferred
-                      - unknown
+                        - observed
+                        - inferred
+                        - unknown
                   required:
-                  - text
-                  - evidenceIds
-                  - confidence
-                  - basis
+                    - text
+                    - evidenceIds
+                    - confidence
+                    - basis
                   additionalProperties: false
                 intents:
                   maxItems: 100
@@ -14524,20 +14475,20 @@ components:
                       confidence:
                         type: string
                         enum:
-                        - high
-                        - medium
-                        - low
+                          - high
+                          - medium
+                          - low
                       basis:
                         type: string
                         enum:
-                        - observed
-                        - inferred
-                        - unknown
+                          - observed
+                          - inferred
+                          - unknown
                     required:
-                    - text
-                    - evidenceIds
-                    - confidence
-                    - basis
+                      - text
+                      - evidenceIds
+                      - confidence
+                      - basis
                     additionalProperties: false
                 constraints:
                   maxItems: 100
@@ -14557,20 +14508,20 @@ components:
                       confidence:
                         type: string
                         enum:
-                        - high
-                        - medium
-                        - low
+                          - high
+                          - medium
+                          - low
                       basis:
                         type: string
                         enum:
-                        - observed
-                        - inferred
-                        - unknown
+                          - observed
+                          - inferred
+                          - unknown
                     required:
-                    - text
-                    - evidenceIds
-                    - confidence
-                    - basis
+                      - text
+                      - evidenceIds
+                      - confidence
+                      - basis
                     additionalProperties: false
                 outcome:
                   type: object
@@ -14587,20 +14538,20 @@ components:
                     confidence:
                       type: string
                       enum:
-                      - high
-                      - medium
-                      - low
+                        - high
+                        - medium
+                        - low
                     basis:
                       type: string
                       enum:
-                      - observed
-                      - inferred
-                      - unknown
+                        - observed
+                        - inferred
+                        - unknown
                   required:
-                  - text
-                  - evidenceIds
-                  - confidence
-                  - basis
+                    - text
+                    - evidenceIds
+                    - confidence
+                    - basis
                   additionalProperties: false
                 outcomes:
                   maxItems: 100
@@ -14626,32 +14577,32 @@ components:
                           confidence:
                             type: string
                             enum:
-                            - high
-                            - medium
-                            - low
+                              - high
+                              - medium
+                              - low
                           basis:
                             type: string
                             enum:
-                            - observed
-                            - inferred
-                            - unknown
+                              - observed
+                              - inferred
+                              - unknown
                         required:
-                        - text
-                        - evidenceIds
-                        - confidence
-                        - basis
+                          - text
+                          - evidenceIds
+                          - confidence
+                          - basis
                         additionalProperties: false
                       status:
                         type: string
                         enum:
-                        - not-started
-                        - in-progress
-                        - implemented
-                        - reported-complete
-                        - verified
-                        - blocked
-                        - superseded
-                        - unknown
+                          - not-started
+                          - in-progress
+                          - implemented
+                          - reported-complete
+                          - verified
+                          - blocked
+                          - superseded
+                          - unknown
                       assessment:
                         type: object
                         properties:
@@ -14667,20 +14618,20 @@ components:
                           confidence:
                             type: string
                             enum:
-                            - high
-                            - medium
-                            - low
+                              - high
+                              - medium
+                              - low
                           basis:
                             type: string
                             enum:
-                            - observed
-                            - inferred
-                            - unknown
+                              - observed
+                              - inferred
+                              - unknown
                         required:
-                        - text
-                        - evidenceIds
-                        - confidence
-                        - basis
+                          - text
+                          - evidenceIds
+                          - confidence
+                          - basis
                         additionalProperties: false
                       changes:
                         maxItems: 100
@@ -14700,20 +14651,20 @@ components:
                             confidence:
                               type: string
                               enum:
-                              - high
-                              - medium
-                              - low
+                                - high
+                                - medium
+                                - low
                             basis:
                               type: string
                               enum:
-                              - observed
-                              - inferred
-                              - unknown
+                                - observed
+                                - inferred
+                                - unknown
                           required:
-                          - text
-                          - evidenceIds
-                          - confidence
-                          - basis
+                            - text
+                            - evidenceIds
+                            - confidence
+                            - basis
                           additionalProperties: false
                       verification:
                         type: object
@@ -14721,10 +14672,10 @@ components:
                           value:
                             type: string
                             enum:
-                            - not-observed
-                            - passed
-                            - failed
-                            - inconclusive
+                              - not-observed
+                              - passed
+                              - failed
+                              - inconclusive
                           explanation:
                             type: string
                             maxLength: 10000
@@ -14737,21 +14688,21 @@ components:
                           confidence:
                             type: string
                             enum:
-                            - high
-                            - medium
-                            - low
+                              - high
+                              - medium
+                              - low
                           basis:
                             type: string
                             enum:
-                            - observed
-                            - inferred
-                            - unknown
+                              - observed
+                              - inferred
+                              - unknown
                         required:
-                        - value
-                        - explanation
-                        - evidenceIds
-                        - confidence
-                        - basis
+                          - value
+                          - explanation
+                          - evidenceIds
+                          - confidence
+                          - basis
                         additionalProperties: false
                       remaining:
                         maxItems: 100
@@ -14771,20 +14722,20 @@ components:
                             confidence:
                               type: string
                               enum:
-                              - high
-                              - medium
-                              - low
+                                - high
+                                - medium
+                                - low
                             basis:
                               type: string
                               enum:
-                              - observed
-                              - inferred
-                              - unknown
+                                - observed
+                                - inferred
+                                - unknown
                           required:
-                          - text
-                          - evidenceIds
-                          - confidence
-                          - basis
+                            - text
+                            - evidenceIds
+                            - confidence
+                            - basis
                           additionalProperties: false
                       contradictions:
                         maxItems: 100
@@ -14804,36 +14755,36 @@ components:
                             confidence:
                               type: string
                               enum:
-                              - high
-                              - medium
-                              - low
+                                - high
+                                - medium
+                                - low
                             basis:
                               type: string
                               enum:
-                              - observed
-                              - inferred
-                              - unknown
+                                - observed
+                                - inferred
+                                - unknown
                           required:
-                          - text
-                          - evidenceIds
-                          - confidence
-                          - basis
+                            - text
+                            - evidenceIds
+                            - confidence
+                            - basis
                           additionalProperties: false
                       supersededBy:
                         anyOf:
-                        - type: string
-                          maxLength: 128
-                        - type: 'null'
+                          - type: string
+                            maxLength: 128
+                          - type: "null"
                     required:
-                    - id
-                    - intent
-                    - status
-                    - assessment
-                    - changes
-                    - verification
-                    - remaining
-                    - contradictions
-                    - supersededBy
+                      - id
+                      - intent
+                      - status
+                      - assessment
+                      - changes
+                      - verification
+                      - remaining
+                      - contradictions
+                      - supersededBy
                     additionalProperties: false
                 codeChangeAssessment:
                   type: object
@@ -14850,20 +14801,20 @@ components:
                     confidence:
                       type: string
                       enum:
-                      - high
-                      - medium
-                      - low
+                        - high
+                        - medium
+                        - low
                     basis:
                       type: string
                       enum:
-                      - observed
-                      - inferred
-                      - unknown
+                        - observed
+                        - inferred
+                        - unknown
                   required:
-                  - text
-                  - evidenceIds
-                  - confidence
-                  - basis
+                    - text
+                    - evidenceIds
+                    - confidence
+                    - basis
                   additionalProperties: false
                 decisions:
                   maxItems: 100
@@ -14883,20 +14834,20 @@ components:
                       confidence:
                         type: string
                         enum:
-                        - high
-                        - medium
-                        - low
+                          - high
+                          - medium
+                          - low
                       basis:
                         type: string
                         enum:
-                        - observed
-                        - inferred
-                        - unknown
+                          - observed
+                          - inferred
+                          - unknown
                     required:
-                    - text
-                    - evidenceIds
-                    - confidence
-                    - basis
+                      - text
+                      - evidenceIds
+                      - confidence
+                      - basis
                     additionalProperties: false
                 testing:
                   maxItems: 100
@@ -14916,20 +14867,20 @@ components:
                       confidence:
                         type: string
                         enum:
-                        - high
-                        - medium
-                        - low
+                          - high
+                          - medium
+                          - low
                       basis:
                         type: string
                         enum:
-                        - observed
-                        - inferred
-                        - unknown
+                          - observed
+                          - inferred
+                          - unknown
                     required:
-                    - text
-                    - evidenceIds
-                    - confidence
-                    - basis
+                      - text
+                      - evidenceIds
+                      - confidence
+                      - basis
                     additionalProperties: false
                 risks:
                   maxItems: 100
@@ -14949,20 +14900,20 @@ components:
                       confidence:
                         type: string
                         enum:
-                        - high
-                        - medium
-                        - low
+                          - high
+                          - medium
+                          - low
                       basis:
                         type: string
                         enum:
-                        - observed
-                        - inferred
-                        - unknown
+                          - observed
+                          - inferred
+                          - unknown
                     required:
-                    - text
-                    - evidenceIds
-                    - confidence
-                    - basis
+                      - text
+                      - evidenceIds
+                      - confidence
+                      - basis
                     additionalProperties: false
                 blockers:
                   maxItems: 100
@@ -14982,20 +14933,20 @@ components:
                       confidence:
                         type: string
                         enum:
-                        - high
-                        - medium
-                        - low
+                          - high
+                          - medium
+                          - low
                       basis:
                         type: string
                         enum:
-                        - observed
-                        - inferred
-                        - unknown
+                          - observed
+                          - inferred
+                          - unknown
                     required:
-                    - text
-                    - evidenceIds
-                    - confidence
-                    - basis
+                      - text
+                      - evidenceIds
+                      - confidence
+                      - basis
                     additionalProperties: false
                 skillsUsed:
                   maxItems: 100
@@ -15015,20 +14966,20 @@ components:
                       confidence:
                         type: string
                         enum:
-                        - high
-                        - medium
-                        - low
+                          - high
+                          - medium
+                          - low
                       basis:
                         type: string
                         enum:
-                        - observed
-                        - inferred
-                        - unknown
+                          - observed
+                          - inferred
+                          - unknown
                     required:
-                    - text
-                    - evidenceIds
-                    - confidence
-                    - basis
+                      - text
+                      - evidenceIds
+                      - confidence
+                      - basis
                     additionalProperties: false
                 state:
                   type: object
@@ -15036,11 +14987,11 @@ components:
                     value:
                       type: string
                       enum:
-                      - idle
-                      - working
-                      - blocked-by-agent
-                      - blocked-by-human
-                      - unknown
+                        - idle
+                        - working
+                        - blocked-by-agent
+                        - blocked-by-human
+                        - unknown
                     explanation:
                       type: string
                       maxLength: 10000
@@ -15053,21 +15004,21 @@ components:
                     confidence:
                       type: string
                       enum:
-                      - high
-                      - medium
-                      - low
+                        - high
+                        - medium
+                        - low
                     basis:
                       type: string
                       enum:
-                      - observed
-                      - inferred
-                      - unknown
+                        - observed
+                        - inferred
+                        - unknown
                   required:
-                  - value
-                  - explanation
-                  - evidenceIds
-                  - confidence
-                  - basis
+                    - value
+                    - explanation
+                    - evidenceIds
+                    - confidence
+                    - basis
                   additionalProperties: false
                 sessionType:
                   type: object
@@ -15075,15 +15026,15 @@ components:
                     value:
                       type: string
                       enum:
-                      - planning
-                      - implementation
-                      - debugging
-                      - review
-                      - testing
-                      - research
-                      - conversation
-                      - mixed
-                      - unknown
+                        - planning
+                        - implementation
+                        - debugging
+                        - review
+                        - testing
+                        - research
+                        - conversation
+                        - mixed
+                        - unknown
                     explanation:
                       type: string
                       maxLength: 10000
@@ -15096,51 +15047,51 @@ components:
                     confidence:
                       type: string
                       enum:
-                      - high
-                      - medium
-                      - low
+                        - high
+                        - medium
+                        - low
                     basis:
                       type: string
                       enum:
-                      - observed
-                      - inferred
-                      - unknown
+                        - observed
+                        - inferred
+                        - unknown
                   required:
-                  - value
-                  - explanation
-                  - evidenceIds
-                  - confidence
-                  - basis
+                    - value
+                    - explanation
+                    - evidenceIds
+                    - confidence
+                    - basis
                   additionalProperties: false
               required:
-              - description
-              - intents
-              - constraints
-              - outcome
-              - outcomes
-              - codeChangeAssessment
-              - decisions
-              - testing
-              - risks
-              - blockers
-              - skillsUsed
-              - state
-              - sessionType
+                - description
+                - intents
+                - constraints
+                - outcome
+                - outcomes
+                - codeChangeAssessment
+                - decisions
+                - testing
+                - risks
+                - blockers
+                - skillsUsed
+                - state
+                - sessionType
               additionalProperties: false
           required:
-          - schemaVersion
-          - title
-          - description
-          - snapshotId
-          - inputFingerprint
-          - source
-          - sessionId
-          - analyzedAt
-          - analyzerVersion
-          - backend
-          - evidence
-          - metrics
-          - understanding
+            - schemaVersion
+            - title
+            - description
+            - snapshotId
+            - inputFingerprint
+            - source
+            - sessionId
+            - analyzedAt
+            - analyzerVersion
+            - backend
+            - evidence
+            - metrics
+            - understanding
           additionalProperties: false
         durationMs:
           type: number
@@ -15149,16 +15100,16 @@ components:
           type: object
           additionalProperties: false
           required:
-          - schemaVersion
-          - promptVersion
-          - title
-          - description
-          - state
-          - inputFingerprint
-          - generatedAt
-          - messageCount
-          - shortenedMessages
-          - backend
+            - schemaVersion
+            - promptVersion
+            - title
+            - description
+            - state
+            - inputFingerprint
+            - generatedAt
+            - messageCount
+            - shortenedMessages
+            - backend
           properties:
             schemaVersion:
               type: integer
@@ -15186,10 +15137,10 @@ components:
               type: object
               additionalProperties: false
               required:
-              - model
-              - inputTokens
-              - outputTokens
-              - durationMs
+                - model
+                - inputTokens
+                - outputTokens
+                - durationMs
               properties:
                 model:
                   type: string
@@ -15203,11 +15154,11 @@ components:
                   type: number
                   minimum: 0
       required:
-      - schemaVersion
-      - analysisVersion
-      - sourceFingerprint
-      - analysis
-      - durationMs
+        - schemaVersion
+        - analysisVersion
+        - sourceFingerprint
+        - analysis
+        - durationMs
       additionalProperties: false
     SessionShareError:
       type: object
@@ -15595,6 +15546,34 @@ components:
           format: date-time
         ranking:
           const: hybrid
+    SessionShareEventPage:
+      description: Read-only one-session transcript projection. Text is untrusted and credential-redacted; event identifiers are opaque. No workspace member or machine metadata is included.
+      type: object
+      additionalProperties: false
+      required: [events, error, nextCursor]
+      properties:
+        events:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [eventId, ts, source]
+            properties:
+              eventId: { type: string }
+              ts: { type: string, format: date-time }
+              source: { type: string }
+              type: { type: string }
+              kind: { type: string }
+              role: { type: string }
+              actorRole: { type: string }
+              content: { type: [string, "null"] }
+              contentTruncated: { type: boolean }
+              toolName: { type: string }
+              toolStatus: { type: string }
+              messageId: { type: string }
+              toolUseId: { type: string }
+        error: { const: false }
+        nextCursor: { type: [string, "null"] }
     DashboardEventPage:
       type: object
       required: [events, error]
