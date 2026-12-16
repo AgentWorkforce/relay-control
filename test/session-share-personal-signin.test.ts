@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { readFile } from "node:fs/promises";
+import { join } from "node:path";
 import test from "node:test";
 import { hashSecret } from "../src/crypto.js";
 import { DesktopMcpCredentials } from "../src/auth/desktop-mcp-credentials.js";
-import { migrate } from "../src/migrations.js";
+import { defaultMigrationsDirectory, migrate } from "../src/migrations.js";
 import { personalShareSignIn } from "../src/sessions/share-personal-signin.js";
 import { ControlPlaneStore, DASHBOARD_DEVICE_CLIENT } from "../src/store.js";
 import { PGliteDatabase } from "./support/harness.js";
@@ -170,15 +172,35 @@ test("native authentication and device approval still use the old schema while S
   assert.equal((await store.pollDeviceAuthorization(started.deviceCode)).kind,"issued");
 });
 
-test("a native session issued before origin recording remains personal when it has no provisioning mark", async t => {
+test("migration keeps earlier sessions personal but defaults old-pod inserts to non-personal", async t => {
   const f = await provenanceFixture(t);
-  const id = randomUUID(), token = "sh_at_" + "p".repeat(43);
-  await f.db.query(`INSERT INTO token_sessions
-    (id,token_family_id,user_id,organization_id,workspace_id,scopes,access_token_hash,refresh_token_hash,
-     access_token_expires_at,refresh_token_expires_at)
-    VALUES ($1,$2,$3,$4,$5,ARRAY['cli:auth']::text[],$6,$7,now()+interval '1 day',now()+interval '1 day')`,
-    [id,randomUUID(),f.userId,f.organizationId,f.workspaceId,hashSecret(token),hashSecret("sh_rt_"+"p".repeat(43))]);
-  const principal = await f.principal(token);
-  assert.equal(principal.nonPersonalSignIn,undefined);
-  assert.equal(personalShareSignIn(principal,false),true);
+  for (const table of ["mcp_oauth_authorization_codes", "mcp_oauth_sessions"]) {
+    await f.db.query(`ALTER TABLE ${table} DROP COLUMN personal_sign_in`);
+  }
+  await f.db.query("ALTER TABLE device_authorizations DROP COLUMN approved_by_personal_sign_in");
+  await f.db.query("ALTER TABLE token_sessions DROP COLUMN non_personal_sign_in");
+  const oldForm = async (access: string, refresh: string) => {
+    await f.db.query(`INSERT INTO token_sessions
+      (id,token_family_id,user_id,organization_id,workspace_id,scopes,access_token_hash,refresh_token_hash,
+       access_token_expires_at,refresh_token_expires_at)
+      VALUES ($1,$2,$3,$4,$5,ARRAY['account','cli:auth']::text[],$6,$7,now()+interval '1 day',now()+interval '1 day')`,
+      [randomUUID(),randomUUID(),f.userId,f.organizationId,f.workspaceId,hashSecret(access),hashSecret(refresh)]);
+  };
+  const beforeAccess = "sh_at_" + "u".repeat(43), beforeRefresh = "sh_rt_" + "u".repeat(43);
+  await oldForm(beforeAccess,beforeRefresh);
+  const sql = await readFile(join(defaultMigrationsDirectory(),"0125_share_oauth_personal_signin.sql"),"utf8");
+  await f.db.exec(sql);
+  const before = await f.principal(beforeAccess);
+  assert.equal(personalShareSignIn(before,false),true);
+  const afterAccess = "sh_at_" + "v".repeat(43), afterRefresh = "sh_rt_" + "v".repeat(43);
+  await oldForm(afterAccess,afterRefresh);
+  const after = await f.principal(afterAccess);
+  assert.equal(after.nonPersonalSignIn,true);
+  assert.equal(personalShareSignIn(after,false),false);
+  const refreshed = await f.store.refresh(afterRefresh);
+  assert.ok(refreshed);
+  assert.equal((await f.principal(refreshed.accessToken)).nonPersonalSignIn,true);
+  const switched = await f.store.switchAccountSession({sessionId:before.sessionId,userId:f.userId,workspaceId:f.workspaceId});
+  assert.ok(switched);
+  assert.equal(personalShareSignIn(await f.principal(switched.accessToken),false),true);
 });
