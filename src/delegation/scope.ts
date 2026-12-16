@@ -155,6 +155,11 @@ export function prOpsTarget(target: string): { pr: string; op: string } | null {
 export function repoPart(action: Pick<Action, "class" | "target">): string {
   // A release target starts with its repo (RELEASE_TARGETS), which governs it, as in Cloud's repoOfTarget.
   if (action.class === "release") return action.target.split(":", 1)[0]!;
+  // A deploy target may start with one too (`owner/repo:prod`); `web:staging` names no repo and is left whole.
+  if (action.class === "deploy") {
+    const head = action.target.split(":", 1)[0]!;
+    return REPO_TARGET.test(head) ? head : action.target;
+  }
   return action.class === "pr_ops" ? prOpsTarget(action.target)?.pr ?? action.target : action.target;
 }
 /** `<agent id>:<setting>=<value>`: a config_change action target, exact, no `*` (§16.1), as Cloud's CONFIG_TARGET. */

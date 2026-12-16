@@ -1260,6 +1260,18 @@ test("quote_retention_days is an org setting (1–3650, default 90) that every w
   assert.equal(byJti(events, recent).quote, null);
 });
 
+test("deploy: a target-owners entry never stands in for CODEOWNERS when the target names a repo", () => {
+  const standing = (target: string, pattern = target, recipientOwnerId = "bob") => resolveStanding({ approvalOwnerId: "ada",
+    recipientOwnerId, accept: "code_owners", actions: [{ class: "deploy", target }], targetOwners: [{ pattern, owner_ids: ["ada"] }] });
+  for (const target of ["acme/web:prod", "acme/web:prod:eu"]) {
+    assert.equal(standing(target), null, target);
+    assert.equal(standing(target, "*"), null, target);
+    assert.equal(standing(target, target, "ada"), "own_owner", target);
+  }
+  // A service and environment name no repository: the table still decides.
+  assert.equal(standing("web:staging"), "code_owner");
+});
+
 test("release: a target-owners entry never stands in for CODEOWNERS", () => {
   const sha = "a".repeat(40);
   const standing = (cls: "release" | "deploy", target: string, recipientOwnerId = "bob") => resolveStanding({ approvalOwnerId: "ada",
