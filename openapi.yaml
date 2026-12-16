@@ -15064,7 +15064,7 @@ components:
       required: [error]
       properties:
         error:
-          enum: [invalid_request, unauthorized, not_session_owner, credential_refused, csrf_rejected, not_found, share_expired, share_revoked, rate_limited, session_shares_unavailable]
+          enum: [invalid_request, unauthorized, not_session_owner, credential_refused, csrf_rejected, not_found, share_expired, share_revoked, share_generation_changed, rate_limited, session_shares_unavailable]
     FeatureCapabilities:
       type: object
       required: [flows, relayfile, chief, usage, launch, usage_people, events_shim, teams, session_delete, session_delete_own, session_access, session_shares, enrollment_keys, enrollment_self_mint]
