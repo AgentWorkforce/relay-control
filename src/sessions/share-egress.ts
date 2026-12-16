@@ -15,9 +15,9 @@ export const SHARE_REDACT_TOKEN_PREFIXES = [
 
 type MatcherNode = { next: Map<string, number>; fail: number; longest: number };
 
-/** Replace all known private identifiers in one pass through the text. */
-function redactIdentifiers(value: string, identifiers: ReadonlySet<string>): string {
-  if (!identifiers.size) return value;
+/** Build the foreign-ID matcher once, then scan each JSON leaf with it. */
+function identifierRedactor(identifiers: ReadonlySet<string>): (value: string) => string {
+  if (!identifiers.size) return value => value;
   const nodes: MatcherNode[] = [{ next: new Map(), fail: 0, longest: 0 }];
   for (const id of identifiers) {
     if (!id) continue;
@@ -46,29 +46,31 @@ function redactIdentifiers(value: string, identifiers: ReadonlySet<string>): str
       queue.push(next);
     }
   }
-  const spans: Array<[number, number]> = [];
-  let state = 0;
-  for (let index = 0; index < value.length; index++) {
-    const char = value[index]!;
-    while (state && !nodes[state]!.next.has(char)) state = nodes[state]!.fail;
-    state = nodes[state]!.next.get(char) ?? 0;
-    const length = nodes[state]!.longest;
-    if (!length) continue;
-    let start = index - length + 1;
-    while (spans.length && start <= spans.at(-1)![1]) {
-      start = Math.min(start, spans.pop()![0]);
+  return value => {
+    const spans: Array<[number, number]> = [];
+    let state = 0;
+    for (let index = 0; index < value.length; index++) {
+      const char = value[index]!;
+      while (state && !nodes[state]!.next.has(char)) state = nodes[state]!.fail;
+      state = nodes[state]!.next.get(char) ?? 0;
+      const length = nodes[state]!.longest;
+      if (!length) continue;
+      let start = index - length + 1;
+      while (spans.length && start <= spans.at(-1)![1]) {
+        start = Math.min(start, spans.pop()![0]);
+      }
+      spans.push([start, index + 1]);
     }
-    spans.push([start, index + 1]);
-  }
-  if (!spans.length) return value;
-  const output: string[] = [];
-  let from = 0;
-  for (const [start, end] of spans) {
-    output.push(value.slice(from, start), "[other session]");
-    from = end;
-  }
-  output.push(value.slice(from));
-  return output.join("");
+    if (!spans.length) return value;
+    const output: string[] = [];
+    let from = 0;
+    for (const [start, end] of spans) {
+      output.push(value.slice(from, start), "[other session]");
+      from = end;
+    }
+    output.push(value.slice(from));
+    return output.join("");
+  };
 }
 
 const CREDENTIAL_BOUNDARY = String.raw`(?:(?<![A-Za-z0-9])|(?<=\\[nrt])|(?<=\\x1b\[[0-9;]{1,16}m)|(?<=\\u001b\[[0-9;]{1,16}m)|(?<=ESC\[[0-9;]{0,16}[mK])|(?<=%0[Aa])|(?<=%3[Dd])|(?<=\x1b\[[0-9;]{0,16}[mK]))`;
@@ -90,6 +92,8 @@ const SECRET_FLAG = /(?:^|\s)(--[a-z0-9_-]{0,32}(?:password|token|secret|api-key
 const SECRET_FIELD = /(?:password|passwd|pwd|secret|token|key|authorization|_pass)$/i;
 const HEADER_FIELD = /^(?:cookie|set-cookie|authorization|proxy-authorization)$/i;
 const EXTRA_SECRET_FIELD = /^(?:connect_id|x-amz-signature|x-amz-security-token|pass|passphrase|credentials?|private[_-]?key)$/i;
+const PAIR_NAME_FIELD = /^(?:name|key|header|headerName|field)$/i;
+const PAIR_VALUE_FIELD = /^(?:value|val|headerValue)$/i;
 const SHARE_JSON_MAX_DEPTH = 8;
 const SHARE_JSON_MAX_NODES = 50_000;
 const CONTENT_HIDDEN = "[content hidden]";
@@ -128,7 +132,7 @@ function jsonInput(value: string): unknown {
 
 type JsonProjection = { value: unknown; changed: boolean };
 
-function redactJsonValue(value: unknown, depth: number, budget: { nodes: number }, foreignIds: ReadonlySet<string>): JsonProjection {
+function redactJsonValue(value: unknown, depth: number, budget: { nodes: number }, redactIds: (value: string) => string): JsonProjection {
   budget.nodes++;
   if (depth > SHARE_JSON_MAX_DEPTH || budget.nodes > SHARE_JSON_MAX_NODES) {
     return { value: CONTENT_HIDDEN, changed: true };
@@ -136,10 +140,10 @@ function redactJsonValue(value: unknown, depth: number, budget: { nodes: number 
   if (typeof value === "string") {
     const nested = jsonInput(value);
     if (nested !== undefined) {
-      const projected = redactJsonValue(nested, depth + 1, budget, foreignIds);
+      const projected = redactJsonValue(nested, depth + 1, budget, redactIds);
       return projected.changed ? { value: JSON.stringify(projected.value), changed: true } : { value, changed: false };
     }
-    const redacted = redactPlainText(value, foreignIds);
+    const redacted = redactPlainText(value, redactIds);
     return { value: redacted, changed: redacted !== value };
   }
   if (Array.isArray(value)) {
@@ -150,7 +154,7 @@ function redactJsonValue(value: unknown, depth: number, budget: { nodes: number 
         changed = true;
         return "[credential]";
       }
-      const projected = redactJsonValue(item, depth + 1, budget, foreignIds);
+      const projected = redactJsonValue(item, depth + 1, budget, redactIds);
       changed ||= projected.changed;
       return projected.value;
     });
@@ -161,11 +165,13 @@ function redactJsonValue(value: unknown, depth: number, budget: { nodes: number 
     const result: RecordValue = Object.create(null) as RecordValue;
     const usedKeys = new Set<string>();
     const nextSuffix = new Map<string, number>();
-    const namedField = Object.prototype.hasOwnProperty.call(value, "value")
-      ? Object.entries(value).find(([key, item]) => /^(?:name|key|header)$/i.test(key) && typeof item === "string")?.[1]
-      : undefined;
-    for (const [key, item] of Object.entries(value)) {
-      const projectedKey = redactPlainText(key, foreignIds);
+    const entries = Object.entries(value);
+    const namedFields = entries.some(([key]) => PAIR_VALUE_FIELD.test(key))
+      ? entries.filter(([key, item]) => PAIR_NAME_FIELD.test(key) && typeof item === "string")
+        .map(([, item]) => item as string)
+      : [];
+    for (const [key, item] of entries) {
+      const projectedKey = redactPlainText(key, redactIds);
       let outputKey = projectedKey;
       if (usedKeys.has(outputKey)) {
         let suffix = nextSuffix.get(projectedKey) ?? 2;
@@ -175,14 +181,14 @@ function redactJsonValue(value: unknown, depth: number, budget: { nodes: number 
       }
       usedKeys.add(outputKey);
       changed ||= outputKey !== key;
-      const pairName = typeof namedField === "string" && /^(?:name|key|header)$/i.test(key) && item === namedField;
-      const pairedValue = /^value$/i.test(key) && typeof namedField === "string" && secretField(namedField, item);
+      const pairName = PAIR_NAME_FIELD.test(key) && typeof item === "string" && namedFields.includes(item);
+      const pairedValue = PAIR_VALUE_FIELD.test(key) && namedFields.some(name => secretField(name, item));
       if (pairedValue || (!pairName && secretField(key, item))) {
         result[outputKey] = "[credential]";
         changed = true;
         continue;
       }
-      const projected = redactJsonValue(item, depth + 1, budget, foreignIds);
+      const projected = redactJsonValue(item, depth + 1, budget, redactIds);
       result[outputKey] = projected.value;
       changed ||= projected.changed;
     }
@@ -347,8 +353,8 @@ export function foreignSessionIds(value: unknown, ownSessionId: string): Set<str
 }
 
 /** Plain transcript text and cut-off JSON still need a bounded credential scan. */
-function redactPlainText(value: string, foreignIds: ReadonlySet<string>): string {
-  let text = redactIdentifiers(value, foreignIds);
+function redactPlainText(value: string, redactIds: (value: string) => string): string {
+  let text = redactIds(value);
   // A lone quoted header is documentation, not key material. Check a bounded
   // preview before looking for a footer, so repeated headers remain linear.
   const keyHeader = /-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----/g;
@@ -420,11 +426,18 @@ function redactPlainText(value: string, foreignIds: ReadonlySet<string>): string
 }
 
 /** A second egress barrier: parse structured text before scrubbing leaf strings. */
+function shareTextRedactor(foreignIds: ReadonlySet<string>): (value: string) => string {
+  const redactIds = identifierRedactor(foreignIds);
+  return value => {
+    const parsed = jsonInput(value);
+    if (parsed === undefined) return redactPlainText(value, redactIds);
+    const projected = redactJsonValue(parsed, 0, { nodes: 0 }, redactIds);
+    return projected.changed ? JSON.stringify(projected.value) : value;
+  };
+}
+
 export function redactShareText(value: string, foreignIds: ReadonlySet<string> = new Set()): string {
-  const parsed = jsonInput(value);
-  if (parsed === undefined) return redactPlainText(value, foreignIds);
-  const projected = redactJsonValue(parsed, 0, { nodes: 0 }, foreignIds);
-  return projected.changed ? JSON.stringify(projected.value) : value;
+  return shareTextRedactor(foreignIds)(value);
 }
 
 export type ShareEvent = {
@@ -449,13 +462,14 @@ export function projectShareEvent(value: unknown, identity: { sessionId: string;
   if (value.sessionId !== undefined && value.sessionId !== identity.sessionId) return null;
   if (value.source !== undefined && value.source !== identity.source) return null;
   const blocked = new Set([...foreignIds, ...privateIdentifiers(value)]);
-  const result: ShareEvent = { eventId: opaqueId(value.eventId), ts: value.ts, source: redactShareText(identity.source, blocked) };
+  const redact = shareTextRedactor(blocked);
+  const result: ShareEvent = { eventId: opaqueId(value.eventId), ts: value.ts, source: redact(identity.source) };
   for (const key of ["type", "kind", "role", "actorRole", "toolName", "toolStatus"] as const) {
-    if (typeof value[key] === "string") result[key] = redactShareText(value[key] as string, blocked);
+    if (typeof value[key] === "string") result[key] = redact(value[key] as string);
   }
   if (typeof value.actorName === "string") result.actorName = /^ctl:[^\s]+$/.test(value.actorName)
-    ? "Person" : redactShareText(value.actorName, blocked).replace(/\s+/g, " ").trim();
-  if (typeof value.content === "string") result.content = redactShareText(value.content, blocked);
+    ? "Person" : redact(value.actorName).replace(/\s+/g, " ").trim();
+  if (typeof value.content === "string") result.content = redact(value.content);
   else if (value.content === null) result.content = null;
   if (typeof value.contentTruncated === "boolean") result.contentTruncated = value.contentTruncated;
   for (const key of ["messageId", "toolUseId"] as const) {

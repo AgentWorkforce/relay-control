@@ -404,6 +404,52 @@ test("forty thousand colliding JSON keys retain every value in under one second"
   }
 });
 
+test("case-insensitive header pairs hide every value-like field through JSON layers", () => {
+  const secret = "A1b".repeat(20);
+  const cases = [
+    { Name: "Cookie", Value: `sid=${secret}`, keep: "ordinary" },
+    { Key: "DB_PASSWORD", VAL: secret, keep: "ordinary" },
+    { Header: "Authorization", value: `Bearer ${secret}`, keep: "ordinary" },
+    { headerName: "Cookie", headerValue: `sid=${secret}`, keep: "ordinary" },
+    { field: "DB_PASSWORD", val: secret, keep: "ordinary" },
+    { name: "User-Agent", HEADER: "Cookie", Value: secret, val: secret, HeaderValue: secret, keep: "ordinary" },
+  ];
+  for (const container of cases) {
+    let encoded = JSON.stringify(container);
+    for (let layers = 0; layers <= 6; layers++) {
+      const output = redactShareText(encoded);
+      assert.ok(!output.includes(secret), `named value leaked through ${layers} layers`);
+      let parsed: unknown = JSON.parse(output);
+      for (let i = 0; i < layers; i++) parsed = JSON.parse(parsed as string);
+      assert.equal((parsed as Record<string, unknown>).keep, "ordinary");
+      encoded = JSON.stringify(encoded);
+    }
+  }
+  const empty = JSON.stringify({ Name: "Cookie", Value: null, val: "", keep: "ordinary" });
+  assert.equal(redactShareText(empty), empty);
+});
+
+test("foreign ID matching is reused for a large JSON value and transcript page", () => {
+  const ids = new Set(Array.from({ length: 1_000 }, (_, index) => `private-id-${String(index).padStart(4, "0")}`));
+  const privateId = "private-id-0999";
+  const leaves = Array(50_000).fill("ordinary");
+  leaves[25_000] = privateId;
+  const start = process.cpuUsage();
+  const output = redactShareText(JSON.stringify(leaves), ids);
+  const used = process.cpuUsage(start);
+  assert.ok((used.user + used.system) / 1000 < 1_500, "50,000 leaves should share one ID matcher");
+  assert.ok(!output.includes(privateId));
+  const pageStart = process.cpuUsage();
+  const events = Array.from({ length: 100 }, (_, index) => projectShareEvent({
+    eventId: `event-${index}`, ts: "2026-12-16T00:00:00Z", sessionId: own.sessionId,
+    source: own.source, actorName: "Person", toolName: "tool", content: index === 50 ? privateId : "ordinary",
+  }, own, ids));
+  const pageUsed = process.cpuUsage(pageStart);
+  assert.ok((pageUsed.user + pageUsed.system) / 1000 < 1_500, "a 100-event page should reuse ID matching per event");
+  assert.equal(events.length, 100);
+  assert.ok(!JSON.stringify(events).includes(privateId));
+});
+
 test("share scrubber removes each credential through transcript wrappers", () => {
   const synthetic = "aB3".repeat(12);
   const pem = `-----BEGIN PRIVATE KEY-----\n${"Ab3+".repeat(12)}`;
