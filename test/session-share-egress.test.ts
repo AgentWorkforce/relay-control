@@ -643,6 +643,53 @@ test("nested share text hides structured secrets at depth and value limits", () 
   assert.ok(projectedRanges.endsWith(" tail"));
 });
 
+test("duplicate JSON fields and bracketed credentials never expose earlier values", () => {
+  const password = "hunter2SecretXY";
+  for (const raw of [
+    `{"password":"${password}","password":null}`,
+    `{"a":{"password":"${password}"},"a":1}`,
+    `{"\\u0070assword":"${password}","password":null}`,
+  ]) assert.equal(redactShareText(raw), "[content hidden]");
+  const embedded = `log {"password":"${password}","password":null} tail`;
+  assert.equal(redactShareText(embedded), "log [content hidden] tail");
+  for (const raw of [
+    `password="abc{}${password}"`,
+    `password='abc[1]${password}'`,
+    `Cookie: prefs={"theme":"darkSecretVal"}; sid=${password}`,
+    `Authorization: token ["${password}"]; more=${password}`,
+  ]) {
+    const output = redactShareText(raw);
+    assert.ok(!output.includes(password), raw);
+    assert.ok(!output.includes("darkSecretVal"), raw);
+  }
+});
+
+test("shared JSON keeps ordinary pairs and numeric Docker users", () => {
+  for (const ordinary of [
+    '["monkey","giraffe"]',
+    '["docker","run","-u","1000:1000"]',
+    '["docker","exec","web","-u","1000:1000"]',
+  ]) assert.equal(redactShareText(ordinary), ordinary);
+  const secret = "hunter2SecretXY";
+  for (const raw of [
+    `["Cookie","sid=${secret}"]`,
+    `["GITHUB_TOKEN","${secret}"]`,
+    `["curl","-u","bob:${secret}"]`,
+  ]) assert.ok(!redactShareText(raw).includes(secret));
+});
+
+test("hostile public keys and deep transcript fields fail closed", () => {
+  assert.doesNotThrow(() => redactShareText('{"public_key":{"toString":"x"}}'));
+  assert.equal(JSON.parse(redactShareText('{"public_key":{"toString":"x"}}')).public_key, "[credential]");
+  const deep = `{"public_key":${"[".repeat(6_000)}0${"]".repeat(6_000)}}`;
+  assert.doesNotThrow(() => redactShareText(deep));
+  const event = { eventId: "event-1", ts: "2026-12-16T00:00:00Z", sessionId: own.sessionId,
+    source: own.source, content: deep, toolName: '{"public_key":{"toString":"x"}}' };
+  const projected = projectShareEvent(event, own, new Set());
+  assert.ok(projected);
+  assert.ok(!JSON.stringify(projected).includes('"toString":"x"'));
+});
+
 test("share scrubber removes each credential through transcript wrappers", () => {
   const synthetic = "aB3".repeat(12);
   const pem = `-----BEGIN PRIVATE KEY-----\n${"Ab3+".repeat(12)}`;

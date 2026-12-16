@@ -94,6 +94,7 @@ const HEADER_FIELD = /^(?:cookie|set-cookie|authorization|proxy-authorization)$/
 const EXTRA_SECRET_FIELD = /^(?:connect_id|x-amz-signature|x-amz-security-token|pass|passphrase|credentials?|private[_-]?key)$/i;
 const PAIR_NAME_FIELD = /^(?:name|key|header|headerName|field)$/i;
 const PAIR_VALUE_FIELD = /^(?:value|val|headerValue)$/i;
+const ARRAY_CREDENTIAL_NAME = /^(?:(?:[A-Za-z0-9]+[_-])+(?:password|passwd|pwd|secret|token|key|authorization|pass)|password|passwd|pwd|secret|token|key|authorization|pass|(?:api|access|refresh|client)(?:Key|Token|Secret))$/i;
 const SHARE_JSON_MAX_DEPTH = 8;
 const SHARE_JSON_MAX_NODES = 50_000;
 const CONTENT_HIDDEN = "[content hidden]";
@@ -105,8 +106,10 @@ function secretField(key: string, value: unknown): boolean {
   if (EXTRA_SECRET_FIELD.test(key)) return typeof value === "string" || Array.isArray(value);
   if (HEADER_FIELD.test(key)) return true;
   if (key.length > 64 || !SECRET_FIELD.test(key)) return false;
+  const primitiveLength = typeof value === "string" ? value.length
+    : typeof value === "number" || typeof value === "boolean" ? String(value).length : Infinity;
   if (/^(?:primary|foreign|public|sort|partition|composite|unique)_key$|^max_tokens?$/i.test(key) &&
-      String(value).length < 16) return false;
+      primitiveLength < 16) return false;
   if (record(value) && value.type === "string" && Object.keys(value).every(field =>
     ["type", "description", "required"].includes(field))) return false;
   if (typeof value === "string") {
@@ -128,6 +131,35 @@ function jsonInput(value: string): unknown {
     const parsed: unknown = JSON.parse(value);
     return typeof parsed === "string" || Array.isArray(parsed) || record(parsed) ? parsed : undefined;
   } catch { return undefined; }
+}
+
+/** JSON.parse keeps only the last duplicate field, so inspect keys first. */
+function hasDuplicateJsonKeys(value: string): boolean {
+  const scopes: Array<Set<string> | null> = [];
+  for (let index = 0; index < value.length; index++) {
+    const char = value[index]!;
+    if (char === "{") { scopes.push(new Set()); continue; }
+    if (char === "[") { scopes.push(null); continue; }
+    if (char === "}" || char === "]") { scopes.pop(); continue; }
+    if (char !== '"') continue;
+    const start = index++;
+    while (index < value.length) {
+      if (value[index] === "\\") { index += 2; continue; }
+      if (value[index] === '"') break;
+      index++;
+    }
+    const keys = scopes.at(-1);
+    if (!keys || index >= value.length) continue;
+    let after = index + 1;
+    while (/[ \t\r\n]/.test(value[after] ?? "")) after++;
+    if (value[after] !== ":") continue;
+    let key: string;
+    try { key = JSON.parse(value.slice(start, index + 1)) as string; }
+    catch { continue; }
+    if (keys.has(key)) return true;
+    keys.add(key);
+  }
+  return false;
 }
 
 type JsonProjection = { value: unknown; changed: boolean };
@@ -154,6 +186,7 @@ function redactJsonValue(value: unknown, depth: number, budget: { nodes: number 
     }
     const nested = jsonInput(value);
     if (nested !== undefined) {
+      if (hasDuplicateJsonKeys(value)) return { value: CONTENT_HIDDEN, changed: true };
       const projected = redactJsonValue(nested, depth + 1, budget, redactIds);
       return projected.changed ? { value: JSON.stringify(projected.value), changed: true } : { value, changed: false };
     }
@@ -165,8 +198,13 @@ function redactJsonValue(value: unknown, depth: number, budget: { nodes: number 
   if (Array.isArray(value)) {
     let changed = false;
     const result = value.map((item, index) => {
+      const dockerUser = value[0] === "docker" &&
+        (value[1] === "run" || value[1] === "exec" || value[1] === "compose" && value[2] === "run") &&
+        typeof item === "string" && /^\d{1,5}:\d{1,5}$/.test(item);
       if (index > 0 && typeof value[index - 1] === "string" &&
-          (secretFlag(value[index - 1]) || secretField(value[index - 1], item))) {
+          !dockerUser && (secretFlag(value[index - 1]) || value.length === 2 &&
+            (HEADER_FIELD.test(value[index - 1]) || EXTRA_SECRET_FIELD.test(value[index - 1]) ||
+              ARRAY_CREDENTIAL_NAME.test(value[index - 1])) && secretField(value[index - 1], item))) {
         changed = true;
         return "[credential]";
       }
@@ -273,6 +311,46 @@ function redactQuotedPasswords(value: string): string {
     if (end < value.length) { output.push(match[2]!); end++; }
     from = end;
     QUOTED_PASSWORD_START.lastIndex = end;
+  }
+  if (!output.length) return value;
+  output.push(value.slice(from));
+  return output.join("");
+}
+
+/** Hide headers before their bracketed values can be mistaken for JSON ranges. */
+function maskPlainHeaders(value: string): string {
+  const output: string[] = [];
+  let from = 0;
+  let depth = 0;
+  let quoted = false;
+  let escaped = false;
+  for (let index = 0; index < value.length; index++) {
+    const char = value[index]!;
+    if (depth === 0 && (char === "C" || char === "c" || char === "S" || char === "s" ||
+        char === "A" || char === "a" || char === "P" || char === "p") &&
+        (index === 0 || !/[A-Za-z0-9_-]/.test(value[index - 1]!))) {
+      const header = /^(?:Set-)?Cookie:|^(?:Proxy-)?Authorization:/i.exec(value.slice(index, index + 32))?.[0];
+      if (header) {
+        const quote = value[index - 1] === '"' || value[index - 1] === "'" ? value[index - 1] : null;
+        let end = index + header.length;
+        while (end < value.length) {
+          if (value[end] === "\n" || value[end] === "\r" || value.startsWith("\\n", end) || value.startsWith("\\r", end)) break;
+          if (quote && value[end] === quote && value[end - 1] !== "\\") break;
+          end++;
+        }
+        output.push(value.slice(from, index), `${header} [credential]`);
+        from = end;
+        index = end - 1;
+        continue;
+      }
+    }
+    if (quoted) {
+      if (escaped) escaped = false;
+      else if (char === "\\") escaped = true;
+      else if (char === '"') quoted = false;
+    } else if (char === '"') quoted = true;
+    else if (char === "{" || char === "[") depth++;
+    else if ((char === "}" || char === "]") && depth > 0) depth--;
   }
   if (!output.length) return value;
   output.push(value.slice(from));
@@ -490,6 +568,7 @@ type EmbeddedRange = { start: number; end: number; children: EmbeddedRange[]; hi
 /** Project balanced JSON inside logs without re-scanning every later opener. */
 function redactEmbeddedJson(value: string, redactIds: (value: string) => string,
   budget: { nodes: number }, depth: number): string {
+  value = maskPlainHeaders(redactQuotedPasswords(value));
   const roots: EmbeddedRange[] = [];
   const stack: Array<{ start: number; opener: "{" | "["; children: EmbeddedRange[]; hidden?: boolean }> = [];
   let head = 0;
@@ -542,6 +621,10 @@ function redactEmbeddedJson(value: string, redactIds: (value: string) => string,
     const raw = value.slice(range.start, range.end);
     const parsed = jsonInput(raw);
     if (parsed !== undefined && typeof parsed !== "string") {
+      if (hasDuplicateJsonKeys(raw)) {
+        selected.push({ start: range.start, end: range.end, output: CONTENT_HIDDEN });
+        return;
+      }
       const projected = redactJsonValue(parsed, depth, budget, redactIds);
       selected.push({ start: range.start, end: range.end,
         output: projected.changed ? JSON.stringify(projected.value) : raw });
@@ -582,6 +665,7 @@ function shareTextRedactor(foreignIds: ReadonlySet<string>): (value: string) => 
   return value => {
     const parsed = jsonInput(value);
     if (parsed === undefined) return redactEmbeddedJson(value, redactIds, { nodes: 0 }, 0);
+    if (hasDuplicateJsonKeys(value)) return CONTENT_HIDDEN;
     const projected = redactJsonValue(parsed, 0, { nodes: 0 }, redactIds);
     return projected.changed ? JSON.stringify(projected.value) : value;
   };
@@ -613,14 +697,18 @@ export function projectShareEvent(value: unknown, identity: { sessionId: string;
   if (value.sessionId !== undefined && value.sessionId !== identity.sessionId) return null;
   if (value.source !== undefined && value.source !== identity.source) return null;
   const blocked = new Set([...foreignIds, ...privateIdentifiers(value)]);
-  const redact = shareTextRedactor(blocked);
-  const result: ShareEvent = { eventId: opaqueId(value.eventId), ts: value.ts, source: redact(identity.source) };
+  let redact: ((text: string) => string) | undefined;
+  const safeRedact = (text: string): string => {
+    try { redact ??= shareTextRedactor(blocked); return redact(text); }
+    catch { return CONTENT_HIDDEN; }
+  };
+  const result: ShareEvent = { eventId: opaqueId(value.eventId), ts: value.ts, source: safeRedact(identity.source) };
   for (const key of ["type", "kind", "role", "actorRole", "toolName", "toolStatus"] as const) {
-    if (typeof value[key] === "string") result[key] = redact(value[key] as string);
+    if (typeof value[key] === "string") result[key] = safeRedact(value[key] as string);
   }
   if (typeof value.actorName === "string") result.actorName = /^ctl:[^\s]+$/.test(value.actorName)
-    ? "Person" : redact(value.actorName).replace(/\s+/g, " ").trim();
-  if (typeof value.content === "string") result.content = redact(value.content);
+    ? "Person" : safeRedact(value.actorName).replace(/\s+/g, " ").trim();
+  if (typeof value.content === "string") result.content = safeRedact(value.content);
   else if (value.content === null) result.content = null;
   if (typeof value.contentTruncated === "boolean") result.contentTruncated = value.contentTruncated;
   for (const key of ["messageId", "toolUseId"] as const) {
