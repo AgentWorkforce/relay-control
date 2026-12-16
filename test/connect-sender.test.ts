@@ -205,7 +205,11 @@ test("an aborted queued wake does not release a healthy slow send ahead of it", 
   assert.deepEqual([...world.messages.values()].map(message => message.text), ["Notice", "Notice"]);
 });
 
-test("a stuck authorized check releases its workspace sender queue after abort", async () => {
+test("a stuck authorized check releases its workspace sender queue after abort", async t => {
+  // The sender intentionally unrefs its escape timer; keep this isolated test
+  // alive until the queued successor has observed that timer.
+  const keepAlive = setInterval(() => undefined, 1_000);
+  t.after(() => clearInterval(keepAlive));
   const world = createRelaycastWorld([]);
   const desktop = world.addAgent("desktop-owner", { source: "relay-desktop" });
   const fetchImpl: typeof fetch = async (input, init) => {
