@@ -274,6 +274,44 @@ against AWS before an operator sets `SELFHOST_HISTORY_UPLOAD_DIRECT=on`; run
 
 ## Served views
 
+### Member-owned uploaded-copy removal (held)
+
+`SELFHOST_OWN_UPLOAD_REMOVAL_ENABLED` is off by default. Keep it off until the
+sessions pipeline qualifies `POST /v1/delivery/sessions/own-removal` with a
+verified member-bound `sh_at_` token carrying `rth:sync`, a durable per-member
+fence across every upload origin, and a workspace-attested `200 {"updated":true}`
+for owned, absent and already removed copies alike. The pipeline must leave
+teammates' uploads and local History untouched. This is separate from the
+permanent session erasure API.
+
+When enabled, Control serves `DELETE
+/cloud/api/v1/workspaces/{ws}/sessions/{sessionId}?source={source}` for a
+signed-in browser session. It checks live workspace membership, `rth:sync`,
+same-origin request provenance and `X-Confirm-Removal: remove-cloud-copy`.
+It also requires `X-Confirm-Removal-User-Id` to equal the authenticated
+`user.id` from the browser session shown during confirmation. A cookie switch
+between the confirmation preflight and DELETE returns 409 before contacting
+History; the browser must obtain a fresh confirmation for the new member.
+Control computes `account_id` from the authorized organization and workspace
+and sends exactly `{account_id,source,session_id}` to the pipeline with the
+member's `sh_at_` token held on the server. It accepts only a 200 JSON
+`updated:true` acknowledgement with the authorized workspace in
+`X-Relayhistory-Workspace-Id`. Failures never claim completion or reveal
+whether the member owned the copy. `GET /api/v1/capabilities` reports
+`session_upload_remove_own` only when the flag is on.
+Control makes one upstream attempt per request. A pipeline 503 may provide a
+`Retry-After` value; Control forwards it only when it is a positive delay of
+at most 300 seconds. The browser must wait before a manual retry and prevent
+concurrent submissions.
+
+The default History audience uses `SESSION_READ_API_URL` internally. An
+imported workspace uses its operator-allowlisted History origin instead, and
+Control refuses removal until that exact origin is additionally listed in
+`SELFHOST_OWN_UPLOAD_REMOVAL_ORIGINS`. Qualify each imported endpoint and its
+per-member fence before adding it; Control never sends its removal to the
+default pipeline. This list must be a subset of
+`SELFHOST_RELAYHISTORY_AUDIENCES`.
+
 The read API serves the recall contract that `src/sessions/routes.ts`
 proxies: `GET /v1/sessions`, `/v1/sessions/activity`,
 `/v1/sessions/:id/events`, `/v1/events?session=&q=`, `/v1/sessions/:id/turns`,
