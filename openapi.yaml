@@ -132,12 +132,16 @@ tags:
         addressed by alias. A private key stored in Postgres is not a fallback.
   - name: Session shares
     description: |
-      One-session read-only links, default off (set SESSION_SHARES_ENABLED=true).
+      One-session transcript-only links, default off (set SESSION_SHARES_ENABLED=true).
+      Title, summaries and analysis are not available in this release. The
+      owner-bound Pipeline transcript check runs at creation and every read.
       The MCP group offers create_share, list_shares, revoke_share and
       open_share(url, part=summary|analysis|transcript, cursor). create_share
       may default to the caller's session only from verified native session
-      context; otherwise it requires sessionId and source. Agent output marks
-      session content as untrusted.
+      context; otherwise it requires sessionId and source. The tool is used only
+      when a person asked for a link and explains what it exposes and when it
+      expires. open_share rejects another site's link as wrong_site without
+      sending its token. Agent output marks session content as untrusted.
 paths:
   /api/v1/workspaces/{workspaceId}/skip/chat:
     parameters:
@@ -12231,7 +12235,8 @@ paths:
         Signed-in session owner only; refuses staff read grants, workspace agents,
         and service tokens. Verifies ownership from trusted session data. The URL
         is returned only by this operation. Browser cookie writes require the
-        allowed-Origin check. Tokens are never logged or stored in plaintext.
+        allowed-Origin check. Personal device and CLI bearer tokens are accepted
+        with their ordinary account scope. Tokens are never logged or stored in plaintext.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       requestBody:
         required: true
@@ -12267,12 +12272,18 @@ paths:
     get:
       tags: [Session shares]
       operationId: listSessionShares
-      description: Shares created by the signed-in caller; no-store.
+      description: Shares created by the signed-in caller, using stored state only; no-store.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       parameters:
         - name: sessionId
           in: query
           schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
+        - name: cursor
+          in: query
+          schema: { type: string, maxLength: 2048 }
       responses:
         "200":
           description: Shares
@@ -12281,9 +12292,10 @@ paths:
               schema:
                 type: object
                 additionalProperties: false
-                required: [shares]
+                required: [shares, nextCursor]
                 properties:
                   shares: { type: array, items: { $ref: "#/components/schemas/SessionShare" } }
+                  nextCursor: { type: [string, "null"] }
         "400": { $ref: "#/components/responses/SessionShareBadRequest" }
         "401": { $ref: "#/components/responses/SessionShareUnauthenticated" }
         "403": { $ref: "#/components/responses/SessionShareForbidden" }
@@ -12351,8 +12363,15 @@ paths:
     get:
       tags: [Session shares]
       operationId: listReceivedSessionShares
-      description: Shares saved in the signed-in person's current workspace; retains expired and revoked rows with their status; no-store.
+      description: Shares saved in the signed-in person's current workspace, using stored state only; retains expired and revoked rows with neutral titles; no-store.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
+        - name: cursor
+          in: query
+          schema: { type: string, maxLength: 2048 }
       responses:
         "200":
           description: Saved shares
@@ -12361,9 +12380,10 @@ paths:
               schema:
                 type: object
                 additionalProperties: false
-                required: [shares]
+                required: [shares, nextCursor]
                 properties:
                   shares: { type: array, items: { $ref: "#/components/schemas/ReceivedSessionShare" } }
+                  nextCursor: { type: [string, "null"] }
         "401": { $ref: "#/components/responses/SessionShareUnauthenticated" }
         "403": { $ref: "#/components/responses/SessionShareForbidden" }
         "503": { $ref: "#/components/responses/SessionShareUnavailable" }
@@ -12380,8 +12400,8 @@ paths:
       description: |
         Server derives owner, source, session, organization and workspace only
         from the saved share row. Rechecks expiry, revocation, owner membership,
-        session access and erasure/fence on every read. Expired and revoked saved shares answer 410, ending access while the list retains status. Redacts credentials from
-        all untrusted text; no-store. Unknown IDs and other people's shares are indistinguishable.
+        session access and erasure/fence on every read. Expired and revoked saved shares answer 410, ending access while the list retains status. V1 serves the transcript only;
+        title, summaries and analysis are not available. Redacts credentials from all untrusted text; no-store. Unknown IDs and other people's shares are indistinguishable.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       responses:
         "200":
@@ -12467,9 +12487,9 @@ paths:
       operationId: openPublicSessionShare
       description: |
         Control-served public link, rate limited and no-store. Unauthenticated
-        output contains only title, sharer display name, short summary and
+        output contains only a null title, sharer display name, unavailable short summary and
         sign-in/connect instructions. Browser HTML uses a nonce CSP, escaped
-        output, noindex and no-referrer; its button signs in if needed, claims,
+        output, noindex and no-referrer; its button stores the token in sessionStorage and signs in if needed with a fixed /cloud/shared/continue return path, then claims,
         then navigates to /dashboard/shared/{shareId}. Markdown is the default
         for agents and JSON is available on request. Never log the token.
       security: []
@@ -12490,14 +12510,26 @@ paths:
                 additionalProperties: false
                 required: [title, sharedBy, shortSummary, instructions]
                 properties:
-                  title: { type: string }
+                  title: { type: "null" }
                   sharedBy: { type: object, additionalProperties: false, required: [name], properties: { name: { type: string } } }
-                  shortSummary: { type: [string, "null"] }
+                  shortSummary: { type: "null" }
                   instructions: { type: string }
         "400": { $ref: "#/components/responses/SessionShareBadRequest" }
         "404": { $ref: "#/components/responses/SessionShareNotFound" }
         "429": { $ref: "#/components/responses/SessionShareRateLimited" }
         "503": { $ref: "#/components/responses/SessionShareUnavailable" }
+  /cloud/shared/continue:
+    get:
+      tags: [Session shares]
+      operationId: continuePublicSessionShare
+      description: Fixed token-free return path after sign-in. A nonce script reads the link token from this tab's sessionStorage, claims it and navigates to the saved share. No-store, noindex and no-referrer.
+      security: []
+      responses:
+        "200":
+          description: Browser continuation page
+          content:
+            text/html: { schema: { type: string } }
+        "404": { $ref: "#/components/responses/SessionShareNotFound" }
 components:
   securitySchemes:
     flowBrokerAuth:
@@ -13938,7 +13970,7 @@ components:
         id: { type: string, format: uuid }
         sessionId: { type: string }
         source: { type: string }
-        title: { type: string }
+        title: { type: "null" }
         createdAt: { type: string, format: date-time }
         expiresAt: { type: string, format: date-time }
         revokedAt: { type: [string, "null"], format: date-time }
@@ -13967,7 +13999,7 @@ components:
       required: [id, title, source, sharedBy, sharedAt, savedAt, expiresAt, status]
       properties:
         id: { type: string, format: uuid }
-        title: { type: string }
+        title: { type: "null" }
         source: { type: string }
         sharedBy:
           type: object
@@ -13980,45 +14012,19 @@ components:
         expiresAt: { type: string, format: date-time }
         status: { enum: [active, expired, revoked] }
     SessionShareSummary:
-      description: Credential-redacted, untrusted recorded session text.
-      oneOf:
-        - type: object
-          additionalProperties: false
-          required: [status, summary, model, builtAt]
-          properties:
-            status: { const: ready }
-            summary: { type: string, minLength: 1 }
-            model: { type: string, minLength: 1 }
-            builtAt: { type: string, format: date-time }
-        - type: object
-          additionalProperties: false
-          required: [status]
-          properties:
-            status: { const: empty }
-        - type: object
-          additionalProperties: false
-          required: [status]
-          properties:
-            status: { const: unavailable }
+      description: Not available in the transcript-only release.
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: { const: not_available }
     SessionShareAnalysis:
-      description: Credential-redacted, untrusted pipeline analysis result.
-      oneOf:
-        - type: object
-          additionalProperties: false
-          required: [status, result]
-          properties:
-            status: { const: ready }
-            result: { $ref: "#/components/schemas/SessionShareAnalysisResult" }
-        - type: object
-          additionalProperties: false
-          required: [status]
-          properties:
-            status: { const: empty }
-        - type: object
-          additionalProperties: false
-          required: [status]
-          properties:
-            status: { const: unavailable }
+      description: Not available in the transcript-only release.
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: { const: not_available }
     SessionShareAnalysisResult:
       description: Credential-redacted one-session pipeline analysis projection. Foreign-session evidence makes the analysis unavailable. Machine and request identifiers and cross-session brief fields are omitted.
       type: object
