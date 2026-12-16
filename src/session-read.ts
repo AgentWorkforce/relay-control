@@ -79,7 +79,7 @@ export function readerKindOf(request: IncomingMessage, marker?: string): ReaderK
  * this request with (the membership row `workspaceForUser` reads).
  */
 export type ReadIdentity = {
-  userId: string; orgId: string; workspaceId: string; role: Principal["role"]; readerKind?: ReaderKind;
+  userId: string; orgId: string; workspaceId: string; role: Principal["role"]; readerKind?: ReaderKind | "share";
 };
 
 /**
@@ -113,7 +113,7 @@ export async function requestReadSession(
   config: NonNullable<SelfhostConfig["sessionReadApi"]>,
   identity: ReadIdentity,
   input: { label?: string } | { refreshToken: string },
-  options: { includeRole?: boolean; signal?: AbortSignal } = {},
+  options: { includeRole?: boolean; signal?: AbortSignal; shareCheck?: boolean } = {},
 ) {
   const refreshing = "refreshToken" in input;
   const path = refreshing ? "/internal/v1/session-read/sessions/refresh" : "/internal/v1/session-read/sessions";
@@ -128,6 +128,30 @@ export async function requestReadSession(
       body: JSON.stringify(readSessionBody(config, identity, input, options)),
     });
     if (!response.ok) {
+      if (options.shareCheck && (response.status === 403 || response.status === 404)) {
+        let code: unknown;
+        try {
+          const reader = response.body?.getReader();
+          const chunks: Uint8Array[] = [];
+          let size = 0;
+          if (reader) {
+            try {
+              for (;;) {
+                const chunk = await reader.read();
+                if (chunk.done) break;
+                size += chunk.value.byteLength;
+                if (size > 4096) break;
+                chunks.push(chunk.value);
+              }
+            } finally { await reader.cancel(); }
+          }
+          if (size <= 4096) code = (JSON.parse(Buffer.concat(chunks).toString("utf8")) as { error?: unknown }).error;
+        } catch { /* Unknown upstream failures remain temporary. */ }
+        if ((response.status === 403 && code === "relaygate_denied") ||
+            (response.status === 404 && code === "relaygate_route_not_proxied")) {
+          throw new SessionReadError(502, String(code));
+        }
+      }
       await response.body?.cancel();
       throw new SessionReadError(
         refreshing && response.status === 401 ? 401 : response.status === 503 ? 503 : 502,

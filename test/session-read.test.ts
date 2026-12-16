@@ -259,3 +259,17 @@ test("readSessionBody adds role only when asked", () => {
   assert.deepEqual(readSessionBody(api, identity, { refreshToken }, { includeRole: true }),
     { userId: "u", orgId: "o", workspaceId: "w", role: "admin", audience: publicUrl, scopes: ["rth:read"], refreshToken });
 });
+
+test("Share reader kind is fixed in internal mint and refresh bodies", () => {
+  const identity = { userId: "u", orgId: "o", workspaceId: "w", role: "admin" as const, readerKind: "share" as const };
+  const api = { url: "http://reader.internal", publicUrl, secret, mintReaderKind: true };
+  const base = { userId: "u", orgId: "o", workspaceId: "w", audience: publicUrl, scopes: ["rth:read"] };
+  assert.deepEqual(readSessionBody(api, identity, { label: "x" }), { ...base, reader_kind: "share", label: "x" });
+  assert.deepEqual(readSessionBody(api, identity, { refreshToken }), { ...base, reader_kind: "share", refreshToken });
+  assert.deepEqual(readSessionBody({ ...api, mintReaderKind: false }, identity, { label: "x" }), { ...base, label: "x" });
+  assert.deepEqual(readSessionBody({ ...api, mintReaderKind: false }, identity, { refreshToken }), { ...base, refreshToken });
+  for (const kind of ["browser", "device", "mcp"] as const) {
+    assert.deepEqual(readSessionBody(api, { ...identity, readerKind: kind }, { label: "x" }),
+      { ...base, reader_kind: kind, label: "x" });
+  }
+});

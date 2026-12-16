@@ -1,10 +1,29 @@
 import type { SelfhostConfig } from "../config.js";
-import { requestReadSession } from "../session-read.js";
+import { requestReadSession, SessionReadError } from "../session-read.js";
 import type { ControlPlaneStore } from "../store.js";
 import { ShareError } from "./share-service.js";
 import { validShareSessionId, type SessionShareCheck, type ShareCheckVerdict, type ShareSessionIdentity } from "./share-check.js";
 
 class SharePageOverflow extends Error {}
+async function refusalCode(response: Response): Promise<unknown> {
+  try {
+    const reader = response.body?.getReader();
+    const chunks: Uint8Array[] = [];
+    let size = 0;
+    if (reader) {
+      try {
+        for (;;) {
+          const part = await reader.read();
+          if (part.done) break;
+          size += part.value.byteLength;
+          if (size > 4096) break;
+          chunks.push(part.value);
+        }
+      } finally { await reader.cancel(); }
+    }
+    return size <= 4096 ? (JSON.parse(Buffer.concat(chunks).toString("utf8")) as { error?: unknown }).error : undefined;
+  } catch { return undefined; }
+}
 const inFlightByUser = new Map<string, number>();
 const inFlightByOwner = new Map<string, number>();
 let inFlightTotal = 0;
@@ -50,8 +69,7 @@ export class PipelineShareCheck implements SessionShareCheck {
 
   available(): boolean {
     const api = this.config.sessionReadApi;
-    return this.now() >= this.unsupportedUntil && !!this.config.relayhistoryUrl && !!api?.url && !!api.publicUrl && !!api.secret &&
-      api.mintReaderKind !== true;
+    return this.now() >= this.unsupportedUntil && !!this.config.relayhistoryUrl && !!api?.url && !!api.publicUrl && !!api.secret;
   }
 
   private async page(identity: ShareSessionIdentity, cursor: string | null, limit: number, readerUserId: string,
@@ -73,10 +91,20 @@ export class PipelineShareCheck implements SessionShareCheck {
     const api = this.config.sessionReadApi!;
     // The owner identity is reconstructed solely from the stored row. When
     // mintReaderKind is false, no reader_kind field is sent to the issuer.
-    const pair = await requestReadSession(api, {
-      userId: identity.ownerUserId, orgId: identity.ownerOrganizationId,
-      workspaceId: identity.ownerWorkspaceId, role,
-    }, {}, { includeRole: this.config.sessionReadMintIncludeRole, signal: deadline });
+    let pair: Awaited<ReturnType<typeof requestReadSession>>;
+    try {
+      pair = await requestReadSession(api, {
+        userId: identity.ownerUserId, orgId: identity.ownerOrganizationId,
+        workspaceId: identity.ownerWorkspaceId, role, readerKind: "share",
+      }, {}, { includeRole: this.config.sessionReadMintIncludeRole, signal: deadline, shareCheck: true });
+    } catch (error) {
+      if (error instanceof SessionReadError &&
+          (error.code === "relaygate_denied" || error.code === "relaygate_route_not_proxied")) {
+        this.unsupportedUntil = this.now() + 60_000;
+        throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
+      }
+      throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
+    }
     const url = new URL(`/v1/sessions/${encodeURIComponent(identity.sessionId)}/share-transcript`, this.config.relayhistoryUrl);
     url.searchParams.set("workspace", identity.ownerWorkspaceId);
     url.searchParams.set("source", identity.source);
@@ -88,8 +116,9 @@ export class PipelineShareCheck implements SessionShareCheck {
         headers: { authorization: `Bearer ${pair.accessToken}`, accept: "application/json", "cache-control": "no-store" } });
     } catch { throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable"); }
     if (response.status === 404 || response.status === 405 || response.status === 501) {
-      if (response.status !== 404) this.unsupportedUntil = this.now() + 60_000;
-      await response.body?.cancel();
+      const routeMissing = response.status === 404 && await refusalCode(response) === "relaygate_route_not_proxied";
+      if (response.status !== 404 || routeMissing) this.unsupportedUntil = this.now() + 60_000;
+      if (response.status !== 404) await response.body?.cancel();
       throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
     }
     if (response.status === 409) {
@@ -97,30 +126,11 @@ export class PipelineShareCheck implements SessionShareCheck {
       throw new ShareError(409, "share_generation_changed", "Session changed; restart without a cursor");
     }
     if (!response.ok) {
-      // A proxy that has not admitted the new route reports this code rather
-      // than 404. Read only a bounded error body; never expose it to callers.
-      let routeError = false;
-      try {
-        const reader = response.body?.getReader();
-        const chunks: Uint8Array[] = [];
-        let size = 0;
-        if (reader) {
-          try {
-            for (;;) {
-              const part = await reader.read();
-              if (part.done) break;
-              size += part.value.byteLength;
-              if (size > 4096) break;
-              chunks.push(part.value);
-            }
-          } finally { await reader.cancel(); }
-        }
-        if (size <= 4096) routeError = Buffer.concat(chunks).toString("utf8").includes("relaygate_route_not_proxied");
-      } catch { /* A malformed upstream failure is still unavailable. */ }
-      if (routeError) {
+      if (response.status === 403 && await refusalCode(response) === "relaygate_denied") {
         this.unsupportedUntil = this.now() + 60_000;
         throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
       }
+      if (response.status !== 403) await response.body?.cancel();
       throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
     }
     if (response.headers.get("x-relayhistory-workspace-id") !== identity.ownerWorkspaceId) {

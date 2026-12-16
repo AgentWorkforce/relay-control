@@ -11,6 +11,70 @@ import { PipelineShareCheck } from "../src/sessions/pipeline-share-check.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { close, listen, PGliteDatabase, request } from "./support/harness.js";
 
+test("Share mints a fixed reader kind only in gate mode and classifies gate refusals", async t => {
+  const owner = randomUUID(), organization = randomUUID(), workspace = randomUUID();
+  const identity = { ownerUserId: owner, ownerOrganizationId: organization, ownerWorkspaceId: workspace,
+    sessionId: "owned-session", source: "codex" };
+  const mintBodies: Record<string, unknown>[] = [];
+  let mintFailure: { status: number; error: string } | undefined;
+  const issuer = createServer(async (req, res) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of req) chunks.push(Buffer.from(chunk));
+    mintBodies.push(JSON.parse(Buffer.concat(chunks).toString("utf8")) as Record<string, unknown>);
+    res.setHeader("content-type", "application/json");
+    if (mintFailure) { res.writeHead(mintFailure.status); res.end(JSON.stringify({ error: mintFailure.error })); return; }
+    res.end(JSON.stringify({ sessionId: "read-session", userId: owner, orgId: organization, workspaceId: workspace,
+      audience: issuerOrigin, scopes: ["rth:read"], accessToken: "rth_at_read_" + "a".repeat(43),
+      accessTokenExpiresAt: new Date(Date.now() + 600_000).toISOString(), refreshToken: "rth_rt_read_" + "b".repeat(43),
+      refreshTokenExpiresAt: new Date(Date.now() + 3_600_000).toISOString(), tokenType: "Bearer" }));
+  });
+  const issuerOrigin = await listen(issuer); t.after(() => close(issuer));
+  const config: SelfhostConfig = { databaseUrl: "unused", publicBaseUrl: "https://control.test", dashboardUrl: "https://control.test/",
+    relaycastUrl: "http://relaycast.test", relaycastPublicUrl: "https://relaycast.test", relayhistoryUrl: issuerOrigin,
+    sessionReadApi: { url: issuerOrigin, publicUrl: issuerOrigin, secret: "issuer-secret", mintReaderKind: true },
+    relayhistoryPublicUrl: issuerOrigin, bootstrapToken: "bootstrap-token-that-is-at-least-32-bytes",
+    encryptionKeyring: { active: { id: "test", key: Buffer.alloc(32, 7) } }, internalServiceToken: null,
+    oauthRedirectUrl: "https://control.test/callback", port: 3000, host: "127.0.0.1" };
+  const store = { memberRole: async () => "member" } as unknown as ControlPlaneStore;
+  let readFailure: { status: number; error: string } | undefined;
+  const page = JSON.stringify({ sessionId: identity.sessionId, source: identity.source, eligible: true,
+    generation: "one", uploadState: "unknown", title: null,
+    summary: { short: { status: "not_available" }, long: { status: "not_available" } },
+    analysis: { status: "not_available" }, events: [], nextCursor: null });
+  const historyFetch = (async () => readFailure ? new Response(JSON.stringify({ error: readFailure.error }),
+    { status: readFailure.status }) : new Response(page, { headers: { "x-relayhistory-workspace-id": workspace } })) as typeof fetch;
+  const check = new PipelineShareCheck(config, store, historyFetch);
+  assert.equal(check.available(), true);
+  assert.equal((await check.verify(identity, owner)).outcome, "owned_live_readable");
+  assert.deepEqual(mintBodies[0], { userId: owner, orgId: organization, workspaceId: workspace,
+    reader_kind: "share", audience: issuerOrigin, scopes: ["rth:read"] });
+  config.sessionReadApi!.mintReaderKind = false;
+  assert.equal((await check.verify(identity, owner)).outcome, "owned_live_readable");
+  assert.deepEqual(mintBodies[1], { userId: owner, orgId: organization, workspaceId: workspace,
+    audience: issuerOrigin, scopes: ["rth:read"] });
+  config.sessionReadApi!.mintReaderKind = true;
+  mintFailure = { status: 403, error: "relaygate_denied" };
+  assert.equal((await check.verify(identity, owner)).outcome, "unsupported");
+  mintFailure = undefined;
+  assert.equal(check.available(), false, "permanent gate refusal is held briefly");
+  mintFailure = { status: 404, error: "relaygate_route_not_proxied" };
+  assert.equal((await new PipelineShareCheck(config, store, historyFetch).verify(identity, owner)).outcome, "unsupported");
+  mintFailure = { status: 503, error: "temporary" };
+  const temporaryMint = new PipelineShareCheck(config, store, historyFetch);
+  assert.equal((await temporaryMint.verify(identity, owner)).outcome, "unavailable");
+  assert.equal(temporaryMint.available(), true);
+  mintFailure = undefined;
+  const retry = new PipelineShareCheck(config, store, historyFetch);
+  readFailure = { status: 403, error: "relaygate_denied" };
+  assert.equal((await retry.verify(identity, owner)).outcome, "unsupported");
+  readFailure = { status: 404, error: "relaygate_route_not_proxied" };
+  assert.equal((await new PipelineShareCheck(config, store, historyFetch).verify(identity, owner)).outcome, "unsupported");
+  readFailure = { status: 503, error: "temporary" };
+  const transient = new PipelineShareCheck(config, store, historyFetch);
+  assert.equal((await transient.verify(identity, owner)).outcome, "unavailable");
+  assert.equal(transient.available(), true);
+});
+
 test("stalled owner membership checks are bounded and release Pipeline read slots", async t => {
   const owner = randomUUID(), organization = randomUUID(), workspace = randomUUID();
   const statements: string[] = [];
