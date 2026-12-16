@@ -81,8 +81,10 @@ test("single-session links allow one unrelated org to read only that session and
   const app = createServer(createApp({ config, store, sessionSharesEnabled: true, shareCheck: check }));
   const origin = await listen(app);
   t.after(() => close(app));
-  assert.deepEqual((await request(origin, "/api/v1/capabilities", { token: ownerToken })).body.capabilities.session_shares,
-    { enabled: true, link_origins: ["https://control.test", "https://dashboard.test", "https://extra-dashboard.test", "https://extra-api.test"] });
+  const shareCapabilities = (await request(origin, "/api/v1/capabilities", { token: ownerToken })).body.capabilities;
+  assert.equal(shareCapabilities.session_shares, true);
+  assert.deepEqual(shareCapabilities.session_share_link_origins,
+    ["https://control.test", "https://dashboard.test", "https://extra-dashboard.test", "https://extra-api.test"]);
   const created = await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares`, {
     method: "POST", token: ownerToken, body: { sessionId: "own-session", source: "codex" },
   });
@@ -229,6 +231,7 @@ test("single-session links allow one unrelated org to read only that session and
   const mcpTranscript = await rpc(recipientToken, 4, "open_share", { url: created.body.url, part: "transcript" });
   assert.equal(mcpTranscript.status, 200, JSON.stringify(mcpTranscript.body));
   assert.equal(mcpTranscript.body.result.structuredContent.page.events.length, 1);
+  assert.equal("generation" in mcpTranscript.body.result.structuredContent.page, false);
   assert.equal(seen.length, beforeMcpTranscript.verify, "MCP transcript does not repeat the owner proof");
   assert.equal(eventReads, beforeMcpTranscript.events + 1, "MCP transcript page is its single owner proof");
   assert.ok(!JSON.stringify(mcpTranscript.body).includes("child-session-secret"));
@@ -251,6 +254,7 @@ test("single-session links allow one unrelated org to read only that session and
   assert.equal(page.status, 200, page.raw);
   assert.equal(seen.length, beforeEventProofs, "the event page itself supplies the owner proof");
   assert.equal(page.body.uploadState, "unknown");
+  assert.equal("generation" in page.body, false, "the upstream generation is never public");
   assert.ok(!page.raw.includes("private-upstream-cursor"));
   assert.ok(!page.raw.includes("child-session-secret"));
   partial = true;

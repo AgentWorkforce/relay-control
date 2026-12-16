@@ -586,7 +586,8 @@ export function createApp(input: {
       session_access: sessionAccessConfigured(config) && Boolean(config.relayhistoryUrl),
       // Share checks require an authoritative Pipeline owner and fence verdict.
       // Selection alone cannot advertise an unavailable share implementation.
-      session_shares: { enabled: shareEnabled, link_origins: shareEnabled ? sessionShareLinkOrigins(config) : [] },
+      session_shares: shareEnabled,
+      session_share_link_origins: shareEnabled ? sessionShareLinkOrigins(config) : [],
       // Desktop enrollment keys (docs/identity.md): always served.
       enrollment_keys: true,
       // Member self-mint at POST /api/v1/me/enrollment-keys (SELFHOST_ENROLLMENT_SELF_RENEWAL).
