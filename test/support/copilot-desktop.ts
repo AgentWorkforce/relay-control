@@ -135,14 +135,14 @@ export async function copilotDesktopSetup(t: TestContext,
    * issued at once. Returns the one-time handoff bearer and, after the S256
    * redemption, the renewable session (the parent).
    */
-  async function desktopSignIn(options: { hostName?: string; userId?: string; exchange?: boolean } = {}) {
+  async function desktopSignIn(options: { hostName?: string; userId?: string; exchange?: boolean; workspaceId?: string } = {}) {
     const session = await browserSession(options.userId);
     const params = new URLSearchParams({
       redirect_uri: "http://127.0.0.1:5123/callback/STATE1", state: "STATE1", client: "desktop",
       workspace_selection: "desktop", code_challenge: CHALLENGE, code_challenge_method: "S256",
       // Browser sessions carry the account scope and this fixture has two
       // workspaces, so name one (otherwise the sign-in shows the picker).
-      workspace: workspaceId,
+      workspace: options.workspaceId ?? workspaceId,
       ...(options.hostName ? { desktop_host_name: options.hostName } : {}),
     });
     let location: string | null;

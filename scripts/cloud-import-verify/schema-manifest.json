@@ -121,7 +121,8 @@
     {"name":"0118_desktop_device_proof.sql","sha256":"ebad10d9b1503558b7fd5a1aa6174f7561c9200f9cddd360793ca673b55de40a"},
     {"name":"0119_agent_wake_webhooks.sql","sha256":"c0f5870405e3cb15e5bddf8002e21969356c14119500429dd44928fe5ede5950"},
     {"name":"0120_directory_group_names.sql","sha256":"3440bf24ca18abab79bb6618a974fd01ab4ec866c48252a55f19ba4ac3240e25"},
-    {"name":"0121_ios_native_session_retirement.sql","sha256":"3dee40925010722a39cf24e171f090afacc98bbc603cca6132b84436bf4ac484"}
+    {"name":"0121_ios_native_session_retirement.sql","sha256":"3dee40925010722a39cf24e171f090afacc98bbc603cca6132b84436bf4ac484"},
+    {"name":"0121_owner_request_origin.sql","sha256":"ac991613cadfba87a25c0156b02021c75f998eb96a78942a98fb9124da87149e"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -364,6 +365,10 @@
     {"kind":"column","name":"public.delegation_approval_requests.inbox_expired_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":18,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.delegation_approval_requests.inbox_version","definition":{"collation":null,"default":"0","generated":"","identity":"","not_null":true,"position":19,"type":"integer"}},
     {"kind":"column","name":"public.delegation_approval_requests.note","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":7,"type":"text"}},
+    {"kind":"column","name":"public.delegation_approval_requests.origin_run_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":22,"type":"text"}},
+    {"kind":"column","name":"public.delegation_approval_requests.origin_session_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":20,"type":"text"}},
+    {"kind":"column","name":"public.delegation_approval_requests.origin_session_kind","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":21,"type":"text"}},
+    {"kind":"column","name":"public.delegation_approval_requests.origin_thread_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":23,"type":"text"}},
     {"kind":"column","name":"public.delegation_approval_requests.owner_user_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":3,"type":"uuid"}},
     {"kind":"column","name":"public.delegation_approval_requests.request_fingerprint","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":16,"type":"text"}},
     {"kind":"column","name":"public.delegation_approval_requests.requester_agent_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":4,"type":"text"}},
@@ -968,6 +973,10 @@
     {"kind":"column","name":"public.human_inbox_questions.idempotency_key","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":8,"type":"text"}},
     {"kind":"column","name":"public.human_inbox_questions.inbox_expired_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":14,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.human_inbox_questions.inbox_version","definition":{"collation":null,"default":"0","generated":"","identity":"","not_null":true,"position":15,"type":"integer"}},
+    {"kind":"column","name":"public.human_inbox_questions.origin_run_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":18,"type":"text"}},
+    {"kind":"column","name":"public.human_inbox_questions.origin_session_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":16,"type":"text"}},
+    {"kind":"column","name":"public.human_inbox_questions.origin_session_kind","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":17,"type":"text"}},
+    {"kind":"column","name":"public.human_inbox_questions.origin_thread_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":19,"type":"text"}},
     {"kind":"column","name":"public.human_inbox_questions.owner_user_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":3,"type":"uuid"}},
     {"kind":"column","name":"public.human_inbox_questions.question","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":7,"type":"text"}},
     {"kind":"column","name":"public.human_inbox_questions.requester_agent_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":4,"type":"text"}},
@@ -3114,5 +3123,5 @@
   "optional":{
 
   },
-  "sha256":"14b4cfbecd42e38f958754697e81d12d522bf8ce7103bf5c3fba49ef82a54c36"
+  "sha256":"2000f3fadcc130d9d4ecde4867f1abdd9844c055ce0c4b9db040df3c40655f5d"
 }
