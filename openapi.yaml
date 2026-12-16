@@ -5837,7 +5837,7 @@ paths:
               schema: {type: string}
         "304": {description: Matches If-None-Match}
         "401": {description: Authentication required}
-        "403": {description: Unexchanged handoff or missing cli:auth/account scope}
+        "403": {description: "Unexchanged handoff or missing cli:auth/account scope"}
         "404": {description: Unknown audience or no membership}
   /api/v1/organizations/{organizationId}/agent-rules/{audience}:
     parameters:
@@ -7311,7 +7311,7 @@ paths:
               schema: { $ref: "#/components/schemas/SessionReadCredentials" }
         "400": { description: Invalid body or caller-supplied identity/scope/URL fields. }
         "401": { description: Missing, expired, revoked or non-user Control token. }
-        "403": { description: Missing rth:read, pending Desktop handoff or failed browser CSRF check. }
+        "403": { description: "Missing rth:read, pending Desktop handoff or failed browser CSRF check." }
         "404": { description: Unknown/foreign workspace or session_read_not_configured. }
         "429": { description: More than 30 credential requests per user/workspace per minute. }
         "502": { description: Reader unavailable or response failed identity/scope/token validation. }
@@ -7349,7 +7349,7 @@ paths:
               schema: { $ref: "#/components/schemas/SessionReadCredentials" }
         "400": { description: Invalid refresh body or token format. }
         "401": { description: Invalid Control token or invalid_refresh_token. }
-        "403": { description: Missing rth:read, pending handoff or cookie client. }
+        "403": { description: "Missing rth:read, pending handoff or cookie client." }
         "404": { description: Unknown/foreign workspace or session_read_not_configured. }
         "429": { description: Credential request rate limit exceeded. }
         "502": { description: Reader unavailable or invalid credential response. }
@@ -13545,7 +13545,7 @@ components:
         bindingUuid: { type: string, format: uuid }
         installationId: { type: string, enum: [""] }
         grantSha256: { type: string, pattern: "^[0-9a-f]{64}$" }
-        expiresAt: { type: string, description: Empty or YYYY-MM-DDTHH:MM:SSZ }
+        expiresAt: { type: string, description: "Empty or YYYY-MM-DDTHH:MM:SSZ" }
         reserveRevoke: { type: boolean }
         reservedRevoke:
           type: object
