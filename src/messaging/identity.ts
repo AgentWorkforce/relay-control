@@ -503,6 +503,7 @@ export async function claimSend(
     peer: string;
     clientMessageId: string;
     text: string;
+    threadScope?: string;
   },
 ): Promise<{ kind: "duplicate" | "dispatch" | "uncertain" | "rejected" | "wait"; claim: SendClaim }> {
   try {
@@ -522,9 +523,10 @@ async function claimSendOnce(
     peer: string;
     clientMessageId: string;
     text: string;
+    threadScope?: string;
   },
 ): Promise<{ kind: "duplicate" | "dispatch" | "uncertain" | "rejected" | "wait"; claim: SendClaim }> {
-  const fingerprint = messageFingerprint(input.relaycastWorkspaceId, input.peer, input.text);
+  const fingerprint = messageFingerprint(input.relaycastWorkspaceId, input.threadScope ? JSON.stringify([input.peer, input.threadScope]) : input.peer, input.text);
   const leaseMs = deps.claimLeaseMs ?? STALE_CLAIM_MS;
   return withLock(
     deps.database,

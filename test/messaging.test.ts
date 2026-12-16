@@ -293,6 +293,24 @@ function createRelay(state: RelayState) {
       return;
     }
 
+    const replies = /^\/v1\/messages\/(\d+)\/replies$/.exec(url.pathname);
+    if (replies) {
+      const id = replies[1]!;
+      const message = (key: string, root: string | null) => ({
+        id: key, thread_id: root, reply_to_message_id: root, text: "fixture", agent_name: "helper",
+        created_at: "2026-01-01T00:00:00Z", conversation_id: key === "9" ? "foreign" : state.messages[0]?.conversationId,
+        reply_count: 1, last_reply_at: null,
+      });
+      if (request.method === "POST") {
+        state.dmCalls++;
+        sendJson(response, 201, { data: { ...message("4", "1"), reply_to_message_id: id } });
+      } else {
+        sendJson(response, 200, { data: { parent: message(id, id === "2" ? "1" : null),
+          replies: id === "1" ? [message("2", "1")] : [] } });
+      }
+      return;
+    }
+
     if (request.method === "GET" && url.pathname === "/v1/deliveries") {
       sendJson(response, 200, { data: state.deliveries.map((delivery) => ({ id: delivery.id, message_id: delivery.messageId, message: { agent_name: delivery.sender } })) });
       return;
@@ -574,6 +592,32 @@ test("person messaging round trip reads both authors and refuses the wrong calle
   assert.equal(thread.body.messages.length, 2);
   assert.equal(thread.body.messages.find((message: { text: string }) => message.text === "from helper").mine, false);
   assert.equal(thread.body.messages.find((message: { text: string }) => message.text === "hello").mine, true);
+  assert.deepEqual(fx.state.acked, []);
+});
+
+test("person thread proves DM and root before nested send, replay and read without ACK", async (t) => {
+  const fx = await harness(t);
+  const auth = { token: fx.accessToken };
+  const credential = await jsonRequest(fx.origin, credentialPath(fx.workspaceId), { ...auth, method: "POST" });
+  fx.state.messages.push({ id: "1", conversationId: conversationId(credential.body.identity.name, "helper"),
+    sender: "helper", text: "root", createdAt: new Date().toISOString(), idempotencyKey: "" });
+  fx.state.deliveries.push({ id: "other", sender: "helper" }, { id: "reply", sender: "helper" });
+  const base = threadPath(fx.workspaceId, "helper", true);
+  const path = base + "/threads/1";
+  const post = (reply_to: string) => jsonRequest(fx.origin, path, { ...auth, method: "POST",
+    body: { thread_id: "1", reply_to, text: "nested", clientMessageId: "thread-test" } });
+  assert.equal((await jsonRequest(fx.origin, base + "/events", auth)).status, 503);
+  assert.equal((await jsonRequest(fx.origin, base + "/threads/9", auth)).status, 404);
+  assert.equal((await post("9")).status, 404);
+  assert.equal((await post("3")).status, 400);
+  assert.equal(fx.state.dmCalls, 0);
+  const page = await jsonRequest(fx.origin, path, auth);
+  assert.equal(page.status, 200);
+  assert.equal(page.body.replies[0].id, "2");
+  assert.equal((await post("2")).status, 201);
+  assert.equal((await post("2")).status, 200);
+  assert.equal((await post("1")).status, 409);
+  assert.equal(fx.state.dmCalls, 1);
   assert.deepEqual(fx.state.acked, []);
 });
 

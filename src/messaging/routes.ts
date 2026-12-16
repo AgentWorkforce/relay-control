@@ -1,3 +1,4 @@
+import { personThread } from "./person-threads.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { ApiTokenStore } from "../admin/api-tokens.js";
 import { recordAudit } from "../admin/audit.js";
@@ -266,7 +267,7 @@ export function createMessagingHandler(input: MessagingDeps & {
   ): Promise<boolean> {
     const people = /^\/api\/v1\/workspaces\/([^/]+)\/messaging\/people$/.exec(path);
     const credential = /^\/api\/v1\/workspaces\/([^/]+)\/messaging\/identity\/credential$/.exec(path);
-    const conversation = /^\/api\/v1\/workspaces\/([^/]+)\/messaging\/conversations\/([^/]+)$/.exec(path);
+    const conversation = /^\/api\/v1\/workspaces\/([^/]+)\/messaging\/conversations\/([^/]+)(?:\/(roots|events|threads\/([^/]+)))?$/.exec(path);
     if (!people && !credential && !conversation) return false;
 
     if (await rejectServiceCredential(request, helpers.bearer, response, helpers.json)) return true;
@@ -386,6 +387,23 @@ export function createMessagingHandler(input: MessagingDeps & {
       return true;
     }
     const peer = peerName(safeDecode(conversation[2]!));
+    if (conversation[3]) {
+      if (conversation[3] === "events") throw new MessagingHttpError(503, "stream_unavailable", "Person stream unavailable");
+      if (!conversation[4] && method !== "GET") throw new MessagingHttpError(405, "method_not_allowed", "Read only");
+      const identity = await findPersonIdentity(deps, person);
+      if (!identity) throw new MessagingHttpError(404, "not_found", "Conversation unavailable");
+      try {
+        const result = await personThread(relaycast, deps, identity, {
+          workspaceId, peer, userId: access.principal.userId, relaycastWorkspaceId: access.workspace.relaycastWorkspaceId,
+        }, conversation[4], new URL(request.url ?? "/", "http://localhost").searchParams,
+        method === "POST" ? await requestBody(request) : undefined);
+        helpers.json(response, result.status, result.body, true);
+      } catch (error) {
+        if (error instanceof RelaycastCallError) throw new MessagingHttpError(503, "thread_unavailable", "Thread unavailable");
+        throw error;
+      }
+      return true;
+    }
     if (method === "GET") {
       const before = new URL(request.url ?? "/", "http://127.0.0.1").searchParams.get("before") ?? undefined;
       if (before !== undefined && !MESSAGE_CURSOR.test(before)) {
