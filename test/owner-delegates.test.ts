@@ -5,7 +5,7 @@ import { loadDelegationSigning } from "../src/config.js";
 import { encryptSecret } from "../src/crypto.js";
 import type { SqlExecutor } from "../src/database.js";
 import { DelegationSigner, verifyDelegationJws } from "../src/delegation/jws.js";
-import { loadPolicy } from "../src/delegation/service.js";
+import { loadPolicy, resolveStanding } from "../src/delegation/service.js";
 import {
   actionIsValid,
   actionsCovered,
@@ -1258,6 +1258,19 @@ test("quote_retention_days is an org setting (1–3650, default 90) that every w
   events = await audit();
   assert.equal(byJti(events, old).quote, null);
   assert.equal(byJti(events, recent).quote, null);
+});
+
+test("release: a target-owners entry never stands in for CODEOWNERS", () => {
+  const sha = "a".repeat(40);
+  const standing = (cls: "release" | "deploy", target: string, recipientOwnerId = "bob") => resolveStanding({ approvalOwnerId: "ada",
+    recipientOwnerId, accept: "code_owners", actions: [{ class: cls, target }], targetOwners: [{ pattern: target, owner_ids: ["ada"] }] });
+  for (const target of [`acme/web:stable:v1.2.3:${sha}:123`, `acme/web:land:feature/#12:${sha}`, `acme/web:ios:testflight:42:${sha}`]) {
+    assert.equal(standing("release", target), null, target);
+    // The recipient's own owner still has standing over their own agent.
+    assert.equal(standing("release", target, "ada"), "own_owner", target);
+  }
+  // A target that names no repository still uses the table.
+  assert.equal(standing("deploy", "web:staging"), "code_owner");
 });
 
 test("config_change: one exact setting of the recipient's own session, single-use, own owner only", async (t) => {
