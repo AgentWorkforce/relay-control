@@ -12252,10 +12252,18 @@ paths:
             application/json:
               schema:
                 type: object
+                additionalProperties: false
                 required: [share, url]
                 properties:
                   share: { $ref: "#/components/schemas/SessionShare" }
                   url: { type: string, format: uri }
+        "400": { $ref: "#/components/responses/SessionShareBadRequest" }
+        "401": { $ref: "#/components/responses/SessionShareUnauthenticated" }
+        "403": { $ref: "#/components/responses/SessionShareForbidden" }
+        "404": { $ref: "#/components/responses/SessionShareNotFound" }
+        "429": { $ref: "#/components/responses/SessionShareRateLimited" }
+        "503": { $ref: "#/components/responses/SessionShareUnavailable" }
+
     get:
       tags: [Session shares]
       operationId: listSessionShares
@@ -12272,9 +12280,16 @@ paths:
             application/json:
               schema:
                 type: object
+                additionalProperties: false
                 required: [shares]
                 properties:
                   shares: { type: array, items: { $ref: "#/components/schemas/SessionShare" } }
+        "400": { $ref: "#/components/responses/SessionShareBadRequest" }
+        "401": { $ref: "#/components/responses/SessionShareUnauthenticated" }
+        "403": { $ref: "#/components/responses/SessionShareForbidden" }
+        "404": { $ref: "#/components/responses/SessionShareNotFound" }
+        "503": { $ref: "#/components/responses/SessionShareUnavailable" }
+
   /api/v1/workspaces/{workspaceId}/session-shares/{shareId}:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -12289,6 +12304,12 @@ paths:
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       responses:
         "204": { description: Revoked or already absent }
+        "400": { $ref: "#/components/responses/SessionShareBadRequest" }
+        "401": { $ref: "#/components/responses/SessionShareUnauthenticated" }
+        "403": { $ref: "#/components/responses/SessionShareForbidden" }
+        "404": { $ref: "#/components/responses/SessionShareNotFound" }
+        "503": { $ref: "#/components/responses/SessionShareUnavailable" }
+
   /api/v1/session-shares/claim:
     post:
       tags: [Session shares]
@@ -12315,14 +12336,22 @@ paths:
             application/json:
               schema:
                 type: object
+                additionalProperties: false
                 required: [received]
                 properties:
                   received: { $ref: "#/components/schemas/ReceivedSessionShare" }
+        "400": { $ref: "#/components/responses/SessionShareBadRequest" }
+        "401": { $ref: "#/components/responses/SessionShareUnauthenticated" }
+        "403": { $ref: "#/components/responses/SessionShareForbidden" }
+        "404": { $ref: "#/components/responses/SessionShareNotFound" }
+        "429": { $ref: "#/components/responses/SessionShareRateLimited" }
+        "503": { $ref: "#/components/responses/SessionShareUnavailable" }
+
   /api/v1/session-shares/received:
     get:
       tags: [Session shares]
       operationId: listReceivedSessionShares
-      description: Shares saved in the signed-in person's current workspace; no-store.
+      description: Shares saved in the signed-in person's current workspace; retains expired and revoked rows with their status; no-store.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       responses:
         "200":
@@ -12331,9 +12360,14 @@ paths:
             application/json:
               schema:
                 type: object
+                additionalProperties: false
                 required: [shares]
                 properties:
                   shares: { type: array, items: { $ref: "#/components/schemas/ReceivedSessionShare" } }
+        "401": { $ref: "#/components/responses/SessionShareUnauthenticated" }
+        "403": { $ref: "#/components/responses/SessionShareForbidden" }
+        "503": { $ref: "#/components/responses/SessionShareUnavailable" }
+
   /api/v1/session-shares/received/{shareId}:
     parameters:
       - name: shareId
@@ -12346,8 +12380,8 @@ paths:
       description: |
         Server derives owner, source, session, organization and workspace only
         from the saved share row. Rechecks expiry, revocation, owner membership,
-        session access and erasure/fence on every read. Redacts credentials from
-        all untrusted text; no-store. Unknown and unusable shares are indistinguishable.
+        session access and erasure/fence on every read. Expired and revoked saved shares answer 410, ending access while the list retains status. Redacts credentials from
+        all untrusted text; no-store. Unknown IDs and other people's shares are indistinguishable.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       responses:
         "200":
@@ -12356,12 +12390,20 @@ paths:
             application/json:
               schema:
                 type: object
+                additionalProperties: false
                 required: [received, shortSummary, longSummary, analysis]
                 properties:
                   received: { $ref: "#/components/schemas/ReceivedSessionShare" }
-                  shortSummary: { $ref: "#/components/schemas/SessionShareContent" }
-                  longSummary: { $ref: "#/components/schemas/SessionShareContent" }
-                  analysis: { $ref: "#/components/schemas/SessionShareContent" }
+                  shortSummary: { $ref: "#/components/schemas/SessionShareSummary" }
+                  longSummary: { $ref: "#/components/schemas/SessionShareSummary" }
+                  analysis: { $ref: "#/components/schemas/SessionShareAnalysis" }
+        "400": { $ref: "#/components/responses/SessionShareBadRequest" }
+        "401": { $ref: "#/components/responses/SessionShareUnauthenticated" }
+        "403": { $ref: "#/components/responses/SessionShareForbidden" }
+        "404": { $ref: "#/components/responses/SessionShareNotFound" }
+        "410": { $ref: "#/components/responses/SessionShareEnded" }
+        "503": { $ref: "#/components/responses/SessionShareUnavailable" }
+
     delete:
       tags: [Session shares]
       operationId: removeReceivedSessionShare
@@ -12369,6 +12411,12 @@ paths:
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       responses:
         "204": { description: Removed or already absent }
+        "400": { $ref: "#/components/responses/SessionShareBadRequest" }
+        "401": { $ref: "#/components/responses/SessionShareUnauthenticated" }
+        "403": { $ref: "#/components/responses/SessionShareForbidden" }
+        "404": { $ref: "#/components/responses/SessionShareNotFound" }
+        "503": { $ref: "#/components/responses/SessionShareUnavailable" }
+
   /api/v1/session-shares/received/{shareId}/events:
     parameters:
       - name: shareId
@@ -12381,7 +12429,7 @@ paths:
       description: |
         Same event page shape and incomplete-coverage handling as dashboard
         transcript reads. Cursor only selects a page within the saved share's
-        session; caller cannot select source, session or workspace. Credentials
+        session; caller cannot select source, session or workspace. Expired and revoked saved shares answer 410. Credentials
         are redacted from transcript and tool call text; no-store.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       parameters:
@@ -12394,6 +12442,13 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/DashboardEventPage" }
+        "400": { $ref: "#/components/responses/SessionShareBadRequest" }
+        "401": { $ref: "#/components/responses/SessionShareUnauthenticated" }
+        "403": { $ref: "#/components/responses/SessionShareForbidden" }
+        "404": { $ref: "#/components/responses/SessionShareNotFound" }
+        "410": { $ref: "#/components/responses/SessionShareEnded" }
+        "503": { $ref: "#/components/responses/SessionShareUnavailable" }
+
   /cloud/shared/{token}:
     get:
       tags: [Session shares]
@@ -12420,11 +12475,16 @@ paths:
             application/json:
               schema:
                 type: object
+                additionalProperties: false
                 required: [title, sharedBy, shortSummary]
                 properties:
                   title: { type: string }
-                  sharedBy: { type: object, required: [name], properties: { name: { type: string } } }
-                  shortSummary: { $ref: "#/components/schemas/SessionShareContent" }
+                  sharedBy: { type: object, additionalProperties: false, required: [name], properties: { name: { type: string } } }
+                  shortSummary: { $ref: "#/components/schemas/SessionShareSummary" }
+        "400": { $ref: "#/components/responses/SessionShareBadRequest" }
+        "404": { $ref: "#/components/responses/SessionShareNotFound" }
+        "429": { $ref: "#/components/responses/SessionShareRateLimited" }
+        "503": { $ref: "#/components/responses/SessionShareUnavailable" }
 components:
   securitySchemes:
     flowBrokerAuth:
@@ -13859,6 +13919,7 @@ components:
         updatedAt: { type: string, format: date-time }
     SessionShare:
       type: object
+      additionalProperties: false
       required: [id, sessionId, source, title, createdAt, expiresAt, revokedAt, status, openCount, lastOpenedAt, savedBy]
       properties:
         id: { type: string, format: uuid }
@@ -13869,12 +13930,19 @@ components:
         expiresAt: { type: string, format: date-time }
         revokedAt: { type: [string, "null"], format: date-time }
         status: { enum: [active, expired, revoked] }
-        openCount: { type: integer, minimum: 0 }
-        lastOpenedAt: { type: [string, "null"], format: date-time }
+        openCount:
+          type: integer
+          minimum: 0
+          description: Number of distinct signed-in recipients who have successfully opened detail at least once; preview bots, owner views and repeated refreshes do not increment it.
+        lastOpenedAt:
+          type: [string, "null"]
+          format: date-time
+          description: Time of the most recent recipient's first successful signed-in detail open; never changed by preview bots or refreshes.
         savedBy:
           type: array
           items:
             type: object
+            additionalProperties: false
             required: [userId, name, savedAt]
             properties:
               userId: { type: string, format: uuid }
@@ -13882,6 +13950,7 @@ components:
               savedAt: { type: string, format: date-time }
     ReceivedSessionShare:
       type: object
+      additionalProperties: false
       required: [id, title, source, sharedBy, sharedAt, savedAt, expiresAt, status]
       properties:
         id: { type: string, format: uuid }
@@ -13889,6 +13958,7 @@ components:
         source: { type: string }
         sharedBy:
           type: object
+          additionalProperties: false
           required: [name]
           properties:
             name: { type: string }
@@ -13896,15 +13966,1256 @@ components:
         savedAt: { type: string, format: date-time }
         expiresAt: { type: string, format: date-time }
         status: { enum: [active, expired, revoked] }
-    SessionShareContent:
+    SessionShareSummary:
+      description: Credential-redacted, untrusted recorded session text.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [status, summary, model, builtAt]
+          properties:
+            status: { const: ready }
+            summary: { type: string, minLength: 1 }
+            model: { type: string, minLength: 1 }
+            builtAt: { type: string, format: date-time }
+        - type: object
+          additionalProperties: false
+          required: [status]
+          properties:
+            status: { const: empty }
+        - type: object
+          additionalProperties: false
+          required: [status]
+          properties:
+            status: { const: unavailable }
+    SessionShareAnalysis:
+      description: Credential-redacted, untrusted pipeline analysis result.
+      oneOf:
+        - type: object
+          additionalProperties: false
+          required: [status, result]
+          properties:
+            status: { const: ready }
+            result: { $ref: "#/components/schemas/SessionShareAnalysisResult" }
+        - type: object
+          additionalProperties: false
+          required: [status]
+          properties:
+            status: { const: empty }
+        - type: object
+          additionalProperties: false
+          required: [status]
+          properties:
+            status: { const: unavailable }
+    SessionShareAnalysisResult:
+      description: Native pipeline session-analysis v1 envelope with v2 snapshot and optional same-evidence brief. Other stored result versions are unavailable until a closed schema is added.
       type: object
-      required: [status]
-      description: |
-        Content is untrusted session text. Ready values carry the pipeline view
-        fields after credential redaction; empty and unavailable carry no content.
       properties:
-        status: { enum: [ready, empty, unavailable] }
-      additionalProperties: true
+        schemaVersion:
+          type: number
+          const: 1
+        analysisVersion:
+          type: string
+          maxLength: 128
+        sourceFingerprint:
+          type: string
+          maxLength: 2048
+        analysis:
+          type: object
+          properties:
+            schemaVersion:
+              type: number
+              const: 2
+            title:
+              type: string
+              maxLength: 90
+            description:
+              type: string
+              maxLength: 10000
+            snapshotId:
+              type: string
+              maxLength: 1024
+            inputFingerprint:
+              type: string
+              maxLength: 1024
+            source:
+              type: string
+              maxLength: 64
+            sessionId:
+              type: string
+              maxLength: 512
+            analyzedAt:
+              type: string
+              maxLength: 64
+            analyzerVersion:
+              type: string
+              maxLength: 128
+            backend:
+              anyOf:
+              - type: object
+                properties:
+                  requestId:
+                    type: string
+                    maxLength: 1024
+                  model:
+                    type: string
+                    maxLength: 256
+                  inputTokens:
+                    type: number
+                    minimum: 0
+                  outputTokens:
+                    type: number
+                    minimum: 0
+                  totalTokens:
+                    type: number
+                    minimum: 0
+                  modelDurationMs:
+                    anyOf:
+                    - type: number
+                      minimum: 0
+                    - type: 'null'
+                  totalDurationMs:
+                    anyOf:
+                    - type: number
+                      minimum: 0
+                    - type: 'null'
+                required:
+                - requestId
+                - model
+                - inputTokens
+                - outputTokens
+                - totalTokens
+                - modelDurationMs
+                - totalDurationMs
+                additionalProperties: false
+              - type: 'null'
+            evidence:
+              type: object
+              properties:
+                capability:
+                  type: string
+                  enum:
+                  - full
+                  - partial
+                  - shallow_only
+                discoveryState:
+                  type: string
+                  maxLength: 64
+                sourceStamp:
+                  anyOf:
+                  - type: string
+                    maxLength: 2048
+                  - type: 'null'
+                indexedThroughMs:
+                  anyOf:
+                  - type: number
+                    minimum: 0
+                  - type: 'null'
+                rootEventCount:
+                  type: integer
+                  minimum: 0
+                  maximum: 9007199254740991
+                eventCount:
+                  type: integer
+                  minimum: 0
+                  maximum: 9007199254740991
+                toolCallCount:
+                  type: integer
+                  minimum: 0
+                  maximum: 9007199254740991
+                fileEditCount:
+                  type: integer
+                  minimum: 0
+                  maximum: 9007199254740991
+                relatedSessionIds:
+                  type: array
+                  items:
+                    type: string
+                    maxLength: 512
+                unlinkedDelegationCount:
+                  type: integer
+                  minimum: 0
+                  maximum: 9007199254740991
+                treeTruncated:
+                  type: boolean
+                references:
+                  maxItems: 500
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                        maxLength: 1024
+                      source:
+                        type: string
+                        maxLength: 64
+                      kind:
+                        type: string
+                        enum:
+                        - human-message
+                        - delegated-instruction
+                        - assistant-message
+                        - tool-call
+                        - tool-result
+                        - file-edit
+                        - delegation
+                      sessionId:
+                        type: string
+                        maxLength: 512
+                      at:
+                        anyOf:
+                        - type: string
+                          maxLength: 64
+                        - type: 'null'
+                      summary:
+                        type: string
+                        maxLength: 1200
+                      detail:
+                        anyOf:
+                        - type: string
+                          maxLength: 4000
+                        - type: 'null'
+                      truncated:
+                        type: boolean
+                      isError:
+                        type:
+                        - boolean
+                        - 'null'
+                      toolCallId:
+                        anyOf:
+                        - type: string
+                          maxLength: 1024
+                        - type: 'null'
+                      locator:
+                        type: object
+                        properties:
+                          eventUid:
+                            anyOf:
+                            - type: string
+                              maxLength: 512
+                            - type: 'null'
+                          toolUseId:
+                            anyOf:
+                            - type: string
+                              maxLength: 512
+                            - type: 'null'
+                          fileEditId:
+                            anyOf:
+                            - type: integer
+                              minimum: 0
+                              maximum: 9007199254740991
+                            - type: 'null'
+                        required:
+                        - eventUid
+                        - toolUseId
+                        - fileEditId
+                        additionalProperties: false
+                    required:
+                    - id
+                    - source
+                    - kind
+                    - sessionId
+                    - at
+                    - summary
+                    - detail
+                    - truncated
+                    - isError
+                    - toolCallId
+                    - locator
+                    additionalProperties: false
+                coverage:
+                  type: object
+                  properties:
+                    byKind:
+                      maxItems: 7
+                      type: array
+                      items:
+                        type: object
+                        properties:
+                          kind:
+                            type: string
+                            enum:
+                            - human-message
+                            - delegated-instruction
+                            - assistant-message
+                            - tool-call
+                            - tool-result
+                            - file-edit
+                            - delegation
+                          available:
+                            type: integer
+                            minimum: 0
+                            maximum: 9007199254740991
+                          included:
+                            type: integer
+                            minimum: 0
+                            maximum: 9007199254740991
+                          truncated:
+                            type: integer
+                            minimum: 0
+                            maximum: 9007199254740991
+                        required:
+                        - kind
+                        - available
+                        - included
+                        - truncated
+                        additionalProperties: false
+                    metricsOmitted:
+                      type: object
+                      properties:
+                        models:
+                          type: integer
+                          minimum: 0
+                          maximum: 9007199254740991
+                        tools:
+                          type: integer
+                          minimum: 0
+                          maximum: 9007199254740991
+                        filesChanged:
+                          type: integer
+                          minimum: 0
+                          maximum: 9007199254740991
+                        interactionPeriods:
+                          type: integer
+                          minimum: 0
+                          maximum: 9007199254740991
+                      required:
+                      - models
+                      - tools
+                      - filesChanged
+                      - interactionPeriods
+                      additionalProperties: false
+                    metricsShortened:
+                      type: integer
+                      minimum: 0
+                      maximum: 9007199254740991
+                    treeTruncated:
+                      type: boolean
+                    unlinkedDelegationCount:
+                      type: integer
+                      minimum: 0
+                      maximum: 9007199254740991
+                    hydrationStatus:
+                      type: string
+                      maxLength: 64
+                    diagnosticCount:
+                      type: integer
+                      minimum: 0
+                      maximum: 9007199254740991
+                    sourceStamp:
+                      anyOf:
+                      - type: string
+                        maxLength: 2048
+                      - type: 'null'
+                    indexedThroughMs:
+                      anyOf:
+                      - type: number
+                        minimum: 0
+                      - type: 'null'
+                  required:
+                  - byKind
+                  - metricsOmitted
+                  - metricsShortened
+                  - treeTruncated
+                  - unlinkedDelegationCount
+                  - hydrationStatus
+                  - diagnosticCount
+                  - sourceStamp
+                  - indexedThroughMs
+                  additionalProperties: false
+                diagnostics:
+                  type: array
+                  items: {}
+              required:
+              - capability
+              - discoveryState
+              - sourceStamp
+              - indexedThroughMs
+              - rootEventCount
+              - eventCount
+              - toolCallCount
+              - fileEditCount
+              - relatedSessionIds
+              - unlinkedDelegationCount
+              - treeTruncated
+              - references
+              - coverage
+              - diagnostics
+              additionalProperties: false
+            metrics:
+              type: object
+              properties:
+                models:
+                  type: array
+                  items:
+                    type: string
+                    maxLength: 9007199254740991
+                usage:
+                  type: object
+                  properties:
+                    observed:
+                      type: boolean
+                    inputTokens:
+                      type: number
+                      minimum: 0
+                    outputTokens:
+                      type: number
+                      minimum: 0
+                    cachedInputTokens:
+                      type: number
+                      minimum: 0
+                    totalTokens:
+                      type: number
+                      minimum: 0
+                    costUSD:
+                      anyOf:
+                      - type: number
+                        minimum: 0
+                      - type: 'null'
+                  required:
+                  - observed
+                  - inputTokens
+                  - outputTokens
+                  - cachedInputTokens
+                  - totalTokens
+                  - costUSD
+                  additionalProperties: false
+                tools:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      name:
+                        type: string
+                        maxLength: 9007199254740991
+                      count:
+                        type: number
+                        minimum: 0
+                      errorCount:
+                        type: number
+                        minimum: 0
+                      targets:
+                        type: array
+                        items:
+                          type: string
+                          maxLength: 9007199254740991
+                    required:
+                    - name
+                    - count
+                    - errorCount
+                    - targets
+                    additionalProperties: false
+                filesChanged:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      path:
+                        type: string
+                        maxLength: 9007199254740991
+                      editCount:
+                        type: number
+                        minimum: 0
+                      linesAdded:
+                        anyOf:
+                        - type: number
+                          minimum: 0
+                        - type: 'null'
+                      linesRemoved:
+                        anyOf:
+                        - type: number
+                          minimum: 0
+                        - type: 'null'
+                      userModified:
+                        type:
+                        - boolean
+                        - 'null'
+                    required:
+                    - path
+                    - editCount
+                    - linesAdded
+                    - linesRemoved
+                    - userModified
+                    additionalProperties: false
+                interactionPeriods:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      startedAt:
+                        type: string
+                        maxLength: 64
+                      endedAt:
+                        type: string
+                        maxLength: 64
+                      durationMs:
+                        type: number
+                        minimum: 0
+                      triggerEvidenceId:
+                        type: string
+                        maxLength: 9007199254740991
+                    required:
+                    - startedAt
+                    - endedAt
+                    - durationMs
+                    - triggerEvidenceId
+                    additionalProperties: false
+                longestInteractionPeriodMs:
+                  anyOf:
+                  - type: number
+                    minimum: 0
+                  - type: 'null'
+              required:
+              - models
+              - usage
+              - tools
+              - filesChanged
+              - interactionPeriods
+              - longestInteractionPeriodMs
+              additionalProperties: false
+            understanding:
+              type: object
+              properties:
+                description:
+                  type: object
+                  properties:
+                    text:
+                      type: string
+                      maxLength: 10000
+                    evidenceIds:
+                      maxItems: 100
+                      type: array
+                      items:
+                        type: string
+                        maxLength: 1024
+                    confidence:
+                      type: string
+                      enum:
+                      - high
+                      - medium
+                      - low
+                    basis:
+                      type: string
+                      enum:
+                      - observed
+                      - inferred
+                      - unknown
+                  required:
+                  - text
+                  - evidenceIds
+                  - confidence
+                  - basis
+                  additionalProperties: false
+                intents:
+                  maxItems: 100
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      text:
+                        type: string
+                        maxLength: 10000
+                      evidenceIds:
+                        maxItems: 100
+                        type: array
+                        items:
+                          type: string
+                          maxLength: 1024
+                      confidence:
+                        type: string
+                        enum:
+                        - high
+                        - medium
+                        - low
+                      basis:
+                        type: string
+                        enum:
+                        - observed
+                        - inferred
+                        - unknown
+                    required:
+                    - text
+                    - evidenceIds
+                    - confidence
+                    - basis
+                    additionalProperties: false
+                constraints:
+                  maxItems: 100
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      text:
+                        type: string
+                        maxLength: 10000
+                      evidenceIds:
+                        maxItems: 100
+                        type: array
+                        items:
+                          type: string
+                          maxLength: 1024
+                      confidence:
+                        type: string
+                        enum:
+                        - high
+                        - medium
+                        - low
+                      basis:
+                        type: string
+                        enum:
+                        - observed
+                        - inferred
+                        - unknown
+                    required:
+                    - text
+                    - evidenceIds
+                    - confidence
+                    - basis
+                    additionalProperties: false
+                outcome:
+                  type: object
+                  properties:
+                    text:
+                      type: string
+                      maxLength: 10000
+                    evidenceIds:
+                      maxItems: 100
+                      type: array
+                      items:
+                        type: string
+                        maxLength: 1024
+                    confidence:
+                      type: string
+                      enum:
+                      - high
+                      - medium
+                      - low
+                    basis:
+                      type: string
+                      enum:
+                      - observed
+                      - inferred
+                      - unknown
+                  required:
+                  - text
+                  - evidenceIds
+                  - confidence
+                  - basis
+                  additionalProperties: false
+                outcomes:
+                  maxItems: 100
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                        maxLength: 128
+                      intent:
+                        type: object
+                        properties:
+                          text:
+                            type: string
+                            maxLength: 10000
+                          evidenceIds:
+                            maxItems: 100
+                            type: array
+                            items:
+                              type: string
+                              maxLength: 1024
+                          confidence:
+                            type: string
+                            enum:
+                            - high
+                            - medium
+                            - low
+                          basis:
+                            type: string
+                            enum:
+                            - observed
+                            - inferred
+                            - unknown
+                        required:
+                        - text
+                        - evidenceIds
+                        - confidence
+                        - basis
+                        additionalProperties: false
+                      status:
+                        type: string
+                        enum:
+                        - not-started
+                        - in-progress
+                        - implemented
+                        - reported-complete
+                        - verified
+                        - blocked
+                        - superseded
+                        - unknown
+                      assessment:
+                        type: object
+                        properties:
+                          text:
+                            type: string
+                            maxLength: 10000
+                          evidenceIds:
+                            maxItems: 100
+                            type: array
+                            items:
+                              type: string
+                              maxLength: 1024
+                          confidence:
+                            type: string
+                            enum:
+                            - high
+                            - medium
+                            - low
+                          basis:
+                            type: string
+                            enum:
+                            - observed
+                            - inferred
+                            - unknown
+                        required:
+                        - text
+                        - evidenceIds
+                        - confidence
+                        - basis
+                        additionalProperties: false
+                      changes:
+                        maxItems: 100
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            text:
+                              type: string
+                              maxLength: 10000
+                            evidenceIds:
+                              maxItems: 100
+                              type: array
+                              items:
+                                type: string
+                                maxLength: 1024
+                            confidence:
+                              type: string
+                              enum:
+                              - high
+                              - medium
+                              - low
+                            basis:
+                              type: string
+                              enum:
+                              - observed
+                              - inferred
+                              - unknown
+                          required:
+                          - text
+                          - evidenceIds
+                          - confidence
+                          - basis
+                          additionalProperties: false
+                      verification:
+                        type: object
+                        properties:
+                          value:
+                            type: string
+                            enum:
+                            - not-observed
+                            - passed
+                            - failed
+                            - inconclusive
+                          explanation:
+                            type: string
+                            maxLength: 10000
+                          evidenceIds:
+                            maxItems: 100
+                            type: array
+                            items:
+                              type: string
+                              maxLength: 1024
+                          confidence:
+                            type: string
+                            enum:
+                            - high
+                            - medium
+                            - low
+                          basis:
+                            type: string
+                            enum:
+                            - observed
+                            - inferred
+                            - unknown
+                        required:
+                        - value
+                        - explanation
+                        - evidenceIds
+                        - confidence
+                        - basis
+                        additionalProperties: false
+                      remaining:
+                        maxItems: 100
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            text:
+                              type: string
+                              maxLength: 10000
+                            evidenceIds:
+                              maxItems: 100
+                              type: array
+                              items:
+                                type: string
+                                maxLength: 1024
+                            confidence:
+                              type: string
+                              enum:
+                              - high
+                              - medium
+                              - low
+                            basis:
+                              type: string
+                              enum:
+                              - observed
+                              - inferred
+                              - unknown
+                          required:
+                          - text
+                          - evidenceIds
+                          - confidence
+                          - basis
+                          additionalProperties: false
+                      contradictions:
+                        maxItems: 100
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            text:
+                              type: string
+                              maxLength: 10000
+                            evidenceIds:
+                              maxItems: 100
+                              type: array
+                              items:
+                                type: string
+                                maxLength: 1024
+                            confidence:
+                              type: string
+                              enum:
+                              - high
+                              - medium
+                              - low
+                            basis:
+                              type: string
+                              enum:
+                              - observed
+                              - inferred
+                              - unknown
+                          required:
+                          - text
+                          - evidenceIds
+                          - confidence
+                          - basis
+                          additionalProperties: false
+                      supersededBy:
+                        anyOf:
+                        - type: string
+                          maxLength: 128
+                        - type: 'null'
+                    required:
+                    - id
+                    - intent
+                    - status
+                    - assessment
+                    - changes
+                    - verification
+                    - remaining
+                    - contradictions
+                    - supersededBy
+                    additionalProperties: false
+                codeChangeAssessment:
+                  type: object
+                  properties:
+                    text:
+                      type: string
+                      maxLength: 10000
+                    evidenceIds:
+                      maxItems: 100
+                      type: array
+                      items:
+                        type: string
+                        maxLength: 1024
+                    confidence:
+                      type: string
+                      enum:
+                      - high
+                      - medium
+                      - low
+                    basis:
+                      type: string
+                      enum:
+                      - observed
+                      - inferred
+                      - unknown
+                  required:
+                  - text
+                  - evidenceIds
+                  - confidence
+                  - basis
+                  additionalProperties: false
+                decisions:
+                  maxItems: 100
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      text:
+                        type: string
+                        maxLength: 10000
+                      evidenceIds:
+                        maxItems: 100
+                        type: array
+                        items:
+                          type: string
+                          maxLength: 1024
+                      confidence:
+                        type: string
+                        enum:
+                        - high
+                        - medium
+                        - low
+                      basis:
+                        type: string
+                        enum:
+                        - observed
+                        - inferred
+                        - unknown
+                    required:
+                    - text
+                    - evidenceIds
+                    - confidence
+                    - basis
+                    additionalProperties: false
+                testing:
+                  maxItems: 100
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      text:
+                        type: string
+                        maxLength: 10000
+                      evidenceIds:
+                        maxItems: 100
+                        type: array
+                        items:
+                          type: string
+                          maxLength: 1024
+                      confidence:
+                        type: string
+                        enum:
+                        - high
+                        - medium
+                        - low
+                      basis:
+                        type: string
+                        enum:
+                        - observed
+                        - inferred
+                        - unknown
+                    required:
+                    - text
+                    - evidenceIds
+                    - confidence
+                    - basis
+                    additionalProperties: false
+                risks:
+                  maxItems: 100
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      text:
+                        type: string
+                        maxLength: 10000
+                      evidenceIds:
+                        maxItems: 100
+                        type: array
+                        items:
+                          type: string
+                          maxLength: 1024
+                      confidence:
+                        type: string
+                        enum:
+                        - high
+                        - medium
+                        - low
+                      basis:
+                        type: string
+                        enum:
+                        - observed
+                        - inferred
+                        - unknown
+                    required:
+                    - text
+                    - evidenceIds
+                    - confidence
+                    - basis
+                    additionalProperties: false
+                blockers:
+                  maxItems: 100
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      text:
+                        type: string
+                        maxLength: 10000
+                      evidenceIds:
+                        maxItems: 100
+                        type: array
+                        items:
+                          type: string
+                          maxLength: 1024
+                      confidence:
+                        type: string
+                        enum:
+                        - high
+                        - medium
+                        - low
+                      basis:
+                        type: string
+                        enum:
+                        - observed
+                        - inferred
+                        - unknown
+                    required:
+                    - text
+                    - evidenceIds
+                    - confidence
+                    - basis
+                    additionalProperties: false
+                skillsUsed:
+                  maxItems: 100
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      text:
+                        type: string
+                        maxLength: 10000
+                      evidenceIds:
+                        maxItems: 100
+                        type: array
+                        items:
+                          type: string
+                          maxLength: 1024
+                      confidence:
+                        type: string
+                        enum:
+                        - high
+                        - medium
+                        - low
+                      basis:
+                        type: string
+                        enum:
+                        - observed
+                        - inferred
+                        - unknown
+                    required:
+                    - text
+                    - evidenceIds
+                    - confidence
+                    - basis
+                    additionalProperties: false
+                state:
+                  type: object
+                  properties:
+                    value:
+                      type: string
+                      enum:
+                      - idle
+                      - working
+                      - blocked-by-agent
+                      - blocked-by-human
+                      - unknown
+                    explanation:
+                      type: string
+                      maxLength: 10000
+                    evidenceIds:
+                      maxItems: 100
+                      type: array
+                      items:
+                        type: string
+                        maxLength: 1024
+                    confidence:
+                      type: string
+                      enum:
+                      - high
+                      - medium
+                      - low
+                    basis:
+                      type: string
+                      enum:
+                      - observed
+                      - inferred
+                      - unknown
+                  required:
+                  - value
+                  - explanation
+                  - evidenceIds
+                  - confidence
+                  - basis
+                  additionalProperties: false
+                sessionType:
+                  type: object
+                  properties:
+                    value:
+                      type: string
+                      enum:
+                      - planning
+                      - implementation
+                      - debugging
+                      - review
+                      - testing
+                      - research
+                      - conversation
+                      - mixed
+                      - unknown
+                    explanation:
+                      type: string
+                      maxLength: 10000
+                    evidenceIds:
+                      maxItems: 100
+                      type: array
+                      items:
+                        type: string
+                        maxLength: 1024
+                    confidence:
+                      type: string
+                      enum:
+                      - high
+                      - medium
+                      - low
+                    basis:
+                      type: string
+                      enum:
+                      - observed
+                      - inferred
+                      - unknown
+                  required:
+                  - value
+                  - explanation
+                  - evidenceIds
+                  - confidence
+                  - basis
+                  additionalProperties: false
+              required:
+              - description
+              - intents
+              - constraints
+              - outcome
+              - outcomes
+              - codeChangeAssessment
+              - decisions
+              - testing
+              - risks
+              - blockers
+              - skillsUsed
+              - state
+              - sessionType
+              additionalProperties: false
+          required:
+          - schemaVersion
+          - title
+          - description
+          - snapshotId
+          - inputFingerprint
+          - source
+          - sessionId
+          - analyzedAt
+          - analyzerVersion
+          - backend
+          - evidence
+          - metrics
+          - understanding
+          additionalProperties: false
+        durationMs:
+          type: number
+          minimum: 0
+        brief:
+          type: object
+          additionalProperties: false
+          required:
+          - schemaVersion
+          - promptVersion
+          - title
+          - description
+          - state
+          - inputFingerprint
+          - generatedAt
+          - messageCount
+          - shortenedMessages
+          - backend
+          properties:
+            schemaVersion:
+              type: integer
+              const: 1
+            promptVersion:
+              type: string
+              const: session-summary-v3
+            title:
+              type: string
+            description:
+              type: string
+            state:
+              type: string
+            inputFingerprint:
+              type: string
+            generatedAt:
+              type: string
+            messageCount:
+              type: integer
+              minimum: 0
+            shortenedMessages:
+              type: integer
+              minimum: 0
+            backend:
+              type: object
+              additionalProperties: false
+              required:
+              - model
+              - inputTokens
+              - outputTokens
+              - durationMs
+              properties:
+                model:
+                  type: string
+                inputTokens:
+                  type: integer
+                  minimum: 0
+                outputTokens:
+                  type: integer
+                  minimum: 0
+                durationMs:
+                  type: number
+                  minimum: 0
+      required:
+      - schemaVersion
+      - analysisVersion
+      - sourceFingerprint
+      - analysis
+      - durationMs
+      additionalProperties: false
+    SessionShareError:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          enum: [invalid_request, unauthorized, not_session_owner, credential_refused, csrf_rejected, not_found, share_expired, share_revoked, rate_limited, session_shares_unavailable]
     FeatureCapabilities:
       type: object
       required: [flows, relayfile, chief, usage, launch, usage_people, events_shim, teams, session_delete, session_delete_own, session_access, session_shares, enrollment_keys, enrollment_self_mint]
@@ -15825,6 +17136,45 @@ components:
         last_used_at: { type: [string, "null"], format: date-time }
         status: { enum: [active, expired, revoked] }
   responses:
+    SessionShareBadRequest:
+      description: 400 invalid_request; malformed or disallowed input.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/SessionShareError" }
+    SessionShareUnauthenticated:
+      description: 401 unauthorized; a signed-in person is required.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/SessionShareError" }
+    SessionShareForbidden:
+      description: 403 not_session_owner, credential_refused or csrf_rejected; no session existence is disclosed.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/SessionShareError" }
+    SessionShareNotFound:
+      description: 404 not_found; same response for unknown token or share and another person's share.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/SessionShareError" }
+    SessionShareEnded:
+      description: 410 share_expired or share_revoked for a share this person has already saved; content access has ended.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/SessionShareError" }
+    SessionShareRateLimited:
+      description: 429 rate_limited; bounded public opens and claims.
+      headers:
+        Retry-After:
+          required: true
+          schema: { type: integer, minimum: 1 }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/SessionShareError" }
+    SessionShareUnavailable:
+      description: 503 session_shares_unavailable; owner proof or read backend unavailable. No data is released.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/SessionShareError" }
     SessionAccessFailure:
       description: |
         400 invalid_request or unknown_members; 403 not_access_admin (relaygate
