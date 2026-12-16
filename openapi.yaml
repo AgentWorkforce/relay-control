@@ -15096,7 +15096,7 @@ components:
           enum: [invalid_request, unauthorized, not_session_owner, credential_refused, csrf_rejected, not_found, session_not_uploaded, unverifiable_origin, too_large, workspace_not_verified, share_not_available, share_expired, share_revoked, share_generation_changed, rate_limited, session_shares_unavailable, share_unsupported]
     FeatureCapabilities:
       type: object
-      required: [flows, relayfile, chief, usage, launch, usage_people, events_shim, teams, session_delete, session_delete_own, session_access, session_shares, enrollment_keys, enrollment_self_mint]
+      required: [flows, relayfile, chief, usage, launch, usage_people, events_shim, teams, session_delete, session_delete_own, session_access, session_shares, session_share_link_origins, enrollment_keys, enrollment_self_mint]
       additionalProperties: false
       description: Optional features selected by SELFHOST_FEATURES, plus configured operator capabilities. session_delete is derived from erase wiring, the operator-controls gate and a pipeline liveness probe; session_access comes from session-read configuration, and session_shares from SESSION_SHARES_ENABLED plus the authoritative check backend.
       properties:
@@ -15118,21 +15118,16 @@ components:
           type: boolean
           description: True when the session access routes are configured (SESSION_READ_MINT_INCLUDE_READER_KIND and SESSION_READ_API_MCP_READS on, and a History URL configured), so the dashboard may offer per-session access management. Configuration availability only; it grants nothing, and the routes still check rth:read and relaygate still decides who administers each session.
         session_shares:
-          type: object
-          additionalProperties: false
-          required: [enabled, link_origins]
-          description: The default-off one-session share capability. Link origins are the configured API and dashboard origins accepted by open_share; no wildcard or URL path is included. The list is empty when disabled.
-          properties:
-            enabled:
-              type: boolean
-              description: True only when SESSION_SHARES_ENABLED=true and the owner-scoped share-transcript backend is configured and supported. A missing route makes it false.
-            link_origins:
-              type: array
-              uniqueItems: true
-              items:
-                type: string
-                format: uri
-                pattern: '^https?://[^/?#]+$'
+          type: boolean
+          description: True only when SESSION_SHARES_ENABLED=true and the owner-scoped share-transcript backend is configured and supported. A missing route makes it false.
+        session_share_link_origins:
+          description: Exact configured API and dashboard origins accepted by open_share, with no wildcard or URL path. Empty while session_shares is false.
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            format: uri
+            pattern: '^https?://[^/?#]+$'
         enrollment_keys:
           type: boolean
           description: Always true. POST /api/v1/auth/enrollment/token exchanges desktop enrollment keys.
