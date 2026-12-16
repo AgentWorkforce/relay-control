@@ -354,7 +354,7 @@ export function foreignSessionIds(value: unknown, ownSessionId: string): Set<str
 
 /** Plain transcript text and cut-off JSON still need a bounded credential scan. */
 function redactPlainText(value: string, redactIds: (value: string) => string): string {
-  let text = redactIds(value);
+  let text = redactCutoffPairs(redactIds(value));
   // A lone quoted header is documentation, not key material. Check a bounded
   // preview before looking for a footer, so repeated headers remain linear.
   const keyHeader = /-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----/g;
@@ -425,12 +425,52 @@ function redactPlainText(value: string, redactIds: (value: string) => string): s
     .replace(/\broom[ \t]{1,16}[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}\b/gi, "room [redacted]"));
 }
 
+/** Catch name/value pairs in truncated JSON and escaped tool output. */
+function redactCutoffPairs(value: string): string {
+  const names: Array<{ start: number; end: number; name: string }> = [];
+  const nameField = /\\{0,4}"(?:name|key|header|headerName|field)\\{0,4}"[ \t]{0,16}:[ \t]{0,16}\\{0,4}"([^"\\\r\n]{1,64})/gi;
+  for (let match = nameField.exec(value); match; match = nameField.exec(value)) {
+    if (secretField(match[1]!, "synthetic-secret")) names.push({ start: match.index, end: nameField.lastIndex, name: match[1]! });
+  }
+  if (!names.length) return value;
+  const valueField = /\\{0,4}"(?:value|val|headerValue)\\{0,4}"[ \t]{0,16}:[ \t]{0,16}(\\{0,4})"/gi;
+  const output: string[] = [];
+  let from = 0;
+  let nearby = 0;
+  for (let match = valueField.exec(value); match; match = valueField.exec(value)) {
+    const start = valueField.lastIndex;
+    while (nearby < names.length && names[nearby]!.end < match.index - 200) nearby++;
+    let related = false;
+    for (let index = nearby; index < names.length && names[index]!.start <= match.index + 200; index++) {
+      const name = names[index]!;
+      const between = value.slice(Math.min(name.end, start), Math.max(name.start, match.index));
+      if (!between.includes("}")) { related = true; break; }
+    }
+    if (!related) continue;
+    const escape = match[1]!;
+    let end = start;
+    while (end < value.length) {
+      if (value[end] === "\n" || value[end] === "\r") break;
+      if (value.startsWith(`${escape}"`, end)) break;
+      end++;
+    }
+    if (end <= start) continue;
+    output.push(value.slice(from, start), "[credential]");
+    from = end;
+    valueField.lastIndex = end;
+  }
+  if (!output.length) return value;
+  output.push(value.slice(from));
+  return output.join("");
+}
+
 type EmbeddedRange = { start: number; end: number; children: EmbeddedRange[] };
 
 /** Project balanced JSON inside logs without re-scanning every later opener. */
 function redactEmbeddedJson(value: string, redactIds: (value: string) => string): string {
   const roots: EmbeddedRange[] = [];
   const stack: Array<{ start: number; opener: "{" | "["; children: EmbeddedRange[] }> = [];
+  let head = 0;
   let quoted = false;
   let escaped = false;
   let ranges = 0;
@@ -442,22 +482,27 @@ function redactEmbeddedJson(value: string, redactIds: (value: string) => string)
       else if (char === '"') quoted = false;
       continue;
     }
-    if (stack.length && char === '"') { quoted = true; continue; }
+    if (stack.length > head && char === '"') { quoted = true; continue; }
     if (char === "{" || char === "[") {
-      if (stack.length >= 64) return CONTENT_HIDDEN;
+      if (char === "[" && value[index - 1] === "\x1b") continue;
+      if (stack.length - head >= 64) {
+        roots.push(...stack[head]!.children);
+        head++;
+        if (head >= 1024) { stack.splice(0, head); head = 0; }
+      }
       stack.push({ start: index, opener: char, children: [] });
       continue;
     }
     if (char !== "}" && char !== "]") continue;
-    const frame = stack.at(-1);
+    const frame = stack.length > head ? stack.at(-1) : undefined;
     if (!frame || (frame.opener === "{" ? char !== "}" : char !== "]")) continue;
     stack.pop();
-    if (++ranges > SHARE_JSON_MAX_NODES) return CONTENT_HIDDEN;
+    if (++ranges > SHARE_JSON_MAX_NODES) break;
     const range: EmbeddedRange = { start: frame.start, end: index + 1, children: frame.children };
-    if (stack.length) stack.at(-1)!.children.push(range);
+    if (stack.length > head) stack.at(-1)!.children.push(range);
     else roots.push(range);
   }
-  for (const frame of stack) roots.push(...frame.children);
+  for (let index = head; index < stack.length; index++) roots.push(...stack[index]!.children);
   if (!roots.length) return redactPlainText(value, redactIds);
   const budget = { nodes: 0 };
   const selected: Array<{ start: number; end: number; output: string }> = [];
@@ -478,11 +523,22 @@ function redactEmbeddedJson(value: string, redactIds: (value: string) => string)
   const output: string[] = [];
   let from = 0;
   for (const range of selected) {
-    output.push(redactPlainText(value.slice(from, range.start), redactIds), range.output);
+    const gap = value.slice(from, range.start);
+    output.push(redactPlainText(gap, redactIds), sensitiveJsonLead(gap) ? "[credential]" : range.output);
     from = range.end;
   }
   output.push(redactPlainText(value.slice(from), redactIds));
   return output.join("");
+}
+
+/** A credential label immediately before a structured value owns that value. */
+function sensitiveJsonLead(gap: string): boolean {
+  const tail = gap.slice(-160);
+  if (/(?:^|[\s"'])(?:Set-)?Cookie[ \t]{0,16}:[ \t]{0,16}$/i.test(tail)) return true;
+  if (/(?:^|[\s"'])?(?:Proxy-)?Authorization[ \t]{0,16}:[ \t]{0,16}(?:(?:token|Bearer|Basic)[ \t]{1,16})?$/i.test(tail)) return true;
+  if (/(?:^|\s)--[a-z0-9_-]{0,32}(?:password|token|secret|api-key|cookie)(?:=|[ \t]{1,16})$/i.test(tail)) return true;
+  const key = /(?:^|[\s"'])([A-Za-z0-9_-]{1,64})[ \t]{0,16}[:=][ \t]{0,16}$/i.exec(tail)?.[1];
+  return !!key && secretField(key, "synthetic-secret");
 }
 
 /** A second egress barrier: parse structured text before scrubbing leaf strings. */

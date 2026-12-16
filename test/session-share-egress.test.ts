@@ -475,7 +475,7 @@ test("JSON embedded in prose and JSON lines is projected without losing surround
   for (const pattern of ["{", "[", "}{", "[{"]) {
     const hostile = pattern.repeat(Math.ceil(4 * 1024 * 1024 / pattern.length)).slice(0, 4 * 1024 * 1024);
     const start = process.cpuUsage();
-    redactShareText(hostile);
+    assert.equal(redactShareText(hostile), hostile);
     const used = process.cpuUsage(start);
     assert.ok((used.user + used.system) / 1000 < 2_000, `unbalanced ${JSON.stringify(pattern)} must stay bounded`);
   }
@@ -484,6 +484,30 @@ test("JSON embedded in prose and JSON lines is projected without losing surround
   redactShareText(repeated);
   const used = process.cpuUsage(start);
   assert.ok((used.user + used.system) / 1000 < 2_000, "repeated JSON snippets must stay bounded");
+});
+
+test("brackets in terminal output remain ordinary text", () => {
+  const lines = Array.from({ length: 300 }, (_, index) =>
+    `\x1b[32mPASS ${index}\x1b[0m range [1, 2) grep '\\['`).join("\n");
+  assert.equal(redactShareText(lines), lines);
+  const brackets = Array.from({ length: 100 }, () => "range [1, 2) grep '\\['").join("\n");
+  assert.equal(redactShareText(brackets), brackets);
+});
+
+test("credential labels own embedded JSON and cut-off name/value pairs", () => {
+  const secret = "aB3".repeat(10);
+  for (const value of [
+    `Cookie: {"a":"${secret}"} tail`,
+    `Authorization: token ["${secret}"] tail`,
+    `--token ["${secret}"] tail`,
+    `TOKEN=["${secret}"] tail`,
+    `password: {"v":"${secret}"} tail`,
+    `{"Name":"Cookie","Value":"${secret}`,
+    `[{"a":1},{"name":"Cookie","value":"${secret}`,
+    `[[[[[ x [{"Name":"Cookie","Value":"${secret}"}] ]]]]] tail`,
+    `{ "un [{"Name":"Cookie","Value":"${secret}"}] tail`,
+    `\\"Value\\":\\"${secret}\\",\\"Name\\":\\"Cookie\\"`,
+  ]) assert.ok(!redactShareText(value).includes(secret), value);
 });
 
 test("share scrubber removes each credential through transcript wrappers", () => {
