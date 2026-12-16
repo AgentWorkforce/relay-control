@@ -38,8 +38,9 @@ const WHOLE_BRANCH = new RegExp(`^${BRANCH}:$`, "u");
  */
 const NOT_SHOWABLE = /[\]\p{C}\p{Zl}\p{Zp}\p{Default_Ignorable_Code_Point}]/u;
 const isBranch = (name: string) => WHOLE_BRANCH.test(`${name}:`) && !NOT_SHOWABLE.test(name) && !name.includes("->") &&
-  // `git push origin refs/heads/main` pushes main: a qualified ref is not a branch name here.
-  !/^(?:refs|heads|remotes|tags)\//iu.test(name);
+  // `git push origin refs/heads/main` pushes main, and `git push origin +main` forces it:
+  // a qualified ref or a leading `+` is not a branch name here.
+  !/^(?:\+|(?:refs|heads|remotes|tags)\/)/iu.test(name);
 const SHARED_BRANCHES: ReadonlySet<string> = new Set(["main", "master", "trunk", "dev", "develop", "development",
   "production", "prod", "live", "staging", "stage", "stable", "next", "canary", "alpha", "beta", "preview", "release", "deploy", "gh-pages"]);
 /** A branch others build or deploy from, by name: never a `push` target. */
