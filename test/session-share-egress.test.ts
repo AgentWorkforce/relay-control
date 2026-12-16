@@ -716,6 +716,9 @@ test("credential values stay hidden across headers, assignments, arrays and wrap
     value => `{"a":{"password":${JSON.stringify(value)}},"a":1}`,
     value => `{"p\\u0061ssword":${JSON.stringify(value)},"password":null}`,
     value => `export API_TOKEN="${value.replace(/"/g, '\\"')}"`,
+    value => `cli --password "${value.replace(/"/g, '\\"')}" run`,
+    value => `cli --user '${value}' run`,
+    value => `curl -u "${value.replace(/"/g, '\\"')}" run`,
   ];
   const wrappers: Array<(value: string) => string> = [
     value => value,
@@ -730,7 +733,7 @@ test("credential values stay hidden across headers, assignments, arrays and wrap
       assert.ok(!output.includes(secret), `case ${contextIndex}/${valueIndex}/${wrapperIndex}`);
       count++;
     })));
-  assert.equal(count, 648);
+  assert.equal(count, 756);
   for (const ordinary of [
     '{"animals":["monkey","giraffe","elephant"]}',
     '{"argv":["docker","exec","-u","1000:1000","x"]}',

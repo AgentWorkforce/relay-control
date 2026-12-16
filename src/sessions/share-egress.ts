@@ -325,6 +325,44 @@ function redactQuotedCredentials(value: string): string {
   return output.join("");
 }
 
+/** Keep a quoted flag value intact until it can be replaced as one span. */
+function redactQuotedFlagValues(value: string): string {
+  SECRET_FLAG.lastIndex = 0;
+  const output: string[] = [];
+  let from = 0;
+  for (let match = SECRET_FLAG.exec(value); match; match = SECRET_FLAG.exec(value)) {
+    const flag = match[1]!;
+    if (!secretFlag(flag)) continue;
+    let start = SECRET_FLAG.lastIndex;
+    if (value[start] === "=") start++;
+    else while (value[start] === " " || value[start] === "\t") start++;
+    let escapeLength = 0;
+    while (escapeLength < 4 && value[start + escapeLength] === "\\") escapeLength++;
+    const quote = value[start + escapeLength];
+    if (quote !== '"' && quote !== "'") continue;
+    start += escapeLength + 1;
+    let end = start;
+    while (end < value.length) {
+      if (value[end] === quote) {
+        let slashes = 0;
+        while (end - slashes - 1 >= start && value[end - slashes - 1] === "\\") slashes++;
+        if (slashes === escapeLength) { end -= slashes; break; }
+      }
+      end++;
+    }
+    const raw = value.slice(start, end);
+    const before = value.slice(Math.max(0, match.index - 80), match.index);
+    if ((flag === "-u" || flag.toLowerCase() === "--user") && /^\d{1,5}:\d{1,5}$/.test(raw) &&
+        /(?:^|\s)docker\s+(?:run|exec)(?:\s+[^\r\n]{0,64})?$/.test(before) && !/\bcurl\b/.test(before)) continue;
+    output.push(value.slice(from, start), "[credential]");
+    from = end;
+    SECRET_FLAG.lastIndex = end;
+  }
+  if (!output.length) return value;
+  output.push(value.slice(from));
+  return output.join("");
+}
+
 /** Hide headers before their bracketed values can be mistaken for JSON ranges. */
 function maskPlainHeaders(value: string): string {
   const output: string[] = [];
@@ -456,7 +494,7 @@ export function foreignSessionIds(value: unknown, ownSessionId: string): Set<str
 
 /** Plain transcript text and cut-off JSON still need a bounded credential scan. */
 function redactPlainText(value: string, redactIds: (value: string) => string): string {
-  let text = maskPlainHeaders(redactCutoffPairs(redactIds(value)));
+  let text = redactQuotedFlagValues(maskPlainHeaders(redactCutoffPairs(redactIds(value))));
   // A lone quoted header is documentation, not key material. Check a bounded
   // preview before looking for a footer, so repeated headers remain linear.
   const keyHeader = /-----BEGIN (?:RSA |DSA |EC |OPENSSH |ENCRYPTED )?PRIVATE KEY-----/g;
@@ -576,7 +614,7 @@ type EmbeddedRange = { start: number; end: number; children: EmbeddedRange[]; hi
 /** Project balanced JSON inside logs without re-scanning every later opener. */
 function redactEmbeddedJson(value: string, redactIds: (value: string) => string,
   budget: { nodes: number }, depth: number): string {
-  value = maskPlainHeaders(redactQuotedCredentials(value));
+  value = maskPlainHeaders(redactQuotedCredentials(redactQuotedFlagValues(value)));
   const roots: EmbeddedRange[] = [];
   const stack: Array<{ start: number; opener: "{" | "["; children: EmbeddedRange[]; hidden?: boolean }> = [];
   let head = 0;
