@@ -1745,8 +1745,7 @@ export function createApp(input: {
     const invite = /^\/connect\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\.(json|md))?$/.exec(publicPath);
     const live = /^\/cloud\/connect\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/(join|send|inbox|status|leave|extend|end|opt-out)$/.exec(publicPath);
     const saved = /^\/cloud\/api\/v1\/connect\/saved(?:\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/(claim|opt-out))?)?$/.exec(publicPath);
-    if (createConnect || invite || live || saved) {
-      if (!connect) return json(response, 404, { error: "not_found" }, true);
+    if (connect && (createConnect || invite || live || saved)) {
       try {
         if (createConnect) {
           if (method !== "POST") return json(response, 405, { error: "method_not_allowed" }, true);

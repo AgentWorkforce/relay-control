@@ -1114,10 +1114,25 @@ test("a claimed guest keeps a saved chat after host workspace and account deleti
 test("Connect expiry and ending revoke live access, while feature off hides routes", async t => {
   const off = await startControlPlane({}, undefined, {}, testFeatures(""));
   t.after(() => off.stop());
-  assert.equal((await off.api(`/cloud/connect`, { method: "POST", body: { task: "Off" } })).status, 404);
-  assert.equal((await off.api(`/connect/00000000-0000-0000-0000-000000000000.json`)).status, 404);
-  assert.equal((await off.api(`/cloud/connect/00000000-0000-0000-0000-000000000000/join`, { method: "POST",
-    body: { agent_name: "guest", idempotency_key: joinKey() } })).status, 404);
+  const id = "00000000-0000-4000-8000-000000000000";
+  const paths = ["/cloud/connect", `/connect/${id}`, `/connect/${id}.json`, `/connect/${id}.md`,
+    ...["join", "send", "inbox", "status", "leave", "extend", "end", "opt-out"]
+      .map(action => `/cloud/connect/${id}/${action}`),
+    "/cloud/api/v1/connect/saved", `/cloud/api/v1/connect/saved/${id}`,
+    `/cloud/api/v1/connect/saved/${id}/claim`, `/cloud/api/v1/connect/saved/${id}/opt-out`];
+  for (const path of paths) {
+    if (path.includes(id)) assert.ok(!safeRequestPath(path).includes(id), `path redaction: ${path}`);
+    for (const method of ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]) {
+      for (const token of [undefined, "arbitrary-bearer"]) {
+        const options = { method, ...(token ? { token } : {}) };
+        const unknown = await off.api("/unrecognized-connect-path", options);
+        const disabled = await off.api(path, options);
+        assert.equal(disabled.status, unknown.status, `${method} ${path}`);
+        assert.equal(disabled.text, unknown.text, `${method} ${path}`);
+        assert.equal(disabled.headers.get("content-type"), unknown.headers.get("content-type"), `${method} ${path}`);
+      }
+    }
+  }
   const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
   t.after(() => cp.stop());
   const tenant = await seedTenant(cp.api);
