@@ -84,7 +84,7 @@ const ANSI_JWT = /(\x1b\[[0-9;]{1,16}m)eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{8,}\.
 const QUOTED_PASSWORD = /((?:[A-Za-z0-9_-]{0,48})?(?:password|passwd|pwd)(?:\\{0,4}["'])?[ \t]{0,16}[:=][ \t]{0,16}\\{0,4})(["'])([^\r\n]{1,256}?)\2/gi;
 const BASIC_AUTH = new RegExp(`${CREDENTIAL_BOUNDARY}authorization["']?[ \\t]{0,16}[:=][ \\t]{0,16}["']?Basic[ \\t]{1,16}[A-Za-z0-9+/=_-]+`, "gi");
 const BEARER = new RegExp(`${CREDENTIAL_BOUNDARY}Bearer[ \\t]{1,16}[A-Za-z0-9._~+/-]{12,}`, "gi");
-const KEY_VALUE = new RegExp(`${CREDENTIAL_BOUNDARY}([A-Za-z0-9_-]{0,48}(?:password|passwd|pwd|secret|token|key|authorization))(?:\\\\{0,4}["'])?[ \\t]{0,16}([:=])(?![=])[ \\t]{0,16}(\\\\{0,4}["']?)((?:\\\\(?!["'nrt])|[^\\s"',;}\\\\])+)`, "gi");
+const KEY_VALUE = new RegExp(`${CREDENTIAL_BOUNDARY}([A-Za-z0-9_-]{0,48}(?:password|passwd|pwd|secret|token|key|authorization|_pass))(?:\\\\{0,4}["'])?[ \\t]{0,16}([:=])(?![=])[ \\t]{0,16}(\\\\{0,4}["']?)((?:\\\\(?!["'nrt])|[^\\s"',;}\\\\])+)`, "gi");
 
 /** Hide an eyJ header.payload.signature wherever it sits inside a token run. */
 function hideJwts(run: string, offset: number, text: string): string {
@@ -183,11 +183,14 @@ export function redactShareText(value: string, foreignIds: ReadonlySet<string> =
     .replace(BEARER, "Bearer [credential]")
     .replace(/(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))((?:x-)?api-key)[ \t]{0,16}:[ \t]{0,16}["']?[^\s"',;}]+/gi,
       (_, key: string) => `${key}: [credential]`)
-    .replace(/--password(?:=|[ \t]{1,16})(?:"[^"\r\n]{1,4096}"|'[^'\r\n]{1,4096}'|[^\s"',;]{1,4096})/gi, "--password [credential]")
-    .replace(/(^|[ \t])(-u[ \t]{1,16})(?:"[^":\r\n]{1,128}:[^"\r\n]{1,4096}"|'[^':\r\n]{1,128}:[^'\r\n]{1,4096}'|[^\s:"',;]{1,128}:[^\s"',;]{1,4096})/g,
-      (_, lead: string, flag: string) => `${lead}${flag}[credential]`)
-    .replace(/(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))(Cookie:[ \t]{0,16}session=)["']?[^\s"',;]+/gi,
-      (_, key: string) => `${key}[credential]`)
+    .replace(/--(?:password|token|api-key)(?:=|[ \t]{1,16})(?:"[^"\r\n]{1,4096}"|'[^'\r\n]{1,4096}'|[^\s"',;]{1,4096})/gi, "[credential]")
+    .replace(/(^|[ \t])(-u[ \t]{1,16})("[^":\r\n]{1,128}:[^"\r\n]{1,4096}"|'[^':\r\n]{1,128}:[^'\r\n]{1,4096}'|[^\s:"',;]{1,128}:[^\s"',;]{1,4096})/g,
+      (match, lead: string, flag: string, value: string) => /^\d+:\d+$/.test(value) ? match : `${lead}${flag}[credential]`)
+    .replace(/--user(?:=|[ \t]{1,16})([A-Za-z0-9_.-]{1,128}):[^\s"',;]{1,4096}/gi,
+      (_, user: string) => `--user ${user}:[credential]`)
+    .replace(/\b((?:Set-)?Cookie:)[ \t]{0,16}[^\r\n]{1,4096}/gi,
+      (_, key: string) => `${key} [credential]`)
+    .replace(/\bauthorization[ \t]{0,16}:[ \t]{0,16}token[ \t]{1,16}[^\s"',;}]+/gi, "Authorization: token [credential]")
     .replace(/(?:(?<![A-Za-z0-9])|(?<=\\[nrt]))(?:X-Amz-Signature|X-Amz-Security-Token)=[^\s"',;}]+/gi, "[credential]")
     .replace(QUOTED_PASSWORD, (_, lead: string, quote: string) => `${lead}${quote}[credential]${quote}`)
     .replace(KEY_VALUE,
@@ -195,13 +198,11 @@ export function redactShareText(value: string, foreignIds: ReadonlySet<string> =
         if ((!quote && /^[{[]/.test(secret)) ||
             (!quote && /^(?:token|secret)$/i.test(key) && /^[A-Za-z_$][A-Za-z0-9_$.]*\(/.test(secret)) ||
             /^(?:process\.env\.|os\.environ\b)/.test(secret) || /^(?:string|boolean|z\.string\(\))$/.test(secret)) return match;
-        const knownCredentialName = /^(?:OPENAI_API_KEY|GITHUB_TOKEN|AWS_SESSION_TOKEN|AWS_SECRET_ACCESS_KEY|SECRET_KEY|CLIENT_SECRET|PRIVATE_KEY)$/i.test(key);
         if (/^key$/i.test(key) && !quote && /^[a-z]{1,8}$/i.test(secret)) return match;
-        if (!knownCredentialName && /(?:_key|_token)$/i.test(key) && !quote &&
-            (/^[A-Za-z_$][A-Za-z0-9_$]*$/.test(secret) && !/\d/.test(secret) ||
-              secret.length < 16 && /^[A-Za-z0-9_$]+$/.test(secret))) return match;
+        if (!quote && /^(?:primary|foreign|public|sort|partition|composite|unique)_key$|^max_tokens?$/i.test(key) && secret.length < 16) return match;
+        if (!quote && !/(?:password|passwd|pwd)$/i.test(key) && /^[A-Za-z_$]+(?:\??\.[A-Za-z_$]+)+$/.test(secret)) return match;
         if (/^(?:token|secret)$/i.test(key) && !quote && !match.startsWith(`${key}=`) &&
-            (secret.length < 12 || (secret.length < 24 && /^[A-Za-z_$]+$/.test(secret)))) return match;
+            (secret.length < 12 || /[A-Z_$.]/.test(secret))) return match;
         if (/^password$/i.test(key) && separator === ":" && !quote && /^(?:string|click)$/i.test(secret)) return match;
         return "[credential]";
       })

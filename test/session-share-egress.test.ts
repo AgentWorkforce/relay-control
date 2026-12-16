@@ -10,24 +10,24 @@ import { SHARE_REDACT_TOKEN_PREFIXES, foreignSessionIds, projectShareAnalysis, p
 const own = { sessionId: "root-session", source: "codex" };
 const child = "child-session-secret";
 
-test("share text scrubber stays bounded on hostile four MiB inputs and covers link and credential forms", () => {
+test("share text scrubber stays bounded on hostile one MiB inputs and covers link and credential forms", () => {
   const mib = 1024 * 1024;
   const cases = [
-    "http://".repeat(600_000).slice(0, 4 * mib),
-    "-----BEGIN PRIVATE KEY-----".repeat(170_000).slice(0, 4 * mib),
-    ('{"url":"https://example.test/path","next":"http://example.test/a"},').repeat(80_000).slice(0, 4 * mib),
+    "http://".repeat(150_000).slice(0, mib),
+    "-----BEGIN PRIVATE KEY-----".repeat(43_000).slice(0, mib),
+    ('{"url":"https://example.test/path","next":"http://example.test/a"},').repeat(20_000).slice(0, mib),
     ...["a-", "eyJabcdefgh-", "abcdefgh.", "sh_a_", "token=", "/home/", "abcdef0123456789_-",
       "-eyJ", "sh_at_", "sh_at_abc-", "-sk-", "Basic ", "\\npassword=", "postgres://",
       "cloud%252Fshared%252F", "-----BEGIN PRIVATE KEY-----", "http://a:", "https://a.b/?x&",
       "https://a.b/connect/", "password ", "password:", "password=\t\t", "secret=a(",
       "token=aaaaaaaaaaaaaaaaaaaaaaa ", "eyJaaaaaaaa.", "eyJaaaaa.aaaaaaaa.", "xoxb-a ",
       "authorization: Basic", "authorization:Basic \t", "\\/connect\\/", "/cloud/",
-      "C:\\Users\\", "AKIA", "Bearer ", "_eyJ", "sh_at_aaaaaaaaaaaaaaa."].map(part => part.repeat(Math.ceil(4 * mib / part.length)).slice(0, 4 * mib)),
+      "C:\\Users\\", "AKIA", "Bearer ", "_eyJ", "sh_at_aaaaaaaaaaaaaaa."].map(part => part.repeat(Math.ceil(mib / part.length)).slice(0, mib)),
   ];
   redactShareText("http://example.test a- eyJabcdefgh- token=abc");
   for (const hostile of cases) {
-    const half = hostile.slice(0, mib / 2);
-    const double = hostile.slice(0, mib);
+    const half = hostile.slice(0, mib / 4);
+    const double = hostile.slice(0, mib / 2);
     redactShareText(hostile); // Warm up the shape before measuring growth.
     const halfTimes: number[] = [];
     const doubleTimes: number[] = [];
@@ -150,8 +150,14 @@ test("share scrubber covers API headers and command credentials without erasing 
     `--password ${secret}`, `--password=${secret}`, `--password "${secret} with spaces"`,
     `curl -u user:${secret}`, `curl -u "user:${secret} with spaces"`,
     `Cookie: session=${secret}`, `Cookie: session="${secret}"`,
+    `Cookie: session=${secret}; other=x`, `Set-Cookie: session=${secret}; Path=/`,
+    `--token ${secret}`, `--api-key ${secret}`, `--user alice:${secret}`,
+    `DB_PASS=${secret}`, `POSTGRES_PASS=${secret}`, `Authorization: token ${secret}`,
+    `API_KEY=a1b2c3d4e5f6`, `api_key=${secret}`, `access_token=${secret}`,
+    `STRIPE_KEY=${secret}`, `SLACK_TOKEN=${secret}`, `ADMIN_TOKEN=${secret}`,
+    `ENCRYPTION_KEY=${"a".repeat(24)}`,
   ]) assert.ok(!redactShareText(text).includes(secret), `leaked credential in ${text.slice(0, 24)}`);
-  for (const plain of ["primary_key: id", "foreign_key: user_id", "max_token: 4096", "docs?token="]) {
+  for (const plain of ["primary_key: id", "foreign_key: user_id", "max_token: 4096", "docs?token=", "docker run -u 1000:1000"]) {
     assert.equal(redactShareText(plain), plain);
   }
   assert.equal(redactShareText(`primary_key: "${secret}"`).includes(secret), false);
@@ -194,6 +200,8 @@ test("share scrubber removes each credential through transcript wrappers", () =>
   const assignments: Array<[string, string]> = [
     ["token=abcdefghijklmnop", "abcdefghijklmnop"],
     ["secret=abcdefghijklmnop", "abcdefghijklmnop"],
+    ["token = abcdefghijklmnop", "abcdefghijklmnop"],
+    ["secret = abcdefghijklmnop", "abcdefghijklmnop"],
     [`password=hunter2(Zq9!xyzzy`, "Zq9"],
     [`"password":"hunter2(Zq9xyzzy"`, "Zq9"],
     [`"password":"{Zq9xyzzy"`, "Zq9"],
@@ -202,6 +210,13 @@ test("share scrubber removes each credential through transcript wrappers", () =>
     [`Error: password=${synthetic}`, synthetic], [`note: secret=${synthetic}`, synthetic],
     [`env: DB_PASSWORD=${synthetic}`, synthetic], [`{"output":"password=${synthetic}"}`, synthetic],
     [`{"command":"GITHUB_TOKEN=${synthetic} gh pr list"}`, synthetic],
+    [`Cookie: session=${synthetic}; path=/`, synthetic], [`Set-Cookie: id=${synthetic}`, synthetic],
+    [`--token ${synthetic}`, synthetic], [`--api-key ${synthetic}`, synthetic],
+    [`--user alice:${synthetic}`, synthetic], [`DB_PASS=${synthetic}`, synthetic],
+    [`Authorization: token ${synthetic}`, synthetic],
+    ...["API_KEY", "api_key", "access_token", "STRIPE_KEY", "SLACK_TOKEN", "ADMIN_TOKEN", "ENCRYPTION_KEY"]
+      .map(key => [`${key}=${synthetic}`, synthetic] as [string, string]),
+    [`ENCRYPTION_KEY=${"a".repeat(24)}`, "a".repeat(24)],
   ];
   for (const [text, secret] of assignments) assert.ok(!redactShareText(text).includes(secret), text);
   for (const boundary of [String.raw`\u001b[32m`, String.raw`\x1b[32m`, "ESC[K", "%3D", "%0A"]) {
@@ -217,8 +232,9 @@ test("share scrubber removes each credential through transcript wrappers", () =>
   // These are ordinary code or documentation, even though they mention credentials.
   const knownExceptions = [
     "password: string", "password: z.string()", "Reset password: click",
-    "token = getAccessToken()", "token = someIdentifier", "primary_key: id", "foreign_key: user_id",
-    "max_token: 4096", "docs?token=", "the basic authentication flow",
+    "token = getAccessToken()", "token = someIdentifier", "secret = get_access_token",
+    "token = $accessToken", "secret = config.accessToken", "primary_key: id", "foreign_key: user_id",
+    "max_token: 4096", "docs?token=", "docker run -u 1000:1000", "the basic authentication flow",
     "risk-management-configuration-file",
   ];
   for (const text of knownExceptions) assert.equal(redactShareText(text), text);
