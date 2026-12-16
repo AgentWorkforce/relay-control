@@ -13,6 +13,7 @@ test("the production share adapter mints for the owner and reads only the proven
   const mints: Array<Record<string, unknown>> = [];
   const reads: string[] = [];
   let status = 200;
+  let refusal: string | null = null;
   const server = createServer(async (request, response) => {
     if (request.url === "/internal/v1/session-read/sessions") {
       assert.equal(request.headers.authorization, "Bearer issuer-secret");
@@ -31,6 +32,7 @@ test("the production share adapter mints for the owner and reads only the proven
     assert.equal(request.headers.authorization, `Bearer rth_at_read_${"a".repeat(43)}`);
     if (status !== 200) { response.writeHead(status); response.end(status === 502 ? JSON.stringify({ error: "relaygate_route_not_proxied" }) : ""); return; }
     response.writeHead(200, { "content-type": "application/json", "x-relayhistory-workspace-id": owner.ownerWorkspaceId });
+    if (refusal) { response.end(JSON.stringify({ sessionId: owner.sessionId, source: owner.source, eligible: false, reason: refusal })); return; }
     response.end(JSON.stringify({ sessionId: owner.sessionId, source: owner.source, eligible: true, generation: "one",
       uploadState: "unknown", title: null, summary: { short: { status: "not_available" }, long: { status: "not_available" } },
       analysis: { status: "not_available" }, events: [], nextCursor: null }));
@@ -48,6 +50,9 @@ test("the production share adapter mints for the owner and reads only the proven
   assert.ok(reads.every(path => path.startsWith(`/v1/sessions/${owner.sessionId}/share-transcript?`) &&
     path.includes(`workspace=${owner.ownerWorkspaceId}`) && path.includes(`source=${owner.source}`)));
   assert.ok(reads[0]?.includes("limit=1"));
+  refusal = "not_found";
+  assert.deepEqual(await check.verify(owner), { outcome: "refused", reason: "not_found" });
+  refusal = null;
   status = 409;
   await assert.rejects(check.events(owner, "cursor"), (error: unknown) => error instanceof ShareError && error.code === "share_generation_changed");
   const beforeRetries = reads.length;
@@ -56,7 +61,7 @@ test("the production share adapter mints for the owner and reads only the proven
   status = 404;
   assert.deepEqual(await check.verify(owner), { outcome: "unsupported" });
   assert.equal(check.available(), false);
-  assert.equal(reads.length, 7);
+  assert.equal(reads.length, 8);
   const kindRequired = new PipelineShareCheck({ ...config, sessionReadApi: { ...config.sessionReadApi!, mintReaderKind: true } }, store);
   assert.equal(kindRequired.available(), false);
   assert.deepEqual(await kindRequired.verify(owner), { outcome: "unsupported" });

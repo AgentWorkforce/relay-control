@@ -123,7 +123,8 @@ export class PipelineShareCheck implements SessionShareCheck {
       if (error instanceof ShareError && error.code === "share_unsupported") return { outcome: "unsupported" };
       return { outcome: "unavailable" };
     }
-    if (page.eligible !== true) return { outcome: "refused" };
+    if (page.eligible !== true) return { outcome: "refused", reason: page.reason as
+      "not_found" | "not_owner" | "multiple_owners" | "unverifiable_origin" | "too_large" | "workspace_not_verified" };
     return { outcome: "owned_live_readable", attested: identity };
   }
 

@@ -48,6 +48,7 @@ test("single-session links allow one unrelated org to read only that session and
     async verify(identity): Promise<ShareCheckVerdict> {
       seen.push(identity);
       if (unavailable) return { outcome: "unavailable" };
+      if (identity.sessionId === "not-uploaded") return { outcome: "refused", reason: "not_found" };
       return !erased && identity.ownerUserId === owner && identity.ownerOrganizationId === ownerOrg &&
         identity.ownerWorkspaceId === ownerWs && identity.sessionId === "own-session" && identity.source === "codex"
         ? { outcome: "owned_live_readable", attested: wrongAttestation ? { ...identity, ownerWorkspaceId: recipientWs } : identity } : { outcome: "refused" };
@@ -89,6 +90,11 @@ test("single-session links allow one unrelated org to read only that session and
     method: "POST", token: ownerToken, body: { sessionId: "other-session", source: "codex" },
   });
   assert.equal(otherSession.status, 403);
+  const pendingUpload = await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares`, {
+    method: "POST", token: ownerToken, body: { sessionId: "not-uploaded", source: "codex" },
+  });
+  assert.equal(pendingUpload.status, 409);
+  assert.equal(pendingUpload.body.error, "session_not_uploaded");
   const wrongSource = await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares`, {
     method: "POST", token: ownerToken, body: { sessionId: "own-session", source: "claude" },
   });

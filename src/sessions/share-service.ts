@@ -64,6 +64,9 @@ export class SessionShareService {
     try { verdict = await this.deps.check.verify(identity); } catch { throw unavailable(); }
     if (verdict.outcome === "unsupported") throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
     if (verdict.outcome === "unavailable") throw unavailable();
+    if (verdict.outcome === "refused" && verdict.reason === "not_found") {
+      throw new ShareError(409, "session_not_uploaded", "This session has not been uploaded for sharing yet");
+    }
     if (verdict.outcome !== "owned_live_readable" || !this.matches(identity, verdict.attested)) {
       throw new ShareError(403, "not_session_owner", "Cannot share this session");
     }
