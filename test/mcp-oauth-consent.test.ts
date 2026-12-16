@@ -76,6 +76,14 @@ test("OAuth consent records whether the browser session was provisioned", async 
   assert.equal(call.owner.personalSignIn, false);
 });
 
+test("OAuth consent from a derived browser session is not personal", async () => {
+  const { handlers, calls } = harness({ session: { transport: "cookie",
+    principal: { ...principal, nonPersonalSignIn: true } } });
+  assert.equal((await handlers.authorize(request())).status, 200);
+  const call = calls.find(entry => entry.operation === "code")!.input as { owner: { personalSignIn: boolean } };
+  assert.equal(call.owner.personalSignIn, false);
+});
+
 test("bearer, absent session, legacy scopes and both handoff classes cannot consent via browser headers", async () => {
   for (const [session, status] of [[null, 401], [{ transport: "bearer", principal }, 401],
     [{ transport: "cookie", principal: { ...principal, scopes: ["relay:mcp"] } }, 403],

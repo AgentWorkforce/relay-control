@@ -169,3 +169,16 @@ test("native authentication and device approval still use the old schema while S
     userId:f.userId,workspaceId:f.workspaceId,sessionId:parent.id}),"approved");
   assert.equal((await store.pollDeviceAuthorization(started.deviceCode)).kind,"issued");
 });
+
+test("a native session issued before origin recording remains personal when it has no provisioning mark", async t => {
+  const f = await provenanceFixture(t);
+  const id = randomUUID(), token = "sh_at_" + "p".repeat(43);
+  await f.db.query(`INSERT INTO token_sessions
+    (id,token_family_id,user_id,organization_id,workspace_id,scopes,access_token_hash,refresh_token_hash,
+     access_token_expires_at,refresh_token_expires_at)
+    VALUES ($1,$2,$3,$4,$5,ARRAY['cli:auth']::text[],$6,$7,now()+interval '1 day',now()+interval '1 day')`,
+    [id,randomUUID(),f.userId,f.organizationId,f.workspaceId,hashSecret(token),hashSecret("sh_rt_"+"p".repeat(43))]);
+  const principal = await f.principal(token);
+  assert.equal(principal.nonPersonalSignIn,undefined);
+  assert.equal(personalShareSignIn(principal,false),true);
+});
