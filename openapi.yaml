@@ -12271,6 +12271,11 @@ paths:
           content:
             application/json:
               schema: { $ref: "#/components/schemas/SessionShareError" }
+        "413":
+          description: too_large; the stored session exceeds the transcript proof bound.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SessionShareError" }
         "429": { $ref: "#/components/responses/SessionShareRateLimited" }
         "503": { $ref: "#/components/responses/SessionShareUnavailable" }
 
@@ -15075,7 +15080,7 @@ components:
       required: [error]
       properties:
         error:
-          enum: [invalid_request, unauthorized, not_session_owner, credential_refused, csrf_rejected, not_found, session_not_uploaded, share_expired, share_revoked, share_generation_changed, rate_limited, session_shares_unavailable, share_unsupported]
+          enum: [invalid_request, unauthorized, not_session_owner, credential_refused, csrf_rejected, not_found, session_not_uploaded, unverifiable_origin, too_large, workspace_not_verified, share_expired, share_revoked, share_generation_changed, rate_limited, session_shares_unavailable, share_unsupported]
     FeatureCapabilities:
       type: object
       required: [flows, relayfile, chief, usage, launch, usage_people, events_shim, teams, session_delete, session_delete_own, session_access, session_shares, enrollment_keys, enrollment_self_mint]
@@ -17043,7 +17048,7 @@ components:
         application/json:
           schema: { $ref: "#/components/schemas/SessionShareError" }
     SessionShareForbidden:
-      description: 403 not_session_owner, credential_refused or csrf_rejected; no session existence is disclosed.
+      description: 403 not_session_owner, unverifiable_origin, workspace_not_verified, credential_refused or csrf_rejected. None grants access.
       content:
         application/json:
           schema: { $ref: "#/components/schemas/SessionShareError" }

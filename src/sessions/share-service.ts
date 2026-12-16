@@ -67,6 +67,15 @@ export class SessionShareService {
     if (verdict.outcome === "refused" && verdict.reason === "not_found") {
       throw new ShareError(409, "session_not_uploaded", "This session has not been uploaded for sharing yet");
     }
+    if (verdict.outcome === "refused" && verdict.reason === "unverifiable_origin") {
+      throw new ShareError(403, "unverifiable_origin", "This session cannot be verified for sharing");
+    }
+    if (verdict.outcome === "refused" && verdict.reason === "too_large") {
+      throw new ShareError(413, "too_large", "This session is too large to share");
+    }
+    if (verdict.outcome === "refused" && verdict.reason === "workspace_not_verified") {
+      throw new ShareError(403, "workspace_not_verified", "This workspace is not verified for session sharing");
+    }
     if (verdict.outcome !== "owned_live_readable" || !this.matches(identity, verdict.attested)) {
       throw new ShareError(403, "not_session_owner", "Cannot share this session");
     }

@@ -49,6 +49,9 @@ test("single-session links allow one unrelated org to read only that session and
       seen.push(identity);
       if (unavailable) return { outcome: "unavailable" };
       if (identity.sessionId === "not-uploaded") return { outcome: "refused", reason: "not_found" };
+      if (identity.sessionId === "unverifiable") return { outcome: "refused", reason: "unverifiable_origin" };
+      if (identity.sessionId === "too-large") return { outcome: "refused", reason: "too_large" };
+      if (identity.sessionId === "unverified-workspace") return { outcome: "refused", reason: "workspace_not_verified" };
       return !erased && identity.ownerUserId === owner && identity.ownerOrganizationId === ownerOrg &&
         identity.ownerWorkspaceId === ownerWs && identity.sessionId === "own-session" && identity.source === "codex"
         ? { outcome: "owned_live_readable", attested: wrongAttestation ? { ...identity, ownerWorkspaceId: recipientWs } : identity } : { outcome: "refused" };
@@ -95,6 +98,17 @@ test("single-session links allow one unrelated org to read only that session and
   });
   assert.equal(pendingUpload.status, 409);
   assert.equal(pendingUpload.body.error, "session_not_uploaded");
+  for (const [sessionId, status, code] of [
+    ["unverifiable", 403, "unverifiable_origin"],
+    ["too-large", 413, "too_large"],
+    ["unverified-workspace", 403, "workspace_not_verified"],
+  ] as const) {
+    const refusedCreate = await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares`, {
+      method: "POST", token: ownerToken, body: { sessionId, source: "codex" },
+    });
+    assert.equal(refusedCreate.status, status);
+    assert.equal(refusedCreate.body.error, code);
+  }
   const wrongSource = await request(origin, `/api/v1/workspaces/${ownerWs}/session-shares`, {
     method: "POST", token: ownerToken, body: { sessionId: "own-session", source: "claude" },
   });
