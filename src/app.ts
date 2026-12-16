@@ -637,6 +637,7 @@ export function createApp(input: {
   const delegation = createDelegationHandler({
     database: store.database,
     credentialKeyring: messagingDeps.keyring,
+    messaging: messagingDeps,
     quoteKey: delegationQuoteSecret(config),
     relaycastRedact: relaycastQuoteRedactor({ relaycastUrl: config.relaycastUrl,
       internalSecret: input.relaycastInternalSecret ?? null, fetchImpl: input.messagingFetch }),

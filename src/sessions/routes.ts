@@ -459,6 +459,38 @@ async function routeSessions(ctx: SessionRouteContext): Promise<boolean> {
     return true;
   }
 
+  // An owner request is the authority to look up its verified originating
+  // session. History is queried by immutable session ID; no roster entry is
+  // needed, so removing the agent cannot hide an already recorded session.
+  if (segments.length === 2 && segments[1] === "owner-origin") {
+    query(ctx, {});
+    const sessionId = sessionPathId(ctx, segments[0]!);
+    const access = await ctx.workspaceAccess(ctx.request, workspaceId);
+    const origin = (await ctx.store.database.query<{ origin_session_kind: string }>(
+      `SELECT origin_session_kind FROM (
+        SELECT origin_session_kind FROM delegation_approval_requests
+          WHERE workspace_id=$1 AND owner_user_id=$2 AND origin_session_id=$3
+        UNION ALL
+        SELECT origin_session_kind FROM human_inbox_questions
+          WHERE workspace_id=$1 AND owner_user_id=$2 AND origin_session_id=$3
+      ) AS origins WHERE origin_session_kind IS NOT NULL LIMIT 1`,
+      [workspaceId, access.principal.userId, sessionId],
+    )).rows[0];
+    if (!origin) throw ctx.httpError(404, "not_found", "Originating session not found");
+    const source = origin.origin_session_kind;
+    const read = await readWorkspaceHistory(ctx.config, identityOf(access, ctx.request),
+      `/v1/sessions/${encodeURIComponent(sessionId)}/summary`, params({ source, kind: "short" }), { allowNotFound: true });
+    if (read.status === "not_found") {
+      send({ status: "unavailable", session_id: sessionId, source, session_url: null, summary: null });
+      return true;
+    }
+    const summary = recordedSummary(read.body);
+    if (!summary) throw upstreamShape("Session backend returned an invalid recorded summary");
+    send({ status: "available", session_id: sessionId, source,
+      session_url: citationPath(sessionId, source), summary });
+    return true;
+  }
+
   // GET .../sessions/activity?first&last[&q]
   if (segments.length === 1 && segments[0] === "activity") {
     const input = query(ctx, { first: {}, last: {}, q: { max: 500 } }, ["first", "last"]);

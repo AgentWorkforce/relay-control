@@ -122,7 +122,8 @@
     {"name":"0119_agent_wake_webhooks.sql","sha256":"c0f5870405e3cb15e5bddf8002e21969356c14119500429dd44928fe5ede5950"},
     {"name":"0120_directory_group_names.sql","sha256":"3440bf24ca18abab79bb6618a974fd01ab4ec866c48252a55f19ba4ac3240e25"},
     {"name":"0121_ios_native_session_retirement.sql","sha256":"3dee40925010722a39cf24e171f090afacc98bbc603cca6132b84436bf4ac484"},
-    {"name":"0121_owner_request_origin.sql","sha256":"ac991613cadfba87a25c0156b02021c75f998eb96a78942a98fb9124da87149e"}
+    {"name":"0121_owner_request_origin.sql","sha256":"ac991613cadfba87a25c0156b02021c75f998eb96a78942a98fb9124da87149e"},
+    {"name":"0122_owner_request_why.sql","sha256":"ad53412d25660a97435d1b66168cc76db719e39d6e077db52220db29510a1938"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -376,6 +377,7 @@
     {"kind":"column","name":"public.delegation_approval_requests.severity","definition":{"collation":"pg_catalog.default","default":"'normal'::text","generated":"","identity":"","not_null":true,"position":15,"type":"text"}},
     {"kind":"column","name":"public.delegation_approval_requests.single_use","definition":{"collation":null,"default":"false","generated":"","identity":"","not_null":true,"position":8,"type":"boolean"}},
     {"kind":"column","name":"public.delegation_approval_requests.status","definition":{"collation":"pg_catalog.default","default":"'pending'::text","generated":"","identity":"","not_null":true,"position":9,"type":"text"}},
+    {"kind":"column","name":"public.delegation_approval_requests.why","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":24,"type":"text"}},
     {"kind":"column","name":"public.delegation_approval_requests.workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
     {"kind":"column","name":"public.delegation_approvals.actions","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":7,"type":"jsonb"}},
     {"kind":"column","name":"public.delegation_approvals.consumed_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":11,"type":"timestamp with time zone"}},
@@ -982,6 +984,7 @@
     {"kind":"column","name":"public.human_inbox_questions.requester_agent_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":4,"type":"text"}},
     {"kind":"column","name":"public.human_inbox_questions.requester_agent_name","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":5,"type":"text"}},
     {"kind":"column","name":"public.human_inbox_questions.severity","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
+    {"kind":"column","name":"public.human_inbox_questions.why","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":20,"type":"text"}},
     {"kind":"column","name":"public.human_inbox_questions.workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
     {"kind":"column","name":"public.human_inbox_quota_locks.owner_user_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
     {"kind":"column","name":"public.human_inbox_quota_locks.workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
@@ -3123,5 +3126,5 @@
   "optional":{
 
   },
-  "sha256":"2000f3fadcc130d9d4ecde4867f1abdd9844c055ce0c4b9db040df3c40655f5d"
+  "sha256":"00717b5693a068a206e9c610eb148f1cd58b3e55941af964258435cf8732b742"
 }

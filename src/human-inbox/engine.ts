@@ -86,6 +86,7 @@ export function inboxView(row: InboxRow, owner: InboxOwner, actor: InboxActor, n
   const kind = row.id.startsWith("apq_") ? "approval" : "question";
   return {
     ...ownerRequestOriginView(row),
+    why: typeof row.why === "string" ? row.why : null,
     kind, request_id: row.id, status: inboxRequestStatus(row, now), severity: row.severity,
     requester: { agent_id: row.requester_agent_id, name: row.requester_agent_name },
     created_at: iso(row.created_at), expires_at: iso(row.expires_at), cancelled_at: iso(row.cancelled_at),

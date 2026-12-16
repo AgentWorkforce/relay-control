@@ -40,7 +40,8 @@ test("owner requests capture verified context and isolate cross-workspace claims
   const origin = { ...empty, origin_session_id: sid, origin_session_kind: "copilot" };
   const questionArgs = { question: "Which branch?", severity: "normal", idempotency_key: "origin-question" };
   const approvalArgs = { actions: [merge], idempotency_key: "origin-approval" };
-  const question = value(await call("ask_owner_question", { ...questionArgs, origin_session_id: "spoofed", origin: { sessionId: "spoofed" } }));
+  assert.equal((await call("ask_owner_question", { ...questionArgs, origin_session_id: "spoofed", origin: { sessionId: "spoofed" } })).isError, true);
+  const question = value(await call("ask_owner_question", questionArgs));
   const approval = value(await call("request_owner_approval", approvalArgs));
   for (const [created, tool, table] of [[question, "get_owner_question", "human_inbox_questions"], [approval, "get_owner_approval_request", "delegation_approval_requests"]] as const) {
     assert.deepEqual(fields(created), origin);
@@ -53,7 +54,8 @@ test("owner requests capture verified context and isolate cross-workspace claims
   const inbox = await request(env.origin, `/cloud/api/v1/workspaces/${env.workspaceId}/delegates/inbox?inbox_version=1`, { cookie: parent.session });
   assert.equal(inbox.status, 200, inbox.raw);
   assert.deepEqual(inbox.body.items.map(fields), [origin, origin]);
-  assert.deepEqual(fields(value(await call("request_owner_approval", { ...approvalArgs, origin_session_id: "spoofed" }))), origin);
+  assert.equal((await call("request_owner_approval", { ...approvalArgs, origin_session_id: "spoofed" })).isError, true);
+  assert.deepEqual(fields(value(await call("request_owner_approval", approvalArgs))), origin);
   for (const [name, args] of [["ask_owner_question", { ...questionArgs, idempotency_key: "wrong-native" }], ["request_owner_approval", { ...approvalArgs, idempotency_key: "wrong-native" }]] as const) {
     assert.equal((await call(name, args, { sid: randomUUID() })).isError, true);
   }
@@ -64,7 +66,7 @@ test("owner requests capture verified context and isolate cross-workspace claims
   value(await call("join_relay", { desktop_address: `${agent.name}@cloud-${agent.id}` }, { token: cli, native: false }));
   assert.deepEqual(fields(value(await call("ask_owner_question", questionArgs, { token: cli, native: false }))), origin);
   assert.deepEqual(fields(value(await call("request_owner_approval", approvalArgs, { token: cli, native: false }))), origin);
-  const legacyQuestion = value(await call("ask_owner_question", { ...questionArgs, idempotency_key: "legacy-question", origin_session_id: sid }, { token: cli, native: false }));
+  const legacyQuestion = value(await call("ask_owner_question", { ...questionArgs, idempotency_key: "legacy-question" }, { token: cli, native: false }));
   const legacyApproval = value(await call("request_owner_approval", { ...approvalArgs, idempotency_key: "legacy-approval" }, { token: cli, native: false }));
   for (const [created, tool] of [[legacyQuestion, "get_owner_question"], [legacyApproval, "get_owner_approval_request"]] as const) {
     assert.deepEqual(fields(created), empty);
@@ -84,7 +86,7 @@ test("owner requests capture verified context and isolate cross-workspace claims
     ["request_owner_approval", approvalArgs, approval, "get_owner_approval_request"],
   ] as const) {
     for (let replay = 0; replay < 2; replay++) {
-      const refused = await call(tool, { ...args, origin_session_id: sid }, { token: nativeB, sid });
+      const refused = await call(tool, args, { token: nativeB, sid });
       assert.equal(refused.isError, true, JSON.stringify(refused));
     }
     const hidden = await call(readTool, { request_id: created.request_id }, { token: nativeB, sid });
@@ -102,9 +104,10 @@ test("owner requests capture verified context and isolate cross-workspace claims
     ["request_owner_approval", approvalArgs, approval, "get_owner_approval_request"],
   ] as const) {
     const claimed = { ...args, origin_session_id: sid, origin: { sessionId: sid, sessionKind: "copilot" } };
-    const own = value(await call(tool, claimed, { token: cliB, native: false }));
+    assert.equal((await call(tool, claimed, { token: cliB, native: false })).isError, true);
+    const own = value(await call(tool, args, { token: cliB, native: false }));
     assert.notEqual(own.request_id, created.request_id); assert.deepEqual(fields(own), empty);
-    const replay = value(await call(tool, claimed, { token: cliB, native: false }));
+    const replay = value(await call(tool, args, { token: cliB, native: false }));
     assert.equal(replay.request_id, own.request_id); assert.deepEqual(fields(replay), empty);
     const hidden = await call(readTool, { request_id: created.request_id }, { token: cliB, native: false });
     assert.equal(hidden.isError, true);
@@ -136,22 +139,29 @@ test("unsigned provider claims for either of the same owner's synced chats never
     ["ask_owner_question", { question: "Which chat?", severity: "normal", idempotency_key: "unsigned-same-key" }, "get_owner_question"],
     ["request_owner_approval", { actions: [merge], idempotency_key: "unsigned-same-key" }, "get_owner_approval_request"],
   ] as const) {
-    const call = async (tool: string, arguments_: Record<string, unknown>) => {
+    const call = async (tool: string, arguments_: Record<string, unknown>, expectRefusal = false) => {
       const response = await fetch(`${env.origin}${MCP_PATH}`, { method: "POST", headers: {
         authorization: `Bearer ${token}`, "content-type": "application/json", accept: "application/json, text/event-stream",
         "mcp-session-id": "same-transport-for-both-chats",
       }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: tool, arguments: arguments_,
         _meta: { threadId: identity.native_session.id } } }) });
+      const body = await response.json() as any;
+      if (expectRefusal) {
+        assert.ok((response.status === 400 && body.error?.code === -32602) ||
+          (response.status === 200 && body.result?.isError === true));
+        return;
+      }
       assert.equal(response.status, 200);
-      const result = (await response.json() as any).result;
+      const result = body.result;
       assert.notEqual(result.isError, true, JSON.stringify(result)); return result.structuredContent;
     };
     const claimed = { ...args, origin_session_id: identity.native_session.id, nativeSourceId: "forged-source",
       origin: { sessionId: identity.native_session.id, sessionKind: "codex", threadId: identity.native_session.id } };
-    const created = await call(name, claimed);
+    await call(name, claimed, true);
+    const created = await call(name, args);
     assert.equal(created.requester.agent_id, identity.agent_id, "existing actor selection still works");
     assert.deepEqual(fields(created), empty);
-    const replay = await call(name, claimed);
+    const replay = await call(name, args);
     assert.equal(replay.request_id, created.request_id); assert.deepEqual(fields(replay), empty);
     assert.deepEqual(fields(await call(read, { request_id: created.request_id })), empty);
   }
