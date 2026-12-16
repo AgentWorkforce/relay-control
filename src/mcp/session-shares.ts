@@ -25,6 +25,10 @@ export function registerSessionShareTools(server: McpServer, context: McpContext
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   }, async input => {
     if (!allowed()) return refused();
+    if (context.relay.sharePersonalOriginAvailable &&
+        !await context.relay.sharePersonalOriginAvailable(context.relay.database)) {
+      return failure(new ShareError(503, "session_shares_unavailable", "Share sign-in migration is not applied"));
+    }
     if (!personalShareSignIn(context.principal, context.authMode === "oauth")) {
       return failure(new ShareError(403, "personal_sign_in_required", "Sign in yourself to share a session"));
     }

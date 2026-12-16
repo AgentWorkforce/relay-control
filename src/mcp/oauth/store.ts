@@ -12,7 +12,8 @@ import { lockOrganization, lockUser, type TenancyMode } from "../../tenancy.js";
 import { isValidCodeVerifier, pkceS256, oidcSectorIdentifierForRedirectUri, usesGoogleConnectedAppsPersistentRefresh,
   type AuthorizationRequest, type ClientRegistrationInput, type McpAuthorizationScope,
   type OAuthErrorBody, type createMcpOAuthProtocol } from "./protocol.js";
-import { McpOAuthSessions, MCP_OAUTH_REFRESH_PREFIX, type McpOAuthIssuedPair, type McpOAuthSessionOwner } from "./sessions.js";
+import { McpOAuthSessions, MCP_OAUTH_REFRESH_PREFIX, personalSignInColumnAvailable,
+  type PersonalSignInColumn, type McpOAuthIssuedPair, type McpOAuthSessionOwner } from "./sessions.js";
 
 const CODE_TTL_SECONDS = 120;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
@@ -97,8 +98,8 @@ export class McpOAuthStore {
     issueIdToken?(input: { issuer:string; clientId:string; sectorIdentifier:string; userId:string;
       accessToken:string; nonce:string|null; now:Date }): string;
     now?: () => Date;
-    /** The Share migration may not be installed while Share is off. */
-    personalSignInColumn?: boolean;
+    /** Probe the additive sign-in migration independently of the Share switch. */
+    personalSignInColumn?: PersonalSignInColumn;
     /** Refresh outcome sink; defaults to console info/warn. */
     logRefresh?(entry: McpOAuthRefreshLog): void;
   }) { this.sessions=new McpOAuthSessions(database,options); }
@@ -175,7 +176,7 @@ export class McpOAuthStore {
         throw new McpOAuthContinuationError("Select the existing connection to retain its wake subscriptions and settings.");
       }
       const createdAt = this.now();
-      const personalColumn = this.options.personalSignInColumn !== false;
+      const personalColumn = await personalSignInColumnAvailable(this.options.personalSignInColumn, tx);
       await tx.query(`INSERT INTO mcp_oauth_authorization_codes
         (code_hash,client_id,user_id,organization_id,workspace_id,agent_name,redirect_uri,code_challenge,
          scopes,resource,oidc_nonce,grant_id,expires_at,created_at,redirect_uri_required${personalColumn ? ",personal_sign_in" : ""})

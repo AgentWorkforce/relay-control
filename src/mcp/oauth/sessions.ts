@@ -10,6 +10,12 @@ import type { Principal } from "../../store.js";
 import type { TenancyMode } from "../../tenancy.js";
 import type { createMcpOAuthProtocol } from "./protocol.js";
 
+export type PersonalSignInColumn = boolean | ((executor: Pick<SqlExecutor, "query">) => Promise<boolean>);
+export async function personalSignInColumnAvailable(option: PersonalSignInColumn | undefined,
+  executor: Pick<SqlExecutor, "query">): Promise<boolean> {
+  return typeof option === "function" ? option(executor) : option !== false;
+}
+
 export const MCP_OAUTH_ACCESS_PREFIX = "mcp_at_";
 export const MCP_OAUTH_REFRESH_PREFIX = "mcp_rt_";
 const ACCESS_TTL_MS = 60 * 60 * 1_000;
@@ -55,7 +61,7 @@ function record(row: SessionRow): McpOAuthSessionRecord {
 export class McpOAuthSessions {
   constructor(readonly database: Database, readonly options: {
     protocol: ReturnType<typeof createMcpOAuthProtocol>; tenancyMode: TenancyMode; now?: () => Date;
-    personalSignInColumn?: boolean;
+    personalSignInColumn?: PersonalSignInColumn;
   }) {}
 
   private now(): Date { return (this.options.now ?? (() => new Date()))(); }
@@ -83,7 +89,7 @@ export class McpOAuthSessions {
     const sessionId = randomUUID();
     const accessToken = opaqueToken(MCP_OAUTH_ACCESS_PREFIX), refreshToken = opaqueToken(MCP_OAUTH_REFRESH_PREFIX);
     const accessExpires = new Date(createdAt.getTime()+ACCESS_TTL_MS);
-    const personalColumn = this.options.personalSignInColumn !== false;
+    const personalColumn = await personalSignInColumnAvailable(this.options.personalSignInColumn, tx);
     await tx.query(`INSERT INTO mcp_oauth_sessions
       (id,grant_id,token_family_id,user_id,organization_id,workspace_id,scopes,access_token_hash,refresh_token_hash,
        access_token_expires_at,refresh_token_expires_at,created_at,updated_at,parent_session_id${personalColumn ? ",personal_sign_in" : ""})
@@ -178,6 +184,7 @@ export class McpOAuthSessions {
   async refreshStable(tx: SqlExecutor, refreshToken: string, expected: McpOAuthSessionOwner): Promise<McpOAuthIssuedPair | null> {
     if (!REFRESH_PATTERN.test(refreshToken)) return null;
     const now = this.now(), refreshExpires = new Date(now.getTime()+REFRESH_TTL_MS);
+    const personalColumn = await personalSignInColumnAvailable(this.options.personalSignInColumn, tx);
     const result = await tx.query<{ id: string; scopes: string[]; personal_sign_in: boolean }>(`UPDATE mcp_oauth_sessions s
       SET refresh_token_expires_at=$2,last_refreshed_at=$3,updated_at=$3
       FROM mcp_oauth_grants g,organization_memberships m,workspaces w
@@ -187,7 +194,7 @@ export class McpOAuthSessions {
         AND m.organization_id=s.organization_id AND m.user_id=s.user_id
         AND w.id=s.workspace_id AND w.organization_id=s.organization_id
         AND ($9::text='multi' OR NOT EXISTS (SELECT 1 FROM organizations other WHERE other.id<>s.organization_id))
-      RETURNING s.id,s.scopes${this.options.personalSignInColumn === false ? "" : ",s.personal_sign_in"}`,[hashSecret(refreshToken),refreshExpires,now,
+      RETURNING s.id,s.scopes${personalColumn ? ",s.personal_sign_in" : ""}`,[hashSecret(refreshToken),refreshExpires,now,
       expected.grantId,expected.tokenFamilyId,expected.userId,expected.organizationId,expected.workspaceId,this.options.tenancyMode]);
     const anchor = result.rows[0];
     if (!anchor) return null;

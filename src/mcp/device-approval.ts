@@ -76,7 +76,7 @@ const sharedLimiter = new RateLimiter();
 function defaults(context: McpContext): DeviceApprovalDependencies {
   return {
     approve: (input) => approveDeviceForWebSession(context.relay.database, { ...input, signedInWindowMs: REFRESH_TOKEN_TTL_MS,
-      sharePersonalOriginEnabled: context.relay.sharePersonalOriginEnabled }),
+      sharePersonalOriginAvailable: context.relay.sharePersonalOriginAvailable }),
     // One line per call. Never a code or the raw session id; filter on outcome.
     log: (line) => (line.outcome === "approved" ? console.info : console.warn)(JSON.stringify(line)),
     limiter: sharedLimiter,

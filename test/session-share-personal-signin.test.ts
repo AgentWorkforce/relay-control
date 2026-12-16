@@ -204,3 +204,77 @@ test("migration keeps earlier sessions personal but defaults old-pod inserts to 
   assert.ok(switched);
   assert.equal(personalShareSignIn(await f.principal(switched.accessToken),false),true);
 });
+
+test("approval origin is recorded while Share is off and survives polling on another pod", async t => {
+  const f = await provenanceFixture(t);
+  const keyring = { active: { id: "test", key: Buffer.alloc(32,7) } };
+  const offPod = new ControlPlaneStore(f.db,keyring);
+  const onPod = new ControlPlaneStore(f.db,keyring);
+  onPod.enableSharePersonalOrigin();
+  const parent = await f.session(true);
+  for (const [approver, poller] of [[offPod,onPod],[onPod,offPod]] as const) {
+    const started = await approver.startDeviceAuthorization("agent-probe");
+    assert.equal(await approver.decideDeviceAuthorization({ userCode:started.userCode,approve:true,
+      userId:f.userId,workspaceId:f.workspaceId,sessionId:parent.id }),"approved");
+    const polled = await poller.pollDeviceAuthorization(started.deviceCode);
+    assert.equal(polled.kind,"issued");
+    if (polled.kind === "issued") {
+      assert.equal((await f.principal(polled.tokens.accessToken)).nonPersonalSignIn,true);
+    }
+  }
+  offPod.enableSharePersonalOrigin();
+  assert.equal(await offPod.sharePersonalOriginAvailable(),true);
+});
+
+test("a personal sign-in and refresh while Share is off remain personal when it is enabled", async t => {
+  const f = await provenanceFixture(t);
+  const offPod = new ControlPlaneStore(f.db,{active:{id:"test",key:Buffer.alloc(32,7)}});
+  const parent = await f.session(false);
+  const started = await offPod.startDeviceAuthorization("agent-probe");
+  assert.equal(await offPod.decideDeviceAuthorization({ userCode:started.userCode,approve:true,
+    userId:f.userId,workspaceId:f.workspaceId,sessionId:parent.id }),"approved");
+  const polled = await offPod.pollDeviceAuthorization(started.deviceCode);
+  assert.equal(polled.kind,"issued");
+  if (polled.kind !== "issued") return;
+  const issued = await f.principal(polled.tokens.accessToken);
+  assert.equal(issued.nonPersonalSignIn,undefined);
+  assert.equal(personalShareSignIn(issued,false),true);
+  const refreshed = await offPod.refresh(polled.tokens.refreshToken);
+  assert.ok(refreshed);
+  offPod.enableSharePersonalOrigin();
+  const after = await f.principal(refreshed.accessToken);
+  assert.equal(after.nonPersonalSignIn,undefined);
+  assert.equal(personalShareSignIn(after,false),true);
+});
+
+test("missing approval mark is not treated as personal", async t => {
+  const f = await provenanceFixture(t);
+  const parent = await f.session(false);
+  const started = await f.store.startDeviceAuthorization("agent-probe");
+  assert.equal(await f.store.decideDeviceAuthorization({ userCode:started.userCode,approve:true,
+    userId:f.userId,workspaceId:f.workspaceId,sessionId:parent.id }),"approved");
+  await f.db.query("UPDATE device_authorizations SET approved_by_personal_sign_in=NULL WHERE user_code=$1",[started.userCode]);
+  const polled = await f.store.pollDeviceAuthorization(started.deviceCode);
+  assert.equal(polled.kind,"issued");
+  if (polled.kind === "issued") assert.equal((await f.principal(polled.tokens.accessToken)).nonPersonalSignIn,true);
+});
+
+test("schema detection retries after a negative result while the process stays up", async t => {
+  const f = await provenanceFixture(t);
+  for (const table of ["mcp_oauth_authorization_codes", "mcp_oauth_sessions"]) {
+    await f.db.query(`ALTER TABLE ${table} DROP COLUMN personal_sign_in`);
+  }
+  await f.db.query("ALTER TABLE device_authorizations DROP COLUMN approved_by_personal_sign_in");
+  await f.db.query("ALTER TABLE token_sessions DROP COLUMN non_personal_sign_in");
+  let now = 1_000;
+  const store = new ControlPlaneStore(f.db,{active:{id:"test",key:Buffer.alloc(32,7)}},5,{originNow:()=>now});
+  store.enableSharePersonalOrigin();
+  assert.equal(await store.sharePersonalOriginAvailable(),false);
+  assert.equal((await store.readiness()).ready,false);
+  const sql = await readFile(join(defaultMigrationsDirectory(),"0125_share_oauth_personal_signin.sql"),"utf8");
+  await f.db.exec(sql);
+  assert.equal(await store.sharePersonalOriginAvailable(),false);
+  now += 30_001;
+  assert.equal(await store.sharePersonalOriginAvailable(),true);
+  assert.equal((await store.readiness()).ready,true);
+});

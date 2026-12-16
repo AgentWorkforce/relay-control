@@ -848,7 +848,7 @@ export function createApp(input: {
     clientAddress:request=>limiterKey(clientIp(request)),
     createStore:({protocol,issuer})=>new McpOAuthStore(store.database,{
       protocol,tenancyMode:store.tenancy,now:input.now,issueIdToken:issuer?.issueMcpOidcIdToken,
-      personalSignInColumn: input.sessionSharesEnabled === true,
+      personalSignInColumn: tx => store.sharePersonalOriginAvailable(tx),
       isGrokRoutine:(request,client)=>request.resourcePath==="/api/v1/mcp/relay-events" &&
         request.scopes.includes("relay:events") && isGrokRoutineKind(connectorKind({
           clientName:client.clientName,redirectUris:[request.redirectUri],
@@ -919,7 +919,7 @@ export function createApp(input: {
       now: input.now ?? (() => new Date()),
     } : null,
   });
-  const desktopMcpCredentials = new DesktopMcpCredentials(store.database, store.sharePersonalOriginEnabled);
+  const desktopMcpCredentials = new DesktopMcpCredentials(store.database, tx => store.sharePersonalOriginAvailable(tx));
   // Events shim (docs/events-shim.md): webhook inboxes that wake an agent.
   // Off unless the events_shim feature is selected; then every route but
   // create is capability-based (the token in the URL or the manage bearer).
@@ -1703,6 +1703,9 @@ export function createApp(input: {
             url.searchParams.get("sessionId") ?? undefined, limit, url.searchParams.get("cursor")), true);
         }
         if (method === "POST") {
+          if (!await store.sharePersonalOriginAvailable()) {
+            throw new HttpError(503, "session_shares_unavailable", "Share sign-in migration is not applied");
+          }
           if (!personalShareSignIn(principal, false)) {
             throw new HttpError(403, "personal_sign_in_required", "Sign in yourself to share a session");
           }
