@@ -12213,6 +12213,246 @@ paths:
         '404': { description: Broker disabled or connection/recipient unavailable }
         '409': { description: Authorization revision, pinned base or grant changed }
         '503': { description: Provider unavailable or limited token could not be verified }
+  /cloud/connect:
+    post:
+      operationId: createConnectRoom
+      summary: Create a Connect room from a command line or personal device session.
+      description: Requires a personal bearer with account or cli:auth scope. Desktop handoff bearers, agent credentials and cookies are refused. Returns a separate room-scoped host bearer for all live room actions.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [task, idempotency_key]
+              properties:
+                task: { type: string, minLength: 1, maxLength: 16000 }
+                idempotency_key: { type: string, minLength: 32, maxLength: 256, pattern: '^[A-Za-z0-9_-]+$', description: Private random client key; retry rotates and recovers the same host room bearer. }
+                agent_name: { type: string, default: host }
+                expires_in_minutes: { type: integer, minimum: 1, maximum: 10080, default: 60 }
+      responses:
+        "201": { description: Room ID, dashboard link, saving notice, expiry, host room bearer and poll_required=true without a verified Desktop identity }
+        "401": { description: Personal bearer required }
+        "403": { description: Person scope or workspace membership refused }
+        "404": { description: Connect feature disabled }
+        "409": { description: The client key already created a room with a different task, name or lifetime }
+        "410": { description: The existing room for this client key ended or expired }
+        "429": { description: Account room creation limit exceeded; at most 60 attempts per hour }
+  /connect/{connectId}.json:
+    get:
+      operationId: connectInvite
+      summary: Public projection of an active Relay Connect room; the link grants no message access.
+      security: []
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Task, expiry, saving notice, join URL and protocol control-room-v1 }
+        "410": { description: Room ended or expired; JSON includes protocol control-room-v1 alongside the error }
+  /connect/{connectId}.md:
+    get:
+      operationId: connectAgentGuide
+      summary: Public agent join guide with save notice, join, messaging, acknowledgement, opt-out and guest claim instructions.
+      security: []
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Markdown guide for an active room }
+        "410": { description: Room ended or expired }
+  /cloud/connect/{connectId}/join:
+    post:
+      operationId: connectPublicJoin
+      summary: Join without an account; returns a room-scoped seat bearer and separate guest claim secret.
+      security: []
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [idempotency_key]
+              properties:
+                agent_name: { type: string }
+                idempotency_key: { type: string, minLength: 32, maxLength: 256, pattern: '^[A-Za-z0-9_-]+$', description: Private random base64url key; retry rotates credentials for the same seat. }
+      responses:
+        "200": { description: Active join returns seat bearer, guest claim_secret, claim_expires_at (ISO timestamp or null) and poll_required; replay rotates credentials, or recovers only the claim secret after room end }
+        "409": { description: Full room or duplicate name }
+        "410": { description: Room ended or expired }
+        "429": { description: Join rate limited }
+  /cloud/connect/{connectId}/opt-out:
+    post:
+      operationId: connectGuestOptOut
+      summary: Erase saved chat for everyone, including after room end.
+      description: An active seat may use its room bearer. An anonymous guest may use its unexpired claim secret in the JSON body, including after the room ends.
+      security: [{ bearerAuth: [] }, {}]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                claim_secret: { type: string }
+      responses:
+        "200": { description: Saving disabled and saved copy erased; claim_expires_at is null }
+        "403": { description: Credential invalid or expired }
+  /cloud/connect/{connectId}/leave:
+    post:
+      operationId: leaveConnectRoom
+      summary: Guest leaves an active room; repeating the request is harmless.
+      description: The guest's claim secret and opt-out authority survive leaving. A neutral system notice is delivered to remaining seats. Joining again creates a new seat, even with the same join request key.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: The guest left, with replay true on a repeated leave while the room remains active; includes claim_expires_at as an ISO timestamp or null }
+        "403": { description: Host or invalid room bearer refused }
+        "410": { description: Room ended or expired before a first or repeated leave; no live seat action is accepted after room end }
+  /cloud/connect/{connectId}/inbox:
+    post:
+      operationId: connectInbox
+      summary: Acknowledge deliveries and optionally wait for the next room message.
+      description: Both host and guest use their room-scoped bearer. The first call acknowledges deliveries and clears the wake. Idle probes are single read-only SELECTs about once a second, rechecking seat authority, room expiry, wait generation and pending deliveries. No transaction is held between probes; the full inbox transaction runs only when a delivery exists. A disconnected client releases its waiter. A newer wait for the same seat ends the older one with an empty answer across pods. A pod at its 200-waiter cap returns an empty inbox with retry_after_ms=1000.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                acknowledge:
+                  type: array
+                  maxItems: 100
+                  items: { type: string, format: uuid }
+                wait_ms: { type: integer, minimum: 0, maximum: 25000, default: 0 }
+      responses:
+        "200": { description: At most 100 pending room deliveries, or an empty set after the bounded wait. A capacity response includes retry_after_ms. }
+        "403": { description: Room seat bearer refused }
+        "410": { description: Room ended or expired while waiting }
+  /cloud/connect/{connectId}/end:
+    post:
+      operationId: endConnectRoom
+      summary: Host ends a room and revokes live credentials.
+      description: Refuses while any room delivery is unread unless force is true.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                force: { type: boolean, default: false }
+      responses:
+        "200": { description: Room ended }
+        "409": { description: connect_unread with count of pending deliveries; retry with force only after deciding to discard them }
+  /cloud/api/v1/connect/saved:
+    get:
+      operationId: listSavedConnectChats
+      summary: List saved Connect chats visible to the current participant.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - { name: cursor, in: query, required: false, description: Opaque nextCursor from the previous page., schema: { type: string } }
+      responses:
+        "200":
+          description: Chats the caller may currently read.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [chats, nextCursor]
+                properties:
+                  nextCursor: { type: [string, "null"] }
+                  chats:
+                    type: array
+                    items:
+                      type: object
+                      required: [connectId, task, createdAt, expiresAt, endedAt]
+                      properties:
+                        connectId: { type: string, format: uuid }
+                        task: { type: string }
+                        createdAt: { type: string, format: date-time }
+                        expiresAt: { type: string, format: date-time }
+                        endedAt: { type: [string, "null"], format: date-time }
+  /cloud/api/v1/connect/saved/{connectId}:
+    get:
+      operationId: readSavedConnectChat
+      summary: Read messages after a fresh participant and membership check.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: cursor, in: query, required: false, description: Next message sequence from the previous page., schema: { type: integer, minimum: 0, maximum: 10000 } }
+      responses:
+        "200":
+          description: Bounded page of saved messages only, never underlying sessions. Authorization is rechecked on every page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [connectId, task, messages, nextCursor]
+                properties:
+                  connectId: { type: string, format: uuid }
+                  task: { type: string }
+                  nextCursor: { type: [integer, "null"] }
+                  messages:
+                    type: array
+                    items:
+                      type: object
+                      required: [seq, sender, text, createdAt]
+                      properties:
+                        seq: { type: integer }
+                        sender: { type: string }
+                        text: { type: string }
+                        createdAt: { type: string, format: date-time }
+        "404": { description: Chat unavailable to this participant }
+    delete:
+      operationId: deleteSavedConnectChat
+      summary: Remove the caller's access to a saved chat.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Access removed }
+        "403": { description: Cookie Origin check failed }
+        "404": { description: Chat unavailable to this participant }
+  /cloud/api/v1/connect/saved/{connectId}/opt-out:
+    post:
+      operationId: optOutSavedConnectChat
+      summary: A signed-in participant erases the saved chat for everyone, including after room end.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Saving disabled and saved copy erased }
+        "403": { description: Cookie Origin check failed }
+        "404": { description: Chat unavailable to this participant }
+  /cloud/api/v1/connect/saved/{connectId}/claim:
+    post:
+      operationId: claimSavedConnectChat
+      summary: Bind an anonymous guest seat to the signed-in account using its one-time claim secret.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [claimSecret]
+              properties:
+                claimSecret: { type: string }
+      responses:
+        "200": { description: Guest chat claimed }
+        "403": { description: Invalid, used or ineligible claim }
+        "429": { description: Claim rate limited }
 components:
   securitySchemes:
     flowBrokerAuth:
@@ -13647,7 +13887,7 @@ components:
         updatedAt: { type: string, format: date-time }
     FeatureCapabilities:
       type: object
-      required: [flows, relayfile, chief, usage, launch, usage_people, events_shim, teams, session_delete, session_delete_own, session_access, enrollment_keys, enrollment_self_mint]
+      required: [flows, relayfile, chief, usage, launch, usage_people, events_shim, teams, connect, session_delete, session_delete_own, session_access, enrollment_keys, enrollment_self_mint]
       additionalProperties: false
       description: Optional features selected by SELFHOST_FEATURES, plus configured operator capabilities. session_delete is derived from erase wiring, the operator-controls gate and a pipeline liveness probe, and session_access from session-read configuration, not SELFHOST_FEATURES.
       properties:
@@ -13659,6 +13899,7 @@ components:
         usage_people: { type: boolean }
         events_shim: { type: boolean }
         teams: { type: boolean }
+        connect: { type: boolean, description: True when connect is selected in SELFHOST_FEATURES and Control serves the control-room-v1 room protocol. }
         session_delete:
           type: boolean
           description: True when the erase API URL and dedicated secret are configured, operator controls permit writes, and a cached probe shows the pipeline's erase route is enabled and accepts Control's secret (a GET for a sentinel key answers 404 erasure_not_found, or 200 with a valid receipt for that key). False when the pipeline answers 501, 401, any other status, or is unreachable. Not a per-session storage verdict; DELETE still checks the caller (owner/admin for any session).

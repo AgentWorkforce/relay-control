@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { correlateMcpResponse, instrumentMcpTransport, withMcpDiagnosticContext } from "./request-diagnostics.js";
 import type { GrokRoutines } from "./grok-routines.js";
 import type { AgentRules } from "../agent-rules/service.js";
+import type { ConnectStore } from "../connect/store.js";
 import { connectorKind, isGrokRoutineKind } from "./oauth/connector-kind.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { JSONRPCRequestSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -177,6 +178,8 @@ export function createMcpHandler(input: {
   providerProbes?: ProviderProbes;
   /** SELFHOST_FEATURES launch: register the agent launch tools. */
   launch?: boolean;
+  /** SELFHOST_FEATURES connect: isolated room store. */
+  connect?: ConnectStore;
   /** Own credential resolver, used only at these MCP routes when the module is enabled. */
   oauthSessions?: McpOAuthSessions;
   grokRoutines?: GrokRoutines;
@@ -520,6 +523,9 @@ export function createMcpHandler(input: {
     }
 
     const site = input.siteBaseUrl(request);
+    const connectSite = (config.extraSites ?? []).find(extra =>
+      new URL(extra.apiOrigin).origin === new URL(site).origin ||
+      new URL(extra.dashboardOrigin).origin === new URL(site).origin)?.dashboardOrigin ?? config.dashboardUrl;
     const members = async () => (await store.listMemberships(workspace.organizationId)).map((row): McpMember => ({
       userId: String(row.userId),
       email: String(row.email),
@@ -582,6 +588,7 @@ export function createMcpHandler(input: {
       ...(!oauth && personOnly && !desktopCall.required && desktopCall.provider === undefined && input.capy ? { capy: input.capy } : {}),
       ...(oauth && input.capyPermits ? { capyPermits: input.capyPermits } : {}),
       ...(input.launch && personOnly ? { launch: true } : {}),
+      ...(input.connect && personOnly ? { connect: { store: input.connect, publicOrigin: connectSite } } : {}),
       ...(sessionAccess ? { sessionAccess } : {}),
       readAudit: { database: store.database, handled: new Set<string>(), ...(input.now ? { now: input.now } : {}) },
     };

@@ -1,0 +1,707 @@
+import { randomUUID } from "node:crypto";
+import type { Database, SqlExecutor } from "../database.js";
+import { hashSecret, opaqueToken } from "../crypto.js";
+
+export const CONNECT_MAX_MINUTES = 7 * 24 * 60;
+export const CONNECT_CLAIM_DAYS = 30;
+export const CONNECT_CAP = 8;
+export const CONNECT_MESSAGE_CAP = 10_000;
+export const CONNECT_WAITERS_PER_POD = 200;
+
+export class ConnectError extends Error {
+  constructor(readonly code: string, readonly status: number, readonly count?: number) { super(code); }
+}
+
+type Room = { id: string; organization_id: string; workspace_id: string | null; host_user_id: string | null;
+  task: string; state: string; save_enabled: boolean; next_message_seq: string; create_key_hash: string | null;
+  initial_minutes: number;
+  expires_at: Date; ended_at: Date | null; created_at: Date };
+type Seat = { id: string; room_id: string; role: "host" | "guest"; name: string; user_id: string | null;
+  guest_workspace_id: string | null;
+  binding_hash: string | null; token_hash: string | null; join_key_hash: string | null;
+  claim_hash: string | null; claim_expires_at: Date | null; claim_consumed_at: Date | null;
+  wake_address: string | null; wake_pending: boolean; wake_generation: string; wake_started_at: Date | null;
+  inbox_wait_generation: string;
+  left_at: Date | null };
+
+export type ConnectWake = { roomId: string; seatId: string; userId: string; workspaceId: string;
+  address: string; generation: number };
+
+const missing = () => new ConnectError("connect_not_found", 404);
+const forbidden = () => new ConnectError("connect_unauthorized", 403);
+function active(room: Pick<Room, "state" | "expires_at" | "host_user_id" | "workspace_id">, now: Date): void {
+  if (room.state === "ended") throw new ConnectError("connect_ended", 410);
+  if (!room.host_user_id || !room.workspace_id) throw new ConnectError("connect_ended", 410);
+  if (room.state !== "active" || room.expires_at <= now) throw new ConnectError("connect_expired", 410);
+}
+async function roomFor(tx: SqlExecutor, id: string, lock = false): Promise<Room> {
+  const row = await tx.query<Room>(`SELECT * FROM relay_connect_rooms WHERE id = $1 ${lock ? "FOR UPDATE" : ""}`, [id]);
+  if (!row.rows[0]) throw missing();
+  return row.rows[0];
+}
+async function seatFor(tx: SqlExecutor, roomId: string, proof: { binding?: string; token?: string },
+  includeLeft = false): Promise<Seat> {
+  const column = proof.binding ? "binding_hash" : "token_hash";
+  const value = proof.binding ?? proof.token;
+  if (!value) throw forbidden();
+  const row = await tx.query<Seat>(`SELECT * FROM relay_connect_seats WHERE room_id = $1 AND ${column} = $2
+    ${includeLeft ? "" : "AND left_at IS NULL"} ORDER BY left_at NULLS FIRST, joined_at DESC LIMIT 1`,
+    [roomId, hashSecret(value)]);
+  if (!row.rows[0]) throw forbidden();
+  return row.rows[0];
+}
+export type SeatProof = { binding?: string; token?: string; claim?: string };
+
+async function disableSaving(tx: SqlExecutor, roomId: string): Promise<void> {
+  await tx.query(`UPDATE relay_connect_rooms SET save_enabled=false WHERE id=$1`, [roomId]);
+  await tx.query(`DELETE FROM relay_connect_saved_messages WHERE room_id=$1`, [roomId]);
+  await tx.query(`UPDATE relay_connect_seats SET claim_hash=NULL WHERE room_id=$1`, [roomId]);
+  await tx.query(`DELETE FROM relay_connect_messages m WHERE m.room_id=$1 AND NOT EXISTS
+    (SELECT 1 FROM relay_connect_deliveries d WHERE d.message_id=m.id AND d.acknowledged_at IS NULL)`, [roomId]);
+}
+
+export class ConnectStore {
+  constructor(readonly db: Database, readonly now: () => Date = () => new Date(),
+    readonly wake?: (notice: ConnectWake) => Promise<void>, readonly maxWaiters = CONNECT_WAITERS_PER_POD) {}
+
+  private readonly waiters = new Map<string, AbortController>();
+
+  private async attemptWake(notices: ConnectWake[]): Promise<void> {
+    if (!this.wake) return;
+    await Promise.all(notices.map(async notice => {
+      const delivery = Promise.resolve().then(() => this.wake!(notice)).catch(async () => {
+        // Delivery was committed. A failed hint cannot fail the message send.
+        await this.db.query(`UPDATE relay_connect_seats SET wake_pending=false,wake_started_at=NULL
+          WHERE id=$1 AND wake_generation=$2`,
+          [notice.seatId, notice.generation]).catch(() => undefined);
+      });
+      let timer: ReturnType<typeof setTimeout> | undefined;
+      await Promise.race([delivery, new Promise<void>(resolve => { timer = setTimeout(resolve, 2_000); })]);
+      if (timer) clearTimeout(timer);
+    }));
+  }
+
+  async current(binding: string, roomId?: string): Promise<string | null> {
+    const rows = await this.db.query<{ id: string }>(`SELECT DISTINCT r.id FROM relay_connect_seats s
+      JOIN relay_connect_rooms r ON r.id=s.room_id WHERE s.binding_hash=$1 AND s.left_at IS NULL
+      AND r.state='active' AND r.expires_at>$2 AND r.host_user_id IS NOT NULL AND r.workspace_id IS NOT NULL
+      ${roomId ? "AND r.id=$3" : ""} ORDER BY r.id LIMIT 2`,
+      roomId ? [hashSecret(binding), this.now(), roomId] : [hashSecret(binding), this.now()]);
+    if (rows.rows.length > 1) throw new ConnectError("connect_id_required", 409);
+    return rows.rows[0]?.id ?? null;
+  }
+
+  /** Rebind only a seat owned by this signed-in person in this workspace. */
+  async recover(roomId: string, userId: string, workspaceId: string, binding: string,
+    name?: string, wakeAddress?: string) {
+    return this.db.transaction(async tx => {
+      const room = await roomFor(tx, roomId, true); active(room, this.now());
+      const member = await tx.query(`SELECT 1 FROM organization_memberships m JOIN workspaces w
+        ON w.organization_id=m.organization_id WHERE m.user_id=$1 AND w.id=$2 FOR SHARE OF m,w`,
+        [userId, workspaceId]);
+      if (!member.rows.length) throw missing();
+      const host = room.host_user_id === userId && room.workspace_id === workspaceId;
+      const rows = await tx.query<Seat>(`SELECT * FROM relay_connect_seats WHERE room_id=$1 AND role=$2
+        AND user_id=$3 AND (role='host' OR guest_workspace_id=$4)
+        AND left_at IS NULL ${name ? "AND name=$5" : ""} FOR UPDATE`,
+        name ? [roomId, host ? "host" : "guest", userId, workspaceId, name]
+          : [roomId, host ? "host" : "guest", userId, workspaceId]);
+      if (!rows.rows.length) throw missing();
+      if (rows.rows.length > 1) throw new ConnectError("connect_seat_required", 409);
+      const seat = rows.rows[0]!;
+      await tx.query(`UPDATE relay_connect_seats SET binding_hash=$2,token_hash=NULL,wake_address=$3,
+        wake_pending=false,wake_started_at=NULL WHERE id=$1`, [seat.id, hashSecret(binding), wakeAddress ?? null]);
+      return { connect_id: roomId, role: seat.role, agent_name: seat.name,
+        expires_at: room.expires_at.toISOString(), recovered: true, poll_required: !wakeAddress };
+    });
+  }
+
+  async publicRoom(roomId: string) {
+    const room = await roomFor(this.db, roomId);
+    active(room, this.now());
+    return { connect_id: room.id, task: room.task, expires_at: room.expires_at.toISOString(),
+      saved_by_default: room.save_enabled };
+  }
+
+  async create(input: { organizationId: string; workspaceId: string; userId: string; binding?: string;
+    createKey?: string; wakeAddress?: string; task: string; name: string; minutes: number; origin: string }) {
+    if (!input.task.trim() || input.task.length > 16_000 || input.task.includes("\0") || !Number.isInteger(input.minutes) ||
+        input.minutes < 1 || input.minutes > CONNECT_MAX_MINUTES ||
+        !/^[a-z0-9][a-z0-9-]{0,46}[a-z0-9]$/.test(input.name) ||
+        (input.createKey !== undefined && (input.binding || !/^[A-Za-z0-9_-]{32,256}$/.test(input.createKey))))
+      throw new ConnectError("connect_invalid_request", 400);
+    const id = randomUUID(), seatId = randomUUID(), now = this.now();
+    let token = input.binding ? undefined : opaqueToken("rc_seat_");
+    const expiresAt = new Date(now.getTime() + input.minutes * 60_000);
+    const room = await this.db.transaction(async tx => {
+      const member = await tx.query(`SELECT 1 FROM organization_memberships m JOIN workspaces w
+        ON w.organization_id=m.organization_id WHERE m.user_id=$1 AND w.id=$2 AND w.organization_id=$3
+        FOR SHARE OF m,w`, [input.userId, input.workspaceId, input.organizationId]);
+      if (!member.rows.length) throw forbidden();
+      if (input.createKey) {
+        // Serialize retries for one person before checking the unique key.
+        await tx.query(`SELECT 1 FROM users WHERE id=$1 FOR UPDATE`, [input.userId]);
+        const existing = await tx.query<Room>(`SELECT * FROM relay_connect_rooms
+          WHERE host_user_id=$1 AND create_key_hash=$2 FOR UPDATE`, [input.userId, hashSecret(input.createKey)]);
+        if (existing.rows[0]) {
+          const previous = existing.rows[0];
+          if (previous.organization_id !== input.organizationId || previous.workspace_id !== input.workspaceId) throw forbidden();
+          const host = await tx.query<Seat>(`SELECT * FROM relay_connect_seats
+            WHERE room_id=$1 AND role='host' FOR UPDATE`, [previous.id]);
+          if (previous.task !== input.task.trim() || previous.initial_minutes !== input.minutes ||
+            host.rows[0]?.name !== input.name) throw new ConnectError("connect_create_conflict", 409);
+          active(previous, this.now());
+          token = opaqueToken("rc_seat_");
+          await tx.query(`UPDATE relay_connect_seats SET token_hash=$2,wake_address=NULL,wake_pending=false,wake_started_at=NULL
+            WHERE room_id=$1 AND role='host'`,
+            [previous.id, hashSecret(token)]);
+          return { id: previous.id, task: previous.task, expiresAt: previous.expires_at,
+            saved: previous.save_enabled, replay: true };
+        }
+      }
+      await tx.query(`INSERT INTO relay_connect_rooms
+        (id, organization_id, workspace_id, host_user_id, task, expires_at, create_key_hash, initial_minutes)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`, [id, input.organizationId, input.workspaceId, input.userId,
+        input.task.trim(), expiresAt, input.createKey ? hashSecret(input.createKey) : null, input.minutes]);
+      await tx.query(`INSERT INTO relay_connect_seats (id,room_id,role,name,user_id,binding_hash,token_hash,wake_address)
+        VALUES ($1,$2,'host',$3,$4,$5,$6,$7)`, [seatId, id, input.name, input.userId,
+        input.binding ? hashSecret(input.binding) : null, token ? hashSecret(token) : null, input.wakeAddress ?? null]);
+      return { id, task: input.task.trim(), expiresAt, saved: true, replay: false };
+    });
+    const link = `${new URL(input.origin).origin}/connect/${room.id}`;
+    return { connect_id: room.id, link, share_text: `This chat is saved by default. Join ${link} to collaborate.`, token,
+      task: room.task, expires_at: room.expiresAt.toISOString(), role: "host", saved_by_default: room.saved,
+      replay: room.replay, poll_required: !input.wakeAddress };
+  }
+
+  async join(input: { roomId: string; name: string; joinKey: string; userId?: string; workspaceId?: string;
+    binding?: string; wakeAddress?: string }) {
+    if (!/^[a-z0-9][a-z0-9-]{0,46}[a-z0-9]$/.test(input.name)) throw new ConnectError("connect_invalid_request", 400);
+    if (Boolean(input.userId) !== Boolean(input.workspaceId)) throw new ConnectError("connect_invalid_request", 400);
+    if (!input.joinKey || input.joinKey.length > 256 ||
+      (!input.binding && !/^[A-Za-z0-9_-]{32,256}$/.test(input.joinKey)))
+      throw new ConnectError("connect_invalid_request", 400);
+    const joinHash = hashSecret(input.joinKey);
+    return this.db.transaction(async tx => {
+      const room = await roomFor(tx, input.roomId, true);
+      if (input.userId && input.userId === room.host_user_id) throw forbidden();
+      const replay = await tx.query<Seat>(`SELECT * FROM relay_connect_seats WHERE room_id=$1 AND join_key_hash=$2`, [room.id, joinHash]);
+      if (replay.rows[0]) {
+        const seat = replay.rows[0];
+        if (seat.role !== "guest" || seat.left_at || seat.user_id !== (input.userId ?? null) ||
+          seat.guest_workspace_id !== (input.workspaceId ?? null)) throw forbidden();
+        if (input.binding) {
+          active(room, this.now());
+          await tx.query(`UPDATE relay_connect_seats SET binding_hash=$2,wake_address=$3,wake_pending=false,wake_started_at=NULL
+            WHERE id=$1`, [seat.id, hashSecret(input.binding), input.wakeAddress ?? null]);
+          return { connect_id: room.id, role: seat.role, agent_name: seat.name,
+            claim_expires_at: null, expires_at: room.expires_at.toISOString(), saved_by_default: room.save_enabled,
+            replay: true, poll_required: !input.wakeAddress };
+        }
+        // The idempotency key is a client-held secret. Rotate lost credentials on replay.
+        const live = room.state === "active" && room.expires_at > this.now() &&
+          room.host_user_id !== null && room.workspace_id !== null;
+        const token = live ? opaqueToken("rc_seat_") : undefined;
+        const claim = seat.claim_hash && seat.claim_consumed_at === null &&
+          seat.claim_expires_at && seat.claim_expires_at > this.now() && room.save_enabled
+          ? opaqueToken("rc_claim_") : undefined;
+        if (!live && !claim) active(room, this.now());
+        await tx.query(`UPDATE relay_connect_seats SET token_hash=$2,claim_hash=$3 WHERE id=$1`,
+          [seat.id, token ? hashSecret(token) : null, claim ? hashSecret(claim) : null]);
+        return { connect_id: room.id, role: seat.role, agent_name: seat.name, token,
+          claim_secret: claim, claim_expires_at: claim ? seat.claim_expires_at!.toISOString() : null,
+          expires_at: room.expires_at.toISOString(), saved_by_default: room.save_enabled,
+          replay: true, poll_required: true };
+      }
+      active(room, this.now());
+      const count = await tx.query<{ n: string }>(`SELECT count(*)::text AS n FROM relay_connect_seats WHERE room_id=$1 AND left_at IS NULL`, [room.id]);
+      if (Number(count.rows[0]?.n ?? 0) >= CONNECT_CAP) throw new ConnectError("connect_full", 409);
+      if (input.binding) {
+        const already = await tx.query(`SELECT 1 FROM relay_connect_seats WHERE room_id=$1 AND binding_hash=$2 AND left_at IS NULL`,
+          [room.id, hashSecret(input.binding)]);
+        if (already.rows.length) throw new ConnectError("connect_binding_in_use", 409);
+      }
+      const named = await tx.query(`SELECT 1 FROM relay_connect_seats WHERE room_id=$1 AND lower(name)=lower($2) AND left_at IS NULL`, [room.id, input.name]);
+      if (named.rows.length) throw new ConnectError("connect_name_taken", 409);
+      const token = input.binding ? undefined : opaqueToken("rc_seat_");
+      const claim = !input.userId && room.save_enabled ? opaqueToken("rc_claim_") : undefined;
+      const claimExpiresAt = claim ? new Date(this.now().getTime() + CONNECT_CLAIM_DAYS * 86_400_000) : null;
+      const id = randomUUID();
+      await tx.query(`INSERT INTO relay_connect_seats
+        (id,room_id,role,name,user_id,guest_workspace_id,binding_hash,token_hash,join_key_hash,claim_hash,claim_expires_at,wake_address)
+        VALUES ($1,$2,'guest',$3,$4,$5,$6,$7,$8,$9,$10,$11)`, [id, room.id, input.name, input.userId ?? null,
+        input.workspaceId ?? null, input.binding ? hashSecret(input.binding) : null, token ? hashSecret(token) : null, joinHash,
+        claim ? hashSecret(claim) : null, claimExpiresAt,
+        input.wakeAddress ?? null]);
+      return { connect_id: room.id, role: "guest", agent_name: input.name, token, claim_secret: claim,
+        claim_expires_at: claimExpiresAt?.toISOString() ?? null,
+        expires_at: room.expires_at.toISOString(), saved_by_default: room.save_enabled, replay: false,
+        poll_required: !input.wakeAddress };
+    });
+  }
+
+  async send(roomId: string, proof: SeatProof, text: string, to?: string) {
+    if (!text.trim() || text.length > 16_000 || text.includes("\0") || to?.includes("\0"))
+      throw new ConnectError("connect_invalid_request", 400);
+    const committed = await this.db.transaction(async tx => {
+      const room = await roomFor(tx, roomId, true); active(room, this.now());
+      const seat = await seatFor(tx, roomId, proof);
+      const recipients = await tx.query<Seat>(`SELECT * FROM relay_connect_seats WHERE room_id=$1 AND left_at IS NULL AND id<>$2
+        ${to ? "AND lower(name)=lower($3)" : ""}`, to ? [roomId, seat.id, to] : [roomId, seat.id]);
+      if (to && !recipients.rows.length) throw new ConnectError("connect_recipient_not_found", 404);
+      const id = randomUUID(), seq = Number(room.next_message_seq), now = this.now();
+      if (seq > CONNECT_MESSAGE_CAP) throw new ConnectError("connect_message_limit", 409);
+      await tx.query(`UPDATE relay_connect_rooms SET next_message_seq=next_message_seq+1 WHERE id=$1`, [roomId]);
+      await tx.query(`INSERT INTO relay_connect_messages(id,room_id,seq,sender_seat_id,text,created_at)
+        VALUES ($1,$2,$3,$4,$5,$6)`, [id, roomId, seq, seat.id, text, now]);
+      if (room.save_enabled) {
+        const eligible = await tx.query(`SELECT 1 FROM relay_connect_seats s WHERE s.room_id=$1 AND (
+          (s.role='host' AND s.user_id=$3 AND EXISTS (SELECT 1 FROM organization_memberships m
+            WHERE m.user_id=s.user_id AND m.organization_id=$4))
+          OR (s.role='guest' AND s.user_id IS NOT NULL AND s.user_id<>$3 AND
+            EXISTS (SELECT 1 FROM workspaces w JOIN organization_memberships m
+              ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=s.user_id))
+          OR (s.role='guest' AND s.claim_hash IS NOT NULL AND s.claim_expires_at>$2)) LIMIT 1`,
+          [roomId, now, room.host_user_id, room.organization_id]);
+        if (eligible.rows.length) await tx.query(`INSERT INTO relay_connect_saved_messages(room_id,seq,sender_seat_id,text,created_at)
+          VALUES ($1,$2,$3,$4,$5)`, [roomId, seq, seat.id, text, now]);
+      }
+      const deliveries = [];
+      const notices: ConnectWake[] = [];
+      for (const recipient of recipients.rows) {
+        const deliveryId = randomUUID(); deliveries.push({ delivery_id: deliveryId, to: recipient.name });
+        await tx.query(`INSERT INTO relay_connect_deliveries(id,room_id,seat_id,message_id) VALUES ($1,$2,$3,$4)`,
+          [deliveryId, roomId, recipient.id, id]);
+        const workspaceId = recipient.role === "host" ? room.workspace_id : recipient.guest_workspace_id;
+        if (this.wake && recipient.user_id && workspaceId && recipient.wake_address &&
+          (!recipient.wake_pending || !recipient.wake_started_at || recipient.wake_started_at <= new Date(now.getTime() - 120_000))) {
+          const marked = await tx.query<{ wake_generation: string }>(`UPDATE relay_connect_seats
+            SET wake_pending=true,wake_generation=wake_generation+1,wake_started_at=$2 WHERE id=$1
+            RETURNING wake_generation::text`, [recipient.id, now]);
+          notices.push({ roomId, seatId: recipient.id, userId: recipient.user_id,
+            workspaceId, address: recipient.wake_address, generation: Number(marked.rows[0]!.wake_generation) });
+        }
+      }
+      return { result: { message_id: id, seq, deliveries, sent_at: now.toISOString() }, notices };
+    });
+    await this.attemptWake(committed.notices);
+    return committed.result;
+  }
+
+  async leave(roomId: string, proof: SeatProof) {
+    const committed = await this.db.transaction(async tx => {
+      const room = await roomFor(tx, roomId, true);
+      active(room, this.now());
+      const seat = await seatFor(tx, roomId, proof, true);
+      if (seat.role !== "guest") throw forbidden();
+      const claimExpiresAt = room.save_enabled && seat.claim_hash && !seat.claim_consumed_at &&
+        seat.claim_expires_at && seat.claim_expires_at > this.now()
+        ? seat.claim_expires_at.toISOString() : null;
+      if (seat.left_at) return { result: { connect_id: roomId, left: true, replay: true,
+        claim_expires_at: claimExpiresAt }, notices: [] as ConnectWake[] };
+      const now = this.now();
+      await tx.query(`UPDATE relay_connect_seats SET left_at=$2,join_key_hash=NULL,wake_address=NULL,
+        wake_pending=false,wake_started_at=NULL WHERE id=$1`, [seat.id, now]);
+      await tx.query(`DELETE FROM relay_connect_deliveries WHERE seat_id=$1`, [seat.id]);
+      const recipients = await tx.query<Seat>(`SELECT * FROM relay_connect_seats
+        WHERE room_id=$1 AND left_at IS NULL`, [roomId]);
+      const notices: ConnectWake[] = [];
+      if (recipients.rows.length) {
+        const seq = Number(room.next_message_seq);
+        const id = randomUUID(), text = "A participant left the room.";
+        await tx.query(`UPDATE relay_connect_rooms SET next_message_seq=next_message_seq+1 WHERE id=$1`, [roomId]);
+        await tx.query(`INSERT INTO relay_connect_messages(id,room_id,seq,sender_seat_id,is_system,text,created_at)
+          VALUES ($1,$2,$3,$4,true,$5,$6)`, [id, roomId, seq, seat.id, text, now]);
+        if (room.save_enabled) await tx.query(`INSERT INTO relay_connect_saved_messages
+          (room_id,seq,sender_seat_id,is_system,text,created_at) VALUES ($1,$2,$3,true,$4,$5)`,
+          [roomId, seq, seat.id, text, now]);
+        for (const recipient of recipients.rows) {
+          await tx.query(`INSERT INTO relay_connect_deliveries(id,room_id,seat_id,message_id)
+            VALUES ($1,$2,$3,$4)`, [randomUUID(), roomId, recipient.id, id]);
+          const workspaceId = recipient.role === "host" ? room.workspace_id : recipient.guest_workspace_id;
+          if (this.wake && recipient.user_id && workspaceId && recipient.wake_address &&
+            (!recipient.wake_pending || !recipient.wake_started_at ||
+              recipient.wake_started_at <= new Date(now.getTime() - 120_000))) {
+            const marked = await tx.query<{ wake_generation: string }>(`UPDATE relay_connect_seats
+              SET wake_pending=true,wake_generation=wake_generation+1,wake_started_at=$2 WHERE id=$1
+              RETURNING wake_generation::text`, [recipient.id, now]);
+            notices.push({ roomId, seatId: recipient.id, userId: recipient.user_id,
+              workspaceId, address: recipient.wake_address, generation: Number(marked.rows[0]!.wake_generation) });
+          }
+        }
+      }
+      return { result: { connect_id: roomId, left: true, replay: false, claim_expires_at: claimExpiresAt }, notices };
+    });
+    await this.attemptWake(committed.notices);
+    return committed.result;
+  }
+
+  async inbox(roomId: string, proof: SeatProof, acknowledge: string[] = []) {
+    if (acknowledge.length > 100 || acknowledge.some(id => !/^[0-9a-f-]{36}$/.test(id))) throw new ConnectError("connect_invalid_request", 400);
+    return this.db.transaction(async tx => {
+      const room = await roomFor(tx, roomId, true); active(room, this.now());
+      const seat = await seatFor(tx, roomId, proof);
+      await tx.query(`UPDATE relay_connect_seats SET wake_pending=false,wake_started_at=NULL,last_seen_at=$2 WHERE id=$1`,
+        [seat.id, this.now()]);
+      if (acknowledge.length) await tx.query(`UPDATE relay_connect_deliveries SET acknowledged_at=$3
+        WHERE room_id=$1 AND seat_id=$2 AND id = ANY($4::uuid[]) AND acknowledged_at IS NULL`,
+        [roomId, seat.id, this.now(), acknowledge]);
+      if (acknowledge.length && !room.save_enabled) await tx.query(`DELETE FROM relay_connect_messages m
+        WHERE m.room_id=$1 AND NOT EXISTS (SELECT 1 FROM relay_connect_deliveries d
+          WHERE d.message_id=m.id AND d.acknowledged_at IS NULL)`, [roomId]);
+      const rows = await tx.query<{ id: string; message_id: string; seq: string; text: string; sender: string; created_at: Date }>(`
+        SELECT d.id,m.id AS message_id,m.seq::text,m.text,
+          CASE WHEN m.is_system THEN 'system' ELSE s.name END AS sender,m.created_at
+        FROM relay_connect_deliveries d JOIN relay_connect_messages m ON m.id=d.message_id
+        JOIN relay_connect_seats s ON s.id=m.sender_seat_id
+        WHERE d.room_id=$1 AND d.seat_id=$2 AND d.acknowledged_at IS NULL ORDER BY m.seq LIMIT 100`, [roomId, seat.id]);
+      return { messages: rows.rows.map(row => ({ delivery_id: row.id, message_id: row.message_id,
+        seq: Number(row.seq), text: row.text, sender: row.sender, created_at: row.created_at.toISOString() })) };
+    });
+  }
+
+  /** Bounded HTTP long poll. Idle probes are read-only and do not lock the room. */
+  async inboxWait(roomId: string, proof: SeatProof, acknowledge: string[] = [], waitMs = 0,
+    disconnected?: AbortSignal): Promise<{ messages: Awaited<ReturnType<ConnectStore["inbox"]>>["messages"];
+      retry_after_ms?: number }> {
+    if (!Number.isInteger(waitMs) || waitMs < 0 || waitMs > 25_000)
+      throw new ConnectError("connect_invalid_request", 400);
+    if (disconnected?.aborted) return { messages: [] };
+    const deadline = Date.now() + waitMs;
+    const first = await this.inbox(roomId, proof, acknowledge);
+    if (first.messages.length || Date.now() >= deadline || disconnected?.aborted) return first;
+    const seatId = await this.db.transaction(async tx => {
+      const room = await roomFor(tx, roomId, true); active(room, this.now());
+      return (await seatFor(tx, roomId, proof)).id;
+    });
+    const key = `${roomId}:${seatId}`;
+    const previous = this.waiters.get(key);
+    if (!previous && this.waiters.size >= this.maxWaiters) return { messages: [], retry_after_ms: 1000 };
+    const generation = await this.db.transaction(async tx => {
+      const room = await roomFor(tx, roomId, true); active(room, this.now());
+      if ((await seatFor(tx, roomId, proof)).id !== seatId) throw forbidden();
+      const row = await tx.query<{ inbox_wait_generation: string }>(`UPDATE relay_connect_seats
+        SET inbox_wait_generation=inbox_wait_generation+1 WHERE id=$1
+        RETURNING inbox_wait_generation::text`, [seatId]);
+      return row.rows[0]!.inbox_wait_generation;
+    });
+    const column = proof.binding ? "binding_hash" : "token_hash";
+    const secret = proof.binding ?? proof.token;
+    if (!secret) throw forbidden();
+    const secretHash = hashSecret(secret);
+    previous?.abort();
+    const controller = new AbortController();
+    this.waiters.set(key, controller);
+    const abort = () => controller.abort();
+    disconnected?.addEventListener("abort", abort, { once: true });
+    type WaitProbe = Pick<Room, "state" | "expires_at" | "host_user_id" | "workspace_id"> & {
+      seat_id: string | null; left_at: Date | null; inbox_wait_generation: string | null; has_pending: boolean;
+    };
+    const probe = async () => {
+      const rows = await this.db.query<WaitProbe>(`SELECT r.state,r.expires_at,r.host_user_id,r.workspace_id,
+        s.id AS seat_id,s.left_at,s.inbox_wait_generation::text,
+        EXISTS (SELECT 1 FROM relay_connect_deliveries d WHERE d.room_id=r.id AND d.seat_id=s.id
+          AND d.acknowledged_at IS NULL) AS has_pending
+        FROM relay_connect_rooms r LEFT JOIN relay_connect_seats s
+          ON s.room_id=r.id AND s.id=$2 AND s.${column}=$3 WHERE r.id=$1`,
+      [roomId, seatId, secretHash]);
+      const row = rows.rows[0];
+      if (!row) throw missing();
+      active(row, this.now());
+      if (!row.seat_id || row.left_at) throw forbidden();
+      return { current: row.inbox_wait_generation === generation, pending: row.has_pending };
+    };
+    try {
+      while (Date.now() < deadline && !controller.signal.aborted && !disconnected?.aborted) {
+        await new Promise<void>(resolve => {
+          const done = () => { clearTimeout(timer); controller.signal.removeEventListener("abort", done); resolve(); };
+          const timer = setTimeout(done, Math.min(1_000, Math.max(1, deadline - Date.now())));
+          controller.signal.addEventListener("abort", done, { once: true });
+        });
+        if (controller.signal.aborted || disconnected?.aborted) break;
+        const current = await probe();
+        if (!current.current) break;
+        if (!current.pending) continue;
+        const result = await this.inbox(roomId, proof);
+        if (controller.signal.aborted || disconnected?.aborted) break;
+        if (!(await probe()).current) break;
+        if (result.messages.length) return result;
+      }
+      return { messages: [] };
+    } finally {
+      disconnected?.removeEventListener("abort", abort);
+      if (this.waiters.get(key) === controller) this.waiters.delete(key);
+    }
+  }
+
+  async status(roomId: string, proof: SeatProof) {
+    return this.db.transaction(async tx => {
+      const room = await roomFor(tx, roomId, true); active(room, this.now());
+      const seat = await seatFor(tx, roomId, proof);
+      const roster = await tx.query<{ name: string; role: string; joined_at: Date }>(
+        `SELECT name,role,joined_at FROM relay_connect_seats WHERE room_id=$1 AND left_at IS NULL ORDER BY joined_at,id`, [roomId]);
+      return { connect_id: room.id, task: room.task, expires_at: room.expires_at.toISOString(),
+        role: seat.role, participants: roster.rows.map(row => ({ ...row, joined_at: row.joined_at.toISOString() })),
+        saved: room.save_enabled };
+    });
+  }
+
+  async extend(roomId: string, proof: SeatProof, minutes: number) {
+    if (!Number.isInteger(minutes) || minutes < 1 || minutes > CONNECT_MAX_MINUTES) throw new ConnectError("connect_invalid_request", 400);
+    return this.db.transaction(async tx => {
+      const room = await roomFor(tx, roomId, true); active(room, this.now());
+      const seat = await seatFor(tx, roomId, proof); if (seat.role !== "host") throw forbidden();
+      const expiry = new Date(Math.min(room.expires_at.getTime() + minutes * 60_000, this.now().getTime() + CONNECT_MAX_MINUTES * 60_000));
+      await tx.query(`UPDATE relay_connect_rooms SET expires_at=$2 WHERE id=$1`, [roomId, expiry]);
+      return { connect_id: roomId, expires_at: expiry.toISOString() };
+    });
+  }
+
+  async end(roomId: string, proof: SeatProof, force = false) {
+    return this.db.transaction(async tx => {
+      const room = await roomFor(tx, roomId, true); active(room, this.now());
+      const seat = await seatFor(tx, roomId, proof); if (seat.role !== "host") throw forbidden();
+      const unread = await tx.query<{ count: string }>(`SELECT count(*)::text AS count FROM relay_connect_deliveries d
+        JOIN relay_connect_seats s ON s.id=d.seat_id
+        WHERE d.room_id=$1 AND d.acknowledged_at IS NULL AND s.left_at IS NULL`, [roomId]);
+      const count = Number(unread.rows[0]?.count ?? 0);
+      if (count && !force) throw new ConnectError("connect_unread", 409, count);
+      await tx.query(`UPDATE relay_connect_rooms SET state='ended',ended_at=$2 WHERE id=$1`, [roomId, this.now()]);
+      await tx.query(`UPDATE relay_connect_seats SET binding_hash=NULL,token_hash=NULL,
+        wake_address=NULL,wake_pending=false,wake_started_at=NULL WHERE room_id=$1`, [roomId]);
+      await tx.query(`DELETE FROM relay_connect_messages WHERE room_id=$1`, [roomId]);
+      return { connect_id: roomId, ended: true };
+    });
+  }
+
+  async optOut(roomId: string, proof: SeatProof) {
+    return this.db.transaction(async tx => {
+      const room = await roomFor(tx, roomId, true);
+      if (proof.claim) {
+        if (!proof.claim.startsWith("rc_claim_") || proof.claim.length > 128) throw forbidden();
+        const guest = await tx.query(`SELECT 1 FROM relay_connect_seats WHERE room_id=$1 AND role='guest'
+          AND claim_hash=$2 AND claim_consumed_at IS NULL AND claim_expires_at>$3 LIMIT 1`,
+          [roomId, hashSecret(proof.claim), this.now()]);
+        if (!guest.rows.length) throw forbidden();
+      } else {
+        active(room, this.now());
+        await seatFor(tx, roomId, proof, true);
+      }
+      await disableSaving(tx, roomId);
+      return { connect_id: roomId, saved: false, claim_expires_at: null };
+    });
+  }
+
+  async optOutByParticipant(roomId: string, userId: string, workspaceId: string) {
+    return this.db.transaction(async tx => {
+      await roomFor(tx, roomId, true);
+      const access = await tx.query(`SELECT 1 FROM relay_connect_seats s JOIN relay_connect_rooms r ON r.id=s.room_id
+        WHERE s.room_id=$1 AND s.user_id=$2 AND (
+          (s.role='host' AND r.workspace_id=$3 AND EXISTS (SELECT 1 FROM organization_memberships m
+            WHERE m.user_id=$2 AND m.organization_id=r.organization_id))
+          OR (s.role='guest' AND s.guest_workspace_id=$3 AND r.host_user_id IS DISTINCT FROM $2 AND
+            EXISTS (SELECT 1 FROM workspaces w JOIN organization_memberships m
+              ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=$2))) LIMIT 1`,
+        [roomId, userId, workspaceId]);
+      if (!access.rows.length) throw missing();
+      await disableSaving(tx, roomId);
+      return { connectId: roomId, saved: false, claimExpiresAt: null };
+    });
+  }
+
+  /** Persistent counters are shared by all API replicas. The caller supplies the trusted-proxy resolved address. */
+  async admitCreate(userId: string): Promise<void> {
+    const start = new Date(Math.floor(this.now().getTime() / 3_600_000) * 3_600_000);
+    const result = await this.db.query<{ attempts: number }>(`INSERT INTO relay_connect_public_limits
+      (bucket_hash,operation,window_start,attempts) VALUES ($1,'create',$2,1)
+      ON CONFLICT (bucket_hash,operation,window_start) DO UPDATE
+        SET attempts=relay_connect_public_limits.attempts+1 RETURNING attempts`,
+    [hashSecret(`connect:create:${userId}`), start]);
+    if (result.rows[0]!.attempts > 60) throw new ConnectError("connect_rate_limited", 429);
+  }
+
+  async admitPublic(operation: "join" | "claim", roomId: string, address: string): Promise<void> {
+    const now = this.now();
+    const windowStart = new Date(Math.floor(now.getTime() / 60_000) * 60_000);
+    const buckets = [hashSecret(`connect:${operation}:room:${roomId}:${address}`),
+      hashSecret(`connect:${operation}:global:${address}`)];
+    const caps = operation === "join" ? [20, 60] : [5, 20];
+    await this.db.transaction(async tx => {
+      for (let i = 0; i < buckets.length; i++) {
+        const result = await tx.query<{ attempts: number }>(`INSERT INTO relay_connect_public_limits
+          (bucket_hash,operation,window_start,attempts) VALUES ($1,$2,$3,1)
+          ON CONFLICT (bucket_hash,operation,window_start) DO UPDATE SET attempts=relay_connect_public_limits.attempts+1
+          RETURNING attempts`, [buckets[i], operation, windowStart]);
+        if (result.rows[0]!.attempts > caps[i]!) throw new ConnectError("connect_rate_limited", 429);
+      }
+    });
+  }
+
+  async claim(roomId: string, claimSecret: string, userId: string, workspaceId: string) {
+    if (!claimSecret.startsWith("rc_claim_") || claimSecret.length > 128) throw forbidden();
+    return this.db.transaction(async tx => {
+      const room = await roomFor(tx, roomId, true);
+      if (!room.save_enabled) throw missing();
+      if (room.host_user_id === userId) throw forbidden();
+      const membership = await tx.query(`SELECT 1 FROM workspaces w JOIN organization_memberships m
+        ON m.organization_id=w.organization_id WHERE w.id=$1 AND m.user_id=$2 FOR SHARE OF m`, [workspaceId, userId]);
+      if (!membership.rows.length) throw forbidden();
+      const seat = await tx.query<Seat>(`SELECT * FROM relay_connect_seats WHERE room_id=$1 AND role='guest'
+        AND claim_hash=$2 AND claim_consumed_at IS NULL AND claim_expires_at>$3 FOR UPDATE`,
+        [roomId, hashSecret(claimSecret), this.now()]);
+      if (!seat.rows[0] || seat.rows[0].user_id) throw forbidden();
+      await tx.query(`UPDATE relay_connect_seats SET user_id=$2,guest_workspace_id=$3,
+        claim_hash=NULL,claim_consumed_at=$4 WHERE id=$1`,
+        [seat.rows[0].id, userId, workspaceId, this.now()]);
+      return { connect_id: roomId, claimed: true };
+    });
+  }
+
+  async listSaved(userId: string, workspaceId: string, cursor?: string) {
+    let after: { at: string; id: string } | undefined;
+    if (cursor !== undefined) {
+      try {
+        if (cursor.length > 256 || !/^[A-Za-z0-9_-]+$/.test(cursor) ||
+          Buffer.from(cursor, "base64url").toString("base64url") !== cursor) throw new Error("cursor");
+        const parsed: unknown = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
+        if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[0] !== "string" ||
+          typeof parsed[1] !== "string" || !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(parsed[1]))
+          throw new Error("cursor");
+        if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/.test(parsed[0]) ||
+          new Date(parsed[0]).toISOString().slice(0, 23) !== parsed[0].slice(0, 23)) throw new Error("cursor");
+        after = { at: parsed[0], id: parsed[1] };
+      } catch { throw new ConnectError("connect_invalid_cursor", 400); }
+    }
+    const rows = await this.db.query<{ id: string; task: string; created_at: Date; cursor_at: string;
+      expires_at: Date; ended_at: Date | null }>(`
+      SELECT DISTINCT r.id,r.task,r.created_at,r.expires_at,r.ended_at,
+        to_char(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_at
+      FROM relay_connect_rooms r
+      JOIN relay_connect_seats s ON s.room_id=r.id
+      WHERE r.save_enabled AND s.user_id=$1 AND (
+        (s.role='host' AND r.workspace_id=$2 AND EXISTS (SELECT 1 FROM organization_memberships m
+          WHERE m.user_id=$1 AND m.organization_id=r.organization_id))
+        OR (s.role='guest' AND s.guest_workspace_id=$2 AND r.host_user_id IS DISTINCT FROM $1 AND
+          EXISTS (SELECT 1 FROM workspaces w JOIN organization_memberships m
+            ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=$1)))
+      ${after ? "AND (r.created_at<$3::timestamptz OR (r.created_at=$3::timestamptz AND r.id<$4::uuid))" : ""}
+      ORDER BY r.created_at DESC,r.id DESC LIMIT 101`, after ? [userId, workspaceId, after.at, after.id] : [userId, workspaceId]);
+    const page = rows.rows.slice(0, 100);
+    const last = page[page.length - 1];
+    return { chats: page.map(row => ({ connectId: row.id, task: row.task,
+      createdAt: row.created_at.toISOString(), expiresAt: row.expires_at.toISOString(), endedAt: row.ended_at?.toISOString() ?? null })),
+      nextCursor: rows.rows.length > 100 && last
+        ? Buffer.from(JSON.stringify([last.cursor_at, last.id])).toString("base64url") : null };
+  }
+
+  async readSaved(roomId: string, userId: string, workspaceId: string, afterSeq = 0) {
+    if (!Number.isSafeInteger(afterSeq) || afterSeq < 0 || afterSeq > CONNECT_MESSAGE_CAP)
+      throw new ConnectError("connect_invalid_cursor", 400);
+    return this.db.transaction(async tx => {
+      const room = await roomFor(tx, roomId, true);
+      if (!room.save_enabled) throw missing();
+      await tx.query(`SELECT 1 FROM organization_memberships WHERE user_id=$1 FOR SHARE`, [userId]);
+      const access = await tx.query(`SELECT 1 FROM relay_connect_seats s JOIN relay_connect_rooms r ON r.id=s.room_id
+        WHERE s.room_id=$1 AND s.user_id=$2 AND (
+        (s.role='host' AND $3=r.workspace_id AND EXISTS (SELECT 1 FROM organization_memberships m
+          WHERE m.user_id=$2 AND m.organization_id=r.organization_id))
+        OR (s.role='guest' AND s.guest_workspace_id=$3 AND r.host_user_id IS DISTINCT FROM $2 AND
+          EXISTS (SELECT 1 FROM workspaces w JOIN organization_memberships m
+            ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=$2)))
+        LIMIT 1`, [roomId, userId, workspaceId]);
+      if (!access.rows.length) throw missing();
+      const messages = await tx.query<{ seq: string; name: string; text: string; created_at: Date }>(`
+        SELECT m.seq::text,CASE WHEN m.is_system THEN 'system' ELSE s.name END AS name,m.text,m.created_at FROM relay_connect_saved_messages m
+        JOIN relay_connect_seats s ON s.id=m.sender_seat_id WHERE m.room_id=$1 AND m.seq>$2
+        ORDER BY m.seq LIMIT 101`, [roomId, afterSeq]);
+      const page: Array<{ seq: number; sender: string; text: string; createdAt: string }> = [];
+      let bytes = Buffer.byteLength(JSON.stringify({ connectId: roomId, task: room.task, messages: [], nextCursor: null })) + 64;
+      let more = false;
+      for (const row of messages.rows) {
+        const message = { seq: Number(row.seq), sender: row.name, text: row.text, createdAt: row.created_at.toISOString() };
+        const size = Buffer.byteLength(JSON.stringify(message)) + 1;
+        if (page.length >= 100 || (page.length > 0 && bytes + size > 256 * 1024)) { more = true; break; }
+        page.push(message); bytes += size;
+      }
+      return { connectId: roomId, task: room.task, messages: page,
+        nextCursor: more ? page[page.length - 1]!.seq : null };
+    });
+  }
+
+  async deleteSaved(roomId: string, userId: string, workspaceId: string) {
+    return this.db.transaction(async tx => {
+      await roomFor(tx, roomId, true);
+      const access = await tx.query<{ id: string }>(`SELECT s.id FROM relay_connect_seats s
+        JOIN relay_connect_rooms r ON r.id=s.room_id WHERE s.room_id=$1 AND s.user_id=$2 AND (
+          (s.role='host' AND r.workspace_id=$3 AND EXISTS (SELECT 1 FROM organization_memberships m
+            WHERE m.user_id=$2 AND m.organization_id=r.organization_id))
+          OR (s.role='guest' AND s.guest_workspace_id=$3 AND r.host_user_id IS DISTINCT FROM $2 AND
+            EXISTS (SELECT 1 FROM workspaces w JOIN organization_memberships m
+              ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=$2)))`,
+        [roomId, userId, workspaceId]);
+      if (!access.rows.length) throw missing();
+      await tx.query(`UPDATE relay_connect_seats SET user_id=NULL WHERE id=ANY($1::uuid[])`, [access.rows.map(row => row.id)]);
+      const retained = await tx.query(`SELECT 1 FROM relay_connect_seats s
+        JOIN relay_connect_rooms r ON r.id=s.room_id WHERE s.room_id=$1 AND
+        ((s.role='host' AND r.workspace_id IS NOT NULL AND s.user_id=r.host_user_id AND
+          EXISTS (SELECT 1 FROM organization_memberships m
+            WHERE m.user_id=s.user_id AND m.organization_id=r.organization_id))
+        OR (s.role='guest' AND s.user_id IS NOT NULL AND r.host_user_id IS DISTINCT FROM s.user_id AND
+          EXISTS (SELECT 1 FROM workspaces w JOIN organization_memberships m
+            ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=s.user_id))
+        OR (s.role='guest' AND s.claim_hash IS NOT NULL AND s.claim_expires_at>$2)) LIMIT 1`,
+        [roomId, this.now()]);
+      if (!retained.rows.length) await tx.query(`DELETE FROM relay_connect_saved_messages WHERE room_id=$1`, [roomId]);
+      return { connectId: roomId, deleted: true };
+    });
+  }
+
+  async expire(limit = 100): Promise<number> {
+    return this.db.transaction(async tx => {
+      const rows = await tx.query<{ id: string }>(`SELECT id FROM relay_connect_rooms WHERE state='active' AND expires_at<=$1
+        ORDER BY expires_at LIMIT $2 FOR UPDATE SKIP LOCKED`, [this.now(), limit]);
+      if (!rows.rows.length) return 0;
+      const ids = rows.rows.map(row => row.id);
+      await tx.query(`UPDATE relay_connect_rooms SET state='expired' WHERE id=ANY($1::uuid[])`, [ids]);
+      await tx.query(`UPDATE relay_connect_seats SET binding_hash=NULL,token_hash=NULL,
+        wake_address=NULL,wake_pending=false,wake_started_at=NULL WHERE room_id=ANY($1::uuid[])`, [ids]);
+      await tx.query(`DELETE FROM relay_connect_messages WHERE room_id=ANY($1::uuid[])`, [ids]);
+      return ids.length;
+    });
+  }
+
+  async prune(): Promise<void> {
+    await this.db.transaction(async tx => {
+      const rooms = await tx.query<{ id: string }>(`SELECT id FROM relay_connect_rooms WHERE state<>'active' AND
+        cleaned_at IS NULL AND coalesce(ended_at,expires_at)<$1 ORDER BY expires_at LIMIT 100 FOR UPDATE SKIP LOCKED`,
+        [new Date(this.now().getTime() - 7 * 86_400_000)]);
+      if (rooms.rows.length) {
+        const ids = rooms.rows.map(row => row.id);
+        await tx.query(`DELETE FROM relay_connect_messages WHERE room_id=ANY($1::uuid[])`, [ids]);
+        await tx.query(`UPDATE relay_connect_rooms SET cleaned_at=$2 WHERE id=ANY($1::uuid[])`, [ids, this.now()]);
+      }
+      await tx.query(`DELETE FROM relay_connect_public_limits WHERE ctid IN
+        (SELECT ctid FROM relay_connect_public_limits WHERE window_start<$1 LIMIT 1000)`,
+        [new Date(this.now().getTime() - 86_400_000)]);
+      const expiredClaims = await tx.query<{ id: string }>(`SELECT id FROM relay_connect_seats
+        WHERE claim_expires_at<=$1 AND claim_hash IS NOT NULL LIMIT 100 FOR UPDATE SKIP LOCKED`, [this.now()]);
+      if (expiredClaims.rows.length) {
+        const ids = expiredClaims.rows.map(row => row.id);
+        await tx.query(`UPDATE relay_connect_seats SET claim_hash=NULL WHERE id=ANY($1::uuid[])`, [ids]);
+      }
+      const orphans = await tx.query<{ id: string }>(`SELECT r.id FROM relay_connect_rooms r WHERE
+        EXISTS (SELECT 1 FROM relay_connect_saved_messages m WHERE m.room_id=r.id) AND
+        NOT EXISTS (SELECT 1 FROM relay_connect_seats s WHERE s.room_id=r.id AND
+          ((s.role='host' AND r.workspace_id IS NOT NULL AND s.user_id=r.host_user_id AND
+            EXISTS (SELECT 1 FROM organization_memberships om
+              WHERE om.user_id=s.user_id AND om.organization_id=r.organization_id))
+          OR (s.role='guest' AND s.user_id IS NOT NULL AND r.host_user_id IS DISTINCT FROM s.user_id AND
+            EXISTS (SELECT 1 FROM workspaces w JOIN organization_memberships om
+              ON om.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND om.user_id=s.user_id))
+          OR (s.role='guest' AND s.claim_hash IS NOT NULL AND s.claim_expires_at>$1)))
+        ORDER BY r.created_at LIMIT 100 FOR UPDATE OF r SKIP LOCKED`, [this.now()]);
+      if (orphans.rows.length) await tx.query(`DELETE FROM relay_connect_saved_messages WHERE room_id=ANY($1::uuid[])`,
+        [orphans.rows.map(row => row.id)]);
+    });
+  }
+}

@@ -24,6 +24,7 @@ import { registerSlashyInboxTools, SLASHY_SERVER_INSTRUCTIONS } from "./slashy.j
 import { registerAgentRulesTools } from "./agent-rules-tools.js";
 import { registerSessionAccessTools } from "./session-access.js";
 import { registerDeviceApprovalTool } from "./device-approval.js";
+import { registerConnectTools } from "./connect-tools.js";
 import { registerOwnerInboxReview } from "./human-inbox.js";
 import { MCP_HISTORY_SCOPE } from "./oauth/protocol.js";
 
@@ -97,7 +98,7 @@ export function buildMcpServer(context: McpContext): McpServer {
   const launch = Boolean(context.launch);
   const capyPermits = Boolean(context.oauth && context.capyPermits);
   const sessionAccess = context.sessionAccess;
-  registerToolPlan(planToolGroups({ providerManagement: context.providerManagement, amp: Boolean(amp), factory: Boolean(factory), replicas: Boolean(replicas), webhookInbox: Boolean(webhookInbox), launch,capyPermits, grokRoutines: Boolean(context.grokRoutines), grokEvents: Boolean(context.grokRoutines?.cloudCopy), agentRules: Boolean(context.agentRules),
+  registerToolPlan(planToolGroups({ providerManagement: context.providerManagement, amp: Boolean(amp), factory: Boolean(factory), replicas: Boolean(replicas), webhookInbox: Boolean(webhookInbox), launch, connect: Boolean(context.connect), capyPermits, grokRoutines: Boolean(context.grokRoutines), grokEvents: Boolean(context.grokRoutines?.cloudCopy), agentRules: Boolean(context.agentRules),
     sessionAccess: Boolean(sessionAccess), staffReadGrant: context.authMode === "staff_read_grant", agentIdentity: context.authMode === "agent_identity",
     slashy: Boolean(context.oauth && context.slashy),
     deviceApproval: Boolean(context.oauth && context.webSessionId),
@@ -107,6 +108,7 @@ export function buildMcpServer(context: McpContext): McpServer {
     relayfacts: () => registerRelayfactsTools(server, context),
     relay_messaging: () => registerRelayMessaging(server, context),
     customer_support: () => registerCustomerSupportTool(server, context),
+    connect: () => registerConnectTools(server, context),
     capability_discovery: () => registerCapabilityDiscovery(server, context),
     owner_inbox_review: () => registerOwnerInboxReview(server, context),
     grok_routines: () => registerGrokRoutineTools(server, context),

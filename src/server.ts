@@ -1,5 +1,6 @@
 #!/usr/bin/env node
 import { ownerInbox } from "./human-inbox/requests.js";
+import { ConnectStore } from "./connect/store.js";
 import { createInboxAlertJob } from "./human-inbox/alert-job.js";
 import { createInboxMaintenance } from "./human-inbox/maintenance.js";
 import { decryptSecret } from "./crypto.js";
@@ -235,6 +236,8 @@ const delegationRetention = createDelegationRetention({
 });
 const providerCleanupAbort=new AbortController();
 let directoryRenewalTimer: ReturnType<typeof setInterval> | null = null;
+let connectExpiryTimer: ReturnType<typeof setInterval> | null = null;
+const connectStore = features.connect ? new ConnectStore(database) : null;
 let providerCleanup: Promise<void> | undefined;
 const providerCleanupTimer = admin?.flowProviders ? setInterval(() => {
   if (!providerCleanup) providerCleanup = admin.flowProviders!.cleanup(providerCleanupAbort.signal)
@@ -308,6 +311,16 @@ async function start(): Promise<void> {
   await once(server, "listening");
   if (bootstrapAbort.signal.aborted) return;
   directoryRenewalTimer = startDirectoryRenewal();
+  if (connectStore) {
+    let running = false;
+    connectExpiryTimer = setInterval(() => {
+      if (running) return;
+      running = true;
+      void connectStore.expire().then(() => connectStore.prune()).catch(() => console.error("[connect] expiry sweep failed"))
+        .finally(() => { running = false; });
+    }, 60_000);
+    connectExpiryTimer.unref();
+  }
   inboxMaintenance.start();
   console.log("[selfhost-api] listening", {
     host: config.host,
@@ -421,6 +434,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   const inboxStopped = inboxMaintenance.stop();
   if (providerCleanupTimer) clearInterval(providerCleanupTimer);
   if (directoryRenewalTimer) clearInterval(directoryRenewalTimer);
+  if (connectExpiryTimer) clearInterval(connectExpiryTimer);
   providerCleanupAbort.abort();
   // SQL is bounded too; never spend the entire shutdown budget waiting for pool acquisition.
   if (providerCleanup) await Promise.race([providerCleanup, delay(600,undefined,{ref:false})]);

@@ -63,6 +63,7 @@ export function registerCapabilityDiscovery(server: McpServer, context: McpConte
       replicas: Boolean(context.replicas),
       webhookInbox: Boolean(context.webhookInbox),
       launch: Boolean(context.launch),
+      connect: Boolean(context.connect),
       capyPermits: Boolean(context.oauth && context.capyPermits),
       customerSupport: Boolean(context.customerSupport),
       grokRoutines: Boolean(context.grokRoutines),
