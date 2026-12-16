@@ -12445,7 +12445,7 @@ paths:
               schema: { $ref: "#/components/schemas/SessionShareEventPage" }
         "400": { $ref: "#/components/responses/SessionShareBadRequest" }
         "409":
-          description: The underlying session changed between transcript pages; restart without a cursor.
+          description: The underlying session changed, including possibly during the first page. Restart without a cursor a bounded number of times, then show temporary unavailability.
           content:
             application/json:
               schema:
