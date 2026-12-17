@@ -15,7 +15,8 @@ either.
 uses Cloud's delegation error body, `{"error": "<message>", "code": "<code>"}`,
 with `Cache-Control: no-store`. An unexpected failure is `503 unavailable`.
 
-**Off by default.** Nothing changes until a workspace owner or admin sets
+New workspaces start with delegation enabled. Workspaces without a stored
+policy use the disabled fallback. An organization owner or admin can set
 `delegation_enabled` with `PUT /api/v1/workspaces/{ws}/delegates/policy`.
 Attestation also needs a signing key (below).
 
@@ -76,8 +77,7 @@ key and move the old public key into the previous list.
 
 ## Enablement checklist
 
-Delegation is off by default. Before a workspace turns `delegation_enabled`
-on in production, check each of these (decided 2026-11-23):
+Before using delegation in production, check each of these (decided 2026-11-23):
 
 - [ ] The real-Postgres delegation tests run in CI, not only locally (#286):
       they prove commit-safe audit paging, serialized consumption and the
@@ -153,9 +153,11 @@ code is `dlg_` followed by 24 random bytes in base64url. It is valid for 10
 minutes and stored only as its SHA-256. `claims/complete` answers
 `{claim_id, agent_id, owner_id}`. It refuses with:
 
-- `404 invalid_code` for an unknown, used or expired code;
-- `403 invalid_agent` when the token does not prove `agent_id`;
-- `409 already_bound`.
+- `404 invalid_code` when the pending code or the agent's Relaycast workspace
+  membership cannot be proven.
+- `403 not_enabled` when both proofs pass and delegation is disabled.
+- `409 already_bound` when the agent already has a binding or claim completion
+  loses a race.
 
 ## Grants
 
@@ -349,7 +351,9 @@ stripped. The cut is at 80 characters on a code point boundary, so an emoji is n
 - `own_owner`: the approval's owner is the recipient's owner.
 - `code_owners` (the relay-node default): additionally a code owner of each
   action's target.
-  - **Repo targets** (`owner/repo`, `owner/repo#N`) need CODEOWNERS from
+  - **Repo targets** (`owner/repo`, `owner/repo#N`, every `release`
+    target, and a `deploy` target that starts with a repo, such as
+    `owner/repo:prod`) need CODEOWNERS from
     GitHub, read through a verified, linked GitHub account. relay-control has
     no verified person-to-GitHub link, so these **fail closed** with
     `recipient_policy`. When they are supported, the rules are Cloud's: a
@@ -378,6 +382,20 @@ Cloud: a PR's number exists only once it is opened, so such a target could
 never be redeemed; it is refused at validation. A grant of `owner/repo`,
 `owner/repo#N` or `owner/*` covers every op on a covered PR. PR conditions and
 CODEOWNERS standing use the PR part.
+
+### push
+
+- **Approval target:** `owner/repo:<branch>@<40-hex sha>` (push that commit)
+  or `owner/repo:pr-open:<head>[-><base>]` (open a PR). The branch pushed, and
+  a PR's head, is never a shared branch such as `main`, `trunk` or `release/*`.
+- **Grant target:** `owner/repo` or `owner/*`, covering both operations.
+- **Conditions:** `not_before` only. Not single use by itself, but an approval
+  can be: one made through `request_owner_approval` always is, so a second
+  redeem answers `consumed`.
+- **Redeem:** opening a PR redeems. A branch push is always
+  `condition_unavailable` here: Cloud checks the live default branch and
+  protection first, and relay-control reads no GitHub state.
+- No preset and no legacy rule covers it: name it in a custom role or a grant.
 
 ### config_change (§5.1, §5.3)
 

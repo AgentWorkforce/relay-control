@@ -1,4 +1,6 @@
 import type { MemorySample } from "@agent-relay/spawn-placement";
+import { instant, label, record } from "./fields.js";
+import { harnessUsage, type HarnessUsage } from "./usage.js";
 
 /**
  * Placement facts read from a raw Relaycast node record: allowlisted fields
@@ -29,30 +31,19 @@ export type Placement = {
   memory: MemorySample | null;
   /** `metadata.configured.memory_floor_bytes`: a floor the node asks for; it can only raise the policy floor. */
   nodeFloorBytes: number | null;
+  /** Per harness, the subscription usage its `spawn:<harness>` capability reports under `metadata.live.usage`. */
+  usage: Record<string, HarnessUsage>;
 };
 
 const MAX_REPOSITORIES = 100;
 const REPOSITORY_KEY = /^[A-Za-z0-9_.-]{1,100}(?:\/[A-Za-z0-9_.-]{1,100})?$/;
 
-function record(value: unknown): Record<string, unknown> | null {
-  return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
-}
-function label(value: unknown, max: number): string | null {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  return trimmed.length > 0 && trimmed.length <= max && !/[\x00-\x1f\x7f]/.test(trimmed) ? trimmed : null;
-}
 function repositoryKey(value: unknown): string | null {
   return typeof value === "string" && REPOSITORY_KEY.test(value) &&
     value.split("/").every(segment => segment !== "." && segment !== "..") ? value : null;
 }
 function measure(value: unknown, integer = false): number | null {
   return typeof value === "number" && Number.isFinite(value) && value >= 0 && (!integer || Number.isInteger(value)) ? value : null;
-}
-function instant(value: unknown): { text: string; ms: number } | null {
-  if (typeof value !== "string" || value.length > 64) return null;
-  const ms = Date.parse(value);
-  return Number.isFinite(ms) ? { text: value, ms } : null;
 }
 
 export function spawnPlacement(node: Record<string, unknown>): Placement {
@@ -87,6 +78,12 @@ export function spawnPlacement(node: Record<string, unknown>): Placement {
   for (const entry of configured) {
     const value = entry.configured?.full_access;
     if (typeof value === "boolean" && !Object.hasOwn(fullAccess, entry.harness)) fullAccess[entry.harness] = value;
+  }
+  const usage: Record<string, HarnessUsage> = {};
+  for (const entry of configured) {
+    // One usage object per `spawn:<harness>` capability (relay-node spawn/wire.rs); the first of a repeated harness wins.
+    const reading = Object.hasOwn(usage, entry.harness) ? null : harnessUsage(entry.live?.usage);
+    if (reading) usage[entry.harness] = reading;
   }
   const resources = configured.map(entry => record(entry.live?.resources)).filter(Boolean);
   const first = (read: (resource: Record<string, unknown> | null) => number | null) =>
@@ -123,5 +120,6 @@ export function spawnPlacement(node: Record<string, unknown>): Placement {
     load: Object.values(load).some(value => value !== null) ? load : null,
     memory,
     nodeFloorBytes: floors.length === 0 ? null : Math.max(...floors),
+    usage,
   };
 }

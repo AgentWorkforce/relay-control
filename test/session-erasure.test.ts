@@ -282,6 +282,16 @@ test("classified active and failed receipts preserve null residual and flat swee
 test("session hard delete: owner erases, audits once, repeat is idempotent, membership kept", async (t) => {
   const { app, tenant, pipeline, path, internal, audits } = await setup(t);
   pipeline.state.reply = () => ({ status: 200, body: receipt(tenant.organizationId) });
+  const owner = await app.database.query<{ user_id: string }>(
+    "SELECT user_id FROM organization_memberships WHERE organization_id=$1 AND role='owner' LIMIT 1", [tenant.organizationId]);
+  const shareId = randomUUID();
+  await app.database.query(`INSERT INTO session_shares
+    (id,owner_user_id,owner_organization_id,owner_workspace_id,session_id,source,token_hash,expires_at)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,now()+interval '7 days')`,
+    [shareId, owner.rows[0]!.user_id, tenant.organizationId, tenant.workspaceId, SESSION, SOURCE, "a".repeat(64)]);
+  await app.database.query(`INSERT INTO session_share_receipts
+    (share_id,recipient_user_id,recipient_organization_id,recipient_workspace_id) VALUES ($1,$2,$3,$4)`,
+    [shareId, tenant.memberUserId, tenant.organizationId, tenant.workspaceId]);
   const members = async () => (await app.database.query(
     `SELECT 1 FROM organization_memberships WHERE organization_id = $1`, [tenant.organizationId],
   )).rows.length;
@@ -290,6 +300,8 @@ test("session hard delete: owner erases, audits once, repeat is idempotent, memb
   const first = await app.api(path, { method: "DELETE", token: tenant.ownerToken });
   assert.equal(first.status, 200);
   assert.equal(first.body.status, "completed");
+  assert.equal((await app.database.query("SELECT 1 FROM session_shares WHERE id=$1", [shareId])).rows.length, 0,
+    "verified erasure deletes its share and recipient receipt by cascade");
   for (const key of ["verificationClass", "legacyResidual", "sweepEndsAt", "sweepExpired", "failedPasses"]) {
     assert.equal(Object.hasOwn(first.body, key), false);
   }

@@ -54,6 +54,15 @@ before broker, then free capacity and measured load. With the memory policy
 at `rank` or `enforce`, a target that would take the launch now (free slots
 and memory) ranks above everything but permission; see [Free memory](#free-memory).
 
+Each target also carries `usage`, per harness, when its relay node reports the
+subscription usage of that harness's login (`metadata.live.usage`: `used_percent`,
+`exhausted`, `limited_until`, `plan`, `observed_at` and up to six `windows`;
+malformed readings are dropped). When you pass `harness` and that harness's
+login is exhausted with no `limited_until` or one still ahead, the target has
+`admissible: false`, is not offered as an alternative, and ranks after every
+target that is not limited, permission still first. Another harness's usage
+never counts, and launches are not refused for usage.
+
 ## Using the tools
 
 1. `list_relay_spawn_targets`: choose an `allowed` `target_node` and one of its

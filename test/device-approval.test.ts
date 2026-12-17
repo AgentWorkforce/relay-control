@@ -572,6 +572,7 @@ test("proof-bound collection rejects absent/wrong proof, mints once and preserve
   assert.equal(facts.rows[0]!.challenge_absent, true);
   assert(facts.rows[0]!.scopes.includes("cli:auth"));
   assert(!facts.rows[0]!.scopes.includes("mcp:desktop"));
+  await e.database.query("UPDATE delegation_policies SET delegation_enabled = false WHERE workspace_id = $1", [e.workspaceId]);
   const attested = await request(e.origin, `/cloud/api/v1/workspaces/${e.workspaceId}/messaging/delegation`, {
     method: "POST", token: refreshed.body.accessToken,
     body: { recipient_agent_id: "123456789012345678", recipient_token: "local-fixture-only",

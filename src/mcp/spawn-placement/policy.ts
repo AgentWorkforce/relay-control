@@ -6,6 +6,7 @@ import type { RelaySpawnTarget } from "../../messaging/relaycast.js";
 import { ownerName, why } from "./messages.js";
 import { spawnPlacement, type PlacementLoad } from "./parse.js";
 import { permission, type SpawnNodeOwner } from "./permission.js";
+import { usageLimited, type HarnessUsage } from "./usage.js";
 
 /**
  * Adapter between this server's launch targets and the shared placement
@@ -35,6 +36,8 @@ export type PlacedTarget = {
    */
   full_access?: Record<string, boolean>;
   load: PlacementLoad | null;
+  /** Per harness, the subscription usage the node reports; absent when it reports none. */
+  usage?: Record<string, HarnessUsage>;
   why: string;
   /** Present unless the memory policy is off: whether this target would take the launch now. */
   admissible?: boolean;
@@ -79,6 +82,7 @@ function candidate(target: RelaySpawnTarget, owner: SpawnNodeOwner | undefined, 
     harness_versions: placement.harnessVersions,
     ...(Object.keys(placement.fullAccess).length > 0 ? { full_access: placement.fullAccess } : {}),
     load: placement.load,
+    ...(Object.keys(placement.usage).length > 0 ? { usage: placement.usage } : {}),
     why: why(kind, owner, decision),
   };
   return {
@@ -90,16 +94,55 @@ function candidate(target: RelaySpawnTarget, owner: SpawnNodeOwner | undefined, 
   };
 }
 
+/*
+ * Subscription usage. The pinned `@agent-relay/spawn-placement` does not know
+ * usage yet, so this adapter applies it after the shared ranking; the shared
+ * package is to take this over (and the parser in ./usage.ts) once it does.
+ * Only the requested harness's usage counts: a target whose login for that
+ * harness is used up (exhausted, with no reset time or one still ahead) is not
+ * admissible and goes after every non-limited target with the same `allowed`.
+ */
+function limitedFor(entry: RankedTarget, harness: string | null, now: Date): boolean {
+  const usage = entry.candidate.placed.usage;
+  return harness !== null && !!usage && Object.hasOwn(usage, harness) && usageLimited(usage[harness], now);
+}
+function limitedClause(entry: RankedTarget, harness: string): string {
+  const usage = entry.candidate.placed.usage;
+  const until = usage && Object.hasOwn(usage, harness) ? usage[harness]!.limited_until : null;
+  return `Its ${harness} subscription is used up${until ? ` until ${until}` : ""}.`;
+}
+function demoteUsageLimited(ranked: RankedTarget[], harness: string | null, now: Date): RankedTarget[] {
+  if (harness === null) return ranked;
+  const limited = new Set(ranked.filter(entry => limitedFor(entry, harness, now)));
+  if (limited.size === 0) return ranked;
+  for (const entry of limited) entry.admissible = false;
+  // Stable: the shared order holds within each group; allowed targets stay ahead of not-allowed ones.
+  return ranked.map((entry, index) => ({ entry, index }))
+    .sort((a, b) => Number(b.entry.candidate.allowed) - Number(a.entry.candidate.allowed) ||
+      Number(limited.has(a.entry)) - Number(limited.has(b.entry)) || a.index - b.index)
+    .map(item => item.entry);
+}
+
 /** Best first, by the shared policy. With the policy off, targets carry no memory fields. */
 export function rankTargets(targets: RelaySpawnTarget[], owners: ReadonlyMap<string, SpawnNodeOwner>, userId: string,
   options: PlacementOptions = {}): PlacementRanking {
   const policy = options.policy ?? DEFAULT_MEMORY_POLICY;
-  const ranked = rankCandidates(targets.map(target => candidate(target, owners.get(target.id), userId, options.pending?.get(target.id))),
-    { harness: options.harness ?? null, policy, now: options.now ?? new Date() });
+  const now = options.now ?? new Date();
+  const shared = rankCandidates(targets.map(target => candidate(target, owners.get(target.id), userId, options.pending?.get(target.id))),
+    { harness: options.harness ?? null, policy, now });
+  const ranked = demoteUsageLimited(shared, options.harness ?? null, now);
   for (const entry of ranked) {
-    if (policy.mode === "off") continue;
-    const clause = memoryClause(entry.memory, options.harness);
-    entry.candidate.placed = { ...entry.candidate.placed, ...(clause ? { why: `${entry.candidate.placed.why} ${clause}` } : {}),
+    const limited = limitedFor(entry, options.harness ?? null, now);
+    if (policy.mode === "off") {
+      // Off keeps memory out of the output, but a used-up login is still reported.
+      if (limited) {
+        entry.candidate.placed = { ...entry.candidate.placed, why: `${entry.candidate.placed.why} ${limitedClause(entry, options.harness!)}`,
+          admissible: false };
+      }
+      continue;
+    }
+    const clauses = [memoryClause(entry.memory, options.harness), limited ? limitedClause(entry, options.harness!) : null].filter(Boolean);
+    entry.candidate.placed = { ...entry.candidate.placed, ...(clauses.length ? { why: [entry.candidate.placed.why, ...clauses].join(" ") } : {}),
       admissible: entry.admissible, memory: entry.memory };
   }
   return { targets: ranked.map(entry => entry.candidate.placed), ranked, policy };

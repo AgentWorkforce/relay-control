@@ -389,7 +389,8 @@ export function createIdentityModule(input: {
     if (auth.kind === "bootstrap") return;
     // Setting a password is an account action: only the dashboard's account
     // session carries it, never a CLI, Desktop or legacy token.
-    if (!auth.principal.scopes.includes(ACCOUNT_SCOPE) || auth.principal.pendingHandoff || auth.principal.handoff) {
+    if (!auth.principal.scopes.includes(ACCOUNT_SCOPE) || auth.principal.pendingHandoff || auth.principal.handoff ||
+        auth.principal.nonPersonalSignIn || auth.principal.provisionedByTokenId) {
       throw new IdentityHttpError(403, "reauthentication_required", `Sign in to the dashboard to ${action}`);
     }
     if (auth.principal.role !== "owner" && targetRole !== "member") {
