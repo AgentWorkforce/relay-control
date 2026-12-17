@@ -1167,6 +1167,11 @@ export class ConnectStore {
           s.role='guest' OR (s.role='host' AND (s.browser_host_controlled=false OR s.token_hash IS NOT NULL OR s.binding_hash IS NOT NULL
             OR EXISTS (SELECT 1 FROM relay_connect_saved_messages sm WHERE sm.room_id=s.room_id
               AND sm.sender_seat_id=s.id AND NOT sm.is_system))))
+        AND ($2::text='host' OR s.role<>'host' OR s.browser_host_controlled=false OR s.participated_at IS NOT NULL
+          OR EXISTS (SELECT 1 FROM relay_connect_saved_messages sm
+            JOIN relay_connect_saved_visibility v ON v.room_id=sm.room_id AND v.seq=sm.seq
+            WHERE sm.room_id=s.room_id AND sm.sender_seat_id=s.id AND NOT sm.is_system
+              AND v.seat_id=ANY($3::uuid[])))
         AND s.left_at IS NULL AND s.agent_departed_at IS NULL
         AND ($2::text='host' OR EXISTS (SELECT 1 FROM relay_connect_seats viewer WHERE viewer.id=ANY($3::uuid[])
           AND s.joined_at<COALESCE(viewer.left_at,'infinity'::timestamptz)
@@ -1179,6 +1184,11 @@ export class ConnectStore {
           s.role='guest' OR (s.role='host' AND (s.browser_host_controlled=false OR s.token_hash IS NOT NULL OR s.binding_hash IS NOT NULL
             OR EXISTS (SELECT 1 FROM relay_connect_saved_messages sm WHERE sm.room_id=s.room_id
               AND sm.sender_seat_id=s.id AND NOT sm.is_system))))
+        AND ($6::text='host' OR s.role<>'host' OR s.browser_host_controlled=false OR s.participated_at IS NOT NULL
+          OR EXISTS (SELECT 1 FROM relay_connect_saved_messages sm
+            JOIN relay_connect_saved_visibility v ON v.room_id=sm.room_id AND v.seq=sm.seq
+            WHERE sm.room_id=s.room_id AND sm.sender_seat_id=s.id AND NOT sm.is_system
+              AND v.seat_id=ANY($7::uuid[])))
         AND ($2::boolean=false OR s.left_at IS NOT NULL OR s.agent_departed_at IS NOT NULL)
         AND ($3::timestamptz IS NULL OR (s.joined_at,s.id)<($3::timestamptz,$4::uuid))
         AND ($6::text='host' OR EXISTS (SELECT 1 FROM relay_connect_seats viewer WHERE viewer.id=ANY($7::uuid[])

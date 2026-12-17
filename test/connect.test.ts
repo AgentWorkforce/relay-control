@@ -364,6 +364,8 @@ test("older servers can insert rooms, seats and messages without the new nullabl
     "legacy-guest");
   assert.equal((await rooms.liveMessages(roomId, { binding: "legacy-host-key" })).messages[0]?.sender,
     "legacy-guest");
+  await cp.database.query(`UPDATE relay_connect_seats SET user_id=$2,guest_workspace_id=$3,
+    left_at=clock_timestamp() WHERE id=$1`, [guest.rows[0]!.id, tenant.memberUserId, tenant.workspaceId]);
   const saved = await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { token: tenant.ownerToken });
   assert.equal(saved.status, 200, saved.text);
   assert.deepEqual(saved.body.participants.map((seat: { name: string }) => seat.name),
@@ -394,6 +396,12 @@ test("older servers can insert rooms, seats and messages without the new nullabl
   assert.ok(ended.body.participants.some((seat: { name: string }) => seat.name === "legacy-host"));
   assert.equal(ended.body.messages.find((message: { text: string }) =>
     message.text === "Legacy host text")?.sender, "legacy-host");
+  const formerGuest = await cp.api(`/cloud/api/v1/connect/saved/${roomId}`,
+    { token: tenant.memberToken });
+  assert.equal(formerGuest.status, 200, formerGuest.text);
+  assert.deepEqual(formerGuest.body.participants.map((seat: { name: string }) => seat.name),
+    ["legacy-guest"], "a former guest cannot learn a later legacy host agent's name");
+  assert.ok(formerGuest.body.messages.every((entry: { sender: string }) => entry.sender !== "legacy-host"));
 });
 
 test("a former guest's saved roster excludes people who joined after it left", async t => {
