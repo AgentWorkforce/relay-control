@@ -1134,7 +1134,8 @@ export class ConnectStore {
       // Room writers also hold the room lock before changing saved rows.
       const room = await roomFor(tx, roomId, "share");
       if (!room.save_enabled && (room.state !== "active" || room.expires_at <= this.now())) throw missing();
-      const access = await tx.query<{ id: string; role: "host" | "guest" }>(`SELECT s.id,s.role FROM relay_connect_seats s JOIN relay_connect_rooms r ON r.id=s.room_id
+      const access = await tx.query<{ id: string; role: "host" | "guest"; joined_at: Date;
+        left_at: Date | null }>(`SELECT s.id,s.role,s.joined_at,s.left_at FROM relay_connect_seats s JOIN relay_connect_rooms r ON r.id=s.room_id
         WHERE s.room_id=$1 AND s.user_id=$2 AND ((r.save_enabled AND s.saved_deleted_at IS NULL) OR
           (NOT r.save_enabled AND r.state='active' AND r.expires_at>$4 AND s.role='host')) AND (
         (s.role='host' AND $3=r.workspace_id AND EXISTS (SELECT 1 FROM organization_memberships m
@@ -1144,19 +1145,25 @@ export class ConnectStore {
             ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=$2 AND m.role<>'guest')))
         `, [roomId, userId, workspaceId, this.now()]);
       if (!access.rows.length) throw missing();
+      const viewer = access.rows[0]!;
       type ParticipantRow = { id: string; name: string; role: "host" | "guest";
         joined_at: Date; left_at: Date | null; agent_departed_at: Date | null };
       const roomActive = room.state === "active" && room.expires_at > this.now();
       const present = roomActive ? (await tx.query<ParticipantRow>(`SELECT id,name,role,joined_at,left_at,
         agent_departed_at FROM relay_connect_seats WHERE room_id=$1 AND participated_at IS NOT NULL
         AND left_at IS NULL AND agent_departed_at IS NULL
-        ORDER BY CASE WHEN role='host' THEN 0 ELSE 1 END,joined_at,id`, [roomId])).rows : [];
+        AND ($2::text='host' OR (joined_at<=COALESCE($3::timestamptz,'infinity'::timestamptz)
+          AND COALESCE(left_at,agent_departed_at,'infinity'::timestamptz)>=$4::timestamptz))
+        ORDER BY CASE WHEN role='host' THEN 0 ELSE 1 END,joined_at,id`,
+        [roomId, viewer.role, viewer.left_at, viewer.joined_at])).rows : [];
       const former = await tx.query<ParticipantRow>(`SELECT id,name,role,joined_at,left_at,
         agent_departed_at FROM relay_connect_seats WHERE room_id=$1 AND participated_at IS NOT NULL
         AND ($2::boolean=false OR left_at IS NOT NULL OR agent_departed_at IS NOT NULL)
         AND ($3::timestamptz IS NULL OR (joined_at,id)<($3::timestamptz,$4::uuid))
+        AND ($6::text='host' OR (joined_at<=COALESCE($7::timestamptz,'infinity'::timestamptz)
+          AND COALESCE(left_at,agent_departed_at,'infinity'::timestamptz)>=$8::timestamptz))
         ORDER BY joined_at DESC,id DESC LIMIT $5`, [roomId, roomActive, formerJoinedAt, formerId,
-        CONNECT_FORMER_PARTICIPANTS_PAGE + 1]);
+        CONNECT_FORMER_PARTICIPANTS_PAGE + 1, viewer.role, viewer.left_at, viewer.joined_at]);
       const formerPage = former.rows.slice(0, CONNECT_FORMER_PARTICIPANTS_PAGE);
       const participantsNextCursor = former.rows.length > CONNECT_FORMER_PARTICIPANTS_PAGE
         ? participantCursor(formerPage.at(-1)!) : null;

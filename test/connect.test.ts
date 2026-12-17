@@ -289,6 +289,36 @@ test("saved chat pages all present seats before bounded former participant histo
   assert.equal((await cp.api(`${path}?participantsCursor=invalid`, { token: tenant.ownerToken })).status, 400);
 });
 
+test("a former guest's saved roster excludes people who joined after it left", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const rooms = new ConnectStore(cp.database);
+  const host = await rooms.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
+    userId: owner.userId, binding: joinKey(), task: "Sequential guests", name: "host", minutes: 60,
+    origin: cp.config.dashboardUrl });
+  const first = await rooms.join({ roomId: host.connect_id, name: "first-guest", joinKey: joinKey() });
+  await rooms.send(host.connect_id, { token: first.token }, "First guest text");
+  await rooms.leave(host.connect_id, { token: first.token });
+  const second = await rooms.join({ roomId: host.connect_id, name: "later-guest", joinKey: joinKey() });
+  await rooms.send(host.connect_id, { token: second.token }, "Later guest text");
+  const claim = await cp.api(`/cloud/api/v1/connect/saved/${host.connect_id}/claim`, { method: "POST",
+    token: tenant.memberToken, body: { claimSecret: first.claim_secret } });
+  assert.equal(claim.status, 200, claim.text);
+  const guestCopy = await cp.api(`/cloud/api/v1/connect/saved/${host.connect_id}`,
+    { token: tenant.memberToken });
+  assert.equal(guestCopy.status, 200, guestCopy.text);
+  assert.deepEqual(guestCopy.body.participants.map((seat: { name: string }) => seat.name),
+    ["host", "first-guest"]);
+  assert.ok(guestCopy.body.messages.every((message: { text: string }) =>
+    message.text !== "Later guest text"));
+  const hostCopy = await cp.api(`/cloud/api/v1/connect/saved/${host.connect_id}`,
+    { token: tenant.ownerToken });
+  assert.ok(hostCopy.body.participants.some((seat: { name: string }) => seat.name === "later-guest"));
+});
+
 test("browser host can find and end an active room after saving is stopped", async t => {
   const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
   t.after(() => cp.stop());

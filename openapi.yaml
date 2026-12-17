@@ -13061,7 +13061,7 @@ paths:
         - { name: participantsCursor, in: query, required: false, description: Next former-participant cursor from the previous page. Current seats are repeated first on every page., schema: { type: string, maxLength: 200 } }
       responses:
         "200":
-          description: Bounded page of saved messages only, never underlying sessions. All current participants appear first, followed by up to 32 former participants; participantsNextCursor pages the former history. Sender names are captured when each message is sent. The whole JSON response is at most 256 KiB. After opt-out, an active host receives saved false, empty task and messages; other callers and ended unsaved rooms receive 404. Authorization is rechecked on every page.
+          description: Bounded page of saved messages only, never underlying sessions. All current participants visible to the caller appear first, followed by up to 32 former participants; participantsNextCursor pages the former history. A guest sees participants only from its own time in the chat. Sender names are captured when each message is sent. The whole JSON response is at most 256 KiB. After opt-out, an active host receives saved false, empty task and messages; other callers and ended unsaved rooms receive 404. Authorization is rechecked on every page.
           content:
             application/json:
               schema:
