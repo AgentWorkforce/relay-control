@@ -6271,7 +6271,8 @@ paths:
             free text (501 `unsupported_by_backend`, reason `agent_with_text`).
             Buffered sessions are not included. 501 reason
             `agent_filter_not_ready` until the backend's agent catalog is ready.
-            On the read API, `project`, `since` and `until` are not available.
+            `since` and `until` filter last activity through the directory's
+            native date bounds. Project filtering retains exact project IDs.
             The response adds `agent`, `ignoredAgents` and `agentMatch`.
           schema:
             type: string
@@ -6293,6 +6294,11 @@ paths:
         - $ref: "#/components/parameters/SessionSource"
         - name: project
           in: query
+          description: |
+            Exact recorded project ID. Control narrows with the directory's
+            projectContains filter, then retains exact IDs. A page can be empty
+            with nextCursor set; continue with the same filters. IDs over the
+            directory's 200-character limit return 501 param_project.
           schema:
             type: string
             maxLength: 512
