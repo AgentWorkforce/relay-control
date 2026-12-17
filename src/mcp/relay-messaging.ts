@@ -45,7 +45,31 @@ function channelPostKey(sessionId: string | undefined, requestId: string | numbe
     input.channel, input.thread_id ?? null, input.text, ...(input.owner_approval ? [input.owner_approval] : [])])).slice(0, 32);
 }
 
-export function registerRelayMessaging(server: McpServer, context: McpContext): void {
+/** Every way to name an actor; a managed chat always acts as its own verified identity, so it is offered none. */
+const ACTOR_FIELDS = ["as", "as_person", "hosted"] as const;
+const managedAs = z.string().trim().min(1).max(512).optional();
+
+/**
+ * The server as a desktop-managed chat sees it. Its tools/list leaves out the
+ * actor fields, so a model has nothing to fill in. A call still validates
+ * them, because a client may hold an older list: dropping an unknown `as`
+ * would send as this chat when another agent was named. relayService accepts
+ * the chat's own name or address and refuses any other.
+ */
+function managedChatServer(server: McpServer, context: McpContext): McpServer {
+  if (context.oauth || !(context.desktopCall.required || context.desktopCall.provider !== undefined)) return server;
+  const registerTool = server.registerTool.bind(server) as (...args: unknown[]) => unknown;
+  return { registerTool: (name: string, config: { inputSchema?: Record<string, unknown> }, ...rest: unknown[]) => {
+    const inputSchema = config.inputSchema;
+    if (!inputSchema || !("as" in inputSchema)) return registerTool(name, config, ...rest);
+    const shape = { ...inputSchema, as: managedAs };
+    if (context.listingTools) for (const field of ACTOR_FIELDS) delete (shape as Record<string, unknown>)[field];
+    return registerTool(name, { ...config, inputSchema: shape }, ...rest);
+  } } as unknown as McpServer;
+}
+
+export function registerRelayMessaging(base: McpServer, context: McpContext): void {
+  const server = managedChatServer(base, context);
   const sessionId = context.relay.sessionId;
   const run = async (fn: (service: ReturnType<typeof relayService>) => Promise<unknown>, operation?: RelayToolOperation) => {
     try {
