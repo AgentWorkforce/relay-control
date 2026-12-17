@@ -56,6 +56,8 @@ test("Dot and Grok Bot through the Control MCP server", async t => {
     const owner = relay.owner(actor);
     const app = relay.user(actor);
     await assert.rejects(owner.connect({ ...binding, address: "wrong@cloud-1000" }));
+    // A hosted Events inbox may expose only a name. Never route by name alone.
+    if (dot) await assert.rejects(owner.connect({ ...binding, address: peer.name }), { name: "ZodError" });
     if (!dot) {
       await assert.rejects(owner.connect(binding), /Assistant unavailable/);
       await db.query("UPDATE grok_bot_routines SET cloud_copy=true,reply_mode='answer',from_filter='other' WHERE grant_id=$1",[grantId]);

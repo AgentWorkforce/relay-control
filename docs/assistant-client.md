@@ -11,6 +11,8 @@ The trusted host constructs one AssistantRelay per application and environment. 
 | dot | A specific active ChatGPT Events chat identity ID and exact roster address | Relay DM. Background delivery depends on the chat's event subscription. |
 | grok-bot | An active Grok Bot grant ID with an answer-enabled Cloud-copy routine and exact roster address | Relay DM. The sender filter must allow the actual inbox identity. Polling routines require a poll. |
 
+A live Dot inbox can have a roster name but no machine address. The client rejects these bindings. Do not invent an address or fall back to sending partner data by name. Supporting these inboxes requires a send operation that checks the intended immutable recipient ID before delivery and a receipt that confirms it. The simulated Dot fixture covers an addressed peer only.
+
 The host must authenticate the owner independently and present the application, user and exact assistant before calling owner.connect. Check consent again for each approval. The database resolver checks current grants, workspace membership, resource, token family, scopes and identity on use. A send receipt only means Relay accepted the message.
 
 ```ts
