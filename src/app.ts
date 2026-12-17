@@ -1644,8 +1644,17 @@ export function createApp(input: {
           response.writeHead(302, { location: new URL(publicPath, dashboardOrigin).toString() });
           response.end(); return;
         }
-        const preview = await shareService.preview(token);
         const accept = request.headers.accept ?? "";
+        let preview: Awaited<ReturnType<SessionShareService["preview"]>>;
+        try { preview = await shareService.preview(token); }
+        catch (error) {
+          if (!(error instanceof ShareError) || error.status !== 404 || !accept.includes("text/html")) throw error;
+          const nonce = randomUUID().replaceAll("-", "");
+          response.setHeader("content-security-policy", `default-src 'none'; style-src 'nonce-${nonce}'; base-uri 'none'; frame-ancestors 'none'`);
+          const body = page("Shared session unavailable", "<h1>Shared session unavailable</h1><p>This link is no longer available.</p>", "", "", nonce)
+            .replace("</head>", `<meta name="robots" content="noindex,nofollow,noarchive"><meta name="referrer" content="no-referrer"></head>`);
+          text(response, 404, body, "text/html"); return;
+        }
         if (accept.includes("text/html")) {
           const nonce = randomUUID().replaceAll("-", "");
           response.setHeader("content-security-policy", `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'`);
