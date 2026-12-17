@@ -312,6 +312,45 @@ test("once ready, the node's own approval profile replaces what the target adver
   assert.deepEqual(ready.applied, { approval_profile: "requester", approval_profile_source: "node_default", prompts_to: "spawning_agent" });
 });
 
+test("once ready, a node that does not report its default gets no described default", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, fullAccess: false })]);
+  env.world.spawnOutcome.output = { approval_profile: "requester", approval_profile_source: "node_default", prompts_to: "machine_owner" };
+  await env.claim("node-1");
+  const client = await env.connect();
+  const receipt = data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") }));
+  const status = data(await client.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } }));
+  assert.equal(status.status, "ready");
+  assert.equal(status.applied_approval_profile, "requester");
+  assert.equal(status.prompts_to, "machine_owner");
+  assert.equal("node_default_profile" in status, false);
+  assert.equal("full_access_available" in status, false);
+  assert.equal("full_access_note" in status, false);
+});
+
+for (const promptsTo of ["spawning_agent", "machine_owner", undefined]) {
+  test(`once ready, an applied interactive default passes through without a full-access note (prompts_to ${promptsTo})`, async (t) => {
+    const env = await setup(t);
+    // A node that reports its default, but not this harness's full-access setting.
+    env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, defaults: true })]);
+    env.world.spawnOutcome.output = { approval_profile: "interactive", approval_profile_source: "node_default",
+      ...(promptsTo ? { prompts_to: promptsTo } : {}) };
+    await env.claim("node-1");
+    const client = await env.connect();
+    const receipt = data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") }));
+    const rows = await env.database.query<{ audit: Array<Record<string, unknown>> }>("SELECT audit FROM relay_spawns WHERE id = $1", [receipt.spawn_id]);
+    assert.equal(rows.rows[0]!.audit[0]!.approval_default, true);
+    assert.equal("full_access" in rows.rows[0]!.audit[0]!, false);
+    const status = data(await client.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } }));
+    assert.equal(status.applied_approval_profile, "interactive");
+    assert.equal(status.node_default_profile, "interactive");
+    if (promptsTo) assert.equal(status.prompts_to, promptsTo);
+    else assert.equal("prompts_to" in status, false);
+    assert.equal("full_access_available" in status, false);
+    assert.equal("full_access_note" in status, false);
+  });
+}
+
 test("the note says a harness the node refuses prompts for refuses what would ask", async (t) => {
   const env = await setup(t);
   env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, defaults: true, fullAccess: false, harnesses: ["opencode"] })]);

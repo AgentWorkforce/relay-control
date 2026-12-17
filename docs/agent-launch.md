@@ -296,8 +296,11 @@ node's own `approval_profile`, `approval_profile_source` and `prompts_to`
 replace the advertisement (`applied_approval_profile`,
 `applied_approval_profile_source`, `prompts_to`, and `node_default_profile`
 derived from them, also when no `full_access` was advertised); the node's
-free-text note is never kept. Older nodes keep their earlier default, and no default is described
-for them. `list_relay_spawn_targets` shows the per-harness `full_access`.
+free-text note is never kept. The reservation records `approval_default: true`
+for such a target, and only then is a default described after readiness:
+`node_default_profile` is the profile the node applied, with the full-access
+note only for `requester`. Older nodes keep their earlier default, and no default is described
+for them, before or after readiness. `list_relay_spawn_targets` shows the per-harness `full_access`.
 
 Explicit `requester` sends approvable prompts to the authenticated spawning
 agent, not to the machine owner, who may still answer and is sent them only if

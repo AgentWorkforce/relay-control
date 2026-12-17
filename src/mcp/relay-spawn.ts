@@ -105,6 +105,8 @@ export type SpawnFailure = { code: string; message: string; node: string; harnes
 export type SpawnAudit = { event: string; at: string; failure?: SpawnFailure; approval_profile?: RelayApprovalProfile | "node_default";
   /** With `node_default`: the target's advertised full-access setting for the harness when reserved, if it said. */
   full_access?: boolean;
+  /** With `node_default`: true when the target advertised `relay:spawn-approval-default:v1`, so its default may be described. */
+  approval_default?: boolean;
   /** At readiness: the approval profile the node says it applied, on current nodes. */
   applied?: RelaySpawnApplied };
 
@@ -114,10 +116,10 @@ export type SpawnAudit = { event: string; at: string; failure?: SpawnFailure; ap
  * `relay:spawn-approval-default:v1` says; older nodes keep their earlier
  * default, which this does not describe.
  */
-function advertisedFullAccess(target: RelaySpawnTarget, cli: string): { full_access?: boolean } {
+function advertisedFullAccess(target: RelaySpawnTarget, cli: string): { approval_default?: true; full_access?: boolean } {
   if (!target.approvalDefaultSupported) return {};
   const advertised = spawnPlacement(target.raw).fullAccess;
-  return Object.hasOwn(advertised, cli) ? { full_access: advertised[cli]! } : {};
+  return { approval_default: true, ...(Object.hasOwn(advertised, cli) ? { full_access: advertised[cli]! } : {}) };
 }
 
 /**
@@ -146,15 +148,23 @@ export function nodeDefaultProfile(cli: string, fullAccess: boolean | undefined,
 function approvalFields(row: SpawnRow) {
   const reserved = row.audit.find(entry => entry.event === "reserved");
   const requested = reserved?.approval_profile ?? "node_default";
+  // Whether the target advertised the default contract when reserved. Rows
+  // reserved before `approval_default` was recorded kept `full_access` only
+  // for such targets.
+  const describesDefault = requested === "node_default" && (reserved?.approval_default === true || reserved?.full_access !== undefined);
   const applied = row.audit.find(entry => entry.event === "ready")?.applied;
   if (applied) {
+    const promptsTo = applied.prompts_to ? { prompts_to: applied.prompts_to } : {};
     return { approval_profile: requested, applied_approval_profile: applied.approval_profile,
       ...(applied.approval_profile_source ? { applied_approval_profile_source: applied.approval_profile_source } : {}),
-      ...(requested === "node_default"
-        ? nodeDefaultProfile(row.cli, applied.approval_profile === "full_access", applied.prompts_to)
-        : applied.prompts_to ? { prompts_to: applied.prompts_to } : {}) };
+      ...(!describesDefault ? promptsTo
+        // The node's answer is authoritative: pass its profile through, and
+        // word the full-access note only for the requester default.
+        : applied.approval_profile === "requester" ? nodeDefaultProfile(row.cli, false, applied.prompts_to)
+          : applied.approval_profile === "full_access" ? nodeDefaultProfile(row.cli, true)
+            : { node_default_profile: applied.approval_profile, ...promptsTo }) };
   }
-  return { approval_profile: requested, ...(requested === "node_default" ? nodeDefaultProfile(row.cli, reserved?.full_access) : {}) };
+  return { approval_profile: requested, ...(describesDefault ? nodeDefaultProfile(row.cli, reserved?.full_access) : {}) };
 }
 export type SpawnRow = SpawnOwner & {
   id: string; idempotencyHash: string; requestHash: string; agentName: string; cli: string; nodeId: string; state: SpawnState;
