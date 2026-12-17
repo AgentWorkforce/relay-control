@@ -718,9 +718,8 @@ export class ConnectStore {
   async status(roomId: string, proof: SeatProof, address?: string) {
     return this.admitted(roomId, proof, "status", async () => {
       const room = await roomFor(this.db, roomId); active(room, this.now());
-      const tx = this.db;
-      const seat = await seatFor(tx, roomId, proof);
-      const roster = await tx.query<{ name: string; role: string; joined_at: Date }>(
+      const seat = await seatFor(this.db, roomId, proof);
+      const roster = await this.db.query<{ name: string; role: string; joined_at: Date }>(
         `SELECT name,role,joined_at FROM relay_connect_seats WHERE room_id=$1 AND left_at IS NULL ORDER BY joined_at,id`, [roomId]);
       return { connect_id: room.id, state: "active" as const,
         task: room.task, expires_at: room.expires_at.toISOString(),
@@ -733,15 +732,29 @@ export class ConnectStore {
   async liveMessages(roomId: string, proof: SeatProof, afterSeq = 0, address?: string) {
     if (!Number.isSafeInteger(afterSeq) || afterSeq < 0)
       throw new ConnectError("connect_invalid_cursor", 400);
-    return this.admitted(roomId, proof, "messages", async seatId => {
-      const room = await roomFor(this.db, roomId); active(room, this.now());
-      const rows = await this.db.query<{ seq: string; sender: string; text: string; created_at: Date }>(`
-        SELECT m.seq::text,CASE WHEN m.is_system THEN 'system' ELSE s.name END AS sender,
-          m.text,m.created_at FROM relay_connect_messages m
-        JOIN relay_connect_seats s ON s.id=m.sender_seat_id
-        WHERE m.room_id=$1 AND m.seq>$2 AND (m.sender_seat_id=$3 OR EXISTS (
-          SELECT 1 FROM relay_connect_deliveries d WHERE d.message_id=m.id AND d.seat_id=$3))
-        ORDER BY m.seq LIMIT 101`, [roomId, afterSeq, seatId]);
+    return this.admitted(roomId, proof, "messages", seatId => this.db.transaction(async tx => {
+      // Membership, save policy and both message sources share one snapshot.
+      await tx.exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
+      const room = await roomFor(tx, roomId); active(room, this.now());
+      const seat = await seatFor(tx, roomId, proof);
+      if (seat.id !== seatId || seat.role !== "host") throw forbidden();
+      const rows = await tx.query<{ seq: string; sender: string; text: string; created_at: Date }>(`
+        SELECT DISTINCT ON (visible.seq) visible.seq::text,
+          CASE WHEN visible.is_system THEN 'system' ELSE sender.name END AS sender,
+          visible.text,visible.created_at FROM (
+          SELECT m.seq,m.sender_seat_id,m.is_system,m.text,m.created_at,0 AS source
+          FROM relay_connect_messages m WHERE m.room_id=$1 AND m.seq>$2
+            AND (m.sender_seat_id=$3 OR EXISTS (SELECT 1 FROM relay_connect_deliveries d
+              WHERE d.message_id=m.id AND d.seat_id=$3))
+          UNION ALL
+          SELECT m.seq,m.sender_seat_id,m.is_system,m.text,m.created_at,1 AS source
+          FROM relay_connect_saved_messages m WHERE m.room_id=$1 AND m.seq>$2 AND $4
+            AND EXISTS (SELECT 1 FROM relay_connect_seats viewer WHERE viewer.id=$3
+              AND viewer.saved_deleted_at IS NULL)
+            AND EXISTS (SELECT 1 FROM relay_connect_saved_visibility v
+              WHERE v.room_id=m.room_id AND v.seq=m.seq AND v.seat_id=$3)
+        ) visible JOIN relay_connect_seats sender ON sender.id=visible.sender_seat_id
+        ORDER BY visible.seq,visible.source LIMIT 101`, [roomId, afterSeq, seatId, room.save_enabled]);
       const messages: Array<{ seq: number; sender: string; text: string; createdAt: string }> = [];
       let bytes = 128;
       for (const row of rows.rows) {
@@ -753,7 +766,7 @@ export class ConnectStore {
       }
       return { connectId: roomId, messages, nextCursor: messages.at(-1)?.seq ?? afterSeq,
         hasMore: rows.rows.length > messages.length };
-    }, address, false, true);
+    }), address, false, true);
   }
 
   /** A browser acknowledges only deliveries to its host seat through a displayed cursor. */

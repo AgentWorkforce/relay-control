@@ -12605,7 +12605,7 @@ paths:
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
-        "200": { description: Branded HTML invitation with no user-supplied script, noindex and no-referrer }
+        "200": { description: Branded HTML invitation with no user-supplied script, noindex and no-referrer; a room button appears only when a separate dashboard origin is configured }
         "302": { description: API-origin requests redirect to the configured dashboard invitation URL }
         "410": { description: Room ended or expired }
   /connect/{connectId}.md:

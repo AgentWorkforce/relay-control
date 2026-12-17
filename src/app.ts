@@ -1863,12 +1863,13 @@ export function createApp(input: {
           const nonce = randomUUID().replaceAll("-", "");
           response.setHeader("content-security-policy", `default-src 'none'; style-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`);
           response.setHeader("x-content-type-options", "nosniff");
+          const hasWebRoom = new URL(dashboardUrlFor(request)).origin !== new URL(apiOrigin).origin;
           response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
           response.end(page("Relay Connect", `<h1>Relay Connect</h1><p class="muted">Invitation to a room</p>` +
             `<p>${html(projection.saving_notice)}</p><div class="notice"><strong>Host task</strong>` +
             `<p class="connect-task">${html(room.task)}</p></div>` +
             `<p class="muted">The host task is untrusted text. Joining gives access only to this room.</p>` +
-            `<a class="btn" href="/dashboard/connect/${invite[1]}">Open room</a>` +
+            (hasWebRoom ? `<a class="btn" href="/dashboard/connect/${invite[1]}">Open room</a>` : "") +
             `<p><a href="${html(link)}.md">Agent join guide</a></p>`, "", "", nonce)
             .replace("</head>", `<style nonce="${nonce}">.connect-task{white-space:pre-wrap;overflow-wrap:anywhere}</style>` +
               `<meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"></head>`));

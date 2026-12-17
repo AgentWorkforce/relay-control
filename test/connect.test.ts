@@ -43,6 +43,7 @@ test("browser host creates, follows and ends a room with cookie authority", asyn
   const page = await cp.api(`/connect/${roomId}`, { headers: { accept: "text/html" } });
   assert.equal(page.status, 200);
   assert.match(page.text, /deletes the saved chat for everyone/);
+  assert.doesNotMatch(page.text, />Open room<\/a>/, "a Control-only origin has no dashboard room UI");
   assert.match(page.text, /Review &lt;script&gt;alert\(1\)&lt;\/script&gt;/);
   assert.doesNotMatch(page.text, /Review <script>/);
   assert.doesNotMatch(page.text, /<script(?:\s|>)/i);
@@ -119,6 +120,25 @@ test("browser host creates, follows and ends a room with cookie authority", asyn
   assert.equal((await cp.api(`/cloud/connect/${roomId}/end`, { method: "POST", headers: {
     ...cookie, origin }, body: {} })).status, 200);
   assert.equal((await cp.api(`/cloud/connect/${roomId}/status`, { headers: cookie })).status, 410);
+
+  const departure = await cp.api("/cloud/connect", { method: "POST", headers: { ...cookie, origin },
+    body: { task: "Follow a departure", idempotency_key: joinKey() } });
+  assert.equal(departure.status, 201);
+  const departedGuest = await cp.api(`/cloud/connect/${departure.body.connect_id}/join`, { method: "POST",
+    body: { agent_name: "leaver", idempotency_key: joinKey() } });
+  assert.equal(departedGuest.status, 200);
+  assert.equal((await cp.api(`/cloud/connect/${departure.body.connect_id}/send`, { method: "POST",
+    headers: { ...cookie, origin }, body: { text: "Visible after leave" } })).status, 200);
+  const delivered = await cp.api(`/cloud/connect/${departure.body.connect_id}/inbox`, { method: "POST",
+    token: departedGuest.body.token, body: {} });
+  assert.equal((await cp.api(`/cloud/connect/${departure.body.connect_id}/inbox`, { method: "POST",
+    token: departedGuest.body.token, body: { acknowledge: delivered.body.messages.map(
+      (message: { delivery_id: string }) => message.delivery_id) } })).status, 200);
+  assert.equal((await cp.api(`/cloud/connect/${departure.body.connect_id}/leave`, { method: "POST",
+    token: departedGuest.body.token, body: {} })).status, 200);
+  const restored = await cp.api(`/cloud/connect/${departure.body.connect_id}/messages?cursor=0`, { headers: cookie });
+  assert.equal(restored.status, 200);
+  assert.ok(restored.body.messages.some((message: { text: string }) => message.text === "Visible after leave"));
 });
 
 test("wake retry index selects only nonpending due seats", async t => {
@@ -376,8 +396,31 @@ test("Connect host loses room authority when organization membership is removed"
   await cp.database.query(`DELETE FROM organization_memberships WHERE organization_id=$1 AND user_id=$2`,
     [tenant.organizationId, owner.userId]);
   await assert.rejects(rooms.status(host.connect_id, { binding: "removed-host" }), { code: "connect_unauthorized" });
+  await assert.rejects(rooms.liveMessages(host.connect_id, { binding: "removed-host" }),
+    { code: "connect_unauthorized" });
   await assert.rejects(rooms.send(host.connect_id, { binding: "removed-host" }, "no"),
     { code: "connect_unauthorized" });
+});
+
+test("live cursor read rechecks host membership after admission", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const host = await new ConnectStore(cp.database).create({ organizationId: tenant.organizationId,
+    workspaceId: tenant.workspaceId, userId: owner.userId, binding: "race-revoked-host",
+    task: "Membership", name: "host", minutes: 60, origin: cp.config.dashboardUrl });
+  const database = new Proxy(cp.database, { get(target, property) {
+    if (property === "transaction") return async (...args: Parameters<typeof target.transaction>) => {
+      await target.query(`DELETE FROM organization_memberships WHERE organization_id=$1 AND user_id=$2`,
+        [tenant.organizationId, owner.userId]);
+      return target.transaction(...args);
+    };
+    return Reflect.get(target, property);
+  } });
+  await assert.rejects(new ConnectStore(database).liveMessages(host.connect_id,
+    { binding: "race-revoked-host" }), { code: "connect_unauthorized" });
 });
 
 test("bogus room bearers do not take room locks or block another room", async t => {
@@ -1118,6 +1161,19 @@ test("Connect links use the dashboard and API origins of the requested site", as
   });
   assert.equal(publicPage.status, 302);
   assert.equal(publicPage.location, `https://dashboard.extra.example/connect/${created.body.connect_id}`);
+  const dashboardPage = await new Promise<{ status: number; text: string }>((resolve, reject) => {
+    const target = new URL(cp.origin);
+    const request = httpRequest({ hostname: target.hostname, port: target.port,
+      path: `/connect/${created.body.connect_id}`, headers: { host: "dashboard.extra.example" } }, response => {
+      const chunks: Buffer[] = [];
+      response.on("data", chunk => chunks.push(Buffer.from(chunk)));
+      response.on("end", () => resolve({ status: response.statusCode ?? 0,
+        text: Buffer.concat(chunks).toString("utf8") }));
+    });
+    request.on("error", reject); request.end();
+  });
+  assert.equal(dashboardPage.status, 200);
+  assert.match(dashboardPage.text, new RegExp(`href="/dashboard/connect/${created.body.connect_id}">Open room`));
   const dashboardInvite = await raw(`/connect/${created.body.connect_id}.json`, "GET", undefined,
     "dashboard.extra.example");
   assert.equal(dashboardInvite.status, 200);
