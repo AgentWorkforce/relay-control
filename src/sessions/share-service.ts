@@ -3,6 +3,7 @@ import { RateLimiter } from "../auth/device-approval.js";
 import type { ControlPlaneStore } from "../store.js";
 import { projectShareEvent, redactShareText, foreignSessionIds } from "./share-egress.js";
 import { validShareSessionId, type SessionShareCheck, type ShareSessionIdentity } from "./share-check.js";
+import { publicDisplayName } from "../public-display-name.js";
 import { SessionShareStore, ShareOwnerGone, ShareSessionErased, shareStatus, shareTokenHash, type ReceiptRow, type ShareRow } from "./share-store.js";
 
 export class ShareError extends Error {
@@ -368,8 +369,8 @@ export class SessionShareService {
     const latest = await this.byToken(token);
     if (!latest) throw absent();
     if (shareStatus(latest, this.now()) !== "active" || !await this.ownerActive(latest)) throw absent();
-    const name = await this.rows.ownerName(row.owner_user_id);
-    return { title: null, sharedBy: { name: displayName(name) },
+    const owner = await this.rows.ownerPublicIdentity(row.owner_user_id);
+    return { title: null, sharedBy: { name: publicDisplayName(owner?.name, owner?.email) },
       shortSummary: null, expiresAt: iso(latest.expires_at),
       instructions: "Connect Agent Relay with a personal account, then call open_share with this link and part=transcript to check whether the stored session is still available." };
   }

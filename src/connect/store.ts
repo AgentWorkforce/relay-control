@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Database, SqlExecutor } from "../database.js";
 import { hashSecret, opaqueToken, secureEqual } from "../crypto.js";
+import { publicDisplayName } from "../public-display-name.js";
 
 export const CONNECT_MAX_MINUTES = 7 * 24 * 60;
 export const CONNECT_CLAIM_DAYS = 30;
@@ -322,9 +323,10 @@ export class ConnectStore {
   async publicRoom(roomId: string) {
     const room = await roomFor(this.db, roomId);
     active(room, this.now());
-    const host = await this.db.query<{ name: string }>(`SELECT name FROM users WHERE id=$1`, [room.host_user_id]);
+    const host = await this.db.query<{ name: string; email: string }>(`SELECT name,email FROM users WHERE id=$1`, [room.host_user_id]);
     return { connect_id: room.id, task: room.task, expires_at: room.expires_at.toISOString(),
-      saved_by_default: room.save_enabled, host_name: host.rows[0]?.name ?? "Someone" };
+      saved_by_default: room.save_enabled,
+      host_name: publicDisplayName(host.rows[0]?.name, host.rows[0]?.email) };
   }
 
   async create(input: { organizationId: string; workspaceId: string; userId: string; binding?: string;

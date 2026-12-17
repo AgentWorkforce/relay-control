@@ -12507,7 +12507,7 @@ paths:
       operationId: openPublicSessionShare
       description: |
         Control-served public link on a configured dashboard origin, rate limited per link/address pair and per address, and no-store. A configured API-origin request redirects to its dashboard before rendering. The preview uses only stored share state and current owner membership, without a Pipeline read, so it does not promise that transcript content remains available. Unauthenticated
-        output contains only a null title, sharer display name capped at 120 characters, unavailable short summary and
+        output contains only a null title, a privacy-checked sharer name capped at 60 characters (or a neutral label), unavailable short summary and
         sign-in/connect instructions. Browser HTML uses a nonce CSP, escaped
         output, noindex and no-referrer; its button stores the token in sessionStorage and signs in if needed with a fixed /cloud/shared/continue return path, then claims,
         then navigates to /dashboard/shared/{shareId}. Markdown is the default
@@ -12531,7 +12531,7 @@ paths:
                 required: [title, sharedBy, shortSummary, instructions]
                 properties:
                   title: { type: "null" }
-                  sharedBy: { type: object, additionalProperties: false, required: [name], properties: { name: { type: string, maxLength: 120 } } }
+                  sharedBy: { type: object, additionalProperties: false, required: [name], properties: { name: { type: string, maxLength: 60 } } }
                   shortSummary: { type: "null" }
                   instructions: { type: string }
         "302":
@@ -12671,7 +12671,7 @@ paths:
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
-        "200": { description: Task, inviter host_name, expiry, saving notice, join URL and protocol control-room-v1 }
+        "200": { description: Task, privacy-checked inviter host_name or a neutral label, expiry, saving notice, join URL and protocol control-room-v1 }
         "410": { description: Room ended or expired; JSON includes protocol control-room-v1 alongside the error }
   /connect/{connectId}:
     get:

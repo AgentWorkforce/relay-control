@@ -221,7 +221,7 @@ test("browser host creates, follows and ends a room with cookie authority", asyn
   const page = await cp.api(`/connect/${roomId}`, { headers: { accept: "text/html" } });
   assert.equal(page.status, 200);
   assert.match(page.text, /deletes the saved chat for everyone/);
-  assert.match(page.text, /Invited by Owner/);
+  assert.match(page.text, /Invited by An Agent Relay user/);
   assert.match(page.text, />Open room<\/a>/, "a shared origin opens the browser room too");
   assert.match(page.text, /<button class="btn" id="connect-copy" type="button">Copy message for your agent<\/button>/);
   assert.match(page.text, /Already in this room\?/);
@@ -340,10 +340,12 @@ test("public invitation names the inviter safely and formats short or long lifet
   await cp.database.query(`UPDATE users SET name=$2 WHERE id=$1`,
     [owner.userId, "Owner <script>alert(1)</script>"]);
   const rooms = new ConnectStore(cp.database);
+  let publicRoomId = "";
   for (const [minutes, expected] of [[15, "15 minutes remaining"], [2_880, "2 days remaining"]] as const) {
     const created = await rooms.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
       userId: owner.userId, binding: joinKey(), task: "Talk together", name: "host", minutes,
       origin: cp.config.dashboardUrl });
+    publicRoomId = created.connect_id;
     const invite = await cp.api(`/connect/${created.connect_id}.json`);
     assert.equal(invite.body.host_name, "Owner <script>alert(1)</script>");
     const page = await cp.api(`/connect/${created.connect_id}`, { headers: { accept: "text/html" } });
@@ -351,6 +353,23 @@ test("public invitation names the inviter safely and formats short or long lifet
     assert.doesNotMatch(page.text, /Invited by Owner <script>/);
     assert.ok(page.text.includes(expected), `${minutes} minutes should display as ${expected}`);
     assert.match(page.text, /Copy message for your agent/);
+  }
+  for (const [name, expected] of [
+    ["owner@acme.test", "An Agent Relay user"], ["owner", "An Agent Relay user"],
+    ["Owner\nPrivate", "An Agent Relay user"], ["Owner\u200bPrivate", "An Agent Relay user"],
+    ["X".repeat(61), "An Agent Relay user"], ["Public Host", "Public Host"],
+  ] as const) {
+    await cp.database.query(`UPDATE users SET name=$2 WHERE id=$1`, [owner.userId, name]);
+    const json = await cp.api(`/connect/${publicRoomId}.json`);
+    const page = await cp.api(`/connect/${publicRoomId}`, { headers: { accept: "text/html" } });
+    const guide = await cp.api(`/connect/${publicRoomId}.md`);
+    assert.equal(json.body.host_name, expected, name);
+    assert.ok(page.text.includes(`Invited by ${expected}`), name);
+    assert.ok(guide.text.includes(`Invited by:\n> ${expected}\n`), name);
+    if (expected === "An Agent Relay user") {
+      assert.ok(!page.text.includes(name), `public page must not reveal ${JSON.stringify(name)}`);
+      assert.ok(!guide.text.includes(name), `agent guide must not reveal ${JSON.stringify(name)}`);
+    }
   }
 });
 

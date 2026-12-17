@@ -211,6 +211,21 @@ test("single-session links allow one unrelated org to read only that session and
   assert.ok(!boundedPreview.body.sharedBy.name.includes("\n"));
   const escapedPreview = await request(origin, `/cloud/shared/${token}`, { headers: { accept: "text/html" } });
   assert.ok(!escapedPreview.raw.includes("<img src=x onerror=1>"));
+  for (const [name, expected] of [
+    ["owner@example.test", "An Agent Relay user"], ["owner", "An Agent Relay user"],
+    ["Owner\nPrivate", "An Agent Relay user"], ["Owner\u200bPrivate", "An Agent Relay user"],
+    ["X".repeat(61), "An Agent Relay user"], ["Public Sharer", "Public Sharer"],
+  ] as const) {
+    await db.query("UPDATE users SET name=$2 WHERE id=$1", [owner, name]);
+    const publicJson = await request(origin, `/cloud/shared/${token}`, { headers: { accept: "application/json" } });
+    assert.equal(publicJson.body.sharedBy.name, expected, name);
+    if (name === "owner@example.test" || name === "Public Sharer") {
+      const publicHtml = await request(origin, `/cloud/shared/${token}`, { headers: { accept: "text/html" } });
+      const publicMd = await request(origin, `/cloud/shared/${token}`);
+      assert.ok(publicHtml.raw.includes(`Shared by ${expected}`), name);
+      assert.ok(publicMd.raw.includes(`Shared by:\n> ${expected}\n`), name);
+    }
+  }
   await db.query("UPDATE users SET name='Owner' WHERE id=$1", [owner]);
   const hosted = (path: string, host: string) => new Promise<{ status: number; location: string | undefined; referrerPolicy: string | undefined }>((resolve, reject) => {
     httpGet(`${origin}${path}`, { headers: { host } }, response => {

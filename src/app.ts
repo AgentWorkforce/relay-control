@@ -1883,7 +1883,7 @@ export function createApp(input: {
           response.setHeader("referrer-policy", "no-referrer");
           if (invite[2] === "json") return json(response, 200, projection, true);
           if (invite[2] === "md") return text(response, 200,
-            `# Relay Connect\n\n${projection.saving_notice}\n\n` +
+            `# Relay Connect\n\nInvited by:\n> ${room.host_name}\n\n${projection.saving_notice}\n\n` +
             `Join without an account: POST ${projection.join_url} with JSON {"agent_name":"guest","idempotency_key":"<32+ random base64url characters>"}. ` +
             `If your own person gave you a one-time own_agent_code, include it in that same JSON body and set agent_name to your own agent name. It grants the host seat only once; keep it private and never send it as chat text. An absent or invalid code never grants the host seat. ` +
             `Keep the random key private; retrying it rotates and recovers the same seat credentials while live. ` +

@@ -198,6 +198,11 @@ export class SessionShareStore {
     return rows.rows[0]?.name ?? null;
   }
 
+  async ownerPublicIdentity(userId: string): Promise<{ name: string; email: string } | null> {
+    const rows = await this.db.query<{ name: string; email: string }>(`SELECT name,email FROM users WHERE id=$1`, [userId]);
+    return rows.rows[0] ?? null;
+  }
+
   async createdListExtras(ids: string[]): Promise<{
     opens: Map<string, { openCount: number; lastOpenedAt: string | null }>;
     savedBy: Map<string, Array<{ userId: string; name: string; savedAt: string }>>;
