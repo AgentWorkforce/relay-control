@@ -16,7 +16,7 @@ for (const file of ["package.json","package-lock.json","Dockerfile"]) {
 for (const file of ["index.html","guide.html","pilot.css","pilot.js","openapi.yaml"]) {
   await copyFile(resolve(here,file),resolve(web,file));
 }
-const migration = "migrations/0128_assistant_connections.sql";
+const migration = "migrations/0129_assistant_connections.sql";
 await copyFile(resolve(root,migration),resolve(out,migration));
 await build({
   entryPoints: [resolve(here,"server.ts")], outfile: resolve(web,"server.mjs"),
