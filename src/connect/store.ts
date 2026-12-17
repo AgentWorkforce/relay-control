@@ -1199,7 +1199,7 @@ export class ConnectStore {
         is_system: boolean; text: string; created_at: Date }>(`
         SELECT m.seq::text,CASE WHEN m.is_system THEN 'system' WHEN m.sender_name IS NOT NULL THEN m.sender_name
           WHEN $4::text='guest' AND s.role='host' AND s.browser_host_controlled AND s.participated_at IS NULL
-            THEN 'host agent' ELSE s.name END AS name,
+            THEN 'Host agent' ELSE s.name END AS name,
           s.role AS side,m.is_system,m.text,m.created_at FROM relay_connect_saved_messages m
         JOIN relay_connect_seats s ON s.id=m.sender_seat_id WHERE m.room_id=$1 AND m.seq>$2
         AND EXISTS (SELECT 1 FROM relay_connect_saved_visibility v WHERE v.room_id=m.room_id

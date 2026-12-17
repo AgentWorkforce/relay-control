@@ -407,7 +407,7 @@ test("older servers can insert rooms, seats and messages without the new nullabl
   assert.deepEqual(formerGuest.body.participants.map((seat: { name: string }) => seat.name),
     ["legacy-guest"], "a former guest cannot learn the reused legacy host seat's later name");
   assert.equal(formerGuest.body.messages.find((message: { text: string }) =>
-    message.text === "Earlier host text")?.sender, "host agent");
+    message.text === "Earlier host text")?.sender, "Host agent");
   assert.ok(formerGuest.body.messages.every((entry: { sender: string }) => entry.sender !== "later-host"));
   assert.ok(formerGuest.body.messages.every((entry: { text: string }) => entry.text !== "Later host text"));
 });
