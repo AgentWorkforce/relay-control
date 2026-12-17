@@ -5,6 +5,8 @@ assigned at release.
 
 ## Unreleased
 
+- Changed: when an attest or redeem answers `not_pending`, the `delegation.refused` log line now names the check that refused it in `step`. The steps are caller membership, the recipient's binding (with the number and kinds of binding rows), its token, its identity, the pending Relaycast delivery, or a final re-check. Several checks share that one answer, so an operator could not tell them apart (relay#2479). The log carries counts, sources and field names only, never ids or tokens. The answer to the caller is unchanged. No migration.
+
 - Added: `list_relay_spawn_targets` reports each target's per-harness subscription usage (`usage.<harness>`: `used_percent`, `exhausted`, `limited_until`, `plan`, `observed_at`, `windows`) from the relay node's `spawn:<harness>` capability. With `harness`, a target whose login for that harness is exhausted (no `limited_until`, or one still ahead) has `admissible: false`, is not offered as an alternative, and ranks after targets that are not limited. Launches are not refused for usage. No migration.
 
 - Added: the `push` delegation class, for opening a pull request (`owner/repo:pr-open:<head>[-><base>]`) or pushing a feature branch (`owner/repo:<branch>@<sha>`). Presets and legacy rules do not cover it. A branch push cannot be redeemed here, because relay-control does not read GitHub. No migration.
