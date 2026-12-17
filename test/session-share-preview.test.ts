@@ -71,6 +71,10 @@ test("file names, paths, links and identifiers are hidden", () => {
 test("code, commands, injected context and redacted secrets do not reach the preview", () => {
   assert.deepEqual(texts({ content: "Look:\n```ts\nconst acme = 1\n```\nand fix it" }), ["Look:\n[code]\nand fix it"]);
   assert.deepEqual(texts({ content: "Look:\n~~~\nacme never closed" }), ["Look:\n[code]"]);
+  assert.deepEqual(texts({ content: "Look:\n````md\n```\nacme\n```\nacme again\n````\nThanks" }), ["Look:\n[code]\nThanks"], "an inner fence ends nothing");
+  assert.deepEqual(texts({ content: "Look:\n```\necho ``` acme\nacme\n```\nThanks" }), ["Look:\n[code]\nThanks"]);
+  assert.deepEqual(texts({ content: "    acme leads\n  \tacme too\nThanks" }), ["Thanks"], "indentation counts on the first line as well");
+  assert.deepEqual(texts({ content: "\n\n    <acme>" }), []);
   assert.deepEqual(texts({ content: "Why?\n    indented acme\n\ttabbed acme\n$ run acme\nThanks" }), ["Why?\nThanks"]);
   assert.deepEqual(texts({ content: "Fix it <system-reminder>acme</system-reminder> please" }), ["Fix it\u2026"]);
   for (const content of ["# AGENTS.md instructions for acme", "Caveat: acme", "[via Agent Relay \u2014 from @x] acme",
@@ -123,17 +127,19 @@ async function setup(t: TestContext, makeCheck?: (config: SelfhostConfig, store:
   const app = createServer(createApp({ config, store, sessionSharesEnabled: true, shareCheck: check }));
   const origin = await listen(app); t.after(() => close(app));
   const create = (body: Record<string, unknown> = {}) => request(origin, `/api/v1/workspaces/${workspace}/session-shares`,
-    { method: "POST", token, body: { sessionId: "own-session", source: "claude", ...body } });
+    { method: "POST", token, body: { sessionId: "own-session", source: "claude", preview: true, ...body } });
   const secretOf = (url: string) => url.split("/").at(-1)!;
   const view = (secret: string) => request(origin, `/cloud/shared/${secret}/preview`, { headers: { accept: "application/json" } });
   return { db, store, owner, org, workspace, token, config, origin, create, secretOf, view, reader, page };
 }
 
-test("a link's preview is on by default, can be turned off, and older links have none", async t => {
+test("a link has a preview only when its creation asks for one, and older links have none", async t => {
   const env = await setup(t);
   const on = await env.create(), off = await env.create({ preview: false });
   assert.equal(on.status, 201, on.raw); assert.equal(on.body.share.preview, true);
   assert.equal(off.body.share.preview, false);
+  const silent = await env.create({ preview: undefined });
+  assert.equal(silent.status, 201); assert.equal(silent.body.share.preview, false, "a client that does not know the field publishes nothing");
   for (const preview of ["false", 0, null]) {
     const answer = await env.create({ preview });
     assert.equal(answer.status, 400); assert.equal(answer.body.error, "invalid_request");
@@ -289,6 +295,9 @@ test("previews are limited per address and per link", async t => {
   for (let index = 0; index < 21; index++) statuses.push((await env.view(secret)).status);
   assert.deepEqual(statuses, [...Array(20).fill(200), 429]);
   assert.equal(env.reader.reads, 20);
+  const visits: number[] = [];
+  for (let index = 0; index < 31; index++) visits.push((await request(env.origin, `/cloud/shared/${secret}`)).status);
+  assert.deepEqual(visits, [...Array(30).fill(200), 429], "previews do not use up page visits");
 });
 
 test("a preview read is small, retried once smaller, and has its own slots", async t => {

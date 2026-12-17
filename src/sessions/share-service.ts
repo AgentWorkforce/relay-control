@@ -81,7 +81,7 @@ export class SessionShareService {
 
   async create(owner: { userId: string; organizationId: string; workspaceId: string }, input: {
     sessionId: string; source: string; expiresInDays: number;
-    /** People without an account may read a short preview. The caller decides the default. */
+    /** People without an account may read a short preview. The caller has told its person. */
     preview: boolean;
   }, linkBaseUrl = this.deps.dashboardUrl): Promise<{ share: Record<string, unknown>; url: string }> {
     if (!this.createLimiter.consume(`share-create-user:${owner.userId}`, 20, 60_000).allowed) {

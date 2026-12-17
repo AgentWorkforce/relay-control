@@ -1681,14 +1681,10 @@ export function createApp(input: {
         if (method !== "GET") throw new HttpError(404, "not_found", "Route not found");
         const token = sharePublic[1]!;
         try {
-          rateLimit(response, `session-share-open-ip:${limiterKey(clientIp(request))}`, { limit: 120, windowMs: 60_000 },
-            "rate_limited", "Too many share opens. Try again shortly.");
-          rateLimit(response, capabilityRateLimitKey("session-share-open", `${token}:${limiterKey(clientIp(request))}`), { limit: 30, windowMs: 60_000 },
-            "rate_limited", "Too many share opens. Try again shortly.");
-          const dashboardOrigin = new URL(dashboardUrlFor(request)).origin;
           if (sharePublic[2]) {
             // The page asks for this text itself, after it is shown: a link
             // scanner or a chat app that fetches the link never gets any of it.
+            // Its limits are its own, so a preview never uses up a page visit.
             response.setHeader("cross-origin-resource-policy", "same-origin");
             rateLimit(response, `session-share-preview-ip:${limiterKey(clientIp(request))}`, { limit: 20, windowMs: 60_000 },
               "rate_limited", "Too many share previews. Try again shortly.");
@@ -1696,6 +1692,11 @@ export function createApp(input: {
               "rate_limited", "Too many share previews. Try again shortly.");
             return json(response, 200, { messages: await shareService.previewContent(token) }, true);
           }
+          rateLimit(response, `session-share-open-ip:${limiterKey(clientIp(request))}`, { limit: 120, windowMs: 60_000 },
+            "rate_limited", "Too many share opens. Try again shortly.");
+          rateLimit(response, capabilityRateLimitKey("session-share-open", `${token}:${limiterKey(clientIp(request))}`), { limit: 30, windowMs: 60_000 },
+            "rate_limited", "Too many share opens. Try again shortly.");
+          const dashboardOrigin = new URL(dashboardUrlFor(request)).origin;
           if (shareDashboardRedirect(request)) {
             response.writeHead(302, { location: new URL(publicPath, dashboardOrigin).toString() });
             response.end(); return;
@@ -1784,8 +1785,8 @@ export function createApp(input: {
           const sessionId = stringField(body, "sessionId")!;
           const source = stringField(body, "source")!;
           const days = body.expiresInDays ?? 7;
-          // Only a missing field means the default: null must not quietly make text public.
-          const sharePreview = body.preview === undefined ? true : body.preview;
+          // A client that does not send the field has not told its person about public text.
+          const sharePreview = body.preview === undefined ? false : body.preview;
           if (typeof sharePreview !== "boolean") throw new HttpError(400, "invalid_request", "preview must be true or false");
           if (sessionId.length > 512 || source.length > 64 || !Number.isInteger(days) || (days as number) < 1 || (days as number) > 30) {
             throw new HttpError(400, "invalid_request", "Invalid share request");

@@ -61,8 +61,9 @@ const normalized = (text: string): string => text.normalize("NFKC").replace(/\r\
 
 /** Already redacted text in, at most `limit` readable characters out, or null when nothing is left to show. */
 export function previewText(redacted: string, limit: number): string | null {
-  let text = redacted.trim();
-  if (!text || limit < 2 || INJECTED.test(text)) return null;
+  if (!redacted.trim() || limit < 2 || INJECTED.test(redacted.trimStart())) return null;
+  // Not trimmed yet: the first line's indentation says that it is code.
+  let text = redacted;
   let cut = false;
   if (text.length > CLEANED_CHARACTERS) {
     // Drop the last, possibly halved, word as well.
@@ -71,8 +72,9 @@ export function previewText(redacted: string, limit: number): string | null {
   }
   const tag = text.search(TAG);
   if (tag >= 0) { text = text.slice(0, tag); cut = true; }
-  text = text.replace(/(```|~~~)[\s\S]*?(?:\1|$)/g, " [code] ")
-    .split("\n").filter(line => !/^(?: {4}|\t|\s*[$%>] )/.test(line)).join("\n");
+  // Only a fence of at least the same length, alone on its line, ends a block. Otherwise the rest is code.
+  text = text.replace(/(`{3,}|~{3,})[\s\S]*?(?:\n[ \t]*\1[`~]*[ \t]*(?=\n|$)|$)/g, " [code] ")
+    .split("\n").filter(line => !/^(?: {4}| {0,3}\t|\s*[$%>] )/.test(line)).join("\n");
   text = hideReferences(text).replace(/[^\S\n]+/g, " ").replace(/ ?\n ?/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
   if (!/\p{L}/u.test(text.replace(/\[(?:hidden|code|credential|content hidden|path)\]/g, ""))) return null;
   return shorten(text, limit, cut);

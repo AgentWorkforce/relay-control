@@ -12256,8 +12256,8 @@ paths:
                 expiresInDays: { type: integer, minimum: 1, maximum: 30, default: 7 }
                 preview:
                   type: boolean
-                  default: true
-                  description: When true, anyone with the link, without an account, can read up to three first messages (about 1,500 characters in total). Tell the person who shares. When false they see only who shared it and when access ends. Fixed at creation.
+                  default: false
+                  description: When true, anyone with the link, without an account, can read up to three first messages (about 1,500 characters in total). Send true only after telling the person who shares; a missing field means false. When false they see only who shared it and when access ends. Fixed at creation.
       responses:
         "201":
           description: Created; no-store
