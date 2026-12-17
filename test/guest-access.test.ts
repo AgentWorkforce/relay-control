@@ -236,6 +236,33 @@ test("sessions shared with a member stay readable when they become a guest, whic
   assert.equal(await env.store.switchAccountSession({ sessionId, userId, workspaceId: env.beta.id }), null);
 });
 
+test("becoming a guest moves saved shares once; setting guest again does not bring back one they removed", async (t) => {
+  const env = await setup(t);
+  const userId = await env.person("member@example.test", "member");
+  const sessionIn = async (workspaceId: string) => (await env.database.transaction((tx) =>
+    env.store.issueBrowserSession(tx, { userId, organizationId: env.org.id, workspaceId, label: "test" }))).accessToken;
+  const shared = await request(env.origin, `/api/v1/workspaces/${env.alpha.id}/session-shares`,
+    { method: "POST", token: await env.session(env.ownerId), body: { sessionId: "one-session", source: "codex" } });
+  const token = JSON.stringify(shared.body).match(/\/cloud\/shared\/([A-Za-z0-9_-]+)/)![1]!;
+  const claimed = await request(env.origin, "/api/v1/session-shares/claim",
+    { method: "POST", token: await sessionIn(env.beta.id), body: { token } });
+  assert.equal(claimed.status, 200, claimed.raw);
+  const shareId = String(claimed.body.received.id);
+  const shares = new SessionShareStore(env.database);
+
+  await env.person("member@example.test", "guest");
+  // One row, so the sharer sees one name.
+  assert.deepEqual((await shares.savedBy(shareId)).map((row) => row.userId), [userId]);
+  assert.deepEqual((await shares.createdListExtras([shareId])).savedBy.get(shareId)?.map((row) => row.userId), [userId]);
+
+  const guest = await sessionIn(env.alpha.id);
+  const removed = await request(env.origin, `/api/v1/session-shares/received/${shareId}`, { method: "DELETE", token: guest });
+  assert.ok(removed.status < 300, removed.raw);
+  await env.person("member@example.test", "guest");
+  assert.deepEqual((await request(env.origin, "/api/v1/session-shares/received", { token: guest })).body.shares, []);
+  assert.deepEqual(await shares.savedBy(shareId), []);
+});
+
 test("a share link being created while its owner becomes a guest is not created", async (t) => {
   const env = await setup(t);
   const token = await env.session(await env.person("member@example.test", "member"));

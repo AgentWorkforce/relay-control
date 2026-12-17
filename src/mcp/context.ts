@@ -59,6 +59,8 @@ export type McpContext = {
   now?: () => Date;
   chatEventsEndpoint?: string;
   desktopCall: DesktopCallContext;
+  /** This request is tools/list. A desktop-managed chat is not offered a choice of actor there. */
+  listingTools?: boolean;
   /** Present only after the MCP-only OAuth resolver admits its exact resource. */
   oauth?: McpOAuthConnection;
   /**

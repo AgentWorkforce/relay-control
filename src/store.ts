@@ -942,18 +942,24 @@ export class ControlPlaneStore {
         }
         await closeOpenTeamAssignmentInTx(tx, { organizationId: input.organizationId, userId: user.id });
         await tx.query("DELETE FROM session_shares WHERE owner_organization_id=$1 AND owner_user_id=$2", [input.organizationId, user.id]);
-        // Received shares are listed per workspace, and a guest signs in only to
-        // the first one: keep those saved from another workspace in view there.
-        await tx.query(
-          `INSERT INTO session_share_receipts (share_id, recipient_user_id, recipient_organization_id, recipient_workspace_id, saved_at)
-           SELECT r.share_id, r.recipient_user_id, r.recipient_organization_id, w.id, min(r.saved_at)
-             FROM session_share_receipts r
-             JOIN (SELECT id FROM workspaces WHERE organization_id = $1 ORDER BY created_at, id LIMIT 1) w ON true
-            WHERE r.recipient_organization_id = $1 AND r.recipient_user_id = $2
-            GROUP BY r.share_id, r.recipient_user_id, r.recipient_organization_id, w.id
-           ON CONFLICT (share_id, recipient_user_id, recipient_workspace_id) DO NOTHING`,
-          [input.organizationId, user.id],
-        );
+        if (was.role !== "guest") {
+          // Received shares are listed per workspace, and a guest signs in only to
+          // the first one: move those saved in another workspace there. Only on
+          // becoming a guest, so a share they remove later stays removed.
+          await tx.query(
+            `WITH home AS (SELECT id FROM workspaces WHERE organization_id = $1 ORDER BY created_at, id LIMIT 1),
+                  moved AS (
+                    DELETE FROM session_share_receipts r USING home
+                     WHERE r.recipient_organization_id = $1 AND r.recipient_user_id = $2 AND r.recipient_workspace_id <> home.id
+                    RETURNING r.share_id, r.saved_at
+                  )
+             INSERT INTO session_share_receipts (share_id, recipient_user_id, recipient_organization_id, recipient_workspace_id, saved_at)
+             SELECT moved.share_id, $2, $1, home.id, min(moved.saved_at) FROM moved CROSS JOIN home
+              GROUP BY moved.share_id, home.id
+             ON CONFLICT (share_id, recipient_user_id, recipient_workspace_id) DO NOTHING`,
+            [input.organizationId, user.id],
+          );
+        }
         await onGuest?.(tx, { organizationId: input.organizationId, userId: user.id });
       }
       await tx.query(

@@ -1852,8 +1852,8 @@ list, workspace list, sessions, policy or Relay messages.
   not change an existing guest, and an enrollment key for one is refused (409
   `guest_not_allowed`).
 
-Per-person and per-group session access (relaygate) does not reach guests yet:
-Control gives them no read token to use it with. Migration 0127 allows the role.
+Per-person and per-group session access (relaygate) does not reach guests:
+Control gives them no read token, and they see only sessions shared by link. Migration 0127 allows the role.
 
 ## Tenancy
 
