@@ -364,6 +364,11 @@ test("older servers can insert rooms, seats and messages without the new nullabl
     "legacy-guest");
   assert.equal((await rooms.liveMessages(roomId, { binding: "legacy-host-key" })).messages[0]?.sender,
     "legacy-guest");
+  // The old schema kept no sender snapshot. This host message was visible to the first guest.
+  await cp.database.query(`INSERT INTO relay_connect_saved_messages(room_id,seq,sender_seat_id,text,created_at)
+    VALUES ($1,2,$2,'Earlier host text',clock_timestamp())`, [roomId, host.rows[0]!.id]);
+  await cp.database.query(`INSERT INTO relay_connect_saved_visibility(room_id,seq,seat_id)
+    VALUES ($1,2,$2),($1,2,$3)`, [roomId, host.rows[0]!.id, guest.rows[0]!.id]);
   await cp.database.query(`UPDATE relay_connect_seats SET user_id=$2,guest_workspace_id=$3,
     left_at=clock_timestamp() WHERE id=$1`, [guest.rows[0]!.id, tenant.memberUserId, tenant.workspaceId]);
   const saved = await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { token: tenant.ownerToken });
@@ -382,26 +387,29 @@ test("older servers can insert rooms, seats and messages without the new nullabl
     FROM relay_connect_seats WHERE room_id=$1`, [roomId]);
   assert.equal(seats.rows[0]?.count, "2", "the refused code did not add a guest seat");
 
-  // A pre-migration browser agent can have sent saved text without a participation timestamp.
-  // Ending the room clears its old credential, but its saved text proves it was present.
+  // A later agent reuses the same legacy host seat after the guest left.
+  await cp.database.query(`UPDATE relay_connect_seats SET name='later-host' WHERE id=$1`, [host.rows[0]!.id]);
   await cp.database.query(`INSERT INTO relay_connect_saved_messages(room_id,seq,sender_seat_id,text,created_at)
-    VALUES ($1,2,$2,'Legacy host text',now())`, [roomId, host.rows[0]!.id]);
+    VALUES ($1,3,$2,'Later host text',clock_timestamp())`, [roomId, host.rows[0]!.id]);
   await cp.database.query(`INSERT INTO relay_connect_saved_visibility(room_id,seq,seat_id)
-    VALUES ($1,2,$2)`, [roomId, host.rows[0]!.id]);
+    VALUES ($1,3,$2)`, [roomId, host.rows[0]!.id]);
   await cp.database.query(`UPDATE relay_connect_rooms SET state='ended',ended_at=now() WHERE id=$1`, [roomId]);
   await cp.database.query(`UPDATE relay_connect_seats SET own_agent_code_hash=NULL,binding_hash=NULL,
     token_hash=NULL WHERE id=$1`, [host.rows[0]!.id]);
   const ended = await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { token: tenant.ownerToken });
   assert.equal(ended.status, 200, ended.text);
-  assert.ok(ended.body.participants.some((seat: { name: string }) => seat.name === "legacy-host"));
+  assert.ok(ended.body.participants.some((seat: { name: string }) => seat.name === "later-host"));
   assert.equal(ended.body.messages.find((message: { text: string }) =>
-    message.text === "Legacy host text")?.sender, "legacy-host");
+    message.text === "Later host text")?.sender, "later-host");
   const formerGuest = await cp.api(`/cloud/api/v1/connect/saved/${roomId}`,
     { token: tenant.memberToken });
   assert.equal(formerGuest.status, 200, formerGuest.text);
   assert.deepEqual(formerGuest.body.participants.map((seat: { name: string }) => seat.name),
-    ["legacy-guest"], "a former guest cannot learn a later legacy host agent's name");
-  assert.ok(formerGuest.body.messages.every((entry: { sender: string }) => entry.sender !== "legacy-host"));
+    ["legacy-guest"], "a former guest cannot learn the reused legacy host seat's later name");
+  assert.equal(formerGuest.body.messages.find((message: { text: string }) =>
+    message.text === "Earlier host text")?.sender, "host agent");
+  assert.ok(formerGuest.body.messages.every((entry: { sender: string }) => entry.sender !== "later-host"));
+  assert.ok(formerGuest.body.messages.every((entry: { text: string }) => entry.text !== "Later host text"));
 });
 
 test("a former guest's saved roster excludes people who joined after it left", async t => {

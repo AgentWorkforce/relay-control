@@ -1167,11 +1167,7 @@ export class ConnectStore {
           s.role='guest' OR (s.role='host' AND (s.browser_host_controlled=false OR s.token_hash IS NOT NULL OR s.binding_hash IS NOT NULL
             OR EXISTS (SELECT 1 FROM relay_connect_saved_messages sm WHERE sm.room_id=s.room_id
               AND sm.sender_seat_id=s.id AND NOT sm.is_system))))
-        AND ($2::text='host' OR s.role<>'host' OR s.browser_host_controlled=false OR s.participated_at IS NOT NULL
-          OR EXISTS (SELECT 1 FROM relay_connect_saved_messages sm
-            JOIN relay_connect_saved_visibility v ON v.room_id=sm.room_id AND v.seq=sm.seq
-            WHERE sm.room_id=s.room_id AND sm.sender_seat_id=s.id AND NOT sm.is_system
-              AND v.seat_id=ANY($3::uuid[])))
+        AND ($2::text='host' OR s.role<>'host' OR s.browser_host_controlled=false OR s.participated_at IS NOT NULL)
         AND s.left_at IS NULL AND s.agent_departed_at IS NULL
         AND ($2::text='host' OR EXISTS (SELECT 1 FROM relay_connect_seats viewer WHERE viewer.id=ANY($3::uuid[])
           AND s.joined_at<COALESCE(viewer.left_at,'infinity'::timestamptz)
@@ -1184,11 +1180,7 @@ export class ConnectStore {
           s.role='guest' OR (s.role='host' AND (s.browser_host_controlled=false OR s.token_hash IS NOT NULL OR s.binding_hash IS NOT NULL
             OR EXISTS (SELECT 1 FROM relay_connect_saved_messages sm WHERE sm.room_id=s.room_id
               AND sm.sender_seat_id=s.id AND NOT sm.is_system))))
-        AND ($6::text='host' OR s.role<>'host' OR s.browser_host_controlled=false OR s.participated_at IS NOT NULL
-          OR EXISTS (SELECT 1 FROM relay_connect_saved_messages sm
-            JOIN relay_connect_saved_visibility v ON v.room_id=sm.room_id AND v.seq=sm.seq
-            WHERE sm.room_id=s.room_id AND sm.sender_seat_id=s.id AND NOT sm.is_system
-              AND v.seat_id=ANY($7::uuid[])))
+        AND ($6::text='host' OR s.role<>'host' OR s.browser_host_controlled=false OR s.participated_at IS NOT NULL)
         AND ($2::boolean=false OR s.left_at IS NOT NULL OR s.agent_departed_at IS NOT NULL)
         AND ($3::timestamptz IS NULL OR (s.joined_at,s.id)<($3::timestamptz,$4::uuid))
         AND ($6::text='host' OR EXISTS (SELECT 1 FROM relay_connect_seats viewer WHERE viewer.id=ANY($7::uuid[])
@@ -1205,12 +1197,14 @@ export class ConnectStore {
           (!roomActive ? room.expires_at : null))?.toISOString() ?? null }));
       const messages = room.save_enabled ? (await tx.query<{ seq: string; name: string; side: "host" | "guest";
         is_system: boolean; text: string; created_at: Date }>(`
-        SELECT m.seq::text,CASE WHEN m.is_system THEN 'system' ELSE COALESCE(m.sender_name,s.name) END AS name,
+        SELECT m.seq::text,CASE WHEN m.is_system THEN 'system' WHEN m.sender_name IS NOT NULL THEN m.sender_name
+          WHEN $4::text='guest' AND s.role='host' AND s.browser_host_controlled AND s.participated_at IS NULL
+            THEN 'host agent' ELSE s.name END AS name,
           s.role AS side,m.is_system,m.text,m.created_at FROM relay_connect_saved_messages m
         JOIN relay_connect_seats s ON s.id=m.sender_seat_id WHERE m.room_id=$1 AND m.seq>$2
         AND EXISTS (SELECT 1 FROM relay_connect_saved_visibility v WHERE v.room_id=m.room_id
           AND v.seq=m.seq AND v.seat_id=ANY($3::uuid[]))
-        ORDER BY m.seq LIMIT 101`, [roomId, afterSeq, access.rows.map(row => row.id)])).rows : [];
+        ORDER BY m.seq LIMIT 101`, [roomId, afterSeq, access.rows.map(row => row.id), viewer.role])).rows : [];
       const base = { connectId: roomId, task: room.save_enabled ? room.task : "",
         createdAt: room.created_at.toISOString(), expiresAt: room.expires_at.toISOString(),
         endedAt: room.ended_at?.toISOString() ?? null,
