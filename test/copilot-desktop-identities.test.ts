@@ -189,6 +189,14 @@ test("tools/list offers a managed chat no choice of actor; other connections kee
 test("batched managed tools/list hides actors while a neighboring call cannot bypass identity", async (t) => {
   const { env, parent, secret } = await copilotDesktop(t);
   const list = { jsonrpc: "2.0", id: 1, method: "tools/list" };
+  const singleton = await rpc(env.origin, parent.accessToken, [list], MCP_PATH, { "x-agent-relay-desktop": "1" });
+  assert.equal(singleton.status, 200);
+  assert.equal(Array.isArray(singleton.body), false, "the SDK unwraps a one-response batch");
+  for (const tool of singleton.body.result.tools as { name: string; inputSchema: { properties?: Record<string, unknown> } }[]) {
+    for (const field of ["as", "as_person", "hosted"]) {
+      assert.equal(field in (tool.inputSchema.properties ?? {}), false, `${tool.name}.${field} in singleton`);
+    }
+  }
   const foreign = { jsonrpc: "2.0", id: 2, method: "tools/call", params: {
     name: "send_relay_message", arguments: { to: "peer", text: "foreign batch", as: "peer" },
   } };

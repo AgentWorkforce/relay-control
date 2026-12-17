@@ -78,8 +78,8 @@ function hideManagedActorsInBatch(body: unknown[], payload: Buffer): Buffer {
   }
   if (listIds.size === 0) return payload;
   try {
-    const responses: unknown = JSON.parse(payload.toString("utf8"));
-    if (!Array.isArray(responses)) return payload;
+    const parsed: unknown = JSON.parse(payload.toString("utf8"));
+    const responses = Array.isArray(parsed) ? parsed : [parsed];
     let changed = false;
     for (const response of responses) {
       if (!response || typeof response !== "object" || Array.isArray(response)) continue;
@@ -101,7 +101,7 @@ function hideManagedActorsInBatch(body: unknown[], payload: Buffer): Buffer {
         }
       }
     }
-    return changed ? Buffer.from(JSON.stringify(responses)) : payload;
+    return changed ? Buffer.from(JSON.stringify(parsed)) : payload;
   } catch {
     return payload;
   }
