@@ -1939,13 +1939,16 @@ function createRelayService(context: McpContext) {
     if (!binding) return { status: "none" };
     let reading: ReturnType<typeof readSlashyTrust>;
     try {
-      const row = (await database.query<{ slashy_trust: unknown; revoked: boolean }>(
-        "SELECT slashy_trust, revoked_at IS NOT NULL AS revoked FROM mcp_oauth_grants WHERE id=$1 AND user_id=$2 AND workspace_id=$3",
+      const row = (await database.query<{ slashy_trust: unknown; revoked: boolean; missing: boolean }>(
+        `SELECT slashy_trust, revoked_at IS NOT NULL AS revoked, slashy_trust IS NULL AS missing
+          FROM mcp_oauth_grants WHERE id=$1 AND user_id=$2 AND workspace_id=$3`,
         [binding.grantId, binding.userId, binding.workspaceId])).rows[0];
       // This call authenticated as this grant, so a missing or revoked row means it went away mid-call (a disconnect):
       // that is never "nothing stored", or a legacy token could apply in place of a list the owner changed.
       if (!row || row.revoked) return { status: "unavailable" };
-      reading = readSlashyTrust(row.slashy_trust ?? null);
+      // Only SQL NULL is "nothing stored": a JSON null decodes to the same value but is a malformed store.
+      reading = row.missing ? { status: "none" } : row.slashy_trust === null || row.slashy_trust === undefined
+        ? { status: "malformed" } : readSlashyTrust(row.slashy_trust);
     } catch {
       console.warn("[mcp] slashy stored trust unreadable");
       return { status: "unavailable" };
@@ -2564,7 +2567,7 @@ function createRelayService(context: McpContext) {
       if (open.status === "pending" && sameList(open.pending)) {
         return { questionId: open.pending.questionId, expiresAt: open.pending.expiresAt };
       }
-      const previous = open.status === "pending" ? open.pending.questionId : null;
+      const previous = open.status === "pending" ? open.pending : null;
       const requester = await requesterIdentity();
       const question = await humanInbox.openQuestion(database, { workspaceId, ownerUserId: context.principal.userId }, requester, {
         question: slashyTrustQuestion(requester.name, agents, removes), severity: "urgent", inbox_version: 1, expires_in_minutes: 1440,
@@ -2575,11 +2578,20 @@ function createRelayService(context: McpContext) {
       // Recorded only over the request and the trust this call read. Two calls racing each other never leave an owner
       // question that approves nothing (the loser withdraws its own question and reports the winner's), and a clear or
       // narrowing that lands while the question is opened supersedes it, so its later approval can never undo that.
-      const rows = (await database.query<{ id: string }>(`UPDATE mcp_oauth_grants SET slashy_trust_pending=$4::jsonb
-        WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND revoked_at IS NULL
-          AND (($5::text IS NULL AND slashy_trust_pending IS NULL) OR slashy_trust_pending->>'questionId'=$5)
-          AND (($6::text IS NULL AND slashy_trust IS NULL) OR (slashy_trust - 'expiresAt') = ($6::jsonb - 'expiresAt')) RETURNING id`,
-      [binding.grantId, binding.userId, binding.workspaceId, JSON.stringify(pending), previous, current ? current.snapshot ?? "{}" : null])).rows;
+      let rows: Array<{ id: string }>;
+      try {
+        rows = (await database.query<{ id: string }>(`UPDATE mcp_oauth_grants SET slashy_trust_pending=$4::jsonb
+          WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND revoked_at IS NULL
+            AND (($5::text IS NULL AND slashy_trust_pending IS NULL) OR slashy_trust_pending->>'questionId'=$5)
+            AND (($6::text IS NULL AND slashy_trust IS NULL) OR (slashy_trust - 'expiresAt') = ($6::jsonb - 'expiresAt')) RETURNING id`,
+        [binding.grantId, binding.userId, binding.workspaceId, JSON.stringify(pending), previous?.questionId ?? null,
+          current ? current.snapshot ?? "{}" : null])).rows;
+      } catch (error) {
+        await withdrawSlashyTrustQuestion(question.request_id, requester.agentId);
+        throw error;
+      }
+      // The request this one replaced can apply nothing any more: its question is withdrawn, so the owner sees one.
+      if (rows.length === 1 && previous) await withdrawSlashyTrustQuestion(previous.questionId, previous.requesterAgentId);
       if (rows.length !== 1) {
         await withdrawSlashyTrustQuestion(question.request_id, requester.agentId);
         const winner = await pendingSlashyTrust();

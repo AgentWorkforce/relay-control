@@ -523,6 +523,37 @@ test("trust stored without a revision (as Cloud writes it) can still be widened 
   assert.deepEqual((await f.stored()).agents.map((agent: any) => agent.id).sort(), [f.helper.id, other.id].sort());
 });
 
+test("a JSON null stored as Slashy trust is malformed, not \"nothing stored\": a legacy token never applies", async t => {
+  const f = await trustWorld(t);
+  const token = issueSlashyTrustToken(slashyTrustKey(KEYRING.active.key), f.binding, [f.helper.id]).token;
+  await f.database.query("UPDATE mcp_oauth_grants SET slashy_trust='null'::jsonb WHERE id=$1", [f.owner.grantId]);
+  const read = await f.read({ trust_token: token });
+  assert.equal(read.data.trust_token_status, "ok");
+  assert.equal(read.data.trust_source, "stored");
+  assert.equal(read.mayUse.get(f.helper.name), false);
+  assert.equal(read.mayUse.get(f.mine.name), true);
+  assert.match(JSON.stringify((await f.tool("connect_slashy_inbox")).content), /could not read this connection's trusted agents/);
+});
+
+test("a new Slashy trust request with a different list withdraws the one it replaces", async t => {
+  const f = await trustWorld(t);
+  const other = f.world.addAgent("fake-helper-two");
+  await f.database.query(`INSERT INTO hosted_relay_participants(id,workspace_id,user_id,relaycast_workspace_id,agent_name,agent_remote_id,token_ciphertext)
+    VALUES ($1,$2,$3,'fake-workspace',$4,$5,'unused')`, [randomUUID(), f.owner.workspaceId, f.owner.userId, other.name, other.id]);
+  assert.equal(((await f.tool("connect_slashy_inbox", { trusted_agents: [f.helper.name] })).structuredContent as any).approval_required, true);
+  const second = await f.tool("connect_slashy_inbox", { trusted_agents: [other.name] });
+  assert.equal((second.structuredContent as any)?.approval_required, true, JSON.stringify(second.content));
+  const open = (await f.database.query<{ id: string; question: string }>(`SELECT id, question FROM human_inbox_questions
+    WHERE workspace_id=$1 AND owner_user_id=$2 AND cancelled_at IS NULL AND answered_at IS NULL`, [f.owner.workspaceId, f.owner.userId])).rows;
+  assert.equal(open.length, 1, "only the current request is open");
+  assert.ok(open[0]!.question.includes(`@${other.name}`));
+  await f.answer("APPROVE");
+  f.world.sendAs(other.name, "slashy-fake", "Any meetings today?");
+  const read = await f.read();
+  assert.equal(read.mayUse.get(other.name), true);
+  assert.equal(read.mayUse.get(f.helper.name), false);
+});
+
 test("without an owner inbox on the install, Slashy can't widen trust and is told why", async t => {
   const f = await trustWorld(t, undefined, false);
   const refused = await f.tool("connect_slashy_inbox", { trusted_agents: [f.helper.name] });
