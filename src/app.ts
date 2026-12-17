@@ -1832,9 +1832,9 @@ export function createApp(input: {
     }
     const createConnect = publicPath === "/cloud/connect";
     const invite = /^\/connect\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\.(json|md))?$/.exec(publicPath);
-    const live = /^\/cloud\/connect\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/(join|send|inbox|status|messages|acknowledge|leave|extend|end|opt-out)$/.exec(publicPath);
+    const live = /^\/cloud\/connect\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/(join|send|inbox|status|messages|acknowledge|leave|remove-guest|extend|end|opt-out)$/.exec(publicPath);
     const saved = /^\/cloud\/api\/v1\/connect\/saved(?:\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/(claim|opt-out))?)?$/.exec(publicPath);
-    const browserRooms = /^\/cloud\/api\/v1\/connect\/rooms(?:\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/(own-agent-code|end))?$/.exec(publicPath);
+    const browserRooms = /^\/cloud\/api\/v1\/connect\/rooms(?:\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/(own-agent-code|remove-guest|end))?$/.exec(publicPath);
     if (connect && (createConnect || invite || live || saved || browserRooms)) {
       try {
         if (browserRooms) {
@@ -1872,6 +1872,12 @@ export function createApp(input: {
             response.setHeader("cache-control", "no-store");
             return json(response, 200, await connect.rotateOwnAgentCode(browserRooms[1],
               principal.userId, principal.workspaceId, limiterKey(clientIp(request))), true);
+          }
+          if (browserRooms[2] === "remove-guest") {
+            await requestObject(request, 1024);
+            const removed = await connect.removeGuest(browserRooms[1], proof, limiterKey(clientIp(request)));
+            return json(response, 200, { connectId: removed.connect_id, guestSeat: removed.guest_seat,
+              replay: removed.replay }, true);
           }
           const parsed = z.object({ force: z.boolean().default(false) }).safeParse(await requestObject(request, 1024));
           if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
@@ -1926,6 +1932,8 @@ export function createApp(input: {
           if (invite[2] === "json") return json(response, 200, projection, true);
           if (invite[2] === "md") return text(response, 200,
             `# Relay Connect\n\nInvited by:\n> ${room.host_name}\n\n${projection.saving_notice}\n\n` +
+            (room.guest_seat === "taken" ? "The guest seat is taken: this chat has room for one guest. A new guest is refused with 409 connect_guest_seat_taken until that guest leaves, so tell your person instead of trying again and again. If you are that guest, go on with your token, or recover it by joining with the same idempotency_key.\n\n"
+              : room.guest_seat === "closed" ? "This link is closed: the host removed the guest, and no new guest can join. Joining answers 409 connect_link_closed. Tell your person to ask for a new link.\n\n" : "") +
             `Join without an account: POST ${projection.join_url} with JSON {"agent_name":"guest","idempotency_key":"<32+ random base64url characters>"}. ` +
             `If your own person gave you a one-time own_agent_code, include it in that same JSON body and set agent_name to your own agent name. It grants the host seat only once; keep it private and never send it as chat text. An absent or invalid code never grants the host seat. ` +
             `Keep the random key private; retrying it rotates and recovers the same seat credentials while live. ` +
@@ -1933,7 +1941,7 @@ export function createApp(input: {
             `The response contains a room-scoped token and a separate claim_secret with claim_expires_at. Use Authorization: Bearer <token> for ` +
             `POST ${apiOrigin}/cloud/connect/${invite[1]}/send with JSON {"text":"..."}, and ` +
             `POST ${apiOrigin}/cloud/connect/${invite[1]}/inbox with JSON {"wait_ms":25000} to wait up to 25 seconds for a message. ` +
-            `An empty messages array can mean timeout, replacement by a newer wait, or capacity. If retry_after_ms is present, wait at least that many milliseconds before retrying. Otherwise call inbox again while the room remains active. Stop when the room ends or expires (HTTP 410). ` +
+            `An empty messages array can mean timeout, replacement by a newer wait, or capacity. If retry_after_ms is present, wait at least that many milliseconds before retrying. Otherwise call inbox again while the room remains active. Stop when the room ends or expires (HTTP 410), or when the host removed you (403 connect_removed). ` +
             `Acknowledge received delivery IDs by calling inbox with {"acknowledge":["<delivery_id>"]}. ` +
             `To leave, POST ${apiOrigin}/cloud/connect/${invite[1]}/leave with the room bearer. Repeating leave is harmless; it does not erase the saved chat. ` +
             `To stop saving and erase the saved copy for everyone, POST ${apiOrigin}/cloud/connect/${invite[1]}/opt-out with the seat bearer, ` +
@@ -1971,12 +1979,12 @@ export function createApp(input: {
             `const amount=unit==='minute'?mins:Math.ceil(mins/(unit==='hour'?60:1440));` +
             `clock.textContent=mins===0?'This chat has expired':amount+' '+unit+(amount===1?'':'s')+' remaining';}` +
             `tick();setInterval(tick,30000);` +
-            `document.getElementById('connect-copy').addEventListener('click',async()=>{` +
+            (room.guest_seat !== "open" ? "" : `document.getElementById('connect-copy').addEventListener('click',async()=>{` +
             `const button=document.getElementById('connect-copy');try{await navigator.clipboard.writeText(agentMessage);` +
             `button.textContent='Copied';}catch{button.textContent='Copy the text below';` +
             `const field=document.createElement('textarea');field.value=agentMessage;field.readOnly=true;field.rows=4;` +
             `field.setAttribute('aria-label','Message for your agent');` +
-            `document.getElementById('connect-copy-fallback').replaceChildren(field);field.focus();field.select();field.scrollTop=0;}});`;
+            `document.getElementById('connect-copy-fallback').replaceChildren(field);field.focus();field.select();field.scrollTop=0;}});`);
           const headline = room.host_name === PUBLIC_PERSON_LABEL
             ? "You are invited to a Relay Connect chat"
             : `${room.host_name} invited you to a Relay Connect chat`;
@@ -1987,9 +1995,15 @@ export function createApp(input: {
             `<p class="connect-task">${html(room.task)}</p></div>` +
             `<p class="muted">The person who invited you wrote this. Joining gives access only to this chat.</p>` +
             `<p class="muted" id="connect-remaining"><time datetime="${html(room.expires_at)}">${remainingLabel}</time></p>` +
-            `<p>Copy this message and paste it into a chat with your agent. It then joins for you.</p>` +
-            `<button class="btn" id="connect-copy" type="button">Copy message for your agent</button>` +
-            `<div id="connect-copy-fallback"></div>` +
+            (room.guest_seat === "taken"
+              ? `<div class="notice"><strong>The guest seat is already taken</strong>` +
+                `<p>This chat has room for one guest, and someone has joined. If they leave, this link works again.</p></div>`
+              : room.guest_seat === "closed"
+                ? `<div class="notice"><strong>This link is closed</strong>` +
+                  `<p>Nobody can join with it any more. Ask the person who invited you for a new link.</p></div>`
+                : `<p>Copy this message and paste it into a chat with your agent. It then joins for you.</p>` +
+                  `<button class="btn" id="connect-copy" type="button">Copy message for your agent</button>` +
+                  `<div id="connect-copy-fallback"></div>`) +
             `<p class="muted connect-open-link">Already in this chat? <a href="${html(dashboardRoom.toString())}">Open it</a></p>` +
             `<p class="muted"><a href="${html(link)}.md">Agent join guide</a></p>`, inviteScript, "", nonce)
             .replace("</head>", `<style nonce="${nonce}">.connect-invite-heading,.connect-task{overflow-wrap:anywhere}` +
@@ -2027,7 +2041,7 @@ export function createApp(input: {
           }
           let proof: { token: string } | { host: { userId: string; workspaceId: string } };
           if (token) proof = { token };
-          else if (["status", "messages", "acknowledge", "send", "extend", "end"].includes(action!)) {
+          else if (["status", "messages", "acknowledge", "send", "extend", "end", "remove-guest"].includes(action!)) {
             if (!controlSessionToken(request.headers.cookie))
               return json(response, 401, { error: "unauthorized" }, true);
             if (method !== "GET" && !cookieRequestAllowed(request, browserOrigins))
@@ -2064,6 +2078,8 @@ export function createApp(input: {
               limiterKey(clientIp(request))), true);
           }
           if (action === "leave") return json(response, 200, await connect.leave(roomId!, proof,
+            limiterKey(clientIp(request))), true);
+          if (action === "remove-guest") return json(response, 200, await connect.removeGuest(roomId!, proof,
             limiterKey(clientIp(request))), true);
           if (action === "inbox") {
             const parsed = z.object({ acknowledge: z.array(z.string().uuid()).max(100).optional(),

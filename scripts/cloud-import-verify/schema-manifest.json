@@ -129,7 +129,8 @@
     {"name":"0127_guest_organization_role.sql","sha256":"2c4d7ce3473f0ea23affcb65fe065936c1be49f5537398ef65c72c646b578335"},
     {"name":"0128_relay_connect_own_agent_code.sql","sha256":"5cd8680239e78a8d18acf3ae8a39929936821ae8dafe4866d59651376da60459"},
     {"name":"0129_session_share_preview.sql","sha256":"d41e8545027e7466aaeb9582f604354155f38d601ac0f0826d85f6512db1ab78"},
-    {"name":"0130_assistant_connections.sql","sha256":"2dc6a215c8325ac4bac3a1bc9f36d0b11e04bb2a1cf447966299f93c06b7f5ea"}
+    {"name":"0130_assistant_connections.sql","sha256":"2dc6a215c8325ac4bac3a1bc9f36d0b11e04bb2a1cf447966299f93c06b7f5ea"},
+    {"name":"0131_relay_connect_one_guest.sql","sha256":"70ddc234b6e54f1615b50067ca03b0e5976d2d7c1d5b1f3de6a55d0a84fd22aa"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -1374,6 +1375,7 @@
     {"kind":"column","name":"public.relay_connect_rooms.host_user_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":4,"type":"uuid"}},
     {"kind":"column","name":"public.relay_connect_rooms.id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
     {"kind":"column","name":"public.relay_connect_rooms.initial_minutes","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":7,"type":"integer"}},
+    {"kind":"column","name":"public.relay_connect_rooms.joins_closed_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":16,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.relay_connect_rooms.next_message_seq","definition":{"collation":null,"default":"1","generated":"","identity":"","not_null":true,"position":11,"type":"bigint"}},
     {"kind":"column","name":"public.relay_connect_rooms.organization_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
     {"kind":"column","name":"public.relay_connect_rooms.save_enabled","definition":{"collation":null,"default":"true","generated":"","identity":"","not_null":true,"position":10,"type":"boolean"}},
@@ -1403,6 +1405,7 @@
     {"kind":"column","name":"public.relay_connect_seats.left_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":24,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.relay_connect_seats.name","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":4,"type":"text"}},
     {"kind":"column","name":"public.relay_connect_seats.own_agent_code_hash","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":26,"type":"text"}},
+    {"kind":"column","name":"public.relay_connect_seats.removed_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":28,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.relay_connect_seats.role","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":3,"type":"text"}},
     {"kind":"column","name":"public.relay_connect_seats.room_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
     {"kind":"column","name":"public.relay_connect_seats.saved_deleted_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":22,"type":"timestamp with time zone"}},
@@ -3333,5 +3336,5 @@
   "optional":{
 
   },
-  "sha256":"690ee8480c506f43f242af40c8c524a873b316f937db8654546bb6ed05bee1a0"
+  "sha256":"057ad31ae785344733b285025ba3bff2ee1268747f5e774625b7cee26349553f"
 }
