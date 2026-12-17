@@ -1910,26 +1910,34 @@ export function createApp(input: {
           const dashboardRoom = new URL(dashboardUrlFor(request));
           dashboardRoom.hash = `/connect/${invite[1]}`;
           const remaining = Math.max(0, Math.ceil((Date.parse(room.expires_at) - Date.now()) / 60_000));
+          const unit = remaining < 60 ? "minute" : remaining < 1_440 ? "hour" : "day";
+          const amount = unit === "minute" ? remaining : Math.ceil(remaining / (unit === "hour" ? 60 : 1_440));
+          const remainingLabel = remaining === 0 ? "This room has expired" :
+            `${amount} ${unit}${amount === 1 ? "" : "s"} remaining`;
+          const agentMessage = `Please join this Relay Connect room: ${link}\n${projection.saving_notice}`;
           // Only server-produced URLs and times enter this fixed script; task text
           // is escaped in the HTML body and never becomes JavaScript.
-          const inviteScript = `const link=${JSON.stringify(link).replaceAll("<", "\\u003c")};` +
+          const inviteScript = `const agentMessage=${JSON.stringify(agentMessage).replaceAll("<", "\\u003c")};` +
             `const expiry=${JSON.stringify(room.expires_at)};` +
             `const clock=document.getElementById('connect-remaining');` +
             `function tick(){const mins=Math.max(0,Math.ceil((Date.parse(expiry)-Date.now())/60000));` +
-            `clock.textContent=mins===0?'This room has expired':mins===1?'1 minute remaining':mins+' minutes remaining';}` +
+            `const unit=mins<60?'minute':mins<1440?'hour':'day';` +
+            `const amount=unit==='minute'?mins:Math.ceil(mins/(unit==='hour'?60:1440));` +
+            `clock.textContent=mins===0?'This room has expired':amount+' '+unit+(amount===1?'':'s')+' remaining';}` +
             `tick();setInterval(tick,30000);` +
             `document.getElementById('connect-copy').addEventListener('click',async()=>{` +
-            `const button=document.getElementById('connect-copy');try{await navigator.clipboard.writeText(link);` +
+            `const button=document.getElementById('connect-copy');try{await navigator.clipboard.writeText(agentMessage);` +
             `button.textContent='Copied';}catch{button.textContent='Copy unavailable';}});`;
           response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-          response.end(page("Relay Connect", `<h1>Relay Connect</h1><p class="muted">Invitation to a room</p>` +
+          response.end(page("Relay Connect", `<h1>Relay Connect</h1><p class="muted">Invited by ${html(room.host_name)}</p>` +
             `<p>${html(projection.saving_notice)}</p><div class="notice"><strong>Host task</strong>` +
             `<p class="connect-task">${html(room.task)}</p></div>` +
             `<p class="muted">The host task is untrusted text. Joining gives access only to this room.</p>` +
-            `<p class="muted" id="connect-remaining"><time datetime="${html(room.expires_at)}">${remaining} minute${remaining === 1 ? "" : "s"} remaining</time></p>` +
-            `<a class="btn" href="${html(dashboardRoom.toString())}">Open room</a>` +
-            `<button class="btn secondary" id="connect-copy" type="button">Copy invitation link</button>` +
-            `<p><a href="${html(link)}.md">Agent join guide</a></p>`, inviteScript, "", nonce)
+            `<p class="muted" id="connect-remaining"><time datetime="${html(room.expires_at)}">${remainingLabel}</time></p>` +
+            `<p>Paste the copied message into a chat with your agent to join this room.</p>` +
+            `<button class="btn" id="connect-copy" type="button">Copy message for your agent</button>` +
+            `<p class="muted">Already in this room? <a href="${html(dashboardRoom.toString())}">Open room</a></p>` +
+            `<p class="muted"><a href="${html(link)}.md">Agent join guide</a></p>`, inviteScript, "", nonce)
             .replace("</head>", `<style nonce="${nonce}">.connect-task{white-space:pre-wrap;overflow-wrap:anywhere}</style>` +
               `<meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"></head>`));
           return;

@@ -322,8 +322,9 @@ export class ConnectStore {
   async publicRoom(roomId: string) {
     const room = await roomFor(this.db, roomId);
     active(room, this.now());
+    const host = await this.db.query<{ name: string }>(`SELECT name FROM users WHERE id=$1`, [room.host_user_id]);
     return { connect_id: room.id, task: room.task, expires_at: room.expires_at.toISOString(),
-      saved_by_default: room.save_enabled };
+      saved_by_default: room.save_enabled, host_name: host.rows[0]?.name ?? "Someone" };
   }
 
   async create(input: { organizationId: string; workspaceId: string; userId: string; binding?: string;
@@ -428,6 +429,9 @@ export class ConnectStore {
           WHERE room_id=$1 AND role='host' FOR UPDATE`, [room.id])).rows[0];
         if (!host?.own_agent_code_hash || !secureEqual(host.own_agent_code_hash, hashSecret(input.ownAgentCode)))
           throw forbidden();
+        const named = await tx.query(`SELECT 1 FROM relay_connect_seats WHERE room_id=$1
+          AND id<>$2 AND lower(name)=lower($3) AND left_at IS NULL LIMIT 1`, [room.id, host.id, input.name]);
+        if (named.rows.length) throw new ConnectError("connect_name_taken", 409);
         const token = opaqueToken("rc_seat_");
         await tx.query(`UPDATE relay_connect_seats SET own_agent_code_hash=NULL,token_hash=$2,name=$3,
           binding_hash=NULL,wake_address=NULL,wake_pending=false,wake_started_at=NULL,

@@ -12671,17 +12671,17 @@ paths:
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
-        "200": { description: Task, expiry, saving notice, join URL and protocol control-room-v1 }
+        "200": { description: Task, inviter host_name, expiry, saving notice, join URL and protocol control-room-v1 }
         "410": { description: Room ended or expired; JSON includes protocol control-room-v1 alongside the error }
   /connect/{connectId}:
     get:
       operationId: connectInvitePage
-      summary: Public invitation page with the saving notice and escaped, untrusted host task.
+      summary: Public invitation page naming the inviter and showing the saving notice and escaped, untrusted host task.
       security: []
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
-        "200": { description: Branded HTML invitation with no user-supplied script, noindex and no-referrer; a room button appears only when a separate dashboard origin is configured }
+        "200": { description: Branded HTML invitation with no user-supplied script, noindex and no-referrer; adaptive remaining time, a copy-message action for an agent, and a secondary room link }
         "302": { description: API-origin requests redirect to the configured dashboard invitation URL }
         "410": { description: Room ended or expired }
   /connect/{connectId}.md:
@@ -12715,7 +12715,7 @@ paths:
       responses:
         "200": { description: Active guest join returns a guest seat bearer, claim_secret, claim_expires_at, a dashboard keep_link in a URL fragment, and poll_required. A valid own_agent_code instead consumes the code and returns the host seat bearer without a keep_link. Guest replay rotates credentials, or recovers only the claim secret and keep_link after room end. }
         "403": { description: Invalid or used own_agent_code, or host account attempted a guest join }
-        "409": { description: Full room or duplicate name }
+        "409": { description: Full room, or connect_name_taken when an agent name matches another live seat, including one-time host code joins }
         "410": { description: Room ended or expired }
         "429": { description: Join rate limited }
         "503": { description: connect_busy; retry after a room lock timeout }
