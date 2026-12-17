@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { enableWorkspaceLeaderSelf } from "./support/workspace-leader-rollout.js";
+import { hashSecret } from "../src/crypto.js";
 import { createHash, randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
+import type { SqlExecutor } from "../src/database.js";
 import { desktopCallContext } from "../src/mcp/desktop-call.js";
 import { bindDesktopSession } from "../src/messaging/desktop-identities.js";
 import { copilotDesktopSetup, desktopSecret, identitiesPath, installationId, MCP_PATH, tokensPath } from "./support/copilot-desktop.js";
@@ -63,8 +65,8 @@ function error(result: Record<string, any>): string {
   return result.content[0].text;
 }
 
-async function spawnedFixture(t: TestContext) {
-  const f = await fixture(t, true, false, true);
+async function spawnedFixture(t: TestContext, provider=true) {
+  const f = await fixture(t, provider, false, true);
   const node = "node_worker";
   const worker = f.env.world.addAgent("spawned-worker");
   const thread = randomUUID();
@@ -134,14 +136,67 @@ test("a spawned Codex agent can cancel only its own pending questions while its 
   assert.equal(value(await cancel(ownQuestion)).status, "cancelled");
   assert.equal(value(await f.call("get_owner_question", { request_id: ownQuestion }, f.thread)).status, "cancelled");
   const proofs = f.tokenProofs();
-  assert.match(error(await cancel("apq_1234ABCD")), /Request not found/);
-  assert.equal(f.tokenProofs(), proofs, "approval cancellations never try the spawned lookup");
+  assert.match(error(await cancel("apq_1234ABCD")), /not_found/);
+  assert.equal(f.tokenProofs(), proofs+1, "approval lookup proves the worker once before its transaction");
 
   const pending = await request("cancel-after-release");
   await f.env.database.query("DELETE FROM fleet_node_owners WHERE id=$1", [f.claimId]);
   assert.match(error(await cancel(pending)), /Request not found/);
   const state = await f.env.database.query("SELECT cancelled_at FROM human_inbox_questions WHERE id=$1", [pending]);
   assert.deepEqual(state.rows, [{ cancelled_at: null }]);
+});
+
+test("a scoped Codex worker joins, requests, polls and cancels only its own approvals", async t => {
+  const f=await spawnedFixture(t);
+  await f.env.database.query("INSERT INTO delegation_policies(workspace_id,delegation_enabled) VALUES ($1,true) ON CONFLICT(workspace_id) DO UPDATE SET delegation_enabled=true",[f.env.workspaceId]);
+  const actions=[{class:"config_change",target:`${f.worker.id}:approval_demo=noop`}];
+  const ask=(key:string,thread=f.thread)=>f.call("request_owner_approval",{actions,note:"TEST ONLY: no action will be taken",idempotency_key:key},thread);
+  const joined=value(await f.call("join_relay",{},f.thread));
+  assert.equal(joined.name,f.worker.name); assert.equal(joined.linked,"desktop");
+  assert.equal(value(await f.call("relay_status",{},f.thread)).address,joined.address);
+  const own=value(await ask("own-approval"));
+  assert.equal(own.requester.agent_id,f.worker.id); assert.equal(own.status,"pending"); assert.equal(own.approval_id,null);
+  assert.equal(JSON.stringify(own).includes(f.worker.token),false);
+  for (const as of [f.original.name,f.worker.name]) {
+    assert.match(error(await f.call("request_owner_approval",{actions,as},f.thread)),/not synced/);
+  }
+  assert.equal(value(await ask("own-approval")).request_id,own.request_id);
+  const foreign=value(await ask("ordinary-approval",f.sid));
+  assert.match(error(await f.call("get_owner_approval_request",{request_id:foreign.request_id},f.thread)),/No approval request/);
+  assert.match(error(await f.call("cancel_owner_request",{request_id:foreign.request_id},f.thread)),/not_found/);
+  assert.equal(value(await f.call("get_owner_approval_request",{request_id:own.request_id},f.thread)).status,"pending");
+  assert.equal(value(await f.call("cancel_owner_request",{request_id:own.request_id},f.thread)).status,"cancelled");
+  assert.equal(value(await f.call("get_owner_approval_request",{request_id:own.request_id},f.thread)).status,"cancelled");
+  assert.match(error(await f.call("cancel_owner_request",{request_id:own.request_id},f.thread)),/already_decided/);
+  const pending=value(await ask("released-approval"));
+  await f.env.database.query("DELETE FROM fleet_node_owners WHERE id=$1",[f.claimId]);
+  assert.match(error(await ask("released-approval")),/not synced/);
+  assert.match(error(await f.call("get_owner_approval_request",{request_id:pending.request_id},f.thread)),/No approval request/);
+  assert.match(error(await f.call("cancel_owner_request",{request_id:pending.request_id},f.thread)),/Request not found/);
+  assert.deepEqual((await f.env.database.query("SELECT cancelled_at FROM delegation_approval_requests WHERE id=$1",[pending.request_id])).rows,[{cancelled_at:null}]);
+  assert.deepEqual((await f.env.database.query("SELECT id FROM delegation_approvals")).rows,[]);
+});
+
+for(const change of ["claim","source","credential"] as const) test(`a changed ${change} after quota acquisition prevents a scoped approval insert`,async t=>{
+  const f=await spawnedFixture(t);
+  await f.env.database.query("INSERT INTO delegation_policies(workspace_id,delegation_enabled) VALUES ($1,true) ON CONFLICT(workspace_id) DO UPDATE SET delegation_enabled=true",[f.env.workspaceId]);
+  const database=f.env.database, transaction=database.transaction.bind(database);
+  let changed=false;
+  database.transaction=<T>(run:(tx:SqlExecutor)=>Promise<T>)=>transaction(tx=>run({exec:sql=>tx.exec(sql),query:async <R extends Record<string,unknown>>(sql:string,parameters?:unknown[])=>{
+    const result=await tx.query<R>(sql,parameters);
+    if(!changed && sql.includes("SELECT workspace_id FROM human_inbox_quota_locks")) {
+      changed=true;
+      if(change==="claim") await tx.query("DELETE FROM fleet_node_owners WHERE id=$1",[f.claimId]);
+      if(change==="source") await tx.query("UPDATE spawned_desktop_actors SET source_id=$2 WHERE node_claim_id=$1",[f.claimId,randomUUID()]);
+      if(change==="credential") await tx.query("UPDATE token_sessions SET access_token_hash=$2 WHERE workspace_id=$1 AND id IN (SELECT token_session_id FROM desktop_mcp_credentials WHERE provider='codex')",[f.env.workspaceId,hashSecret("rotated-fixture-token")]);
+    }
+    return result;
+  }}));
+  try {
+    const response=await f.call("request_owner_approval",{actions:[{class:"merge",target:"acme/repo#1"}],idempotency_key:"changed-custody"},f.thread);
+    assert.equal(changed,true); assert.match(error(response),/requester_unavailable/);
+    assert.deepEqual((await database.query("SELECT id FROM delegation_approval_requests")).rows,[]);
+  } finally {database.transaction=transaction;}
 });
 
 test("a spawned Codex owner question refuses explicit sender selection", async t => {

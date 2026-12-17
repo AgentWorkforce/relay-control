@@ -20,7 +20,7 @@ export const answerInputSchema = z.object({ answer: z.string().trim().min(1).max
 
 type Owner = { workspaceId: string; ownerUserId: string };
 type WorkspaceQuestionAgent = { workspaceId: string; organizationId: string; agentIdentityId: string };
-type QuestionCaller = Owner | WorkspaceQuestionAgent;
+type QuestionCaller = (Owner & { verifyCustody?: (tx: SqlExecutor) => Promise<boolean> }) | WorkspaceQuestionAgent;
 type Requester = { agentId: string; name: string };
 type QuestionRow = {
   id: string;
@@ -76,7 +76,7 @@ async function lockWorkspaceQuestionAgent(tx: SqlExecutor, caller: WorkspaceQues
 async function lockQuestionOwner(tx: SqlExecutor, caller: QuestionCaller): Promise<Owner & { creatorUserId?: string | null }> {
   if ("ownerUserId" in caller) {
     if (!await memberRole(tx, caller.workspaceId, caller.ownerUserId, true)) throw new InboxMembershipGone();
-    return caller;
+    return {workspaceId:caller.workspaceId,ownerUserId:caller.ownerUserId};
   }
   // Keep the original creator across token rotations. If they have left,
   // pick the longest-serving current workspace owner, with a stable tie-break.
@@ -121,6 +121,9 @@ export async function openQuestion(database: Database, caller: QuestionCaller, r
     // Take the membership lock before the identity lock when both are needed.
     if ("agentIdentityId" in caller) await lockWorkspaceQuestionAgent(tx, caller, requester.agentId);
     await lockInboxQuota(tx, owner);
+    if ("ownerUserId" in caller && caller.verifyCustody && !await caller.verifyCustody(tx)) {
+      throw new InboxQuestionOwnerUnavailable();
+    }
     // Quota acquisition can wait: creation, expiry and replay status must use
     // the clock after that wait, as must the pending quota below.
     const now = await questionTime(tx, clock);
@@ -180,7 +183,10 @@ export async function readQuestion(database: Database, caller: QuestionCaller, r
     if ("agentIdentityId" in caller) {
       if (caller.agentIdentityId !== requesterAgentId) return null;
       await lockWorkspaceQuestionAgent(tx, caller, requesterAgentId);
-    } else ownerUserId = (await lockQuestionOwner(tx, caller)).ownerUserId;
+    } else {
+      ownerUserId = (await lockQuestionOwner(tx, caller)).ownerUserId;
+      if (caller.verifyCustody && !await caller.verifyCustody(tx)) return null;
+    }
     const row = (await tx.query<QuestionRow>(
       `SELECT ${COLUMNS} FROM human_inbox_questions
          WHERE workspace_id = $1 AND ($2::uuid IS NULL OR owner_user_id = $2)
