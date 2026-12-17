@@ -10,7 +10,7 @@ export const SHARE_REDACT_TOKEN_PREFIXES = [
   "sh_at_", "sh_rt_", "sh_wk_", "sh_sr_", "sh_ek_", "sh_wrk_enr_", "sh_wrk_",
   "sh_inv_", "sh_pr_", "sh_clicred_", "sh_dc_", "sh_fr_", "sh_lt_", "sh_ht_",
   "sh_dfi_", "sh_dfp_", "sh_el_", "sh_pv_", "sh_ps_", "sh_sk_", "sh_cb_",
-  "rth_at_", "rth_rt_", "cld_at_", "mcp_at_", "mcp_rt_", "rc_seat_", "rc_claim_",
+  "rth_at_", "rth_rt_", "cld_at_", "mcp_at_", "mcp_rt_", "rc_seat_", "rc_claim_", "rc_own_",
   "at_live_", "nt_live_", "fk_live_", "wh_live_",
 ] as const;
 
