@@ -197,7 +197,7 @@ export function createAdminModule(input: {
   runtimeCredentialVerifier?: RuntimeCredentialVerifier;
   /** Where subscription-login auth files are stored. Default: from env (Postgres fallback). */
   credentialBackend?: CredentialObjectBackend;
-  flowMembership?: (workspaceId: string, userId: string) => Promise<{ organizationId: string; role: "owner" | "admin" | "member" } | null>;
+  flowMembership?: (workspaceId: string, userId: string) => Promise<{ organizationId: string; role: "owner" | "admin" | "member" | "guest" } | null>;
 }): AdminModule {
   const { config, database } = input;
   const providers = new ProviderRegistry(input.providers ?? DEFAULT_PROVIDERS);

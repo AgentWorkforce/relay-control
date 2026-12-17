@@ -228,7 +228,7 @@ const AUTH_MODE_LABELS: Readonly<Record<McpAuthMode, string>> = {
   agent_identity: "workspace agent identity token (Relay messaging only, as one named agent)",
 };
 
-export type WorkspaceRole = "owner" | "admin" | "member" | "none" | null;
+export type WorkspaceRole = "owner" | "admin" | "member" | "guest" | "none" | null;
 
 export type CapabilityGroup = {
   id: ToolGroupId;

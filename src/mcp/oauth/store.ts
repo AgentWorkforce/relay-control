@@ -125,7 +125,7 @@ export class McpOAuthStore {
     await lockUser(tx, owner.userId);
     await lockOrganization(tx, owner.organizationId);
     const result = await tx.query(`SELECT w.id FROM workspaces w
-      JOIN organization_memberships m ON m.organization_id=w.organization_id AND m.user_id=$1
+      JOIN organization_memberships m ON m.organization_id=w.organization_id AND m.user_id=$1 AND m.role <> 'guest'
       WHERE w.id=$2 AND w.organization_id=$3
         AND ($4::text='multi' OR NOT EXISTS (SELECT 1 FROM organizations other WHERE other.id<>$3)) FOR KEY SHARE OF m,w`,
     [owner.userId, owner.workspaceId, owner.organizationId, this.options.tenancyMode]);

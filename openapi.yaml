@@ -30,6 +30,9 @@ info:
     relaycontrol site signs each profile with that profile's own AWS KMS
     Ed25519 key, addressed by alias (x-signer-provider awskms); the private
     key never leaves KMS.
+    Organization members with the `guest` role are denied by default: except for
+    their own account and sessions shared with them by link, operations answer
+    403 `guest_forbidden` (docs/identity.md, "Guests").
 servers:
   - url: "{controlPlaneUrl}"
     variables:
@@ -2139,7 +2142,7 @@ paths:
                         name: { type: string }
                         organization_id: { type: string, format: uuid }
                         organization_name: { type: string }
-                        role: { enum: [owner, admin, member] }
+                        role: { enum: [owner, admin, member, guest] }
         "401":
           description: Invalid or expired bearer
         "403":
@@ -2873,7 +2876,7 @@ paths:
                 name:
                   type: string
                 role:
-                  enum: [owner, admin, member]
+                  enum: [owner, admin, member, guest]
       responses:
         "200":
           description: Membership created or updated
@@ -3122,13 +3125,13 @@ paths:
               required: [email]
               properties:
                 email: { type: string, format: email }
-                role: { enum: [owner, admin, member], default: member }
+                role: { enum: [owner, admin, member, guest], default: member }
                 temporaryPassword:
                   type: boolean
                   description: |
                     Also set a temporary password for the invitee (see
                     `.../memberships/{userId}/temporary-password`), returned once as
-                    `temporaryPassword`; never emailed. Admins may set one only for a member invite.
+                    `temporaryPassword`; never emailed. Admins may set one only for a member or guest invite.
                 expiresInHours: { type: integer, minimum: 1, maximum: 168, default: 72, description: With temporaryPassword. }
       responses:
         "201":
@@ -3157,7 +3160,7 @@ paths:
     post:
       operationId: setInvitationTemporaryPassword
       description: |
-        Organization owner/admin or bootstrap bearer (admins only for a member invite). Sets
+        Organization owner/admin or bootstrap bearer (admins only for a member or guest invite). Sets
         a temporary password for an open invite's address, replacing any earlier one. Same
         rules as the membership route; canceling the invite cancels it.
       requestBody:
@@ -3177,7 +3180,7 @@ paths:
     post:
       operationId: setMemberTemporaryPassword
       description: |
-        An owner or the bootstrap bearer for anyone; an admin only for a member. Generates a
+        An owner or the bootstrap bearer for anyone; an admin only for a member or guest. Generates a
         temporary password (returned once, stored only as an argon2id hash, never emailed),
         replacing any earlier one for the address. It works once, until it expires (72 hours
         by default): POST /api/v1/auth/password/login with it answers 403
@@ -3215,7 +3218,7 @@ paths:
     post:
       operationId: createMemberPasswordResetLink
       description: |
-        An owner or the bootstrap bearer for anyone; an admin only for a member. Creates a
+        An owner or the bootstrap bearer for anyone; an admin only for a member or guest. Creates a
         single-use password reset link for the member to open themselves (no email):
         `<site>/login/password/reset#token=sh_pr_...`, the same token, 30-minute lifetime and
         completion as an emailed reset, so completing it revokes every session and pending
@@ -3822,7 +3825,7 @@ paths:
                       name: { type: string }
                   role:
                     type: string
-                    enum: [owner, admin, member]
+                    enum: [owner, admin, member, guest]
                   policy: { $ref: "#/components/schemas/CapturePolicy" }
                   workspace_policy: { $ref: "#/components/schemas/WorkspacePolicy" }
         "401": { description: Missing, invalid, bootstrap or non-user token }
@@ -9186,7 +9189,7 @@ paths:
                       accessToken: { type: string }
         "400": { description: "invalid_request: bad label, purpose, expiry, agent_name, agentName, aud, email, mcpConsent, maxUses or policyConsent, or a scope/scopes field (scopes are fixed by purpose)" }
         "403": { description: "enrollment_operator_scope: an enrollment-operator token asked for a purpose other than desktop-enrollment" }
-        "409": { description: "agent_name_conflict: a non-revoked relayfile-agent token already uses this agent_name; invitation_required: the desktop-enrollment email belongs to an account outside this organization; name_taken: a person's hosted Relay participant, a linked Desktop agent, or another agent on the workspace's Relaycast roster already uses the agent-identity agentName" }
+        "409": { description: "agent_name_conflict: a non-revoked relayfile-agent token already uses this agent_name; invitation_required: the desktop-enrollment email belongs to an account outside this organization; guest_not_allowed: the desktop-enrollment email belongs to a guest of this organization; name_taken: a person's hosted Relay participant, a linked Desktop agent, or another agent on the workspace's Relaycast roster already uses the agent-identity agentName" }
         "503":
           description: "relay_unavailable: the workspace's Relaycast roster could not be read to check the agent-identity agentName; nothing was minted. relaycast_not_ready: the workspace has no Relaycast binding yet and this installation could not provision one (owner/admin callers, any purpose); nothing was minted. Retry after the Retry-After seconds."
           headers:
@@ -9779,7 +9782,7 @@ paths:
                       token_id: { type: string, pattern: "^[0-9a-f]{32}$" }
                       role:
                         type: string
-                        enum: [owner, admin, member]
+                        enum: [owner, admin, member, guest]
                         description: The user's live organization role
                       capture_policy:
                         $ref: "#/components/schemas/CapturePolicy"
@@ -13541,7 +13544,7 @@ components:
             id: { type: string, format: uuid }
             email: { type: string }
             name: { type: [string, "null"] }
-        role: { type: string, enum: [owner, admin, member] }
+        role: { type: string, enum: [owner, admin, member, guest] }
         machines: { type: array, items: { $ref: "#/components/schemas/FleetMachine" } }
         usage:
           type: [object, "null"]

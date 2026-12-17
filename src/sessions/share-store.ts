@@ -55,7 +55,7 @@ export class SessionShareStore {
         (id, owner_user_id, owner_organization_id, owner_workspace_id, session_id, source, token_hash, expires_at)
        SELECT $1,$2,$3,$4,$5,$6,$7, now() + ($8::int * interval '1 day')
          FROM organization_memberships m
-        WHERE m.organization_id=$3 AND m.user_id=$2
+        WHERE m.organization_id=$3 AND m.user_id=$2 AND m.role<>'guest'
           AND NOT EXISTS (SELECT 1 FROM session_erasures e
             WHERE e.organization_id=$3 AND e.workspace_id=$4 AND e.source=$6
               AND e.session_id=$5 AND e.completed_at IS NOT NULL)
@@ -228,7 +228,7 @@ export class SessionShareStore {
     const rows = await this.db.query<{ share_id: string; name: string; owner_active: boolean }>(
       `SELECT s.id AS share_id,u.name,(m.user_id IS NOT NULL) AS owner_active
          FROM session_shares s JOIN users u ON u.id=s.owner_user_id
-         LEFT JOIN organization_memberships m ON m.organization_id=s.owner_organization_id AND m.user_id=s.owner_user_id
+         LEFT JOIN organization_memberships m ON m.organization_id=s.owner_organization_id AND m.user_id=s.owner_user_id AND m.role<>'guest'
         WHERE s.id=ANY($1::uuid[])`, [ids]);
     return new Map(rows.rows.map(row => [row.share_id, { name: row.name, ownerActive: row.owner_active }]));
   }

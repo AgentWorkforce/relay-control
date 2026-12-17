@@ -69,7 +69,7 @@ export class McpOAuthSessions {
   /** Caller owns the consent/redemption transaction and its user->org locks. */
   async issue(tx: SqlExecutor, input: McpOAuthSessionOwner & { scopes: readonly string[]; personalSignIn?: boolean }): Promise<McpOAuthIssuedPair> {
     const context = await tx.query<{ scopes: string[] }>(`SELECT g.scopes FROM mcp_oauth_grants g
-      JOIN organization_memberships m ON m.organization_id=g.organization_id AND m.user_id=g.user_id
+      JOIN organization_memberships m ON m.organization_id=g.organization_id AND m.user_id=g.user_id AND m.role <> 'guest'
       JOIN workspaces w ON w.id=g.workspace_id AND w.organization_id=g.organization_id
       WHERE g.id=$1 AND g.token_family_id=$2 AND g.user_id=$3 AND g.organization_id=$4 AND g.workspace_id=$5
         AND g.revoked_at IS NULL AND ($6::text='multi' OR NOT EXISTS
@@ -128,7 +128,7 @@ export class McpOAuthSessions {
       WHERE s.refresh_token_hash=$1 AND prior.id=s.id AND s.parent_session_id IS NULL AND s.revoked_at IS NULL AND s.refresh_token_expires_at>$6
         AND s.grant_id=$7 AND s.token_family_id=$8 AND s.user_id=$9 AND s.organization_id=$10 AND s.workspace_id=$11
         AND g.id=s.grant_id AND g.revoked_at IS NULL
-        AND m.organization_id=s.organization_id AND m.user_id=s.user_id
+        AND m.organization_id=s.organization_id AND m.user_id=s.user_id AND m.role<>'guest'
         AND w.id=s.workspace_id AND w.organization_id=s.organization_id
         AND ($12::text='multi' OR NOT EXISTS (SELECT 1 FROM organizations other WHERE other.id<>s.organization_id))
       RETURNING s.id,s.scopes,prior.refresh_token_expires_at AS retired_expires_at`,[refreshTokenHash,hashSecret(accessToken),
@@ -159,7 +159,7 @@ export class McpOAuthSessions {
         AND s.refresh_token_expires_at>$5
         AND s.grant_id=$6 AND s.token_family_id=$7 AND s.user_id=$8 AND s.organization_id=$9 AND s.workspace_id=$10
         AND g.id=s.grant_id AND g.revoked_at IS NULL
-        AND m.organization_id=s.organization_id AND m.user_id=s.user_id
+        AND m.organization_id=s.organization_id AND m.user_id=s.user_id AND m.role<>'guest'
         AND w.id=s.workspace_id AND w.organization_id=s.organization_id
         AND ($11::text='multi' OR NOT EXISTS (SELECT 1 FROM organizations other WHERE other.id<>s.organization_id))
       RETURNING s.id,s.scopes,s.access_token_expires_at,s.refresh_token_expires_at`,[successorHash,hashSecret(accessToken),
@@ -191,7 +191,7 @@ export class McpOAuthSessions {
       WHERE s.refresh_token_hash=$1 AND s.parent_session_id IS NULL AND s.revoked_at IS NULL AND s.refresh_token_expires_at>$3
         AND s.grant_id=$4 AND s.token_family_id=$5 AND s.user_id=$6 AND s.organization_id=$7 AND s.workspace_id=$8
         AND g.id=s.grant_id AND g.revoked_at IS NULL
-        AND m.organization_id=s.organization_id AND m.user_id=s.user_id
+        AND m.organization_id=s.organization_id AND m.user_id=s.user_id AND m.role<>'guest'
         AND w.id=s.workspace_id AND w.organization_id=s.organization_id
         AND ($9::text='multi' OR NOT EXISTS (SELECT 1 FROM organizations other WHERE other.id<>s.organization_id))
       RETURNING s.id,s.scopes${personalColumn ? ",s.personal_sign_in" : ""}`,[hashSecret(refreshToken),refreshExpires,now,
@@ -235,7 +235,7 @@ export class McpOAuthSessions {
       FROM mcp_oauth_sessions s JOIN mcp_oauth_grants g ON g.id=s.grant_id
       JOIN users u ON u.id=s.user_id JOIN organizations o ON o.id=s.organization_id
       JOIN workspaces w ON w.id=s.workspace_id AND w.organization_id=s.organization_id
-      JOIN organization_memberships m ON m.organization_id=s.organization_id AND m.user_id=s.user_id
+      JOIN organization_memberships m ON m.organization_id=s.organization_id AND m.user_id=s.user_id AND m.role <> 'guest'
       WHERE s.access_token_hash=$1 AND s.revoked_at IS NULL AND s.access_token_expires_at>$2
         AND g.revoked_at IS NULL AND g.resource=$3
         AND ($4::text='multi' OR NOT EXISTS (SELECT 1 FROM organizations other WHERE other.id<>s.organization_id))`,

@@ -346,7 +346,11 @@ export function createMcpHandler(input: {
       return {principal,workspace,authMode:"oauth" as McpAuthMode,token:headerToken,
         provider:undefined as string|undefined,oauth:access.connection};
     }
-    const principal = await store.authenticateAccessToken(token);
+    const principal = await store.authenticateAccessToken(token, { allowGuest: true });
+    if (principal?.role === "guest") {
+      forbidden();
+      return null;
+    }
     // A Desktop provider credential (cld_at_ mcp:desktop child token) is
     // honoured only here, only as a header bearer on the shared-sessions
     // facade, and only while its verified parent and the membership are live
