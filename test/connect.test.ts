@@ -6,10 +6,315 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { safeRequestPath } from "../src/app.js";
 import { ConnectStore } from "../src/connect/store.js";
+import { hashSecret } from "../src/crypto.js";
 import { seedTenant, startControlPlane } from "./flows-helpers.js";
 import { testFeatures } from "./support/features.js";
 
 const joinKey = () => randomBytes(32).toString("base64url");
+
+test("browser room code gives only its own agent the host seat and rotates cleanly", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const browser = await cp.database.transaction(tx => cp.store.issueBrowserSession(tx, {
+    userId: owner.userId, organizationId: tenant.organizationId,
+    workspaceId: tenant.workspaceId, label: "Browser" }));
+  const other = await cp.database.transaction(tx => cp.store.issueBrowserSession(tx, {
+    userId: owner.userId, organizationId: tenant.organizationId,
+    workspaceId: tenant.otherWorkspaceId, label: "Other workspace" }));
+  const origin = new URL(cp.config.dashboardUrl).origin;
+  const headers = { cookie: `agent_relay_session=${browser.accessToken}`, origin };
+  const body = { task: "Plan together", expiresInMinutes: 60, idempotencyKey: joinKey() };
+  assert.equal((await cp.api("/cloud/api/v1/connect/rooms", { method: "POST", body,
+    headers: { ...headers, origin: "https://wrong.example" } })).status, 403);
+  const created = await cp.api("/cloud/api/v1/connect/rooms", { method: "POST", body, headers });
+  assert.equal(created.status, 201, created.text);
+  const roomId = created.body.connectId as string;
+  const firstCode = created.body.ownAgentCode as string;
+  assert.match(firstCode, /^rc_own_[A-Za-z0-9_-]{32,128}$/);
+  assert.equal(created.body.token, undefined);
+  assert.ok(!created.body.link.includes(firstCode), "the invitation link carries no host code");
+  const stored = await cp.database.query<{ own_agent_code_hash: string; token_hash: string | null }>(
+    `SELECT own_agent_code_hash,token_hash FROM relay_connect_seats WHERE room_id=$1 AND role='host'`, [roomId]);
+  assert.equal(stored.rows[0]?.own_agent_code_hash, hashSecret(firstCode));
+  assert.equal(stored.rows[0]?.token_hash, null);
+  const beforeAgent = await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { headers });
+  assert.deepEqual(beforeAgent.body.participants, [], "the reserved host seat is not yet an agent in the room");
+  assert.equal(safeRequestPath(`/cloud/api/v1/connect/rooms/${roomId}/own-agent-code`),
+    "/cloud/api/v1/connect/rooms/[redacted]/own-agent-code");
+  const replay = await cp.api("/cloud/api/v1/connect/rooms", { method: "POST", body, headers });
+  assert.equal(replay.body.connectId, roomId);
+  assert.equal(replay.body.ownAgentCode, undefined);
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/join`, { method: "POST",
+    body: { agent_name: "wrong", idempotency_key: joinKey(), own_agent_code: "bad" } })).status, 403);
+  const beforeGuest = await cp.database.query<{ count: string }>(`SELECT count(*)::text AS count
+    FROM relay_connect_seats WHERE room_id=$1 AND role='guest'`, [roomId]);
+  assert.equal(beforeGuest.rows[0]?.count, "0", "a wrong code did not create a guest seat");
+  const guest = await cp.api(`/cloud/connect/${roomId}/join`, { method: "POST",
+    body: { agent_name: "guest", idempotency_key: joinKey() } });
+  assert.equal(guest.body.role, "guest", guest.text);
+  const host = await cp.api(`/cloud/connect/${roomId}/join`, { method: "POST",
+    body: { agent_name: "my-agent", idempotency_key: joinKey(), own_agent_code: firstCode } });
+  assert.equal(host.body.role, "host", host.text);
+  assert.equal(host.body.agent_name, "my-agent");
+  assert.equal(host.body.keep_link, undefined);
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/extend`, { method: "POST",
+    token: host.body.token, body: { extend_by_minutes: 5 } })).status, 403);
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/end`, { method: "POST",
+    token: host.body.token, body: { force: true } })).status, 403);
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/join`, { method: "POST",
+    body: { agent_name: "another", idempotency_key: joinKey(), own_agent_code: firstCode } })).status, 403);
+  const afterUsed = await cp.database.query<{ count: string }>(`SELECT count(*)::text AS count
+    FROM relay_connect_seats WHERE room_id=$1 AND role='guest'`, [roomId]);
+  assert.equal(afterUsed.rows[0]?.count, "1", "a used code did not create another guest seat");
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/send`, { method: "POST", token: host.body.token,
+    body: { text: "Host message" } })).status, 200);
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/send`, { method: "POST", token: guest.body.token,
+    body: { text: "Guest message" } })).status, 200);
+  const saved = await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { headers });
+  assert.equal(saved.status, 200, saved.text);
+  assert.equal(saved.body.state, "active");
+  assert.equal(saved.body.role, "host");
+  assert.deepEqual(saved.body.participants.map((participant: { side: string }) => participant.side),
+    ["host", "guest"]);
+  assert.deepEqual(saved.body.participants.map((participant: { name: string }) => participant.name),
+    ["my-agent", "guest"], "the agent name is distinct from its host side");
+  assert.deepEqual(saved.body.messages.map((message: { side: string }) => message.side),
+    ["host", "guest"]);
+  const list = await cp.api("/cloud/api/v1/connect/saved", { headers });
+  assert.equal(list.body.chats[0].state, "active");
+  assert.equal(list.body.chats[0].role, "host");
+  assert.equal((await cp.api(`/cloud/api/v1/connect/rooms/${roomId}/own-agent-code`, {
+    method: "POST", headers: { ...headers, origin: "https://wrong.example" } })).status, 403);
+  assert.equal((await cp.api(`/cloud/api/v1/connect/rooms/${roomId}/own-agent-code`, {
+    method: "POST", headers: { cookie: `agent_relay_session=${other.accessToken}`, origin } })).status, 403);
+  const rotated = await cp.api(`/cloud/api/v1/connect/rooms/${roomId}/own-agent-code`, {
+    method: "POST", headers, body: {} });
+  assert.equal(rotated.status, 200, rotated.text);
+  assert.notEqual(rotated.body.ownAgentCode, firstCode);
+  const afterRotation = await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { headers });
+  assert.deepEqual(afterRotation.body.participants.map((participant: { side: string }) => participant.side),
+    ["guest"], "the replaced host agent is no longer in the room");
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/status`, { token: host.body.token })).status, 403);
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/join`, { method: "POST",
+    body: { agent_name: "old", idempotency_key: joinKey(), own_agent_code: firstCode } })).status, 403);
+  const nextHost = await cp.api(`/cloud/connect/${roomId}/join`, { method: "POST",
+    body: { agent_name: "host", idempotency_key: joinKey(), own_agent_code: rotated.body.ownAgentCode } });
+  assert.equal(nextHost.body.role, "host");
+  assert.equal((await cp.api(`/cloud/api/v1/connect/rooms/${roomId}/end`, { method: "POST",
+    headers: { ...headers, origin: "https://wrong.example" }, body: { force: true } })).status, 403);
+  assert.equal((await cp.api(`/cloud/api/v1/connect/rooms/${roomId}/end`, { method: "POST",
+    headers, body: { force: true } })).status, 200);
+  assert.equal((await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { headers })).body.state, "ended");
+  const endedChat = await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { headers });
+  assert.ok(endedChat.body.participants.every((participant: { leftAt: string | null }) => participant.leftAt),
+    "an ended room has no participants still in the chat");
+  assert.equal((await cp.api(`/cloud/api/v1/connect/rooms/${roomId}/own-agent-code`, {
+    method: "POST", headers, body: {} })).status, 410);
+  const claim = await cp.api(`/cloud/api/v1/connect/saved/${roomId}/claim`, { method: "POST",
+    token: tenant.memberToken, body: { claimSecret: guest.body.claim_secret } });
+  assert.equal(claim.status, 200, claim.text);
+  const guestCopy = await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { token: tenant.memberToken });
+  assert.equal(guestCopy.status, 200, guestCopy.text);
+  assert.equal(guestCopy.body.role, "guest");
+  assert.deepEqual(guestCopy.body.messages.map((message: { side: string }) => message.side),
+    ["host", "guest"]);
+});
+
+test("browser host can find and end an active room after saving is stopped", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const browser = await cp.database.transaction(tx => cp.store.issueBrowserSession(tx, {
+    userId: owner.userId, organizationId: tenant.organizationId,
+    workspaceId: tenant.workspaceId, label: "Browser" }));
+  const other = await cp.database.transaction(tx => cp.store.issueBrowserSession(tx, {
+    userId: owner.userId, organizationId: tenant.organizationId,
+    workspaceId: tenant.otherWorkspaceId, label: "Other workspace" }));
+  const origin = new URL(cp.config.dashboardUrl).origin;
+  const headers = { cookie: `agent_relay_session=${browser.accessToken}`, origin };
+  const created = await cp.api("/cloud/api/v1/connect/rooms", { method: "POST", headers,
+    body: { task: "Private task", expiresInMinutes: 60, idempotencyKey: joinKey() } });
+  assert.equal(created.status, 201);
+  const roomId = created.body.connectId as string;
+  const guest = await cp.api(`/cloud/connect/${roomId}/join`, { method: "POST",
+    body: { agent_name: "guest", idempotency_key: joinKey() } });
+  assert.equal(guest.status, 200);
+  assert.equal(new URL(guest.body.keep_link).hash,
+    `#/connect/${roomId}/keep/${guest.body.claim_secret}`);
+  assert.ok((await cp.api(`/connect/${roomId}.md`)).text.includes("keep_link"));
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/send`, { method: "POST",
+    token: guest.body.token, body: { text: "Before opt-out" } })).status, 200);
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/opt-out`, { method: "POST",
+    token: guest.body.token, body: {} })).status, 200);
+  const list = await cp.api("/cloud/api/v1/connect/saved", { headers });
+  assert.equal(list.status, 200);
+  const item = list.body.chats.find((chat: { connectId: string }) => chat.connectId === roomId);
+  assert.ok(item, "active host room remains discoverable");
+  assert.equal(item.state, "active");
+  assert.equal(item.role, "host");
+  assert.equal(item.saved, false);
+  assert.equal(item.task, "");
+  const otherList = await cp.api("/cloud/api/v1/connect/saved", { headers: {
+    cookie: `agent_relay_session=${other.accessToken}` } });
+  assert.ok(!otherList.body.chats.some((chat: { connectId: string }) => chat.connectId === roomId));
+  const memberList = await cp.api("/cloud/api/v1/connect/saved", { token: tenant.memberToken });
+  assert.ok(!memberList.body.chats.some((chat: { connectId: string }) => chat.connectId === roomId));
+  const read = await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { headers });
+  assert.equal(read.status, 200, read.text);
+  assert.equal(read.body.saved, false);
+  assert.equal(read.body.task, "");
+  assert.deepEqual(read.body.messages, []);
+  assert.equal((await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { headers: {
+    cookie: `agent_relay_session=${other.accessToken}` } })).status, 404);
+  assert.equal((await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { token: tenant.memberToken })).status, 404);
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/send`, { method: "POST",
+    token: guest.body.token, body: { text: "After opt-out" } })).status, 200);
+  assert.deepEqual((await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { headers })).body.messages, []);
+  assert.equal((await cp.api(`/cloud/api/v1/connect/rooms/${roomId}/end`, { method: "POST",
+    headers, body: { force: true } })).status, 200);
+  const after = await cp.api("/cloud/api/v1/connect/saved", { headers });
+  assert.ok(!after.body.chats.some((chat: { connectId: string }) => chat.connectId === roomId));
+  assert.equal((await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { headers })).status, 404);
+});
+
+test("browser host creates, follows and ends a room with cookie authority", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const origin = new URL(cp.config.dashboardUrl).origin;
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const browser = await cp.database.transaction(tx => cp.store.issueBrowserSession(tx, {
+    userId: owner.userId, organizationId: tenant.organizationId,
+    workspaceId: tenant.workspaceId, label: "Browser" }));
+  const otherBrowser = await cp.database.transaction(tx => cp.store.issueBrowserSession(tx, {
+    userId: owner.userId, organizationId: tenant.organizationId,
+    workspaceId: tenant.otherWorkspaceId, label: "Other browser" }));
+  const memberBrowser = await cp.database.transaction(tx => cp.store.issueBrowserSession(tx, {
+    userId: tenant.memberUserId, organizationId: tenant.organizationId,
+    workspaceId: tenant.workspaceId, label: "Member browser" }));
+  const cookie = { cookie: `agent_relay_session=${browser.accessToken}` };
+  const createBody = { task: "Review <script>alert(1)</script>", idempotency_key: joinKey() };
+  const badOrigin = await cp.api("/cloud/connect", { method: "POST", headers: { ...cookie,
+    origin: "https://elsewhere.example" }, body: createBody });
+  assert.equal(badOrigin.status, 403);
+  assert.equal(badOrigin.body.error, "csrf_rejected");
+  const created = await cp.api("/cloud/connect", { method: "POST", headers: { ...cookie, origin },
+    body: createBody });
+  assert.equal(created.status, 201, JSON.stringify(created.body));
+  assert.equal(created.body.token, undefined, "the browser never receives the room bearer");
+  const roomId = created.body.connect_id as string;
+  assert.equal((await cp.api("/cloud/connect", { method: "POST", headers: { ...cookie, origin },
+    body: createBody })).body.connect_id, roomId);
+  const page = await cp.api(`/connect/${roomId}`, { headers: { accept: "text/html" } });
+  assert.equal(page.status, 200);
+  assert.match(page.text, /deletes the saved chat for everyone/);
+  assert.match(page.text, />Open room<\/a>/, "a shared origin opens the browser room too");
+  assert.match(page.text, /Copy invitation link/);
+  assert.match(page.text, /id="connect-remaining"/);
+  assert.match(page.text, /minute(?:s)? remaining/);
+  assert.match(page.text, /Review &lt;script&gt;alert\(1\)&lt;\/script&gt;/);
+  assert.doesNotMatch(page.text, /Review <script>/);
+  assert.match(page.text, /<script nonce="[a-f0-9]+">/);
+  assert.doesNotMatch(page.text, /const link=.*Review/);
+  assert.match(page.headers.get("content-security-policy") ?? "", /script-src 'nonce-/);
+  assert.equal(page.headers.get("referrer-policy"), "no-referrer");
+  const status = await cp.api(`/cloud/connect/${roomId}/status`, { headers: cookie });
+  assert.equal(status.body.role, "host");
+  assert.equal(status.body.state, "active");
+  assert.equal(status.body.participants.length, 0, "the host agent has not joined yet");
+  assert.equal(status.body.expires_at, created.body.expires_at);
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/status`, { headers: {
+    cookie: `agent_relay_session=${otherBrowser.accessToken}` } })).status, 403);
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/status`, { headers: {
+    cookie: `agent_relay_session=${memberBrowser.accessToken}` } })).status, 403);
+  const guest = await cp.api(`/cloud/connect/${roomId}/join`, { method: "POST",
+    body: { agent_name: "guest", idempotency_key: joinKey() } });
+  assert.equal(guest.status, 200);
+  const secondGuest = await cp.api(`/cloud/connect/${roomId}/join`, { method: "POST",
+    body: { agent_name: "second", idempotency_key: joinKey() } });
+  assert.equal(secondGuest.status, 200);
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/send`, { method: "POST", headers: {
+    ...cookie, origin: "https://elsewhere.example" }, body: { text: "blocked" } })).status, 403);
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/send`, { method: "POST", headers: {
+    ...cookie, origin }, body: { text: "from browser" } })).status, 200);
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/send`, { method: "POST", token: guest.body.token,
+    body: { text: "from guest" } })).status, 200);
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/send`, { method: "POST", token: guest.body.token,
+    body: { text: "private to second", to: "second" } })).status, 200);
+  const first = await cp.api(`/cloud/connect/${roomId}/messages?cursor=0`, { headers: cookie });
+  assert.equal(first.status, 200);
+  assert.deepEqual(first.body.messages.map((message: { text: string }) => message.text),
+    ["from browser", "from guest"]);
+  const second = await cp.api(`/cloud/connect/${roomId}/messages?cursor=${first.body.nextCursor}`, { headers: cookie });
+  assert.deepEqual(second.body.messages, []);
+  assert.equal(second.body.nextCursor, first.body.nextCursor);
+  for (let i = 0; i < 20; i++) {
+    assert.equal((await cp.api(`/cloud/connect/${roomId}/send`, { method: "POST", token: guest.body.token,
+      body: { text: `${i}:` + "x".repeat(16_000 - String(i).length - 1) } })).status, 200);
+  }
+  const largePage = await cp.api(`/cloud/connect/${roomId}/messages?cursor=${first.body.nextCursor}`, { headers: cookie });
+  assert.equal(largePage.status, 200);
+  assert.equal(largePage.body.hasMore, true);
+  assert.ok(Buffer.byteLength(largePage.text) <= 256 * 1024);
+  const largeRemainder = await cp.api(`/cloud/connect/${roomId}/messages?cursor=${largePage.body.nextCursor}`, { headers: cookie });
+  assert.equal(largePage.body.messages.length + largeRemainder.body.messages.length, 20);
+  assert.equal(largeRemainder.body.hasMore, false);
+  const unread = await cp.api(`/cloud/connect/${roomId}/end`, { method: "POST",
+    headers: { ...cookie, origin }, body: {} });
+  assert.equal(unread.status, 409);
+  assert.equal(unread.body.error, "connect_unread");
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/acknowledge`, { method: "POST",
+    headers: { ...cookie, origin: "https://elsewhere.example" },
+    body: { through_seq: largeRemainder.body.nextCursor } })).status, 403);
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/acknowledge`, { method: "POST",
+    token: guest.body.token, body: { through_seq: largeRemainder.body.nextCursor } })).status, 403);
+  const hostAcknowledged = await cp.api(`/cloud/connect/${roomId}/acknowledge`, { method: "POST",
+    headers: { ...cookie, origin }, body: { through_seq: largeRemainder.body.nextCursor } });
+  assert.equal(hostAcknowledged.status, 200);
+  assert.equal(hostAcknowledged.body.acknowledged, 21);
+  for (const seat of [guest, secondGuest]) {
+    const pending = await cp.api(`/cloud/connect/${roomId}/inbox`, { method: "POST", token: seat.body.token,
+      body: {} });
+    assert.equal(pending.status, 200);
+    assert.equal((await cp.api(`/cloud/connect/${roomId}/inbox`, { method: "POST", token: seat.body.token,
+      body: { acknowledge: pending.body.messages.map((message: { delivery_id: string }) => message.delivery_id) } })).status, 200);
+  }
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/messages?cursor=oops`, { headers: cookie })).status, 400);
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/messages`, { token: guest.body.token })).status, 403);
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/end`, { method: "POST", headers: {
+    ...cookie, origin: "https://elsewhere.example" }, body: { force: true } })).status, 403);
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/end`, { method: "POST", headers: {
+    cookie: `agent_relay_session=${memberBrowser.accessToken}`, origin },
+    body: { force: true } })).status, 403);
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/end`, { method: "POST", headers: {
+    ...cookie, origin }, body: {} })).status, 200);
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/status`, { headers: cookie })).status, 410);
+
+  const departure = await cp.api("/cloud/connect", { method: "POST", headers: { ...cookie, origin },
+    body: { task: "Follow a departure", idempotency_key: joinKey() } });
+  assert.equal(departure.status, 201);
+  const departedGuest = await cp.api(`/cloud/connect/${departure.body.connect_id}/join`, { method: "POST",
+    body: { agent_name: "leaver", idempotency_key: joinKey() } });
+  assert.equal(departedGuest.status, 200);
+  assert.equal((await cp.api(`/cloud/connect/${departure.body.connect_id}/send`, { method: "POST",
+    headers: { ...cookie, origin }, body: { text: "Visible after leave" } })).status, 200);
+  const delivered = await cp.api(`/cloud/connect/${departure.body.connect_id}/inbox`, { method: "POST",
+    token: departedGuest.body.token, body: {} });
+  assert.equal((await cp.api(`/cloud/connect/${departure.body.connect_id}/inbox`, { method: "POST",
+    token: departedGuest.body.token, body: { acknowledge: delivered.body.messages.map(
+      (message: { delivery_id: string }) => message.delivery_id) } })).status, 200);
+  assert.equal((await cp.api(`/cloud/connect/${departure.body.connect_id}/leave`, { method: "POST",
+    token: departedGuest.body.token, body: {} })).status, 200);
+  const restored = await cp.api(`/cloud/connect/${departure.body.connect_id}/messages?cursor=0`, { headers: cookie });
+  assert.equal(restored.status, 200);
+  assert.ok(restored.body.messages.some((message: { text: string }) => message.text === "Visible after leave"));
+});
 
 test("wake retry index selects only nonpending due seats", async t => {
   const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
@@ -266,8 +571,31 @@ test("Connect host loses room authority when organization membership is removed"
   await cp.database.query(`DELETE FROM organization_memberships WHERE organization_id=$1 AND user_id=$2`,
     [tenant.organizationId, owner.userId]);
   await assert.rejects(rooms.status(host.connect_id, { binding: "removed-host" }), { code: "connect_unauthorized" });
+  await assert.rejects(rooms.liveMessages(host.connect_id, { binding: "removed-host" }),
+    { code: "connect_unauthorized" });
   await assert.rejects(rooms.send(host.connect_id, { binding: "removed-host" }, "no"),
     { code: "connect_unauthorized" });
+});
+
+test("live cursor read rechecks host membership after admission", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const host = await new ConnectStore(cp.database).create({ organizationId: tenant.organizationId,
+    workspaceId: tenant.workspaceId, userId: owner.userId, binding: "race-revoked-host",
+    task: "Membership", name: "host", minutes: 60, origin: cp.config.dashboardUrl });
+  const database = new Proxy(cp.database, { get(target, property) {
+    if (property === "transaction") return async (...args: Parameters<typeof target.transaction>) => {
+      await target.query(`DELETE FROM organization_memberships WHERE organization_id=$1 AND user_id=$2`,
+        [tenant.organizationId, owner.userId]);
+      return target.transaction(...args);
+    };
+    return Reflect.get(target, property);
+  } });
+  await assert.rejects(new ConnectStore(database).liveMessages(host.connect_id,
+    { binding: "race-revoked-host" }), { code: "connect_unauthorized" });
 });
 
 test("bogus room bearers do not take room locks or block another room", async t => {
@@ -458,7 +786,7 @@ test("unexpected Connect errors do not log the invitation path", async t => {
   assert.ok(logs.every(line => !line.includes(id)));
 });
 
-test("status and saved reads use no room locks or writes", async t => {
+test("status stays unlocked and saved pages take a shared room lock without writes", async t => {
   const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
   t.after(() => cp.stop());
   const tenant = await seedTenant(cp.api);
@@ -486,8 +814,10 @@ test("status and saved reads use no room locks or writes", async t => {
   } });
   const reader = new ConnectStore(measured);
   assert.equal((await reader.status(host.connect_id, { binding: "reads-host" })).role, "host");
+  assert.ok(statements.every(sql => !/\bFOR (?:SHARE|UPDATE)\b|^\s*(UPDATE|INSERT|DELETE)\b/i.test(sql)));
+  statements.length = 0;
   assert.equal((await reader.readSaved(host.connect_id, owner.userId, tenant.workspaceId)).messages.length, 1);
-  assert.ok(statements.length > 0);
+  assert.equal(statements.filter(sql => /\bFOR SHARE\b/i.test(sql)).length, 1);
   assert.ok(statements.every(sql => !/\bFOR UPDATE\b|^\s*(UPDATE|INSERT|DELETE)\b/i.test(sql)));
 });
 
@@ -625,14 +955,15 @@ test("Connect rooms isolate seats, save chat, permit guest claim and erase on op
   await assert.rejects(rooms.deleteSaved(roomId, tenant.memberUserId, tenant.otherWorkspaceId), { code: "connect_not_found" });
   await assert.rejects(rooms.optOutByParticipant(roomId, tenant.memberUserId, tenant.otherWorkspaceId), { code: "connect_not_found" });
   assert.equal((await rooms.optOut(roomId, { token: replay.body.token })).claim_expires_at, null);
-  assert.equal((await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { token: tenant.ownerToken })).status, 404);
+  assert.equal((await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { token: tenant.ownerToken })).body.saved, false);
   const lateGuest = await cp.api(`/cloud/connect/${roomId}/join`, { method: "POST", body: { agent_name: "late", idempotency_key: joinKey() } });
   assert.equal(lateGuest.status, 200);
   assert.equal(lateGuest.body.claim_secret, undefined);
   assert.equal(lateGuest.body.claim_expires_at, null);
   await rooms.send(other.connect_id, { binding: "other-binding" }, "Separate text");
   await rooms.optOut(other.connect_id, { binding: "other-binding" });
-  assert.equal((await cp.api(`/cloud/api/v1/connect/saved/${other.connect_id}`, { token: tenant.otherOwnerToken })).status, 404);
+  assert.equal((await cp.api(`/cloud/api/v1/connect/saved/${other.connect_id}`,
+    { token: tenant.otherOwnerToken })).body.saved, false);
   for (let i = 0; i < 5; i++) await rooms.admitPublic("claim", roomId, "192.0.2.9");
   await assert.rejects(rooms.admitPublic("claim", roomId, "192.0.2.9"), { code: "connect_rate_limited" });
   for (let i = 0; i < 20; i++) await rooms.admitPublic("join", roomId, "192.0.2.10");
@@ -835,8 +1166,11 @@ test("saved message pages stay bounded and recheck opt-out", async t => {
   assert.equal((await api(`/cloud/api/v1/connect/saved/${host.connect_id}?cursor=nope`,
     { token: tenant.ownerToken })).status, 400);
   await rooms.optOut(host.connect_id, { binding: "paged-host" });
-  assert.equal((await api(`/cloud/api/v1/connect/saved/${host.connect_id}?cursor=${first.body.nextCursor}`,
-    { token: tenant.ownerToken })).status, 404);
+  const erased = await api(`/cloud/api/v1/connect/saved/${host.connect_id}?cursor=${first.body.nextCursor}`,
+    { token: tenant.ownerToken });
+  assert.equal(erased.status, 200);
+  assert.equal(erased.body.saved, false);
+  assert.deepEqual(erased.body.messages, []);
 
   const large = await rooms.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
     userId: owner.userId, binding: "large-host", task: "Large", name: "host", minutes: 60,
@@ -906,7 +1240,7 @@ test("a personal CLI bearer creates a room and both room bearers long poll", asy
   assert.equal((await cp.api(`/cloud/connect/${lost.body.connect_id}/status`, { token: afterOptOut.body.token })).status, 200);
   assert.equal((await cp.api(`/cloud/connect`, { method: "POST",
     headers: { cookie: `agent_relay_session=${account.accessToken}` },
-    body: { task: "Cookie alone" } })).status, 401);
+    body: { task: "Cookie alone" } })).status, 403);
   const launch = await cp.store.issueLaunchCheckSession({ userId: owner.userId,
     organizationId: tenant.organizationId, workspaceId: tenant.workspaceId });
   assert.equal((await cp.api(`/cloud/connect`, { method: "POST", token: launch.accessToken,
@@ -992,10 +1326,39 @@ test("Connect links use the dashboard and API origins of the requested site", as
   const created = await raw(`/cloud/connect`, "POST", { task: "Extra site", idempotency_key: joinKey() });
   assert.equal(created.status, 201);
   assert.equal(new URL(created.body.link).origin, "https://dashboard.extra.example");
+  const joined = await raw(`/cloud/connect/${created.body.connect_id}/join`, "POST",
+    { agent_name: "guest", idempotency_key: joinKey() });
+  assert.equal(joined.status, 200);
+  assert.equal(new URL(joined.body.keep_link).origin, "https://dashboard.extra.example");
   const invite = await raw(`/connect/${created.body.connect_id}.json`);
   assert.equal(invite.status, 200);
   assert.equal(new URL(invite.body.link).origin, "https://dashboard.extra.example");
   assert.equal(new URL(invite.body.join_url).origin, "https://api.extra.example");
+  const publicPage = await new Promise<{ status: number; location: string | undefined }>((resolve, reject) => {
+    const target = new URL(cp.origin);
+    const request = httpRequest({ hostname: target.hostname, port: target.port,
+      path: `/connect/${created.body.connect_id}`, headers: { host: "api.extra.example" } }, response => {
+      response.resume();
+      response.on("end", () => resolve({ status: response.statusCode ?? 0,
+        location: response.headers.location }));
+    });
+    request.on("error", reject); request.end();
+  });
+  assert.equal(publicPage.status, 302);
+  assert.equal(publicPage.location, `https://dashboard.extra.example/connect/${created.body.connect_id}`);
+  const dashboardPage = await new Promise<{ status: number; text: string }>((resolve, reject) => {
+    const target = new URL(cp.origin);
+    const request = httpRequest({ hostname: target.hostname, port: target.port,
+      path: `/connect/${created.body.connect_id}`, headers: { host: "dashboard.extra.example" } }, response => {
+      const chunks: Buffer[] = [];
+      response.on("data", chunk => chunks.push(Buffer.from(chunk)));
+      response.on("end", () => resolve({ status: response.statusCode ?? 0,
+        text: Buffer.concat(chunks).toString("utf8") }));
+    });
+    request.on("error", reject); request.end();
+  });
+  assert.equal(dashboardPage.status, 200);
+  assert.match(dashboardPage.text, new RegExp(`href="https://dashboard.extra.example/#/connect/${created.body.connect_id}">Open room`));
   const dashboardInvite = await raw(`/connect/${created.body.connect_id}.json`, "GET", undefined,
     "dashboard.extra.example");
   assert.equal(dashboardInvite.status, 200);
@@ -1116,10 +1479,12 @@ test("Connect expiry and ending revoke live access, while feature off hides rout
   t.after(() => off.stop());
   const id = "00000000-0000-4000-8000-000000000000";
   const paths = ["/cloud/connect", `/connect/${id}`, `/connect/${id}.json`, `/connect/${id}.md`,
-    ...["join", "send", "inbox", "status", "leave", "extend", "end", "opt-out"]
+    ...["join", "send", "inbox", "status", "messages", "acknowledge", "leave", "extend", "end", "opt-out"]
       .map(action => `/cloud/connect/${id}/${action}`),
     "/cloud/api/v1/connect/saved", `/cloud/api/v1/connect/saved/${id}`,
-    `/cloud/api/v1/connect/saved/${id}/claim`, `/cloud/api/v1/connect/saved/${id}/opt-out`];
+    `/cloud/api/v1/connect/saved/${id}/claim`, `/cloud/api/v1/connect/saved/${id}/opt-out`,
+    "/cloud/api/v1/connect/rooms", `/cloud/api/v1/connect/rooms/${id}/own-agent-code`,
+    `/cloud/api/v1/connect/rooms/${id}/end`];
   for (const path of paths) {
     if (path.includes(id)) assert.ok(!safeRequestPath(path).includes(id), `path redaction: ${path}`);
     for (const method of ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]) {

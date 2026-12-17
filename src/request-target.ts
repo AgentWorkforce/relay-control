@@ -5,7 +5,8 @@ export function safeRequestPath(pathname: string): string {
   return pathname
     .replace(/^\/cloud\/shared\/[^/]+(?=\/|$)/, "/cloud/shared/[redacted]")
     .replace(/^\/(cloud\/)?connect\/[^/]+(?=\/|$)/, "/$1connect/[redacted]")
-    .replace(/^\/((?:cloud\/)?api\/v1\/connect\/saved)\/[^/]+(?=\/|$)/, "/$1/[redacted]");
+    .replace(/^\/((?:cloud\/)?api\/v1\/connect\/saved)\/[^/]+(?=\/|$)/, "/$1/[redacted]")
+    .replace(/^\/((?:cloud\/)?api\/v1\/connect\/rooms)\/[^/]+(?=\/|$)/, "/$1/[redacted]");
 }
 
 /** Safe pathname for logging, audit and telemetry. Never includes a query string. */
