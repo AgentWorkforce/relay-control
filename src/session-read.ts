@@ -79,7 +79,7 @@ export function readerKindOf(request: IncomingMessage, marker?: string): ReaderK
  * this request with (the membership row `workspaceForUser` reads).
  */
 export type ReadIdentity = {
-  userId: string; orgId: string; workspaceId: string; role: Principal["role"]; readerKind: ReaderKind;
+  userId: string; orgId: string; workspaceId: string; role: Principal["role"]; readerKind?: ReaderKind;
 };
 
 /**
@@ -99,6 +99,7 @@ export function readSessionBody(
   options: { includeRole?: boolean } = {},
 ): Record<string, unknown> {
   const { role, readerKind, ...ids } = identity;
+  if (config.mintReaderKind && !readerKind) throw new SessionReadError(502, "session_read_unavailable");
   return {
     ...ids,
     ...(options.includeRole ? { role } : {}),
@@ -112,7 +113,7 @@ export async function requestReadSession(
   config: NonNullable<SelfhostConfig["sessionReadApi"]>,
   identity: ReadIdentity,
   input: { label?: string } | { refreshToken: string },
-  options: { includeRole?: boolean } = {},
+  options: { includeRole?: boolean; signal?: AbortSignal } = {},
 ) {
   const refreshing = "refreshToken" in input;
   const path = refreshing ? "/internal/v1/session-read/sessions/refresh" : "/internal/v1/session-read/sessions";
@@ -122,7 +123,7 @@ export async function requestReadSession(
     response = await fetch(new URL(path, config.url), {
       method: "POST",
       redirect: "error",
-      signal: AbortSignal.timeout(10_000),
+      signal: options.signal ?? AbortSignal.timeout(10_000),
       headers: { authorization: `Bearer ${config.secret}`, "content-type": "application/json", accept: "application/json" },
       body: JSON.stringify(readSessionBody(config, identity, input, options)),
     });

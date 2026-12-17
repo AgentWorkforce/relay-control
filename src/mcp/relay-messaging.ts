@@ -96,6 +96,7 @@ export function registerRelayMessaging(server: McpServer, context: McpContext): 
     "actions: 1 to 20, one per class and target, each {class, target, conditions?, note?}. Targets are concrete, never *.",
     "Classes: merge owner/repo#N; pr_ops owner/repo#N:op where op is close, reopen, rerun_ci, comment, label=NAME, unlabel=NAME or request_review=LOGIN;",
     "release owner/repo:CHANNEL:vVERSION:SHA:RUN_ID[:PROFILE], owner/repo:land:BRANCH:SHA or owner/repo:ios:DISTRIBUTION:BUILD:SHA (SHA is the full 40-hex commit);",
+    "push owner/repo:pr-open:HEAD or owner/repo:pr-open:HEAD->BASE to open a PR (HEAD is never a main or shared branch); a branch push, owner/repo:BRANCH@SHA, cannot be redeemed on a self-hosted install;",
     "deploy, secret_change, destructive, spend, external_comms: one concrete target; prompt_approval A:B:approve|deny and config_change SESSION:SETTING=VALUE are for the owner's own sessions only.",
     "conditions: at most 5, one per type, each exactly one of {\"type\":\"ci_green\"}, {\"type\":\"mergeable\"}, {\"type\":\"head_sha\",\"sha\":\"<40 lowercase hex>\"}, {\"type\":\"reviews_approved\",\"min\":<1-10>} or {\"type\":\"not_before\",\"at\":\"<RFC 3339 time>\"}; all but not_before need an owner/repo#N target, and prompt_approval takes none.",
     "quote: your owner's exact words, at most 2000 characters. expires_at defaults to 1 hour after sending; a later one is shortened to 24 hours after sending, and never outlasts your grant.",

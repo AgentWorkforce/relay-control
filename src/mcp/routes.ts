@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { correlateMcpResponse, instrumentMcpTransport, withMcpDiagnosticContext } from "./request-diagnostics.js";
 import type { GrokRoutines } from "./grok-routines.js";
 import type { AgentRules } from "../agent-rules/service.js";
+import type { ConnectStore } from "../connect/store.js";
 import { connectorKind, isGrokRoutineKind } from "./oauth/connector-kind.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { JSONRPCRequestSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -43,6 +44,8 @@ import { customerSupportDesktop } from "./customer-support-notice.js";
 import { ownerLockFetch } from "./owner-lock-deadline.js";
 import { controlSessionToken } from "../auth/session-cookie.js";
 import { CLAUDE_WEB_SESSION_ID } from "../auth/web-session-approval.js";
+import type { SessionShareService } from "../sessions/share-service.js";
+import { sessionShareDashboardUrl, sessionShareLinkOrigins } from "../sessions/share-origins.js";
 
 /**
  * `POST /api/v1/mcp/shared-sessions` (also `/cloud/api/v1/...`, the path
@@ -177,6 +180,9 @@ export function createMcpHandler(input: {
   providerProbes?: ProviderProbes;
   /** SELFHOST_FEATURES launch: register the agent launch tools. */
   launch?: boolean;
+  sessionShares?: SessionShareService;
+  /** SELFHOST_FEATURES connect: isolated room store. */
+  connect?: ConnectStore;
   /** Own credential resolver, used only at these MCP routes when the module is enabled. */
   oauthSessions?: McpOAuthSessions;
   grokRoutines?: GrokRoutines;
@@ -190,7 +196,7 @@ export function createMcpHandler(input: {
 }) {
   const { config, store } = input;
   const apiTokens = new ApiTokenStore(store.database);
-  const desktopCredentials = new DesktopMcpCredentials(store.database);
+  const desktopCredentials = new DesktopMcpCredentials(store.database, tx => store.sharePersonalOriginAvailable(tx));
   const staffReadGrants = new StaffReadGrants(store.database, store.tenancy);
   const attestations = postgresAttestationStore(store.database);
   const claudeHandoffs = postgresClaudeHandoffStore(store.database);
@@ -520,6 +526,9 @@ export function createMcpHandler(input: {
     }
 
     const site = input.siteBaseUrl(request);
+    const connectSite = (config.extraSites ?? []).find(extra =>
+      new URL(extra.apiOrigin).origin === new URL(site).origin ||
+      new URL(extra.dashboardOrigin).origin === new URL(site).origin)?.dashboardOrigin ?? config.dashboardUrl;
     const members = async () => (await store.listMemberships(workspace.organizationId)).map((row): McpMember => ({
       userId: String(row.userId),
       email: String(row.email),
@@ -543,6 +552,8 @@ export function createMcpHandler(input: {
       // A grant or an agent identity holds no membership in the workspace.
       role: personOnly ? workspace.role : "none",
       origin: citationOrigin,
+      shareLinkOrigins: sessionShareLinkOrigins(config),
+      shareDashboardUrl: sessionShareDashboardUrl(config, request.headers.host),
       approvalsPageEnabled: config.approvalsPageEnabled === true,
       endpointUrl: `${site}${rawPath}${providerManagement ? `?${PROVIDER_MANAGEMENT_PROFILE}` : ""}`,
       providerManagement,
@@ -566,6 +577,7 @@ export function createMcpHandler(input: {
       },
       relay: {
         database: store.database,
+        sharePersonalOriginAvailable: tx => store.sharePersonalOriginAvailable(tx),
         keyring: config.encryptionKeyring,
         client: relaycast,
         sessionId: typeof sessionId === "string" ? sessionId : undefined,
@@ -582,7 +594,10 @@ export function createMcpHandler(input: {
       ...(!oauth && personOnly && !desktopCall.required && desktopCall.provider === undefined && input.capy ? { capy: input.capy } : {}),
       ...(oauth && input.capyPermits ? { capyPermits: input.capyPermits } : {}),
       ...(input.launch && personOnly ? { launch: true } : {}),
+      ...(input.connect && personOnly ? { connect: { store: input.connect, publicOrigin: connectSite } } : {}),
       ...(sessionAccess ? { sessionAccess } : {}),
+      ...(personOnly && input.sessionShares && historyReadable(principal, token)
+        ? { sessionShares: input.sessionShares, shareScope: () => historyReadable(principal, token) } : {}),
       readAudit: { database: store.database, handled: new Set<string>(), ...(input.now ? { now: input.now } : {}) },
     };
     if (oauth && input.cursorCloud) context.cursorCloud = input.cursorCloud;

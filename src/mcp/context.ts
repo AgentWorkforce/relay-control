@@ -25,6 +25,8 @@ import type { CustomerSupportConnection } from "./customer-support.js";
 import type { GrokRoutines } from "./grok-routines.js";
 import type { AgentRules } from "../agent-rules/service.js";
 import type { RelayLaunchCheck } from "./relay-launch-check.js";
+import type { SessionShareService } from "../sessions/share-service.js";
+import type { ConnectStore } from "../connect/store.js";
 
 export type McpWorkspace = {
   id: string;
@@ -45,6 +47,10 @@ export type McpContext = {
   role: WorkspaceRole;
   /** Site origin citations link to (the dashboard or public origin the request arrived on). */
   origin: string;
+  /** Exact public origins this installation accepts for one-session share links. */
+  shareLinkOrigins?: readonly string[];
+  /** Dashboard address selected for this request's configured site. */
+  shareDashboardUrl?: string;
   /** Owners can decide approval requests and answer inbox questions on this install. */
   approvalsPageEnabled: boolean;
   /** The URL this request was served at. */
@@ -98,6 +104,7 @@ export type McpContext = {
   /** relay_messaging: the participant store, its key envelope, and the Relaycast client. */
   relay: {
     database: Database;
+    sharePersonalOriginAvailable?: (executor: Pick<SqlExecutor, "query">) => Promise<boolean>;
     keyring: EncryptionKeyring;
     client: RelaycastClient;
     /** The Mcp-Session-Id header, when the client sent one. */
@@ -127,6 +134,8 @@ export type McpContext = {
   webhookInbox?: AgentLinkDeps;
   /** Agent launch tools (SELFHOST_FEATURES launch); false or absent when the feature is off. */
   launch?: boolean;
+  /** Isolated Connect rooms, selected by SELFHOST_FEATURES. */
+  connect?: { store: ConnectStore; publicOrigin: string };
   /** Factory sessions (SELFHOST_FACTORY_ENABLED); absent when the feature is off. */
   factory?: FactoryMcpDeps;
   /**
@@ -135,6 +144,10 @@ export type McpContext = {
    * person's own exchanged session with rth:read; see sessionAccessDeps.
    */
   sessionAccess?: AccessDeps;
+  /** One-session link service, admitted only for a person when the feature and check are available. */
+  sessionShares?: SessionShareService;
+  /** Recheck the admitted connection's history scope before each share tool call. */
+  shareScope?: () => boolean;
   /** Internal native send resolver; absent until a complete Capy module is mounted. */
   capy?: Pick<CapyBindings, "agentFor">;
   /** Explicit exact-grant reply permits; never the native resolver or a persona pin. */

@@ -48,6 +48,7 @@ import {
   type Scope,
 } from "./scope.js";
 import { ACTION_CLASSES } from "./scope.js";
+import { parsePushTarget } from "./push-target.js";
 import {
   PR_OPS_OPS, PRINCIPAL_KINDS, REQUIRED_CONDITION_TYPES, ROLES, coversNothing, decide, grantedTierO, requiredConditionsOf, sameScopes,
   systemScopes, systemScopesCover, type Authority, type BindingFields, type BindingView, type Decision, type PrOp,
@@ -1251,7 +1252,7 @@ export async function loadTargetOwners(executor: SqlExecutor, workspaceId: strin
  * owner always has standing. Under `code_owners`, another person must be a
  * code owner of each target:
  *
- * - Repo targets (`owner/repo`, `owner/repo#N`) resolve from CODEOWNERS
+ * - Repo targets (`owner/repo`, `owner/repo#N`, any release, a deploy of `owner/repo:env`) resolve from CODEOWNERS
  *   through a verified, linked GitHub account. relay-control has no verified
  *   person-to-GitHub link, so they fail closed.
  * - Other targets use the admin target-owners table: an entry whose
@@ -2205,6 +2206,9 @@ export async function redeemApproval(deps: DelegationDeps, input: RecipientInput
     }
     const singleUse = approval!.single_use || highRisk(action!);
     if (singleUse && await actionConsumed(deps.database, approval!.id, action!)) refuse("consumed");
+    // Whether a branch is the default or protected is GitHub state, which relay-control does not read: a branch
+    // push fails closed. Opening a PR changes no branch, so it redeems.
+    if (action!.class === "push" && parsePushTarget(action!.target)?.op !== "pr_open") refuse("condition_unavailable");
     const conditions = evaluateConditions(checkedConditions, now);
     if (conditions.kind === "unavailable") refuse("condition_unavailable");
     if (conditions.kind === "unmet") throw new ConditionUnmet(conditions.unmet);
