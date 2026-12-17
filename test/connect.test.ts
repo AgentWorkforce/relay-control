@@ -365,6 +365,16 @@ test("older servers can insert rooms, seats and messages without the new nullabl
   assert.deepEqual(saved.body.participants.map((seat: { name: string }) => seat.name),
     ["legacy-host", "legacy-guest"]);
   assert.equal(saved.body.messages[0]?.sender, "legacy-guest");
+  const legacyCode = `rc_own_${joinKey()}`;
+  await cp.database.query(`UPDATE relay_connect_seats SET own_agent_code_hash=$2,
+    browser_host_controlled=true,binding_hash=NULL WHERE id=$1`,
+  [host.rows[0]!.id, hashSecret(legacyCode)]);
+  const rejected = await cp.api(`/cloud/connect/${roomId}/join`, { method: "POST",
+    body: { agent_name: "old-code-agent", idempotency_key: joinKey(), own_agent_code: legacyCode } });
+  assert.equal(rejected.status, 403, "a legacy room cannot grant a host seat by code");
+  const seats = await cp.database.query<{ count: string }>(`SELECT count(*)::text AS count
+    FROM relay_connect_seats WHERE room_id=$1`, [roomId]);
+  assert.equal(seats.rows[0]?.count, "2", "the refused code did not add a guest seat");
 });
 
 test("a former guest's saved roster excludes people who joined after it left", async t => {

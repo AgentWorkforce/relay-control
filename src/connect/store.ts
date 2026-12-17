@@ -474,6 +474,7 @@ export class ConnectStore {
       const room = await roomFor(tx, input.roomId, true);
       if (input.ownAgentCode !== undefined) {
         active(room, this.now());
+        if (room.created_as_browser !== true) throw forbidden();
         if (!/^rc_own_[A-Za-z0-9_-]{32,128}$/.test(input.ownAgentCode) || input.userId || input.binding)
           throw forbidden();
         const host = (await tx.query<Seat>(`SELECT * FROM relay_connect_seats
