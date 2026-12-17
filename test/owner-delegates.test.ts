@@ -864,6 +864,29 @@ test("attestation: each not_pending refusal logs the check that refused it, neve
       binding_owner_match: false });
 });
 
+test("redeem: a not_pending refusal logs the check that refused it, never ids or tokens (relay#2479)", async (t) => {
+  const { env, recipient, bot } = await ready(t);
+  const prod = { class: "deploy", target: "relay:prod" };
+  const attested = await env.attest(recipient, send(env, bot, recipient, env.approval([prod])));
+  assert.equal(attested.body.verdict, "delegate", attested.raw);
+  const approvalId = attested.body.claims.approval_id as string;
+  const lines: string[] = [];
+  setDelegationLogSinkForTesting((_level, line) => { lines.push(line); });
+  t.after(() => setDelegationLogSinkForTesting(null));
+  const result = await env.redeem({ ...recipient, token: "at_wrong_token_value" }, approvalId, prod);
+  assert.deepEqual(result.body, { ok: false, reason: "not_pending" });
+  const logged = lines.map(line => JSON.parse(line) as Record<string, unknown>)
+    .filter(line => line.message === "delegation.refused" && line.op === "redeem");
+  assert.equal(logged.length, 1, lines.join("\n"));
+  assert.equal(logged[0]!.step, "recipient_token");
+  assert.equal(logged[0]!.relaycast_status, 401);
+  for (const secret of [recipient.id, recipient.token, "at_wrong_token_value", approvalId, bot.id]) {
+    assert.ok(!lines.join("\n").includes(secret), `the log must not carry ${secret}`);
+  }
+  // The approval was not spent by the refused redeem.
+  assert.deepEqual((await env.redeem(recipient, approvalId, prod)).body, { ok: true, consumed: true });
+});
+
 test("attestation: expired grant, relay outage, wrong credentials and a released delegate fail closed", async (t) => {
   const { env, recipient, bot, grantId } = await ready(t);
   const merge = [{ class: "merge", target: "AgentWorkforce/relay#1" }];

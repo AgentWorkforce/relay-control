@@ -20,12 +20,15 @@
  *                                 unconfigured (with `repo`, merge_targets "unconfigured") or
  *                                 codeowners_unreadable (with `repo`). For ops attest and redeem, a
  *                                 `not_pending` (one answer for several checks) also carries `step`:
- *                                 caller_membership, recipient_binding (binding_rows, binding_sources,
- *                                 binding_verified, binding_resolved, binding_owner_match), recipient_token
- *                                 (relaycast_status), recipient_identity (mismatched field names),
- *                                 pending_delivery (relaycast_status, delivery or mismatched), recheck_membership,
- *                                 recheck_session or locked_session; a refusal from the locked re-check has
- *                                 step locked_state. Counts, sources and field names only, never ids (relay#2479)
+ *                                 caller_membership, recipient_binding (binding_rows, at most 3; binding_sources;
+ *                                 binding_verified, true only for one verified row; binding_resolved;
+ *                                 binding_owner_match), recipient_token (relaycast_status), recipient_identity
+ *                                 (mismatched field names, binding_source), pending_delivery (relaycast_status,
+ *                                 delivery "absent", or mismatched), recheck_membership, recheck_session or
+ *                                 locked_session. Any refusal from the re-checks under locks (not only
+ *                                 not_pending: also revoked, expired, out_of_scope and the rest) has step
+ *                                 locked_state, or late_state for redeem's last check before consuming.
+ *                                 Counts, sources and field names only, never ids (relay#2479)
  *   delegation.redaction_backlog  the Relaycast redaction queue after a sweep (warn when it needs an operator)
  *   delegation.audit_fenced       a paged audit read held events back behind a running transaction (info)
  *   delegation.repository_mismatch a gate redeem token matched a gate by name but carried other repository ids (warn)

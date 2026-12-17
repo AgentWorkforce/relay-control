@@ -2278,7 +2278,7 @@ export async function redeemApproval(deps: DelegationDeps, input: RecipientInput
       // the locked state) right before consuming.
       const late = freshRefusal(state, { actions: [action!], tier: approval!.tier, policy,
         recipientAgentId: input.recipientAgentId, nowMs: deps.now().getTime() });
-      if (late) refuse(late);
+      if (late) refuse(late, "late_state");
       // The acting agent's own authority again, at the time read by this final check: an explicit grant that
       // expired, or an ask-first change, while the bearer check waited decides the answer too.
       const actingLate = await actingRefusalLocked(tx, { workspace, actingOwnerId: input.callerUserId,
