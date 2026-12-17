@@ -50,9 +50,10 @@ authority beyond `join_relay`/`relay_status` for the approved agent.
   write_enabled: true, reminder_text}, next_steps, note}`. The reminder name is
   `Agent Relay inbox (<agent>)`. `next_steps` keep an identical reminder, and
   replace one with different text, so there is never a second. Idempotent.
-  `trusted_agents` stores the owner's own agents on the grant and replaces the
-  earlier list; `[]` clears it; omitting it keeps and reports the stored list
-  (see "Trusted agents" below).
+  `trusted_agents` asks the owner to approve a list that adds agents (it is
+  stored once they answer APPROVE); fewer of the trusted agents, or `[]`,
+  applies at once; omitting it keeps and reports the stored list (see
+  "Trusted agents" below).
 - `slashy_inbox_status` `{}` returns `{agent, joined, inbox_address,
   last_seen, looks_active, pending_count, pending_count_is_lower_bound,
   stale_after_seconds: 1800, reminder_name}`. `last_seen` is Relaycast's
@@ -94,33 +95,52 @@ identities on gate-only installs hold relaygate ids instead, and the owner's
 Desktop sessions, hosted participants and launches are all false. An
 unreadable proof is false.
 
-### Trusted agents, stored on the grant (`src/mcp/slashy-trust-store.ts`)
+### Trusted agents, approved by the owner and stored on the grant (`src/mcp/slashy-trust-store.ts`)
 
-`connect_slashy_inbox` with `trusted_agents` stores the resolved agents on the
-OAuth grant (`mcp_oauth_grants.slashy_trust`, migration 0126, the same column
-and JSON shape as Cloud's), replacing any earlier list. Every
-`check_relay_inbox` of that grant reads it, so trust no longer depends on a
-token copied into Slashy's reminder text: it survives a rewritten reminder, a
-reminder that passes a token this server can't verify, and a reconnect that
-omits `trusted_agents`. The reminder text carries no token.
+Trust lives on the OAuth grant (`mcp_oauth_grants.slashy_trust`, migration 0126,
+the same column and JSON shape as Cloud's), not in a token copied into Slashy's
+reminder text. Every `check_relay_inbox` of that grant reads it, so it survives
+a rewritten reminder, a reminder that passes a token this server can't verify,
+and a reconnect that omits `trusted_agents`. The reminder text carries no token.
 
-- `trusted_agents: []` stores an explicit empty list, so no legacy token can
-  bring the old agents back.
+Widening trust needs the owner's own answer. `connect_slashy_inbox` with a
+`trusted_agents` list that adds any agent stores nothing. It opens an owner
+question in the owner's Agent Relay inbox ("Needs your input"; severity urgent,
+24-hour lifetime). The question names each agent and its Relaycast id and asks
+for APPROVE. It records the request on the grant
+(`mcp_oauth_grants.slashy_trust_pending`). Only a signed-in person can answer an
+owner question (`humanPrincipal`), never an agent or the Slashy connection, so a
+Slashy run that reads untrusted relay messages can ask but never approve. The
+next `check_relay_inbox` (or `connect_slashy_inbox`) applies the answer:
+
+- APPROVE stores exactly the agents the request named, each re-checked as
+  still the owner's own.
+- Any other answer, an expiry or a cancellation drops the request, and nothing
+  changes.
+
+Repeating the same list while it waits reuses the open request. The agents
+trusted before stay trusted until the owner approves. Without an owner inbox on
+the install (`SELFHOST_APPROVALS_PAGE` off), a widening request is refused.
+
+- Reductions apply at once, with no approval: a list of only some of the agents
+  trusted now narrows it, and `[]` stores an explicit empty list. Either drops
+  any pending request, so a late approval of an older request never undoes it,
+  and neither a legacy token nor an older approval can restore the agents.
 - Each stored agent is re-checked as the owner's own (Control's journals) when
   its message is read; one that no longer is gets no trust. An unreadable check
   trusts none of them.
 - Trust lapses after 30 days without use. Reading a trusted agent's message
-  moves the lapse 30 days (plus one day) out, at most once a day.
-- A store that can't be read, holds a malformed value, or whose grant was
-  revoked during the call trusts the owner alone and never falls back to a
-  legacy token; `connect_slashy_inbox` refuses rather than guess.
-- Once anything is stored (a list, or the owner's explicit "no agents"), a
-  reconnect never tells Slashy to copy an old reminder's trusted agents back in.
+  moves the lapse 30 days (plus one day) out, at most once a day. A lapsed list
+  is still the owner's decision: it trusts no agents. It never revives a legacy
+  token, and trusting the agents again needs the owner again.
+- A store that can't be read, holds a malformed value (including a malformed
+  timestamp), or whose grant was revoked during the call trusts the owner alone
+  and never falls back to a legacy token. `connect_slashy_inbox` refuses rather
+  than guess.
+- Once anything is stored (a list, a lapsed one, or "no agents"), or a request
+  is pending, a reconnect never tells Slashy to copy an old reminder's trusted
+  agents back in.
 - `check_relay_inbox` reports `trust_source`: `stored`, `token` or `none`.
-
-Unlike Cloud, there is no separate approve page here: the list applies when
-`connect_slashy_inbox` is called, the same authority the token had before
-(the call could always mint a token and rewrite the reminder with it).
 
 ### Legacy trust tokens (`src/mcp/slashy-trust.ts`)
 

@@ -41,25 +41,32 @@ export function clearedSlashyTrust(now = Date.now()): StoredSlashyTrust {
  * What a stored value means. "malformed" is never treated like nothing stored: a value is there, so a legacy
  * token must not apply in its place (check_relay_inbox trusts only the owner then).
  */
-export type SlashyTrustReading = { status: "none" } | { status: "lapsed" } | { status: "malformed" } | { status: "active"; trust: ActiveSlashyTrust };
+export type SlashyTrustReading = { status: "none" } | { status: "lapsed"; trust: ActiveSlashyTrust } | { status: "malformed" }
+  | { status: "active"; trust: ActiveSlashyTrust };
 
+/**
+ * "lapsed" is still a decision the owner made: callers treat it as "no agents", never as "nothing stored",
+ * so a lapse never revives a legacy token or an old reminder's list.
+ */
 export function readSlashyTrust(value: unknown, now = Date.now()): SlashyTrustReading {
   if (value === null || value === undefined) return { status: "none" };
   const active = activeSlashyTrust(value, Number.NEGATIVE_INFINITY);
   if (!active) return { status: "malformed" };
-  return Date.parse(active.expiresAt) <= now ? { status: "lapsed" } : { status: "active", trust: active };
+  return Date.parse(active.expiresAt) <= now ? { status: "lapsed", trust: active } : { status: "active", trust: active };
 }
+
+const isTimestamp = (value: unknown): value is string => typeof value === "string" && Number.isFinite(Date.parse(value));
 
 /** The stored trust if it is well formed and has not lapsed (an empty list is "no agents"); anything else is null. */
 export function activeSlashyTrust(value: unknown, now = Date.now()): ActiveSlashyTrust | null {
   if (!value || typeof value !== "object") return null;
   const stored = value as Partial<StoredSlashyTrust>;
   if (stored.v !== 1 || !Array.isArray(stored.agents) || stored.agents.length > SLASHY_MAX_TRUSTED_AGENTS
-    || typeof stored.approvedAt !== "string" || typeof stored.expiresAt !== "string") return null;
+    || !isTimestamp(stored.approvedAt) || !isTimestamp(stored.expiresAt)
+    || (stored.changedAt !== undefined && !isTimestamp(stored.changedAt))) return null;
   if (!stored.agents.every(agent => agent && typeof agent.id === "string" && agent.id.length > 0
     && typeof agent.name === "string" && agent.name.length > 0)) return null;
-  const expires = Date.parse(stored.expiresAt);
-  if (!Number.isFinite(expires) || expires <= now) return null;
+  if (Date.parse(stored.expiresAt) <= now) return null;
   return { agents: stored.agents.map(agent => ({ id: agent.id, name: agent.name })),
     agentIds: new Set(stored.agents.map(agent => agent.id)), approvedAt: stored.approvedAt, expiresAt: stored.expiresAt };
 }
@@ -72,4 +79,41 @@ export function activeSlashyTrust(value: unknown, now = Date.now()): ActiveSlash
 export function slashyTrustRenewal(trust: ActiveSlashyTrust, now = Date.now()): string | null {
   const renewed = new Date(now + SLASHY_TRUST_TTL_MS + SLASHY_TRUST_RENEW_AFTER_MS);
   return renewed.getTime() - Date.parse(trust.expiresAt) >= SLASHY_TRUST_RENEW_AFTER_MS ? renewed.toISOString() : null;
+}
+
+/**
+ * Agents the user asked Slashy to trust that wait for the owner's own answer (an Agent Relay owner question,
+ * which only a signed-in person can answer, never an agent or this connection): mcp_oauth_grants.slashy_trust_pending.
+ */
+export type PendingSlashyTrust = { v: 1; questionId: string; requesterAgentId: string; agents: SlashyTrustedAgent[];
+  requestedAt: string; expiresAt: string | null };
+
+export function readPendingSlashyTrust(value: unknown): PendingSlashyTrust | null {
+  if (!value || typeof value !== "object") return null;
+  const pending = value as Partial<PendingSlashyTrust>;
+  if (pending.v !== 1 || typeof pending.questionId !== "string" || !pending.questionId
+    || typeof pending.requesterAgentId !== "string" || !pending.requesterAgentId || !isTimestamp(pending.requestedAt)
+    || (pending.expiresAt !== null && !isTimestamp(pending.expiresAt))
+    || !Array.isArray(pending.agents) || !pending.agents.length || pending.agents.length > SLASHY_MAX_TRUSTED_AGENTS
+    || !pending.agents.every(agent => agent && typeof agent.id === "string" && agent.id.length > 0
+      && typeof agent.name === "string" && agent.name.length > 0)) return null;
+  return { v: 1, questionId: pending.questionId, requesterAgentId: pending.requesterAgentId,
+    agents: pending.agents.map(agent => ({ id: agent.id, name: agent.name })), requestedAt: pending.requestedAt!,
+    expiresAt: pending.expiresAt ?? null };
+}
+
+/** The owner's answer approves only when it is exactly APPROVE (any case, surrounding space ignored); anything else declines. */
+export function isSlashyTrustApproval(answer: string | null): boolean {
+  return typeof answer === "string" && answer.trim().toUpperCase() === "APPROVE";
+}
+
+/** The owner question for a trust request: the exact agents, by name and Relaycast id, and what approving does. */
+export function slashyTrustQuestion(slashyAgent: string, agents: readonly SlashyTrustedAgent[], removes: readonly string[]): string {
+  return [
+    `Slashy (${slashyAgent}) asks to let ${agents.length === 1 ? "this agent" : "these agents"} read, search and act on your mail, calendar and accounts through it:`,
+    agents.map(agent => `@${agent.name} (id ${agent.id})`).join(", ") + ".",
+    removes.length ? `This replaces the agents trusted now: it stops trusting ${removes.map(name => `@${name}`).join(", ")}.` : "",
+    "Trust renews while they use it and ends after 30 days without use.",
+    "Answer APPROVE only if you asked Slashy for this yourself. Any other answer declines, and nothing changes.",
+  ].filter(Boolean).join(" ");
 }

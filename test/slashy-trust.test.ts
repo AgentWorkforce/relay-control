@@ -4,7 +4,8 @@ import {
   issueSlashyTrustToken, SLASHY_TRUST_TOKEN_TTL_SECONDS, slashyTrustKey, verifySlashyTrustToken, verifySlashyTrustTokenWithKeys,
 } from "../src/mcp/slashy-trust.js";
 import {
-  clearedSlashyTrust, newStoredSlashyTrust, readSlashyTrust, SLASHY_TRUST_RENEW_AFTER_MS, SLASHY_TRUST_TTL_MS, slashyTrustRenewal,
+  clearedSlashyTrust, isSlashyTrustApproval, newStoredSlashyTrust, readPendingSlashyTrust, readSlashyTrust, SLASHY_TRUST_RENEW_AFTER_MS,
+  SLASHY_TRUST_TTL_MS, slashyTrustQuestion, slashyTrustRenewal,
 } from "../src/mcp/slashy-trust-store.js";
 
 const key = slashyTrustKey(Buffer.alloc(32, 7));
@@ -62,9 +63,12 @@ test("stored Slashy trust reads as active, lapsed, malformed or none, and renews
   assert.equal(Date.parse(stored.expiresAt) - NOW, SLASHY_TRUST_TTL_MS);
   const active = readSlashyTrust(stored, NOW);
   assert.equal(active.status, "active");
-  assert.equal(readSlashyTrust(stored, NOW + SLASHY_TRUST_TTL_MS).status, "lapsed");
+  const lapsed = readSlashyTrust(stored, NOW + SLASHY_TRUST_TTL_MS);
+  assert.equal(lapsed.status, "lapsed");
+  assert.ok(lapsed.status === "lapsed" && lapsed.trust.agentIds.size === 2, "a lapsed list still reads as the owner's decision");
   assert.equal(readSlashyTrust(null).status, "none");
-  for (const bad of [{ v: 2 }, "x", { ...stored, agents: [{ id: "", name: "x" }] }, { ...stored, expiresAt: "never" }]) {
+  for (const bad of [{ v: 2 }, "x", { ...stored, agents: [{ id: "", name: "x" }] }, { ...stored, expiresAt: "never" },
+    { ...stored, approvedAt: "" }, { ...stored, approvedAt: "yesterday" }, { ...stored, changedAt: "soon" }]) {
     assert.equal(readSlashyTrust(bad, NOW).status, "malformed", JSON.stringify(bad));
   }
   const cleared = readSlashyTrust(clearedSlashyTrust(NOW), NOW);
@@ -76,4 +80,19 @@ test("stored Slashy trust reads as active, lapsed, malformed or none, and renews
   assert.equal(renewed, new Date(later + SLASHY_TRUST_TTL_MS + SLASHY_TRUST_RENEW_AFTER_MS).toISOString());
   // Renewed within the last day: no further write.
   assert.equal(slashyTrustRenewal({ ...trust, expiresAt: renewed! }, later + 60 * 60 * 1000), null);
+});
+
+test("a pending Slashy trust request reads back only when well formed, and only APPROVE approves", () => {
+  const pending = { v: 1, questionId: "huq_abcdefgh", requesterAgentId: "a1", agents: [{ id: "42", name: "helper" }],
+    requestedAt: new Date(NOW).toISOString(), expiresAt: null };
+  assert.deepEqual(readPendingSlashyTrust(pending), pending);
+  for (const bad of [null, {}, { ...pending, agents: [] }, { ...pending, requestedAt: "x" }, { ...pending, questionId: "" }]) {
+    assert.equal(readPendingSlashyTrust(bad), null, JSON.stringify(bad));
+  }
+  for (const yes of ["APPROVE", " approve ", "Approve"]) assert.equal(isSlashyTrustApproval(yes), true, yes);
+  for (const no of [null, "", "yes", "approved", "APPROVE please", "no"]) assert.equal(isSlashyTrustApproval(no), false, String(no));
+  const text = slashyTrustQuestion("slashy-agent", [{ id: "42", name: "helper" }], ["old"]);
+  assert.match(text, /Slashy \(slashy-agent\) asks to let this agent/);
+  assert.match(text, /@helper \(id 42\)/);
+  assert.match(text, /stops trusting @old/);
 });

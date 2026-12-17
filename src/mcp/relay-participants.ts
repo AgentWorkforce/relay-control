@@ -37,8 +37,8 @@ import type { RelayHostedClient } from "./relay-hosted-credentials.js";
 import { markRoutineMessageAnswered, routineWakeStatus } from "./grok-receipts.js";
 import { slashyTrustKey, verifySlashyTrustTokenWithKeys, type SlashyTrustBinding, type SlashyTrustVerdict } from "./slashy-trust.js";
 import {
-  clearedSlashyTrust, newStoredSlashyTrust, readSlashyTrust, slashyTrustRenewal,
-  type ActiveSlashyTrust, type SlashyTrustedAgent, type StoredSlashyTrust,
+  clearedSlashyTrust, isSlashyTrustApproval, newStoredSlashyTrust, readPendingSlashyTrust, readSlashyTrust, slashyTrustQuestion,
+  slashyTrustRenewal, type ActiveSlashyTrust, type PendingSlashyTrust, type SlashyTrustedAgent, type StoredSlashyTrust,
 } from "./slashy-trust-store.js";
 
 /**
@@ -1928,8 +1928,9 @@ function createRelayService(context: McpContext) {
     return new Set(rows.map(row => row.id));
   }
   /**
-   * The agents the owner trusted on this Slashy grant (mcp_oauth_grants.slashy_trust): "none" when nothing
-   * applies (nothing stored, or lapsed), "unavailable" when it can't be read or holds a malformed value.
+   * The agents the owner trusted on this Slashy grant (mcp_oauth_grants.slashy_trust): "none" only when nothing
+   * was ever stored, "unavailable" when it can't be read or holds a malformed value. A lapsed list is "active"
+   * with no agents: the owner decided once, so a lapse never revives a legacy token or an old reminder's list.
    * Unavailable is never "none": a value may be there, so callers fail closed instead of letting a legacy
    * token apply in its place.
    */
@@ -1953,17 +1954,69 @@ function createRelayService(context: McpContext) {
       console.warn("[mcp] slashy stored trust malformed", JSON.stringify({ grantId: binding.grantId }));
       return { status: "unavailable" };
     }
+    if (reading.status === "lapsed") return { status: "active", trust: { ...reading.trust, agents: [], agentIds: new Set() } };
     return reading.status === "active" ? reading : { status: "none" };
   }
-  /** Replaces the stored trust on this grant; false when the grant is revoked or not this caller's. */
-  async function writeSlashyTrust(trust: StoredSlashyTrust): Promise<boolean> {
+  /**
+   * Replaces the stored trust on this grant and drops any pending request (a reduction or a decision supersedes
+   * it, so an older approval can never undo it). `guard` keeps the write from overwriting a newer decision:
+   * the approval it read, or the pending request it settles. False when that changed, or the grant is revoked.
+   */
+  async function writeSlashyTrust(trust: StoredSlashyTrust, guard?: { approvedAt?: string; questionId?: string }): Promise<boolean> {
     const binding = trustBinding();
     if (!binding) return false;
     const rows = (await database.query<{ id: string }>(
-      `UPDATE mcp_oauth_grants SET slashy_trust=$4::jsonb
-        WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND revoked_at IS NULL RETURNING id`,
-      [binding.grantId, binding.userId, binding.workspaceId, JSON.stringify(trust)])).rows;
+      `UPDATE mcp_oauth_grants SET slashy_trust=$4::jsonb, slashy_trust_pending=NULL
+        WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND revoked_at IS NULL
+          AND ($5::text IS NULL OR slashy_trust->>'approvedAt'=$5)
+          AND ($6::text IS NULL OR slashy_trust_pending->>'questionId'=$6) RETURNING id`,
+      [binding.grantId, binding.userId, binding.workspaceId, JSON.stringify(trust), guard?.approvedAt ?? null, guard?.questionId ?? null])).rows;
     return rows.length === 1;
+  }
+  /** The trust request waiting for the owner on this grant, or null (nothing pending, or an unreadable value). */
+  async function pendingSlashyTrust(): Promise<PendingSlashyTrust | null> {
+    const binding = trustBinding();
+    if (!binding) return null;
+    const row = (await database.query<{ pending: unknown }>(
+      "SELECT slashy_trust_pending AS pending FROM mcp_oauth_grants WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND revoked_at IS NULL",
+      [binding.grantId, binding.userId, binding.workspaceId])).rows[0];
+    return readPendingSlashyTrust(row?.pending ?? null);
+  }
+  async function dropPendingSlashyTrust(questionId: string): Promise<void> {
+    const binding = trustBinding();
+    if (!binding) return;
+    await database.query(`UPDATE mcp_oauth_grants SET slashy_trust_pending=NULL
+      WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND slashy_trust_pending->>'questionId'=$4`,
+    [binding.grantId, binding.userId, binding.workspaceId, questionId]);
+  }
+  /**
+   * Applies the owner's answer to this grant's pending trust request: APPROVE stores exactly the agents it named
+   * (each re-checked as still the owner's own); any other answer, an expiry or a cancellation drops it. Only a
+   * signed-in person can answer an owner question (never an agent or this connection), so nothing a Slashy run
+   * does can approve its own request. "pending" while the owner has not answered.
+   */
+  async function settleSlashyTrustRequest(): Promise<{ status: "none" } | { status: "pending"; pending: PendingSlashyTrust }
+    | { status: "approved"; trust: StoredSlashyTrust } | { status: "declined" }> {
+    const pending = await pendingSlashyTrust();
+    if (!pending || agent || agentMissing) return { status: "none" };
+    const question = await humanInbox.readQuestion(database, { workspaceId, ownerUserId: context.principal.userId },
+      pending.requesterAgentId, pending.questionId, context.now);
+    if (question?.status === "pending") return { status: "pending", pending };
+    if (question?.status === "answered" && isSlashyTrustApproval(question.answer)) {
+      const owned = await ownedAgentIds(pending.agents.map(trusted => trusted.id));
+      const agents = pending.agents.filter(trusted => owned.has(trusted.id));
+      const trust = agents.length ? newStoredSlashyTrust(agents) : clearedSlashyTrust();
+      if (await writeSlashyTrust(trust, { questionId: pending.questionId })) {
+        console.info("[slashy-trust] approved", JSON.stringify({ grantId: trustBinding()?.grantId, questionId: pending.questionId,
+          agentIds: agents.map(trusted => trusted.id) }));
+        return { status: "approved", trust };
+      }
+      return { status: "none" };
+    }
+    await dropPendingSlashyTrust(pending.questionId);
+    console.info("[slashy-trust] request closed", JSON.stringify({ grantId: trustBinding()?.grantId, questionId: pending.questionId,
+      status: question?.status ?? "missing" }));
+    return { status: "declined" };
   }
   async function callerDirectory(as?: string): Promise<Directory> {
     if (managed) await managedActorOnly(as);
@@ -2473,22 +2526,57 @@ function createRelayService(context: McpContext) {
       return ownedAgentIds(ids);
     },
     /**
-     * Stores these agents as this Slashy grant's trusted agents, replacing any earlier list, for 30 days
-     * (renewed while used). Null when this is not an OAuth connection or the grant is no longer active.
+     * Asks the owner, in their Agent Relay owner inbox, to trust exactly these agents on this Slashy grant, and
+     * records the request on the grant. Nothing is trusted until the owner answers APPROVE: a Slashy run (which
+     * reads untrusted relay messages) can ask, but never approve. Repeating the same list while it waits reuses
+     * the open request. Null when the owner inbox is off on this install or this is not an OAuth connection.
      */
     // Async like every service method: relayService fences each one for OAuth connections.
-    async storeSlashyTrust(agents: readonly SlashyTrustedAgent[]): Promise<StoredSlashyTrust | null> {
-      if (!agents.length) return null;
-      const trust = newStoredSlashyTrust(agents);
-      return await writeSlashyTrust(trust) ? trust : null;
+    async requestSlashyTrust(agents: readonly SlashyTrustedAgent[], removes: readonly string[]):
+      Promise<{ questionId: string; expiresAt: string | null } | null> {
+      const binding = trustBinding();
+      if (!binding || !agents.length || !context.approvalsPageEnabled) return null;
+      const ids = [...new Set(agents.map(trusted => trusted.id))].sort();
+      const open = await settleSlashyTrustRequest();
+      if (open.status === "pending" && open.pending.agents.map(trusted => trusted.id).sort().join(",") === ids.join(",")) {
+        return { questionId: open.pending.questionId, expiresAt: open.pending.expiresAt };
+      }
+      const requester = await requesterIdentity();
+      const question = await humanInbox.openQuestion(database, { workspaceId, ownerUserId: context.principal.userId }, requester, {
+        question: slashyTrustQuestion(requester.name, agents, removes), severity: "urgent", inbox_version: 1, expires_in_minutes: 1440,
+        idempotency_key: `slashy-trust-${randomUUID()}`,
+      }, context.now);
+      const pending: PendingSlashyTrust = { v: 1, questionId: question.request_id, requesterAgentId: requester.agentId,
+        agents: agents.map(trusted => ({ id: trusted.id, name: trusted.name })), requestedAt: question.created_at, expiresAt: question.expires_at };
+      const rows = (await database.query<{ id: string }>(`UPDATE mcp_oauth_grants SET slashy_trust_pending=$4::jsonb
+        WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND revoked_at IS NULL RETURNING id`,
+      [binding.grantId, binding.userId, binding.workspaceId, JSON.stringify(pending)])).rows;
+      if (rows.length !== 1) return null;
+      console.info("[slashy-trust] approval requested", JSON.stringify({ grantId: binding.grantId, questionId: question.request_id, agentIds: ids }));
+      return { questionId: question.request_id, expiresAt: question.expires_at };
     },
-    /** The owner asked to trust no agents: stored as an explicit empty list, so no legacy token applies. */
+    /** Applies the owner's answer to a pending trust request, if there is one (see settleSlashyTrustRequest). */
+    async settleSlashyTrust() {
+      return settleSlashyTrustRequest();
+    },
+    /**
+     * Keeps only these of the agents trusted now (it can only remove), over the approval that was read: one the
+     * owner approved meanwhile is never overwritten. Drops any pending request. False when trust changed meanwhile.
+     */
+    async narrowSlashyTrust(current: ActiveSlashyTrust, ids: readonly string[]): Promise<StoredSlashyTrust | false> {
+      const keep = new Set(ids);
+      const at = new Date().toISOString();
+      const trust: StoredSlashyTrust = { v: 1, agents: current.agents.filter(trusted => keep.has(trusted.id)),
+        approvedAt: current.approvedAt, expiresAt: current.expiresAt, changedAt: at };
+      return await writeSlashyTrust(trust, { approvedAt: current.approvedAt }) ? trust : false;
+    },
+    /** The owner asked to trust no agents: stored as an explicit empty list, so no legacy token or pending request applies. */
     async clearSlashyTrust(): Promise<boolean> {
       return writeSlashyTrust(clearedSlashyTrust());
     },
     /**
-     * The trust stored on this grant now (an explicit empty list included: the owner cleared it), or null when
-     * nothing is stored or it lapsed. A store that can't be read refuses rather than guessing.
+     * The trust stored on this grant now (an explicit empty list, or a lapsed one, included: the owner decided),
+     * or null when nothing was ever stored. A store that can't be read refuses rather than guessing.
      */
     async storedSlashyTrust(): Promise<ActiveSlashyTrust | null> {
       const state = await storedSlashyTrustState();
@@ -2563,6 +2651,8 @@ function createRelayService(context: McpContext) {
       // (slashy-trust-store.ts), or, for reminders set up before that, in a
       // token this server signed for it (slashy-trust.ts). Only those widen trust.
       const trust = ownerSenders ? slashyTrust(trustToken) : null;
+      // An approval the owner gave since the last run applies now, with nothing for Slashy to carry back.
+      if (ownerSenders) await settleSlashyTrustRequest().catch(() => { console.warn("[mcp] slashy trust request check failed"); });
       // A stored list (even an explicit "no agents") replaces whatever a legacy token carried. An unreadable
       // or malformed store trusts the owner alone: never the legacy token in its place.
       const state = ownerSenders ? await storedSlashyTrustState() : { status: "none" as const };

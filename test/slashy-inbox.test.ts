@@ -18,6 +18,7 @@ import {
 import { planToolGroups } from "../src/mcp/catalog.js";
 import { issueSlashyTrustToken, slashyTrustKey } from "../src/mcp/slashy-trust.js";
 import { SLASHY_TRUST_TTL_MS } from "../src/mcp/slashy-trust-store.js";
+import { answerQuestion } from "../src/human-inbox/questions.js";
 import { PGliteDatabase, listen, close } from "./support/harness.js";
 import { createRelaycastWorld } from "./support/relaycast-world.js";
 
@@ -25,7 +26,8 @@ const ORIGIN = "https://relay.example.test", SHARED = "/api/v1/mcp/shared-sessio
 const KEYRING = { active: { id: "fake-key", key: Buffer.alloc(32, 7) } };
 
 /** The real app over HTTP: PGlite, OAuth sessions and a fake Relaycast, with one OAuth grant registered at `redirectUri`. */
-async function fixture(t: test.TestContext, redirectUri = "https://slashy.com/integrations/mcp/callback", keyring: EncryptionKeyring = KEYRING) {
+async function fixture(t: test.TestContext, redirectUri = "https://slashy.com/integrations/mcp/callback", keyring: EncryptionKeyring = KEYRING,
+  approvalsPageEnabled = true) {
   const database = new PGliteDatabase(); t.after(() => database.close()); await migrate(database);
   const owner = { userId: randomUUID(), organizationId: randomUUID(), workspaceId: randomUUID(), grantId: randomUUID(), tokenFamilyId: randomUUID() };
   const clientId = "mcpc_" + randomUUID();
@@ -57,7 +59,7 @@ async function fixture(t: test.TestContext, redirectUri = "https://slashy.com/in
     sessionReadApi: { url: "http://unused-history.test", publicUrl: "https://history.example.test", secret: "session-read-secret-".repeat(2) },
     internalServiceToken: null, bootstrapToken: "fake-bootstrap-token-at-least-thirty-two-bytes", encryptionKeyring: keyring,
     oauthRedirectUrl: ORIGIN + "/unused", host: "127.0.0.1", port: 3000,
-    mcpOAuth: { enabled: true, unavailable: null, eventsEnabled: false, pumpEnabled: false, oidc: null } };
+    mcpOAuth: { enabled: true, unavailable: null, eventsEnabled: false, pumpEnabled: false, oidc: null }, approvalsPageEnabled };
   const store = new ControlPlaneStore(database, keyring, 0, { tenancy: "multi" });
   const server = createServer(createApp({ config, store, messagingFetch: relayFetch }));
   const base = await listen(server); t.after(() => close(server));
@@ -65,7 +67,15 @@ async function fixture(t: test.TestContext, redirectUri = "https://slashy.com/in
   await client.connect(new StreamableHTTPClientTransport(new globalThis.URL(base + SHARED), { requestInit: { headers: { authorization: `Bearer ${pair.accessToken}` } } }));
   t.after(() => client.close());
   const tool = async (name: string, args = {}) => client.callTool({ name, arguments: args });
-  return { database, owner, world, client, tool, heartbeats };
+  /** The owner's own answer to the grant's pending trust request, as the signed-in human inbox route gives it. */
+  const answer = async (text: string) => {
+    const pending = (await database.query<{ pending: any }>("SELECT slashy_trust_pending AS pending FROM mcp_oauth_grants WHERE id=$1",
+      [owner.grantId])).rows[0]!.pending;
+    assert.ok(pending?.questionId, "a trust request is waiting for the owner");
+    await answerQuestion(database, { workspaceId: owner.workspaceId, ownerUserId: owner.userId }, pending.questionId, text, "session");
+    return pending;
+  };
+  return { database, owner, world, client, tool, heartbeats, answer };
 }
 
 test("Slashy reminder output matches Cloud's fixture case for case", () => {
@@ -182,8 +192,16 @@ test("a Slashy OAuth connection connects its inbox in one call, and the reminder
   assert.equal(edited.trust_source, "none");
   assert.equal(mayUse(edited).get(helper.name), false);
 
-  // Trusted agents are kept on the connection: the reminder carries no token, and every run sees them.
-  const trustedSetup = (await f.tool("connect_slashy_inbox", { trusted_agents: [helper.name] })).structuredContent as any;
+  // Trusting an agent asks the owner in their own inbox; nothing is trusted until they answer APPROVE.
+  const requested = (await f.tool("connect_slashy_inbox", { trusted_agents: [helper.name] })).structuredContent as any;
+  assert.equal(requested.approval_required, true);
+  assert.deepEqual(requested.agents_awaiting_approval, [{ name: helper.name, sender_id: helper.id }]);
+  assert.ok(!("trusted_agents" in requested));
+  assert.match(requested.next_steps.join(" "), /owner inbox \("Needs your input"/);
+  assert.equal(mayUse((await f.tool("check_relay_inbox", { as: "slashy-fake" })).structuredContent).get(helper.name), false);
+  await f.answer("APPROVE");
+  // Approved trust is kept on the connection: the reminder carries no token, and every run sees it.
+  const trustedSetup = (await f.tool("connect_slashy_inbox")).structuredContent as any;
   assert.deepEqual(trustedSetup.trusted_agents, [{ name: helper.name, sender_id: helper.id }]);
   assert.equal(trustedSetup.set_reminder_arguments.reminder_text, slashyReminderText("slashy-fake"));
   assert.doesNotMatch(JSON.stringify(trustedSetup), /srt1\./);
@@ -197,8 +215,8 @@ test("a Slashy OAuth connection connects its inbox in one call, and the reminder
 });
 
 /** One Slashy connection with the owner's person identity, an owned helper agent and a stranger, each with a pending message. */
-async function trustWorld(t: test.TestContext, keyring?: EncryptionKeyring) {
-  const f = await fixture(t, undefined, keyring);
+async function trustWorld(t: test.TestContext, keyring?: EncryptionKeyring, approvalsPageEnabled = true) {
+  const f = await fixture(t, undefined, keyring, approvalsPageEnabled);
   assert.ok(!(await f.tool("connect_slashy_inbox")).isError);
   const mine = f.world.addAgent("fake-owner-person"), helper = f.world.addAgent("fake-helper"), stranger = f.world.addAgent("stranger");
   await f.database.query(`INSERT INTO person_identities(id,workspace_id,user_id,agent_name,agent_remote_id,token_ciphertext,relaycast_workspace_id)
@@ -216,13 +234,20 @@ async function trustWorld(t: test.TestContext, keyring?: EncryptionKeyring) {
   };
   const stored = async () => (await f.database.query<{ slashy_trust: any }>("SELECT slashy_trust FROM mcp_oauth_grants WHERE id=$1", [f.owner.grantId])).rows[0]!.slashy_trust;
   const binding = { grantId: f.owner.grantId, workspaceId: f.owner.workspaceId, userId: f.owner.userId };
-  return { ...f, mine, helper, stranger, read, stored, binding };
+  /** Asks to trust these agents and has the owner approve, as a user who asked Slashy for it would. */
+  const trustApproved = async (names: string[]) => {
+    const requested = (await f.tool("connect_slashy_inbox", { trusted_agents: names })).structuredContent as any;
+    assert.equal(requested.approval_required, true, JSON.stringify(requested));
+    await f.answer("APPROVE");
+  };
+  return { ...f, mine, helper, stranger, read, stored, binding, trustApproved };
 }
 
 test("Slashy trusted agents persist on the connection across reconnects and runs, whatever token the reminder passes", async t => {
   const f = await trustWorld(t);
-  const setup = (await f.tool("connect_slashy_inbox", { trusted_agents: [f.helper.name] })).structuredContent as any;
-  assert.deepEqual(setup.trusted_agents, [{ name: f.helper.name, sender_id: f.helper.id }]);
+  await f.trustApproved([f.helper.name]);
+  // The reminder's next run applies the approval by itself.
+  assert.equal((await f.read()).mayUse.get(f.helper.name), true);
   const saved = await f.stored();
   assert.deepEqual(saved.agents, [{ id: f.helper.id, name: f.helper.name }]);
   assert.equal(saved.v, 1);
@@ -248,16 +273,17 @@ test("Slashy trusted agents persist on the connection across reconnects and runs
   }
   assert.equal((await f.read()).mayUse.get(f.helper.name), true);
 
-  // Connecting with the same list again is idempotent.
-  assert.deepEqual(((await f.tool("connect_slashy_inbox", { trusted_agents: [f.helper.name] })).structuredContent as any).trusted_agents,
-    [{ name: f.helper.name, sender_id: f.helper.id }]);
+  // Connecting with the same list again is idempotent, and needs no new approval.
+  const same = (await f.tool("connect_slashy_inbox", { trusted_agents: [f.helper.name] })).structuredContent as any;
+  assert.deepEqual(same.trusted_agents, [{ name: f.helper.name, sender_id: f.helper.id }]);
+  assert.ok(!("approval_required" in same));
   assert.equal((await f.read()).mayUse.get(f.helper.name), true);
 });
 
 test("Slashy trusted agents: [] clears stored trust, and a legacy token can't bring them back", async t => {
   const f = await trustWorld(t);
   const token = issueSlashyTrustToken(slashyTrustKey(KEYRING.active.key), f.binding, [f.helper.id]).token;
-  assert.ok(!(await f.tool("connect_slashy_inbox", { trusted_agents: [f.helper.name] })).isError);
+  await f.trustApproved([f.helper.name]);
   const cleared = await f.tool("connect_slashy_inbox", { trusted_agents: [] });
   assert.ok(!cleared.isError, JSON.stringify(cleared.content));
   assert.ok(!("trusted_agents" in (cleared.structuredContent as any)));
@@ -272,14 +298,14 @@ test("Slashy trusted agents: [] clears stored trust, and a legacy token can't br
   assert.ok(!("trusted_agents" in reconnected));
   assert.doesNotMatch(reconnected.next_steps.join(" "), /lists trusted agents in its step 1/);
   assert.deepEqual((await f.stored()).agents, []);
-  // A later list replaces the cleared one.
-  assert.ok(!(await f.tool("connect_slashy_inbox", { trusted_agents: [f.helper.name] })).isError);
+  // A later list replaces the cleared one, once the owner approves it.
+  await f.trustApproved([f.helper.name]);
   assert.equal((await f.read()).mayUse.get(f.helper.name), true);
 });
 
 test("stored Slashy trust is re-checked as the owner's own at use, lapses after 30 days unused and renews when used", async t => {
   const f = await trustWorld(t);
-  assert.ok(!(await f.tool("connect_slashy_inbox", { trusted_agents: [f.helper.name] })).isError);
+  await f.trustApproved([f.helper.name]);
 
   // Renewal: a use moves the lapse out to 30 days (plus a day) from now, at most daily.
   const soon = new Date(Date.now() + 2 * 24 * 60 * 60 * 1000).toISOString();
@@ -288,15 +314,24 @@ test("stored Slashy trust is re-checked as the owner's own at use, lapses after 
   const renewed = Date.parse((await f.stored()).expiresAt);
   assert.ok(renewed > Date.now() + SLASHY_TRUST_TTL_MS, `renewed to ${new Date(renewed).toISOString()}`);
 
-  // Lapsed: nothing stored applies any more, so only a valid legacy token could widen trust.
+  // Lapsed: still the owner's decision, now trusting no agents. A valid legacy token never applies in its place,
+  // and a reconnect never offers to copy an old reminder's list back in.
+  const token = issueSlashyTrustToken(slashyTrustKey(KEYRING.active.key), f.binding, [f.helper.id]).token;
   await f.database.query(`UPDATE mcp_oauth_grants SET slashy_trust=jsonb_set(slashy_trust,'{expiresAt}',to_jsonb($2::text)) WHERE id=$1`,
     [f.owner.grantId, new Date(Date.now() - 1000).toISOString()]);
-  const lapsed = await f.read();
-  assert.equal(lapsed.data.trust_source, "none");
+  const lapsed = await f.read({ trust_token: token });
+  assert.equal(lapsed.data.trust_token_status, "ok");
+  assert.equal(lapsed.data.trust_source, "stored");
   assert.equal(lapsed.mayUse.get(f.helper.name), false);
+  const afterLapse = (await f.tool("connect_slashy_inbox")).structuredContent as any;
+  assert.ok(!("trusted_agents" in afterLapse));
+  assert.doesNotMatch(afterLapse.next_steps.join(" "), /lists trusted agents in its step 1/);
+  // Trusting the same agent again after a lapse needs the owner again.
+  assert.equal(((await f.tool("connect_slashy_inbox", { trusted_agents: [f.helper.name] })).structuredContent as any).approval_required, true);
+  await f.answer("APPROVE");
+  assert.equal((await f.read()).mayUse.get(f.helper.name), true);
 
   // Malformed: fails closed to the owner alone, never to a legacy token in its place.
-  const token = issueSlashyTrustToken(slashyTrustKey(KEYRING.active.key), f.binding, [f.helper.id]).token;
   await f.database.query(`UPDATE mcp_oauth_grants SET slashy_trust='{"v":2}'::jsonb WHERE id=$1`, [f.owner.grantId]);
   const malformed = await f.read({ trust_token: token });
   assert.equal(malformed.data.trust_source, "stored");
@@ -306,7 +341,9 @@ test("stored Slashy trust is re-checked as the owner's own at use, lapses after 
   assert.match(JSON.stringify((await f.tool("connect_slashy_inbox")).content), /could not read this connection's trusted agents/);
 
   // Ownership is re-checked at use: an agent no longer the owner's own loses trust even though it is stored.
-  assert.ok(!(await f.tool("connect_slashy_inbox", { trusted_agents: [f.helper.name] })).isError);
+  await f.database.query("UPDATE mcp_oauth_grants SET slashy_trust=NULL WHERE id=$1", [f.owner.grantId]);
+  await f.trustApproved([f.helper.name]);
+  assert.equal((await f.read()).mayUse.get(f.helper.name), true);
   await f.database.query("DELETE FROM hosted_relay_participants WHERE agent_remote_id=$1", [f.helper.id]);
   assert.equal((await f.read()).mayUse.get(f.helper.name), false);
 });
@@ -320,7 +357,7 @@ test("a Slashy grant revoked while its inbox is read trusts the owner alone, nev
   // The owner disconnects after this call's credential check but before its stored-trust read.
   const query = f.database.query.bind(f.database);
   (f.database as any).query = async (sql: string, params?: unknown[]) => {
-    if (sql.startsWith("SELECT slashy_trust")) await query("UPDATE mcp_oauth_grants SET revoked_at=now() WHERE id=$1", [f.owner.grantId]);
+    if (sql.startsWith("SELECT slashy_trust, revoked_at")) await query("UPDATE mcp_oauth_grants SET revoked_at=now() WHERE id=$1", [f.owner.grantId]);
     return query(sql, params as any);
   };
   t.after(() => { (f.database as any).query = query; });
@@ -329,6 +366,71 @@ test("a Slashy grant revoked while its inbox is read trusts the owner alone, nev
   assert.equal(data.trust_source, "stored");
   assert.equal(mayUse.get(f.helper.name), false);
   assert.equal(mayUse.get(f.mine.name), true);
+});
+
+test("a Slashy run can ask to trust an agent but never grants it: only the owner's own APPROVE does", async t => {
+  const f = await trustWorld(t);
+  // What a prompt-injected background run could do: call connect_slashy_inbox naming one of the owner's agents.
+  const requested = (await f.tool("connect_slashy_inbox", { trusted_agents: [f.helper.name] })).structuredContent as any;
+  assert.equal(requested.approval_required, true);
+  assert.equal((await f.stored()), null, "nothing is trusted on the call alone");
+  for (let run = 0; run < 2; run++) assert.equal((await f.read()).mayUse.get(f.helper.name), false);
+  // A reconnect without trusted_agents reports the request still waiting, and never offers to copy an old reminder's list.
+  const reconnect = (await f.tool("connect_slashy_inbox")).structuredContent as any;
+  assert.equal(reconnect.approval_required, true);
+  assert.deepEqual(reconnect.agents_awaiting_approval, [{ name: f.helper.name, sender_id: f.helper.id }]);
+  assert.doesNotMatch(reconnect.next_steps.join(" "), /lists trusted agents in its step 1/);
+  // Asking again with the same list reuses the open request instead of piling up questions.
+  const again = (await f.tool("connect_slashy_inbox", { trusted_agents: [f.helper.name] })).structuredContent as any;
+  assert.equal(again.approval_required, true);
+  const questions = (await f.database.query<{ id: string; question: string; requester_agent_name: string; severity: string }>(
+    "SELECT id, question, requester_agent_name, severity FROM human_inbox_questions WHERE workspace_id=$1 AND owner_user_id=$2",
+    [f.owner.workspaceId, f.owner.userId])).rows;
+  assert.equal(questions.length, 1);
+  assert.equal(questions[0]!.requester_agent_name, "slashy-fake");
+  assert.equal(questions[0]!.severity, "urgent");
+  assert.ok(questions[0]!.question.includes(`@${f.helper.name} (id ${f.helper.id})`), questions[0]!.question);
+  assert.match(questions[0]!.question, /Answer APPROVE only if you asked Slashy for this yourself/);
+
+  // Any answer but APPROVE declines: the request is dropped and nothing is trusted.
+  await f.answer("no thanks");
+  assert.equal((await f.read()).mayUse.get(f.helper.name), false);
+  assert.equal((await f.database.query<{ pending: unknown }>("SELECT slashy_trust_pending AS pending FROM mcp_oauth_grants WHERE id=$1",
+    [f.owner.grantId])).rows[0]!.pending, null);
+  assert.equal(await f.stored(), null);
+});
+
+test("an owner's reduction supersedes a pending Slashy trust request, and narrowing needs no approval", async t => {
+  const f = await trustWorld(t);
+  const other = f.world.addAgent("fake-helper-two");
+  await f.database.query(`INSERT INTO hosted_relay_participants(id,workspace_id,user_id,relaycast_workspace_id,agent_name,agent_remote_id,token_ciphertext)
+    VALUES ($1,$2,$3,'fake-workspace',$4,$5,'unused')`, [randomUUID(), f.owner.workspaceId, f.owner.userId, other.name, other.id]);
+  await f.trustApproved([f.helper.name, other.name]);
+  assert.equal((await f.read()).mayUse.get(f.helper.name), true);
+  // Fewer of the trusted agents applies at once.
+  const narrowed = (await f.tool("connect_slashy_inbox", { trusted_agents: [other.name] })).structuredContent as any;
+  assert.ok(!("approval_required" in narrowed));
+  assert.deepEqual(narrowed.trusted_agents, [{ name: other.name, sender_id: other.id }]);
+  assert.equal((await f.read()).mayUse.get(f.helper.name), false);
+
+  // A widening request is pending; the user then asks to trust no agents; the owner approves the old request late.
+  assert.equal(((await f.tool("connect_slashy_inbox", { trusted_agents: [f.helper.name, other.name] })).structuredContent as any).approval_required, true);
+  const pending = (await f.database.query<{ pending: any }>("SELECT slashy_trust_pending AS pending FROM mcp_oauth_grants WHERE id=$1",
+    [f.owner.grantId])).rows[0]!.pending;
+  assert.ok(!(await f.tool("connect_slashy_inbox", { trusted_agents: [] })).isError);
+  await answerQuestion(f.database, { workspaceId: f.owner.workspaceId, ownerUserId: f.owner.userId }, pending.questionId, "APPROVE", "session");
+  assert.equal((await f.read()).mayUse.get(f.helper.name), false, "the clear stands");
+  assert.deepEqual((await f.stored()).agents, []);
+});
+
+test("without an owner inbox on the install, Slashy can't widen trust and is told why", async t => {
+  const f = await trustWorld(t, undefined, false);
+  const refused = await f.tool("connect_slashy_inbox", { trusted_agents: [f.helper.name] });
+  assert.equal(refused.isError, true);
+  assert.match(JSON.stringify(refused.content), /needs the owner's own approval in their Agent Relay owner inbox/);
+  assert.equal(await f.stored(), null);
+  // Reductions still work.
+  assert.ok(!(await f.tool("connect_slashy_inbox", { trusted_agents: [] })).isError);
 });
 
 test("a legacy Slashy token signed with the previous encryption key still verifies after a key rotation", async t => {

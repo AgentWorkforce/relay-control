@@ -125,7 +125,7 @@
     {"name":"0123_session_shares.sql","sha256":"2467a656c29516f3aad10df60d2e3d91cbab3e17fd9539776242617c491a1f74"},
     {"name":"0124_relay_connect.sql","sha256":"a0fd6a152d7c59a2284fcda80de0cdb41011dbb9a19f5f2b545e43e643630ac5"},
     {"name":"0125_share_oauth_personal_signin.sql","sha256":"a6d330834b004298eeb6500affc2857c42a55fe3e4d7d52aa3e3df03efb13acb"},
-    {"name":"0126_slashy_trust_on_grant.sql","sha256":"8ee80c5e2a05d5b0d40ecbaaf30c4d2c50b9d273cb740e1f6c7acc36af7cebe6"}
+    {"name":"0126_slashy_trust_on_grant.sql","sha256":"c6f0f44a58d4a1b26cfc6ce33e353a3ec37a431f51ef8809c270ac0749905c59"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -1124,6 +1124,7 @@
     {"kind":"column","name":"public.mcp_oauth_grants.scopes","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":9,"type":"text[]"}},
     {"kind":"column","name":"public.mcp_oauth_grants.setup_handoff_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":11,"type":"text"}},
     {"kind":"column","name":"public.mcp_oauth_grants.slashy_trust","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":20,"type":"jsonb"}},
+    {"kind":"column","name":"public.mcp_oauth_grants.slashy_trust_pending","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":21,"type":"jsonb"}},
     {"kind":"column","name":"public.mcp_oauth_grants.token_family_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":12,"type":"uuid"}},
     {"kind":"column","name":"public.mcp_oauth_grants.user_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":4,"type":"uuid"}},
     {"kind":"column","name":"public.mcp_oauth_grants.workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"uuid"}},
@@ -3288,5 +3289,5 @@
   "optional":{
 
   },
-  "sha256":"503fd82f1fa6b98c0fe0cc9834709d3b5e3e72fb2f534b7f3222484db310da34"
+  "sha256":"4f193e1a0cbbeba7963422b8a5468415c91cacca4a485177218f16a6627203e3"
 }
