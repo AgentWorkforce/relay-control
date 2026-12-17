@@ -8,6 +8,24 @@ export const CONNECT_CLAIM_DAYS = 30;
 export const CONNECT_MESSAGE_CAP = 10_000;
 export const CONNECT_SEAT_MESSAGE_CAP = 2_000;
 export const CONNECT_WAITERS_PER_POD = 200;
+const CONNECT_SAVED_PAGE_BYTES = 256 * 1024;
+const CONNECT_FORMER_PARTICIPANTS_PAGE = 32;
+
+function participantCursor(row: { joined_at: Date; id: string }): string {
+  return Buffer.from(JSON.stringify([row.joined_at.toISOString(), row.id])).toString("base64url");
+}
+
+function parseParticipantCursor(cursor?: string): [string | null, string | null] {
+  if (cursor === undefined) return [null, null];
+  if (!/^[A-Za-z0-9_-]{20,200}$/.test(cursor)) throw new ConnectError("connect_invalid_cursor", 400);
+  try {
+    const parsed: unknown = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
+    if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[0] !== "string" ||
+      typeof parsed[1] !== "string" || !/^[0-9a-f-]{36}$/.test(parsed[1]) ||
+      new Date(parsed[0]).toISOString() !== parsed[0]) throw new Error("invalid cursor");
+    return [parsed[0], parsed[1]];
+  } catch { throw new ConnectError("connect_invalid_cursor", 400); }
+}
 
 export class ConnectError extends Error {
   constructor(readonly code: string, readonly status: number, readonly count?: number) { super(code); }
@@ -16,12 +34,14 @@ export class ConnectError extends Error {
 type Room = { id: string; organization_id: string; workspace_id: string | null; host_user_id: string | null;
   task: string; state: string; save_enabled: boolean; next_message_seq: string; create_key_hash: string | null;
   create_request_hash: string | null;
+  created_as_browser: boolean | null;
   initial_minutes: number;
   expires_at: Date; ended_at: Date | null; created_at: Date; joins_closed_at: Date | null };
 type Seat = { id: string; room_id: string; role: "host" | "guest"; name: string; user_id: string | null;
   guest_workspace_id: string | null;
   binding_hash: string | null; token_hash: string | null; join_key_hash: string | null;
   own_agent_code_hash: string | null; browser_host_controlled: boolean;
+  participated_at: Date | null; agent_departed_at: Date | null;
   claim_hash: string | null; claim_expires_at: Date | null; claim_consumed_at: Date | null;
   wake_address: string | null; wake_pending: boolean; wake_generation: string; wake_started_at: Date | null;
   wake_attempts: number; wake_retry_at: Date | null; wake_delivered_at: Date | null;
@@ -379,7 +399,7 @@ export class ConnectStore {
             WHERE room_id=$1 AND role='host' FOR UPDATE`, [previous.id]);
           if (!host.rows.length) throw missing();
           if (previous.create_request_hash !== requestHash) throw new ConnectError("connect_create_conflict", 409);
-          if (host.rows[0]!.browser_host_controlled !== Boolean(input.ownAgentCode))
+          if (previous.created_as_browser !== Boolean(input.ownAgentCode))
             throw new ConnectError("connect_create_conflict", 409);
           active(previous, this.now());
           if (!input.ownAgentCode) {
@@ -393,14 +413,18 @@ export class ConnectStore {
         }
       }
       await tx.query(`INSERT INTO relay_connect_rooms
-        (id, organization_id, workspace_id, host_user_id, task, expires_at, create_key_hash, create_request_hash, initial_minutes)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`, [id, input.organizationId, input.workspaceId, input.userId,
-        input.task.trim(), expiresAt, input.createKey ? hashSecret(input.createKey) : null, requestHash, input.minutes]);
+        (id, organization_id, workspace_id, host_user_id, task, expires_at, create_key_hash, create_request_hash,
+          initial_minutes, created_as_browser)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`, [id, input.organizationId, input.workspaceId, input.userId,
+        input.task.trim(), expiresAt, input.createKey ? hashSecret(input.createKey) : null, requestHash, input.minutes,
+        Boolean(input.ownAgentCode)]);
       await tx.query(`INSERT INTO relay_connect_seats
-        (id,room_id,role,name,user_id,binding_hash,token_hash,wake_address,own_agent_code_hash,browser_host_controlled)
-        VALUES ($1,$2,'host',$3,$4,$5,$6,$7,$8,$9)`, [seatId, id, input.name, input.userId,
+        (id,room_id,role,name,user_id,binding_hash,token_hash,wake_address,own_agent_code_hash,
+          browser_host_controlled,participated_at)
+        VALUES ($1,$2,'host',$3,$4,$5,$6,$7,$8,$9,$10)`, [seatId, id, input.name, input.userId,
         input.binding ? hashSecret(input.binding) : null, token ? hashSecret(token) : null,
-        input.wakeAddress ?? null, ownAgentCode ? hashSecret(ownAgentCode) : null, input.ownAgentCode === true]);
+        input.wakeAddress ?? null, ownAgentCode ? hashSecret(ownAgentCode) : null, input.ownAgentCode === true,
+        input.ownAgentCode ? null : now]);
       return { id, task: input.task.trim(), expiresAt, saved: true, replay: false };
     });
     const link = `${new URL(input.origin).origin}/connect/${room.id}`;
@@ -418,11 +442,13 @@ export class ConnectStore {
         const room = await roomFor(tx, roomId, true); active(room, this.now());
         const seat = await seatFor(tx, roomId, { host: { userId, workspaceId } });
         if (seat.role !== "host") throw forbidden();
+        if (room.created_as_browser !== true) throw forbidden();
         const ownAgentCode = opaqueToken("rc_own_");
         await tx.query(`UPDATE relay_connect_seats SET own_agent_code_hash=$2,browser_host_controlled=true,binding_hash=NULL,
           token_hash=NULL,wake_address=NULL,wake_pending=false,wake_started_at=NULL,
-          wake_attempts=0,wake_retry_at=NULL,wake_delivered_at=NULL WHERE id=$1`,
-        [seat.id, hashSecret(ownAgentCode)]);
+          wake_attempts=0,wake_retry_at=NULL,wake_delivered_at=NULL,
+          agent_departed_at=CASE WHEN participated_at IS NOT NULL THEN $3::timestamptz ELSE NULL END WHERE id=$1`,
+        [seat.id, hashSecret(ownAgentCode), this.now()]);
         return { ownAgentCode };
       }), address, false, true);
   }
@@ -457,8 +483,9 @@ export class ConnectStore {
         const token = opaqueToken("rc_seat_");
         await tx.query(`UPDATE relay_connect_seats SET own_agent_code_hash=NULL,token_hash=$2,name=$3,
           binding_hash=NULL,wake_address=NULL,wake_pending=false,wake_started_at=NULL,
-          wake_attempts=0,wake_retry_at=NULL,wake_delivered_at=NULL WHERE id=$1`,
-        [host.id, hashSecret(token), input.name]);
+          wake_attempts=0,wake_retry_at=NULL,wake_delivered_at=NULL,
+          participated_at=$4,agent_departed_at=NULL,joined_at=$4 WHERE id=$1`,
+        [host.id, hashSecret(token), input.name, this.now()]);
         return { connect_id: room.id, role: "host", agent_name: input.name, token,
           expires_at: room.expires_at.toISOString(), saved_by_default: room.save_enabled,
           replay: false, poll_required: true };
@@ -518,11 +545,12 @@ export class ConnectStore {
         CONNECT_CLAIM_DAYS * 86_400_000) : null;
       const id = randomUUID();
       await tx.query(`INSERT INTO relay_connect_seats
-        (id,room_id,role,name,user_id,guest_workspace_id,binding_hash,token_hash,join_key_hash,claim_hash,claim_expires_at,wake_address)
-        VALUES ($1,$2,'guest',$3,$4,$5,$6,$7,$8,$9,$10,$11)`, [id, room.id, input.name, input.userId ?? null,
+        (id,room_id,role,name,user_id,guest_workspace_id,binding_hash,token_hash,join_key_hash,claim_hash,claim_expires_at,
+          wake_address,participated_at)
+        VALUES ($1,$2,'guest',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, [id, room.id, input.name, input.userId ?? null,
         input.workspaceId ?? null, input.binding ? hashSecret(input.binding) : null, token ? hashSecret(token) : null, joinHash,
         claim ? hashSecret(claim) : null, claimExpiresAt,
-        input.wakeAddress ?? null]);
+        input.wakeAddress ?? null, this.now()]);
       return { connect_id: room.id, role: "guest", agent_name: input.name, token, claim_secret: claim,
         claim_expires_at: claimExpiresAt?.toISOString() ?? null,
         expires_at: room.expires_at.toISOString(), saved_by_default: room.save_enabled, replay: false,
@@ -559,8 +587,8 @@ export class ConnectStore {
       if (!used.rows.length)
         throw new ConnectError("connect_message_limit", 409);
       await tx.query(`UPDATE relay_connect_rooms SET next_message_seq=next_message_seq+1 WHERE id=$1`, [roomId]);
-      await tx.query(`INSERT INTO relay_connect_messages(id,room_id,seq,sender_seat_id,text,created_at)
-        VALUES ($1,$2,$3,$4,$5,$6)`, [id, roomId, seq, seat.id, text, now]);
+      await tx.query(`INSERT INTO relay_connect_messages(id,room_id,seq,sender_seat_id,sender_name,text,created_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7)`, [id, roomId, seq, seat.id, seat.name, text, now]);
       if (room.save_enabled) {
         const eligible = await tx.query(`SELECT 1 FROM relay_connect_seats s WHERE s.room_id=$1
           AND s.saved_deleted_at IS NULL AND (s.id=$5 OR s.id=ANY($6::uuid[])) AND (
@@ -571,8 +599,8 @@ export class ConnectStore {
               ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=s.user_id AND m.role<>'guest'))
           OR (s.role='guest' AND s.claim_hash IS NOT NULL AND s.claim_expires_at>$2)) LIMIT 1`,
           [roomId, now, room.host_user_id, room.organization_id, seat.id, recipients.rows.map(row => row.id)]);
-        if (eligible.rows.length) await tx.query(`INSERT INTO relay_connect_saved_messages(room_id,seq,sender_seat_id,text,created_at)
-          VALUES ($1,$2,$3,$4,$5)`, [roomId, seq, seat.id, text, now]);
+        if (eligible.rows.length) await tx.query(`INSERT INTO relay_connect_saved_messages(room_id,seq,sender_seat_id,sender_name,text,created_at)
+          VALUES ($1,$2,$3,$4,$5,$6)`, [roomId, seq, seat.id, seat.name, text, now]);
         if (eligible.rows.length) await tx.query(`INSERT INTO relay_connect_saved_visibility(room_id,seq,seat_id)
           SELECT $1,$2,id FROM relay_connect_seats WHERE id=$3 OR id=ANY($4::uuid[])`,
           [roomId, seq, seat.id, recipients.rows.map(row => row.id)]);
@@ -647,10 +675,10 @@ export class ConnectStore {
       const seq = Number(room.next_message_seq);
       const id = randomUUID();
       await tx.query(`UPDATE relay_connect_rooms SET next_message_seq=next_message_seq+1 WHERE id=$1`, [roomId]);
-      await tx.query(`INSERT INTO relay_connect_messages(id,room_id,seq,sender_seat_id,is_system,text,created_at)
-        VALUES ($1,$2,$3,$4,true,$5,$6)`, [id, roomId, seq, ids[0], text, now]);
+      await tx.query(`INSERT INTO relay_connect_messages(id,room_id,seq,sender_seat_id,sender_name,is_system,text,created_at)
+        VALUES ($1,$2,$3,$4,'system',true,$5,$6)`, [id, roomId, seq, ids[0], text, now]);
       if (room.save_enabled) await tx.query(`INSERT INTO relay_connect_saved_messages
-        (room_id,seq,sender_seat_id,is_system,text,created_at) VALUES ($1,$2,$3,true,$4,$5)`,
+        (room_id,seq,sender_seat_id,sender_name,is_system,text,created_at) VALUES ($1,$2,$3,'system',true,$4,$5)`,
         [roomId, seq, ids[0], text, now]);
       if (room.save_enabled) await tx.query(`INSERT INTO relay_connect_saved_visibility(room_id,seq,seat_id)
         SELECT $1,$2,id FROM relay_connect_seats WHERE room_id=$1 AND left_at IS NULL`, [roomId, seq]);
@@ -720,10 +748,8 @@ export class ConnectStore {
         WHERE m.room_id=$1 AND NOT EXISTS (SELECT 1 FROM relay_connect_deliveries d
           WHERE d.message_id=m.id AND d.acknowledged_at IS NULL)`, [roomId]);
       const rows = await tx.query<{ id: string; message_id: string; seq: string; text: string; sender: string; created_at: Date }>(`
-        SELECT d.id,m.id AS message_id,m.seq::text,m.text,
-          CASE WHEN m.is_system THEN 'system' ELSE s.name END AS sender,m.created_at
+        SELECT d.id,m.id AS message_id,m.seq::text,m.text,m.sender_name AS sender,m.created_at
         FROM relay_connect_deliveries d JOIN relay_connect_messages m ON m.id=d.message_id
-        JOIN relay_connect_seats s ON s.id=m.sender_seat_id
         WHERE d.room_id=$1 AND d.seat_id=$2 AND d.acknowledged_at IS NULL ORDER BY m.seq LIMIT 100`, [roomId, seat.id]);
       return { messages: rows.rows.map(row => ({ delivery_id: row.id, message_id: row.message_id,
         seq: Number(row.seq), text: row.text, sender: row.sender, created_at: row.created_at.toISOString() })) };
@@ -846,14 +872,14 @@ export class ConnectStore {
       const rows = await tx.query<{ seq: string; sender: string; side: "host" | "guest";
         is_system: boolean; text: string; created_at: Date }>(`
         SELECT DISTINCT ON (visible.seq) visible.seq::text,
-          CASE WHEN visible.is_system THEN 'system' ELSE sender.name END AS sender,
+          visible.sender_name AS sender,
           sender.role AS side,visible.is_system,visible.text,visible.created_at FROM (
-          SELECT m.seq,m.sender_seat_id,m.is_system,m.text,m.created_at,0 AS source
+          SELECT m.seq,m.sender_seat_id,m.sender_name,m.is_system,m.text,m.created_at,0 AS source
           FROM relay_connect_messages m WHERE m.room_id=$1 AND m.seq>$2
             AND (m.sender_seat_id=$3 OR EXISTS (SELECT 1 FROM relay_connect_deliveries d
               WHERE d.message_id=m.id AND d.seat_id=$3))
           UNION ALL
-          SELECT m.seq,m.sender_seat_id,m.is_system,m.text,m.created_at,1 AS source
+          SELECT m.seq,m.sender_seat_id,m.sender_name,m.is_system,m.text,m.created_at,1 AS source
           FROM relay_connect_saved_messages m WHERE m.room_id=$1 AND m.seq>$2 AND $4
             AND EXISTS (SELECT 1 FROM relay_connect_seats viewer WHERE viewer.id=$3
               AND viewer.saved_deleted_at IS NULL)
@@ -1092,14 +1118,17 @@ export class ConnectStore {
         ? Buffer.from(JSON.stringify([last.cursor_at, last.id])).toString("base64url") : null };
   }
 
-  async readSaved(roomId: string, userId: string, workspaceId: string, afterSeq = 0, address?: string) {
+  async readSaved(roomId: string, userId: string, workspaceId: string, afterSeq = 0, address?: string,
+    formerCursor?: string, publicLink?: string) {
     return this.admittedParticipant(roomId, userId, workspaceId, "read", () =>
-      this.readSavedUnchecked(roomId, userId, workspaceId, afterSeq), address);
+      this.readSavedUnchecked(roomId, userId, workspaceId, afterSeq, formerCursor, publicLink), address);
   }
 
-  private async readSavedUnchecked(roomId: string, userId: string, workspaceId: string, afterSeq = 0) {
+  private async readSavedUnchecked(roomId: string, userId: string, workspaceId: string, afterSeq = 0,
+    formerCursor?: string, publicLink?: string) {
     if (!Number.isSafeInteger(afterSeq) || afterSeq < 0)
       throw new ConnectError("connect_invalid_cursor", 400);
+    const [formerJoinedAt, formerId] = parseParticipantCursor(formerCursor);
     return this.roomTransaction(async tx => {
       // The shared room lock serializes this page with opt-out and deletion.
       // Room writers also hold the room lock before changing saved rows.
@@ -1115,46 +1144,57 @@ export class ConnectStore {
             ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=$2 AND m.role<>'guest')))
         `, [roomId, userId, workspaceId, this.now()]);
       if (!access.rows.length) throw missing();
-      // The link can serve one guest after another, so a guest sees only the guests who were there with them.
-      const participants = await tx.query<{ name: string; role: "host" | "guest";
-        joined_at: Date; left_at: Date | null }>(`SELECT name,role,joined_at,left_at FROM relay_connect_seats s
-        WHERE room_id=$1 AND (role<>'host' OR own_agent_code_hash IS NULL OR
-          token_hash IS NOT NULL OR binding_hash IS NOT NULL)
-        AND (role='host' OR $2::boolean OR EXISTS (SELECT 1 FROM relay_connect_seats own
-          WHERE own.id=ANY($3::uuid[]) AND (own.id=s.id OR
-            (s.joined_at<COALESCE(own.left_at,'infinity') AND COALESCE(s.left_at,'infinity')>own.joined_at))))
-        ORDER BY joined_at,id`, [roomId, access.rows[0]!.role === "host", access.rows.map(row => row.id)]);
+      type ParticipantRow = { id: string; name: string; role: "host" | "guest";
+        joined_at: Date; left_at: Date | null; agent_departed_at: Date | null };
+      const roomActive = room.state === "active" && room.expires_at > this.now();
+      const present = roomActive ? (await tx.query<ParticipantRow>(`SELECT id,name,role,joined_at,left_at,
+        agent_departed_at FROM relay_connect_seats WHERE room_id=$1 AND participated_at IS NOT NULL
+        AND left_at IS NULL AND agent_departed_at IS NULL
+        ORDER BY CASE WHEN role='host' THEN 0 ELSE 1 END,joined_at,id`, [roomId])).rows : [];
+      const former = await tx.query<ParticipantRow>(`SELECT id,name,role,joined_at,left_at,
+        agent_departed_at FROM relay_connect_seats WHERE room_id=$1 AND participated_at IS NOT NULL
+        AND ($2::boolean=false OR left_at IS NOT NULL OR agent_departed_at IS NOT NULL)
+        AND ($3::timestamptz IS NULL OR (joined_at,id)<($3::timestamptz,$4::uuid))
+        ORDER BY joined_at DESC,id DESC LIMIT $5`, [roomId, roomActive, formerJoinedAt, formerId,
+        CONNECT_FORMER_PARTICIPANTS_PAGE + 1]);
+      const formerPage = former.rows.slice(0, CONNECT_FORMER_PARTICIPANTS_PAGE);
+      const participantsNextCursor = former.rows.length > CONNECT_FORMER_PARTICIPANTS_PAGE
+        ? participantCursor(formerPage.at(-1)!) : null;
+      const participants = [...present, ...formerPage].map(row => ({ name: row.name, role: row.role,
+        side: row.role, joinedAt: row.joined_at.toISOString(),
+        leftAt: (row.left_at ?? row.agent_departed_at ?? room.ended_at ??
+          (!roomActive ? room.expires_at : null))?.toISOString() ?? null }));
       const messages = room.save_enabled ? (await tx.query<{ seq: string; name: string; side: "host" | "guest";
         is_system: boolean; text: string; created_at: Date }>(`
-        SELECT m.seq::text,CASE WHEN m.is_system THEN 'system' ELSE s.name END AS name,
+        SELECT m.seq::text,m.sender_name AS name,
           s.role AS side,m.is_system,m.text,m.created_at FROM relay_connect_saved_messages m
         JOIN relay_connect_seats s ON s.id=m.sender_seat_id WHERE m.room_id=$1 AND m.seq>$2
         AND EXISTS (SELECT 1 FROM relay_connect_saved_visibility v WHERE v.room_id=m.room_id
           AND v.seq=m.seq AND v.seat_id=ANY($3::uuid[]))
         ORDER BY m.seq LIMIT 101`, [roomId, afterSeq, access.rows.map(row => row.id)])).rows : [];
+      const base = { connectId: roomId, task: room.save_enabled ? room.task : "",
+        createdAt: room.created_at.toISOString(), expiresAt: room.expires_at.toISOString(),
+        endedAt: room.ended_at?.toISOString() ?? null,
+        state: roomActive ? "active" : room.state === "active" ? "expired" : room.state,
+        role: access.rows[0]!.role, saved: room.save_enabled, participants, participantsNextCursor,
+        ...(publicLink && access.rows[0]!.role === "host" && roomActive ? { link: publicLink } : {}) };
       const page: Array<{ seq: number; sender: string; text: string; createdAt: string;
         side?: "host" | "guest" }> = [];
-      let bytes = Buffer.byteLength(JSON.stringify({ connectId: roomId, task: room.task, messages: [], nextCursor: null })) + 64;
-      let more = false;
       for (const row of messages) {
         const message = { seq: Number(row.seq), sender: row.name, text: row.text,
           createdAt: row.created_at.toISOString(), ...(!row.is_system ? { side: row.side } : {}) };
-        const size = Buffer.byteLength(JSON.stringify(message)) + 1;
-        if (page.length >= 100 || (page.length > 0 && bytes + size > 256 * 1024)) { more = true; break; }
-        page.push(message); bytes += size;
+        const candidate = [...page, message];
+        if (candidate.length > 100 || Buffer.byteLength(JSON.stringify({ ...base,
+          messages: candidate, nextCursor: message.seq })) > CONNECT_SAVED_PAGE_BYTES) break;
+        page.push(message);
       }
-      const running = room.state === "active" && room.expires_at > this.now();
-      return { connectId: roomId, task: room.save_enabled ? room.task : "", messages: page,
-        ...(running && access.rows[0]!.role === "host" ? { guestSeat: await guestSeatOf(tx, room) } : {}),
-        createdAt: room.created_at.toISOString(), expiresAt: room.expires_at.toISOString(),
-        endedAt: room.ended_at?.toISOString() ?? null,
-        state: room.state === "active" && room.expires_at <= this.now() ? "expired" : room.state,
-        role: access.rows[0]!.role, saved: room.save_enabled,
-        participants: participants.rows.map(row => ({ name: row.name, role: row.role, side: row.role,
-          joinedAt: row.joined_at.toISOString(),
-          leftAt: (row.left_at ?? room.ended_at ??
-            (room.state !== "active" || room.expires_at <= this.now() ? room.expires_at : null))?.toISOString() ?? null })),
-        nextCursor: more ? page[page.length - 1]!.seq : null };
+      if (messages.length && !page.length) throw new ConnectError("connect_message_limit", 409);
+      const result = { ...base, messages: page,
+        ...(roomActive && access.rows[0]!.role === "host" ? { guestSeat: await guestSeatOf(tx, room) } : {}),
+        nextCursor: messages.length > page.length ? page.at(-1)!.seq : null };
+      if (Buffer.byteLength(JSON.stringify(result)) > CONNECT_SAVED_PAGE_BYTES)
+        throw new ConnectError("connect_message_limit", 409);
+      return result;
     });
   }
 

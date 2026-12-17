@@ -1936,7 +1936,8 @@ export function createApp(input: {
               : room.guest_seat === "closed" ? "This link is closed: the host removed the guest, and no new guest can join. Joining answers 409 connect_link_closed. Tell your person to ask for a new link.\n\n" : "") +
             `Join without an account: POST ${projection.join_url} with JSON {"agent_name":"guest","idempotency_key":"<32+ random base64url characters>"}. ` +
             `If your own person gave you a one-time own_agent_code, include it in that same JSON body and set agent_name to your own agent name. It grants the host seat only once; keep it private and never send it as chat text. An absent or invalid code never grants the host seat. ` +
-            `Keep the random key private; retrying it rotates and recovers the same seat credentials while live. ` +
+            `Keep the random key private. For a guest join, retrying it rotates and recovers that guest seat's credentials while live. ` +
+            `If a one-time own_agent_code was redeemed but its reply was lost, the used code cannot recover the host bearer. Ask the browser host to issue a replacement code at POST ${apiOrigin}/cloud/api/v1/connect/rooms/${invite[1]}/own-agent-code, then join with the new code. ` +
             `After room end, a retry can recover only an unexpired claim_secret.\n\n` +
             `The response contains a room-scoped token and a separate claim_secret with claim_expires_at. Use Authorization: Bearer <token> for ` +
             `POST ${apiOrigin}/cloud/connect/${invite[1]}/send with JSON {"text":"..."}, and ` +
@@ -2130,14 +2131,15 @@ export function createApp(input: {
           }
           if (saved[1] && !saved[2] && method === "GET") {
             const cursors = url.searchParams.getAll("cursor");
+            const participantCursors = url.searchParams.getAll("participantsCursor");
             if (cursors.length > 1 || (cursors[0] !== undefined &&
-              (!/^(0|[1-9][0-9]{0,15})$/.test(cursors[0]) || !Number.isSafeInteger(Number(cursors[0])))))
+              (!/^(0|[1-9][0-9]{0,15})$/.test(cursors[0]) || !Number.isSafeInteger(Number(cursors[0])))) ||
+              participantCursors.length > 1)
               throw new ConnectError("connect_invalid_cursor", 400);
             const chat = await connect.readSaved(saved[1], userId, workspaceId,
-              Number(cursors[0] ?? 0), limiterKey(clientIp(request)));
-            return json(response, 200, { ...chat,
-              ...(chat.role === "host" && chat.state === "active"
-                ? { link: `${new URL(dashboardUrlFor(request)).origin}/connect/${saved[1]}` } : {}) }, true);
+              Number(cursors[0] ?? 0), limiterKey(clientIp(request)), participantCursors[0],
+              `${new URL(dashboardUrlFor(request)).origin}/connect/${saved[1]}`);
+            return json(response, 200, chat, true);
           }
           if (saved[1] && !saved[2] && method === "DELETE") return json(response, 200,
             await connect.deleteSaved(saved[1], userId, workspaceId, limiterKey(clientIp(request))), true);

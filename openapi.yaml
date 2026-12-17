@@ -12671,7 +12671,7 @@ paths:
     post:
       operationId: rotateBrowserConnectOwnAgentCode
       summary: Replace the host agent code and revoke its previous room credential.
-      description: Host's personal browser session only, with same-origin write check. The old code and the agent credential redeemed from it stop working.
+      description: Host's personal browser session only, for a browser-created room, with same-origin write check. The old code and the agent credential redeemed from it stop working. A CLI or MCP-created room cannot be converted through this endpoint.
       security: [{ cookieAuth: [] }]
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
@@ -13058,14 +13058,15 @@ paths:
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
         - { name: cursor, in: query, required: false, description: Next message sequence from the previous page., schema: { type: integer, minimum: 0, maximum: 9007199254740991 } }
+        - { name: participantsCursor, in: query, required: false, description: Next former-participant cursor from the previous page. Current seats are repeated first on every page., schema: { type: string, maxLength: 200 } }
       responses:
         "200":
-          description: Bounded page of saved messages only, never underlying sessions. After opt-out, an active host receives saved false, empty task and messages; other callers and ended unsaved rooms receive 404. Authorization is rechecked on every page.
+          description: Bounded page of saved messages only, never underlying sessions. All current participants appear first, followed by up to 32 former participants; participantsNextCursor pages the former history. Sender names are captured when each message is sent. The whole JSON response is at most 256 KiB. After opt-out, an active host receives saved false, empty task and messages; other callers and ended unsaved rooms receive 404. Authorization is rechecked on every page.
           content:
             application/json:
               schema:
                 type: object
-                required: [connectId, task, createdAt, expiresAt, endedAt, state, role, saved, participants, messages, nextCursor]
+                required: [connectId, task, createdAt, expiresAt, endedAt, state, role, saved, participants, participantsNextCursor, messages, nextCursor]
                 properties:
                   connectId: { type: string, format: uuid }
                   task: { type: string }
@@ -13088,6 +13089,7 @@ paths:
                         side: { type: string, enum: [host, guest] }
                         joinedAt: { type: string, format: date-time }
                         leftAt: { type: [string, "null"], format: date-time }
+                  participantsNextCursor: { type: [string, "null"], description: Cursor for the next page of former participants; current participants repeat first. }
                   nextCursor: { type: [integer, "null"] }
                   messages:
                     type: array
