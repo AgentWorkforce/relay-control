@@ -42,6 +42,7 @@ test("browser host creates, follows and ends a room with cookie authority", asyn
     body: createBody })).body.connect_id, roomId);
   const page = await cp.api(`/connect/${roomId}`, { headers: { accept: "text/html" } });
   assert.equal(page.status, 200);
+  assert.match(page.text, /deletes the saved chat for everyone/);
   assert.match(page.text, /Review &lt;script&gt;alert\(1\)&lt;\/script&gt;/);
   assert.doesNotMatch(page.text, /Review <script>/);
   assert.doesNotMatch(page.text, /<script(?:\s|>)/i);

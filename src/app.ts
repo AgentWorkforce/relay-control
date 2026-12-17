@@ -1835,7 +1835,7 @@ export function createApp(input: {
           const projection = { ...room, protocol: "control-room-v1", link,
             join_url: `${apiOrigin}/cloud/connect/${invite[1]}/join`,
             saving_notice: room.saved_by_default
-              ? "This chat is saved by default. Either participant can opt out, which erases its saved copy."
+              ? "This chat is saved by default. Either participant can opt out, which deletes the saved chat for everyone."
               : "Saving is off for this chat." };
           response.setHeader("x-robots-tag", "noindex, nofollow");
           response.setHeader("referrer-policy", "no-referrer");
