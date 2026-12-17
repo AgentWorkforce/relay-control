@@ -1,6 +1,6 @@
 # Reviewed target schema and verification scope
 
-`schema-manifest.json` is a committed reference built from all 127 checked-in
+`schema-manifest.json` is a committed reference built from all 128 checked-in
 Control migrations (including Codex sender adoption, Skip task grants, Grok
 routine receipts, the workspace group directory and the device web-session
 binding, operator-approved OP runtime authority, human inbox requests,
@@ -12,7 +12,7 @@ Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 174 tables and 3,160 logical catalogue objects.
+The mandatory inventory has 176 tables and 3,197 logical catalogue objects.
 
 0123 precedes 0124 in the combined inventory. Relative to 0123, 0124 adds seven
 isolated Relay Connect tables and 122 catalogue objects. Its room

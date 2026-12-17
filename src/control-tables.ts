@@ -13,6 +13,8 @@ export const CONTROL_TABLES: readonly string[] = [
   "amp_connections",
   "amp_deliveries",
   "amp_history_syncs",
+  "assistant_connections",
+  "assistant_requests",
   "capture_policies",
   "capy_bindings",
   "capy_grant_permits",
