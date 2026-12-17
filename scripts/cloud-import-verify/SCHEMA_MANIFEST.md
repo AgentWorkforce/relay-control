@@ -1,6 +1,6 @@
 # Reviewed target schema and verification scope
 
-`schema-manifest.json` is a committed reference built from all 124 checked-in
+`schema-manifest.json` is a committed reference built from all 125 checked-in
 Control migrations (including Codex sender adoption, Skip task grants, Grok
 routine receipts, the workspace group directory and the device web-session
 binding, operator-approved OP runtime authority, human inbox requests,
@@ -12,7 +12,7 @@ Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 174 tables and 3,155 logical catalogue objects.
+The mandatory inventory has 174 tables and 3,157 logical catalogue objects.
 
 0123 precedes 0124 in the combined inventory. Relative to 0123, 0124 adds seven
 isolated Relay Connect tables and 122 catalogue objects. Its room
@@ -77,6 +77,13 @@ for example `/usr/lib/postgresql/15/bin`). A different major reports unexpected
 objects and is not a schema change; 18, for example, records NOT NULL constraints
 in `pg_constraint`. CI's harness job installs PostgreSQL 15 for this reason.
 
+0126 adds the nullable `mcp_oauth_grants.slashy_trust` and
+`mcp_oauth_grants.slashy_trust_pending` jsonb columns (Slashy trusted agents and
+a trust request awaiting the owner, stored on the grant). The candidate
+generated in a disposable PostgreSQL 15 cluster adds exactly those two column
+definitions and the migration hash; all 3,155 prior catalogue entries and 123
+prior migration hashes remain unchanged.
+
 0125 adds the `personal_sign_in` boolean to OAuth authorization codes and sessions,
 `non_personal_sign_in` to native token sessions, and the approval origin to device
 authorizations. The candidate generated in a disposable PostgreSQL 15 cluster adds
@@ -86,7 +93,7 @@ and 122 prior migration hashes remain unchanged.
 0127 widens the `membership_role` and `invitation_role` CHECK constraints to allow
 `guest`. The candidate generated in a disposable PostgreSQL 15 cluster changes exactly
 those two definitions and adds the migration hash; it adds no catalogue objects, and all
-other entries and the 123 prior migration hashes remain unchanged.
+other entries and the 124 prior migration hashes remain unchanged.
 
 Every `verifyImport` report contains normalized `scope` (lowercase, sorted,
 deduplicated UUIDs, or `orgIds:null` for all) and `sourceOrganizationCensus`.

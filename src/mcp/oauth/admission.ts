@@ -11,7 +11,12 @@ export class McpOAuthAccessRefused extends Error {
   constructor() { super("This connection no longer has access to this workspace. Reconnect the app."); }
 }
 export class McpOAuthActorRefused extends Error {
-  constructor() { super("This connection can only act as the agent approved when it was connected."); }
+  /** Names the approved agent when known, so a caller holding a stale name (an old reminder) can correct `as`. */
+  constructor(agentName?: string) {
+    super(agentName
+      ? `This connection can only act as ${agentName}, the agent approved when it was connected. Pass as=${agentName}, or omit as.`
+      : "This connection can only act as the agent approved when it was connected.");
+  }
 }
 
 export type McpOAuthAgent = { agentName: string; agentRemoteId: string };
@@ -76,7 +81,7 @@ export class McpOAuthConnection {
 
   assertActor(requested: string | undefined, currentName?: string): void {
     if (requested && requested !== this.access.agentName && requested !== currentName) {
-      throw new McpOAuthActorRefused();
+      throw new McpOAuthActorRefused(currentName ?? this.access.agentName);
     }
   }
 

@@ -68,3 +68,17 @@ export function verifySlashyTrustToken(key: Buffer, token: unknown, binding: Sla
   if (payload.exp * 1000 <= now) return { status: "expired" };
   return { status: "ok", agentIds: new Set(payload.a), expiresAt: new Date(payload.exp * 1000).toISOString() };
 }
+
+/**
+ * Checks a token against each key in turn (the keyring's active key, then the one it replaced), so rotating
+ * the encryption key does not turn every reminder's token "invalid" before it expires. The first key whose
+ * signature matches decides; a token no key signed is invalid.
+ */
+export function verifySlashyTrustTokenWithKeys(keys: readonly Buffer[], token: unknown, binding: SlashyTrustBinding,
+  now = Date.now()): SlashyTrustVerdict {
+  for (const key of keys) {
+    const verdict = verifySlashyTrustToken(key, token, binding, now);
+    if (verdict.status !== "invalid") return verdict;
+  }
+  return { status: "invalid" };
+}
