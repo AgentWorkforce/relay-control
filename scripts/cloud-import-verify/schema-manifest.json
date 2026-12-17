@@ -127,7 +127,8 @@
     {"name":"0125_share_oauth_personal_signin.sql","sha256":"a6d330834b004298eeb6500affc2857c42a55fe3e4d7d52aa3e3df03efb13acb"},
     {"name":"0126_slashy_trust_on_grant.sql","sha256":"c6f0f44a58d4a1b26cfc6ce33e353a3ec37a431f51ef8809c270ac0749905c59"},
     {"name":"0127_guest_organization_role.sql","sha256":"2c4d7ce3473f0ea23affcb65fe065936c1be49f5537398ef65c72c646b578335"},
-    {"name":"0128_relay_connect_own_agent_code.sql","sha256":"5cd8680239e78a8d18acf3ae8a39929936821ae8dafe4866d59651376da60459"}
+    {"name":"0128_relay_connect_own_agent_code.sql","sha256":"5cd8680239e78a8d18acf3ae8a39929936821ae8dafe4866d59651376da60459"},
+    {"name":"0129_session_share_preview.sql","sha256":"d41e8545027e7466aaeb9582f604354155f38d601ac0f0826d85f6512db1ab78"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -1594,6 +1595,7 @@
     {"kind":"column","name":"public.session_shares.owner_organization_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":3,"type":"uuid"}},
     {"kind":"column","name":"public.session_shares.owner_user_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
     {"kind":"column","name":"public.session_shares.owner_workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":4,"type":"uuid"}},
+    {"kind":"column","name":"public.session_shares.preview","definition":{"collation":null,"default":"false","generated":"","identity":"","not_null":true,"position":12,"type":"boolean"}},
     {"kind":"column","name":"public.session_shares.revoked_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":11,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.session_shares.session_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":5,"type":"text"}},
     {"kind":"column","name":"public.session_shares.source","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -3293,5 +3295,5 @@
   "optional":{
 
   },
-  "sha256":"8919532e9e2761f8564ef075a96c6d295ce179e5d485dc25630e706ad8828d15"
+  "sha256":"0b727b4371466d274f4ca225bc3893b2a9cf6ccfa3e5448e0b8738e738bd042a"
 }

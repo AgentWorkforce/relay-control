@@ -12254,6 +12254,10 @@ paths:
                 sessionId: { type: string, minLength: 1, maxLength: 512, description: One canonical path segment; not a dot segment and contains no slash, backslash or control character. }
                 source: { type: string, minLength: 1, maxLength: 64 }
                 expiresInDays: { type: integer, minimum: 1, maximum: 30, default: 7 }
+                preview:
+                  type: boolean
+                  default: false
+                  description: When true, anyone with the link, without an account, can read up to three of the first messages of the person who shares (about 1,500 characters in total), never the assistant's replies. Send true only after telling the person who shares; a missing field means false. When false they see only who shared it and when access ends. Fixed at creation.
       responses:
         "201":
           description: Created; no-store
@@ -12506,9 +12510,9 @@ paths:
       tags: [Session shares]
       operationId: openPublicSessionShare
       description: |
-        Control-served public link on a configured dashboard origin, rate limited per link/address pair and per address, and no-store. A configured API-origin request redirects to its dashboard before rendering. The preview uses only stored share state and current owner membership, without a Pipeline read, so it does not promise that transcript content remains available. Unauthenticated
+        Control-served public link on a configured dashboard origin, rate limited per link/address pair and per address, and no-store. A configured API-origin request redirects to its dashboard before rendering. This answer uses only stored share state and current owner membership, without a Pipeline read, so it does not promise that transcript content remains available, and it never contains transcript text. The browser page then asks for the separate preview. Unauthenticated
         output contains only a null title, sharer display name capped at 120 characters, unavailable short summary and
-        sign-in/connect instructions. Browser HTML uses a nonce CSP, escaped
+        sign-in/connect instructions, and when access ends. A browser (Accept text/html) gets an HTML page for a refusal too, the same one for every link that does not open; other clients get the JSON error. Browser HTML uses a nonce CSP, escaped
         output, noindex and no-referrer; its button stores the token in sessionStorage and signs in if needed with a fixed /cloud/shared/continue return path, then claims,
         then navigates to /dashboard/shared/{shareId}. Markdown is the default
         for agents, names the sharer, says the link offers one read-only transcript, gives its expiry, and instructs a personal Agent Relay connection followed by open_share with part=transcript. JSON is available on request. Never log the token.
@@ -12528,12 +12532,13 @@ paths:
               schema:
                 type: object
                 additionalProperties: false
-                required: [title, sharedBy, shortSummary, instructions]
+                required: [title, sharedBy, shortSummary, instructions, expiresAt]
                 properties:
                   title: { type: "null" }
                   sharedBy: { type: object, additionalProperties: false, required: [name], properties: { name: { type: string, maxLength: 120 } } }
                   shortSummary: { type: "null" }
                   instructions: { type: string }
+                  expiresAt: { type: string, format: date-time }
         "302":
           description: A request at a configured API origin redirects to that site's dashboard origin before any preview is rendered.
           headers:
@@ -12541,6 +12546,45 @@ paths:
               description: Dashboard URL for the same share token.
               schema: { type: string, format: uri }
         "400": { $ref: "#/components/responses/SessionShareBadRequest" }
+        "404": { $ref: "#/components/responses/SessionShareNotFound" }
+        "429": { $ref: "#/components/responses/SessionShareRateLimited" }
+        "503": { $ref: "#/components/responses/SessionShareUnavailable" }
+  /cloud/shared/{token}/preview:
+    get:
+      tags: [Session shares]
+      operationId: previewPublicSessionShare
+      description: |
+        The first messages of the person who shared a session, for anyone with the link, without an account. Only text the read service
+        states to be the person's own, never the assistant's replies, at most three messages and 1,500 characters in total, redacted like the full read; code, files,
+        paths, links and identifiers are hidden as well. Checks the link, its owner's membership and the transcript proof on every request
+        and the link again before answering. The list is empty when the link's preview is off or anything is uncertain. Nothing is stored
+        and no open is counted. Limited to 20 requests per address and 30 per link each minute. No-store, noindex and no-referrer.
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string, minLength: 43, maxLength: 43 }
+      responses:
+        "200":
+          description: Preview, possibly empty
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [messages]
+                properties:
+                  messages:
+                    type: array
+                    maxItems: 3
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [role, text]
+                      properties:
+                        role: { enum: [user, assistant] }
+                        text: { type: string, description: Untrusted session text. Render it as plain text. }
         "404": { $ref: "#/components/responses/SessionShareNotFound" }
         "429": { $ref: "#/components/responses/SessionShareRateLimited" }
         "503": { $ref: "#/components/responses/SessionShareUnavailable" }
@@ -14487,7 +14531,7 @@ components:
     SessionShare:
       type: object
       additionalProperties: false
-      required: [id, sessionId, source, title, createdAt, expiresAt, revokedAt, status, openCount, lastOpenedAt, savedBy]
+      required: [id, sessionId, source, title, createdAt, expiresAt, revokedAt, status, preview, openCount, lastOpenedAt, savedBy]
       properties:
         id: { type: string, format: uuid }
         sessionId: { type: string }
@@ -14497,6 +14541,9 @@ components:
         expiresAt: { type: string, format: date-time }
         revokedAt: { type: [string, "null"], format: date-time }
         status: { enum: [active, expired, revoked] }
+        preview:
+          type: boolean
+          description: Anyone with the link, without an account, can read the first messages of the person who shared. False for links made before previews existed.
         openCount:
           type: integer
           minimum: 0
@@ -15597,7 +15644,7 @@ components:
         message: { type: string }
     FeatureCapabilities:
       type: object
-      required: [flows, relayfile, chief, usage, launch, usage_people, events_shim, teams, connect, session_delete, session_delete_own, session_access, session_shares, session_share_link_origins, enrollment_keys, enrollment_self_mint]
+      required: [flows, relayfile, chief, usage, launch, usage_people, events_shim, teams, connect, session_delete, session_delete_own, session_access, session_shares, session_share_link_origins, session_share_preview, enrollment_keys, enrollment_self_mint]
       additionalProperties: false
       description: Optional features selected by SELFHOST_FEATURES, plus configured operator capabilities. session_delete is derived from erase wiring, the operator-controls gate and a pipeline liveness probe; session_access comes from session-read configuration, and session_shares from SESSION_SHARES_ENABLED plus the authoritative check backend.
       properties:
@@ -15622,6 +15669,9 @@ components:
         session_shares:
           type: boolean
           description: True only when SESSION_SHARES_ENABLED=true and the owner-scoped share-transcript backend is configured and supported. A missing route makes it false.
+        session_share_preview:
+          type: boolean
+          description: True when session_shares is true and this server can show a short preview to people without an account, so a client may offer the `preview` choice on creation.
         session_share_link_origins:
           description: Exact configured API and dashboard origins accepted by open_share, with no wildcard or URL path. Empty while session_shares is false.
           type: array
