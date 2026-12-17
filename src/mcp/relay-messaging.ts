@@ -134,6 +134,8 @@ export function registerRelayMessaging(base: McpServer, context: McpContext): vo
     inputSchema: { to: z.string().trim().min(1).max(512), text: z.string().trim().min(1).max(16000),
       reply_to: z.string().regex(/^[0-9]{1,30}$/).optional(), as,
       as_person: z.boolean().default(false).describe("Send as your person identity. Not available on this self-hosted site; omit it."),
+      expected_sender_mode: z.literal("verified_native").optional()
+        .describe("Require a verified native Desktop chat. Refuse without sending or creating a hosted participant otherwise."),
       owner_approval: ownerApproval,
       idempotency_key: z.string().min(1).max(256).optional().describe("Optional stable key for this send. The server returns a derived key when omitted; transport retries deduplicate only when an MCP session id is present. Without a session id each invocation gets a fresh key. Supply your own key for retry safety without a session or after a lost response.") },
     // A sent message cannot be unsent: app review counts it as destructive.

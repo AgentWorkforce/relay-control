@@ -757,3 +757,26 @@ for (const provider of [false, true]) {
     assert.doesNotMatch(JSON.stringify(warning.mock.calls), /UNTRUSTED_OBSERVED_NAME/);
   });
 }
+
+test("verified_native accepts a verified Codex sender with its own as and refuses another actor", async t => {
+  const f = await fixture(t, true);
+  const args = { to: "peer", text: "native", expected_sender_mode: "verified_native" };
+  const sent = value(await f.call("send_relay_message", { ...args, as: f.original.name }));
+  assert.equal(sent.from, f.current.name);
+  assert.match(error(await f.call("send_relay_message", { ...args, as: "peer" })), /Nothing was sent/);
+  error(await f.call("send_relay_message", args, randomUUID()));
+  assert.equal(f.env.world.bodies.filter(r => r.path === "/v1/dm" && r.method === "POST").length, 1);
+});
+
+test("verified_native is advertised and refuses ordinary and header-only calls before provisioning", async t => {
+  const f = await fixture(t);
+  const { client } = await ordinaryClient(t, f);
+  const tool = (await client.listTools()).tools.find(entry => entry.name === "send_relay_message");
+  assert.ok(tool?.inputSchema.properties?.expected_sender_mode);
+  const args = { to: "peer", text: "guarded", expected_sender_mode: "verified_native" };
+  assert.match(error(await client.callTool({ name: "send_relay_message", arguments: args })), /no verified native/);
+  assert.match(error(await f.call("send_relay_message", args)), /no verified native/);
+  assert.equal((await f.env.database.query("SELECT 1 FROM hosted_relay_participants")).rows.length, 0);
+  assert.equal(f.env.world.bodies.some(r => r.path === "/v1/dm" && r.method === "POST"), false);
+  assert.equal(value(await f.call("send_relay_message", { to: "peer", text: "legacy" })).from, f.current.name);
+});

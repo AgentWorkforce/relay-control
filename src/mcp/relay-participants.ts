@@ -2794,7 +2794,15 @@ function createRelayService(context: McpContext) {
     },
 
     async send(input: { to: string; text: string; reply_to?: string; as?: string; as_person?: boolean; idempotency_key?: string;
+      expected_sender_mode?: "verified_native";
       owner_approval?: Record<string, unknown> }, serverIdempotencyKey: string = randomUUID()) {
+      if (input.expected_sender_mode === "verified_native") {
+        // A Desktop header alone is a routing hint, not native authority.
+        if (!managed || !desktopCall.nativeSession || !(desktopCall.provider || desktopCall.nativeSourceId)) {
+          throw new RelayToolError("This connection has no verified native Desktop chat authority. No message was sent. Use the Desktop-managed Agent Relay MCP connection, then retry with expected_sender_mode=verified_native.");
+        }
+        await desktop();
+      }
       const ownerApproval = prepareOwnerApproval(input.owner_approval, input.reply_to ? "reply_to" : null, approvalOwner);
       if (input.as_person && input.as) throw new RelayToolError("Choose either as_person or as, not both.");
       await managedActorOnly(input.as, Boolean(input.as_person));
