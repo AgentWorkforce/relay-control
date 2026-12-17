@@ -130,6 +130,46 @@ test("browser room code gives only its own agent the host seat and rotates clean
     ["host", "guest"]);
 });
 
+test("create retries cannot switch between browser and bearer host credentials", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const browser = await cp.database.transaction(tx => cp.store.issueBrowserSession(tx, {
+    userId: owner.userId, organizationId: tenant.organizationId,
+    workspaceId: tenant.workspaceId, label: "Browser" }));
+  const headers = { cookie: `agent_relay_session=${browser.accessToken}`,
+    origin: new URL(cp.config.dashboardUrl).origin };
+  const browserBody = { task: "Browser chat", idempotency_key: joinKey() };
+  const browserRoom = await cp.api("/cloud/connect", { method: "POST", headers, body: browserBody });
+  assert.equal(browserRoom.status, 201, browserRoom.text);
+  const joined = await cp.api(`/cloud/connect/${browserRoom.body.connect_id}/join`, { method: "POST",
+    body: { agent_name: "own-agent", idempotency_key: joinKey(), own_agent_code: browserRoom.body.ownAgentCode } });
+  assert.equal(joined.status, 200, joined.text);
+  const bearerReplay = await cp.api("/cloud/connect", { method: "POST", token: tenant.ownerToken,
+    body: browserBody });
+  assert.equal(bearerReplay.status, 409);
+  assert.equal(bearerReplay.body.error, "connect_create_conflict");
+  assert.equal((await cp.api(`/cloud/connect/${browserRoom.body.connect_id}/status`, {
+    token: joined.body.token })).status, 200, "the code-joined seat keeps its bearer");
+  assert.equal((await cp.api("/cloud/connect", { method: "POST", headers,
+    body: browserBody })).body.connect_id, browserRoom.body.connect_id, "same-mode retry still works");
+
+  const bearerBody = { task: "Bearer chat", idempotency_key: joinKey() };
+  const bearerRoom = await cp.api("/cloud/connect", { method: "POST", token: tenant.ownerToken,
+    body: bearerBody });
+  assert.equal(bearerRoom.status, 201, bearerRoom.text);
+  const browserReplay = await cp.api("/cloud/connect", { method: "POST", headers,
+    body: bearerBody });
+  assert.equal(browserReplay.status, 409);
+  assert.equal(browserReplay.body.error, "connect_create_conflict");
+  assert.equal((await cp.api(`/cloud/connect/${bearerRoom.body.connect_id}/status`, {
+    token: bearerRoom.body.token })).status, 200, "the bearer host keeps its seat");
+  assert.equal((await cp.api("/cloud/connect", { method: "POST", token: tenant.ownerToken,
+    body: bearerBody })).body.connect_id, bearerRoom.body.connect_id, "same-mode bearer retry still works");
+});
+
 test("browser host can find and end an active room after saving is stopped", async t => {
   const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
   t.after(() => cp.stop());
@@ -367,7 +407,8 @@ test("public invitation names the inviter safely and formats short or long lifet
   for (const [name, expected] of [
     ["owner@acme.test", "An Agent Relay user"], ["owner", "An Agent Relay user"],
     ["Owner\nPrivate", "OwnerPrivate"], ["Owner\u200bPrivate", "OwnerPrivate"],
-    ["X".repeat(61), "X".repeat(60)], ["Public Host", "Public Host"],
+    ["X".repeat(61), "X".repeat(60)],
+    ["owner" + " ".repeat(56) + "X", "An Agent Relay user"], ["Public Host", "Public Host"],
   ] as const) {
     await cp.database.query(`UPDATE users SET name=$2 WHERE id=$1`, [owner.userId, name]);
     const json = await cp.api(`/connect/${publicRoomId}.json`);

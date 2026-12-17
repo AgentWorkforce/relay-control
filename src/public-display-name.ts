@@ -16,5 +16,7 @@ export function publicDisplayName(name: string | null | undefined, email: string
   if (!emailLocalPart || folded === email.normalize("NFKC").toLowerCase() ||
       folded === emailLocalPart || candidate.includes("@")) return PUBLIC_PERSON_LABEL;
   if (redactShareText(candidate) !== candidate) return PUBLIC_PERSON_LABEL;
-  return [...candidate].slice(0, 60).join("").trimEnd() || PUBLIC_PERSON_LABEL;
+  const publicName = [...candidate].slice(0, 60).join("").trimEnd();
+  if (!publicName || publicName.toLowerCase() === emailLocalPart) return PUBLIC_PERSON_LABEL;
+  return publicName;
 }

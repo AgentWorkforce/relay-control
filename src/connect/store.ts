@@ -361,6 +361,8 @@ export class ConnectStore {
             WHERE room_id=$1 AND role='host' FOR UPDATE`, [previous.id]);
           if (!host.rows.length) throw missing();
           if (previous.create_request_hash !== requestHash) throw new ConnectError("connect_create_conflict", 409);
+          if (host.rows[0]!.browser_host_controlled !== Boolean(input.ownAgentCode))
+            throw new ConnectError("connect_create_conflict", 409);
           active(previous, this.now());
           if (!input.ownAgentCode) {
             token = opaqueToken("rc_seat_");

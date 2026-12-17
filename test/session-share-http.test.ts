@@ -192,7 +192,7 @@ test("single-session links allow one unrelated org to read only that session and
   const preview = await request(origin, `/cloud/shared/${token}`, { headers: { accept: "application/json" } });
   assert.equal(preview.status, 200);
   assert.equal(seen.length - beforePreviewProofs, 0, "public preview reads stored metadata without a Pipeline proof");
-  assert.deepEqual(Object.keys(preview.body).sort(), ["title", "sharedBy", "shortSummary", "instructions"].sort());
+  assert.deepEqual(Object.keys(preview.body).sort(), ["title", "sharedBy", "shortSummary", "instructions", "expiresAt"].sort());
   assert.ok(!preview.raw.includes("own-session"));
   assert.ok(!preview.raw.includes("child-session-secret"));
   const agentPreview = await request(origin, `/cloud/shared/${token}`);
@@ -214,7 +214,8 @@ test("single-session links allow one unrelated org to read only that session and
   for (const [name, expected] of [
     ["owner@example.test", "An Agent Relay user"], ["owner", "An Agent Relay user"],
     ["Owner\nPrivate", "OwnerPrivate"], ["Owner\u200bPrivate", "OwnerPrivate"],
-    ["X".repeat(61), "X".repeat(60)], ["Public Sharer", "Public Sharer"],
+    ["X".repeat(61), "X".repeat(60)],
+    ["owner" + " ".repeat(56) + "X", "An Agent Relay user"], ["Public Sharer", "Public Sharer"],
   ] as const) {
     await db.query("UPDATE users SET name=$2 WHERE id=$1", [owner, name]);
     const publicJson = await request(origin, `/cloud/shared/${token}`, { headers: { accept: "application/json" } });

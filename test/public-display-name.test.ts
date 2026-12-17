@@ -16,6 +16,7 @@ test("public names never reveal email-derived or hidden account labels", () => {
   assert.equal(publicDisplayName("Public\u200b Host", email), "Public Host");
   assert.equal(publicDisplayName("Public\u00a0Host", email), "Public Host");
   assert.equal(publicDisplayName("X".repeat(61), email), "X".repeat(60));
+  assert.equal(publicDisplayName("Alex" + " ".repeat(56) + "X", email), PUBLIC_PERSON_LABEL);
   assert.equal(publicDisplayName(" Public Host ", email), "Public Host");
   assert.equal(publicDisplayName("P".repeat(60), email), "P".repeat(60));
 });
