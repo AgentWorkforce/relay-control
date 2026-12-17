@@ -71,6 +71,9 @@ test("code, commands, injected context and redacted secrets do not reach the pre
   assert.deepEqual(texts({ content: "Look:\n```ts\nconst acme = 1\n```\nand fix it" }), ["Look:\n[code]\nand fix it"]);
   assert.deepEqual(texts({ content: "Look:\n~~~\nacme never closed" }), ["Look:\n[code]"]);
   assert.deepEqual(texts({ content: "Look:\n````md\n```\nacme\n```\nacme again\n````\nThanks" }), ["Look:\n[code]\nThanks"], "an inner fence ends nothing");
+  assert.deepEqual(texts({ content: "Look:\n```\nacme\n```~\nacme again\n````\nThanks" }), ["Look:\n[code]\nThanks"], "only the same character ends a block");
+  assert.deepEqual(texts({ content: "Look:\n~~~\nacme\n~~~`\nacme again\n~~~~\nThanks" }), ["Look:\n[code]\nThanks"]);
+  assert.deepEqual(texts({ content: "Look:\n```\nacme\n    ```\nacme again\n   ```\nThanks" }), ["Look:\n[code]\nThanks"], "an indented fence is code");
   assert.deepEqual(texts({ content: "Look:\n```\necho ``` acme\nacme\n```\nThanks" }), ["Look:\n[code]\nThanks"]);
   assert.deepEqual(texts({ content: "    acme leads\n  \tacme too\nThanks" }), ["Thanks"], "indentation counts on the first line as well");
   assert.deepEqual(texts({ content: "\n\n    <acme>" }), []);
@@ -228,6 +231,22 @@ test("a link that ends while its transcript is read shows nothing", async t => {
   assert.deepEqual((await env.view(secret)).body, { messages: [] });
 });
 
+test("a link that expires during the last membership lookup shows nothing", async t => {
+  const env = await setup(t);
+  const secret = env.secretOf((await env.create()).body.url);
+  const memberRole = env.store.memberRole.bind(env.store);
+  let lookups = 0;
+  env.store.memberRole = async (...args) => {
+    const role = await memberRole(...args);
+    if (++lookups === 2) await new Promise(resolve => setTimeout(resolve, 1_600));
+    return role;
+  };
+  env.reader.during = async () => { await env.db.query("UPDATE session_shares SET expires_at=now()+interval '1 second'"); };
+  const answer = await env.view(secret);
+  assert.equal(lookups, 2); assert.equal(env.reader.reads, 1);
+  assert.equal(answer.status, 404); assert.ok(!answer.raw.includes("First ask"));
+});
+
 test("every dead link gives a browser the same page and an API client JSON", async t => {
   const env = await setup(t);
   const html = (secret: string) => request(env.origin, `/cloud/shared/${secret}`, { headers: { accept: "text/html,*/*" } });
@@ -325,6 +344,27 @@ test("a preview read is small, retried once smaller, and has its own slots", asy
   open(); gate = null;
   await Promise.all([...held, signedIn]);
   assert.equal(((await check.previewEvents(ask)).data as any).eligible, true, "slots are given back");
+});
+
+test("an unsupported answer to a preview pauses previews only", async t => {
+  let status = 501, calls = 0, check!: PipelineShareCheck;
+  const env = await setup(t, (config, store) => {
+    config.sessionReadApi!.url = issuerOrigin;
+    return check = new PipelineShareCheck(config, store, (async (url: string | URL | Request) => {
+      calls++;
+      return new Response(JSON.stringify(env.page()), { status, headers: { "x-relayhistory-workspace-id": new URL(String(url)).searchParams.get("workspace")! } });
+    }) as typeof fetch);
+  });
+  const ask = { ownerUserId: env.owner, ownerOrganizationId: env.org, ownerWorkspaceId: env.workspace, sessionId: "own-session", source: "claude" };
+  await assert.rejects(check.previewEvents(ask), { code: "share_unsupported" });
+  status = 200;
+  await assert.rejects(check.previewEvents(ask), { code: "share_unsupported" });
+  assert.equal(calls, 1, "previews wait");
+  assert.equal(check.available(), true);
+  assert.equal(((await check.events(ask, null, randomUUID())).data as any).eligible, true);
+  status = 501;
+  await assert.rejects(check.events(ask, null, randomUUID()), { code: "share_unsupported" });
+  assert.equal(check.available(), false, "a signed-in read still pauses everything");
 });
 
 let issuerOrigin = "";

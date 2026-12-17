@@ -376,6 +376,8 @@ export class SessionShareService {
     const row = await this.byToken(token);
     if (!row || !validShareSessionId(row.session_id)) throw absent();
     if (shareStatus(row, this.now()) !== "active" || !await this.ownerActive(row)) throw absent();
+    // It may have expired during the membership lookup.
+    if (shareStatus(row, this.now()) !== "active") throw absent();
     return row;
   }
   /**

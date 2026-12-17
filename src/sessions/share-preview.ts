@@ -72,8 +72,9 @@ export function previewText(redacted: string, limit: number): string | null {
   }
   const tag = text.search(TAG);
   if (tag >= 0) { text = text.slice(0, tag); cut = true; }
-  // Only a fence of at least the same length, alone on its line, ends a block. Otherwise the rest is code.
-  text = text.replace(/(`{3,}|~{3,})[\s\S]*?(?:\n[ \t]*\1[`~]*[ \t]*(?=\n|$)|$)/g, " [code] ")
+  // Only a fence of the same character and at least the same length, alone on its line and not indented as code,
+  // ends a block. Otherwise the rest is code.
+  text = text.replace(/(?:(`{3,})[\s\S]*?(?:\n {0,3}\1`*[ \t]*(?=\n|$)|$)|(~{3,})[\s\S]*?(?:\n {0,3}\2~*[ \t]*(?=\n|$)|$))/g, " [code] ")
     .split("\n").filter(line => !/^(?: {4}| {0,3}\t|\s*[$%>] )/.test(line)).join("\n");
   text = hideReferences(text).replace(/[^\S\n]+/g, " ").replace(/ ?\n ?/g, "\n").replace(/\n{3,}/g, "\n\n").trim();
   if (!/\p{L}/u.test(text.replace(/\[(?:hidden|code|credential|content hidden|path)\]/g, ""))) return null;
