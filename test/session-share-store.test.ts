@@ -25,7 +25,7 @@ test("a single-session share stores only a token hash and a cross-org claim cann
 
   const store = new SessionShareStore(db);
   const created = await store.create({ ownerUserId: owner, ownerOrganizationId: ownerOrg,
-    ownerWorkspaceId: ownerWorkspace, sessionId: "one-session", source: "codex", expiresInDays: 7 });
+    ownerWorkspaceId: ownerWorkspace, sessionId: "one-session", source: "codex", expiresInDays: 7, preview: false });
   assert.match(created.token, /^[A-Za-z0-9_-]{43}$/);
   const persisted = await db.query<{ token_hash: string }>("SELECT token_hash FROM session_shares WHERE id=$1", [created.share.id]);
   assert.equal(persisted.rows[0]?.token_hash, shareTokenHash(created.token));
@@ -62,7 +62,7 @@ test("a single-session share stores only a token hash and a cross-org claim cann
   Object.assign(service.rows, { opens: async () => { throw Error("post-insert opens query"); },
     savedBy: async () => { throw Error("post-insert recipients query"); } });
   const withUrl = await service.create({ userId: owner, organizationId: ownerOrg, workspaceId: ownerWorkspace },
-    { sessionId: "second-session", source: "codex", expiresInDays: 7 });
+    { sessionId: "second-session", source: "codex", expiresInDays: 7, preview: false });
   assert.match(withUrl.url, /\/cloud\/shared\/[A-Za-z0-9_-]{43}$/);
   assert.equal(withUrl.share.openCount, 0);
   assert.deepEqual(withUrl.share.savedBy, []);
@@ -86,10 +86,10 @@ test("a single-session share stores only a token hash and a cross-org claim cann
     VALUES ($1,$2,'codex','one-session',$3,'user',$4,now())`,
     [ownerOrg, ownerWorkspace, randomUUID(), owner]);
   await assert.rejects(store.create({ ownerUserId: owner, ownerOrganizationId: ownerOrg,
-    ownerWorkspaceId: ownerWorkspace, sessionId: "one-session", source: "codex", expiresInDays: 7 }), ShareSessionErased,
+    ownerWorkspaceId: ownerWorkspace, sessionId: "one-session", source: "codex", expiresInDays: 7, preview: false }), ShareSessionErased,
   "a completed erase cannot be followed by a new share row");
   await assert.rejects(service.create({ userId: owner, organizationId: ownerOrg, workspaceId: ownerWorkspace },
-    { sessionId: "one-session", source: "codex", expiresInDays: 7 }),
+    { sessionId: "one-session", source: "codex", expiresInDays: 7, preview: false }),
   (error: unknown) => !!error && typeof error === "object" &&
     (error as { status?: number; code?: string }).status === 404 &&
     (error as { code?: string }).code === "not_found",
@@ -99,11 +99,11 @@ test("a single-session share stores only a token hash and a cross-org claim cann
     VALUES ($1,$2,'codex','pending-session',$3,'user',$4)`,
     [ownerOrg, ownerWorkspace, randomUUID(), owner]);
   assert.ok(await store.create({ ownerUserId: owner, ownerOrganizationId: ownerOrg,
-    ownerWorkspaceId: ownerWorkspace, sessionId: "pending-session", source: "codex", expiresInDays: 7 }),
+    ownerWorkspaceId: ownerWorkspace, sessionId: "pending-session", source: "codex", expiresInDays: 7, preview: false }),
   "an incomplete erase attempt does not block sharing");
   await db.query("DELETE FROM organization_memberships WHERE organization_id=$1 AND user_id=$2", [ownerOrg, owner]);
   await assert.rejects(store.create({ ownerUserId: owner, ownerOrganizationId: ownerOrg,
-    ownerWorkspaceId: ownerWorkspace, sessionId: "second-session", source: "codex", expiresInDays: 7 }), ShareOwnerGone,
+    ownerWorkspaceId: ownerWorkspace, sessionId: "second-session", source: "codex", expiresInDays: 7, preview: false }), ShareOwnerGone,
   "the insert refuses an owner who departed after the proof read");
 });
 
@@ -122,7 +122,7 @@ test("share lists batch page metadata, cap savedBy, and retain microsecond curso
   const created = [];
   for (let index = 0; index < 101; index++) {
     const share = await rows.create({ ownerUserId: owner, ownerOrganizationId: ownerOrg, ownerWorkspaceId: ownerWs,
-      sessionId: `session-${index}`, source: "codex", expiresInDays: 7 });
+      sessionId: `session-${index}`, source: "codex", expiresInDays: 7, preview: false });
     created.push(share.share);
     await rows.claim(share.share, { userId: recipient, organizationId: readerOrg, workspaceId: readerWs });
   }

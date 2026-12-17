@@ -12,6 +12,8 @@ export type ShareRow = {
   created_at: Date;
   expires_at: Date;
   revoked_at: Date | null;
+  /** People without an account may read a short preview (migration 0129). */
+  preview: boolean;
 };
 
 export type ReceiptRow = ShareRow & {
@@ -46,23 +48,23 @@ export class SessionShareStore {
 
   async create(input: {
     ownerUserId: string; ownerOrganizationId: string; ownerWorkspaceId: string;
-    sessionId: string; source: string; expiresInDays: number;
+    sessionId: string; source: string; expiresInDays: number; preview: boolean;
   }): Promise<{ share: ShareRow; token: string }> {
     const token = randomBytes(32).toString("base64url");
     const id = randomUUID();
     const rows = await this.db.query<ShareRow>(
       `INSERT INTO session_shares
-        (id, owner_user_id, owner_organization_id, owner_workspace_id, session_id, source, token_hash, expires_at)
-       SELECT $1,$2,$3,$4,$5,$6,$7, now() + ($8::int * interval '1 day')
+        (id, owner_user_id, owner_organization_id, owner_workspace_id, session_id, source, token_hash, expires_at, preview)
+       SELECT $1,$2,$3,$4,$5,$6,$7, now() + ($8::int * interval '1 day'), $9::boolean
          FROM organization_memberships m
         WHERE m.organization_id=$3 AND m.user_id=$2 AND m.role<>'guest'
           AND NOT EXISTS (SELECT 1 FROM session_erasures e
             WHERE e.organization_id=$3 AND e.workspace_id=$4 AND e.source=$6
               AND e.session_id=$5 AND e.completed_at IS NOT NULL)
         FOR SHARE OF m
-       RETURNING id, owner_user_id, owner_organization_id, owner_workspace_id, session_id, source, title, created_at, expires_at, revoked_at`,
+       RETURNING id, owner_user_id, owner_organization_id, owner_workspace_id, session_id, source, title, created_at, expires_at, revoked_at, preview`,
       [id, input.ownerUserId, input.ownerOrganizationId, input.ownerWorkspaceId,
-        input.sessionId, input.source, shareTokenHash(token), input.expiresInDays],
+        input.sessionId, input.source, shareTokenHash(token), input.expiresInDays, input.preview],
     );
     if (!rows.rows[0]) {
       const erased = await this.db.query(
@@ -80,7 +82,7 @@ export class SessionShareStore {
   async findByToken(token: string): Promise<ShareRow | null> {
     const rows = await this.boundedLookup<ShareRow>(
       `SELECT id, owner_user_id, owner_organization_id, owner_workspace_id,
-              session_id, source, title, created_at, expires_at, revoked_at
+              session_id, source, title, created_at, expires_at, revoked_at, preview
          FROM session_shares WHERE token_hash=$1`, [shareTokenHash(token)],
     );
     return rows[0] ?? null;
@@ -89,7 +91,7 @@ export class SessionShareStore {
   async findReceived(shareId: string, userId: string, workspaceId: string): Promise<ReceiptRow | null> {
     const rows = await this.boundedLookup<ReceiptRow>(
       `SELECT s.id, s.owner_user_id, s.owner_organization_id, s.owner_workspace_id,
-              s.session_id, s.source, s.title, s.created_at, s.expires_at, s.revoked_at,
+              s.session_id, s.source, s.title, s.created_at, s.expires_at, s.revoked_at, s.preview,
               r.recipient_user_id, r.recipient_organization_id, r.recipient_workspace_id,
               r.saved_at
          FROM session_share_receipts r JOIN session_shares s ON s.id=r.share_id
@@ -132,7 +134,7 @@ export class SessionShareStore {
     limit: number, before?: { at: string; id: string }): Promise<ShareListRow[]> {
     const rows = await this.db.query<ShareListRow>(
       `SELECT id, owner_user_id, owner_organization_id, owner_workspace_id,
-              session_id, source, title, created_at, created_at::text AS cursor_at, expires_at, revoked_at
+              session_id, source, title, created_at, created_at::text AS cursor_at, expires_at, revoked_at, preview
          FROM session_shares
         WHERE owner_user_id=$1 AND owner_workspace_id=$2 AND ($3::text IS NULL OR session_id=$3)
           AND ($4::timestamptz IS NULL OR (created_at,id)<($4::timestamptz,$5::uuid))
@@ -146,7 +148,7 @@ export class SessionShareStore {
     limit: number, before?: { at: string; id: string }): Promise<ReceiptListRow[]> {
     const rows = await this.db.query<ReceiptListRow>(
       `SELECT s.id, s.owner_user_id, s.owner_organization_id, s.owner_workspace_id,
-              s.session_id, s.source, s.title, s.created_at, s.expires_at, s.revoked_at,
+              s.session_id, s.source, s.title, s.created_at, s.expires_at, s.revoked_at, s.preview,
               r.recipient_user_id, r.recipient_organization_id, r.recipient_workspace_id,
               r.saved_at, r.saved_at::text AS cursor_at
          FROM session_share_receipts r JOIN session_shares s ON s.id=r.share_id

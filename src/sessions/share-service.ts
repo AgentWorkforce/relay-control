@@ -2,6 +2,7 @@ import { decryptSecret, encryptSecret, type EncryptionKeyring } from "../crypto.
 import { RateLimiter } from "../auth/device-approval.js";
 import type { ControlPlaneStore } from "../store.js";
 import { projectShareEvent, redactShareText, foreignSessionIds } from "./share-egress.js";
+import { previewMessages, type SharePreviewMessage } from "./share-preview.js";
 import { validShareSessionId, type SessionShareCheck, type ShareSessionIdentity } from "./share-check.js";
 import { SessionShareStore, ShareOwnerGone, ShareSessionErased, shareStatus, shareTokenHash, type ReceiptRow, type ShareRow } from "./share-store.js";
 
@@ -80,6 +81,8 @@ export class SessionShareService {
 
   async create(owner: { userId: string; organizationId: string; workspaceId: string }, input: {
     sessionId: string; source: string; expiresInDays: number;
+    /** People without an account may read a short preview. The caller has told its person. */
+    preview: boolean;
   }, linkBaseUrl = this.deps.dashboardUrl): Promise<{ share: Record<string, unknown>; url: string }> {
     if (!this.createLimiter.consume(`share-create-user:${owner.userId}`, 20, 60_000).allowed) {
       throw new ShareError(429, "rate_limited", "Too many share links created. Try again shortly.");
@@ -109,7 +112,7 @@ export class SessionShareService {
     let created: Awaited<ReturnType<SessionShareStore["create"]>>;
     try { created = await this.rows.create({ ownerUserId: owner.userId,
       ownerOrganizationId: owner.organizationId, ownerWorkspaceId: owner.workspaceId,
-      sessionId: input.sessionId, source: input.source, expiresInDays: input.expiresInDays }); }
+      sessionId: input.sessionId, source: input.source, expiresInDays: input.expiresInDays, preview: input.preview }); }
     catch (error) {
       if (error instanceof ShareSessionErased) throw absent();
       if (error instanceof ShareOwnerGone) throw new ShareError(403, "not_session_owner", "Cannot share this session");
@@ -127,7 +130,7 @@ export class SessionShareService {
   }): Promise<Record<string, unknown>> {
     return { id: row.id, sessionId: row.session_id, source: redactShareText(row.source), title: null,
       createdAt: iso(row.created_at), expiresAt: iso(row.expires_at), revokedAt: row.revoked_at ? iso(row.revoked_at) : null,
-      status: shareStatus(row, this.now()), ...(extras?.opens ?? await this.rows.opens(row.id)),
+      status: shareStatus(row, this.now()), preview: row.preview, ...(extras?.opens ?? await this.rows.opens(row.id)),
       savedBy: (extras?.savedBy ?? await this.rows.savedBy(row.id)).map(person => ({ ...person,
         name: displayName(person.name) })) };
   }
@@ -287,6 +290,19 @@ export class SessionShareService {
           ((error.status === 409 && error.code === "share_generation_changed") || error.code === "share_unsupported")) throw error;
       throw unavailable();
     }
+    const page = this.checkedPage(row, raw, saved);
+    const incomplete = page.incomplete;
+    const foreign = foreignSessionIds(page.events, row.session_id);
+    const events = page.events.map(value => projectShareEvent(value, identity, foreign));
+    if (events.some(value => value === null)) throw unavailable();
+    const nextCursor = page.nextCursor ? encryptSecret(JSON.stringify({ shareId, userId, cursor: page.nextCursor }), this.deps.keyring.active) : null;
+    return { events, error: false, nextCursor, uploadState: "unknown",
+      ...(incomplete ? { incomplete: { reason: incomplete.reason } } : {}) };
+  }
+  /** The reader's answer, if it is a page of exactly this session. */
+  private checkedPage(row: ShareRow, raw: unknown, saved: boolean): {
+    events: unknown[]; nextCursor: string | null; incomplete?: { reason: string }; eligible: boolean;
+  } {
     if (!raw || typeof raw !== "object" || Array.isArray(raw)) throw unavailable();
     const page = raw as { events?: unknown; nextCursor?: unknown; error?: unknown; incomplete?: unknown;
       eligible?: unknown; reason?: unknown; sessionId?: unknown; source?: unknown; uploadState?: unknown;
@@ -306,12 +322,8 @@ export class SessionShareService {
     const incomplete = page.incomplete;
     if (incomplete !== undefined && (!incomplete || typeof incomplete !== "object" || Array.isArray(incomplete) ||
         !["session_partial", "session_partial_unbounded"].includes((incomplete as { reason?: string }).reason ?? ""))) throw unavailable();
-    const foreign = foreignSessionIds(page.events, row.session_id);
-    const events = page.events.map(value => projectShareEvent(value, identity, foreign));
-    if (events.some(value => value === null)) throw unavailable();
-    const nextCursor = page.nextCursor ? encryptSecret(JSON.stringify({ shareId, userId, cursor: page.nextCursor }), this.deps.keyring.active) : null;
-    return { events, error: false, nextCursor, uploadState: "unknown",
-      ...(incomplete ? { incomplete: { reason: (incomplete as { reason: string }).reason } } : {}) };
+    return { events: page.events, nextCursor: page.nextCursor || null, eligible: pipelinePage,
+      ...(incomplete ? { incomplete: incomplete as { reason: string } } : {}) };
   }
   async events(shareId: string, userId: string, workspaceId: string, cursor: string | null): Promise<Record<string, unknown>> {
     const lookup = this.savedPageLimiter.consume(`share-link-lookup:${userId}`, 120, 60_000);
@@ -357,6 +369,36 @@ export class SessionShareService {
     await this.rows.markOpened(saved.id, recipient.userId, recipient.workspaceId);
     await this.storedSaved(saved.id, recipient.userId, recipient.workspaceId);
     return { received, page };
+  }
+
+  /** The stored share behind a public link, while it still opens and its owner is still a member. */
+  private async liveByToken(token: string): Promise<ShareRow> {
+    const row = await this.byToken(token);
+    if (!row || !validShareSessionId(row.session_id)) throw absent();
+    if (shareStatus(row, this.now()) !== "active" || !await this.ownerActive(row)) throw absent();
+    // It may have expired during the membership lookup.
+    if (shareStatus(row, this.now()) !== "active") throw absent();
+    return row;
+  }
+  /**
+   * The sharer's first messages for a viewer without an account. A dead link is
+   * absent. For every other doubt the answer is an empty list, so the viewer
+   * keeps the plain page. Nothing is stored and no open is counted.
+   */
+  async previewContent(token: string): Promise<SharePreviewMessage[]> {
+    if (!/^[A-Za-z0-9_-]{43}$/.test(token)) throw absent();
+    const row = await this.liveByToken(token);
+    if (!row.preview || !this.deps.check.previewEvents) return [];
+    const identity = this.identity(row);
+    let messages: SharePreviewMessage[];
+    try {
+      const page = this.checkedPage(row, await this.checkedRead(identity, this.deps.check.previewEvents(identity)), true);
+      if (!page.eligible || page.incomplete) return [];
+      messages = previewMessages(page.events, identity);
+    } catch { return []; }
+    // The link may have ended, or the owner left, while the transcript was read.
+    const latest = await this.liveByToken(token);
+    return latest.id === row.id && latest.preview ? messages : [];
   }
 
   async preview(token: string): Promise<{ title: null; sharedBy: { name: string }; shortSummary: null; instructions: string; expiresAt: string }> {

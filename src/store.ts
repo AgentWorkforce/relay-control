@@ -334,6 +334,16 @@ export class ControlPlaneStore {
     return this.originColumnsPresent;
   }
 
+  private sharePreviewColumn = false;
+  /** Every share query names this column (migration 0129), so Share is not ready without it. */
+  private async sharePreviewColumnPresent(): Promise<boolean> {
+    if (this.sharePreviewColumn) return true;
+    const found = await this.database.query(`SELECT 1 FROM information_schema.columns
+      WHERE table_schema='public' AND table_name='session_shares' AND column_name='preview'`);
+    this.sharePreviewColumn = found.rows.length === 1;
+    return this.sharePreviewColumn;
+  }
+
   async ready(): Promise<boolean> {
     return (await this.readiness()).ready;
   }
@@ -372,6 +382,9 @@ export class ControlPlaneStore {
       }
       if (this.sharePersonalOriginRequired && !await this.sharePersonalOriginAvailable()) {
         return { ready: false, reason: "schema", message: "Share sign-in migration is not applied" };
+      }
+      if (this.sharePersonalOriginRequired && !await this.sharePreviewColumnPresent()) {
+        return { ready: false, reason: "schema", message: "Share preview migration is not applied" };
       }
       if (this.tenancy === "single" && row.organizations > 1) {
         return {
