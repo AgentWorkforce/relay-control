@@ -65,6 +65,48 @@ const SAFE_ERROR_NAMES = new Set([
 
 type JsonRpcId = string | number | null;
 
+// A batch may mix tools/list with tools/call. Keep the call schema's actor
+// validation intact, and hide actor choices only in the matching list replies.
+function hideManagedActorsInBatch(body: unknown[], payload: Buffer): Buffer {
+  const listIds = new Set<string>();
+  for (const message of body) {
+    if (!message || typeof message !== "object" || Array.isArray(message)) continue;
+    const { method, id } = message as { method?: unknown; id?: unknown };
+    if (method === "tools/list" && (typeof id === "string" || typeof id === "number")) {
+      listIds.add(`${typeof id}:${id}`);
+    }
+  }
+  if (listIds.size === 0) return payload;
+  try {
+    const responses: unknown = JSON.parse(payload.toString("utf8"));
+    if (!Array.isArray(responses)) return payload;
+    let changed = false;
+    for (const response of responses) {
+      if (!response || typeof response !== "object" || Array.isArray(response)) continue;
+      const { id, result } = response as { id?: unknown; result?: unknown };
+      if (!listIds.has(`${typeof id}:${id}`) || !result || typeof result !== "object") continue;
+      const tools = (result as { tools?: unknown }).tools;
+      if (!Array.isArray(tools)) continue;
+      for (const tool of tools) {
+        if (!tool || typeof tool !== "object") continue;
+        const schema = (tool as { inputSchema?: unknown }).inputSchema;
+        if (!schema || typeof schema !== "object") continue;
+        const properties = (schema as { properties?: unknown }).properties;
+        if (!properties || typeof properties !== "object") continue;
+        for (const field of ["as", "as_person", "hosted"]) {
+          if (Object.hasOwn(properties, field)) {
+            delete (properties as Record<string, unknown>)[field];
+            changed = true;
+          }
+        }
+      }
+    }
+    return changed ? Buffer.from(JSON.stringify(responses)) : payload;
+  } catch {
+    return payload;
+  }
+}
+
 function rpcError(response: ServerResponse, status: number, code: number, message: string,
   id: JsonRpcId = null, headers: Record<string, string> = {}): void {
   const correlationId = response.getHeader("x-correlation-id") as string;
@@ -666,7 +708,11 @@ export function createMcpHandler(input: {
       webResponse.headers.forEach((value, name) => { out[name] = value; });
       out["cache-control"] = "no-store";
       if (isInitialize(body)) out["mcp-session-id"] = typeof sessionId === "string" ? sessionId : randomUUID();
-      const payload = Buffer.from(await webResponse.arrayBuffer());
+      let payload: Buffer = Buffer.from(await webResponse.arrayBuffer());
+      if (!oauth && (desktopCall.required || desktopCall.provider !== undefined) && Array.isArray(body)) {
+        payload = hideManagedActorsInBatch(body, payload);
+        if (out["content-length"]) out["content-length"] = String(payload.length);
+      }
       // Reads refused by input validation never reach the audited handler.
       await auditUnhandledReadCalls(context, body, startedAt);
       response.writeHead(webResponse.status, out);

@@ -10,10 +10,10 @@ import { copilotSigner } from "./support/copilot-signer.js";
 const ownerHash = (userId: string) => createHash("sha256").update(userId).digest("hex");
 const PROOF = "_agent_relay_attestation";
 
-async function rpc(origin: string, token: string, body: unknown, path = MCP_PATH) {
+async function rpc(origin: string, token: string, body: unknown, path = MCP_PATH, extraHeaders: Record<string, string> = {}) {
   const response = await fetch(`${origin}${path}`, {
     method: "POST",
-    headers: { authorization: `Bearer ${token}`, accept: "application/json, text/event-stream", "content-type": "application/json" },
+    headers: { authorization: `Bearer ${token}`, accept: "application/json, text/event-stream", "content-type": "application/json", ...extraHeaders },
     body: typeof body === "string" ? body : JSON.stringify(body),
   });
   const text = await response.text();
@@ -184,6 +184,29 @@ test("tools/list offers a managed chat no choice of actor; other connections kee
   assert.deepEqual(await fields(secret), []);
   const hosted = await fields(parent.accessToken);
   for (const tool of ["send_relay_message", "post_relay_channel", "ask_owner_question"]) assert.ok(hosted.includes(tool), tool);
+});
+
+test("batched managed tools/list hides actors while a neighboring call cannot bypass identity", async (t) => {
+  const { env, parent, secret } = await copilotDesktop(t);
+  const list = { jsonrpc: "2.0", id: 1, method: "tools/list" };
+  const foreign = { jsonrpc: "2.0", id: 2, method: "tools/call", params: {
+    name: "send_relay_message", arguments: { to: "peer", text: "foreign batch", as: "peer" },
+  } };
+  const result = await rpc(env.origin, parent.accessToken, [list, foreign], MCP_PATH, { "x-agent-relay-desktop": "1" });
+  assert.equal(result.status, 200);
+  assert.ok(Array.isArray(result.body), JSON.stringify(result.body));
+  const replies = result.body as { id: number; result: Record<string, any> }[];
+  const listed = replies.find((reply) => reply.id === 1)?.result.tools as
+    { name: string; inputSchema: { properties?: Record<string, unknown> } }[];
+  assert.ok(listed.some((tool) => tool.name === "send_relay_message"));
+  for (const tool of listed) for (const field of ["as", "as_person", "hosted"]) {
+    assert.equal(field in (tool.inputSchema.properties ?? {}), false, `${tool.name}.${field}`);
+  }
+  assert.equal(replies.find((reply) => reply.id === 2)?.result.isError, true);
+  const posts = env.world.bodies.filter((row) => row.method === "POST" && row.path === "/v1/dm");
+  assert.equal(posts.length, 0, "the batched call was refused before sending");
+  const copilotBatch = await rpc(env.origin, secret, [list]);
+  assert.equal(copilotBatch.status, 400, "Copilot proof admission rejects batches before listing");
 });
 
 test("a Copilot call without proof is unavailable, with no hosted fallback", async (t) => {
