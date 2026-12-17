@@ -10,3 +10,8 @@ ALTER TABLE relay_connect_saved_messages ADD COLUMN sender_name text;
 -- A browser-created room reserves a host seat before an agent has actually joined.
 ALTER TABLE relay_connect_seats ADD COLUMN participated_at timestamptz;
 ALTER TABLE relay_connect_seats ADD COLUMN agent_departed_at timestamptz;
+
+-- Each join adds one short seat row. This ordinary index build briefly blocks joins
+-- while it runs; its duration depends on existing participant history.
+CREATE INDEX relay_connect_participant_history_idx
+  ON relay_connect_seats(room_id,joined_at DESC,id DESC);
