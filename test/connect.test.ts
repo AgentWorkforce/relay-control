@@ -100,6 +100,9 @@ test("browser room code gives only its own agent the host seat and rotates clean
   assert.equal((await cp.api(`/cloud/api/v1/connect/rooms/${roomId}/end`, { method: "POST",
     headers, body: { force: true } })).status, 200);
   assert.equal((await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { headers })).body.state, "ended");
+  const endedChat = await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { headers });
+  assert.ok(endedChat.body.participants.every((participant: { leftAt: string | null }) => participant.leftAt),
+    "an ended room has no participants still in the chat");
   assert.equal((await cp.api(`/cloud/api/v1/connect/rooms/${roomId}/own-agent-code`, {
     method: "POST", headers, body: {} })).status, 410);
   const claim = await cp.api(`/cloud/api/v1/connect/saved/${roomId}/claim`, { method: "POST",

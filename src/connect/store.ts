@@ -1020,7 +1020,8 @@ export class ConnectStore {
       createdAt: row.created_at.toISOString(), expiresAt: row.expires_at.toISOString(),
       endedAt: row.ended_at?.toISOString() ?? null, role: row.role, saved: true,
       state: row.state === "active" && row.expires_at <= this.now() ? "expired" : row.state,
-      participantCount: Number(row.participant_count) })),
+      participantCount: row.state === "active" && row.expires_at > this.now()
+        ? Number(row.participant_count) : 0 })),
       nextCursor: rows.rows.length > 100 && last
         ? Buffer.from(JSON.stringify([last.cursor_at, last.id])).toString("base64url") : null };
   }
@@ -1076,7 +1077,9 @@ export class ConnectStore {
         state: room.state === "active" && room.expires_at <= this.now() ? "expired" : room.state,
         role: access.rows[0]!.role, saved: true,
         participants: participants.rows.map(row => ({ name: row.name, role: row.role, side: row.role,
-          joinedAt: row.joined_at.toISOString(), leftAt: row.left_at?.toISOString() ?? null })),
+          joinedAt: row.joined_at.toISOString(),
+          leftAt: (row.left_at ?? room.ended_at ??
+            (room.state !== "active" || room.expires_at <= this.now() ? room.expires_at : null))?.toISOString() ?? null })),
         nextCursor: more ? page[page.length - 1]!.seq : null };
     });
   }
