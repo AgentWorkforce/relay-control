@@ -748,8 +748,10 @@ export class ConnectStore {
         WHERE m.room_id=$1 AND NOT EXISTS (SELECT 1 FROM relay_connect_deliveries d
           WHERE d.message_id=m.id AND d.acknowledged_at IS NULL)`, [roomId]);
       const rows = await tx.query<{ id: string; message_id: string; seq: string; text: string; sender: string; created_at: Date }>(`
-        SELECT d.id,m.id AS message_id,m.seq::text,m.text,m.sender_name AS sender,m.created_at
+        SELECT d.id,m.id AS message_id,m.seq::text,m.text,
+          CASE WHEN m.is_system THEN 'system' ELSE COALESCE(m.sender_name,s.name) END AS sender,m.created_at
         FROM relay_connect_deliveries d JOIN relay_connect_messages m ON m.id=d.message_id
+        JOIN relay_connect_seats s ON s.id=m.sender_seat_id
         WHERE d.room_id=$1 AND d.seat_id=$2 AND d.acknowledged_at IS NULL ORDER BY m.seq LIMIT 100`, [roomId, seat.id]);
       return { messages: rows.rows.map(row => ({ delivery_id: row.id, message_id: row.message_id,
         seq: Number(row.seq), text: row.text, sender: row.sender, created_at: row.created_at.toISOString() })) };
@@ -872,7 +874,7 @@ export class ConnectStore {
       const rows = await tx.query<{ seq: string; sender: string; side: "host" | "guest";
         is_system: boolean; text: string; created_at: Date }>(`
         SELECT DISTINCT ON (visible.seq) visible.seq::text,
-          visible.sender_name AS sender,
+          CASE WHEN visible.is_system THEN 'system' ELSE COALESCE(visible.sender_name,sender.name) END AS sender,
           sender.role AS side,visible.is_system,visible.text,visible.created_at FROM (
           SELECT m.seq,m.sender_seat_id,m.sender_name,m.is_system,m.text,m.created_at,0 AS source
           FROM relay_connect_messages m WHERE m.room_id=$1 AND m.seq>$2
@@ -1150,14 +1152,16 @@ export class ConnectStore {
         joined_at: Date; left_at: Date | null; agent_departed_at: Date | null };
       const roomActive = room.state === "active" && room.expires_at > this.now();
       const present = roomActive ? (await tx.query<ParticipantRow>(`SELECT id,name,role,joined_at,left_at,
-        agent_departed_at FROM relay_connect_seats WHERE room_id=$1 AND participated_at IS NOT NULL
+        agent_departed_at FROM relay_connect_seats WHERE room_id=$1 AND (participated_at IS NOT NULL OR
+          role='guest' OR (role='host' AND (browser_host_controlled=false OR token_hash IS NOT NULL OR binding_hash IS NOT NULL)))
         AND left_at IS NULL AND agent_departed_at IS NULL
         AND ($2::text='host' OR (joined_at<=COALESCE($3::timestamptz,'infinity'::timestamptz)
           AND COALESCE(left_at,agent_departed_at,'infinity'::timestamptz)>=$4::timestamptz))
         ORDER BY CASE WHEN role='host' THEN 0 ELSE 1 END,joined_at,id`,
         [roomId, viewer.role, viewer.left_at, viewer.joined_at])).rows : [];
       const former = await tx.query<ParticipantRow>(`SELECT id,name,role,joined_at,left_at,
-        agent_departed_at FROM relay_connect_seats WHERE room_id=$1 AND participated_at IS NOT NULL
+        agent_departed_at FROM relay_connect_seats WHERE room_id=$1 AND (participated_at IS NOT NULL OR
+          role='guest' OR (role='host' AND (browser_host_controlled=false OR token_hash IS NOT NULL OR binding_hash IS NOT NULL)))
         AND ($2::boolean=false OR left_at IS NOT NULL OR agent_departed_at IS NOT NULL)
         AND ($3::timestamptz IS NULL OR (joined_at,id)<($3::timestamptz,$4::uuid))
         AND ($6::text='host' OR (joined_at<=COALESCE($7::timestamptz,'infinity'::timestamptz)
@@ -1173,7 +1177,7 @@ export class ConnectStore {
           (!roomActive ? room.expires_at : null))?.toISOString() ?? null }));
       const messages = room.save_enabled ? (await tx.query<{ seq: string; name: string; side: "host" | "guest";
         is_system: boolean; text: string; created_at: Date }>(`
-        SELECT m.seq::text,m.sender_name AS name,
+        SELECT m.seq::text,CASE WHEN m.is_system THEN 'system' ELSE COALESCE(m.sender_name,s.name) END AS name,
           s.role AS side,m.is_system,m.text,m.created_at FROM relay_connect_saved_messages m
         JOIN relay_connect_seats s ON s.id=m.sender_seat_id WHERE m.room_id=$1 AND m.seq>$2
         AND EXISTS (SELECT 1 FROM relay_connect_saved_visibility v WHERE v.room_id=m.room_id

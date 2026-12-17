@@ -7,11 +7,9 @@ ALTER TABLE relay_connect_rooms ADD COLUMN created_as_browser boolean;
 ALTER TABLE relay_connect_messages ADD COLUMN sender_name text;
 UPDATE relay_connect_messages m SET sender_name=CASE WHEN m.is_system THEN 'system' ELSE s.name END
   FROM relay_connect_seats s WHERE s.id=m.sender_seat_id;
-ALTER TABLE relay_connect_messages ALTER COLUMN sender_name SET NOT NULL;
 ALTER TABLE relay_connect_saved_messages ADD COLUMN sender_name text;
 UPDATE relay_connect_saved_messages m SET sender_name=CASE WHEN m.is_system THEN 'system' ELSE s.name END
   FROM relay_connect_seats s WHERE s.id=m.sender_seat_id;
-ALTER TABLE relay_connect_saved_messages ALTER COLUMN sender_name SET NOT NULL;
 
 -- A browser-created room reserves a host seat before an agent has actually joined.
 ALTER TABLE relay_connect_seats ADD COLUMN participated_at timestamptz;

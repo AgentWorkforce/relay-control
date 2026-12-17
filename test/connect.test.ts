@@ -289,6 +289,51 @@ test("saved chat pages all present seats before bounded former participant histo
   assert.equal((await cp.api(`${path}?participantsCursor=invalid`, { token: tenant.ownerToken })).status, 400);
 });
 
+test("older servers can insert rooms, seats and messages without the new nullable columns", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const legacyRoom = await cp.database.query<{ id: string; created_as_browser: boolean | null }>(`
+    INSERT INTO relay_connect_rooms(id,organization_id,workspace_id,host_user_id,initial_minutes,task,expires_at)
+    VALUES (gen_random_uuid(),$1,$2,$3,60,'Legacy room',$4)
+    RETURNING id,created_as_browser`, [tenant.organizationId, tenant.workspaceId, owner.userId,
+    new Date(Date.now() + 3_600_000)]);
+  const roomId = legacyRoom.rows[0]!.id;
+  assert.equal(legacyRoom.rows[0]!.created_as_browser, null);
+  const host = await cp.database.query<{ id: string; participated_at: Date | null }>(`
+    INSERT INTO relay_connect_seats(id,room_id,role,name,user_id,binding_hash)
+    VALUES (gen_random_uuid(),$1,'host','legacy-host',$2,$3)
+    RETURNING id,participated_at`, [roomId, owner.userId, hashSecret("legacy-host-key")]);
+  assert.equal(host.rows[0]!.participated_at, null);
+  const guest = await cp.database.query<{ id: string }>(`
+    INSERT INTO relay_connect_seats(id,room_id,role,name,token_hash)
+    VALUES (gen_random_uuid(),$1,'guest','legacy-guest',$2) RETURNING id`,
+  [roomId, hashSecret("legacy-guest-key")]);
+  const message = await cp.database.query<{ id: string; sender_name: string | null }>(`
+    INSERT INTO relay_connect_messages(id,room_id,seq,sender_seat_id,text)
+    VALUES (gen_random_uuid(),$1,1,$2,'Legacy message') RETURNING id,sender_name`,
+  [roomId, guest.rows[0]!.id]);
+  assert.equal(message.rows[0]!.sender_name, null);
+  await cp.database.query(`INSERT INTO relay_connect_saved_messages(room_id,seq,sender_seat_id,text,created_at)
+    VALUES ($1,1,$2,'Legacy message',now())`, [roomId, guest.rows[0]!.id]);
+  await cp.database.query(`INSERT INTO relay_connect_saved_visibility(room_id,seq,seat_id)
+    VALUES ($1,1,$2),($1,1,$3)`, [roomId, guest.rows[0]!.id, host.rows[0]!.id]);
+  await cp.database.query(`INSERT INTO relay_connect_deliveries(id,room_id,seat_id,message_id)
+    VALUES (gen_random_uuid(),$1,$2,$3)`, [roomId, host.rows[0]!.id, message.rows[0]!.id]);
+  const rooms = new ConnectStore(cp.database);
+  assert.equal((await rooms.inbox(roomId, { binding: "legacy-host-key" })).messages[0]?.sender,
+    "legacy-guest");
+  assert.equal((await rooms.liveMessages(roomId, { binding: "legacy-host-key" })).messages[0]?.sender,
+    "legacy-guest");
+  const saved = await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { token: tenant.ownerToken });
+  assert.equal(saved.status, 200, saved.text);
+  assert.deepEqual(saved.body.participants.map((seat: { name: string }) => seat.name),
+    ["legacy-host", "legacy-guest"]);
+  assert.equal(saved.body.messages[0]?.sender, "legacy-guest");
+});
+
 test("a former guest's saved roster excludes people who joined after it left", async t => {
   const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
   t.after(() => cp.stop());
@@ -304,6 +349,15 @@ test("a former guest's saved roster excludes people who joined after it left", a
   await rooms.leave(host.connect_id, { token: first.token });
   const second = await rooms.join({ roomId: host.connect_id, name: "later-guest", joinKey: joinKey() });
   await rooms.send(host.connect_id, { token: second.token }, "Later guest text");
+  const laterMember = await cp.api(`/api/v1/organizations/${tenant.organizationId}/memberships`, {
+    method: "POST", token: cp.config.bootstrapToken,
+    body: { email: "later-connect-guest@example.test", name: "Later guest", role: "member" } });
+  assert.equal(laterMember.status, 200, laterMember.text);
+  const laterSession = await cp.database.transaction(tx => cp.store.issueBrowserSession(tx, {
+    userId: laterMember.body.userId, organizationId: tenant.organizationId,
+    workspaceId: tenant.workspaceId, label: "Later guest browser" }));
+  const laterHeaders = { cookie: `agent_relay_session=${laterSession.accessToken}`,
+    origin: new URL(cp.config.dashboardUrl).origin };
   const claim = await cp.api(`/cloud/api/v1/connect/saved/${host.connect_id}/claim`, { method: "POST",
     token: tenant.memberToken, body: { claimSecret: first.claim_secret } });
   assert.equal(claim.status, 200, claim.text);
@@ -314,6 +368,20 @@ test("a former guest's saved roster excludes people who joined after it left", a
     ["host", "first-guest"]);
   assert.ok(guestCopy.body.messages.every((message: { text: string }) =>
     message.text !== "Later guest text"));
+  assert.ok(guestCopy.body.messages.every((message: { sender: string }) =>
+    message.sender !== "later-guest"));
+  const laterClaim = await cp.api(`/cloud/api/v1/connect/saved/${host.connect_id}/claim`, {
+    method: "POST", headers: laterHeaders, body: { claimSecret: second.claim_secret } });
+  assert.equal(laterClaim.status, 200, laterClaim.text);
+  const laterCopy = await cp.api(`/cloud/api/v1/connect/saved/${host.connect_id}`,
+    { headers: laterHeaders });
+  assert.equal(laterCopy.status, 200, laterCopy.text);
+  assert.deepEqual(laterCopy.body.participants.map((seat: { name: string }) => seat.name),
+    ["host", "later-guest"]);
+  assert.ok(laterCopy.body.messages.every((message: { text: string }) =>
+    message.text !== "First guest text"));
+  assert.ok(laterCopy.body.messages.every((message: { sender: string }) =>
+    message.sender !== "first-guest"));
   const hostCopy = await cp.api(`/cloud/api/v1/connect/saved/${host.connect_id}`,
     { token: tenant.ownerToken });
   assert.ok(hostCopy.body.participants.some((seat: { name: string }) => seat.name === "later-guest"));
