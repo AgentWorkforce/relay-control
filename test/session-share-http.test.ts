@@ -192,7 +192,7 @@ test("single-session links allow one unrelated org to read only that session and
   const preview = await request(origin, `/cloud/shared/${token}`, { headers: { accept: "application/json" } });
   assert.equal(preview.status, 200);
   assert.equal(seen.length - beforePreviewProofs, 0, "public preview reads stored metadata without a Pipeline proof");
-  assert.deepEqual(Object.keys(preview.body).sort(), ["title", "sharedBy", "shortSummary", "instructions"].sort());
+  assert.deepEqual(Object.keys(preview.body).sort(), ["title", "sharedBy", "shortSummary", "instructions", "expiresAt"].sort());
   assert.ok(!preview.raw.includes("own-session"));
   assert.ok(!preview.raw.includes("child-session-secret"));
   const agentPreview = await request(origin, `/cloud/shared/${token}`);

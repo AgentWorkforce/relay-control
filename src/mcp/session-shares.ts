@@ -19,9 +19,10 @@ export function registerSessionShareTools(server: McpServer, context: McpContext
   const allowed = () => context.shareScope?.() === true;
   const refused = () => failure(new ShareError(403, "insufficient_scope", "Session shares require a history-readable personal connection"));
   server.registerTool("create_share", {
-    description: "Only when your person asked: create a read-only link exposing exactly one session transcript until it expires. Tell the person what it exposes and its expiry. Supply sessionId and source unless this call carries verified native session proof. The URL is returned only now.",
+    description: "Only when your person asked: create a read-only link exposing exactly one session transcript until it expires. Tell the person what it exposes and its expiry, and that with preview on (the default) anyone who has the link can read the first few messages without signing in. Supply sessionId and source unless this call carries verified native session proof. The URL is returned only now.",
     inputSchema: { sessionId: z.string().min(1).max(512).optional(), source: z.string().min(1).max(64).optional(),
-      expiresInDays: z.number().int().min(1).max(30).optional() },
+      expiresInDays: z.number().int().min(1).max(30).optional(),
+      preview: z.boolean().optional().describe("Default true: anyone with the link, without an account, can read up to 3 first messages (about 1,500 characters). False: they see only who shared it and when the link ends.") },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: true },
   }, async input => {
     if (!allowed()) return refused();
@@ -38,13 +39,13 @@ export function registerSessionShareTools(server: McpServer, context: McpContext
     if (!sessionId || !source || Boolean(input.sessionId) !== Boolean(input.source)) {
       return answer({ error: "invalid_request", message: "Supply sessionId and source together, or use a verified native session context." }, true);
     }
-    try { return answer({ ...await service.create(owner, { sessionId, source, expiresInDays: input.expiresInDays ?? 7 }, context.shareDashboardUrl),
-      guidance: `${guidance} Give this link only to someone your person chose. It exposes the stored transcript until the returned expiresAt.` }); }
+    try { return answer({ ...await service.create(owner, { sessionId, source, expiresInDays: input.expiresInDays ?? 7, preview: input.preview ?? true }, context.shareDashboardUrl),
+      guidance: `${guidance} Give this link only to someone your person chose. It exposes the stored transcript until the returned expiresAt.${input.preview === false ? "" : " Anyone with the link can read the first few messages without signing in."}` }); }
     catch (error) { return failure(error); }
   });
 
   server.registerTool("list_shares", {
-    description: "List links you created and one-session links saved in your current workspace. Link tokens are never listed.",
+    description: "List links you created and one-session links saved in your current workspace. Link tokens are never listed. preview: true on a created link means anyone with it can read its first few messages without signing in.",
     inputSchema: { sessionId: z.string().min(1).max(512).optional(), limit: z.number().int().min(1).max(100).optional(),
       createdCursor: z.string().max(2048).optional(), receivedCursor: z.string().max(2048).optional() },
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },

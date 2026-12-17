@@ -95,6 +95,10 @@ and 122 prior migration hashes remain unchanged.
 those two definitions and adds the migration hash; it adds no catalogue objects, and all
 other entries and the 124 prior migration hashes remain unchanged.
 
+0129 adds the `session_shares.preview` boolean (not null, default false). The candidate
+generated in a disposable PostgreSQL 15 cluster adds exactly that column definition and
+the migration hash; all other entries and the 125 prior migration hashes remain unchanged.
+
 Every `verifyImport` report contains normalized `scope` (lowercase, sorted,
 deduplicated UUIDs, or `orgIds:null` for all) and `sourceOrganizationCensus`.
 The census streams every source organization independently of the requested
