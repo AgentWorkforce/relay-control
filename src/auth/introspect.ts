@@ -725,7 +725,9 @@ export async function introspect(
     workspace: session.workspaceId,
     cloud_relay_workspace_id: session.cloudRelayWorkspaceId,
     role: session.role,
-    scopes: [...session.scopes],
+    // A guest's token says who they are and carries no authority at another
+    // service, including ones that do not know the role.
+    scopes: session.role === "guest" ? [] : [...session.scopes],
     aud,
     iat: epochSeconds(session.issuedAt),
     exp: epochSeconds(held ? new Date(heldAudience!.validUntil) : session.expiresAt),

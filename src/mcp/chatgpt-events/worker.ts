@@ -39,7 +39,7 @@ type Claim = {
 const AVAILABLE_INBOX = `
   JOIN mcp_oauth_grants g ON g.id = s.grant_id AND g.revoked_at IS NULL AND g.chatgpt_events
   JOIN workspaces w ON w.id = g.workspace_id AND w.organization_id = g.organization_id
-  JOIN organization_memberships m ON m.user_id = g.user_id AND m.organization_id = g.organization_id
+  JOIN organization_memberships m ON m.user_id = g.user_id AND m.organization_id = g.organization_id AND m.role <> 'guest'
   JOIN hosted_relay_participants p ON p.id = s.participant_id AND p.workspace_id = w.id AND p.user_id = g.user_id
     AND p.relaycast_workspace_id = w.relaycast_workspace_id AND p.agent_name = s.agent_name
     AND (p.chat_grant_id = g.id OR (p.chat_grant_id IS NULL AND p.agent_remote_id = g.agent_remote_id))

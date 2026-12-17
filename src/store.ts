@@ -89,6 +89,13 @@ export class NamedChatBindingInUse extends Error {}
 /** The Desktop consent screen's single-use token lives as long as the screen. */
 const DESKTOP_CONSENT_TOKEN_TTL_MS = 10 * 60 * 1_000;
 const DESKTOP_SESSION_LABEL = "Agent Relay Desktop";
+/**
+ * A guest is not told which workspaces an organization has: they are listed
+ * only its first one, which a sign-in binds their session to.
+ */
+const GUEST_WORKSPACE = `(m.role <> 'guest' OR w.id = (
+          SELECT first.id FROM workspaces first WHERE first.organization_id = m.organization_id
+           ORDER BY first.created_at, first.id LIMIT 1))`;
 
 export type Principal = {
   sessionId: string;
@@ -865,6 +872,10 @@ export class ControlPlaneStore {
     }));
   }
 
+  /**
+   * `onGuest` runs in the transaction when an existing member is made (or kept)
+   * a guest: the same credential cleanup as deleteMembership's `beforeCommit`.
+   */
   async putMembership(input: {
     organizationId: string;
     email: string;
@@ -872,13 +883,18 @@ export class ControlPlaneStore {
     role: Principal["role"];
     /** The installation operator (bootstrap bearer) may add existing people directly. */
     operator?: boolean;
-  }): Promise<Record<string, unknown>> {
+  }, onGuest?: (tx: SqlExecutor, member: { organizationId: string; userId: string }) => Promise<void>): Promise<Record<string, unknown>> {
     if (!["owner", "admin", "member", "guest"].includes(input.role)) {
       throw new Error("role is invalid");
     }
     const email = normalizeEmail(input.email);
     return this.database.transaction(async (tx) => {
       await lockIdentity(tx, email);
+      if (input.role === "guest") {
+        // onGuest revokes the person's grants, which takes the user lock before the organization's.
+        const known = await tx.query<{ id: string }>("SELECT id FROM users WHERE email = $1", [email]);
+        if (known.rows[0]) await lockUser(tx, known.rows[0].id);
+      }
       await lockOrganization(tx, input.organizationId);
       await this.requireOrganization(tx, input.organizationId);
       if (this.tenancy === "multi" && !input.operator) {
@@ -921,6 +937,13 @@ export class ControlPlaneStore {
            SET role = EXCLUDED.role, updated_at = now()`,
         [input.organizationId, user.id, input.role],
       );
+      // A member made a guest loses what membership gave them, as on removal.
+      // Shares they received stay: those were given to them explicitly.
+      if (input.role === "guest" && existing.rows[0]) {
+        await closeOpenTeamAssignmentInTx(tx, { organizationId: input.organizationId, userId: user.id });
+        await tx.query("DELETE FROM session_shares WHERE owner_organization_id=$1 AND owner_user_id=$2", [input.organizationId, user.id]);
+        await onGuest?.(tx, { organizationId: input.organizationId, userId: user.id });
+      }
       return { userId: user.id, ...user, role: input.role };
     });
   }
@@ -1000,7 +1023,7 @@ export class ControlPlaneStore {
       `SELECT count(*)::int AS n
          FROM organization_memberships m
          JOIN workspaces w ON w.organization_id = m.organization_id
-        WHERE m.user_id = $1`,
+        WHERE m.user_id = $1 AND ${GUEST_WORKSPACE}`,
       [userId],
     );
     return result.rows[0]?.n ?? 0;
@@ -1025,7 +1048,7 @@ export class ControlPlaneStore {
          FROM organization_memberships m
          JOIN organizations o ON o.id = m.organization_id
          JOIN workspaces w ON w.organization_id = m.organization_id
-        WHERE m.user_id = $1
+        WHERE m.user_id = $1 AND ${GUEST_WORKSPACE}
         ORDER BY o.created_at, o.id, w.created_at, w.id`,
       [userId],
     );
@@ -1907,8 +1930,14 @@ export class ControlPlaneStore {
     }
   }
 
-  async authenticateAccessToken(token: string, options: { allowIosNative?: boolean } = {}): Promise<Principal | null> {
+  async authenticateAccessToken(
+    token: string,
+    options: { allowIosNative?: boolean; allowGuest?: boolean } = {},
+  ): Promise<Principal | null> {
     const principal = await this.lookupAccessToken(token);
+    // Guests are denied by default: a caller that passes allowGuest must
+    // confine them itself (src/auth/guest-access.ts).
+    if (principal?.role === "guest" && !options.allowGuest) return null;
     // Inbox-only credentials must opt into a matching authority adapter.
     // Legacy person routes otherwise treat every authenticated owner/admin
     // as an account-capable session, even when no CLI scope was issued.

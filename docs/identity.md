@@ -1819,15 +1819,36 @@ Audit actions:
 | `owner` | Everything, including granting or removing `owner` |
 | `admin` | Invite `admin`/`member`/`guest`, change and remove admins, members and guests, manage workspace settings |
 | `member` | Use the workspace and view settings and members |
-| `guest` | The limited role, ranked below `member`. Never passes an owner or admin check, and cannot be granted Flows repository credentials. Every other route that only asks for membership still admits a guest |
-
-Introspection and `access/me` report `role: "guest"` for a guest's tokens, read
-tokens included, so a resource server can narrow access further. Auto-join
-domains and enrollment keys still add people as `member`; neither changes an
-existing guest. Demoting someone to `guest` retires the same owner/admin
-bindings as demoting them to `member`. Migration 0127 allows the role.
+| `guest` | Nothing by default: their own account, and sessions shared with them by link |
 
 The last owner cannot be demoted or removed.
+
+### Guests
+
+`guest` ranks below `member` and is denied by default. A guest sees no member
+list, workspace list, sessions, policy or Relay messages.
+
+- **What a guest can call** is the list in `src/auth/guest-access.ts`: who they
+  are, changing their own password, the installation's capabilities, the
+  organizations they belong to, and claiming and reading sessions shared with
+  them by link (docs/session-shares.md). Every other route answers 403
+  `guest_forbidden`, or 401 where it authenticates on its own. A new route is
+  closed to guests until it is listed there.
+- **Only the first workspace** of the organization is named to a guest. Their
+  sign-in has to be bound to one.
+- **Other services** see `role: "guest"` with empty `scopes` from token
+  introspection, so a service that does not know the role grants nothing. Control
+  mints no session-read token for a guest.
+- **Making a member a guest** ends what removal ends: MCP connections, desktop
+  enrollment keys and the sessions they provisioned, Relay identities, provider
+  bindings, team membership and the shares they created. Sessions shared with
+  them stay. A Relaycast workspace key their machine already holds is not
+  rotated, as on removal.
+- Auto-join domains and enrollment keys add people as `member`, and neither
+  changes an existing guest.
+
+Per-person and per-group session access (relaygate) does not reach guests yet:
+Control gives them no read token to use it with. Migration 0127 allows the role.
 
 ## Tenancy
 

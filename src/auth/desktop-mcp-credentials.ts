@@ -146,7 +146,7 @@ export class DesktopMcpCredentials {
       `SELECT m.role
          FROM organization_memberships m
          JOIN workspaces w ON w.organization_id = m.organization_id AND w.id = $3
-        WHERE m.organization_id = $1 AND m.user_id = $2
+        WHERE m.organization_id = $1 AND m.user_id = $2 AND m.role <> 'guest'
           AND NOT EXISTS (
             SELECT 1 FROM organizations other WHERE other.id <> m.organization_id
           )
@@ -355,7 +355,7 @@ export class DesktopMcpCredentials {
          JOIN workspaces w
            ON w.id = s.workspace_id AND w.organization_id = s.organization_id
          JOIN organization_memberships m
-           ON m.organization_id = s.organization_id AND m.user_id = s.user_id
+           ON m.organization_id = s.organization_id AND m.user_id = s.user_id AND m.role <> 'guest'
         WHERE s.access_token_hash = $1
           AND 'mcp:desktop' = ANY(s.scopes)
           AND s.revoked_at IS NULL AND s.access_token_expires_at > now()
