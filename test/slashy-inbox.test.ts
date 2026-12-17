@@ -267,6 +267,11 @@ test("Slashy trusted agents: [] clears stored trust, and a legacy token can't br
   assert.equal(data.trust_source, "stored");
   assert.equal(mayUse.get(f.helper.name), false);
   assert.equal(mayUse.get(f.mine.name), true);
+  // A reconnect without trusted_agents keeps it cleared: no step copies an old reminder's trusted agents back in.
+  const reconnected = (await f.tool("connect_slashy_inbox")).structuredContent as any;
+  assert.ok(!("trusted_agents" in reconnected));
+  assert.doesNotMatch(reconnected.next_steps.join(" "), /lists trusted agents in its step 1/);
+  assert.deepEqual((await f.stored()).agents, []);
   // A later list replaces the cleared one.
   assert.ok(!(await f.tool("connect_slashy_inbox", { trusted_agents: [f.helper.name] })).isError);
   assert.equal((await f.read()).mayUse.get(f.helper.name), true);
@@ -304,6 +309,26 @@ test("stored Slashy trust is re-checked as the owner's own at use, lapses after 
   assert.ok(!(await f.tool("connect_slashy_inbox", { trusted_agents: [f.helper.name] })).isError);
   await f.database.query("DELETE FROM hosted_relay_participants WHERE agent_remote_id=$1", [f.helper.id]);
   assert.equal((await f.read()).mayUse.get(f.helper.name), false);
+});
+
+test("a Slashy grant revoked while its inbox is read trusts the owner alone, never a legacy token in place of stored trust", async t => {
+  const f = await trustWorld(t);
+  // With nothing ever stored, the setup still offers to carry an old reminder's list forward.
+  assert.match(((await f.tool("connect_slashy_inbox")).structuredContent as any).next_steps.join(" "), /lists trusted agents in its step 1/);
+  const token = issueSlashyTrustToken(slashyTrustKey(KEYRING.active.key), f.binding, [f.helper.id]).token;
+  assert.ok(!(await f.tool("connect_slashy_inbox", { trusted_agents: [] })).isError);
+  // The owner disconnects after this call's credential check but before its stored-trust read.
+  const query = f.database.query.bind(f.database);
+  (f.database as any).query = async (sql: string, params?: unknown[]) => {
+    if (sql.startsWith("SELECT slashy_trust")) await query("UPDATE mcp_oauth_grants SET revoked_at=now() WHERE id=$1", [f.owner.grantId]);
+    return query(sql, params as any);
+  };
+  t.after(() => { (f.database as any).query = query; });
+  const { data, mayUse } = await f.read({ trust_token: token });
+  assert.equal(data.trust_token_status, "ok");
+  assert.equal(data.trust_source, "stored");
+  assert.equal(mayUse.get(f.helper.name), false);
+  assert.equal(mayUse.get(f.mine.name), true);
 });
 
 test("a legacy Slashy token signed with the previous encryption key still verifies after a key rotation", async t => {

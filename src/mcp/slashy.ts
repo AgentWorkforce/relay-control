@@ -41,7 +41,8 @@ export function slashyReminderName(agent: string): string {
 export type SlashyTrust = { agents: ReadonlyArray<{ name: string; id: string }>; token: string; expiresAt: string };
 /** Agents the owner trusted, stored on the connection (slashy-trust-store.ts): the reminder carries no token for them. */
 export type SlashyApprovedTrust = { agents: ReadonlyArray<{ name: string; id: string }>; expiresAt: string };
-type TrustState = { trust?: SlashyTrust; approved?: SlashyApprovedTrust };
+/** stored: the connection already holds a trust decision (a list, or the owner's explicit "no agents"), so an old reminder's list is never carried forward. */
+type TrustState = { trust?: SlashyTrust; approved?: SlashyApprovedTrust; stored?: boolean };
 
 /** The reminder text each run follows. */
 export function slashyReminderText(agent: string, trust?: SlashyTrust): string {
@@ -89,8 +90,9 @@ function trustSentence(state: TrustState): string {
 
 export function slashySetupSteps(agent: string, intervalRequested = true, state: TrustState = {}): string[] {
   const trust = state.trust;
-  // Trust stored on the connection replaces a legacy token: the tokenless reminder replaces the old one.
-  const carried = Boolean(trust || state.approved);
+  // Trust stored on the connection replaces a legacy token: the tokenless reminder replaces the old one. A stored
+  // decision, even "no agents", is never overridden by copying an old reminder's trusted agents back in.
+  const carried = Boolean(trust || state.approved || state.stored);
   const name = slashyReminderName(agent);
   return intervalRequested ? [
     `Call your own list_reminders first. If a reminder named "${name}" exists with exactly this reminder_text and schedule, keep it and create nothing.`,
@@ -121,7 +123,7 @@ export function slashyInboxSetup(input: { agent: string; inboxAddress: string | 
     ...(trusted ? { trusted_agents: trusted.agents.map(agent => ({ name: agent.name, sender_id: agent.id })),
       trust_expires_at: trusted.expiresAt } : {}),
     set_reminder_arguments: slashyReminderArguments(input.agent, input.intervalMinutes, input.trust),
-    next_steps: slashySetupSteps(input.agent, input.intervalMinutes !== undefined, { trust: input.trust, approved: input.approved }),
+    next_steps: slashySetupSteps(input.agent, input.intervalMinutes !== undefined, { trust: input.trust, approved: input.approved, stored: input.stored }),
     note: "Slashy has no inbound webhook and delegated runs do not get user-added MCP servers, so a recurring reminder is how this connection is woken. Agent Relay does not poll Slashy.",
   };
 }
@@ -162,6 +164,7 @@ export function registerSlashyInboxTools(server: McpServer, context: McpContext)
   }, input => run(async service => {
     const joined = await service.join({});
     let approved: SlashyApprovedTrust | undefined;
+    let stored = false;
     if (input.trusted_agents?.length) {
       // Join first: on a gate-only install names resolve through this participant's relaygate directory.
       const agents = await service.resolveAgentIds([...new Set(input.trusted_agents)]);
@@ -172,20 +175,24 @@ export function registerSlashyInboxTools(server: McpServer, context: McpContext)
       if (foreign.length) throw new RelayToolError(`Only your own agents can be trusted, and ${foreign.join(", ")} ${foreign.length === 1 ? "is" : "are"} not. No trust was granted.`);
       // Kept on the grant, not in a token copied into the reminder: every later run and reconnect of this
       // connection reads it, so it persists until the user changes it or it goes 30 days unused.
-      const stored = await service.storeSlashyTrust(agents);
-      if (!stored) throw new RelayToolError(TRUST_UNAVAILABLE);
-      approved = { agents: stored.agents, expiresAt: stored.expiresAt };
-      console.info("[slashy-trust] stored", JSON.stringify({ grantId: context.oauth!.access.grantId, agentIds: stored.agents.map(agent => agent.id) }));
+      const saved = await service.storeSlashyTrust(agents);
+      if (!saved) throw new RelayToolError(TRUST_UNAVAILABLE);
+      stored = true;
+      approved = { agents: saved.agents, expiresAt: saved.expiresAt };
+      console.info("[slashy-trust] stored", JSON.stringify({ grantId: context.oauth!.access.grantId, agentIds: saved.agents.map(agent => agent.id) }));
     } else if (input.trusted_agents) {
       // [] : the user asked to trust no agents. Stored as an explicit empty list, so a legacy token can't restore them.
       if (!await service.clearSlashyTrust()) throw new RelayToolError(TRUST_UNAVAILABLE);
+      stored = true;
       console.info("[slashy-trust] cleared", JSON.stringify({ grantId: context.oauth!.access.grantId }));
     } else {
-      // A reconnect without trusted_agents keeps, and reports, the list already kept on this connection.
-      const stored = await service.storedSlashyTrust();
-      if (stored?.agents.length) approved = { agents: stored.agents, expiresAt: stored.expiresAt };
+      // A reconnect without trusted_agents keeps, and reports, the list already kept on this connection, and an
+      // explicit "no agents" stays cleared: the old reminder's trusted agents are not copied back.
+      const current = await service.storedSlashyTrust();
+      stored = current !== null;
+      if (current?.agents.length) approved = { agents: current.agents, expiresAt: current.expiresAt };
     }
-    return slashyInboxSetup({ agent: joined.name, inboxAddress: joined.address ?? null, intervalMinutes: input.interval_minutes, approved });
+    return slashyInboxSetup({ agent: joined.name, inboxAddress: joined.address ?? null, intervalMinutes: input.interval_minutes, approved, stored });
   }));
   server.registerTool("slashy_inbox_status", {
     description: "Report whether this Slashy connection's inbox reminder is running: last_seen is when this connection last used Agent Relay (each reminder run refreshes it by reading the inbox), looks_active is true when that was within the last 30 minutes (two of the longest allowed reminder intervals), and pending_count is the number of unacknowledged deliveries. Read-only: it never creates a participant, refreshes last_seen or acknowledges anything.",

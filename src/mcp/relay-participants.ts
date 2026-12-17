@@ -1938,10 +1938,13 @@ function createRelayService(context: McpContext) {
     if (!binding) return { status: "none" };
     let reading: ReturnType<typeof readSlashyTrust>;
     try {
-      const row = (await database.query<{ slashy_trust: unknown }>(
-        "SELECT slashy_trust FROM mcp_oauth_grants WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND revoked_at IS NULL",
+      const row = (await database.query<{ slashy_trust: unknown; revoked: boolean }>(
+        "SELECT slashy_trust, revoked_at IS NOT NULL AS revoked FROM mcp_oauth_grants WHERE id=$1 AND user_id=$2 AND workspace_id=$3",
         [binding.grantId, binding.userId, binding.workspaceId])).rows[0];
-      reading = readSlashyTrust(row?.slashy_trust ?? null);
+      // This call authenticated as this grant, so a missing or revoked row means it went away mid-call (a disconnect):
+      // that is never "nothing stored", or a legacy token could apply in place of a list the owner changed.
+      if (!row || row.revoked) return { status: "unavailable" };
+      reading = readSlashyTrust(row.slashy_trust ?? null);
     } catch {
       console.warn("[mcp] slashy stored trust unreadable");
       return { status: "unavailable" };
@@ -2483,7 +2486,10 @@ function createRelayService(context: McpContext) {
     async clearSlashyTrust(): Promise<boolean> {
       return writeSlashyTrust(clearedSlashyTrust());
     },
-    /** The trust stored on this grant now; a store that can't be read refuses rather than guessing. */
+    /**
+     * The trust stored on this grant now (an explicit empty list included: the owner cleared it), or null when
+     * nothing is stored or it lapsed. A store that can't be read refuses rather than guessing.
+     */
     async storedSlashyTrust(): Promise<ActiveSlashyTrust | null> {
       const state = await storedSlashyTrustState();
       if (state.status === "unavailable") throw new RelayToolError("Agent Relay could not read this connection's trusted agents right now. Nothing was changed: try again in a moment.");

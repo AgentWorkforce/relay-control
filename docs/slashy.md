@@ -111,9 +111,11 @@ omits `trusted_agents`. The reminder text carries no token.
   trusts none of them.
 - Trust lapses after 30 days without use. Reading a trusted agent's message
   moves the lapse 30 days (plus one day) out, at most once a day.
-- A store that can't be read, or holds a malformed value, trusts the owner
-  alone and never falls back to a legacy token; `connect_slashy_inbox` refuses
-  rather than guess.
+- A store that can't be read, holds a malformed value, or whose grant was
+  revoked during the call trusts the owner alone and never falls back to a
+  legacy token; `connect_slashy_inbox` refuses rather than guess.
+- Once anything is stored (a list, or the owner's explicit "no agents"), a
+  reconnect never tells Slashy to copy an old reminder's trusted agents back in.
 - `check_relay_inbox` reports `trust_source`: `stored`, `token` or `none`.
 
 Unlike Cloud, there is no separate approve page here: the list applies when
