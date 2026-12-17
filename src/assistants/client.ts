@@ -6,7 +6,7 @@ import type { Database } from "../database.js";
 export type Actor = { organizationId: string; userId: string };
 export type Provider = "dot" | "grok-bot";
 export type Question = { text: string; idempotencyKey: string; expiresAt: string };
-type Binding = { provider: Provider; bindingId: string; address: string };
+export type Binding = { provider: Provider; bindingId: string; address: string };
 // Supplied by the trusted host. Re-check grant ownership, revocation, provider,
 // exact machine address and the dedicated sending identity on every resolution.
 export type ResolveAssistant = (actor: Actor, binding: Binding) => Promise<Pick<Client, "callTool">>;
@@ -65,6 +65,17 @@ export class AssistantRelay {
     return { actor, scope, connection, turn, client };
   }
 
+  /** For the authenticated partner administrator only. Never expose inbox identifiers. */
+  async directory(organizationId: string) {
+    const tenant = JSON.stringify([this.application, this.environment, organizationId]);
+    const rows = await this.db.query<{ id: string; provider: Provider; scope: string; created_at: Date; revoked_at: Date | null }>(
+      `SELECT id,provider,scope,created_at,revoked_at FROM assistant_connections
+       WHERE starts_with(scope, $1) ORDER BY created_at DESC,id DESC LIMIT 100`,
+      [tenant.slice(0, -1) + ","]);
+    return rows.rows.map(row => ({ id: row.id, provider: row.provider, userId: JSON.parse(row.scope)[3] as string,
+      connectedAt: row.created_at.toISOString(), revokedAt: row.revoked_at?.toISOString() ?? null }));
+  }
+
   user(actor: Actor) {
     const { scope, connection, turn, client } = this.scoped(actor);
     const ask = async (connectionId: string, question: Question, root?: Turn) => {
@@ -82,12 +93,12 @@ export class AssistantRelay {
       if (envelope(id).length > 16_000) throw new Error("Question exceeds the Relay message limit");
       await connection(connectionId);
       await this.db.query(`INSERT INTO assistant_requests
-        (scope,id,connection_id,thread_id,request_key,fingerprint,expires_at)
-        SELECT scope,$2,id,$4,$5,$6,$7 FROM (
+        (scope,id,connection_id,thread_id,request_key,fingerprint,expires_at,question)
+        SELECT scope,$2,id,$4,$5,$6,$7,$8 FROM (
           SELECT scope,id FROM assistant_connections WHERE scope=$1 AND id=$3
             AND revoked_at IS NULL AND $7::timestamptz > now() FOR UPDATE
         ) AS active
-        ON CONFLICT (scope,request_key) DO NOTHING`, [scope,id,connectionId,root?.id ?? id,key,fingerprint,expires]);
+        ON CONFLICT (scope,request_key) DO NOTHING`, [scope,id,connectionId,root?.id ?? id,key,fingerprint,expires,text]);
       const row = required((await this.db.query<Turn>(
         "SELECT * FROM assistant_requests WHERE scope=$1 AND request_key=$2", [scope,key])).rows[0]);
       if (row.fingerprint !== fingerprint) throw new Error("Idempotency key reused for a different question");
@@ -107,21 +118,29 @@ export class AssistantRelay {
         return result(current);
       }
       // A lost response retries the same Relay message, never a fresh send.
-      const sent = receipt.parse(await tool(transport, "send_relay_message", {
+      const sent = receipt.safeParse(await tool(transport, "send_relay_message", {
         to: c.address, idempotency_key: row.id, ...(root ? { reply_to: root.root_message_id } : {}),
         text: envelope(row.id),
       }));
-      if (sent.to_address !== c.address || (root && (sent.conversation_id !== root.conversation_id ||
-        sent.from !== root.sender || sent.to !== root.peer))) throw new Error("Assistant binding changed");
+      if (!sent.success) throw new Error("Invalid assistant receipt");
+      const confirmed = sent.data;
+      if (confirmed.to_address !== c.address || (root && (confirmed.conversation_id !== root.conversation_id ||
+        confirmed.from !== root.sender || confirmed.to !== root.peer))) throw new Error("Assistant binding changed");
       await this.db.query(`UPDATE assistant_requests SET conversation_id=$3,root_message_id=$4,peer=$5,sender=$6,sent_message_id=$7
         WHERE scope=$1 AND id=$2 AND conversation_id IS NULL`,
-        [scope,row.id,sent.conversation_id,root?.root_message_id ?? sent.message_id,sent.to,sent.from,sent.message_id]);
+        [scope,row.id,confirmed.conversation_id,root?.root_message_id ?? confirmed.message_id,confirmed.to,confirmed.from,confirmed.message_id]);
       return result(await turn(row.id));
     };
     return {
       connections: {
         list: async () => (await this.db.query<{ id: string; provider: Provider }>(
           "SELECT id,provider FROM assistant_connections WHERE scope=$1 AND revoked_at IS NULL", [scope])).rows,
+      },
+      history: async () => {
+        const rows = await this.db.query<Turn & { question: string; created_at: Date }>(
+          `SELECT * FROM assistant_requests WHERE scope=$1 ORDER BY created_at DESC,id DESC LIMIT 100`, [scope]);
+        return rows.rows.map(row => ({ ...result(row), question: row.question,
+          createdAt: row.created_at.toISOString(), expiresAt: row.expires_at.toISOString() }));
       },
       ask: (id: string, q: Question) => ask(id, q),
       threads: { ask: async (id: string, q: Question) => {
@@ -151,9 +170,11 @@ export class AssistantRelay {
       const prefix = "[draft " + row.id + "]";
       let before: string | undefined;
       for (let i = 0; i < 10; i++) {
-        const data = page.parse(await tool(transport, "read_relay_conversation", {
+        const parsed = page.safeParse(await tool(transport, "read_relay_conversation", {
           agent: c.address, conversation_id: row.conversation_id, limit: 30, ...(before ? { before } : {}),
         }));
+        if (!parsed.success) throw new Error("Invalid assistant response");
+        const data = parsed.data;
         if (data.you !== row.sender || data.conversation_id !== row.conversation_id) throw new Error("Wrong conversation");
         for (const draft of data.messages.reverse()) {
           if (draft.mine || draft.sender !== row.peer || !draft.text.startsWith(prefix)) continue;

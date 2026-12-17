@@ -1,6 +1,6 @@
 # Personal assistant requests
 
-This server-side module uses existing authenticated Relay MCP connections. The application can ask questions and poll results. A separate owner context can inspect a proposed reply and release the exact text. No public HTTP routes, external package or new credentials are created by this module.
+This server-side module uses existing authenticated Relay MCP connections. The application can ask questions and poll results. A separate owner context can inspect a proposed reply and release the exact text. An opt-in Fetch handler and [partner sandbox](../examples/assistant-pilot/README.md) exercise this contract. No production routes are mounted. Request history stores question text and approved answers. Set retention before using real data.
 
 ## Bind an existing assistant
 

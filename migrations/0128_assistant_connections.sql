@@ -6,6 +6,7 @@ CREATE TABLE assistant_connections (
   binding_id text NOT NULL,
   address text NOT NULL,
   revoked_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (scope, id)
 );
 CREATE TABLE assistant_requests (
@@ -25,6 +26,8 @@ CREATE TABLE assistant_requests (
   answer text,
   approved_at timestamptz,
   cancelled_at timestamptz,
+  question text NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
   PRIMARY KEY (scope, id),
   UNIQUE (scope, request_key),
   FOREIGN KEY (scope, connection_id) REFERENCES assistant_connections(scope, id),

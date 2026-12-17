@@ -1,3 +1,4 @@
+import { assistantApi } from "../src/assistants/http.js";
 import { randomUUID } from "node:crypto";
 import { workspaceAssistants } from "../src/assistants/directory.js";
 import { createMcpOAuthProtocol } from "../src/mcp/oauth/protocol.js";
@@ -64,10 +65,40 @@ test("Dot and Grok Bot through the Control MCP server", async t => {
       await assert.rejects(owner.connect(binding), /sender excluded/);
       await db.query("UPDATE grok_bot_routines SET from_filter='private-inbox' WHERE grant_id=$1",[grantId]);
     }
-    const connection = await owner.connect(binding);
+    const api = assistantApi(relay, async token => {
+      if (token === "customer") return { ...actor, role: "owner", choices: [binding] };
+      if (token === "server" || token === "other") return {
+        organizationId: token === "other" ? "tenant-other" : actor.organizationId, role: "partner",
+      };
+      return null;
+    });
+    async function call(token: string, path: string, data?: unknown, status = 200) {
+      const res = await api(new Request("https://api.example.test/v1/" + path, {
+        method: data ? "POST" : "GET", body: JSON.stringify(data),
+        headers: { Authorization: "Bearer " + token, "Content-Type": "application/json" },
+      }));
+      assert.equal(res.headers.get("cache-control"), "no-store");
+      assert.equal(res.status, status, path);
+      return res.json();
+    }
+    await call("invalid", "connections", undefined, 401);
+    await call("customer", "connections", undefined, 404);
+    await call("server", "me/connections", binding, 404);
+    await call("customer", "me/connections", { ...binding, address: "other@cloud" }, 404);
+    const connection = await call("customer", "me/connections", binding, 201);
+    const roster = await call("server", "connections");
+    assert.ok(roster.connections.some((c: {id: string}) => c.id === connection.id));
+    assert.ok(!JSON.stringify(roster).includes(address));
+    assert.deepEqual(await call("other", "connections"), { connections: [] });
+    const endpoint = "users/maya/connections/" + connection.id + "/requests";
     const q = { text: "Did James book?", idempotencyKey: provider, expiresAt: new Date(Date.now()+60000).toISOString() };
     await assert.rejects(app.ask(connection.id, { ...q, text: '"'.repeat(8000) }), /message limit/);
-    const first = await app.ask(connection.id, q);
+    await call("other", endpoint, q, 404);
+    await call("server", endpoint, { ...q, organizationId: "other" }, 400);
+    assert.deepEqual((await call("server", "users/maya/connections")).connections, [connection]);
+    const first = await call("server", endpoint, q);
+    await call("server", endpoint, { ...q, text: "another" }, 409);
+    await call("server", "users/other/requests/" + first.id, undefined, 404);
     assert.deepEqual(await app.ask(connection.id, q), first);
     await assert.rejects(app.ask(connection.id, { ...q, text: "changed" }), /Idempotency/);
     const other = relay.user({ ...actor, organizationId: "other" });
@@ -85,9 +116,22 @@ test("Dot and Grok Bot through the Control MCP server", async t => {
     assert.ok(shown);
     assert.deepEqual(await app.requests.get(first.id), first);
     await assert.rejects(owner.approve(first.id, { ...shown, text: "changed" }));
-    await owner.approve(first.id, shown);
+    const review = "me/requests/" + first.id;
+    await call("server", review + "/preview", undefined, 404);
+    await call("server", review + "/approve", shown, 404);
+    assert.deepEqual(await call("customer", review + "/preview"), { draft: shown });
+    await call("customer", review + "/approve", { ...shown, text: "altered" }, 409);
+    const before = await call("server", "users/maya/requests");
+    const pending = before.requests.find((row: { id: string }) => row.id === first.id);
+    assert.equal(pending.question, q.text);
+    assert.equal(pending.status, "pending");
+    assert.equal(pending.answer, undefined);
+    assert.ok(!JSON.stringify(pending).includes("Thursday"));
+    await call("customer", review + "/approve", shown);
+    const released = await call("server", "users/maya/requests/" + first.id);
+    assert.equal(released.answer.text, shown.text);
     assert.equal((await app.requests.get(first.id)).answer?.text, "Thursday");
-    const next = await app.threads.ask(first.threadId, { ...q, text: "When?", idempotencyKey: provider + "-2" });
+    const next = await call("server", "users/maya/threads/" + first.threadId + "/requests", { ...q, text: "When?", idempotencyKey: provider + "-2" });
     assert.equal(next.threadId, first.id);
     assert.equal([...env.world.messages.values()].find(m => m.text.includes(next.id))?.thread_id, root.id);
     assert.equal(await owner.preview(next.id), null);
@@ -101,7 +145,7 @@ test("Dot and Grok Bot through the Control MCP server", async t => {
     assert.ok(sends.some(r => r.status === "fulfilled"));
     const once = await app.ask(connection.id, parallel);
     assert.equal([...env.world.messages.values()].filter(m => m.text.includes(once.id)).length, 1);
-    assert.equal((await app.requests.cancel(once.id)).status, "cancelled");
+    assert.equal((await call("server", "users/maya/requests/" + once.id + "/cancel", {})).status, "cancelled");
     await db.query("UPDATE assistant_requests SET expires_at=now()-interval '1 minute' WHERE id=$1",[once.id]);
     assert.equal((await app.requests.get(once.id)).status, "cancelled");
     const exp = await app.ask(connection.id, { ...q, idempotencyKey: provider + "-expiry" });
