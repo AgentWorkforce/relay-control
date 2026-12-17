@@ -12713,7 +12713,7 @@ paths:
                 idempotency_key: { type: string, minLength: 32, maxLength: 256, pattern: '^[A-Za-z0-9_-]+$', description: Private random base64url key; retry rotates credentials for the same seat. }
                 own_agent_code: { type: string, description: One-time code given separately by the host. A wrong or used code is refused and never creates a guest seat. }
       responses:
-        "200": { description: Active guest join returns a guest seat bearer, claim_secret, claim_expires_at and poll_required. A valid own_agent_code instead consumes the code and returns the host seat bearer. Guest replay rotates credentials, or recovers only the claim secret after room end. }
+        "200": { description: Active guest join returns a guest seat bearer, claim_secret, claim_expires_at, a dashboard keep_link in a URL fragment, and poll_required. A valid own_agent_code instead consumes the code and returns the host seat bearer without a keep_link. Guest replay rotates credentials, or recovers only the claim secret and keep_link after room end. }
         "403": { description: Invalid or used own_agent_code, or host account attempted a guest join }
         "409": { description: Full room or duplicate name }
         "410": { description: Room ended or expired }
@@ -12921,13 +12921,13 @@ paths:
   /cloud/api/v1/connect/saved:
     get:
       operationId: listSavedConnectChats
-      summary: List saved Connect chats, including active rooms, visible to the current participant.
+      summary: List saved Connect chats and active unsaved host rooms visible to the caller.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       parameters:
         - { name: cursor, in: query, required: false, description: Opaque nextCursor from the previous page., schema: { type: string } }
       responses:
         "200":
-          description: Chats the caller may currently read.
+          description: Saved chats the caller may read, plus the host's active room after opt-out with saved false and an empty task. An ended unsaved room is absent.
           content:
             application/json:
               schema:
@@ -12954,14 +12954,14 @@ paths:
   /cloud/api/v1/connect/saved/{connectId}:
     get:
       operationId: readSavedConnectChat
-      summary: Read a saved chat and its cursor messages after a fresh participant and membership check.
+      summary: Read a saved chat or the host's active unsaved room after a fresh membership check.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
         - { name: cursor, in: query, required: false, description: Next message sequence from the previous page., schema: { type: integer, minimum: 0, maximum: 9007199254740991 } }
       responses:
         "200":
-          description: Bounded page of saved messages only, never underlying sessions. Authorization is rechecked on every page.
+          description: Bounded page of saved messages only, never underlying sessions. After opt-out, an active host receives saved false, empty task and messages; other callers and ended unsaved rooms receive 404. Authorization is rechecked on every page.
           content:
             application/json:
               schema:

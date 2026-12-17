@@ -997,8 +997,8 @@ export class ConnectStore {
     }
     const rows = await this.db.query<{ id: string; task: string; created_at: Date; cursor_at: string;
       expires_at: Date; ended_at: Date | null; state: string; role: "host" | "guest";
-      participant_count: string }>(`
-      SELECT DISTINCT r.id,r.task,r.created_at,r.expires_at,r.ended_at,r.state,s.role,
+      participant_count: string; save_enabled: boolean }>(`
+      SELECT DISTINCT r.id,r.task,r.created_at,r.expires_at,r.ended_at,r.state,r.save_enabled,s.role,
         (SELECT count(*)::text FROM relay_connect_seats active_seat
           WHERE active_seat.room_id=r.id AND active_seat.left_at IS NULL
             AND (active_seat.role<>'host' OR active_seat.own_agent_code_hash IS NULL OR
@@ -1006,19 +1006,21 @@ export class ConnectStore {
         to_char(r.created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS cursor_at
       FROM relay_connect_rooms r
       JOIN relay_connect_seats s ON s.room_id=r.id
-      WHERE r.save_enabled AND s.user_id=$1 AND s.saved_deleted_at IS NULL AND (
+      WHERE s.user_id=$1 AND ((r.save_enabled AND s.saved_deleted_at IS NULL) OR
+        (NOT r.save_enabled AND r.state='active' AND r.expires_at>$3 AND s.role='host')) AND (
         (s.role='host' AND r.workspace_id=$2 AND EXISTS (SELECT 1 FROM organization_memberships m
           WHERE m.user_id=$1 AND m.role<>'guest' AND m.organization_id=r.organization_id))
         OR (s.role='guest' AND s.guest_workspace_id=$2 AND r.host_user_id IS DISTINCT FROM $1 AND
           EXISTS (SELECT 1 FROM workspaces w JOIN organization_memberships m
             ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=$1 AND m.role<>'guest')))
-      ${after ? "AND (r.created_at<$3::timestamptz OR (r.created_at=$3::timestamptz AND r.id<$4::uuid))" : ""}
-      ORDER BY r.created_at DESC,r.id DESC LIMIT 101`, after ? [userId, workspaceId, after.at, after.id] : [userId, workspaceId]);
+      ${after ? "AND (r.created_at<$4::timestamptz OR (r.created_at=$4::timestamptz AND r.id<$5::uuid))" : ""}
+      ORDER BY r.created_at DESC,r.id DESC LIMIT 101`,
+    after ? [userId, workspaceId, this.now(), after.at, after.id] : [userId, workspaceId, this.now()]);
     const page = rows.rows.slice(0, 100);
     const last = page[page.length - 1];
-    return { chats: page.map(row => ({ connectId: row.id, task: row.task,
+    return { chats: page.map(row => ({ connectId: row.id, task: row.save_enabled ? row.task : "",
       createdAt: row.created_at.toISOString(), expiresAt: row.expires_at.toISOString(),
-      endedAt: row.ended_at?.toISOString() ?? null, role: row.role, saved: true,
+      endedAt: row.ended_at?.toISOString() ?? null, role: row.role, saved: row.save_enabled,
       state: row.state === "active" && row.expires_at <= this.now() ? "expired" : row.state,
       participantCount: row.state === "active" && row.expires_at > this.now()
         ? Number(row.participant_count) : 0 })),
@@ -1028,7 +1030,7 @@ export class ConnectStore {
 
   async readSaved(roomId: string, userId: string, workspaceId: string, afterSeq = 0, address?: string) {
     return this.admittedParticipant(roomId, userId, workspaceId, "read", () =>
-      this.readSavedUnchecked(roomId, userId, workspaceId, afterSeq), address, true);
+      this.readSavedUnchecked(roomId, userId, workspaceId, afterSeq), address);
   }
 
   private async readSavedUnchecked(roomId: string, userId: string, workspaceId: string, afterSeq = 0) {
@@ -1038,44 +1040,45 @@ export class ConnectStore {
       // The authorization check, room metadata, and page must see one snapshot.
       await tx.exec("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ READ ONLY");
       const room = await roomFor(tx, roomId);
-      if (!room.save_enabled) throw missing();
+      if (!room.save_enabled && (room.state !== "active" || room.expires_at <= this.now())) throw missing();
       const access = await tx.query<{ id: string; role: "host" | "guest" }>(`SELECT s.id,s.role FROM relay_connect_seats s JOIN relay_connect_rooms r ON r.id=s.room_id
-        WHERE s.room_id=$1 AND s.user_id=$2 AND s.saved_deleted_at IS NULL AND (
+        WHERE s.room_id=$1 AND s.user_id=$2 AND ((r.save_enabled AND s.saved_deleted_at IS NULL) OR
+          (NOT r.save_enabled AND r.state='active' AND r.expires_at>$4 AND s.role='host')) AND (
         (s.role='host' AND $3=r.workspace_id AND EXISTS (SELECT 1 FROM organization_memberships m
           WHERE m.user_id=$2 AND m.role<>'guest' AND m.organization_id=r.organization_id))
         OR (s.role='guest' AND s.guest_workspace_id=$3 AND r.host_user_id IS DISTINCT FROM $2 AND
           EXISTS (SELECT 1 FROM workspaces w JOIN organization_memberships m
             ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=$2 AND m.role<>'guest')))
-        `, [roomId, userId, workspaceId]);
+        `, [roomId, userId, workspaceId, this.now()]);
       if (!access.rows.length) throw missing();
       const participants = await tx.query<{ name: string; role: "host" | "guest";
         joined_at: Date; left_at: Date | null }>(`SELECT name,role,joined_at,left_at FROM relay_connect_seats
         WHERE room_id=$1 AND (role<>'host' OR own_agent_code_hash IS NULL OR
           token_hash IS NOT NULL OR binding_hash IS NOT NULL) ORDER BY joined_at,id`, [roomId]);
-      const messages = await tx.query<{ seq: string; name: string; side: "host" | "guest";
+      const messages = room.save_enabled ? (await tx.query<{ seq: string; name: string; side: "host" | "guest";
         is_system: boolean; text: string; created_at: Date }>(`
         SELECT m.seq::text,CASE WHEN m.is_system THEN 'system' ELSE s.name END AS name,
           s.role AS side,m.is_system,m.text,m.created_at FROM relay_connect_saved_messages m
         JOIN relay_connect_seats s ON s.id=m.sender_seat_id WHERE m.room_id=$1 AND m.seq>$2
         AND EXISTS (SELECT 1 FROM relay_connect_saved_visibility v WHERE v.room_id=m.room_id
           AND v.seq=m.seq AND v.seat_id=ANY($3::uuid[]))
-        ORDER BY m.seq LIMIT 101`, [roomId, afterSeq, access.rows.map(row => row.id)]);
+        ORDER BY m.seq LIMIT 101`, [roomId, afterSeq, access.rows.map(row => row.id)])).rows : [];
       const page: Array<{ seq: number; sender: string; text: string; createdAt: string;
         side?: "host" | "guest" }> = [];
       let bytes = Buffer.byteLength(JSON.stringify({ connectId: roomId, task: room.task, messages: [], nextCursor: null })) + 64;
       let more = false;
-      for (const row of messages.rows) {
+      for (const row of messages) {
         const message = { seq: Number(row.seq), sender: row.name, text: row.text,
           createdAt: row.created_at.toISOString(), ...(!row.is_system ? { side: row.side } : {}) };
         const size = Buffer.byteLength(JSON.stringify(message)) + 1;
         if (page.length >= 100 || (page.length > 0 && bytes + size > 256 * 1024)) { more = true; break; }
         page.push(message); bytes += size;
       }
-      return { connectId: roomId, task: room.task, messages: page,
+      return { connectId: roomId, task: room.save_enabled ? room.task : "", messages: page,
         createdAt: room.created_at.toISOString(), expiresAt: room.expires_at.toISOString(),
         endedAt: room.ended_at?.toISOString() ?? null,
         state: room.state === "active" && room.expires_at <= this.now() ? "expired" : room.state,
-        role: access.rows[0]!.role, saved: true,
+        role: access.rows[0]!.role, saved: room.save_enabled,
         participants: participants.rows.map(row => ({ name: row.name, role: row.role, side: row.role,
           joinedAt: row.joined_at.toISOString(),
           leftAt: (row.left_at ?? room.ended_at ??

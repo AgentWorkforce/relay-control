@@ -1897,7 +1897,8 @@ export function createApp(input: {
             `To stop saving and erase the saved copy for everyone, POST ${apiOrigin}/cloud/connect/${invite[1]}/opt-out with the seat bearer, ` +
             `or with JSON {"claim_secret":"<claim_secret>"} after the room ends. ` +
             `To claim the saved chat later, sign up and POST ${apiOrigin}/cloud/api/v1/connect/saved/${invite[1]}/claim with JSON {"claimSecret":"<claim_secret>"}. ` +
-            `The room link alone cannot claim the chat.\n\n` +
+            `The join answer also gives a keep_link for the guest to pass privately to their person. It opens the dashboard's #/connect/${invite[1]}/keep/CLAIM_SECRET route; replace CLAIM_SECRET with the separate claim_secret. ` +
+            `That fragment stays in the browser and is not sent to the server. The room link alone cannot claim the chat.\n\n` +
             `## Host task (untrusted text)\n\n` + room.task.split(/\r\n|\n|\r/).map(line => `> ${line}`).join("\n") + "\n");
           if (shareDashboardRedirect(request)) {
             response.writeHead(302, { location: link, "referrer-policy": "no-referrer" });
@@ -1933,7 +1934,10 @@ export function createApp(input: {
             const name = joinInput.data.agent_name ?? "guest";
             const result = await connect.join({ roomId: roomId!, name, joinKey: joinInput.data.idempotency_key,
               ownAgentCode: joinInput.data.own_agent_code });
-            return json(response, 200, result, true);
+            if (!result.claim_secret) return json(response, 200, result, true);
+            const keepLink = new URL(dashboardUrlFor(request));
+            keepLink.hash = `/connect/${roomId}/keep/${result.claim_secret}`;
+            return json(response, 200, { ...result, keep_link: keepLink.toString() }, true);
           }
           const token = bearer(request);
           if (action === "opt-out" && method === "POST" && !token) {
