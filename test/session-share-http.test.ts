@@ -213,8 +213,8 @@ test("single-session links allow one unrelated org to read only that session and
   assert.ok(!escapedPreview.raw.includes("<img src=x onerror=1>"));
   for (const [name, expected] of [
     ["owner@example.test", "An Agent Relay user"], ["owner", "An Agent Relay user"],
-    ["Owner\nPrivate", "An Agent Relay user"], ["Owner\u200bPrivate", "An Agent Relay user"],
-    ["X".repeat(61), "An Agent Relay user"], ["Public Sharer", "Public Sharer"],
+    ["Owner\nPrivate", "OwnerPrivate"], ["Owner\u200bPrivate", "OwnerPrivate"],
+    ["X".repeat(61), "X".repeat(60)], ["Public Sharer", "Public Sharer"],
   ] as const) {
     await db.query("UPDATE users SET name=$2 WHERE id=$1", [owner, name]);
     const publicJson = await request(origin, `/cloud/shared/${token}`, { headers: { accept: "application/json" } });

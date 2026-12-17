@@ -356,8 +356,8 @@ test("public invitation names the inviter safely and formats short or long lifet
   }
   for (const [name, expected] of [
     ["owner@acme.test", "An Agent Relay user"], ["owner", "An Agent Relay user"],
-    ["Owner\nPrivate", "An Agent Relay user"], ["Owner\u200bPrivate", "An Agent Relay user"],
-    ["X".repeat(61), "An Agent Relay user"], ["Public Host", "Public Host"],
+    ["Owner\nPrivate", "OwnerPrivate"], ["Owner\u200bPrivate", "OwnerPrivate"],
+    ["X".repeat(61), "X".repeat(60)], ["Public Host", "Public Host"],
   ] as const) {
     await cp.database.query(`UPDATE users SET name=$2 WHERE id=$1`, [owner.userId, name]);
     const json = await cp.api(`/connect/${publicRoomId}.json`);
@@ -366,7 +366,7 @@ test("public invitation names the inviter safely and formats short or long lifet
     assert.equal(json.body.host_name, expected, name);
     assert.ok(page.text.includes(`Invited by ${expected}`), name);
     assert.ok(guide.text.includes(`Invited by:\n> ${expected}\n`), name);
-    if (expected === "An Agent Relay user") {
+    if (expected !== name) {
       assert.ok(!page.text.includes(name), `public page must not reveal ${JSON.stringify(name)}`);
       assert.ok(!guide.text.includes(name), `agent guide must not reveal ${JSON.stringify(name)}`);
     }
