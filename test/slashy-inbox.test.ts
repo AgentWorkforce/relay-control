@@ -17,7 +17,7 @@ import {
 } from "../src/mcp/slashy.js";
 import { planToolGroups } from "../src/mcp/catalog.js";
 import { issueSlashyTrustToken, slashyTrustKey } from "../src/mcp/slashy-trust.js";
-import { SLASHY_TRUST_TTL_MS } from "../src/mcp/slashy-trust-store.js";
+import { clearedSlashyTrust, SLASHY_TRUST_TTL_MS } from "../src/mcp/slashy-trust-store.js";
 import { answerQuestion } from "../src/human-inbox/questions.js";
 import { PGliteDatabase, listen, close } from "./support/harness.js";
 import { createRelaycastWorld } from "./support/relaycast-world.js";
@@ -466,6 +466,61 @@ test("two identical Slashy trust requests at once leave exactly one owner questi
   assert.equal(pending.questionId, open[0]!.id);
   await f.answer("APPROVE");
   assert.equal((await f.read()).mayUse.get(f.helper.name), true);
+});
+
+test("a clear that lands while a Slashy trust request is being opened supersedes it: its later approval can't widen trust", async t => {
+  const f = await trustWorld(t);
+  const query = f.database.query.bind(f.database);
+  let raced = false;
+  (f.database as any).query = async (sql: string, params?: unknown[]) => {
+    if (!raced && sql.includes("SET slashy_trust_pending=$4")) {
+      raced = true;
+      // The owner clears trust after this call read it and opened its question, before it records the request.
+      await query("UPDATE mcp_oauth_grants SET slashy_trust=$2::jsonb, slashy_trust_pending=NULL WHERE id=$1",
+        [f.owner.grantId, JSON.stringify(clearedSlashyTrust())]);
+    }
+    return query(sql, params as any);
+  };
+  t.after(() => { (f.database as any).query = query; });
+  const stale = await f.tool("connect_slashy_inbox", { trusted_agents: [f.helper.name] });
+  assert.ok(raced, "the clear ran mid-request");
+  assert.equal(stale.isError, true);
+  assert.match(JSON.stringify(stale.content), /changed while this ran/);
+  (f.database as any).query = query;
+  assert.equal((await query<{ pending: unknown }>("SELECT slashy_trust_pending AS pending FROM mcp_oauth_grants WHERE id=$1",
+    [f.owner.grantId])).rows[0]!.pending, null);
+  const questions = (await query<{ cancelled_at: unknown }>("SELECT cancelled_at FROM human_inbox_questions WHERE workspace_id=$1",
+    [f.owner.workspaceId])).rows;
+  assert.equal(questions.length, 1);
+  assert.notEqual(questions[0]!.cancelled_at, null, "the stale question was withdrawn");
+  assert.deepEqual((await f.stored()).agents, []);
+  assert.equal((await f.read()).mayUse.get(f.helper.name), false);
+});
+
+test("a legacy Slashy token's agents are re-checked as the owner's own at use", async t => {
+  const f = await trustWorld(t);
+  const token = issueSlashyTrustToken(slashyTrustKey(KEYRING.active.key), f.binding, [f.helper.id]).token;
+  assert.equal((await f.read({ trust_token: token })).mayUse.get(f.helper.name), true);
+  await f.database.query("DELETE FROM hosted_relay_participants WHERE agent_remote_id=$1", [f.helper.id]);
+  const read = await f.read({ trust_token: token });
+  assert.equal(read.data.trust_token_status, "ok");
+  assert.equal(read.mayUse.get(f.helper.name), false);
+});
+
+test("trust stored without a revision (as Cloud writes it) can still be widened with the owner's approval", async t => {
+  const f = await trustWorld(t);
+  const other = f.world.addAgent("fake-helper-two");
+  await f.database.query(`INSERT INTO hosted_relay_participants(id,workspace_id,user_id,relaycast_workspace_id,agent_name,agent_remote_id,token_ciphertext)
+    VALUES ($1,$2,$3,'fake-workspace',$4,$5,'unused')`, [randomUUID(), f.owner.workspaceId, f.owner.userId, other.name, other.id]);
+  const now = Date.now();
+  await f.database.query("UPDATE mcp_oauth_grants SET slashy_trust=$2::jsonb WHERE id=$1", [f.owner.grantId, JSON.stringify({ v: 1,
+    agents: [{ id: f.helper.id, name: f.helper.name }], approvedAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + SLASHY_TRUST_TTL_MS).toISOString() })]);
+  assert.equal((await f.read()).mayUse.get(f.helper.name), true);
+  await f.trustApproved([f.helper.name, other.name]);
+  const read = await f.read();
+  assert.equal(read.mayUse.get(f.helper.name), true);
+  assert.deepEqual((await f.stored()).agents.map((agent: any) => agent.id).sort(), [f.helper.id, other.id].sort());
 });
 
 test("without an owner inbox on the install, Slashy can't widen trust and is told why", async t => {

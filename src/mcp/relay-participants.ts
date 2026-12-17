@@ -2554,7 +2554,7 @@ function createRelayService(context: McpContext) {
      * the open request. Null when the owner inbox is off on this install or this is not an OAuth connection.
      */
     // Async like every service method: relayService fences each one for OAuth connections.
-    async requestSlashyTrust(agents: readonly SlashyTrustedAgent[], removes: readonly string[]):
+    async requestSlashyTrust(agents: readonly SlashyTrustedAgent[], removes: readonly string[], current: ActiveSlashyTrust | null):
       Promise<{ questionId: string; expiresAt: string | null } | null> {
       const binding = trustBinding();
       if (!binding || !agents.length || !context.approvalsPageEnabled) return null;
@@ -2572,12 +2572,14 @@ function createRelayService(context: McpContext) {
       }, context.now);
       const pending: PendingSlashyTrust = { v: 1, questionId: question.request_id, requesterAgentId: requester.agentId,
         agents: agents.map(trusted => ({ id: trusted.id, name: trusted.name })), requestedAt: question.created_at, expiresAt: question.expires_at };
-      // Recorded only over the request this call read, so two calls racing each other never leave an owner question
-      // that approves nothing: the one that loses withdraws its own question and reports the winner's.
+      // Recorded only over the request and the trust this call read. Two calls racing each other never leave an owner
+      // question that approves nothing (the loser withdraws its own question and reports the winner's), and a clear or
+      // narrowing that lands while the question is opened supersedes it, so its later approval can never undo that.
       const rows = (await database.query<{ id: string }>(`UPDATE mcp_oauth_grants SET slashy_trust_pending=$4::jsonb
         WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND revoked_at IS NULL
-          AND (($5::text IS NULL AND slashy_trust_pending IS NULL) OR slashy_trust_pending->>'questionId'=$5) RETURNING id`,
-      [binding.grantId, binding.userId, binding.workspaceId, JSON.stringify(pending), previous])).rows;
+          AND (($5::text IS NULL AND slashy_trust_pending IS NULL) OR slashy_trust_pending->>'questionId'=$5)
+          AND (($6::text IS NULL AND slashy_trust IS NULL) OR (slashy_trust - 'expiresAt') = ($6::jsonb - 'expiresAt')) RETURNING id`,
+      [binding.grantId, binding.userId, binding.workspaceId, JSON.stringify(pending), previous, current ? current.snapshot ?? "{}" : null])).rows;
       if (rows.length !== 1) {
         await withdrawSlashyTrustQuestion(question.request_id, requester.agentId);
         const winner = await pendingSlashyTrust();
@@ -2603,11 +2605,11 @@ function createRelayService(context: McpContext) {
       const rows = (await database.query<{ trust: StoredSlashyTrust }>(`UPDATE mcp_oauth_grants
         SET slashy_trust=jsonb_set(jsonb_set(slashy_trust, '{agents}', (SELECT coalesce(jsonb_agg(agent), '[]'::jsonb)
               FROM jsonb_array_elements(slashy_trust->'agents') AS agent WHERE agent->>'id' = ANY($5::text[]))),
-            '{changedAt}', to_jsonb($6::text)),
+            '{changedAt}', to_jsonb($6::text)) || jsonb_build_object('rev', $7::text),
           slashy_trust_pending=NULL
         WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND revoked_at IS NULL AND slashy_trust->>'approvedAt'=$4
         RETURNING slashy_trust AS trust`,
-      [binding.grantId, binding.userId, binding.workspaceId, current.approvedAt, [...new Set(ids)], new Date().toISOString()])).rows;
+      [binding.grantId, binding.userId, binding.workspaceId, current.approvedAt, [...new Set(ids)], new Date().toISOString(), randomUUID()])).rows;
       return rows.length === 1 ? rows[0]!.trust : false;
     },
     /** The owner asked to trust no agents: stored as an explicit empty list, so no legacy token or pending request applies. */
@@ -2712,7 +2714,19 @@ function createRelayService(context: McpContext) {
         const ids = new Set([...stored.agentIds].filter(id => !storedSenders.includes(id) || owned.has(id)));
         stored = { ...stored, agentIds: ids, agents: stored.agents.filter(agent => ids.has(agent.id)) };
       }
-      const isTrusted = (id: string) => stored ? stored.agentIds.has(id) : trust?.status === "ok" && trust.agentIds.has(id);
+      // A legacy token's agents get the same re-check at use: a token outlives the check at issue by up to 30 days.
+      let tokenIds = !stored && trust?.status === "ok" ? trust.agentIds : new Set<string>();
+      const tokenSenders = [...new Set(messages.flatMap(message => message.sender_id && tokenIds.has(message.sender_id) ? [message.sender_id] : []))];
+      if (tokenSenders.length) {
+        let owned = new Set<string>();
+        try {
+          owned = await ownedAgentIds(tokenSenders);
+        } catch {
+          console.warn("[mcp] slashy token trust ownership check failed");
+        }
+        tokenIds = new Set([...tokenIds].filter(id => !tokenSenders.includes(id) || owned.has(id)));
+      }
+      const isTrusted = (id: string) => stored ? stored.agentIds.has(id) : tokenIds.has(id);
       const enriched = messages.map(message => {
         const base = { ...message, sender_address: context.slashy ? pinnedAddress(message) : message.sender ? addresses.get(message.sender) ?? null : null,
           ...(ownerSenders ? (() => {

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { SLASHY_MAX_TRUSTED_AGENTS } from "./slashy-trust.js";
 
 /**
@@ -6,7 +7,7 @@ import { SLASHY_MAX_TRUSTED_AGENTS } from "./slashy-trust.js";
  * check_relay_inbox reads it on every run, so Slashy's reminder never carries
  * a token for it and nothing has to be copied between runs or reconnects.
  * Each time a trusted agent's message is read the lapse moves to 30 days out,
- * so trust ends only after 30 days without use.
+ * so trust ends 30 to 31 days after its last use (the extra day is the renewal write window).
  *
  * The stored shape matches Cloud's packages/web/lib/mcp/slashy-trust-store.ts,
  * so a grant copied between the two reads the same.
@@ -16,14 +17,20 @@ export const SLASHY_TRUST_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 export const SLASHY_TRUST_RENEW_AFTER_MS = 24 * 60 * 60 * 1000;
 
 export type SlashyTrustedAgent = { id: string; name: string };
-/** changedAt: the last time the owner narrowed or cleared the list (approvedAt when absent). */
-export type StoredSlashyTrust = { v: 1; agents: SlashyTrustedAgent[]; approvedAt: string; expiresAt: string; changedAt?: string };
-export type ActiveSlashyTrust = { agents: SlashyTrustedAgent[]; agentIds: Set<string>; approvedAt: string; expiresAt: string };
+/**
+ * changedAt: the last time the owner narrowed or cleared the list (approvedAt when absent). rev: a fresh random value on
+ * every decision (approval, narrowing, clear; never on a renewal), so a write can require that trust did not change
+ * since it was read. Cloud's reader ignores it.
+ */
+export type StoredSlashyTrust = { v: 1; agents: SlashyTrustedAgent[]; approvedAt: string; expiresAt: string; changedAt?: string; rev?: string };
+/** snapshot: the stored value exactly as read (JSON), so a write can require it is unchanged apart from a renewal. */
+export type ActiveSlashyTrust = { agents: SlashyTrustedAgent[]; agentIds: Set<string>; approvedAt: string; expiresAt: string; rev?: string;
+  snapshot?: string };
 
 export function newStoredSlashyTrust(agents: readonly SlashyTrustedAgent[], now = Date.now()): StoredSlashyTrust {
   const byId = new Map(agents.map(agent => [agent.id, agent.name] as const));
   return { v: 1, agents: [...byId].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0).map(([id, name]) => ({ id, name })),
-    approvedAt: new Date(now).toISOString(), expiresAt: new Date(now + SLASHY_TRUST_TTL_MS).toISOString() };
+    approvedAt: new Date(now).toISOString(), expiresAt: new Date(now + SLASHY_TRUST_TTL_MS).toISOString(), rev: randomUUID() };
 }
 
 /**
@@ -34,7 +41,7 @@ export function newStoredSlashyTrust(agents: readonly SlashyTrustedAgent[], now 
 export function clearedSlashyTrust(now = Date.now()): StoredSlashyTrust {
   const at = new Date(now).toISOString();
   return { v: 1, agents: [], approvedAt: at, changedAt: at,
-    expiresAt: new Date(now + SLASHY_TRUST_TTL_MS + SLASHY_TRUST_RENEW_AFTER_MS).toISOString() };
+    expiresAt: new Date(now + SLASHY_TRUST_TTL_MS + SLASHY_TRUST_RENEW_AFTER_MS).toISOString(), rev: randomUUID() };
 }
 
 /**
@@ -52,6 +59,7 @@ export function readSlashyTrust(value: unknown, now = Date.now()): SlashyTrustRe
   if (value === null || value === undefined) return { status: "none" };
   const active = activeSlashyTrust(value, Number.NEGATIVE_INFINITY);
   if (!active) return { status: "malformed" };
+  active.snapshot = JSON.stringify(value);
   return Date.parse(active.expiresAt) <= now ? { status: "lapsed", trust: active } : { status: "active", trust: active };
 }
 
@@ -63,12 +71,14 @@ export function activeSlashyTrust(value: unknown, now = Date.now()): ActiveSlash
   const stored = value as Partial<StoredSlashyTrust>;
   if (stored.v !== 1 || !Array.isArray(stored.agents) || stored.agents.length > SLASHY_MAX_TRUSTED_AGENTS
     || !isTimestamp(stored.approvedAt) || !isTimestamp(stored.expiresAt)
-    || (stored.changedAt !== undefined && !isTimestamp(stored.changedAt))) return null;
+    || (stored.changedAt !== undefined && !isTimestamp(stored.changedAt))
+    || (stored.rev !== undefined && (typeof stored.rev !== "string" || !stored.rev))) return null;
   if (!stored.agents.every(agent => agent && typeof agent.id === "string" && agent.id.length > 0
     && typeof agent.name === "string" && agent.name.length > 0)) return null;
   if (Date.parse(stored.expiresAt) <= now) return null;
   return { agents: stored.agents.map(agent => ({ id: agent.id, name: agent.name })),
-    agentIds: new Set(stored.agents.map(agent => agent.id)), approvedAt: stored.approvedAt, expiresAt: stored.expiresAt };
+    agentIds: new Set(stored.agents.map(agent => agent.id)), approvedAt: stored.approvedAt, expiresAt: stored.expiresAt,
+    ...(stored.rev ? { rev: stored.rev } : {}) };
 }
 
 /**
@@ -113,7 +123,7 @@ export function slashyTrustQuestion(slashyAgent: string, agents: readonly Slashy
     `Slashy (${slashyAgent}) asks to let ${agents.length === 1 ? "this agent" : "these agents"} read, search and act on your mail, calendar and accounts through it:`,
     agents.map(agent => `@${agent.name} (id ${agent.id})`).join(", ") + ".",
     removes.length ? `This replaces the agents trusted now: it stops trusting ${removes.map(name => `@${name}`).join(", ")}.` : "",
-    "Trust renews while they use it and ends after 30 days without use.",
+    "Trust renews while they use it and ends 30 to 31 days after they last use it.",
     "Answer APPROVE only if you asked Slashy for this yourself. Any other answer declines, and nothing changes.",
   ].filter(Boolean).join(" ");
 }

@@ -98,7 +98,7 @@ export function slashyReminderArguments(agent: string, intervalMinutes = SLASHY_
 /** What the calling Slashy agent does with connect_slashy_inbox's result. Returned as data, not server instructions. */
 function trustSentence(state: TrustState): string {
   const trust = state.trust;
-  if (state.approved && !trust) return `The user's own Agent Relay person identity and the agents they trusted (${state.approved.agents.map(agent => agent.name).join(", ")}) can ask it to use their mail, calendar or accounts; everyone else gets only answers that are safe to share. That trust is kept on this connection, so the reminder carries no token for it: it renews whenever those agents use it and ends after 30 days without use. To stop trusting them, call connect_slashy_inbox with trusted_agents: [] when the user asks.`;
+  if (state.approved && !trust) return `The user's own Agent Relay person identity and the agents they trusted (${state.approved.agents.map(agent => agent.name).join(", ")}) can ask it to use their mail, calendar or accounts; everyone else gets only answers that are safe to share. That trust is kept on this connection, so the reminder carries no token for it: it renews whenever those agents use it and ends 30 to 31 days after they last use it. To stop trusting them, call connect_slashy_inbox with trusted_agents: [] when the user asks.`;
   if (!trust) return "Only the user's own Agent Relay person identity can ask it to use their mail, calendar or accounts; their agents, and everyone else, get only answers that are safe to share.";
   return `The user's own Agent Relay person identity and the agents they trusted (${trust.agents.map(agent => agent.name).join(", ")}) can ask it to use their mail, calendar or accounts; everyone else gets only answers that are safe to share. That trust expires ${trust.expiresAt.slice(0, 10)}: before then, call connect_slashy_inbox again with the same trusted_agents to keep it.`;
 }
@@ -178,7 +178,7 @@ export function registerSlashyInboxTools(server: McpServer, context: McpContext)
     } catch (error) { return relayFailure(error); }
   };
   server.registerTool("connect_slashy_inbox", {
-    description: "Connect this Slashy to its Agent Relay inbox in one call. Joins (or reuses) the agent approved for this connection and returns inbox_address, the exact arguments for Slashy's own set_reminder (a recurring background reminder that reads and answers the inbox), and next_steps for the calling Slashy agent. The reminder uses the owner's mail, calendar or accounts only for messages Agent Relay marks sender_may_use_private_data: the owner's own person identity, plus any of the owner's own agents named in trusted_agents once the owner approves them in their own Agent Relay owner inbox (the approval is kept on this connection, so every reminder run and reconnect sees it without a token; renewed while used, ended after 30 days without use). Everyone else gets only answers that are safe to share. Idempotent: repeating it returns the same reminder name. Slashy runs the reminder; Agent Relay never polls.",
+    description: "Connect this Slashy to its Agent Relay inbox in one call. Joins (or reuses) the agent approved for this connection and returns inbox_address, the exact arguments for Slashy's own set_reminder (a recurring background reminder that reads and answers the inbox), and next_steps for the calling Slashy agent. The reminder uses the owner's mail, calendar or accounts only for messages Agent Relay marks sender_may_use_private_data: the owner's own person identity, plus any of the owner's own agents named in trusted_agents once the owner approves them in their own Agent Relay owner inbox (the approval is kept on this connection, so every reminder run and reconnect sees it without a token; renewed while used, ended 30 to 31 days after the last use). Everyone else gets only answers that are safe to share. Idempotent: repeating it returns the same reminder name. Slashy runs the reminder; Agent Relay never polls.",
     inputSchema: {
       interval_minutes: z.number().int().min(SLASHY_MIN_INTERVAL_MINUTES).max(SLASHY_MAX_INTERVAL_MINUTES)
         .optional().describe(`How often the reminder reads the inbox: ${SLASHY_MIN_INTERVAL_MINUTES} to ${SLASHY_MAX_INTERVAL_MINUTES} minutes. Omit it to keep an existing reminder\'s schedule (a new reminder uses ${SLASHY_DEFAULT_INTERVAL_MINUTES} minutes); pass it only when the user asks for a different interval.`),
@@ -217,7 +217,7 @@ export function registerSlashyInboxTools(server: McpServer, context: McpContext)
         const wanted = new Set(ids);
         let pending: Awaited<ReturnType<typeof service.requestSlashyTrust>>;
         try {
-          pending = await service.requestSlashyTrust(agents, current?.agents.filter(agent => !wanted.has(agent.id)).map(agent => agent.name) ?? []);
+          pending = await service.requestSlashyTrust(agents, current?.agents.filter(agent => !wanted.has(agent.id)).map(agent => agent.name) ?? [], current);
         } catch (error) {
           if (error instanceof RelayToolError) throw error;
           console.warn("[slashy-trust] approval request failed", { error: error instanceof Error ? error.name : "unknown" });

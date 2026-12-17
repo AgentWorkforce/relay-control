@@ -118,9 +118,11 @@ next `check_relay_inbox` (or `connect_slashy_inbox`) applies the answer:
 - Any other answer, an expiry or a cancellation drops the request, and nothing
   changes.
 
-Repeating the same list while it waits reuses the open request; a request is
-recorded only over the one its call read, so of two racing calls the loser
-withdraws its own question. The agents
+Repeating the same list while it waits reuses the open request. A request is
+recorded only over the pending request and the stored trust its call read
+(apart from a renewal), so of two racing calls the loser withdraws its own
+question, and a clear or narrowing that lands while a question is opened
+supersedes it: that question is withdrawn and can never widen trust. The agents
 trusted before stay trusted until the owner approves. Without an owner inbox on
 the install (`SELFHOST_APPROVALS_PAGE` off), a widening request is refused.
 
@@ -133,8 +135,9 @@ the install (`SELFHOST_APPROVALS_PAGE` off), a widening request is refused.
 - Each stored agent is re-checked as the owner's own (Control's journals) when
   its message is read; one that no longer is gets no trust. An unreadable check
   trusts none of them.
-- Trust lapses after 30 days without use. Reading a trusted agent's message
-  moves the lapse 30 days (plus one day) out, at most once a day. A lapsed list
+- Trust lapses 30 to 31 days after its last use. Reading a trusted agent's
+  message moves the lapse 30 days (plus a one-day write window) out, at most
+  once a day. A lapsed list
   is still the owner's decision: it trusts no agents. It never revives a legacy
   token, and trusting the agents again needs the owner again.
 - A store that can't be read, holds a malformed value (including a malformed
@@ -149,7 +152,8 @@ the install (`SELFHOST_APPROVALS_PAGE` off), a widening request is refused.
 ### Legacy trust tokens (`src/mcp/slashy-trust.ts`)
 
 Reminders set up before stored trust pass a token. It applies only while
-nothing is stored on the grant. It is checked against the keyring's active key
+nothing was ever stored on the grant, and its agents get the same re-check as
+the owner's own at use. It is checked against the keyring's active key
 and then its previous key, so rotating the key no longer voids every token at
 once. `connect_slashy_inbox` no longer issues tokens.
 
