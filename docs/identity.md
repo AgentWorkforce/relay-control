@@ -1839,13 +1839,18 @@ list, workspace list, sessions, policy or Relay messages.
 - **Other services** see `role: "guest"` with empty `scopes` from token
   introspection, so a service that does not know the role grants nothing. Control
   mints no session-read token for a guest.
-- **Making a member a guest** ends what removal ends: MCP connections, desktop
-  enrollment keys and the sessions they provisioned, Relay identities, provider
-  bindings, team membership and the shares they created. Sessions shared with
-  them stay. A Relaycast workspace key their machine already holds is not
-  rotated, as on removal.
-- Auto-join domains and enrollment keys add people as `member`, and neither
-  changes an existing guest.
+- **Making a member a guest** ends what removal ends, because the membership row
+  is replaced: they are signed out everywhere and lose MCP connections, desktop
+  enrollment keys, Relay and Desktop identities, provider bindings, machines,
+  Connect host seats, team and directory membership, and the shares they
+  created. They sign in again as a guest. Sessions shared with them stay. As on
+  removal, a Relaycast workspace key their machine already holds is not rotated,
+  and a session-read token issued earlier works until it expires.
+- **New checks of membership** must exclude guests (`role <> 'guest'`) unless
+  they serve the routes above. A membership row alone does not mean access.
+- Auto-join domains and enrollment keys add people as `member`. Auto-join does
+  not change an existing guest, and an enrollment key for one is refused (409
+  `guest_not_allowed`).
 
 Per-person and per-group session access (relaygate) does not reach guests yet:
 Control gives them no read token to use it with. Migration 0127 allows the role.

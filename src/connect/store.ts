@@ -53,7 +53,7 @@ async function seatFor(tx: SqlExecutor, roomId: string, proof: { binding?: strin
   if (!row.rows[0]) throw forbidden();
   if (row.rows[0].role === "host") {
     const member = await tx.query(`SELECT 1 FROM relay_connect_rooms r JOIN organization_memberships m
-      ON m.organization_id=r.organization_id WHERE r.id=$1 AND r.host_user_id=$2 AND m.user_id=$2`,
+      ON m.organization_id=r.organization_id WHERE r.id=$1 AND r.host_user_id=$2 AND m.user_id=$2 AND m.role<>'guest'`,
       [roomId, row.rows[0].user_id]);
     if (!member.rows.length) throw forbidden();
   }
@@ -74,10 +74,10 @@ async function clearUnclaimedTask(tx: SqlExecutor, roomId: string, now: Date): P
     AND NOT EXISTS (SELECT 1 FROM relay_connect_seats s WHERE s.room_id=r.id
       AND s.saved_deleted_at IS NULL AND (
         (s.role='host' AND r.workspace_id IS NOT NULL AND s.user_id=r.host_user_id AND
-          EXISTS (SELECT 1 FROM organization_memberships m WHERE m.user_id=s.user_id AND m.organization_id=r.organization_id))
+          EXISTS (SELECT 1 FROM organization_memberships m WHERE m.user_id=s.user_id AND m.role<>'guest' AND m.organization_id=r.organization_id))
         OR (s.role='guest' AND s.user_id IS NOT NULL AND
           EXISTS (SELECT 1 FROM workspaces w JOIN organization_memberships m
-            ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=s.user_id))
+            ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=s.user_id AND m.role<>'guest'))
         OR (s.role='guest' AND s.claim_hash IS NOT NULL AND s.claim_expires_at>$2)))`, [roomId, now]);
 }
 
@@ -88,10 +88,10 @@ async function deleteInvisibleSaved(tx: SqlExecutor, roomId: string, now: Date):
     WHERE v.room_id=sm.room_id AND v.seq=sm.seq AND s.saved_deleted_at IS NULL AND (
       (s.role='host' AND r.workspace_id IS NOT NULL AND s.user_id=r.host_user_id AND
         EXISTS (SELECT 1 FROM organization_memberships m
-          WHERE m.user_id=s.user_id AND m.organization_id=r.organization_id))
+          WHERE m.user_id=s.user_id AND m.role<>'guest' AND m.organization_id=r.organization_id))
       OR (s.role='guest' AND s.user_id IS NOT NULL AND r.host_user_id IS DISTINCT FROM s.user_id AND
         EXISTS (SELECT 1 FROM workspaces w JOIN organization_memberships m
-          ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=s.user_id))
+          ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=s.user_id AND m.role<>'guest'))
       OR (s.role='guest' AND s.claim_hash IS NOT NULL AND s.claim_expires_at>$2)))`, [roomId, now]);
 }
 
@@ -168,7 +168,7 @@ export class ConnectStore {
     const rows = await this.db.query<{ id: string; role: Seat["role"] }>(`SELECT s.id,s.role FROM relay_connect_seats s JOIN relay_connect_rooms r ON r.id=s.room_id
       WHERE s.room_id=$1 AND s.${column}=$2 ${includeLeft ? "" : "AND s.left_at IS NULL"}
       AND (s.role<>'host' OR EXISTS (SELECT 1 FROM organization_memberships m
-        WHERE m.organization_id=r.organization_id AND m.user_id=r.host_user_id)) LIMIT 1`,
+        WHERE m.organization_id=r.organization_id AND m.user_id=r.host_user_id AND m.role<>'guest')) LIMIT 1`,
       [roomId, hashSecret(secret)]);
     if (!rows.rows.length) throw forbidden();
     return rows.rows[0]!;
@@ -198,10 +198,10 @@ export class ConnectStore {
     const rows = await this.db.query<{ id: string; role: Seat["role"] }>(`SELECT s.id,s.role FROM relay_connect_rooms r JOIN relay_connect_seats s ON s.room_id=r.id
       WHERE r.id=$1 AND s.user_id=$2 ${requireSaved ? "AND r.save_enabled AND s.saved_deleted_at IS NULL" : ""}
       AND ((s.role='host' AND r.workspace_id=$3 AND EXISTS (SELECT 1 FROM organization_memberships m
-        WHERE m.user_id=$2 AND m.organization_id=r.organization_id))
+        WHERE m.user_id=$2 AND m.role<>'guest' AND m.organization_id=r.organization_id))
       OR (s.role='guest' AND s.guest_workspace_id=$3 AND r.host_user_id IS DISTINCT FROM $2 AND
         EXISTS (SELECT 1 FROM workspaces w JOIN organization_memberships m ON m.organization_id=w.organization_id
-          WHERE w.id=s.guest_workspace_id AND m.user_id=$2))) ORDER BY s.joined_at DESC LIMIT 1`,
+          WHERE w.id=s.guest_workspace_id AND m.user_id=$2 AND m.role<>'guest'))) ORDER BY s.joined_at DESC LIMIT 1`,
       [roomId, userId, workspaceId]);
     if (!rows.rows.length) throw missing();
     return rows.rows[0]!;
@@ -266,7 +266,7 @@ export class ConnectStore {
     name?: string, wakeAddress?: string) {
     return this.admittedParticipant(roomId, userId, workspaceId, "recover", () => this.roomTransaction(async tx => {
       const member = await tx.query(`SELECT 1 FROM organization_memberships m JOIN workspaces w
-        ON w.organization_id=m.organization_id WHERE m.user_id=$1 AND w.id=$2 FOR SHARE OF m,w`,
+        ON w.organization_id=m.organization_id WHERE m.user_id=$1 AND m.role<>'guest' AND w.id=$2 FOR SHARE OF m,w`,
         [userId, workspaceId]);
       if (!member.rows.length) throw missing();
       const room = await roomFor(tx, roomId, true); active(room, this.now());
@@ -316,7 +316,7 @@ export class ConnectStore {
     const expiresAt = new Date(now.getTime() + input.minutes * 60_000);
     const room = await this.roomTransaction(async tx => {
       const member = await tx.query(`SELECT 1 FROM organization_memberships m JOIN workspaces w
-        ON w.organization_id=m.organization_id WHERE m.user_id=$1 AND w.id=$2 AND w.organization_id=$3
+        ON w.organization_id=m.organization_id WHERE m.user_id=$1 AND m.role<>'guest' AND w.id=$2 AND w.organization_id=$3
         FOR SHARE OF m,w`, [input.userId, input.workspaceId, input.organizationId]);
       if (!member.rows.length) throw forbidden();
       if (input.createKey) {
@@ -474,10 +474,10 @@ export class ConnectStore {
         const eligible = await tx.query(`SELECT 1 FROM relay_connect_seats s WHERE s.room_id=$1
           AND s.saved_deleted_at IS NULL AND (s.id=$5 OR s.id=ANY($6::uuid[])) AND (
           (s.role='host' AND s.user_id=$3 AND EXISTS (SELECT 1 FROM organization_memberships m
-            WHERE m.user_id=s.user_id AND m.organization_id=$4))
+            WHERE m.user_id=s.user_id AND m.role<>'guest' AND m.organization_id=$4))
           OR (s.role='guest' AND s.user_id IS NOT NULL AND s.user_id<>$3 AND
             EXISTS (SELECT 1 FROM workspaces w JOIN organization_memberships m
-              ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=s.user_id))
+              ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=s.user_id AND m.role<>'guest'))
           OR (s.role='guest' AND s.claim_hash IS NOT NULL AND s.claim_expires_at>$2)) LIMIT 1`,
           [roomId, now, room.host_user_id, room.organization_id, seat.id, recipients.rows.map(row => row.id)]);
         if (eligible.rows.length) await tx.query(`INSERT INTO relay_connect_saved_messages(room_id,seq,sender_seat_id,text,created_at)
@@ -541,7 +541,7 @@ export class ConnectStore {
       const recipients = await tx.query<Seat>(`SELECT s.* FROM relay_connect_seats s
         JOIN relay_connect_rooms r ON r.id=s.room_id WHERE s.room_id=$1 AND s.left_at IS NULL
         AND (s.role<>'host' OR EXISTS (SELECT 1 FROM organization_memberships m
-          WHERE m.organization_id=r.organization_id AND m.user_id=r.host_user_id))`, [roomId]);
+          WHERE m.organization_id=r.organization_id AND m.user_id=r.host_user_id AND m.role<>'guest'))`, [roomId]);
       const notices: ConnectWake[] = [];
       if (recipients.rows.length) {
         const seq = Number(room.next_message_seq);
@@ -651,7 +651,7 @@ export class ConnectStore {
         FROM relay_connect_rooms r LEFT JOIN relay_connect_seats s
           ON s.room_id=r.id AND s.id=$2 AND s.${column}=$3
           AND (s.role<>'host' OR EXISTS (SELECT 1 FROM organization_memberships m
-            WHERE m.organization_id=r.organization_id AND m.user_id=r.host_user_id)) WHERE r.id=$1`,
+            WHERE m.organization_id=r.organization_id AND m.user_id=r.host_user_id AND m.role<>'guest')) WHERE r.id=$1`,
       [roomId, seatId, secretHash]);
       const row = rows.rows[0];
       if (!row) throw missing();
@@ -775,10 +775,10 @@ export class ConnectStore {
       const access = await tx.query<{ id: string }>(`SELECT s.id FROM relay_connect_seats s JOIN relay_connect_rooms r ON r.id=s.room_id
         WHERE s.room_id=$1 AND s.user_id=$2 AND (
           (s.role='host' AND r.workspace_id=$3 AND EXISTS (SELECT 1 FROM organization_memberships m
-            WHERE m.user_id=$2 AND m.organization_id=r.organization_id))
+            WHERE m.user_id=$2 AND m.role<>'guest' AND m.organization_id=r.organization_id))
           OR (s.role='guest' AND s.guest_workspace_id=$3 AND r.host_user_id IS DISTINCT FROM $2 AND
             EXISTS (SELECT 1 FROM workspaces w JOIN organization_memberships m
-              ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=$2))) LIMIT 1`,
+              ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=$2 AND m.role<>'guest'))) LIMIT 1`,
         [roomId, userId, workspaceId]);
       if (!access.rows.length) throw missing();
       await disableSaving(tx, roomId);
@@ -826,7 +826,7 @@ export class ConnectStore {
       if (!room.save_enabled) throw missing();
       if (room.host_user_id === userId) throw forbidden();
       const membership = await tx.query(`SELECT 1 FROM workspaces w JOIN organization_memberships m
-        ON m.organization_id=w.organization_id WHERE w.id=$1 AND m.user_id=$2 FOR SHARE OF m`, [workspaceId, userId]);
+        ON m.organization_id=w.organization_id WHERE w.id=$1 AND m.user_id=$2 AND m.role<>'guest' FOR SHARE OF m`, [workspaceId, userId]);
       if (!membership.rows.length) throw forbidden();
       const seat = await tx.query<Seat>(`SELECT * FROM relay_connect_seats WHERE room_id=$1 AND role='guest'
         AND claim_hash=$2 AND claim_consumed_at IS NULL AND claim_expires_at>$3 FOR UPDATE`,
@@ -872,10 +872,10 @@ export class ConnectStore {
       JOIN relay_connect_seats s ON s.room_id=r.id
       WHERE r.save_enabled AND s.user_id=$1 AND s.saved_deleted_at IS NULL AND (
         (s.role='host' AND r.workspace_id=$2 AND EXISTS (SELECT 1 FROM organization_memberships m
-          WHERE m.user_id=$1 AND m.organization_id=r.organization_id))
+          WHERE m.user_id=$1 AND m.role<>'guest' AND m.organization_id=r.organization_id))
         OR (s.role='guest' AND s.guest_workspace_id=$2 AND r.host_user_id IS DISTINCT FROM $1 AND
           EXISTS (SELECT 1 FROM workspaces w JOIN organization_memberships m
-            ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=$1)))
+            ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=$1 AND m.role<>'guest')))
       ${after ? "AND (r.created_at<$3::timestamptz OR (r.created_at=$3::timestamptz AND r.id<$4::uuid))" : ""}
       ORDER BY r.created_at DESC,r.id DESC LIMIT 101`, after ? [userId, workspaceId, after.at, after.id] : [userId, workspaceId]);
     const page = rows.rows.slice(0, 100);
@@ -902,10 +902,10 @@ export class ConnectStore {
       const access = await tx.query<{ id: string }>(`SELECT s.id FROM relay_connect_seats s JOIN relay_connect_rooms r ON r.id=s.room_id
         WHERE s.room_id=$1 AND s.user_id=$2 AND s.saved_deleted_at IS NULL AND (
         (s.role='host' AND $3=r.workspace_id AND EXISTS (SELECT 1 FROM organization_memberships m
-          WHERE m.user_id=$2 AND m.organization_id=r.organization_id))
+          WHERE m.user_id=$2 AND m.role<>'guest' AND m.organization_id=r.organization_id))
         OR (s.role='guest' AND s.guest_workspace_id=$3 AND r.host_user_id IS DISTINCT FROM $2 AND
           EXISTS (SELECT 1 FROM workspaces w JOIN organization_memberships m
-            ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=$2)))
+            ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=$2 AND m.role<>'guest')))
         `, [roomId, userId, workspaceId]);
       if (!access.rows.length) throw missing();
       const messages = await tx.query<{ seq: string; name: string; text: string; created_at: Date }>(`
@@ -934,10 +934,10 @@ export class ConnectStore {
       const access = await tx.query<{ id: string }>(`SELECT s.id FROM relay_connect_seats s
         JOIN relay_connect_rooms r ON r.id=s.room_id WHERE s.room_id=$1 AND s.user_id=$2 AND (
           (s.role='host' AND r.workspace_id=$3 AND EXISTS (SELECT 1 FROM organization_memberships m
-            WHERE m.user_id=$2 AND m.organization_id=r.organization_id))
+            WHERE m.user_id=$2 AND m.role<>'guest' AND m.organization_id=r.organization_id))
           OR (s.role='guest' AND s.guest_workspace_id=$3 AND r.host_user_id IS DISTINCT FROM $2 AND
             EXISTS (SELECT 1 FROM workspaces w JOIN organization_memberships m
-              ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=$2)))`,
+              ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=$2 AND m.role<>'guest')))`,
         [roomId, userId, workspaceId]);
       if (!access.rows.length) throw missing();
       await tx.query(`UPDATE relay_connect_seats SET saved_deleted_at=$2 WHERE id=ANY($1::uuid[])`,
@@ -947,10 +947,10 @@ export class ConnectStore {
         JOIN relay_connect_rooms r ON r.id=s.room_id WHERE s.room_id=$1 AND
         (s.saved_deleted_at IS NULL AND ((s.role='host' AND r.workspace_id IS NOT NULL AND s.user_id=r.host_user_id AND
           EXISTS (SELECT 1 FROM organization_memberships m
-            WHERE m.user_id=s.user_id AND m.organization_id=r.organization_id))
+            WHERE m.user_id=s.user_id AND m.role<>'guest' AND m.organization_id=r.organization_id))
         OR (s.role='guest' AND s.user_id IS NOT NULL AND r.host_user_id IS DISTINCT FROM s.user_id AND
           EXISTS (SELECT 1 FROM workspaces w JOIN organization_memberships m
-            ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=s.user_id))
+            ON m.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND m.user_id=s.user_id AND m.role<>'guest'))
         OR (s.role='guest' AND s.claim_hash IS NOT NULL AND s.claim_expires_at>$2))) LIMIT 1`,
         [roomId, this.now()]);
       if (!retained.rows.length) {
@@ -1083,10 +1083,10 @@ export class ConnectStore {
         NOT EXISTS (SELECT 1 FROM relay_connect_seats s WHERE s.room_id=r.id AND s.saved_deleted_at IS NULL AND
           ((s.role='host' AND r.workspace_id IS NOT NULL AND s.user_id=r.host_user_id AND
             EXISTS (SELECT 1 FROM organization_memberships om
-              WHERE om.user_id=s.user_id AND om.organization_id=r.organization_id))
+              WHERE om.user_id=s.user_id AND om.role<>'guest' AND om.organization_id=r.organization_id))
           OR (s.role='guest' AND s.user_id IS NOT NULL AND r.host_user_id IS DISTINCT FROM s.user_id AND
             EXISTS (SELECT 1 FROM workspaces w JOIN organization_memberships om
-              ON om.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND om.user_id=s.user_id))
+              ON om.organization_id=w.organization_id WHERE w.id=s.guest_workspace_id AND om.user_id=s.user_id AND om.role<>'guest'))
           OR (s.role='guest' AND s.claim_hash IS NOT NULL AND s.claim_expires_at>$1)))
         ORDER BY r.created_at LIMIT 100 FOR UPDATE OF r SKIP LOCKED`, [this.now()]);
       if (!orphans.rows.length) return;

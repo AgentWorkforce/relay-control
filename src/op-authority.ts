@@ -8,7 +8,7 @@ const canonicalJoin = `
   FROM op_runtime_enrollments e
   JOIN workspaces w ON w.id=e.workspace_id AND w.organization_id=e.org_id
     AND w.relaycast_workspace_id=e.relay_workspace_id
-  JOIN organization_memberships m ON m.organization_id=w.organization_id AND m.user_id=e.owner_id
+  JOIN organization_memberships m ON m.organization_id=w.organization_id AND m.user_id=e.owner_id AND m.role<>'guest'
   JOIN users u ON u.id=m.user_id
   JOIN delegation_agent_bindings a ON a.workspace_id=w.id AND a.user_id=u.id
     AND a.relaycast_workspace_id=w.relaycast_workspace_id AND a.agent_id=e.agent_id AND a.claim_id=e.claim_id

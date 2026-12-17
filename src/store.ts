@@ -914,8 +914,8 @@ export class ControlPlaneStore {
         }
       }
       const user = await this.upsertUser(tx, email, input.name);
-      const existing = await tx.query<{ role: Principal["role"] }>(
-        `SELECT role FROM organization_memberships
+      const existing = await tx.query<{ role: Principal["role"]; created_at: Date | string }>(
+        `SELECT role, created_at FROM organization_memberships
           WHERE organization_id = $1 AND user_id = $2`,
         [input.organizationId, user.id],
       );
@@ -930,20 +930,27 @@ export class ControlPlaneStore {
         }
       }
       if (input.role !== "owner" && input.role !== "admin") await retireCapyBindingsInTx(tx,{organizationId:input.organizationId,userId:user.id},"capy_member_demoted");
-      await tx.query(
-        `INSERT INTO organization_memberships (organization_id, user_id, role)
-         VALUES ($1, $2, $3)
-         ON CONFLICT (organization_id, user_id) DO UPDATE
-           SET role = EXCLUDED.role, updated_at = now()`,
-        [input.organizationId, user.id, input.role],
-      );
-      // A member made a guest loses what membership gave them, as on removal.
-      // Shares they received stay: those were given to them explicitly.
-      if (input.role === "guest" && existing.rows[0]) {
+      const was = existing.rows[0];
+      if (input.role === "guest" && was) {
+        // Making someone a guest is a removal that keeps the person on the list:
+        // deleting the row ends everything that cascades from membership (their
+        // sign-ins, device approvals, Desktop identities, nodes, directory rows),
+        // and refuses a request still waiting to lock it. Shares they received
+        // stay: those were given to them explicitly.
+        if (was.role !== "guest") {
+          await tx.query("DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [input.organizationId, user.id]);
+        }
         await closeOpenTeamAssignmentInTx(tx, { organizationId: input.organizationId, userId: user.id });
         await tx.query("DELETE FROM session_shares WHERE owner_organization_id=$1 AND owner_user_id=$2", [input.organizationId, user.id]);
         await onGuest?.(tx, { organizationId: input.organizationId, userId: user.id });
       }
+      await tx.query(
+        `INSERT INTO organization_memberships (organization_id, user_id, role, created_at)
+         VALUES ($1, $2, $3, COALESCE($4::timestamptz, now()))
+         ON CONFLICT (organization_id, user_id) DO UPDATE
+           SET role = EXCLUDED.role, updated_at = now()`,
+        [input.organizationId, user.id, input.role, was?.created_at ?? null],
+      );
       return { userId: user.id, ...user, role: input.role };
     });
   }
@@ -1061,7 +1068,7 @@ export class ControlPlaneStore {
     }));
   }
 
-  /** Membership metadata that never provisions or reads a Relaycast binding. */
+  /** Membership metadata that never provisions or reads a Relaycast binding. Null for a guest. */
   async workspaceMembershipForUser(
     workspaceId: string,
     userId: string,
@@ -1081,7 +1088,7 @@ export class ControlPlaneStore {
          FROM workspaces w
          JOIN organization_memberships m
            ON m.organization_id = w.organization_id AND m.user_id = $2
-        WHERE w.id = $1`,
+        WHERE w.id = $1 AND m.role <> 'guest'`,
       [workspaceId, userId],
     );
     const row = result.rows[0];
@@ -1397,9 +1404,11 @@ export class ControlPlaneStore {
     }
   }
 
+  /** Null for a guest unless the caller, serving only what is shared with them, passes `allowGuest`. */
   async workspaceForUser(
     workspaceId: string,
     userId: string,
+    options: { allowGuest?: boolean } = {},
   ): Promise<{
     id: string;
     organizationId: string;
@@ -1429,8 +1438,8 @@ export class ControlPlaneStore {
          FROM workspaces w
          JOIN organization_memberships m
            ON m.organization_id = w.organization_id AND m.user_id = $2
-        WHERE w.id = $1`,
-      [workspaceId, userId],
+        WHERE w.id = $1 AND ($3 OR m.role <> 'guest')`,
+      [workspaceId, userId, options.allowGuest ?? false],
     );
     const row = result.rows[0];
     if (!row) return null;
@@ -2556,7 +2565,7 @@ export class ControlPlaneStore {
           WHERE organization_id = $1 AND user_id = $2 FOR SHARE`,
         [input.organizationId, input.userId],
       );
-      if (!member.rows[0]) {
+      if (!member.rows[0] || member.rows[0].role === "guest") {
         throw new NodeClaimError(403, "Only an active member of this workspace's organization can claim its nodes.");
       }
       const existing = await tx.query<{ workspace_id: string; user_id: string; relaycast_workspace_id: string }>(

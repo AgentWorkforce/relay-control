@@ -128,7 +128,7 @@ export class McpOAuthSessions {
       WHERE s.refresh_token_hash=$1 AND prior.id=s.id AND s.parent_session_id IS NULL AND s.revoked_at IS NULL AND s.refresh_token_expires_at>$6
         AND s.grant_id=$7 AND s.token_family_id=$8 AND s.user_id=$9 AND s.organization_id=$10 AND s.workspace_id=$11
         AND g.id=s.grant_id AND g.revoked_at IS NULL
-        AND m.organization_id=s.organization_id AND m.user_id=s.user_id
+        AND m.organization_id=s.organization_id AND m.user_id=s.user_id AND m.role<>'guest'
         AND w.id=s.workspace_id AND w.organization_id=s.organization_id
         AND ($12::text='multi' OR NOT EXISTS (SELECT 1 FROM organizations other WHERE other.id<>s.organization_id))
       RETURNING s.id,s.scopes,prior.refresh_token_expires_at AS retired_expires_at`,[refreshTokenHash,hashSecret(accessToken),
@@ -159,7 +159,7 @@ export class McpOAuthSessions {
         AND s.refresh_token_expires_at>$5
         AND s.grant_id=$6 AND s.token_family_id=$7 AND s.user_id=$8 AND s.organization_id=$9 AND s.workspace_id=$10
         AND g.id=s.grant_id AND g.revoked_at IS NULL
-        AND m.organization_id=s.organization_id AND m.user_id=s.user_id
+        AND m.organization_id=s.organization_id AND m.user_id=s.user_id AND m.role<>'guest'
         AND w.id=s.workspace_id AND w.organization_id=s.organization_id
         AND ($11::text='multi' OR NOT EXISTS (SELECT 1 FROM organizations other WHERE other.id<>s.organization_id))
       RETURNING s.id,s.scopes,s.access_token_expires_at,s.refresh_token_expires_at`,[successorHash,hashSecret(accessToken),
@@ -191,7 +191,7 @@ export class McpOAuthSessions {
       WHERE s.refresh_token_hash=$1 AND s.parent_session_id IS NULL AND s.revoked_at IS NULL AND s.refresh_token_expires_at>$3
         AND s.grant_id=$4 AND s.token_family_id=$5 AND s.user_id=$6 AND s.organization_id=$7 AND s.workspace_id=$8
         AND g.id=s.grant_id AND g.revoked_at IS NULL
-        AND m.organization_id=s.organization_id AND m.user_id=s.user_id
+        AND m.organization_id=s.organization_id AND m.user_id=s.user_id AND m.role<>'guest'
         AND w.id=s.workspace_id AND w.organization_id=s.organization_id
         AND ($9::text='multi' OR NOT EXISTS (SELECT 1 FROM organizations other WHERE other.id<>s.organization_id))
       RETURNING s.id,s.scopes${personalColumn ? ",s.personal_sign_in" : ""}`,[hashSecret(refreshToken),refreshExpires,now,

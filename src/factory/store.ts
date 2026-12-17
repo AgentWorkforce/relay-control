@@ -173,9 +173,10 @@ export async function deleteConnection(executor: SqlExecutor, workspaceId: strin
   await executor.query("DELETE FROM factory_connections WHERE workspace_id = $1", [workspaceId]);
 }
 
-/** True while the user is still a member of the organization (read inside the caller's transaction). */
+/** True while the user is still a member, and not a guest, of the organization (read inside the caller's transaction). */
 export async function isMember(executor: SqlExecutor, organizationId: string, userId: string): Promise<boolean> {
-  return (await memberRole(executor, organizationId, userId)) !== null;
+  const role = await memberRole(executor, organizationId, userId);
+  return role !== null && role !== "guest";
 }
 
 /** The user's current role, or null after removal (read inside the caller's transaction). */

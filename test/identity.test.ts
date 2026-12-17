@@ -1378,7 +1378,10 @@ test("guest role: invited or assigned, ranked below member, never an admin", asy
   const demoted = await put(admin, "gus@acme.test", "guest");
   assert.equal(demoted.status, 200);
   assert.equal(demoted.body.role, "guest");
-  assert.equal((await whoami(ctx.origin, guest)).body.currentOrganization.role, "guest");
+  // As on removal, that signs them out; they come back as a guest.
+  assert.notEqual((await whoami(ctx.origin, guest)).status, 200);
+  const again = (await oidcSignIn(ctx, { email: "gus@acme.test" })).cookie!;
+  assert.equal((await whoami(ctx.origin, again)).body.currentOrganization.role, "guest");
   assert.equal((await put(owner, "gus@acme.test", "toString")).status, 400);
   assert.equal((await invite(owner, "y@acme.test", "viewer")).status, 400);
   // The last owner cannot become a guest.

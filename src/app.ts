@@ -1718,7 +1718,7 @@ export function createApp(input: {
       if (!principal.scopes.includes(ACCOUNT_SCOPE) && !principal.scopes.includes("cli:auth")) {
         throw new HttpError(403, "insufficient_scope", "Requires a cli:auth or account session");
       }
-      const workspace = await store.workspaceForUser(principal.workspaceId, principal.userId);
+      const workspace = await store.workspaceForUser(principal.workspaceId, principal.userId, { allowGuest: !shareCreation });
       if (!workspace || workspace.organizationId !== principal.organizationId) throw new HttpError(404, "not_found", "Share not found");
       const caller = { userId: principal.userId, organizationId: workspace.organizationId, workspaceId: workspace.id };
       const created = /^\/api\/v1\/workspaces\/([^/]+)\/session-shares(?:\/([^/]+))?$/.exec(path);

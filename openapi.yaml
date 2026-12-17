@@ -30,6 +30,9 @@ info:
     relaycontrol site signs each profile with that profile's own AWS KMS
     Ed25519 key, addressed by alias (x-signer-provider awskms); the private
     key never leaves KMS.
+    Organization members with the `guest` role are denied by default: except for
+    their own account and sessions shared with them by link, operations answer
+    403 `guest_forbidden` (docs/identity.md, "Guests").
 servers:
   - url: "{controlPlaneUrl}"
     variables:
@@ -9186,7 +9189,7 @@ paths:
                       accessToken: { type: string }
         "400": { description: "invalid_request: bad label, purpose, expiry, agent_name, agentName, aud, email, mcpConsent, maxUses or policyConsent, or a scope/scopes field (scopes are fixed by purpose)" }
         "403": { description: "enrollment_operator_scope: an enrollment-operator token asked for a purpose other than desktop-enrollment" }
-        "409": { description: "agent_name_conflict: a non-revoked relayfile-agent token already uses this agent_name; invitation_required: the desktop-enrollment email belongs to an account outside this organization; name_taken: a person's hosted Relay participant, a linked Desktop agent, or another agent on the workspace's Relaycast roster already uses the agent-identity agentName" }
+        "409": { description: "agent_name_conflict: a non-revoked relayfile-agent token already uses this agent_name; invitation_required: the desktop-enrollment email belongs to an account outside this organization; guest_not_allowed: the desktop-enrollment email belongs to a guest of this organization; name_taken: a person's hosted Relay participant, a linked Desktop agent, or another agent on the workspace's Relaycast roster already uses the agent-identity agentName" }
         "503":
           description: "relay_unavailable: the workspace's Relaycast roster could not be read to check the agent-identity agentName; nothing was minted. relaycast_not_ready: the workspace has no Relaycast binding yet and this installation could not provision one (owner/admin callers, any purpose); nothing was minted. Retry after the Retry-After seconds."
           headers:

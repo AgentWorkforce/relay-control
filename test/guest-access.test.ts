@@ -4,12 +4,16 @@ import { readFileSync } from "node:fs";
 import { createServer } from "node:http";
 import test, { type TestContext } from "node:test";
 import YAML from "yaml";
+import { ApiTokenStore, type CreateApiTokenInput } from "../src/admin/api-tokens.js";
 import { createApp } from "../src/app.js";
 import { guestRouteAllowed } from "../src/auth/guest-access.js";
 import type { SelfhostConfig } from "../src/config.js";
-import { hashSecret } from "../src/crypto.js";
+import { ConnectError, ConnectStore } from "../src/connect/store.js";
+import { WorkspaceGroupDirectory } from "../src/group-directory/store.js";
+import { isMember } from "../src/messaging/identity.js";
 import { migrate } from "../src/migrations.js";
 import type { SessionShareCheck } from "../src/sessions/share-check.js";
+import { SessionShareStore, ShareOwnerGone } from "../src/sessions/share-store.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { close, listen, PGliteDatabase, request } from "./support/harness.js";
 
@@ -156,12 +160,59 @@ test("making a member a guest ends the shares they created and their grants, at 
   const demoted = await request(env.origin, `/api/v1/organizations/${env.org.id}/memberships`,
     { method: "POST", token: BOOTSTRAP, body: { email: "member@example.test", name: "M", role: "guest" } });
   assert.equal(demoted.status, 200, demoted.raw);
-  assert.equal((await request(env.origin, `/api/v1/organizations/${env.org.id}/memberships`, { token })).status, 403);
+  assert.equal((await request(env.origin, `/api/v1/organizations/${env.org.id}/memberships`, { token })).status, 401);
   assert.equal((await env.database.query("SELECT 1 FROM session_shares WHERE owner_user_id = $1", [userId])).rows.length, 0);
   assert.equal((await env.database.query("SELECT 1 FROM workspace_api_tokens WHERE user_id = $1 AND revoked_at IS NULL", [userId])).rows.length, 0);
-  // The default on the store itself: a caller that does not opt in sees no session.
-  assert.equal(await env.store.authenticateAccessToken(token), null);
-  assert.equal((await env.database.query("SELECT 1 FROM token_sessions WHERE access_token_hash = $1 AND revoked_at IS NULL", [hashSecret(token)])).rows.length, 1);
+  // Signed out everywhere, as on removal; they sign in again as a guest, and
+  // a caller of the store that does not opt in sees no session.
+  assert.equal((await env.database.query("SELECT 1 FROM token_sessions WHERE user_id = $1", [userId])).rows.length, 0);
+  const again = await env.session(userId);
+  assert.equal((await request(env.origin, "/api/v1/auth/whoami", { token: again })).status, 200);
+  assert.equal(await env.store.authenticateAccessToken(again), null);
+});
+
+test("making a member a guest ends what is not checked by their sign-in", async (t) => {
+  const env = await setup(t);
+  const userId = await env.person("member@example.test", "member");
+  const scope = { organizationId: env.org.id, workspaceId: env.alpha.id, userId };
+  const joined = async () => (await env.database.query<{ at: string }>(
+    "SELECT created_at::text AS at FROM organization_memberships WHERE user_id = $1", [userId])).rows[0]!.at;
+  const before = await joined();
+  const rooms = new ConnectStore(env.database);
+  const room = await rooms.create({ ...scope, binding: "host-binding", task: "Room", name: "host", minutes: 60, origin: "https://app.test/" });
+  await rooms.status(room.connect_id, { binding: "host-binding" });
+  await env.store.claimNode({ ...scope, relaycastWorkspaceId: "rw_alpha", nodeId: "node-1", nodeName: "laptop" });
+  const directory = new WorkspaceGroupDirectory(env.database, env.alpha.id);
+  await directory.enable();
+  const group = await directory.createGroup();
+  await directory.addMembers(group, [userId]);
+  assert.equal((await directory.snapshot()).members.length, 1);
+
+  await env.person("member@example.test", "guest");
+
+  assert.equal(await joined(), before, "the join date is kept");
+  for (const call of [() => rooms.status(room.connect_id, { binding: "host-binding" }), () => rooms.inbox(room.connect_id, { binding: "host-binding" }),
+    () => rooms.send(room.connect_id, { binding: "host-binding" }, "still here"), () => rooms.extend(room.connect_id, { binding: "host-binding" }, 5),
+    () => rooms.create({ ...scope, binding: "new", task: "Room", name: "host", minutes: 60, origin: "https://app.test/" })]) {
+    await assert.rejects(call, ConnectError);
+  }
+  assert.equal((await env.database.query("SELECT 1 FROM fleet_node_owners WHERE user_id = $1", [userId])).rows.length, 0);
+  await assert.rejects(env.store.claimNode({ ...scope, relaycastWorkspaceId: "rw_alpha", nodeId: "node-1", nodeName: "laptop" }), /active member/);
+  assert.deepEqual((await directory.snapshot()).members, []);
+  await assert.rejects(directory.addMembers(group, [userId]), /member of this workspace/);
+});
+
+test("a request already past sign-in cannot create a grant for someone who has become a guest", async (t) => {
+  const env = await setup(t);
+  const userId = await env.person("guest@example.test", "guest");
+  assert.equal(await isMember(env.database, env.org.id, userId), false);
+  assert.equal(await env.store.workspaceForUser(env.alpha.id, userId), null);
+  assert.equal(await env.store.workspaceMembershipForUser(env.alpha.id, userId), null);
+  await assert.rejects(new SessionShareStore(env.database).create({ ownerUserId: userId, ownerOrganizationId: env.org.id,
+    ownerWorkspaceId: env.alpha.id, sessionId: "late", source: "codex", expiresInDays: 1 }), ShareOwnerGone);
+  await assert.rejects(new ApiTokenStore(env.database).create({ organizationId: env.org.id, workspaceId: env.alpha.id,
+    purpose: "desktop-enrollment", email: "guest@example.test", label: "laptop", actor: { kind: "user", userId: env.ownerId } } as CreateApiTokenInput),
+  { status: 409, code: "guest_not_allowed" });
 });
 
 test("the guest allowlist is exact", () => {

@@ -149,7 +149,7 @@ export class WorkspaceGroupDirectory {
     if (!userIds.length) return;
     const { rows } = await tx.query<{ user_id: string }>(
       `SELECT m.user_id FROM organization_memberships m JOIN workspaces w ON w.organization_id = m.organization_id
-        WHERE w.id = $1 AND m.user_id = ANY($2::uuid[])`, [this.workspaceId, userIds],
+        WHERE w.id = $1 AND m.user_id = ANY($2::uuid[]) AND m.role <> 'guest'`, [this.workspaceId, userIds],
     );
     if (rows.length !== userIds.length) throw new DirectoryError("member_not_found", "Every user_id must be a member of this workspace organization");
     await tx.query(
