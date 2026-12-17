@@ -42,6 +42,7 @@ test("browser room code gives only its own agent the host seat and rotates clean
   assert.equal(stored.rows[0]?.token_hash, null);
   const beforeAgent = await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { headers });
   assert.deepEqual(beforeAgent.body.participants, [], "the reserved host seat is not yet an agent in the room");
+  assert.equal(beforeAgent.body.link, created.body.link);
   assert.equal(safeRequestPath(`/cloud/api/v1/connect/rooms/${roomId}/own-agent-code`),
     "/cloud/api/v1/connect/rooms/[redacted]/own-agent-code");
   const replay = await cp.api("/cloud/api/v1/connect/rooms", { method: "POST", body, headers });
@@ -84,6 +85,7 @@ test("browser room code gives only its own agent the host seat and rotates clean
   assert.equal(saved.status, 200, saved.text);
   assert.equal(saved.body.state, "active");
   assert.equal(saved.body.role, "host");
+  assert.equal(saved.body.link, created.body.link);
   assert.deepEqual(saved.body.participants.map((participant: { side: string }) => participant.side),
     ["host", "guest"]);
   assert.deepEqual(saved.body.participants.map((participant: { name: string }) => participant.name),
@@ -116,6 +118,7 @@ test("browser room code gives only its own agent the host seat and rotates clean
     headers, body: { force: true } })).status, 200);
   assert.equal((await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { headers })).body.state, "ended");
   const endedChat = await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { headers });
+  assert.equal(endedChat.body.link, undefined);
   assert.ok(endedChat.body.participants.every((participant: { leftAt: string | null }) => participant.leftAt),
     "an ended room has no participants still in the chat");
   assert.equal((await cp.api(`/cloud/api/v1/connect/rooms/${roomId}/own-agent-code`, {
@@ -126,6 +129,7 @@ test("browser room code gives only its own agent the host seat and rotates clean
   const guestCopy = await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { token: tenant.memberToken });
   assert.equal(guestCopy.status, 200, guestCopy.text);
   assert.equal(guestCopy.body.role, "guest");
+  assert.equal(guestCopy.body.link, undefined);
   assert.deepEqual(guestCopy.body.messages.map((message: { side: string }) => message.side),
     ["host", "guest"]);
 });
@@ -1444,6 +1448,9 @@ test("Connect links use the dashboard and API origins of the requested site", as
   assert.equal(invite.status, 200);
   assert.equal(new URL(invite.body.link).origin, "https://dashboard.extra.example");
   assert.equal(new URL(invite.body.join_url).origin, "https://api.extra.example");
+  const saved = await raw(`/cloud/api/v1/connect/saved/${created.body.connect_id}`);
+  assert.equal(saved.status, 200);
+  assert.equal(saved.body.link, created.body.link);
   const publicPage = await new Promise<{ status: number; location: string | undefined }>((resolve, reject) => {
     const target = new URL(cp.origin);
     const request = httpRequest({ hostname: target.hostname, port: target.port,

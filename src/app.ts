@@ -2117,8 +2117,11 @@ export function createApp(input: {
             if (cursors.length > 1 || (cursors[0] !== undefined &&
               (!/^(0|[1-9][0-9]{0,15})$/.test(cursors[0]) || !Number.isSafeInteger(Number(cursors[0])))))
               throw new ConnectError("connect_invalid_cursor", 400);
-            return json(response, 200, await connect.readSaved(saved[1], userId, workspaceId,
-              Number(cursors[0] ?? 0), limiterKey(clientIp(request))), true);
+            const chat = await connect.readSaved(saved[1], userId, workspaceId,
+              Number(cursors[0] ?? 0), limiterKey(clientIp(request)));
+            return json(response, 200, { ...chat,
+              ...(chat.role === "host" && chat.state === "active"
+                ? { link: `${new URL(dashboardUrlFor(request)).origin}/connect/${saved[1]}` } : {}) }, true);
           }
           if (saved[1] && !saved[2] && method === "DELETE") return json(response, 200,
             await connect.deleteSaved(saved[1], userId, workspaceId, limiterKey(clientIp(request))), true);

@@ -13025,6 +13025,7 @@ paths:
                   state: { type: string, enum: [active, ended, expired] }
                   role: { type: string, enum: [host, guest] }
                   saved: { type: boolean }
+                  link: { type: string, format: uri, description: Public invitation URL for an active host chat; absent for guests and ended chats. }
                   participants:
                     type: array
                     items:
