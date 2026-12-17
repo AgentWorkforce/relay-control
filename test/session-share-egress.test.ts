@@ -130,6 +130,7 @@ test("share scrubber catches secrets beside punctuation, in JSON and in URL path
     `ghp_${"A".repeat(24)}`, `github_pat_${"A".repeat(24)}`, `sk-${"A".repeat(24)}`,
     `sk_live_${"A".repeat(24)}`, `rk_live_${"A".repeat(24)}`, `xoxb-${"A".repeat(24)}`,
     `AKIA${"A".repeat(16)}`, `sh_at_${"A".repeat(24)}`, `rc_seat_${"A".repeat(24)}`,
+    `rc_own_${"A".repeat(24)}`,
     `eyJabcdefgh.${"A".repeat(24)}.${"A".repeat(24)}`,
   ];
   for (const secret of secrets) {
