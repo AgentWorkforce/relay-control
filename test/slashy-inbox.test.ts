@@ -423,6 +423,51 @@ test("an owner's reduction supersedes a pending Slashy trust request, and narrow
   assert.deepEqual((await f.stored()).agents, []);
 });
 
+test("concurrent Slashy narrowings can only remove agents, never restore one", async t => {
+  const f = await trustWorld(t);
+  const other = f.world.addAgent("fake-helper-two");
+  await f.database.query(`INSERT INTO hosted_relay_participants(id,workspace_id,user_id,relaycast_workspace_id,agent_name,agent_remote_id,token_ciphertext)
+    VALUES ($1,$2,$3,'fake-workspace',$4,$5,'unused')`, [randomUUID(), f.owner.workspaceId, f.owner.userId, other.name, other.id]);
+  await f.trustApproved([f.helper.name, other.name]);
+  assert.equal((await f.read()).mayUse.get(f.helper.name), true);
+  // This call read [helper, other] and narrows to [other]; just before its write, a concurrent narrowing to [helper] lands.
+  const query = f.database.query.bind(f.database);
+  let raced = false;
+  (f.database as any).query = async (sql: string, params?: unknown[]) => {
+    if (!raced && sql.includes("jsonb_array_elements(slashy_trust->'agents')")) {
+      raced = true;
+      await query(`UPDATE mcp_oauth_grants SET slashy_trust=jsonb_set(slashy_trust,'{agents}',$2::jsonb) WHERE id=$1`,
+        [f.owner.grantId, JSON.stringify([{ id: f.helper.id, name: f.helper.name }])]);
+    }
+    return query(sql, params as any);
+  };
+  t.after(() => { (f.database as any).query = query; });
+  const narrowed = await f.tool("connect_slashy_inbox", { trusted_agents: [other.name] });
+  assert.ok(!narrowed.isError, JSON.stringify(narrowed.content));
+  assert.ok(raced, "the concurrent narrowing ran");
+  // [helper] ∩ [other] = []: neither stale write puts an agent back.
+  assert.deepEqual((await f.stored()).agents, []);
+  const read = await f.read();
+  assert.equal(read.mayUse.get(f.helper.name), false);
+});
+
+test("two identical Slashy trust requests at once leave exactly one owner question, and approving it works", async t => {
+  const f = await trustWorld(t);
+  const results = await Promise.all([1, 2].map(() => f.tool("connect_slashy_inbox", { trusted_agents: [f.helper.name] })));
+  for (const result of results) {
+    assert.ok(!result.isError, JSON.stringify(result.content));
+    assert.equal((result.structuredContent as any).approval_required, true);
+  }
+  const open = (await f.database.query<{ id: string }>(`SELECT id FROM human_inbox_questions
+    WHERE workspace_id=$1 AND owner_user_id=$2 AND cancelled_at IS NULL AND answered_at IS NULL`, [f.owner.workspaceId, f.owner.userId])).rows;
+  assert.equal(open.length, 1, "no orphaned owner question");
+  const pending = (await f.database.query<{ pending: any }>("SELECT slashy_trust_pending AS pending FROM mcp_oauth_grants WHERE id=$1",
+    [f.owner.grantId])).rows[0]!.pending;
+  assert.equal(pending.questionId, open[0]!.id);
+  await f.answer("APPROVE");
+  assert.equal((await f.read()).mayUse.get(f.helper.name), true);
+});
+
 test("without an owner inbox on the install, Slashy can't widen trust and is told why", async t => {
   const f = await trustWorld(t, undefined, false);
   const refused = await f.tool("connect_slashy_inbox", { trusted_agents: [f.helper.name] });

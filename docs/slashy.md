@@ -118,12 +118,16 @@ next `check_relay_inbox` (or `connect_slashy_inbox`) applies the answer:
 - Any other answer, an expiry or a cancellation drops the request, and nothing
   changes.
 
-Repeating the same list while it waits reuses the open request. The agents
+Repeating the same list while it waits reuses the open request; a request is
+recorded only over the one its call read, so of two racing calls the loser
+withdraws its own question. The agents
 trusted before stay trusted until the owner approves. Without an owner inbox on
 the install (`SELFHOST_APPROVALS_PAGE` off), a widening request is refused.
 
 - Reductions apply at once, with no approval: a list of only some of the agents
-  trusted now narrows it, and `[]` stores an explicit empty list. Either drops
+  trusted now narrows it (intersected in SQL with whatever is stored at write
+  time, so racing narrowings can only remove agents), and `[]` stores an
+  explicit empty list. Either drops
   any pending request, so a late approval of an older request never undoes it,
   and neither a legacy token nor an older approval can restore the agents.
 - Each stored agent is re-checked as the owner's own (Control's journals) when

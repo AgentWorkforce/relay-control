@@ -1973,21 +1973,43 @@ function createRelayService(context: McpContext) {
       [binding.grantId, binding.userId, binding.workspaceId, JSON.stringify(trust), guard?.approvedAt ?? null, guard?.questionId ?? null])).rows;
     return rows.length === 1;
   }
-  /** The trust request waiting for the owner on this grant, or null (nothing pending, or an unreadable value). */
+  /**
+   * The trust request waiting for the owner on this grant, or null. An unreadable value is dropped (it can
+   * approve nothing), so it never blocks a new request.
+   */
   async function pendingSlashyTrust(): Promise<PendingSlashyTrust | null> {
     const binding = trustBinding();
     if (!binding) return null;
     const row = (await database.query<{ pending: unknown }>(
       "SELECT slashy_trust_pending AS pending FROM mcp_oauth_grants WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND revoked_at IS NULL",
       [binding.grantId, binding.userId, binding.workspaceId])).rows[0];
-    return readPendingSlashyTrust(row?.pending ?? null);
+    const raw = row?.pending ?? null;
+    const pending = readPendingSlashyTrust(raw);
+    if (raw !== null && !pending) {
+      await database.query(`UPDATE mcp_oauth_grants SET slashy_trust_pending=NULL
+        WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND revoked_at IS NULL AND slashy_trust_pending=$4::jsonb`,
+      [binding.grantId, binding.userId, binding.workspaceId, JSON.stringify(raw)]);
+    }
+    return pending;
   }
   async function dropPendingSlashyTrust(questionId: string): Promise<void> {
     const binding = trustBinding();
     if (!binding) return;
     await database.query(`UPDATE mcp_oauth_grants SET slashy_trust_pending=NULL
-      WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND slashy_trust_pending->>'questionId'=$4`,
+      WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND revoked_at IS NULL AND slashy_trust_pending->>'questionId'=$4`,
     [binding.grantId, binding.userId, binding.workspaceId, questionId]);
+  }
+  /** Withdraws an owner question this connection opened and no longer needs (best effort; it can approve nothing). */
+  async function withdrawSlashyTrustQuestion(questionId: string, requesterAgentId: string): Promise<void> {
+    try {
+      const { ownerInbox } = await import("../human-inbox/requests.js");
+      await ownerInbox(database, context.origin, context.now).cancel({ workspaceId, ownerUserId: context.principal.userId }, questionId, {
+        kind: "requester", authMethod: "mcp", client: ownerHash(context.relay.sessionId ?? "mcp"), agentId: requesterAgentId,
+        authorize: async () => true,
+      });
+    } catch {
+      console.warn("[slashy-trust] could not withdraw a superseded owner question");
+    }
   }
   /**
    * Applies the owner's answer to this grant's pending trust request: APPROVE stores exactly the agents it named
@@ -2537,10 +2559,12 @@ function createRelayService(context: McpContext) {
       const binding = trustBinding();
       if (!binding || !agents.length || !context.approvalsPageEnabled) return null;
       const ids = [...new Set(agents.map(trusted => trusted.id))].sort();
+      const sameList = (pending: PendingSlashyTrust) => pending.agents.map(trusted => trusted.id).sort().join(",") === ids.join(",");
       const open = await settleSlashyTrustRequest();
-      if (open.status === "pending" && open.pending.agents.map(trusted => trusted.id).sort().join(",") === ids.join(",")) {
+      if (open.status === "pending" && sameList(open.pending)) {
         return { questionId: open.pending.questionId, expiresAt: open.pending.expiresAt };
       }
+      const previous = open.status === "pending" ? open.pending.questionId : null;
       const requester = await requesterIdentity();
       const question = await humanInbox.openQuestion(database, { workspaceId, ownerUserId: context.principal.userId }, requester, {
         question: slashyTrustQuestion(requester.name, agents, removes), severity: "urgent", inbox_version: 1, expires_in_minutes: 1440,
@@ -2548,10 +2572,18 @@ function createRelayService(context: McpContext) {
       }, context.now);
       const pending: PendingSlashyTrust = { v: 1, questionId: question.request_id, requesterAgentId: requester.agentId,
         agents: agents.map(trusted => ({ id: trusted.id, name: trusted.name })), requestedAt: question.created_at, expiresAt: question.expires_at };
+      // Recorded only over the request this call read, so two calls racing each other never leave an owner question
+      // that approves nothing: the one that loses withdraws its own question and reports the winner's.
       const rows = (await database.query<{ id: string }>(`UPDATE mcp_oauth_grants SET slashy_trust_pending=$4::jsonb
-        WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND revoked_at IS NULL RETURNING id`,
-      [binding.grantId, binding.userId, binding.workspaceId, JSON.stringify(pending)])).rows;
-      if (rows.length !== 1) return null;
+        WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND revoked_at IS NULL
+          AND (($5::text IS NULL AND slashy_trust_pending IS NULL) OR slashy_trust_pending->>'questionId'=$5) RETURNING id`,
+      [binding.grantId, binding.userId, binding.workspaceId, JSON.stringify(pending), previous])).rows;
+      if (rows.length !== 1) {
+        await withdrawSlashyTrustQuestion(question.request_id, requester.agentId);
+        const winner = await pendingSlashyTrust();
+        if (winner && sameList(winner)) return { questionId: winner.questionId, expiresAt: winner.expiresAt };
+        throw new RelayToolError("The trusted agents changed while this ran (another request was just made). Nothing was changed: call connect_slashy_inbox again.");
+      }
       console.info("[slashy-trust] approval requested", JSON.stringify({ grantId: binding.grantId, questionId: question.request_id, agentIds: ids }));
       return { questionId: question.request_id, expiresAt: question.expires_at };
     },
@@ -2564,11 +2596,19 @@ function createRelayService(context: McpContext) {
      * owner approved meanwhile is never overwritten. Drops any pending request. False when trust changed meanwhile.
      */
     async narrowSlashyTrust(current: ActiveSlashyTrust, ids: readonly string[]): Promise<StoredSlashyTrust | false> {
-      const keep = new Set(ids);
-      const at = new Date().toISOString();
-      const trust: StoredSlashyTrust = { v: 1, agents: current.agents.filter(trusted => keep.has(trusted.id)),
-        approvedAt: current.approvedAt, expiresAt: current.expiresAt, changedAt: at };
-      return await writeSlashyTrust(trust, { approvedAt: current.approvedAt }) ? trust : false;
+      const binding = trustBinding();
+      if (!binding) return false;
+      // Intersected in SQL with whatever is stored now, not written from what this call read, so two narrowings
+      // racing each other (or one racing the owner's) can only ever remove agents, never put one back.
+      const rows = (await database.query<{ trust: StoredSlashyTrust }>(`UPDATE mcp_oauth_grants
+        SET slashy_trust=jsonb_set(jsonb_set(slashy_trust, '{agents}', (SELECT coalesce(jsonb_agg(agent), '[]'::jsonb)
+              FROM jsonb_array_elements(slashy_trust->'agents') AS agent WHERE agent->>'id' = ANY($5::text[]))),
+            '{changedAt}', to_jsonb($6::text)),
+          slashy_trust_pending=NULL
+        WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND revoked_at IS NULL AND slashy_trust->>'approvedAt'=$4
+        RETURNING slashy_trust AS trust`,
+      [binding.grantId, binding.userId, binding.workspaceId, current.approvedAt, [...new Set(ids)], new Date().toISOString()])).rows;
+      return rows.length === 1 ? rows[0]!.trust : false;
     },
     /** The owner asked to trust no agents: stored as an explicit empty list, so no legacy token or pending request applies. */
     async clearSlashyTrust(): Promise<boolean> {
@@ -2703,7 +2743,8 @@ function createRelayService(context: McpContext) {
       const binding = trustBinding();
       if (stored && renewal && binding) {
         await database.query(`UPDATE mcp_oauth_grants SET slashy_trust=jsonb_set(slashy_trust,'{expiresAt}',to_jsonb($3::text))
-          WHERE id=$1 AND revoked_at IS NULL AND slashy_trust->>'approvedAt'=$2`, [binding.grantId, stored.approvedAt, renewal])
+          WHERE id=$1 AND user_id=$4 AND workspace_id=$5 AND revoked_at IS NULL AND slashy_trust->>'approvedAt'=$2`,
+        [binding.grantId, stored.approvedAt, renewal, binding.userId, binding.workspaceId])
           .catch(() => { console.warn("[mcp] slashy trust renewal failed"); });
       }
       const requested = [...new Set(acknowledge)];
