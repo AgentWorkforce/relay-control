@@ -1427,7 +1427,7 @@ test("Connect links use the dashboard and API origins of the requested site", as
     request.on("error", reject); request.end();
   });
   assert.equal(dashboardPage.status, 200);
-  assert.match(dashboardPage.text, new RegExp(`href="https://dashboard.extra.example/#/connect/${created.body.connect_id}">Open room`));
+  assert.match(dashboardPage.text, new RegExp(`href="https://dashboard.extra.example/#/connect/${created.body.connect_id}">Open it`));
   const dashboardInvite = await raw(`/connect/${created.body.connect_id}.json`, "GET", undefined,
     "dashboard.extra.example");
   assert.equal(dashboardInvite.status, 200);
