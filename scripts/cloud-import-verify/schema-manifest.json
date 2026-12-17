@@ -130,7 +130,8 @@
     {"name":"0128_relay_connect_own_agent_code.sql","sha256":"5cd8680239e78a8d18acf3ae8a39929936821ae8dafe4866d59651376da60459"},
     {"name":"0129_session_share_preview.sql","sha256":"d41e8545027e7466aaeb9582f604354155f38d601ac0f0826d85f6512db1ab78"},
     {"name":"0130_assistant_connections.sql","sha256":"2dc6a215c8325ac4bac3a1bc9f36d0b11e04bb2a1cf447966299f93c06b7f5ea"},
-    {"name":"0131_relay_connect_one_guest.sql","sha256":"70ddc234b6e54f1615b50067ca03b0e5976d2d7c1d5b1f3de6a55d0a84fd22aa"}
+    {"name":"0131_relay_connect_one_guest.sql","sha256":"70ddc234b6e54f1615b50067ca03b0e5976d2d7c1d5b1f3de6a55d0a84fd22aa"},
+    {"name":"0132_relay_connect_history.sql","sha256":"9d51528ed513d9f2ac601a4e295d442659362b3c625c3763217ff472d1a9ba8b"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -1359,6 +1360,7 @@
     {"kind":"column","name":"public.relay_connect_messages.id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
     {"kind":"column","name":"public.relay_connect_messages.is_system","definition":{"collation":null,"default":"false","generated":"","identity":"","not_null":true,"position":5,"type":"boolean"}},
     {"kind":"column","name":"public.relay_connect_messages.room_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
+    {"kind":"column","name":"public.relay_connect_messages.sender_name","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":8,"type":"text"}},
     {"kind":"column","name":"public.relay_connect_messages.sender_seat_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":4,"type":"uuid"}},
     {"kind":"column","name":"public.relay_connect_messages.seq","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":3,"type":"bigint"}},
     {"kind":"column","name":"public.relay_connect_messages.text","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -1369,6 +1371,7 @@
     {"kind":"column","name":"public.relay_connect_rooms.cleaned_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":15,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.relay_connect_rooms.create_key_hash","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":5,"type":"text"}},
     {"kind":"column","name":"public.relay_connect_rooms.create_request_hash","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":6,"type":"text"}},
+    {"kind":"column","name":"public.relay_connect_rooms.created_as_browser","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":17,"type":"boolean"}},
     {"kind":"column","name":"public.relay_connect_rooms.created_at","definition":{"collation":null,"default":"now()","generated":"","identity":"","not_null":true,"position":12,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.relay_connect_rooms.ended_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":14,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.relay_connect_rooms.expires_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":13,"type":"timestamp with time zone"}},
@@ -1385,12 +1388,14 @@
     {"kind":"column","name":"public.relay_connect_saved_messages.created_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.relay_connect_saved_messages.is_system","definition":{"collation":null,"default":"false","generated":"","identity":"","not_null":true,"position":4,"type":"boolean"}},
     {"kind":"column","name":"public.relay_connect_saved_messages.room_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
+    {"kind":"column","name":"public.relay_connect_saved_messages.sender_name","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":7,"type":"text"}},
     {"kind":"column","name":"public.relay_connect_saved_messages.sender_seat_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":3,"type":"uuid"}},
     {"kind":"column","name":"public.relay_connect_saved_messages.seq","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"bigint"}},
     {"kind":"column","name":"public.relay_connect_saved_messages.text","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":5,"type":"text"}},
     {"kind":"column","name":"public.relay_connect_saved_visibility.room_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
     {"kind":"column","name":"public.relay_connect_saved_visibility.seat_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":3,"type":"uuid"}},
     {"kind":"column","name":"public.relay_connect_saved_visibility.seq","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"bigint"}},
+    {"kind":"column","name":"public.relay_connect_seats.agent_departed_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":30,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.relay_connect_seats.binding_hash","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":7,"type":"text"}},
     {"kind":"column","name":"public.relay_connect_seats.browser_host_controlled","definition":{"collation":null,"default":"false","generated":"","identity":"","not_null":true,"position":27,"type":"boolean"}},
     {"kind":"column","name":"public.relay_connect_seats.claim_consumed_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":12,"type":"timestamp with time zone"}},
@@ -1405,6 +1410,7 @@
     {"kind":"column","name":"public.relay_connect_seats.left_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":24,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.relay_connect_seats.name","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":4,"type":"text"}},
     {"kind":"column","name":"public.relay_connect_seats.own_agent_code_hash","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":26,"type":"text"}},
+    {"kind":"column","name":"public.relay_connect_seats.participated_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":29,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.relay_connect_seats.removed_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":28,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.relay_connect_seats.role","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":3,"type":"text"}},
     {"kind":"column","name":"public.relay_connect_seats.room_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
@@ -3026,6 +3032,7 @@
     {"kind":"index","name":"public.relay_connect_seats.relay_connect_live_binding_idx","definition":{"definition":"CREATE INDEX relay_connect_live_binding_idx ON public.relay_connect_seats USING btree (binding_hash) WHERE ((binding_hash IS NOT NULL) AND (left_at IS NULL))","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.relay_connect_seats.relay_connect_live_name_idx","definition":{"definition":"CREATE UNIQUE INDEX relay_connect_live_name_idx ON public.relay_connect_seats USING btree (room_id, lower(name)) WHERE (left_at IS NULL)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.relay_connect_seats.relay_connect_one_host_idx","definition":{"definition":"CREATE UNIQUE INDEX relay_connect_one_host_idx ON public.relay_connect_seats USING btree (room_id) WHERE (role = 'host'::text)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":true,"valid":true}},
+    {"kind":"index","name":"public.relay_connect_seats.relay_connect_participant_history_idx","definition":{"definition":"CREATE INDEX relay_connect_participant_history_idx ON public.relay_connect_seats USING btree (room_id, joined_at DESC, id DESC)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.relay_connect_seats.relay_connect_seats_pkey","definition":{"definition":"CREATE UNIQUE INDEX relay_connect_seats_pkey ON public.relay_connect_seats USING btree (id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.relay_connect_seats.relay_connect_wake_retry_idx","definition":{"definition":"CREATE INDEX relay_connect_wake_retry_idx ON public.relay_connect_seats USING btree (wake_retry_at) WHERE ((wake_address IS NOT NULL) AND (left_at IS NULL) AND (wake_attempts < 3) AND (NOT wake_pending) AND (wake_retry_at IS NOT NULL))","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.relay_hosted_credentials.relay_hosted_credentials_pkey","definition":{"definition":"CREATE UNIQUE INDEX relay_hosted_credentials_pkey ON public.relay_hosted_credentials USING btree (id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
@@ -3336,5 +3343,5 @@
   "optional":{
 
   },
-  "sha256":"057ad31ae785344733b285025ba3bff2ee1268747f5e774625b7cee26349553f"
+  "sha256":"3c1f7e1891f46f5c10edfae5d9338fe0b8c661ba23293e8c0b33a7548e98a021"
 }

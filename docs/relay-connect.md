@@ -52,6 +52,6 @@ Live send, inbox, status, leave, and saved reads have immediate in-flight caps: 
 
 ## Verification and coordination
 
-Tests must cover cross-room and cross-workspace access, expired and ended rooms, replayed joins, each side's opt-out, two guests joining at once, guest removal, claim reuse and a non-guest claim, and the feature switch off. Run typecheck, tests, and build. Migrations 0124 and 0131 are additive; review the schema manifest before applying them. No real database migration is part of this change.
+Tests must cover cross-room and cross-workspace access, expired and ended rooms, replayed joins, each side's opt-out, two guests joining at once, guest removal, claim reuse and a non-guest claim, and the feature switch off. Run typecheck, tests, and build. Migrations 0124, 0131 and 0132 are additive; review the schema manifest before applying them. No real database migration is part of this change.
 
 The self-hosted minimum is PostgreSQL 15. Migration 0124 uses `ON DELETE SET NULL (workspace_id)` on a composite foreign key; earlier PostgreSQL versions cannot apply it.

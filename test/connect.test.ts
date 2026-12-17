@@ -2790,10 +2790,16 @@ test("guests who used the same link one after another do not learn each other's 
   assert.doesNotMatch(JSON.stringify(later), /earlier/);
   assert.doesNotMatch(JSON.stringify(await rooms.status(id, { binding: "later-binding" })), /earlier/);
   await rooms.leave(id, { binding: "later-binding" });
+  await rooms.join({ roomId: id, name: "same-user-again", joinKey: joinKey(), userId: tenant.memberUserId,
+    workspaceId: tenant.workspaceId, binding: "same-user-again-binding" });
+  const acrossOwnSeats = await rooms.readSaved(id, tenant.memberUserId, tenant.workspaceId);
+  assert.deepEqual(acrossOwnSeats.participants.map(one => one.name), ["same-user-again", "later-guest"]);
+  assert.doesNotMatch(JSON.stringify(acrossOwnSeats), /earlier/);
+  await rooms.leave(id, { binding: "same-user-again-binding" });
   await rooms.claim(id, earlier.body.claim_secret, tenant.memberUserId, tenant.otherWorkspaceId);
   const before = await rooms.readSaved(id, tenant.memberUserId, tenant.otherWorkspaceId);
   assert.deepEqual(before.participants.map(one => one.name), ["earlier-guest"]);
   assert.doesNotMatch(JSON.stringify(before), /later/);
   assert.deepEqual((await rooms.readSaved(id, room.owner.userId, tenant.workspaceId)).participants.map(one => one.name),
-    ["earlier-guest", "later-guest"], "the host sees everyone");
+    ["same-user-again", "later-guest", "earlier-guest"], "the host sees everyone, newest former seat first");
 });

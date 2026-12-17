@@ -1151,6 +1151,7 @@ export class ConnectStore {
         `, [roomId, userId, workspaceId, this.now()]);
       if (!access.rows.length) throw missing();
       const viewer = access.rows[0]!;
+      const viewerSeatIds = access.rows.map(row => row.id);
       type ParticipantRow = { id: string; name: string; role: "host" | "guest";
         joined_at: Date; joined_at_cursor: string; left_at: Date | null; agent_departed_at: Date | null };
       const roomActive = room.state === "active" && room.expires_at > this.now();
@@ -1159,22 +1160,22 @@ export class ConnectStore {
         FROM relay_connect_seats s WHERE s.room_id=$1 AND (s.participated_at IS NOT NULL OR
           s.role='guest' OR (s.role='host' AND (s.browser_host_controlled=false OR s.token_hash IS NOT NULL OR s.binding_hash IS NOT NULL)))
         AND s.left_at IS NULL AND s.agent_departed_at IS NULL
-        AND ($2::text='host' OR EXISTS (SELECT 1 FROM relay_connect_seats viewer WHERE viewer.id=$3::uuid
+        AND ($2::text='host' OR EXISTS (SELECT 1 FROM relay_connect_seats viewer WHERE viewer.id=ANY($3::uuid[])
           AND s.joined_at<=COALESCE(viewer.left_at,'infinity'::timestamptz)
           AND COALESCE(s.left_at,s.agent_departed_at,'infinity'::timestamptz)>=viewer.joined_at))
         ORDER BY CASE WHEN s.role='host' THEN 0 ELSE 1 END,s.joined_at,s.id`,
-        [roomId, viewer.role, viewer.id])).rows : [];
+        [roomId, viewer.role, viewerSeatIds])).rows : [];
       const former = await tx.query<ParticipantRow>(`SELECT s.id,s.name,s.role,s.joined_at,s.left_at,
         s.agent_departed_at,to_char(s.joined_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS joined_at_cursor
         FROM relay_connect_seats s WHERE s.room_id=$1 AND (s.participated_at IS NOT NULL OR
           s.role='guest' OR (s.role='host' AND (s.browser_host_controlled=false OR s.token_hash IS NOT NULL OR s.binding_hash IS NOT NULL)))
         AND ($2::boolean=false OR s.left_at IS NOT NULL OR s.agent_departed_at IS NOT NULL)
         AND ($3::timestamptz IS NULL OR (s.joined_at,s.id)<($3::timestamptz,$4::uuid))
-        AND ($6::text='host' OR EXISTS (SELECT 1 FROM relay_connect_seats viewer WHERE viewer.id=$7::uuid
+        AND ($6::text='host' OR EXISTS (SELECT 1 FROM relay_connect_seats viewer WHERE viewer.id=ANY($7::uuid[])
           AND s.joined_at<=COALESCE(viewer.left_at,'infinity'::timestamptz)
           AND COALESCE(s.left_at,s.agent_departed_at,'infinity'::timestamptz)>=viewer.joined_at))
         ORDER BY s.joined_at DESC,s.id DESC LIMIT $5`, [roomId, roomActive, formerJoinedAt, formerId,
-        CONNECT_FORMER_PARTICIPANTS_PAGE + 1, viewer.role, viewer.id]);
+        CONNECT_FORMER_PARTICIPANTS_PAGE + 1, viewer.role, viewerSeatIds]);
       const formerPage = former.rows.slice(0, CONNECT_FORMER_PARTICIPANTS_PAGE);
       const participantsNextCursor = former.rows.length > CONNECT_FORMER_PARTICIPANTS_PAGE
         ? participantCursor(formerPage.at(-1)!) : null;
@@ -1195,6 +1196,7 @@ export class ConnectStore {
         endedAt: room.ended_at?.toISOString() ?? null,
         state: roomActive ? "active" : room.state === "active" ? "expired" : room.state,
         role: access.rows[0]!.role, saved: room.save_enabled, participants, participantsNextCursor,
+        ...(roomActive && access.rows[0]!.role === "host" ? { guestSeat: await guestSeatOf(tx, room) } : {}),
         ...(publicLink && access.rows[0]!.role === "host" && roomActive ? { link: publicLink } : {}) };
       const page: Array<{ seq: number; sender: string; text: string; createdAt: string;
         side?: "host" | "guest" }> = [];
@@ -1208,7 +1210,6 @@ export class ConnectStore {
       }
       if (messages.length && !page.length) throw new ConnectError("connect_message_limit", 409);
       const result = { ...base, messages: page,
-        ...(roomActive && access.rows[0]!.role === "host" ? { guestSeat: await guestSeatOf(tx, room) } : {}),
         nextCursor: messages.length > page.length ? page.at(-1)!.seq : null };
       if (Buffer.byteLength(JSON.stringify(result)) > CONNECT_SAVED_PAGE_BYTES)
         throw new ConnectError("connect_message_limit", 409);
