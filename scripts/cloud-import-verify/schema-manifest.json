@@ -123,7 +123,8 @@
     {"name":"0120_directory_group_names.sql","sha256":"3440bf24ca18abab79bb6618a974fd01ab4ec866c48252a55f19ba4ac3240e25"},
     {"name":"0121_ios_native_session_retirement.sql","sha256":"3dee40925010722a39cf24e171f090afacc98bbc603cca6132b84436bf4ac484"},
     {"name":"0123_session_shares.sql","sha256":"2467a656c29516f3aad10df60d2e3d91cbab3e17fd9539776242617c491a1f74"},
-    {"name":"0124_relay_connect.sql","sha256":"a0fd6a152d7c59a2284fcda80de0cdb41011dbb9a19f5f2b545e43e643630ac5"}
+    {"name":"0124_relay_connect.sql","sha256":"a0fd6a152d7c59a2284fcda80de0cdb41011dbb9a19f5f2b545e43e643630ac5"},
+    {"name":"0125_share_oauth_personal_signin.sql","sha256":"a6d330834b004298eeb6500affc2857c42a55fe3e4d7d52aa3e3df03efb13acb"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -651,6 +652,7 @@
     {"kind":"column","name":"public.device_authorizations.api_token_session_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":13,"type":"uuid"}},
     {"kind":"column","name":"public.device_authorizations.approved_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":9,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.device_authorizations.approved_by_oauth_grant_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":21,"type":"uuid"}},
+    {"kind":"column","name":"public.device_authorizations.approved_by_personal_sign_in","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":30,"type":"boolean"}},
     {"kind":"column","name":"public.device_authorizations.approved_by_user_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":10,"type":"uuid"}},
     {"kind":"column","name":"public.device_authorizations.approved_via","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":20,"type":"text"}},
     {"kind":"column","name":"public.device_authorizations.client_kind","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":22,"type":"text"}},
@@ -1093,6 +1095,7 @@
     {"kind":"column","name":"public.mcp_oauth_authorization_codes.issued_session_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":13,"type":"uuid"}},
     {"kind":"column","name":"public.mcp_oauth_authorization_codes.oidc_nonce","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":11,"type":"text"}},
     {"kind":"column","name":"public.mcp_oauth_authorization_codes.organization_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":4,"type":"uuid"}},
+    {"kind":"column","name":"public.mcp_oauth_authorization_codes.personal_sign_in","definition":{"collation":null,"default":"false","generated":"","identity":"","not_null":true,"position":18,"type":"boolean"}},
     {"kind":"column","name":"public.mcp_oauth_authorization_codes.redirect_uri","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":7,"type":"text"}},
     {"kind":"column","name":"public.mcp_oauth_authorization_codes.redirect_uri_required","definition":{"collation":null,"default":"true","generated":"","identity":"","not_null":true,"position":17,"type":"boolean"}},
     {"kind":"column","name":"public.mcp_oauth_authorization_codes.resource","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":10,"type":"text"}},
@@ -1159,6 +1162,7 @@
     {"kind":"column","name":"public.mcp_oauth_sessions.last_refreshed_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":16,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.mcp_oauth_sessions.organization_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":5,"type":"uuid"}},
     {"kind":"column","name":"public.mcp_oauth_sessions.parent_session_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":18,"type":"uuid"}},
+    {"kind":"column","name":"public.mcp_oauth_sessions.personal_sign_in","definition":{"collation":null,"default":"false","generated":"","identity":"","not_null":true,"position":19,"type":"boolean"}},
     {"kind":"column","name":"public.mcp_oauth_sessions.refresh_token_expires_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":11,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.mcp_oauth_sessions.refresh_token_hash","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":9,"type":"text"}},
     {"kind":"column","name":"public.mcp_oauth_sessions.revoked_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":12,"type":"timestamp with time zone"}},
@@ -1710,6 +1714,7 @@
     {"kind":"column","name":"public.token_sessions.id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
     {"kind":"column","name":"public.token_sessions.label","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":6,"type":"text"}},
     {"kind":"column","name":"public.token_sessions.last_refreshed_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":16,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.token_sessions.non_personal_sign_in","definition":{"collation":null,"default":"true","generated":"","identity":"","not_null":true,"position":26,"type":"boolean"}},
     {"kind":"column","name":"public.token_sessions.organization_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":4,"type":"uuid"}},
     {"kind":"column","name":"public.token_sessions.policy_revision_applied","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":24,"type":"integer"}},
     {"kind":"column","name":"public.token_sessions.policy_seen_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":25,"type":"timestamp with time zone"}},
@@ -3281,5 +3286,5 @@
   "optional":{
 
   },
-  "sha256":"6f380295930a134ac1b0254fcdb32e8df82b0c2f74341cc209410ed6a36bceab"
+  "sha256":"89efccde8cdf621701fb2d1a154c2723ff3e6ecea9d2466c5ca2c10fc22b6f77"
 }

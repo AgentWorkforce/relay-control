@@ -119,6 +119,10 @@ export type Principal = {
    * `provisioning`); absent for every other session.
    */
   provisionedByTokenId?: string;
+  /** Origin of this native session and its derived credentials. */
+  nonPersonalSignIn?: boolean;
+  /** OAuth only: the grant was consented from the person's own sign-in. */
+  personalSignIn?: boolean;
   /**
    * The Desktop host name on the session row: set for an Agent Relay Desktop
    * sign-in with host consent (PKCE handoff and its redeemed pair) and for a
@@ -245,6 +249,7 @@ type TokenContextRow = {
   pending_handoff: boolean;
   handoff: boolean;
   provisioned_by_token_id: string | null;
+  non_personal_sign_in: boolean;
   desktop_host_name: string | null;
 };
 
@@ -282,15 +287,45 @@ export class ControlPlaneStore {
     readonly database: Database,
     private readonly encryptionKeyring: EncryptionKeyring,
     private readonly devicePollIntervalSeconds = 5,
-    options: { tenancy?: TenancyMode; relaycastProvisioner?: RelaycastProvisioner | null } = {},
+    options: { tenancy?: TenancyMode; relaycastProvisioner?: RelaycastProvisioner | null; originNow?: () => number } = {},
   ) {
     this.tenancy = options.tenancy ?? "single";
     this.relaycastProvisioner = options.relaycastProvisioner ?? null;
+    this.originNow = options.originNow ?? Date.now;
   }
 
   /** SELFHOST_TENANCY: the request-time gate that replaced the schema singleton (0014). */
   readonly tenancy: TenancyMode;
   private readonly relaycastProvisioner: RelaycastProvisioner | null;
+  private readonly originNow: () => number;
+  private sharePersonalOriginRequired = false;
+  private originColumnsPresent = false;
+  private originCheckedAt = 0;
+  private originProbe: Promise<boolean> | null = null;
+  /** Selection requires schema proof for Share creation and readiness. */
+  enableSharePersonalOrigin(): void { this.sharePersonalOriginRequired = true; }
+  /** Positive schema detection is sticky; a negative result is retried after 30 seconds. */
+  async sharePersonalOriginAvailable(executor: Pick<SqlExecutor, "query"> = this.database): Promise<boolean> {
+    if (this.originColumnsPresent) return true;
+    if (this.originCheckedAt && this.originNow() - this.originCheckedAt < 30_000) return false;
+    // A transaction asks on its own connection. Waiting there for another
+    // caller's query can deadlock the pool: that query may need a connection
+    // which only the waiting transactions can give back.
+    if (executor !== this.database) return this.probeOriginColumns(executor);
+    this.originProbe ??= this.probeOriginColumns(executor).finally(() => { this.originProbe = null; });
+    return this.originProbe;
+  }
+  private async probeOriginColumns(executor: Pick<SqlExecutor, "query">): Promise<boolean> {
+    const found = await executor.query<{ present: boolean }>(`SELECT count(*) = 4 AS present
+      FROM information_schema.columns WHERE table_schema = 'public' AND (
+        (table_name = 'token_sessions' AND column_name = 'non_personal_sign_in') OR
+        (table_name = 'device_authorizations' AND column_name = 'approved_by_personal_sign_in') OR
+        (table_name = 'mcp_oauth_authorization_codes' AND column_name = 'personal_sign_in') OR
+        (table_name = 'mcp_oauth_sessions' AND column_name = 'personal_sign_in'))`);
+    if (found.rows[0]?.present === true) this.originColumnsPresent = true;
+    this.originCheckedAt = this.originNow();
+    return this.originColumnsPresent;
+  }
 
   async ready(): Promise<boolean> {
     return (await this.readiness()).ready;
@@ -327,6 +362,9 @@ export class ControlPlaneStore {
       const row = result.rows[0];
       if (row?.present !== true) {
         return { ready: false, reason: "schema", message: "Database migrations are not applied" };
+      }
+      if (this.sharePersonalOriginRequired && !await this.sharePersonalOriginAvailable()) {
+        return { ready: false, reason: "schema", message: "Share sign-in migration is not applied" };
       }
       if (this.tenancy === "single" && row.organizations > 1) {
         return {
@@ -1562,9 +1600,11 @@ export class ControlPlaneStore {
     organizationId: string;
     workspaceId: string;
     oauthGrantId: string;
+    approverPersonalSignIn?: boolean;
     fence?: (tx: SqlExecutor) => Promise<void>;
   }): Promise<WebSessionApprovalResult> {
-    return approveDeviceForWebSession(this.database, { ...input, signedInWindowMs: REFRESH_TOKEN_TTL_MS });
+    return approveDeviceForWebSession(this.database, { ...input, signedInWindowMs: REFRESH_TOKEN_TTL_MS,
+      sharePersonalOriginAvailable: tx => this.sharePersonalOriginAvailable(tx) });
   }
 
   /**
@@ -1607,6 +1647,7 @@ export class ControlPlaneStore {
     }
 
     return this.database.transaction(async (tx) => {
+      const personalColumns = await this.sharePersonalOriginAvailable(tx);
       const person = await tx.query<{ email: string }>("SELECT email FROM users WHERE id = $1", [input.userId]);
       if (!person.rows[0]) return "not_member";
       await lockIdentity(tx, person.rows[0].email);
@@ -1630,14 +1671,20 @@ export class ControlPlaneStore {
       const workspace = membership.rows[0];
       if (!workspace) return "not_member";
       let sessionExpiresAt: number | undefined;
+      // A direct server-operator approval is an explicit personal source.
+      let approverPersonal = input.sessionId === undefined;
       if (input.sessionId !== undefined) {
         const live = await tx.query<{ scopes: string[]; access_token_expires_at: Date | string;
-          desktop_exchange_challenge: string | null; access_token_hash: string }>(
-          `SELECT scopes, access_token_expires_at, desktop_exchange_challenge, access_token_hash FROM token_sessions
+          desktop_exchange_challenge: string | null; access_token_hash: string; personal_source: boolean }>(
+          `SELECT scopes, access_token_expires_at, desktop_exchange_challenge, access_token_hash,
+            NOT (${personalColumns ? "non_personal_sign_in OR" : ""}
+              provisioned_by_token_id IS NOT NULL OR desktop_exchange_challenge IS NOT NULL) AS personal_source
+            FROM token_sessions
             WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL FOR SHARE`,
           [input.sessionId, input.userId],
         );
         const session = live.rows[0];
+        approverPersonal = personalColumns && session?.personal_source === true;
         sessionExpiresAt = session ? new Date(session.access_token_expires_at).getTime() : undefined;
         if (!session || new Date(session.access_token_expires_at).getTime() <= Date.now() ||
             (input.desktopBrowser && (!session.scopes.includes(ACCOUNT_SCOPE) ||
@@ -1666,12 +1713,13 @@ export class ControlPlaneStore {
                 desktop_host_name = CASE WHEN desktop_proof_required THEN $6 ELSE desktop_host_name END,
                 desktop_consent_checked_at = CASE WHEN desktop_proof_required THEN clock_timestamp() END,
                 ios_consented_at = CASE WHEN client_kind = 'ios_native' AND $2 = 'approved' THEN clock_timestamp() END
+                ${personalColumns ? ", approved_by_personal_sign_in = $8" : ""}
           WHERE user_code = $1 AND status = 'pending' AND expires_at > clock_timestamp()
             AND (client_kind IS DISTINCT FROM 'ios_native' OR $2 = 'denied' OR
               ($7::boolean AND (requested_workspace_id IS NULL OR requested_workspace_id = $5)))
           RETURNING id`,
         [userCode, input.approve ? "approved" : "denied", input.userId, workspace.organization_id, workspace.id,
-          desktopHost, nativeApproval],
+          desktopHost, nativeApproval, ...(personalColumns ? [approverPersonal] : [])],
       );
       if (!result.rows[0]) return "already_decided";
       if (nativeApproval) {
@@ -1700,6 +1748,7 @@ export class ControlPlaneStore {
     | { kind: "error"; error: string; intervalSeconds: number }
   > {
     return this.database.transaction(async (tx) => {
+      const personalColumns = await this.sharePersonalOriginAvailable(tx);
       const proofOwner = (await tx.query<{ user_id: string; email: string; organization_id: string; workspace_id: string }>(
         `SELECT d.approved_by_user_id AS user_id, u.email, d.organization_id, d.workspace_id
          FROM device_authorizations d JOIN users u ON u.id = d.approved_by_user_id
@@ -1738,11 +1787,13 @@ export class ControlPlaneStore {
         client_kind: string | null;
         ios_code_challenge: string | null;
         ios_consented_at: Date | string | null;
+        approved_by_personal_sign_in: boolean | null;
       }>(
         `SELECT id, status, client_name, interval_seconds, last_polled_at, expires_at,
                 approved_by_user_id, organization_id, workspace_id, approved_by_oauth_grant_id,
                 desktop_proof_required, desktop_code_challenge, desktop_consent_checked_at, desktop_host_name,
-                client_kind, ios_code_challenge, ios_consented_at
+                client_kind, ios_code_challenge, ios_consented_at,
+                ${personalColumns ? "approved_by_personal_sign_in" : "false AS approved_by_personal_sign_in"}
            FROM device_authorizations
           WHERE device_code_hash = $1 FOR UPDATE`,
         [hashSecret(deviceCode)],
@@ -1828,6 +1879,7 @@ export class ControlPlaneStore {
           : iosNative ? [IOS_NATIVE_INBOX_SCOPE] : DEVICE_SCOPES,
         ...(row.desktop_proof_required && row.desktop_host_name
           ? { desktopHostName: row.desktop_host_name, desktopVerified: true } : {}),
+        nonPersonalSignIn: row.approved_by_personal_sign_in !== true,
       });
       await tx.query(
         `UPDATE device_authorizations
@@ -1870,13 +1922,15 @@ export class ControlPlaneStore {
     // MCP facade and at introspection; every person-session gate refuses it
     // by shape (docs/staff-read-grants.md).
     if (token.startsWith("sh_sr_")) return null;
+    const personalColumns = await this.sharePersonalOriginAvailable();
     const result = await this.database.query<TokenContextRow>(
       `SELECT s.id AS session_id, s.token_family_id, s.user_id, u.email,
               u.name AS user_name, s.organization_id, o.name AS organization_name,
               s.workspace_id, w.name AS workspace_name, m.role, s.scopes,
               (s.desktop_exchange_challenge IS NOT NULL AND s.desktop_exchanged_at IS NULL) AS pending_handoff,
               (s.desktop_exchange_challenge IS NOT NULL) AS handoff,
-              s.provisioned_by_token_id, s.desktop_host_name
+              s.provisioned_by_token_id, s.desktop_host_name,
+              ${personalColumns ? "s.non_personal_sign_in" : "false AS non_personal_sign_in"}
          FROM token_sessions s
          JOIN users u ON u.id = s.user_id
          JOIN organizations o ON o.id = s.organization_id
@@ -1908,6 +1962,8 @@ export class ControlPlaneStore {
       pendingHandoff: row.pending_handoff === true,
       handoff: row.handoff === true,
       ...(row.provisioned_by_token_id ? { provisionedByTokenId: row.provisioned_by_token_id } : {}),
+      ...(personalColumns ? { nonPersonalSignIn: row.non_personal_sign_in }
+        : this.sharePersonalOriginRequired ? { nonPersonalSignIn: true } : {}),
       ...(row.desktop_host_name ? { desktopHostName: row.desktop_host_name } : {}),
     };
   }
@@ -2066,7 +2122,8 @@ export class ControlPlaneStore {
     sourceSessionId?: string;
   }): Promise<IssuedTokens> {
     return this.database.transaction(async (tx) => {
-      if (input.sourceSessionId !== undefined) await this.fenceSourceSession(tx, input.userId, input.sourceSessionId, input);
+      const nonPersonal = input.sourceSessionId !== undefined
+        ? await this.fenceSourceSession(tx, input.userId, input.sourceSessionId, input) : false;
       return this.issueTokens(tx, {
         userId: input.userId,
         organizationId: input.organizationId,
@@ -2078,6 +2135,7 @@ export class ControlPlaneStore {
         desktopExchangeChallenge: input.codeChallenge,
         scopes: DESKTOP_SCOPES,
         desktopHostName: input.consentedHostName,
+        nonPersonalSignIn: nonPersonal,
       });
     });
   }
@@ -2102,7 +2160,8 @@ export class ControlPlaneStore {
     userId: string,
     sessionId: string,
     target: { organizationId: string; workspaceId: string },
-  ): Promise<void> {
+  ): Promise<boolean> {
+    const personalColumns = await this.sharePersonalOriginAvailable(tx);
     const person = await tx.query<{ email: string }>("SELECT email FROM users WHERE id = $1", [userId]);
     if (!person.rows[0]) throw new SourceSessionEnded("source session ended");
     await lockIdentity(tx, person.rows[0].email);
@@ -2114,13 +2173,16 @@ export class ControlPlaneStore {
       "SELECT organization_id, workspace_id FROM token_sessions WHERE id = $1 AND user_id = $2", [sessionId, userId])).rows[0];
     if (!source) throw new SourceSessionEnded("source session ended");
     await this.lockSessionParents(tx, [source.organization_id, target.organizationId], [source.workspace_id, target.workspaceId]);
-    const live = await tx.query(
-      `SELECT 1 FROM token_sessions
+    const live = await tx.query<{ non_personal_sign_in: boolean }>(
+      `SELECT (${personalColumns ? "non_personal_sign_in OR" : ""}
+          provisioned_by_token_id IS NOT NULL OR desktop_exchange_challenge IS NOT NULL) AS non_personal_sign_in
+        FROM token_sessions
         WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND access_token_expires_at > now()
         FOR UPDATE`,
       [sessionId, userId],
     );
     if (!live.rows[0]) throw new SourceSessionEnded("source session ended");
+    return !personalColumns || live.rows[0].non_personal_sign_in === true;
   }
 
   /**
@@ -2181,6 +2243,7 @@ export class ControlPlaneStore {
     challengeMatches: (challenge: string) => boolean,
   ): Promise<IssuedTokens | null> {
     return this.database.transaction(async (tx) => {
+      const personalColumns = await this.sharePersonalOriginAvailable(tx);
       const found = await tx.query<{
         id: string;
         user_id: string;
@@ -2190,9 +2253,12 @@ export class ControlPlaneStore {
         desktop_exchange_challenge: string | null;
         scopes: string[];
         desktop_host_name: string | null;
+        non_personal_sign_in: boolean;
       }>(
         `SELECT id, user_id, organization_id, workspace_id, token_family_id,
-                desktop_exchange_challenge, scopes, desktop_host_name
+                desktop_exchange_challenge, scopes, desktop_host_name,
+                (${personalColumns ? "non_personal_sign_in OR" : ""}
+                  provisioned_by_token_id IS NOT NULL) AS non_personal_sign_in
            FROM token_sessions
           WHERE access_token_hash = $1 AND revoked_at IS NULL
             AND desktop_exchanged_at IS NULL AND desktop_exchange_challenge IS NOT NULL
@@ -2224,6 +2290,7 @@ export class ControlPlaneStore {
         scopes: row.scopes,
         // Proven: consented host on the handoff plus the S256 verifier now.
         ...(row.desktop_host_name ? { desktopHostName: row.desktop_host_name, desktopVerified: true } : {}),
+        nonPersonalSignIn: !personalColumns || row.non_personal_sign_in,
       });
     });
   }
@@ -2304,6 +2371,7 @@ export class ControlPlaneStore {
           desktopHostName: input.desktopHostName,
           desktopVerified: row.mcp_consent === "admin",
           provisionedByTokenId: row.id,
+          nonPersonalSignIn: true,
         });
       } catch (error) {
         if (error instanceof OrganizationBoundaryError) return { ok: false as const, keyId: row.id };
@@ -2358,13 +2426,14 @@ export class ControlPlaneStore {
     sourceSessionId?: string;
   }): Promise<IssuedTokens> {
     return this.database.transaction(async (tx) => {
-      if (input.sourceSessionId !== undefined) await this.fenceSourceSession(tx, input.userId, input.sourceSessionId, input);
+      const nonPersonal = input.sourceSessionId !== undefined
+        ? await this.fenceSourceSession(tx, input.userId, input.sourceSessionId, input) : false;
       return this.issueTokens(tx, {
         userId: input.userId,
         organizationId: input.organizationId,
         workspaceId: input.workspaceId,
         label: DESKTOP_SESSION_LABEL,
-      }, { tokenFamilyId: input.tokenFamilyId, scopes: DESKTOP_SCOPES });
+      }, { tokenFamilyId: input.tokenFamilyId, scopes: DESKTOP_SCOPES, nonPersonalSignIn: nonPersonal });
     });
   }
 
@@ -2379,6 +2448,7 @@ export class ControlPlaneStore {
     workspaceId: string;
   }): Promise<IssuedTokens | null> {
     return this.database.transaction(async (tx) => {
+      const personalColumns = await this.sharePersonalOriginAvailable(tx);
       // The person's identity lock first, as every membership addition takes
       // it before its insert: a join whose trigger revokes this person's
       // sessions (migration 0112) then never waits on this session row while
@@ -2406,8 +2476,11 @@ export class ControlPlaneStore {
       );
       const organizationId = target.rows[0]?.organization_id;
       if (!organizationId) return null;
-      const current = await tx.query<{ label: string | null; token_family_id: string }>(
-        `SELECT label, token_family_id FROM token_sessions
+      const current = await tx.query<{ label: string | null; token_family_id: string; non_personal_sign_in: boolean }>(
+        `SELECT label, token_family_id,
+          (${personalColumns ? "non_personal_sign_in OR" : ""}
+            provisioned_by_token_id IS NOT NULL OR desktop_exchange_challenge IS NOT NULL) AS non_personal_sign_in
+          FROM token_sessions
           WHERE id = $1 AND user_id = $2 AND revoked_at IS NULL AND $3 = ANY(scopes)
           FOR UPDATE`,
         [input.sessionId, input.userId, ACCOUNT_SCOPE],
@@ -2419,7 +2492,7 @@ export class ControlPlaneStore {
         organizationId,
         workspaceId: input.workspaceId,
         label: session.label,
-      }, { scopes: ACCOUNT_SCOPES });
+      }, { scopes: ACCOUNT_SCOPES, nonPersonalSignIn: !personalColumns || session.non_personal_sign_in });
       await tx.query(
         `UPDATE token_sessions
             SET revoked_at = now(), revoked_reason = 'workspace_switch', updated_at = now()
@@ -2779,8 +2852,10 @@ export class ControlPlaneStore {
       desktopVerified?: boolean;
       /** A desktop-enrollment key's id (token_sessions.provisioned_by_token_id). */
       provisionedByTokenId?: string;
+      nonPersonalSignIn?: boolean;
     },
   ): Promise<IssuedTokens> {
+    const personalColumns = await this.sharePersonalOriginAvailable(tx);
     const context = await tx.query<{ valid: boolean }>(
       `SELECT true AS valid
          FROM organizations o
@@ -2806,9 +2881,9 @@ export class ControlPlaneStore {
         (id, token_family_id, user_id, organization_id, workspace_id, label, scopes,
          access_token_hash, refresh_token_hash, access_token_expires_at, refresh_token_expires_at,
          desktop_exchange_challenge, desktop_host_name, desktop_verified_at,
-         provisioned_by_token_id)
+         provisioned_by_token_id${personalColumns ? ", non_personal_sign_in" : ""})
        VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13,
-               CASE WHEN $14::boolean THEN now() ELSE NULL END, $15)`,
+               CASE WHEN $14::boolean THEN now() ELSE NULL END, $15${personalColumns ? ", $16" : ""})`,
       [
         sessionId,
         options.tokenFamilyId ?? randomUUID(),
@@ -2825,6 +2900,7 @@ export class ControlPlaneStore {
         options.desktopHostName ?? null,
         options.desktopVerified === true,
         options.provisionedByTokenId ?? null,
+        ...(personalColumns ? [options.nonPersonalSignIn === true] : []),
       ],
     );
     return {

@@ -196,7 +196,7 @@ export function createMcpHandler(input: {
 }) {
   const { config, store } = input;
   const apiTokens = new ApiTokenStore(store.database);
-  const desktopCredentials = new DesktopMcpCredentials(store.database);
+  const desktopCredentials = new DesktopMcpCredentials(store.database, tx => store.sharePersonalOriginAvailable(tx));
   const staffReadGrants = new StaffReadGrants(store.database, store.tenancy);
   const attestations = postgresAttestationStore(store.database);
   const claudeHandoffs = postgresClaudeHandoffStore(store.database);
@@ -577,6 +577,7 @@ export function createMcpHandler(input: {
       },
       relay: {
         database: store.database,
+        sharePersonalOriginAvailable: tx => store.sharePersonalOriginAvailable(tx),
         keyring: config.encryptionKeyring,
         client: relaycast,
         sessionId: typeof sessionId === "string" ? sessionId : undefined,

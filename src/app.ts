@@ -45,6 +45,7 @@ import { relayLaunchCredentials } from "./mcp/relay-launch-credentials.js";
 import { handleSessionRoutes } from "./sessions/routes.js";
 import type { SessionShareCheck } from "./sessions/share-check.js";
 import { SessionShareService, ShareError } from "./sessions/share-service.js";
+import { personalShareSignIn } from "./sessions/share-personal-signin.js";
 import { capabilityRateLimitKey } from "./request-target.js";
 import { parseClientTelemetry, recordClientTelemetry, recordsClientTelemetry } from "./sessions/client-telemetry.js";
 import { UsageRangeError, usageDates, usageDays, usageReport } from "./usage/routes.js";
@@ -533,6 +534,7 @@ export function createApp(input: {
     | "deviceRequestTimeoutMs" | "signOutRevokeTimeoutMs" | "warn">;
 }): AppHandler {
   const { config, store, admin, telemetry, identity } = input;
+  if (input.sessionSharesEnabled) store.enableSharePersonalOrigin();
   const desktopSkip = new DesktopSkip(store.database, input.skipProvider ?? {});
   const features = input.features ?? NO_FEATURES;
   const shareService = input.sessionSharesEnabled && input.shareCheck
@@ -846,6 +848,7 @@ export function createApp(input: {
     clientAddress:request=>limiterKey(clientIp(request)),
     createStore:({protocol,issuer})=>new McpOAuthStore(store.database,{
       protocol,tenancyMode:store.tenancy,now:input.now,issueIdToken:issuer?.issueMcpOidcIdToken,
+      personalSignInColumn: tx => store.sharePersonalOriginAvailable(tx),
       isGrokRoutine:(request,client)=>request.resourcePath==="/api/v1/mcp/relay-events" &&
         request.scopes.includes("relay:events") && isGrokRoutineKind(connectorKind({
           clientName:client.clientName,redirectUris:[request.redirectUri],
@@ -916,7 +919,7 @@ export function createApp(input: {
       now: input.now ?? (() => new Date()),
     } : null,
   });
-  const desktopMcpCredentials = new DesktopMcpCredentials(store.database);
+  const desktopMcpCredentials = new DesktopMcpCredentials(store.database, tx => store.sharePersonalOriginAvailable(tx));
   // Events shim (docs/events-shim.md): webhook inboxes that wake an agent.
   // Off unless the events_shim feature is selected; then every route but
   // create is capability-based (the token in the URL or the manage bearer).
@@ -1670,10 +1673,15 @@ export function createApp(input: {
         throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
       }
       const auth = await authenticate(request);
-      if (auth.kind !== "user" || auth.principal.pendingHandoff || auth.principal.handoff) {
+      if (auth.kind !== "user") {
         throw new HttpError(403, "credential_refused", "A personal account is required");
       }
       const { principal } = auth;
+      const shareCreation = method === "POST" && /^\/api\/v1\/workspaces\/[^/]+\/session-shares$/.test(path);
+      if (principal.pendingHandoff || principal.handoff) {
+        throw new HttpError(403, shareCreation ? "personal_sign_in_required" : "credential_refused",
+          shareCreation ? "Sign in yourself to share a session" : "A personal account is required");
+      }
       if (!principal.scopes.includes(ACCOUNT_SCOPE) && !principal.scopes.includes("cli:auth")) {
         throw new HttpError(403, "insufficient_scope", "Requires a cli:auth or account session");
       }
@@ -1696,6 +1704,12 @@ export function createApp(input: {
             url.searchParams.get("sessionId") ?? undefined, limit, url.searchParams.get("cursor")), true);
         }
         if (method === "POST") {
+          if (!await store.sharePersonalOriginAvailable()) {
+            throw new HttpError(503, "session_shares_unavailable", "Share sign-in migration is not applied");
+          }
+          if (!personalShareSignIn(principal, false)) {
+            throw new HttpError(403, "personal_sign_in_required", "Sign in yourself to share a session");
+          }
           const body = await requestObject(request, 4096);
           const sessionId = stringField(body, "sessionId")!;
           const source = stringField(body, "source")!;
