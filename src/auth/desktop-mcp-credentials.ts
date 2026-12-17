@@ -144,20 +144,19 @@ export class DesktopMcpCredentials {
    * locked first so a concurrent removal cannot race the issue.
    */
   private async lockParent(tx: SqlExecutor, parentToken: string, workspaceId: string): Promise<ParentRow> {
-    const parent = await tx.query<ParentRow>(
-      `SELECT p.id, p.user_id, p.organization_id, p.workspace_id, p.token_family_id,
+    // Discover scope without locking the session. Inbox calls and member
+    // removal take membership first; credential management must do the same.
+    const parentSql = `SELECT p.id, p.user_id, p.organization_id, p.workspace_id, p.token_family_id,
               p.refresh_token_expires_at
          FROM token_sessions p
         WHERE p.access_token_hash = $1 AND p.workspace_id = $2
           AND p.revoked_at IS NULL
-          AND p.access_token_expires_at > now() AND p.refresh_token_expires_at > now()
+          AND p.access_token_expires_at > clock_timestamp() AND p.refresh_token_expires_at > clock_timestamp()
           AND p.desktop_host_name IS NOT NULL AND p.desktop_verified_at IS NOT NULL
           AND p.desktop_exchange_challenge IS NULL
-          AND 'cli:auth' = ANY(p.scopes) AND NOT ('mcp:desktop' = ANY(p.scopes))
-        FOR UPDATE`,
-      [hashSecret(parentToken), workspaceId],
-    );
-    const row = parent.rows[0];
+          AND 'cli:auth' = ANY(p.scopes) AND NOT ('mcp:desktop' = ANY(p.scopes))`;
+    const params = [hashSecret(parentToken), workspaceId];
+    const [row] = (await tx.query<ParentRow>(parentSql, params)).rows;
     if (!row) throw PARENT_REQUIRED();
     const member = await tx.query<{ role: string }>(
       `SELECT m.role
@@ -173,7 +172,12 @@ export class DesktopMcpCredentials {
     if (member.rows.length !== 1) {
       throw new DesktopMcpCredentialError(403, "workspace_access_changed", "Workspace access changed. Refresh and try again.");
     }
-    return row;
+    // Recheck the exact parent and credential after the membership wait.
+    const [locked] = (await tx.query<ParentRow>(`${parentSql}
+      AND p.id=$3 AND p.organization_id=$4 AND p.user_id=$5 FOR UPDATE`,
+    [...params,row.id,row.organization_id,row.user_id])).rows;
+    if (!locked) throw PARENT_REQUIRED();
+    return locked;
   }
 
   private async renewChild(tx: SqlExecutor, parent: ParentRow, childId: string): Promise<CredentialRow | null> {
