@@ -42,8 +42,19 @@ async function roomFor(tx: SqlExecutor, id: string, lock = false): Promise<Room>
   if (!row.rows[0]) throw missing();
   return row.rows[0];
 }
-async function seatFor(tx: SqlExecutor, roomId: string, proof: { binding?: string; token?: string },
+async function seatFor(tx: SqlExecutor, roomId: string, proof: SeatProof,
   includeLeft = false): Promise<Seat> {
+  if (proof.host) {
+    const row = await tx.query<Seat>(`SELECT s.* FROM relay_connect_seats s
+      JOIN relay_connect_rooms r ON r.id=s.room_id
+      WHERE s.room_id=$1 AND s.role='host' AND s.user_id=$2 AND r.host_user_id=$2
+        AND r.workspace_id=$3 AND EXISTS (SELECT 1 FROM organization_memberships m
+          WHERE m.organization_id=r.organization_id AND m.user_id=$2 AND m.role<>'guest')
+        ${includeLeft ? "" : "AND s.left_at IS NULL"} LIMIT 1`,
+    [roomId, proof.host.userId, proof.host.workspaceId]);
+    if (!row.rows[0]) throw forbidden();
+    return row.rows[0];
+  }
   const column = proof.binding ? "binding_hash" : "token_hash";
   const value = proof.binding ?? proof.token;
   if (!value) throw forbidden();
@@ -59,7 +70,9 @@ async function seatFor(tx: SqlExecutor, roomId: string, proof: { binding?: strin
   }
   return row.rows[0];
 }
-export type SeatProof = { binding?: string; token?: string; claim?: string };
+export type SeatProof = { binding?: string; token?: string; claim?: string;
+  /** Set only from an authenticated personal session, never from request data. */
+  host?: { userId: string; workspaceId: string } };
 
 async function disableSaving(tx: SqlExecutor, roomId: string): Promise<void> {
   await tx.query(`UPDATE relay_connect_rooms SET save_enabled=false,task='' WHERE id=$1`, [roomId]);
@@ -160,6 +173,12 @@ export class ConnectStore {
   }
 
   private async preflight(roomId: string, proof: SeatProof, includeLeft = false): Promise<{ id: string; role: Seat["role"] }> {
+    if (proof.host) {
+      const room = await roomFor(this.db, roomId);
+      active(room, this.now());
+      const seat = await seatFor(this.db, roomId, proof, includeLeft);
+      return { id: seat.id, role: seat.role };
+    }
     const secret = proof.binding ?? proof.token;
     if (!secret) throw forbidden();
     const column = proof.binding ? "binding_hash" : "token_hash";
@@ -703,10 +722,38 @@ export class ConnectStore {
       const seat = await seatFor(tx, roomId, proof);
       const roster = await tx.query<{ name: string; role: string; joined_at: Date }>(
         `SELECT name,role,joined_at FROM relay_connect_seats WHERE room_id=$1 AND left_at IS NULL ORDER BY joined_at,id`, [roomId]);
-      return { connect_id: room.id, task: room.task, expires_at: room.expires_at.toISOString(),
+      return { connect_id: room.id, state: "active" as const,
+        task: room.task, expires_at: room.expires_at.toISOString(),
         role: seat.role, participants: roster.rows.map(row => ({ ...row, joined_at: row.joined_at.toISOString() })),
         saved: room.save_enabled };
     }, address);
+  }
+
+  /** Cursor feed for a live browser host. Visibility follows the seat's own sends and deliveries. */
+  async liveMessages(roomId: string, proof: SeatProof, afterSeq = 0, address?: string) {
+    if (!Number.isSafeInteger(afterSeq) || afterSeq < 0)
+      throw new ConnectError("connect_invalid_cursor", 400);
+    return this.admitted(roomId, proof, "messages", async seatId => {
+      const room = await roomFor(this.db, roomId); active(room, this.now());
+      const rows = await this.db.query<{ seq: string; sender: string; text: string; created_at: Date }>(`
+        SELECT m.seq::text,CASE WHEN m.is_system THEN 'system' ELSE s.name END AS sender,
+          m.text,m.created_at FROM relay_connect_messages m
+        JOIN relay_connect_seats s ON s.id=m.sender_seat_id
+        WHERE m.room_id=$1 AND m.seq>$2 AND (m.sender_seat_id=$3 OR EXISTS (
+          SELECT 1 FROM relay_connect_deliveries d WHERE d.message_id=m.id AND d.seat_id=$3))
+        ORDER BY m.seq LIMIT 101`, [roomId, afterSeq, seatId]);
+      const messages: Array<{ seq: number; sender: string; text: string; createdAt: string }> = [];
+      let bytes = 128;
+      for (const row of rows.rows) {
+        const message = { seq: Number(row.seq), sender: row.sender,
+          text: row.text, createdAt: row.created_at.toISOString() };
+        const size = Buffer.byteLength(JSON.stringify(message)) + 1;
+        if (messages.length >= 100 || (messages.length > 0 && bytes + size > 256 * 1024)) break;
+        messages.push(message); bytes += size;
+      }
+      return { connectId: roomId, messages, nextCursor: messages.at(-1)?.seq ?? afterSeq,
+        hasMore: rows.rows.length > messages.length };
+    }, address, false, true);
   }
 
   async extend(roomId: string, proof: SeatProof, minutes: number, address?: string) {

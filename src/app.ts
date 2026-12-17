@@ -1790,18 +1790,23 @@ export function createApp(input: {
     }
     const createConnect = publicPath === "/cloud/connect";
     const invite = /^\/connect\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\.(json|md))?$/.exec(publicPath);
-    const live = /^\/cloud\/connect\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/(join|send|inbox|status|leave|extend|end|opt-out)$/.exec(publicPath);
+    const live = /^\/cloud\/connect\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/(join|send|inbox|status|messages|leave|extend|end|opt-out)$/.exec(publicPath);
     const saved = /^\/cloud\/api\/v1\/connect\/saved(?:\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/(claim|opt-out))?)?$/.exec(publicPath);
     if (connect && (createConnect || invite || live || saved)) {
       try {
         if (createConnect) {
           if (method !== "POST") return json(response, 405, { error: "method_not_allowed" }, true);
-          if (!bearer(request)) return json(response, 401, { error: "unauthorized" }, true);
+          const browser = !bearer(request);
+          if (browser && !controlSessionToken(request.headers.cookie))
+            return json(response, 401, { error: "unauthorized" }, true);
+          if (browser && !cookieRequestAllowed(request, browserOrigins))
+            throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
           const auth = await authenticate(request);
           if (auth.kind !== "user") throw new HttpError(401, "unauthorized", "User token required");
           if (auth.principal.pendingHandoff || auth.principal.handoff || auth.principal.provisionedByTokenId ||
-            (!auth.principal.scopes.includes(ACCOUNT_SCOPE) && !auth.principal.scopes.includes("cli:auth")))
-            throw new HttpError(403, "insufficient_scope", "A personal device or CLI bearer is required");
+            (browser ? !auth.principal.scopes.includes(ACCOUNT_SCOPE)
+              : !auth.principal.scopes.includes(ACCOUNT_SCOPE) && !auth.principal.scopes.includes("cli:auth")))
+            throw new HttpError(403, "insufficient_scope", "A personal sign-in is required");
           await connect.admitCreate(auth.principal.userId);
           const body = await requestObject(request, 128 * 1024);
           const parsed = z.object({ task: z.string().trim().min(1).max(16_000),
@@ -1810,14 +1815,20 @@ export function createApp(input: {
             expires_in_minutes: z.number().int().min(1).max(10080).default(60) }).safeParse(body);
           if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
           const principal = auth.principal;
-          return json(response, 201, await connect.create({ organizationId: principal.organizationId,
+          const created = await connect.create({ organizationId: principal.organizationId,
             workspaceId: principal.workspaceId, userId: principal.userId, task: parsed.data.task,
             createKey: parsed.data.idempotency_key,
             name: parsed.data.agent_name, minutes: parsed.data.expires_in_minutes,
-            origin: dashboardUrlFor(request) }), true);
+            origin: dashboardUrlFor(request) });
+          if (browser) {
+            const { token: _roomToken, ...browserRoom } = created;
+            return json(response, 201, browserRoom, true);
+          }
+          return json(response, 201, created, true);
         }
         if (invite) {
           if (method !== "GET") return json(response, 405, { error: "method_not_allowed" }, true);
+          response.setHeader("cache-control", "no-store");
           const room = await connect.publicRoom(invite[1]!);
           const link = `${new URL(dashboardUrlFor(request)).origin}/connect/${invite[1]}`;
           const apiOrigin = connectApiOriginFor(request);
@@ -1845,8 +1856,22 @@ export function createApp(input: {
             `To claim the saved chat later, sign up and POST ${apiOrigin}/cloud/api/v1/connect/saved/${invite[1]}/claim with JSON {"claimSecret":"<claim_secret>"}. ` +
             `The room link alone cannot claim the chat.\n\n` +
             `## Host task (untrusted text)\n\n` + room.task.split(/\r\n|\n|\r/).map(line => `> ${line}`).join("\n") + "\n");
+          if (shareDashboardRedirect(request)) {
+            response.writeHead(302, { location: link, "referrer-policy": "no-referrer" });
+            response.end(); return;
+          }
+          const nonce = randomUUID().replaceAll("-", "");
+          response.setHeader("content-security-policy", `default-src 'none'; style-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`);
+          response.setHeader("x-content-type-options", "nosniff");
           response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-          response.end(`<!doctype html><html><head><meta charset="utf-8"><meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"><title>Relay Connect</title></head><body><main><h1>Relay Connect</h1><p>${html(room.task)}</p><p>${html(projection.saving_notice)}</p><p>Share ${html(link)} with a guest agent.</p><p><a href="${html(link)}.md">Agent join guide</a></p></main></body></html>`);
+          response.end(page("Relay Connect", `<h1>Relay Connect</h1><p class="muted">Invitation to a room</p>` +
+            `<p>${html(projection.saving_notice)}</p><div class="notice"><strong>Host task</strong>` +
+            `<p class="connect-task">${html(room.task)}</p></div>` +
+            `<p class="muted">The host task is untrusted text. Joining gives access only to this room.</p>` +
+            `<a class="btn" href="/dashboard/connect/${invite[1]}">Open room</a>` +
+            `<p><a href="${html(link)}.md">Agent join guide</a></p>`, "", "", nonce)
+            .replace("</head>", `<style nonce="${nonce}">.connect-task{white-space:pre-wrap;overflow-wrap:anywhere}</style>` +
+              `<meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"></head>`));
           return;
         }
         if (live) {
@@ -1870,10 +1895,29 @@ export function createApp(input: {
             return json(response, 200, await connect.optOut(roomId!, { claim: parsed.data.claim_secret },
               limiterKey(clientIp(request))), true);
           }
-          if (!token) return json(response, 401, { error: "unauthorized" }, true);
-          const proof = { token };
+          let proof: { token: string } | { host: { userId: string; workspaceId: string } };
+          if (token) proof = { token };
+          else if (["status", "messages", "send", "extend", "end"].includes(action!)) {
+            if (!controlSessionToken(request.headers.cookie))
+              return json(response, 401, { error: "unauthorized" }, true);
+            if (method !== "GET" && !cookieRequestAllowed(request, browserOrigins))
+              throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
+            const auth = await authenticate(request);
+            if (auth.kind !== "user" || auth.principal.pendingHandoff || auth.principal.handoff ||
+              auth.principal.provisionedByTokenId || !auth.principal.scopes.includes(ACCOUNT_SCOPE))
+              throw new HttpError(403, "insufficient_scope", "A personal browser sign-in is required");
+            proof = { host: { userId: auth.principal.userId, workspaceId: auth.principal.workspaceId } };
+          } else return json(response, 401, { error: "unauthorized" }, true);
           if (method === "GET" && action === "status") return json(response, 200,
             await connect.status(roomId!, proof, limiterKey(clientIp(request))), true);
+          if (method === "GET" && action === "messages") {
+            const cursors = url.searchParams.getAll("cursor");
+            if (cursors.length > 1 || (cursors[0] !== undefined &&
+              (!/^(0|[1-9][0-9]{0,15})$/.test(cursors[0]) || !Number.isSafeInteger(Number(cursors[0])))))
+              throw new ConnectError("connect_invalid_cursor", 400);
+            return json(response, 200, await connect.liveMessages(roomId!, proof,
+              Number(cursors[0] ?? 0), limiterKey(clientIp(request))), true);
+          }
           if (method !== "POST") return json(response, 405, { error: "method_not_allowed" }, true);
           const body = await requestObject(request, action === "send" ? 128 * 1024 : 32_768);
           if (action === "send") {
