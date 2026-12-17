@@ -1515,7 +1515,8 @@ export class IdentityStore {
            LEFT JOIN users u ON u.id = $2 AND u.last_workspace_id = w.id
           WHERE w.organization_id = $1
           ORDER BY (w.id = $3::uuid) IS TRUE DESC, (u.id IS NOT NULL) DESC, w.created_at, w.id LIMIT 1`,
-        [input.organizationId, input.userId, claimedWorkspaceId],
+        // A guest is named only the first workspace.
+        membership.rows[0].role === "guest" ? [input.organizationId, null, null] : [input.organizationId, input.userId, claimedWorkspaceId],
       );
       if (!workspace.rows[0]) {
         throw new IdentityError(503, "not_ready", "Agent Relay is still creating this organization's workspace. Try again in a minute.");

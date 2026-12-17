@@ -47,14 +47,15 @@ async function setup(t: TestContext) {
   const session = async (userId: string) =>
     (await database.transaction((tx) => store.issueBrowserSession(tx, { userId, organizationId: org.id, workspaceId: alpha.id, label: "test" }))).accessToken;
   const verified: string[] = [];
+  const hooks: { duringShareCheck?: () => Promise<unknown> } = {};
   const shareCheck: SessionShareCheck = {
-    async verify(identity) { verified.push(identity.ownerUserId); return { outcome: "owned_live_readable", attested: identity }; },
+    async verify(identity) { verified.push(identity.ownerUserId); await hooks.duringShareCheck?.(); return { outcome: "owned_live_readable", attested: identity }; },
     async events(identity) { return { attested: identity, data: { error: false, events: [], nextCursor: null } }; },
   };
   const server = createServer(createApp({ config, store, sessionSharesEnabled: true, shareCheck }));
   const origin = await listen(server);
   t.after(async () => { await close(server); await close(reader); await database.close(); });
-  return { database, store, org, alpha, beta, person, session, origin, readerCalls, ownerId: org.owner.id };
+  return { hooks, database, store, org, alpha, beta, person, session, origin, readerCalls, ownerId: org.owner.id };
 }
 
 test("a guest is refused every membership-only route that a member may use", async (t) => {
@@ -213,6 +214,37 @@ test("a request already past sign-in cannot create a grant for someone who has b
   await assert.rejects(new ApiTokenStore(env.database).create({ organizationId: env.org.id, workspaceId: env.alpha.id,
     purpose: "desktop-enrollment", email: "guest@example.test", label: "laptop", actor: { kind: "user", userId: env.ownerId } } as CreateApiTokenInput),
   { status: 409, code: "guest_not_allowed" });
+});
+
+test("sessions shared with a member stay readable when they become a guest, whichever workspace they used", async (t) => {
+  const env = await setup(t);
+  const userId = await env.person("member@example.test", "member");
+  const sessionIn = async (workspaceId: string) => (await env.database.transaction((tx) =>
+    env.store.issueBrowserSession(tx, { userId, organizationId: env.org.id, workspaceId, label: "test" })));
+  const shared = await request(env.origin, `/api/v1/workspaces/${env.alpha.id}/session-shares`,
+    { method: "POST", token: await env.session(env.ownerId), body: { sessionId: "one-session", source: "codex" } });
+  const token = JSON.stringify(shared.body).match(/\/cloud\/shared\/([A-Za-z0-9_-]+)/)![1]!;
+  const claimed = await request(env.origin, "/api/v1/session-shares/claim",
+    { method: "POST", token: (await sessionIn(env.beta.id)).accessToken, body: { token } });
+  assert.equal(claimed.status, 200, claimed.raw);
+
+  await env.person("member@example.test", "guest");
+  const guest = await sessionIn(env.alpha.id);
+  assert.equal((await request(env.origin, `/api/v1/session-shares/received/${claimed.body.received.id}`, { token: guest.accessToken })).status, 200);
+  // And they cannot switch to a workspace they are not told about.
+  const sessionId = (await env.store.authenticateAccessToken(guest.accessToken, { allowGuest: true }))!.sessionId;
+  assert.equal(await env.store.switchAccountSession({ sessionId, userId, workspaceId: env.beta.id }), null);
+});
+
+test("a share link being created while its owner becomes a guest is not created", async (t) => {
+  const env = await setup(t);
+  const token = await env.session(await env.person("member@example.test", "member"));
+  env.hooks.duringShareCheck = () => env.person("member@example.test", "guest");
+  const created = await request(env.origin, `/api/v1/workspaces/${env.alpha.id}/session-shares`,
+    { method: "POST", token, body: { sessionId: "mine", source: "codex" } });
+  assert(created.status >= 400, created.raw);
+  assert.doesNotMatch(created.raw, /\/cloud\/shared\//);
+  assert.equal((await env.database.query("SELECT 1 FROM session_shares")).rows.length, 0);
 });
 
 test("the guest allowlist is exact", () => {
