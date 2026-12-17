@@ -51,11 +51,17 @@ test("Dot and Grok Bot through the Control MCP server", async t => {
     const binding = { provider, bindingId, address };
     const relay = new AssistantRelay(db, "crm", "test", workspaceAssistants(db, publicOrigin, {
       async owner(user) { assert.deepEqual(user,actor); return identity; },
-      async inbox(user,remoteId) { assert.deepEqual(user,identity); assert.equal(remoteId,peer.id); return { address, client }; },
+      async inbox(user,remoteId) { assert.deepEqual(user,identity); assert.equal(remoteId,peer.id); return { address, client, senderName: "private-inbox" }; },
     }));
     const owner = relay.owner(actor);
     const app = relay.user(actor);
     await assert.rejects(owner.connect({ ...binding, address: "wrong@cloud-1000" }));
+    if (!dot) {
+      await assert.rejects(owner.connect(binding), /Assistant unavailable/);
+      await db.query("UPDATE grok_bot_routines SET cloud_copy=true,reply_mode='answer',from_filter='other' WHERE grant_id=$1",[grantId]);
+      await assert.rejects(owner.connect(binding), /sender excluded/);
+      await db.query("UPDATE grok_bot_routines SET from_filter='private-inbox' WHERE grant_id=$1",[grantId]);
+    }
     const connection = await owner.connect(binding);
     const q = { text: "Did James book?", idempotencyKey: provider, expiresAt: new Date(Date.now()+60000).toISOString() };
     const first = await app.ask(connection.id, q);
@@ -78,6 +84,11 @@ test("Dot and Grok Bot through the Control MCP server", async t => {
     assert.equal(next.threadId, first.id);
     assert.equal([...env.world.messages.values()].find(m => m.text.includes(next.id))?.thread_id, root.id);
     assert.equal(await owner.preview(next.id), null);
+    const followUp = [...env.world.messages.values()].find(m => m.text.includes(next.id))!;
+    const direct = env.world.sendAs(peer.name, root.agent_name, "[draft " + next.id + "] Private");
+    env.world.messages.get(direct.message.id)!.thread_id = followUp.id;
+    assert.equal((await owner.preview(next.id))?.text, "Private");
+    assert.deepEqual(await app.requests.get(next.id), next);
     const parallel = { ...q, idempotencyKey: provider + "-parallel" };
     const sends = await Promise.allSettled([app.ask(connection.id, parallel), app.ask(connection.id, parallel)]);
     assert.ok(sends.some(r => r.status === "fulfilled"));

@@ -19,6 +19,7 @@ CREATE TABLE assistant_requests (
   sending_until timestamptz,
   conversation_id text,
   root_message_id text,
+  sent_message_id text,
   peer text,
   sender text,
   answer text,

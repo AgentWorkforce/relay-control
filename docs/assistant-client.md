@@ -9,7 +9,7 @@ The trusted host constructs one AssistantRelay per application and environment. 
 | Provider | Owner selects | Delivery |
 | --- | --- | --- |
 | dot | A specific active ChatGPT Events chat identity ID and exact roster address | Relay DM. Background delivery depends on the chat's event subscription. |
-| grok-bot | An active Grok Bot grant ID with an enrolled routine and exact roster address | Relay DM. The existing routine handles wake-up. |
+| grok-bot | An active Grok Bot grant ID with an answer-enabled Cloud-copy routine and exact roster address | Relay DM. The sender filter must allow the actual inbox identity. Polling routines require a poll. |
 
 The host must authenticate the owner independently and present the application, user and exact assistant before calling owner.connect. Check consent again for each approval. The database resolver checks current grants, workspace membership, resource, token family, scopes and identity on use. A send receipt only means Relay accepted the message.
 

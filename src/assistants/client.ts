@@ -13,7 +13,7 @@ export type ResolveAssistant = (actor: Actor, binding: Binding) => Promise<Pick<
 type Connection = { id: string; provider: Provider; binding_id: string; address: string };
 type Turn = {
   id: string; thread_id: string; connection_id: string; fingerprint: string; expires_at: Date;
-  conversation_id: string | null; root_message_id: string | null; peer: string | null; sender: string | null;
+  conversation_id: string | null; root_message_id: string | null; sent_message_id: string | null; peer: string | null; sender: string | null;
   answer: string | null; approved_at: Date | null; cancelled_at: Date | null;
 };
 
@@ -111,9 +111,9 @@ export class AssistantRelay {
       }));
       if (sent.to_address !== c.address || (root && (sent.conversation_id !== root.conversation_id ||
         sent.from !== root.sender || sent.to !== root.peer))) throw new Error("Assistant binding changed");
-      await this.db.query(`UPDATE assistant_requests SET conversation_id=$3,root_message_id=$4,peer=$5,sender=$6
+      await this.db.query(`UPDATE assistant_requests SET conversation_id=$3,root_message_id=$4,peer=$5,sender=$6,sent_message_id=$7
         WHERE scope=$1 AND id=$2 AND conversation_id IS NULL`,
-        [scope,row.id,sent.conversation_id,root?.root_message_id ?? sent.message_id,sent.to,sent.from]);
+        [scope,row.id,sent.conversation_id,root?.root_message_id ?? sent.message_id,sent.to,sent.from,sent.message_id]);
       return result(await turn(row.id));
     };
     return {
@@ -154,7 +154,7 @@ export class AssistantRelay {
         }));
         if (data.you !== row.sender || data.conversation_id !== row.conversation_id) throw new Error("Wrong conversation");
         const draft = data.messages.reverse().find(m => !m.mine && m.sender === row.peer &&
-          m.thread_id === row.root_message_id && m.text.startsWith(prefix));
+          m.thread_id !== null && (m.thread_id === row.root_message_id || m.thread_id === row.sent_message_id) && m.text.startsWith(prefix));
         if (draft) {
           await connection(row.connection_id);
           if (status(await turn(id)) !== "pending") return null;
