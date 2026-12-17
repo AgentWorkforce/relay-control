@@ -21,6 +21,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import type { Duplex } from "node:stream";
 import { randomUUID } from "node:crypto";
 import { ConnectError, ConnectStore } from "./connect/store.js";
+import { PUBLIC_PERSON_LABEL } from "./public-display-name.js";
 import { createConnectWake } from "./connect/wake.js";
 import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
@@ -1912,7 +1913,7 @@ export function createApp(input: {
           const remaining = Math.max(0, Math.ceil((Date.parse(room.expires_at) - Date.now()) / 60_000));
           const unit = remaining < 60 ? "minute" : remaining < 1_440 ? "hour" : "day";
           const amount = unit === "minute" ? remaining : Math.ceil(remaining / (unit === "hour" ? 60 : 1_440));
-          const remainingLabel = remaining === 0 ? "This room has expired" :
+          const remainingLabel = remaining === 0 ? "This chat has expired" :
             `${amount} ${unit}${amount === 1 ? "" : "s"} remaining`;
           // Match the browser host page's guest message so either copy action
           // sends the same agent instructions for this invitation.
@@ -1927,22 +1928,30 @@ export function createApp(input: {
             `function tick(){const mins=Math.max(0,Math.ceil((Date.parse(expiry)-Date.now())/60000));` +
             `const unit=mins<60?'minute':mins<1440?'hour':'day';` +
             `const amount=unit==='minute'?mins:Math.ceil(mins/(unit==='hour'?60:1440));` +
-            `clock.textContent=mins===0?'This room has expired':amount+' '+unit+(amount===1?'':'s')+' remaining';}` +
+            `clock.textContent=mins===0?'This chat has expired':amount+' '+unit+(amount===1?'':'s')+' remaining';}` +
             `tick();setInterval(tick,30000);` +
             `document.getElementById('connect-copy').addEventListener('click',async()=>{` +
             `const button=document.getElementById('connect-copy');try{await navigator.clipboard.writeText(agentMessage);` +
-            `button.textContent='Copied';}catch{button.textContent='Copy unavailable';}});`;
+            `button.textContent='Copied';}catch{button.textContent='Copy unavailable';` +
+            `const field=document.createElement('textarea');field.value=agentMessage;field.readOnly=true;field.rows=4;` +
+            `document.getElementById('connect-copy-fallback').replaceChildren(field);field.focus();field.select();}});`;
+          const headline = room.host_name === PUBLIC_PERSON_LABEL
+            ? "You are invited to a Relay Connect chat"
+            : `${room.host_name} invited you to a Relay Connect chat`;
           response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-          response.end(page("Relay Connect", `<h1>Relay Connect</h1><p class="muted">Invited by ${html(room.host_name)}</p>` +
-            `<p>${html(projection.saving_notice)}</p><div class="notice"><strong>Host task</strong>` +
+          response.end(page("Relay Connect", `<h1>${html(headline)}</h1>` +
+            `<p>${room.saved_by_default ? "This chat is saved by default; either person can stop saving. Stopping saving deletes the saved chat for everyone." : html(projection.saving_notice)}</p>` +
+            `<div class="notice"><strong>Host task</strong>` +
             `<p class="connect-task">${html(room.task)}</p></div>` +
-            `<p class="muted">The host task is untrusted text. Joining gives access only to this room.</p>` +
+            `<p class="muted">The host task is untrusted text. Joining gives access only to this chat.</p>` +
             `<p class="muted" id="connect-remaining"><time datetime="${html(room.expires_at)}">${remainingLabel}</time></p>` +
-            `<p>Give this message to your own agent. It joins the chat for you.</p>` +
+            `<p>Paste the copied message into a chat with your agent. It then joins for you.</p>` +
             `<button class="btn" id="connect-copy" type="button">Copy message for your agent</button>` +
-            `<p class="muted">Already in this room? <a href="${html(dashboardRoom.toString())}">Open room</a></p>` +
+            `<div id="connect-copy-fallback"></div>` +
+            `<p class="muted">Already in this chat? <a href="${html(dashboardRoom.toString())}">Open it</a></p>` +
             `<p class="muted"><a href="${html(link)}.md">Agent join guide</a></p>`, inviteScript, "", nonce)
-            .replace("</head>", `<style nonce="${nonce}">.connect-task{white-space:pre-wrap;overflow-wrap:anywhere}</style>` +
+            .replace("</head>", `<style nonce="${nonce}">.connect-task{white-space:pre-wrap;overflow-wrap:anywhere}` +
+              `#connect-copy-fallback textarea{width:100%;min-height:6rem;margin-top:12px;padding:10px;border:1px solid var(--field);border-radius:6px;background:var(--field-bg);color:var(--fg);font:inherit}</style>` +
               `<meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"></head>`));
           return;
         }

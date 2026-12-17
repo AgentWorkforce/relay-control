@@ -221,11 +221,14 @@ test("browser host creates, follows and ends a room with cookie authority", asyn
   const page = await cp.api(`/connect/${roomId}`, { headers: { accept: "text/html" } });
   assert.equal(page.status, 200);
   assert.match(page.text, /deletes the saved chat for everyone/);
-  assert.match(page.text, /Invited by An Agent Relay user/);
-  assert.match(page.text, />Open room<\/a>/, "a shared origin opens the browser room too");
+  assert.match(page.text, /You are invited to a Relay Connect chat/);
+  assert.match(page.text, />Open it<\/a>/, "a shared origin opens the browser chat too");
   assert.match(page.text, /<button class="btn" id="connect-copy" type="button">Copy message for your agent<\/button>/);
-  assert.match(page.text, /Already in this room\?/);
-  assert.match(page.text, /Give this message to your own agent\. It joins the chat for you\./);
+  assert.match(page.text, /Already in this chat\?/);
+  assert.match(page.text, /Paste the copied message into a chat with your agent\. It then joins for you\./);
+  assert.match(page.text, /This chat is saved by default; either person can stop saving\./);
+  assert.match(page.text, /connect-copy-fallback/);
+  assert.match(page.text, /field\.value=agentMessage/);
   assert.match(page.text, /id="connect-remaining"/);
   assert.match(page.text, /1 hour remaining/);
   assert.match(page.text, /Review &lt;script&gt;alert\(1\)&lt;\/script&gt;/);
@@ -349,8 +352,8 @@ test("public invitation names the inviter safely and formats short or long lifet
     const invite = await cp.api(`/connect/${created.connect_id}.json`);
     assert.equal(invite.body.host_name, "Owner <script>alert(1)</script>");
     const page = await cp.api(`/connect/${created.connect_id}`, { headers: { accept: "text/html" } });
-    assert.match(page.text, /Invited by Owner &lt;script&gt;alert\(1\)&lt;\/script&gt;/);
-    assert.doesNotMatch(page.text, /Invited by Owner <script>/);
+    assert.match(page.text, /Owner &lt;script&gt;alert\(1\)&lt;\/script&gt; invited you to a Relay Connect chat/);
+    assert.doesNotMatch(page.text, /Owner <script>/);
     assert.ok(page.text.includes(expected), `${minutes} minutes should display as ${expected}`);
     assert.match(page.text, /Copy message for your agent/);
   }
@@ -364,7 +367,9 @@ test("public invitation names the inviter safely and formats short or long lifet
     const page = await cp.api(`/connect/${publicRoomId}`, { headers: { accept: "text/html" } });
     const guide = await cp.api(`/connect/${publicRoomId}.md`);
     assert.equal(json.body.host_name, expected, name);
-    assert.ok(page.text.includes(`Invited by ${expected}`), name);
+    assert.ok(page.text.includes(expected === "An Agent Relay user"
+      ? "You are invited to a Relay Connect chat"
+      : `${expected} invited you to a Relay Connect chat`), name);
     assert.ok(guide.text.includes(`Invited by:\n> ${expected}\n`), name);
     if (expected !== name) {
       assert.ok(!page.text.includes(name), `public page must not reveal ${JSON.stringify(name)}`);
