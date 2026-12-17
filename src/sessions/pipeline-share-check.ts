@@ -10,8 +10,28 @@ const inFlightByOwner = new Map<string, number>();
 let inFlightTotal = 0;
 const inFlightCreatesByUser = new Map<string, number>();
 let inFlightCreatesTotal = 0;
+const inFlightPreviewsByOwner = new Map<string, number>();
+let inFlightPreviewsTotal = 0;
+const PAGE_BYTES = 1_048_576;
+const SINGLE_EVENT_BYTES = 4_194_304;
+const PREVIEW_PAGE_BYTES = 524_288;
+const PREVIEW_DEADLINE_MS = 8_000;
+type Purpose = "read" | "create" | "preview";
 
-function reserveRead(userId: string, ownerUserId: string, purpose: "read" | "create"): () => void {
+function reserveRead(userId: string, ownerUserId: string, purpose: Purpose): () => void {
+  if (purpose === "preview") {
+    // Viewers without an account never take a signed-in reader's slot.
+    const previews = inFlightPreviewsByOwner.get(ownerUserId) ?? 0;
+    if (previews >= 2 || inFlightPreviewsTotal >= 4) throw new ShareError(429, "rate_limited", "Too many share previews");
+    inFlightPreviewsByOwner.set(ownerUserId, previews + 1);
+    inFlightPreviewsTotal++;
+    return () => {
+      const remaining = (inFlightPreviewsByOwner.get(ownerUserId) ?? 1) - 1;
+      if (remaining) inFlightPreviewsByOwner.set(ownerUserId, remaining);
+      else inFlightPreviewsByOwner.delete(ownerUserId);
+      inFlightPreviewsTotal--;
+    };
+  }
   if (purpose === "create") {
     if ((inFlightCreatesByUser.get(userId) ?? 0) >= 1 || inFlightCreatesTotal >= 4) {
       throw new ShareError(429, "rate_limited", "Too many session share creations");
@@ -45,6 +65,7 @@ function reserveRead(userId: string, ownerUserId: string, purpose: "read" | "cre
 /** One owner-scoped Pipeline read per call. No credential or proof is cached. */
 export class PipelineShareCheck implements SessionShareCheck {
   private unsupportedUntil = 0;
+  private previewUnsupportedUntil = 0;
   constructor(private readonly config: SelfhostConfig, private readonly store: ControlPlaneStore,
     private readonly fetchImpl: typeof fetch = fetch, private readonly now: () => number = Date.now) {}
 
@@ -53,17 +74,24 @@ export class PipelineShareCheck implements SessionShareCheck {
     return this.now() >= this.unsupportedUntil && !!this.config.relayhistoryUrl && !!api?.url && !!api.publicUrl && !!api.secret;
   }
 
+  /** Someone without an account can start a preview read, so what it finds pauses only previews. */
+  private pause(purpose: Purpose): void {
+    const until = this.now() + 60_000;
+    if (purpose === "preview") this.previewUnsupportedUntil = until; else this.unsupportedUntil = until;
+  }
+
   private async page(identity: ShareSessionIdentity, cursor: string | null, limit: number, readerUserId: string,
-    purpose: "read" | "create", deadline: AbortSignal): Promise<unknown> {
+    purpose: Purpose, deadline: AbortSignal): Promise<unknown> {
     if (!validShareSessionId(identity.sessionId)) throw new ShareError(400, "invalid_request", "Invalid session ID");
-    if (!this.available()) throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
+    if (!this.available() || (purpose === "preview" && this.now() < this.previewUnsupportedUntil)) throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
     if (deadline.aborted) throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
     const release = reserveRead(readerUserId, identity.ownerUserId, purpose);
-    try { return await this.fetchPage(identity, cursor, limit, deadline); }
+    try { return await this.fetchPage(identity, cursor, limit, purpose, deadline,
+      purpose === "preview" ? PREVIEW_PAGE_BYTES : limit === 1 ? SINGLE_EVENT_BYTES : PAGE_BYTES); }
     finally { release(); }
   }
 
-  private async fetchPage(identity: ShareSessionIdentity, cursor: string | null, limit: number, deadline: AbortSignal): Promise<unknown> {
+  private async fetchPage(identity: ShareSessionIdentity, cursor: string | null, limit: number, purpose: Purpose, deadline: AbortSignal, maxBytes: number): Promise<unknown> {
     let role: Awaited<ReturnType<ControlPlaneStore["memberRole"]>>;
     try { role = await this.store.memberRole(identity.ownerOrganizationId, identity.ownerUserId, deadline); }
     catch { throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable"); }
@@ -81,7 +109,7 @@ export class PipelineShareCheck implements SessionShareCheck {
     } catch (error) {
       if (error instanceof SessionReadError &&
           (error.code === "relaygate_denied" || error.code === "relaygate_route_not_proxied")) {
-        if (error.code === "relaygate_route_not_proxied") this.unsupportedUntil = this.now() + 60_000;
+        if (error.code === "relaygate_route_not_proxied") this.pause(purpose);
         throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
       }
       throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
@@ -98,7 +126,7 @@ export class PipelineShareCheck implements SessionShareCheck {
     } catch { throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable"); }
     if (response.status === 404 || response.status === 405 || response.status === 501) {
       const routeMissing = response.status === 404 && await readSessionRefusalCode(response) === "relaygate_route_not_proxied";
-      if (response.status !== 404 || routeMissing) this.unsupportedUntil = this.now() + 60_000;
+      if (response.status !== 404 || routeMissing) this.pause(purpose);
       if (response.status !== 404) await response.body?.cancel();
       throw new ShareError(503, "share_unsupported", "Session sharing is not supported by this installation");
     }
@@ -128,7 +156,7 @@ export class PipelineShareCheck implements SessionShareCheck {
           const item = await reader.read();
           if (item.done) break;
           size += item.value.byteLength;
-          if (size > (limit === 1 ? 4_194_304 : 1_048_576)) {
+          if (size > maxBytes) {
             if (limit === 1) throw new ShareError(422, "too_large", "Session transcript page is too large");
             throw new SharePageOverflow();
           }
@@ -189,8 +217,17 @@ export class PipelineShareCheck implements SessionShareCheck {
     throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
   }
 
+  async previewEvents(identity: ShareSessionIdentity): Promise<{ attested: ShareSessionIdentity; data: unknown }> {
+    const deadline = AbortSignal.timeout(PREVIEW_DEADLINE_MS);
+    for (const limit of [20, 5]) {
+      try { return { attested: identity, data: await this.firstPage(identity, limit, identity.ownerUserId, "preview", deadline) }; }
+      catch (error) { if (!(error instanceof SharePageOverflow)) throw error; }
+    }
+    throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
+  }
+
   private async firstPage(identity: ShareSessionIdentity, limit: number, readerUserId: string,
-    purpose: "read" | "create", deadline: AbortSignal): Promise<unknown> {
+    purpose: Purpose, deadline: AbortSignal): Promise<unknown> {
     for (let attempt = 0; attempt < 3; attempt++) {
       try { return await this.page(identity, null, limit, readerUserId, purpose, deadline); }
       catch (error) {

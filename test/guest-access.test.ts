@@ -210,7 +210,7 @@ test("a request already past sign-in cannot create a grant for someone who has b
   assert.equal(await env.store.workspaceForUser(env.alpha.id, userId), null);
   assert.equal(await env.store.workspaceMembershipForUser(env.alpha.id, userId), null);
   await assert.rejects(new SessionShareStore(env.database).create({ ownerUserId: userId, ownerOrganizationId: env.org.id,
-    ownerWorkspaceId: env.alpha.id, sessionId: "late", source: "codex", expiresInDays: 1 }), ShareOwnerGone);
+    ownerWorkspaceId: env.alpha.id, sessionId: "late", source: "codex", expiresInDays: 1, preview: true }), ShareOwnerGone);
   await assert.rejects(new ApiTokenStore(env.database).create({ organizationId: env.org.id, workspaceId: env.alpha.id,
     purpose: "desktop-enrollment", email: "guest@example.test", label: "laptop", actor: { kind: "user", userId: env.ownerId } } as CreateApiTokenInput),
   { status: 409, code: "guest_not_allowed" });

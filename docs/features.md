@@ -20,7 +20,7 @@ else is core and always on.
 ## Reading it
 
 - `GET /api/v1/capabilities` (also `/cloud/api/v1/capabilities`): any signed-in
-  member. Returns `{ "capabilities": { "flows": bool, "relayfile": bool, "chief": bool, "usage": bool, "launch": bool, "usage_people": bool, "events_shim": bool, "teams": bool, "connect": bool, "session_delete": bool, "session_delete_own": bool, "session_access": bool, "session_shares": bool, "session_share_link_origins": string[], "enrollment_keys": true, "enrollment_self_mint": bool } }` (`enrollment_keys` is always true; `enrollment_self_mint` is false only when `SELFHOST_ENROLLMENT_SELF_RENEWAL=false`; see [identity.md](identity.md#desktop-enrollment-keys)).
+  member. Returns `{ "capabilities": { "flows": bool, "relayfile": bool, "chief": bool, "usage": bool, "launch": bool, "usage_people": bool, "events_shim": bool, "teams": bool, "connect": bool, "session_delete": bool, "session_delete_own": bool, "session_access": bool, "session_shares": bool, "session_share_preview": bool, "session_share_link_origins": string[], "enrollment_keys": true, "enrollment_self_mint": bool } }` (`enrollment_keys` is always true; `enrollment_self_mint` is false only when `SELFHOST_ENROLLMENT_SELF_RENEWAL=false`; see [identity.md](identity.md#desktop-enrollment-keys)).
 - `/readyz` includes the same `capabilities` object.
 
 `session_delete` is derived from configuration, not selected by `SELFHOST_FEATURES`:

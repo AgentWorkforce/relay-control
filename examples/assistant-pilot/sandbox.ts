@@ -30,7 +30,7 @@ export async function sandbox(credentials: Credentials, dataDir?: string) {
     transaction: run => pg.transaction(tx => run(executor(tx))),
     close: () => pg.close(),
   };
-  const migration = await readFile(new URL("../../migrations/0129_assistant_connections.sql", import.meta.url), "utf8");
+  const migration = await readFile(new URL("../../migrations/0130_assistant_connections.sql", import.meta.url), "utf8");
   await db.transaction(async tx => {
     await tx.exec("CREATE TABLE IF NOT EXISTS sandbox_version (version text PRIMARY KEY)");
     const version = (await tx.query("SELECT version FROM sandbox_version")).rows[0];

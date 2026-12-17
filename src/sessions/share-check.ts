@@ -23,4 +23,6 @@ export interface SessionShareCheck {
   available?(): boolean;
   verify(identity: ShareSessionIdentity, readerUserId: string, purpose?: "read" | "create"): Promise<ShareCheckVerdict>;
   events(identity: ShareSessionIdentity, cursor: string | null, readerUserId: string): Promise<{ attested: ShareSessionIdentity; data: unknown }>;
+  /** The first page for a viewer without an account: smaller, shorter and with its own slots. Absent means no previews. */
+  previewEvents?(identity: ShareSessionIdentity): Promise<{ attested: ShareSessionIdentity; data: unknown }>;
 }
