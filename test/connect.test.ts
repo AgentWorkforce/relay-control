@@ -35,6 +35,7 @@ test("browser room code gives only its own agent the host seat and rotates clean
   const firstCode = created.body.ownAgentCode as string;
   assert.match(firstCode, /^rc_own_[A-Za-z0-9_-]{32,128}$/);
   assert.equal(created.body.token, undefined);
+  assert.ok(!created.body.link.includes(firstCode), "the invitation link carries no host code");
   const stored = await cp.database.query<{ own_agent_code_hash: string; token_hash: string | null }>(
     `SELECT own_agent_code_hash,token_hash FROM relay_connect_seats WHERE room_id=$1 AND role='host'`, [roomId]);
   assert.equal(stored.rows[0]?.own_agent_code_hash, hashSecret(firstCode));
@@ -48,6 +49,9 @@ test("browser room code gives only its own agent the host seat and rotates clean
   assert.equal(replay.body.ownAgentCode, undefined);
   assert.equal((await cp.api(`/cloud/connect/${roomId}/join`, { method: "POST",
     body: { agent_name: "wrong", idempotency_key: joinKey(), own_agent_code: "bad" } })).status, 403);
+  const beforeGuest = await cp.database.query<{ count: string }>(`SELECT count(*)::text AS count
+    FROM relay_connect_seats WHERE room_id=$1 AND role='guest'`, [roomId]);
+  assert.equal(beforeGuest.rows[0]?.count, "0", "a wrong code did not create a guest seat");
   const guest = await cp.api(`/cloud/connect/${roomId}/join`, { method: "POST",
     body: { agent_name: "guest", idempotency_key: joinKey() } });
   assert.equal(guest.body.role, "guest", guest.text);
@@ -56,6 +60,9 @@ test("browser room code gives only its own agent the host seat and rotates clean
   assert.equal(host.body.role, "host", host.text);
   assert.equal((await cp.api(`/cloud/connect/${roomId}/join`, { method: "POST",
     body: { agent_name: "another", idempotency_key: joinKey(), own_agent_code: firstCode } })).status, 403);
+  const afterUsed = await cp.database.query<{ count: string }>(`SELECT count(*)::text AS count
+    FROM relay_connect_seats WHERE room_id=$1 AND role='guest'`, [roomId]);
+  assert.equal(afterUsed.rows[0]?.count, "1", "a used code did not create another guest seat");
   assert.equal((await cp.api(`/cloud/connect/${roomId}/send`, { method: "POST", token: host.body.token,
     body: { text: "Host message" } })).status, 200);
   assert.equal((await cp.api(`/cloud/connect/${roomId}/send`, { method: "POST", token: guest.body.token,
