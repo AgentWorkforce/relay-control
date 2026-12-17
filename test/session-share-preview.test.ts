@@ -31,13 +31,12 @@ test("only text the reader states as a person's or the assistant's own is previe
     { actorRole: "assistant", contentKind: undefined }, { actorRole: "tool_result" }, { actorRole: "system" }, { actorRole: null },
     { toolName: "Bash" }, { toolStatus: "success" }, { toolUseId: "t" },
     { kind: "tool_call" }, { kind: "file_edit" }, { kind: "trajectory" }, { kind: "convergence_event" },
-    { kind: "history", actorRole: "assistant" }, { kind: "history", contentKind: "thinking" },
+    { kind: "history" }, { kind: "history", contentKind: undefined }, { kind: "history", actorRole: "assistant" },
     { actorName: "peer" }, { actorName: "subagent" }, { actorName: "task-notification" }, { actorName: "system" },
     { actorName: "other" }, { actorName: "anything new" }, { actorName: 1 }, { content: null }, { content: 7 }, { content: "  " },
     { sessionId: undefined, content: "<system-reminder>x</system-reminder>" },
   ]) assert.deepEqual(texts(over), [], JSON.stringify(over));
-  assert.deepEqual(texts({ kind: "history", contentKind: undefined }, {}), ["Please fix the login page"],
-    "the prompt log counts without a stated kind, and the same prompt is shown once");
+  assert.deepEqual(texts({}, {}), ["Please fix the login page"], "the same message is shown once");
   assert.deepEqual(previewMessages([event({}), event({ sessionId: "another-session" })], identity), [], "a foreign event hides everything");
   assert.deepEqual(previewMessages([event({}), null], identity), []);
 });

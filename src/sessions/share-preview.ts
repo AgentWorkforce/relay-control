@@ -82,22 +82,19 @@ export function previewText(redacted: string, limit: number): string | null {
 
 /**
  * Who wrote this event's text, or null unless it is clearly a person or the
- * assistant. The reader gives reasoning and tool calls the same kind and role
- * as an assistant's words, so only its own statement that the content is text
- * counts. The harness prompt log ("history") holds nothing but prompts.
+ * assistant. The role settles neither: reasoning and tool calls carry the
+ * assistant's, and wrappers, command output, compaction summaries and other
+ * agents' messages the user's. Only the reader sees the stored line, so
+ * nothing counts until it states that the content is text. The harness prompt
+ * log ("history") names no author and never counts.
  */
 function speaker(event: RawEvent): SharePreviewMessage["role"] | null {
   if (event.toolName || event.toolStatus || event.toolUseId) return null;
-  const stated = event.contentKind;
+  if (event.kind !== "session_event" || event.contentKind !== "text") return null;
   const author = typeof event.actorName === "string" ? event.actorName : event.actorName == null ? "" : null;
   if (author === null) return null;
-  if (event.actorRole === "user" && (author === "" || author === "human" || /^ctl:\S+$/.test(author))) {
-    return (event.kind === "session_event" && stated === "text") ||
-      (event.kind === "history" && (stated === undefined || stated === "text")) ? "user" : null;
-  }
-  if (event.actorRole === "assistant" && (author === "" || author === "agent")) {
-    return event.kind === "session_event" && stated === "text" ? "assistant" : null;
-  }
+  if (event.actorRole === "user" && (author === "" || author === "human" || /^ctl:\S+$/.test(author))) return "user";
+  if (event.actorRole === "assistant" && (author === "" || author === "agent")) return "assistant";
   return null;
 }
 
@@ -116,7 +113,7 @@ export function previewMessages(events: readonly unknown[], identity: { sessionI
     if (!projected) return [];
     const text = typeof projected.content === "string"
       ? previewText(projected.content, Math.min(MESSAGE_MAX_CHARACTERS, remaining)) : null;
-    // The prompt log and the transcript can both hold the same prompt.
+    // A transcript can hold the same message twice.
     if (text === null || messages.some(message => message.role === role && message.text === text)) continue;
     messages.push({ role, text });
     remaining -= Array.from(text).length;
