@@ -845,17 +845,20 @@ export class ApiTokenStore {
   ): Promise<string> {
     await lockIdentity(tx, input.email);
     await lockOrganization(tx, input.organizationId);
-    const found = await tx.query<{ id: string; member: boolean; elsewhere: boolean }>(
+    const found = await tx.query<{ id: string; role: string | null; elsewhere: boolean }>(
       `SELECT u.id,
-              EXISTS (SELECT 1 FROM organization_memberships m
-                       WHERE m.organization_id = $2 AND m.user_id = u.id) AS member,
+              (SELECT m.role FROM organization_memberships m
+                WHERE m.organization_id = $2 AND m.user_id = u.id) AS role,
               EXISTS (SELECT 1 FROM organization_memberships m
                        WHERE m.organization_id <> $2 AND m.user_id = u.id) AS elsewhere
          FROM users u WHERE u.email = $1`,
       [input.email, input.organizationId],
     );
     const existing = found.rows[0];
-    if (existing?.member) return existing.id;
+    if (existing?.role === "guest") {
+      throw new ApiTokenError(409, "guest_not_allowed", "This person is a guest. Make them a member before enrolling their desktop");
+    }
+    if (existing?.role) return existing.id;
     if (existing?.elsewhere) {
       throw new ApiTokenError(
         409,

@@ -287,7 +287,7 @@ export class DesktopFeedStore {
   async isMember(workspaceId: string, userId: string): Promise<boolean> {
     const result = await this.database.query(
       `SELECT 1 FROM workspaces w
-         JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = $2
+         JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = $2 AND m.role <> 'guest'
         WHERE w.id = $1`,
       [workspaceId, userId],
     );

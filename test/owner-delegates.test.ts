@@ -812,6 +812,81 @@ test("attestation refusal reasons", async (t) => {
   assert.ok(!refused.has("not_enabled"), "an unproven refusal is not audited");
 });
 
+test("attestation: each not_pending refusal logs the check that refused it, never ids or tokens (relay#2479)", async (t) => {
+  const { env, recipient, bot } = await ready(t);
+  const merge = [{ class: "merge", target: "AgentWorkforce/relay#2250" }];
+  const lines: string[] = [];
+  setDelegationLogSinkForTesting((_level, line) => { lines.push(line); });
+  t.after(() => setDelegationLogSinkForTesting(null));
+  // The answer stays the single not_pending, as before; only the server log names the step.
+  const refused = async (messageId: string, who: { id: string; token: string } = recipient) => {
+    lines.length = 0;
+    const result = await env.attest(who, messageId);
+    assert.equal(result.status, 200, result.raw);
+    assert.deepEqual(result.body, { verdict: "none", reason: "not_pending" }, result.raw);
+    const logged = lines.map(line => JSON.parse(line) as Record<string, unknown>)
+      .filter(line => line.message === "delegation.refused" && line.op === "attest");
+    assert.equal(logged.length, 1, lines.join("\n"));
+    for (const secret of [who.id, who.token, messageId, recipient.id, recipient.token, bot.id]) {
+      assert.ok(!lines.join("\n").includes(secret), `the log must not carry ${secret}`);
+    }
+    const { level: _level, message: _message, area: _area, op: _op, workspaceId: _workspaceId, reason, ...step } = logged[0]!;
+    assert.equal(reason, "not_pending");
+    return step;
+  };
+
+  // Relaycast holds no pending delivery of the message for this recipient (acked, or never addressed to it).
+  const acked = send(env, bot, recipient, env.approval(merge));
+  env.world.deliveries.find(row => row.message.id === acked)!.acked = true;
+  assert.equal((await refused(acked)).step, "pending_delivery");
+  assert.equal((await refused(send(env, bot, env.world.addAgent("other-recipient"), env.approval(merge)))).step,
+    "pending_delivery");
+
+  // Relaycast refuses the recipient's token.
+  assert.deepEqual(await refused(send(env, bot, recipient, env.approval(merge)), { ...recipient, token: "at_wrong_token_value" }),
+    { step: "recipient_token", relaycast_status: 401 });
+
+  // The recipient is bound to another person.
+  const bobsAgent = await env.desktopIdentity("bob-coder", await env.addMember("bob@acme.test"));
+  assert.deepEqual(await refused(send(env, bot, bobsAgent, env.approval(merge)), bobsAgent),
+    { step: "recipient_binding", binding_rows: 1, binding_sources: "desktop", binding_verified: true, binding_resolved: true,
+      binding_owner_match: false });
+
+  // A second binding row makes the recipient's binding ambiguous: the log names the sources, not the rows.
+  const claim = (await env.database.query<{ claim_id: string; relaycast_workspace_id: string }>(
+    "SELECT claim_id, relaycast_workspace_id FROM delegation_agent_bindings WHERE agent_id = $1", [bot.id])).rows[0]!;
+  await env.database.query(
+    `INSERT INTO delegation_agent_bindings (workspace_id, relaycast_workspace_id, agent_id, agent_name, user_id, claim_id)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [env.workspaceId, claim.relaycast_workspace_id, recipient.id, recipient.name, env.ownerId, claim.claim_id]);
+  assert.deepEqual(await refused(send(env, bot, recipient, env.approval(merge))),
+    { step: "recipient_binding", binding_rows: 2, binding_sources: "claim,desktop", binding_verified: false, binding_resolved: false,
+      binding_owner_match: false });
+});
+
+test("redeem: a not_pending refusal logs the check that refused it, never ids or tokens (relay#2479)", async (t) => {
+  const { env, recipient, bot } = await ready(t);
+  const prod = { class: "deploy", target: "relay:prod" };
+  const attested = await env.attest(recipient, send(env, bot, recipient, env.approval([prod])));
+  assert.equal(attested.body.verdict, "delegate", attested.raw);
+  const approvalId = attested.body.claims.approval_id as string;
+  const lines: string[] = [];
+  setDelegationLogSinkForTesting((_level, line) => { lines.push(line); });
+  t.after(() => setDelegationLogSinkForTesting(null));
+  const result = await env.redeem({ ...recipient, token: "at_wrong_token_value" }, approvalId, prod);
+  assert.deepEqual(result.body, { ok: false, reason: "not_pending" });
+  const logged = lines.map(line => JSON.parse(line) as Record<string, unknown>)
+    .filter(line => line.message === "delegation.refused" && line.op === "redeem");
+  assert.equal(logged.length, 1, lines.join("\n"));
+  assert.equal(logged[0]!.step, "recipient_token");
+  assert.equal(logged[0]!.relaycast_status, 401);
+  for (const secret of [recipient.id, recipient.token, "at_wrong_token_value", approvalId, bot.id]) {
+    assert.ok(!lines.join("\n").includes(secret), `the log must not carry ${secret}`);
+  }
+  // The approval was not spent by the refused redeem.
+  assert.deepEqual((await env.redeem(recipient, approvalId, prod)).body, { ok: true, consumed: true });
+});
+
 test("attestation: expired grant, relay outage, wrong credentials and a released delegate fail closed", async (t) => {
   const { env, recipient, bot, grantId } = await ready(t);
   const merge = [{ class: "merge", target: "AgentWorkforce/relay#1" }];

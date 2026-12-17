@@ -849,6 +849,15 @@ test("introspection reports the live organization role, for add-on admin decisio
   );
   const promoted = await env.introspect({ token: ownerToken, aud: HISTORY_PUBLIC });
   assert.equal(promoted.body.role, "admin");
+
+  await env.database.query(
+    "UPDATE organization_memberships SET role = 'guest' WHERE user_id = $1",
+    [memberId],
+  );
+  const guest = await env.introspect({ token: ownerToken, aud: HISTORY_PUBLIC });
+  assert.equal(guest.body.active, true);
+  assert.equal(guest.body.role, "guest");
+  assert.deepEqual(guest.body.scopes, []);
 });
 
 test("introspection carries the organization's served capture policy, read live", async (t) => {

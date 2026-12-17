@@ -109,7 +109,7 @@ route holds support checks for about 60 seconds. Temporary gate or read-service 
 unavailability. Share's read credential is used only within Control.
 
 `SESSION_READ_MINT_INCLUDE_ROLE=true` (default false) adds `role` to both
-bodies: `"owner"`, `"admin"` or `"member"`, the caller's organization role
+bodies: `"owner"`, `"admin"`, `"member"` or `"guest"`, the caller's organization role
 from the same live membership row Control authorizes the request with, read
 on every mint and refresh. A gateway in front of the read API can record it
 with the minted token's owner, so a later read token maps to a role. Every

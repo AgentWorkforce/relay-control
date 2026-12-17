@@ -34,7 +34,7 @@ export function createConnectWake(store: ControlPlaneStore, deps: MessagingDeps)
         const valid = await tx.query(`SELECT 1 FROM relay_connect_rooms r
           JOIN relay_connect_seats s ON s.room_id=r.id
           JOIN workspaces w ON w.id=$4
-          JOIN organization_memberships m ON m.organization_id=w.organization_id AND m.user_id=$5
+          JOIN organization_memberships m ON m.organization_id=w.organization_id AND m.user_id=$5 AND m.role<>'guest'
           JOIN desktop_relay_identities i ON i.workspace_id=w.id AND i.user_id=$5 AND i.address=$6
           WHERE r.id=$1 AND s.id=$2 AND s.wake_pending AND s.wake_generation=$3
             AND s.user_id=$5 AND s.wake_address=$6 AND s.left_at IS NULL
