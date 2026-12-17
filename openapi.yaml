@@ -6795,10 +6795,10 @@ paths:
         `session_access_not_configured`. Also served at the same path without
         the `/cloud` prefix for a bearer. Control forwards relaygate
         `GET /v1/sessions/{sessionId}/access` with the caller's own read
-        token; relaygate decides who is a session access administrator,
-        before it looks the session up. An administrator may manage a session
-        they cannot read; a non-administrator gets 403 whether or not the
-        session exists. Per-person entries name current members by email and name; a user
+        token; relaygate allows a session access administrator, or the Control
+        user who owns the session, to read this card. An administrator may
+        manage a session they cannot read. Anyone else gets 403 whether or not
+        the session exists. Per-person entries name current members by email and name; a user
         who is no longer a member is `member: false`.
       responses:
         "200":
@@ -6864,10 +6864,11 @@ paths:
         - bearerAuth: []
       operationId: listSessionGroupShares
       description: |
-        Directory groups currently on this session's ACL. Control checks that
-        the caller is a session access administrator before it reads or
-        publishes the workspace directory. A denial does not publish and does
-        not say whether the session or a group exists. The response `groups`
+        Directory groups currently on this session's ACL. Control checks with
+        relaygate before it reads or publishes the workspace directory.
+        Relaygate allows a session access administrator or the Control user
+        who owns the session in this workspace. A denial does not publish and
+        does not say whether the session or a group exists. The response `groups`
         are `{groupId, group_id, display_name, gid, perm, state}`. Policy
         groups that are not directory groups are omitted.
       responses:
@@ -17657,9 +17658,9 @@ components:
     SessionAccessFailure:
       description: |
         400 invalid_request or unknown_members; 403 not_access_admin (relaygate
-        refused: not a session access administrator, decided before the
-        session is looked up, so it says nothing about whether the session
-        exists), csrf_rejected, forbidden or handoff_not_exchanged; 404
+        refused: the caller is neither a session access administrator nor the
+        Control user who owns the session, so the answer says nothing about
+        whether the session exists), csrf_rejected, forbidden or handoff_not_exchanged; 404
         not_found (an administrator naming a session relaygate does not know),
         session_access_not_configured, group_directory_unavailable,
         unknown_group, or a workspace outside the tenant; 409 conflict with

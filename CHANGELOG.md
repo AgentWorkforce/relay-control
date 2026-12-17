@@ -23,6 +23,8 @@ assigned at release.
 
 - Fixed: a release target (`owner/repo:…`) is now governed by its repository when another person's approval is checked for code-owner standing, as in Cloud. Control reads no CODEOWNERS, so a `target-owners` entry no longer gives standing over a release. Only the recipient's own owner, or at a release gate the gate's own owner, can approve one. No migration.
 
+- The Control user who owns a session can list, add, and remove workspace directory groups on it. Relaygate still refuses mode, per-person grants, policy groups, the owning group, the label, reset, and history for that owner. Anyone else, including a person who can read the session only through a group share, still receives 403 `not_access_admin` whether or not the session exists.
+
 - Direct Readers can opt into workspace-bound session grouping with `SESSION_READ_DIRECT_WORK_GROUPS=true` when MCP reads are enabled and relaygate is absent. The default is off.
 
 - GPT-Live accepts iOS voice calls to named agents and uses the selected voice and speaking style.
