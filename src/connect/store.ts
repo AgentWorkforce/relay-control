@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { Database, SqlExecutor } from "../database.js";
 import { hashSecret, opaqueToken, secureEqual } from "../crypto.js";
+import { publicDisplayName } from "../public-display-name.js";
 
 export const CONNECT_MAX_MINUTES = 7 * 24 * 60;
 export const CONNECT_CLAIM_DAYS = 30;
@@ -322,8 +323,10 @@ export class ConnectStore {
   async publicRoom(roomId: string) {
     const room = await roomFor(this.db, roomId);
     active(room, this.now());
+    const host = await this.db.query<{ name: string; email: string }>(`SELECT name,email FROM users WHERE id=$1`, [room.host_user_id]);
     return { connect_id: room.id, task: room.task, expires_at: room.expires_at.toISOString(),
-      saved_by_default: room.save_enabled };
+      saved_by_default: room.save_enabled,
+      host_name: publicDisplayName(host.rows[0]?.name, host.rows[0]?.email) };
   }
 
   async create(input: { organizationId: string; workspaceId: string; userId: string; binding?: string;
@@ -358,6 +361,8 @@ export class ConnectStore {
             WHERE room_id=$1 AND role='host' FOR UPDATE`, [previous.id]);
           if (!host.rows.length) throw missing();
           if (previous.create_request_hash !== requestHash) throw new ConnectError("connect_create_conflict", 409);
+          if (host.rows[0]!.browser_host_controlled !== Boolean(input.ownAgentCode))
+            throw new ConnectError("connect_create_conflict", 409);
           active(previous, this.now());
           if (!input.ownAgentCode) {
             token = opaqueToken("rc_seat_");
@@ -428,6 +433,9 @@ export class ConnectStore {
           WHERE room_id=$1 AND role='host' FOR UPDATE`, [room.id])).rows[0];
         if (!host?.own_agent_code_hash || !secureEqual(host.own_agent_code_hash, hashSecret(input.ownAgentCode)))
           throw forbidden();
+        const named = await tx.query(`SELECT 1 FROM relay_connect_seats WHERE room_id=$1
+          AND id<>$2 AND lower(name)=lower($3) AND left_at IS NULL LIMIT 1`, [room.id, host.id, input.name]);
+        if (named.rows.length) throw new ConnectError("connect_name_taken", 409);
         const token = opaqueToken("rc_seat_");
         await tx.query(`UPDATE relay_connect_seats SET own_agent_code_hash=NULL,token_hash=$2,name=$3,
           binding_hash=NULL,wake_address=NULL,wake_pending=false,wake_started_at=NULL,

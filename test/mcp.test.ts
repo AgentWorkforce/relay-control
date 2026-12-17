@@ -441,7 +441,7 @@ test("a failed capability-link request redacts its token from every app error si
   [randomUUID(), env.ownerId, env.orgId, env.workspaceId, createHash("sha256").update(token).digest("hex")]);
   const query = env.database.query.bind(env.database);
   t.mock.method(env.database, "query", async (sql: string, params?: unknown[]) => {
-    if (sql.includes("SELECT name FROM users")) throw new Error(`failed /cloud/shared/${token}`);
+    if (sql.includes("SELECT name,email FROM users")) throw new Error(`failed /cloud/shared/${token}`);
     return query(sql, params);
   });
   const log = t.mock.method(console, "error", () => {});

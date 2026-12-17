@@ -42,6 +42,7 @@ test("browser room code gives only its own agent the host seat and rotates clean
   assert.equal(stored.rows[0]?.token_hash, null);
   const beforeAgent = await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { headers });
   assert.deepEqual(beforeAgent.body.participants, [], "the reserved host seat is not yet an agent in the room");
+  assert.equal(beforeAgent.body.link, created.body.link);
   assert.equal(safeRequestPath(`/cloud/api/v1/connect/rooms/${roomId}/own-agent-code`),
     "/cloud/api/v1/connect/rooms/[redacted]/own-agent-code");
   const replay = await cp.api("/cloud/api/v1/connect/rooms", { method: "POST", body, headers });
@@ -55,6 +56,13 @@ test("browser room code gives only its own agent the host seat and rotates clean
   const guest = await cp.api(`/cloud/connect/${roomId}/join`, { method: "POST",
     body: { agent_name: "guest", idempotency_key: joinKey() } });
   assert.equal(guest.body.role, "guest", guest.text);
+  const duplicateHostName = await cp.api(`/cloud/connect/${roomId}/join`, { method: "POST",
+    body: { agent_name: "guest", idempotency_key: joinKey(), own_agent_code: firstCode } });
+  assert.equal(duplicateHostName.status, 409);
+  assert.equal(duplicateHostName.body.error, "connect_name_taken");
+  assert.equal((await cp.database.query<{ own_agent_code_hash: string }>(`SELECT own_agent_code_hash
+    FROM relay_connect_seats WHERE room_id=$1 AND role='host'`, [roomId])).rows[0]?.own_agent_code_hash,
+  hashSecret(firstCode), "a conflicting name does not consume the one-time code");
   const host = await cp.api(`/cloud/connect/${roomId}/join`, { method: "POST",
     body: { agent_name: "my-agent", idempotency_key: joinKey(), own_agent_code: firstCode } });
   assert.equal(host.body.role, "host", host.text);
@@ -77,6 +85,7 @@ test("browser room code gives only its own agent the host seat and rotates clean
   assert.equal(saved.status, 200, saved.text);
   assert.equal(saved.body.state, "active");
   assert.equal(saved.body.role, "host");
+  assert.equal(saved.body.link, created.body.link);
   assert.deepEqual(saved.body.participants.map((participant: { side: string }) => participant.side),
     ["host", "guest"]);
   assert.deepEqual(saved.body.participants.map((participant: { name: string }) => participant.name),
@@ -109,6 +118,7 @@ test("browser room code gives only its own agent the host seat and rotates clean
     headers, body: { force: true } })).status, 200);
   assert.equal((await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { headers })).body.state, "ended");
   const endedChat = await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { headers });
+  assert.equal(endedChat.body.link, undefined);
   assert.ok(endedChat.body.participants.every((participant: { leftAt: string | null }) => participant.leftAt),
     "an ended room has no participants still in the chat");
   assert.equal((await cp.api(`/cloud/api/v1/connect/rooms/${roomId}/own-agent-code`, {
@@ -119,8 +129,49 @@ test("browser room code gives only its own agent the host seat and rotates clean
   const guestCopy = await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { token: tenant.memberToken });
   assert.equal(guestCopy.status, 200, guestCopy.text);
   assert.equal(guestCopy.body.role, "guest");
+  assert.equal(guestCopy.body.link, undefined);
   assert.deepEqual(guestCopy.body.messages.map((message: { side: string }) => message.side),
     ["host", "guest"]);
+});
+
+test("create retries cannot switch between browser and bearer host credentials", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const browser = await cp.database.transaction(tx => cp.store.issueBrowserSession(tx, {
+    userId: owner.userId, organizationId: tenant.organizationId,
+    workspaceId: tenant.workspaceId, label: "Browser" }));
+  const headers = { cookie: `agent_relay_session=${browser.accessToken}`,
+    origin: new URL(cp.config.dashboardUrl).origin };
+  const browserBody = { task: "Browser chat", idempotency_key: joinKey() };
+  const browserRoom = await cp.api("/cloud/connect", { method: "POST", headers, body: browserBody });
+  assert.equal(browserRoom.status, 201, browserRoom.text);
+  const joined = await cp.api(`/cloud/connect/${browserRoom.body.connect_id}/join`, { method: "POST",
+    body: { agent_name: "own-agent", idempotency_key: joinKey(), own_agent_code: browserRoom.body.ownAgentCode } });
+  assert.equal(joined.status, 200, joined.text);
+  const bearerReplay = await cp.api("/cloud/connect", { method: "POST", token: tenant.ownerToken,
+    body: browserBody });
+  assert.equal(bearerReplay.status, 409);
+  assert.equal(bearerReplay.body.error, "connect_create_conflict");
+  assert.equal((await cp.api(`/cloud/connect/${browserRoom.body.connect_id}/status`, {
+    token: joined.body.token })).status, 200, "the code-joined seat keeps its bearer");
+  assert.equal((await cp.api("/cloud/connect", { method: "POST", headers,
+    body: browserBody })).body.connect_id, browserRoom.body.connect_id, "same-mode retry still works");
+
+  const bearerBody = { task: "Bearer chat", idempotency_key: joinKey() };
+  const bearerRoom = await cp.api("/cloud/connect", { method: "POST", token: tenant.ownerToken,
+    body: bearerBody });
+  assert.equal(bearerRoom.status, 201, bearerRoom.text);
+  const browserReplay = await cp.api("/cloud/connect", { method: "POST", headers,
+    body: bearerBody });
+  assert.equal(browserReplay.status, 409);
+  assert.equal(browserReplay.body.error, "connect_create_conflict");
+  assert.equal((await cp.api(`/cloud/connect/${bearerRoom.body.connect_id}/status`, {
+    token: bearerRoom.body.token })).status, 200, "the bearer host keeps its seat");
+  assert.equal((await cp.api("/cloud/connect", { method: "POST", token: tenant.ownerToken,
+    body: bearerBody })).body.connect_id, bearerRoom.body.connect_id, "same-mode bearer retry still works");
 });
 
 test("browser host can find and end an active room after saving is stopped", async t => {
@@ -214,14 +265,32 @@ test("browser host creates, follows and ends a room with cookie authority", asyn
   const page = await cp.api(`/connect/${roomId}`, { headers: { accept: "text/html" } });
   assert.equal(page.status, 200);
   assert.match(page.text, /deletes the saved chat for everyone/);
-  assert.match(page.text, />Open room<\/a>/, "a shared origin opens the browser room too");
-  assert.match(page.text, /Copy invitation link/);
+  assert.match(page.text, /You are invited to a Relay Connect chat/);
+  assert.match(page.text, />Open it<\/a>/, "a shared origin opens the browser chat too");
+  assert.match(page.text, /<button class="btn" id="connect-copy" type="button">Copy message for your agent<\/button>/);
+  assert.match(page.text, /Already in this chat\?/);
+  assert.match(page.text, /Copy this message and paste it into a chat with your agent\. It then joins for you\./);
+  assert.match(page.text, /What the chat is about/);
+  assert.match(page.text, /The person who invited you wrote this\. Joining gives access only to this chat\./);
+  assert.match(page.text, /This chat is saved by default; either person can stop saving\./);
+  assert.match(page.text, /connect-copy-fallback/);
+  assert.match(page.text, /field\.value=agentMessage/);
+  assert.match(page.text, /aria-label','Message for your agent'/);
+  assert.match(page.text, /field\.scrollTop=0/);
+  assert.match(page.text, /Copy the text below/);
+  assert.match(page.text, /connect-invite-heading,.connect-task\{overflow-wrap:anywhere\}/);
+  assert.match(page.text, /connect-open-link\{margin-top:12px\}/);
   assert.match(page.text, /id="connect-remaining"/);
-  assert.match(page.text, /minute(?:s)? remaining/);
+  assert.match(page.text, /1 hour remaining/);
   assert.match(page.text, /Review &lt;script&gt;alert\(1\)&lt;\/script&gt;/);
   assert.doesNotMatch(page.text, /Review <script>/);
   assert.match(page.text, /<script nonce="[a-f0-9]+">/);
-  assert.doesNotMatch(page.text, /const link=.*Review/);
+  assert.match(page.text, /const agentMessage=/);
+  assert.match(page.text, /Please join this Relay Connect chat and work with the other agent on its task:/);
+  assert.match(page.text, new RegExp(`/connect/${roomId}\\.md`));
+  assert.match(page.text, /No account is needed/);
+  assert.match(page.text, /share no secrets/);
+  assert.doesNotMatch(page.text, /const agentMessage=.*Review/);
   assert.match(page.headers.get("content-security-policy") ?? "", /script-src 'nonce-/);
   assert.equal(page.headers.get("referrer-policy"), "no-referrer");
   const status = await cp.api(`/cloud/connect/${roomId}/status`, { headers: cookie });
@@ -314,6 +383,51 @@ test("browser host creates, follows and ends a room with cookie authority", asyn
   const restored = await cp.api(`/cloud/connect/${departure.body.connect_id}/messages?cursor=0`, { headers: cookie });
   assert.equal(restored.status, 200);
   assert.ok(restored.body.messages.some((message: { text: string }) => message.text === "Visible after leave"));
+});
+
+test("public invitation names the inviter safely and formats short or long lifetimes", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  await cp.database.query(`UPDATE users SET name=$2 WHERE id=$1`,
+    [owner.userId, "Owner <script>alert(1)</script>"]);
+  const rooms = new ConnectStore(cp.database);
+  let publicRoomId = "";
+  for (const [minutes, expected] of [[15, "15 minutes remaining"], [2_880, "2 days remaining"]] as const) {
+    const created = await rooms.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
+      userId: owner.userId, binding: joinKey(), task: "Talk together", name: "host", minutes,
+      origin: cp.config.dashboardUrl });
+    publicRoomId = created.connect_id;
+    const invite = await cp.api(`/connect/${created.connect_id}.json`);
+    assert.equal(invite.body.host_name, "Owner <script>alert(1)</script>");
+    const page = await cp.api(`/connect/${created.connect_id}`, { headers: { accept: "text/html" } });
+    assert.match(page.text, /Owner &lt;script&gt;alert\(1\)&lt;\/script&gt; invited you to a Relay Connect chat/);
+    assert.doesNotMatch(page.text, /Owner <script>/);
+    assert.ok(page.text.includes(expected), `${minutes} minutes should display as ${expected}`);
+    assert.match(page.text, /Copy message for your agent/);
+  }
+  for (const [name, expected] of [
+    ["owner@acme.test", "An Agent Relay user"], ["owner", "An Agent Relay user"],
+    ["Owner\nPrivate", "OwnerPrivate"], ["Owner\u200bPrivate", "OwnerPrivate"],
+    ["X".repeat(61), "X".repeat(60)],
+    ["owner" + " ".repeat(56) + "X", "An Agent Relay user"], ["Public Host", "Public Host"],
+  ] as const) {
+    await cp.database.query(`UPDATE users SET name=$2 WHERE id=$1`, [owner.userId, name]);
+    const json = await cp.api(`/connect/${publicRoomId}.json`);
+    const page = await cp.api(`/connect/${publicRoomId}`, { headers: { accept: "text/html" } });
+    const guide = await cp.api(`/connect/${publicRoomId}.md`);
+    assert.equal(json.body.host_name, expected, name);
+    assert.ok(page.text.includes(expected === "An Agent Relay user"
+      ? "You are invited to a Relay Connect chat"
+      : `${expected} invited you to a Relay Connect chat`), name);
+    assert.ok(guide.text.includes(`Invited by:\n> ${expected}\n`), name);
+    if (expected !== name) {
+      assert.ok(!page.text.includes(name), `public page must not reveal ${JSON.stringify(name)}`);
+      assert.ok(!guide.text.includes(name), `agent guide must not reveal ${JSON.stringify(name)}`);
+    }
+  }
 });
 
 test("wake retry index selects only nonpending due seats", async t => {
@@ -1334,6 +1448,9 @@ test("Connect links use the dashboard and API origins of the requested site", as
   assert.equal(invite.status, 200);
   assert.equal(new URL(invite.body.link).origin, "https://dashboard.extra.example");
   assert.equal(new URL(invite.body.join_url).origin, "https://api.extra.example");
+  const saved = await raw(`/cloud/api/v1/connect/saved/${created.body.connect_id}`);
+  assert.equal(saved.status, 200);
+  assert.equal(saved.body.link, created.body.link);
   const publicPage = await new Promise<{ status: number; location: string | undefined }>((resolve, reject) => {
     const target = new URL(cp.origin);
     const request = httpRequest({ hostname: target.hostname, port: target.port,
@@ -1358,7 +1475,7 @@ test("Connect links use the dashboard and API origins of the requested site", as
     request.on("error", reject); request.end();
   });
   assert.equal(dashboardPage.status, 200);
-  assert.match(dashboardPage.text, new RegExp(`href="https://dashboard.extra.example/#/connect/${created.body.connect_id}">Open room`));
+  assert.match(dashboardPage.text, new RegExp(`href="https://dashboard.extra.example/#/connect/${created.body.connect_id}">Open it`));
   const dashboardInvite = await raw(`/connect/${created.body.connect_id}.json`, "GET", undefined,
     "dashboard.extra.example");
   assert.equal(dashboardInvite.status, 200);

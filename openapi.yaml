@@ -12512,7 +12512,7 @@ paths:
       operationId: openPublicSessionShare
       description: |
         Control-served public link on a configured dashboard origin, rate limited per link/address pair and per address, and no-store. A configured API-origin request redirects to its dashboard before rendering. This answer uses only stored share state and current owner membership, without a Pipeline read, so it does not promise that transcript content remains available, and it never contains transcript text. The browser page then asks for the separate preview. Unauthenticated
-        output contains only a null title, sharer display name capped at 120 characters, unavailable short summary and
+        output contains only a null title, a privacy-checked sharer name capped at 60 characters (or a neutral label), unavailable short summary,
         sign-in/connect instructions, and when access ends. A browser (Accept text/html) gets an HTML page for a refusal too, the same one for every link that does not open; other clients get the JSON error. Browser HTML uses a nonce CSP, escaped
         output, noindex and no-referrer; its button stores the token in sessionStorage and signs in if needed with a fixed /cloud/shared/continue return path, then claims,
         then navigates to /dashboard/shared/{shareId}. Markdown is the default
@@ -12536,7 +12536,7 @@ paths:
                 required: [title, sharedBy, shortSummary, instructions, expiresAt]
                 properties:
                   title: { type: "null" }
-                  sharedBy: { type: object, additionalProperties: false, required: [name], properties: { name: { type: string, maxLength: 120 } } }
+                  sharedBy: { type: object, additionalProperties: false, required: [name], properties: { name: { type: string, maxLength: 60 } } }
                   shortSummary: { type: "null" }
                   instructions: { type: string }
                   expiresAt: { type: string, format: date-time }
@@ -12610,7 +12610,7 @@ paths:
     post:
       operationId: createConnectRoom
       summary: Create a Connect room from a browser, command line or personal device session.
-      description: A browser account cookie needs the normal same-origin write check; a personal bearer needs account or cli:auth scope. Handoff and provisioned sign-ins are refused. The browser response omits the room bearer and follows the host seat through its signed-in session. A bearer caller receives a separate room-scoped host bearer. This route accepts a JSON body up to 128 KiB.
+      description: A browser account cookie needs the normal same-origin write check; a personal bearer needs account or cli:auth scope. Handoff and provisioned sign-ins are refused. The browser response omits the room bearer and follows the host seat through its signed-in session. A bearer caller receives a separate room-scoped host bearer. Same-key retries must use the original credential mode. This route accepts a JSON body up to 128 KiB.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       requestBody:
         required: true
@@ -12621,7 +12621,7 @@ paths:
               required: [task, idempotency_key]
               properties:
                 task: { type: string, minLength: 1, maxLength: 16000 }
-                idempotency_key: { type: string, minLength: 32, maxLength: 256, pattern: '^[A-Za-z0-9_-]+$', description: Private random client key; retry rotates and recovers the same host room bearer. }
+                idempotency_key: { type: string, minLength: 32, maxLength: 256, pattern: '^[A-Za-z0-9_-]+$', description: Private random client key; bearer retries rotate and recover the same host room bearer. Browser retries return the room ID without a bearer or host agent code. }
                 agent_name: { type: string, default: host }
                 expires_in_minutes: { type: integer, minimum: 1, maximum: 10080, default: 60 }
       responses:
@@ -12629,7 +12629,7 @@ paths:
         "401": { description: Personal sign-in required }
         "403": { description: Person scope or workspace membership refused }
         "404": { description: Connect feature disabled }
-        "409": { description: The client key already created a room with a different task, name or lifetime }
+        "409": { description: The client key already created a room with a different task, name, lifetime or credential mode }
         "410": { description: The existing room for this client key ended or expired }
         "429": { description: Account room creation limit exceeded; at most 60 attempts per hour }
   /cloud/api/v1/connect/rooms:
@@ -12664,7 +12664,7 @@ paths:
                   expiresAt: { type: string, format: date-time }
                   ownAgentCode: { type: string, description: One-time host-seat code; absent on replay. }
         "403": { description: Origin, personal sign-in or workspace membership refused }
-        "409": { description: Client key reused with a different request }
+        "409": { description: Client key reused with a different request or credential mode }
         "410": { description: Existing room ended or expired }
         "429": { description: Account creation rate limit }
   /cloud/api/v1/connect/rooms/{connectId}/own-agent-code:
@@ -12716,17 +12716,17 @@ paths:
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
-        "200": { description: Task, expiry, saving notice, join URL and protocol control-room-v1 }
+        "200": { description: Task, privacy-checked inviter host_name or a neutral label, expiry, saving notice, join URL and protocol control-room-v1 }
         "410": { description: Room ended or expired; JSON includes protocol control-room-v1 alongside the error }
   /connect/{connectId}:
     get:
       operationId: connectInvitePage
-      summary: Public invitation page with the saving notice and escaped, untrusted host task.
+      summary: Public invitation page naming the inviter and showing the saving notice and escaped, untrusted host task.
       security: []
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
-        "200": { description: Branded HTML invitation with no user-supplied script, noindex and no-referrer; a room button appears only when a separate dashboard origin is configured }
+        "200": { description: Branded HTML invitation with no user-supplied script, noindex and no-referrer; adaptive remaining time, a copy-message action for an agent, and a secondary room link }
         "302": { description: API-origin requests redirect to the configured dashboard invitation URL }
         "410": { description: Room ended or expired }
   /connect/{connectId}.md:
@@ -12760,7 +12760,7 @@ paths:
       responses:
         "200": { description: Active guest join returns a guest seat bearer, claim_secret, claim_expires_at, a dashboard keep_link in a URL fragment, and poll_required. A valid own_agent_code instead consumes the code and returns the host seat bearer without a keep_link. Guest replay rotates credentials, or recovers only the claim secret and keep_link after room end. }
         "403": { description: Invalid or used own_agent_code, or host account attempted a guest join }
-        "409": { description: Full room or duplicate name }
+        "409": { description: Full room, or connect_name_taken when an agent name matches another live seat, including one-time host code joins }
         "410": { description: Room ended or expired }
         "429": { description: Join rate limited }
         "503": { description: connect_busy; retry after a room lock timeout }
@@ -13025,6 +13025,7 @@ paths:
                   state: { type: string, enum: [active, ended, expired] }
                   role: { type: string, enum: [host, guest] }
                   saved: { type: boolean }
+                  link: { type: string, format: uri, description: Public invitation URL for an active host chat; absent for guests and ended chats. }
                   participants:
                     type: array
                     items:
