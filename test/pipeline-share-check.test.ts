@@ -13,6 +13,7 @@ test("the production share adapter mints for the owner and reads only the proven
   const mints: Array<Record<string, unknown>> = [];
   const reads: string[] = [];
   let status = 200;
+  let gateRouteMissing = false;
   let refusal: string | null = null;
   let overflow = false;
   let hugeSingle = false;
@@ -33,7 +34,11 @@ test("the production share adapter mints for the owner and reads only the proven
     }
     reads.push(request.url ?? "");
     assert.equal(request.headers.authorization, `Bearer rth_at_read_${"a".repeat(43)}`);
-    if (status !== 200) { response.writeHead(status); response.end(status === 502 ? JSON.stringify({ error: "relaygate_route_not_proxied" }) : ""); return; }
+    if (status !== 200) {
+      response.writeHead(status, { "content-type": "application/json" });
+      response.end(gateRouteMissing ? JSON.stringify({ error: { code: "relaygate_route_not_proxied" } }) : "");
+      return;
+    }
     response.writeHead(200, { "content-type": "application/json", "x-relayhistory-workspace-id": workspaceHeader });
     if (overflow && Number(new URL(request.url ?? "/", origin).searchParams.get("limit")) > 1) {
       response.end("x".repeat(1_048_600)); return;
@@ -95,9 +100,14 @@ test("the production share adapter mints for the owner and reads only the proven
   status = 200;
   assert.deepEqual(await check.verify(owner, owner.ownerUserId), { outcome: "owned_live_readable", attested: owner });
   const kindRequired = new PipelineShareCheck({ ...config, sessionReadApi: { ...config.sessionReadApi!, mintReaderKind: true } }, store);
-  assert.equal(kindRequired.available(), false);
-  assert.deepEqual(await kindRequired.verify(owner, owner.ownerUserId), { outcome: "unsupported" });
-  status = 502;
+  assert.equal(kindRequired.available(), true);
+  assert.deepEqual(await kindRequired.verify(owner, owner.ownerUserId), { outcome: "owned_live_readable", attested: owner });
+  assert.equal(mints.at(-1)?.reader_kind, "share", "only the share checker labels its owner-scoped mint");
+  status = 502; gateRouteMissing = true;
+  const temporary = new PipelineShareCheck(config, store);
+  assert.deepEqual(await temporary.verify(owner, owner.ownerUserId), { outcome: "unavailable" });
+  assert.equal(temporary.available(), true, "a 502 is temporary even if its body names an unproxied route");
+  status = 404;
   const unproxied = new PipelineShareCheck(config, store);
   assert.deepEqual(await unproxied.verify(owner, owner.ownerUserId), { outcome: "unsupported" });
   assert.equal(unproxied.available(), false);

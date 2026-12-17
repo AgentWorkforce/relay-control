@@ -78,7 +78,9 @@ When `SELFHOST_RELAYGATE_PUBLIC_URL` is set, or `SESSION_READ_MINT_INCLUDE_READE
 the body also carries `reader_kind`, taken from how the caller authenticated and never from
 the request body: `browser` for a cookie session with no bearer, `device` for
 an `sh_at_` bearer (a request with both a cookie and a bearer is `device`),
-and `mcp` for every MCP read made on the person's behalf. Relaygate records it
+and `mcp` for every MCP read made on the person's behalf. Owner-scoped Relay Share
+checks use the fixed server-side kind `share`; no request body, header or MCP
+marker can select it. Relaygate records the kind
 and strips it before proxying, because the read API's internal schema is
 strict; otherwise the body is exactly as above. MCP reads that hop
 over Control's public session-read route prove themselves with the
@@ -97,6 +99,14 @@ relaygate policy rules using `readerKinds` can match. With `false` (or unset
 without a relaygate public URL) such rules match nothing. Set it to `true` only
 when the service receiving the mint accepts or strips the field, as relaygate
 does; a read API that receives it directly refuses the body.
+
+For Relay Share behind relaygate, configure the gate to accept the `share`
+reader kind on the owner-scoped proof route, publish its read policy, and then
+enable Share in Control. A gate policy refusal (`relaygate_denied`) or an
+unproxied proof route (`relaygate_route_not_proxied`) reports
+`share_unsupported`. A policy refusal affects only that request; a missing
+route holds support checks for about 60 seconds. Temporary gate or read-service failures report temporary
+unavailability. Share's read credential is used only within Control.
 
 `SESSION_READ_MINT_INCLUDE_ROLE=true` (default false) adds `role` to both
 bodies: `"owner"`, `"admin"` or `"member"`, the caller's organization role
