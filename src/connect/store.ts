@@ -756,6 +756,31 @@ export class ConnectStore {
     }, address, false, true);
   }
 
+  /** A browser acknowledges only deliveries to its host seat through a displayed cursor. */
+  async acknowledgeThrough(roomId: string, proof: SeatProof, throughSeq: number, address?: string) {
+    if (!Number.isSafeInteger(throughSeq) || throughSeq < 0)
+      throw new ConnectError("connect_invalid_cursor", 400);
+    return this.admitted(roomId, proof, "acknowledge", () => this.roomTransaction(async tx => {
+      const room = await roomFor(tx, roomId, true); active(room, this.now());
+      const seat = await seatFor(tx, roomId, proof);
+      if (seat.role !== "host") throw forbidden();
+      const updated = await tx.query<{ count: string }>(`WITH acknowledged AS (
+        UPDATE relay_connect_deliveries d SET acknowledged_at=$3
+          FROM relay_connect_messages m WHERE d.room_id=$1 AND d.seat_id=$2
+          AND d.message_id=m.id AND m.seq<=$4 AND d.acknowledged_at IS NULL RETURNING d.id)
+        SELECT count(*)::text AS count FROM acknowledged`, [roomId, seat.id, this.now(), throughSeq]);
+      const remaining = await tx.query(`SELECT 1 FROM relay_connect_deliveries
+        WHERE room_id=$1 AND seat_id=$2 AND acknowledged_at IS NULL LIMIT 1`, [roomId, seat.id]);
+      if (!remaining.rows.length) await tx.query(`UPDATE relay_connect_seats SET wake_pending=false,
+        wake_started_at=NULL,wake_attempts=0,wake_retry_at=NULL,wake_delivered_at=NULL,last_seen_at=$2
+        WHERE id=$1`, [seat.id, this.now()]);
+      if (!room.save_enabled) await tx.query(`DELETE FROM relay_connect_messages m
+        WHERE m.room_id=$1 AND NOT EXISTS (SELECT 1 FROM relay_connect_deliveries d
+          WHERE d.message_id=m.id AND d.acknowledged_at IS NULL)`, [roomId]);
+      return { connectId: roomId, throughSeq, acknowledged: Number(updated.rows[0]?.count ?? 0) };
+    }), address, false, true);
+  }
+
   async extend(roomId: string, proof: SeatProof, minutes: number, address?: string) {
     if (!Number.isInteger(minutes) || minutes < 1 || minutes > CONNECT_MAX_MINUTES) throw new ConnectError("connect_invalid_request", 400);
     return this.admitted(roomId, proof, "extend", () => this.roomTransaction(async tx => {

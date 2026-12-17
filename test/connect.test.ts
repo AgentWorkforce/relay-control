@@ -89,6 +89,26 @@ test("browser host creates, follows and ends a room with cookie authority", asyn
   const largeRemainder = await cp.api(`/cloud/connect/${roomId}/messages?cursor=${largePage.body.nextCursor}`, { headers: cookie });
   assert.equal(largePage.body.messages.length + largeRemainder.body.messages.length, 20);
   assert.equal(largeRemainder.body.hasMore, false);
+  const unread = await cp.api(`/cloud/connect/${roomId}/end`, { method: "POST",
+    headers: { ...cookie, origin }, body: {} });
+  assert.equal(unread.status, 409);
+  assert.equal(unread.body.error, "connect_unread");
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/acknowledge`, { method: "POST",
+    headers: { ...cookie, origin: "https://elsewhere.example" },
+    body: { through_seq: largeRemainder.body.nextCursor } })).status, 403);
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/acknowledge`, { method: "POST",
+    token: guest.body.token, body: { through_seq: largeRemainder.body.nextCursor } })).status, 403);
+  const hostAcknowledged = await cp.api(`/cloud/connect/${roomId}/acknowledge`, { method: "POST",
+    headers: { ...cookie, origin }, body: { through_seq: largeRemainder.body.nextCursor } });
+  assert.equal(hostAcknowledged.status, 200);
+  assert.equal(hostAcknowledged.body.acknowledged, 21);
+  for (const seat of [guest, secondGuest]) {
+    const pending = await cp.api(`/cloud/connect/${roomId}/inbox`, { method: "POST", token: seat.body.token,
+      body: {} });
+    assert.equal(pending.status, 200);
+    assert.equal((await cp.api(`/cloud/connect/${roomId}/inbox`, { method: "POST", token: seat.body.token,
+      body: { acknowledge: pending.body.messages.map((message: { delivery_id: string }) => message.delivery_id) } })).status, 200);
+  }
   assert.equal((await cp.api(`/cloud/connect/${roomId}/messages?cursor=oops`, { headers: cookie })).status, 400);
   assert.equal((await cp.api(`/cloud/connect/${roomId}/messages`, { token: guest.body.token })).status, 403);
   assert.equal((await cp.api(`/cloud/connect/${roomId}/end`, { method: "POST", headers: {
@@ -97,7 +117,7 @@ test("browser host creates, follows and ends a room with cookie authority", asyn
     cookie: `agent_relay_session=${memberBrowser.accessToken}`, origin },
     body: { force: true } })).status, 403);
   assert.equal((await cp.api(`/cloud/connect/${roomId}/end`, { method: "POST", headers: {
-    ...cookie, origin }, body: { force: true } })).status, 200);
+    ...cookie, origin }, body: {} })).status, 200);
   assert.equal((await cp.api(`/cloud/connect/${roomId}/status`, { headers: cookie })).status, 410);
 });
 
@@ -1218,7 +1238,7 @@ test("Connect expiry and ending revoke live access, while feature off hides rout
   t.after(() => off.stop());
   const id = "00000000-0000-4000-8000-000000000000";
   const paths = ["/cloud/connect", `/connect/${id}`, `/connect/${id}.json`, `/connect/${id}.md`,
-    ...["join", "send", "inbox", "status", "messages", "leave", "extend", "end", "opt-out"]
+    ...["join", "send", "inbox", "status", "messages", "acknowledge", "leave", "extend", "end", "opt-out"]
       .map(action => `/cloud/connect/${id}/${action}`),
     "/cloud/api/v1/connect/saved", `/cloud/api/v1/connect/saved/${id}`,
     `/cloud/api/v1/connect/saved/${id}/claim`, `/cloud/api/v1/connect/saved/${id}/opt-out`];

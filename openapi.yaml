@@ -12748,6 +12748,30 @@ paths:
         "403": { description: Host seat or workspace membership refused }
         "410": { description: Room ended or expired }
         "429": { description: connect_rate_limited; retry after concurrent requests complete }
+  /cloud/connect/{connectId}/acknowledge:
+    post:
+      operationId: acknowledgeConnectMessages
+      summary: Mark host deliveries displayed through a sequence cursor as read.
+      description: A host room bearer or the signed-in host browser session may acknowledge only deliveries to its own seat. Cookie writes require the normal Origin check. Call after rendering a cursor page; this clears the host's unread count for normal room ending. It does not acknowledge guest deliveries.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [through_seq]
+              properties:
+                through_seq: { type: integer, minimum: 0, description: Last sequence displayed by the host }
+      responses:
+        "200": { description: connectId, throughSeq and number acknowledged }
+        "400": { description: Invalid sequence cursor }
+        "403": { description: Host seat, browser Origin or workspace membership refused }
+        "410": { description: Room ended or expired }
+        "429": { description: connect_rate_limited; retry after concurrent requests complete }
+        "503": { description: connect_busy; retry after a room lock timeout }
   /cloud/connect/{connectId}/inbox:
     post:
       operationId: connectInbox

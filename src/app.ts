@@ -1790,7 +1790,7 @@ export function createApp(input: {
     }
     const createConnect = publicPath === "/cloud/connect";
     const invite = /^\/connect\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\.(json|md))?$/.exec(publicPath);
-    const live = /^\/cloud\/connect\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/(join|send|inbox|status|messages|leave|extend|end|opt-out)$/.exec(publicPath);
+    const live = /^\/cloud\/connect\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/(join|send|inbox|status|messages|acknowledge|leave|extend|end|opt-out)$/.exec(publicPath);
     const saved = /^\/cloud\/api\/v1\/connect\/saved(?:\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/(claim|opt-out))?)?$/.exec(publicPath);
     if (connect && (createConnect || invite || live || saved)) {
       try {
@@ -1897,7 +1897,7 @@ export function createApp(input: {
           }
           let proof: { token: string } | { host: { userId: string; workspaceId: string } };
           if (token) proof = { token };
-          else if (["status", "messages", "send", "extend", "end"].includes(action!)) {
+          else if (["status", "messages", "acknowledge", "send", "extend", "end"].includes(action!)) {
             if (!controlSessionToken(request.headers.cookie))
               return json(response, 401, { error: "unauthorized" }, true);
             if (method !== "GET" && !cookieRequestAllowed(request, browserOrigins))
@@ -1920,6 +1920,12 @@ export function createApp(input: {
           }
           if (method !== "POST") return json(response, 405, { error: "method_not_allowed" }, true);
           const body = await requestObject(request, action === "send" ? 128 * 1024 : 32_768);
+          if (action === "acknowledge") {
+            const parsed = z.object({ through_seq: z.number().int().min(0) }).safeParse(body);
+            if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
+            return json(response, 200, await connect.acknowledgeThrough(roomId!, proof,
+              parsed.data.through_seq, limiterKey(clientIp(request))), true);
+          }
           if (action === "send") {
             const parsed = z.object({ text: z.string().min(1).max(16_000),
               to: z.string().trim().min(1).optional() }).safeParse(body);
