@@ -59,7 +59,7 @@ import {
 
 export const targetsInput = z.object({
   harness: z.string().regex(RELAY_HARNESS_ID_PATTERN).optional()
-    .describe("The harness you intend to launch (for example codex or claude), so each target's memory is judged for it."),
+    .describe("The harness you intend to launch (for example codex or claude), so each target's memory and subscription usage are judged for it."),
 }).strict();
 
 /** Characters that render invisibly or break lines: bidi overrides, zero-width, C0/C1 controls, U+2028/U+2029. */
@@ -267,7 +267,10 @@ const padded = (node: { name: string }) => node.name !== node.name.trim();
 /** Roster- and profile-controlled text in a placed target, made safe to echo. */
 function displayPlaced(target: PlacedTarget): PlacedTarget {
   return { ...target, name: displayName(target.name), machine: displayName(target.machine), why: displayName(target.why),
-    owner: target.owner ? { ...target.owner, name: displayName(target.owner.name) } : null };
+    owner: target.owner ? { ...target.owner, name: displayName(target.owner.name) } : null,
+    ...(target.usage ? { usage: Object.fromEntries(Object.entries(target.usage).map(([harness, usage]) => [harness, {
+      ...usage, ...(usage.plan ? { plan: displayName(usage.plan) } : {}),
+      windows: usage.windows.map(window => ({ ...window, window: displayName(window.window) })) }])) } : {}) };
 }
 
 function failureMessage(code: string, node: string, harness: string, advertised?: string[]): string {
@@ -772,7 +775,7 @@ export function registerRelaySpawnTools(server: McpServer, context: McpContext, 
     }
   };
   server.registerTool("list_relay_spawn_targets", {
-    description: "List the live machines in the current workspace's fleet that can launch agents, ranked best first. Each target reports target_node (its id; pass it to spawn_relay_agent, which also accepts a node name that only one node has, live), name, kind, machine, owner, allowed status, repositories, harnesses and versions, available slots, load, memory and ranking reason. Pass harness (the one you intend to launch) so memory is judged for it. A target with allowed false cannot accept this connection's launch; one with admissible false would refuse that launch now. Requires current workspace owner or admin access. Does not provision machines.",
+    description: "List the live machines in the current workspace's fleet that can launch agents, ranked best first. Each target reports target_node (its id; pass it to spawn_relay_agent, which also accepts a node name that only one node has, live), name, kind, machine, owner, allowed status, repositories, harnesses and versions, available slots, load, memory, per-harness subscription usage (used_percent, exhausted, limited_until, plan, windows) and ranking reason. Pass harness (the one you intend to launch) so memory and that harness's usage are judged for it. A target with allowed false cannot accept this connection's launch; one with admissible false would refuse that launch now or its login for that harness is used up (exhausted until limited_until), and ranks after targets that are not. Requires current workspace owner or admin access. Does not provision machines.",
     inputSchema: targetsInput.shape, annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   }, input => run(service => service.targets(input)));
   server.registerTool("spawn_relay_agent", {
