@@ -22,8 +22,10 @@ export type Placement = {
    * Each harness's `metadata.configured.full_access`: whether the machine
    * owner lets agents spawned there run without permission prompts. Empty
    * when no harness states it (older nodes). With an omitted approval
-   * profile, current nodes run a harness with full access where it is on,
-   * and otherwise send its prompts to the spawning agent.
+   * profile, current nodes run a harness with full access where it is on.
+   * Where it is off, the node decides: it may send the harness's prompts to
+   * the spawning agent or refuse them (some harnesses, such as opencode),
+   * and reports which at readiness (`prompts_to`).
    */
   fullAccess: Record<string, boolean>;
   load: PlacementLoad | null;

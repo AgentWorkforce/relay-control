@@ -31,8 +31,10 @@ export type PlacedTarget = {
   /**
    * Whether each harness runs spawned agents without permission prompts
    * (the machine owner's full-access setting), where the node says. Where it
-   * is off, an omitted approval_profile sends the agent's prompts to the
-   * spawning agent. Absent for nodes that do not say.
+   * is off, where an omitted approval_profile's prompts go is the node's
+   * call (the spawning agent, or refused for some harnesses such as
+   * opencode), reported at readiness as `prompts_to`. Absent for nodes that
+   * do not say.
    */
   full_access?: Record<string, boolean>;
   load: PlacementLoad | null;
