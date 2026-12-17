@@ -81,12 +81,11 @@ export function previewText(redacted: string, limit: number): string | null {
 }
 
 /**
- * Who wrote this event's text, or null unless it is clearly a person or the
- * assistant. The role settles neither: reasoning and tool calls carry the
- * assistant's, and wrappers, command output, compaction summaries and other
- * agents' messages the user's. Only the reader sees the stored line, so
- * nothing counts until it states that the content is text. The harness prompt
- * log ("history") names no author and never counts.
+ * "user" when this event is clearly the sharer's own text, else null. The role
+ * does not settle it: wrappers, command output, compaction summaries and other
+ * agents' messages carry the user's too. Only the reader sees the stored line,
+ * so nothing counts until it states that the content is text. The harness
+ * prompt log ("history") names no author and never counts.
  */
 function speaker(event: RawEvent): SharePreviewMessage["role"] | null {
   if (event.toolName || event.toolStatus || event.toolUseId) return null;
@@ -94,7 +93,8 @@ function speaker(event: RawEvent): SharePreviewMessage["role"] | null {
   const author = typeof event.actorName === "string" ? event.actorName : event.actorName == null ? "" : null;
   if (author === null) return null;
   if (event.actorRole === "user" && (author === "" || author === "human" || /^ctl:\S+$/.test(author))) return "user";
-  if (event.actorRole === "assistant" && (author === "" || author === "agent")) return "assistant";
+  // The page and the tool promise only the sharer's own messages, so the
+  // assistant's never count, whatever the reader states about them.
   return null;
 }
 

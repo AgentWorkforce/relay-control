@@ -379,7 +379,7 @@ export class SessionShareService {
     return row;
   }
   /**
-   * The first few messages for a viewer without an account. A dead link is
+   * The sharer's first messages for a viewer without an account. A dead link is
    * absent. For every other doubt the answer is an empty list, so the viewer
    * keeps the plain page. Nothing is stored and no open is counted.
    */

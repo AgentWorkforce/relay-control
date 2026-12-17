@@ -23,9 +23,9 @@ const event = (over: Record<string, unknown>) => ({ eventId: `event-${++serial}`
   content: "Please fix the login page", contentTruncated: false, ...over });
 const texts = (...events: Record<string, unknown>[]) => previewMessages(events.map(event), identity).map(message => message.text);
 
-test("only text the reader states as a person's or the assistant's own is previewed", () => {
+test("only text the reader states as the person's own is previewed, never the assistant's", () => {
   assert.deepEqual(previewMessages([event({}), event({ actorRole: "assistant", actorName: "agent", content: "I will look." })], identity),
-    [{ role: "user", text: "Please fix the login page" }, { role: "assistant", text: "I will look." }]);
+    [{ role: "user", text: "Please fix the login page" }]);
   for (const over of [
     { contentKind: undefined }, { contentKind: "thinking" }, { contentKind: "other" }, { contentKind: true },
     { actorRole: "assistant", contentKind: undefined }, { actorRole: "tool_result" }, { actorRole: "system" }, { actorRole: null },
@@ -180,7 +180,7 @@ test("the MCP tool says who can read the preview and takes the choice", async t 
   const listed = await rpc("tools/list", {});
   assert.ok(listed, "tools/list answered");
   const tool = listed.tools.find((entry: any) => entry.name === "create_share");
-  assert.match(tool.description, /anyone who has the link can read the first few messages without signing in/);
+  assert.match(tool.description, /anyone who has the link can read the first messages your person wrote, without signing in/);
   assert.match(tool.inputSchema.properties.preview.description, /without an account/);
   const args = { sessionId: "own-session", source: "claude" };
   const on = (await rpc("tools/call", { name: "create_share", arguments: args })).structuredContent;
@@ -280,7 +280,8 @@ test("the page and its metadata carry no transcript text, and the script writes 
   const shown = await run({ messages: [{ role: "user", text: "<img src=x onerror=1>" }] });
   assert.equal(shown.asked[0][0], `/cloud/shared/${secret}/preview`); assert.equal(shown.asked[0][1].credentials, "omit");
   assert.equal(shown.box.hidden, false); assert.equal(shown.button.textContent, "Sign in to read the rest");
-  assert.equal(shown.box.children[0].children[1].textContent, "<img src=x onerror=1>");
+  assert.equal(shown.box.children[0].textContent, "<img src=x onerror=1>");
+  assert.match(raw, /<div id="preview" hidden><p class="muted">The first messages of the person who shared this session\./);
   for (const [answer, ok] of [[{ messages: [] }, true], [null, true], [{ messages: "x" }, true], [{ messages: [{ text: "x" }] }, false]] as const) {
     const plain = await run(answer, ok);
     assert.equal(plain.box.hidden, true); assert.equal(plain.button.textContent, "Open shared session");

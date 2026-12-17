@@ -12257,7 +12257,7 @@ paths:
                 preview:
                   type: boolean
                   default: false
-                  description: When true, anyone with the link, without an account, can read up to three first messages (about 1,500 characters in total). Send true only after telling the person who shares; a missing field means false. When false they see only who shared it and when access ends. Fixed at creation.
+                  description: When true, anyone with the link, without an account, can read up to three of the first messages of the person who shares (about 1,500 characters in total), never the assistant's replies. Send true only after telling the person who shares; a missing field means false. When false they see only who shared it and when access ends. Fixed at creation.
       responses:
         "201":
           description: Created; no-store
@@ -12554,8 +12554,8 @@ paths:
       tags: [Session shares]
       operationId: previewPublicSessionShare
       description: |
-        The first few messages of a shared session for anyone with the link, without an account. Only text the read service states to be
-        a person's or the assistant's own, at most three messages and 1,500 characters in total, redacted like the full read; code, files,
+        The first messages of the person who shared a session, for anyone with the link, without an account. Only text the read service
+        states to be the person's own, never the assistant's replies, at most three messages and 1,500 characters in total, redacted like the full read; code, files,
         paths, links and identifiers are hidden as well. Checks the link, its owner's membership and the transcript proof on every request
         and the link again before answering. The list is empty when the link's preview is off or anything is uncertain. Nothing is stored
         and no open is counted. Limited to 20 requests per address and 30 per link each minute. No-store, noindex and no-referrer.
@@ -14367,7 +14367,7 @@ components:
         status: { enum: [active, expired, revoked] }
         preview:
           type: boolean
-          description: Anyone with the link, without an account, can read the first few messages. False for links made before previews existed.
+          description: Anyone with the link, without an account, can read the first messages of the person who shared. False for links made before previews existed.
         openCount:
           type: integer
           minimum: 0
