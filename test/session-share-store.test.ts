@@ -4,7 +4,7 @@ import test from "node:test";
 import { decryptSecret } from "../src/crypto.js";
 import { migrate } from "../src/migrations.js";
 import { SessionShareService } from "../src/sessions/share-service.js";
-import { SessionShareStore, ShareOwnerGone, shareStatus, shareTokenHash } from "../src/sessions/share-store.js";
+import { SessionShareStore, ShareOwnerGone, ShareSessionErased, shareStatus, shareTokenHash } from "../src/sessions/share-store.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { PGliteDatabase } from "./support/harness.js";
 
@@ -86,8 +86,14 @@ test("a single-session share stores only a token hash and a cross-org claim cann
     VALUES ($1,$2,'codex','one-session',$3,'user',$4,now())`,
     [ownerOrg, ownerWorkspace, randomUUID(), owner]);
   await assert.rejects(store.create({ ownerUserId: owner, ownerOrganizationId: ownerOrg,
-    ownerWorkspaceId: ownerWorkspace, sessionId: "one-session", source: "codex", expiresInDays: 7 }), ShareOwnerGone,
+    ownerWorkspaceId: ownerWorkspace, sessionId: "one-session", source: "codex", expiresInDays: 7 }), ShareSessionErased,
   "a completed erase cannot be followed by a new share row");
+  await assert.rejects(service.create({ userId: owner, organizationId: ownerOrg, workspaceId: ownerWorkspace },
+    { sessionId: "one-session", source: "codex", expiresInDays: 7 }),
+  (error: unknown) => !!error && typeof error === "object" &&
+    (error as { status?: number; code?: string }).status === 404 &&
+    (error as { code?: string }).code === "not_found",
+  "an erased session is a neutral not-found refusal");
   await db.query(`INSERT INTO session_erasures
     (organization_id,workspace_id,source,session_id,request_id,actor_kind,actor_id)
     VALUES ($1,$2,'codex','pending-session',$3,'user',$4)`,
@@ -97,7 +103,7 @@ test("a single-session share stores only a token hash and a cross-org claim cann
   "an incomplete erase attempt does not block sharing");
   await db.query("DELETE FROM organization_memberships WHERE organization_id=$1 AND user_id=$2", [ownerOrg, owner]);
   await assert.rejects(store.create({ ownerUserId: owner, ownerOrganizationId: ownerOrg,
-    ownerWorkspaceId: ownerWorkspace, sessionId: "one-session", source: "codex", expiresInDays: 7 }), ShareOwnerGone,
+    ownerWorkspaceId: ownerWorkspace, sessionId: "second-session", source: "codex", expiresInDays: 7 }), ShareOwnerGone,
   "the insert refuses an owner who departed after the proof read");
 });
 

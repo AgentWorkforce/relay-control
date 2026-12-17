@@ -6,9 +6,74 @@ import { Ajv2020 } from "ajv/dist/2020.js";
 import YAML from "yaml";
 import { SHARE_ANALYSIS_ALLOWLIST } from "../src/sessions/share-analysis-allowlist.js";
 import { SHARE_REDACT_TOKEN_PREFIXES, foreignSessionIds, projectShareAnalysis, projectShareEvent, projectShareSummary, redactShareText } from "../src/sessions/share-egress.js";
+import { redactLegacyShareText } from "../src/sessions/share-egress-legacy.js";
 
 const own = { sessionId: "root-session", source: "codex" };
 const child = "child-session-secret";
+// These CPU limits leave room for slow runners; linear growth is tested separately, while quadratic work would take minutes.
+const SLOW_RUNNER_CPU_MS = 6_000;
+
+test("event projection preserves the credential floor across JSON escapes", () => {
+  const secret = "q7Zk2Lm9Xw4Rt8Vb";
+  const foreign = "foreign-session-secret-123";
+  const escaped = ["\\u0022", "\\u000a", "\\u003d", "\\n"];
+  const wrappers = [(text: string) => text, (text: string) => `log {"c":"${text}"} end`,
+    (text: string) => JSON.stringify({ output: `{"c":"${text}"}` })];
+  for (const escape of escaped) for (const wrap of wrappers) {
+    const content = wrap(`password=ab${escape}${secret}`);
+    if (redactLegacyShareText(content).includes(secret)) continue;
+    const event = projectShareEvent({ eventId: "e", ts: "2026-01-01T00:00:00Z",
+      sessionId: own.sessionId, source: own.source, content }, own, new Set());
+    assert.ok(event && !event.content?.includes(secret), `escaped credential leaked: ${content}`);
+  }
+  for (const content of [
+    JSON.stringify({ output: `token=ab\\u0022${foreign}tail` }),
+    `log {"output":"password=ab\\u0022${foreign}tail"} end`,
+  ]) {
+    const event = projectShareEvent({ eventId: "e", ts: "2026-01-01T00:00:00Z",
+      sessionId: own.sessionId, source: own.source, content }, own, new Set([foreign]));
+    assert.ok(event && !event.content?.includes(foreign), `foreign identifier leaked: ${content}`);
+    assert.ok(!event.content?.includes(`${foreign}tail`), `partly hidden value leaked: ${content}`);
+  }
+});
+
+test("transcript projection retains the legacy redaction floor across fixed fuzz seeds", () => {
+  const secrets = ["Zq7SECRETzq91KmPtRw28", "hunter2", "p@ss!w0rd#9", "a/b+c9=="];
+  const names = ["password", "API_KEY", "token", "Cookie", "Authorization", "--api-key", "--secret-key"];
+  const separators = ["=", ":", " : ", " = ", " \"", ": \"", "=>", "\t"];
+  const leads = ["", "log ", "[", "(", "'", "curl -H \"", "export ", "\\n"];
+  const middles = ["", "Bearer ", "Basic ", "a=1; ", "{}", "[1]", "\"", "'", "\\r"];
+  const tails = ["", " ", "\"", "'", ";", "}", "]", " end", "\\n"];
+  const wraps = [(value: string) => value, (value: string) => JSON.stringify({ output: value }),
+    (value: string) => `log ${JSON.stringify({ output: value })} tail`];
+  for (const seed of [1, 2, 3]) {
+    let state = seed;
+    const pick = <T>(items: readonly T[]): T => {
+      state ^= state << 13; state >>>= 0;
+      state ^= state >>> 17;
+      state ^= state << 5; state >>>= 0;
+      return items[state % items.length]!;
+    };
+    for (const secret of secrets) {
+      for (let index = 0; index < 2_000; index++) {
+        const text = pick(wraps)(`${pick(leads)}${pick(names)}${pick(separators)}${pick(middles)}${secret}${pick(tails)}`);
+        if (redactLegacyShareText(text).includes(secret)) continue;
+        const projected = projectShareEvent({ eventId: "e", ts: "2026-01-01T00:00:00Z",
+          sessionId: own.sessionId, source: own.source, content: text }, own, new Set());
+        assert.ok(projected && !projected.content?.includes(secret), `legacy regression for seed ${seed}: ${text}`);
+      }
+    }
+  }
+});
+
+test("the transcript egress floor cannot grow a large page beyond twice its input", () => {
+  const content = "pwd=a ".repeat(200_000);
+  const projected = projectShareEvent({ eventId: "e", ts: "2026-01-01T00:00:00Z",
+    sessionId: own.sessionId, source: own.source, content }, own, new Set());
+  assert.ok(projected && typeof projected.content === "string");
+  assert.ok(projected.content.length <= content.length * 2);
+  assert.ok(!projected.content.includes("pwd=a"));
+});
 
 test("share text scrubber stays bounded on hostile one MiB inputs and covers link and credential forms", () => {
   const mib = 1024 * 1024;
@@ -162,6 +227,679 @@ test("share scrubber covers API headers and command credentials without erasing 
   }
   assert.equal(redactShareText(`primary_key: "${secret}"`).includes(secret), false);
   assert.equal(redactShareText(`max_token: ${"aB3".repeat(6)}`).includes("aB3".repeat(6)), false);
+});
+
+test("JSON headers, argument arrays and escaped CLI flags hide values without swallowing adjacent fields", () => {
+  const secret = "A1b".repeat(10);
+  const cases = [
+    JSON.stringify({ c: `x --token "${secret}"`, keep: "ordinary" }),
+    JSON.stringify({ c: `line\n--token "${secret}"`, keep: "ordinary" }),
+    JSON.stringify({ Cookie: `sid=${secret}`, keep: "ordinary" }),
+    JSON.stringify({ "Set-Cookie": [`sid=${secret}`, `other=${secret}`], keep: "ordinary" }),
+    JSON.stringify({ Authorization: `token ${secret}`, keep: "ordinary" }),
+    JSON.stringify({ argv: ["--token", secret], keep: "ordinary" }),
+    JSON.stringify({ c: `--user "name:${secret}"`, keep: "ordinary" }),
+    ...["--github-token", "--access-token", "--db-password", "--client-secret", "--aws-secret"]
+      .flatMap(flag => [JSON.stringify({ c: `${flag} "${secret}"`, keep: "ordinary" }),
+        JSON.stringify({ argv: [flag, secret], keep: "ordinary" })]),
+  ];
+  for (const input of cases) {
+    const output = redactShareText(input);
+    assert.ok(!output.includes(secret), `JSON credential leaked: ${input.slice(0, 60)}`);
+    assert.ok(output.includes('"keep":"ordinary"'), `adjacent JSON field was lost: ${output.slice(0, 80)}`);
+  }
+  for (const nested of [
+    JSON.stringify(JSON.stringify({ Cookie: `sid=${secret}`, keep: "ordinary" })),
+    JSON.stringify(JSON.stringify({ "Set-Cookie": [`sid=${secret}`], keep: "ordinary" })),
+    JSON.stringify(JSON.stringify({ Authorization: `token ${secret}`, keep: "ordinary" })),
+    JSON.stringify(JSON.stringify({ c: `--token "${secret}"`, keep: "ordinary" })),
+    JSON.stringify(JSON.stringify({ argv: ["--token", secret], keep: "ordinary" })),
+  ]) {
+    const output = redactShareText(nested);
+    assert.ok(!output.includes(secret), `escaped JSON credential leaked: ${nested.slice(0, 70)}`);
+    assert.ok(output.includes("ordinary"), `escaped JSON field after credential was lost: ${output.slice(0, 120)}`);
+  }
+  assert.ok(!redactShareText(`API_KEY=abcdef.ghijkl`).includes("abcdef.ghijkl"));
+  assert.ok(!redactShareText("token: abc123").includes("abc123"));
+  assert.ok(!redactShareText("curl -u 1234:98765432").includes("1234:98765432"));
+  for (const plain of ["docker run -u 1000:1000", "docker exec sample -u 1000:1000",
+    "token = config.accessToken", "secret = get_access_token", "primary_key: id"]) {
+    assert.equal(redactShareText(plain), plain);
+  }
+  const hostile = JSON.stringify({ c: `line\n--token "${secret}"`, keep: "ordinary" });
+  const fourMiB = hostile.repeat(Math.ceil(4 * 1024 * 1024 / hostile.length)).slice(0, 4 * 1024 * 1024);
+  redactShareText(fourMiB.slice(0, 4096));
+  const start = process.cpuUsage();
+  redactShareText(fourMiB);
+  const used = process.cpuUsage(start);
+  assert.ok((used.user + used.system) / 1000 < 5000, "four MiB JSON redaction must stay bounded");
+});
+
+test("quoted Cookie and curl credentials remain hidden", () => {
+  const secret = "A1b".repeat(10);
+  const cases = [
+    `curl -H "Cookie: a=b; sid=${secret}" --next ordinary`,
+    JSON.stringify({ c: `curl -H "Cookie: sid=${secret}" x`, keep: "ordinary" }),
+    JSON.stringify(JSON.stringify({ c: `curl -H "Cookie: sid=${secret}" x`, keep: "ordinary" })),
+    JSON.stringify({ c: `x -u "bob:${secret}"`, keep: "ordinary" }),
+    JSON.stringify(JSON.stringify({ c: `x -u "bob:${secret}"`, keep: "ordinary" })),
+  ];
+  for (const input of cases) {
+    const output = redactShareText(input);
+    assert.ok(!output.includes(secret), `credential leaked: ${input.slice(0, 80)}`);
+  }
+  assert.equal(redactShareText(`Cookie: sid=${secret}\\nordinary`), "Cookie: [credential]");
+  for (const plain of ["apiKey = config.apiKey", "accessToken: session.accessToken", "token = config.accessToken"]) {
+    assert.equal(redactShareText(plain), plain);
+  }
+  assert.ok(!redactShareText("API_KEY=abcdef.ghijkl").includes("abcdef.ghijkl"));
+  const hostile = `curl -H "Cookie: sid=${secret}" ordinary`;
+  const fourMiB = hostile.repeat(Math.ceil(4 * 1024 * 1024 / hostile.length)).slice(0, 4 * 1024 * 1024);
+  redactShareText(fourMiB.slice(0, 4096));
+  const start = process.cpuUsage();
+  redactShareText(fourMiB);
+  const used = process.cpuUsage(start);
+  assert.ok((used.user + used.system) / 1000 < 5000, "four MiB Cookie redaction must stay bounded");
+});
+
+test("plain headers include written-out line escapes until the real line end", () => {
+  const secret = "A1b".repeat(12);
+  for (const header of ["Cookie: theme=light", "Set-Cookie: theme=light", "Authorization: Bearer prefix"]) {
+    for (const escape of ["\\n", "\\r"]) {
+      const input = `${header}${escape}  session=${secret}\nnext ordinary`;
+      const output = redactShareText(input);
+      assert.ok(!output.includes(secret), `${header} ${escape} leaked`);
+      assert.ok(output.includes("next ordinary"), `${header} swallowed a real next line`);
+    }
+  }
+});
+
+test("fixed-seed differential fuzz retains the pre-JSON credential floor", () => {
+  const secret = "Zq7" + "SECRET" + "zq91KmPtRw28";
+  const names = ["password", "API_KEY", "apiKey", "token", "Cookie", "Authorization", "--password", "--token", "--api-key", "--user", "-u", "private_key"];
+  const separators = ["=", ":", " : ", " = ", " ", "=\"", ": \"", "=>", "\t"];
+  const leads = ["", " ", "x ", "\n", "log ", "{", "[", "(", "\"", "'", "curl -H \"", "\\n", "\\r"];
+  const middle = ["", "Bearer ", "token ", "a=1; ", "{}", "[1]", "\"", "'", ";", " ", "\n", "\\n", "\\r"];
+  const tails = ["", " ", "\"", "'", ";", "}", "]", " end", "\n", "\\n"];
+  const wraps = [(text: string) => text, (text: string) => JSON.stringify({ output: text }),
+    (text: string) => `log ${JSON.stringify({ output: text })} end`];
+  for (const seed of [1, 2, 3, 7, 11]) {
+    let state = seed;
+    const pick = <T>(values: T[]): T => {
+      state ^= state << 13; state >>>= 0;
+      state ^= state >>> 17;
+      state ^= state << 5; state >>>= 0;
+      return values[state % values.length]!;
+    };
+    for (let index = 0; index < 2_000; index++) {
+      const input = pick(wraps)(pick(leads) + pick(names) + pick(separators) + pick(middle) + secret + pick(tails));
+      const old = redactLegacyShareText(input);
+      const current = redactShareText(input);
+      if (!old.includes(secret)) assert.ok(!current.includes(secret), `seed ${seed}, case ${index}: ${JSON.stringify(input)}`);
+    }
+  }
+});
+
+test("large numeric transcript arrays do not expand beyond the input", () => {
+  const input = `[${Array.from({ length: 500_000 }, (_, index) => index % 100_000).join(",")}]`;
+  assert.ok(input.length > 2_000_000);
+  assert.ok(redactShareText(input).length <= input.length * 2);
+});
+
+test("main redaction floor covers bracketed credentials and structured text", () => {
+  const secret = "hunter2" + "SECRET";
+  const keyBody = "Ab3/".repeat(16);
+  const foreign = "proj[1]alpha9";
+  const cases = [
+    `(--token ${secret})`, `[--token ${secret}]`, `args:--token ${secret}`,
+    `password=abc[1]${secret}`, `--token ab[1]${secret}`, `curl -u me:a[1]${secret} x`,
+    `postgres://app:a[1]${secret}@db.test/x`, `https://api.test/x?ids[0]=1&auth=${secret}`,
+    `curl -H "Cookie: a="x"; sid=${secret}"`, `Cookie: p=C:\\new; sid=${secret}`,
+    `{"a":1,"password":["${secret}"],"b":`,
+    `{"a":1,"Set-Cookie":["sid=${secret}"],"b":`,
+    `token[0]=${secret}`, `cfg["password"] = "${secret}"`, `$db['password'] = '${secret}'`,
+    `app[123]: -----BEGIN PRIVATE KEY-----\napp[123]: ${keyBody}\napp[123]: -----END PRIVATE KEY-----`,
+  ];
+  for (const input of cases) assert.ok(!redactShareText(input).includes(secret), input);
+  for (const input of [
+    JSON.stringify(["-----BEGIN PRIVATE KEY-----", keyBody, "-----END PRIVATE KEY-----"]),
+    JSON.stringify({ lines: ["-----BEGIN PRIVATE KEY-----", keyBody, "-----END PRIVATE KEY-----"] }),
+  ]) assert.ok(!redactShareText(input).includes(keyBody), input);
+  for (const input of [
+    `{"key":"sesame"}`, `{"primary_key":"sesame"}`, `{"public_key":"sesame"}`, `{"max_token":"sesame"}`,
+  ]) assert.ok(!redactShareText(input).includes("sesame"), input);
+  for (const input of [
+    JSON.stringify(["Cookie:", `sid=${secret}`]), JSON.stringify({ "Cookie:": `sid=${secret}` }),
+    JSON.stringify({ relay_connect_id: "11111111-1111-4111-8111-111111111111" }),
+  ]) assert.ok(!redactShareText(input).includes(input.includes("11111111") ? "11111111" : secret), input);
+  assert.ok(!redactShareText(JSON.stringify({ child: 987654321012 }), new Set(["987654321012"])).includes("987654321012"));
+  assert.ok(!redactShareText(`x ${foreign} y`, new Set([foreign])).includes(foreign));
+});
+
+test("Share redaction covers nested headers and dotted passwords without erasing code", () => {
+  const secret = "A1b".repeat(10);
+  for (const password of ["password=hello.world", "password: hello.world", "pwd=hello.world", "passwd=correct.horse.battery"]) {
+    assert.ok(!redactShareText(password).includes("world") && !redactShareText(password).includes("battery"), password);
+  }
+  for (const input of [
+    JSON.stringify(["-H", `Cookie: sid=${secret}`]),
+    JSON.stringify({ c: `GET /\nCookie: sid=${secret}`, keep: "ordinary" }),
+    JSON.stringify({ Cookie: `a="x"; sid=${secret}`, keep: "ordinary" }),
+    JSON.stringify(JSON.stringify({ Cookie: `a="x"; sid=${secret}`, keep: "ordinary" })),
+    JSON.stringify({ "Set-Cookie": ["a]b", `sid=${secret}`], keep: "ordinary" }),
+    JSON.stringify(JSON.stringify({ "Set-Cookie": ["a]b", `sid=${secret}`], keep: "ordinary" })),
+    `{'Cookie': 'sid=${secret}', 'keep':'ordinary'}`,
+    `{'Authorization': 'token ${secret}', 'keep':'ordinary'}`,
+    `--user "me:${secret} two words"`,
+    `--user "me@host:${secret}"`,
+    JSON.stringify({ c: `--user "me:${secret} two words"`, keep: "ordinary" }),
+    `x --password "a\\b${secret}"`,
+    JSON.stringify({ argv: ["-u", `me:${secret}`], keep: "ordinary" }),
+    JSON.stringify({ argv: ["--user", `me:${secret}`], keep: "ordinary" }),
+    `--access_token ${secret}`, `--secret-key ${secret}`, `--aws-secret-access-key ${secret}`,
+    `--s3-token ${secret}`, `--cookie "sid=${secret}"`,
+    `docker exec web curl -u 1234:${secret}`,
+  ]) {
+    const output = redactShareText(input);
+    assert.ok(!output.includes(secret), `credential leaked: ${input.slice(0, 90)}`);
+    if (input.includes("keep")) assert.ok(output.includes("ordinary"), `following text lost: ${output.slice(0, 100)}`);
+    if (input.startsWith('{"') || input.startsWith('["') || input.startsWith('"{')) {
+      const parsed = JSON.parse(output);
+      if (typeof parsed === "string") JSON.parse(parsed);
+    }
+  }
+  for (const plain of [
+    "apiKey: config.apiKey", "accessToken: session.accessToken", "const refreshToken = body.refreshToken",
+    "--max-token 4000", "docker run -u 1000:1000", "docker exec web -u 1000:1000",
+  ]) assert.equal(redactShareText(plain), plain);
+  for (const input of ["token=abcdef.ghijkl", "apikey=abcdef.ghijkl"]) {
+    assert.ok(!redactShareText(input).includes("abcdef.ghijkl"), input);
+  }
+  const malformed = '"Cookie": ['.repeat(Math.ceil(4 * 1024 * 1024 / 11)).slice(0, 4 * 1024 * 1024);
+  const start = process.cpuUsage();
+  redactShareText(malformed);
+  const used = process.cpuUsage(start);
+  assert.ok((used.user + used.system) / 1000 < 5000, "malformed header arrays must remain linear");
+});
+
+test("Share JSON projection hides long credentials through six encoding layers", () => {
+  const longSecret = "A1b".repeat(1_667);
+  for (const secret of [longSecret, `sh_at_${"A1b".repeat(12)}`, `eyJabcdefgh.${"A1b".repeat(12)}.${"A1b".repeat(12)}`]) {
+    const containers: Array<Record<string, unknown>> = [
+      { Cookie: `sid=${secret}`, keep: "ordinary" },
+      { "Set-Cookie": [`a]b`, `sid=${secret}`], keep: "ordinary" },
+      { Authorization: `Bearer ${secret}`, keep: "ordinary" },
+      { "Proxy-Authorization": `Basic ${secret}`, keep: "ordinary" },
+      { argv: ["--token", secret], keep: "ordinary" },
+      { command: `--token "${secret}"`, keep: "ordinary" },
+      { password: secret, keep: "ordinary" },
+    ];
+    for (const container of containers) {
+      let encoded = JSON.stringify(container);
+      for (let layers = 0; layers <= 6; layers++) {
+        const output = redactShareText(encoded);
+        assert.ok(!output.includes(secret), `credential leaked through ${layers} JSON layers`);
+        let parsed: unknown = JSON.parse(output);
+        for (let i = 0; i < layers; i++) parsed = JSON.parse(parsed as string);
+        assert.equal((parsed as Record<string, unknown>).keep, "ordinary");
+        encoded = JSON.stringify(encoded);
+      }
+    }
+  }
+  for (const text of [
+    `--token "${longSecret}" ordinary`,
+    `curl -H 'Cookie: sid=${longSecret}' --next ordinary`,
+    `curl -u "user:${longSecret}" --next ordinary`,
+    `password="${longSecret} with spaces" ordinary`,
+  ]) {
+    const output = redactShareText(text);
+    assert.ok(!output.includes(longSecret));
+    assert.ok(output.includes("ordinary"));
+  }
+  const unchanged = ' { "note" : "ordinary", "keep" : 1 } ';
+  assert.equal(redactShareText(unchanged), unchanged);
+  assert.ok(!redactShareText(JSON.stringify({ output: child, keep: "ordinary" }), new Set([child])).includes(child));
+  assert.ok(!redactShareText(`{"Cookie":"sid=${longSecret}`).includes(longSecret));
+  let deep: unknown = { token: longSecret };
+  for (let i = 0; i < 10; i++) deep = { nested: deep };
+  const deepOutput = redactShareText(JSON.stringify(deep));
+  assert.ok(!deepOutput.includes(longSecret));
+  assert.ok(deepOutput.includes("[content hidden]"));
+  const many = JSON.stringify({ items: Array(50_100).fill("ordinary"), token: longSecret });
+  const manyOutput = redactShareText(many);
+  assert.ok(!manyOutput.includes(longSecret));
+  assert.ok(manyOutput.includes('"ordinary"'));
+  JSON.parse(manyOutput);
+});
+
+test("Share JSON projection scrubs object keys and named values without dropping neighbours", () => {
+  const token = `ghp_${"A1b".repeat(12)}`;
+  const otherToken = `ghp_${"B2c".repeat(12)}`;
+  const session = "foreign-session-id-123";
+  const link = `https://example.test/cloud/shared/${"A1b".repeat(12)}`;
+  const uuid = "00000000-0000-4000-8000-000000000123";
+  const oldRuleFixtures = [
+    `/Users/sara/project/file.ts`, session, token, link,
+    `https://example.test/connect/${uuid}`, `sh_at_${"A1b".repeat(12)}`,
+    `rc_seat_${"A1b".repeat(12)}`, `eyJabcdefgh.${"A1b".repeat(12)}.${"A1b".repeat(12)}`,
+    `postgres://app:${"A1b".repeat(12)}@db.example.test/x`,
+    `password=${"A1b".repeat(12)}`, `api_key=${"A1b".repeat(12)}`,
+    `Bearer ${"A1b".repeat(12)}`, `Authorization: Basic ${"A1b".repeat(12)}`,
+    `-----BEGIN PRIVATE KEY-----\n${"A1b+".repeat(12)}`,
+  ];
+  const cases: Array<[Record<string, unknown>, string, ReadonlySet<string>]> = [
+    ...oldRuleFixtures.flatMap(secret => [
+      [{ [secret]: "value", keep: "ordinary" }, secret, new Set([session])],
+      [{ output: secret, keep: "ordinary" }, secret, new Set([session])],
+    ] as Array<[Record<string, unknown>, string, ReadonlySet<string>]>),
+    ...(["connect_id", "room", "api-key", "x-api-key", "X-Amz-Signature", "X-Amz-Security-Token",
+      "pass", "passphrase", "credential", "credentials", "private_key"] as const)
+      .map(key => [{ [key]: key === "connect_id" || key === "room" ? uuid : token, keep: "ordinary" },
+        key === "connect_id" || key === "room" ? uuid : token, new Set()] as [Record<string, unknown>, string, ReadonlySet<string>]),
+    ...[
+      { name: "Authorization", value: token, keep: "ordinary" },
+      { key: "DB_PASSWORD", value: token, keep: "ordinary" },
+      { header: "Cookie", value: token, keep: "ordinary" },
+      { pair: ["Cookie", token], keep: "ordinary" },
+      { rawHeaders: ["Cookie", token, "User-Agent", "ordinary"], keep: "ordinary" },
+    ].map(value => [value, token, new Set()] as [Record<string, unknown>, string, ReadonlySet<string>]),
+  ];
+  for (const [container, secret, foreignIds] of cases) {
+    let encoded = JSON.stringify(container);
+    for (let layers = 0; layers <= 6; layers++) {
+      const output = redactShareText(encoded, foreignIds);
+      assert.ok(!output.includes(secret), `leaked ${secret.slice(0, 18)} through ${layers} layers`);
+      let parsed: unknown = JSON.parse(output);
+      for (let i = 0; i < layers; i++) parsed = JSON.parse(parsed as string);
+      if (!secret.includes("BEGIN PRIVATE KEY")) {
+        assert.equal((parsed as Record<string, unknown>).keep, "ordinary", JSON.stringify(container));
+      }
+      encoded = JSON.stringify(encoded);
+    }
+  }
+  const collisions = JSON.parse(redactShareText(JSON.stringify({ [token]: 1, [otherToken]: 2 })));
+  assert.equal(collisions["[credential]"], 1);
+  assert.equal(collisions["[credential] (2)"], 2);
+  const named = JSON.parse(redactShareText(JSON.stringify({ key: "DB_PASSWORD", value: token })));
+  assert.equal(named.key, "[credential]");
+  assert.equal(named.value, "[credential]");
+  assert.ok(!redactShareText(JSON.stringify({ passphrase: { output: token } })).includes(token));
+  for (const safe of [
+    { token: null, Cookie: "", keep: "ordinary" },
+    { passphrase: { type: "string" }, keep: "ordinary" },
+  ]) assert.equal(redactShareText(JSON.stringify(safe)), JSON.stringify(safe));
+});
+
+test("forty thousand colliding JSON keys retain every value with bounded CPU", () => {
+  const original = Object.fromEntries(Array.from({ length: 40_000 }, (_, index) => [`/Users/u${index}`, index]));
+  const input = JSON.stringify(original);
+  const start = process.cpuUsage();
+  const output = redactShareText(input);
+  const used = process.cpuUsage(start);
+  assert.ok((used.user + used.system) / 1000 < SLOW_RUNNER_CPU_MS, "key suffixing must be linear");
+  const projected = JSON.parse(output) as Record<string, number>;
+  assert.equal(Object.keys(projected).length, 40_000);
+  for (let index = 0; index < 40_000; index++) {
+    assert.equal(projected[index === 0 ? "~" : `~ (${index + 1})`], index);
+  }
+});
+
+test("case-insensitive header pairs hide every value-like field through JSON layers", () => {
+  const secret = "A1b".repeat(20);
+  const cases = [
+    { Name: "Cookie", Value: `sid=${secret}`, keep: "ordinary" },
+    { Key: "DB_PASSWORD", VAL: secret, keep: "ordinary" },
+    { Header: "Authorization", value: `Bearer ${secret}`, keep: "ordinary" },
+    { headerName: "Cookie", headerValue: `sid=${secret}`, keep: "ordinary" },
+    { field: "DB_PASSWORD", val: secret, keep: "ordinary" },
+    { name: "User-Agent", HEADER: "Cookie", Value: secret, val: secret, HeaderValue: secret, keep: "ordinary" },
+  ];
+  for (const container of cases) {
+    let encoded = JSON.stringify(container);
+    for (let layers = 0; layers <= 6; layers++) {
+      const output = redactShareText(encoded);
+      assert.ok(!output.includes(secret), `named value leaked through ${layers} layers`);
+      let parsed: unknown = JSON.parse(output);
+      for (let i = 0; i < layers; i++) parsed = JSON.parse(parsed as string);
+      assert.equal((parsed as Record<string, unknown>).keep, "ordinary");
+      encoded = JSON.stringify(encoded);
+    }
+  }
+  const empty = JSON.stringify({ Name: "Cookie", Value: null, val: "", keep: "ordinary" });
+  assert.equal(redactShareText(empty), empty);
+});
+
+test("foreign ID matching is reused for a large JSON value and transcript page", () => {
+  const ids = new Set(Array.from({ length: 1_000 }, (_, index) => `private-id-${String(index).padStart(4, "0")}`));
+  const privateId = "private-id-0999";
+  const leaves = Array(50_000).fill("ordinary");
+  leaves[25_000] = privateId;
+  const start = process.cpuUsage();
+  const output = redactShareText(JSON.stringify(leaves), ids);
+  const used = process.cpuUsage(start);
+  assert.ok((used.user + used.system) / 1000 < SLOW_RUNNER_CPU_MS, "50,000 leaves should share one ID matcher");
+  assert.ok(!output.includes(privateId));
+  const pageStart = process.cpuUsage();
+  const events = Array.from({ length: 100 }, (_, index) => projectShareEvent({
+    eventId: `event-${index}`, ts: "2026-12-16T00:00:00Z", sessionId: own.sessionId,
+    source: own.source, actorName: "Person", toolName: "tool", content: index === 50 ? privateId : "ordinary",
+  }, own, ids));
+  const pageUsed = process.cpuUsage(pageStart);
+  assert.ok((pageUsed.user + pageUsed.system) / 1000 < SLOW_RUNNER_CPU_MS, "a 100-event page should reuse ID matching per event");
+  assert.equal(events.length, 100);
+  assert.ok(!JSON.stringify(events).includes(privateId));
+});
+
+test("JSON embedded in prose and JSON lines is projected without losing surrounding text", () => {
+  const secret = "A1b".repeat(10);
+  const embedded = `log [{"Name":"Cookie","Value":"sid=${secret}"}] end`;
+  const embeddedOutput = redactShareText(embedded);
+  assert.ok(!embeddedOutput.includes(secret));
+  assert.ok(embeddedOutput.startsWith("log ["));
+  assert.ok(embeddedOutput.endsWith("] end"));
+  const result = `Result: {"Cookie":"sid=${secret}","keep":"ordinary"} tail`;
+  const resultOutput = redactShareText(result);
+  assert.ok(!resultOutput.includes(secret));
+  assert.ok(resultOutput.includes('"keep":"ordinary"'));
+  assert.ok(resultOutput.endsWith(" tail"));
+  const lines = Array.from({ length: 100 }, (_, index) =>
+    JSON.stringify({ Cookie: `sid=${secret}`, keep: `line-${index}` })).join("\n");
+  const linesOutput = redactShareText(lines);
+  assert.ok(!linesOutput.includes(secret));
+  assert.equal(linesOutput.split("\n").length, 100);
+  assert.ok(linesOutput.includes('"keep":"line-99"'));
+  for (const plain of ["{b} [c]", 'if (a) { b["token"] }']) {
+    assert.equal(redactShareText(plain), plain);
+  }
+  assert.ok(!redactShareText(`Result: {"Cookie":"sid=${secret}`).includes(secret));
+  for (const pattern of ["{", "[", "}{", "[{"]) {
+    const hostile = pattern.repeat(Math.ceil(4 * 1024 * 1024 / pattern.length)).slice(0, 4 * 1024 * 1024);
+    const start = process.cpuUsage();
+    assert.equal(redactShareText(hostile), hostile);
+    const used = process.cpuUsage(start);
+    assert.ok((used.user + used.system) / 1000 < SLOW_RUNNER_CPU_MS, `unbalanced ${JSON.stringify(pattern)} must stay bounded`);
+  }
+  const repeated = '{"a":1} '.repeat(Math.ceil(4 * 1024 * 1024 / 8)).slice(0, 4 * 1024 * 1024);
+  const start = process.cpuUsage();
+  redactShareText(repeated);
+  const used = process.cpuUsage(start);
+  assert.ok((used.user + used.system) / 1000 < SLOW_RUNNER_CPU_MS, "repeated JSON snippets must stay bounded");
+});
+
+test("brackets in terminal output remain ordinary text", () => {
+  const lines = Array.from({ length: 300 }, (_, index) =>
+    `\x1b[32mPASS ${index}\x1b[0m range [1, 2) grep '\\['`).join("\n");
+  assert.equal(redactShareText(lines), lines);
+  const brackets = Array.from({ length: 100 }, () => "range [1, 2) grep '\\['").join("\n");
+  assert.equal(redactShareText(brackets), brackets);
+});
+
+test("credential labels own embedded JSON and cut-off name/value pairs", () => {
+  const secret = "aB3".repeat(10);
+  for (const value of [
+    `Cookie: {"a":"${secret}"} tail`,
+    `Authorization: token ["${secret}"] tail`,
+    `--token ["${secret}"] tail`,
+    `TOKEN=["${secret}"] tail`,
+    `password: {"v":"${secret}"} tail`,
+    `{"Name":"Cookie","Value":"${secret}`,
+    `[{"a":1},{"name":"Cookie","value":"${secret}`,
+    `[[[[[ x [{"Name":"Cookie","Value":"${secret}"}] ]]]]] tail`,
+    `{ "un [{"Name":"Cookie","Value":"${secret}"}] tail`,
+    `\\"Value\\":\\"${secret}\\",\\"Name\\":\\"Cookie\\"`,
+  ]) assert.ok(!redactShareText(value).includes(secret), value);
+});
+
+test("cut-off pair values close only at their matching quote escape depth", () => {
+  const secret = "aB3".repeat(10);
+  for (const depth of [0, 1, 3]) {
+    const quote = `${"\\".repeat(depth)}"`;
+    const innerQuote = `${"\\".repeat(depth + 1)}"`;
+    const fields = `${quote}name${quote}:${quote}Authorization${quote}`;
+    const neighbour = `${quote}keep${quote}:${quote}ordinary${quote}`;
+    for (const value of [
+      `a${innerQuote}b${secret}`,
+      `a${secret}${innerQuote}b`,
+      `a${secret}${innerQuote}`,
+    ]) {
+      const input = `{${quote}value${quote}:${quote}${value}${quote},${fields},${neighbour}`;
+      const output = redactShareText(input);
+      assert.ok(!output.includes(secret), `escape depth ${depth}: ${input}`);
+      assert.ok(output.includes(neighbour), `ordinary neighbour survives at escape depth ${depth}`);
+    }
+  }
+});
+
+test("schema keys before JSON and in cut-off pairs remain ordinary text", () => {
+  for (const plain of [
+    'schema primary_key: {"column":"id","table":"users"} tail',
+    'primary key: ["id"]',
+    'the key: [1, 2] is fine',
+    ...["primary_key", "foreign_key", "public_key", "sort_key", "partition_key",
+      "composite_key", "unique_key", "max_token", "max_tokens"].map(key =>
+      `${key}: {"column":"id"} tail`),
+    '{"name":"primary_key","value":"id"',
+    '{"value":"id","name":"foreign_key"',
+  ]) assert.equal(redactShareText(plain), plain);
+  const secret = "aB3".repeat(10);
+  assert.ok(!redactShareText(`primary_key: {"token":"${secret}"}`).includes(secret));
+  assert.ok(!redactShareText(`api_key: ["${secret}"]`).includes(secret));
+  assert.ok(!redactShareText(`{"name":"api_key","value":"${secret}`).includes(secret));
+});
+
+test("embedded text redacts identically through JSON string wrappers", () => {
+  const secret = "aB3".repeat(10);
+  const cases: Array<{ text: string; secret?: string }> = [
+    { text: `Result: {"Cookie":"sid=${secret}","keep":"ordinary"} tail`, secret },
+    { text: `log [{"Name":"Cookie","Value":"${secret}"}] end`, secret },
+    { text: `Cookie: {"a":"${secret}"} tail`, secret },
+    { text: `Authorization: token ["${secret}"] tail`, secret },
+    { text: `--token ["${secret}"] tail`, secret },
+    { text: `TOKEN=["${secret}"] tail`, secret },
+    { text: `password: {"v":"${secret}"} tail`, secret },
+    { text: `{"Name":"Cookie","Value":"${secret}`, secret },
+    { text: `{"value":"${secret}","name":"Authorization"`, secret },
+    { text: `\x1b[32mPASS\x1b[0m range [1, 2) grep '\\['` },
+    { text: "src/connect/store.ts" },
+    { text: "mcp__github__create_issue" },
+    { text: 'schema primary_key: {"column":"id","table":"users"} tail' },
+    { text: 'primary key: ["id"]' },
+    { text: 'the key: [1, 2] is fine' },
+    { text: '{"name":"primary_key","value":"id"' },
+    { text: `primary_key: {"token":"${secret}"}`, secret },
+    { text: `api_key: ["${secret}"]`, secret },
+    { text: `password=${secret}`, secret },
+    { text: `Bearer ${secret}`, secret },
+    { text: `https://example.test/cloud/shared/${secret}`, secret },
+  ];
+  const wrappers: Array<{ name: string; wrap: (value: string) => string; unwrap: (value: string) => string }> = [
+    { name: "JSON string", wrap: JSON.stringify, unwrap: value => JSON.parse(value) as string },
+    { name: "output", wrap: value => JSON.stringify({ output: value }),
+      unwrap: value => (JSON.parse(value) as { output: string }).output },
+    { name: "content", wrap: value => JSON.stringify([{ content: [{ text: value }] }]),
+      unwrap: value => (JSON.parse(value) as Array<{ content: Array<{ text: string }> }>)[0]!.content[0]!.text },
+    { name: "double encoded", wrap: value => JSON.stringify(JSON.stringify(value)),
+      unwrap: value => JSON.parse(JSON.parse(value) as string) as string },
+  ];
+  for (const entry of cases) {
+    const expected = redactShareText(entry.text);
+    if (entry.secret) assert.ok(!expected.includes(entry.secret), entry.text);
+    for (const wrapper of wrappers) {
+      const output = redactShareText(wrapper.wrap(entry.text));
+      assert.equal(wrapper.unwrap(output), expected, `${wrapper.name}: ${entry.text}`);
+    }
+  }
+});
+
+test("embedded JSON in many leaves and large leaves stays bounded", () => {
+  const many = JSON.stringify(Array.from({ length: 50_000 }, () => '{"a":1} x'));
+  let start = process.cpuUsage();
+  JSON.parse(redactShareText(many));
+  let used = process.cpuUsage(start);
+  assert.ok((used.user + used.system) / 1000 < SLOW_RUNNER_CPU_MS, "many embedded JSON leaves must stay bounded");
+  for (const part of ["[", '{"a":1} ']) {
+    const leaf = part.repeat(Math.ceil(4 * 1024 * 1024 / part.length)).slice(0, 4 * 1024 * 1024);
+    start = process.cpuUsage();
+    const output = redactShareText(JSON.stringify({ output: leaf }));
+    used = process.cpuUsage(start);
+    const projected = (JSON.parse(output) as { output: string }).output;
+    if (part === "[") assert.equal(projected, leaf);
+    else assert.ok(projected.length > 0);
+    assert.ok((used.user + used.system) / 1000 < SLOW_RUNNER_CPU_MS, `large ${part} leaf must stay bounded`);
+  }
+});
+
+test("nested share text hides structured secrets at depth and value limits", () => {
+  for (const length of [12, 5_000]) {
+    const secret = "aB3".repeat(Math.ceil(length / 3)).slice(0, length);
+    const forms = [
+      `token=${secret}`,
+      JSON.stringify(["--token", secret]),
+      `-u bob:${secret}`,
+      JSON.stringify({ token: { value: secret } }),
+      `Cookie: sid=${secret}`,
+      JSON.stringify({ "Set-Cookie": [`sid=${secret}`] }),
+      `Authorization: token ${secret}`,
+    ];
+    for (const form of forms) {
+      let wrapped = form;
+      for (let depth = 0; depth <= 12; depth++) {
+        const output = redactShareText(wrapped);
+        assert.ok(!output.includes(secret), `leak at depth ${depth} for ${form.slice(0, 36)}`);
+        if (depth > 0 || /^[\[{]/.test(form)) assert.doesNotThrow(() => JSON.parse(output));
+        wrapped = depth % 2 === 0 ? JSON.stringify(wrapped) : JSON.stringify({ w: wrapped });
+      }
+    }
+  }
+  const secret = "aB3".repeat(10);
+  const overBudget = JSON.stringify([...Array.from({ length: 50_000 }, () => "ordinary"),
+    `Result: {"token":"${secret}"} tail`]);
+  const result = redactShareText(overBudget);
+  assert.ok(!result.includes(secret));
+  assert.ok(result.includes("[content hidden]"));
+  const manyRanges = '{"a":1} '.repeat(50_000) + `Result: {"value":"${secret}"} tail`;
+  const projectedRanges = redactShareText(manyRanges);
+  assert.ok(!projectedRanges.includes(secret));
+  assert.ok(projectedRanges.endsWith(" tail"));
+});
+
+test("duplicate JSON fields and bracketed credentials never expose earlier values", () => {
+  const password = "hunter2SecretXY";
+  for (const raw of [
+    `{"password":"${password}","password":null}`,
+    `{"a":{"password":"${password}"},"a":1}`,
+    `{"\\u0070assword":"${password}","password":null}`,
+  ]) assert.equal(redactShareText(raw), "[content hidden]");
+  const embedded = `log {"password":"${password}","password":null} tail`;
+  assert.equal(redactShareText(embedded), "log [content hidden] tail");
+  for (const raw of [
+    `password="abc{}${password}"`,
+    `password='abc[1]${password}'`,
+    `Cookie: prefs={"theme":"darkSecretVal"}; sid=${password}`,
+    `Authorization: token ["${password}"]; more=${password}`,
+  ]) {
+    const output = redactShareText(raw);
+    assert.ok(!output.includes(password), raw);
+    assert.ok(!output.includes("darkSecretVal"), raw);
+  }
+});
+
+test("shared JSON keeps ordinary pairs and numeric Docker users", () => {
+  for (const ordinary of [
+    '["monkey","giraffe"]',
+    '["docker","run","-u","1000:1000"]',
+    '["docker","exec","web","-u","1000:1000"]',
+  ]) assert.equal(redactShareText(ordinary), ordinary);
+  const secret = "hunter2SecretXY";
+  for (const raw of [
+    `["Cookie","sid=${secret}"]`,
+    `["GITHUB_TOKEN","${secret}"]`,
+    `["Host","x","API_KEY","${secret}"]`,
+    `["Host","x","access_token","${secret}"]`,
+    `["Host","x","Authorization","${secret}","A","b"]`,
+    `["curl","-u","bob:${secret}"]`,
+  ]) assert.ok(!redactShareText(raw).includes(secret));
+});
+
+test("credential-named JSON fields hide dotted values", () => {
+  for (const key of ["apiKey", "password"]) {
+    const output = JSON.parse(redactShareText(JSON.stringify({ [key]: "Some.DottedName", keep: "ordinary" }))) as Record<string, string>;
+    assert.ok(!JSON.stringify(output).includes("Some.DottedName"));
+    assert.equal(output.keep, "ordinary");
+  }
+  for (const literal of ["string", "boolean", "z.string()", "process.env.X", "os.environ.X"]) {
+    const raw = JSON.stringify({ apiKey: literal });
+    assert.equal(redactShareText(raw), raw);
+  }
+});
+
+test("hostile public keys and deep transcript fields fail closed", () => {
+  assert.doesNotThrow(() => redactShareText('{"public_key":{"toString":"x"}}'));
+  assert.equal(JSON.parse(redactShareText('{"public_key":{"toString":"x"}}')).public_key, "[credential]");
+  const deep = `{"public_key":${"[".repeat(6_000)}0${"]".repeat(6_000)}}`;
+  assert.doesNotThrow(() => redactShareText(deep));
+  const event = { eventId: "event-1", ts: "2026-12-16T00:00:00Z", sessionId: own.sessionId,
+    source: own.source, content: deep, toolName: '{"public_key":{"toString":"x"}}' };
+  const projected = projectShareEvent(event, own, new Set());
+  assert.ok(projected);
+  assert.ok(!JSON.stringify(projected).includes('"toString":"x"'));
+});
+
+test("credential values stay hidden across headers, assignments, arrays and wrappers", () => {
+  const secret = "hunter2TAILzz9";
+  const values = [secret, `a{}${secret}`, `a{"b":1}${secret}`, `[1]${secret}`, `}{${secret}`,
+    `a]${secret}[`, `{"t":"${secret}"}`, `a,${secret}`, `x {"a":[1]} ${secret}`];
+  const contexts: Array<(value: string) => string> = [
+    value => `password="${value.replace(/"/g, '\\"')}" end`,
+    value => `password='${value}' end`,
+    value => `Cookie: a=1; p=${value}; z=${secret}`,
+    value => `Set-Cookie: p=${value}; Path=/`,
+    value => `Authorization: Bearer ${value}`,
+    value => `curl -H 'Cookie: p=${value}' https://x.y`,
+    value => `curl -H "Authorization: Bearer ${value.replace(/"/g, '\\"')}" u`,
+    value => JSON.stringify({ password: value }),
+    value => JSON.stringify({ headers: [{ name: "Cookie", value }] }),
+    value => JSON.stringify({ headers: ["Cookie", value] }),
+    value => JSON.stringify({ headers: ["Accept", "x", "Cookie", value] }),
+    value => JSON.stringify({ rawHeaders: ["Host", "x", "Authorization", value, "A", "b"] }),
+    value => JSON.stringify({ argv: ["cli", "--token", value, "x"] }),
+    value => JSON.stringify({ argv: ["curl", "-u", value, "x"] }),
+    value => `{"password":${JSON.stringify(value)},"password":null}`,
+    value => `{"a":{"password":${JSON.stringify(value)}},"a":1}`,
+    value => `{"p\\u0061ssword":${JSON.stringify(value)},"password":null}`,
+    value => `export API_TOKEN="${value.replace(/"/g, '\\"')}"`,
+    value => `cli --password "${value.replace(/"/g, '\\"')}" run`,
+    value => `cli --user '${value}' run`,
+    value => `curl -u "${value.replace(/"/g, '\\"')}" run`,
+  ];
+  const wrappers: Array<(value: string) => string> = [
+    value => value,
+    value => JSON.stringify({ output: value }),
+    value => `log ${JSON.stringify({ o: value })} z`,
+    value => `a\n${value}\nb`,
+  ];
+  let count = 0;
+  contexts.forEach((context, contextIndex) => values.forEach((value, valueIndex) =>
+    wrappers.forEach((wrap, wrapperIndex) => {
+      const output = redactShareText(wrap(context(value)));
+      assert.ok(!output.includes(secret), `case ${contextIndex}/${valueIndex}/${wrapperIndex}`);
+      count++;
+    })));
+  assert.equal(count, 756);
+  for (const ordinary of [
+    '{"animals":["monkey","giraffe","elephant"]}',
+    '{"argv":["docker","exec","-u","1000:1000","x"]}',
+    'plain {"a":1} text',
+    '{"rows":[["id","key","value"],["1","ab","cd"]]}',
+  ]) assert.equal(redactShareText(ordinary), ordinary);
+  assert.equal(redactShareText('{"a":1,"a":2}'), "[content hidden]");
+  for (const part of ["[", '{"a":1} ', '{"', 'password="{', 'Cookie: {', '{"a":1,"a":2} ', '"\\']) {
+    const input = part.repeat(Math.floor(4 * 1024 * 1024 / part.length));
+    const start = process.cpuUsage();
+    redactShareText(input);
+    const used = process.cpuUsage(start);
+    assert.ok((used.user + used.system) / 1000 < SLOW_RUNNER_CPU_MS, `${part} must remain bounded`);
+  }
 });
 
 test("share scrubber removes each credential through transcript wrappers", () => {
