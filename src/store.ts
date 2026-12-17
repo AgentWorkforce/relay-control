@@ -100,7 +100,7 @@ export type Principal = {
   organizationName: string;
   workspaceId: string;
   workspaceName: string;
-  role: "owner" | "admin" | "member";
+  role: "owner" | "admin" | "member" | "guest";
   scopes: string[];
   /**
    * A Desktop browser handoff whose PKCE verifier exchange has not happened
@@ -873,7 +873,7 @@ export class ControlPlaneStore {
     /** The installation operator (bootstrap bearer) may add existing people directly. */
     operator?: boolean;
   }): Promise<Record<string, unknown>> {
-    if (!["owner", "admin", "member"].includes(input.role)) {
+    if (!["owner", "admin", "member", "guest"].includes(input.role)) {
       throw new Error("role is invalid");
     }
     const email = normalizeEmail(input.email);
@@ -913,7 +913,7 @@ export class ControlPlaneStore {
           throw new MembershipConflictError("The last owner cannot be demoted");
         }
       }
-      if (input.role === "member") await retireCapyBindingsInTx(tx,{organizationId:input.organizationId,userId:user.id},"capy_member_demoted");
+      if (input.role !== "owner" && input.role !== "admin") await retireCapyBindingsInTx(tx,{organizationId:input.organizationId,userId:user.id},"capy_member_demoted");
       await tx.query(
         `INSERT INTO organization_memberships (organization_id, user_id, role)
          VALUES ($1, $2, $3)

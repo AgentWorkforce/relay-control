@@ -5,6 +5,8 @@ assigned at release.
 
 ## Unreleased
 
+- Added: the limited `guest` organization role, ranked below `member`. Owners and admins can invite (`POST .../invitations`) and assign (`POST .../memberships`) it. Introspection and `access/me` report `role: "guest"`, read tokens included. A guest never passes an owner or admin check, is not in the workspace policy's `admin_senders`, gets no sharing-mode override and cannot be granted Flows repository credentials. Routes that only require membership still admit guests. Migration 0127 widens the role CHECK on memberships and invitations (no data change). Upgrade the consumers that check the role against a fixed list (sessions read API, relaygate, dashboard) before giving anyone this role. Before rolling back to a build without the role, reassign guests: an older build reads them as non-admin but rejects the role in its own requests.
+
 - Added: `list_relay_spawn_targets` reports each target's per-harness subscription usage (`usage.<harness>`: `used_percent`, `exhausted`, `limited_until`, `plan`, `observed_at`, `windows`) from the relay node's `spawn:<harness>` capability. With `harness`, a target whose login for that harness is exhausted (no `limited_until`, or one still ahead) has `admissible: false`, is not offered as an alternative, and ranks after targets that are not limited. Launches are not refused for usage. No migration.
 
 - Added: the `push` delegation class, for opening a pull request (`owner/repo:pr-open:<head>[-><base>]`) or pushing a feature branch (`owner/repo:<branch>@<sha>`). Presets and legacy rules do not cover it. A branch push cannot be redeemed here, because relay-control does not read GitHub. No migration.

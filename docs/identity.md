@@ -755,7 +755,7 @@ in without a reset email.
   emailed and never shown again. A newer one replaces the older; canceling the
   invite cancels it.
 - Owners (and the bootstrap bearer) may set one for anyone; admins only for a
-  member. A user principal needs the dashboard's account session (not a CLI
+  member or guest. A user principal needs the dashboard's account session (not a CLI
   or Desktop token). Refused with 409 `member_of_other_organizations` for
   someone who also belongs to another organization, so an owner here cannot
   take over an account that is used elsewhere.
@@ -814,7 +814,7 @@ afterwards; a failed notice does not affect the result:
   exchange issues at that moment, and one minted from an enrollment key
   (relay-control#439). The same rules as temporary passwords decide who may
   create one (owners and the bootstrap bearer for anyone,
-  admins for members, from the dashboard's account session). Both roles are
+  admins for members and guests, from the dashboard's account session). Both roles are
   read again inside the creating transaction, under share locks, so a
   promotion or demotion that lands after the route's own check still counts
   (403 `forbidden`). A path segment that is not valid percent-encoding
@@ -1817,8 +1817,15 @@ Audit actions:
 | Role | Can |
 |---|---|
 | `owner` | Everything, including granting or removing `owner` |
-| `admin` | Invite `admin`/`member`, change and remove admins and members, manage workspace settings |
+| `admin` | Invite `admin`/`member`/`guest`, change and remove admins, members and guests, manage workspace settings |
 | `member` | Use the workspace and view settings and members |
+| `guest` | The limited role, ranked below `member`. Never passes an owner or admin check, and cannot be granted Flows repository credentials. Every other route that only asks for membership still admits a guest |
+
+Introspection and `access/me` report `role: "guest"` for a guest's tokens, read
+tokens included, so a resource server can narrow access further. Auto-join
+domains and enrollment keys still add people as `member`; neither changes an
+existing guest. Demoting someone to `guest` retires the same owner/admin
+bindings as demoting them to `member`. Migration 0127 allows the role.
 
 The last owner cannot be demoted or removed.
 

@@ -408,6 +408,10 @@ test("workspace policy: admin_senders lists owner/admin Desktop identities only,
   };
   const ownerAddress = await sync(ownerToken, env.ownerId, "lead");
   await sync(memberToken, memberId, "helper");
+  const guestId = await env.addMember("guest@acme.test");
+  await env.database.query("UPDATE organization_memberships SET role = 'guest' WHERE user_id = $1", [guestId]);
+  const guestToken = await env.deviceLogin(guestId);
+  await sync(guestToken, guestId, "visitor");
 
   const policyPath = `/api/v1/organizations/${env.orgId}/workspace-policy`;
   const accessMe = `/api/v1/workspaces/${env.workspaceId}/access/me`;
@@ -432,9 +436,10 @@ test("workspace policy: admin_senders lists owner/admin Desktop identities only,
   });
 
   const expected = ["lead", ownerAddress].sort();
-  for (const token of [memberToken, ownerToken]) {
+  for (const token of [memberToken, guestToken, ownerToken]) {
     const me = await request(env.origin, accessMe, { token });
     assert.equal(me.status, 200, me.raw);
+    if (token === guestToken) assert.equal(me.body.role, "guest");
     assert.deepEqual(me.body.workspace_policy.sections.delivery, {
       locked: { admin_senders: expected, inbound_default: "hold" }, defaults: {},
     });

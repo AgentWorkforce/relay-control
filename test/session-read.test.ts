@@ -231,7 +231,7 @@ test("SESSION_READ_MINT_INCLUDE_ROLE on: mint and refresh bodies carry the live 
   const env = await setup(t);
   env.config.sessionReadMintIncludeRole = true;
   const identity = { userId: env.org.owner.id, orgId: env.org.id, workspaceId: env.alpha.id };
-  for (const role of ["owner", "admin", "member"] as const) {
+  for (const role of ["owner", "admin", "member", "guest"] as const) {
     // The membership row is the authorization source; a change after the
     // Control token was issued is reflected on the next mint.
     await env.database.query("UPDATE organization_memberships SET role = $1 WHERE user_id = $2", [role, env.org.owner.id]);
@@ -248,7 +248,7 @@ test("SESSION_READ_MINT_INCLUDE_ROLE on: mint and refresh bodies carry the live 
   const viaHistory = await request(env.origin, `/api/v1/workspaces/${env.alpha.id}/relayhistory/session`,
     { method: "POST", token: env.pair.accessToken, body: { mode: "read" } });
   assert.equal(viaHistory.status, 200, viaHistory.raw);
-  assert.equal(env.calls[0]!.body.role, "member");
+  assert.equal(env.calls[0]!.body.role, "guest");
 });
 
 test("readSessionBody adds role only when asked", () => {

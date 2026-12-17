@@ -18,7 +18,9 @@ import {
   type CloudBridgeRefusalReason,
 } from "./cloud-bridge.js";
 import { choosePasswordPage, confirmEmailPage, invitePasswordPage, loginPage, messagePage, PAGE_CSP, passwordLinkPage, type InviteBanner } from "./pages.js";
-import { IdentityError, IdentityStore, type CloudBridgeAccountReason, type Role } from "./store.js";
+import {
+  IdentityError, IdentityStore, isRole, ROLE_INVALID, roleAtLeast, type CloudBridgeAccountReason, type Role,
+} from "./store.js";
 import type { Database } from "../database.js";
 import { PasswordHasher } from "./password/hashing.js";
 import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH, type HibpFetch } from "./password/policy.js";
@@ -384,7 +386,7 @@ export function createIdentityModule(input: {
     throw error;
   }
 
-  /** Owners and the operator may set anyone's; admins only a member's. */
+  /** Owners and the operator may set anyone's; admins only a member's or guest's. */
   function temporaryPasswordAllowed(auth: Auth, targetRole: Role, action = "set a temporary password"): void {
     if (auth.kind === "bootstrap") return;
     // Setting a password is an account action: only the dashboard's account
@@ -393,7 +395,7 @@ export function createIdentityModule(input: {
         auth.principal.nonPersonalSignIn || auth.principal.provisionedByTokenId) {
       throw new IdentityHttpError(403, "reauthentication_required", `Sign in to the dashboard to ${action}`);
     }
-    if (auth.principal.role !== "owner" && targetRole !== "member") {
+    if (auth.principal.role !== "owner" && roleAtLeast(targetRole, "admin")) {
       throw new IdentityHttpError(403, "forbidden", `Only an owner can ${action} for an owner or admin.`);
     }
   }
@@ -1521,9 +1523,9 @@ export function createIdentityModule(input: {
     if (collection && method === "POST") {
       const body = await helpers.requestObject(request);
       const email = typeof body.email === "string" ? body.email : "";
-      const role = (typeof body.role === "string" ? body.role : "member") as Role;
-      if (role !== "owner" && role !== "admin" && role !== "member") {
-        throw new IdentityHttpError(400, "invalid_request", "role must be owner, admin, or member");
+      const role = typeof body.role === "string" ? body.role : "member";
+      if (!isRole(role)) {
+        throw new IdentityHttpError(400, "invalid_request", ROLE_INVALID);
       }
       // temporaryPassword: true also sets a temporary password for the
       // invitee (returned once), so a copied invite link works without email.

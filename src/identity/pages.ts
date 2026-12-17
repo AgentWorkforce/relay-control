@@ -62,7 +62,7 @@ export type InviteBanner =
   | { kind: "invalid"; message: string };
 
 function roleText(role: string): string {
-  return role === "admin" ? "an admin" : role === "owner" ? "an owner" : "a member";
+  return role === "admin" ? "an admin" : role === "owner" ? "an owner" : role === "guest" ? "a guest" : "a member";
 }
 
 /** A customer logo beside the Agent Relay lockup (SELFHOST_LOGIN_LOGO_URL). */

@@ -505,7 +505,7 @@ async function introspectStaffReadGrant(
     org: grant.organizationId,
     workspace: grant.workspaceId,
     cloud_relay_workspace_id: grant.cloudRelayWorkspaceId,
-    // Not a membership of the customer workspace: the least role.
+    // Not a membership of the customer workspace: a role without admin authority.
     role: "member",
     scopes: ["rth:read"],
     aud,

@@ -183,8 +183,8 @@ export async function memberRole(
   executor: SqlExecutor,
   organizationId: string,
   userId: string,
-): Promise<"owner" | "admin" | "member" | null> {
-  const result = await executor.query<{ role: "owner" | "admin" | "member" }>(
+): Promise<"owner" | "admin" | "member" | "guest" | null> {
+  const result = await executor.query<{ role: "owner" | "admin" | "member" | "guest" }>(
     `SELECT role FROM organization_memberships WHERE organization_id = $1 AND user_id = $2`,
     [organizationId, userId],
   );

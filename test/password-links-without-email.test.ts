@@ -402,6 +402,9 @@ test("reset link: owners and admins only; admins only for members; account sessi
   assert.equal(adminOnOwner.status, 403, "an admin cannot reset an owner");
   assert.equal(adminOnOwner.body.error, "forbidden");
   assert.equal((await call(ctx.origin, resetLinkPath(org, memberId), { cookie: admin, json: {} })).status, 201, "an admin may reset a member");
+  const guest = await join(ctx, owner, "g@acme.test", "guest");
+  assert.equal((await call(ctx.origin, resetLinkPath(org, await userId(ctx, "g@acme.test")), { cookie: admin, json: {} })).status, 201, "and a guest");
+  assert.equal((await call(ctx.origin, resetLinkPath(org, memberId), { cookie: guest, json: {} })).status, 403, "a guest cannot");
   assert.equal((await call(ctx.origin, resetLinkPath(org, adminId), { cookie: owner, json: {} })).status, 201, "an owner may reset an admin");
   assert.equal((await call(ctx.origin, resetLinkPath(org, memberId), { json: {}, originHeader: null })).status, 401, "anonymous");
   assert.equal((await call(ctx.origin, resetLinkPath(org, memberId), { cookie: owner, json: {}, originHeader: "https://evil.test" })).status, 403, "CSRF");

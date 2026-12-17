@@ -16,8 +16,9 @@ import {
 import type { RelaycastProvisioner } from "./bootstrap.js";
 import type { SignupSource } from "./signup-source.js";
 
-export type Role = "owner" | "admin" | "member";
-const ROLE_RANK: Record<Role, number> = { member: 0, admin: 1, owner: 2 };
+/** `guest` is the limited role: a member of the organization with the least authority. */
+export type Role = "owner" | "admin" | "member" | "guest";
+const ROLE_RANK: Record<Role, number> = { guest: 0, member: 1, admin: 2, owner: 3 };
 const EMAIL_LOGIN_TTL_MS = 15 * 60 * 1_000;
 const BOOTSTRAP_ACTOR: AuditActor = { kind: "service", subject: "installation-bootstrap" };
 /** Serializes bootstrap and sign-in joins against createOrganization's lock. */
@@ -733,7 +734,7 @@ export class IdentityStore {
   }): Promise<{ invitation: Invitation; token: string }> {
     const email = normalizeEmailAddress(input.email);
     if (!email) throw new IdentityError(400, "invalid_request", "Enter a valid email address.");
-    if (!(input.role in ROLE_RANK)) throw new IdentityError(400, "invalid_request", "role must be owner, admin, or member");
+    if (!isRole(input.role)) throw new IdentityError(400, "invalid_request", ROLE_INVALID);
     if (input.actor.kind === "user" && input.role === "owner" && input.actor.role !== "owner") {
       throw new IdentityError(403, "forbidden", "Only an owner can invite another owner.");
     }
@@ -1709,6 +1710,13 @@ export class IdentityStore {
     );
     return result.rows[0]!;
   }
+}
+
+/** The 400 message for a role that is not one of ours. */
+export const ROLE_INVALID = "role must be owner, admin, member, or guest";
+
+export function isRole(value: unknown): value is Role {
+  return typeof value === "string" && Object.hasOwn(ROLE_RANK, value);
 }
 
 export function roleAtLeast(role: Role, minimum: Role): boolean {

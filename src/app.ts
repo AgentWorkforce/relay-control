@@ -122,6 +122,7 @@ import {
 } from "./admin/staff-read-grants.js";
 import type { TelemetryModule } from "./telemetry/module.js";
 import { identityErrorResponse, type IdentityModule } from "./identity/routes.js";
+import { isRole, ROLE_INVALID } from "./identity/store.js";
 import { SIGN_OUT_REVOKE_TIMEOUT_MS, sweepDeviceRevocations } from "./messaging/device-credentials.js";
 import { revokeRemovedMember, type MessagingDeps } from "./messaging/identity.js";
 import { createMessagingHandler, credentialJsonWriter, MessagingHttpError } from "./messaging/routes.js";
@@ -3494,11 +3495,11 @@ finally {button.disabled=false}
         }
         const body = await requestObject(request);
         const role = stringField(body, "role")!;
-        if (role !== "owner" && role !== "admin" && role !== "member") {
-          throw new HttpError(400, "invalid_request", "role must be owner, admin, or member");
+        if (!isRole(role)) {
+          throw new HttpError(400, "invalid_request", ROLE_INVALID);
         }
         const email = stringField(body, "email")!;
-        // Owners are managed only by owners (admins manage admins and members).
+        // Owners are managed only by owners (admins manage admins, members and guests).
         if (auth.kind === "user" && auth.principal.role !== "owner") {
           if (role === "owner") throw new HttpError(403, "forbidden", "Only an owner can make someone an owner.");
           if (await store.memberRoleByEmail(organizationId, email) === "owner") {
