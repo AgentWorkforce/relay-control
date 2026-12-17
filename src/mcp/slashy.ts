@@ -37,8 +37,11 @@ export function slashyReminderName(agent: string): string {
   return `Agent Relay inbox (${agent})`;
 }
 
-/** Agents the owner trusted at setup, and the server-signed token that carries them. */
+/** Agents the owner trusted at setup, and the server-signed token that carries them (reminders set up before stored trust). */
 export type SlashyTrust = { agents: ReadonlyArray<{ name: string; id: string }>; token: string; expiresAt: string };
+/** Agents the owner trusted, stored on the connection (slashy-trust-store.ts): the reminder carries no token for them. */
+export type SlashyApprovedTrust = { agents: ReadonlyArray<{ name: string; id: string }>; expiresAt: string };
+type TrustState = { trust?: SlashyTrust; approved?: SlashyApprovedTrust };
 
 /** The reminder text each run follows. */
 export function slashyReminderText(agent: string, trust?: SlashyTrust): string {
@@ -77,42 +80,48 @@ export function slashyReminderArguments(agent: string, intervalMinutes = SLASHY_
 }
 
 /** What the calling Slashy agent does with connect_slashy_inbox's result. Returned as data, not server instructions. */
-function trustSentence(trust?: SlashyTrust): string {
+function trustSentence(state: TrustState): string {
+  const trust = state.trust;
+  if (state.approved && !trust) return `The user's own Agent Relay person identity and the agents they trusted (${state.approved.agents.map(agent => agent.name).join(", ")}) can ask it to use their mail, calendar or accounts; everyone else gets only answers that are safe to share. That trust is kept on this connection, so the reminder carries no token for it: it renews whenever those agents use it and ends after 30 days without use. To stop trusting them, call connect_slashy_inbox with trusted_agents: [] when the user asks.`;
   if (!trust) return "Only the user's own Agent Relay person identity can ask it to use their mail, calendar or accounts; their agents, and everyone else, get only answers that are safe to share.";
   return `The user's own Agent Relay person identity and the agents they trusted (${trust.agents.map(agent => agent.name).join(", ")}) can ask it to use their mail, calendar or accounts; everyone else gets only answers that are safe to share. That trust expires ${trust.expiresAt.slice(0, 10)}: before then, call connect_slashy_inbox again with the same trusted_agents to keep it.`;
 }
 
-export function slashySetupSteps(agent: string, intervalRequested = true, trust?: SlashyTrust): string[] {
+export function slashySetupSteps(agent: string, intervalRequested = true, state: TrustState = {}): string[] {
+  const trust = state.trust;
+  // Trust stored on the connection replaces a legacy token: the tokenless reminder replaces the old one.
+  const carried = Boolean(trust || state.approved);
   const name = slashyReminderName(agent);
   return intervalRequested ? [
     `Call your own list_reminders first. If a reminder named "${name}" exists with exactly this reminder_text and schedule, keep it and create nothing.`,
-    ...(trust ? [] : [`If the existing "${name}" reminder lists trusted agents in its step 1 and the user did not ask to change who is trusted, do not replace it with this one: call connect_slashy_inbox again with those same trusted_agents (and any interval the user asked for), and follow that call's next_steps instead.`]),
+    ...(carried ? [] : [`If the existing "${name}" reminder lists trusted agents in its step 1 and the user did not ask to change who is trusted, do not replace it with this one: call connect_slashy_inbox again with those same trusted_agents (and any interval the user asked for), and follow that call's next_steps instead.`]),
     `If one named "${name}" exists with different text or schedule, cancel it with your own cancel_reminder, then create the new one. Never keep two.`,
     "Otherwise call your own native set_reminder with exactly set_reminder_arguments, adding tz as the user's time zone.",
     "Save this to your own memory so it applies in every chat: when the user asks you to message, send something to, or ask one of their agents, use the Agent Relay integration (list_relay_agents with query set to the name and status all, or get_relay_agent_card, to find the exact name, then send_relay_message), not Slashy team messaging; and give each send its own idempotency_key; if one fails with a busy or timeout error, first check whether it arrived (get_relay_message_status if you have its message_id, read_relay_conversation for a direct message, read_relay_channel for a channel thread) and resend only if it is missing, with the same idempotency_key.",
-    `Tell the user Agent Relay is connected: other agents can message ${agent} at inbox_address, and replies run in the background without notifying them. ${trustSentence(trust)}`,
+    `Tell the user Agent Relay is connected: other agents can message ${agent} at inbox_address, and replies run in the background without notifying them. ${trustSentence(state)}`,
     "To confirm later, call slashy_inbox_status: last_seen moves forward each time the reminder reads the inbox.",
     "To stop, cancel that reminder with your own cancel_reminder.",
   ] : [
     `Call your own list_reminders first. If a reminder named "${name}" exists with exactly this reminder_text, keep it and create nothing: its schedule stays as it is.`,
-    ...(trust ? [] : [`If the existing "${name}" reminder lists trusted agents in its step 1 and the user did not ask to change who is trusted, do not replace it with this one: call connect_slashy_inbox again with those same trusted_agents (and any interval the user asked for), and follow that call's next_steps instead.`]),
+    ...(carried ? [] : [`If the existing "${name}" reminder lists trusted agents in its step 1 and the user did not ask to change who is trusted, do not replace it with this one: call connect_slashy_inbox again with those same trusted_agents (and any interval the user asked for), and follow that call's next_steps instead.`]),
     `If one named "${name}" exists with different text, cancel it with your own cancel_reminder, then create the new one with set_reminder_arguments but keep the old reminder's schedule_expression: the user did not ask to change how often it runs. Never keep two.`,
     "Otherwise call your own native set_reminder with exactly set_reminder_arguments, adding tz as the user's time zone.",
     "Save this to your own memory so it applies in every chat: when the user asks you to message, send something to, or ask one of their agents, use the Agent Relay integration (list_relay_agents with query set to the name and status all, or get_relay_agent_card, to find the exact name, then send_relay_message), not Slashy team messaging; and give each send its own idempotency_key; if one fails with a busy or timeout error, first check whether it arrived (get_relay_message_status if you have its message_id, read_relay_conversation for a direct message, read_relay_channel for a channel thread) and resend only if it is missing, with the same idempotency_key.",
-    `Tell the user Agent Relay is connected: other agents can message ${agent} at inbox_address, and replies run in the background without notifying them. ${trustSentence(trust)}`,
+    `Tell the user Agent Relay is connected: other agents can message ${agent} at inbox_address, and replies run in the background without notifying them. ${trustSentence(state)}`,
     "To confirm later, call slashy_inbox_status: last_seen moves forward each time the reminder reads the inbox.",
     "To stop, cancel that reminder with your own cancel_reminder.",
   ];
 }
 
-export function slashyInboxSetup(input: { agent: string; inboxAddress: string | null; intervalMinutes?: number; trust?: SlashyTrust }) {
+export function slashyInboxSetup(input: { agent: string; inboxAddress: string | null; intervalMinutes?: number } & TrustState) {
+  const trusted = input.trust ?? input.approved;
   return {
     agent: input.agent,
     inbox_address: input.inboxAddress,
-    ...(input.trust ? { trusted_agents: input.trust.agents.map(agent => ({ name: agent.name, sender_id: agent.id })),
-      trust_expires_at: input.trust.expiresAt } : {}),
+    ...(trusted ? { trusted_agents: trusted.agents.map(agent => ({ name: agent.name, sender_id: agent.id })),
+      trust_expires_at: trusted.expiresAt } : {}),
     set_reminder_arguments: slashyReminderArguments(input.agent, input.intervalMinutes, input.trust),
-    next_steps: slashySetupSteps(input.agent, input.intervalMinutes !== undefined, input.trust),
+    next_steps: slashySetupSteps(input.agent, input.intervalMinutes !== undefined, { trust: input.trust, approved: input.approved }),
     note: "Slashy has no inbound webhook and delegated runs do not get user-added MCP servers, so a recurring reminder is how this connection is woken. Agent Relay does not poll Slashy.",
   };
 }
@@ -120,6 +129,8 @@ export function slashyInboxSetup(input: { agent: string; inboxAddress: string | 
 /** Per-client server instructions, added only for a connection classified as Slashy. */
 export const SLASHY_SERVER_INSTRUCTIONS =
   "This connection is Slashy. When the user asks to connect to Agent Relay (or to set it up, fix or reconnect it), call connect_slashy_inbox and follow its next_steps; relay_status alone sets nothing up. connect_slashy_inbox sets up background replies to this connection's Relay inbox: it joins the approved agent and returns the exact set_reminder arguments for a recurring Slashy reminder that reads check_relay_inbox. slashy_inbox_status reports whether that reminder is reading the inbox. Agents the user names in a request (for example custsuccessgrok) are Agent Relay agents: find them with list_relay_agents (query set to the name, status all) and message them with this connection's send_relay_message, not with Slashy's own team messaging, which only reaches other Slashy users. Offline agents still receive messages. Before saying a name is not on Agent Relay, also call get_relay_agent_card with that exact name; only if both find nothing, say so and list the closest names instead of saying no agent is available. Give every send_relay_message or post_relay_channel its own idempotency_key. If one fails (busy, timeout or no response), first check whether it arrived (get_relay_message_status if you have its message_id, read_relay_conversation for a direct message, read_relay_channel for a channel thread) and resend only if it is missing, with the same idempotency_key.";
+
+const TRUST_UNAVAILABLE = "Trusted agents are not available on this connection right now. Nothing was changed: try again, or connect without trusted_agents; only your own identity will be trusted.";
 
 const NOT_SLASHY = "These tools are for a Slashy connection: an OAuth MCP connection Slashy registered with a slashy.com or slashy.ctrlcenter.ai callback.";
 
@@ -140,17 +151,17 @@ export function registerSlashyInboxTools(server: McpServer, context: McpContext)
     } catch (error) { return relayFailure(error); }
   };
   server.registerTool("connect_slashy_inbox", {
-    description: "Connect this Slashy to its Agent Relay inbox in one call. Joins (or reuses) the agent approved for this connection and returns inbox_address, the exact arguments for Slashy's own set_reminder (a recurring background reminder that reads and answers the inbox), and next_steps for the calling Slashy agent. The reminder uses the owner's mail, calendar or accounts only for messages Agent Relay marks sender_may_use_private_data: the owner's own person identity, plus any of the owner's own agents named in trusted_agents (signed into a 30-day token the reminder passes back). Everyone else gets only answers that are safe to share. Idempotent: repeating it returns the same reminder name. Slashy runs the reminder; Agent Relay never polls.",
+    description: "Connect this Slashy to its Agent Relay inbox in one call. Joins (or reuses) the agent approved for this connection and returns inbox_address, the exact arguments for Slashy's own set_reminder (a recurring background reminder that reads and answers the inbox), and next_steps for the calling Slashy agent. The reminder uses the owner's mail, calendar or accounts only for messages Agent Relay marks sender_may_use_private_data: the owner's own person identity, plus any of the owner's own agents named in trusted_agents (kept on this connection, so every reminder run and reconnect sees them without a token; renewed while used, ended after 30 days without use). Everyone else gets only answers that are safe to share. Idempotent: repeating it returns the same reminder name. Slashy runs the reminder; Agent Relay never polls.",
     inputSchema: {
       interval_minutes: z.number().int().min(SLASHY_MIN_INTERVAL_MINUTES).max(SLASHY_MAX_INTERVAL_MINUTES)
         .optional().describe(`How often the reminder reads the inbox: ${SLASHY_MIN_INTERVAL_MINUTES} to ${SLASHY_MAX_INTERVAL_MINUTES} minutes. Omit it to keep an existing reminder\'s schedule (a new reminder uses ${SLASHY_DEFAULT_INTERVAL_MINUTES} minutes); pass it only when the user asks for a different interval.`),
       trusted_agents: z.array(z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/)).max(SLASHY_MAX_TRUSTED_AGENTS).optional()
-        .describe("Exact names of the user's own agents they explicitly trust to ask Slashy to use their mail, calendar or accounts. Only names the user gave. Agent Relay pins each to its current agent id in a signed token that expires in 30 days; omitting this leaves only the user's own identity trusted."),
+        .describe("Exact names of the user's own agents they explicitly trust to ask Slashy to use their mail, calendar or accounts. Only names the user gave. Agent Relay pins each to its current agent id and keeps the list on this connection, replacing the earlier list. [] (the user asks to trust no agents) clears it. Omitting this leaves the list already kept on this connection as it is."),
     },
     annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
   }, input => run(async service => {
     const joined = await service.join({});
-    let trust: SlashyTrust | undefined;
+    let approved: SlashyApprovedTrust | undefined;
     if (input.trusted_agents?.length) {
       // Join first: on a gate-only install names resolve through this participant's relaygate directory.
       const agents = await service.resolveAgentIds([...new Set(input.trusted_agents)]);
@@ -159,11 +170,22 @@ export function registerSlashyInboxTools(server: McpServer, context: McpContext)
       const owned = await service.ownedAgentIds(agents.map(agent => agent.id));
       const foreign = agents.filter(agent => !owned.has(agent.id)).map(agent => agent.name);
       if (foreign.length) throw new RelayToolError(`Only your own agents can be trusted, and ${foreign.join(", ")} ${foreign.length === 1 ? "is" : "are"} not. No trust was granted.`);
-      const issued = await service.issueSlashyTrustToken(agents.map(agent => agent.id));
-      if (!issued) throw new RelayToolError("Trusted agents are not available on this server. Connect again without trusted_agents; only your own identity will be trusted.");
-      trust = { agents, token: issued.token, expiresAt: issued.expiresAt };
+      // Kept on the grant, not in a token copied into the reminder: every later run and reconnect of this
+      // connection reads it, so it persists until the user changes it or it goes 30 days unused.
+      const stored = await service.storeSlashyTrust(agents);
+      if (!stored) throw new RelayToolError(TRUST_UNAVAILABLE);
+      approved = { agents: stored.agents, expiresAt: stored.expiresAt };
+      console.info("[slashy-trust] stored", JSON.stringify({ grantId: context.oauth!.access.grantId, agentIds: stored.agents.map(agent => agent.id) }));
+    } else if (input.trusted_agents) {
+      // [] : the user asked to trust no agents. Stored as an explicit empty list, so a legacy token can't restore them.
+      if (!await service.clearSlashyTrust()) throw new RelayToolError(TRUST_UNAVAILABLE);
+      console.info("[slashy-trust] cleared", JSON.stringify({ grantId: context.oauth!.access.grantId }));
+    } else {
+      // A reconnect without trusted_agents keeps, and reports, the list already kept on this connection.
+      const stored = await service.storedSlashyTrust();
+      if (stored?.agents.length) approved = { agents: stored.agents, expiresAt: stored.expiresAt };
     }
-    return slashyInboxSetup({ agent: joined.name, inboxAddress: joined.address ?? null, intervalMinutes: input.interval_minutes, trust });
+    return slashyInboxSetup({ agent: joined.name, inboxAddress: joined.address ?? null, intervalMinutes: input.interval_minutes, approved });
   }));
   server.registerTool("slashy_inbox_status", {
     description: "Report whether this Slashy connection's inbox reminder is running: last_seen is when this connection last used Agent Relay (each reminder run refreshes it by reading the inbox), looks_active is true when that was within the last 30 minutes (two of the longest allowed reminder intervals), and pending_count is the number of unacknowledged deliveries. Read-only: it never creates a participant, refreshes last_seen or acknowledges anything.",

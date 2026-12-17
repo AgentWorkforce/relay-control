@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { issueSlashyTrustToken, SLASHY_TRUST_TOKEN_TTL_SECONDS, slashyTrustKey, verifySlashyTrustToken } from "../src/mcp/slashy-trust.js";
+import {
+  issueSlashyTrustToken, SLASHY_TRUST_TOKEN_TTL_SECONDS, slashyTrustKey, verifySlashyTrustToken, verifySlashyTrustTokenWithKeys,
+} from "../src/mcp/slashy-trust.js";
+import {
+  clearedSlashyTrust, newStoredSlashyTrust, readSlashyTrust, SLASHY_TRUST_RENEW_AFTER_MS, SLASHY_TRUST_TTL_MS, slashyTrustRenewal,
+} from "../src/mcp/slashy-trust-store.js";
 
 const key = slashyTrustKey(Buffer.alloc(32, 7));
 const binding = { grantId: "grant-1", workspaceId: "ws-1", userId: "user-1" };
@@ -35,4 +40,40 @@ test("a token for another connection, an expired token and junk widen nothing", 
   for (const junk of [undefined, 42, "", "srt1..", "srt2.abc.def", `${token}x`]) {
     assert.deepEqual(verifySlashyTrustToken(key, junk, binding, NOW), { status: "invalid" });
   }
+});
+
+test("a token verifies against the keyring's previous key, and a key it never had stays invalid", () => {
+  const active = slashyTrustKey(Buffer.alloc(32, 1)), previous = slashyTrustKey(Buffer.alloc(32, 2));
+  const { token } = issueSlashyTrustToken(previous, binding, ["42"], NOW);
+  assert.equal(verifySlashyTrustToken(active, token, binding, NOW).status, "invalid");
+  const verdict = verifySlashyTrustTokenWithKeys([active, previous], token, binding, NOW);
+  assert.equal(verdict.status, "ok");
+  assert.deepEqual(verdict.status === "ok" ? [...verdict.agentIds] : [], ["42"]);
+  // The first key whose signature matches decides: an expired token is expired, not retried as invalid.
+  assert.equal(verifySlashyTrustTokenWithKeys([active, previous], token, binding, NOW + 31 * 24 * 3600 * 1000).status, "expired");
+  assert.equal(verifySlashyTrustTokenWithKeys([active, previous], token, { ...binding, grantId: "other" }, NOW).status, "other_connection");
+  assert.equal(verifySlashyTrustTokenWithKeys([active], token, binding, NOW).status, "invalid");
+  assert.equal(verifySlashyTrustTokenWithKeys([], token, binding, NOW).status, "invalid");
+});
+
+test("stored Slashy trust reads as active, lapsed, malformed or none, and renews at most daily", () => {
+  const stored = newStoredSlashyTrust([{ id: "b", name: "beta" }, { id: "a", name: "alpha" }, { id: "a", name: "alpha" }], NOW);
+  assert.deepEqual(stored.agents, [{ id: "a", name: "alpha" }, { id: "b", name: "beta" }]);
+  assert.equal(Date.parse(stored.expiresAt) - NOW, SLASHY_TRUST_TTL_MS);
+  const active = readSlashyTrust(stored, NOW);
+  assert.equal(active.status, "active");
+  assert.equal(readSlashyTrust(stored, NOW + SLASHY_TRUST_TTL_MS).status, "lapsed");
+  assert.equal(readSlashyTrust(null).status, "none");
+  for (const bad of [{ v: 2 }, "x", { ...stored, agents: [{ id: "", name: "x" }] }, { ...stored, expiresAt: "never" }]) {
+    assert.equal(readSlashyTrust(bad, NOW).status, "malformed", JSON.stringify(bad));
+  }
+  const cleared = readSlashyTrust(clearedSlashyTrust(NOW), NOW);
+  assert.ok(cleared.status === "active" && cleared.trust.agentIds.size === 0);
+  const trust = active.status === "active" ? active.trust : null;
+  assert.ok(trust);
+  const later = NOW + 2 * SLASHY_TRUST_RENEW_AFTER_MS;
+  const renewed = slashyTrustRenewal(trust, later);
+  assert.equal(renewed, new Date(later + SLASHY_TRUST_TTL_MS + SLASHY_TRUST_RENEW_AFTER_MS).toISOString());
+  // Renewed within the last day: no further write.
+  assert.equal(slashyTrustRenewal({ ...trust, expiresAt: renewed! }, later + 60 * 60 * 1000), null);
 });

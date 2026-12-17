@@ -35,7 +35,11 @@ import { enrolHostedAtGate, freshAtGate, HostedGateRefused, type GateEnrolment }
 import { underOwnerLock } from "./owner-lock-deadline.js";
 import type { RelayHostedClient } from "./relay-hosted-credentials.js";
 import { markRoutineMessageAnswered, routineWakeStatus } from "./grok-receipts.js";
-import { issueSlashyTrustToken, slashyTrustKey, verifySlashyTrustToken, type SlashyTrustBinding, type SlashyTrustVerdict } from "./slashy-trust.js";
+import { slashyTrustKey, verifySlashyTrustTokenWithKeys, type SlashyTrustBinding, type SlashyTrustVerdict } from "./slashy-trust.js";
+import {
+  clearedSlashyTrust, newStoredSlashyTrust, readSlashyTrust, slashyTrustRenewal,
+  type ActiveSlashyTrust, type SlashyTrustedAgent, type StoredSlashyTrust,
+} from "./slashy-trust-store.js";
 
 /**
  * Hosted relay participants and the Relaycast operations behind the
@@ -1900,10 +1904,63 @@ function createRelayService(context: McpContext) {
     const binding = trustBinding();
     if (!token || !binding) return null;
     try {
-      return verifySlashyTrustToken(slashyTrustKey(keyring.active.key), token, binding);
+      // The active key, then the one it replaced: a key rotation must not void every reminder's token at once.
+      const keys = [keyring.active.key, ...(keyring.previous ? [keyring.previous.key] : [])].map(slashyTrustKey);
+      return verifySlashyTrustTokenWithKeys(keys, token, binding);
     } catch {
       return { status: "invalid" };
     }
+  }
+  /** The subset of these Relaycast ids that are the owner's own agents by Control's journals (never agent metadata). */
+  async function ownedAgentIds(ids: string[]): Promise<Set<string>> {
+    const unique = [...new Set(ids)];
+    if (agent || agentMissing || !unique.length) return new Set();
+    const rows = (await context.relay.database.query<{ id: string }>(
+      `SELECT agent_remote_id AS id FROM person_identities
+        WHERE workspace_id = $1 AND user_id = $2 AND relaycast_workspace_id = $3 AND agent_remote_id = ANY($4::text[])
+       UNION SELECT agent_remote_id FROM hosted_relay_participants
+        WHERE workspace_id = $1 AND user_id = $2 AND relaycast_workspace_id = $3 AND agent_remote_id = ANY($4::text[])
+       UNION SELECT agent_remote_id FROM desktop_relay_identities
+        WHERE workspace_id = $1 AND user_id = $2 AND relaycast_workspace_id = $3 AND agent_remote_id = ANY($4::text[])
+       UNION SELECT worker_id FROM relay_spawns
+        WHERE workspace_id = $1 AND user_id = $2 AND relaycast_workspace_id = $3 AND state = 'ready' AND worker_id = ANY($4::text[])`,
+      [context.workspace.id, context.principal.userId, relayWorkspaceId, unique])).rows;
+    return new Set(rows.map(row => row.id));
+  }
+  /**
+   * The agents the owner trusted on this Slashy grant (mcp_oauth_grants.slashy_trust): "none" when nothing
+   * applies (nothing stored, or lapsed), "unavailable" when it can't be read or holds a malformed value.
+   * Unavailable is never "none": a value may be there, so callers fail closed instead of letting a legacy
+   * token apply in its place.
+   */
+  async function storedSlashyTrustState(): Promise<{ status: "none" } | { status: "unavailable" } | { status: "active"; trust: ActiveSlashyTrust }> {
+    const binding = trustBinding();
+    if (!binding) return { status: "none" };
+    let reading: ReturnType<typeof readSlashyTrust>;
+    try {
+      const row = (await database.query<{ slashy_trust: unknown }>(
+        "SELECT slashy_trust FROM mcp_oauth_grants WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND revoked_at IS NULL",
+        [binding.grantId, binding.userId, binding.workspaceId])).rows[0];
+      reading = readSlashyTrust(row?.slashy_trust ?? null);
+    } catch {
+      console.warn("[mcp] slashy stored trust unreadable");
+      return { status: "unavailable" };
+    }
+    if (reading.status === "malformed") {
+      console.warn("[mcp] slashy stored trust malformed", JSON.stringify({ grantId: binding.grantId }));
+      return { status: "unavailable" };
+    }
+    return reading.status === "active" ? reading : { status: "none" };
+  }
+  /** Replaces the stored trust on this grant; false when the grant is revoked or not this caller's. */
+  async function writeSlashyTrust(trust: StoredSlashyTrust): Promise<boolean> {
+    const binding = trustBinding();
+    if (!binding) return false;
+    const rows = (await database.query<{ id: string }>(
+      `UPDATE mcp_oauth_grants SET slashy_trust=$4::jsonb
+        WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND revoked_at IS NULL RETURNING id`,
+      [binding.grantId, binding.userId, binding.workspaceId, JSON.stringify(trust)])).rows;
+    return rows.length === 1;
   }
   async function callerDirectory(as?: string): Promise<Directory> {
     if (managed) await managedActorOnly(as);
@@ -2410,26 +2467,27 @@ function createRelayService(context: McpContext) {
     },
     /** The subset of these Relaycast ids that are the owner's own agents by Control's journals (never agent metadata). */
     async ownedAgentIds(ids: string[]): Promise<Set<string>> {
-      const unique = [...new Set(ids)];
-      if (agent || agentMissing || !unique.length) return new Set();
-      const rows = (await context.relay.database.query<{ id: string }>(
-        `SELECT agent_remote_id AS id FROM person_identities
-          WHERE workspace_id = $1 AND user_id = $2 AND relaycast_workspace_id = $3 AND agent_remote_id = ANY($4::text[])
-         UNION SELECT agent_remote_id FROM hosted_relay_participants
-          WHERE workspace_id = $1 AND user_id = $2 AND relaycast_workspace_id = $3 AND agent_remote_id = ANY($4::text[])
-         UNION SELECT agent_remote_id FROM desktop_relay_identities
-          WHERE workspace_id = $1 AND user_id = $2 AND relaycast_workspace_id = $3 AND agent_remote_id = ANY($4::text[])
-         UNION SELECT worker_id FROM relay_spawns
-          WHERE workspace_id = $1 AND user_id = $2 AND relaycast_workspace_id = $3 AND state = 'ready' AND worker_id = ANY($4::text[])`,
-        [context.workspace.id, context.principal.userId, relayWorkspaceId, unique])).rows;
-      return new Set(rows.map(row => row.id));
+      return ownedAgentIds(ids);
     },
-    /** A trust token for these Relaycast agent ids, bound to this OAuth grant; null when this is not an OAuth connection. */
+    /**
+     * Stores these agents as this Slashy grant's trusted agents, replacing any earlier list, for 30 days
+     * (renewed while used). Null when this is not an OAuth connection or the grant is no longer active.
+     */
     // Async like every service method: relayService fences each one for OAuth connections.
-    async issueSlashyTrustToken(agentIds: string[]): Promise<{ token: string; expiresAt: string } | null> {
-      const binding = trustBinding();
-      if (!binding || !agentIds.length) return null;
-      return issueSlashyTrustToken(slashyTrustKey(keyring.active.key), binding, agentIds);
+    async storeSlashyTrust(agents: readonly SlashyTrustedAgent[]): Promise<StoredSlashyTrust | null> {
+      if (!agents.length) return null;
+      const trust = newStoredSlashyTrust(agents);
+      return await writeSlashyTrust(trust) ? trust : null;
+    },
+    /** The owner asked to trust no agents: stored as an explicit empty list, so no legacy token applies. */
+    async clearSlashyTrust(): Promise<boolean> {
+      return writeSlashyTrust(clearedSlashyTrust());
+    },
+    /** The trust stored on this grant now; a store that can't be read refuses rather than guessing. */
+    async storedSlashyTrust(): Promise<ActiveSlashyTrust | null> {
+      const state = await storedSlashyTrustState();
+      if (state.status === "unavailable") throw new RelayToolError("Agent Relay could not read this connection's trusted agents right now. Nothing was changed: try again in a moment.");
+      return state.status === "active" ? state.trust : null;
     },
     async hostedPresence(): Promise<{ name: string; address: string | null; last_seen: string | null; pending_count: number } | null> {
       if (managed) return null;
@@ -2495,14 +2553,35 @@ function createRelayService(context: McpContext) {
       // its name or text) is the owner's own person identity. An unreadable
       // proof is false.
       const ownerSenders = context.slashy ? await ownedSenders(messages.flatMap(message => message.sender_id ? [message.sender_id] : [])) : null;
-      // Agents the owner named at connect_slashy_inbox, from a token this server
-      // signed for this grant (slashy-trust.ts). Only a valid token widens trust.
+      // Agents the owner named at connect_slashy_inbox: stored on this grant
+      // (slashy-trust-store.ts), or, for reminders set up before that, in a
+      // token this server signed for it (slashy-trust.ts). Only those widen trust.
       const trust = ownerSenders ? slashyTrust(trustToken) : null;
+      // A stored list (even an explicit "no agents") replaces whatever a legacy token carried. An unreadable
+      // or malformed store trusts the owner alone: never the legacy token in its place.
+      const state = ownerSenders ? await storedSlashyTrustState() : { status: "none" as const };
+      let stored: ActiveSlashyTrust | null = state.status === "active" ? state.trust
+        : state.status === "unavailable" ? { agents: [], agentIds: new Set(), approvedAt: "", expiresAt: "" } : null;
+      // Stored agents are re-checked as the owner's own (Control's journals) when they are used, since stored
+      // trust can outlive the check at connect by months. An unreadable check trusts none of them.
+      const storedSenders = stored ? [...new Set(messages.flatMap(message =>
+        message.sender_id && stored!.agentIds.has(message.sender_id) ? [message.sender_id] : []))] : [];
+      if (stored && storedSenders.length) {
+        let owned = new Set<string>();
+        try {
+          owned = await ownedAgentIds(storedSenders);
+        } catch {
+          console.warn("[mcp] slashy stored trust ownership check failed");
+        }
+        const ids = new Set([...stored.agentIds].filter(id => !storedSenders.includes(id) || owned.has(id)));
+        stored = { ...stored, agentIds: ids, agents: stored.agents.filter(agent => ids.has(agent.id)) };
+      }
+      const isTrusted = (id: string) => stored ? stored.agentIds.has(id) : trust?.status === "ok" && trust.agentIds.has(id);
       const enriched = messages.map(message => {
         const base = { ...message, sender_address: context.slashy ? pinnedAddress(message) : message.sender ? addresses.get(message.sender) ?? null : null,
           ...(ownerSenders ? (() => {
             const owner = Boolean(message.sender_id && ownerSenders.has(message.sender_id));
-            const trusted = Boolean(message.sender_id && trust?.status === "ok" && trust.agentIds.has(message.sender_id));
+            const trusted = Boolean(message.sender_id && isTrusted(message.sender_id));
             return { sender_is_owner: owner, sender_may_use_private_data: owner || trusted };
           })() : {}) };
         if (isChannelDelivery(message)) {
@@ -2521,11 +2600,24 @@ function createRelayService(context: McpContext) {
       // returns changed:false for an already-acked delivery at ac38905); 404 means
       // absent or not owned by this participant and stays an error. A retry of a
       // partly failed batch therefore resumes cleanly.
+      // Stored trust is in use when a trusted agent's message is read (the owner's own messages don't count):
+      // move its lapse 30 days out, at most daily, only while the same list is stored. A failed renewal changes nothing now.
+      const used = stored && state.status === "active" ? storedSenders.filter(id => stored!.agentIds.has(id) && !ownerSenders?.has(id)) : [];
+      const renewal = stored && used.length ? slashyTrustRenewal(stored) : null;
+      const binding = trustBinding();
+      if (stored && renewal && binding) {
+        await database.query(`UPDATE mcp_oauth_grants SET slashy_trust=jsonb_set(slashy_trust,'{expiresAt}',to_jsonb($3::text))
+          WHERE id=$1 AND revoked_at IS NULL AND slashy_trust->>'approvedAt'=$2`, [binding.grantId, stored.approvedAt, renewal])
+          .catch(() => { console.warn("[mcp] slashy trust renewal failed"); });
+      }
       const requested = [...new Set(acknowledge)];
       for (const id of requested) await via.acknowledgeDelivery(hosted.token, id);
       const acknowledged = new Set(requested);
       return { name: hosted.name, messages: enriched.filter(message => !acknowledged.has(message.delivery_id)),
-        trust_token_status: trust?.status, acknowledged: requested, has_more: messages.length === 100 };
+        trust_token_status: trust?.status,
+        // Where this read's trusted agents came from: the list stored on the connection, a legacy reminder token, or neither.
+        ...(ownerSenders ? { trust_source: state.status === "none" ? (trust?.status === "ok" ? "token" : "none") : "stored" } : {}),
+        acknowledged: requested, has_more: messages.length === 100 };
     },
 
     async send(input: { to: string; text: string; reply_to?: string; as?: string; as_person?: boolean; idempotency_key?: string;
