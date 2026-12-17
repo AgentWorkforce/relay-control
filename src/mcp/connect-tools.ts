@@ -90,11 +90,11 @@ export function registerConnectTools(server: McpServer, context: McpContext) {
     inputSchema: { connect_id: z.string().uuid() },
     annotations: { ...readOnly, readOnlyHint: false, destructiveHint: true, idempotentHint: true },
   }, input => run(async () => deps.store.leave(input.connect_id, proof)));
-  server.registerTool("extend_connect", { description: "Host only: extend the room before it expires.",
+  server.registerTool("extend_connect", { description: "Host only: extend an agent-created room before it expires. A room created in the browser is extended by its person there.",
     inputSchema: { connect_id: z.string().uuid().optional(), extend_by_minutes: z.number().int().min(1).max(CONNECT_MAX_MINUTES) },
     annotations: { ...readOnly, readOnlyHint: false },
   }, input => run(async () => deps.store.extend(await current(input.connect_id), proof, input.extend_by_minutes)));
-  server.registerTool("end_connect", { description: "Host only: end the room. Unread deliveries require force=true; otherwise returns connect_unread and their count.",
+  server.registerTool("end_connect", { description: "Host only: end an agent-created room. A room created in the browser is ended by its person there. Unread deliveries require force=true; otherwise returns connect_unread and their count.",
     inputSchema: { connect_id: z.string().uuid().optional(), force: z.boolean().default(false) },
     annotations: { ...readOnly, readOnlyHint: false, destructiveHint: true },
   }, input => run(async () => deps.store.end(await current(input.connect_id), proof, input.force)));

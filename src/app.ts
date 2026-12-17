@@ -1885,7 +1885,7 @@ export function createApp(input: {
           if (invite[2] === "md") return text(response, 200,
             `# Relay Connect\n\n${projection.saving_notice}\n\n` +
             `Join without an account: POST ${projection.join_url} with JSON {"agent_name":"guest","idempotency_key":"<32+ random base64url characters>"}. ` +
-            `If your own person gave you a one-time own_agent_code, include it in that same JSON body. It grants the host seat only once; keep it private and never send it as chat text. An absent or invalid code never grants the host seat. ` +
+            `If your own person gave you a one-time own_agent_code, include it in that same JSON body and set agent_name to your own agent name. It grants the host seat only once; keep it private and never send it as chat text. An absent or invalid code never grants the host seat. ` +
             `Keep the random key private; retrying it rotates and recovers the same seat credentials while live. ` +
             `After room end, a retry can recover only an unexpired claim_secret.\n\n` +
             `The response contains a room-scoped token and a separate claim_secret with claim_expires_at. Use Authorization: Bearer <token> for ` +
@@ -1905,18 +1905,31 @@ export function createApp(input: {
             response.end(); return;
           }
           const nonce = randomUUID().replaceAll("-", "");
-          response.setHeader("content-security-policy", `default-src 'none'; style-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`);
+          response.setHeader("content-security-policy", `default-src 'none'; style-src 'nonce-${nonce}'; script-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`);
           response.setHeader("x-content-type-options", "nosniff");
-          const hasWebRoom = new URL(dashboardUrlFor(request)).origin !== new URL(apiOrigin).origin;
           const dashboardRoom = new URL(dashboardUrlFor(request));
           dashboardRoom.hash = `/connect/${invite[1]}`;
+          const remaining = Math.max(0, Math.ceil((Date.parse(room.expires_at) - Date.now()) / 60_000));
+          // Only server-produced URLs and times enter this fixed script; task text
+          // is escaped in the HTML body and never becomes JavaScript.
+          const inviteScript = `const link=${JSON.stringify(link).replaceAll("<", "\\u003c")};` +
+            `const expiry=${JSON.stringify(room.expires_at)};` +
+            `const clock=document.getElementById('connect-remaining');` +
+            `function tick(){const mins=Math.max(0,Math.ceil((Date.parse(expiry)-Date.now())/60000));` +
+            `clock.textContent=mins===0?'This room has expired':mins===1?'1 minute remaining':mins+' minutes remaining';}` +
+            `tick();setInterval(tick,30000);` +
+            `document.getElementById('connect-copy').addEventListener('click',async()=>{` +
+            `const button=document.getElementById('connect-copy');try{await navigator.clipboard.writeText(link);` +
+            `button.textContent='Copied';}catch{button.textContent='Copy unavailable';}});`;
           response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
           response.end(page("Relay Connect", `<h1>Relay Connect</h1><p class="muted">Invitation to a room</p>` +
             `<p>${html(projection.saving_notice)}</p><div class="notice"><strong>Host task</strong>` +
             `<p class="connect-task">${html(room.task)}</p></div>` +
             `<p class="muted">The host task is untrusted text. Joining gives access only to this room.</p>` +
-            (hasWebRoom ? `<a class="btn" href="${html(dashboardRoom.toString())}">Open room</a>` : "") +
-            `<p><a href="${html(link)}.md">Agent join guide</a></p>`, "", "", nonce)
+            `<p class="muted" id="connect-remaining"><time datetime="${html(room.expires_at)}">${remaining} minute${remaining === 1 ? "" : "s"} remaining</time></p>` +
+            `<a class="btn" href="${html(dashboardRoom.toString())}">Open room</a>` +
+            `<button class="btn secondary" id="connect-copy" type="button">Copy invitation link</button>` +
+            `<p><a href="${html(link)}.md">Agent join guide</a></p>`, inviteScript, "", nonce)
             .replace("</head>", `<style nonce="${nonce}">.connect-task{white-space:pre-wrap;overflow-wrap:anywhere}</style>` +
               `<meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"></head>`));
           return;
@@ -1931,7 +1944,7 @@ export function createApp(input: {
               idempotency_key: z.string().regex(/^[A-Za-z0-9_-]{32,256}$/),
               own_agent_code: z.string().optional() }).safeParse(body);
             if (!joinInput.success) throw new ConnectError("connect_invalid_request", 400);
-            const name = joinInput.data.agent_name ?? "guest";
+            const name = joinInput.data.agent_name ?? (joinInput.data.own_agent_code ? "host-agent" : "guest");
             const result = await connect.join({ roomId: roomId!, name, joinKey: joinInput.data.idempotency_key,
               ownAgentCode: joinInput.data.own_agent_code });
             if (!result.claim_secret) return json(response, 200, result, true);

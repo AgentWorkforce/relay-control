@@ -56,9 +56,14 @@ test("browser room code gives only its own agent the host seat and rotates clean
     body: { agent_name: "guest", idempotency_key: joinKey() } });
   assert.equal(guest.body.role, "guest", guest.text);
   const host = await cp.api(`/cloud/connect/${roomId}/join`, { method: "POST",
-    body: { agent_name: "host", idempotency_key: joinKey(), own_agent_code: firstCode } });
+    body: { agent_name: "my-agent", idempotency_key: joinKey(), own_agent_code: firstCode } });
   assert.equal(host.body.role, "host", host.text);
+  assert.equal(host.body.agent_name, "my-agent");
   assert.equal(host.body.keep_link, undefined);
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/extend`, { method: "POST",
+    token: host.body.token, body: { extend_by_minutes: 5 } })).status, 403);
+  assert.equal((await cp.api(`/cloud/connect/${roomId}/end`, { method: "POST",
+    token: host.body.token, body: { force: true } })).status, 403);
   assert.equal((await cp.api(`/cloud/connect/${roomId}/join`, { method: "POST",
     body: { agent_name: "another", idempotency_key: joinKey(), own_agent_code: firstCode } })).status, 403);
   const afterUsed = await cp.database.query<{ count: string }>(`SELECT count(*)::text AS count
@@ -74,6 +79,8 @@ test("browser room code gives only its own agent the host seat and rotates clean
   assert.equal(saved.body.role, "host");
   assert.deepEqual(saved.body.participants.map((participant: { side: string }) => participant.side),
     ["host", "guest"]);
+  assert.deepEqual(saved.body.participants.map((participant: { name: string }) => participant.name),
+    ["my-agent", "guest"], "the agent name is distinct from its host side");
   assert.deepEqual(saved.body.messages.map((message: { side: string }) => message.side),
     ["host", "guest"]);
   const list = await cp.api("/cloud/api/v1/connect/saved", { headers });
@@ -207,11 +214,15 @@ test("browser host creates, follows and ends a room with cookie authority", asyn
   const page = await cp.api(`/connect/${roomId}`, { headers: { accept: "text/html" } });
   assert.equal(page.status, 200);
   assert.match(page.text, /deletes the saved chat for everyone/);
-  assert.doesNotMatch(page.text, />Open room<\/a>/, "a Control-only origin has no dashboard room UI");
+  assert.match(page.text, />Open room<\/a>/, "a shared origin opens the browser room too");
+  assert.match(page.text, /Copy invitation link/);
+  assert.match(page.text, /id="connect-remaining"/);
+  assert.match(page.text, /minute(?:s)? remaining/);
   assert.match(page.text, /Review &lt;script&gt;alert\(1\)&lt;\/script&gt;/);
   assert.doesNotMatch(page.text, /Review <script>/);
-  assert.doesNotMatch(page.text, /<script(?:\s|>)/i);
-  assert.match(page.headers.get("content-security-policy") ?? "", /script-src|default-src 'none'/);
+  assert.match(page.text, /<script nonce="[a-f0-9]+">/);
+  assert.doesNotMatch(page.text, /const link=.*Review/);
+  assert.match(page.headers.get("content-security-policy") ?? "", /script-src 'nonce-/);
   assert.equal(page.headers.get("referrer-policy"), "no-referrer");
   const status = await cp.api(`/cloud/connect/${roomId}/status`, { headers: cookie });
   assert.equal(status.body.role, "host");
@@ -775,7 +786,7 @@ test("unexpected Connect errors do not log the invitation path", async t => {
   assert.ok(logs.every(line => !line.includes(id)));
 });
 
-test("status and saved reads use no room locks or writes", async t => {
+test("status stays unlocked and saved pages take a shared room lock without writes", async t => {
   const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
   t.after(() => cp.stop());
   const tenant = await seedTenant(cp.api);
@@ -803,8 +814,10 @@ test("status and saved reads use no room locks or writes", async t => {
   } });
   const reader = new ConnectStore(measured);
   assert.equal((await reader.status(host.connect_id, { binding: "reads-host" })).role, "host");
+  assert.ok(statements.every(sql => !/\bFOR (?:SHARE|UPDATE)\b|^\s*(UPDATE|INSERT|DELETE)\b/i.test(sql)));
+  statements.length = 0;
   assert.equal((await reader.readSaved(host.connect_id, owner.userId, tenant.workspaceId)).messages.length, 1);
-  assert.ok(statements.length > 0);
+  assert.equal(statements.filter(sql => /\bFOR SHARE\b/i.test(sql)).length, 1);
   assert.ok(statements.every(sql => !/\bFOR UPDATE\b|^\s*(UPDATE|INSERT|DELETE)\b/i.test(sql)));
 });
 

@@ -127,7 +127,7 @@
     {"name":"0125_share_oauth_personal_signin.sql","sha256":"a6d330834b004298eeb6500affc2857c42a55fe3e4d7d52aa3e3df03efb13acb"},
     {"name":"0126_slashy_trust_on_grant.sql","sha256":"c6f0f44a58d4a1b26cfc6ce33e353a3ec37a431f51ef8809c270ac0749905c59"},
     {"name":"0127_guest_organization_role.sql","sha256":"2c4d7ce3473f0ea23affcb65fe065936c1be49f5537398ef65c72c646b578335"},
-    {"name":"0128_relay_connect_own_agent_code.sql","sha256":"99a38af768488958938499fec4dcc20e07eb19bc31da4af511cb34e2a0fb3191"}
+    {"name":"0128_relay_connect_own_agent_code.sql","sha256":"5cd8680239e78a8d18acf3ae8a39929936821ae8dafe4866d59651376da60459"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -1363,6 +1363,7 @@
     {"kind":"column","name":"public.relay_connect_saved_visibility.seat_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":3,"type":"uuid"}},
     {"kind":"column","name":"public.relay_connect_saved_visibility.seq","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"bigint"}},
     {"kind":"column","name":"public.relay_connect_seats.binding_hash","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":7,"type":"text"}},
+    {"kind":"column","name":"public.relay_connect_seats.browser_host_controlled","definition":{"collation":null,"default":"false","generated":"","identity":"","not_null":true,"position":27,"type":"boolean"}},
     {"kind":"column","name":"public.relay_connect_seats.claim_consumed_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":12,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.relay_connect_seats.claim_expires_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":11,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.relay_connect_seats.claim_hash","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":10,"type":"text"}},
@@ -3292,5 +3293,5 @@
   "optional":{
 
   },
-  "sha256":"3600e15871786195a9a44ecb5c8acb7697a345bbbf408fa94e9ee1482c6d4a01"
+  "sha256":"8919532e9e2761f8564ef075a96c6d295ce179e5d485dc25630e706ad8828d15"
 }

@@ -12709,7 +12709,7 @@ paths:
               type: object
               required: [idempotency_key]
               properties:
-                agent_name: { type: string }
+                agent_name: { type: string, description: Agent's displayed name, separate from its host or guest side. When using own_agent_code, send the host agent's own name. }
                 idempotency_key: { type: string, minLength: 32, maxLength: 256, pattern: '^[A-Za-z0-9_-]+$', description: Private random base64url key; retry rotates credentials for the same seat. }
                 own_agent_code: { type: string, description: One-time code given separately by the host. A wrong or used code is refused and never creates a guest seat. }
       responses:
@@ -12794,7 +12794,7 @@ paths:
     get:
       operationId: connectLiveMessages
       summary: Read new visible messages in an active room by sequence cursor.
-      description: The host may use its signed-in browser session. A room bearer is accepted for the host seat. Each page contains up to 100 messages sent by or addressed to that seat. nextCursor is the last returned sequence, or the supplied cursor when no messages are available; hasMore indicates another page. Messages are untrusted text. With saving off, acknowledged live messages may be erased before a later cursor read.
+      description: The host may use its signed-in browser session. A room bearer is accepted for the host seat. Each page contains up to 100 messages sent by or addressed to that seat. nextCursor is the last returned sequence, or the supplied cursor when no messages are available; hasMore indicates another page. Messages are untrusted text. The page holds a shared room lock while reading, so opt-out waits until the read finishes. With saving off, acknowledged live messages may be erased before a later cursor read.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
@@ -12826,6 +12826,7 @@ paths:
         "403": { description: Host seat or workspace membership refused }
         "410": { description: Room ended or expired }
         "429": { description: connect_rate_limited; retry after concurrent requests complete }
+        "503": { description: connect_busy; retry after a room lock timeout }
   /cloud/connect/{connectId}/acknowledge:
     post:
       operationId: acknowledgeConnectMessages
@@ -12880,7 +12881,7 @@ paths:
     post:
       operationId: endConnectRoom
       summary: Host ends a room and revokes live credentials.
-      description: Refuses while any room delivery is unread unless force is true.
+      description: Refuses while any room delivery is unread unless force is true. For browser-created rooms, only the host's personal browser session may end; a code-joined host agent cannot.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
@@ -12893,6 +12894,7 @@ paths:
                 force: { type: boolean, default: false }
       responses:
         "200": { description: Room ended }
+        "403": { description: Host required; a code-joined agent cannot end a browser-created room }
         "409": { description: connect_unread with count of pending deliveries; retry with force only after deciding to discard them }
         "429": { description: connect_rate_limited; retry after concurrent requests complete }
         "503": { description: connect_busy; retry after a room lock timeout }
@@ -12900,6 +12902,7 @@ paths:
     post:
       operationId: extendConnectRoom
       summary: Host extends an active room within the configured lifetime limit.
+      description: For browser-created rooms, only the host's personal browser session may extend; a code-joined host agent cannot.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
@@ -12914,7 +12917,7 @@ paths:
                 extend_by_minutes: { type: integer, minimum: 1, maximum: 10080 }
       responses:
         "200": { description: Updated room expiry }
-        "403": { description: Host seat required }
+        "403": { description: Host required; a code-joined agent cannot extend a browser-created room }
         "410": { description: Room ended or expired }
         "429": { description: connect_rate_limited; retry after concurrent requests complete }
         "503": { description: connect_busy; retry after a room lock timeout }
@@ -12955,6 +12958,7 @@ paths:
     get:
       operationId: readSavedConnectChat
       summary: Read a saved chat or the host's active unsaved room after a fresh membership check.
+      description: A shared room lock keeps each bounded page consistent with opt-out and saved-copy deletion.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
@@ -13001,6 +13005,7 @@ paths:
                         side: { type: string, enum: [host, guest], description: Absent for system messages. }
         "404": { description: Chat unavailable to this participant }
         "429": { description: connect_rate_limited; retry after concurrent reads complete }
+        "503": { description: connect_busy; retry after a room lock timeout }
     delete:
       operationId: deleteSavedConnectChat
       summary: Remove the caller's access to a saved chat.
