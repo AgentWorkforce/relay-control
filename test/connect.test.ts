@@ -289,6 +289,39 @@ test("saved chat pages all present seats before bounded former participant histo
   assert.equal((await cp.api(`${path}?participantsCursor=invalid`, { token: tenant.ownerToken })).status, 400);
 });
 
+test("former participant cursor keeps PostgreSQL microseconds across a page boundary", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const rooms = new ConnectStore(cp.database);
+  const host = await rooms.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
+    userId: owner.userId, binding: joinKey(), task: "Microsecond page", name: "host", minutes: 60,
+    origin: cp.config.dashboardUrl });
+  await cp.database.query(`INSERT INTO relay_connect_seats
+    (id,room_id,role,name,joined_at,left_at,participated_at)
+    SELECT gen_random_uuid(),$1,'guest','micro-' || g,
+      '2026-12-17T12:00:00Z'::timestamptz + g * interval '1 microsecond',
+      now(),'2026-12-17T12:00:00Z'::timestamptz + g * interval '1 microsecond'
+    FROM generate_series(1,34) g`, [host.connect_id]);
+  const path = `/cloud/api/v1/connect/saved/${host.connect_id}`;
+  const first = await cp.api(path, { token: tenant.ownerToken });
+  assert.equal(first.status, 200, first.text);
+  assert.equal(first.body.participants.length, 33);
+  assert.equal(typeof first.body.participantsNextCursor, "string");
+  const decoded = JSON.parse(Buffer.from(first.body.participantsNextCursor, "base64url").toString("utf8"));
+  assert.match(decoded[0], /\.\d{6}Z$/);
+  const second = await cp.api(`${path}?participantsCursor=${first.body.participantsNextCursor}`,
+    { token: tenant.ownerToken });
+  assert.equal(second.status, 200, second.text);
+  assert.equal(second.body.participants.length, 3);
+  assert.equal(second.body.participantsNextCursor, null);
+  const names = [...first.body.participants.slice(1), ...second.body.participants.slice(1)]
+    .map((seat: { name: string }) => seat.name);
+  assert.equal(new Set(names).size, 34, "no adjacent microsecond was skipped or repeated");
+});
+
 test("older servers can insert rooms, seats and messages without the new nullable columns", async t => {
   const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
   t.after(() => cp.stop());

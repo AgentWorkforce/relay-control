@@ -11,8 +11,8 @@ export const CONNECT_WAITERS_PER_POD = 200;
 const CONNECT_SAVED_PAGE_BYTES = 256 * 1024;
 const CONNECT_FORMER_PARTICIPANTS_PAGE = 32;
 
-function participantCursor(row: { joined_at: Date; id: string }): string {
-  return Buffer.from(JSON.stringify([row.joined_at.toISOString(), row.id])).toString("base64url");
+function participantCursor(row: { joined_at_cursor: string; id: string }): string {
+  return Buffer.from(JSON.stringify([row.joined_at_cursor, row.id])).toString("base64url");
 }
 
 function parseParticipantCursor(cursor?: string): [string | null, string | null] {
@@ -22,7 +22,10 @@ function parseParticipantCursor(cursor?: string): [string | null, string | null]
     const parsed: unknown = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
     if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[0] !== "string" ||
       typeof parsed[1] !== "string" || !/^[0-9a-f-]{36}$/.test(parsed[1]) ||
-      new Date(parsed[0]).toISOString() !== parsed[0]) throw new Error("invalid cursor");
+      !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/.test(parsed[0]))
+      throw new Error("invalid cursor");
+    const milliseconds = parsed[0].replace(/\.(\d{3})\d{3}Z$/, ".$1Z");
+    if (new Date(milliseconds).toISOString() !== milliseconds) throw new Error("invalid cursor");
     return [parsed[0], parsed[1]];
   } catch { throw new ConnectError("connect_invalid_cursor", 400); }
 }
@@ -1149,10 +1152,11 @@ export class ConnectStore {
       if (!access.rows.length) throw missing();
       const viewer = access.rows[0]!;
       type ParticipantRow = { id: string; name: string; role: "host" | "guest";
-        joined_at: Date; left_at: Date | null; agent_departed_at: Date | null };
+        joined_at: Date; joined_at_cursor: string; left_at: Date | null; agent_departed_at: Date | null };
       const roomActive = room.state === "active" && room.expires_at > this.now();
       const present = roomActive ? (await tx.query<ParticipantRow>(`SELECT id,name,role,joined_at,left_at,
-        agent_departed_at FROM relay_connect_seats WHERE room_id=$1 AND (participated_at IS NOT NULL OR
+        agent_departed_at,to_char(joined_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS joined_at_cursor
+        FROM relay_connect_seats WHERE room_id=$1 AND (participated_at IS NOT NULL OR
           role='guest' OR (role='host' AND (browser_host_controlled=false OR token_hash IS NOT NULL OR binding_hash IS NOT NULL)))
         AND left_at IS NULL AND agent_departed_at IS NULL
         AND ($2::text='host' OR (joined_at<=COALESCE($3::timestamptz,'infinity'::timestamptz)
@@ -1160,7 +1164,8 @@ export class ConnectStore {
         ORDER BY CASE WHEN role='host' THEN 0 ELSE 1 END,joined_at,id`,
         [roomId, viewer.role, viewer.left_at, viewer.joined_at])).rows : [];
       const former = await tx.query<ParticipantRow>(`SELECT id,name,role,joined_at,left_at,
-        agent_departed_at FROM relay_connect_seats WHERE room_id=$1 AND (participated_at IS NOT NULL OR
+        agent_departed_at,to_char(joined_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS joined_at_cursor
+        FROM relay_connect_seats WHERE room_id=$1 AND (participated_at IS NOT NULL OR
           role='guest' OR (role='host' AND (browser_host_controlled=false OR token_hash IS NOT NULL OR binding_hash IS NOT NULL)))
         AND ($2::boolean=false OR left_at IS NOT NULL OR agent_departed_at IS NOT NULL)
         AND ($3::timestamptz IS NULL OR (joined_at,id)<($3::timestamptz,$4::uuid))
