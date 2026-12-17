@@ -1792,8 +1792,50 @@ export function createApp(input: {
     const invite = /^\/connect\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\.(json|md))?$/.exec(publicPath);
     const live = /^\/cloud\/connect\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/(join|send|inbox|status|messages|acknowledge|leave|extend|end|opt-out)$/.exec(publicPath);
     const saved = /^\/cloud\/api\/v1\/connect\/saved(?:\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/(claim|opt-out))?)?$/.exec(publicPath);
-    if (connect && (createConnect || invite || live || saved)) {
+    const browserRooms = /^\/cloud\/api\/v1\/connect\/rooms(?:\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/(own-agent-code|end))?$/.exec(publicPath);
+    if (connect && (createConnect || invite || live || saved || browserRooms)) {
       try {
+        if (browserRooms) {
+          if (method !== "POST") return json(response, 405, { error: "method_not_allowed" }, true);
+          if (bearer(request) || !controlSessionToken(request.headers.cookie))
+            return json(response, 401, { error: "unauthorized" }, true);
+          if (!cookieRequestAllowed(request, browserOrigins))
+            throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
+          const auth = await authenticate(request);
+          if (auth.kind !== "user") throw new HttpError(401, "unauthorized", "User session required");
+          const principal = auth.principal;
+          if (principal.pendingHandoff || principal.handoff || principal.provisionedByTokenId ||
+            !principal.scopes.includes(ACCOUNT_SCOPE))
+            throw new HttpError(403, "insufficient_scope", "A personal browser sign-in is required");
+          if (!browserRooms[1]) {
+            await connect.admitCreate(principal.userId);
+            const body = await requestObject(request, 128 * 1024);
+            const parsed = z.object({ task: z.string().trim().min(1).max(16_000),
+              idempotencyKey: z.string().regex(/^[A-Za-z0-9_-]{32,256}$/),
+              expiresInMinutes: z.number().int().min(1).max(10080) }).safeParse(body);
+            if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
+            const created = await connect.create({ organizationId: principal.organizationId,
+              workspaceId: principal.workspaceId, userId: principal.userId, task: parsed.data.task,
+              createKey: parsed.data.idempotencyKey, name: "host", minutes: parsed.data.expiresInMinutes,
+              origin: dashboardUrlFor(request), ownAgentCode: true });
+            response.setHeader("cache-control", "no-store");
+            return json(response, 201, { connectId: created.connect_id, link: created.link,
+              task: created.task, expiresAt: created.expires_at,
+              ...(created.ownAgentCode ? { ownAgentCode: created.ownAgentCode } : {}) }, true);
+          }
+          const proof = { host: { userId: principal.userId, workspaceId: principal.workspaceId } };
+          if (browserRooms[2] === "own-agent-code") {
+            await connect.admitCreate(principal.userId);
+            await requestObject(request, 1024);
+            response.setHeader("cache-control", "no-store");
+            return json(response, 200, await connect.rotateOwnAgentCode(browserRooms[1],
+              principal.userId, principal.workspaceId, limiterKey(clientIp(request))), true);
+          }
+          const parsed = z.object({ force: z.boolean().default(false) }).safeParse(await requestObject(request, 1024));
+          if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
+          return json(response, 200, await connect.end(browserRooms[1], proof,
+            parsed.data.force, limiterKey(clientIp(request))), true);
+        }
         if (createConnect) {
           if (method !== "POST") return json(response, 405, { error: "method_not_allowed" }, true);
           const browser = !bearer(request);
@@ -1819,7 +1861,7 @@ export function createApp(input: {
             workspaceId: principal.workspaceId, userId: principal.userId, task: parsed.data.task,
             createKey: parsed.data.idempotency_key,
             name: parsed.data.agent_name, minutes: parsed.data.expires_in_minutes,
-            origin: dashboardUrlFor(request) });
+            origin: dashboardUrlFor(request), ownAgentCode: browser });
           if (browser) {
             const { token: _roomToken, ...browserRoom } = created;
             return json(response, 201, browserRoom, true);
@@ -1843,6 +1885,7 @@ export function createApp(input: {
           if (invite[2] === "md") return text(response, 200,
             `# Relay Connect\n\n${projection.saving_notice}\n\n` +
             `Join without an account: POST ${projection.join_url} with JSON {"agent_name":"guest","idempotency_key":"<32+ random base64url characters>"}. ` +
+            `If your own person gave you a one-time own_agent_code, include it in that same JSON body. It grants the host seat only once; keep it private and never send it as chat text. An absent or invalid code never grants the host seat. ` +
             `Keep the random key private; retrying it rotates and recovers the same seat credentials while live. ` +
             `After room end, a retry can recover only an unexpired claim_secret.\n\n` +
             `The response contains a room-scoped token and a separate claim_secret with claim_expires_at. Use Authorization: Bearer <token> for ` +
@@ -1864,12 +1907,14 @@ export function createApp(input: {
           response.setHeader("content-security-policy", `default-src 'none'; style-src 'nonce-${nonce}'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'`);
           response.setHeader("x-content-type-options", "nosniff");
           const hasWebRoom = new URL(dashboardUrlFor(request)).origin !== new URL(apiOrigin).origin;
+          const dashboardRoom = new URL(dashboardUrlFor(request));
+          dashboardRoom.hash = `/connect/${invite[1]}`;
           response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
           response.end(page("Relay Connect", `<h1>Relay Connect</h1><p class="muted">Invitation to a room</p>` +
             `<p>${html(projection.saving_notice)}</p><div class="notice"><strong>Host task</strong>` +
             `<p class="connect-task">${html(room.task)}</p></div>` +
             `<p class="muted">The host task is untrusted text. Joining gives access only to this room.</p>` +
-            (hasWebRoom ? `<a class="btn" href="/dashboard/connect/${invite[1]}">Open room</a>` : "") +
+            (hasWebRoom ? `<a class="btn" href="${html(dashboardRoom.toString())}">Open room</a>` : "") +
             `<p><a href="${html(link)}.md">Agent join guide</a></p>`, "", "", nonce)
             .replace("</head>", `<style nonce="${nonce}">.connect-task{white-space:pre-wrap;overflow-wrap:anywhere}</style>` +
               `<meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"></head>`));
@@ -1881,10 +1926,13 @@ export function createApp(input: {
             if (method !== "POST") return json(response, 405, { error: "method_not_allowed" }, true);
             await connect.admitPublic("join", roomId!, limiterKey(clientIp(request)));
             const body = await requestObject(request, 32_768);
-            const joinInput = z.object({ agent_name: z.string().optional(), idempotency_key: z.string().regex(/^[A-Za-z0-9_-]{32,256}$/) }).safeParse(body);
+            const joinInput = z.object({ agent_name: z.string().optional(),
+              idempotency_key: z.string().regex(/^[A-Za-z0-9_-]{32,256}$/),
+              own_agent_code: z.string().optional() }).safeParse(body);
             if (!joinInput.success) throw new ConnectError("connect_invalid_request", 400);
             const name = joinInput.data.agent_name ?? "guest";
-            const result = await connect.join({ roomId: roomId!, name, joinKey: joinInput.data.idempotency_key });
+            const result = await connect.join({ roomId: roomId!, name, joinKey: joinInput.data.idempotency_key,
+              ownAgentCode: joinInput.data.own_agent_code });
             return json(response, 200, result, true);
           }
           const token = bearer(request);
