@@ -392,6 +392,15 @@ test("a former guest's saved roster excludes people who joined after it left", a
   await rooms.leave(host.connect_id, { token: first.token });
   const second = await rooms.join({ roomId: host.connect_id, name: "later-guest", joinKey: joinKey() });
   await rooms.send(host.connect_id, { token: second.token }, "Later guest text");
+  await cp.database.query(`WITH anchor AS (SELECT date_trunc('milliseconds',now()) AS at)
+    UPDATE relay_connect_seats s SET
+      joined_at=anchor.at + (CASE WHEN s.name='first-guest' THEN 1 ELSE 3 END) * interval '1 microsecond',
+      left_at=CASE WHEN s.name='first-guest' THEN anchor.at + 2 * interval '1 microsecond' ELSE NULL END
+    FROM anchor WHERE s.room_id=$1 AND s.name IN ('first-guest','later-guest')`, [host.connect_id]);
+  const separated = await cp.database.query<{ separated: boolean }>(`SELECT first.left_at<later.joined_at AS separated
+    FROM relay_connect_seats first JOIN relay_connect_seats later ON later.room_id=first.room_id
+    WHERE first.room_id=$1 AND first.name='first-guest' AND later.name='later-guest'`, [host.connect_id]);
+  assert.equal(separated.rows[0]?.separated, true, "seats are separated by one microsecond");
   const laterMember = await cp.api(`/api/v1/organizations/${tenant.organizationId}/memberships`, {
     method: "POST", token: cp.config.bootstrapToken,
     body: { email: "later-connect-guest@example.test", name: "Later guest", role: "member" } });
