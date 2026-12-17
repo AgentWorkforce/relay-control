@@ -560,6 +560,7 @@ export function createMcpHandler(input: {
       now: input.now,
       ...(chatEvents ? { chatEventsEndpoint: new URL(`/cloud${CHATGPT_EVENTS_PATH}`, config.publicBaseUrl).href } : {}),
       desktopCall,
+      ...((body as { method?: unknown } | null)?.method === "tools/list" ? { listingTools: true } : {}),
       ...(oauth ? { oauth } : {}),
       ...(agentIdentity ? { agentIdentity } : {}),
       readHistory: historyReader(config, principal, workspace, token),

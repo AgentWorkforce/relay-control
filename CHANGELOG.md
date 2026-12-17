@@ -5,6 +5,8 @@ assigned at release.
 
 ## Unreleased
 
+- Fixed: a Desktop-managed chat (Copilot, Claude, Codex, Cursor, Antigravity) that filled in `as` with its own name had its Relay message refused, and its owner requests reported as not found. Its own name or address is now accepted and the call acts as the verified chat. Another agent's name is still refused, now saying that nothing was sent and to call again without `as`. Managed chats are no longer offered `as`, `as_person` or `hosted` in `tools/list`. No configuration change or migration.
+
 - Added: `list_relay_spawn_targets` reports each target's per-harness subscription usage (`usage.<harness>`: `used_percent`, `exhausted`, `limited_until`, `plan`, `observed_at`, `windows`) from the relay node's `spawn:<harness>` capability. With `harness`, a target whose login for that harness is exhausted (no `limited_until`, or one still ahead) has `admissible: false`, is not offered as an alternative, and ranks after targets that are not limited. Launches are not refused for usage. No migration.
 
 - Added: the `push` delegation class, for opening a pull request (`owner/repo:pr-open:<head>[-><base>]`) or pushing a feature branch (`owner/repo:<branch>@<sha>`). Presets and legacy rules do not cover it. A branch push cannot be redeemed here, because relay-control does not read GitHub. No migration.

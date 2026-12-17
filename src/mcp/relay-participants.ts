@@ -152,7 +152,7 @@ const CODEX_SENDER_GUIDANCE = {
   codex_sender_unverified: "The current Codex DM sender could not be verified right now. Retry shortly. You can still reply to messages in your original DM conversations.",
   codex_sender_marker_mismatch: "The Codex DM sender and original registration disagree about the rename. Let Agent Relay Desktop finish syncing the rename and retry. You can still reply to messages in your original DM conversations.",
 };
-export const MANAGED_AS_REFUSED = "This managed chat can only act as its verified desktop identity.";
+export const MANAGED_AS_REFUSED = "Nothing was sent or changed. This managed chat can only act as its verified desktop identity. Call again without as, as_person or hosted.";
 export const MANAGED_JOIN_REFUSED = "This chat can only use its verified desktop identity.";
 /** A managed join never changes the desktop identity's card, so its description is not applied. */
 export const MANAGED_JOIN_DESCRIPTION_IGNORED = "The description was not applied: joining does not change this desktop identity's card. Use set_relay_agent_card to change it.";
@@ -702,12 +702,22 @@ function createRelayService(context: McpContext) {
     return row ? verifiedDesktop(row) : null;
   }
 
-  /** Managed calls cannot choose another actor. */
+  /** Whether `as` names this call's own verified chat: its name or address, or a renamed Codex chat's synced sender. */
+  async function ownManagedName(as: string): Promise<boolean> {
+    const { sender, original } = await directDesktop();
+    const wanted = as.trim().toLowerCase();
+    return [sender, original].some(own => own !== null && [own.name, own.address].some(value => value?.toLowerCase() === wanted));
+  }
+
+  /**
+   * Managed calls cannot choose another actor. Models do fill in `as` with the
+   * chat's own name; that selects nobody else, so it is accepted (as join_relay
+   * accepts it) and the call acts as the verified identity, as without it.
+   */
   async function managedActorOnly(as?: string, alternate = false) {
-    if (managed && (as || alternate)) {
-      await desktop();
-      throw new RelayToolError(MANAGED_AS_REFUSED);
-    }
+    if (!managed || (!as && !alternate)) return;
+    await desktop();
+    if (alternate || !await ownManagedName(as!)) throw new RelayToolError(MANAGED_AS_REFUSED);
   }
 
   /**
@@ -1771,8 +1781,8 @@ function createRelayService(context: McpContext) {
       throw error;
     };
     if (managed) {
-      if (as) return null;
       const identity = await desktop().catch(none);
+      if (identity && as && !await ownManagedName(as)) return null;
       return identity ? { agentId: identity.agentId, name: identity.name } : null;
     }
     if (!as) {

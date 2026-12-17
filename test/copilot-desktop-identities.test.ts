@@ -21,8 +21,8 @@ async function rpc(origin: string, token: string, body: unknown, path = MCP_PATH
 }
 
 /** A verified Desktop with one synced Copilot chat identity, its signing key and a Copilot provider credential. */
-async function copilotDesktop(t: TestContext) {
-  const env = await copilotDesktopSetup(t);
+async function copilotDesktop(t: TestContext, overrides: Parameters<typeof copilotDesktopSetup>[3] = {}) {
+  const env = await copilotDesktopSetup(t, {}, undefined, overrides);
   const parent = await env.desktopSignIn({ hostName: "sf-mini" });
   const signer = await copilotSigner();
   const sourceId = "desktop-source-copilot";
@@ -137,8 +137,53 @@ test("a signed Copilot call joins and sends as the verified desktop identity; th
   assert.equal(hosted.rows.length, 0);
 
   // Managed calls cannot choose another actor.
-  const as = await rpc(env.origin, secret, await call("send_relay_message", { to: "peer", text: "x", as: "someone" }));
-  assert.equal(as.body.result.isError, true);
+  const posts = () => env.world.bodies.filter((row) => row.method === "POST" && row.path === "/v1/dm").length;
+  const before = posts();
+  for (const other of [{ as: "someone" }, { as: "peer" }, { as: `peer@cloud-${chat.id}` }, { as_person: true }]) {
+    const as = await rpc(env.origin, secret, await call("send_relay_message", { to: "peer", text: "x", ...other }));
+    assert.equal(as.body.result.isError, true, JSON.stringify(other));
+    assert.match(as.body.result.content[0].text, /^Nothing was sent or changed\. .*Call again without as/, JSON.stringify(other));
+  }
+  assert.equal(posts(), before, "a refused actor sends nothing");
+});
+
+test("a managed chat may name itself in as, and the call acts as the verified identity", async (t) => {
+  const { env, secret, chat, call } = await copilotDesktop(t, { approvalsPageEnabled: true });
+  const posts = () => env.world.bodies.filter((row) => row.method === "POST" && row.path === "/v1/dm");
+  for (const [index, as] of ["copilot-chat", "Copilot-Chat", `copilot-chat@cloud-${chat.id}`].entries()) {
+    const sent = await rpc(env.origin, secret, await call("send_relay_message", { to: "peer", text: `own ${index}`, as }));
+    assert.notEqual(sent.body.result.isError, true, `${as}: ${JSON.stringify(sent.body.result)}`);
+    assert.equal(posts().length, index + 1, `${as} sends exactly once`);
+  }
+  assert.deepEqual(env.world.conversations.find((row) => row.participants.includes("peer"))?.participants.slice().sort(), ["copilot-chat", "peer"]);
+  for (const [tool, args] of [["relay_status", {}], ["check_relay_inbox", {}], ["read_relay_conversation", { agent: "peer" }]] as const) {
+    const own = await rpc(env.origin, secret, await call(tool, { ...args, as: "copilot-chat" }));
+    assert.notEqual(own.body.result.isError, true, `${tool}: ${JSON.stringify(own.body.result)}`);
+    const other = await rpc(env.origin, secret, await call(tool, { ...args, as: "peer" }));
+    assert.equal(other.body.result.isError, true, tool);
+  }
+  const asked = await rpc(env.origin, secret, await call("ask_owner_question", { question: "Ship it?", severity: "normal", idempotency_key: "own-name-question", as: "copilot-chat" }));
+  assert.notEqual(asked.body.result.isError, true, JSON.stringify(asked.body.result));
+  const request_id = asked.body.result.structuredContent.request_id as string;
+  const found = await rpc(env.origin, secret, await call("get_owner_question", { request_id, as: "copilot-chat" }));
+  assert.notEqual(found.body.result.isError, true, JSON.stringify(found.body.result));
+  const hidden = await rpc(env.origin, secret, await call("get_owner_question", { request_id, as: "peer" }));
+  assert.equal(hidden.body.result.isError, true);
+  const hosted = await env.database.query("SELECT 1 FROM hosted_relay_participants");
+  assert.equal(hosted.rows.length, 0);
+});
+
+test("tools/list offers a managed chat no choice of actor; other connections keep it", async (t) => {
+  const { env, parent, secret } = await copilotDesktop(t);
+  const fields = async (token: string) => {
+    const listed = await rpc(env.origin, token, { jsonrpc: "2.0", id: 1, method: "tools/list" });
+    const tools = listed.body.result.tools as { name: string; inputSchema: { properties?: Record<string, unknown> } }[];
+    assert.ok(tools.some((tool) => tool.name === "send_relay_message"));
+    return tools.filter((tool) => ["as", "as_person", "hosted"].some((field) => field in (tool.inputSchema.properties ?? {}))).map((tool) => tool.name);
+  };
+  assert.deepEqual(await fields(secret), []);
+  const hosted = await fields(parent.accessToken);
+  for (const tool of ["send_relay_message", "post_relay_channel", "ask_owner_question"]) assert.ok(hosted.includes(tool), tool);
 });
 
 test("a Copilot call without proof is unavailable, with no hosted fallback", async (t) => {
