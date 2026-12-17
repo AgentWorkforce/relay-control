@@ -55,7 +55,7 @@ export class McpOAuthConnection {
       FROM mcp_oauth_grants g
       JOIN mcp_oauth_sessions s ON s.grant_id=g.id AND s.token_family_id=g.token_family_id
         AND s.user_id=g.user_id AND s.organization_id=g.organization_id AND s.workspace_id=g.workspace_id
-      JOIN organization_memberships m ON m.organization_id=g.organization_id AND m.user_id=g.user_id
+      JOIN organization_memberships m ON m.organization_id=g.organization_id AND m.user_id=g.user_id AND m.role <> 'guest'
       JOIN workspaces w ON w.id=g.workspace_id AND w.organization_id=g.organization_id
       WHERE g.id=$1 AND g.client_id=$2 AND g.resource=$3 AND g.revoked_at IS NULL
         AND s.id=$4 AND s.access_token_hash=$5 AND s.revoked_at IS NULL AND s.access_token_expires_at>$6

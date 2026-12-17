@@ -35,7 +35,10 @@ export class SessionShareService {
   private now(): Date { return this.deps.now?.() ?? new Date(); }
   /** Membership checks on content paths must not strand a request on a stalled database. */
   private async ownerActive(row: ShareRow): Promise<boolean> {
-    try { return !!await this.deps.store.memberRole(row.owner_organization_id, row.owner_user_id, AbortSignal.timeout(3_000)); }
+    try {
+      const role = await this.deps.store.memberRole(row.owner_organization_id, row.owner_user_id, AbortSignal.timeout(3_000));
+      return role !== null && role !== "guest";
+    }
     catch { throw unavailable(); }
   }
   private async byToken(token: string): Promise<ShareRow | null> {

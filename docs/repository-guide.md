@@ -404,7 +404,7 @@ The internal reader contract is `POST /internal/v1/session-read/sessions` or
 secret. Control supplies `{ userId, orgId, workspaceId, audience, scopes:
 ["rth:read"], label? }`, with `refreshToken` instead of `label` on refresh.
 With `SESSION_READ_MINT_INCLUDE_ROLE=true` (default false) the body also
-carries `role: "owner" | "admin" | "member"`, the caller's live organization
+carries `role: "owner" | "admin" | "member" | "guest"`, the caller's live organization
 role ([docs/sessions-read-api.md](sessions-read-api.md#read-credentials)).
 `reader_kind: "browser" | "device" | "mcp"` is added for ordinary reads when
 `SESSION_READ_MINT_INCLUDE_READER_KIND=true`; unset, it is sent exactly when

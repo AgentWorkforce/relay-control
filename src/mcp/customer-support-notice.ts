@@ -67,7 +67,7 @@ export async function deliverCustomerSupportNotice(store: ControlPlaneStore, dep
       const current = await tx.query<{ organization_id: string; relaycast_workspace_id: string | null }>(
         `SELECT w.organization_id, w.relaycast_workspace_id
            FROM workspaces w
-           JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = $2
+           JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = $2 AND m.role <> 'guest'
           WHERE w.id = $1`,
         [notice.workspaceId, notice.userId]);
       const row = current.rows[0];

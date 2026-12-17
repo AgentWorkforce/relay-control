@@ -1,6 +1,6 @@
 # Reviewed target schema and verification scope
 
-`schema-manifest.json` is a committed reference built from all 124 checked-in
+`schema-manifest.json` is a committed reference built from all 125 checked-in
 Control migrations (including Codex sender adoption, Skip task grants, Grok
 routine receipts, the workspace group directory and the device web-session
 binding, operator-approved OP runtime authority, human inbox requests,
@@ -89,6 +89,11 @@ prior migration hashes remain unchanged.
 authorizations. The candidate generated in a disposable PostgreSQL 15 cluster adds
 exactly those four column definitions and the migration hash; all 3,151 prior catalogue entries
 and 122 prior migration hashes remain unchanged.
+
+0127 widens the `membership_role` and `invitation_role` CHECK constraints to allow
+`guest`. The candidate generated in a disposable PostgreSQL 15 cluster changes exactly
+those two definitions and adds the migration hash; it adds no catalogue objects, and all
+other entries and the 124 prior migration hashes remain unchanged.
 
 Every `verifyImport` report contains normalized `scope` (lowercase, sorted,
 deduplicated UUIDs, or `orgIds:null` for all) and `sourceOrganizationCensus`.

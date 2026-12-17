@@ -68,7 +68,7 @@ export class PipelineShareCheck implements SessionShareCheck {
     try { role = await this.store.memberRole(identity.ownerOrganizationId, identity.ownerUserId, deadline); }
     catch { throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable"); }
     if (deadline.aborted) throw new ShareError(503, "session_shares_unavailable", "Session shares are temporarily unavailable");
-    if (!role) return { eligible: false, reason: "not_owner" };
+    if (!role || role === "guest") return { eligible: false, reason: "not_owner" };
     const api = this.config.sessionReadApi!;
     // The owner identity is reconstructed solely from the stored row. When
     // mintReaderKind is false, no reader_kind field is sent to the issuer.

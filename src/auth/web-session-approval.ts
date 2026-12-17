@@ -185,7 +185,7 @@ export async function approveDeviceForWebSession(database: Database, input: {
     // Membership in the connection's workspace, in its organization, read under a share lock.
     const member = await tx.query<{ id: string }>(
       `SELECT w.id FROM workspaces w
-         JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = $2
+         JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = $2 AND m.role <> 'guest'
         WHERE w.id = $1 AND w.organization_id = $3
         FOR SHARE OF m`,
       [input.workspaceId, input.userId, input.organizationId],

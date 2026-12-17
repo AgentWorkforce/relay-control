@@ -300,6 +300,8 @@ test("temporary password: owners and admins only; admins only for members; not a
   assert.equal(adminOnOwner.body.error, "forbidden");
   assert.equal((await invite(ctx, admin, "another-admin@acme.test", "admin")).status, 403, "nor mint an admin's");
   assert.equal((await call(ctx.origin, temporaryFor(memberId), { cookie: admin, json: {} })).status, 201, "an admin may reset a member");
+  await joinWithTemporary(ctx, owner, "guest@acme.test", "guest");
+  assert.equal((await call(ctx.origin, temporaryFor(await userId(ctx, "guest@acme.test")), { cookie: admin, json: {} })).status, 201, "and a guest");
 
   assert.equal((await call(ctx.origin, temporaryFor(memberId), { json: {}, originHeader: null })).status, 401, "anonymous");
   assert.equal((await call(ctx.origin, temporaryFor(memberId), { cookie: owner, json: {}, originHeader: "https://evil.test" })).status, 403, "CSRF");

@@ -485,7 +485,7 @@ export async function hasNonClaimBinding(executor: SqlExecutor, workspaceId: str
   return rows.length > 0;
 }
 
-/** The person's live role in the workspace's organization, or null when they are not a member. */
+/** The person's live role in the workspace's organization, or null when they are not a member or are a guest, who holds no delegation authority. */
 export async function memberRole(executor: SqlExecutor, workspaceId: string, userId: string,
   lock = false): Promise<string | null> {
   if (!UUID.test(userId)) return null;
@@ -493,7 +493,7 @@ export async function memberRole(executor: SqlExecutor, workspaceId: string, use
   // concurrent removal serializes with what the transaction commits.
   const row = (await executor.query<{ role: string }>(
     `SELECT m.role FROM workspaces w
-       JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = $2
+       JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = $2 AND m.role <> 'guest'
        JOIN organizations o ON o.id = w.organization_id
       WHERE w.id = $1${lock ? " FOR SHARE OF m" : ""}`,
     [workspaceId, userId],

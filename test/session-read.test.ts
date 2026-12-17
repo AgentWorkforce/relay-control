@@ -249,6 +249,12 @@ test("SESSION_READ_MINT_INCLUDE_ROLE on: mint and refresh bodies carry the live 
     { method: "POST", token: env.pair.accessToken, body: { mode: "read" } });
   assert.equal(viaHistory.status, 200, viaHistory.raw);
   assert.equal(env.calls[0]!.body.role, "member");
+  // A guest gets no read token, so the read API is never asked for one.
+  await env.database.query("UPDATE organization_memberships SET role = 'guest' WHERE user_id = $1", [env.org.owner.id]);
+  env.calls.length = 0;
+  assert.equal((await env.post("session", { label: "MCP" })).status, 403);
+  assert.equal((await env.post("refresh", { refreshToken })).status, 403);
+  assert.deepEqual(env.calls, []);
 });
 
 test("readSessionBody adds role only when asked", () => {

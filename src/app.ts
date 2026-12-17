@@ -122,6 +122,8 @@ import {
 } from "./admin/staff-read-grants.js";
 import type { TelemetryModule } from "./telemetry/module.js";
 import { identityErrorResponse, type IdentityModule } from "./identity/routes.js";
+import { isRole, ROLE_INVALID } from "./identity/store.js";
+import { GUEST_REFUSAL, guestRouteAllowed } from "./auth/guest-access.js";
 import { SIGN_OUT_REVOKE_TIMEOUT_MS, sweepDeviceRevocations } from "./messaging/device-credentials.js";
 import { revokeRemovedMember, type MessagingDeps } from "./messaging/identity.js";
 import { createMessagingHandler, credentialJsonWriter, MessagingHttpError } from "./messaging/routes.js";
@@ -858,13 +860,14 @@ export function createApp(input: {
       if(request.headers.has("authorization")) return null;
       const token=controlSessionToken(request.headers.get("cookie"));
       if(!token) return null;
-      const principal=await store.authenticateAccessToken(token);
+      // Recognized so consent answers instead of looping through sign-in; workspaceAccess below refuses a guest.
+      const principal=await store.authenticateAccessToken(token,{allowGuest:true});
       return principal?{transport:"cookie" as const,principal}:null;
     },
     workspaceAccess:async principal=>{
       if(!(await store.readiness()).ready) return false;
       const workspace=await store.workspaceMembershipForUser(principal.workspaceId,principal.userId);
-      return workspace?.organizationId===principal.organizationId;
+      return workspace?.organizationId===principal.organizationId && workspace.role!=="guest";
     },
     workspaceLabel:async principal=>(await store.workspaceMembershipForUser(principal.workspaceId,principal.userId))?.name??principal.workspaceId,
     checkAgentNameAvailability:async(principal,name)=>{
@@ -977,12 +980,16 @@ export function createApp(input: {
     if (bootstrap && headerToken && secureEqual(token, config.bootstrapToken)) {
       return { kind: "bootstrap" };
     }
-    const principal = await store.authenticateAccessToken(token, { allowIosNative: true });
+    const principal = await store.authenticateAccessToken(token, { allowIosNative: true, allowGuest: true });
     if (!principal) throw new HttpError(401, "unauthorized", "Invalid or expired token");
     const ownIdentity = request.method === "GET" &&
       ["/api/v1/auth/whoami", "/cloud/api/v1/auth/whoami"].includes(requestPath);
     if (principal.scopes.includes(IOS_NATIVE_INBOX_SCOPE) && !ownIdentity) {
       throw new HttpError(403, "insufficient_scope", "This credential permits only Owner Inbox access");
+    }
+    if (principal.role === "guest" &&
+        !guestRouteAllowed(request.method ?? "GET", normalizeRoutePath(requestPath.replace(/\/+$/, "")))) {
+      throw new HttpError(403, "guest_forbidden", GUEST_REFUSAL);
     }
     return { kind: "user", principal, token };
   }
@@ -1291,6 +1298,32 @@ export function createApp(input: {
     }
   }
 
+  /** The credentials and authority that end when a person is removed or made a guest; in the membership transaction. */
+  async function retireMemberInTx(tx: SqlExecutor, member: { organizationId: string; userId: string }, auth: Auth): Promise<void> {
+    const { organizationId, userId } = member;
+    await purgeMemberAmp(tx, member);
+    await purgeMemberReplicas(tx, { organizationId, userId });
+    await factory.purgeMemberInTx(tx, organizationId, userId);
+    await revokeOrganizationMcpOAuthGrants(tx, member, input.now?.() ?? new Date());
+    // The member's desktop enrollment keys, exchanged ones included, are
+    // revoked together with the sessions they provisioned (one
+    // api_token.revoke audit row per key).
+    await apiTokens.revokeEnrollmentKeysForMemberIn(tx, {
+      organizationId,
+      userId,
+      actor: auth.kind === "user" ? { kind: "user", userId: auth.principal.userId } : { kind: "bootstrap" },
+    });
+  }
+
+  /** The remote half of retireMemberInTx, after its transaction commits. */
+  async function releaseRetiredMember(organizationId: string, userId: string): Promise<void> {
+    await revokeRemovedMember(messagingDeps, organizationId, userId);
+    if (amp) await releaseMemberAmp(amp.deps, { organizationId, userId }).catch(() => undefined);
+    if (replicas) await releaseMemberReplicas(replicas.deps, { organizationId, userId }).catch(() => undefined);
+    await factory.afterMemberRemoved(organizationId, userId);
+    oauthTeardown?.kick();
+  }
+
   async function workspaceAccess(
     request: IncomingMessage,
     workspaceId: string,
@@ -1510,7 +1543,7 @@ export function createApp(input: {
       throw new HttpError(401, "unauthorized", "This route takes the browser session cookie, not a bearer token");
     }
     const token = publicPath === "/cloud" || publicPath.startsWith("/cloud/") ? controlSessionToken(request.headers.cookie) : null;
-    const principal = token ? await store.authenticateAccessToken(token) : null;
+    const principal = token ? await store.authenticateAccessToken(token, { allowGuest: true }) : null;
     if (!principal) return null;
     if (!principal.scopes.includes(ACCOUNT_SCOPE) || principal.pendingHandoff || principal.handoff) {
       throw new HttpError(403, "reauthentication_required", "Sign in again to use this session for workspace selection");
@@ -1520,7 +1553,7 @@ export function createApp(input: {
 
   async function desktopSession(request: IncomingMessage): Promise<Principal> {
     const token = bearer(request);
-    const principal = token ? await store.authenticateAccessToken(token) : null;
+    const principal = token ? await store.authenticateAccessToken(token, { allowGuest: true }) : null;
     if (!principal) throw new HttpError(401, "unauthorized", "Invalid or expired token");
     if (!principal.scopes.includes(DESKTOP_WORKSPACES_SCOPE)) {
       throw new HttpError(403, "reauthentication_required", "Sign in to Agent Relay Desktop again to switch workspaces");
@@ -1685,7 +1718,7 @@ export function createApp(input: {
       if (!principal.scopes.includes(ACCOUNT_SCOPE) && !principal.scopes.includes("cli:auth")) {
         throw new HttpError(403, "insufficient_scope", "Requires a cli:auth or account session");
       }
-      const workspace = await store.workspaceForUser(principal.workspaceId, principal.userId);
+      const workspace = await store.workspaceForUser(principal.workspaceId, principal.userId, { allowGuest: !shareCreation });
       if (!workspace || workspace.organizationId !== principal.organizationId) throw new HttpError(404, "not_found", "Share not found");
       const caller = { userId: principal.userId, organizationId: workspace.organizationId, workspaceId: workspace.id };
       const created = /^\/api\/v1\/workspaces\/([^/]+)\/session-shares(?:\/([^/]+))?$/.exec(path);
@@ -2230,7 +2263,7 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       if ("error" in login) throw new HttpError(400, "invalid_request", login.error);
 
       const sessionToken = publicPath.startsWith("/cloud/") ? controlSessionToken(request.headers.cookie) : null;
-      const principal = sessionToken ? await store.authenticateAccessToken(sessionToken) : null;
+      const principal = sessionToken ? await store.authenticateAccessToken(sessionToken, { allowGuest: true }) : null;
       if (!principal) {
         if (method === "POST") throw new HttpError(401, "unauthorized", "Sign in first");
         response.writeHead(302, {
@@ -2520,7 +2553,7 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
         workspaceId,
       });
       if (!issued) throw new HttpError(404, "workspace_not_found", "Workspace not found");
-      const next = await store.authenticateAccessToken(issued.accessToken);
+      const next = await store.authenticateAccessToken(issued.accessToken, { allowGuest: true });
       if (!next) throw new HttpError(404, "workspace_not_found", "Workspace not found");
       const maxAge = Math.max(1, Math.floor((Date.parse(issued.accessTokenExpiresAt) - Date.now()) / 1_000));
       response.setHeader("set-cookie", secureCookie(SESSION_COOKIE, issued.accessToken, "/cloud", maxAge));
@@ -2663,7 +2696,7 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
           return;
         }
         const sessionToken = publicPath.startsWith("/cloud/") ? controlSessionToken(request.headers.cookie) : null;
-        const principal = sessionToken ? await store.authenticateAccessToken(sessionToken) : null;
+        const principal = sessionToken ? await store.authenticateAccessToken(sessionToken, { allowGuest: true }) : null;
         if (!principal?.scopes.includes(ACCOUNT_SCOPE)) {
           const next = "/cloud/api/v1/auth/device/approve?" + new URLSearchParams({
             client_kind: IOS_NATIVE_CLIENT, user_code: url.searchParams.get("user_code") ?? "",
@@ -3494,11 +3527,11 @@ finally {button.disabled=false}
         }
         const body = await requestObject(request);
         const role = stringField(body, "role")!;
-        if (role !== "owner" && role !== "admin" && role !== "member") {
-          throw new HttpError(400, "invalid_request", "role must be owner, admin, or member");
+        if (!isRole(role)) {
+          throw new HttpError(400, "invalid_request", ROLE_INVALID);
         }
         const email = stringField(body, "email")!;
-        // Owners are managed only by owners (admins manage admins and members).
+        // Owners are managed only by owners (admins manage admins, members and guests).
         if (auth.kind === "user" && auth.principal.role !== "owner") {
           if (role === "owner") throw new HttpError(403, "forbidden", "Only an owner can make someone an owner.");
           if (await store.memberRoleByEmail(organizationId, email) === "owner") {
@@ -3511,13 +3544,14 @@ finally {button.disabled=false}
           name: stringField(body, "name")!,
           role,
           operator: auth.kind === "bootstrap",
-        });
+        }, (tx, member) => retireMemberInTx(tx, member, auth));
         await identity?.auditMembership({
           organizationId,
           auth,
           action: "membership.update",
           target: `${String(membership.userId)} ${String(membership.email)} role=${role}`,
         });
+        if (role === "guest") await releaseRetiredMember(organizationId, String(membership.userId));
         json(response, 200, membership);
         return;
       }
@@ -3542,20 +3576,7 @@ finally {button.disabled=false}
       const deleted = await store.deleteMembership(
         organizationId,
         userId,
-        async (tx, member) => {
-          await purgeMemberAmp(tx, member);
-          await purgeMemberReplicas(tx, { organizationId, userId });
-          await factory.purgeMemberInTx(tx, organizationId, userId);
-          await revokeOrganizationMcpOAuthGrants(tx, member, input.now?.() ?? new Date());
-          // The member's desktop enrollment keys, exchanged ones included,
-          // are revoked with the membership together with the sessions they
-          // provisioned (one api_token.revoke audit row per key).
-          await apiTokens.revokeEnrollmentKeysForMemberIn(tx, {
-            organizationId,
-            userId,
-            actor: auth.kind === "user" ? { kind: "user", userId: auth.principal.userId } : { kind: "bootstrap" },
-          });
-        },
+        (tx, member) => retireMemberInTx(tx, member, auth),
       );
       if (!deleted) {
         if (!(await store.memberRole(organizationId, userId))) {
@@ -3564,11 +3585,7 @@ finally {button.disabled=false}
         throw new HttpError(409, "membership_not_removed", "Membership not found or is the last owner");
       }
       await identity?.auditMembership({ organizationId, auth, action: "membership.remove", target: userId });
-      await revokeRemovedMember(messagingDeps, organizationId, userId);
-      if (amp) await releaseMemberAmp(amp.deps, { organizationId, userId }).catch(() => undefined);
-      if (replicas) await releaseMemberReplicas(replicas.deps, { organizationId, userId }).catch(() => undefined);
-      await factory.afterMemberRemoved(organizationId, userId);
-      oauthTeardown?.kick();
+      await releaseRetiredMember(organizationId, userId);
       response.writeHead(204);
       response.end();
       return;
