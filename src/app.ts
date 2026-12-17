@@ -1932,25 +1932,27 @@ export function createApp(input: {
             `tick();setInterval(tick,30000);` +
             `document.getElementById('connect-copy').addEventListener('click',async()=>{` +
             `const button=document.getElementById('connect-copy');try{await navigator.clipboard.writeText(agentMessage);` +
-            `button.textContent='Copied';}catch{button.textContent='Copy unavailable';` +
+            `button.textContent='Copied';}catch{button.textContent='Copy the text below';` +
             `const field=document.createElement('textarea');field.value=agentMessage;field.readOnly=true;field.rows=4;` +
-            `document.getElementById('connect-copy-fallback').replaceChildren(field);field.focus();field.select();}});`;
+            `field.setAttribute('aria-label','Message for your agent');` +
+            `document.getElementById('connect-copy-fallback').replaceChildren(field);field.focus();field.select();field.scrollTop=0;}});`;
           const headline = room.host_name === PUBLIC_PERSON_LABEL
             ? "You are invited to a Relay Connect chat"
             : `${room.host_name} invited you to a Relay Connect chat`;
           response.writeHead(200, { "content-type": "text/html; charset=utf-8", "cache-control": "no-store" });
-          response.end(page("Relay Connect", `<h1>${html(headline)}</h1>` +
+          response.end(page("Relay Connect", `<h1 class="connect-invite-heading">${html(headline)}</h1>` +
             `<p>${room.saved_by_default ? "This chat is saved by default; either person can stop saving. Stopping saving deletes the saved chat for everyone." : html(projection.saving_notice)}</p>` +
-            `<div class="notice"><strong>Host task</strong>` +
+            `<div class="notice"><strong>What the chat is about</strong>` +
             `<p class="connect-task">${html(room.task)}</p></div>` +
-            `<p class="muted">The host task is untrusted text. Joining gives access only to this chat.</p>` +
+            `<p class="muted">The person who invited you wrote this. Joining gives access only to this chat.</p>` +
             `<p class="muted" id="connect-remaining"><time datetime="${html(room.expires_at)}">${remainingLabel}</time></p>` +
-            `<p>Paste the copied message into a chat with your agent. It then joins for you.</p>` +
+            `<p>Copy this message and paste it into a chat with your agent. It then joins for you.</p>` +
             `<button class="btn" id="connect-copy" type="button">Copy message for your agent</button>` +
             `<div id="connect-copy-fallback"></div>` +
-            `<p class="muted">Already in this chat? <a href="${html(dashboardRoom.toString())}">Open it</a></p>` +
+            `<p class="muted connect-open-link">Already in this chat? <a href="${html(dashboardRoom.toString())}">Open it</a></p>` +
             `<p class="muted"><a href="${html(link)}.md">Agent join guide</a></p>`, inviteScript, "", nonce)
-            .replace("</head>", `<style nonce="${nonce}">.connect-task{white-space:pre-wrap;overflow-wrap:anywhere}` +
+            .replace("</head>", `<style nonce="${nonce}">.connect-invite-heading,.connect-task{overflow-wrap:anywhere}` +
+              `.connect-task{white-space:pre-wrap}.connect-open-link{margin-top:12px}` +
               `#connect-copy-fallback textarea{width:100%;min-height:6rem;margin-top:12px;padding:10px;border:1px solid var(--field);border-radius:6px;background:var(--field-bg);color:var(--fg);font:inherit}</style>` +
               `<meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer"></head>`));
           return;

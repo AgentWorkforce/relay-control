@@ -225,10 +225,17 @@ test("browser host creates, follows and ends a room with cookie authority", asyn
   assert.match(page.text, />Open it<\/a>/, "a shared origin opens the browser chat too");
   assert.match(page.text, /<button class="btn" id="connect-copy" type="button">Copy message for your agent<\/button>/);
   assert.match(page.text, /Already in this chat\?/);
-  assert.match(page.text, /Paste the copied message into a chat with your agent\. It then joins for you\./);
+  assert.match(page.text, /Copy this message and paste it into a chat with your agent\. It then joins for you\./);
+  assert.match(page.text, /What the chat is about/);
+  assert.match(page.text, /The person who invited you wrote this\. Joining gives access only to this chat\./);
   assert.match(page.text, /This chat is saved by default; either person can stop saving\./);
   assert.match(page.text, /connect-copy-fallback/);
   assert.match(page.text, /field\.value=agentMessage/);
+  assert.match(page.text, /aria-label','Message for your agent'/);
+  assert.match(page.text, /field\.scrollTop=0/);
+  assert.match(page.text, /Copy the text below/);
+  assert.match(page.text, /connect-invite-heading,.connect-task\{overflow-wrap:anywhere\}/);
+  assert.match(page.text, /connect-open-link\{margin-top:12px\}/);
   assert.match(page.text, /id="connect-remaining"/);
   assert.match(page.text, /1 hour remaining/);
   assert.match(page.text, /Review &lt;script&gt;alert\(1\)&lt;\/script&gt;/);
