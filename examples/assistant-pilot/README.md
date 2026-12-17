@@ -1,6 +1,10 @@
 # Personal assistant API · partner sandbox
 
-Use this to try a renewal scheduling workflow with fictional customer Maya. The HTTP handler, database queries, review checks and thread logic are real. The example supplies in-memory Postgres, local credentials and scripted assistant replies. There is no hosted endpoint. Use fictional data only.
+Use this to try a renewal scheduling workflow with fictional customer Maya. The HTTP handler, database queries, review checks and thread logic are real. The sandbox uses scripted assistant replies. Local mode uses in-memory Postgres. Hosted mode stores the same records on its own filesystem. Use fictional data only.
+
+## Hosted pilot
+
+Visit the sandbox origin in two tabs. Use your customer code in one tab and your operator code in the other. Keep the partner API key on your backend only. The hosted guide at `/guide` and contract at `/openapi.yaml` use the active origin. Refreshing the browser via reload signs you out. Use the in-page Refresh button to update activity.
 
 ## Run locally
 
@@ -67,6 +71,17 @@ A request has `id`, `threadId`, `connectionId` and `status`. Only `answered` inc
 
 Errors use a JSON object with an error code. Handle 400 for invalid input, 401 for authentication, 404 for unavailable resources, 409 for conflicts and 503 for temporary failure. Question text is limited to 8,000 characters and must fit the encoded Relay message. Use a future ISO timestamp with timezone and a nonempty key of up to 512 characters.
 
-## Hosted rollout prerequisites
+## Packaging a standalone test sandbox
+
+Run `node examples/assistant-pilot/package.mjs` after installing the repository dependencies. Build the container from `dist/pilot` or run `npm ci --ignore-scripts` there and start `node examples/assistant-pilot/server.mjs`. Run a single instance with a private writable directory, an HTTPS proxy preserving Host and Origin, and these environment variables.
+
+- PILOT_ORIGIN is the public HTTPS origin with no trailing slash.
+- PILOT_PORT is the internal port.
+- PILOT_DATA_DIR points to the dedicated sandbox database directory.
+- PILOT_CREDENTIALS_FILE points to a read-only JSON file with keys `partner`, `operator` and `owners`. The first two values are SHA-256 hex digests. The last is a map from opaque user IDs to digests. Use independently generated 32-byte random credentials and store their originals separately in a vault. Rotate by replacing digests and restarting. Test customer IDs are permanent within a database. Never reassign one to another person.
+
+Hosted mode prints no access codes. The operator and backend have equivalent partner access with separate credentials. Each customer can only review their own requests. Requests are limited to 120 per minute per credential. Sandbox records last for the lifetime of the data directory. Preview links expire with the sandbox.
+
+## Production rollout prerequisites
 
 The host must mount the Fetch handler in src/assistants/http.ts, authenticate both roles independently and map each owner to a consented partner customer. Only the owner may use /v1/me. See [the host contract](../../docs/assistant-client.md) for immutable identity checks, the private inbox and provider requirements. The example assumes preconfigured choices. New provider onboarding, addressless Dot inboxes, retention controls, rate limits and production credentials remain outside this sandbox. Questions and approved answers are stored in the request table. Private drafts stay in the owner inbox.

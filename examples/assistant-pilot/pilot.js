@@ -1,5 +1,7 @@
-const [role, token] = location.hash.slice(1).split("/");
-const owner = role === "owner";
+const [role, fragment] = location.hash.slice(1).split("/");
+let token = fragment;
+if (fragment) history.replaceState(null, "", location.pathname);
+let owner = role === "owner";
 const $ = id => document.getElementById(id);
 const label = provider => provider === "dot" ? "Dot" : "Grok Bot";
 const hidden = new Set();
@@ -29,6 +31,7 @@ async function api(path, body, method = body ? "POST" : "GET") {
   const res = await fetch("/v1/" + path, { method, headers: {
     Authorization: "Bearer " + token, "Content-Type": "application/json",
   }, body: JSON.stringify(body) });
+  if (res.status === 401 || res.status === 403) throw Error("Check your sandbox access code.");
   const data = await res.json();
   if (!res.ok) throw Error("Request failed (" + data.error + "). Refresh or retry.");
   return data;
@@ -75,6 +78,7 @@ function requestCard(q, base, active) {
 async function render() {
   const view = document.createDocumentFragment();
   const data = await api(owner ? "me" : "connections");
+  $("role").textContent = owner ? "DECENT  /  " + data.userId : "DECENT  /  PARTNER DASHBOARD";
   const grid = el("div", "", "grid");
   if (owner) {
     view.append(el("p","Decent can ask about your renewal review. You choose which replies to share. Only use fictional data here."));
@@ -124,11 +128,40 @@ async function render() {
   }
   $("workspace").replaceChildren(view);
 }
-$("role").textContent = owner ? "DECENT  /  MAYA" : "DECENT  /  PARTNER DASHBOARD";
 $("title").textContent = owner ? "Your personal assistants" : "Assistant connections";
 function refresh() {
   $("notice").textContent = "";
   render().catch(e => { $("notice").textContent = e.message; });
 }
 $("refresh").onclick = refresh;
-refresh();
+function signIn() {
+  $("refresh").hidden = true;
+  $("role").textContent = "DECENT  /  DESIGN PARTNER PILOT";
+  const intro = el("p","Use fictional data only. Dot and Grok Bot replies are simulated.");
+  const cards = el("div","","grid");
+  for (const [mode,title,detail] of [
+    ["owner","Test customer","Connect an assistant and decide which replies Decent receives."],
+    ["partner","Partner dashboard","View connections, send questions and read approved replies."],
+  ]) {
+    const panel = el("section");
+    const input = el("input");
+    input.type = "password";
+    input.autocomplete = "off";
+    input.placeholder = "Sandbox access code";
+    input.setAttribute("aria-label",title + " access code");
+    const submit = button("Open " + title.toLowerCase(), async () => {
+      token = input.value.trim();
+      if (!token) throw Error("Enter a sandbox access code.");
+      owner = mode === "owner";
+      await render();
+      $("title").textContent = owner ? "Your personal assistants" : "Assistant connections";
+      $("refresh").hidden = false;
+    }, true);
+    input.onkeydown = event => { if (event.key === "Enter") submit.click(); };
+    panel.append(el("h2",title),el("p",detail),input,submit);
+    cards.append(panel);
+  }
+  $("workspace").replaceChildren(intro,cards);
+}
+if (token) refresh();
+else signIn();
