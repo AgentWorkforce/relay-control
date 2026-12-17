@@ -32,7 +32,8 @@ const FIRST_KEY = "rk_live_first";
 const OTHER_KEY = "rk_live_other";
 
 function node(id: string, name: string, options: { kind?: "desktop" | "broker" | null; teammates?: boolean; live?: boolean;
-  harnesses?: string[]; max?: number; active?: number; memory?: { availableGiB: number; totalGiB: number }; profiles?: boolean } = {}) {
+  harnesses?: string[]; max?: number; active?: number; memory?: { availableGiB: number; totalGiB: number }; profiles?: boolean;
+  usage?: Record<string, Record<string, unknown>> } = {}) {
   const configured: Record<string, unknown> = {};
   // A fresh relay-node sample (metadata.live) when the test gives one.
   const live = options.memory ? { live: { observed_at: new Date().toISOString(), resources: { cpus: 8, load_1m: 1,
@@ -42,7 +43,8 @@ function node(id: string, name: string, options: { kind?: "desktop" | "broker" |
   return {
     id, name, live: options.live ?? true, handlers_live: options.live ?? true,
     active_agents: options.active ?? 0, max_agents: options.max ?? 0, reserved_agents: 0,
-    capabilities: [...(options.harnesses ?? ["codex", "claude"]).map(harness => ({ name: `spawn:${harness}`, metadata: { configured, ...live } })),
+    capabilities: [...(options.harnesses ?? ["codex", "claude"]).map(harness => ({ name: `spawn:${harness}`,
+      metadata: { configured, ...(options.usage?.[harness] ? { live: { ...live.live, usage: options.usage[harness] } } : live) } })),
       ...(options.profiles ? [{ name: "relay:spawn-approval-profile:v1" }] : [])],
     tags: ["repo:acme/app"],
   };
@@ -718,6 +720,32 @@ test("memory off: no memory fields, today's output", async (t) => {
   assert.equal("memory" in listed.targets[0], false);
   assert.equal(listed.targets[0].why, "Your computer.");
   assert.equal(data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("small", { cli: "claude" }) })).status, "accepted");
+});
+
+test("usage: each target lists its harnesses' subscription usage; a used-up login ranks last for that harness only", async (t) => {
+  const env = await setup(t);
+  const seconds = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const limitedUntil = seconds(Date.now() + 3_600_000);
+  const usage = { observed_at: seconds(Date.now()), source: "claude-oauth-usage", account: "acct_1", plan: "max\u202e",
+    used_percent: 100, exhausted: true, limited_until: limitedUntil,
+    windows: [{ window: "weekly\u200b", used_percent: 100, resets_at: limitedUntil }] };
+  env.world.nodes.set(FIRST_KEY, [node("used-up", "used-up-desktop", { usage: { claude: usage } }), node("fresh", "fresh-desktop")]);
+  await env.claim("used-up");
+  await env.claim("fresh");
+  const client = await env.connect();
+  const listed = data(await client.callTool({ name: "list_relay_spawn_targets", arguments: { harness: "claude" } }));
+  assert.deepEqual(listed.targets.map((item: { target_node: string }) => item.target_node), ["fresh", "used-up"]);
+  const [fresh, usedUp] = listed.targets;
+  assert.equal("usage" in fresh, false);
+  assert.equal(usedUp.admissible, false);
+  assert.deepEqual(usedUp.usage.claude, { used_percent: 100, exhausted: true, limited_until: limitedUntil, plan: "max\\u{202e}",
+    observed_at: usage.observed_at, windows: [{ window: "weekly\\u{200b}", used_percent: 100, resets_at: limitedUntil }] });
+  assert.equal("account" in usedUp.usage.claude, false);
+  const codex = data(await client.callTool({ name: "list_relay_spawn_targets", arguments: { harness: "codex" } }));
+  assert.deepEqual(codex.targets.map((item: { target_node: string; admissible: boolean }) => [item.target_node, item.admissible]),
+    [["used-up", true], ["fresh", true]]);
+  // Listing only: the launch itself is not refused for usage.
+  assert.equal(data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("used-up", { cli: "claude" }) })).status, "accepted");
 });
 
 // ---------------------------------------------------------------------------

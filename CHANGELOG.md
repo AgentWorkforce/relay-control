@@ -5,6 +5,8 @@ assigned at release.
 
 ## Unreleased
 
+- Added: `list_relay_spawn_targets` reports each target's per-harness subscription usage (`usage.<harness>`: `used_percent`, `exhausted`, `limited_until`, `plan`, `observed_at`, `windows`) from the relay node's `spawn:<harness>` capability. With `harness`, a target whose login for that harness is exhausted (no `limited_until`, or one still ahead) has `admissible: false`, is not offered as an alternative, and ranks after targets that are not limited. Launches are not refused for usage. No migration.
+
 - Added: the `push` delegation class, for opening a pull request (`owner/repo:pr-open:<head>[-><base>]`) or pushing a feature branch (`owner/repo:<branch>@<sha>`). Presets and legacy rules do not cover it. A branch push cannot be redeemed here, because relay-control does not read GitHub. No migration.
 
 - Fixed: a deploy target that starts with a repository (`owner/repo:prod`) is now governed by that repository when another person's approval is checked for code-owner standing, as in Cloud. A `target-owners` entry no longer gives standing over it; only the recipient's own owner can approve one. Targets that name no repository, such as `web:staging`, still use `target-owners`. No migration.
