@@ -64,6 +64,7 @@ test("Dot and Grok Bot through the Control MCP server", async t => {
     }
     const connection = await owner.connect(binding);
     const q = { text: "Did James book?", idempotencyKey: provider, expiresAt: new Date(Date.now()+60000).toISOString() };
+    await assert.rejects(app.ask(connection.id, { ...q, text: '"'.repeat(8000) }), /message limit/);
     const first = await app.ask(connection.id, q);
     assert.deepEqual(await app.ask(connection.id, q), first);
     await assert.rejects(app.ask(connection.id, { ...q, text: "changed" }), /Idempotency/);
@@ -74,6 +75,10 @@ test("Dot and Grok Bot through the Control MCP server", async t => {
     const reply = env.world.sendAs(peer.name, root.agent_name, "[draft " + first.id + "] Thursday");
     assert.equal(await owner.preview(first.id), null);
     env.world.messages.get(reply.message.id)!.thread_id = root.id;
+    for (const invalid of ["", "a".repeat(8001)]) {
+      const malformed = env.world.sendAs(peer.name, root.agent_name, "[draft " + first.id + "]" + invalid);
+      env.world.messages.get(malformed.message.id)!.thread_id = root.id;
+    }
     const shown = await owner.preview(first.id);
     assert.ok(shown);
     assert.deepEqual(await app.requests.get(first.id), first);
