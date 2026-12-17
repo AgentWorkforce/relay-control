@@ -283,8 +283,8 @@ const app = createApp({
   factory,
   features,
   sessionSharesEnabled: sessionSharesEnabled(),
-  shareCheck: sessionSharesEnabled() && config.sessionReadApi && config.relayhistoryUrl &&
-    config.sessionReadApi.mintReaderKind !== true ? new PipelineShareCheck(config, store) : undefined,
+  shareCheck: sessionSharesEnabled() && config.sessionReadApi && config.relayhistoryUrl ?
+    new PipelineShareCheck(config, store) : undefined,
   amp,
   replicas,
   providerProbes: buildProviderProbes({ factory, amp, config }),
