@@ -2799,7 +2799,7 @@ function createRelayService(context: McpContext) {
       if (input.expected_sender_mode === "verified_native") {
         // A Desktop header alone is a routing hint, not native authority.
         if (!managed || !desktopCall.nativeSession || !(desktopCall.provider || desktopCall.nativeSourceId)) {
-          throw new RelayToolError("This connection has no verified native Desktop chat authority. No message was sent. Use the Desktop-managed Agent Relay MCP connection, then retry with expected_sender_mode=verified_native.");
+          throw new RelayToolError("This connection has no verified native Desktop chat authority. No message was sent. Use the Desktop-managed Agent Relay MCP connection. For Codex on macOS, check Desktop > Providers > Codex, choose More options > Reinstall if available, then restart the chat. If this persists, check Account health and provider access.");
         }
         await desktop();
       }

@@ -773,9 +773,10 @@ test("verified_native is advertised and refuses ordinary and header-only calls b
   const { client } = await ordinaryClient(t, f);
   const tool = (await client.listTools()).tools.find(entry => entry.name === "send_relay_message");
   assert.ok(tool?.inputSchema.properties?.expected_sender_mode);
+  assert.match(tool.description ?? "", /OAuth connectors must omit expected_sender_mode/);
   const args = { to: "peer", text: "guarded", expected_sender_mode: "verified_native" };
   assert.match(error(await client.callTool({ name: "send_relay_message", arguments: args })), /no verified native/);
-  assert.match(error(await f.call("send_relay_message", args)), /no verified native/);
+  assert.match(error(await f.call("send_relay_message", args)), /Providers > Codex.*Reinstall.*restart the chat/);
   assert.equal((await f.env.database.query("SELECT 1 FROM hosted_relay_participants")).rows.length, 0);
   assert.equal(f.env.world.bodies.some(r => r.path === "/v1/dm" && r.method === "POST"), false);
   assert.equal(value(await f.call("send_relay_message", { to: "peer", text: "legacy" })).from, f.current.name);
