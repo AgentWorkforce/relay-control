@@ -21,7 +21,8 @@ function parseParticipantCursor(cursor?: string): [string | null, string | null]
   try {
     const parsed: unknown = JSON.parse(Buffer.from(cursor, "base64url").toString("utf8"));
     if (!Array.isArray(parsed) || parsed.length !== 2 || typeof parsed[0] !== "string" ||
-      typeof parsed[1] !== "string" || !/^[0-9a-f-]{36}$/.test(parsed[1]) ||
+      typeof parsed[1] !== "string" ||
+      !/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(parsed[1]) ||
       !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/.test(parsed[0]))
       throw new Error("invalid cursor");
     const milliseconds = parsed[0].replace(/\.(\d{3})\d{3}Z$/, ".$1Z");
@@ -450,8 +451,9 @@ export class ConnectStore {
         await tx.query(`UPDATE relay_connect_seats SET own_agent_code_hash=$2,browser_host_controlled=true,binding_hash=NULL,
           token_hash=NULL,wake_address=NULL,wake_pending=false,wake_started_at=NULL,
           wake_attempts=0,wake_retry_at=NULL,wake_delivered_at=NULL,
-          agent_departed_at=CASE WHEN participated_at IS NOT NULL THEN $3::timestamptz ELSE NULL END WHERE id=$1`,
-        [seat.id, hashSecret(ownAgentCode), this.now()]);
+          agent_departed_at=CASE WHEN participated_at IS NOT NULL
+            THEN COALESCE(agent_departed_at,clock_timestamp()) ELSE NULL END WHERE id=$1`,
+        [seat.id, hashSecret(ownAgentCode)]);
         return { ownAgentCode };
       }), address, false, true);
   }
@@ -485,11 +487,13 @@ export class ConnectStore {
           AND id<>$2 AND lower(name)=lower($3) AND left_at IS NULL LIMIT 1`, [room.id, host.id, input.name]);
         if (named.rows.length) throw new ConnectError("connect_name_taken", 409);
         const token = opaqueToken("rc_seat_");
-        await tx.query(`UPDATE relay_connect_seats SET own_agent_code_hash=NULL,token_hash=$2,name=$3,
+        await tx.query(`WITH admission AS MATERIALIZED (SELECT clock_timestamp() AS at)
+          UPDATE relay_connect_seats SET own_agent_code_hash=NULL,token_hash=$2,name=$3,
           binding_hash=NULL,wake_address=NULL,wake_pending=false,wake_started_at=NULL,
           wake_attempts=0,wake_retry_at=NULL,wake_delivered_at=NULL,
-          participated_at=$4,agent_departed_at=NULL,joined_at=$4 WHERE id=$1`,
-        [host.id, hashSecret(token), input.name, this.now()]);
+          participated_at=admission.at,agent_departed_at=NULL,joined_at=admission.at
+          FROM admission WHERE id=$1`,
+        [host.id, hashSecret(token), input.name]);
         return { connect_id: room.id, role: "host", agent_name: input.name, token,
           expires_at: room.expires_at.toISOString(), saved_by_default: room.save_enabled,
           replay: false, poll_required: true };
@@ -548,13 +552,13 @@ export class ConnectStore {
       const claimExpiresAt = claim ? new Date(Math.max(this.now().getTime(), room.expires_at.getTime()) +
         CONNECT_CLAIM_DAYS * 86_400_000) : null;
       const id = randomUUID();
-      await tx.query(`INSERT INTO relay_connect_seats
+      await tx.query(`WITH admission AS MATERIALIZED (SELECT clock_timestamp() AS at)
+        INSERT INTO relay_connect_seats
         (id,room_id,role,name,user_id,guest_workspace_id,binding_hash,token_hash,join_key_hash,claim_hash,claim_expires_at,
-          wake_address,participated_at)
-        VALUES ($1,$2,'guest',$3,$4,$5,$6,$7,$8,$9,$10,$11,$12)`, [id, room.id, input.name, input.userId ?? null,
+          wake_address,participated_at,joined_at)
+        SELECT $1,$2,'guest',$3,$4,$5,$6,$7,$8,$9,$10,$11,admission.at,admission.at FROM admission`, [id, room.id, input.name, input.userId ?? null,
         input.workspaceId ?? null, input.binding ? hashSecret(input.binding) : null, token ? hashSecret(token) : null, joinHash,
-        claim ? hashSecret(claim) : null, claimExpiresAt,
-        input.wakeAddress ?? null, this.now()]);
+        claim ? hashSecret(claim) : null, claimExpiresAt, input.wakeAddress ?? null]);
       return { connect_id: room.id, role: "guest", agent_name: input.name, token, claim_secret: claim,
         claim_expires_at: claimExpiresAt?.toISOString() ?? null,
         expires_at: room.expires_at.toISOString(), saved_by_default: room.save_enabled, replay: false,
@@ -664,9 +668,11 @@ export class ConnectStore {
   /** Seats leave, by themselves or removed, and whoever stays gets one neutral notice. The caller holds the room lock. */
   private async vacate(tx: SqlExecutor, room: Room, seats: Seat[], text: string, removed = false): Promise<ConnectWake[]> {
     const roomId = room.id, now = this.now(), ids = seats.map(seat => seat.id);
-    await tx.query(`UPDATE relay_connect_seats SET left_at=$2,
-      removed_at=CASE WHEN $3::boolean THEN $2::timestamptz END,join_key_hash=NULL,wake_address=NULL,
-      wake_pending=false,wake_started_at=NULL,wake_retry_at=NULL,wake_delivered_at=NULL WHERE id=ANY($1::uuid[])`, [ids, now, removed]);
+    await tx.query(`WITH departure AS MATERIALIZED (SELECT clock_timestamp() AS at)
+      UPDATE relay_connect_seats SET left_at=departure.at,
+      removed_at=CASE WHEN $2::boolean THEN departure.at ELSE removed_at END,join_key_hash=NULL,wake_address=NULL,
+      wake_pending=false,wake_started_at=NULL,wake_retry_at=NULL,wake_delivered_at=NULL
+      FROM departure WHERE id=ANY($1::uuid[])`, [ids, removed]);
     await tx.query(`DELETE FROM relay_connect_deliveries WHERE seat_id=ANY($1::uuid[])`, [ids]);
     await tx.query(`DELETE FROM relay_connect_messages m WHERE m.room_id=$1 AND NOT EXISTS
       (SELECT 1 FROM relay_connect_deliveries d WHERE d.message_id=m.id AND d.acknowledged_at IS NULL)`, [roomId]);
@@ -1158,22 +1164,26 @@ export class ConnectStore {
       const present = roomActive ? (await tx.query<ParticipantRow>(`SELECT s.id,s.name,s.role,s.joined_at,s.left_at,
         s.agent_departed_at,to_char(s.joined_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS joined_at_cursor
         FROM relay_connect_seats s WHERE s.room_id=$1 AND (s.participated_at IS NOT NULL OR
-          s.role='guest' OR (s.role='host' AND (s.browser_host_controlled=false OR s.token_hash IS NOT NULL OR s.binding_hash IS NOT NULL)))
+          s.role='guest' OR (s.role='host' AND (s.browser_host_controlled=false OR s.token_hash IS NOT NULL OR s.binding_hash IS NOT NULL
+            OR EXISTS (SELECT 1 FROM relay_connect_saved_messages sm WHERE sm.room_id=s.room_id
+              AND sm.sender_seat_id=s.id AND NOT sm.is_system))))
         AND s.left_at IS NULL AND s.agent_departed_at IS NULL
         AND ($2::text='host' OR EXISTS (SELECT 1 FROM relay_connect_seats viewer WHERE viewer.id=ANY($3::uuid[])
-          AND s.joined_at<=COALESCE(viewer.left_at,'infinity'::timestamptz)
-          AND COALESCE(s.left_at,s.agent_departed_at,'infinity'::timestamptz)>=viewer.joined_at))
+          AND s.joined_at<COALESCE(viewer.left_at,'infinity'::timestamptz)
+          AND COALESCE(s.left_at,s.agent_departed_at,'infinity'::timestamptz)>viewer.joined_at))
         ORDER BY CASE WHEN s.role='host' THEN 0 ELSE 1 END,s.joined_at,s.id`,
         [roomId, viewer.role, viewerSeatIds])).rows : [];
       const former = await tx.query<ParticipantRow>(`SELECT s.id,s.name,s.role,s.joined_at,s.left_at,
         s.agent_departed_at,to_char(s.joined_at AT TIME ZONE 'UTC','YYYY-MM-DD"T"HH24:MI:SS.US"Z"') AS joined_at_cursor
         FROM relay_connect_seats s WHERE s.room_id=$1 AND (s.participated_at IS NOT NULL OR
-          s.role='guest' OR (s.role='host' AND (s.browser_host_controlled=false OR s.token_hash IS NOT NULL OR s.binding_hash IS NOT NULL)))
+          s.role='guest' OR (s.role='host' AND (s.browser_host_controlled=false OR s.token_hash IS NOT NULL OR s.binding_hash IS NOT NULL
+            OR EXISTS (SELECT 1 FROM relay_connect_saved_messages sm WHERE sm.room_id=s.room_id
+              AND sm.sender_seat_id=s.id AND NOT sm.is_system))))
         AND ($2::boolean=false OR s.left_at IS NOT NULL OR s.agent_departed_at IS NOT NULL)
         AND ($3::timestamptz IS NULL OR (s.joined_at,s.id)<($3::timestamptz,$4::uuid))
         AND ($6::text='host' OR EXISTS (SELECT 1 FROM relay_connect_seats viewer WHERE viewer.id=ANY($7::uuid[])
-          AND s.joined_at<=COALESCE(viewer.left_at,'infinity'::timestamptz)
-          AND COALESCE(s.left_at,s.agent_departed_at,'infinity'::timestamptz)>=viewer.joined_at))
+          AND s.joined_at<COALESCE(viewer.left_at,'infinity'::timestamptz)
+          AND COALESCE(s.left_at,s.agent_departed_at,'infinity'::timestamptz)>viewer.joined_at))
         ORDER BY s.joined_at DESC,s.id DESC LIMIT $5`, [roomId, roomActive, formerJoinedAt, formerId,
         CONNECT_FORMER_PARTICIPANTS_PAGE + 1, viewer.role, viewerSeatIds]);
       const formerPage = former.rows.slice(0, CONNECT_FORMER_PARTICIPANTS_PAGE);
