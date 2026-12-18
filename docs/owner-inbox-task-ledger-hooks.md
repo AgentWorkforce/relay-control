@@ -37,7 +37,7 @@ Every role on a record or an event has its **own** principal field. Each field i
 - **No new namespace, but not yet.** No new id namespace is needed if Control and Cloud prove that the Relay agent id is server-bound to the route's workspace, stays stable across session and registration rotation, and is never reassigned. That equivalence **has not been verified**. Until it is, this stack ships no resolver, so every principal field is `null` (unresolved). That includes `filer_principal_id`, even though the filer's agent id is authenticated.
   - Once the equivalence is proven, a resolver can fill a field. It receives only the authenticated caller, or a registered controller's agent id, plus the route's workspace.
 - **Fail-closed.** No handoff and no delegated authority when a binding is missing, ambiguous, revoked or mismatched.
-  - In this stack, a claim never confers authority. A card's `orchestrator_id` is a claim, so being named there grants nothing: an orchestrator can act only on cards it created itself. A reconciler acts through the owner's own grant.
+  - In this stack, a claim never confers authority. A card's `orchestrator_id` is a claim, so being named there grants nothing: an orchestrator acts on cards it created itself, as their requester. A reconciler acts through the owner's own grant.
   - When a principal field is resolved, authority that depends on that role also requires the caller's resolved principal to equal it.
   - Current authorization (live credential, membership, a controller grant that has not been revoked) is always checked separately, inside the acting transaction.
 
@@ -278,7 +278,7 @@ It never calls the approval mint, never sets `status='approved'`, and never writ
 | Actor | resolve own card | resolve linked card | dismiss | file escalation (hook 4) | claim/ack events (hook 3) | manage controllers |
 |---|---|---|---|---|---|---|
 | Requester (`requester_agent_id` = caller) | ✅ any item | — | — | — | — | — |
-| Orchestrator controller | ✅ | ✅ only a card it created (`link.created_by_agent_id` = caller), and, once resolved, its principal equals `orchestrator_principal_id` | — | ✅ | ✅ own deliveries | — |
+| Orchestrator controller | ✅ | only when the card's resolved `orchestrator_principal_id` equals the caller's own verified principal. No resolver ships yet, so today this is never; cards it created itself it resolves as their requester. | — | ✅ | ✅ own deliveries | — |
 | Reconciler controller | ✅ | ✅ any linked card in scope | — | ✅ | ✅ own deliveries | — |
 | Other agent (incl. one named only by a claimed `orchestrator_id`, registered or not) | ❌ 404 | ❌ 404 | — | ❌ 403 `not_a_task_controller` | ❌ 403 | — |
 | Owner (human) | — | — | ✅ any of own items | — | read feed | ✅ |
