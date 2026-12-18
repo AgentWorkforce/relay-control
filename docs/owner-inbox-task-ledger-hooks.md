@@ -23,6 +23,24 @@ Everything is additive. Existing items, routes, MCP tools, clients and the `owne
 | Origin session | Stored as `ledger_origin_session_id uuid`. This is **not** #481/cloud#7067's `origin_session_id`. | #481 adds `origin_session_id text` at the item's top level, populated only from a route-verified signed attestation. The ledger's value is a *claim* with a different type, so it gets a different name under `task`. A verified top-level `origin_session_id` and a claimed `task.ledger_origin_session_id` can both be present. Consumers must treat only the former as proof. |
 | Who is "the orchestrator" | An owner-managed registry, `human_inbox_task_controllers`, says which Relay agent identities may act as `orchestrator` or `reconciler` for that owner, optionally scoped to one `task_group_id`. A lineage claim alone grants nothing. | The ledger is not in these databases, so Control and Cloud cannot verify a self-asserted orchestrator. The owner's grant is the authority, and when `relay_tasks` lands an adapter can add a per-task check. |
 
+### 1.1 Principals (T2273, answered by skip)
+
+Every role on a record or an event has its **own** principal field. Each field is nullable **only** while that role is unresolved. A role-specific field is used instead of one shared `principalId` so that a record can never be read as granting one role's authority to another.
+
+| Role | Principal field | Lineage it sits beside |
+|---|---|---|
+| Accountable orchestrator | `orchestrator_principal_id` | `orchestrator_id` (claimed) |
+| The task's own agent | `origin_principal_id` | `origin_agent_id`, `origin_registration_ref`, `ledger_origin_session_id` (claimed) |
+| An escalation's filer (hook 4) | `filer_principal_id` | `filed_by_agent_id` (authenticated caller) |
+
+- **Source.** A principal field is written only from a server-verified binding resolver, never from request input. Claimed ids (`orchestrator_id`, `origin_agent_id`, `origin_registration_ref`, `ledger_origin_session_id`) are **never** copied into a principal field. The request schema has no principal keys, so a caller cannot even attempt it (strict schema: an unknown key is a 400).
+- **No new namespace, but not yet.** No new id namespace is needed if Control and Cloud prove that the Relay agent id is server-bound to the route's workspace, stays stable across session and registration rotation, and is never reassigned. That equivalence **has not been verified**. Until it is, this stack ships no resolver, so every principal field is `null` (unresolved). That includes `filer_principal_id`, even though the filer's agent id is authenticated.
+  - Once the equivalence is proven, a resolver can fill a field. It receives only the authenticated caller, or a registered controller's agent id, plus the route's workspace.
+- **Fail-closed.** No handoff and no delegated authority when a binding is missing, ambiguous, revoked or mismatched.
+  - In this stack, a claim never confers authority. A card's `orchestrator_id` is a claim, so being named there grants nothing: an orchestrator can act only on cards it created itself. A reconciler acts through the owner's own grant.
+  - When a principal field is resolved, authority that depends on that role also requires the caller's resolved principal to equal it.
+  - Current authorization (live credential, membership, a controller grant that has not been revoked) is always checked separately, inside the acting transaction.
+
 ## 2. Migrations (reserved numbers)
 
 | Hook | relay-control | Cloud drizzle | Contents |
@@ -52,6 +70,9 @@ CREATE TABLE human_inbox_task_links (
   ledger_origin_session_id uuid,               -- ledger claim; NOT #481 origin_session_id
   origin_agent_id text,                        -- the task's agent (Relay agent id), claimed
   origin_registration_ref text,                -- session_directory_agents.registration_ref, claimed
+  orchestrator_principal_id text,              -- §1.1: verified resolver only; NULL = unresolved
+  origin_principal_id text,                    -- §1.1: verified resolver only; NULL = unresolved
+  filer_principal_id text,                     -- §1.1: verified resolver only; NULL = unresolved
   dedupe_key text,
   dedupe_released_at timestamptz,
   prs jsonb NOT NULL DEFAULT '[]',             -- [{repository, number, relation}]
@@ -170,6 +191,7 @@ CREATE TABLE human_inbox_event_deliveries (
 "task": {
   "task_id", "task_group_id", "work_group_id", "orchestrator_id",
   "ledger_origin_session_id", "origin_agent_id", "origin_registration_ref", "dedupe_key", "prs",
+  "principals": { "orchestrator_principal_id": null, "origin_principal_id": null, "filer_principal_id": null },  // §1.1; null = unresolved
   "escalation": null | { "kind": "stalled_task" | "unconfirmed_delivery", "filed_by": { "agent_id", "name" } },
   "resolution": null | { "resolution", "reason", "reason_detail", "evidence_ref", "actor_kind", "resolved_at" },
   "decisions": [{ "owner": "<owner_user_id>", "action": "approval" | "question" | "escalation",
@@ -256,9 +278,9 @@ It never calls the approval mint, never sets `status='approved'`, and never writ
 | Actor | resolve own card | resolve linked card | dismiss | file escalation (hook 4) | claim/ack events (hook 3) | manage controllers |
 |---|---|---|---|---|---|---|
 | Requester (`requester_agent_id` = caller) | ✅ any item | — | — | — | — | — |
-| Orchestrator controller | ✅ | ✅ if `link.orchestrator_id` or `link.created_by_agent_id` = caller | — | ✅ | ✅ own deliveries | — |
+| Orchestrator controller | ✅ | ✅ only a card it created (`link.created_by_agent_id` = caller), and, once resolved, its principal equals `orchestrator_principal_id` | — | ✅ | ✅ own deliveries | — |
 | Reconciler controller | ✅ | ✅ any linked card in scope | — | ✅ | ✅ own deliveries | — |
-| Other agent (incl. `orchestrator_id` named but not a controller) | ❌ 404 | ❌ 404 | — | ❌ 403 `not_a_task_controller` | ❌ 403 | — |
+| Other agent (incl. one named only by a claimed `orchestrator_id`, registered or not) | ❌ 404 | ❌ 404 | — | ❌ 403 `not_a_task_controller` | ❌ 403 | — |
 | Owner (human) | — | — | ✅ any of own items | — | read feed | ✅ |
 | Org admin, reviewer grants | ❌ | ❌ | ❌ | ❌ | ❌ | ❌ |
 
@@ -282,7 +304,8 @@ Org admins are excluded on purpose. Owner Inbox items and answers are owner-priv
 { "event_id": "hie_…", "type": "approval.decided", "version": 1, "occurred_at": "ISO-8601",
   "workspace_id": "uuid", "owner_user_id": "uuid", "request_id": "apq_…", "item_kind": "approval",
   "task": { "task_id", "task_group_id", "work_group_id", "orchestrator_id", "ledger_origin_session_id",
-            "origin_agent_id", "origin_registration_ref", "dedupe_key", "escalation_kind" },
+            "origin_agent_id", "origin_registration_ref", "dedupe_key", "escalation_kind",
+            "orchestrator_principal_id", "origin_principal_id", "filer_principal_id" },   // principals: §1.1, null = unresolved
   "outcome": { "status": "approved", "resolution": null | { "resolution", "reason", "evidence_ref", "actor_kind" } },
   "decision": { "owner": "uuid", "action": "approval", "status": "resolved", "resolution": "approved" } }
 ```
@@ -342,9 +365,9 @@ The payload never carries the answer text, the question, the actions, `approval_
 ## 7. Contract and parity plan
 
 - `contracts/owner-inbox/v1/suite.mjs` gains `runOwnerInboxTaskLedgerContract(f)`, declared in `suite.d.mts`. The existing three exports are unchanged. The cases are cumulative per PR:
-  - **Lineage and dedupe** (hook 1): round-trip of every key; legacy items have no `task`; dedupe returns the holder; dedupe across kinds conflicts; release after a terminal transition; idempotency still wins over dedupe.
+  - **Lineage and dedupe** (hook 1): round-trip of every key; legacy items have no `task`; dedupe returns the holder; dedupe across kinds conflicts; release after a terminal transition; idempotency still wins over dedupe; claimed ids never reach a principal field, and principal keys in input are refused.
   - **Resolve** (hook 2):
-    - authorization: unauthorized callers get 404; a named but unregistered orchestrator is refused; the scope is enforced.
+    - authorization: unauthorized callers get 404; an orchestrator named only by a claim is refused even when registered; the scope is enforced.
     - a replay returns the recorded outcome; a conflicting replay gets 409.
     - a human decision is never overwritten, and a racing confirm/resolve yields exactly one winner.
     - no approval is minted; an outstanding card is consumed; origin cancel is unchanged; both events are audited.
@@ -383,7 +406,7 @@ The Cloud stack bases on `feat/owner-confirmations-cloud` (#7028), because Cloud
 ## 9. Open alignment questions
 
 1. **sessionspipelinegrok:** should the ledger consume through the pull and lease API (claim/ack) here, or does it need a push sink into a sessions-pipeline ingest? Push can be added as a `subscriber_kind='subscription'` sink without schema change.
-2. **Skip and the layered agents:** confirm that `origin_registration_ref` (session_directory_agents) plus `origin_agent_id` are the right identity pair for agents whose Desktop and workspace identities differ.
+2. **Resolved (skip, T2273):** principals are role-specific fields, nullable only while unresolved, never filled from claimed ids, and fail-closed (§1.1). **Still open:** proving that the Relay agent id is server-bound to the route's workspace, stable across session and registration rotation, and never reassigned. Until then no resolver ships and every principal field stays `null`.
 3. **#481 and cloud#7067 owners:** confirm the split between the verified top-level `origin_session_id` and the claimed `task.ledger_origin_session_id`.
 4. **PER-49 owner:** confirm `human_inbox_event_deliveries` (`subscriber_kind='subscription'`) and the `human_inbox_events` log as the composition point, with this stack leaving `human_inbox_event_subscriptions` to PER-49.
 5. **Product:** should owner dismissal also be offered to org admins? This spec says no (privacy).
