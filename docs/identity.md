@@ -2181,6 +2181,20 @@ launched agent presents to relaygate's `POST /v1/register`:
   credential id, spawn id, node name and agent name, plus the expiry on
   issue). The token and its hash are never logged or audited.
 
+#### Membership check
+
+A launched or hosted agent presents its credential once and then renews its own
+relaygate token, so relaygate asks Control whether the person behind it is still
+a member, at each renewal and in a regular sweep:
+`POST /internal/v1/auth/membership` with
+`{"members": [{"user": "<uuid>", "org": "<uuid>"}]}`, 1 to 100 entries,
+authenticated with `RELAYCONTROL_INTROSPECT_SECRET` like introspection (unset:
+404). It answers the same list with `role`: the current organization role, or
+null for someone who is not a member. `org` may be null, for an agent enrolled
+before relaygate kept it: the role is then the person's highest in any
+organization of this install. Nothing is cached or held. Upgrade Control before
+relaygate: a relaygate that gets a 404 here renews without the check.
+
 #### Launch check
 
 Before a launch is journaled, its credential minted or anything sent to

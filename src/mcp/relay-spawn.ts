@@ -11,6 +11,7 @@ import {
 import { LAUNCH_ROLE_REFUSAL } from "./catalog.js";
 import type { McpContext } from "./context.js";
 import type { RelayLaunchCheck } from "./relay-launch-check.js";
+import { lockOrganization, lockUser } from "../tenancy.js";
 import { relayLaunchCredentials, type RelayLaunchCredentials } from "./relay-launch-credentials.js";
 import { ownerHash, relayFailure, relayService, RelayToolError, type SpawnActor } from "./relay-participants.js";
 import {
@@ -788,10 +789,21 @@ export function relaySpawnDeps(context: McpContext): RelaySpawnDeps {
   return {
     client,
     workspaceKey: context.workspace.relaycastApiKey,
-    store: spawnStore(database, context.oauth ? { beforeReserve: async tx => {
-      await context.oauth!.lock(tx);
-      if (!["owner", "admin"].includes(context.oauth!.access.principal.role ?? "")) throw new RelayToolError(LAUNCH_ROLE_REFUSAL);
-    } } : {}),
+    store: spawnStore(database, { beforeReserve: async tx => {
+      let role: string | undefined;
+      if (context.oauth) {
+        await context.oauth.lock(tx);
+        role = context.oauth.access.principal.role;
+      } else {
+        // The locks a membership change takes: a removal either sees this launch or prevents it.
+        const { userId } = context.principal, { organizationId } = context.workspace;
+        await lockUser(tx, userId);
+        await lockOrganization(tx, organizationId);
+        role = (await tx.query<{ role: string }>("SELECT role FROM organization_memberships WHERE organization_id = $1 AND user_id = $2",
+          [organizationId, userId])).rows[0]?.role;
+      }
+      if (!["owner", "admin"].includes(role ?? "")) throw new RelayToolError(LAUNCH_ROLE_REFUSAL);
+    } }),
     async owners(nodeIds) {
       if (nodeIds.length === 0) return new Map();
       // Only this workspace's claims on this workspace's relay; the membership FK drops a departed owner's claim.

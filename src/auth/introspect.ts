@@ -259,11 +259,11 @@ function digest(value: string): Buffer {
 }
 
 /** Constant time regardless of the presented value's length. */
-function secretMatches(presented: string, expected: string): boolean {
+export function secretMatches(presented: string, expected: string): boolean {
   return timingSafeEqual(digest(presented), digest(expected));
 }
 
-function presentedSecret(request: IncomingMessage): string | null {
+export function presentedSecret(request: IncomingMessage): string | null {
   const header = request.headers.authorization;
   if (!header) return null;
   const match = /^Bearer\s+(.+)$/i.exec(header);
@@ -290,7 +290,7 @@ export function tokenIdFor(accessTokenHash: string): string {
     .slice(0, 32);
 }
 
-async function boundedBody(request: IncomingMessage): Promise<string | null> {
+export async function boundedBody(request: IncomingMessage): Promise<string | null> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of request) {

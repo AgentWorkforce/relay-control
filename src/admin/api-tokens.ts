@@ -1331,8 +1331,11 @@ export class ApiTokenStore {
   }): Promise<boolean> {
     if (!/^[0-9a-f-]{36}$/i.test(input.tokenId)) return false;
     return this.database.transaction(async (tx) => {
-      // Before the token row, as membership removal does.
-      await lockOrganization(tx, input.organizationId);
+      // Before the token row, as membership removal does. Relay-node tokens only: a password change locks
+      // enrollment keys before the organization. A token's purpose never changes, so this read takes no lock.
+      const purpose = (await tx.query<{ purpose: string }>("SELECT purpose FROM workspace_api_tokens WHERE id = $1 AND workspace_id = $2",
+        [input.tokenId, input.workspaceId])).rows[0]?.purpose;
+      if (purpose === RELAY_NODE_PURPOSE) await lockOrganization(tx, input.organizationId);
       if (input.mintedByTokenId !== undefined) {
         const own = await tx.query(
           `SELECT 1 FROM workspace_api_tokens

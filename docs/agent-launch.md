@@ -212,6 +212,42 @@ unconfirmed launches. An operator must drain those workers and reconcile their
 journal rows before the deferred cleanup can finish; it never marks a live
 worker released merely because the grant was revoked.
 
+## When the person leaves
+
+Removing someone from the organization, or making them a guest, ends the agents
+they launched, on any machine:
+
+- Their live launches are queued in the same transaction
+  (`relay_spawn_retirements`, migration 0134), and their unused launch and
+  hosted credentials are deleted. A credential of someone who is not a member,
+  or is a guest, also introspects as `unknown`. A launch already past its role
+  check is refused when it is journaled.
+- Right after the commit, Control acts with the workspace key: it revokes the
+  agent's Relaycast token, then releases the agent by its immutable id.
+- If the next attempt, normally a minute later, does not confirm the release
+  either, or it fails, Control removes the agent from Relaycast. Until then that machine
+  could recover the agent's identity; afterwards nothing can. The process
+  itself may keep running on a machine that ignores the release, without
+  access.
+- An unreachable Relaycast is retried with doubling waits up to an hour. Rejoining does not
+  cancel it. A launch that was still starting is released once its agent
+  appears, and given up after 24 hours if none does.
+- Each pass also queues live launches whose person is not a member, so agents
+  of people who left before this version end after the upgrade.
+- Audit event `relay_launch.owner_left`, with the outcome: `released`,
+  `absent` (already gone), `never_started`, or `workspace_mismatch` (the
+  workspace now uses another Relaycast workspace, so nothing was done).
+
+Only launches made through Control are covered. An agent that a launched agent
+started itself, with its own Relaycast token, is not recorded here: check the
+agent list after removing someone who could launch agents. A launch already
+recorded as `failed` is not followed either, and until a launch's status has
+been read once, its agent is recognised by the `fleet` entry in its Relaycast
+metadata, so one that changed that entry is not found.
+
+On a gate-only install relaygate ends the agent's own token as well
+([identity.md](identity.md#membership-check)).
+
 ## Free memory
 
 Each relay node reports its free and total memory with every heartbeat.

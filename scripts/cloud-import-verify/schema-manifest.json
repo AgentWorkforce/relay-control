@@ -132,7 +132,8 @@
     {"name":"0130_assistant_connections.sql","sha256":"2dc6a215c8325ac4bac3a1bc9f36d0b11e04bb2a1cf447966299f93c06b7f5ea"},
     {"name":"0131_relay_connect_one_guest.sql","sha256":"70ddc234b6e54f1615b50067ca03b0e5976d2d7c1d5b1f3de6a55d0a84fd22aa"},
     {"name":"0132_relay_connect_history.sql","sha256":"9d51528ed513d9f2ac601a4e295d442659362b3c625c3763217ff472d1a9ba8b"},
-    {"name":"0133_self_minted_relay_node_tokens.sql","sha256":"040beda73f2939f2964c397b49bd4126df74a6cd5e4464b7d8f21f0cc68be080"}
+    {"name":"0133_self_minted_relay_node_tokens.sql","sha256":"040beda73f2939f2964c397b49bd4126df74a6cd5e4464b7d8f21f0cc68be080"},
+    {"name":"0134_relay_spawn_retirements.sql","sha256":"d236a86df3ab45cfcb28d73522c98ce56460168c886b377f4a27c3bdf574a77d"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -1459,6 +1460,12 @@
     {"kind":"column","name":"public.relay_node_credentials.token_ciphertext","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":7,"type":"text"}},
     {"kind":"column","name":"public.relay_node_credentials.updated_at","definition":{"collation":null,"default":"now()","generated":"","identity":"","not_null":true,"position":11,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.relay_node_credentials.workspace_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
+    {"kind":"column","name":"public.relay_spawn_retirements.attempts","definition":{"collation":null,"default":"0","generated":"","identity":"","not_null":true,"position":2,"type":"integer"}},
+    {"kind":"column","name":"public.relay_spawn_retirements.completed_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":4,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.relay_spawn_retirements.created_at","definition":{"collation":null,"default":"now()","generated":"","identity":"","not_null":true,"position":6,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.relay_spawn_retirements.next_attempt_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":false,"position":3,"type":"timestamp with time zone"}},
+    {"kind":"column","name":"public.relay_spawn_retirements.outcome","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":5,"type":"text"}},
+    {"kind":"column","name":"public.relay_spawn_retirements.spawn_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
     {"kind":"column","name":"public.relay_spawns.actor_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
     {"kind":"column","name":"public.relay_spawns.agent_name","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":9,"type":"text"}},
     {"kind":"column","name":"public.relay_spawns.audit","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":19,"type":"jsonb"}},
@@ -2495,6 +2502,9 @@
     {"kind":"constraint","name":"public.relay_node_credentials.relay_node_credentials_pkey","definition":{"deferrable":false,"deferred":false,"definition":"PRIMARY KEY (id)","no_inherit":true,"triggers":[],"type":"p","validated":true}},
     {"kind":"constraint","name":"public.relay_node_credentials.relay_node_credentials_workspace_id_fkey","definition":{"deferrable":false,"deferred":false,"definition":"FOREIGN KEY (workspace_id) REFERENCES workspaces(id) ON DELETE CASCADE","no_inherit":true,"triggers":[{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_ins","table":"public.relay_node_credentials","type":5},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_upd","table":"public.relay_node_credentials","type":17},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_cascade_del","table":"public.workspaces","type":9},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_noaction_upd","table":"public.workspaces","type":17}],"type":"f","validated":true}},
     {"kind":"constraint","name":"public.relay_node_credentials.relay_node_credentials_workspace_id_node_name_key","definition":{"deferrable":false,"deferred":false,"definition":"UNIQUE (workspace_id, node_name)","no_inherit":true,"triggers":[],"type":"u","validated":true}},
+    {"kind":"constraint","name":"public.relay_spawn_retirements.relay_spawn_retirements_outcome","definition":{"deferrable":false,"deferred":false,"definition":"CHECK ((outcome = ANY (ARRAY['released'::text, 'absent'::text, 'never_started'::text, 'workspace_mismatch'::text])))","no_inherit":false,"triggers":[],"type":"c","validated":true}},
+    {"kind":"constraint","name":"public.relay_spawn_retirements.relay_spawn_retirements_pkey","definition":{"deferrable":false,"deferred":false,"definition":"PRIMARY KEY (spawn_id)","no_inherit":true,"triggers":[],"type":"p","validated":true}},
+    {"kind":"constraint","name":"public.relay_spawn_retirements.relay_spawn_retirements_spawn_id_fkey","definition":{"deferrable":false,"deferred":false,"definition":"FOREIGN KEY (spawn_id) REFERENCES relay_spawns(id) ON DELETE CASCADE","no_inherit":true,"triggers":[{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_ins","table":"public.relay_spawn_retirements","type":5},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_check_upd","table":"public.relay_spawn_retirements","type":17},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_cascade_del","table":"public.relay_spawns","type":9},{"deferrable":false,"deferred":false,"enabled":"O","function":"pg_catalog.RI_FKey_noaction_upd","table":"public.relay_spawns","type":17}],"type":"f","validated":true}},
     {"kind":"constraint","name":"public.relay_spawns.relay_spawns_cli","definition":{"deferrable":false,"deferred":false,"definition":"CHECK ((cli ~ '^[a-z0-9][a-z0-9-]{0,31}$'::text))","no_inherit":false,"triggers":[],"type":"c","validated":true}},
     {"kind":"constraint","name":"public.relay_spawns.relay_spawns_pkey","definition":{"deferrable":false,"deferred":false,"definition":"PRIMARY KEY (id)","no_inherit":true,"triggers":[],"type":"p","validated":true}},
     {"kind":"constraint","name":"public.relay_spawns.relay_spawns_state","definition":{"deferrable":false,"deferred":false,"definition":"CHECK ((state = ANY (ARRAY['reserved'::text, 'accepted'::text, 'unknown'::text, 'ready'::text, 'failed'::text, 'releasing'::text, 'released'::text])))","no_inherit":false,"triggers":[],"type":"c","validated":true}},
@@ -3046,7 +3056,10 @@
     {"kind":"index","name":"public.relay_launch_credentials.relay_launch_credentials_workspace","definition":{"definition":"CREATE INDEX relay_launch_credentials_workspace ON public.relay_launch_credentials USING btree (workspace_id, created_at)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.relay_node_credentials.relay_node_credentials_pkey","definition":{"definition":"CREATE UNIQUE INDEX relay_node_credentials_pkey ON public.relay_node_credentials USING btree (id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.relay_node_credentials.relay_node_credentials_workspace_id_node_name_key","definition":{"definition":"CREATE UNIQUE INDEX relay_node_credentials_workspace_id_node_name_key ON public.relay_node_credentials USING btree (workspace_id, node_name)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":true,"valid":true}},
+    {"kind":"index","name":"public.relay_spawn_retirements.relay_spawn_retirements_pending","definition":{"definition":"CREATE INDEX relay_spawn_retirements_pending ON public.relay_spawn_retirements USING btree (created_at, spawn_id) WHERE (completed_at IS NULL)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
+    {"kind":"index","name":"public.relay_spawn_retirements.relay_spawn_retirements_pkey","definition":{"definition":"CREATE UNIQUE INDEX relay_spawn_retirements_pkey ON public.relay_spawn_retirements USING btree (spawn_id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.relay_spawns.relay_spawns_idempotency","definition":{"definition":"CREATE UNIQUE INDEX relay_spawns_idempotency ON public.relay_spawns USING btree (idempotency_hash)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":true,"valid":true}},
+    {"kind":"index","name":"public.relay_spawns.relay_spawns_live","definition":{"definition":"CREATE INDEX relay_spawns_live ON public.relay_spawns USING btree (workspace_id, user_id) WHERE (state <> ALL (ARRAY['failed'::text, 'released'::text]))","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.relay_spawns.relay_spawns_pkey","definition":{"definition":"CREATE UNIQUE INDEX relay_spawns_pkey ON public.relay_spawns USING btree (id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
     {"kind":"index","name":"public.relay_spawns.relay_spawns_workspace","definition":{"definition":"CREATE INDEX relay_spawns_workspace ON public.relay_spawns USING btree (workspace_id, created_at)","live":true,"nulls_not_distinct":false,"primary":false,"ready":true,"unique":false,"valid":true}},
     {"kind":"index","name":"public.relaycast_rekey_backups.relaycast_rekey_backups_pkey","definition":{"definition":"CREATE UNIQUE INDEX relaycast_rekey_backups_pkey ON public.relaycast_rekey_backups USING btree (id)","live":true,"nulls_not_distinct":false,"primary":true,"ready":true,"unique":true,"valid":true}},
@@ -3283,6 +3296,7 @@
     {"kind":"table","name":"public.relay_hosted_credentials","definition":{"force_row_security":false,"kind":"r","row_security":false}},
     {"kind":"table","name":"public.relay_launch_credentials","definition":{"force_row_security":false,"kind":"r","row_security":false}},
     {"kind":"table","name":"public.relay_node_credentials","definition":{"force_row_security":false,"kind":"r","row_security":false}},
+    {"kind":"table","name":"public.relay_spawn_retirements","definition":{"force_row_security":false,"kind":"r","row_security":false}},
     {"kind":"table","name":"public.relay_spawns","definition":{"force_row_security":false,"kind":"r","row_security":false}},
     {"kind":"table","name":"public.relaycast_rekey_backups","definition":{"force_row_security":false,"kind":"r","row_security":false}},
     {"kind":"table","name":"public.remote_agent_connections","definition":{"force_row_security":false,"kind":"r","row_security":false}},
@@ -3345,5 +3359,5 @@
   "optional":{
 
   },
-  "sha256":"2c9fafd1d2d1bed33a17021e1abbb668899ce5d78fb8a44580fc2ef384473445"
+  "sha256":"5f402a90f0ce3b5018c8792bcc083787e2a8956cdc1bce8fa26494400ca7afa3"
 }

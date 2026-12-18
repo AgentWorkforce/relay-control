@@ -163,9 +163,9 @@ export function createRelayNodeSocketBridge(deps: RelayNodeSocketDeps): RelayNod
       || typeof frame.action !== "string" || !frame.action.startsWith("spawn:")) return data;
     const spawnId = await launchFor(principal, frame.invocation_id);
     if (!spawnId) return data;
-    // Never hand a new credential to a node whose own token has just ended.
-    const credential = await deps.apiTokens.relayNodeTokenLive(principal.tokenId)
-      ? await deps.launchCredentials.sealedFor(spawnId) : null;
+    // A node whose own token has just ended gets neither the launch nor its credential.
+    if (!await deps.apiTokens.relayNodeTokenLive(principal.tokenId)) return null;
+    const credential = await deps.launchCredentials.sealedFor(spawnId);
     if (!credential) return data;
     const input = frame.input && typeof frame.input === "object" && !Array.isArray(frame.input)
       ? frame.input as Record<string, unknown> : {};
