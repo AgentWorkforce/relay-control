@@ -346,6 +346,26 @@ test("once ready, a node that reports no applied profile gets no described defau
   assert.equal(rows.rows[0]!.audit[0]!.full_access, true);
 });
 
+test("a launch that failed before readiness describes no default, since nothing ran", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, defaults: true, fullAccess: false })]);
+  env.world.spawnOutcome.mode = "failed";
+  await env.claim("node-1");
+  const client = await env.connect();
+  const spawned = await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") });
+  const receipt = spawned.structuredContent as Record<string, any>;
+  // While the launch is under way, the advertised default is described.
+  assert.equal(receipt.node_default_profile, "requester");
+  const status = (await client.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } })).structuredContent as Record<string, any>;
+  assert.equal(status.status, "failed");
+  assert.equal(status.approval_profile, "node_default");
+  for (const field of ["node_default_profile", "full_access_available", "full_access_note"]) {
+    assert.equal(field in status, false, field);
+  }
+  const rows = await env.database.query<{ audit: Array<Record<string, unknown>> }>("SELECT audit FROM relay_spawns WHERE id = $1", [receipt.spawn_id]);
+  assert.equal(rows.rows[0]!.audit[0]!.full_access, false);
+});
+
 for (const promptsTo of ["spawning_agent", "machine_owner", undefined]) {
   test(`once ready, an applied interactive default passes through without a full-access note (prompts_to ${promptsTo})`, async (t) => {
     const env = await setup(t);

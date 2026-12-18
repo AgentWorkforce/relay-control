@@ -30,8 +30,10 @@ export type PlacedTarget = {
   harness_versions: Record<string, string>;
   /**
    * Whether each harness runs spawned agents without permission prompts
-   * (the machine owner's full-access setting), where the node says. Where it
-   * is off, where an omitted approval_profile's prompts go is the node's
+   * (the machine owner's full-access setting), where the node says. It
+   * decides what an omitted approval_profile comes to only on nodes that
+   * advertise `relay:spawn-approval-default:v1`. Where it is off on such a
+   * node, where the prompts go is the node's
    * call (the spawning agent, or refused for some harnesses such as
    * opencode), reported at readiness as `prompts_to`. Absent for nodes that
    * do not say.

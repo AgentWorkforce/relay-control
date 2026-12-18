@@ -22,7 +22,9 @@ export type Placement = {
    * Each harness's `metadata.configured.full_access`: whether the machine
    * owner lets agents spawned there run without permission prompts. Empty
    * when no harness states it (older nodes). With an omitted approval
-   * profile, current nodes run a harness with full access where it is on.
+   * profile, nodes that advertise `relay:spawn-approval-default:v1` run a
+   * harness with full access where it is on; other nodes keep their own
+   * default.
    * Where it is off, the node decides: it may send the harness's prompts to
    * the spawning agent or refuse them (some harnesses, such as opencode),
    * and reports which at readiness (`prompts_to`).

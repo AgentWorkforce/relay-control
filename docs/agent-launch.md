@@ -272,8 +272,9 @@ the existing node default and keep pre-profile idempotency hashes unchanged.
 Explicit profile changes under an existing key are refused as a different launch.
 
 `interactive` excludes the spawning requester; the owner and independently
-authorized workspace leaders retain access. `requester` also permits the
-authenticated spawning agent to answer over Relay, subject to the node's
+authorized workspace leaders retain access. On nodes without
+`relay:spawn-approval-default:v1`, `requester` also permits the authenticated
+spawning agent to answer over Relay, subject to the node's
 requester/native-input controls. `full_access` disables prompts only when the
 machine owner enabled full access for that harness. The node enforces approval
 authorization and competing answers; the control plane does not grant it.
@@ -299,11 +300,11 @@ derived from them, also when no `full_access` was advertised); the node's
 free-text note is never kept. The reservation records `approval_default: true`
 for such a target, and only then is a default described after readiness:
 `node_default_profile` is the profile the node applied, with the full-access
-note only for `requester`. A ready spawn whose node reported no applied profile describes no default either, since what was advertised at reservation is not known to be what the node applied. Older nodes keep their earlier default, and no default is described
+note only for `requester`. A launch that failed or was released without becoming ready describes no default, since nothing ran. A ready spawn whose node reported no applied profile describes no default either, since what was advertised at reservation is not known to be what the node applied. Older nodes keep their earlier default, and no default is described
 for them, before or after readiness. `list_relay_spawn_targets` shows the per-harness `full_access`.
 
-Explicit `requester` sends approvable prompts to the authenticated spawning
-agent, not to the machine owner, who may still answer and is sent them only if
+On nodes that advertise `relay:spawn-approval-default:v1`, explicit `requester`
+sends approvable prompts to the authenticated spawning agent, not to the machine owner, who may still answer and is sent them only if
 the spawning agent cannot answer them. That holds for harnesses that send
 prompts over Relay; on others, such as opencode, actions that would ask are
 refused, and the ready result says which in `prompts_to`. A profile refusal from an older
