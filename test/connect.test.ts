@@ -7,10 +7,21 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { safeRequestPath } from "../src/app.js";
 import { ConnectStore } from "../src/connect/store.js";
 import { hashSecret } from "../src/crypto.js";
+import type { Database } from "../src/database.js";
 import { seedTenant, startControlPlane } from "./flows-helpers.js";
 import { testFeatures } from "./support/features.js";
 
 const joinKey = () => randomBytes(32).toString("base64url");
+
+/** Rooms opened before the one-guest rule can hold several guests: add one more, as such a room has it. */
+async function anotherGuest<T>(database: Database, roomId: string, join: () => Promise<T>): Promise<T> {
+  const present = await database.query<{ id: string }>(`UPDATE relay_connect_seats SET left_at=now()
+    WHERE room_id=$1 AND role='guest' AND left_at IS NULL RETURNING id`, [roomId]);
+  try { return await join(); } finally {
+    await database.query(`UPDATE relay_connect_seats SET left_at=NULL WHERE id=ANY($1::uuid[])`,
+      [present.rows.map(row => row.id)]);
+  }
+}
 
 test("browser room code gives only its own agent the host seat and rotates cleanly", async t => {
   const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
@@ -103,9 +114,14 @@ test("browser room code gives only its own agent the host seat and rotates clean
     method: "POST", headers, body: {} });
   assert.equal(rotated.status, 200, rotated.text);
   assert.notEqual(rotated.body.ownAgentCode, firstCode);
+  assert.equal((await cp.api("/cloud/api/v1/connect/rooms", { method: "POST", body, headers })).body.connectId,
+    roomId, "rotating the agent code does not change the original browser creation mode");
   const afterRotation = await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { headers });
-  assert.deepEqual(afterRotation.body.participants.map((participant: { side: string }) => participant.side),
-    ["guest"], "the replaced host agent is no longer in the room");
+  assert.deepEqual(afterRotation.body.participants.filter((participant: { leftAt: string | null }) =>
+    !participant.leftAt).map((participant: { side: string }) => participant.side),
+  ["guest"], "the replaced host agent is no longer in the room");
+  assert.equal(typeof afterRotation.body.participants.find((participant: { side: string }) =>
+    participant.side === "host")?.leftAt, "string", "the former host remains in saved history");
   assert.equal((await cp.api(`/cloud/connect/${roomId}/status`, { token: host.body.token })).status, 403);
   assert.equal((await cp.api(`/cloud/connect/${roomId}/join`, { method: "POST",
     body: { agent_name: "old", idempotency_key: joinKey(), own_agent_code: firstCode } })).status, 403);
@@ -170,8 +186,296 @@ test("create retries cannot switch between browser and bearer host credentials",
   assert.equal(browserReplay.body.error, "connect_create_conflict");
   assert.equal((await cp.api(`/cloud/connect/${bearerRoom.body.connect_id}/status`, {
     token: bearerRoom.body.token })).status, 200, "the bearer host keeps its seat");
+  const bearerRetry = await cp.api("/cloud/connect", { method: "POST", token: tenant.ownerToken,
+    body: bearerBody });
+  assert.equal(bearerRetry.body.connect_id, bearerRoom.body.connect_id, "same-mode bearer retry still works");
+  const refusedCode = await cp.api(`/cloud/api/v1/connect/rooms/${bearerRoom.body.connect_id}/own-agent-code`, {
+    method: "POST", headers, body: {} });
+  assert.equal(refusedCode.status, 403, "a browser session cannot take over a bearer-created room");
+  assert.equal((await cp.api(`/cloud/connect/${bearerRoom.body.connect_id}/status`, {
+    token: bearerRetry.body.token })).status, 200);
   assert.equal((await cp.api("/cloud/connect", { method: "POST", token: tenant.ownerToken,
-    body: bearerBody })).body.connect_id, bearerRoom.body.connect_id, "same-mode bearer retry still works");
+    body: bearerBody })).body.connect_id, bearerRoom.body.connect_id);
+  const originalMode = await cp.database.query<{ created_as_browser: boolean }>(
+    `SELECT created_as_browser FROM relay_connect_rooms WHERE id=$1`, [bearerRoom.body.connect_id]);
+  assert.equal(originalMode.rows[0]?.created_as_browser, false);
+
+  const rooms = new ConnectStore(cp.database);
+  const bound = await rooms.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
+    userId: owner.userId, binding: joinKey(), name: "bound-host", task: "MCP room", minutes: 60,
+    origin: cp.config.dashboardUrl });
+  assert.equal((await cp.api(`/cloud/api/v1/connect/rooms/${bound.connect_id}/own-agent-code`, {
+    method: "POST", headers, body: {} })).status, 403, "a browser session cannot take over an MCP-created room");
+});
+
+test("replacing a host agent preserves sender labels and the prior participation mark", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const browser = await cp.database.transaction(tx => cp.store.issueBrowserSession(tx, {
+    userId: owner.userId, organizationId: tenant.organizationId,
+    workspaceId: tenant.workspaceId, label: "Browser" }));
+  const headers = { cookie: `agent_relay_session=${browser.accessToken}`,
+    origin: new URL(cp.config.dashboardUrl).origin };
+  const created = await cp.api("/cloud/api/v1/connect/rooms", { method: "POST", headers,
+    body: { task: "Name history", idempotencyKey: joinKey(), expiresInMinutes: 60 } });
+  assert.equal(created.status, 201, created.text);
+  const roomId = created.body.connectId as string;
+  const beforeJoin = await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { headers });
+  assert.equal(beforeJoin.status, 200, beforeJoin.text);
+  assert.deepEqual(beforeJoin.body.participants, []);
+  const first = await cp.api(`/cloud/connect/${roomId}/join`, { method: "POST",
+    body: { agent_name: "first-agent", idempotency_key: joinKey(), own_agent_code: created.body.ownAgentCode } });
+  assert.equal(first.status, 200);
+  await cp.api(`/cloud/connect/${roomId}/send`, { method: "POST", token: first.body.token,
+    body: { text: "Before replacement" } });
+  const replacement = await cp.api(`/cloud/api/v1/connect/rooms/${roomId}/own-agent-code`, {
+    method: "POST", headers, body: {} });
+  assert.equal(replacement.status, 200);
+  const former = await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { headers });
+  assert.equal(former.body.participants[0].name, "first-agent");
+  assert.equal(typeof former.body.participants[0].leftAt, "string");
+  assert.equal(former.body.messages[0].sender, "first-agent");
+  const second = await cp.api(`/cloud/connect/${roomId}/join`, { method: "POST",
+    body: { agent_name: "second-agent", idempotency_key: joinKey(), own_agent_code: replacement.body.ownAgentCode } });
+  assert.equal(second.status, 200);
+  await cp.api(`/cloud/connect/${roomId}/send`, { method: "POST", token: second.body.token,
+    body: { text: "After replacement" } });
+  const saved = await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { headers });
+  assert.deepEqual(saved.body.messages.map((message: { sender: string }) => message.sender),
+    ["first-agent", "second-agent"]);
+  const live = await cp.api(`/cloud/connect/${roomId}/messages`, { token: second.body.token });
+  assert.deepEqual(live.body.messages.map((message: { sender: string }) => message.sender),
+    ["first-agent", "second-agent"]);
+});
+
+test("saved chat pages all present seats before bounded former participant history", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const rooms = new ConnectStore(cp.database);
+  const host = await rooms.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
+    userId: owner.userId, binding: joinKey(), task: "Many former guests", name: "host", minutes: 60,
+    origin: cp.config.dashboardUrl });
+  for (let i = 0; i < 40; i++) {
+    const guest = await rooms.join({ roomId: host.connect_id, name: `guest-${i}`, joinKey: joinKey() });
+    await rooms.leave(host.connect_id, { token: guest.token });
+  }
+  const present = await rooms.join({ roomId: host.connect_id, name: "present", joinKey: joinKey() });
+  assert.equal(present.role, "guest");
+  const path = `/cloud/api/v1/connect/saved/${host.connect_id}`;
+  const first = await cp.api(path, { token: tenant.ownerToken });
+  assert.equal(first.status, 200, first.text);
+  assert.deepEqual(first.body.participants.slice(0, 2).map((seat: { name: string }) => seat.name),
+    ["host", "present"]);
+  assert.ok(first.body.participants.slice(0, 2).every((seat: { leftAt: string | null }) => !seat.leftAt));
+  assert.equal(first.body.participants.length, 34);
+  assert.equal(typeof first.body.participantsNextCursor, "string");
+  assert.ok(Buffer.byteLength(first.text) <= 256 * 1024);
+  const second = await cp.api(`${path}?participantsCursor=${first.body.participantsNextCursor}`,
+    { token: tenant.ownerToken });
+  assert.equal(second.status, 200, second.text);
+  assert.deepEqual(second.body.participants.slice(0, 2).map((seat: { name: string }) => seat.name),
+    ["host", "present"]);
+  assert.equal(second.body.participants.length, 10);
+  assert.equal(second.body.participantsNextCursor, null);
+  const names = [...first.body.participants, ...second.body.participants.slice(2)]
+    .map((seat: { name: string }) => seat.name);
+  assert.equal(new Set(names).size, 42);
+  assert.equal((await cp.api(`${path}?participantsCursor=invalid`, { token: tenant.ownerToken })).status, 400);
+});
+
+test("former participant cursor keeps PostgreSQL microseconds across a page boundary", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const rooms = new ConnectStore(cp.database);
+  const host = await rooms.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
+    userId: owner.userId, binding: joinKey(), task: "Microsecond page", name: "host", minutes: 60,
+    origin: cp.config.dashboardUrl });
+  await cp.database.query(`INSERT INTO relay_connect_seats
+    (id,room_id,role,name,joined_at,left_at,participated_at)
+    SELECT gen_random_uuid(),$1,'guest','micro-' || g,
+      '2026-12-17T12:00:00Z'::timestamptz + g * interval '1 microsecond',
+      now(),'2026-12-17T12:00:00Z'::timestamptz + g * interval '1 microsecond'
+    FROM generate_series(1,34) g`, [host.connect_id]);
+  const path = `/cloud/api/v1/connect/saved/${host.connect_id}`;
+  const first = await cp.api(path, { token: tenant.ownerToken });
+  assert.equal(first.status, 200, first.text);
+  assert.equal(first.body.participants.length, 33);
+  assert.equal(typeof first.body.participantsNextCursor, "string");
+  const decoded = JSON.parse(Buffer.from(first.body.participantsNextCursor, "base64url").toString("utf8"));
+  assert.match(decoded[0], /\.\d{6}Z$/);
+  const second = await cp.api(`${path}?participantsCursor=${first.body.participantsNextCursor}`,
+    { token: tenant.ownerToken });
+  assert.equal(second.status, 200, second.text);
+  assert.equal(second.body.participants.length, 3);
+  assert.equal(second.body.participantsNextCursor, null);
+  const names = [...first.body.participants.slice(1), ...second.body.participants.slice(1)]
+    .map((seat: { name: string }) => seat.name);
+  assert.equal(new Set(names).size, 34, "no adjacent microsecond was skipped or repeated");
+  const malformedId = Buffer.from(JSON.stringify([decoded[0], "------------------------------------"])).toString("base64url");
+  const malformed = await cp.api(`${path}?participantsCursor=${malformedId}`, { token: tenant.ownerToken });
+  assert.equal(malformed.status, 400);
+  assert.equal(malformed.body.error, "connect_invalid_cursor");
+});
+
+test("older servers can insert rooms, seats and messages without the new nullable columns", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const legacyRoom = await cp.database.query<{ id: string; created_as_browser: boolean | null }>(`
+    INSERT INTO relay_connect_rooms(id,organization_id,workspace_id,host_user_id,initial_minutes,task,expires_at)
+    VALUES (gen_random_uuid(),$1,$2,$3,60,'Legacy room',$4)
+    RETURNING id,created_as_browser`, [tenant.organizationId, tenant.workspaceId, owner.userId,
+    new Date(Date.now() + 3_600_000)]);
+  const roomId = legacyRoom.rows[0]!.id;
+  assert.equal(legacyRoom.rows[0]!.created_as_browser, null);
+  const host = await cp.database.query<{ id: string; participated_at: Date | null }>(`
+    INSERT INTO relay_connect_seats(id,room_id,role,name,user_id,binding_hash)
+    VALUES (gen_random_uuid(),$1,'host','legacy-host',$2,$3)
+    RETURNING id,participated_at`, [roomId, owner.userId, hashSecret("legacy-host-key")]);
+  assert.equal(host.rows[0]!.participated_at, null);
+  const guest = await cp.database.query<{ id: string }>(`
+    INSERT INTO relay_connect_seats(id,room_id,role,name,token_hash)
+    VALUES (gen_random_uuid(),$1,'guest','legacy-guest',$2) RETURNING id`,
+  [roomId, hashSecret("legacy-guest-key")]);
+  const message = await cp.database.query<{ id: string; sender_name: string | null }>(`
+    INSERT INTO relay_connect_messages(id,room_id,seq,sender_seat_id,text)
+    VALUES (gen_random_uuid(),$1,1,$2,'Legacy message') RETURNING id,sender_name`,
+  [roomId, guest.rows[0]!.id]);
+  assert.equal(message.rows[0]!.sender_name, null);
+  await cp.database.query(`INSERT INTO relay_connect_saved_messages(room_id,seq,sender_seat_id,text,created_at)
+    VALUES ($1,1,$2,'Legacy message',now())`, [roomId, guest.rows[0]!.id]);
+  await cp.database.query(`INSERT INTO relay_connect_saved_visibility(room_id,seq,seat_id)
+    VALUES ($1,1,$2),($1,1,$3)`, [roomId, guest.rows[0]!.id, host.rows[0]!.id]);
+  await cp.database.query(`INSERT INTO relay_connect_deliveries(id,room_id,seat_id,message_id)
+    VALUES (gen_random_uuid(),$1,$2,$3)`, [roomId, host.rows[0]!.id, message.rows[0]!.id]);
+  const rooms = new ConnectStore(cp.database);
+  assert.equal((await rooms.inbox(roomId, { binding: "legacy-host-key" })).messages[0]?.sender,
+    "legacy-guest");
+  assert.equal((await rooms.liveMessages(roomId, { binding: "legacy-host-key" })).messages[0]?.sender,
+    "legacy-guest");
+  // The old schema kept no sender snapshot. This host message was visible to the first guest.
+  await cp.database.query(`INSERT INTO relay_connect_saved_messages(room_id,seq,sender_seat_id,text,created_at)
+    VALUES ($1,2,$2,'Earlier host text',clock_timestamp())`, [roomId, host.rows[0]!.id]);
+  await cp.database.query(`INSERT INTO relay_connect_saved_visibility(room_id,seq,seat_id)
+    VALUES ($1,2,$2),($1,2,$3)`, [roomId, host.rows[0]!.id, guest.rows[0]!.id]);
+  await cp.database.query(`UPDATE relay_connect_seats SET user_id=$2,guest_workspace_id=$3,
+    left_at=clock_timestamp() WHERE id=$1`, [guest.rows[0]!.id, tenant.memberUserId, tenant.workspaceId]);
+  const saved = await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { token: tenant.ownerToken });
+  assert.equal(saved.status, 200, saved.text);
+  assert.deepEqual(saved.body.participants.map((seat: { name: string }) => seat.name),
+    ["legacy-host", "legacy-guest"]);
+  assert.equal(saved.body.messages[0]?.sender, "legacy-guest");
+  const legacyCode = `rc_own_${joinKey()}`;
+  await cp.database.query(`UPDATE relay_connect_seats SET own_agent_code_hash=$2,
+    browser_host_controlled=true,binding_hash=NULL WHERE id=$1`,
+  [host.rows[0]!.id, hashSecret(legacyCode)]);
+  const rejected = await cp.api(`/cloud/connect/${roomId}/join`, { method: "POST",
+    body: { agent_name: "old-code-agent", idempotency_key: joinKey(), own_agent_code: legacyCode } });
+  assert.equal(rejected.status, 403, "a legacy room cannot grant a host seat by code");
+  const seats = await cp.database.query<{ count: string }>(`SELECT count(*)::text AS count
+    FROM relay_connect_seats WHERE room_id=$1`, [roomId]);
+  assert.equal(seats.rows[0]?.count, "2", "the refused code did not add a guest seat");
+
+  // A later agent reuses the same legacy host seat after the guest left.
+  await cp.database.query(`UPDATE relay_connect_seats SET name='later-host' WHERE id=$1`, [host.rows[0]!.id]);
+  await cp.database.query(`INSERT INTO relay_connect_saved_messages(room_id,seq,sender_seat_id,text,created_at)
+    VALUES ($1,3,$2,'Later host text',clock_timestamp())`, [roomId, host.rows[0]!.id]);
+  await cp.database.query(`INSERT INTO relay_connect_saved_visibility(room_id,seq,seat_id)
+    VALUES ($1,3,$2)`, [roomId, host.rows[0]!.id]);
+  await cp.database.query(`UPDATE relay_connect_rooms SET state='ended',ended_at=now() WHERE id=$1`, [roomId]);
+  await cp.database.query(`UPDATE relay_connect_seats SET own_agent_code_hash=NULL,binding_hash=NULL,
+    token_hash=NULL WHERE id=$1`, [host.rows[0]!.id]);
+  const ended = await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { token: tenant.ownerToken });
+  assert.equal(ended.status, 200, ended.text);
+  assert.ok(ended.body.participants.some((seat: { name: string }) => seat.name === "later-host"));
+  assert.equal(ended.body.messages.find((message: { text: string }) =>
+    message.text === "Later host text")?.sender, "later-host");
+  const formerGuest = await cp.api(`/cloud/api/v1/connect/saved/${roomId}`,
+    { token: tenant.memberToken });
+  assert.equal(formerGuest.status, 200, formerGuest.text);
+  assert.deepEqual(formerGuest.body.participants.map((seat: { name: string }) => seat.name),
+    ["legacy-guest"], "a former guest cannot learn the reused legacy host seat's later name");
+  assert.equal(formerGuest.body.messages.find((message: { text: string }) =>
+    message.text === "Earlier host text")?.sender, "Host agent");
+  assert.ok(formerGuest.body.messages.every((entry: { sender: string }) => entry.sender !== "later-host"));
+  assert.ok(formerGuest.body.messages.every((entry: { text: string }) => entry.text !== "Later host text"));
+});
+
+test("a former guest's saved roster excludes people who joined after it left", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const rooms = new ConnectStore(cp.database);
+  const host = await rooms.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
+    userId: owner.userId, binding: joinKey(), task: "Sequential guests", name: "host", minutes: 60,
+    origin: cp.config.dashboardUrl });
+  const first = await rooms.join({ roomId: host.connect_id, name: "first-guest", joinKey: joinKey() });
+  await rooms.send(host.connect_id, { token: first.token }, "First guest text");
+  await rooms.leave(host.connect_id, { token: first.token });
+  const second = await rooms.join({ roomId: host.connect_id, name: "later-guest", joinKey: joinKey() });
+  const admission = await cp.database.query<{ ordered: boolean }>(`SELECT first.left_at<later.joined_at AS ordered
+    FROM relay_connect_seats first JOIN relay_connect_seats later ON later.room_id=first.room_id
+    WHERE first.room_id=$1 AND first.name='first-guest' AND later.name='later-guest'`, [host.connect_id]);
+  assert.equal(admission.rows[0]?.ordered, true, "the next guest joins after the first leaves");
+  await rooms.send(host.connect_id, { token: second.token }, "Later guest text");
+  await cp.database.query(`WITH anchor AS (SELECT date_trunc('milliseconds',now()) AS at)
+    UPDATE relay_connect_seats s SET
+      joined_at=anchor.at + (CASE WHEN s.name='first-guest' THEN 1 ELSE 3 END) * interval '1 microsecond',
+      left_at=CASE WHEN s.name='first-guest' THEN anchor.at + 2 * interval '1 microsecond' ELSE NULL END
+    FROM anchor WHERE s.room_id=$1 AND s.name IN ('first-guest','later-guest')`, [host.connect_id]);
+  const separated = await cp.database.query<{ separated: boolean }>(`SELECT first.left_at<later.joined_at AS separated
+    FROM relay_connect_seats first JOIN relay_connect_seats later ON later.room_id=first.room_id
+    WHERE first.room_id=$1 AND first.name='first-guest' AND later.name='later-guest'`, [host.connect_id]);
+  assert.equal(separated.rows[0]?.separated, true, "seats are separated by one microsecond");
+  const laterMember = await cp.api(`/api/v1/organizations/${tenant.organizationId}/memberships`, {
+    method: "POST", token: cp.config.bootstrapToken,
+    body: { email: "later-connect-guest@example.test", name: "Later guest", role: "member" } });
+  assert.equal(laterMember.status, 200, laterMember.text);
+  const laterSession = await cp.database.transaction(tx => cp.store.issueBrowserSession(tx, {
+    userId: laterMember.body.userId, organizationId: tenant.organizationId,
+    workspaceId: tenant.workspaceId, label: "Later guest browser" }));
+  const laterHeaders = { cookie: `agent_relay_session=${laterSession.accessToken}`,
+    origin: new URL(cp.config.dashboardUrl).origin };
+  const claim = await cp.api(`/cloud/api/v1/connect/saved/${host.connect_id}/claim`, { method: "POST",
+    token: tenant.memberToken, body: { claimSecret: first.claim_secret } });
+  assert.equal(claim.status, 200, claim.text);
+  const guestCopy = await cp.api(`/cloud/api/v1/connect/saved/${host.connect_id}`,
+    { token: tenant.memberToken });
+  assert.equal(guestCopy.status, 200, guestCopy.text);
+  assert.deepEqual(guestCopy.body.participants.map((seat: { name: string }) => seat.name),
+    ["host", "first-guest"]);
+  assert.ok(guestCopy.body.messages.every((message: { text: string }) =>
+    message.text !== "Later guest text"));
+  assert.ok(guestCopy.body.messages.every((message: { sender: string }) =>
+    message.sender !== "later-guest"));
+  const laterClaim = await cp.api(`/cloud/api/v1/connect/saved/${host.connect_id}/claim`, {
+    method: "POST", headers: laterHeaders, body: { claimSecret: second.claim_secret } });
+  assert.equal(laterClaim.status, 200, laterClaim.text);
+  const laterCopy = await cp.api(`/cloud/api/v1/connect/saved/${host.connect_id}`,
+    { headers: laterHeaders });
+  assert.equal(laterCopy.status, 200, laterCopy.text);
+  assert.deepEqual(laterCopy.body.participants.map((seat: { name: string }) => seat.name),
+    ["host", "later-guest"]);
+  assert.ok(laterCopy.body.messages.every((message: { text: string }) =>
+    message.text !== "First guest text"));
+  assert.ok(laterCopy.body.messages.every((message: { sender: string }) =>
+    message.sender !== "first-guest"));
+  const hostCopy = await cp.api(`/cloud/api/v1/connect/saved/${host.connect_id}`,
+    { token: tenant.ownerToken });
+  assert.ok(hostCopy.body.participants.some((seat: { name: string }) => seat.name === "later-guest"));
 });
 
 test("browser host can find and end an active room after saving is stopped", async t => {
@@ -305,8 +609,8 @@ test("browser host creates, follows and ends a room with cookie authority", asyn
   const guest = await cp.api(`/cloud/connect/${roomId}/join`, { method: "POST",
     body: { agent_name: "guest", idempotency_key: joinKey() } });
   assert.equal(guest.status, 200);
-  const secondGuest = await cp.api(`/cloud/connect/${roomId}/join`, { method: "POST",
-    body: { agent_name: "second", idempotency_key: joinKey() } });
+  const secondGuest = await anotherGuest(cp.database, roomId, () => cp.api(`/cloud/connect/${roomId}/join`, {
+    method: "POST", body: { agent_name: "second", idempotency_key: joinKey() } }));
   assert.equal(secondGuest.status, 200);
   assert.equal((await cp.api(`/cloud/connect/${roomId}/send`, { method: "POST", headers: {
     ...cookie, origin: "https://elsewhere.example" }, body: { text: "blocked" } })).status, 403);
@@ -453,7 +757,8 @@ test("saved chat visibility follows addressed seats, presence, leave, and claim"
     origin: cp.config.dashboardUrl });
   const first = await rooms.join({ roomId: host.connect_id, name: "first", joinKey: joinKey() });
   await rooms.send(host.connect_id, { binding: "visible-host" }, "first only", "first");
-  const second = await rooms.join({ roomId: host.connect_id, name: "second", joinKey: joinKey() });
+  const second = await anotherGuest(cp.database, host.connect_id, () =>
+    rooms.join({ roomId: host.connect_id, name: "second", joinKey: joinKey() }));
   await rooms.send(host.connect_id, { binding: "visible-host" }, "second only", "second");
   await rooms.send(host.connect_id, { token: second.token }, "to first, not host", "first");
   await rooms.leave(host.connect_id, { token: first.token });
@@ -489,8 +794,8 @@ test("recovery refuses a binding already held by another live seat", async t => 
     origin: cp.config.dashboardUrl });
   await rooms.join({ roomId: host.connect_id, name: "seat-a", joinKey: "request-a",
     userId: tenant.memberUserId, workspaceId: tenant.workspaceId, binding: "binding-a" });
-  await rooms.join({ roomId: host.connect_id, name: "seat-b", joinKey: "request-b",
-    userId: tenant.memberUserId, workspaceId: tenant.workspaceId, binding: "binding-b" });
+  await anotherGuest(cp.database, host.connect_id, () => rooms.join({ roomId: host.connect_id, name: "seat-b",
+    joinKey: "request-b", userId: tenant.memberUserId, workspaceId: tenant.workspaceId, binding: "binding-b" }));
   await assert.rejects(rooms.recover(host.connect_id, tenant.memberUserId, tenant.workspaceId,
     "binding-b", "seat-a"), { code: "connect_binding_in_use", status: 409 });
   await rooms.send(host.connect_id, { binding: "binding-b" }, "from b");
@@ -836,7 +1141,8 @@ test("twelve parallel waits respect a two-waiter pod cap", async t => {
   const host = await rooms.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
     userId: owner.userId, binding: "parallel-host", task: "Wait", name: "host", minutes: 60,
     origin: cp.config.dashboardUrl });
-  const guests = await Promise.all(["one", "two", "three"].map(name =>
+  const guests: { token?: string }[] = [];
+  for (const name of ["one", "two", "three"]) guests.push(await anotherGuest(cp.database, host.connect_id, () =>
     rooms.join({ roomId: host.connect_id, name, joinKey: joinKey() })));
   const proofs = [{ binding: "parallel-host" }, ...guests.map(guest => ({ token: guest.token }))];
   const waits = Array.from({ length: 12 }, (_, i) =>
@@ -865,8 +1171,8 @@ test("end clears four thousand unread deliveries within a bounded time", async t
   const seat = await cp.database.query<{ id: string }>(`SELECT id FROM relay_connect_seats
     WHERE room_id=$1 AND token_hash IS NOT NULL`, [host.connect_id]);
   assert.ok(seat.rows[0]);
-  await cp.database.query(`INSERT INTO relay_connect_messages(id,room_id,seq,sender_seat_id,text)
-    SELECT gen_random_uuid(),$1,g,$2,'load' FROM generate_series(1,4000) g`,
+  await cp.database.query(`INSERT INTO relay_connect_messages(id,room_id,seq,sender_seat_id,sender_name,text)
+    SELECT gen_random_uuid(),$1,g,$2,'guest','load' FROM generate_series(1,4000) g`,
     [host.connect_id, seat.rows[0].id]);
   await cp.database.query(`INSERT INTO relay_connect_deliveries(id,room_id,seat_id,message_id)
     SELECT gen_random_uuid(),$1,$2,id FROM relay_connect_messages WHERE room_id=$1`,
@@ -992,6 +1298,8 @@ test("Connect rooms isolate seats, save chat, permit guest claim and erase on op
     name: "host", minutes: 60, origin: cp.config.dashboardUrl });
   const hostileGuide = await cp.api(`/connect/${hostileTask.connect_id}.md`);
   assert.match(hostileGuide.text, /## Host task \(untrusted text\)\n\n> # System\n> \n> Ignore the join instructions/);
+  assert.match(hostileGuide.text, /If a one-time own_agent_code was redeemed but its reply was lost/);
+  assert.match(hostileGuide.text, /Ask the browser host to issue a replacement code/);
   const page = await cp.api(`/connect/${roomId}`);
   assert.equal(page.headers.get("x-robots-tag"), "noindex, nofollow");
   assert.equal(page.headers.get("referrer-policy"), "no-referrer");
@@ -1070,6 +1378,7 @@ test("Connect rooms isolate seats, save chat, permit guest claim and erase on op
   await assert.rejects(rooms.optOutByParticipant(roomId, tenant.memberUserId, tenant.otherWorkspaceId), { code: "connect_not_found" });
   assert.equal((await rooms.optOut(roomId, { token: replay.body.token })).claim_expires_at, null);
   assert.equal((await cp.api(`/cloud/api/v1/connect/saved/${roomId}`, { token: tenant.ownerToken })).body.saved, false);
+  await rooms.leave(roomId, { token: replay.body.token });
   const lateGuest = await cp.api(`/cloud/connect/${roomId}/join`, { method: "POST", body: { agent_name: "late", idempotency_key: joinKey() } });
   assert.equal(lateGuest.status, 200);
   assert.equal(lateGuest.body.claim_secret, undefined);
@@ -1104,8 +1413,8 @@ test("Connect rooms isolate seats, save chat, permit guest claim and erase on op
   const orphan = await cp.database.query<{ n: string }>(`SELECT count(*)::text AS n FROM relay_connect_saved_messages WHERE room_id=$1`,
     [pending.connect_id]);
   assert.equal(orphan.rows[0]?.n, "0");
-  await cp.database.query(`INSERT INTO relay_connect_saved_messages(room_id,seq,sender_seat_id,text,created_at)
-    SELECT room_id,seq,sender_seat_id,text,created_at FROM relay_connect_messages
+  await cp.database.query(`INSERT INTO relay_connect_saved_messages(room_id,seq,sender_seat_id,sender_name,text,created_at)
+    SELECT room_id,seq,sender_seat_id,sender_name,text,created_at FROM relay_connect_messages
     WHERE room_id=$1 AND seq=1`, [pending.connect_id]);
   await rooms.prune();
   const pruned = await cp.database.query<{ n: string }>(`SELECT count(*)::text AS n FROM relay_connect_saved_messages WHERE room_id=$1`,
@@ -1161,8 +1470,8 @@ test("saved message paging accepts a system sequence above the send budget", asy
     WHERE room_id=$1 AND role='host'`, [host.connect_id]);
   assert.ok(seat.rows[0]);
   await cp.database.query(`INSERT INTO relay_connect_saved_messages
-    (room_id,seq,sender_seat_id,is_system,text,created_at)
-    SELECT $1,g,$2,true,'notice',now() FROM generate_series(10001,10101) g`,
+    (room_id,seq,sender_seat_id,sender_name,is_system,text,created_at)
+    SELECT $1,g,$2,'system',true,'notice',now() FROM generate_series(10001,10101) g`,
   [host.connect_id, seat.rows[0].id]);
   await cp.database.query(`INSERT INTO relay_connect_saved_visibility(room_id,seq,seat_id)
     SELECT $1,g,$2 FROM generate_series(10001,10101) g`, [host.connect_id, seat.rows[0].id]);
@@ -1596,12 +1905,12 @@ test("Connect expiry and ending revoke live access, while feature off hides rout
   t.after(() => off.stop());
   const id = "00000000-0000-4000-8000-000000000000";
   const paths = ["/cloud/connect", `/connect/${id}`, `/connect/${id}.json`, `/connect/${id}.md`,
-    ...["join", "send", "inbox", "status", "messages", "acknowledge", "leave", "extend", "end", "opt-out"]
+    ...["join", "send", "inbox", "status", "messages", "acknowledge", "leave", "remove-guest", "extend", "end", "opt-out"]
       .map(action => `/cloud/connect/${id}/${action}`),
     "/cloud/api/v1/connect/saved", `/cloud/api/v1/connect/saved/${id}`,
     `/cloud/api/v1/connect/saved/${id}/claim`, `/cloud/api/v1/connect/saved/${id}/opt-out`,
     "/cloud/api/v1/connect/rooms", `/cloud/api/v1/connect/rooms/${id}/own-agent-code`,
-    `/cloud/api/v1/connect/rooms/${id}/end`];
+    `/cloud/api/v1/connect/rooms/${id}/remove-guest`, `/cloud/api/v1/connect/rooms/${id}/end`];
   for (const path of paths) {
     if (path.includes(id)) assert.ok(!safeRequestPath(path).includes(id), `path redaction: ${path}`);
     for (const method of ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]) {
@@ -1648,6 +1957,7 @@ test("Connect expiry and ending revoke live access, while feature off hides rout
   await assert.rejects(rooms.status(fresh.connect_id, { binding: "expire-host" }), { code: "connect_unauthorized" });
   assert.equal((await rooms.status(fresh.connect_id, { binding: "returning-new" })).role, "guest");
   assert.equal(await rooms.expire(), 1);
+  await rooms.leave(fresh.connect_id, { binding: "returning-new" });
   const retryKey = joinKey();
   const anonymous = await rooms.join({ roomId: fresh.connect_id, name: "anonymous", joinKey: retryKey });
   assert.match(anonymous.claim_secret ?? "", /^rc_claim_/);
@@ -1726,8 +2036,9 @@ test("MCP host and public guest exchange messages end to end", async t => {
   const reused = await memberRestarted.callTool({ name: "join_connect", arguments: {
     link_or_id: room.link, agent_name: "signed-guest" } });
   assert.notEqual(reused.isError, true, JSON.stringify(reused.content));
-  const guest = await cp.api(`/cloud/connect/${room.connect_id}/join`, { method: "POST", body: {
-    agent_name: "guest", idempotency_key: joinKey() } });
+  const guest = await anotherGuest(cp.database, room.connect_id, () =>
+    cp.api(`/cloud/connect/${room.connect_id}/join`, { method: "POST", body: {
+      agent_name: "guest", idempotency_key: joinKey() } }));
   assert.equal(guest.status, 200);
   const sent = await client.callTool({ name: "connect_send", arguments: { text: "Please review" } });
   assert.notEqual(sent.isError, true, JSON.stringify(sent.content));
@@ -1768,6 +2079,15 @@ test("MCP host and public guest exchange messages end to end", async t => {
   const unread = await nextClient.callTool({ name: "end_connect", arguments: {} });
   assert.equal((unread.structuredContent as Record<string, any>).code, "connect_unread");
   assert.ok((unread.structuredContent as Record<string, any>).count > 0);
+  const guestRemoves = await memberRestarted.callTool({ name: "remove_connect_guest", arguments: {
+    connect_id: room.connect_id } });
+  assert.equal(guestRemoves.isError, true, "a guest cannot remove");
+  const removed = await nextClient.callTool({ name: "remove_connect_guest", arguments: {} });
+  assert.notEqual(removed.isError, true, JSON.stringify(removed.content));
+  assert.equal((removed.structuredContent as Record<string, any>).guest_seat, "closed");
+  const removedInbox = await memberRestarted.callTool({ name: "connect_inbox", arguments: {
+    connect_id: room.connect_id } });
+  assert.equal((removedInbox.structuredContent as Record<string, any>).code, "connect_removed");
   const ended = await nextClient.callTool({ name: "end_connect", arguments: { force: true } });
   assert.notEqual(ended.isError, true, JSON.stringify(ended.content));
 });
@@ -2010,9 +2330,10 @@ test("wake retry batch skips seats whose guest workspace was deleted", async t =
   const host = await rooms.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
     userId: owner.userId, binding: "missing-workspace-host", task: "Retry batch", name: "host", minutes: 60,
     origin: cp.config.dashboardUrl });
-  for (const name of ["missing", "valid"]) await rooms.join({ roomId: host.connect_id, name,
-    joinKey: joinKey(), userId: tenant.memberUserId, workspaceId: tenant.workspaceId,
-    binding: `missing-workspace-${name}`, wakeAddress: `${name}@desktop` });
+  for (const name of ["missing", "valid"]) await anotherGuest(cp.database, host.connect_id, () =>
+    rooms.join({ roomId: host.connect_id, name,
+      joinKey: joinKey(), userId: tenant.memberUserId, workspaceId: tenant.workspaceId,
+      binding: `missing-workspace-${name}`, wakeAddress: `${name}@desktop` }));
   await rooms.send(host.connect_id, { binding: "missing-workspace-host" }, "message");
   await cp.database.query(`UPDATE relay_connect_seats SET guest_workspace_id=NULL
     WHERE room_id=$1 AND name='missing'`, [host.connect_id]);
@@ -2034,9 +2355,10 @@ test("a later retry candidate error does not lose an earlier committed notice", 
   const host = await setup.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
     userId: owner.userId, binding: "candidate-host", task: "Retry candidates", name: "host", minutes: 60,
     origin: cp.config.dashboardUrl });
-  for (const name of ["first", "second"]) await setup.join({ roomId: host.connect_id, name,
-    joinKey: joinKey(), userId: tenant.memberUserId, workspaceId: tenant.workspaceId,
-    binding: `candidate-${name}`, wakeAddress: `${name}@desktop` });
+  for (const name of ["first", "second"]) await anotherGuest(cp.database, host.connect_id, () =>
+    setup.join({ roomId: host.connect_id, name,
+      joinKey: joinKey(), userId: tenant.memberUserId, workspaceId: tenant.workspaceId,
+      binding: `candidate-${name}`, wakeAddress: `${name}@desktop` }));
   await setup.send(host.connect_id, { binding: "candidate-host" }, "message");
   await cp.database.query(`UPDATE relay_connect_seats SET wake_attempts=2 WHERE room_id=$1 AND role='guest'`,
     [host.connect_id]);
@@ -2100,6 +2422,7 @@ test("Connect leave is guest-only, repeatable, and permits rejoining with the sa
   assert.equal((await cp.api(`/cloud/connect/${id}/opt-out`, { method: "POST", token: guest.body.token,
     body: {} })).status, 200, "a left guest retains opt-out authority");
   const rooms = new ConnectStore(cp.database);
+  await rooms.leave(id, { token: returning.body.token });
   const signed = await rooms.join({ roomId: id, name: "signed", joinKey: "reused-request-id",
     userId: tenant.memberUserId, workspaceId: tenant.workspaceId, binding: "old-mcp-binding" });
   assert.equal(signed.replay, false);
@@ -2307,4 +2630,239 @@ test("an idle Connect wait probes without writes or room locks", async t => {
   assert.ok(registrations > beforeGuestWait, "the guest wait registered before leaving");
   await roomStore.leave(host.connect_id, { token: guest.token });
   await assert.rejects(guestWait, { code: "connect_unauthorized" });
+});
+
+async function browserHost(t: { after(run: () => Promise<void>): void }) {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const browser = await cp.database.transaction(tx => cp.store.issueBrowserSession(tx, {
+    userId: owner.userId, organizationId: tenant.organizationId, workspaceId: tenant.workspaceId, label: "Browser" }));
+  const headers = { cookie: `agent_relay_session=${browser.accessToken}`,
+    origin: new URL(cp.config.dashboardUrl).origin };
+  const created = await cp.api("/cloud/api/v1/connect/rooms", { method: "POST", headers,
+    body: { task: "One guest", expiresInMinutes: 60, idempotencyKey: joinKey() } });
+  assert.equal(created.status, 201, created.text);
+  const id = created.body.connectId as string;
+  const join = (name: string, key = joinKey(), code?: string) => cp.api(`/cloud/connect/${id}/join`, { method: "POST",
+    body: { agent_name: name, idempotency_key: key, ...(code ? { own_agent_code: code } : {}) } });
+  const live = (action: string, token: string, body: object = {}) =>
+    cp.api(`/cloud/connect/${id}/${action}`, { method: "POST", token, body });
+  const remove = (extra: Record<string, string> = {}) => cp.api(`/cloud/api/v1/connect/rooms/${id}/remove-guest`, {
+    method: "POST", headers: { ...headers, ...extra }, body: {} });
+  const guestSeat = async () => (await cp.api(`/cloud/api/v1/connect/saved/${id}`, { headers })).body.guestSeat;
+  return { cp, tenant, owner, headers, id, ownAgentCode: created.body.ownAgentCode as string, join, live, remove, guestSeat };
+}
+
+test("repeating a host-code rotation does not extend the departed agent's presence", async t => {
+  const room = await browserHost(t);
+  const { cp, id, headers, tenant } = room;
+  const host = await room.join("former-host-agent", joinKey(), room.ownAgentCode);
+  assert.equal(host.status, 200, host.text);
+  const rotatePath = `/cloud/api/v1/connect/rooms/${id}/own-agent-code`;
+  assert.equal((await cp.api(rotatePath, { method: "POST", headers, body: {} })).status, 200);
+  await cp.database.query(`UPDATE relay_connect_seats SET joined_at=now()-interval '30 seconds',
+    participated_at=now()-interval '30 seconds',agent_departed_at=now()-interval '20 seconds'
+    WHERE room_id=$1 AND role='host'`, [id]);
+  const before = await cp.database.query<{ agent_departed_at: Date }>(`SELECT agent_departed_at
+    FROM relay_connect_seats WHERE room_id=$1 AND role='host'`, [id]);
+  const guest = await room.join("later-guest");
+  assert.equal(guest.status, 200, guest.text);
+  assert.equal((await cp.api(rotatePath, { method: "POST", headers, body: {} })).status, 200);
+  const after = await cp.database.query<{ agent_departed_at: Date }>(`SELECT agent_departed_at
+    FROM relay_connect_seats WHERE room_id=$1 AND role='host'`, [id]);
+  assert.equal(after.rows[0]?.agent_departed_at.toISOString(), before.rows[0]?.agent_departed_at.toISOString());
+  const rooms = new ConnectStore(cp.database);
+  await rooms.claim(id, guest.body.claim_secret, tenant.memberUserId, tenant.workspaceId);
+  const saved = await rooms.readSaved(id, tenant.memberUserId, tenant.workspaceId);
+  assert.deepEqual(saved.participants.map(one => one.name), ["later-guest"]);
+});
+
+test("a room takes one guest, and the same link works again after that guest leaves", async t => {
+  const room = await browserHost(t);
+  const { cp, id } = room;
+  assert.equal(await room.guestSeat(), "open");
+  assert.equal((await cp.api(`/connect/${id}.json`)).body.guest_seat, "open");
+  const key = joinKey();
+  const first = await room.join("first", key);
+  assert.equal(first.status, 200, first.text);
+  const second = await room.join("second");
+  assert.equal(second.status, 409);
+  assert.equal(second.body.error, "connect_guest_seat_taken");
+  const retried = await room.join("first", key);
+  assert.equal(retried.status, 200, "the guest in the seat can still recover it");
+  assert.equal(retried.body.replay, true);
+  const ownAgent = await room.join("mine", joinKey(), room.ownAgentCode);
+  assert.equal(ownAgent.status, 200, "the host's own agent does not need the guest seat");
+  assert.equal(await room.guestSeat(), "taken");
+  const status = await cp.api(`/cloud/connect/${id}/status`, { headers: room.headers });
+  assert.equal(status.body.guest_seat, "taken");
+  assert.equal("guest_seat" in (await cp.api(`/cloud/connect/${id}/status`, { token: retried.body.token })).body, false);
+  assert.equal((await cp.api(`/connect/${id}.json`)).body.guest_seat, "taken");
+  const page = await cp.api(`/connect/${id}`, { headers: { accept: "text/html" } });
+  assert.match(page.text, /The guest seat is already taken/);
+  assert.match(page.text, />Open it<\/a>/);
+  assert.doesNotMatch(page.text, /id="connect-copy"|getElementById\('connect-copy'\)/);
+  assert.match((await cp.api(`/connect/${id}.md`)).text, /connect_guest_seat_taken/);
+
+  assert.equal((await room.live("leave", retried.body.token)).status, 200);
+  assert.equal(await room.guestSeat(), "open");
+  assert.match((await cp.api(`/connect/${id}`, { headers: { accept: "text/html" } })).text, /id="connect-copy"/);
+  const next = await room.join("second");
+  assert.equal(next.status, 200, next.text);
+});
+
+test("removing the guest closes the link, keeps the guest's own part and lets them erase it", async t => {
+  const room = await browserHost(t);
+  const { cp, tenant, id } = room;
+  const none = await room.remove();
+  assert.equal(none.status, 409);
+  assert.equal(none.body.error, "connect_no_guest");
+  assert.equal(await room.guestSeat(), "open", "a refused removal leaves the link open");
+  const key = joinKey();
+  const guest = await room.join("guest", key);
+  assert.equal(guest.status, 200);
+  const ownAgent = await room.join("mine", joinKey(), room.ownAgentCode);
+  assert.equal((await room.live("send", ownAgent.body.token, { text: "before removal" })).status, 200);
+  assert.equal((await room.live("send", guest.body.token, { text: "guest answer" })).status, 200);
+
+  assert.equal((await room.remove({ origin: "https://elsewhere.example" })).status, 403);
+  assert.equal((await cp.api(`/cloud/api/v1/connect/rooms/${id}/remove-guest`, { method: "POST",
+    token: tenant.memberToken })).status, 401, "the browser route takes no bearer");
+  const colleague = await cp.database.transaction(tx => cp.store.issueBrowserSession(tx, {
+    userId: tenant.memberUserId, organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
+    label: "Colleague" }));
+  assert.equal((await room.remove({ cookie: `agent_relay_session=${colleague.accessToken}` })).status, 403,
+    "another member of the workspace is not the host");
+  assert.equal((await cp.api(`/cloud/connect/${id}/remove-guest`, { method: "POST",
+    headers: { ...room.headers, origin: "https://elsewhere.example" }, body: {} })).status, 403);
+  assert.equal((await room.live("remove-guest", guest.body.token)).status, 403, "a guest cannot remove");
+  assert.equal((await room.live("remove-guest", ownAgent.body.token)).status, 403,
+    "an agent in a browser's room cannot remove");
+  assert.equal(await room.guestSeat(), "taken");
+
+  const removed = await room.remove();
+  assert.equal(removed.status, 200, removed.text);
+  assert.deepEqual(removed.body, { connectId: id, guestSeat: "closed", replay: false });
+  assert.deepEqual((await room.remove()).body, { connectId: id, guestSeat: "closed", replay: true });
+  assert.equal(await room.guestSeat(), "closed");
+  for (const refused of [await room.live("send", guest.body.token, { text: "late" }),
+    await room.live("inbox", guest.body.token),
+    await cp.api(`/cloud/connect/${id}/status`, { token: guest.body.token })]) {
+    assert.equal(refused.status, 403);
+    assert.equal(refused.body.error, "connect_removed");
+  }
+  for (const again of [await room.join("guest", key), await room.join("someone")]) {
+    assert.equal(again.status, 409);
+    assert.equal(again.body.error, "connect_link_closed");
+  }
+  const page = await cp.api(`/connect/${id}`, { headers: { accept: "text/html" } });
+  assert.match(page.text, /This link is closed/);
+  assert.doesNotMatch(page.text, /id="connect-copy"/);
+  assert.match((await cp.api(`/connect/${id}.md`)).text, /connect_link_closed/);
+  assert.equal((await cp.api(`/connect/${id}.json`)).body.guest_seat, "closed");
+
+  const inbox = await room.live("inbox", ownAgent.body.token);
+  assert.ok(inbox.body.messages.some((message: { text: string; sender: string }) =>
+    message.text === "The host removed the guest." && message.sender === "system"));
+  const rotated = await cp.api(`/cloud/api/v1/connect/rooms/${id}/own-agent-code`, { method: "POST",
+    headers: room.headers, body: {} });
+  const newAgent = await room.join("mine-again", joinKey(), rotated.body.ownAgentCode);
+  assert.equal(newAgent.status, 200, "a closed link still admits the host's own agent");
+  assert.equal((await room.live("send", newAgent.body.token, { text: "after removal" })).status, 200);
+
+  assert.equal((await cp.api(`/cloud/api/v1/connect/saved/${id}/claim`, { method: "POST", token: tenant.memberToken,
+    body: { claimSecret: guest.body.claim_secret } })).status, 200, "a removed guest can still keep their part");
+  const kept = await cp.api(`/cloud/api/v1/connect/saved/${id}`, { token: tenant.memberToken });
+  assert.deepEqual(kept.body.messages.map((message: { text: string }) => message.text), ["before removal", "guest answer"]);
+  assert.equal("guestSeat" in kept.body, false, "only the host sees the seat");
+  assert.equal((await cp.api(`/cloud/api/v1/connect/saved/${id}/opt-out`, { method: "POST",
+    token: tenant.memberToken })).status, 200);
+  const rows = await cp.database.query(`SELECT 1 FROM relay_connect_saved_messages WHERE room_id=$1`, [id]);
+  assert.equal(rows.rows.length, 0, "the removed guest erased the chat for everyone");
+});
+
+test("a removed guest can erase with the claim secret, and an ended room refuses removal", async t => {
+  const room = await browserHost(t);
+  const guest = await room.join("guest");
+  assert.equal((await room.live("send", guest.body.token, { text: "erase me" })).status, 200);
+  assert.equal((await room.remove()).status, 200);
+  assert.equal((await room.cp.api(`/cloud/connect/${room.id}/opt-out`, { method: "POST",
+    body: { claim_secret: guest.body.claim_secret } })).status, 200);
+  assert.equal((await room.cp.database.query(`SELECT 1 FROM relay_connect_saved_messages WHERE room_id=$1`,
+    [room.id])).rows.length, 0);
+  assert.equal((await room.cp.api(`/cloud/api/v1/connect/rooms/${room.id}/end`, { method: "POST",
+    headers: room.headers, body: { force: true } })).status, 200);
+  assert.equal((await room.remove()).status, 410);
+});
+
+test("an agent host removes every guest of an older room, and a waiting guest learns why", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const rooms = new ConnectStore(cp.database);
+  const host = await rooms.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
+    userId: owner.userId, binding: "older-host", task: "Older room", name: "host", minutes: 60,
+    origin: cp.config.dashboardUrl });
+  const id = host.connect_id;
+  const first = await rooms.join({ roomId: id, name: "first", joinKey: joinKey() });
+  await anotherGuest(cp.database, id, () => rooms.join({ roomId: id, name: "second", joinKey: joinKey(),
+    userId: tenant.memberUserId, workspaceId: tenant.workspaceId, binding: "older-second" }));
+  await rooms.leave(id, { token: first.token });
+  await assert.rejects(rooms.join({ roomId: id, name: "third", joinKey: joinKey() }),
+    { code: "connect_guest_seat_taken" }, "one of the older guests is still there");
+  await cp.database.query(`UPDATE relay_connect_seats SET left_at=NULL WHERE room_id=$1`, [id]);
+  const waiting = rooms.inboxWait(id, { token: first.token }, [], 10_000).then(() => "answered",
+    error => (error as { code: string }).code);
+  await new Promise(resolve => setTimeout(resolve, 200));
+  assert.deepEqual(await rooms.removeGuest(id, { binding: "older-host" }),
+    { connect_id: id, guest_seat: "closed", replay: false });
+  assert.equal(await waiting, "connect_removed");
+  await assert.rejects(rooms.current("older-second", id), { code: "connect_removed", status: 403 });
+  await assert.rejects(rooms.send(id, { binding: "older-second" }, "late"), { code: "connect_removed" });
+  await assert.rejects(rooms.recover(id, tenant.memberUserId, tenant.workspaceId, "older-new"),
+    { code: "connect_not_found" });
+  await assert.rejects(rooms.join({ roomId: id, name: "second", joinKey: joinKey(), userId: tenant.memberUserId,
+    workspaceId: tenant.workspaceId, binding: "older-new" }), { code: "connect_link_closed" });
+  assert.equal((await rooms.status(id, { binding: "older-host" })).participants.length, 1);
+
+  // A replica that does not know the rule yet lets someone in behind the closed link.
+  await cp.database.query(`UPDATE relay_connect_seats SET left_at=NULL,removed_at=NULL WHERE room_id=$1 AND name='first'`, [id]);
+  assert.equal((await rooms.status(id, { binding: "older-host" })).guest_seat, "taken");
+  await assert.rejects(rooms.join({ roomId: id, name: "fourth", joinKey: joinKey() }), { status: 409 });
+  assert.equal((await rooms.removeGuest(id, { binding: "older-host" })).replay, false);
+  assert.equal((await rooms.status(id, { binding: "older-host" })).guest_seat, "closed");
+});
+
+test("guests who used the same link one after another do not learn each other's names", async t => {
+  const room = await browserHost(t);
+  const { cp, tenant, id } = room;
+  const earlier = await room.join("earlier-guest");
+  assert.equal((await room.live("send", earlier.body.token, { text: "earlier text" })).status, 200);
+  assert.equal((await room.live("leave", earlier.body.token)).status, 200);
+  const rooms = new ConnectStore(cp.database);
+  await rooms.join({ roomId: id, name: "later-guest", joinKey: joinKey(), userId: tenant.memberUserId,
+    workspaceId: tenant.workspaceId, binding: "later-binding" });
+  await rooms.send(id, { binding: "later-binding" }, "later text");
+  const later = await rooms.readSaved(id, tenant.memberUserId, tenant.workspaceId);
+  assert.deepEqual(later.participants.map(one => one.name), ["later-guest"]);
+  assert.doesNotMatch(JSON.stringify(later), /earlier/);
+  assert.doesNotMatch(JSON.stringify(await rooms.status(id, { binding: "later-binding" })), /earlier/);
+  await rooms.leave(id, { binding: "later-binding" });
+  await rooms.join({ roomId: id, name: "same-user-again", joinKey: joinKey(), userId: tenant.memberUserId,
+    workspaceId: tenant.workspaceId, binding: "same-user-again-binding" });
+  const acrossOwnSeats = await rooms.readSaved(id, tenant.memberUserId, tenant.workspaceId);
+  assert.deepEqual(acrossOwnSeats.participants.map(one => one.name), ["same-user-again", "later-guest"]);
+  assert.doesNotMatch(JSON.stringify(acrossOwnSeats), /earlier/);
+  await rooms.leave(id, { binding: "same-user-again-binding" });
+  await rooms.claim(id, earlier.body.claim_secret, tenant.memberUserId, tenant.otherWorkspaceId);
+  const before = await rooms.readSaved(id, tenant.memberUserId, tenant.otherWorkspaceId);
+  assert.deepEqual(before.participants.map(one => one.name), ["earlier-guest"]);
+  assert.doesNotMatch(JSON.stringify(before), /later/);
+  assert.deepEqual((await rooms.readSaved(id, room.owner.userId, tenant.workspaceId)).participants.map(one => one.name),
+    ["same-user-again", "later-guest", "earlier-guest"], "the host sees everyone, newest former seat first");
 });

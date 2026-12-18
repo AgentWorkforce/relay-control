@@ -593,7 +593,7 @@ test("describe_capabilities reports the served groups and the bound workspace", 
   assert.equal(messaging.reason, undefined);
   const connectRooms = data.groups.find((group: any) => group.id === "connect");
   assert.equal(connectRooms.status, "unavailable");
-  assert.equal(connectRooms.tools.length, 10);
+  assert.equal(connectRooms.tools.length, 11);
   assert.equal(connectRooms.reason, "Relay Connect is off on this installation.");
   assert.match(connectRooms.how_to_enable, /adds connect to SELFHOST_FEATURES/);
   assert(!connectRooms.reason.includes("edition"));
@@ -626,7 +626,7 @@ test("describe_capabilities advertises only the implemented Connect tools when e
   const connect = report.groups.find(group => group.id === "connect");
   assert.equal(connect?.status, "available");
   assert.deepEqual(connect?.tools, ["create_connect", "join_connect", "recover_connect", "connect_send",
-    "connect_inbox", "connect_status", "leave_connect", "extend_connect", "connect_opt_out", "end_connect"]);
+    "connect_inbox", "connect_status", "leave_connect", "remove_connect_guest", "extend_connect", "connect_opt_out", "end_connect"]);
   assert.match(connect.call_requirements ?? "", /Hosted agents and observer links are not available/);
 });
 

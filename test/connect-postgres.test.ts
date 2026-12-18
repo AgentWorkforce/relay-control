@@ -12,7 +12,7 @@ const postgresUrl = process.env.TEST_DATABASE_URL;
 const options = { skip: postgresUrl ? false : "TEST_DATABASE_URL is not set (concurrent Connect read proof)",
   timeout: 90_000 };
 
-test("real Postgres: opt-out waits for a paused live or saved page before erasing", options, async t => {
+async function connectDatabase(t: { after(run: () => Promise<void>): void }) {
   const admin = new pg.Pool({ connectionString: postgresUrl, max: 1 });
   const schema = `connect_read_${randomUUID().replaceAll("-", "")}`;
   await admin.query(`CREATE SCHEMA "${schema}"`);
@@ -31,6 +31,11 @@ test("real Postgres: opt-out waits for a paused live or saved page before erasin
   await database.query(`INSERT INTO workspaces(id,organization_id,name,relaycast_workspace_id,relaycast_api_key_ciphertext)
     VALUES ($1,$2,'Workspace',$3,'x')`, [workspaceId, organizationId, `rc-${workspaceId}`]);
   const writer = new ConnectStore(database);
+  return { database, writer, userId, organizationId, workspaceId };
+}
+
+test("real Postgres: opt-out waits for a paused live or saved page before erasing", options, async t => {
+  const { database, writer, userId, organizationId, workspaceId } = await connectDatabase(t);
 
   for (const mode of ["live", "saved"] as const) {
     const binding = `host-${mode}-${randomUUID()}`;
@@ -80,5 +85,41 @@ test("real Postgres: opt-out waits for a paused live or saved page before erasin
       assert.equal((await database.query<{ n: string }>(`SELECT count(*)::text AS n FROM relay_connect_saved_messages
         WHERE room_id=$1`, [room.connect_id])).rows[0]?.n, "0");
     } finally { resume(); }
+  }
+});
+
+test("real Postgres: of two guests joining at the same moment exactly one gets in", options, async t => {
+  const { database, writer, userId, organizationId, workspaceId } = await connectDatabase(t);
+  // Two replicas, so that only the database can decide.
+  const other = new ConnectStore(database);
+  for (let round = 0; round < 10; round++) {
+    const binding = `host-${randomUUID()}`;
+    const { connect_id: id } = await writer.create({ organizationId, workspaceId, userId, binding,
+      task: "Race", name: "host", minutes: 60, origin: "https://example.test" });
+    const joined = await Promise.allSettled([writer, other].map((store, i) =>
+      store.join({ roomId: id, name: `guest-${i}`, joinKey: randomUUID().repeat(2) })));
+    assert.deepEqual(joined.map(answer => answer.status).sort(), ["fulfilled", "rejected"]);
+    const refused = joined.find(answer => answer.status === "rejected") as PromiseRejectedResult;
+    assert.equal(refused.reason.code, "connect_guest_seat_taken");
+    assert.equal((await writer.status(id, { binding })).participants.filter(one => one.side === "guest").length, 1);
+  }
+});
+
+test("real Postgres: a join racing a removal never ends up inside a closed room", options, async t => {
+  const { database, writer, userId, organizationId, workspaceId } = await connectDatabase(t);
+  const other = new ConnectStore(database);
+  for (let round = 0; round < 10; round++) {
+    const binding = `host-${randomUUID()}`;
+    const { connect_id: id } = await writer.create({ organizationId, workspaceId, userId, binding,
+      task: "Race", name: "host", minutes: 60, origin: "https://example.test" });
+    await writer.join({ roomId: id, name: "guest", joinKey: randomUUID().repeat(2) });
+    const [removed, joined] = await Promise.allSettled([writer.removeGuest(id, { binding }),
+      other.join({ roomId: id, name: "next", joinKey: randomUUID().repeat(2) })]);
+    assert.equal(removed.status, "fulfilled");
+    assert.equal(joined.status, "rejected");
+    assert.match((joined as PromiseRejectedResult).reason.code, /^connect_(guest_seat_taken|link_closed)$/);
+    const status = await writer.status(id, { binding });
+    assert.equal(status.guest_seat, "closed");
+    assert.equal(status.participants.filter(one => one.side === "guest").length, 0);
   }
 });
