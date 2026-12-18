@@ -4971,6 +4971,37 @@ paths:
         "200": { description: Revoked, content: { application/json: { schema: { $ref: "#/components/schemas/OwnerInboxTaskController" } } } }
         "401": { description: Missing or invalid credential }
         "404": { description: Not found }
+  /api/v1/workspaces/{workspaceId}/delegates/inbox/escalations:
+    parameters: [{ $ref: "#/components/parameters/WorkspaceId" }]
+    post:
+      operationId: fileOwnerInboxTaskEscalation
+      tags: [Owner delegates]
+      description: "Task Ledger hook 4. An agent the owner registered as a task orchestrator or reconciler (for the task's group) files a stalled-task or unconfirmed-delivery card. The filer is the requester; the task's own agent is recorded only as claimed lineage and need not be reachable or in this workspace. The card is an inbox v1 question with task.escalation set. One open card per task and kind by default (dedupe_key `<escalation_kind>:<task_id>`); a dedupe hit returns the open card with deduplicated: true. owner_user_id is required only when the agent is a controller for more than one owner here."
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [escalation_kind, question, severity, idempotency_key, task]
+              properties:
+                escalation_kind: { type: string, enum: [stalled_task, unconfirmed_delivery] }
+                question: { type: string, minLength: 1, maxLength: 4000 }
+                severity: { type: string, enum: [blocking, urgent, normal] }
+                idempotency_key: { type: string, minLength: 1, maxLength: 128 }
+                expires_in_minutes: { type: integer, minimum: 1, maximum: 1440, default: 60 }
+                owner_user_id: { type: string, format: uuid }
+                task: { $ref: "#/components/schemas/OwnerInboxTaskLineage" }
+      responses:
+        "200": { description: The filed (or deduplicated) card, content: { application/json: { schema: { $ref: "#/components/schemas/HumanInboxQuestion" } } } }
+        "400": { description: "Invalid escalation, or owner_required" }
+        "401": { description: Missing or invalid credential }
+        "403": { description: not_a_task_controller }
+        "404": { description: Not found }
+        "409": { description: "idempotency_conflict or dedupe_kind_conflict" }
+        "429": { description: Creation rate or pending-question limit }
   /api/v1/workspaces/{workspaceId}/delegates/inbox/events/claim:
     parameters: [{ $ref: "#/components/parameters/WorkspaceId" }]
     post:

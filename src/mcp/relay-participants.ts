@@ -1,6 +1,6 @@
 import { InboxError } from "../human-inbox/engine.js";
 import * as humanInbox from "../human-inbox/questions.js";
-import { resolveInputSchema, resolveOwnerRequest, taskLineageSchema, withTaskView, type TaskLineage } from "../human-inbox/task-ledger.js";
+import { resolveInputSchema, resolveOwnerRequest, taskLineageSchema, withTaskView, type EscalationInput, type TaskLineage } from "../human-inbox/task-ledger.js";
 import { DAY_MS } from "./chatgpt-events/protocol.js";
 import { MAX_CHAT_NAMES, pruneChatSessions } from "./chatgpt-events/identities.js";
 import { isBindingOwnedIdentity } from "../messaging/binding-identities.js";
@@ -2357,6 +2357,27 @@ function createRelayService(context: McpContext) {
         });
       } catch (error) {
         throw new RelayToolError(error instanceof InboxError ? error.code : "Owner request cancellation unavailable");
+      }
+    },
+
+    /** file_task_escalation: Task Ledger hook 4, filed to the caller's own owner as this session's own Relay identity. */
+    async fileTaskEscalation(input: Omit<EscalationInput, "owner_user_id"> & { as?: string }) {
+      if (!context.approvalsPageEnabled) {
+        throw new RelayToolError("owner_inbox_unavailable: The owner decision inbox is disabled on this install. "
+          + "Report the blocker and continue any independent work.");
+      }
+      const ownerUserId = approvalRequestOwner();
+      const { as, ...escalation } = input;
+      const filer = await requesterIdentity(as);
+      try {
+        return await humanInbox.fileTaskEscalation(database, { workspaceId, ownerUserId }, filer, escalation, context.now);
+      } catch (error) {
+        if (error instanceof InboxError && error.code === "not_a_task_controller") throw new RelayToolError("not_a_task_controller: Your owner has not registered this identity as a task orchestrator or reconciler for this task group. Nothing was filed.");
+        if (error instanceof InboxError && error.code === "dedupe_kind_conflict") throw new RelayToolError(DEDUPE_KIND_CONFLICT);
+        if (error instanceof InboxError) throw new RelayToolError(`${error.code}: ${error.status === 429 ? "Too many new or pending requests; retry later." : "Escalation refused."} Nothing was filed.`);
+        if (error instanceof humanInbox.InboxKeyConflict) throw new RelayToolError("idempotency_conflict: This request key was used for a different escalation.");
+        if (error instanceof humanInbox.InboxMembershipGone) throw new RelayToolError("You are not a current member of this workspace.");
+        throw error;
       }
     },
 
