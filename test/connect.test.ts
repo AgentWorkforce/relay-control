@@ -2082,7 +2082,12 @@ test("MCP host and public guest exchange messages end to end", async t => {
   const guestRemoves = await memberRestarted.callTool({ name: "remove_connect_guest", arguments: {
     connect_id: room.connect_id } });
   assert.equal(guestRemoves.isError, true, "a guest cannot remove");
-  const removed = await nextClient.callTool({ name: "remove_connect_guest", arguments: {} });
+  const staleTarget = await nextClient.callTool({ name: "remove_connect_guest", arguments: {
+    guest_seat_id: "00000000-0000-4000-8000-000000000000" } });
+  assert.equal((staleTarget.structuredContent as Record<string, any>).code, "connect_guest_changed");
+  const target = await nextClient.callTool({ name: "connect_status", arguments: {} });
+  const removed = await nextClient.callTool({ name: "remove_connect_guest", arguments: {
+    guest_seat_id: (target.structuredContent as Record<string, any>).guest_seat_id } });
   assert.notEqual(removed.isError, true, JSON.stringify(removed.content));
   assert.equal((removed.structuredContent as Record<string, any>).guest_seat, "closed");
   const removedInbox = await memberRestarted.callTool({ name: "connect_inbox", arguments: {
@@ -2865,4 +2870,76 @@ test("guests who used the same link one after another do not learn each other's 
   assert.doesNotMatch(JSON.stringify(before), /later/);
   assert.deepEqual((await rooms.readSaved(id, room.owner.userId, tenant.workspaceId)).participants.map(one => one.name),
     ["same-user-again", "later-guest", "earlier-guest"], "the host sees everyone, newest former seat first");
+});
+
+test("a removal for a guest who has gone does not remove whoever took the seat", async t => {
+  const room = await browserHost(t);
+  const { cp, id } = room;
+  const opened = await cp.api(`/cloud/api/v1/connect/saved/${id}`, { headers: room.headers });
+  assert.equal(opened.body.guestSeatId, null);
+  const first = await room.join("first");
+  const seen = await cp.api(`/cloud/api/v1/connect/saved/${id}`, { headers: room.headers });
+  assert.equal(seen.body.guestSeat, "taken");
+  assert.match(seen.body.guestSeatId, /^[0-9a-f-]{36}$/);
+  const status = await cp.api(`/cloud/connect/${id}/status`, { headers: room.headers });
+  assert.equal(status.body.guest_seat_id, seen.body.guestSeatId);
+  const ownAgent = await room.join("mine", joinKey(), room.ownAgentCode);
+  const agentView = await cp.api(`/cloud/connect/${id}/status`, { token: ownAgent.body.token });
+  assert.equal(agentView.body.role, "host");
+  assert.equal(agentView.body.guest_seat, "taken");
+  assert.equal("guest_seat_id" in agentView.body, false, "an agent that may not remove learns no seat");
+  const guestView = await cp.api(`/cloud/connect/${id}/status`, { token: first.body.token });
+  assert.equal("guest_seat_id" in guestView.body, false, "only the host sees the seat");
+  assert.doesNotMatch(JSON.stringify(guestView.body), new RegExp(seen.body.guestSeatId));
+
+  // The host's dialog is open while the guest leaves and another link holder joins.
+  assert.equal((await room.live("leave", first.body.token)).status, 200);
+  const second = await room.join("second");
+  assert.equal(second.status, 200);
+  const stale = await cp.api(`/cloud/api/v1/connect/rooms/${id}/remove-guest`, { method: "POST",
+    headers: room.headers, body: { guestSeatId: seen.body.guestSeatId } });
+  assert.equal(stale.status, 409);
+  assert.equal(stale.body.error, "connect_guest_changed");
+  const staleBearer = await cp.api(`/cloud/connect/${id}/remove-guest`, { method: "POST",
+    headers: room.headers, body: { guest_seat_id: seen.body.guestSeatId } });
+  assert.equal(staleBearer.body.error, "connect_guest_changed");
+  assert.equal((await room.live("send", second.body.token, { text: "still here" })).status, 200,
+    "the new guest keeps the seat");
+  const now = await cp.api(`/cloud/api/v1/connect/saved/${id}`, { headers: room.headers });
+  assert.equal(now.body.guestSeat, "taken", "the link is not closed");
+  assert.notEqual(now.body.guestSeatId, seen.body.guestSeatId);
+
+  assert.equal((await cp.api(`/cloud/api/v1/connect/rooms/${id}/remove-guest`, { method: "POST",
+    headers: room.headers, body: { guestSeatId: "not-a-seat" } })).status, 400);
+  const removed = await cp.api(`/cloud/api/v1/connect/rooms/${id}/remove-guest`, { method: "POST",
+    headers: room.headers, body: { guestSeatId: now.body.guestSeatId } });
+  assert.deepEqual(removed.body, { connectId: id, guestSeat: "closed", replay: false });
+  const again = await cp.api(`/cloud/api/v1/connect/rooms/${id}/remove-guest`, { method: "POST",
+    headers: room.headers, body: { guestSeatId: now.body.guestSeatId } });
+  assert.equal(again.body.replay, true, "a retried removal of the same guest is harmless");
+  const closed = await cp.api(`/cloud/api/v1/connect/saved/${id}`, { headers: room.headers });
+  assert.equal(closed.body.guestSeatId, null);
+});
+
+test("an agent host names the guest when removing, and a gone guest leaves the link open", async t => {
+  const cp = await startControlPlane({}, undefined, {}, testFeatures("connect"));
+  t.after(() => cp.stop());
+  const tenant = await seedTenant(cp.api);
+  const owner = await cp.store.authenticateAccessToken(tenant.ownerToken);
+  assert.ok(owner);
+  const rooms = new ConnectStore(cp.database);
+  const host = await rooms.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
+    userId: owner.userId, binding: "target-host", task: "Target", name: "host", minutes: 60,
+    origin: cp.config.dashboardUrl });
+  const id = host.connect_id;
+  const first = await rooms.join({ roomId: id, name: "first", joinKey: joinKey() });
+  const seen = (await rooms.status(id, { binding: "target-host" })).guest_seat_id!;
+  await rooms.leave(id, { token: first.token });
+  await assert.rejects(rooms.removeGuest(id, { binding: "target-host" }, undefined, seen), { code: "connect_no_guest" });
+  const second = await rooms.join({ roomId: id, name: "second", joinKey: joinKey() });
+  await assert.rejects(rooms.removeGuest(id, { binding: "target-host" }, undefined, seen),
+    { code: "connect_guest_changed", status: 409 });
+  assert.equal((await rooms.status(id, { token: second.token })).role, "guest");
+  assert.equal((await rooms.removeGuest(id, { binding: "target-host" })).replay, false,
+    "without a name, whoever holds the seat is removed, as before");
 });

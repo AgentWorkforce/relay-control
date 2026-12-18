@@ -123,3 +123,62 @@ test("real Postgres: a join racing a removal never ends up inside a closed room"
     assert.equal(status.participants.filter(one => one.side === "guest").length, 0);
   }
 });
+
+test("real Postgres: a named removal racing the guest's leave and a new join never removes the newcomer", options, async t => {
+  const { database, writer, userId, organizationId, workspaceId } = await connectDatabase(t);
+  const other = new ConnectStore(database);
+  for (let round = 0; round < 10; round++) {
+    const binding = `host-${randomUUID()}`;
+    const { connect_id: id } = await writer.create({ organizationId, workspaceId, userId, binding,
+      task: "Race", name: "host", minutes: 60, origin: "https://example.test" });
+    const first = await writer.join({ roomId: id, name: "first", joinKey: randomUUID().repeat(2) });
+    const seen = (await writer.status(id, { binding })).guest_seat_id!;
+    const [removed, swapped] = await Promise.allSettled([writer.removeGuest(id, { binding }, undefined, seen),
+      (async () => { await other.leave(id, { token: first.token });
+        return other.join({ roomId: id, name: "second", joinKey: randomUUID().repeat(2) }); })()]);
+    const status = await writer.status(id, { binding });
+    if (removed.status === "fulfilled") {
+      // The first guest was removed before leaving: the link closed and nobody new got in.
+      assert.equal(swapped.status, "rejected");
+      assert.equal(status.guest_seat, "closed");
+    } else {
+      assert.match((removed.reason as { code: string }).code, /^connect_(guest_changed|no_guest)$/);
+      assert.notEqual(status.guest_seat, "closed", "a refused removal closes nothing");
+      if (swapped.status === "fulfilled") assert.equal(status.guest_seat, "taken", "the newcomer keeps the seat");
+    }
+  }
+});
+
+test("real Postgres: host status names the guest it lists, even while that guest leaves and another joins", options, async t => {
+  const { database, writer, userId, organizationId, workspaceId } = await connectDatabase(t);
+  // Status takes no lock, so the leave and the join run between its statements; the roster and the id must still agree.
+  let swapped = false;
+  let swap: Promise<unknown> = Promise.resolve();
+  const binding = `host-${randomUUID()}`;
+  const { connect_id: id } = await writer.create({ organizationId, workspaceId, userId, binding,
+    task: "Status snapshot", name: "host", minutes: 60, origin: "https://example.test" });
+  const first = await writer.join({ roomId: id, name: "first", joinKey: randomUUID().repeat(2) });
+  const swapping: Database = {
+    exec: database.exec.bind(database), close: async () => {}, transaction: database.transaction.bind(database),
+    query: async <T extends Record<string, unknown>>(sql: string, params?: unknown[]) => {
+      const result = await database.query<T>(sql, params);
+      if (!swapped && sql.includes("FROM relay_connect_seats WHERE room_id=$1 AND left_at IS NULL")) {
+        swapped = true;
+        swap = (async () => { await writer.leave(id, { token: first.token });
+          await writer.join({ roomId: id, name: "second", joinKey: randomUUID().repeat(2) }); })();
+        await swap;
+      }
+      return result;
+    },
+  };
+  const status = await new ConnectStore(swapping).status(id, { binding });
+  await swap;
+  assert.ok(swapped, "the swap ran inside the status read");
+  const seats = await database.query<{ id: string; name: string }>(`SELECT id,name FROM relay_connect_seats
+    WHERE room_id=$1 AND role='guest'`, [id]);
+  const listed = status.participants.find(one => one.side === "guest")!.name;
+  assert.equal(status.guest_seat_id, seats.rows.find(seat => seat.name === listed)!.id,
+    "the id names the guest the roster shows");
+  assert.equal(listed, "first");
+  assert.equal(status.guest_seat, "taken");
+});
