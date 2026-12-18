@@ -315,6 +315,22 @@ test("once ready, the node's own approval profile replaces what the target adver
   assert.deepEqual(ready.applied, { approval_profile: "requester", approval_profile_source: "node_default", prompts_to: "spawning_agent" });
 });
 
+test("once ready, a profile the node says was requested is not called the default", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, defaults: true, fullAccess: false })]);
+  env.world.spawnOutcome.output = { approval_profile: "full_access", approval_profile_source: "requested" };
+  await env.claim("node-1");
+  const client = await env.connect();
+  const receipt = data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") }));
+  const status = data(await client.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } }));
+  assert.equal(status.status, "ready");
+  assert.equal(status.applied_approval_profile, "full_access");
+  assert.equal(status.applied_approval_profile_source, "requested");
+  for (const field of ["node_default_profile", "full_access_available", "full_access_note"]) {
+    assert.equal(field in status, false, field);
+  }
+});
+
 test("once ready, a node that does not report its default gets no described default", async (t) => {
   const env = await setup(t);
   env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, fullAccess: false })]);
