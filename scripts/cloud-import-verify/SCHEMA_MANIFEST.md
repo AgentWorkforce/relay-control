@@ -1,6 +1,6 @@
 # Reviewed target schema and verification scope
 
-`schema-manifest.json` is a committed reference built from all 127 checked-in
+`schema-manifest.json` is a committed reference built from all 131 checked-in
 Control migrations (including Codex sender adoption, Skip task grants, Grok
 routine receipts, the workspace group directory and the device web-session
 binding, operator-approved OP runtime authority, human inbox requests,
@@ -12,7 +12,15 @@ Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 174 tables and 3,160 logical catalogue objects.
+The mandatory inventory has 176 tables and 3,206 logical catalogue objects.
+
+0133 adds one audit index for self-minted relay-node tokens. The disposable
+PostgreSQL 15 fixture preserves all prior objects and migration hashes.
+
+0132 adds five nullable Relay Connect history columns and one participant-history
+index after 0131. The candidate from the disposable PostgreSQL 15 harness adds
+only these six catalogue objects and the 0132 migration hash; all 3,199 prior
+objects and 129 migration hashes remain unchanged.
 
 0123 precedes 0124 in the combined inventory. Relative to 0123, 0124 adds seven
 isolated Relay Connect tables and 122 catalogue objects. Its room
@@ -98,6 +106,11 @@ other entries and the 124 prior migration hashes remain unchanged.
 0129 adds the `session_shares.preview` boolean (not null, default false). The candidate
 generated in a disposable PostgreSQL 15 cluster adds exactly that column definition and
 the migration hash; all other entries and the 126 prior migration hashes remain unchanged.
+
+0131 adds the nullable `relay_connect_rooms.joins_closed_at` and
+`relay_connect_seats.removed_at` timestamps. The candidate generated in a disposable
+PostgreSQL 15 cluster adds exactly those two column definitions and the migration hash;
+all 3,197 prior catalogue entries and the 128 prior migration hashes remain unchanged.
 
 Every `verifyImport` report contains normalized `scope` (lowercase, sorted,
 deduplicated UUIDs, or `orgIds:null` for all) and `sourceOrganizationCensus`.

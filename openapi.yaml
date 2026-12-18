@@ -6795,10 +6795,10 @@ paths:
         `session_access_not_configured`. Also served at the same path without
         the `/cloud` prefix for a bearer. Control forwards relaygate
         `GET /v1/sessions/{sessionId}/access` with the caller's own read
-        token; relaygate decides who is a session access administrator,
-        before it looks the session up. An administrator may manage a session
-        they cannot read; a non-administrator gets 403 whether or not the
-        session exists. Per-person entries name current members by email and name; a user
+        token; relaygate allows a session access administrator, or the Control
+        user who owns the session, to read this card. An administrator may
+        manage a session they cannot read. Anyone else gets 403 whether or not
+        the session exists. Per-person entries name current members by email and name; a user
         who is no longer a member is `member: false`.
       responses:
         "200":
@@ -6864,10 +6864,11 @@ paths:
         - bearerAuth: []
       operationId: listSessionGroupShares
       description: |
-        Directory groups currently on this session's ACL. Control checks that
-        the caller is a session access administrator before it reads or
-        publishes the workspace directory. A denial does not publish and does
-        not say whether the session or a group exists. The response `groups`
+        Directory groups currently on this session's ACL. Control checks with
+        relaygate before it reads or publishes the workspace directory.
+        Relaygate allows a session access administrator or the Control user
+        who owns the session in this workspace. A denial does not publish and
+        does not say whether the session or a group exists. The response `groups`
         are `{groupId, group_id, display_name, gid, perm, state}`. Policy
         groups that are not directory groups are omitted.
       responses:
@@ -12511,7 +12512,7 @@ paths:
       operationId: openPublicSessionShare
       description: |
         Control-served public link on a configured dashboard origin, rate limited per link/address pair and per address, and no-store. A configured API-origin request redirects to its dashboard before rendering. This answer uses only stored share state and current owner membership, without a Pipeline read, so it does not promise that transcript content remains available, and it never contains transcript text. The browser page then asks for the separate preview. Unauthenticated
-        output contains only a null title, sharer display name capped at 120 characters, unavailable short summary and
+        output contains only a null title, a privacy-checked sharer name capped at 60 characters (or a neutral label), unavailable short summary,
         sign-in/connect instructions, and when access ends. A browser (Accept text/html) gets an HTML page for a refusal too, the same one for every link that does not open; other clients get the JSON error. Browser HTML uses a nonce CSP, escaped
         output, noindex and no-referrer; its button stores the token in sessionStorage and signs in if needed with a fixed /cloud/shared/continue return path, then claims,
         then navigates to /dashboard/shared/{shareId}. Markdown is the default
@@ -12535,7 +12536,7 @@ paths:
                 required: [title, sharedBy, shortSummary, instructions, expiresAt]
                 properties:
                   title: { type: "null" }
-                  sharedBy: { type: object, additionalProperties: false, required: [name], properties: { name: { type: string, maxLength: 120 } } }
+                  sharedBy: { type: object, additionalProperties: false, required: [name], properties: { name: { type: string, maxLength: 60 } } }
                   shortSummary: { type: "null" }
                   instructions: { type: string }
                   expiresAt: { type: string, format: date-time }
@@ -12609,7 +12610,7 @@ paths:
     post:
       operationId: createConnectRoom
       summary: Create a Connect room from a browser, command line or personal device session.
-      description: A browser account cookie needs the normal same-origin write check; a personal bearer needs account or cli:auth scope. Handoff and provisioned sign-ins are refused. The browser response omits the room bearer and follows the host seat through its signed-in session. A bearer caller receives a separate room-scoped host bearer. This route accepts a JSON body up to 128 KiB.
+      description: A browser account cookie needs the normal same-origin write check; a personal bearer needs account or cli:auth scope. Handoff and provisioned sign-ins are refused. The browser response omits the room bearer and follows the host seat through its signed-in session. A bearer caller receives a separate room-scoped host bearer. Same-key retries must use the original credential mode. This route accepts a JSON body up to 128 KiB.
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       requestBody:
         required: true
@@ -12620,7 +12621,7 @@ paths:
               required: [task, idempotency_key]
               properties:
                 task: { type: string, minLength: 1, maxLength: 16000 }
-                idempotency_key: { type: string, minLength: 32, maxLength: 256, pattern: '^[A-Za-z0-9_-]+$', description: Private random client key; retry rotates and recovers the same host room bearer. }
+                idempotency_key: { type: string, minLength: 32, maxLength: 256, pattern: '^[A-Za-z0-9_-]+$', description: Private random client key; bearer retries rotate and recover the same host room bearer. Browser retries return the room ID without a bearer or host agent code. }
                 agent_name: { type: string, default: host }
                 expires_in_minutes: { type: integer, minimum: 1, maximum: 10080, default: 60 }
       responses:
@@ -12628,7 +12629,7 @@ paths:
         "401": { description: Personal sign-in required }
         "403": { description: Person scope or workspace membership refused }
         "404": { description: Connect feature disabled }
-        "409": { description: The client key already created a room with a different task, name or lifetime }
+        "409": { description: The client key already created a room with a different task, name, lifetime or credential mode }
         "410": { description: The existing room for this client key ended or expired }
         "429": { description: Account room creation limit exceeded; at most 60 attempts per hour }
   /cloud/api/v1/connect/rooms:
@@ -12663,14 +12664,14 @@ paths:
                   expiresAt: { type: string, format: date-time }
                   ownAgentCode: { type: string, description: One-time host-seat code; absent on replay. }
         "403": { description: Origin, personal sign-in or workspace membership refused }
-        "409": { description: Client key reused with a different request }
+        "409": { description: Client key reused with a different request or credential mode }
         "410": { description: Existing room ended or expired }
         "429": { description: Account creation rate limit }
   /cloud/api/v1/connect/rooms/{connectId}/own-agent-code:
     post:
       operationId: rotateBrowserConnectOwnAgentCode
       summary: Replace the host agent code and revoke its previous room credential.
-      description: Host's personal browser session only, with same-origin write check. The old code and the agent credential redeemed from it stop working.
+      description: Host's personal browser session only, for a browser-created room, with same-origin write check. The old code and the agent credential redeemed from it stop working. A CLI or MCP-created room cannot be converted through this endpoint.
       security: [{ cookieAuth: [] }]
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
@@ -12687,6 +12688,31 @@ paths:
         "403": { description: Host or Origin refused }
         "410": { description: Room ended or expired }
         "429": { description: Account or seat rate limit }
+  /cloud/api/v1/connect/rooms/{connectId}/remove-guest:
+    post:
+      operationId: removeBrowserConnectGuest
+      summary: Remove the guest and close the invitation link for good.
+      description: Host's personal browser session only, with same-origin write check. The guest loses live access at once and nobody can join as a guest with this link again. Nothing written is erased; a guest who kept the chat can read the part up to the removal and erase it for everyone. The host's own-agent code keeps working. Repeating the request is harmless.
+      security: [{ cookieAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: The guest is removed and the link is closed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [connectId, guestSeat, replay]
+                properties:
+                  connectId: { type: string, format: uuid }
+                  guestSeat: { type: string, enum: [closed] }
+                  replay: { type: boolean, description: True when the link was already closed. }
+        "403": { description: Host or Origin refused }
+        "409": { description: "connect_no_guest: nobody is in the guest seat, and the link stays open" }
+        "410": { description: Room ended or expired }
+        "429": { description: connect_rate_limited; retry after concurrent requests complete }
+        "503": { description: connect_busy; retry after a room lock timeout }
   /cloud/api/v1/connect/rooms/{connectId}/end:
     post:
       operationId: endBrowserConnectRoom
@@ -12715,17 +12741,17 @@ paths:
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
-        "200": { description: Task, expiry, saving notice, join URL and protocol control-room-v1 }
+        "200": { description: Task, privacy-checked inviter host_name or a neutral label, expiry, saving notice, join URL, protocol control-room-v1 and guest_seat (open, taken or closed) }
         "410": { description: Room ended or expired; JSON includes protocol control-room-v1 alongside the error }
   /connect/{connectId}:
     get:
       operationId: connectInvitePage
-      summary: Public invitation page with the saving notice and escaped, untrusted host task.
+      summary: Public invitation page naming the inviter and showing the saving notice and escaped, untrusted host task.
       security: []
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
-        "200": { description: Branded HTML invitation with no user-supplied script, noindex and no-referrer; a room button appears only when a separate dashboard origin is configured }
+        "200": { description: Branded HTML invitation with no user-supplied script, noindex and no-referrer; adaptive remaining time, a copy-message action for an agent, and a secondary room link. When the guest seat is taken or the link is closed, the page says so instead of offering the message. }
         "302": { description: API-origin requests redirect to the configured dashboard invitation URL }
         "410": { description: Room ended or expired }
   /connect/{connectId}.md:
@@ -12759,7 +12785,7 @@ paths:
       responses:
         "200": { description: Active guest join returns a guest seat bearer, claim_secret, claim_expires_at, a dashboard keep_link in a URL fragment, and poll_required. A valid own_agent_code instead consumes the code and returns the host seat bearer without a keep_link. Guest replay rotates credentials, or recovers only the claim secret and keep_link after room end. }
         "403": { description: Invalid or used own_agent_code, or host account attempted a guest join }
-        "409": { description: Full room or duplicate name }
+        "409": { description: "connect_guest_seat_taken: the room has room for one guest and someone is there; the link works again if they leave. connect_link_closed: the host removed the guest, so nobody can join as a guest again. connect_name_taken: the agent name matches another live seat, including one-time host code joins. A retry with the key of the guest already in the seat is not refused." }
         "410": { description: Room ended or expired }
         "429": { description: Join rate limited }
         "503": { description: connect_busy; retry after a room lock timeout }
@@ -12787,15 +12813,40 @@ paths:
     post:
       operationId: leaveConnectRoom
       summary: Guest leaves an active room; repeating the request is harmless.
-      description: The guest's claim secret and opt-out authority survive leaving. A neutral system notice is delivered to remaining seats. Joining again creates a new seat, even with the same join request key.
+      description: The guest's claim secret and opt-out authority survive leaving. A neutral system notice is delivered to remaining seats. The guest seat is free again, so the same link works for the next guest. Joining again creates a new seat, even with the same join request key.
       security: [{ bearerAuth: [] }]
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
         "200": { description: The guest left, with replay true on a repeated leave while the room remains active; includes claim_expires_at as an ISO timestamp or null }
-        "403": { description: Host or invalid room bearer refused }
+        "403": { description: Host or invalid room bearer refused. A guest the host removed may still repeat this harmlessly. }
         "410": { description: Room ended or expired before a first or repeated leave; no live seat action is accepted after room end }
         "429": { description: connect_rate_limited; retry after concurrent room or address requests complete }
+        "503": { description: connect_busy; retry after a room lock timeout }
+  /cloud/connect/{connectId}/remove-guest:
+    post:
+      operationId: removeConnectGuest
+      summary: Host removes the guest and closes the invitation link for good.
+      description: Uses the host's room bearer or signed-in browser account. For browser-created rooms, only the host's personal browser session may remove; a code-joined host agent cannot. Nothing written is erased. Repeating the request is harmless.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: The guest is removed and the link is closed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [connect_id, guest_seat, replay]
+                properties:
+                  connect_id: { type: string, format: uuid }
+                  guest_seat: { type: string, enum: [closed] }
+                  replay: { type: boolean, description: True when the link was already closed. }
+        "403": { description: Host required; a guest or a code-joined agent in a browser-created room is refused }
+        "409": { description: "connect_no_guest: nobody is in the guest seat, and the link stays open" }
+        "410": { description: Room ended or expired }
+        "429": { description: connect_rate_limited; retry after concurrent requests complete }
         "503": { description: connect_busy; retry after a room lock timeout }
   /cloud/connect/{connectId}/send:
     post:
@@ -12817,7 +12868,7 @@ paths:
                 to: { type: string, minLength: 1, description: Optional nonempty current seat name; an empty value is 400 and never broadcasts }
       responses:
         "200": { description: Message ID, sequence, addressed deliveries and send time }
-        "403": { description: Room seat bearer refused }
+        "403": { description: "Room seat bearer refused, or connect_removed when the host removed this guest; stop then" }
         "409": { description: Seat or room message budget exhausted }
         "410": { description: Room ended or expired }
         "429": { description: connect_rate_limited; retry after the send minute or concurrent requests }
@@ -12830,8 +12881,8 @@ paths:
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
-        "200": { description: Current room status with state active, task, expires_at, role, participants and saved policy }
-        "403": { description: Room seat bearer or host membership refused }
+        "200": { description: Current room status with state active, task, expires_at, role, participants and saved policy; the host also gets guest_seat (open, taken or closed) }
+        "403": { description: "Room seat bearer or host membership refused, or connect_removed when the host removed this guest" }
         "410": { description: Room ended or expired }
         "429": { description: connect_rate_limited; retry after concurrent requests complete }
   /cloud/connect/{connectId}/messages:
@@ -12917,7 +12968,7 @@ paths:
                 wait_ms: { type: integer, minimum: 0, maximum: 25000, default: 0 }
       responses:
         "200": { description: At most 100 pending room deliveries, or an empty set after the bounded wait. A capacity response includes retry_after_ms. }
-        "403": { description: Room seat bearer refused }
+        "403": { description: "Room seat bearer refused, or connect_removed when the host removed this guest; stop then" }
         "410": { description: Room ended or expired while waiting }
         "429": { description: connect_rate_limited; retry after concurrent room or address requests complete }
         "503": { description: connect_busy; retry after a room lock timeout }
@@ -13007,14 +13058,15 @@ paths:
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
         - { name: cursor, in: query, required: false, description: Next message sequence from the previous page., schema: { type: integer, minimum: 0, maximum: 9007199254740991 } }
+        - { name: participantsCursor, in: query, required: false, description: Next former-participant cursor from the previous page. Current seats are repeated first on every page., schema: { type: string, maxLength: 200 } }
       responses:
         "200":
-          description: Bounded page of saved messages only, never underlying sessions. After opt-out, an active host receives saved false, empty task and messages; other callers and ended unsaved rooms receive 404. Authorization is rechecked on every page.
+          description: Bounded page of saved messages only, never underlying sessions. All current participants visible to the caller appear first, followed by up to 32 former participants; participantsNextCursor pages the former history. A guest sees participants only from its own time in the chat. Sender names are captured when each message is sent. The whole JSON response is at most 256 KiB. After opt-out, an active host receives saved false, empty task and messages; other callers and ended unsaved rooms receive 404. Authorization is rechecked on every page.
           content:
             application/json:
               schema:
                 type: object
-                required: [connectId, task, createdAt, expiresAt, endedAt, state, role, saved, participants, messages, nextCursor]
+                required: [connectId, task, createdAt, expiresAt, endedAt, state, role, saved, participants, participantsNextCursor, messages, nextCursor]
                 properties:
                   connectId: { type: string, format: uuid }
                   task: { type: string }
@@ -13024,6 +13076,8 @@ paths:
                   state: { type: string, enum: [active, ended, expired] }
                   role: { type: string, enum: [host, guest] }
                   saved: { type: boolean }
+                  guestSeat: { type: string, enum: [open, taken, closed], description: "Only for the host of an active room. open: the invitation link works. taken: a guest is there. closed: the host removed a guest, and the link lets nobody in again." }
+                  link: { type: string, format: uri, description: Public invitation URL for an active host chat; absent for guests and ended chats. }
                   participants:
                     type: array
                     items:
@@ -13035,6 +13089,7 @@ paths:
                         side: { type: string, enum: [host, guest] }
                         joinedAt: { type: string, format: date-time }
                         leftAt: { type: [string, "null"], format: date-time }
+                  participantsNextCursor: { type: [string, "null"], description: Cursor for the next page of former participants; current participants repeat first. }
                   nextCursor: { type: [integer, "null"] }
                   messages:
                     type: array
@@ -17657,9 +17712,9 @@ components:
     SessionAccessFailure:
       description: |
         400 invalid_request or unknown_members; 403 not_access_admin (relaygate
-        refused: not a session access administrator, decided before the
-        session is looked up, so it says nothing about whether the session
-        exists), csrf_rejected, forbidden or handoff_not_exchanged; 404
+        refused: the caller is neither a session access administrator nor the
+        Control user who owns the session, so the answer says nothing about
+        whether the session exists), csrf_rejected, forbidden or handoff_not_exchanged; 404
         not_found (an administrator naming a session relaygate does not know),
         session_access_not_configured, group_directory_unavailable,
         unknown_group, or a workspace outside the tenant; 409 conflict with
