@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import YAML from "yaml";
 import { SHARE_ANALYSIS_ALLOWLIST } from "../src/sessions/share-analysis-allowlist.js";
@@ -992,7 +993,7 @@ test("share scrubber preserves ordinary identifiers and tracks issued token pref
     "agent-relay-desktop.installer.manifest", "const token: string", "const secret: value",
   ]) assert.equal(redactShareText(plain), plain);
 
-  const sourceRoot = new URL("../src/", import.meta.url).pathname;
+  const sourceRoot = fileURLToPath(new URL("../src/", import.meta.url));
   const issued = new Set<string>();
   const visit = (directory: string): void => {
     for (const entry of readdirSync(directory, { withFileTypes: true })) {
