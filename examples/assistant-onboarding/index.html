@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="referrer" content="no-referrer">
+    <title>Your assistant connections</title>
+    <link rel="stylesheet" href="./onboarding.css">
+    <script type="module" src="./onboarding.mjs"></script>
+  </head>
+  <body>
+    <a class="skip" href="#workspace">Skip to connections</a>
+    <header><a class="brand" href="./">RELAY <span>/ ASSISTANTS</span></a><span class="example">Onboarding example</span></header>
+    <main>
+      <div class="intro"><p class="eyebrow">YOUR ACCOUNTS. YOUR CHOICE.</p><h1>Bring your assistant<br>into the conversation.</h1>
+        <p>Connect Dot or Grok Bot to receive questions from this application.<br>You review each reply before choosing what to share.</p></div>
+      <section id="session" aria-label="Session"></section>
+      <div id="notice" role="status" aria-live="polite"></div>
+      <div id="error" role="alert"></div>
+      <div id="workspace" tabindex="-1"></div>
+      <aside class="privacy"><span aria-hidden="true">↗</span><div><h2>You stay in control</h2><p>Linking lets this application send questions. Private drafts stay in your assistant inbox; only replies you explicitly approve are shared. People with access to that inbox may see drafts.</p></div></aside>
+      <footer>Connection setup only. Review and approval happen in the host application's owner review surface.</footer>
+    </main>
+    <dialog id="confirmation" aria-labelledby="confirm-title"><form method="dialog">
+      <h2 id="confirm-title"></h2><div id="confirm-detail"></div>
+      <label class="consent"><input id="consent" type="checkbox" required><span id="consent-label"></span></label>
+      <div class="actions"><button id="cancel" value="cancel" formnovalidate>Cancel</button><button id="confirm" class="primary" value="confirm">Confirm</button></div>
+    </form></dialog>
+  </body>
+</html>
