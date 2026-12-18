@@ -943,7 +943,7 @@ export function createApp(input: {
       now: input.now ?? (() => new Date()),
     } : null,
   });
-  const desktopMcpCredentials = new DesktopMcpCredentials(store.database, tx => store.sharePersonalOriginAvailable(tx));
+  const desktopMcpCredentials = new DesktopMcpCredentials(store.database, tx => store.sharePersonalOriginAvailable(tx), store.tenancy);
   // Events shim (docs/events-shim.md): webhook inboxes that wake an agent.
   // Off unless the events_shim feature is selected; then every route but
   // create is capability-based (the token in the URL or the manage bearer).

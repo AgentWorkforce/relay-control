@@ -48,7 +48,8 @@ export type DesktopGate = { url: string; fetch: (relaycast: typeof fetch, world:
 
 export async function copilotDesktopSetup(t: TestContext,
   modules: Pick<Parameters<typeof createApp>[0], "capy" | "features" | "now" | "relaycastInternalSecret" | "delegationOidcFetch" | "delegationGithubFetch"> = {}, gate?: DesktopGate,
-  overrides: Partial<SelfhostConfig> = {}, database: Database = new PGliteDatabase()) {
+  overrides: Partial<SelfhostConfig> = {}, database: Database = new PGliteDatabase(),
+  tenancy: "single" | "multi" = "single") {
   const control = createServer();
   t.after(async () => {
     try {
@@ -79,7 +80,7 @@ export async function copilotDesktopSetup(t: TestContext,
     ...(gate ? { relaygatePublicUrl: gate.url } : {}),
     ...overrides,
   };
-  const store = new ControlPlaneStore(database, KEYRING, 0);
+  const store = new ControlPlaneStore(database, KEYRING, 0, { tenancy });
   const messagingFetch = gate ? gate.fetch(relaycastFetch(roster, world), world) : relaycastFetch(roster, world);
   control.on("request", createApp({ config, store, messagingFetch, ...modules }));
   const org = await request(origin, "/api/v1/organizations", {
