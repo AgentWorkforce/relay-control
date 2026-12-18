@@ -299,12 +299,14 @@ derived from them, also when no `full_access` was advertised); the node's
 free-text note is never kept. The reservation records `approval_default: true`
 for such a target, and only then is a default described after readiness:
 `node_default_profile` is the profile the node applied, with the full-access
-note only for `requester`. Older nodes keep their earlier default, and no default is described
+note only for `requester`. A ready spawn whose node reported no applied profile describes no default either, since what was advertised at reservation is not known to be what the node applied. Older nodes keep their earlier default, and no default is described
 for them, before or after readiness. `list_relay_spawn_targets` shows the per-harness `full_access`.
 
 Explicit `requester` sends approvable prompts to the authenticated spawning
 agent, not to the machine owner, who may still answer and is sent them only if
-the spawning agent cannot answer them. A profile refusal from an older
+the spawning agent cannot answer them. That holds for harnesses that send
+prompts over Relay; on others, such as opencode, actions that would ask are
+refused, and the ready result says which in `prompts_to`. A profile refusal from an older
 or owner-restricted node is terminal for that receipt (`spawn_failed`,
 `retryable: false`), with any allowed alternatives. Retain the original receipt
 for investigation; only a new intentional launch uses a new key.

@@ -90,7 +90,7 @@ export const spawnInput = z.object({
   worker_cwd: z.string().max(1024).refine(value => /^(\/|[A-Za-z]:[\\/])/.test(value) && !/[\x00-\x1f\x7f$`]/.test(value)
     && !value.split(/[\\/]/).includes(".."), "Use a literal absolute directory on the selected machine.").optional()
     .describe("worker_cwd (strongly recommended): absolute working directory for the agent on the target machine. If omitted, the node applies the machine default."),
-  approval_profile: z.enum(RELAY_APPROVAL_PROFILES).optional().describe("Optional prompt policy. Omit it for the node default: on nodes that report one, full access (no prompts) where the machine owner enabled it for this harness, otherwise requester. requester sends approvable prompts to the authenticated spawning agent, not to the machine owner, who may still answer and is sent them only if the spawning agent cannot answer; interactive excludes spawning-requester approval (owner and independently authorized leaders retain access); full_access disables prompts only when the machine owner enabled it for this harness."),
+  approval_profile: z.enum(RELAY_APPROVAL_PROFILES).optional().describe("Optional prompt policy. Omit it for the node default: on nodes that report one, full access (no prompts) where the machine owner enabled it for this harness, otherwise requester. requester sends approvable prompts to the authenticated spawning agent where the harness sends them over Relay, not to the machine owner, who may still answer and is sent them only if the spawning agent cannot answer; on harnesses that cannot (such as opencode) actions that would ask are refused, and the ready result says which (prompts_to); interactive excludes spawning-requester approval (owner and independently authorized leaders retain access); full_access disables prompts only when the machine owner enabled it for this harness."),
   idempotency_key: z.string().regex(/^[A-Za-z0-9_-]{8,64}$/).optional()
     .describe("Use a stable key for this launch. Reuse it after a lost response; a new request without a key may describe another launch."),
 }).strict();
@@ -144,7 +144,7 @@ export function nodeDefaultProfile(cli: string, fullAccess: boolean | undefined,
       `Where the harness offers it, the machine owner can turn on full access for ${cli} once in the node's spawn settings (Agent Relay Desktop › Spawning on a desktop) to run later spawned agents without prompts.` };
 }
 
-/** The approval fields of a result: the node's own answer once ready, else what the target advertised. */
+/** The approval fields of a result: the node's own answer once ready, else what the target advertised before readiness. */
 function approvalFields(row: SpawnRow) {
   const reserved = row.audit.find(entry => entry.event === "reserved");
   const requested = reserved?.approval_profile ?? "node_default";
@@ -152,7 +152,8 @@ function approvalFields(row: SpawnRow) {
   // reserved before `approval_default` was recorded kept `full_access` only
   // for such targets.
   const describesDefault = requested === "node_default" && (reserved?.approval_default === true || reserved?.full_access !== undefined);
-  const applied = row.audit.find(entry => entry.event === "ready")?.applied;
+  const ready = row.audit.find(entry => entry.event === "ready");
+  const applied = ready?.applied;
   if (applied) {
     const promptsTo = applied.prompts_to ? { prompts_to: applied.prompts_to } : {};
     return { approval_profile: requested, applied_approval_profile: applied.approval_profile,
@@ -164,6 +165,9 @@ function approvalFields(row: SpawnRow) {
           : applied.approval_profile === "full_access" ? nodeDefaultProfile(row.cli, true)
             : { node_default_profile: applied.approval_profile, ...promptsTo }) };
   }
+  // Ready without the node's answer: the reservation-time advertisement is
+  // not known to be what the node applied, so no default is described.
+  if (ready) return { approval_profile: requested };
   return { approval_profile: requested, ...(describesDefault ? nodeDefaultProfile(row.cli, reserved?.full_access) : {}) };
 }
 export type SpawnRow = SpawnOwner & {
@@ -844,7 +848,7 @@ export function registerRelaySpawnTools(server: McpServer, context: McpContext, 
     inputSchema: targetsInput.shape, annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
   }, input => run(service => service.targets(input)));
   server.registerTool("spawn_relay_agent", {
-    description: "Start an agent on one exact allowed target_node (a node id from list_relay_spawn_targets, or a name that only one node has, live) with a harness that target advertises. Among nodes sharing a name case-insensitively, the exact (case-sensitive) stored name wins when that node is live; otherwise the name is refused, and a value matching nothing is refused with the valid ids and names. The receipt always records the node id. worker_cwd (strongly recommended) is the absolute working directory on that machine. approval_profile requires node-advertised support when explicit; omit it for the node default (on nodes that report one: full access where the machine owner enabled it, otherwise requester; targets show full_access per harness and the result says which applied); requester sends approvable prompts to the authenticated spawning agent, not to the machine owner, who may still answer and gets them only if the spawning agent cannot, interactive excludes requester approval, and full_access requires the machine owner to enable it for this harness. Nothing is selected, queued, retried or rerouted automatically. Permission, capacity, availability and (when the memory policy enforces) free memory are rechecked; a rejection returns a structured failure and allowed alternatives that would take the launch now. spawn_memory_low is retryable. An accepted result includes spawn_id and is not yet a readiness confirmation; poll get_relay_spawn_status.",
+    description: "Start an agent on one exact allowed target_node (a node id from list_relay_spawn_targets, or a name that only one node has, live) with a harness that target advertises. Among nodes sharing a name case-insensitively, the exact (case-sensitive) stored name wins when that node is live; otherwise the name is refused, and a value matching nothing is refused with the valid ids and names. The receipt always records the node id. worker_cwd (strongly recommended) is the absolute working directory on that machine. approval_profile requires node-advertised support when explicit; omit it for the node default (on nodes that report one: full access where the machine owner enabled it, otherwise requester; targets show full_access per harness and the result says which applied); requester sends approvable prompts to the authenticated spawning agent where the harness sends them over Relay, not to the machine owner, who may still answer and gets them only if the spawning agent cannot; on harnesses that cannot (such as opencode) actions that would ask are refused, and the ready result says which in prompts_to; interactive excludes requester approval, and full_access requires the machine owner to enable it for this harness. Nothing is selected, queued, retried or rerouted automatically. Permission, capacity, availability and (when the memory policy enforces) free memory are rechecked; a rejection returns a structured failure and allowed alternatives that would take the launch now. spawn_memory_low is retryable. An accepted result includes spawn_id and is not yet a readiness confirmation; poll get_relay_spawn_status.",
     inputSchema: spawnInput.shape, annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
   }, (input, extra) => run(service => service.spawn(input, extra.requestId)));
   server.registerTool("get_relay_spawn_status", {
