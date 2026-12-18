@@ -1,0 +1,119 @@
+diff --git a/desktop-core/src/desktop_identity.rs b/desktop-core/src/desktop_identity.rs
+index 26c5d2a8..15803857 100644
+--- a/desktop-core/src/desktop_identity.rs
++++ b/desktop-core/src/desktop_identity.rs
+@@ -655,0 +656,4 @@ mod tests {
++        core_with_plugins(account, |_, _| {})
++    }
++
++    fn core_with_plugins(account: bool, configure: impl FnOnce(&mut Plugins, &std::path::Path)) -> (tempfile::TempDir, Identities, Arc<FakeCloud>) {
+@@ -677 +681 @@ mod tests {
+-        let plugins = Plugins {
++        let mut plugins = Plugins {
+@@ -681,0 +686 @@ mod tests {
++        configure(&mut plugins, &home);
+@@ -821,0 +827,104 @@ mod tests {
++    // Contract-capture harness: runs the production sync and startup producers.
++    // The captured output feeds relay-control's HTTP/MCP handoff regression.
++    #[tokio::test]
++    async fn startup_handoff_contract_original_before_unsynced_alias() {
++        use agent_relay_node::relay::outbound::Outbound;
++        use agent_relay_node::relay::sessions::DiscoveredSession;
++        use agent_relay_node::relay::setup::DirectDelivery;
++        struct Direct;
++        impl DirectDelivery for Direct {
++            fn delivers_directly(&self) -> bool { false }
++            fn managed_value(&self) -> Option<String> { None }
++            fn user_choice(&self) -> Option<String> { None }
++            fn set_direct_delivery(&self, _: bool) -> Result<(), String> { Ok(()) }
++        }
++        struct Sessions;
++        impl agent_relay_node::relay::sessions::SessionDirectory for Sessions {
++            fn sessions(&self) -> Vec<DiscoveredSession> { vec![] }
++            fn holds_codex_thread(&self, pid: i32, thread: &str) -> bool {
++                pid == 42 && thread == "80000000-0000-4000-8000-000000000001"
++            }
++            fn caller(&self, pid: i32) -> Result<DiscoveredSession, agent_relay_node::relay::sessions::CallerMiss> {
++                if pid != 42 { return Err(agent_relay_node::relay::sessions::CallerMiss::NotASession); }
++                Ok(DiscoveredSession {
++                    target: Target::new(SessionKind::Codex, "80000000-0000-4000-8000-000000000001"),
++                    title: "startup".into(), directory: Some("/fixture/project".into()),
++                    updated_at_ms: None, host: None, live: true, holder: None,
++                })
++            }
++        }
++        let direct = Arc::new(Direct);
++        let configured_direct = direct.clone();
++        let (_temp, core, cloud) = core_with_plugins(false, move |plugins, home| {
++            use agent_relay_node::relay::{codex::{stop_hook::StopHookInbox, turn_hook::TurnInbox}, outbound::{RelaySend, ServingPath}};
++            let inbox = Arc::new(StopHookInbox::with_turns(TurnInbox::open(home.join("turns.json"))));
++            inbox.set_ready(true);
++            plugins.sessions = Arc::new(Sessions);
++            plugins.codex_stop_hook = Some(inbox);
++            let serving = ServingPath::default();
++            let socket = home.join("r");
++            plugins.relay_send = Some(RelaySend { socket, pointer: home.join("p"),
++                direct_delivery: configured_direct, serving, agent_led_defaults_at_start: false });
++        });
++        let mut chat = registration("startup-original", "startup-original-id", KEY);
++        chat.target = Target::new(SessionKind::Codex, "80000000-0000-4000-8000-000000000001");
++        chat.alias = Some(AgentAlias {
++            name: "startup-alias".into(), agent_id: "startup-alias-id".into(),
++            token: Secret::new("fixture-alias-credential"), registered_at: iso8601_from_seconds(1.0),
++            gate: None, owner_input_generation: None,
++        });
++        core.store.update(|store| {
++            account_cloud(store);
++            store.desktop_sync_source_id = Some("90000000-0000-4000-8000-000000000001".into());
++            assert!(store.add(chat.clone(), Secret::new("fixture-original-credential")));
++        }).unwrap();
++        // A real legacy capability response syncs the canonical Codex role only.
++        *cloud.response.lock().unwrap() = Some(json!({"capabilities":{"native_session_identity":1}}));
++        core.sync_desktop_identities().await;
++        let sync = cloud.writes().into_iter().find(|(method, _, _)| method == "PUT").unwrap().2.unwrap();
++        let outbound = Arc::new(Outbound::new(core.core.clone(), direct));
++        let send = core.plugins.relay_send.as_ref().unwrap();
++        let socket = agent_relay_node::relay::outbound::RelaySocket::start(
++            outbound.clone(), &send.socket, &send.pointer, send.serving.clone(),
++        ).unwrap();
++        #[cfg(unix)]
++        let uid = unsafe { libc::geteuid() };
++        #[cfg(windows)]
++        let uid = 0;
++        let status = outbound.handle(42, uid, &agent_relay_node::relay::outbound::Request {
++            method: "GET".into(), path: "/setup/status".into(), query: vec![],
++            headers: Default::default(), body: vec![],
++        }).await.unwrap();
++        let startup = &status["session"];
++        assert_eq!(sync["identities"].as_array().unwrap().len(), 1);
++        assert_eq!(startup["link_address"], sync["identities"][0]["address"]);
++        assert_ne!(startup["address"], startup["link_address"]);
++        assert!(sync["identities"].as_array().unwrap().iter().all(|row| row["address"] != startup["address"]));
++        let start = outbound.handle(42, uid, &agent_relay_node::relay::outbound::Request {
++            method: "POST".into(), path: "/codex/stop-hook".into(), query: vec![], headers: Default::default(),
++            body: serde_json::to_vec(&json!({"session_id":chat.target.id,"hook_event_name":"SessionStart","cwd":"/fixture/project"})).unwrap(),
++        }).await.unwrap();
++        let context = start["hookSpecificOutput"]["additionalContext"].as_str().unwrap();
++        assert!(context.contains(&format!("desktop_address=\"{}\"", startup["link_address"].as_str().unwrap())));
++        let original = json!({"name": chat.name, "agent_id": chat.agent_id,
++            "address":"startup-original@test-desk-startup-original-id",
++            "token":"fixture-original-credential"});
++        for key in ["name", "agent_id", "address", "token"] {
++            assert_eq!(sync["identities"][0][key], original[key]);
++        }
++        let fixture = json!({
++            "original":original,
++            "producer": {"desktop_commit":"809d04e2c4894b17a7eba5d8b920a5ea23c663ee",
++                "relay_core_commit":"540954bf0c45fe51f082f8bbac78fecfb48d06c4",
++                "test":"desktop_identity::tests::startup_handoff_contract_original_before_unsynced_alias"},
++            "sync":sync, "setup_status":{"session":startup},
++            "session_start_response":{"hookSpecificOutput":start["hookSpecificOutput"]},
++            "alias":{"name":"startup-alias","agent_id":"startup-alias-id",
++                "address":startup["address"],"token":"fixture-alias-credential"},
++        });
++        if let Some(path) = std::env::var_os("RELAY_STARTUP_FIXTURE_OUT") {
++            std::fs::write(path, serde_json::to_string_pretty(&fixture).unwrap() + "\n").unwrap();
++        }
++        socket.stop().await;
++    }
++

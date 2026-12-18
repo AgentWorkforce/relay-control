@@ -746,10 +746,11 @@ export type DesktopIdentityRow = {
   address: string;
   tokenCiphertext: string;
   nativeSessionKind?: string | null;
+  nativeSessionId?: string | null;
   codexSenderRequired?: boolean;
 };
 
-const IDENTITY_COLUMNS = `i.id, i.source_id, i.relaycast_workspace_id, i.agent_name, i.agent_remote_id, i.address, i.token_ciphertext, i.native_session_kind, i.codex_sender_required`;
+const IDENTITY_COLUMNS = `i.id, i.source_id, i.relaycast_workspace_id, i.agent_name, i.agent_remote_id, i.address, i.token_ciphertext, i.native_session_kind, i.native_session_id, i.codex_sender_required`;
 
 function identityRow(row: Record<string, unknown>): DesktopIdentityRow {
   return {
@@ -761,6 +762,7 @@ function identityRow(row: Record<string, unknown>): DesktopIdentityRow {
     address: String(row.address),
     tokenCiphertext: String(row.token_ciphertext),
     nativeSessionKind: typeof row.native_session_kind === "string" ? row.native_session_kind : null,
+    nativeSessionId: typeof row.native_session_id === "string" ? row.native_session_id : null,
     codexSenderRequired: row.codex_sender_required === true,
   };
 }
@@ -775,20 +777,6 @@ export async function findDesktopIdentityByAddress(
       ORDER BY i.updated_at DESC, i.id
       LIMIT 1`,
     [workspaceId, userId, address],
-  );
-  return result.rows[0] ? identityRow(result.rows[0]) : null;
-}
-
-/** This owner's newest synced identity with an exact agent name, for the alias hint when an address misses. */
-export async function findDesktopIdentityByName(
-  database: SqlExecutor, workspaceId: string, userId: string, name: string,
-): Promise<DesktopIdentityRow | null> {
-  const result = await database.query(
-    `SELECT ${IDENTITY_COLUMNS} FROM desktop_relay_identities i
-      WHERE i.workspace_id = $1 AND i.user_id = $2 AND i.agent_name = $3
-      ORDER BY i.updated_at DESC, i.id
-      LIMIT 1`,
-    [workspaceId, userId, name],
   );
   return result.rows[0] ? identityRow(result.rows[0]) : null;
 }
@@ -909,7 +897,7 @@ export async function verifyDesktopIdentity(input: {
   userId: string;
   relaycastWorkspaceId: string;
   row: DesktopIdentityRow;
-  /** Only the internal native Codex DM selector may authenticate this role. */
+  /** Internal DM selection or original-registration pair proof only; never transport binding authority. */
   allowCodexSender?: boolean;
   /** Self-host workspace id, logged with a rejected gate identity when known. */
   workspaceId?: string;
@@ -980,6 +968,50 @@ export async function verifyDesktopIdentity(input: {
     throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.gone, "invalid", "identity_changed", { id: row.agentRemoteId, name: row.agentName });
   }
   return { ...verifiedLink(row, token, agent.metadata), released: agent.status === "released" };
+}
+
+/**
+ * Ordinary transport linking: an exact synced sender address may identify its
+ * original registration, but never becomes the bound identity itself. Hold
+ * both rows until the caller binds: sync must not change the verified pair.
+ * Names/rename markers only veto the stored thread+source relationship.
+ */
+export async function desktopRegistrationForJoin(input: Omit<Parameters<typeof verifyDesktopIdentity>[0], "row" | "allowCodexSender"> & {
+  database: SqlExecutor; workspaceId: string; address: string;
+}): Promise<{ row: DesktopIdentityRow; identity: LinkedDesktopIdentity } | null> {
+  const { database, workspaceId, userId, address } = input;
+  const exact = await database.query(`SELECT ${IDENTITY_COLUMNS} FROM desktop_relay_identities i
+    WHERE i.workspace_id=$1 AND i.user_id=$2 AND i.address=$3 LIMIT 2 FOR UPDATE`,
+  [workspaceId, userId, address]);
+  if (exact.rows.length > 1) throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.duplicate);
+  if (!exact.rows[0]) return null;
+  const selected = identityRow(exact.rows[0]);
+  if (selected.nativeSessionKind !== "codex_sender") {
+    return { row: selected, identity: await verifyDesktopIdentity({ ...input, row: selected }) };
+  }
+  const notSynced = () => new DesktopIdentityUnavailable(
+    "The original Desktop registration for this Codex sender is not synced. Open Agent Relay Desktop, sign in to this workspace and re-sync this chat.");
+  if (!selected.nativeSessionId) throw notSynced();
+  const pair = await database.query(`SELECT ${IDENTITY_COLUMNS} FROM desktop_relay_identities i
+    WHERE i.workspace_id=$1 AND i.user_id=$2 AND i.native_session_kind IN ('codex', 'codex_sender') AND i.native_session_id=$3
+    LIMIT 3 FOR UPDATE`, [workspaceId, userId, selected.nativeSessionId]);
+  const originals = pair.rows.filter(row => row.native_session_kind === "codex");
+  const senders = pair.rows.filter(row => row.native_session_kind === "codex_sender");
+  if (originals.length > 1 || senders.length !== 1 || senders[0]!.id !== selected.id) {
+    throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.duplicate);
+  }
+  if (!originals[0]) throw notSynced();
+  const row = identityRow(originals[0]);
+  if (normalizeDesktopSourceId(row.sourceId) !== normalizeDesktopSourceId(selected.sourceId)) {
+    throw new DesktopIdentityUnavailable(DESKTOP_IDENTITY_MESSAGES.sourceMismatch);
+  }
+  const identity = await verifyDesktopIdentity({ ...input, row });
+  const sender = await verifyDesktopIdentity({ ...input, row: selected, allowCodexSender: true });
+  if (!identity.markersKnown || !sender.markersKnown || identity.aliasOf || sender.forwardingTo ||
+      sender.aliasOf !== identity.name || identity.forwardingTo !== sender.name) {
+    throw new DesktopIdentityUnavailable("The Codex sender and original Desktop registration disagree about the rename. Let Agent Relay Desktop finish syncing this chat and retry.");
+  }
+  return { row, identity };
 }
 
 /**
