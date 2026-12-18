@@ -49,6 +49,7 @@ import { agentDmFetch, releaseOrphanedAgentLinks, type AgentLinkDeps } from "./e
 import { createCapyRuntime } from "./capy/runtime.js";
 import { buildProviderProbes } from "./providers/probes.js";
 import { McpOAuthTeardown,mcpOAuthTeardownFetch } from "./mcp/oauth/teardown.js";
+import { LaunchRetirement } from "./mcp/launch-retirement.js";
 import { mcpOAuthActive } from "./mcp/oauth/config.js";
 import { mcpOAuthActiveNotice } from "./mcp/oauth/routes.js";
 import { GrokRoutines, grokRoutinesOptions } from "./mcp/grok-routines.js";
@@ -200,6 +201,10 @@ const mcpOAuthTeardown = new McpOAuthTeardown({
   database,keyring:config.encryptionKeyring,
   client:createRelaycastClient({internalOrigin:config.relaycastUrl,fetchImpl:mcpOAuthTeardownFetch()}),
 });
+const launchRetirement = new LaunchRetirement({
+  database, keyring: config.encryptionKeyring,
+  client: createRelaycastClient({ internalOrigin: config.relaycastUrl, fetchImpl: mcpOAuthTeardownFetch() }),
+});
 const grokRoutines = new GrokRoutines(grokRoutinesOptions(config, {
   database, tenancyMode: store.tenancy, client: createRelaycastClient({ internalOrigin: config.relaycastUrl }),
 }));
@@ -290,6 +295,7 @@ const app = createApp({
   providerProbes: buildProviderProbes({ factory, amp, config }),
   analytics: { port: analytics, config: analyticsConfig },
   mcpOAuthTeardown,
+  launchRetirement,
   grokRoutines,
 });
 const server = createServer(app);
@@ -305,6 +311,7 @@ async function start(): Promise<void> {
   identity.start();
   amp.start();
   capyCleanup.start();
+  launchRetirement.start();
   flowsWorkspaceDeletions?.start();
   replicasSync?.start();
   eventsShimSweeper?.start();
@@ -456,6 +463,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   await eventsShimSweeper?.stop();
   delegationRetention.stop();
   await mcpOAuthTeardown.stop();
+  await launchRetirement.stop();
   await grokRoutines.stop();
   await chatEventsWorker?.stop();
   await factory.stop();

@@ -42,6 +42,8 @@ import { relayNodeCredentials, type RelayNodeCredentials } from "./relay-node/cr
 import { createRelayNodeSocketBridge, refuseUpgrade } from "./relay-node/socket.js";
 import { handleFlowsBroker } from "./flows-broker.js";
 import { FlowRunRelayfileCredentials } from "./flows/relayfile-credentials.js";
+import { handleMembership, MEMBERSHIP_PATH } from "./auth/membership.js";
+import { LaunchRetirement, queueMemberLaunchRetirementsIn } from "./mcp/launch-retirement.js";
 import { relayLaunchCredentials } from "./mcp/relay-launch-credentials.js";
 import { handleSessionRoutes } from "./sessions/routes.js";
 import type { SessionShareCheck } from "./sessions/share-check.js";
@@ -487,6 +489,8 @@ export function createApp(input: {
   replicas?: ReplicasModule;
   /** Server-owned worker; absent tests use the same on-demand cleanup without a timer. */
   mcpOAuthTeardown?: McpOAuthTeardown;
+  /** Releases the agents of people who left; the server starts its timer. */
+  launchRetirement?: LaunchRetirement;
   grokRoutines?: GrokRoutines;
   /** The rules source (docs/agent-rules.md); tests may inject one with a fixture bundle. */
   agentRules?: AgentRules;
@@ -845,6 +849,10 @@ export function createApp(input: {
     ...(config.relaygatePublicUrl ? {gate:createRelaycastClient({internalOrigin:config.relaygatePublicUrl,
       fetchImpl:mcpOAuthTeardownFetch(input.messagingFetch)})} : {}),
   }) : null;
+  const launchRetirement = input.launchRetirement ?? new LaunchRetirement({
+    database: store.database, keyring: config.encryptionKeyring, now: input.now,
+    client: createRelaycastClient({ internalOrigin: config.relaycastUrl, fetchImpl: mcpOAuthTeardownFetch(input.messagingFetch) }),
+  });
   // Loaded once: a malformed or unpinned bundle fails start-up.
   const agentRules = input.agentRules ?? new AgentRules({ database: store.database, now: input.now });
   const grokRoutines = mcpOAuthActive(config) ? input.grokRoutines ?? new GrokRoutines(grokRoutinesOptions(config,{
@@ -1321,11 +1329,16 @@ export function createApp(input: {
     // The member's desktop enrollment keys, exchanged ones included, are
     // revoked together with the sessions they provisioned (one
     // api_token.revoke audit row per key).
-    await apiTokens.revokeEnrollmentKeysForMemberIn(tx, {
+    const retired = {
       organizationId,
       userId,
-      actor: auth.kind === "user" ? { kind: "user", userId: auth.principal.userId } : { kind: "bootstrap" },
-    });
+      actor: auth.kind === "user" ? { kind: "user" as const, userId: auth.principal.userId } : { kind: "bootstrap" as const },
+    };
+    await apiTokens.revokeEnrollmentKeysForMemberIn(tx, retired);
+    // Their own computers' relay-node tokens. An open node socket ends at its next token check.
+    await apiTokens.revokeSelfMintedRelayNodesForMemberIn(tx, retired);
+    // The agents they launched, wherever those run; released after commit.
+    await queueMemberLaunchRetirementsIn(tx, member);
   }
 
   /** The remote half of retireMemberInTx, after its transaction commits. */
@@ -1334,6 +1347,7 @@ export function createApp(input: {
     if (amp) await releaseMemberAmp(amp.deps, { organizationId, userId }).catch(() => undefined);
     if (replicas) await releaseMemberReplicas(replicas.deps, { organizationId, userId }).catch(() => undefined);
     await factory.afterMemberRemoved(organizationId, userId);
+    launchRetirement.kick();
     oauthTeardown?.kick();
   }
 
@@ -2261,6 +2275,15 @@ export function createApp(input: {
         config, store, request, undefined, admin?.apiTokens, flowRelayfileCredentials, relayLaunchCredentialStore, introspectionHold,
         relayHostedCredentialStore,
       );
+      if (outcome.status === 200) json(response, 200, outcome.body, true);
+      else json(response, outcome.status, { error: outcome.error, message: outcome.message }, true);
+      return;
+    }
+
+    // relaygate rechecks the people behind its launched and hosted agents here.
+    // Internal only, like introspection: never reachable through the /cloud alias.
+    if (method === "POST" && publicPath === MEMBERSHIP_PATH) {
+      const outcome = await handleMembership(config, store.database, request);
       if (outcome.status === 200) json(response, 200, outcome.body, true);
       else json(response, outcome.status, { error: outcome.error, message: outcome.message }, true);
       return;
