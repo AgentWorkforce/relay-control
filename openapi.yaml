@@ -9644,6 +9644,59 @@ paths:
           description: Not a workspace owner or admin
         "404":
           description: Not this credential's workspace
+  /internal/v1/auth/membership:
+    post:
+      tags: [internal]
+      operationId: checkMembership
+      security:
+        - introspectAuth: []
+      description: |
+        For relaygate only: the current organization role of the people behind
+        its launched and hosted agents, or null for someone who is not a
+        member (docs/identity.md, "Membership check"). Never cached. Not served
+        under /cloud.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [members]
+              properties:
+                members:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  items:
+                    type: object
+                    required: [user, org]
+                    properties:
+                      user: { type: string, format: uuid }
+                      org: { type: [string, "null"], format: uuid, description: "Null asks about any organization of this install." }
+      responses:
+        "200":
+          description: The same entries in order, each with the role
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [members]
+                properties:
+                  members:
+                    type: array
+                    items:
+                      type: object
+                      required: [user, org, role]
+                      properties:
+                        user: { type: string, format: uuid }
+                        org: { type: [string, "null"], format: uuid }
+                        role: { type: [string, "null"], enum: [owner, admin, member, guest, null] }
+        "400":
+          description: Malformed body
+        "401":
+          description: Missing or wrong introspection secret
+        "404":
+          description: Introspection is not enabled
   /internal/v1/auth/introspect:
     post:
       tags: [internal]
