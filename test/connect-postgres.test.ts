@@ -162,7 +162,8 @@ test("real Postgres: host status names the guest it lists, even while that guest
     exec: database.exec.bind(database), close: async () => {}, transaction: database.transaction.bind(database),
     query: async <T extends Record<string, unknown>>(sql: string, params?: unknown[]) => {
       const result = await database.query<T>(sql, params);
-      if (!swapped && sql.includes("FROM relay_connect_seats WHERE room_id=$1 AND left_at IS NULL")) {
+      // The host's roster query, before or after it took the closed flag into the same statement.
+      if (!swapped && /FROM relay_connect_seats WHERE room_id=\$1 AND left_at IS NULL|LEFT JOIN relay_connect_seats s/.test(sql)) {
         swapped = true;
         swap = (async () => { await writer.leave(id, { token: first.token });
           await writer.join({ roomId: id, name: "second", joinKey: randomUUID().repeat(2) }); })();
