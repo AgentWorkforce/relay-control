@@ -174,3 +174,9 @@ test("structured payload values are not mangled", () => {
   assert.deepEqual(scrubPayload(payload).value, payload);
   assert.deepEqual(scrubJson(payload), payload);
 });
+
+test("redacts entire routine webhook secrets", () => {
+  const key = "whsec_0123456789abcdef+/suffix==";
+  assert.ok(!scrubFreeText(key).includes("suffix"));
+  assert.ok(!JSON.stringify(scrubPayload({ nested: [key] })).includes("suffix"));
+});
