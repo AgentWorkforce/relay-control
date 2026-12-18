@@ -20,7 +20,7 @@ Everything is additive. Existing items, routes, MCP tools, clients and the `owne
 | How events are written | A PostgreSQL trigger on the two request tables writes the event and its delivery rows in the **same transaction** as the state change | Terminal transitions happen on eight code paths in each service: engine confirm, engine cancel, engine expiry and sweep, legacy `decideApprovalRequest`, legacy `answerQuestion`, read-path `expireRequestRow`, the new resolve, and paths in open PRs. A trigger makes the outbox atomic for all of them, present and future, and is byte-identical SQL in both services. |
 | Portable logic | `src/human-inbox/task-ledger.ts` uses only the `InboxSql`/`InboxDatabase` seam (like `engine.ts`) and is copied byte-identical to Cloud `packages/web/lib/human-inbox/task-ledger.ts`. It binds no array parameters, because Cloud's SQL adapter expands arrays; id lists travel as one JSON array (`jsonb_array_elements_text($n::jsonb)`). | One implementation, one contract, two thin service adapters. |
 | `task_id` type | `uuid`, nullable in no case, **no FK** | Ledger task ids are UUIDs (`relay_tasks.id` in #497 and cloud#7091), but the ledger may live outside these databases (sessions-pipeline). When `relay_tasks` lands, a service adapter may additionally verify the id. |
-| Origin session | Stored as `ledger_origin_session_id uuid`. This is **not** #481/cloud#7067's `origin_session_id`. | #481 adds `origin_session_id text` at the item's top level, populated only from a route-verified signed attestation. The ledger's value is a *claim* with a different type, so it gets a different name under `task`. A verified top-level `origin_session_id` and a claimed `task.ledger_origin_session_id` can both be present. Consumers must treat only the former as proof. |
+| Origin session | Stored as the pair `ledger_origin_source` + `ledger_origin_session_id` (text, ≤128 and ≤255), the work-groups/1 session `{source, sessionId}`: a sessionId is not unique without its source. This is **not** #481/cloud#7067's `origin_session_id`. | #481 adds `origin_session_id text` at the item's top level, populated only from a route-verified signed attestation. The ledger's value is a *claim* in a different shape, so it gets a different name under `task`. A verified top-level `origin_session_id` and a claimed `task.ledger_origin_session_id` can both be present. Consumers must treat only the former as proof. |
 | Who is "the orchestrator" | An owner-managed registry, `human_inbox_task_controllers`, says which Relay agent identities may act as `orchestrator` or `reconciler` for that owner, optionally scoped to one `task_group_id`. A lineage claim alone grants nothing. | The ledger is not in these databases, so Control and Cloud cannot verify a self-asserted orchestrator. The owner's grant is the authority, and when `relay_tasks` lands an adapter can add a per-task check. |
 
 ### 1.1 Principals (T2273, answered by skip)
@@ -65,9 +65,10 @@ CREATE TABLE human_inbox_task_links (
   item_kind text NOT NULL CHECK (item_kind IN ('approval','question')),
   task_id uuid NOT NULL,
   task_group_id uuid,
-  work_group_id text,                          -- session-intel-work-groups/1 work_group_id
+  work_group_id text,                          -- work-groups/1 group id (wg_explicit_…); ≤512
   orchestrator_id text,                        -- Relay agent id; grants nothing unless a controller
-  ledger_origin_session_id uuid,               -- ledger claim; NOT #481 origin_session_id
+  ledger_origin_source text,                   -- work-groups session source; claimed; required with the id
+  ledger_origin_session_id text,               -- work-groups sessionId (≤255); claimed; NOT #481 origin_session_id
   origin_agent_id text,                        -- the task's agent (Relay agent id), claimed
   origin_registration_ref text,                -- session_directory_agents.registration_ref, claimed
   orchestrator_principal_id text,              -- §1.1: verified resolver only; NULL = unresolved
@@ -75,7 +76,7 @@ CREATE TABLE human_inbox_task_links (
   filer_principal_id text,                     -- §1.1: verified resolver only; NULL = unresolved
   dedupe_key text,
   dedupe_released_at timestamptz,
-  prs jsonb NOT NULL DEFAULT '[]',             -- [{repository, number, relation}]
+  prs jsonb NOT NULL DEFAULT '[]',             -- claimed PR hints [{repository, number, relation}]
   escalation_kind text CHECK (escalation_kind IN ('stalled_task','unconfirmed_delivery')),
   filed_by_agent_id text,                      -- hook 4: authenticated filer
   filed_by_name text,
@@ -174,14 +175,15 @@ CREATE TABLE human_inbox_event_deliveries (
 ```jsonc
 "task": {
   "task_id": "uuid",                         // required inside task
-  "task_group_id": "uuid",                   // optional
-  "work_group_id": "string ≤128",            // optional, session-intel-work-groups/1
+  "task_group_id": "uuid",                   // optional; the ledger's own UUID, not a work-groups key
+  "work_group_id": "string ≤512",            // optional; work-groups/1 group id (wg_explicit_spawn_… / wg_explicit_task_…)
   "orchestrator_id": "string ≤128",          // optional Relay agent id
-  "ledger_origin_session_id": "uuid",        // optional, claimed
+  "ledger_origin_source": "string ≤128",     // optional, claimed; required with ledger_origin_session_id
+  "ledger_origin_session_id": "string ≤255", // optional, claimed; work-groups sessionId
   "origin_agent_id": "string ≤128",          // optional, claimed
   "origin_registration_ref": "string ≤256",  // optional, claimed
   "dedupe_key": "string 1..128",             // optional
-  "prs": [{ "repository": "owner/name", "number": 1, "relation": "owner" | "mention" }]  // ≤20
+  "prs": [{ "repository": "owner/name", "number": 1, "relation": "owner" | "mention" }]  // ≤20; claimed PR hints
 }
 ```
 
@@ -190,17 +192,18 @@ CREATE TABLE human_inbox_event_deliveries (
 ```jsonc
 "task": {
   "task_id", "task_group_id", "work_group_id", "orchestrator_id",
-  "ledger_origin_session_id", "origin_agent_id", "origin_registration_ref", "dedupe_key", "prs",
+  "ledger_origin_source", "ledger_origin_session_id", "origin_agent_id", "origin_registration_ref", "dedupe_key", "prs",
   "principals": { "orchestrator_principal_id": null, "origin_principal_id": null, "filer_principal_id": null },  // §1.1; null = unresolved
   "escalation": null | { "kind": "stalled_task" | "unconfirmed_delivery", "filed_by": { "agent_id", "name" } },
   "resolution": null | { "resolution", "reason", "reason_detail", "evidence_ref", "actor_kind", "resolved_at" },
-  "decisions": [{ "owner": "<owner_user_id>", "action": "approval" | "question" | "escalation",
+  "decisions": [{ "id": "<request_id>", "owner": "<owner_user_id>", "action": "approval" | "question" | "escalation",
                   "status": "pending" | "resolved", "resolution": null | "approved" | "denied" | "answered"
-                  | "expired" | "cancelled" | "auto_resolved" | "dismissed" }]
+                  | "expired" | "cancelled" | "auto_resolved" | "dismissed",
+                  "evidence": [{ "kind": "owner_inbox_request", "request_id": "<request_id>" }] }]
 }
 ```
 
-`decisions` is derived by the server from the item's state, in the session-intel-work-groups/1 Decision shape. The inbox never emits `reopened`. That status belongs to the ledger, which opens a new card under the same `dedupe_key` after release.
+`decisions` is an **inbox decision summary** in the session-intel-work-groups/1 `Decision` shape, derived by the server from the item's state. Its `id` is the request id, and its `evidence` (at least one entry) resolves to this inbox item. Its `owner` is the inbox owner's Control/Cloud **user id**, not a `/2` (T2270) workspace-scoped `principalId`; a consumer that needs the principal maps it. The inbox never emits `reopened`. That status belongs to the ledger, which opens a new card under the same `dedupe_key` after release.
 
 **Dedupe.** At most one *open* item per `(workspace_id, owner_user_id, dedupe_key)`, across both kinds. The quota lock serializes creation, and inside it the order is:
 
@@ -213,16 +216,16 @@ CREATE TABLE human_inbox_event_deliveries (
 
 The hook 3 trigger also releases the key eagerly on every terminal transition.
 
-**Work-groups join keys.**
+**Work-groups mapping** (from pipeline-2's review against work-groups `/1`, `/2` and T2270). A work group is joined **only** through `work_group_id`.
 
-| Inbox field | session-intel-work-groups/1 |
-|---|---|
-| `task_group_id` | task group key |
-| `work_group_id` | `work_group_id` |
-| `ledger_origin_session_id` | `session_id` (UUID) |
-| `origin_registration_ref` | `session_directory_agents.registration_ref` |
-| `prs[]` | `prs[] {repository, number, relation}` |
-| `decisions[]` | `decisions[] {owner, action, status, resolution}` |
+| Inbox field | session-intel-work-groups | Notes |
+|---|---|---|
+| `work_group_id` | the group's `id` (`wg_explicit_spawn_<32hex>` / `wg_explicit_task_<32hex>`) | The only join key. Opaque, ≤512 (the work-groups DB allows 512). |
+| `task_group_id` | none | The ledger's own UUID. A `wg_explicit_task_` id hashes a task title and is not a stable task identity, so the two are never mapped. |
+| `ledger_origin_source` + `ledger_origin_session_id` | session `{ source, sessionId }` | A sessionId (1–255 chars) is unique only with its source. Claimed. |
+| `origin_registration_ref` | `session_directory_agents.registration_ref` | Claimed. Under T2270 it is not an identity on its own: see the principals in §1.1. |
+| `prs[]` | not `pullRequests` | **Claimed PR hints** `{repository, number, relation}`. The pipeline attaches its own verified `pullRequests` evidence (M4). |
+| `decisions[]` | `Decision {id, owner, action, status, resolution, evidence}` | Inbox decision summary. `owner` is the user id, not a T2270 `principalId`. |
 
 ## 4. Hook 2: auto-resolve and dismiss
 
@@ -303,11 +306,12 @@ Org admins are excluded on purpose. Owner Inbox items and answers are owner-priv
 ```jsonc
 { "event_id": "hie_…", "type": "approval.decided", "version": 1, "occurred_at": "ISO-8601",
   "workspace_id": "uuid", "owner_user_id": "uuid", "request_id": "apq_…", "item_kind": "approval",
-  "task": { "task_id", "task_group_id", "work_group_id", "orchestrator_id", "ledger_origin_session_id",
+  "task": { "task_id", "task_group_id", "work_group_id", "orchestrator_id", "ledger_origin_source", "ledger_origin_session_id",
             "origin_agent_id", "origin_registration_ref", "dedupe_key", "escalation_kind",
             "orchestrator_principal_id", "origin_principal_id", "filer_principal_id" },   // principals: §1.1, null = unresolved
   "outcome": { "status": "approved", "resolution": null | { "resolution", "reason", "evidence_ref", "actor_kind" } },
-  "decision": { "owner": "uuid", "action": "approval", "status": "resolved", "resolution": "approved" } }
+  "decision": { "id": "apq_…", "owner": "uuid", "action": "approval", "status": "resolved", "resolution": "approved",
+                "evidence": [{ "kind": "owner_inbox_request", "request_id": "apq_…" }] } }
 ```
 
 The payload never carries the answer text, the question, the actions, `approval_id`, notes, confirmation data, or any secret. A consumer that needs the answer reads it through the requester read path (`get_owner_question`), which preserves the owner-private answer boundary. For an escalation, the filer is the requester and can read it.
@@ -405,7 +409,7 @@ The Cloud stack bases on `feat/owner-confirmations-cloud` (#7028), because Cloud
 
 ## 9. Open alignment questions
 
-1. **sessionspipelinegrok:** should the ledger consume through the pull and lease API (claim/ack) here, or does it need a push sink into a sessions-pipeline ingest? Push can be added as a `subscriber_kind='subscription'` sink without schema change.
+1. **Resolved (pipeline-2):** pull/lease/ack is the right consumer API for now. The pipeline has no Relay credentials path, so M5 consumes through a controller identity. A push sink can still be added later as `subscriber_kind='subscription'` without a schema change. `approval.decided`, `approval.expired` and `question.answered`, carrying `task.work_group_id` (without `prs`) and deduplicated on `event_id`, are confirmed as the shape the pipeline needs.
 2. **Resolved (skip, T2273):** principals are role-specific fields, nullable only while unresolved, never filled from claimed ids, and fail-closed (§1.1). **Still open:** proving that the Relay agent id is server-bound to the route's workspace, stable across session and registration rotation, and never reassigned. Until then no resolver ships and every principal field stays `null`.
 3. **#481 and cloud#7067 owners:** confirm the split between the verified top-level `origin_session_id` and the claimed `task.ledger_origin_session_id`.
 4. **PER-49 owner:** confirm `human_inbox_event_deliveries` (`subscriber_kind='subscription'`) and the `human_inbox_events` log as the composition point, with this stack leaving `human_inbox_event_subscriptions` to PER-49.
