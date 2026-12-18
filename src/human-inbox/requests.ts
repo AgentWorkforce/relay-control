@@ -4,13 +4,14 @@ import { approvalRequestRefusal, insertOwnerApproval } from "../delegation/appro
 import { loadPolicy, memberRole, recordDelegationAudit } from "../delegation/service.js";
 import type { Action } from "../delegation/scope.js";
 import { InboxError, OwnerInbox, type InboxActor } from "./engine.js";
+import { TaskAwareOwnerInbox } from "./task-ledger.js";
 
 export function inboxClientBinding(credential: string): string {
   return createHash("sha256").update(credential).digest("hex");
 }
 
 export function ownerInbox(database: Database, origin: string, clock?: () => Date) {
-  return new OwnerInbox({ database, origin, clock,
+  return new TaskAwareOwnerInbox({ database, origin, clock,
     member: (tx, owner) => memberRole(tx as SqlExecutor, owner.workspaceId, owner.ownerUserId, true).then(Boolean),
     audit: (tx, owner, event, actor, data) => recordDelegationAudit(tx as SqlExecutor, {
       ...owner, event, actorUserId: actor ? owner.ownerUserId : null, actorAgentId: actor?.agentId,

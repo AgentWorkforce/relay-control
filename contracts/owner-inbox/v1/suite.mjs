@@ -344,3 +344,114 @@ export async function runOwnerInboxJobLifetimeContract(f) {
   }
   return ["bounded stalled read without overlapping work","bounded shutdown and fenced late transaction work","send timeout retains stalled sink and fences its SQL"];
 }
+
+/**
+ * Task Ledger hooks (docs/owner-inbox-task-ledger-hooks.md). Adapters supply
+ * their own migrations, stores and authority seams; errors surface as {code,status}.
+ */
+export async function runOwnerInboxTaskLedgerContract(f) {
+  const checked=[];
+  async function check(name,run){await run();checked.push(name);}
+  const error=(code,status)=>e=>e?.code===code&&e?.status===status;
+  const uuid=n=>`00000000-0000-4000-8000-${String(n).padStart(12,"0")}`;
+  let serial=0;const key=()=>`task-ledger-${++serial}`;
+  const task=(extra={})=>({task_id:uuid(1000+serial),...extra});
+  const pendingQuestions=async()=>Number((await f.query(`SELECT count(*)::text n FROM human_inbox_questions
+    WHERE workspace_id=$1 AND owner_user_id=$2`,[f.owner.workspaceId,f.owner.ownerUserId])).rows[0].n);
+
+  await check("lineage is validated before anything is written",async()=>{
+    for(const bad of [{task_id:"not-a-uuid"},{task_id:uuid(1),unknown:true},{task_id:uuid(1),orchestrator_id:"bad\u0000id"},
+      {task_id:uuid(1),prs:[{repository:"acme/web",number:7,relation:"owner"},{repository:"ACME/web",number:7,relation:"mention"}]},
+      {task_id:uuid(1),prs:Array.from({length:21},(_,i)=>({repository:"acme/web",number:i+1,relation:"mention"}))},
+      {task_id:uuid(1),prs:[{repository:"acme",number:1,relation:"owner"}]},{task_id:uuid(1),dedupe_key:""},
+      {task_id:uuid(1),ledger_origin_session_id:"session-without-source"},{task_id:uuid(1),ledger_origin_source:"claude-code"},
+      {task_id:uuid(1),ledger_origin_source:"claude-code",ledger_origin_session_id:"s".repeat(256)},{task_id:uuid(1),work_group_id:"w".repeat(513)}])
+      assert.equal(f.parseTask(bad).success,false,JSON.stringify(bad));
+    const parsed=f.parseTask({task_id:uuid(1).toUpperCase(),task_group_id:uuid(2)});
+    assert.equal(parsed.success,true);assert.equal(parsed.data.task_id,uuid(1));
+  });
+  await check("claimed ids never become principals and principals cannot be supplied",async()=>{
+    for(const key of ["orchestrator_principal_id","origin_principal_id","filer_principal_id","principals"])
+      assert.equal(f.parseTask({task_id:uuid(1),[key]:"principal-claim"}).success,false,key);
+    const claimed={task_id:uuid(21),orchestrator_id:"claimed-orchestrator",origin_agent_id:"claimed-origin",
+      origin_registration_ref:"reg_claimed",ledger_origin_source:"claude-code",ledger_origin_session_id:"session-claimed-22"};
+    for(const item of [await f.ask("ledger-agent",{idempotency_key:key(),task:f.parseTask(claimed).data}),
+      await f.requestApproval("ledger-agent",{idempotency_key:key(),task:f.parseTask({...claimed,task_id:uuid(23)}).data})]){
+      for(const view of [item,await f.get(item.request_id)])
+        assert.deepEqual(view.task.principals,{orchestrator_principal_id:null,origin_principal_id:null,filer_principal_id:null});
+      const [row]=(await f.query(`SELECT orchestrator_principal_id,origin_principal_id,filer_principal_id FROM human_inbox_task_links
+        WHERE request_id=$1`,[item.request_id])).rows;
+      assert.deepEqual({...row},{orchestrator_principal_id:null,origin_principal_id:null,filer_principal_id:null});
+    }
+  });
+  await check("legacy items carry no lineage in any projection",async()=>{
+    const q=await f.ask("ledger-agent",{idempotency_key:key()});
+    assert.equal(Object.hasOwn(q,"task"),false);assert.equal(Object.hasOwn(await f.get(q.request_id),"task"),false);
+    assert.equal(Object.hasOwn((await f.list()).items.find(i=>i.request_id===q.request_id),"task"),false);
+  });
+  await check("lineage round-trips on questions and approvals with work-groups join keys",async()=>{
+    const lineage={task_id:uuid(11).toUpperCase(),task_group_id:uuid(12),work_group_id:"wg_explicit_task_"+"c".repeat(32),orchestrator_id:"orchestrator-agent",
+      ledger_origin_source:"claude-code",ledger_origin_session_id:"session-contract-13",origin_agent_id:"origin-agent",origin_registration_ref:"reg_contract",
+      prs:[{repository:"acme/web",number:7,relation:"owner"},{repository:"acme/api",number:9,relation:"mention"}]};
+    const q=await f.ask("ledger-agent",{idempotency_key:key(),task:f.parseTask(lineage).data});
+    const a=await f.requestApproval("ledger-agent",{idempotency_key:key(),task:f.parseTask({...lineage,task_id:uuid(14)}).data});
+    for(const [item,kind,id] of [[q,"question",uuid(11)],[a,"approval",uuid(14)]]){
+      for(const view of [item,await f.get(item.request_id),(await f.list()).items.find(i=>i.request_id===item.request_id),
+        (await f.legacyList()).items.find(i=>i.request_id===item.request_id)]){
+        assert.equal(view.task.task_id,id);assert.equal(view.task.task_group_id,uuid(12));assert.equal(view.task.work_group_id,"wg_explicit_task_"+"c".repeat(32));
+        assert.equal(view.task.orchestrator_id,"orchestrator-agent");assert.equal(view.task.ledger_origin_session_id,"session-contract-13");assert.equal(view.task.ledger_origin_source,"claude-code");
+        assert.equal(view.task.origin_agent_id,"origin-agent");assert.equal(view.task.origin_registration_ref,"reg_contract");
+        assert.deepEqual(view.task.prs,lineage.prs);assert.equal(view.task.dedupe_key,null);assert.equal(view.task.escalation,null);
+        assert.deepEqual(view.task.decisions,[{id:item.request_id,owner:f.owner.ownerUserId,action:kind,status:"pending",resolution:null,evidence:[{kind:"owner_inbox_request",request_id:item.request_id}]}]);
+      }
+    }
+    // The ledger's claim never becomes the verified top-level origin attestation.
+    assert.equal((await f.get(q.request_id)).origin_session_id ?? null,null);
+    await f.decide(a.request_id,"deny");
+    assert.deepEqual((await f.get(a.request_id)).task.decisions,[{id:a.request_id,owner:f.owner.ownerUserId,action:"approval",status:"resolved",resolution:"denied",evidence:[{kind:"owner_inbox_request",request_id:a.request_id}]}]);
+  });
+  await check("an open dedupe key returns its holder and redacts another identity's item",async()=>{
+    const dedupe_key=key(),lineage=task({dedupe_key}),before=await pendingQuestions();
+    const first=await f.ask("ledger-agent",{idempotency_key:key(),question:"Holder question?",task:lineage});
+    const again=await f.ask("ledger-agent",{idempotency_key:key(),question:"Different text",task:lineage});
+    assert.equal(again.request_id,first.request_id);assert.equal(again.deduplicated,true);assert.equal(again.question,"Holder question?");
+    const foreign=await f.ask("other-ledger-agent",{idempotency_key:key(),question:"Foreign",task:lineage});
+    assert.equal(foreign.request_id,first.request_id);assert.equal(foreign.deduplicated,true);assert.equal(foreign.task.dedupe_key,dedupe_key);
+    for(const hidden of ["question","requester","answer"])assert.equal(Object.hasOwn(foreign,hidden),false,hidden);
+    assert.equal(await pendingQuestions(),before+1);
+    await assert.rejects(f.requestApproval("ledger-agent",{idempotency_key:key(),task:lineage}),error("dedupe_kind_conflict",409));
+  });
+  await check("idempotent replay resolves before dedupe and compares lineage",async()=>{
+    const dedupe_key=key(),idempotency_key=key(),lineage=task({dedupe_key});
+    const first=await f.ask("ledger-agent",{idempotency_key,task:lineage});
+    const replay=await f.ask("ledger-agent",{idempotency_key,task:lineage});
+    assert.equal(replay.request_id,first.request_id);assert.equal(replay.deduplicated,undefined);
+    await assert.rejects(f.ask("ledger-agent",{idempotency_key,task:{...lineage,orchestrator_id:"someone-else"}}),error("idempotency_conflict",409));
+    await assert.rejects(f.ask("ledger-agent",{idempotency_key}),error("idempotency_conflict",409));
+    const approvalKey=key(),approvalLineage=task({dedupe_key:key()});
+    const approval=await f.requestApproval("ledger-agent",{idempotency_key:approvalKey,task:approvalLineage});
+    const approvalReplay=await f.requestApproval("ledger-agent",{idempotency_key:approvalKey,task:approvalLineage});
+    assert.equal(approvalReplay.request_id,approval.request_id);assert.equal(approvalReplay.deduplicated,undefined);
+    await assert.rejects(f.requestApproval("ledger-agent",{idempotency_key:approvalKey}),error("idempotency_conflict",409));
+  });
+  await check("every terminal transition releases the key once",async()=>{
+    for(const end of ["answer","approve","deny","cancel","expire"]){
+      const dedupe_key=key(),lineage=task({dedupe_key}),approval=end==="approve"||end==="deny";
+      const open=lineage=>approval?f.requestApproval("ledger-agent",{idempotency_key:key(),task:lineage,expires_in_minutes:1})
+        :f.ask("ledger-agent",{idempotency_key:key(),task:lineage,expires_in_minutes:1});
+      const first=await open(lineage);
+      if(end==="cancel")await f.cancel(first.request_id,"ledger-agent");
+      else if(end==="expire")f.advance(60_001);
+      else await f.decide(first.request_id,end,end==="answer"?"private ledger answer":undefined);
+      const next=await open(lineage);
+      assert.notEqual(next.request_id,first.request_id,end);assert.equal(next.deduplicated,undefined,end);
+      const links=(await f.query(`SELECT request_id,dedupe_released_at FROM human_inbox_task_links
+        WHERE workspace_id=$1 AND owner_user_id=$2 AND dedupe_key=$3 ORDER BY created_at,request_id`,
+      [f.owner.workspaceId,f.owner.ownerUserId,dedupe_key])).rows;
+      assert.equal(links.length,2,end);
+      assert.ok(links.find(l=>l.request_id===first.request_id).dedupe_released_at,end);
+      assert.equal(links.find(l=>l.request_id===next.request_id).dedupe_released_at,null,end);
+    }
+  });
+  return checked;
+}

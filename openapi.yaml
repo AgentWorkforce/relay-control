@@ -13451,6 +13451,76 @@ components:
         actions: { type: array, items: { $ref: "#/components/schemas/DelegationActionRef" } }
         single_use: { type: boolean }
         replacement_required: { type: boolean }
+        task: { $ref: "#/components/schemas/OwnerInboxTask" }
+        deduplicated: { type: boolean, description: "Present and true when creation returned the open item holding task.dedupe_key instead of creating one. Another identity's holder is returned without its text, actions or requester." }
+    OwnerInboxTaskPr:
+      type: object
+      additionalProperties: false
+      required: [repository, number, relation]
+      properties:
+        repository: { type: string, pattern: "^[A-Za-z0-9_.-]{1,100}/[A-Za-z0-9_.-]{1,100}$" }
+        number: { type: integer, minimum: 1, maximum: 2147483647 }
+        relation: { type: string, enum: [owner, mention] }
+    OwnerInboxTaskLineage:
+      type: object
+      additionalProperties: false
+      required: [task_id]
+      description: "Task Ledger lineage a creator attaches (docs/owner-inbox-task-ledger-hooks.md). Every value is the creator's claim: orchestrator_id grants nothing unless the owner registered that agent as a task controller, and ledger_origin_session_id is never the verified origin_session_id attestation."
+      properties:
+        task_id: { type: string, format: uuid }
+        task_group_id: { type: string, format: uuid }
+        work_group_id: { type: string, minLength: 1, maxLength: 512, description: "The session-intel-work-groups/1 group id (wg_explicit_spawn_… or wg_explicit_task_…), the only join key to work groups." }
+        orchestrator_id: { type: string, minLength: 1, maxLength: 128 }
+        ledger_origin_source: { type: string, minLength: 1, maxLength: 128, description: "Source of ledger_origin_session_id; required with it (a work-groups session is {source, sessionId})." }
+        ledger_origin_session_id: { type: string, minLength: 1, maxLength: 255, description: "Claimed work-groups sessionId; unique only with ledger_origin_source." }
+        origin_agent_id: { type: string, minLength: 1, maxLength: 128 }
+        origin_registration_ref: { type: string, minLength: 1, maxLength: 256, description: session_directory_agents.registration_ref of the task's agent. }
+        dedupe_key: { type: string, minLength: 1, maxLength: 128, description: At most one open item per owner holds a key. }
+        prs: { type: array, maxItems: 20, description: "Claimed PR hints; not the verified work-groups pullRequests evidence.", items: { $ref: "#/components/schemas/OwnerInboxTaskPr" } }
+    OwnerInboxTask:
+      type: object
+      readOnly: true
+      required: [task_id, task_group_id, work_group_id, orchestrator_id, ledger_origin_source, ledger_origin_session_id, origin_agent_id,
+        origin_registration_ref, dedupe_key, prs, principals, escalation, decisions]
+      description: Lineage of an item created with Task Ledger lineage. Absent on items without it. Shown in every projection, reviewers included; it carries no answer.
+      properties:
+        task_id: { type: string, format: uuid }
+        task_group_id: { type: [string, "null"], format: uuid }
+        work_group_id: { type: [string, "null"] }
+        orchestrator_id: { type: [string, "null"] }
+        ledger_origin_source: { type: [string, "null"] }
+        ledger_origin_session_id: { type: [string, "null"] }
+        origin_agent_id: { type: [string, "null"] }
+        origin_registration_ref: { type: [string, "null"] }
+        dedupe_key: { type: [string, "null"] }
+        prs: { type: array, items: { $ref: "#/components/schemas/OwnerInboxTaskPr" } }
+        principals:
+          type: object
+          required: [orchestrator_principal_id, origin_principal_id, filer_principal_id]
+          description: "Role-specific verified principals (T2273). Written only from a server-verified binding, never from a claimed id; null while the role is unresolved. No resolver ships yet, so all are null."
+          properties:
+            orchestrator_principal_id: { type: [string, "null"] }
+            origin_principal_id: { type: [string, "null"] }
+            filer_principal_id: { type: [string, "null"] }
+        escalation:
+          type: [object, "null"]
+          required: [kind, filed_by]
+          properties:
+            kind: { type: string, enum: [stalled_task, unconfirmed_delivery] }
+            filed_by: { type: object, required: [agent_id, name], properties: { agent_id: { type: string }, name: { type: [string, "null"] } } }
+        decisions:
+          type: array
+          description: "An inbox decision summary in the session-intel-work-groups/1 Decision shape: id is the request id, evidence resolves to this inbox item, and owner is the inbox owner's user id (not a T2270 principalId). The inbox never reports reopened; the ledger reopens with a new item."
+          items:
+            type: object
+            required: [id, owner, action, status, resolution, evidence]
+            properties:
+              id: { type: string }
+              evidence: { type: array, minItems: 1, items: { type: object, required: [kind, request_id], properties: { kind: { type: string, enum: [owner_inbox_request] }, request_id: { type: string } } } }
+              owner: { type: string, format: uuid }
+              action: { type: string, enum: [approval, question, escalation] }
+              status: { type: string, enum: [pending, resolved] }
+              resolution: { type: [string, "null"], enum: [approved, denied, answered, expired, cancelled, null] }
     OwnerInboxPrepare:
       type: object
       additionalProperties: false
@@ -13630,6 +13700,8 @@ components:
         answer: { type: [string, "null"] }
         created_at: { type: string, format: date-time }
         answered_at: { type: [string, "null"], format: date-time }
+        task: { $ref: "#/components/schemas/OwnerInboxTask" }
+        deduplicated: { type: boolean, description: "Present and true when creation returned the open item holding task.dedupe_key instead of creating one. Another identity's holder is returned without its text, actions or requester." }
     DelegationApprovalRequest:
       type: object
       required: [request_id, status, actions, note, severity, single_use, requester, approval_id, expires_at, created_at, decided_at]
@@ -13650,6 +13722,8 @@ components:
         expires_at: { type: string, format: date-time }
         created_at: { type: string, format: date-time }
         decided_at: { type: [string, "null"], format: date-time }
+        task: { $ref: "#/components/schemas/OwnerInboxTask" }
+        deduplicated: { type: boolean, description: "Present and true when creation returned the open item holding task.dedupe_key instead of creating one. Another identity's holder is returned without its text, actions or requester." }
     DelegateGrant:
       type: object
       required: [grant_id, owner_id, delegate_agent_id, scopes, require_tier_o, expires_at, status, created_at,
