@@ -1,6 +1,6 @@
 # Reviewed target schema and verification scope
 
-`schema-manifest.json` is a committed reference built from all 130 checked-in
+`schema-manifest.json` is a committed reference built from all 131 checked-in
 Control migrations (including Codex sender adoption, Skip task grants, Grok
 routine receipts, the workspace group directory and the device web-session
 binding, operator-approved OP runtime authority, human inbox requests,
@@ -12,7 +12,10 @@ Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 176 tables and 3,205 logical catalogue objects.
+The mandatory inventory has 176 tables and 3,206 logical catalogue objects.
+
+0133 adds one audit index for self-minted relay-node tokens. The disposable
+PostgreSQL 15 fixture preserves all prior objects and migration hashes.
 
 0132 adds five nullable Relay Connect history columns and one participant-history
 index after 0131. The candidate from the disposable PostgreSQL 15 harness adds

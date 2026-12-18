@@ -35,6 +35,8 @@ export const RELAY_NODE_SOCKET_MAX_PAYLOAD = 4 * 1024 * 1024;
 /** Client frames held while the upstream socket opens. */
 export const RELAY_NODE_SOCKET_MAX_PENDING = 100;
 export const RELAY_NODE_HEARTBEAT_THROTTLE_MS = 30_000;
+/** How often an open socket's token is checked again: the longest it outlives a revocation. */
+export const RELAY_NODE_TOKEN_RECHECK_MS = 30_000;
 const UPSTREAM_HANDSHAKE_TIMEOUT_MS = 10_000;
 const DEFAULT_MAX_CONNECTIONS = 1_000;
 /** How long a spawn invocation waits for its launch row to record the invocation id. */
@@ -42,7 +44,7 @@ const DEFAULT_SPAWN_LOOKUP_WAIT_MS = 2_000;
 const SPAWN_LOOKUP_POLL_MS = 100;
 
 export type RelayNodeSocketDeps = {
-  apiTokens: Pick<ApiTokenStore, "authenticateRelayNode">;
+  apiTokens: Pick<ApiTokenStore, "authenticateRelayNode" | "relayNodeTokenLive">;
   nodeCredentials: Pick<RelayNodeCredentials, "find" | "heartbeat">;
   launchCredentials: Pick<RelayLaunchCredentials, "sealedFor">;
   relaycastUrl: string;
@@ -53,6 +55,7 @@ export type RelayNodeSocketDeps = {
   log?: (message: string, fields: Record<string, unknown>) => void;
   maxConnections?: number;
   spawnLookupWaitMs?: number;
+  tokenRecheckMs?: number;
   now?: () => number;
 };
 
@@ -107,7 +110,7 @@ export function createRelayNodeSocketBridge(deps: RelayNodeSocketDeps): RelayNod
   const now = deps.now ?? Date.now;
   const maxConnections = deps.maxConnections ?? DEFAULT_MAX_CONNECTIONS;
   const spawnLookupWaitMs = deps.spawnLookupWaitMs ?? DEFAULT_SPAWN_LOOKUP_WAIT_MS;
-  const live = new Set<{ client: WebSocket; upstream: WebSocket }>();
+  const live = new Set<{ client: WebSocket; upstream: WebSocket; recheck: NodeJS.Timeout }>();
   let pendingUpgrades = 0;
   let closed = false;
 
@@ -160,7 +163,9 @@ export function createRelayNodeSocketBridge(deps: RelayNodeSocketDeps): RelayNod
       || typeof frame.action !== "string" || !frame.action.startsWith("spawn:")) return data;
     const spawnId = await launchFor(principal, frame.invocation_id);
     if (!spawnId) return data;
-    const credential = await deps.launchCredentials.sealedFor(spawnId);
+    // Never hand a new credential to a node whose own token has just ended.
+    const credential = await deps.apiTokens.relayNodeTokenLive(principal.tokenId)
+      ? await deps.launchCredentials.sealedFor(spawnId) : null;
     if (!credential) return data;
     const input = frame.input && typeof frame.input === "object" && !Array.isArray(frame.input)
       ? frame.input as Record<string, unknown> : {};
@@ -174,17 +179,28 @@ export function createRelayNodeSocketBridge(deps: RelayNodeSocketDeps): RelayNod
       handshakeTimeout: UPSTREAM_HANDSHAKE_TIMEOUT_MS,
       followRedirects: false,
     });
-    const entry = { client, upstream };
-    live.add(entry);
     void audit(principal, "relay_node.socket.opened", `node=${principal.nodeName}`);
     const pending: Array<{ data: RawData; isBinary: boolean }> = [];
     let lastHeartbeat = -Infinity;
     let ended = false;
     let toNodeChain: Promise<void> = Promise.resolve();
 
+    // A token revoked or expired while the socket is open ends it. A failed
+    // check leaves it open: the next one decides.
+    const recheck = setInterval(() => {
+      deps.apiTokens.relayNodeTokenLive(principal.tokenId).then(
+        (tokenLive) => { if (!tokenLive) end(1008); },
+        (error: unknown) => deps.log?.("relay node token recheck failed", { error: error instanceof Error ? error.name : "unknown" }),
+      );
+    }, deps.tokenRecheckMs ?? RELAY_NODE_TOKEN_RECHECK_MS);
+    recheck.unref();
+    const entry = { client, upstream, recheck };
+    live.add(entry);
+
     const end = (code: number, reason?: Buffer) => {
       if (ended) return;
       ended = true;
+      clearInterval(recheck);
       live.delete(entry);
       const safe = sanitizeCloseCode(code);
       const text = reason && reason.length <= 123 ? reason.toString("utf8") : undefined;
@@ -280,6 +296,7 @@ export function createRelayNodeSocketBridge(deps: RelayNodeSocketDeps): RelayNod
     close() {
       closed = true;
       for (const entry of [...live]) {
+        clearInterval(entry.recheck);
         entry.client.terminate();
         entry.upstream.terminate();
       }

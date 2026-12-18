@@ -1321,11 +1321,14 @@ export function createApp(input: {
     // The member's desktop enrollment keys, exchanged ones included, are
     // revoked together with the sessions they provisioned (one
     // api_token.revoke audit row per key).
-    await apiTokens.revokeEnrollmentKeysForMemberIn(tx, {
+    const retired = {
       organizationId,
       userId,
-      actor: auth.kind === "user" ? { kind: "user", userId: auth.principal.userId } : { kind: "bootstrap" },
-    });
+      actor: auth.kind === "user" ? { kind: "user" as const, userId: auth.principal.userId } : { kind: "bootstrap" as const },
+    };
+    await apiTokens.revokeEnrollmentKeysForMemberIn(tx, retired);
+    // Their own computers' relay-node tokens. An open node socket ends at its next token check.
+    await apiTokens.revokeSelfMintedRelayNodesForMemberIn(tx, retired);
   }
 
   /** The remote half of retireMemberInTx, after its transaction commits. */
