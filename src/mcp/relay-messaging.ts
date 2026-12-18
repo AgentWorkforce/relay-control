@@ -258,7 +258,7 @@ export function registerRelayMessaging(base: McpServer, context: McpContext): vo
     description: [
       "Clear a still-pending owner question or approval that no longer needs your owner, with a required reason and evidence: the agent recovered, the PR unblocked, delivery was acknowledged.",
       "This never approves, denies or answers anything; the request becomes cancelled with your recorded reason. A request your owner already decided is left as it is.",
-      "Allowed for your own requests, and for Task Ledger requests when your owner registered you as their reconciler, or as the orchestrator the request names. Retrying with the same idempotency_key returns the recorded outcome.",
+      "Allowed for your own requests, and for Task Ledger requests when your owner registered you as their reconciler. Being named as a request's orchestrator grants nothing. Retrying with the same idempotency_key returns the recorded outcome.",
     ].join(" "),
     inputSchema: { request_id: z.string().regex(/^(apq|huq)_[A-Za-z0-9]{8,64}$/u),
       resolution: z.enum(["auto_resolved", "dismissed"]).describe("auto_resolved when the underlying condition cleared; dismissed when the card is moot."),

@@ -4865,7 +4865,7 @@ paths:
     post:
       operationId: resolveOwnerInboxRequest
       tags: [Owner delegates]
-      description: "Task Ledger hook 2. Clear a still-pending item with a recorded reason and evidence, as its requester, as a reconciler the owner registered, or as an orchestrator the owner registered that the item's lineage names. Compare-and-set on the pending item: it is cancelled, never approved, denied or answered, and no approval is minted. A replay with the same body returns the recorded outcome (replayed: true); any other replay is 409 resolution_conflict. Origin-only cancel is unchanged."
+      description: "Task Ledger hook 2. Clear a still-pending item with a recorded reason and evidence, as its requester, or as a reconciler the owner registered. Fail-closed: being named in the item's lineage (orchestrator_id) grants nothing; a registered orchestrator acts on another item only when its verified principal matches the item's resolved orchestrator_principal_id, and no principal resolver ships yet. Compare-and-set on the pending item: it is cancelled, never approved, denied or answered, and no approval is minted. A replay with the same body returns the recorded outcome (replayed: true); any other replay is 409 resolution_conflict. Origin-only cancel is unchanged."
       security: [{bearerAuth: []}]
       requestBody:
         required: true
