@@ -9,6 +9,16 @@ export const selectableChoice = (snapshot, choice) => addressed(choice) &&
   snapshot.choices.some(current => sameChoice(current, choice)) &&
   !(snapshot.unavailable ?? []).some(current => current.provider === choice.provider && current.bindingId === choice.bindingId);
 
+export function reconnectBlockReason(snapshot, provider) {
+  if (snapshot.connections.filter(connection => connection.provider === provider).length > 1) {
+    return "Reconnect is unavailable while multiple links for this assistant are active. This page cannot replace one independently. Use Disconnect only if you intend to remove a specific link.";
+  }
+  if (!snapshot.choices.some(choice => choice.provider === provider && selectableChoice(snapshot, choice))) {
+    return "Reconnect needs an eligible account. Check setup and refresh before removing your current link to reconnect.";
+  }
+  return null;
+}
+
 export class ConnectionError extends Error {
   constructor(message, status = 0) { super(message); this.status = status; }
 }
@@ -138,9 +148,9 @@ export class Onboarding {
         throw new ConnectionError("This assistant is already linked. Disconnect the existing link before connecting again.");
       }
       this.state.fresh = false;
-      await this.client.connect(choice);
+      const created = await this.client.connect(choice);
       await this.read();
-      this.state.notice = this.state.snapshot?.connections.some(connection => connection.provider === choice.provider)
+      this.state.notice = this.state.snapshot?.connections.some(connection => connection.id === created?.id && connection.provider === choice.provider)
         ? "Account linked. Delivery is unverified. You choose which replies to share."
         : "The connection request completed, but the link is no longer in the refreshed list. Check the current state before continuing.";
     });
@@ -148,18 +158,23 @@ export class Onboarding {
 
   disconnect(id, reconnect = false) {
     return this.run(async () => {
+      if (reconnect) {
+        await this.read();
+        if (this.disposed) return;
+      }
       if (!this.state.fresh || !this.state.snapshot?.connections.some(connection => connection.id === id)) {
         throw new ConnectionError("Refresh and choose a current connection before disconnecting.");
       }
       const provider = this.state.snapshot.connections.find(connection => connection.id === id).provider;
+      const reason = reconnect && reconnectBlockReason(this.state.snapshot, provider);
+      if (reason) throw new ConnectionError(reason);
       this.state.fresh = false;
       await this.client.disconnect(id);
       await this.read();
-      this.state.notice = reconnect
-        ? this.state.snapshot?.connections.some(connection => connection.provider === provider)
-          ? "Selected link disconnected. Another link for this assistant remains active; manage it before creating a replacement."
-          : "Old link disconnected. Choose an available account below and confirm the new link."
-        : "Disconnected from this application. Pending requests are cancelled; approved replies remain shared.";
+      const remaining = this.state.snapshot?.connections.some(connection => connection.provider === provider);
+      this.state.notice = "Selected link disconnected. Its pending requests are cancelled; approved replies remain shared." +
+        (remaining ? " Another link for this assistant remains active."
+          : reconnect ? " Choose an available account below and confirm the new link." : "");
     });
   }
 }

@@ -107,6 +107,23 @@ test("connect requires a fresh host choice and refuses unsupported addresses and
   assert.match(flow.state.error, /already linked/);
 });
 
+test("connect confirms the returned connection id, not an unrelated same-provider link", async () => {
+  const unrelated = { ...connection, id: "00000000-0000-4000-8000-000000000002" };
+  for (const refreshed of [[connection, unrelated], [unrelated], []]) {
+    let current = snapshot();
+    const flow = new Onboarding({
+      read: async () => current,
+      connect: async () => {
+        current = { ...current, connections: refreshed };
+        return connection;
+      },
+    });
+    await flow.refresh();
+    await flow.connect(choice);
+    assert.match(flow.state.notice, refreshed.includes(connection) ? /Account linked/ : /link is no longer in the refreshed list/);
+  }
+});
+
 test("double click and concurrent refresh cannot race a connect", async () => {
   const pending = deferred();
   let writes = 0;
@@ -161,7 +178,7 @@ test("verification is a read and never claims delivery or silently reconnects a 
 });
 
 test("reconnect only disconnects the exact link and waits for separate connect consent", async () => {
-  const extra = { ...connection, id: "00000000-0000-4000-8000-000000000002" };
+  const extra = { provider: "grok-bot", id: "00000000-0000-4000-8000-000000000002" };
   let current = { ...snapshot(), connections: [connection, extra] };
   const removed = [];
   const flow = new Onboarding({
@@ -176,9 +193,77 @@ test("reconnect only disconnects the exact link and waits for separate connect c
   await flow.disconnect(connection.id, true);
   assert.deepEqual(removed, [connection.id]);
   assert.deepEqual(flow.state.snapshot.connections, [extra]);
-  assert.match(flow.state.notice, /Another link.*remains active/);
+  assert.match(flow.state.notice, /confirm the new link/);
   await flow.disconnect(connection.id);
   assert.equal(removed.length, 1);
+});
+
+test("multiple same-provider links block reconnect without deleting; explicit disconnect remains available", async () => {
+  const extra = { ...connection, id: "00000000-0000-4000-8000-000000000002" };
+  let current = { ...snapshot(), connections: [connection, extra] };
+  const removed = [];
+  const flow = new Onboarding({
+    read: async () => current,
+    disconnect: async id => {
+      removed.push(id);
+      current = { ...current, connections: current.connections.filter(item => item.id !== id) };
+    },
+  });
+  await flow.refresh();
+  await flow.disconnect(connection.id, true);
+  assert.deepEqual(removed, []);
+  assert.deepEqual(current.connections, [connection, extra]);
+  assert.match(flow.state.error, /multiple links/);
+  await flow.refresh();
+  await flow.disconnect(connection.id);
+  assert.deepEqual(removed, [connection.id]);
+  assert.deepEqual(current.connections, [extra]);
+  assert.match(flow.state.notice, /Selected link disconnected\. Its pending requests are cancelled/);
+  assert.match(flow.state.notice, /Another link for this assistant remains active/);
+});
+
+test("reconnect rechecks replacement eligibility before any delete", async () => {
+  const initial = { ...snapshot(), connections: [connection] };
+  for (const changed of [
+    { ...initial, connections: [connection, { ...connection, id: "00000000-0000-4000-8000-000000000002" }] },
+    { ...initial, choices: [] },
+    { ...initial, unavailable: [{ provider: choice.provider, bindingId: choice.bindingId, error: "unavailable" }] },
+    { ...initial, connections: [] },
+  ]) {
+    let current = initial;
+    const flow = new Onboarding({
+      read: async () => current,
+      disconnect: async () => assert.fail("Ineligible replacement must not delete a link"),
+    });
+    await flow.refresh();
+    current = changed;
+    await flow.disconnect(connection.id, true);
+    assert.ok(flow.state.error);
+    assert.equal(flow.state.fresh, false);
+  }
+});
+
+test("reconnect does not delete after a failed preflight or sign-out during preflight", async () => {
+  const initial = { ...snapshot(), connections: [connection] };
+  const pending = deferred();
+  const client = {
+    read: async () => initial,
+    disconnect: async () => assert.fail("Preflight must finish in the active session before deletion"),
+  };
+  const flow = new Onboarding(client);
+  await flow.refresh();
+  client.read = () => pending.promise;
+  const request = flow.disconnect(connection.id, true);
+  flow.dispose();
+  pending.resolve(initial);
+  await request;
+  client.read = async () => initial;
+  const active = new Onboarding(client);
+  await active.refresh();
+  client.read = async () => { throw new ConnectionError("Unavailable", 503); };
+  await active.disconnect(connection.id, true);
+  assert.equal(active.state.fresh, false);
+  assert.equal(active.state.error, "Unavailable");
 });
 
 test("service outage retains links as stale; authentication loss clears the owner data", async () => {

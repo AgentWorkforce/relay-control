@@ -1,4 +1,4 @@
-import { addressed, authenticatedOwnerClient, Onboarding, ownerClient, selectableChoice } from "./client.mjs";
+import { addressed, authenticatedOwnerClient, Onboarding, ownerClient, reconnectBlockReason, selectableChoice } from "./client.mjs";
 import { demoTransport } from "./demo.mjs";
 
 const element = id => document.getElementById(id);
@@ -70,6 +70,7 @@ function providerCard(provider, state) {
   const choices = snapshot.choices.filter(choice => choice.provider === provider);
   const available = choices.filter(choice => selectableChoice(snapshot, choice));
   const unavailable = snapshot.unavailable.filter(choice => choice.provider === provider);
+  const reconnectReason = reconnectBlockReason(snapshot, provider);
   const title = node("h2", names[provider]);
   title.id = provider + "-title";
   const top = node("div", "", "card-top");
@@ -81,7 +82,11 @@ function providerCard(provider, state) {
   if (linked.length) {
     card.append(node("p", fresh ? "Already linked to this application. Delivery is unverified."
       : "Previously linked to this application. Current link status and delivery are unknown until refresh succeeds.", "fine"));
-    if (!available.length) card.append(node("p", "Reconnect needs an eligible account. Check setup and refresh before removing your current link to reconnect.", "fine"));
+    if (reconnectReason) {
+      const explanation = node("p", reconnectReason, "fine");
+      explanation.id = "reconnect-reason-" + provider;
+      card.append(explanation);
+    }
     for (const connection of linked) {
       const account = node("div", "", "account");
       account.append(node("small", "Connection " + connection.id),
@@ -89,15 +94,17 @@ function providerCard(provider, state) {
       const actions = node("div", "", "actions");
       actions.append(button("Verify link", () => controller.refresh(connection.id), { disabled: busy, key: "verify-" + connection.id }));
       for (const reconnect of [true, false]) {
-        actions.append(button(reconnect ? "Reconnect" : "Disconnect", () => {
+        const control = button(reconnect ? "Reconnect" : "Disconnect", () => {
           const active = controller;
           confirmAction((reconnect ? "Reconnect " : "Disconnect ") + names[provider] + "?", [
             "Owner: " + snapshot.userId + ". Connection: " + connection.id + ".",
-            "Disconnecting cancels pending requests. Approved replies remain shared, and messages already sent cannot be recalled.",
+            "Disconnecting cancels this link's pending requests. Approved replies remain shared, and messages already sent cannot be recalled.",
             reconnect ? "First disconnect this link. Then choose an available account and confirm a new link. This is not automatic; cancelled requests will not resume."
               : "This removes the link to this application only. It does not uninstall your assistant, revoke its Relay account, or stop its Grok routine.",
           ], "I understand what disconnecting this link changes.", () => active.disconnect(connection.id, reconnect), true);
-        }, { disabled: busy || !fresh || reconnect && !available.length, key: (reconnect ? "reconnect-" : "disconnect-") + connection.id }));
+        }, { disabled: busy || !fresh || reconnect && Boolean(reconnectReason), key: (reconnect ? "reconnect-" : "disconnect-") + connection.id });
+        if (reconnect && reconnectReason) control.setAttribute("aria-describedby", "reconnect-reason-" + provider);
+        actions.append(control);
       }
       account.append(actions);
       card.append(account);

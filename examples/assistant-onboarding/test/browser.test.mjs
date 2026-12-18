@@ -93,6 +93,44 @@ test("connect, verify, reconnect and disconnect require deliberate owner actions
   assert.deepEqual(calls, []);
 });
 
+test("multiple links disable reconnect without deletion and explicit disconnect preserves other links", async context => {
+  const fixture = demoTransport("linked");
+  const personal = { provider: "dot", id: "00000000-0000-4000-8000-000000000001" };
+  const work = { provider: "dot", id: "00000000-0000-4000-8000-000000000003" };
+  const grok = { provider: "grok-bot", id: "00000000-0000-4000-8000-000000000002" };
+  let connections = [personal, work, grok];
+  const { page, calls } = await setup(context, async (path, options) => {
+    if (options.method === "DELETE") {
+      connections = connections.filter(connection => connection.id !== path.split("/").at(-1));
+      return Response.json({ revoked: true });
+    }
+    const data = await (await fixture(path, options)).json();
+    return Response.json({ ...data, connections });
+  });
+  await owner(page);
+  const dot = page.getByRole("region", { name: "Dot", exact: true });
+  for (const reconnect of await dot.getByRole("button", { name: "Reconnect", exact: true }).all()) {
+    assert.equal(await reconnect.isDisabled(), true);
+    assert.equal(await reconnect.getAttribute("aria-describedby"), "reconnect-reason-dot");
+    await reconnect.evaluate(control => control.click());
+  }
+  assert.match(await dot.textContent(), /cannot replace one independently/);
+  assert.equal(await page.getByRole("dialog").count(), 0);
+  assert.deepEqual(calls.filter(call => call.method === "DELETE"), []);
+  assert.deepEqual(connections, [personal, work, grok]);
+  await dot.getByRole("button", { name: "Disconnect", exact: true }).first().click();
+  await consent(page);
+  await page.getByText("Selected link disconnected. Its pending requests are cancelled; approved replies remain shared. Another link for this assistant remains active.", { exact: true }).waitFor();
+  assert.deepEqual(connections, [work, grok]);
+  assert.deepEqual(calls.filter(call => call.method === "DELETE").map(call => call.path), ["/v1/me/connections/" + personal.id]);
+  await dot.getByRole("button", { name: "Reconnect", exact: true }).click();
+  connections = [work, grok, personal];
+  await consent(page);
+  await page.getByRole("alert").filter({ hasText: "multiple links" }).waitFor();
+  assert.equal(calls.filter(call => call.method === "DELETE").length, 1);
+  assert.deepEqual(connections, [work, grok, personal]);
+});
+
 test("linked accounts remain manageable without choices; empty and unsupported states offer guidance", async context => {
   const { page } = await setup(context);
   await demo(page, "linked-unavailable");

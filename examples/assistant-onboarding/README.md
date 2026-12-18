@@ -30,8 +30,11 @@ Exit or reload to reset the demo.
 - **Reconnect:** confirm disconnecting the selected link, then choose and
   consent to a new binding. The steps are intentionally separate: the contract
   has no atomic replacement operation. Pending requests are cancelled and do
-  not resume. Each connection is addressed individually, including multiple
-  links for the same provider.
+  not resume. Reconnect is disabled when multiple links for the same provider
+  remain active, or no eligible replacement exists; explicit Disconnect remains
+  available for each link. After confirmation, a fresh list revalidates eligibility
+  before deletion. Reading and deleting are separate HTTP operations, so this
+  cannot guarantee atomic replacement across clients.
 - **Disconnect:** confirm the exact link and its effects. Already approved
   replies remain shared; previously dispatched messages cannot be recalled.
   The provider account and Grok routine are not removed.
