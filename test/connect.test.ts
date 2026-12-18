@@ -2883,6 +2883,11 @@ test("a removal for a guest who has gone does not remove whoever took the seat",
   assert.match(seen.body.guestSeatId, /^[0-9a-f-]{36}$/);
   const status = await cp.api(`/cloud/connect/${id}/status`, { headers: room.headers });
   assert.equal(status.body.guest_seat_id, seen.body.guestSeatId);
+  const ownAgent = await room.join("mine", joinKey(), room.ownAgentCode);
+  const agentView = await cp.api(`/cloud/connect/${id}/status`, { token: ownAgent.body.token });
+  assert.equal(agentView.body.role, "host");
+  assert.equal(agentView.body.guest_seat, "taken");
+  assert.equal("guest_seat_id" in agentView.body, false, "an agent that may not remove learns no seat");
   const guestView = await cp.api(`/cloud/connect/${id}/status`, { token: first.body.token });
   assert.equal("guest_seat_id" in guestView.body, false, "only the host sees the seat");
   assert.doesNotMatch(JSON.stringify(guestView.body), new RegExp(seen.body.guestSeatId));

@@ -149,3 +149,36 @@ test("real Postgres: a named removal racing the guest's leave and a new join nev
   }
 });
 
+test("real Postgres: host status names the guest it lists, even while that guest leaves and another joins", options, async t => {
+  const { database, writer, userId, organizationId, workspaceId } = await connectDatabase(t);
+  // Status takes no lock, so the leave and the join run between its statements; the roster and the id must still agree.
+  let swapped = false;
+  let swap: Promise<unknown> = Promise.resolve();
+  const binding = `host-${randomUUID()}`;
+  const { connect_id: id } = await writer.create({ organizationId, workspaceId, userId, binding,
+    task: "Status snapshot", name: "host", minutes: 60, origin: "https://example.test" });
+  const first = await writer.join({ roomId: id, name: "first", joinKey: randomUUID().repeat(2) });
+  const swapping: Database = {
+    exec: database.exec.bind(database), close: async () => {}, transaction: database.transaction.bind(database),
+    query: async <T extends Record<string, unknown>>(sql: string, params?: unknown[]) => {
+      const result = await database.query<T>(sql, params);
+      if (!swapped && sql.includes("FROM relay_connect_seats WHERE room_id=$1 AND left_at IS NULL")) {
+        swapped = true;
+        swap = (async () => { await writer.leave(id, { token: first.token });
+          await writer.join({ roomId: id, name: "second", joinKey: randomUUID().repeat(2) }); })();
+        await swap;
+      }
+      return result;
+    },
+  };
+  const status = await new ConnectStore(swapping).status(id, { binding });
+  await swap;
+  assert.ok(swapped, "the swap ran inside the status read");
+  const seats = await database.query<{ id: string; name: string }>(`SELECT id,name FROM relay_connect_seats
+    WHERE room_id=$1 AND role='guest'`, [id]);
+  const listed = status.participants.find(one => one.side === "guest")!.name;
+  assert.equal(status.guest_seat_id, seats.rows.find(seat => seat.name === listed)!.id,
+    "the id names the guest the roster shows");
+  assert.equal(listed, "first");
+  assert.equal(status.guest_seat, "taken");
+});

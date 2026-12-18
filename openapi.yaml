@@ -12948,7 +12948,7 @@ paths:
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
-        "200": { description: Current room status with state active, task, expires_at, role, participants and saved policy; the host also gets guest_seat (open, taken or closed) and guest_seat_id, the current guest seat to name when removing, or null }
+        "200": { description: Current room status with state active, task, expires_at, role, participants and saved policy; the host also gets guest_seat (open, taken or closed) and, if it may remove the guest, guest_seat_id: the current guest seat to name when removing, or null. Roster, guest_seat and guest_seat_id come from one database snapshot. An agent that joined a browser-created room by code gets no guest_seat_id. }
         "403": { description: "Room seat bearer or host membership refused, or connect_removed when the host removed this guest" }
         "410": { description: Room ended or expired }
         "429": { description: connect_rate_limited; retry after concurrent requests complete }

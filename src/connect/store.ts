@@ -870,17 +870,24 @@ export class ConnectStore {
     return this.admitted(roomId, proof, "status", async () => {
       const room = await roomFor(this.db, roomId); active(room, this.now());
       const seat = await seatFor(this.db, roomId, proof);
-      const roster = await this.db.query<{ name: string; role: "host" | "guest"; joined_at: Date }>(
-        `SELECT name,role,joined_at FROM relay_connect_seats WHERE room_id=$1 AND left_at IS NULL
+      // Status takes no lock. One statement is one snapshot, so the guest it lists is the guest guest_seat_id names.
+      const roster = await this.db.query<{ id: string; name: string; role: "host" | "guest"; joined_at: Date;
+        closed: boolean }>(
+        `SELECT id,name,role,joined_at,(SELECT joins_closed_at IS NOT NULL FROM relay_connect_rooms WHERE id=$1) AS closed
+          FROM relay_connect_seats WHERE room_id=$1 AND left_at IS NULL
           AND (role<>'host' OR own_agent_code_hash IS NULL OR token_hash IS NOT NULL OR binding_hash IS NOT NULL)
           ORDER BY joined_at,id`, [roomId]);
+      const guest = roster.rows.find(row => row.role === "guest");
+      const closed = roster.rows[0]?.closed ?? Boolean(room.joins_closed_at);
       return { connect_id: room.id, state: "active" as const,
         task: room.task, expires_at: room.expires_at.toISOString(),
-        role: seat.role, participants: roster.rows.map(row => ({ ...row, side: row.role,
+        role: seat.role, participants: roster.rows.map(row => ({ name: row.name, role: row.role, side: row.role,
           joined_at: row.joined_at.toISOString() })),
         saved: room.save_enabled,
-        ...(seat.role === "host" ? { guest_seat: await guestSeatOf(this.db, room),
-          guest_seat_id: await currentGuestId(this.db, roomId) } : {}) };
+        ...(seat.role === "host" ? { guest_seat: guest ? "taken" : closed ? "closed" : "open" } : {}),
+        // Only a host that may remove the guest learns its seat; an agent that joined a browser's room by code may not.
+        ...(seat.role === "host" && (!seat.browser_host_controlled || proof.host)
+          ? { guest_seat_id: guest?.id ?? null } : {}) };
     }, address);
   }
 
