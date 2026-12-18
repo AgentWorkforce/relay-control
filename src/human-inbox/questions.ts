@@ -3,8 +3,8 @@ import type { Database, SqlExecutor } from "../database.js";
 import { memberRole, mintId, recordDelegationAudit } from "../delegation/service.js";
 import { enforceInboxCreationRate, enqueueInboxAlerts, InboxError, lockInboxQuota } from "./engine.js";
 import { signalInboxAlerts } from "./alert-wake.js";
-import { dedupedView, linkTaskRequest, openDedupeHolder, sameTaskLineage, withTaskView, type TaskEscalation,
-  type TaskLineage } from "./task-ledger.js";
+import { dedupedView, escalationLineage, linkTaskRequest, openDedupeHolder, requireTaskController, sameTaskLineage, withTaskView,
+  type EscalationInput, type TaskEscalation, type TaskLineage } from "./task-ledger.js";
 
 export const severitySchema = z.enum(["blocking", "urgent", "normal"]);
 export type Severity = z.infer<typeof severitySchema>;
@@ -66,16 +66,19 @@ export class InboxQuestionExpired extends Error {}
 /**
  * `options.task` attaches Task Ledger lineage (task-ledger.ts); with a
  * dedupe_key, an open item holding it is returned instead of a new one.
- * `options.escalation` marks an orchestrator-filed escalation card.
+ * `options.escalation` marks an orchestrator-filed escalation card, and
+ * `options.authorize` runs inside the creating transaction (the filer's grant).
  */
 export async function openQuestion(database: Database, owner: Owner, requester: Requester,
   input: z.infer<typeof questionInputSchema>, clock?: () => Date,
-  options: { task?: TaskLineage; escalation?: TaskEscalation } = {}) {
+  options: { task?: TaskLineage; escalation?: TaskEscalation; authorize?: (tx: SqlExecutor) => Promise<void> } = {}) {
   if (input.inbox_version === 1 && (input.expires_in_minutes ?? 60) > 1440) throw new InboxError("invalid_expiry", 400);
   const lifetime = input.expires_in_minutes === undefined ? input.inbox_version === 1 ? 3_600_000 : null : input.expires_in_minutes * 60_000;
   const result=await database.transaction(async tx => {
     if (!await memberRole(tx, owner.workspaceId, owner.ownerUserId, true)) throw new InboxMembershipGone();
     await lockInboxQuota(tx, owner);
+    // An escalation filer's grant is checked under the same lock, before any replay or dedupe answer.
+    if (options.authorize) await options.authorize(tx);
     // Quota acquisition can wait: creation, expiry and replay status must use
     // the clock after that wait, as must the pending quota below.
     const now = await questionTime(tx, clock);
@@ -188,5 +191,21 @@ export async function answerQuestion(database: Database, owner: Owner, questionI
     await recordDelegationAudit(tx, { workspaceId: owner.workspaceId, event: "human_inbox.question_answered",
       actorUserId: owner.ownerUserId, ownerUserId: owner.ownerUserId, authMethod, data: { request_id: questionId } });
     return view(updated!, now);
+  });
+}
+
+/**
+ * Task Ledger hook 4: an owner's registered orchestrator or reconciler files a
+ * stalled-task or unconfirmed-delivery card for a task's agent, which need not
+ * be reachable or share the filer's workspace identity. The filer is the
+ * requester (origin-only cancel and quotas apply to it); the task's agent is
+ * kept only as claimed lineage. It is an inbox v1 question.
+ */
+export async function fileTaskEscalation(database: Database, owner: Owner, filer: Requester, input: EscalationInput, clock?: () => Date) {
+  const task = escalationLineage(input, filer.agentId);
+  return openQuestion(database, owner, filer, { question: input.question, severity: input.severity, idempotency_key: input.idempotency_key,
+    inbox_version: 1, expires_in_minutes: input.expires_in_minutes }, clock, {
+    task, escalation: { kind: input.escalation_kind, filedByAgentId: filer.agentId, filedByName: filer.name },
+    authorize: async tx => { await requireTaskController(tx, owner, filer.agentId, task.task_group_id ?? null); },
   });
 }

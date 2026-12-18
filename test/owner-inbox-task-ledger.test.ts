@@ -8,7 +8,7 @@ test("owner-inbox v1 Task Ledger contract, Control adapter and production stores
   const f = await taskLedgerFixture(t);
   const checked = await runOwnerInboxTaskLedgerContract(f);
   t.diagnostic(checked.join("; "));
-  assert.ok(checked.length >= 22);
+  assert.ok(checked.length >= 26);
 });
 
 test("lineage never changes the legacy creation or read shapes", async t => {
