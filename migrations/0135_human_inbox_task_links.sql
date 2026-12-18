@@ -4,7 +4,8 @@
 -- A side table keyed by request id, so the request tables and every existing
 -- row stay unchanged: an item without a link has no lineage. Every lineage
 -- value is the creator's claim. orchestrator_id grants nothing by itself, and
--- ledger_origin_session_id is NOT the verified origin_session_id attestation.
+-- ledger_origin_session_id is NOT the verified origin_session_id attestation;
+-- the *_principal_id columns are the only verified identities here.
 -- The ledger may live outside this database, so task ids carry no foreign key.
 --
 -- Additive (expand): one new table and its indexes. Nothing existing changes.
@@ -20,6 +21,11 @@ CREATE TABLE human_inbox_task_links (
   ledger_origin_session_id uuid,
   origin_agent_id text,
   origin_registration_ref text,
+  -- Role-specific principals (T2273): written only from a server-verified
+  -- binding, never from a claimed id above. NULL means the role is unresolved.
+  orchestrator_principal_id text,
+  origin_principal_id text,
+  filer_principal_id text,
   dedupe_key text,
   dedupe_released_at timestamptz,
   prs jsonb NOT NULL DEFAULT '[]'::jsonb,

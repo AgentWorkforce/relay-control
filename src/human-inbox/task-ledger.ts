@@ -11,6 +11,12 @@ import { InboxError, inboxRequestStatus, OwnerInbox, type InboxActor, type Inbox
  * Every lineage value is the creator's claim. A claim never grants: an
  * orchestrator_id has authority only through the owner's controller registry,
  * and ledger_origin_session_id is never the verified origin_session_id.
+ *
+ * Principals (T2273) are separate, role-specific fields: orchestrator, origin
+ * and filer. They come only from a server-verified binding (TaskPrincipals),
+ * never from a claimed id, and are null while a role is unresolved. The Relay
+ * agent id is not yet proven to be a stable, workspace-bound, never-reassigned
+ * principal, so no resolver ships and every principal stays null.
  */
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/iu;
 const CONTROL = /[\u0000-\u001f\u007f]/u;
@@ -41,11 +47,18 @@ export type TaskLineage = z.infer<typeof taskLineageSchema>;
 export const ESCALATION_KINDS = ["stalled_task", "unconfirmed_delivery"] as const;
 export type EscalationKind = typeof ESCALATION_KINDS[number];
 export type TaskEscalation = { kind: EscalationKind; filedByAgentId: string; filedByName: string };
+/**
+ * Principals resolved from server-verified bindings only. Never build one
+ * from request input or a lineage claim; leave a role undefined (stored null)
+ * when its binding is missing, ambiguous, revoked or mismatched.
+ */
+export type TaskPrincipals = { orchestrator?: string | null; origin?: string | null; filer?: string | null };
 
 export type TaskLinkRow = {
   request_id: string; workspace_id: string; owner_user_id: string; item_kind: "approval" | "question";
   task_id: string; task_group_id: string | null; work_group_id: string | null; orchestrator_id: string | null;
   ledger_origin_session_id: string | null; origin_agent_id: string | null; origin_registration_ref: string | null;
+  orchestrator_principal_id: string | null; origin_principal_id: string | null; filer_principal_id: string | null;
   dedupe_key: string | null; dedupe_released_at: Date | string | null; prs: unknown;
   escalation_kind: EscalationKind | null; filed_by_agent_id: string | null; filed_by_name: string | null;
   created_by_agent_id: string; created_at: Date | string;
@@ -53,7 +66,8 @@ export type TaskLinkRow = {
 
 const LINK_COLUMNS = `request_id, workspace_id::text AS workspace_id, owner_user_id::text AS owner_user_id, item_kind,
   task_id::text AS task_id, task_group_id::text AS task_group_id, work_group_id, orchestrator_id,
-  ledger_origin_session_id::text AS ledger_origin_session_id, origin_agent_id, origin_registration_ref, dedupe_key,
+  ledger_origin_session_id::text AS ledger_origin_session_id, origin_agent_id, origin_registration_ref,
+  orchestrator_principal_id, origin_principal_id, filer_principal_id, dedupe_key,
   dedupe_released_at, prs, escalation_kind, filed_by_agent_id, filed_by_name, created_by_agent_id, created_at`;
 
 const itemKind = (requestId: string): "approval" | "question" => requestId.startsWith("apq_") ? "approval" : "question";
@@ -112,18 +126,20 @@ export async function openDedupeHolder(tx: InboxSql, owner: InboxOwner, dedupeKe
 
 /** Records lineage for a request inserted in this same transaction. */
 export async function linkTaskRequest(tx: InboxSql, owner: InboxOwner, input: { requestId: string; task: TaskLineage;
-  createdByAgentId: string; now: Date; escalation?: TaskEscalation }): Promise<void> {
+  createdByAgentId: string; now: Date; escalation?: TaskEscalation; principals?: TaskPrincipals }): Promise<void> {
   const { task, escalation } = input;
   const kind = itemKind(input.requestId);
   if (escalation && kind !== "question") throw new InboxError("invalid_request", 400);
   await tx.query(`INSERT INTO human_inbox_task_links (request_id, workspace_id, owner_user_id, item_kind, task_id, task_group_id,
       work_group_id, orchestrator_id, ledger_origin_session_id, origin_agent_id, origin_registration_ref, dedupe_key, prs,
-      escalation_kind, filed_by_agent_id, filed_by_name, created_by_agent_id, created_at)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17,$18)`,
+      escalation_kind, filed_by_agent_id, filed_by_name, created_by_agent_id, created_at,
+      orchestrator_principal_id, origin_principal_id, filer_principal_id)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17,$18,$19,$20,$21)`,
   [input.requestId, owner.workspaceId, owner.ownerUserId, kind, task.task_id, task.task_group_id ?? null, task.work_group_id ?? null,
     task.orchestrator_id ?? null, task.ledger_origin_session_id ?? null, task.origin_agent_id ?? null,
     task.origin_registration_ref ?? null, task.dedupe_key ?? null, JSON.stringify(task.prs ?? []),
-    escalation?.kind ?? null, escalation?.filedByAgentId ?? null, escalation?.filedByName ?? null, input.createdByAgentId, input.now]);
+    escalation?.kind ?? null, escalation?.filedByAgentId ?? null, escalation?.filedByName ?? null, input.createdByAgentId, input.now,
+    input.principals?.orchestrator ?? null, input.principals?.origin ?? null, input.principals?.filer ?? null]);
 }
 
 export async function taskLinks(executor: InboxSql, owner: InboxOwner, requestIds: readonly string[]): Promise<Map<string, TaskLinkRow>> {
@@ -144,6 +160,9 @@ export function taskBlock(link: TaskLinkRow, status: string) {
     orchestrator_id: link.orchestrator_id, ledger_origin_session_id: link.ledger_origin_session_id,
     origin_agent_id: link.origin_agent_id, origin_registration_ref: link.origin_registration_ref,
     dedupe_key: link.dedupe_key, prs: Array.isArray(link.prs) ? link.prs : [],
+    // Role-specific verified principals (T2273); null while a role is unresolved.
+    principals: { orchestrator_principal_id: link.orchestrator_principal_id ?? null, origin_principal_id: link.origin_principal_id ?? null,
+      filer_principal_id: link.filer_principal_id ?? null },
     escalation: link.escalation_kind ? { kind: link.escalation_kind,
       filed_by: { agent_id: link.filed_by_agent_id, name: link.filed_by_name } } : null,
     // The session-intel-work-groups/1 Decision shape. The ledger, not the inbox, reopens.

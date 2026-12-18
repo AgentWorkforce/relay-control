@@ -13480,7 +13480,7 @@ components:
       type: object
       readOnly: true
       required: [task_id, task_group_id, work_group_id, orchestrator_id, ledger_origin_session_id, origin_agent_id,
-        origin_registration_ref, dedupe_key, prs, escalation, decisions]
+        origin_registration_ref, dedupe_key, prs, principals, escalation, decisions]
       description: Lineage of an item created with Task Ledger lineage. Absent on items without it. Shown in every projection, reviewers included; it carries no answer.
       properties:
         task_id: { type: string, format: uuid }
@@ -13492,6 +13492,14 @@ components:
         origin_registration_ref: { type: [string, "null"] }
         dedupe_key: { type: [string, "null"] }
         prs: { type: array, items: { $ref: "#/components/schemas/OwnerInboxTaskPr" } }
+        principals:
+          type: object
+          required: [orchestrator_principal_id, origin_principal_id, filer_principal_id]
+          description: "Role-specific verified principals (T2273). Written only from a server-verified binding, never from a claimed id; null while the role is unresolved. No resolver ships yet, so all are null."
+          properties:
+            orchestrator_principal_id: { type: [string, "null"] }
+            origin_principal_id: { type: [string, "null"] }
+            filer_principal_id: { type: [string, "null"] }
         escalation:
           type: [object, "null"]
           required: [kind, filed_by]

@@ -368,6 +368,20 @@ export async function runOwnerInboxTaskLedgerContract(f) {
     const parsed=f.parseTask({task_id:uuid(1).toUpperCase(),task_group_id:uuid(2)});
     assert.equal(parsed.success,true);assert.equal(parsed.data.task_id,uuid(1));
   });
+  await check("claimed ids never become principals and principals cannot be supplied",async()=>{
+    for(const key of ["orchestrator_principal_id","origin_principal_id","filer_principal_id","principals"])
+      assert.equal(f.parseTask({task_id:uuid(1),[key]:"principal-claim"}).success,false,key);
+    const claimed={task_id:uuid(21),orchestrator_id:"claimed-orchestrator",origin_agent_id:"claimed-origin",
+      origin_registration_ref:"reg_claimed",ledger_origin_session_id:uuid(22)};
+    for(const item of [await f.ask("ledger-agent",{idempotency_key:key(),task:f.parseTask(claimed).data}),
+      await f.requestApproval("ledger-agent",{idempotency_key:key(),task:f.parseTask({...claimed,task_id:uuid(23)}).data})]){
+      for(const view of [item,await f.get(item.request_id)])
+        assert.deepEqual(view.task.principals,{orchestrator_principal_id:null,origin_principal_id:null,filer_principal_id:null});
+      const [row]=(await f.query(`SELECT orchestrator_principal_id,origin_principal_id,filer_principal_id FROM human_inbox_task_links
+        WHERE request_id=$1`,[item.request_id])).rows;
+      assert.deepEqual({...row},{orchestrator_principal_id:null,origin_principal_id:null,filer_principal_id:null});
+    }
+  });
   await check("legacy items carry no lineage in any projection",async()=>{
     const q=await f.ask("ledger-agent",{idempotency_key:key()});
     assert.equal(Object.hasOwn(q,"task"),false);assert.equal(Object.hasOwn(await f.get(q.request_id),"task"),false);
