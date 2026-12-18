@@ -336,7 +336,7 @@ derived from them, also when no `full_access` was advertised); the node's
 free-text note is never kept. The reservation records `approval_default: true`
 for such a target, and only then is a default described after readiness:
 `node_default_profile` is the profile the node applied, with the full-access
-note only for `requester`. A launch that failed or was released without becoming ready describes no default, since nothing ran. A ready spawn whose node reported no applied profile describes no default either, since what was advertised at reservation is not known to be what the node applied. Older nodes keep their earlier default, and no default is described
+note only for `requester`. A launch that failed or was released without becoming ready describes no default, since it was never confirmed ready. A ready spawn whose node reported no applied profile describes no default either, since what was advertised at reservation is not known to be what the node applied. Older nodes keep their earlier default, and no default is described
 for them, before or after readiness. `list_relay_spawn_targets` shows the per-harness `full_access`.
 
 On nodes that advertise `relay:spawn-approval-default:v1`, explicit `requester`

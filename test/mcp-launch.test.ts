@@ -349,7 +349,7 @@ test("once ready, a node that reports no applied profile gets no described defau
   assert.equal(rows.rows[0]!.audit[0]!.full_access, true);
 });
 
-test("a launch that failed before readiness describes no default, since nothing ran", async (t) => {
+test("a launch that failed before readiness describes no default", async (t) => {
   const env = await setup(t);
   env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, defaults: true, fullAccess: false })]);
   env.world.spawnOutcome.mode = "failed";
