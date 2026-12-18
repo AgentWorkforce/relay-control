@@ -12761,7 +12761,7 @@ paths:
             schema:
               type: object
               properties:
-                guestSeatId: { type: string, format: uuid, description: "The guestSeatId the host saw. If that guest is no longer there, nothing changes and the answer is 409 connect_guest_changed. Without it, whoever holds the seat is removed." }
+                guestSeatId: { type: string, format: uuid, description: "The guestSeatId the host saw. If that guest is no longer there, nothing changes and the answer is 409 connect_guest_changed; after the link was closed, only the removed guest gets 200 replay. Compared without regard to letter case. Without it, whoever holds the seat is removed." }
       responses:
         "200":
           description: The guest is removed and the link is closed.
@@ -12903,7 +12903,7 @@ paths:
             schema:
               type: object
               properties:
-                guest_seat_id: { type: string, format: uuid, description: "The guest_seat_id from host status. If that guest is no longer there, nothing changes and the answer is 409 connect_guest_changed. Without it, whoever holds the seat is removed." }
+                guest_seat_id: { type: string, format: uuid, description: "The guest_seat_id from host status. If that guest is no longer there, nothing changes and the answer is 409 connect_guest_changed; after the link was closed, only the removed guest gets 200 replay. Compared without regard to letter case. Without it, whoever holds the seat is removed." }
       responses:
         "200":
           description: The guest is removed and the link is closed.

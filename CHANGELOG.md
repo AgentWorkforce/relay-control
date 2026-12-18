@@ -5,6 +5,8 @@ assigned at release.
 
 ## Unreleased
 
+- Fixed: a Relay Connect guest removal that names a seat now matches the seat ID in either letter case, and after the link was closed it answers 409 `connect_guest_changed` for a guest who had left by themselves instead of a successful replay. Host status reads the link's closed state in the same snapshot as the roster when nobody is in the room. No migration.
+
 - Fixed: removing a Relay Connect guest can name that guest. Host status (`guest_seat_id`) and the host's saved-chat read (`guestSeatId`) give the current guest's seat, and the removal routes and `remove_connect_guest` accept it. If that guest left and someone else joined in the meantime, the removal answers 409 `connect_guest_changed` and neither removes anyone nor closes the link. A request without it behaves as before. No migration.
 
 - Fixed: removing someone from the organization, or making them a guest, now ends the agents they launched (docs/agent-launch.md, "When the person leaves"). Their Relaycast tokens are revoked and the agents released, with retries; unused launch and hosted credentials stop working. Agents of people who left earlier end after the upgrade. New internal route `POST /internal/v1/auth/membership` lets relaygate check the people behind its agents; upgrade Control before relaygate. Migration 0134 adds `relay_spawn_retirements` and an index on live launches (expand only).

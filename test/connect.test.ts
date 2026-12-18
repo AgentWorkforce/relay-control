@@ -2940,6 +2940,21 @@ test("an agent host names the guest when removing, and a gone guest leaves the l
   await assert.rejects(rooms.removeGuest(id, { binding: "target-host" }, undefined, seen),
     { code: "connect_guest_changed", status: 409 });
   assert.equal((await rooms.status(id, { token: second.token })).role, "guest");
-  assert.equal((await rooms.removeGuest(id, { binding: "target-host" })).replay, false,
+  const secondSeat = (await rooms.status(id, { binding: "target-host" })).guest_seat_id!;
+  assert.equal((await rooms.removeGuest(id, { binding: "target-host" }, undefined, secondSeat.toUpperCase())).replay,
+    false, "the same seat in upper case names the same guest");
+  assert.equal((await rooms.removeGuest(id, { binding: "target-host" }, undefined, secondSeat)).replay, true,
+    "retrying the removal is harmless");
+  await assert.rejects(rooms.removeGuest(id, { binding: "target-host" }, undefined, seen),
+    { code: "connect_guest_changed" }, "a guest who left by themselves was not the one removed");
+  const closedStatus = await rooms.status(id, { binding: "target-host" });
+  assert.equal(closedStatus.guest_seat, "closed");
+  assert.equal(closedStatus.guest_seat_id, null);
+
+  const other = await rooms.create({ organizationId: tenant.organizationId, workspaceId: tenant.workspaceId,
+    userId: owner.userId, binding: "unnamed-host", task: "Unnamed", name: "host", minutes: 60,
+    origin: cp.config.dashboardUrl });
+  await rooms.join({ roomId: other.connect_id, name: "guest", joinKey: joinKey() });
+  assert.equal((await rooms.removeGuest(other.connect_id, { binding: "unnamed-host" })).replay, false,
     "without a name, whoever holds the seat is removed, as before");
 });

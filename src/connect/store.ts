@@ -730,7 +730,9 @@ export class ConnectStore {
    * The host takes the guest out and closes the link for good: whoever holds it could otherwise come straight back.
    * The guest keeps what it saw if it kept the chat, and may erase that. An agent in a browser's room cannot do this.
    */
-  async removeGuest(roomId: string, proof: SeatProof, address?: string, guestSeatId?: string) {
+  async removeGuest(roomId: string, proof: SeatProof, address?: string, namedSeatId?: string) {
+    // Seat IDs are UUIDs, which may arrive in either case.
+    const guestSeatId = namedSeatId?.toLowerCase();
     const committed = await this.admitted(roomId, proof, "remove-guest", () => this.roomTransaction(async tx => {
       const room = await roomFor(tx, roomId, true); active(room, this.now());
       const seat = await seatFor(tx, roomId, proof);
@@ -738,7 +740,15 @@ export class ConnectStore {
       // Rooms made before the one-guest rule can hold several; all of them go.
       const guests = await tx.query<Seat>(`SELECT * FROM relay_connect_seats WHERE room_id=$1 AND role='guest'
         AND left_at IS NULL ORDER BY joined_at,id FOR UPDATE`, [roomId]);
-      if (!guests.rows.length && room.joins_closed_at) return { replay: true, notices: [] as ConnectWake[] };
+      if (!guests.rows.length && room.joins_closed_at) {
+        // A retry of this removal is harmless; a guest who left by themselves was not removed by it.
+        if (guestSeatId !== undefined) {
+          const named = await tx.query(`SELECT 1 FROM relay_connect_seats WHERE room_id=$1 AND id::text=$2
+            AND removed_at IS NOT NULL`, [roomId, guestSeatId]);
+          if (!named.rows.length) throw new ConnectError("connect_guest_changed", 409);
+        }
+        return { replay: true, notices: [] as ConnectWake[] };
+      }
       if (!guests.rows.length) throw new ConnectError("connect_no_guest", 409);
       // The guest the host decided about has gone, and someone else may hold the seat: change nothing.
       if (guestSeatId !== undefined && !guests.rows.some(guest => guest.id === guestSeatId))
@@ -871,14 +881,16 @@ export class ConnectStore {
       const room = await roomFor(this.db, roomId); active(room, this.now());
       const seat = await seatFor(this.db, roomId, proof);
       // Status takes no lock. One statement is one snapshot, so the guest it lists is the guest guest_seat_id names.
-      const roster = await this.db.query<{ id: string; name: string; role: "host" | "guest"; joined_at: Date;
+      // The room row is always there, so the closed flag comes from this snapshot even with nobody in the room.
+      const snapshot = await this.db.query<{ id: string | null; name: string; role: "host" | "guest"; joined_at: Date;
         closed: boolean }>(
-        `SELECT id,name,role,joined_at,(SELECT joins_closed_at IS NOT NULL FROM relay_connect_rooms WHERE id=$1) AS closed
-          FROM relay_connect_seats WHERE room_id=$1 AND left_at IS NULL
-          AND (role<>'host' OR own_agent_code_hash IS NULL OR token_hash IS NOT NULL OR binding_hash IS NOT NULL)
-          ORDER BY joined_at,id`, [roomId]);
+        `SELECT s.id,s.name,s.role,s.joined_at,r.joins_closed_at IS NOT NULL AS closed
+          FROM relay_connect_rooms r LEFT JOIN relay_connect_seats s ON s.room_id=r.id AND s.left_at IS NULL
+          AND (s.role<>'host' OR s.own_agent_code_hash IS NULL OR s.token_hash IS NOT NULL OR s.binding_hash IS NOT NULL)
+          WHERE r.id=$1 ORDER BY s.joined_at,s.id`, [roomId]);
+      const roster = { rows: snapshot.rows.filter(row => row.id !== null) };
       const guest = roster.rows.find(row => row.role === "guest");
-      const closed = roster.rows[0]?.closed ?? Boolean(room.joins_closed_at);
+      const closed = snapshot.rows[0]?.closed ?? Boolean(room.joins_closed_at);
       return { connect_id: room.id, state: "active" as const,
         task: room.task, expires_at: room.expires_at.toISOString(),
         role: seat.role, participants: roster.rows.map(row => ({ name: row.name, role: row.role, side: row.role,
