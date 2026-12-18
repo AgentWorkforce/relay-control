@@ -31,17 +31,19 @@ export const taskPrSchema = z.object({
 
 export const taskLineageSchema = z.object({
   task_id: uuid.describe("The Task Ledger task this request belongs to."),
-  task_group_id: uuid.optional().describe("The task group; its owner is the inbox owner."),
-  work_group_id: ref(128).optional().describe("session-intel-work-groups/1 work_group_id, when known."),
+  task_group_id: uuid.optional().describe("The ledger's own task-group UUID; its owner is the inbox owner. Not a work-groups key."),
+  work_group_id: ref(512).optional().describe("The session-intel-work-groups/1 group id (wg_explicit_spawn_… or wg_explicit_task_…), the only join key to work groups."),
   orchestrator_id: ref(128).optional().describe("Relay agent id of the task's accountable orchestrator. Grants nothing unless the owner registered it."),
-  ledger_origin_session_id: uuid.optional().describe("The ledger's claimed originating session (work-groups session_id). Not a verified attestation."),
+  ledger_origin_source: ref(128).optional().describe("Source of ledger_origin_session_id: a work-groups session is {source, sessionId}. Claimed."),
+  ledger_origin_session_id: ref(255).optional().describe("The ledger's claimed originating work-groups sessionId (1-255 chars), unique only with ledger_origin_source. Not a verified attestation."),
   origin_agent_id: ref(128).optional().describe("Relay agent id of the task's agent, as claimed."),
   origin_registration_ref: ref(256).optional().describe("The task agent's session_directory_agents.registration_ref, as claimed."),
   dedupe_key: ref(128).optional().describe("At most one open item per owner carries this key. A second request with it returns the open item."),
   prs: z.array(taskPrSchema).max(20).optional()
     .refine(prs => !prs || new Set(prs.map(pr => `${pr.repository.toLowerCase()}#${pr.number}`)).size === prs.length, "one entry per pull request")
-    .describe("Pull requests: {repository, number, relation: owner|mention}."),
-}).strict();
+    .describe("Claimed PR hints: {repository, number, relation: owner|mention}. Not the verified work-groups pullRequests evidence."),
+}).strict().refine(task => (task.ledger_origin_source === undefined) === (task.ledger_origin_session_id === undefined),
+  { message: "ledger_origin_source and ledger_origin_session_id go together", path: ["ledger_origin_session_id"] });
 export type TaskLineage = z.infer<typeof taskLineageSchema>;
 
 export const ESCALATION_KINDS = ["stalled_task", "unconfirmed_delivery"] as const;
@@ -57,7 +59,7 @@ export type TaskPrincipals = { orchestrator?: string | null; origin?: string | n
 export type TaskLinkRow = {
   request_id: string; workspace_id: string; owner_user_id: string; item_kind: "approval" | "question";
   task_id: string; task_group_id: string | null; work_group_id: string | null; orchestrator_id: string | null;
-  ledger_origin_session_id: string | null; origin_agent_id: string | null; origin_registration_ref: string | null;
+  ledger_origin_source: string | null; ledger_origin_session_id: string | null; origin_agent_id: string | null; origin_registration_ref: string | null;
   orchestrator_principal_id: string | null; origin_principal_id: string | null; filer_principal_id: string | null;
   dedupe_key: string | null; dedupe_released_at: Date | string | null; prs: unknown;
   escalation_kind: EscalationKind | null; filed_by_agent_id: string | null; filed_by_name: string | null;
@@ -66,7 +68,7 @@ export type TaskLinkRow = {
 
 const LINK_COLUMNS = `request_id, workspace_id::text AS workspace_id, owner_user_id::text AS owner_user_id, item_kind,
   task_id::text AS task_id, task_group_id::text AS task_group_id, work_group_id, orchestrator_id,
-  ledger_origin_session_id::text AS ledger_origin_session_id, origin_agent_id, origin_registration_ref,
+  ledger_origin_source, ledger_origin_session_id, origin_agent_id, origin_registration_ref,
   orchestrator_principal_id, origin_principal_id, filer_principal_id, dedupe_key,
   dedupe_released_at, prs, escalation_kind, filed_by_agent_id, filed_by_name, created_by_agent_id, created_at`;
 
@@ -76,12 +78,12 @@ const requestTable = (requestId: string) => itemKind(requestId) === "approval" ?
 /** The stored values a lineage claim produces, in one fixed order (also the idempotency comparison). */
 function lineageValues(task: TaskLineage | null | undefined, escalation: EscalationKind | null | undefined) {
   return task ? [task.task_id, task.task_group_id ?? null, task.work_group_id ?? null, task.orchestrator_id ?? null,
-    task.ledger_origin_session_id ?? null, task.origin_agent_id ?? null, task.origin_registration_ref ?? null,
+    task.ledger_origin_source ?? null, task.ledger_origin_session_id ?? null, task.origin_agent_id ?? null, task.origin_registration_ref ?? null,
     task.dedupe_key ?? null, (task.prs ?? []).map(pr => [pr.repository, pr.number, pr.relation]), escalation ?? null] : null;
 }
 function rowValues(link: TaskLinkRow | undefined) {
   const prs = Array.isArray(link?.prs) ? link.prs as Array<{ repository: string; number: number; relation: string }> : [];
-  return link ? [link.task_id, link.task_group_id, link.work_group_id, link.orchestrator_id, link.ledger_origin_session_id,
+  return link ? [link.task_id, link.task_group_id, link.work_group_id, link.orchestrator_id, link.ledger_origin_source, link.ledger_origin_session_id,
     link.origin_agent_id, link.origin_registration_ref, link.dedupe_key, prs.map(pr => [pr.repository, pr.number, pr.relation]),
     link.escalation_kind] : null;
 }
@@ -133,13 +135,13 @@ export async function linkTaskRequest(tx: InboxSql, owner: InboxOwner, input: { 
   await tx.query(`INSERT INTO human_inbox_task_links (request_id, workspace_id, owner_user_id, item_kind, task_id, task_group_id,
       work_group_id, orchestrator_id, ledger_origin_session_id, origin_agent_id, origin_registration_ref, dedupe_key, prs,
       escalation_kind, filed_by_agent_id, filed_by_name, created_by_agent_id, created_at,
-      orchestrator_principal_id, origin_principal_id, filer_principal_id)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17,$18,$19,$20,$21)`,
+      orchestrator_principal_id, origin_principal_id, filer_principal_id, ledger_origin_source)
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13::jsonb,$14,$15,$16,$17,$18,$19,$20,$21,$22)`,
   [input.requestId, owner.workspaceId, owner.ownerUserId, kind, task.task_id, task.task_group_id ?? null, task.work_group_id ?? null,
     task.orchestrator_id ?? null, task.ledger_origin_session_id ?? null, task.origin_agent_id ?? null,
     task.origin_registration_ref ?? null, task.dedupe_key ?? null, JSON.stringify(task.prs ?? []),
     escalation?.kind ?? null, escalation?.filedByAgentId ?? null, escalation?.filedByName ?? null, input.createdByAgentId, input.now,
-    input.principals?.orchestrator ?? null, input.principals?.origin ?? null, input.principals?.filer ?? null]);
+    input.principals?.orchestrator ?? null, input.principals?.origin ?? null, input.principals?.filer ?? null, task.ledger_origin_source ?? null]);
 }
 
 export async function taskLinks(executor: InboxSql, owner: InboxOwner, requestIds: readonly string[]): Promise<Map<string, TaskLinkRow>> {
@@ -157,7 +159,7 @@ export function taskBlock(link: TaskLinkRow, status: string) {
   const pending = status === "pending";
   return {
     task_id: link.task_id, task_group_id: link.task_group_id, work_group_id: link.work_group_id,
-    orchestrator_id: link.orchestrator_id, ledger_origin_session_id: link.ledger_origin_session_id,
+    orchestrator_id: link.orchestrator_id, ledger_origin_source: link.ledger_origin_source, ledger_origin_session_id: link.ledger_origin_session_id,
     origin_agent_id: link.origin_agent_id, origin_registration_ref: link.origin_registration_ref,
     dedupe_key: link.dedupe_key, prs: Array.isArray(link.prs) ? link.prs : [],
     // Role-specific verified principals (T2273); null while a role is unresolved.
@@ -165,9 +167,12 @@ export function taskBlock(link: TaskLinkRow, status: string) {
       filer_principal_id: link.filer_principal_id ?? null },
     escalation: link.escalation_kind ? { kind: link.escalation_kind,
       filed_by: { agent_id: link.filed_by_agent_id, name: link.filed_by_name } } : null,
-    // The session-intel-work-groups/1 Decision shape. The ledger, not the inbox, reopens.
-    decisions: [{ owner: link.owner_user_id, action, status: (pending ? "pending" : "resolved") as TaskDecisionStatus,
-      resolution: pending ? null : status }],
+    // An inbox decision summary in the session-intel-work-groups/1 Decision shape: id is the request id and
+    // evidence resolves to this inbox item. owner is the inbox owner's user id, not a T2270 principalId.
+    // The ledger, not the inbox, reopens.
+    decisions: [{ id: link.request_id, owner: link.owner_user_id, action, status: (pending ? "pending" : "resolved") as TaskDecisionStatus,
+      resolution: pending ? null : status,
+      evidence: [{ kind: "owner_inbox_request" as const, request_id: link.request_id }] }],
   };
 }
 export type TaskBlock = ReturnType<typeof taskBlock>;

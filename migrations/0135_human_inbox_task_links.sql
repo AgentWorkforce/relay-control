@@ -4,7 +4,8 @@
 -- A side table keyed by request id, so the request tables and every existing
 -- row stay unchanged: an item without a link has no lineage. Every lineage
 -- value is the creator's claim. orchestrator_id grants nothing by itself, and
--- ledger_origin_session_id is NOT the verified origin_session_id attestation;
+-- (ledger_origin_source, ledger_origin_session_id) is a claimed work-groups
+-- session {source, sessionId}, NOT the verified origin_session_id attestation;
 -- the *_principal_id columns are the only verified identities here.
 -- The ledger may live outside this database, so task ids carry no foreign key.
 --
@@ -18,7 +19,8 @@ CREATE TABLE human_inbox_task_links (
   task_group_id uuid,
   work_group_id text,
   orchestrator_id text,
-  ledger_origin_session_id uuid,
+  ledger_origin_source text,
+  ledger_origin_session_id text,
   origin_agent_id text,
   origin_registration_ref text,
   -- Role-specific principals (T2273): written only from a server-verified
@@ -38,6 +40,7 @@ CREATE TABLE human_inbox_task_links (
   CONSTRAINT human_inbox_task_links_escalation_filer CHECK ((escalation_kind IS NULL) = (filed_by_agent_id IS NULL)),
   CONSTRAINT human_inbox_task_links_escalation_question CHECK (escalation_kind IS NULL OR item_kind = 'question'),
   CONSTRAINT human_inbox_task_links_dedupe_release CHECK (dedupe_key IS NOT NULL OR dedupe_released_at IS NULL),
+  CONSTRAINT human_inbox_task_links_origin_session_pair CHECK ((ledger_origin_source IS NULL) = (ledger_origin_session_id IS NULL)),
   CONSTRAINT human_inbox_task_links_prs_array CHECK (jsonb_typeof(prs) = 'array')
 );
 -- One open item per owner and dedupe key, across both kinds.

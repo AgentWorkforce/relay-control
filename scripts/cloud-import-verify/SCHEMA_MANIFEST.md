@@ -12,11 +12,11 @@ Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 178 tables and 3,256 logical catalogue objects.
+The mandatory inventory has 178 tables and 3,258 logical catalogue objects.
 
 0135 adds the `human_inbox_task_links` table (Task Ledger lineage and open-item
-dedupe for Owner Inbox requests, with its role-specific principal columns) and 37
-catalogue objects, including its named
+dedupe for Owner Inbox requests, with its role-specific principal columns and the claimed work-groups session
+pair) and 39 catalogue objects, including its named
 checks and the partial unique open-dedupe index. All 3,219 prior objects and 132
 migration hashes remain unchanged.
 
