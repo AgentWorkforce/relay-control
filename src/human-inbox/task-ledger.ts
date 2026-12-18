@@ -474,3 +474,167 @@ export async function resolveOwnerRequest(deps: TaskLedgerDeps, owner: InboxOwne
   if (result instanceof InboxError) throw result;
   return withTaskView(deps.database, owner, result);
 }
+
+// --- Hook 3: the outbound event bus ----------------------------------------------------------------
+// Events and deliveries are written by the human_inbox_task_event trigger, in the same transaction as
+// the request's terminal transition. These functions only lease, acknowledge, replay and read them.
+
+export const TASK_EVENT_MAX_ATTEMPTS = 10;
+export const claimInputSchema = z.object({
+  limit: z.number().int().min(1).max(100).optional(),
+  lease_seconds: z.number().int().min(30).max(600).optional(),
+}).strict();
+export const ackInputSchema = z.object({
+  lease_id: z.string().regex(/^ile_[a-f0-9]{32}$/u),
+  delivery_ids: z.array(z.string().regex(/^hid_[a-f0-9]{48}$/u)).min(1).max(100),
+  outcome: z.enum(["delivered", "retry"]),
+}).strict();
+export const replayInputSchema = z.object({
+  delivery_ids: z.array(z.string().regex(/^hid_[a-f0-9]{48}$/u)).min(1).max(500).optional(),
+  from_seq: z.number().int().min(0).optional(),
+  include_delivered: z.boolean().optional(),
+}).strict().refine(input => input.delivery_ids === undefined || input.from_seq === undefined, "use delivery_ids or from_seq, not both");
+export const feedInputSchema = z.object({
+  after_seq: z.number().int().min(0).optional(),
+  limit: z.number().int().min(1).max(500).optional(),
+}).strict();
+
+type DeliveryRow = { id: string; event_id: string; workspace_id: string; owner_user_id: string; attempts: number; seq: string;
+  task_group_id: string | null; payload: Record<string, unknown> };
+const backoffSeconds = (attempts: number) => Math.min(900, 2 ** Math.min(attempts, 10));
+/** A controller's deliveries are live only while one of its grants for that owner and group still receives events. */
+const LIVE_SUBSCRIBER = `EXISTS (SELECT 1 FROM human_inbox_task_controllers c WHERE c.workspace_id=d.workspace_id
+  AND c.owner_user_id=d.owner_user_id AND c.agent_id=d.subscriber_id AND c.revoked_at IS NULL AND c.receive_events
+  AND (c.task_group_id IS NULL OR c.task_group_id=e.task_group_id))`;
+
+/**
+ * Lease the caller's due deliveries in this workspace, oldest event first.
+ * At-least-once: an unacknowledged lease becomes due again after the lease
+ * plus an exponential backoff, and a delivery that has had its tenth attempt
+ * is dead-lettered instead of leased again. SKIP LOCKED keeps concurrent
+ * consumers of one identity from leasing the same delivery.
+ */
+export async function claimTaskEvents(deps: TaskLedgerDeps, workspaceId: string, actor: TaskActor & { kind: "agent" },
+  input: z.infer<typeof claimInputSchema> = {}) {
+  const limit = input.limit ?? 50, lease = input.lease_seconds ?? 120;
+  return deps.database.transaction(async tx => {
+    if (!await actor.authorize(tx)) throw new InboxError("not_found", 404);
+    const now = await ledgerNow(deps, tx);
+    const rows = (await tx.query<DeliveryRow>(`SELECT d.id, d.event_id, d.workspace_id::text AS workspace_id,
+        d.owner_user_id::text AS owner_user_id, d.attempts, e.seq::text AS seq, e.task_group_id::text AS task_group_id, e.payload
+      FROM human_inbox_event_deliveries d JOIN human_inbox_events e ON e.id=d.event_id
+      WHERE d.workspace_id=$1 AND d.subscriber_kind='controller' AND d.subscriber_id=$2 AND d.delivered_at IS NULL
+        AND d.dead_lettered_at IS NULL AND d.next_attempt_at<=$3 AND ${LIVE_SUBSCRIBER}
+      ORDER BY e.seq LIMIT $4 FOR UPDATE OF d SKIP LOCKED`, [workspaceId, actor.agentId, now, limit])).rows;
+    const members = new Map<string, boolean>();
+    const leaseId = `ile_${randomBytes(16).toString("hex")}`, leaseExpires = new Date(now.getTime() + lease * 1000);
+    const deliveries: Array<{ delivery_id: string; attempt: number; seq: number; event: Record<string, unknown> }> = [];
+    const deadLettered: string[] = [];
+    for (const row of rows) {
+      const owner = { workspaceId: row.workspace_id, ownerUserId: row.owner_user_id };
+      if (!members.has(owner.ownerUserId)) members.set(owner.ownerUserId, await deps.member(tx, owner));
+      if (!members.get(owner.ownerUserId)) continue;
+      if (row.attempts >= TASK_EVENT_MAX_ATTEMPTS) {
+        await tx.query("UPDATE human_inbox_event_deliveries SET dead_lettered_at=$2, lease_id=NULL, lease_expires_at=NULL WHERE id=$1", [row.id, now]);
+        await deps.audit(tx, owner, "human_inbox.task_event_dead_lettered", null, { delivery_id: row.id, event_id: row.event_id,
+          subscriber_id: actor.agentId, attempts: row.attempts });
+        deadLettered.push(row.id);
+        continue;
+      }
+      await tx.query(`UPDATE human_inbox_event_deliveries SET attempts=attempts+1, lease_id=$2, lease_expires_at=$3,
+        next_attempt_at=$4 WHERE id=$1`, [row.id, leaseId, leaseExpires,
+        new Date(leaseExpires.getTime() + backoffSeconds(row.attempts + 1) * 1000)]);
+      deliveries.push({ delivery_id: row.id, attempt: row.attempts + 1, seq: Number(row.seq), event: row.payload });
+    }
+    return { lease_id: deliveries.length ? leaseId : null, lease_expires_at: deliveries.length ? leaseExpires.toISOString() : null,
+      deliveries, dead_lettered: deadLettered };
+  });
+}
+
+/**
+ * Settle leased deliveries. `delivered` is final and accepted from the lease
+ * that holds the row or after that lease has lapsed, never over a newer live
+ * lease. `retry` releases only rows this live lease still holds, with backoff.
+ */
+export async function ackTaskEvents(deps: TaskLedgerDeps, workspaceId: string, actor: TaskActor & { kind: "agent" },
+  input: z.infer<typeof ackInputSchema>) {
+  return deps.database.transaction(async tx => {
+    if (!await actor.authorize(tx)) throw new InboxError("not_found", 404);
+    const now = await ledgerNow(deps, tx);
+    const changed = input.outcome === "delivered"
+      ? (await tx.query<{ id: string }>(`UPDATE human_inbox_event_deliveries SET delivered_at=$5, lease_id=NULL, lease_expires_at=NULL
+          WHERE workspace_id=$1 AND subscriber_kind='controller' AND subscriber_id=$2 AND id IN (SELECT jsonb_array_elements_text($3::jsonb)) AND delivered_at IS NULL
+            AND dead_lettered_at IS NULL AND (lease_id=$4 OR lease_expires_at<=$5) RETURNING id`,
+        [workspaceId, actor.agentId, JSON.stringify(input.delivery_ids), input.lease_id, now])).rows
+      : (await tx.query<{ id: string }>(`UPDATE human_inbox_event_deliveries
+          SET lease_id=NULL, lease_expires_at=NULL, next_attempt_at=$5::timestamptz + (LEAST(900, power(2, LEAST(attempts, 10)))::integer * interval '1 second')
+          WHERE workspace_id=$1 AND subscriber_kind='controller' AND subscriber_id=$2 AND id IN (SELECT jsonb_array_elements_text($3::jsonb)) AND delivered_at IS NULL
+            AND dead_lettered_at IS NULL AND lease_id=$4 AND lease_expires_at>$5 RETURNING id`,
+        [workspaceId, actor.agentId, JSON.stringify(input.delivery_ids), input.lease_id, now])).rows;
+    const accepted = new Set(changed.map(row => row.id));
+    return { outcome: input.outcome, acknowledged: [...accepted], ignored: input.delivery_ids.filter(id => !accepted.has(id)) };
+  });
+}
+
+/**
+ * Make deliveries due again: dead-lettered ones by default, delivered ones
+ * too with include_delivered. The owner replays any of their own deliveries;
+ * a controller replays only its own. Audited.
+ */
+export async function replayTaskEvents(deps: TaskLedgerDeps, scope: { owner: InboxOwner; actor: TaskActor & { kind: "owner" } }
+  | { workspaceId: string; actor: TaskActor & { kind: "agent" } }, input: z.infer<typeof replayInputSchema>) {
+  const result = await deps.database.transaction(async tx => {
+    const owner = "owner" in scope ? scope.owner : null;
+    if (owner ? !await authorized(deps, tx, owner, scope.actor) : !await scope.actor.authorize(tx)) return new InboxError("not_found", 404);
+    const now = await ledgerNow(deps, tx);
+    const workspaceId = owner ? owner.workspaceId : (scope as { workspaceId: string }).workspaceId;
+    const rows = (await tx.query<{ id: string; owner_user_id: string }>(`UPDATE human_inbox_event_deliveries d SET attempts=0, next_attempt_at=$3,
+        lease_id=NULL, lease_expires_at=NULL, dead_lettered_at=NULL, delivered_at=CASE WHEN $4 THEN NULL ELSE d.delivered_at END
+      FROM human_inbox_events e
+      WHERE e.id=d.event_id AND d.workspace_id=$1 AND ($2::text IS NULL OR d.owner_user_id=$2::uuid)
+        AND ($5::text IS NULL OR (d.subscriber_kind='controller' AND d.subscriber_id=$5))
+        AND ($6::jsonb IS NULL OR d.id IN (SELECT jsonb_array_elements_text($6::jsonb))) AND ($7::bigint IS NULL OR e.seq>=$7)
+        AND (d.dead_lettered_at IS NOT NULL OR ($4 AND d.delivered_at IS NOT NULL))
+      RETURNING d.id, d.owner_user_id::text AS owner_user_id`,
+    [workspaceId, owner?.ownerUserId ?? null, now, input.include_delivered ?? false, scope.actor.kind === "agent" ? scope.actor.agentId : null,
+      input.delivery_ids ? JSON.stringify(input.delivery_ids) : null, input.from_seq ?? null])).rows;
+    for (const ownerUserId of new Set(rows.map(row => row.owner_user_id))) {
+      await deps.audit(tx, { workspaceId, ownerUserId }, "human_inbox.task_events_replayed", auditActor(scope.actor),
+        { count: rows.filter(row => row.owner_user_id === ownerUserId).length, include_delivered: input.include_delivered ?? false,
+          from_seq: input.from_seq ?? null });
+    }
+    return { replayed: rows.length };
+  });
+  if (result instanceof InboxError) throw result;
+  return result;
+}
+
+/**
+ * The read-only event feed, oldest first. It is gap-free: it stops before
+ * the first event whose transaction may still be open, so a cursor never
+ * moves past an event that commits later with a lower seq. The owner reads
+ * their own events; a controller reads events of owners and groups it holds
+ * a live event-receiving grant for.
+ */
+export async function feedTaskEvents(deps: TaskLedgerDeps, scope: { owner: InboxOwner; actor: TaskActor & { kind: "owner" } }
+  | { workspaceId: string; actor: TaskActor & { kind: "agent" } }, input: z.infer<typeof feedInputSchema> = {}) {
+  const limit = input.limit ?? 100, after = input.after_seq ?? 0;
+  const owner = "owner" in scope ? scope.owner : null;
+  const authorizedNow = await deps.database.transaction(async tx =>
+    owner ? authorized(deps, tx, owner, scope.actor) : scope.actor.authorize(tx));
+  if (!authorizedNow) throw new InboxError("not_found", 404);
+  const workspaceId = owner ? owner.workspaceId : (scope as { workspaceId: string }).workspaceId;
+  // Not in a transaction: the horizon must be this statement's own snapshot.
+  const rows = (await deps.database.query<{ seq: string; payload: Record<string, unknown> }>(`SELECT e.seq::text AS seq, e.payload
+    FROM human_inbox_events e
+    WHERE e.workspace_id=$1 AND e.seq>$2 AND e.xact_id < pg_snapshot_xmin(pg_current_snapshot())
+      AND ($3::text IS NULL OR e.owner_user_id=$3::uuid)
+      AND ($4::text IS NULL OR EXISTS (SELECT 1 FROM human_inbox_task_controllers c WHERE c.workspace_id=e.workspace_id
+        AND c.owner_user_id=e.owner_user_id AND c.agent_id=$4 AND c.revoked_at IS NULL AND c.receive_events
+        AND (c.task_group_id IS NULL OR c.task_group_id=e.task_group_id)))
+    ORDER BY e.seq LIMIT $5`,
+  [workspaceId, after, owner?.ownerUserId ?? null, scope.actor.kind === "agent" ? scope.actor.agentId : null, limit + 1])).rows;
+  // Stop at the first gap the horizon could still fill: everything returned is final in order.
+  const events = rows.slice(0, limit).map(row => ({ seq: Number(row.seq), event: row.payload }));
+  return { events, next_seq: events.length ? events[events.length - 1]!.seq : after, more: rows.length > limit };
+}
