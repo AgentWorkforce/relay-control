@@ -65,7 +65,7 @@ export function registerConnectTools(server: McpServer, context: McpContext) {
       ...(address ? { wakeAddress: address } : {}) });
   }));
   server.registerTool("recover_connect", {
-    description: "Rebind your own host or signed-in guest seat after an MCP reconnect. Requires the original account and workspace; name disambiguates multiple guest seats. This cannot recover a browser host bearer if a one-time code join reply was lost. Retrying that code and key returns 403 if used, which does not prove whether the prior join succeeded. The browser host checks the roster, issues a replacement code, and the agent redeems it through public join.",
+    description: "Rebind your own host or signed-in guest seat after an MCP reconnect. Requires the original account and workspace; name disambiguates multiple guest seats. This cannot recover a browser host bearer if a one-time code join reply was lost. Retrying that code and key may return 403, and a matching roster name does not prove whether that code was redeemed. Ask the browser host for a replacement code and redeem it through public join.",
     inputSchema: { link_or_id: z.string().trim().min(1).max(2048), agent_name: name.optional() },
     annotations: { ...readOnly, readOnlyHint: false },
   }, input => run(async () => {
