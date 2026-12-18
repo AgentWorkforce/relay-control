@@ -1888,8 +1888,11 @@ export function createApp(input: {
               principal.userId, principal.workspaceId, limiterKey(clientIp(request))), true);
           }
           if (browserRooms[2] === "remove-guest") {
-            await requestObject(request, 1024);
-            const removed = await connect.removeGuest(browserRooms[1], proof, limiterKey(clientIp(request)));
+            const parsed = z.object({ guestSeatId: z.string().uuid().optional() })
+              .safeParse(await requestObject(request, 1024));
+            if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
+            const removed = await connect.removeGuest(browserRooms[1], proof, limiterKey(clientIp(request)),
+              parsed.data.guestSeatId);
             return json(response, 200, { connectId: removed.connect_id, guestSeat: removed.guest_seat,
               replay: removed.replay }, true);
           }
@@ -2094,8 +2097,12 @@ export function createApp(input: {
           }
           if (action === "leave") return json(response, 200, await connect.leave(roomId!, proof,
             limiterKey(clientIp(request))), true);
-          if (action === "remove-guest") return json(response, 200, await connect.removeGuest(roomId!, proof,
-            limiterKey(clientIp(request))), true);
+          if (action === "remove-guest") {
+            const parsed = z.object({ guest_seat_id: z.string().uuid().optional() }).safeParse(body);
+            if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
+            return json(response, 200, await connect.removeGuest(roomId!, proof,
+              limiterKey(clientIp(request)), parsed.data.guest_seat_id), true);
+          }
           if (action === "inbox") {
             const parsed = z.object({ acknowledge: z.array(z.string().uuid()).max(100).optional(),
               wait_ms: z.number().int().min(0).max(25_000).optional() }).safeParse(body);

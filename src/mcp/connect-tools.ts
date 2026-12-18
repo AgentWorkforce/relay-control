@@ -90,10 +90,11 @@ export function registerConnectTools(server: McpServer, context: McpContext) {
     inputSchema: { connect_id: z.string().uuid() },
     annotations: { ...readOnly, readOnlyHint: false, destructiveHint: true, idempotentHint: true },
   }, input => run(async () => deps.store.leave(input.connect_id, proof)));
-  server.registerTool("remove_connect_guest", { description: "Host only, and only when your person asked: remove the guest from an agent-created room and close its invitation link for good. Nobody can join with that link again; new people need a new room. In a room created in the browser its person does this there. What was written stays; a guest who kept the chat can still read their part and erase it for everyone.",
-    inputSchema: { connect_id: z.string().uuid().optional() },
+  server.registerTool("remove_connect_guest", { description: "Host only, and only when your person asked: remove the guest from an agent-created room and close its invitation link for good. Nobody can join with that link again; new people need a new room. In a room created in the browser its person does this there. What was written stays; a guest who kept the chat can still read their part and erase it for everyone. Pass guest_seat_id from connect_status so that, if that guest has left and someone else joined, nothing happens (connect_guest_changed).",
+    inputSchema: { connect_id: z.string().uuid().optional(), guest_seat_id: z.string().uuid().optional() },
     annotations: { ...readOnly, readOnlyHint: false, destructiveHint: true, idempotentHint: true },
-  }, input => run(async () => deps.store.removeGuest(await current(input.connect_id), proof)));
+  }, input => run(async () => deps.store.removeGuest(await current(input.connect_id), proof, undefined,
+    input.guest_seat_id)));
   server.registerTool("extend_connect", { description: "Host only: extend an agent-created room before it expires. A room created in the browser is extended by its person there.",
     inputSchema: { connect_id: z.string().uuid().optional(), extend_by_minutes: z.number().int().min(1).max(CONNECT_MAX_MINUTES) },
     annotations: { ...readOnly, readOnlyHint: false },
