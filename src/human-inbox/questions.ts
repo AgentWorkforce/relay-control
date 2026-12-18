@@ -3,6 +3,8 @@ import type { Database, SqlExecutor } from "../database.js";
 import { memberRole, mintId, recordDelegationAudit } from "../delegation/service.js";
 import { enforceInboxCreationRate, enqueueInboxAlerts, InboxError, lockInboxQuota } from "./engine.js";
 import { signalInboxAlerts } from "./alert-wake.js";
+import { dedupedView, linkTaskRequest, openDedupeHolder, sameTaskLineage, withTaskView, type TaskEscalation,
+  type TaskLineage } from "./task-ledger.js";
 
 export const severitySchema = z.enum(["blocking", "urgent", "normal"]);
 export type Severity = z.infer<typeof severitySchema>;
@@ -61,8 +63,14 @@ export class InboxKeyConflict extends Error {}
 export class InboxMembershipGone extends Error {}
 export class InboxQuestionExpired extends Error {}
 
+/**
+ * `options.task` attaches Task Ledger lineage (task-ledger.ts); with a
+ * dedupe_key, an open item holding it is returned instead of a new one.
+ * `options.escalation` marks an orchestrator-filed escalation card.
+ */
 export async function openQuestion(database: Database, owner: Owner, requester: Requester,
-  input: z.infer<typeof questionInputSchema>, clock?: () => Date) {
+  input: z.infer<typeof questionInputSchema>, clock?: () => Date,
+  options: { task?: TaskLineage; escalation?: TaskEscalation } = {}) {
   if (input.inbox_version === 1 && (input.expires_in_minutes ?? 60) > 1440) throw new InboxError("invalid_expiry", 400);
   const lifetime = input.expires_in_minutes === undefined ? input.inbox_version === 1 ? 3_600_000 : null : input.expires_in_minutes * 60_000;
   const result=await database.transaction(async tx => {
@@ -78,7 +86,14 @@ export async function openQuestion(database: Database, owner: Owner, requester: 
     if (replay) {
       const previousLifetime = replay.expires_at === null ? null : new Date(replay.expires_at).getTime() - new Date(replay.created_at).getTime();
       if (replay.question !== input.question || replay.severity !== input.severity || previousLifetime !== lifetime) throw new InboxKeyConflict();
-      return view(replay, now);
+      if (!await sameTaskLineage(tx, owner, replay.id, options.task, options.escalation?.kind)) throw new InboxKeyConflict();
+      return options.task ? withTaskView(tx, owner, view(replay, now)) : view(replay, now);
+    }
+    if (options.task?.dedupe_key) {
+      const holder = await openDedupeHolder(tx, owner, options.task.dedupe_key, now);
+      if (holder && holder.itemKind !== "question") throw new InboxError("dedupe_kind_conflict", 409);
+      if (holder) return dedupedView(await withTaskView(tx, owner, view(holder.row as unknown as QuestionRow, now)),
+        holder.row.requester_agent_id === requester.agentId);
     }
     await enforceInboxCreationRate(tx,owner,requester.agentId);
     const quota = (await tx.query<{ total: string; per_agent: string }>(`SELECT count(*)::text AS total,
@@ -97,11 +112,16 @@ export async function openQuestion(database: Database, owner: Owner, requester: 
     )).rows[0];
     if (inserted) {
       await tx.query("UPDATE human_inbox_questions SET inbox_version=$2 WHERE id=$1", [inserted.id, input.inbox_version ?? 0]);
+      if (options.task) await linkTaskRequest(tx, owner, { requestId: inserted.id, task: options.task,
+        createdByAgentId: requester.agentId, now, escalation: options.escalation });
       await recordDelegationAudit(tx, { ...owner, event: "human_inbox.requested", actorUserId: owner.ownerUserId,
         actorAgentId: requester.agentId, authMethod: "mcp", data: { request_id: inserted.id, kind: "question", severity: input.severity,
-          client: "mcp", expires_at: expiresAt?.toISOString() ?? null } });
+          client: "mcp", expires_at: expiresAt?.toISOString() ?? null,
+          ...(options.task ? { task_id: options.task.task_id, dedupe_key: options.task.dedupe_key ?? null } : {}),
+          ...(options.escalation ? { escalation_kind: options.escalation.kind, filed_by: options.escalation.filedByAgentId,
+            origin_agent_id: options.task?.origin_agent_id ?? null } : {}) } });
       await enqueueInboxAlerts(tx, owner, inserted.id, input.severity);
-      return view(inserted, now);
+      return options.task ? withTaskView(tx, owner, view(inserted, now)) : view(inserted, now);
     }
     const existing = (await tx.query<QuestionRow>(
       `SELECT ${COLUMNS} FROM human_inbox_questions
@@ -112,7 +132,8 @@ export async function openQuestion(database: Database, owner: Owner, requester: 
     const existingLifetime = existing.expires_at === null ? null
       : new Date(existing.expires_at).getTime() - new Date(existing.created_at).getTime();
     if (existingLifetime !== lifetime) throw new InboxKeyConflict();
-    return view(existing, await questionTime(tx, clock));
+    if (!await sameTaskLineage(tx, owner, existing.id, options.task, options.escalation?.kind)) throw new InboxKeyConflict();
+    return options.task ? withTaskView(tx, owner, view(existing, await questionTime(tx, clock))) : view(existing, await questionTime(tx, clock));
   });
   if(input.severity!=="normal")signalInboxAlerts();
   return result;
