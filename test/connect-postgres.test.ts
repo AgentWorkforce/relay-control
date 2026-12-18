@@ -123,3 +123,29 @@ test("real Postgres: a join racing a removal never ends up inside a closed room"
     assert.equal(status.participants.filter(one => one.side === "guest").length, 0);
   }
 });
+
+test("real Postgres: a named removal racing the guest's leave and a new join never removes the newcomer", options, async t => {
+  const { database, writer, userId, organizationId, workspaceId } = await connectDatabase(t);
+  const other = new ConnectStore(database);
+  for (let round = 0; round < 10; round++) {
+    const binding = `host-${randomUUID()}`;
+    const { connect_id: id } = await writer.create({ organizationId, workspaceId, userId, binding,
+      task: "Race", name: "host", minutes: 60, origin: "https://example.test" });
+    const first = await writer.join({ roomId: id, name: "first", joinKey: randomUUID().repeat(2) });
+    const seen = (await writer.status(id, { binding })).guest_seat_id!;
+    const [removed, swapped] = await Promise.allSettled([writer.removeGuest(id, { binding }, undefined, seen),
+      (async () => { await other.leave(id, { token: first.token });
+        return other.join({ roomId: id, name: "second", joinKey: randomUUID().repeat(2) }); })()]);
+    const status = await writer.status(id, { binding });
+    if (removed.status === "fulfilled") {
+      // The first guest was removed before leaving: the link closed and nobody new got in.
+      assert.equal(swapped.status, "rejected");
+      assert.equal(status.guest_seat, "closed");
+    } else {
+      assert.match((removed.reason as { code: string }).code, /^connect_(guest_changed|no_guest)$/);
+      assert.notEqual(status.guest_seat, "closed", "a refused removal closes nothing");
+      if (swapped.status === "fulfilled") assert.equal(status.guest_seat, "taken", "the newcomer keeps the seat");
+    }
+  }
+});
+

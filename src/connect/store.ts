@@ -110,6 +110,15 @@ async function guestSeatOf(tx: SqlExecutor, room: Pick<Room, "id" | "joins_close
   // A guest comes first: a replica from before this rule may let one in behind a closed link, and the host must see that.
   return guest.rows.length ? "taken" : room.joins_closed_at ? "closed" : "open";
 }
+/**
+ * The host names the guest it means to remove, so a removal decided against one guest cannot hit the next.
+ * The seat ID carries no authority and only the host sees it; in an older room with several guests, the first.
+ */
+async function currentGuestId(tx: SqlExecutor, roomId: string): Promise<string | null> {
+  const guest = await tx.query<{ id: string }>(`SELECT id FROM relay_connect_seats WHERE room_id=$1 AND role='guest'
+    AND left_at IS NULL ORDER BY joined_at,id LIMIT 1`, [roomId]);
+  return guest.rows[0]?.id ?? null;
+}
 export type SeatProof = { binding?: string; token?: string; claim?: string;
   /** Set only from an authenticated personal session, never from request data. */
   host?: { userId: string; workspaceId: string } };
@@ -721,7 +730,7 @@ export class ConnectStore {
    * The host takes the guest out and closes the link for good: whoever holds it could otherwise come straight back.
    * The guest keeps what it saw if it kept the chat, and may erase that. An agent in a browser's room cannot do this.
    */
-  async removeGuest(roomId: string, proof: SeatProof, address?: string) {
+  async removeGuest(roomId: string, proof: SeatProof, address?: string, guestSeatId?: string) {
     const committed = await this.admitted(roomId, proof, "remove-guest", () => this.roomTransaction(async tx => {
       const room = await roomFor(tx, roomId, true); active(room, this.now());
       const seat = await seatFor(tx, roomId, proof);
@@ -731,6 +740,9 @@ export class ConnectStore {
         AND left_at IS NULL ORDER BY joined_at,id FOR UPDATE`, [roomId]);
       if (!guests.rows.length && room.joins_closed_at) return { replay: true, notices: [] as ConnectWake[] };
       if (!guests.rows.length) throw new ConnectError("connect_no_guest", 409);
+      // The guest the host decided about has gone, and someone else may hold the seat: change nothing.
+      if (guestSeatId !== undefined && !guests.rows.some(guest => guest.id === guestSeatId))
+        throw new ConnectError("connect_guest_changed", 409);
       await tx.query(`UPDATE relay_connect_rooms SET joins_closed_at=COALESCE(joins_closed_at,$2) WHERE id=$1`, [roomId, this.now()]);
       return { replay: false, notices: await this.vacate(tx, room, guests.rows, "The host removed the guest.", true) };
     }), address, false, true);
@@ -867,7 +879,8 @@ export class ConnectStore {
         role: seat.role, participants: roster.rows.map(row => ({ ...row, side: row.role,
           joined_at: row.joined_at.toISOString() })),
         saved: room.save_enabled,
-        ...(seat.role === "host" ? { guest_seat: await guestSeatOf(this.db, room) } : {}) };
+        ...(seat.role === "host" ? { guest_seat: await guestSeatOf(this.db, room),
+          guest_seat_id: await currentGuestId(this.db, roomId) } : {}) };
     }, address);
   }
 
@@ -1210,7 +1223,8 @@ export class ConnectStore {
         endedAt: room.ended_at?.toISOString() ?? null,
         state: roomActive ? "active" : room.state === "active" ? "expired" : room.state,
         role: access.rows[0]!.role, saved: room.save_enabled, participants, participantsNextCursor,
-        ...(roomActive && access.rows[0]!.role === "host" ? { guestSeat: await guestSeatOf(tx, room) } : {}),
+        ...(roomActive && access.rows[0]!.role === "host" ? { guestSeat: await guestSeatOf(tx, room),
+          guestSeatId: await currentGuestId(tx, roomId) } : {}),
         ...(publicLink && access.rows[0]!.role === "host" && roomActive ? { link: publicLink } : {}) };
       const page: Array<{ seq: number; sender: string; text: string; createdAt: string;
         side?: "host" | "guest" }> = [];

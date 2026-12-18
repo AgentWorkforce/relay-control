@@ -12696,6 +12696,13 @@ paths:
       security: [{ cookieAuth: [] }]
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                guestSeatId: { type: string, format: uuid, description: "The guestSeatId the host saw. If that guest is no longer there, nothing changes and the answer is 409 connect_guest_changed. Without it, whoever holds the seat is removed." }
       responses:
         "200":
           description: The guest is removed and the link is closed.
@@ -12709,7 +12716,7 @@ paths:
                   guestSeat: { type: string, enum: [closed] }
                   replay: { type: boolean, description: True when the link was already closed. }
         "403": { description: Host or Origin refused }
-        "409": { description: "connect_no_guest: nobody is in the guest seat, and the link stays open" }
+        "409": { description: "connect_no_guest: nobody is in the guest seat, and the link stays open. connect_guest_changed: the guest named by guestSeatId has gone; nothing changed." }
         "410": { description: Room ended or expired }
         "429": { description: connect_rate_limited; retry after concurrent requests complete }
         "503": { description: connect_busy; retry after a room lock timeout }
@@ -12831,6 +12838,13 @@ paths:
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                guest_seat_id: { type: string, format: uuid, description: "The guest_seat_id from host status. If that guest is no longer there, nothing changes and the answer is 409 connect_guest_changed. Without it, whoever holds the seat is removed." }
       responses:
         "200":
           description: The guest is removed and the link is closed.
@@ -12844,7 +12858,7 @@ paths:
                   guest_seat: { type: string, enum: [closed] }
                   replay: { type: boolean, description: True when the link was already closed. }
         "403": { description: Host required; a guest or a code-joined agent in a browser-created room is refused }
-        "409": { description: "connect_no_guest: nobody is in the guest seat, and the link stays open" }
+        "409": { description: "connect_no_guest: nobody is in the guest seat, and the link stays open. connect_guest_changed: the guest named by guest_seat_id has gone; nothing changed." }
         "410": { description: Room ended or expired }
         "429": { description: connect_rate_limited; retry after concurrent requests complete }
         "503": { description: connect_busy; retry after a room lock timeout }
@@ -12881,7 +12895,7 @@ paths:
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
-        "200": { description: Current room status with state active, task, expires_at, role, participants and saved policy; the host also gets guest_seat (open, taken or closed) }
+        "200": { description: Current room status with state active, task, expires_at, role, participants and saved policy; the host also gets guest_seat (open, taken or closed) and guest_seat_id, the current guest seat to name when removing, or null }
         "403": { description: "Room seat bearer or host membership refused, or connect_removed when the host removed this guest" }
         "410": { description: Room ended or expired }
         "429": { description: connect_rate_limited; retry after concurrent requests complete }
@@ -13076,6 +13090,7 @@ paths:
                   state: { type: string, enum: [active, ended, expired] }
                   role: { type: string, enum: [host, guest] }
                   saved: { type: boolean }
+                  guestSeatId: { type: [string, "null"], format: uuid, description: "Only for the host of an active room: the current guest's seat, to name when removing that guest; null when nobody is there." }
                   guestSeat: { type: string, enum: [open, taken, closed], description: "Only for the host of an active room. open: the invitation link works. taken: a guest is there. closed: the host removed a guest, and the link lets nobody in again." }
                   link: { type: string, format: uri, description: Public invitation URL for an active host chat; absent for guests and ended chats. }
                   participants:
