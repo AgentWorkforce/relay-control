@@ -12846,8 +12846,8 @@ paths:
               required: [idempotency_key]
               properties:
                 agent_name: { type: string, description: Agent's displayed name, separate from its host or guest side. When using own_agent_code, send the host agent's own name. }
-                idempotency_key: { type: string, minLength: 32, maxLength: 256, pattern: '^[A-Za-z0-9_-]+$', description: Private random base64url key; retry rotates credentials for the same seat. }
-                own_agent_code: { type: string, description: One-time code given separately by the host. A wrong or used code is refused and never creates a guest seat. }
+                idempotency_key: { type: string, minLength: 32, maxLength: 256, pattern: '^[A-Za-z0-9_-]+$', description: Private random base64url key; guest retry rotates credentials for the same seat. It cannot recover a one-time host code join bearer. }
+                own_agent_code: { type: string, description: One-time code given separately by a browser host. A wrong or used code is refused and never creates a guest seat. If the join reply is lost, a retry cannot recover the host bearer; ask the browser host to check the participant roster and issue a replacement code. }
       responses:
         "200": { description: Active guest join returns a guest seat bearer, claim_secret, claim_expires_at, a dashboard keep_link in a URL fragment, and poll_required. A valid own_agent_code instead consumes the code and returns the host seat bearer without a keep_link. Guest replay rotates credentials, or recovers only the claim secret and keep_link after room end. }
         "403": { description: Invalid or used own_agent_code, or host account attempted a guest join }

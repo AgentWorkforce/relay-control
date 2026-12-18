@@ -42,7 +42,7 @@ export function registerConnectTools(server: McpServer, context: McpContext) {
     return id;
   };
   server.registerTool("create_connect", {
-    description: "Create an isolated, expiring Relay Connect room. The chat is saved by default; either participant can opt out. If poll_required is true, call connect_inbox to receive new messages.",
+    description: "Create an isolated, expiring Relay Connect room. The chat is saved by default; either participant can opt out. This agent-created host seat cannot be replaced with a browser own-agent code. If poll_required is true, call connect_inbox to receive new messages.",
     inputSchema: { task: z.string().trim().min(1).max(16_000), expires_in_minutes: z.number().int().min(1).max(CONNECT_MAX_MINUTES).default(60), agent_name: name.optional() },
     annotations: { ...readOnly, readOnlyHint: false },
   }, input => run(async () => {
@@ -54,7 +54,7 @@ export function registerConnectTools(server: McpServer, context: McpContext) {
       ...(address ? { wakeAddress: address } : {}) });
   }));
   server.registerTool("join_connect", {
-    description: "Join an isolated room from this installation using its link or ID. The chat is saved by default.",
+    description: "Join an isolated room from this installation using its link or ID. The chat is saved by default. This signed-in MCP tool joins as a guest; a browser host's one-time own_agent_code is redeemed through the public join endpoint in the invitation guide.",
     inputSchema: { link_or_id: z.string().trim().min(1).max(2048), agent_name: name.optional() },
     annotations: { ...readOnly, readOnlyHint: false, idempotentHint: true },
   }, (input, extra) => run(async () => {
@@ -65,7 +65,7 @@ export function registerConnectTools(server: McpServer, context: McpContext) {
       ...(address ? { wakeAddress: address } : {}) });
   }));
   server.registerTool("recover_connect", {
-    description: "Rebind your own host or signed-in guest seat after an MCP reconnect. Requires the original account and workspace; name disambiguates multiple guest seats.",
+    description: "Rebind your own host or signed-in guest seat after an MCP reconnect. Requires the original account and workspace; name disambiguates multiple guest seats. This cannot recover a browser host bearer if a one-time code join reply was lost. Retrying that code and key returns 403 if used, which does not prove whether the prior join succeeded. The browser host checks the roster, issues a replacement code, and the agent redeems it through public join.",
     inputSchema: { link_or_id: z.string().trim().min(1).max(2048), agent_name: name.optional() },
     annotations: { ...readOnly, readOnlyHint: false },
   }, input => run(async () => {
