@@ -453,5 +453,111 @@ export async function runOwnerInboxTaskLedgerContract(f) {
       assert.equal(links.find(l=>l.request_id===next.request_id).dedupe_released_at,null,end);
     }
   });
+
+  // Hook 2: controllers, auto-resolve and dismiss.
+  const group=uuid(9001),otherGroup=uuid(9002);
+  const resolution=(extra={})=>({resolution:"auto_resolved",reason:"agent_recovered",evidence_ref:"ledger:heartbeat/1",idempotency_key:key(),...extra});
+  const linked=(agent="task-agent",extra={})=>f.ask(agent,{idempotency_key:key(),task:task({task_group_id:group,orchestrator_id:"orchestrator",...extra})});
+  await check("resolution input requires a reason and evidence",async()=>{
+    for(const bad of [{...resolution(),evidence_ref:undefined},{...resolution(),reason:"other"},{...resolution(),reason:"owner_dismissed"},
+      {...resolution(),resolution:"approved"},{...resolution(),extra:true}])assert.equal(f.parseResolve(bad).success,false,JSON.stringify(bad));
+    assert.equal(f.parseResolve(resolution({reason:"other",reason_detail:"ledger says done"})).success,true);
+  });
+  await check("controllers are owner-managed, repeat-safe and revocable",async()=>{
+    const first=await f.grant("controller-probe","orchestrator",group),again=await f.grant("controller-probe","orchestrator",group);
+    assert.equal(again.controller_id,first.controller_id);assert.match(first.controller_id,/^itc_[a-f0-9]{32}$/u);
+    assert.ok((await f.controllers()).controllers.some(c=>c.controller_id===first.controller_id));
+    assert.ok((await f.revokeController(first.controller_id)).revoked_at);
+    assert.equal((await f.controllers()).controllers.some(c=>c.controller_id===first.controller_id),false);
+    assert.notEqual((await f.grant("controller-probe","orchestrator",group)).controller_id,first.controller_id);
+  });
+  await check("only the requester and the owner's scoped controllers may resolve, without an existence oracle",async()=>{
+    const q=await linked(),unlinked=await f.ask("task-agent",{idempotency_key:key()});
+    for(const agent of ["stranger","orchestrator","reconciler"])await assert.rejects(f.resolve(agent,q.request_id,resolution()),error("not_found",404),agent);
+    await assert.rejects(f.resolve("stranger","huq_missingrequest01",resolution()),error("not_found",404));
+    await f.grant("orchestrator","orchestrator",otherGroup);
+    await assert.rejects(f.resolve("orchestrator",q.request_id,resolution()),error("not_found",404));
+    await f.grant("named-elsewhere","orchestrator",group);
+    await assert.rejects(f.resolve("named-elsewhere",q.request_id,resolution()),error("not_found",404));
+    // Fail-closed (T2273): the card's claimed orchestrator_id confers nothing, even to a registered orchestrator.
+    const scoped=await f.grant("orchestrator","orchestrator",group);
+    await assert.rejects(f.resolve("orchestrator",q.request_id,resolution()),error("not_found",404));
+    const own=await f.ask("orchestrator",{idempotency_key:key(),task:task({task_group_id:group,orchestrator_id:"orchestrator"})});
+    assert.equal((await f.resolve("orchestrator",own.request_id,resolution())).resolution.actor_kind,"requester");
+    assert.equal((await f.resolve("task-agent",q.request_id,resolution())).resolution.actor_kind,"requester");
+    const reconciler=await f.grant("reconciler","reconciler",null),r=await linked();
+    await assert.rejects(f.resolve("reconciler",unlinked.request_id,resolution()),error("not_found",404));
+    assert.equal((await f.resolve("reconciler",r.request_id,resolution())).resolution.actor_kind,"reconciler");
+    assert.equal((await f.resolve("task-agent",unlinked.request_id,resolution())).resolution.actor_kind,"requester");
+    await f.revokeController(reconciler.controller_id);await f.revokeController(scoped.controller_id);
+    const after=await linked();
+    await assert.rejects(f.resolve("reconciler",after.request_id,resolution()),error("not_found",404));
+    await assert.rejects(f.resolve("orchestrator",after.request_id,resolution()),error("not_found",404));
+    await f.grant("reconciler","reconciler",null);
+  });
+  await check("a replay returns the recorded outcome and any other replay conflicts",async()=>{
+    const q=await linked(),body=resolution();
+    const first=await f.resolve("reconciler",q.request_id,body),again=await f.resolve("reconciler",q.request_id,body);
+    assert.equal(first.replayed,false);assert.equal(again.replayed,true);assert.deepEqual(again.resolution,first.resolution);
+    for(const change of [{evidence_ref:"ledger:other"},{idempotency_key:key()},{resolution:"dismissed"},{reason:"pr_unblocked"}])
+      await assert.rejects(f.resolve("reconciler",q.request_id,{...body,...change}),error("resolution_conflict",409));
+    await assert.rejects(f.resolve("task-agent",q.request_id,body),error("resolution_conflict",409));
+  });
+  await check("a human decision, an origin cancel or an expiry is never overwritten",async()=>{
+    const answered=await linked();await f.decide(answered.request_id,"answer","private resolution answer");
+    await assert.rejects(f.resolve("reconciler",answered.request_id,resolution()),error("already_decided",409));
+    assert.equal((await f.get(answered.request_id)).answer,"private resolution answer");
+    const approved=await f.requestApproval("task-agent",{idempotency_key:key(),task:task({task_group_id:group})});
+    await f.decide(approved.request_id,"approve");
+    await assert.rejects(f.resolve("reconciler",approved.request_id,resolution()),error("already_decided",409));
+    assert.equal((await f.get(approved.request_id)).status,"approved");
+    const cancelled=await linked();await f.cancel(cancelled.request_id,"task-agent");
+    await assert.rejects(f.resolve("reconciler",cancelled.request_id,resolution()),error("already_decided",409));
+    assert.equal((await f.get(cancelled.request_id)).task.resolution,null);
+    assert.equal((await f.get(cancelled.request_id)).task.decisions[0].resolution,"cancelled");
+    const expiring=await f.ask("task-agent",{idempotency_key:key(),expires_in_minutes:1,task:task({task_group_id:group})});f.advance(60_001);
+    await assert.rejects(f.resolve("reconciler",expiring.request_id,resolution()),error("expired",409));
+    assert.equal((await f.get(expiring.request_id)).status,"expired");
+  });
+  await check("resolution cancels with its reason, mints nothing and spends outstanding cards",async()=>{
+    const a=await f.requestApproval("task-agent",{idempotency_key:key(),task:task({task_group_id:group})}),before=await f.approvalCount();
+    const card=await f.prepare(a.request_id,"approve");
+    const resolved=await f.resolve("reconciler",a.request_id,resolution({reason:"pr_unblocked",evidence_ref:"https://github.example.test/acme/web/pull/7"}));
+    assert.equal(resolved.status,"cancelled");assert.equal(resolved.task.resolution.reason,"pr_unblocked");
+    await assert.rejects(f.confirm(a.request_id,card),error("already_decided",409));
+    assert.equal(await f.approvalCount(),before);
+    const view=await f.get(a.request_id);
+    assert.equal(view.status,"cancelled");assert.equal(view.approval_id,null);assert.equal(view.task.resolution.resolution,"auto_resolved");
+    assert.deepEqual(view.task.decisions,[{id:a.request_id,owner:f.owner.ownerUserId,action:"approval",status:"resolved",resolution:"auto_resolved",evidence:[{kind:"owner_inbox_request",request_id:a.request_id}]}]);
+    assert.equal((await f.list()).items.some(i=>i.request_id===a.request_id),false);
+  });
+  await check("racing human confirmation and resolution have exactly one winner",async()=>{
+    for(let i=0;i<4;i++){
+      const a=await f.requestApproval("task-agent",{idempotency_key:key(),task:task({task_group_id:group})}),before=await f.approvalCount();
+      const card=await f.prepare(a.request_id,"approve");
+      const results=await Promise.allSettled([f.confirm(a.request_id,card),f.resolve("reconciler",a.request_id,resolution())]);
+      assert.equal(results.filter(r=>r.status==="fulfilled").length,1);
+      assert.equal(results.find(r=>r.status==="rejected").reason.status,409);
+      const status=(await f.get(a.request_id)).status;
+      assert.equal(await f.approvalCount(),before+(status==="approved"?1:0));
+      assert.ok(status==="approved"||status==="cancelled");
+    }
+  });
+  await check("origin-only cancel is unchanged and owner dismissal needs no evidence",async()=>{
+    const q=await linked();
+    await assert.rejects(f.cancel(q.request_id,"reconciler"),error("not_found",404));
+    const dismissed=await f.dismiss(q.request_id,{idempotency_key:key(),reason_detail:"not needed"});
+    assert.equal(dismissed.resolution.resolution,"dismissed");assert.equal(dismissed.resolution.reason,"owner_dismissed");
+    assert.equal(dismissed.resolution.actor_kind,"owner");assert.equal(dismissed.resolution.evidence_ref,null);
+  });
+  await check("resolutions and controller changes are audited without answers",async()=>{
+    const events=await f.audit();
+    for(const event of ["human_inbox.auto_resolved","human_inbox.dismissed","human_inbox.task_controller_granted","human_inbox.task_controller_revoked"])
+      assert.ok(events.some(e=>e.event===event),event);
+    const resolved=events.find(e=>e.event==="human_inbox.auto_resolved");
+    assert.equal(resolved.data.before_status,"pending");assert.equal(resolved.data.after_status,"cancelled");
+    assert.ok(resolved.data.evidence_ref);assert.ok(resolved.data.reason);assert.ok(resolved.data.actor_kind);
+    assert.equal(JSON.stringify(events).includes("private resolution answer"),false);
+  });
   return checked;
 }

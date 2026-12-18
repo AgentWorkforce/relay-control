@@ -1,6 +1,6 @@
 import { InboxError } from "../human-inbox/engine.js";
 import * as humanInbox from "../human-inbox/questions.js";
-import { taskLineageSchema, withTaskView, type TaskLineage } from "../human-inbox/task-ledger.js";
+import { resolveInputSchema, resolveOwnerRequest, taskLineageSchema, withTaskView, type TaskLineage } from "../human-inbox/task-ledger.js";
 import { DAY_MS } from "./chatgpt-events/protocol.js";
 import { MAX_CHAT_NAMES, pruneChatSessions } from "./chatgpt-events/identities.js";
 import { isBindingOwnedIdentity } from "../messaging/binding-identities.js";
@@ -2357,6 +2357,33 @@ function createRelayService(context: McpContext) {
         });
       } catch (error) {
         throw new RelayToolError(error instanceof InboxError ? error.code : "Owner request cancellation unavailable");
+      }
+    },
+
+    /** resolve_owner_request: Task Ledger hook 2, as this session's own Relay identity, within the caller's own owner's inbox. */
+    async resolveOwnerRequest(input: Record<string, unknown> & { request_id: string; as?: string }) {
+      const ownerUserId = approvalRequestOwner();
+      const { request_id: requestId, as, ...body } = input;
+      const parsed = resolveInputSchema.safeParse(body);
+      if (!parsed.success) throw new RelayToolError(`invalid_request: ${parsed.error.issues[0]?.path.join(".") || "request"}: ${parsed.error.issues[0]?.message}. Nothing was changed.`);
+      const requester = await existingRequesterIdentity(as);
+      if (!requester) throw new RelayToolError("Request not found");
+      const { ownerInbox } = await import("../human-inbox/requests.js");
+      const { InboxError } = await import("../human-inbox/engine.js");
+      try {
+        return await resolveOwnerRequest(ownerInbox(database, context.origin, context.now).deps, { workspaceId, ownerUserId }, requestId, {
+          kind: "agent", authMethod: "mcp", client: ownerHash(context.relay.sessionId ?? "mcp"), agentId: requester.agentId,
+          authorize: async tx => {
+            if (!oauth) return true;
+            const query = tx as SqlExecutor;
+            await oauth.lock(query);
+            const live = await existingRequesterIdentity(as, query);
+            return live?.agentId === requester.agentId;
+          },
+        }, parsed.data);
+      } catch (error) {
+        throw new RelayToolError(error instanceof InboxError ? error.code === "not_found" ? "Request not found" : error.code
+          : "Owner request resolution unavailable");
       }
     },
 
