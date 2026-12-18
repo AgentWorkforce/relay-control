@@ -1,5 +1,5 @@
 import { inboxKeySchema, questionIdSchema, questionInputSchema, severitySchema } from "../human-inbox/questions.js";
-import { taskLineageSchema } from "../human-inbox/task-ledger.js";
+import { RESOLUTION_REASONS, taskLineageSchema } from "../human-inbox/task-ledger.js";
 import { randomUUID } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -254,6 +254,19 @@ export function registerRelayMessaging(base: McpServer, context: McpContext): vo
     inputSchema: { request_id: z.string().regex(/^(apq|huq)_[A-Za-z0-9]{8,64}$/u), as },
     annotations: { ...annotations, readOnlyHint: false, idempotentHint: false },
   }, input => run(service => service.cancelOwnerRequest(input.request_id, input.as)));
+  server.registerTool("resolve_owner_request", {
+    description: [
+      "Clear a still-pending owner question or approval that no longer needs your owner, with a required reason and evidence: the agent recovered, the PR unblocked, delivery was acknowledged.",
+      "This never approves, denies or answers anything; the request becomes cancelled with your recorded reason. A request your owner already decided is left as it is.",
+      "Allowed for your own requests, and for Task Ledger requests when your owner registered you as their reconciler, or as the orchestrator the request names. Retrying with the same idempotency_key returns the recorded outcome.",
+    ].join(" "),
+    inputSchema: { request_id: z.string().regex(/^(apq|huq)_[A-Za-z0-9]{8,64}$/u),
+      resolution: z.enum(["auto_resolved", "dismissed"]).describe("auto_resolved when the underlying condition cleared; dismissed when the card is moot."),
+      reason: z.enum(RESOLUTION_REASONS), reason_detail: z.string().optional().describe("At most 500 characters; required when reason is other."),
+      evidence_ref: z.string().describe("What shows the card is stale: a URL or ledger reference, at most 512 characters."),
+      idempotency_key: inboxKeySchema, as },
+    annotations: { ...annotations, readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+  }, input => run(service => service.resolveOwnerRequest(input)));
   server.registerTool("request_owner_approval", {
     description: [
       "Ask your owner to approve exact actions (a Tier O approval request). This grants nothing: it returns a request_id and an approve_url to give your owner, who approves or denies in their own signed-in Agent Relay session. Nothing is approved until they do.",
