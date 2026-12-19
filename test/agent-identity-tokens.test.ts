@@ -599,6 +599,21 @@ test("admission: header bearer on the shared-sessions facade only, live, unexpir
     "UPDATE workspace_api_tokens SET purpose = 'agent-runtime', agent_name = NULL WHERE id = $1", [agent.id]));
 });
 
+test("a guest creator cannot receive a new workspace agent question", async t => {
+  const env = await setup(t, { approvalsPageEnabled: true });
+  const creator = await env.addMember("creator@example.test", "admin");
+  const token = await env.deviceToken(creator, env.workspaceId);
+  const actor = await env.mintAgent("guest-creator-bot", {}, env.workspaceId, token);
+  await env.database.query("UPDATE organization_memberships SET role='guest' WHERE organization_id=$1 AND user_id=$2",
+    [env.organizationId, creator]);
+  const result = (await env.call(actor.accessToken, "ask_owner_question", {
+    question: "Which branch?", severity: "urgent", idempotency_key: "guest-creator",
+  })).body.result.structuredContent;
+  const answered = await answerQuestion(env.database, { workspaceId: env.workspaceId, ownerUserId: env.ownerId },
+    result.request_id, "main", "session");
+  assert.equal(answered?.status, "answered");
+});
+
 test("unjoined workspace agent answers and replay stay stable across creator departure and rejoin", async t => {
   const env = await setup(t, { approvalsPageEnabled: true });
   const creator = await env.addMember("creator@example.test", "admin");

@@ -84,7 +84,7 @@ async function lockQuestionOwner(tx: SqlExecutor, caller: QuestionCaller): Promi
     `SELECT m.user_id, a.created_by_user_id FROM agent_identities a
        JOIN organization_memberships m ON m.organization_id = a.organization_id
       WHERE a.id = $1 AND a.workspace_id = $2 AND a.organization_id = $3
-        AND (m.user_id = a.created_by_user_id OR m.role = 'owner')
+        AND m.role <> 'guest' AND (m.user_id = a.created_by_user_id OR m.role = 'owner')
       ORDER BY (m.user_id IS DISTINCT FROM a.created_by_user_id), m.created_at, m.user_id
       LIMIT 1 FOR SHARE OF m`, [caller.agentIdentityId, caller.workspaceId, caller.organizationId],
   )).rows;

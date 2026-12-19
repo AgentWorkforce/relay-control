@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
-import { decryptSecret, encryptSecret, secureEqual, type EncryptionKeyring } from "../crypto.js";
+import { lockUser } from "../tenancy.js";
+import { decryptSecret, encryptSecret, hashSecret, secureEqual, type EncryptionKeyring } from "../crypto.js";
 import type { Database, SqlExecutor } from "../database.js";
 import { normalizeDesktopSourceId } from "../desktop-source-id.js";
 import {
@@ -144,7 +145,8 @@ type Identity = z.infer<typeof identity>;
 type AttestationKey = z.infer<typeof attestationKey>;
 
 type Access = {
-  principal: { userId: string; scopes: string[]; pendingHandoff?: boolean; handoff?: boolean; tokenFamilyId?: string };
+  token?: string;
+  principal: { sessionId?: string; userId: string; scopes: string[]; pendingHandoff?: boolean; handoff?: boolean; tokenFamilyId?: string };
   workspace: { id: string; organizationId: string; relaycastWorkspaceId: string; relaycastApiKey: string };
 };
 
@@ -361,8 +363,22 @@ async function replace(
 ): Promise<void> {
   const { workspace, principal } = access;
   await database.transaction(async (tx: SqlExecutor) => {
+    // Credential changes lock the user before revoking sessions and
+    // clearing bindings. Never restore a worker with a pre-revocation PUT.
+    const hasWorker = rows.some(row => row.nodeClaimId);
+    if (hasWorker) await lockUser(tx, principal.userId);
     // Serialize syncs for one owner+source.
     await tx.query(`SELECT pg_advisory_xact_lock(hashtext($1))`, [`desktop-identities:${workspace.id}:${principal.userId}:${sourceId}`]);
+    if (hasWorker) {
+      const live = access.token && principal.sessionId && principal.tokenFamilyId &&
+        (await tx.query(`SELECT id FROM token_sessions
+          WHERE id=$1 AND user_id=$2 AND organization_id=$3 AND workspace_id=$4
+            AND token_family_id=$5 AND access_token_hash=$6 AND revoked_at IS NULL
+            AND access_token_expires_at > clock_timestamp() AND 'cli:auth'=ANY(scopes)
+          FOR SHARE`, [principal.sessionId, principal.userId, workspace.organizationId,
+          workspace.id, principal.tokenFamilyId, hashSecret(access.token)])).rows[0];
+      if (!live) throw new SyncError(401, "unauthorized", "Desktop session is no longer current.");
+    }
     const ordinary = rows.filter(row => !row.nodeClaimId);
     await tx.query("DELETE FROM spawned_desktop_actors WHERE workspace_id=$1 AND user_id=$2 AND source_id=$3",
       [workspace.id, principal.userId, sourceId]);

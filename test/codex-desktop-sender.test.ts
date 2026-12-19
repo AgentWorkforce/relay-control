@@ -105,7 +105,52 @@ async function spawnedFixture(t: TestContext, provider=true) {
   return { ...f, worker, thread, claimId, scoped, ordinary, tokenProofs: () => tokenProofs };
 }
 
+test("a revoked Desktop sign-in cannot restore a worker after remote verification", async t => {
+  const f = await spawnedFixture(t);
+  const handle = f.env.world.handle;
+  let revoked = false;
+  f.env.world.handle = async (...params) => {
+    const response = await handle(...params);
+    if (!revoked && params[1] === "/v1/agent" && params[3] === f.worker.token) {
+      revoked = true;
+      await f.env.database.query("UPDATE token_sessions SET revoked_at=now() WHERE user_id=$1", [f.env.ownerId]);
+      await f.env.database.query("DELETE FROM spawned_desktop_actors WHERE node_claim_id=$1", [f.claimId]);
+    }
+    return response;
+  };
+  const result = await f.sync([f.ordinary, f.scoped]);
+  assert.equal(revoked, true);
+  assert.equal(result.status, 401, result.raw);
+  assert.deepEqual((await f.env.database.query("SELECT agent_id FROM spawned_desktop_actors")).rows, []);
+});
+
 const args = { question: "Which branch?", severity: "blocking", idempotency_key: "spawned-branch" };
+
+test("losing the node claim during the quota wait prevents a worker question", async t => {
+  const f = await spawnedFixture(t);
+  const db = f.env.database;
+  const transaction = db.transaction.bind(db);
+  let released = false;
+  db.transaction = <T>(run: (tx: SqlExecutor) => Promise<T>) => transaction(tx => run({
+    exec: sql => tx.exec(sql),
+    query: async <R extends Record<string, unknown>>(sql: string, parameters?: unknown[]) => {
+      const result = await tx.query<R>(sql, parameters);
+      if (!released && sql.includes("SELECT workspace_id FROM human_inbox_quota_locks")) {
+        released = true;
+        await tx.query("DELETE FROM fleet_node_owners WHERE id=$1", [f.claimId]);
+      }
+      return result;
+    },
+  }));
+  try {
+    const response = await f.call("ask_owner_question", args, f.thread);
+    assert.equal(released, true);
+    assert.match(error(response), /No current workspace owner/);
+    assert.deepEqual((await db.query("SELECT id FROM human_inbox_questions")).rows, []);
+  } finally {
+    db.transaction = transaction;
+  }
+});
 
 test("a native spawned Codex agent can ask and reply only while its node claim is live", async t => {
   const f = await spawnedFixture(t);
