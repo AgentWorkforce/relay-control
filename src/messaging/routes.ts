@@ -1,3 +1,4 @@
+import { personThread } from "./person-threads.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { ApiTokenStore } from "../admin/api-tokens.js";
 import { recordAudit } from "../admin/audit.js";
@@ -155,16 +156,8 @@ export function createMessagingHandler(input: MessagingDeps & {
     const page = conversation
       ? await relaycast.listMessages(identity.token, conversation.id, { before })
       : { messages: [], hasEarlier: false };
-    if (!before) {
-      try {
-        const deliveries = await relaycast.listDeliveries(identity.token);
-        await Promise.all(deliveries
-          .filter((delivery) => delivery.sender === peer)
-          .map((delivery) => relaycast.acknowledgeDelivery(identity.token, delivery.id).catch(() => undefined)));
-      } catch {
-        // The next read acknowledges anything still queued.
-      }
-    }
+    // A history fetch cannot prove which messages rendered. Leave delivery
+    // acknowledgement to the consuming client, independently of thread reads.
     return {
       you: identity.name,
       peer,
@@ -274,7 +267,7 @@ export function createMessagingHandler(input: MessagingDeps & {
   ): Promise<boolean> {
     const people = /^\/api\/v1\/workspaces\/([^/]+)\/messaging\/people$/.exec(path);
     const credential = /^\/api\/v1\/workspaces\/([^/]+)\/messaging\/identity\/credential$/.exec(path);
-    const conversation = /^\/api\/v1\/workspaces\/([^/]+)\/messaging\/conversations\/([^/]+)$/.exec(path);
+    const conversation = /^\/api\/v1\/workspaces\/([^/]+)\/messaging\/conversations\/([^/]+)(?:\/(roots|events|threads\/([^/]+)))?$/.exec(path);
     if (!people && !credential && !conversation) return false;
 
     if (await rejectServiceCredential(request, helpers.bearer, response, helpers.json)) return true;
@@ -394,6 +387,27 @@ export function createMessagingHandler(input: MessagingDeps & {
       return true;
     }
     const peer = peerName(safeDecode(conversation[2]!));
+    if (conversation[3]) {
+      if (conversation[3] === "events") throw new MessagingHttpError(503, "stream_unavailable", "Person stream unavailable");
+      if (!conversation[4] && method !== "GET") throw new MessagingHttpError(405, "method_not_allowed", "Read only");
+      const identity = await findPersonIdentity(deps, person);
+      if (!identity) throw new MessagingHttpError(404, "not_found", "Conversation unavailable");
+      const body = method === "POST" ? await requestBody(request) : undefined;
+      const run = (current: PersonIdentity) => personThread(relaycast, deps, current, {
+        workspaceId, peer, userId: access.principal.userId, relaycastWorkspaceId: access.workspace.relaycastWorkspaceId,
+      }, conversation[4], new URL(request.url ?? "/", "http://localhost").searchParams, body);
+      try {
+        const result = await run(identity).catch(async error => {
+          if (!isRefusedToken(error)) throw error;
+          return run(await recoverPersonIdentity(deps, person, identity));
+        });
+        helpers.json(response, result.status, result.body, true);
+      } catch (error) {
+        if (error instanceof RelaycastCallError) throw new MessagingHttpError(503, "thread_unavailable", "Thread unavailable");
+        throw error;
+      }
+      return true;
+    }
     if (method === "GET") {
       const before = new URL(request.url ?? "/", "http://127.0.0.1").searchParams.get("before") ?? undefined;
       if (before !== undefined && !MESSAGE_CURSOR.test(before)) {
@@ -426,6 +440,10 @@ export function createMessagingHandler(input: MessagingDeps & {
       payload = parsed as Record<string, unknown>;
     } catch {
       throw new MessagingHttpError(400, "invalid_message", "Invalid request body");
+    }
+    // A legacy send must never silently turn an explicit thread reply into a top-level DM.
+    if (payload.thread_id != null || payload.threadId != null) {
+      throw new MessagingHttpError(400, "invalid_message", "This endpoint only sends top-level messages.");
     }
     const text = typeof payload.text === "string" ? payload.text.trim() : "";
     const clientMessageId = payload.clientMessageId;
