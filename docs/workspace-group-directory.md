@@ -4,8 +4,36 @@ Control owns the workspace, its human member IDs, group IDs and assignments.
 The offline source is `groupDirectorySource` in `src/group-directory/store.ts`.
 A trusted Control caller supplies capabilities for the workspaces its policy reader
 is authorized to read. The store constructor takes an internal Control workspace
-UUID. Never construct capabilities from unverified request parameters. The write
-methods are internal administration operations. This PR exposes no HTTP routes.
+UUID. Never construct capabilities from unverified request parameters. The
+`/api/v1/workspaces/{workspaceId}/directory/groups` routes (also mounted under
+`/cloud`) let any current workspace member list active groups; group detail,
+member lists, and all writes require a workspace owner or admin. The
+[OpenAPI fragment](directory-groups-openapi.yaml) defines their contract.
+Session share routes publish one snapshot to
+relaygate before they add or remove one group read
+(docs/sessions-read-api.md, "Share a session with a workspace group").
+
+Names are trimmed, 1–80 characters, unique among active groups in one workspace
+without case distinction. Existing unnamed groups display their ID. Group IDs
+never change and are the authority sent to relaygate; names stay in Control.
+Creating, assigning, removing and retiring a group advance the durable
+directory version. Renaming changes Control metadata only and does not advance
+the Gate directory version or alter its canonical snapshot bytes. Authority
+changing admin writes immediately publish a snapshot when the read API
+is configured; if publication fails, the write remains saved and the API returns
+503 `directory_publish_failed`, with periodic renewal as a retry. Retiring a
+group removes its assignments and publishes it as tombstoned. Relaygate only
+gives active group gids to users, so effective session reads through that group
+cease when the tombstone is applied (or when the prior lease expires). An old
+session ACL entry may still name the retired gid; the session share DELETE route
+can remove that inert entry. New shares cannot use a retired ID.
+The unpaginated group list is available to current workspace members and
+includes active groups only, ordered by
+case-insensitive name then ID. An owner/admin may still GET a retired group by
+ID to resolve its saved name; its detail includes `state: "tombstoned"` and an
+empty `members` array. Member objects use `user_id`. The members POST accepts
+either one `user_id` or a batch `user_ids`; GET returns both `members` and
+`user_ids` for callers using the earlier batch contract.
 
 ## Policy contract
 
@@ -30,7 +58,7 @@ Aliases below illustrate the opaque IDs emitted by the Control database.
   advances that workspace's durable counter, including cascaded membership removal.
   The source locks the workspace head while materializing one revision. Repeated
   reads of a current version yield identical contents and timestamps. The first read at or after age 30 seconds renews the 60-second lease and
-  advances the version. Earlier reads of an unchanged directory are byte-stable. Versions may skip numbers.
+  advances the version. Control performs that read about every 10 seconds for each enabled workspace and publishes it with the issuer secret, without an access-admin call. Each workspace renews on its own time bound. A slow workspace does not hold the others, and renewal does not read the gid map. It does not start that timer when the read API URL or secret is unset. A failed publish does not extend the lease. Earlier reads of an unchanged directory are byte-stable. Versions may skip numbers. Renewal snapshots use PostgreSQL statement and lock timeouts, and retain their per-workspace in-flight slot until the transaction ends.
 - IDs are opaque. Explicit workspace enrollment requires current Control organization
   membership. Group assignment requires a member and a live group in the same
   workspace. Revoking organization membership deletes enrollment and assignments.

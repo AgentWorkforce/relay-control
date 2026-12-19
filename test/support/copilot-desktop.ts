@@ -4,13 +4,14 @@ import { createServer } from "node:http";
 import type { TestContext } from "node:test";
 import { createApp } from "../../src/app.js";
 import type { SelfhostConfig } from "../../src/config.js";
+import type { Database } from "../../src/database.js";
 import { migrate } from "../../src/migrations.js";
 import { ControlPlaneStore } from "../../src/store.js";
 import { close, listen, PGliteDatabase, request } from "./harness.js";
 import { createRelaycastWorld, type RelaycastWorld } from "./relaycast-world.js";
 
 /**
- * A self-host control plane on PGlite with an in-process Relaycast world, and
+ * A self-host control plane with an in-process Relaycast world, and
  * the real Desktop browser sign-in (consent screen + S256 redemption) that
  * yields a verified Desktop parent. Shared by the Copilot / desktop-MCP tests.
  */
@@ -47,12 +48,19 @@ export type DesktopGate = { url: string; fetch: (relaycast: typeof fetch, world:
 
 export async function copilotDesktopSetup(t: TestContext,
   modules: Pick<Parameters<typeof createApp>[0], "capy" | "features" | "now" | "relaycastInternalSecret" | "delegationOidcFetch" | "delegationGithubFetch"> = {}, gate?: DesktopGate,
-  overrides: Partial<SelfhostConfig> = {}) {
-  const database = new PGliteDatabase();
+  overrides: Partial<SelfhostConfig> = {}, database: Database = new PGliteDatabase(),
+  tenancy: "single" | "multi" = "single") {
+  const control = createServer();
+  t.after(async () => {
+    try {
+      if (control.listening) await close(control);
+    } finally {
+      await database.close();
+    }
+  });
   await migrate(database);
   const roster: unknown[] = [];
   const world = createRelaycastWorld(roster);
-  const control = createServer();
   const origin = await listen(control);
   const config: SelfhostConfig = {
     databaseUrl: "unused-in-test",
@@ -72,13 +80,9 @@ export async function copilotDesktopSetup(t: TestContext,
     ...(gate ? { relaygatePublicUrl: gate.url } : {}),
     ...overrides,
   };
-  const store = new ControlPlaneStore(database, KEYRING, 0);
+  const store = new ControlPlaneStore(database, KEYRING, 0, { tenancy });
   const messagingFetch = gate ? gate.fetch(relaycastFetch(roster, world), world) : relaycastFetch(roster, world);
   control.on("request", createApp({ config, store, messagingFetch, ...modules }));
-  t.after(async () => {
-    await close(control);
-    await database.close();
-  });
   const org = await request(origin, "/api/v1/organizations", {
     method: "POST", token: BOOTSTRAP, body: { name: "Acme", ownerEmail: "owner@acme.test", ownerName: "Owner" },
   });

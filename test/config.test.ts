@@ -12,6 +12,7 @@ import {
   loadRuntimeDatabaseRole,
   loadSharingModeOverrideRoles,
 } from "../src/config.js";
+import { issuingApprovalEnvironment } from "../src/delegation/scope.js";
 
 const completeEnv = {
   DATABASE_URL: "postgres://control:secret@postgres/control",
@@ -27,6 +28,13 @@ const completeEnv = {
   SELFHOST_ENCRYPTION_KEY: "00".repeat(32),
 };
 
+test("approval environment defaults to production and validates stage names", () => {
+  assert.equal(issuingApprovalEnvironment(completeEnv), "production");
+  assert.equal(issuingApprovalEnvironment({ ...completeEnv, SELFHOST_ENVIRONMENT: "staging" }), "staging");
+  assert.equal(issuingApprovalEnvironment({ ...completeEnv, SELFHOST_ENVIRONMENT: "preview" }), "preview");
+  assert.throws(() => loadConfig({ ...completeEnv, SELFHOST_ENVIRONMENT: "Preview !" }));
+});
+
 test("customer support uses an optional complete dedicated service connection, never a customer allowlist", () => {
   assert.equal(loadConfig(completeEnv).customerSupport, null);
   const support = { SELFHOST_CUSTOMER_SUPPORT_URL: "https://support.example.test/", SELFHOST_CUSTOMER_SUPPORT_TOKEN: "s".repeat(32) };
@@ -37,6 +45,13 @@ test("customer support uses an optional complete dedicated service connection, n
   assert.throws(() => loadConfig({ ...completeEnv, ...support, SELFHOST_CUSTOMER_SUPPORT_URL: "https://user:secret@support.test/path" }), /origin/);
   assert.throws(() => loadConfig({ ...completeEnv, ...support, SELFHOST_CUSTOMER_SUPPORT_URL: "http://support.remote.test" }), /HTTPS/);
   assert.equal(loadConfig({ ...completeEnv, ...support, SELFHOST_CUSTOMER_SUPPORT_URL: "http://127.0.0.1:3000" }).customerSupport?.url, "http://127.0.0.1:3000");
+});
+
+test("direct work groups require an explicit opt-in and leave reader_kind off", () => {
+  assert.equal(loadConfig(completeEnv).directReaderWorkGroups, false);
+  const config = loadConfig({ ...completeEnv, SESSION_READ_DIRECT_WORK_GROUPS: "true" });
+  assert.equal(config.directReaderWorkGroups, true);
+  assert.equal(config.sessionReadApi.mintReaderKind, false);
 });
 
 test("SELFHOST_RELAYGATE_PUBLIC_URL is optional and must be a public https origin", () => {

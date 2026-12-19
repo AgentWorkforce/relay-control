@@ -9,9 +9,10 @@ import { loadSpawnMemoryPolicy, type SelfhostConfig } from "../src/config.js";
 import { NO_FEATURES } from "../src/features.js";
 import { migrate } from "../src/migrations.js";
 import type { McpContext } from "../src/mcp/context.js";
+import { LaunchRetirement } from "../src/mcp/launch-retirement.js";
 import { launcherName, ownerHash } from "../src/mcp/relay-participants.js";
-import { relaySpawnService, spawnStore } from "../src/mcp/relay-spawn.js";
-import type { RelaycastClient } from "../src/messaging/relaycast.js";
+import { relaySpawnDeps, relaySpawnService, spawnStore } from "../src/mcp/relay-spawn.js";
+import { createRelaycastClient, type RelaycastClient } from "../src/messaging/relaycast.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { copilotDesktopSetup, identitiesPath } from "./support/copilot-desktop.js";
 import { createRelaycastWorld } from "./support/relaycast-world.js";
@@ -30,9 +31,11 @@ const PUBLIC_ORIGIN = "https://control.internal.example";
 const MCP_PATH = "/api/v1/mcp/shared-sessions";
 const FIRST_KEY = "rk_live_first";
 const OTHER_KEY = "rk_live_other";
+const KEYRING = { active: { id: "test-key", key: Buffer.alloc(32, 7) } };
 
 function node(id: string, name: string, options: { kind?: "desktop" | "broker" | null; teammates?: boolean; live?: boolean;
-  harnesses?: string[]; max?: number; active?: number; memory?: { availableGiB: number; totalGiB: number }; profiles?: boolean } = {}) {
+  harnesses?: string[]; max?: number; active?: number; memory?: { availableGiB: number; totalGiB: number }; profiles?: boolean;
+  usage?: Record<string, Record<string, unknown>> } = {}) {
   const configured: Record<string, unknown> = {};
   // A fresh relay-node sample (metadata.live) when the test gives one.
   const live = options.memory ? { live: { observed_at: new Date().toISOString(), resources: { cpus: 8, load_1m: 1,
@@ -42,7 +45,8 @@ function node(id: string, name: string, options: { kind?: "desktop" | "broker" |
   return {
     id, name, live: options.live ?? true, handlers_live: options.live ?? true,
     active_agents: options.active ?? 0, max_agents: options.max ?? 0, reserved_agents: 0,
-    capabilities: [...(options.harnesses ?? ["codex", "claude"]).map(harness => ({ name: `spawn:${harness}`, metadata: { configured, ...live } })),
+    capabilities: [...(options.harnesses ?? ["codex", "claude"]).map(harness => ({ name: `spawn:${harness}`,
+      metadata: { configured, ...(options.usage?.[harness] ? { live: { ...live.live, usage: options.usage[harness] } } : live) } })),
       ...(options.profiles ? [{ name: "relay:spawn-approval-profile:v1" }] : [])],
     tags: ["repo:acme/app"],
   };
@@ -73,7 +77,7 @@ async function setup(t: TestContext, options: { launch?: boolean; env?: Record<s
     relayhistoryPublicUrl: "https://history.selfhosted.test",
     sessionReadApi: { url: "http://history.invalid", publicUrl: "https://history.selfhosted.test", secret: "session-read-secret-session-read-secret-" },
     bootstrapToken: "bootstrap-token-that-is-at-least-32-bytes",
-    encryptionKeyring: { active: { id: "test-key", key: Buffer.alloc(32, 7) } },
+    encryptionKeyring: KEYRING,
     internalServiceToken: "service-token-that-is-at-least-32-bytes",
     oauthRedirectUrl: `${PUBLIC_ORIGIN}/api/v1/integrations/oauth/callback`,
     dashboardUrl: `${PUBLIC_ORIGIN}/`,
@@ -137,7 +141,8 @@ async function setup(t: TestContext, options: { launch?: boolean; env?: Record<s
     t.after(() => client.close());
     return client;
   };
-  return { world, database, workspaceId, otherWorkspaceId: other.body.id as string, orgId, ownerId, claim, setRole, connect, deviceToken };
+  const del = (path: string) => fetch(`${origin}${path}`, { method: "DELETE", headers: { authorization: `Bearer ${config.bootstrapToken}` } });
+  return { post, del, fetchImpl, world, database, workspaceId, otherWorkspaceId: other.body.id as string, orgId, ownerId, claim, setRole, connect, deviceToken };
 }
 
 type Env = Awaited<ReturnType<typeof setup>>;
@@ -720,6 +725,32 @@ test("memory off: no memory fields, today's output", async (t) => {
   assert.equal(data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("small", { cli: "claude" }) })).status, "accepted");
 });
 
+test("usage: each target lists its harnesses' subscription usage; a used-up login ranks last for that harness only", async (t) => {
+  const env = await setup(t);
+  const seconds = (ms: number) => new Date(ms).toISOString().replace(/\.\d{3}Z$/, "Z");
+  const limitedUntil = seconds(Date.now() + 3_600_000);
+  const usage = { observed_at: seconds(Date.now()), source: "claude-oauth-usage", account: "acct_1", plan: "max\u202e",
+    used_percent: 100, exhausted: true, limited_until: limitedUntil,
+    windows: [{ window: "weekly\u200b", used_percent: 100, resets_at: limitedUntil }] };
+  env.world.nodes.set(FIRST_KEY, [node("used-up", "used-up-desktop", { usage: { claude: usage } }), node("fresh", "fresh-desktop")]);
+  await env.claim("used-up");
+  await env.claim("fresh");
+  const client = await env.connect();
+  const listed = data(await client.callTool({ name: "list_relay_spawn_targets", arguments: { harness: "claude" } }));
+  assert.deepEqual(listed.targets.map((item: { target_node: string }) => item.target_node), ["fresh", "used-up"]);
+  const [fresh, usedUp] = listed.targets;
+  assert.equal("usage" in fresh, false);
+  assert.equal(usedUp.admissible, false);
+  assert.deepEqual(usedUp.usage.claude, { used_percent: 100, exhausted: true, limited_until: limitedUntil, plan: "max\\u{202e}",
+    observed_at: usage.observed_at, windows: [{ window: "weekly\\u{200b}", used_percent: 100, resets_at: limitedUntil }] });
+  assert.equal("account" in usedUp.usage.claude, false);
+  const codex = data(await client.callTool({ name: "list_relay_spawn_targets", arguments: { harness: "codex" } }));
+  assert.deepEqual(codex.targets.map((item: { target_node: string; admissible: boolean }) => [item.target_node, item.admissible]),
+    [["used-up", true], ["fresh", true]]);
+  // Listing only: the launch itself is not refused for usage.
+  assert.equal(data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("used-up", { cli: "claude" }) })).status, "accepted");
+});
+
 // ---------------------------------------------------------------------------
 // target_node: id first, then a unique live node name.
 
@@ -1127,4 +1158,251 @@ test("target_node: an offline node with a padded stored name gets the padded-nam
   assert.equal(byId.retryable, false);
   assert.match(byId.message, /has whitespace around its name/);
   assert.equal(sentTargets(env).length, 0);
+});
+
+/** A second admin with their own desktop and one launched agent; the last owner cannot leave. */
+async function departing(t: TestContext) {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop")]);
+  const admin = await env.post(`/api/v1/organizations/${env.orgId}/memberships`, { email: "leaver@example.test", name: "Leaver", role: "admin" });
+  assert.equal(admin.status, 200);
+  const userId = admin.body.userId as string;
+  await env.claim("node-1", userId);
+  const client = await env.connect(await env.deviceToken(userId, env.workspaceId));
+  const spawnAs = async (name = "reviewer-1", key = "launch-key-1") =>
+    data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1", { name, idempotency_key: key }) })).spawn_id as string;
+  const states = async () => Object.fromEntries((await env.database.query<{ agent_name: string; state: string }>(
+    "SELECT agent_name, state FROM relay_spawns")).rows.map(row => [row.agent_name, row.state]));
+  const outcomes = async () => (await env.database.query<{ outcome: string | null }>(
+    "SELECT outcome FROM relay_spawn_retirements ORDER BY created_at")).rows.map(row => row.outcome);
+  const remove = async () => assert.equal((await env.del(`/api/v1/organizations/${env.orgId}/memberships/${userId}`)).status, 204);
+  const demote = async () => assert.equal((await env.post(`/api/v1/organizations/${env.orgId}/memberships`,
+    { email: "leaver@example.test", name: "Leaver", role: "guest" })).status, 200);
+  let now = Date.now();
+  const worker = new LaunchRetirement({ database: env.database, keyring: KEYRING, now: () => new Date(now),
+    client: createRelaycastClient({ internalOrigin: "http://relaycast.internal", fetchImpl: env.fetchImpl }) });
+  return { ...env, userId, client, spawnAs, states, outcomes, remove, demote, worker, advance: (ms: number) => { now += ms; } };
+}
+const eventually = async (check: () => Promise<boolean> | boolean) => {
+  for (let i = 0; i < 100; i += 1) { if (await check()) return; await new Promise(resolve => setTimeout(resolve, 20)); }
+  assert.fail("condition not reached");
+};
+const toAgent = (env: Env, path: string) => env.world.bodies.filter(body => body.method === "POST" && body.path === path);
+
+for (const way of ["remove", "demote"] as const) {
+  test(`owner left (${way}): the agents a person launched lose their token and are released; a teammate's are not`, async (t) => {
+    const env = await departing(t);
+    await env.spawnAs();
+    const worker = env.world.agents.get("reviewer-1")!;
+    await env.database.query("UPDATE fleet_node_owners SET user_id = $1", [env.ownerId]);
+    const teammate = await env.connect();
+    data(await teammate.callTool({ name: "spawn_relay_agent", arguments: launch("node-1", { name: "teammate-1", idempotency_key: "launch-key-2" }) }));
+
+    await env[way]();
+    await eventually(() => !env.world.agents.has("reviewer-1"));
+    await eventually(async () => (await env.states())["reviewer-1"] === "released");
+    const [revoked] = toAgent(env, "/v1/agents/reviewer-1/revoke-token");
+    assert.equal(revoked!.body!.expected_agent_id, worker.id);
+    const release = toAgent(env, "/v1/agents/release-exact").find(body => body.body!.name === "reviewer-1")!;
+    assert.equal(release.body!.expected_agent_id, worker.id);
+    assert.ok(env.world.bodies.indexOf(revoked!) < env.world.bodies.indexOf(release), "the token ends before the release is asked for");
+    assert.ok(env.world.agents.has("teammate-1"));
+    assert.equal((await env.states())["teammate-1"], "accepted");
+    assert.deepEqual(await env.outcomes(), ["released"]);
+  });
+}
+
+test("owner left: a machine that ignores the release has a minute, then the agent is removed outright", async (t) => {
+  const env = await departing(t);
+  await env.spawnAs();
+  env.world.workspaceReleaseOutcome.mode = "pending";
+  const token = env.world.agents.get("reviewer-1")!.token;
+  await env.remove();
+  await eventually(() => toAgent(env, "/v1/agents/release-exact").length === 1);
+  assert.notEqual(env.world.agents.get("reviewer-1")!.token, token);
+  assert.deepEqual(await env.outcomes(), [null]);
+  // Not due yet, then due. The first attempt leaves the agent so its machine can stop it.
+  assert.deepEqual(await env.worker.drain(), { completed: 0, pending: 0 });
+  assert.ok(env.world.agents.has("reviewer-1"));
+  env.advance(61_000);
+  assert.deepEqual(await env.worker.drain(), { completed: 1, pending: 0 });
+  assert.equal(env.world.agents.has("reviewer-1"), false);
+  assert.equal((await env.states())["reviewer-1"], "released");
+  // Each attempt has its own idempotency key, so a stuck release is never just replayed.
+  assert.equal(toAgent(env, "/v1/agents/release-exact").length, 2);
+});
+
+for (const [status, code] of [[503, "node_dispatch_unavailable"], [409, "agent_release_identity_mismatch"]] as const) {
+  test(`owner left: a release that keeps failing with ${status} does not keep the agent`, async (t) => {
+    const env = await departing(t);
+    await env.spawnAs();
+    const failed = { status, code, after: false };
+    env.world.failures.set("POST /v1/agents/release-exact", [failed, failed, failed]);
+    await env.remove();
+    await eventually(() => toAgent(env, "/v1/agents/release-exact").length === 1);
+    await eventually(() => env.worker.drain().then(() => true));
+    assert.ok(env.world.agents.has("reviewer-1"));
+    env.advance(61_000);
+    assert.deepEqual(await env.worker.drain(), { completed: 1, pending: 0 });
+    assert.equal(env.world.agents.has("reviewer-1"), false);
+  });
+}
+
+test("owner left: an unreachable Relaycast only delays it, and rejoining does not cancel it", async (t) => {
+  const env = await departing(t);
+  await env.spawnAs();
+  env.world.failures.set("GET /v1/agents/reviewer-1", [{ status: 503, code: "unavailable", after: false }]);
+  await env.remove();
+  await eventually(async () => (await env.database.query<{ attempts: number }>("SELECT attempts FROM relay_spawn_retirements")).rows[0]?.attempts === 1);
+  await eventually(() => !env.world.failures.has("GET /v1/agents/reviewer-1"));
+  assert.ok(env.world.agents.has("reviewer-1"));
+  assert.equal((await env.post(`/api/v1/organizations/${env.orgId}/memberships`, { email: "leaver@example.test", name: "Leaver", role: "admin" })).status, 200);
+  env.advance(61_000);
+  assert.deepEqual(await env.worker.drain(), { completed: 1, pending: 0 });
+  assert.equal(env.world.agents.has("reviewer-1"), false);
+});
+
+test("owner left: a launch that was still starting is released once its agent appears; one that never starts is given up", async (t) => {
+  const env = await departing(t);
+  env.world.spawnOutcome.mode = "pending";
+  await env.spawnAs("late-1", "launch-key-1");
+  await env.spawnAs("never-1", "launch-key-2");
+  const invocation = [...env.world.invocations.values()].find(item => item.input.name === "late-1")!;
+  await env.remove();
+  await eventually(async () => (await env.database.query<{ attempts: number }>("SELECT attempts FROM relay_spawn_retirements")).rows.every(row => row.attempts === 1));
+  // Someone else's agent of the same name is never touched.
+  env.world.addAgent("never-1", { fleet: { invocation_id: "inv_other", node_id: "node-1" } });
+  env.world.addAgent("late-1", { fleet: { invocation_id: invocation.id, node_id: "node-1" } });
+  env.advance(61_000);
+  assert.deepEqual(await env.worker.drain(), { completed: 1, pending: 1 });
+  assert.equal(env.world.agents.has("late-1"), false);
+  env.advance(25 * 3_600_000);
+  assert.deepEqual(await env.worker.drain(), { completed: 1, pending: 0 });
+  assert.ok(env.world.agents.has("never-1"));
+  assert.deepEqual(await env.states(), { "late-1": "released", "never-1": "failed" });
+});
+
+test("owner left: a launch whose response was lost is matched by who started it, never by name alone", async (t) => {
+  const env = await departing(t);
+  await env.spawnAs();
+  await env.database.query("UPDATE relay_spawns SET state = 'unknown', invocation_id = NULL");
+  const invocation = [...env.world.invocations.values()][0]!;
+  const launcher = invocation.caller_id;
+  invocation.caller_id = "ag_someone_else";
+  await env.remove();
+  await eventually(async () => (await env.database.query<{ attempts: number }>("SELECT attempts FROM relay_spawn_retirements")).rows[0]?.attempts === 1);
+  env.advance(61_000);
+  assert.deepEqual(await env.worker.drain(), { completed: 0, pending: 1 });
+  assert.ok(env.world.agents.has("reviewer-1"));
+  invocation.caller_id = launcher;
+  // Nor when that invocation is another recorded launch's.
+  await env.database.query(`INSERT INTO relay_spawns (id, workspace_id, user_id, authority_hash, relaycast_workspace_id, actor_id, idempotency_hash,
+      request_hash, agent_name, cli, node_id, state, invocation_id, audit)
+    SELECT $1, workspace_id, user_id, authority_hash, relaycast_workspace_id, actor_id, 'other', request_hash, 'other-1', cli, node_id, 'released', $2, '[]'::jsonb
+      FROM relay_spawns LIMIT 1`, [randomUUID(), invocation.id]);
+  env.advance(3_600_000);
+  assert.deepEqual(await env.worker.drain(), { completed: 0, pending: 1 });
+  await env.database.query("DELETE FROM relay_spawns WHERE agent_name = 'other-1'");
+  env.advance(3_600_000);
+  assert.deepEqual(await env.worker.drain(), { completed: 1, pending: 0 });
+  assert.equal(env.world.agents.has("reviewer-1"), false);
+});
+
+test("owner left: a newer unanswered launch of the same name holds a lost one back; a failed or another person's does not", async (t) => {
+  const env = await departing(t);
+  await env.spawnAs();
+  await env.database.query("UPDATE relay_spawns SET state = 'unknown', invocation_id = NULL");
+  env.world.failures.set("GET /v1/agents/reviewer-1", [{ status: 503, code: "unavailable", after: false }]);
+  await env.remove();
+  await eventually(async () => (await env.database.query<{ attempts: number }>("SELECT attempts FROM relay_spawn_retirements")).rows[0]?.attempts === 1);
+  await eventually(() => !env.world.failures.has("GET /v1/agents/reviewer-1"));
+  // Back in the organization, they launch the same name again and that response is lost too: the agent may be the new one.
+  assert.equal((await env.post(`/api/v1/organizations/${env.orgId}/memberships`, { email: "leaver@example.test", name: "Leaver", role: "admin" })).status, 200);
+  const newer = randomUUID();
+  await env.database.query(`INSERT INTO relay_spawns (id, workspace_id, user_id, authority_hash, relaycast_workspace_id, actor_id, idempotency_hash,
+      request_hash, agent_name, cli, node_id, state, audit, created_at)
+    SELECT $1, workspace_id, user_id, authority_hash, relaycast_workspace_id, actor_id, 'newer', request_hash, agent_name, cli, node_id, 'unknown', '[]'::jsonb,
+           created_at + interval '1 minute' FROM relay_spawns LIMIT 1`, [newer]);
+  env.advance(61_000);
+  assert.deepEqual(await env.worker.drain(), { completed: 0, pending: 1 });
+  assert.ok(env.world.agents.has("reviewer-1"));
+  // Relaycast refused the newer launch, so the agent is the older one's.
+  const actor = (await env.database.query<{ actor_id: string }>("UPDATE relay_spawns SET state = 'failed' WHERE id = $1 RETURNING actor_id", [newer])).rows[0]!.actor_id;
+  // A launch by someone else cannot own an agent this person's actor started.
+  await env.database.query(`INSERT INTO relay_spawns (id, workspace_id, user_id, authority_hash, relaycast_workspace_id, actor_id, idempotency_hash,
+      request_hash, agent_name, cli, node_id, state, audit, created_at)
+    SELECT $1, workspace_id, $2, authority_hash, relaycast_workspace_id, $3, 'teammate', request_hash, agent_name, cli, node_id, 'unknown', '[]'::jsonb,
+           created_at + interval '1 minute' FROM relay_spawns WHERE id = $4`, [randomUUID(), env.ownerId, `${actor}_other`, newer]);
+  env.advance(3_600_000);
+  assert.deepEqual(await env.worker.drain(), { completed: 1, pending: 0 });
+  assert.equal(env.world.agents.has("reviewer-1"), false);
+});
+
+test("owner left: an agent that took the name during the release is not deleted", async (t) => {
+  const env = await departing(t);
+  await env.spawnAs();
+  env.world.workspaceReleaseOutcome.mode = "pending";
+  await env.remove();
+  await eventually(() => toAgent(env, "/v1/agents/release-exact").length === 1);
+  let now = Date.now() + 61_000;
+  const client = createRelaycastClient({ internalOrigin: "http://relaycast.internal", fetchImpl: env.fetchImpl });
+  const worker = new LaunchRetirement({ database: env.database, keyring: KEYRING, now: () => new Date(now), client: {
+    ...client,
+    releaseAgentAsWorkspace: async (...args: Parameters<typeof client.releaseAgentAsWorkspace>) => {
+      const released = await client.releaseAgentAsWorkspace(...args);
+      env.world.agents.delete("reviewer-1");
+      env.world.addAgent("reviewer-1", { fleet: { invocation_id: "inv_other", node_id: "node-1" } });
+      return released;
+    },
+  } });
+  await eventually(async () => (await worker.drain()).pending === 1);
+  assert.ok(env.world.agents.has("reviewer-1"));
+  assert.equal(env.world.bodies.filter(body => body.method === "DELETE").length, 0);
+  assert.deepEqual(await env.outcomes(), [null]);
+  // The launched agent is gone, so the next attempt closes the row and still leaves the new one.
+  now += 3_600_000;
+  assert.deepEqual(await worker.drain(), { completed: 1, pending: 0 });
+  assert.deepEqual(await env.outcomes(), ["absent"]);
+  assert.ok(env.world.agents.has("reviewer-1"));
+});
+
+test("owner left: people who left before this existed are covered, and a rebound workspace's agents are left alone", async (t) => {
+  const env = await departing(t);
+  await env.spawnAs("old-1", "launch-key-1");
+  await env.database.query("DELETE FROM organization_memberships WHERE user_id = $1", [env.userId]);
+  assert.deepEqual(await env.worker.drain(), { completed: 1, pending: 0 });
+  assert.equal(env.world.agents.has("old-1"), false);
+
+  // A workspace that is disconnected for now is retried, not given up.
+  const paused = await departing(t);
+  await paused.spawnAs();
+  const key = (await paused.database.query<{ k: string }>("SELECT relaycast_api_key_ciphertext AS k FROM workspaces WHERE id = $1", [paused.workspaceId])).rows[0]!.k;
+  await paused.database.query("DELETE FROM organization_memberships WHERE user_id = $1", [paused.userId]);
+  await paused.database.query("UPDATE workspaces SET relaycast_api_key_ciphertext = NULL, relaycast_workspace_id = NULL WHERE id = $1", [paused.workspaceId]);
+  assert.deepEqual(await paused.worker.drain(), { completed: 0, pending: 1 });
+  await paused.database.query("UPDATE workspaces SET relaycast_api_key_ciphertext = $1, relaycast_workspace_id = 'rc-first' WHERE id = $2", [key, paused.workspaceId]);
+  paused.advance(61_000);
+  assert.deepEqual(await paused.worker.drain(), { completed: 1, pending: 0 });
+
+  const other = await departing(t);
+  await other.spawnAs();
+  await other.database.query("UPDATE workspaces SET relaycast_workspace_id = 'rc-rebound' WHERE id = $1", [other.workspaceId]);
+  await other.remove();
+  await eventually(async () => (await other.outcomes())[0] === "workspace_mismatch");
+  assert.ok(other.world.agents.has("reviewer-1"));
+  assert.equal(toAgent(other, "/v1/agents/release-exact").length, 0);
+});
+
+test("owner left: a launch already past its role check is not reserved once the person is gone", async (t) => {
+  const env = await departing(t);
+  const context = { authMode: "cli_login", role: "admin", principal: { userId: env.userId },
+    workspace: { id: env.workspaceId, organizationId: env.orgId, relaycastWorkspaceId: "rc-first", relaycastApiKey: FIRST_KEY },
+    relay: { sessionId: randomUUID(), database: env.database, client: {} } } as unknown as McpContext;
+  const row = { id: randomUUID(), workspaceId: env.workspaceId, userId: env.userId, authorityHash: "a", relaycastWorkspaceId: "rc-first",
+    actorId: "ag_1", idempotencyHash: randomUUID(), requestHash: "r", agentName: "n", cli: "codex", nodeId: "node-1", state: "reserved" as const,
+    invocationId: null, workerId: null, workerAddress: null, releaseInvocationId: null, taskUnconfirmed: false, revision: 0, audit: [] };
+  const { store } = relaySpawnDeps(context);
+  assert.equal((await store.reserve(row)).created, true);
+  await env.remove();
+  await assert.rejects(store.reserve({ ...row, id: randomUUID(), idempotencyHash: randomUUID() }), /owner|admin/i);
 });

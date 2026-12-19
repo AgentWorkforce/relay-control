@@ -6,7 +6,7 @@ import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { hashSecret } from "../src/crypto.js";
 import { migrate } from "../src/migrations.js";
-import { mcpReaderMarker, readSessionBody } from "../src/session-read.js";
+import { mcpReaderMarker, readSessionBody, readSessionRefusalCode } from "../src/session-read.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { close, listen, PGliteDatabase, request } from "./support/harness.js";
 
@@ -249,6 +249,12 @@ test("SESSION_READ_MINT_INCLUDE_ROLE on: mint and refresh bodies carry the live 
     { method: "POST", token: env.pair.accessToken, body: { mode: "read" } });
   assert.equal(viaHistory.status, 200, viaHistory.raw);
   assert.equal(env.calls[0]!.body.role, "member");
+  // A guest gets no read token, so the read API is never asked for one.
+  await env.database.query("UPDATE organization_memberships SET role = 'guest' WHERE user_id = $1", [env.org.owner.id]);
+  env.calls.length = 0;
+  assert.equal((await env.post("session", { label: "MCP" })).status, 403);
+  assert.equal((await env.post("refresh", { refreshToken })).status, 403);
+  assert.deepEqual(env.calls, []);
 });
 
 test("readSessionBody adds role only when asked", () => {
@@ -258,4 +264,29 @@ test("readSessionBody adds role only when asked", () => {
     { userId: "u", orgId: "o", workspaceId: "w", audience: publicUrl, scopes: ["rth:read"], label: "x" });
   assert.deepEqual(readSessionBody(api, identity, { refreshToken }, { includeRole: true }),
     { userId: "u", orgId: "o", workspaceId: "w", role: "admin", audience: publicUrl, scopes: ["rth:read"], refreshToken });
+});
+
+test("Share reader kind is fixed in internal mint and refresh bodies", () => {
+  const identity = { userId: "u", orgId: "o", workspaceId: "w", role: "admin" as const, readerKind: "share" as const };
+  const api = { url: "http://reader.internal", publicUrl, secret, mintReaderKind: true };
+  const base = { userId: "u", orgId: "o", workspaceId: "w", audience: publicUrl, scopes: ["rth:read"] };
+  assert.deepEqual(readSessionBody(api, identity, { label: "x" }), { ...base, reader_kind: "share", label: "x" });
+  assert.deepEqual(readSessionBody(api, identity, { refreshToken }), { ...base, reader_kind: "share", refreshToken });
+  assert.deepEqual(readSessionBody({ ...api, mintReaderKind: false }, identity, { label: "x" }), { ...base, label: "x" });
+  assert.deepEqual(readSessionBody({ ...api, mintReaderKind: false }, identity, { refreshToken }), { ...base, refreshToken });
+  for (const kind of ["browser", "device", "mcp"] as const) {
+    assert.deepEqual(readSessionBody(api, { ...identity, readerKind: kind }, { label: "x" }),
+      { ...base, reader_kind: kind, label: "x" });
+  }
+});
+
+test("bounded relaygate refusal parsing accepts string codes only", async () => {
+  for (const body of ["relaygate_denied", '"relaygate_denied"', '{"error":"relaygate_denied"}',
+    '{"error":{"code":"relaygate_denied"}}']) {
+    assert.equal(await readSessionRefusalCode(new Response(body)), "relaygate_denied");
+  }
+  for (const body of ['{"error":123}', '{"error":{"code":123}}', '{"error":["relaygate_denied"]}',
+    '{"error":{"code":{"value":"relaygate_denied"}}}']) {
+    assert.equal(await readSessionRefusalCode(new Response(body)), undefined);
+  }
 });

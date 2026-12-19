@@ -1,5 +1,8 @@
 #!/usr/bin/env node
 import { ownerInbox } from "./human-inbox/requests.js";
+import { ConnectStore } from "./connect/store.js";
+import { connectMaintenanceTasks } from "./connect/maintenance.js";
+import { createConnectWake } from "./connect/wake.js";
 import { createInboxAlertJob } from "./human-inbox/alert-job.js";
 import { createInboxMaintenance } from "./human-inbox/maintenance.js";
 import { decryptSecret } from "./crypto.js";
@@ -30,7 +33,8 @@ import { IdentityStore } from "./identity/store.js";
 import { smtpMailer } from "./identity/mailer.js";
 import { createIdentityModule } from "./identity/routes.js";
 import { relaycastProvisioner, startBootstrap } from "./identity/bootstrap.js";
-import { FEATURES, gateCredentialVerifier, loadSelectedFeatures } from "./features.js";
+import { FEATURES, gateCredentialVerifier, loadSelectedFeatures, sessionSharesEnabled } from "./features.js";
+import { PipelineShareCheck } from "./sessions/pipeline-share-check.js";
 import { loadAmpConfig } from "./amp/config.js";
 import { createAmpModule } from "./amp/module.js";
 import { loadReplicasConfig } from "./replicas/config.js";
@@ -45,6 +49,7 @@ import { agentDmFetch, releaseOrphanedAgentLinks, type AgentLinkDeps } from "./e
 import { createCapyRuntime } from "./capy/runtime.js";
 import { buildProviderProbes } from "./providers/probes.js";
 import { McpOAuthTeardown,mcpOAuthTeardownFetch } from "./mcp/oauth/teardown.js";
+import { LaunchRetirement } from "./mcp/launch-retirement.js";
 import { mcpOAuthActive } from "./mcp/oauth/config.js";
 import { mcpOAuthActiveNotice } from "./mcp/oauth/routes.js";
 import { GrokRoutines, grokRoutinesOptions } from "./mcp/grok-routines.js";
@@ -58,6 +63,8 @@ import {
 } from "./analytics/lifecycle.js";
 import { createDelegationRetention } from "./delegation/retention.js";
 import { relaycastQuoteRedactor } from "./delegation/service.js";
+import { DIRECTORY_RENEW_INTERVAL_MS, DIRECTORY_RENEW_WORKSPACE_MS, renewWorkspaceDirectories } from "./sessions/directory-renewal.js";
+import { publishWorkspaceDirectory, workspaceDirectory } from "./sessions/group-share.js";
 
 const config = loadConfig();
 // An unknown SELFHOST_FEATURES name stops startup.
@@ -194,6 +201,10 @@ const mcpOAuthTeardown = new McpOAuthTeardown({
   database,keyring:config.encryptionKeyring,
   client:createRelaycastClient({internalOrigin:config.relaycastUrl,fetchImpl:mcpOAuthTeardownFetch()}),
 });
+const launchRetirement = new LaunchRetirement({
+  database, keyring: config.encryptionKeyring,
+  client: createRelaycastClient({ internalOrigin: config.relaycastUrl, fetchImpl: mcpOAuthTeardownFetch() }),
+});
 const grokRoutines = new GrokRoutines(grokRoutinesOptions(config, {
   database, tenancyMode: store.tenancy, client: createRelaycastClient({ internalOrigin: config.relaycastUrl }),
 }));
@@ -232,6 +243,13 @@ const delegationRetention = createDelegationRetention({
   relaycastBinding: (workspaceId) => store.existingRelaycastBinding(workspaceId),
 });
 const providerCleanupAbort=new AbortController();
+let directoryRenewalTimer: ReturnType<typeof setInterval> | null = null;
+let connectExpiryTimer: ReturnType<typeof setInterval> | null = null;
+let connectWakeTimer: ReturnType<typeof setInterval> | null = null;
+const connectStore = features.connect ? new ConnectStore(database, () => new Date(), createConnectWake(store, {
+  database, keyring: config.encryptionKeyring, relaycastUrl: config.relaycastUrl,
+  relaygatePublicUrl: config.relaygatePublicUrl,
+})) : null;
 let providerCleanup: Promise<void> | undefined;
 const providerCleanupTimer = admin?.flowProviders ? setInterval(() => {
   if (!providerCleanup) providerCleanup = admin.flowProviders!.cleanup(providerCleanupAbort.signal)
@@ -269,11 +287,15 @@ const app = createApp({
   identity,
   factory,
   features,
+  sessionSharesEnabled: sessionSharesEnabled(),
+  shareCheck: sessionSharesEnabled() && config.sessionReadApi && config.relayhistoryUrl ?
+    new PipelineShareCheck(config, store) : undefined,
   amp,
   replicas,
   providerProbes: buildProviderProbes({ factory, amp, config }),
   analytics: { port: analytics, config: analyticsConfig },
   mcpOAuthTeardown,
+  launchRetirement,
   grokRoutines,
 });
 const server = createServer(app);
@@ -289,6 +311,7 @@ async function start(): Promise<void> {
   identity.start();
   amp.start();
   capyCleanup.start();
+  launchRetirement.start();
   flowsWorkspaceDeletions?.start();
   replicasSync?.start();
   eventsShimSweeper?.start();
@@ -304,6 +327,15 @@ async function start(): Promise<void> {
   server.listen(config.port, config.host);
   await once(server, "listening");
   if (bootstrapAbort.signal.aborted) return;
+  directoryRenewalTimer = startDirectoryRenewal();
+  if (connectStore) {
+    const sweeps = connectMaintenanceTasks(connectStore, kind =>
+      console.error(`[connect] ${kind} sweep failed`));
+    connectExpiryTimer = setInterval(sweeps.cleanup, 60_000);
+    connectExpiryTimer.unref();
+    connectWakeTimer = setInterval(sweeps.wake, 60_000);
+    connectWakeTimer.unref();
+  }
   inboxMaintenance.start();
   console.log("[selfhost-api] listening", {
     host: config.host,
@@ -359,6 +391,56 @@ void start().catch(async (error: unknown) => {
   await inboxMaintenance.close();
 });
 
+/**
+ * Republish each enabled workspace directory on the existing issuer-secret PUT.
+ * An empty read API URL or secret does not start the timer, so a snapshot is
+ * not advanced when it cannot be published. Each workspace has its own in-flight
+ * slot and its own time bound. A slow workspace does not skip the others.
+ * Renewal does not read the gid map. A failed workspace leaves its previous lease.
+ */
+function startDirectoryRenewal(): ReturnType<typeof setInterval> | null {
+  const api = config.sessionReadApi;
+  if (!api.url || !api.secret) return null;
+  const inflight = new Set<string>();
+  return setInterval(() => {
+    void (async () => {
+      let rows: Array<{ workspace_id: string }>;
+      try {
+        const selected = await database.query<{ workspace_id: string }>(
+          "SELECT workspace_id FROM workspace_directory_heads ORDER BY workspace_id",
+        );
+        rows = selected.rows;
+      } catch {
+        console.error("[directory] lease renewal failed");
+        return;
+      }
+      const due: string[] = [];
+      for (const row of rows) {
+        if (inflight.has(row.workspace_id)) continue;
+        inflight.add(row.workspace_id);
+        due.push(row.workspace_id);
+      }
+      await Promise.all(due.map(async (workspaceId) => {
+        try {
+          const result = await renewWorkspaceDirectories({
+            workspaceIds: [workspaceId],
+            timeoutMs: DIRECTORY_RENEW_WORKSPACE_MS,
+            snapshot: (id) => workspaceDirectory(database, id).snapshot({
+              queryTimeoutMs: DIRECTORY_RENEW_WORKSPACE_MS - 2_000,
+            }),
+            publish: (snapshot) => publishWorkspaceDirectory(config, snapshot, { leaseOnly: true }),
+          });
+          if (result.failed.length > 0) console.error("[directory] lease renewal failed", { workspaceId });
+        } catch {
+          console.error("[directory] lease renewal failed", { workspaceId });
+        } finally {
+          inflight.delete(workspaceId);
+        }
+      }));
+    })();
+  }, DIRECTORY_RENEW_INTERVAL_MS).unref();
+}
+
 async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   // One 10 s budget for the whole sequence: telemetry stop, analytics flush
   // (SHUTDOWN_DEADLINE_MS, at most 8 s), server.close and database.close.
@@ -366,6 +448,9 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   console.log("[selfhost-api] shutting down", { signal });
   const inboxStopped = inboxMaintenance.stop();
   if (providerCleanupTimer) clearInterval(providerCleanupTimer);
+  if (directoryRenewalTimer) clearInterval(directoryRenewalTimer);
+  if (connectExpiryTimer) clearInterval(connectExpiryTimer);
+  if (connectWakeTimer) clearInterval(connectWakeTimer);
   providerCleanupAbort.abort();
   // SQL is bounded too; never spend the entire shutdown budget waiting for pool acquisition.
   if (providerCleanup) await Promise.race([providerCleanup, delay(600,undefined,{ref:false})]);
@@ -378,6 +463,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   await eventsShimSweeper?.stop();
   delegationRetention.stop();
   await mcpOAuthTeardown.stop();
+  await launchRetirement.stop();
   await grokRoutines.stop();
   await chatEventsWorker?.stop();
   await factory.stop();

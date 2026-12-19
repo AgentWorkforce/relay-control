@@ -201,6 +201,7 @@ is explicit. History is served only by the sessions pipeline: see
 | `DATABASE_MIGRATIONS_URL` | Migration-owner Postgres connection; migrate CLI only |
 | `SELFHOST_RUNTIME_DATABASE_ROLE` | Runtime Postgres role granted CRUD on application tables, but not migration metadata or schema creation |
 | `SELFHOST_PUBLIC_URL` | Public origin of this API |
+| `SELFHOST_ENVIRONMENT` | Owner approval environment name (lowercase letters, digits and hyphens; default `production`). Set `staging` on staging control planes so new approval requests default to staging. |
 | `SELFHOST_CUSTOMER_SUPPORT_URL` | Optional support service origin. Configure with the dedicated token below; all current members can use the tool without staff enrollment. |
 | `SELFHOST_CUSTOMER_SUPPORT_TOKEN` | Dedicated support service credential, at least 32 bytes (`_FILE` supported). Paired with relay-agent's `SUPPORT_CONTROL_TOKEN` and exact `SUPPORT_CONTROL_ORIGIN`; never returned to clients. |
 | `RELAYCAST_URL` | Internal Relaycast origin for server-to-server traffic |
@@ -404,9 +405,9 @@ The internal reader contract is `POST /internal/v1/session-read/sessions` or
 secret. Control supplies `{ userId, orgId, workspaceId, audience, scopes:
 ["rth:read"], label? }`, with `refreshToken` instead of `label` on refresh.
 With `SESSION_READ_MINT_INCLUDE_ROLE=true` (default false) the body also
-carries `role: "owner" | "admin" | "member"`, the caller's live organization
+carries `role: "owner" | "admin" | "member" | "guest"`, the caller's live organization
 role ([docs/sessions-read-api.md](sessions-read-api.md#read-credentials)).
-`reader_kind: "browser" | "device" | "mcp"` is added when
+`reader_kind: "browser" | "device" | "mcp"` is added for ordinary reads when
 `SESSION_READ_MINT_INCLUDE_READER_KIND=true`; unset, it is sent exactly when
 `SELFHOST_RELAYGATE_PUBLIC_URL` is set, and `false` omits it. A site that
 routes only the internal session read API through relaygate, without a public
@@ -414,6 +415,10 @@ relaygate URL, sets it to `true` so that relaygate policy rules using
 `readerKinds` can match; with `false` (or unset without a relaygate URL) such
 rules match nothing
 ([docs/sessions-read-api.md](sessions-read-api.md#read-credentials)).
+Relay Share's owner-scoped read uses the fixed server-side kind `share` when
+this field is enabled; it is not selectable by a caller. Set up the gate route,
+then its `share` read policy, then enable Share in Control. Without a gate
+policy or proof route, explicit permanent refusals report `share_unsupported`.
 The reader returns the bearer response above without `baseUrl`; Control sets
 that from configuration. Keep these internal routes off public ingress.
 
@@ -935,8 +940,13 @@ JavaScript and returns no access or refresh token to the browser.
 
 The dashboard session endpoints are deliberately not a general proxy:
 
-- `GET /cloud/api/v1/workspaces/:id/sessions` forwards only `q` and `cursor`
-  to RelayHistory's fixed `/v1/sessions` path.
+- `GET /cloud/api/v1/workspaces/:id/sessions` reads RelayHistory's fixed
+  `/v1/sessions` path. Dashboard `since` and `until` filter last activity:
+  Control maps them to the directory's `lastTsAfter` and `lastTsBefore`,
+  preserving the dashboard's inclusive upper bound. A `project` pick narrows
+  with `projectContains`, then retains exact recorded project IDs; continue
+  `nextCursor` even if a page contains no exact matches. Project IDs over
+  the reader's 200-character bound remain explicitly unsupported.
 - `GET /api/v1/workspaces/:id/sessions/members` returns `{ members: [{ id, name }] }`
   (organization members, display names only, no email) and never reads History;
   it is meant for a dashboard that reads sessions directly from the read API.

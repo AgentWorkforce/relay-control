@@ -150,7 +150,7 @@ const isRecordValue = (value: unknown): value is Record<string, unknown> =>
 export function isListedRelayAgent(agent: Pick<RosterAgent, "metadata">): boolean {
   const renamed = agent.metadata.renamed_to;
   return agent.metadata.source !== "cloud-persona-deploy" && agent.metadata.source !== "cloud-persona" &&
-    agent.metadata.source !== SUPPORT_SENDER_SOURCE &&
+    agent.metadata.source !== SUPPORT_SENDER_SOURCE && agent.metadata.source !== "control-connect-notice" &&
     !(typeof renamed === "string" && renamed.trim());
 }
 
