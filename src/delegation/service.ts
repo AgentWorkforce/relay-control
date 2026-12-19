@@ -2248,6 +2248,9 @@ async function redeemRequesterSelf(deps: DelegationDeps, input: RedeemInput, app
     if (!await standingFor(deps.database, workspace.id, standingInput)) refuse("recipient_policy");
     const singleUse = approval.single_use || highRisk(action!);
     if (singleUse && await actionConsumed(deps.database, approval.id, action!)) refuse("consumed");
+    // Whether a branch is the default or protected is GitHub state, which relay-control does not read: a branch
+    // push fails closed. Opening a PR changes no branch, so it redeems.
+    if (action!.class === "push" && parsePushTarget(action!.target)?.op !== "pr_open") refuse("condition_unavailable");
     const conditions = evaluateConditions(checkedConditions, now);
     if (conditions.kind === "unavailable") refuse("condition_unavailable");
     if (conditions.kind === "unmet") throw new ConditionUnmet(conditions.unmet);

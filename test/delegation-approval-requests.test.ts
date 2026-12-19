@@ -330,6 +330,26 @@ test("a joined hosted requester redeems through MCP with exact identity and envi
     ["consumed", "consumed", "consumed"]);
 });
 
+test("requester self-redemption of a branch-push approval fails closed without GitHub", async (t) => {
+  const f = await setup(t);
+  structured(await f.call("join_relay", { name: "push-requester" }));
+  const agent = f.env.world.agents.get("push-requester")!;
+  const sha = "a".repeat(40);
+  const push = { class: "push", target: `acme/web:feat/x@${sha}` };
+  const asked = await f.ask({ actions: [push] });
+  const decided = await f.browser(`/delegates/approval-requests/${asked.request_id}`, "POST", { decision: "approve" });
+  assert.equal(decided.status, 200, decided.raw);
+  const redeemed = await request(f.env.origin, `${f.base}/messaging/delegation/redeem`, {
+    method: "POST", token: f.desktop.accessToken, body: { recipient_agent_id: agent.id,
+      recipient_token: agent.token, approval_id: decided.body.approval_id, action: push },
+  });
+  assert.deepEqual(redeemed.body, { ok: false, reason: "condition_unavailable", environment: "production" });
+  assert.equal((await f.env.database.query("SELECT 1 FROM delegation_action_consumptions WHERE approval_id = $1",
+    [decided.body.approval_id])).rows.length, 0);
+  assert.equal(structured(await f.call("redeem_owner_approval", { request_id: asked.request_id, action: push })).reason,
+    "condition_unavailable");
+});
+
 test("an expired or denied request cannot self-redeem", async (t) => {
   const f = await setup(t);
   structured(await f.call("join_relay", { name: "expired-requester" }));
