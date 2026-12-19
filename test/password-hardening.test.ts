@@ -342,6 +342,28 @@ test("/login page: a double-slash dashboard path cannot replace the extra site's
   assert.ok(page.text.includes('href="https://app.agentrelay.test//app/#/register?next=%2F"'));
 });
 
+test("/login page: a bare double-slash path keeps the extra site and next/invite", async (t) => {
+  const ctx = await setup(t, {
+    dashboardUrl: "https://app.public.agentrelay.test//",
+    extraSites: [{ dashboardOrigin: "https://app.agentrelay.test", apiOrigin: "https://app.agentrelay.test" }],
+  });
+  const invite = `sh_inv_${"a".repeat(24)}`;
+  const next = "/api/v1/cli/login?state=s1";
+  const page = await new Promise<{ status: number; text: string }>((resolve, reject) => {
+    const req = request(`${ctx.origin}/login?next=${encodeURIComponent(next)}&invite=${invite}`, { headers: { host: "app.agentrelay.test" } }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString() }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+  const query = `next=%2Fcloud%2Fapi%2Fv1%2Fcli%2Flogin%3Fstate%3Ds1&amp;invite=${invite}`;
+  assert.equal(page.status, 200);
+  assert.ok(page.text.includes(`href="https://app.agentrelay.test/#/forgot-password?${query}"`));
+  assert.ok(page.text.includes(`href="https://app.agentrelay.test/#/register?${query}"`));
+});
+
 test("/login page: no forgot or register links when password sign-in is off", async (t) => {
   const ctx = await setup(t, { env: { SELFHOST_SIGNIN_METHODS: "email_link" } });
   const page = await call(ctx.origin, "/login?next=%2Fsettings");
