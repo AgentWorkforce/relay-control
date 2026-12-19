@@ -41,8 +41,16 @@ export async function messagePushResponse(id: string | number, params: unknown, 
   const signal = AbortSignal.any([request, stop.signal]);
   signal.throwIfAborted();
   const feed = await open({ cursor, ...(cursor !== null && maxAgeMs !== undefined ? { maxAgeMs } : {}) }, signal);
-  signal.throwIfAborted();
   const iterator = feed.events[Symbol.asyncIterator]();
+  async function release() {
+    try { await iterator.return?.(); } catch { /* Never expose source errors to the client. */ }
+  }
+  // The request can close while the source is acquiring its subscription.
+  // Abort listeners installed after that point would miss the disconnect.
+  if (signal.aborted) {
+    void release();
+    signal.throwIfAborted();
+  }
   const encoder = new TextEncoder();
   function frame(method: string, payload: Record<string, unknown>) {
     const params = { ...payload, _meta: { "io.modelcontextprotocol/subscriptionId": id } };
@@ -53,7 +61,7 @@ export async function messagePushResponse(id: string | number, params: unknown, 
       controller.enqueue(frame("notifications/events/active", { cursor: feed.start, truncated: feed.truncated }));
       signal.addEventListener("abort", () => {
         controller.error(new Error("Stream closed"));
-        void iterator.return?.().catch(() => undefined);
+        void release();
       }, { once: true });
     },
     async pull(controller) {

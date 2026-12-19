@@ -44,3 +44,46 @@ test("reader cancellation and request abort release the source without unsubscri
     assert.ok(closed);
   }
 });
+
+test("disconnect during open releases a late source without reading it", async () => {
+  const request = new AbortController();
+  let returned = 0;
+  await assert.rejects(messagePushResponse(1, params, request.signal, async () => {
+    request.abort();
+    return { start: "0", truncated: false, events: {
+      [Symbol.asyncIterator]() {
+        return {
+          async next(): Promise<never> { assert.fail("read after disconnect"); },
+          async return() { returned++; return { done: true as const, value: undefined }; },
+        };
+      },
+    } };
+  }), { name: "AbortError" });
+  assert.equal(returned, 1);
+});
+
+test("abort during a pending read suppresses late delivery and closes the iterator once", async () => {
+  const request = new AbortController();
+  let returned = 0;
+  let started!: () => void;
+  const waiting = new Promise<void>(resolve => { started = resolve; });
+  const response = await messagePushResponse(1, params, request.signal, async (_, signal) => ({
+    start: "1", truncated: false, events: (async function* () {
+      try {
+        await new Promise<void>(resolve => {
+          signal.addEventListener("abort", () => resolve(), { once: true });
+          started();
+        });
+        yield { eventId: "late", cursor: "2", timestamp: new Date().toISOString(), data: {} };
+      } finally { returned++; }
+    })(),
+  }));
+  const reader = response.body!.getReader();
+  await reader.read();
+  const pending = reader.read();
+  await waiting;
+  request.abort();
+  await assert.rejects(pending, /Stream closed/);
+  await new Promise<void>(resolve => setImmediate(resolve));
+  assert.equal(returned, 1);
+});
