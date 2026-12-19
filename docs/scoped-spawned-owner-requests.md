@@ -1,0 +1,11 @@
+# Scoped spawned Codex owner requests
+
+A managed Codex worker with a synced scoped binding can join as itself, read its status, and create, poll or cancel its own owner requests. Ordinary native identity resolution takes precedence. The fallback runs only for the specific missing-native-sync refusal and requires a Codex provider credential, the current workspace/user node claim, an unambiguous thread/source binding and independent Relaycast token/agent/node proof.
+
+Request creation and idempotent replay acquire membership and quota locks before rechecking the exact admitted provider bearer and its verified parent, then the node claim and binding. Polling and cancellation retain the same custody locks while reading the originating request. Credential, source, claim, actor or encrypted-token changes fail closed. Network proof completes before these SQL locks. Source and thread come from the admitted native context, never tool arguments.
+
+The scoped binding remains separate from an ordinary Desktop identity. Responses contain safe requester/status fields and a human approval link. Proofs and credentials stay in backend memory. Forwarding or redeeming owner approvals remains unavailable to scoped workers; an eligible sender must originate a request that needs delivery. Successful native links to a different agent are a separate case and do not enter the missing-sync fallback.
+
+The HTTP/PGlite regressions in `test/codex-desktop-sender.test.ts` exercise the real MCP route, registered provider credential and scoped snapshot. They cover join/status, exact requester identity, replay, polling/cancellation, other-agent refusal, sender-selection refusal, released claims and changes after quota acquisition. `test/spawned-desktop-actors.test.ts` covers source/claim/binding proof and parent-before-child lock order.
+
+Rollout requires the existing Control #476 stack, the Desktop scoped snapshot producer and its public core pin, exact-head independent review and CI, then maintainer release. The originating spawned chat must verify its exact address and an explicitly test-only no-op approval after rollout. A passing unit test or ordinary-chat approval demonstration does not establish that same-chat result.
