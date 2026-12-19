@@ -11,6 +11,7 @@ import { loadIdentityConfig, type IdentityConfig } from "../src/identity/config.
 import { OidcClient, type FetchLike, type OidcError } from "../src/identity/oidc.js";
 import { IdentityStore, roleAtLeast } from "../src/identity/store.js";
 import { createIdentityModule } from "../src/identity/routes.js";
+import { loginPage } from "../src/identity/pages.js";
 import { bootstrapOnce, relaycastProvisioner, startBootstrap, type RelaycastProvisioner } from "../src/identity/bootstrap.js";
 import type { Mailer, OutgoingEmail } from "../src/identity/mailer.js";
 import { close, listen, PGliteDatabase } from "./support/harness.js";
@@ -680,6 +681,26 @@ test("microsoft: an invite from the old host can continue on the enabled dashboa
   const me = await callAsHost(ctx.origin, newHost, "/cloud/api/v1/auth/whoami", session);
   assert.equal(me.status, 200, me.text);
   assert.equal(JSON.parse(me.text).currentOrganization.id, organizationId);
+});
+
+test("microsoft invite handoff counts as an available sign-in path", () => {
+  const input: Parameters<typeof loginPage>[0] = {
+    next: "/", invite: "sh_inv_test", banner: {
+      kind: "valid", organizationName: "Acme", inviterName: null, role: "member", email: "x@outlook.com",
+    },
+    oidc: null, microsoft: null, emailLogin: false, password: false,
+    userCode: "ABCD-1234", pollIntervalMs: 5_000,
+  };
+  const handoff = loginPage({ ...input, microsoftHandoff: {
+    url: "https://app.agentrelay.test/login?next=%2F&invite=sh_inv_test", host: "app.agentrelay.test",
+  } });
+  assert.match(handoff, /Continue on app\.agentrelay\.test/);
+  assert.doesNotMatch(handoff, /No sign-in method is configured/);
+  assert.match(handoff, /<details><summary>Operator sign-in<\/summary>/);
+
+  const unavailable = loginPage(input);
+  assert.match(unavailable, /No sign-in method is configured/);
+  assert.match(unavailable, /<details open><summary>Operator sign-in<\/summary>/);
 });
 
 test("oidc: refuses strangers, other domains, unverified email, forged state and bad tokens", async (t) => {

@@ -213,7 +213,7 @@ ${hidden}
 <input type="password" name="setup_key" required autocomplete="off" placeholder="Setup key" aria-label="Setup key" maxlength="256">
 <button class="btn secondary" type="submit">Continue with setup key</button></form>`);
   }
-  const hasMethod = providers.length + localMethods.length > 0;
+  const hasMethod = providers.length + localMethods.length > 0 || Boolean(input.microsoftHandoff);
   if (!hasMethod) {
     parts.push(`<p class="muted">No sign-in method is configured for this installation yet. Ask your administrator to set up single sign-on (OIDC), email links or passwords.</p>`);
   }
