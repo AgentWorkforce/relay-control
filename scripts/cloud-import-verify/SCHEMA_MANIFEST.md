@@ -1,6 +1,6 @@
 # Reviewed target schema and verification scope
 
-`schema-manifest.json` is a committed reference built from all 133 checked-in
+`schema-manifest.json` is a committed reference built from all 134 checked-in
 Control migrations (including Codex sender adoption, Skip task grants, Grok
 routine receipts, the workspace group directory and the device web-session
 binding, operator-approved OP runtime authority, human inbox requests,
@@ -12,7 +12,11 @@ Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 177 tables and 3,221 logical catalogue objects.
+The mandatory inventory has 178 tables and 3,239 logical catalogue objects.
+
+0136 adds 18 catalogue objects for `spawned_desktop_actors`. The addition
+contains one table, ten columns, three constraints and four indexes. The
+prior 3,221 definitions and 133 migration hashes remain unchanged.
 
 0135_delegation_approval_environment.sql adds two nullable environment columns
 on approval requests and approvals. Existing rows resolve to the issuing

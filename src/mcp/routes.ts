@@ -14,7 +14,7 @@ import { JSONRPCRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { AGENT_IDENTITY_SCOPE, ApiTokenStore } from "../admin/api-tokens.js";
 import { STAFF_READ_GRANT_PREFIX, StaffReadGrants } from "../admin/staff-read-grants.js";
 import { cookieRequestAllowed } from "../auth/device-approval.js";
-import { DesktopMcpCredentials } from "../auth/desktop-mcp-credentials.js";
+import { DesktopMcpCredentials, lockDesktopMcpCredential } from "../auth/desktop-mcp-credentials.js";
 import { delegationQuoteSecret, type SelfhostConfig } from "../config.js";
 import { mcpOAuthActive } from "./oauth/config.js";
 import { hashSecret, secureEqual } from "../crypto.js";
@@ -612,6 +612,8 @@ export function createMcpHandler(input: {
       now: input.now,
       ...(chatEvents ? { chatEventsEndpoint: new URL(`/cloud${CHATGPT_EVENTS_PATH}`, config.publicBaseUrl).href } : {}),
       desktopCall,
+      verifyRequesterCredential: tx => provider === "codex"
+        ? lockDesktopMcpCredential(tx,token,principal,provider) : Promise.resolve(false),
       ...((body as { method?: unknown } | null)?.method === "tools/list" ? { listingTools: true } : {}),
       ...(oauth ? { oauth } : {}),
       ...(agentIdentity ? { agentIdentity } : {}),

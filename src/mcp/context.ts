@@ -61,6 +61,9 @@ export type McpContext = {
   now?: () => Date;
   chatEventsEndpoint?: string;
   desktopCall: DesktopCallContext;
+  /** Server-bound exact bearer recheck. Scoped worker inbox transactions fail
+   * closed if the runtime did not supply this credential adapter. */
+  verifyRequesterCredential?: (tx: SqlExecutor) => Promise<boolean>;
   /** This request is tools/list. A desktop-managed chat is not offered a choice of actor there. */
   listingTools?: boolean;
   /** Present only after the MCP-only OAuth resolver admits its exact resource. */
