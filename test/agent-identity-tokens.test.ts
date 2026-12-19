@@ -9,6 +9,7 @@ import { createAdminModule } from "../src/admin/routes.js";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { encryptSecret } from "../src/crypto.js";
+import { answerQuestion } from "../src/human-inbox/questions.js";
 import { AGENT_IDENTITY_TOOLS } from "../src/mcp/catalog.js";
 import { pkceS256 } from "../src/mcp/oauth/protocol.js";
 import { HOSTED_SOURCE, ownerHash } from "../src/mcp/relay-participants.js";
@@ -39,7 +40,7 @@ const sha256 = (value: string) => createHash("sha256").update(value).digest("hex
 
 type Minted = { id: string; accessToken: string } & Record<string, any>;
 
-async function setup(t: TestContext, options: { mcpOAuth?: boolean } = {}) {
+async function setup(t: TestContext, options: { mcpOAuth?: boolean; approvalsPageEnabled?: boolean } = {}) {
   const database = new PGliteDatabase();
   await migrate(database);
   const control = createServer();
@@ -62,6 +63,7 @@ async function setup(t: TestContext, options: { mcpOAuth?: boolean } = {}) {
     dashboardUrl: `${origin}/dashboard/`,
     port: 0,
     host: "127.0.0.1",
+    approvalsPageEnabled: options.approvalsPageEnabled,
     ...(options.mcpOAuth ? { mcpOAuth: { enabled: true, unavailable: null, eventsEnabled: false, pumpEnabled: false, oidc: null } } : {}),
   };
 
@@ -597,6 +599,127 @@ test("admission: header bearer on the shared-sessions facade only, live, unexpir
     "UPDATE workspace_api_tokens SET purpose = 'agent-runtime', agent_name = NULL WHERE id = $1", [agent.id]));
 });
 
+test("a guest creator cannot receive a new workspace agent question", async t => {
+  const env = await setup(t, { approvalsPageEnabled: true });
+  const creator = await env.addMember("creator@example.test", "admin");
+  const token = await env.deviceToken(creator, env.workspaceId);
+  const actor = await env.mintAgent("guest-creator-bot", {}, env.workspaceId, token);
+  await env.database.query("UPDATE organization_memberships SET role='guest' WHERE organization_id=$1 AND user_id=$2",
+    [env.organizationId, creator]);
+  const result = (await env.call(actor.accessToken, "ask_owner_question", {
+    question: "Which branch?", severity: "urgent", idempotency_key: "guest-creator",
+  })).body.result.structuredContent;
+  const answered = await answerQuestion(env.database, { workspaceId: env.workspaceId, ownerUserId: env.ownerId },
+    result.request_id, "main", "session");
+  assert.equal(answered?.status, "answered");
+});
+
+test("unjoined workspace agent answers and replay stay stable across creator departure and rejoin", async t => {
+  const env = await setup(t, { approvalsPageEnabled: true });
+  const creator = await env.addMember("creator@example.test", "admin");
+  const creatorToken = await env.deviceToken(creator, env.workspaceId);
+  const actor = await env.mintAgent("escalation-bot", {}, env.workspaceId, creatorToken);
+  const actorId = await env.identityOf(actor.id);
+  const other = await env.mintAgent("other-bot");
+  const before = env.bearers.length;
+  const input = { question: "Which branch?", severity: "urgent", idempotency_key: "branch" };
+  const ask = async (token: string, args: Record<string, unknown>) =>
+    (await env.call(token, "ask_owner_question", args)).body.result;
+  const poll = async (token: string, request_id: string) =>
+    (await env.call(token, "get_owner_question", { request_id })).body.result;
+  const first = (await ask(actor.accessToken, input)).structuredContent;
+  assert.equal(first.severity, "urgent");
+  assert.equal(first.requester.agent_id, actorId);
+  assert.equal((await ask(actor.accessToken, input)).structuredContent.request_id, first.request_id);
+  assert.equal((await ask(actor.accessToken, { ...input, as: "other-bot" })).isError, true);
+  assert.equal((await poll(other.accessToken, first.request_id)).isError, true);
+  assert.equal((await poll(actor.accessToken, first.request_id)).structuredContent.request_id, first.request_id);
+  assert.equal(env.bearers.length, before);
+
+  await env.database.query("DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [env.organizationId, creator]);
+  const blockedReplay = await ask(actor.accessToken, input);
+  assert.equal(blockedReplay.isError, true);
+  assert.match(blockedReplay.content[0].text, /recipient_unavailable/);
+  assert.equal((await poll(actor.accessToken, first.request_id)).isError, true);
+  const fallbackInput = { ...input, severity: "blocking", idempotency_key: "branch-2", expires_in_minutes: 30 };
+  const [created, duplicate] = await Promise.all([ask(actor.accessToken, fallbackInput), ask(actor.accessToken, fallbackInput)]);
+  const second = created.structuredContent;
+  assert.deepEqual(duplicate.structuredContent, second);
+  assert.equal(second.severity, "blocking");
+  assert.equal(Date.parse(second.expires_at) - Date.parse(second.created_at), 30 * 60_000);
+  assert.equal((await poll(actor.accessToken, second.request_id)).structuredContent.request_id, second.request_id);
+  const answered = await answerQuestion(env.database, { workspaceId: env.workspaceId, ownerUserId: env.ownerId },
+    second.request_id, "trunk", "session");
+  assert.equal(answered?.status, "answered");
+  assert.equal(answered?.answer, "trunk");
+  await env.database.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'admin')",
+    [env.organizationId, creator]);
+  assert.deepEqual((await ask(actor.accessToken, input)).structuredContent, first);
+  assert.equal(await answerQuestion(env.database, { workspaceId: env.workspaceId, ownerUserId: creator },
+    second.request_id, "main", "session"), null);
+  assert.deepEqual((await poll(actor.accessToken, second.request_id)).structuredContent, answered);
+  assert.deepEqual((await ask(actor.accessToken, fallbackInput)).structuredContent, answered);
+  for (const mismatch of [{ question: "Which tag?" }, { expires_in_minutes: 31 }]) {
+    const conflict = await ask(actor.accessToken, { ...fallbackInput, ...mismatch });
+    assert.equal(conflict.isError, true);
+    assert.match(conflict.content[0].text, /idempotency_conflict/);
+  }
+  const third = (await ask(actor.accessToken, { ...input, idempotency_key: "branch-3" })).structuredContent;
+  const audit = (await env.database.query<{ actor_user_id: string | null; auth_method: string; owner_user_id: string; data: Record<string, unknown> }>(
+    `SELECT actor_user_id, auth_method, owner_user_id, data FROM delegation_audit_events
+      WHERE actor_agent_id=$1 AND event='human_inbox.requested' ORDER BY id`, [actorId])).rows;
+  assert.deepEqual(audit.map(row => [row.actor_user_id, row.auth_method, row.owner_user_id, row.data.request_id,
+    row.data.recipient_route, row.data.previous_owner_user_id]), [
+    [null, "agent_identity", creator, first.request_id, "creator", undefined],
+    [null, "agent_identity", env.ownerId, second.request_id, "workspace_owner", creator],
+    [null, "agent_identity", creator, third.request_id, "creator", env.ownerId],
+  ]);
+  const { rows: answerAudit } = await env.database.query(`SELECT actor_user_id, owner_user_id, recipient_agent_id, data
+    FROM delegation_audit_events WHERE event='human_inbox.question_answered'`);
+  assert.deepEqual(answerAudit, [{ actor_user_id: env.ownerId, owner_user_id: env.ownerId, recipient_agent_id: actorId,
+    data: { request_id: second.request_id } }]);
+  const { rows } = await env.database.query(
+    "SELECT request_id, owner_user_id, destination FROM human_inbox_outbox ORDER BY request_id, destination");
+  assert.equal(rows.length, 6);
+  for (const [question, recipient] of [[first, creator], [second, env.ownerId], [third, creator]]) {
+    assert.deepEqual(rows.filter(row => row.request_id === question.request_id).map(row => [row.owner_user_id, row.destination]),
+      [[recipient, "desktop"], [recipient, "mobile"]]);
+  }
+});
+
+test("withholds an answered workspace-agent question after its recipient leaves", async t => {
+  const env = await setup(t, { approvalsPageEnabled: true });
+  const creator = await env.addMember("creator@example.test", "admin");
+  const token = await env.deviceToken(creator, env.workspaceId);
+  const actor = await env.mintAgent("review-bot", {}, env.workspaceId, token);
+  const input = { question: "Which branch?", severity: "blocking", idempotency_key: "answered-branch", expires_in_minutes: 30 };
+  const ask = async () => (await env.call(actor.accessToken, "ask_owner_question", input)).body.result;
+  const opened = (await ask()).structuredContent;
+  const poll = async () => (await env.call(actor.accessToken, "get_owner_question", { request_id: opened.request_id })).body.result;
+  const answered = await answerQuestion(env.database, { workspaceId: env.workspaceId, ownerUserId: creator },
+    opened.request_id, "trunk", "session");
+  assert.equal(answered?.status, "answered");
+  assert.equal(answered?.answer, "trunk");
+  assert.deepEqual((await poll()).structuredContent, answered);
+  const snapshot = async () => ({
+    questions: (await env.database.query("SELECT * FROM human_inbox_questions ORDER BY id")).rows,
+    alerts: (await env.database.query("SELECT * FROM human_inbox_outbox ORDER BY id")).rows,
+    audit: (await env.database.query("SELECT * FROM delegation_audit_events ORDER BY id")).rows,
+  });
+  const before = await snapshot();
+  assert.equal(before.alerts.length, 2);
+
+  await env.database.query("DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [env.organizationId, creator]);
+  const unavailable = await poll();
+  assert.equal(unavailable.isError, true);
+  assert.doesNotMatch(JSON.stringify(unavailable), /trunk/);
+  const replay = await ask();
+  assert.equal(replay.isError, true);
+  assert.match(replay.content[0].text, /recipient_unavailable/);
+  assert.doesNotMatch(JSON.stringify(replay), /trunk/);
+  assert.deepEqual(await snapshot(), before);
+});
+
 test("the fence: tools/list is the allowlist and an unlisted call is refused before dispatch", async (t) => {
   const env = await setup(t);
   const { accessToken: token } = await env.mintAgent("fence-bot");
@@ -615,6 +738,7 @@ test("the fence: tools/list is the allowlist and an unlisted call is refused bef
   // Owner approval requests ask a person: an agent identity has none, so it is not offered them (as Cloud).
   assert.ok(!tools.includes("request_owner_approval") && !tools.includes("get_owner_approval_request")
     && !tools.includes("redeem_owner_approval"));
+  assert.ok(tools.includes("ask_owner_question") && tools.includes("get_owner_question"));
   const messaging = report.groups.find((group: any) => group.id === "relay_messaging");
   assert.ok(!messaging.tools.includes("request_owner_approval") && !messaging.tools.includes("redeem_owner_approval"));
   const reads = report.groups.find((group: any) => group.id === "shared_session_reads");

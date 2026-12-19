@@ -37,6 +37,31 @@ export const DESKTOP_MCP_TOKEN = /^cld_at_[A-Za-z0-9_-]{43}$/;
 export const PROVIDER = /^[a-z][a-z0-9-]{0,63}$/;
 export const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
+/** Recheck the exact admitted bearer after an inbox wait. The caller holds
+ * membership first; credential revocation takes parent before child too. */
+export async function lockDesktopMcpCredential(tx: SqlExecutor, token: string, principal: Principal, provider: string): Promise<boolean> {
+  if (!DESKTOP_MCP_TOKEN.test(token)) return false;
+  const [link] = (await tx.query<{ parent_session_id: string }>(
+    "SELECT parent_session_id FROM desktop_mcp_credentials WHERE token_session_id=$1 AND provider=$2",
+    [principal.sessionId,provider])).rows;
+  if (!link) return false;
+  const [parent] = (await tx.query(`SELECT id FROM token_sessions WHERE id=$1 AND user_id=$2
+    AND workspace_id=$3 AND organization_id=$4 AND revoked_at IS NULL
+    AND refresh_token_expires_at>clock_timestamp() AND desktop_host_name IS NOT NULL
+    AND desktop_verified_at IS NOT NULL FOR SHARE`,
+  [link.parent_session_id,principal.userId,principal.workspaceId,principal.organizationId])).rows;
+  if (!parent) return false;
+  const [child] = (await tx.query(`SELECT s.id FROM token_sessions s
+    JOIN desktop_mcp_credentials c ON c.token_session_id=s.id
+    WHERE s.id=$1 AND s.user_id=$2 AND s.workspace_id=$3 AND s.organization_id=$4
+      AND s.token_family_id=$5 AND s.access_token_hash=$6 AND s.revoked_at IS NULL
+      AND s.access_token_expires_at>clock_timestamp() AND 'mcp:desktop'=ANY(s.scopes)
+      AND c.parent_session_id=$7 AND c.provider=$8 FOR SHARE OF s,c`,
+  [principal.sessionId,principal.userId,principal.workspaceId,principal.organizationId,principal.tokenFamilyId,
+    hashSecret(token),link.parent_session_id,provider])).rows;
+  return Boolean(child);
+}
+
 export class DesktopMcpCredentialError extends Error {
   constructor(readonly status: number, readonly code: string, message: string, readonly extra?: Record<string, string>) {
     super(message);
@@ -127,22 +152,21 @@ export class DesktopMcpCredentials {
    */
   private async lockParent(tx: SqlExecutor, parentToken: string, workspaceId: string): Promise<ParentRow> {
     const personalColumns = await this.personalColumns(tx);
-    const parent = await tx.query<ParentRow>(
-      `SELECT p.id, p.user_id, p.organization_id, p.workspace_id, p.token_family_id,
+    // Discover scope without locking the session. Inbox calls and member
+    // removal take membership first; credential management must do the same.
+    const parentSql = `SELECT p.id, p.user_id, p.organization_id, p.workspace_id, p.token_family_id,
               p.refresh_token_expires_at,
               (${personalColumns ? "p.non_personal_sign_in OR" : ""}
                 p.provisioned_by_token_id IS NOT NULL) AS non_personal_sign_in
          FROM token_sessions p
         WHERE p.access_token_hash = $1 AND p.workspace_id = $2
           AND p.revoked_at IS NULL
-          AND p.access_token_expires_at > now() AND p.refresh_token_expires_at > now()
+          AND p.access_token_expires_at > clock_timestamp() AND p.refresh_token_expires_at > clock_timestamp()
           AND p.desktop_host_name IS NOT NULL AND p.desktop_verified_at IS NOT NULL
           AND p.desktop_exchange_challenge IS NULL
-          AND 'cli:auth' = ANY(p.scopes) AND NOT ('mcp:desktop' = ANY(p.scopes))
-        FOR UPDATE`,
-      [hashSecret(parentToken), workspaceId],
-    );
-    const row = parent.rows[0];
+          AND 'cli:auth' = ANY(p.scopes) AND NOT ('mcp:desktop' = ANY(p.scopes))`;
+    const params = [hashSecret(parentToken), workspaceId];
+    const [row] = (await tx.query<ParentRow>(parentSql, params)).rows;
     if (!row) throw PARENT_REQUIRED();
     const member = await tx.query<{ role: string }>(
       `SELECT m.role
@@ -158,7 +182,12 @@ export class DesktopMcpCredentials {
     if (member.rows.length !== 1) {
       throw new DesktopMcpCredentialError(403, "workspace_access_changed", "Workspace access changed. Refresh and try again.");
     }
-    return row;
+    // Recheck the exact parent and credential after the membership wait.
+    const [locked] = (await tx.query<ParentRow>(`${parentSql}
+      AND p.id=$3 AND p.organization_id=$4 AND p.user_id=$5 FOR UPDATE`,
+    [...params,row.id,row.organization_id,row.user_id])).rows;
+    if (!locked) throw PARENT_REQUIRED();
+    return locked;
   }
 
   private async renewChild(tx: SqlExecutor, parent: ParentRow, childId: string): Promise<CredentialRow | null> {

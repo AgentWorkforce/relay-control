@@ -3,6 +3,7 @@ import * as humanInbox from "../human-inbox/questions.js";
 import { DAY_MS } from "./chatgpt-events/protocol.js";
 import { MAX_CHAT_NAMES, pruneChatSessions } from "./chatgpt-events/identities.js";
 import { isBindingOwnedIdentity } from "../messaging/binding-identities.js";
+import { resolveSpawnedDesktopActor, verifySpawnedDesktopActorInTransaction, type SpawnedActorProof } from "../messaging/spawned-desktop-actors.js";
 import { createHash, randomUUID } from "node:crypto";
 import { agentIdentityOwnerRef } from "../admin/api-tokens.js";
 import { recordAudit } from "../admin/audit.js";
@@ -464,7 +465,8 @@ function leaderFailureDetails(error: unknown): {
  * installs): its token is an rg_ token, and every call it makes, reads
  * included, goes through relaygate.
  */
-type Identity = { name: string; token: string; released?: boolean; desktop?: boolean; gated?: boolean; factory?: boolean; capy?: boolean; capyGrant?: boolean };
+type Identity = { name: string; token: string; released?: boolean; desktop?: boolean; gated?: boolean; factory?: boolean; capy?: boolean; capyGrant?: boolean;
+  spawned?: true };
 type DesktopActor = LinkedDesktopIdentity & { desktop: true };
 /**
  * `remotePresent` and the ownership checks come from the token or, when
@@ -627,6 +629,22 @@ function createRelayService(context: McpContext) {
     return linked;
   }
 
+  async function spawnedDesktop(query: SqlExecutor = executor) {
+    const native = desktopCall.nativeSession;
+    if (!managed || gate || desktopCall.provider !== "codex" || native?.kind !== "codex") return null;
+    const actor = await resolveSpawnedDesktopActor({ database: query, keyring, client, workspaceId, userId,
+      relayWorkspaceId, threadId: native.id, sourceId: desktopCall.nativeSourceId, workspaceKey: key });
+    return actor && { ...actor, desktop: true as const, spawned: true as const };
+  }
+
+  async function spawnedDesktopAfterMissing(error: unknown, query: SqlExecutor = executor) {
+    if (error instanceof RelayToolError && error.message === DESKTOP_IDENTITY_MESSAGES.notSynced) {
+      const actor = await spawnedDesktop(query);
+      if (actor) return actor;
+    }
+    throw error;
+  }
+
   type CodexSenderReason = keyof typeof CODEX_SENDER_GUIDANCE;
   const codexSenderGuidance = (reason?: CodexSenderReason) => CODEX_SENDER_GUIDANCE[reason ?? "codex_sender_not_synced"];
   let directLinked: Promise<{ sender: DesktopActor | null; original: DesktopActor | null; reason?: CodexSenderReason; identityFailure?: RelayRefusalError }> | undefined;
@@ -677,6 +695,14 @@ function createRelayService(context: McpContext) {
       return { sender, original };
     })();
     return directLinked;
+  }
+
+  async function messagingDesktop() {
+    try {
+      return await directDesktop();
+    } catch (error) {
+      return { sender: await spawnedDesktopAfterMissing(error), original: null, reason: undefined, identityFailure: undefined };
+    }
   }
 
   /** Re-checks a stored identity with Relaycast; failures become tool errors. */
@@ -1643,13 +1669,13 @@ function createRelayService(context: McpContext) {
 
   /** Native provider identities never become participant rows. Only send opts into Capy. */
   async function hostedActor<T>(as: string | undefined, fn: (identity: Identity, original?: DesktopActor) => Promise<T>,
-    options: { factory?: boolean; capy?: boolean; direct?: boolean; reply?: boolean; create?: boolean; leadership?: boolean } = {}): Promise<T> {
+    options: { factory?: boolean; capy?: boolean; direct?: boolean; reply?: boolean; create?: boolean; leadership?: boolean; spawnedDm?: boolean } = {}): Promise<T> {
     const viaCapy = options.capy === true && capyFallback(as);
     const viaFactory = !viaCapy && options.factory === true && factoryFallback(as);
     if (managed) {
       await managedActorOnly(as);
       if (options.direct) {
-        const { sender, original, reason, identityFailure } = await directDesktop();
+        const { sender, original, reason, identityFailure } = await (options.spawnedDm ? messagingDesktop() : directDesktop());
         if (options.leadership && identityFailure) throw identityFailure;
         const identity = sender ?? (options.reply || reason === "legacy_original" ? original : null);
         if (!identity) throw options.create === false
@@ -1751,7 +1777,16 @@ function createRelayService(context: McpContext) {
 
   const cardOptions = { organization: context.workspace.name, relaycastUrl: context.relay.relaycastPublicUrl };
 
-  type CardIdentity = { name: string; agentId: string; linked: "desktop" | "hosted"; kind: string; gated?: { token: string } };
+  type OwnerRequester = { name: string; agentId: string; spawned?: true; proof?: SpawnedActorProof };
+  type CardIdentity = OwnerRequester & { linked: "desktop" | "hosted"; kind: string; gated?: { token: string } };
+
+  async function verifyRequesterCustody(tx: SqlExecutor, requester: OwnerRequester): Promise<boolean> {
+    const native = desktopCall.nativeSession;
+    if (!requester.spawned || !managed || gate || desktopCall.provider !== "codex" || native?.kind !== "codex") return false;
+    if (!context.verifyRequesterCredential || !await context.verifyRequesterCredential(tx)) return false;
+    return verifySpawnedDesktopActorInTransaction({ workspaceId,userId,relayWorkspaceId,
+      threadId:native.id,sourceId:desktopCall.nativeSourceId },requester,tx);
+  }
 
   /** Cards stay on the original native registration, even when status reports a distinct Codex DM sender. */
   /**
@@ -1759,12 +1794,15 @@ function createRelayService(context: McpContext) {
    * set_relay_agent_card writes, `as` selecting the caller's own participant
    * (e.g. a joined Cursor cloud agent run), never someone else's.
    */
-  async function requesterIdentity(as?: string): Promise<CardIdentity> {
+  async function requesterIdentity(as?: string, allowSpawnedRequest = false): Promise<CardIdentity> {
     return ownCardIdentity(as).catch((error: unknown) => {
       if (error instanceof RelayToolError && error.message === CARD_NEEDS_IDENTITY) {
         throw new RelayToolError("An owner request is made as your own Agent Relay identity, and this MCP session has none yet. Call join_relay with desktop_address (from GET /whoami on the relay socket), or join_relay to create a hosted participant, then retry.");
       }
-      throw error;
+      if (!allowSpawnedRequest || as !== undefined) throw error;
+      return spawnedDesktopAfterMissing(error).then(actor => ({
+        agentId: actor.agentId, name: actor.name, linked: "desktop" as const, kind: DESKTOP_KIND, spawned: true as const, proof: actor.proof,
+      }));
     });
   }
 
@@ -1779,15 +1817,18 @@ function createRelayService(context: McpContext) {
    * old one) finds the identity its request was made as. Null when there is
    * none, so every not-found case answers the same.
    */
-  async function existingRequesterIdentity(as?: string, query: SqlExecutor = executor): Promise<{ agentId: string; name: string } | null> {
+  async function existingRequesterIdentity(as?: string, query: SqlExecutor = executor, allowSpawnedRequest = false): Promise<OwnerRequester | null> {
     const none = (error: unknown) => {
       if (error instanceof RelayToolError) return null;
       throw error;
     };
     if (managed) {
-      const identity = await desktop().catch(none);
-      if (identity && as && !await ownManagedName(as)) return null;
-      return identity ? { agentId: identity.agentId, name: identity.name } : null;
+      const identity = await desktop().catch(error => as === undefined && allowSpawnedRequest
+        ? spawnedDesktopAfterMissing(error, query).catch(none) : none(error));
+      if (!identity || (as && !await ownManagedName(as))) return null;
+      const requester:OwnerRequester=identity;
+      return {agentId:requester.agentId,name:requester.name,
+        ...(requester.spawned ? {spawned:true as const,proof:requester.proof} : {})};
     }
     if (!as) {
       const linkedIdentity = await linkedDesktop().catch(none);
@@ -1821,6 +1862,17 @@ function createRelayService(context: McpContext) {
       throw new RelayToolError("A workspace agent identity token has no owner to ask. Request owner approval from a session signed in as the delegate's owner.");
     }
     return context.principal.userId;
+  }
+
+  function questionCaller() {
+    if (agentMissing) throw new RelayToolError(AGENT_IDENTITY_UNAVAILABLE);
+    return agent ? { workspaceId, organizationId, agentIdentityId: agent.id }
+      : { workspaceId, ownerUserId: context.principal.userId };
+  }
+
+  function workspaceQuestionRequester(as?: string) {
+    if (!agent || (as !== undefined && as.toLowerCase() !== agent.name.toLowerCase())) return null;
+    return { agentId: agent.id, name: agent.name };
   }
 
   async function ownCardIdentity(as?: string): Promise<CardIdentity> {
@@ -2341,22 +2393,28 @@ function createRelayService(context: McpContext) {
         throw new RelayToolError("owner_inbox_unavailable: The owner decision inbox is disabled on this install. "
           + "Report the blocker and continue any independent work.");
       }
-      const ownerUserId = approvalRequestOwner();
+      const caller = questionCaller();
       const { as, ...question } = input;
-      const requester = await requesterIdentity(as);
+      const requester:OwnerRequester|null = agent ? workspaceQuestionRequester(as) : await requesterIdentity(as, true);
+      if (!requester) throw new RelayToolError(agentIdentityOnly(agent!.name));
       try {
-        return await humanInbox.openQuestion(database, { workspaceId, ownerUserId }, requester, question, context.now);
+        const scopedCaller = "ownerUserId" in caller && requester.spawned
+          ? {...caller,verifyCustody:(tx:SqlExecutor)=>verifyRequesterCustody(tx,requester)} : caller;
+        return await humanInbox.openQuestion(database, scopedCaller, requester, question, context.now);
       } catch (error) {
         if (error instanceof InboxError) throw new RelayToolError(`${error.code}: ${error.code === "inbox_request_rate_limit" ? "Too many new requests; retry after one minute." : error.status === 429 ? "Too many pending questions; wait for a decision or cancel an existing question." : "Invalid question lifetime."}`);
         if (error instanceof humanInbox.InboxKeyConflict) throw new RelayToolError("idempotency_conflict: This request key was used for a different question, severity or lifetime.");
         if (error instanceof humanInbox.InboxMembershipGone) throw new RelayToolError("You are not a current member of this workspace.");
+        if (error instanceof humanInbox.InboxQuestionRecipientUnavailable) throw new RelayToolError("recipient_unavailable: The original recipient no longer has access to this workspace. Use a new key if you still need a decision.");
+        if (error instanceof humanInbox.InboxQuestionOwnerUnavailable) throw new RelayToolError("No current workspace owner is available to receive this question.");
         throw error;
       }
     },
 
     async cancelOwnerRequest(requestId: string, as?: string) {
       const ownerUserId = approvalRequestOwner();
-      const requester = await existingRequesterIdentity(as);
+      const allowSpawnedRequest = requestId.startsWith("huq_");
+      const requester = await existingRequesterIdentity(as, executor, allowSpawnedRequest);
       if (!requester) throw new RelayToolError("Request not found");
       const { ownerInbox } = await import("../human-inbox/requests.js");
       const { InboxError } = await import("../human-inbox/engine.js");
@@ -2364,13 +2422,13 @@ function createRelayService(context: McpContext) {
         return await ownerInbox(database, context.origin, context.now).cancel({ workspaceId, ownerUserId }, requestId, {
           kind: "requester", authMethod: "mcp", client: ownerHash(context.relay.sessionId ?? "mcp"), agentId: requester.agentId,
           authorize: async tx => {
-            if (!oauth) return true;
+            if (!oauth && !(managed && allowSpawnedRequest)) return true;
             const query = tx as SqlExecutor;
-            await oauth.lock(query);
-            // The fence refreshes the live grant pin. Re-resolve through this
-            // transaction so an earlier actor cannot survive a changed pin or
-            // run binding. Never start a global DB read while holding it.
-            const live = await existingRequesterIdentity(as, query);
+            if (requester.spawned) return verifyRequesterCustody(query,requester);
+            if (oauth) await oauth.lock(query);
+            // Re-resolve through this transaction so a changed OAuth pin or a
+            // released spawned node claim cannot authorize cancellation.
+            const live = await existingRequesterIdentity(as, query, allowSpawnedRequest);
             return live?.agentId === requester.agentId;
           },
         });
@@ -2380,14 +2438,16 @@ function createRelayService(context: McpContext) {
     },
 
     async ownerQuestion(requestId: string, as?: string) {
-      const ownerUserId = approvalRequestOwner();
-      const requester = await existingRequesterIdentity(as);
+      const caller = questionCaller();
+      const requester:OwnerRequester|null = agent ? workspaceQuestionRequester(as) : await existingRequesterIdentity(as, executor, true);
       let question;
       try {
-        question = requester ? await humanInbox.readQuestion(database, { workspaceId, ownerUserId }, requester.agentId, requestId, context.now) : null;
+        const scopedCaller = "ownerUserId" in caller && requester?.spawned
+          ? {...caller,verifyCustody:(tx:SqlExecutor)=>verifyRequesterCustody(tx,requester)} : caller;
+        question = requester ? await humanInbox.readQuestion(database, scopedCaller, requester.agentId, requestId, context.now) : null;
       } catch (error) {
         if (error instanceof humanInbox.InboxMembershipGone) throw new RelayToolError("You are not a current member of this workspace.");
-        throw error;
+        if (!(error instanceof humanInbox.InboxQuestionOwnerUnavailable)) throw error;
       }
       if (!question) throw new RelayToolError("No question with that id was made by you to your owner in this workspace.");
       return question;
@@ -2839,6 +2899,7 @@ function createRelayService(context: McpContext) {
       const people = await context.members();
       const early = gate ? null : await recipient(input.to, people);
       return hostedActor(input.as, async (identity, original) => {
+        if (identity.spawned && input.owner_approval) throw new RelayToolError("A spawned Desktop identity cannot relay owner approvals.");
         const peer = early ?? await recipient(input.to, people, directory(identity));
         const findParent = async (actor: Identity) => {
           const found = await conversation(actor.token, actor.name, peer.name, clientFor(actor));
@@ -2872,6 +2933,12 @@ function createRelayService(context: McpContext) {
           const current = await capyActor(identity.name,identity.capyGrant);
           if (!current || current.token !== identity.token) throw new RelayToolError(NO_PARTICIPANT_MESSAGE);
         }
+        if (identity.spawned) {
+          const current = await spawnedDesktop();
+          if (!current || current.token !== identity.token || current.name !== identity.name) {
+            throw new RelayToolError(DESKTOP_IDENTITY_MESSAGES.notSynced);
+          }
+        }
         let sent;
         if (input.reply_to) {
           sent = await clientFor(identity).replyToMessage({ token: identity.token, parentId: input.reply_to, text: input.text, idempotencyKey });
@@ -2898,7 +2965,7 @@ function createRelayService(context: McpContext) {
             : identity.capy ? { reply_guidance: CAPY_REPLY_GUIDANCE }
             : identity.factory ? { reply_guidance: FACTORY_REPLY_GUIDANCE }
             : { reply_guidance: HOSTED_REPLY_GUIDANCE, desktop_relay_guidance: DESKTOP_RELAY_GUIDANCE }) };
-      }, { factory: true, capy: true, direct: true, reply: Boolean(input.reply_to) });
+      }, { factory: true, capy: true, direct: true, reply: Boolean(input.reply_to), spawnedDm: true });
     },
 
     async messageStatus(input: { message_id: string; as?: string; as_person?: boolean }) {
@@ -2911,7 +2978,7 @@ function createRelayService(context: McpContext) {
       }
       const viaCapy = capyFallback(input.as);
       const viaFactory = !viaCapy && factoryFallback(input.as);
-      const direct = managed ? await directDesktop() : null;
+      const direct = managed ? await messagingDesktop() : null;
       let identity = permitted ?? (direct ? direct.sender ?? direct.original
         : (input.as ? null : await linkedDesktop())
           ?? await participant(input.as, { allowMissing: viaCapy || viaFactory })
@@ -2940,7 +3007,7 @@ function createRelayService(context: McpContext) {
       const peerName = input.agent.includes("@") && !gate ? (await explicitAgent(input.agent))?.name : input.agent;
       if (!peerName) throw new RelayToolError("Unknown or stale machine address in this workspace.");
       await managedActorOnly(input.as);
-      const direct = managed ? await directDesktop() : null;
+      const direct = managed ? await messagingDesktop() : null;
       let hosted: Identity | null = direct ? direct.sender ?? direct.original
         : (input.as ? null : await linkedDesktop())
           ?? await participant(input.as, { allowMissing: factoryFallback(input.as) })

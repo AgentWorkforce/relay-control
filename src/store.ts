@@ -2729,6 +2729,10 @@ export class ControlPlaneStore {
       "DELETE FROM desktop_relay_identities WHERE user_id = $1 RETURNING id",
       [userId],
     );
+    const spawnedDesktopActors = await executor.query<{ agent_id: string }>(
+      "DELETE FROM spawned_desktop_actors WHERE user_id = $1 RETURNING agent_id",
+      [userId],
+    );
     // MCP OAuth grants go through the MCP store's revoker so each grant's
     // session family ends and a revocation tombstone (Relaycast teardown)
     // commits with it. That revoker needs user->org locks, taken in the
@@ -2748,7 +2752,7 @@ export class ControlPlaneStore {
     for (const { id } of grants.rows) {
       if (await revokeMcpOAuthGrantRows(executor, id, reason, now)) mcpGrants += 1;
     }
-    return { sessions: sessions.rows.length, mcpGrants, desktopRelayIdentities: desktopRelayIdentities.rows.length };
+    return { sessions: sessions.rows.length, mcpGrants, desktopRelayIdentities: desktopRelayIdentities.rows.length + spawnedDesktopActors.rows.length };
   }
 
   /**
