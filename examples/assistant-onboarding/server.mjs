@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 const port = Number(process.env.ONBOARDING_PORT ?? 47933);
 const origin = new URL("http://127.0.0.1:" + port);
 const assets = new Map(await Promise.all(["index.html", "onboarding.css", "onboarding.mjs", "client.mjs", "demo.mjs",
-  "assets/inter-latin.woff2", "assets/sora-latin.woff2"].map(async file => [
+  "assets/inter-latin.woff2", "assets/sora-latin.woff2", "assets/openai.svg", "assets/grokbot.png"].map(async file => [
   "/" + file, await readFile(new URL(file, import.meta.url)),
 ])));
 const server = createServer((request, response) => {
@@ -19,7 +19,8 @@ const server = createServer((request, response) => {
   if (request.method !== "GET" && request.method !== "HEAD") { response.writeHead(405).end(); return; }
   if (!assets.has(path)) { response.writeHead(404).end(); return; }
   response.setHeader("Content-Type", path.endsWith(".mjs") ? "text/javascript" : path.endsWith(".css") ? "text/css"
-    : path.endsWith(".woff2") ? "font/woff2" : "text/html");
+    : path.endsWith(".woff2") ? "font/woff2" : path.endsWith(".svg") ? "image/svg+xml"
+      : path.endsWith(".png") ? "image/png" : "text/html");
   response.end(request.method === "HEAD" ? undefined : assets.get(path));
 });
 server.listen(port, "127.0.0.1", () => {

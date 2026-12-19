@@ -74,8 +74,14 @@ function providerCard(provider, state) {
   const title = node("h2", names[provider]);
   title.id = provider + "-title";
   const top = node("div", "", "card-top");
-  const icon = node("span", provider === "dot" ? "●" : "✳", "icon");
+  const icon = node("span", "", "icon icon-" + provider);
   icon.setAttribute("aria-hidden", "true");
+  const logo = node("img");
+  logo.src = provider === "dot" ? "./assets/openai.svg" : "./assets/grokbot.png";
+  logo.alt = "";
+  logo.width = 28;
+  logo.height = 28;
+  icon.append(logo);
   top.append(icon, title, node("span", !fresh ? "Status unknown" : linked.length ? "Linked" : available.length ? "Ready to link" : "Setup needed", "badge"));
   card.append(top, node("p", provider === "dot" ? "Your chosen ChatGPT Events chat." : "Your own bot, with a routine ready to answer."));
 

@@ -20,3 +20,20 @@ font assets, so the example requires no remote font service or CSP exception:
 
 Both fonts are distributed under the SIL Open Font License; the upstream license
 texts are included alongside them. Missing glyphs fall back to the system sans-serif.
+
+## Assistant logos
+
+Copied unchanged from `AgentWorkforce/relay-app` at commit
+`7e7dea602030496ddad5788b466fe4414aa02863`, under
+`gtk/resources/linux/agents/`:
+
+- `openai.svg`: the actual mark selected for `dot` by relay-app's
+  `gtk/src/ui/widgets/assets.rs` asset mapping. CSS inverts this monochrome
+  image for the dark surface; the SVG paths are unchanged.
+- `grokbot.png`: the Grok Bot image selected for `grok-bot`, distinct from
+  the separate Grok `grok.svg` mark.
+
+The upstream `assets/agent-icons-LICENSE.txt` attribution is preserved here.
+Both images are local, decorative beside their visible provider headings, and
+selected from fixed paths rather than provider-supplied URLs. No relay-app code
+is imported and no remote asset requests occur at runtime.

@@ -33,12 +33,13 @@ async function setup(context, transport, viewport = { width: 1280, height: 1000 
       return;
     }
     const file = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
-    if (!["index.html", "client.mjs", "demo.mjs", "onboarding.mjs", "onboarding.css", "assets/inter-latin.woff2", "assets/sora-latin.woff2"].includes(file)) {
+    if (!["index.html", "client.mjs", "demo.mjs", "onboarding.mjs", "onboarding.css", "assets/inter-latin.woff2", "assets/sora-latin.woff2", "assets/openai.svg", "assets/grokbot.png"].includes(file)) {
       await route.fulfill({ status: 404 }); return;
     }
     await route.fulfill({ body: await readFile(new URL("../" + file, import.meta.url)),
       contentType: file.endsWith("mjs") ? "text/javascript" : file.endsWith("css") ? "text/css"
-        : file.endsWith("woff2") ? "font/woff2" : "text/html" });
+        : file.endsWith("woff2") ? "font/woff2" : file.endsWith("svg") ? "image/svg+xml"
+          : file.endsWith("png") ? "image/png" : "text/html" });
   });
   await page.goto("https://onboarding.test");
   return { page, calls };
@@ -53,6 +54,17 @@ async function demo(page, scenario = "available") {
 async function consent(page) {
   await page.locator("#consent").check();
   await page.locator("#confirm").click();
+}
+
+async function providerLogos(page) {
+  await page.locator(".icon img").evaluateAll(images => Promise.all(images.map(image => image.decode())));
+  assert.deepEqual(await page.locator("img").evaluateAll(images => images.map(image => ({
+    src: image.getAttribute("src"), alt: image.alt, loaded: image.complete && image.naturalWidth > 0,
+    decorative: image.parentElement.getAttribute("aria-hidden") === "true",
+  }))), [
+    { src: "./assets/openai.svg", alt: "", loaded: true, decorative: true },
+    { src: "./assets/grokbot.png", alt: "", loaded: true, decorative: true },
+  ]);
 }
 
 async function owner(page) {
@@ -164,7 +176,7 @@ test("host mode uses exact choice, renders untrusted strings safely, and stores 
     return Response.json(data);
   });
   await owner(page);
-  assert.equal(await page.locator("img").count(), 0);
+  await providerLogos(page);
   assert.equal(await page.evaluate(() => window.injected), undefined);
   assert.ok(!(await page.locator("body").textContent()).includes("PRIVATE_REQUEST_TEXT"));
   await page.getByLabel("Choose the exact Dot account").selectOption("1");
@@ -199,7 +211,7 @@ test("host-reported unavailable accounts cannot be selected even if choices over
   assert.equal(await select.locator("option").count(), 1);
   assert.match(await select.textContent(), /dot-work@demo/);
   assert.equal(await page.getByRole("button", { name: "Connect Grok Bot", exact: true }).count(), 0);
-  assert.equal(await page.locator("img").count(), 0);
+  await providerLogos(page);
   assert.ok(!(await page.locator("body").textContent()).includes("window.injected"));
   await page.getByRole("button", { name: "Connect Dot", exact: true }).click();
   await consent(page);
@@ -238,7 +250,7 @@ test("outage and expired session do not present a disconnected account as fact",
   assert.equal(await page.getByRole("button", { name: "Disconnect", exact: true }).count(), 0);
 });
 
-test("published branding and local fonts work under the unchanged server CSP", { timeout: 15000 }, async context => {
+test("published branding, provider logos and local fonts work under the unchanged server CSP", { timeout: 15000 }, async context => {
   const server = spawn(process.execPath, [new URL("../server.mjs", import.meta.url).pathname], {
     env: { ...process.env, ONBOARDING_PORT: "0" }, stdio: ["ignore", "pipe", "pipe"],
   });
@@ -275,6 +287,7 @@ test("published branding and local fonts work under the unchanged server CSP", {
   assert.equal(response.headers()["content-security-policy"], "default-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'");
   await demo(page);
   await page.evaluate(() => document.fonts.ready);
+  await providerLogos(page);
   const brand = page.getByRole("link", { name: "Agent Relay home" });
   assert.equal(await brand.locator("svg").count(), 2);
   assert.equal(await brand.locator(".mark").getAttribute("viewBox"), "0 0 112 91");
@@ -290,6 +303,11 @@ test("published branding and local fonts work under the unchanged server CSP", {
     assert.equal(asset.status(), 200);
     assert.equal(asset.headers()["content-type"], "font/woff2");
   }
+  for (const [file, mime] of [["openai.svg", "image/svg+xml"], ["grokbot.png", "image/png"]]) {
+    const asset = await page.request.get(origin + "/assets/" + file);
+    assert.equal(asset.status(), 200);
+    assert.equal(asset.headers()["content-type"], mime);
+  }
   await page.getByRole("button", { name: "Connect Dot", exact: true }).click();
   await consent(page);
   await page.getByRole("button", { name: "Verify link" }).waitFor();
@@ -301,6 +319,7 @@ test("responsive page and confirmation are keyboard accessible without horizonta
   const { page } = await setup(context);
   await demo(page);
   await page.evaluate(() => document.fonts.ready);
+  await providerLogos(page);
   for (const viewport of [{ width: 1280, height: 1000 }, { width: 390, height: 844 }]) {
     await page.setViewportSize(viewport);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);
