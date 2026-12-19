@@ -1,4 +1,4 @@
-import { parseMessageDeliveries, type MessageDelivery } from "./delivery-status.js";
+import { parseSentDmDelivery, type SentDmDelivery, parseMessageDeliveries, type MessageDelivery } from "./delivery-status.js";
 
 export class RelaycastCallError extends Error {
   readonly code: string | null;
@@ -501,7 +501,7 @@ export function createRelaycastClient(input: {
     },
 
     async sendDirectMessage(input: {
-      token: string;
+      recipientId?: string; token: string;
       to: string;
       /**
        * An exact machine address. When set it is sent instead of `to`:
@@ -513,7 +513,7 @@ export function createRelaycastClient(input: {
       idempotencyKey: string;
       /** A delegate's owner_approval, sent beside the text exactly as given; Relaycast validates it. */
       ownerApproval?: Record<string, unknown>;
-    }): Promise<{ conversationId: string; message: DirectMessage }> {
+    }): Promise<{ conversationId: string; message: DirectMessage; delivery?: SentDmDelivery | null }> {
       const data = record(await labeled("send_dm", () => call(
         "POST",
         "/v1/dm",
@@ -532,6 +532,7 @@ export function createRelaycastClient(input: {
       const sender = text(message?.agent_name) ?? text(message?.sender);
       if (!conversationId || !messageId) throw new RelaycastCallError(200, "", true);
       return {
+        ...(input.recipientId ? { delivery: parseSentDmDelivery(data?.delivery, messageId, input.recipientId) ?? null } : {}),
         conversationId,
         message: {
           id: messageId,
@@ -891,8 +892,8 @@ export function createRelaycastClient(input: {
     },
 
     /** Only call after verifying the parent belongs to the caller's DM. */
-    async replyToMessage(input: { token: string; parentId: string; text: string; idempotencyKey: string }):
-      Promise<{ conversationId: string; message: DirectMessage }> {
+    async replyToMessage(input: { recipientId?: string; token: string; parentId: string; text: string; idempotencyKey: string }):
+      Promise<{ conversationId: string; message: DirectMessage; delivery?: SentDmDelivery | null }> {
       const data = record(await labeled("reply_dm", () => call(
         "POST", `/v1/messages/${encodeURIComponent(input.parentId)}/replies`, input.token, { text: input.text }, input.idempotencyKey,
       )));
@@ -900,6 +901,7 @@ export function createRelaycastClient(input: {
       const conversationId = text(data?.conversation_id);
       if (!id || !conversationId) throw new RelaycastCallError(200, "", true);
       return {
+        ...(input.recipientId ? { delivery: parseSentDmDelivery(data?.delivery, id, input.recipientId) ?? null } : {}),
         conversationId,
         message: { id, sender: text(data?.agent_name) ?? "", text: text(data?.text) ?? input.text, createdAt: text(data?.created_at) },
       };

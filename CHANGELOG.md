@@ -4,6 +4,8 @@ Notable changes to the self-hosted control plane. Dates and versions are
 assigned at release.
 
 ## Unreleased
+- MCP sends and message status now report recipient acceptance and explicit consumption separately. ACKs alone leave Read unknown.
+
 
 - Fixed: a Relay Connect guest removal that names a seat now matches the seat ID in either letter case, and after the link was closed it answers 409 `connect_guest_changed` for a guest who had left by themselves instead of a successful replay. Host status reads the link's closed state in the same snapshot as the roster when nobody is in the room. No migration.
 

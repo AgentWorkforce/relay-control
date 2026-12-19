@@ -90,6 +90,7 @@ test("Cloud copy: send and verified status expose Cloud's top-level recipient_wa
   });
   const status = (await f.tool("get_relay_message_status", { message_id: sent.message_id })).structuredContent as any;
   assert.equal(status.confirmation, "available");
+  assert.equal(status.deliveries[0].receipt.readStatus, "unknown");
   assert.deepEqual(status.recipient_wake, sent.recipient_wake);
 });
 

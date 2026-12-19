@@ -1319,6 +1319,7 @@ test("send_relay_message auto-joins, sends, replies, and reads the conversation"
   assert.match(data.from, /^owner-mcp-[0-9a-f]{8}$/);
   assert.equal(data.to, "peer-bot");
   assert.equal(data.delivery, "queued_unconfirmed");
+  assert.deepEqual(data.receipt, { deliveredAt: null, readAt: null, readStatus: "unknown" });
   const receipt = structured(await client.callTool({ name: "get_relay_message_status", arguments: { message_id: data.message_id } }));
   assert.equal(receipt.confirmation, "unavailable");
   assert.deepEqual(receipt.deliveries, []);
