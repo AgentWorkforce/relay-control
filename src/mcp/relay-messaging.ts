@@ -6,6 +6,7 @@ import type { McpContext } from "./context.js";
 import { setCardInputSchema } from "./relay-agent-cards.js";
 import { CHANNEL_REPLIES_PER_POST, ownerHash, relayFailure, relayService, type RelayToolOperation } from "./relay-participants.js";
 import { workspaceLeaderSelfEnabled } from "./workspace-leader-rollout.js";
+import { actionClass, approvalEnvironmentSchema } from "../delegation/scope.js";
 
 /**
  * The relay_messaging tool group, ported from Cloud's `lib/mcp/relay-tools.ts`
@@ -253,9 +254,10 @@ export function registerRelayMessaging(base: McpServer, context: McpContext): vo
   server.registerTool("request_owner_approval", {
     description: [
       "Ask your owner to approve exact actions (a Tier O approval request). This grants nothing: it returns a request_id and an approve_url to give your owner, who approves or denies in their own signed-in Agent Relay session. Nothing is approved until they do.",
-      "Poll the request by its request_id. Once it is approved, send the same actions in owner_approval with approval_ref set to its approval_id; the recipient's Agent Relay then verifies and redeems it as any owner approval.",
+      "Poll the request by its request_id. Once approved, redeem one exact action with redeem_owner_approval as the same joined Relay identity. A Desktop-verified client may use the Desktop redeem route. Pass target_environment for the action's environment; if omitted, this control plane's environment applies. A different recipient sends the same actions in owner_approval with approval_ref and attests before redeeming.",
       "actions use the owner_approval action shapes: {class, target, conditions?}, one per class and target. The request is made as your own Agent Relay identity, to your own owner.",
       "On an install whose dashboard has no approvals page, this refuses with approvals_unavailable and requests nothing; ask your owner directly instead.",
+      "On a relaygate-only install, requester redemption is unavailable, so this tool also refuses with approvals_unavailable before filing a request.",
     ].join(" "),
     inputSchema: {
       actions: z.array(z.record(z.string(), z.unknown())).min(1).max(20).describe("The exact actions to approve, each {class, target, conditions?}."),
@@ -264,6 +266,8 @@ export function registerRelayMessaging(base: McpServer, context: McpContext): vo
       severity: severitySchema.optional().describe("Inbox priority. Use blocking if dependent work is stopped, urgent for a time-sensitive decision, or normal."),
       idempotency_key: inboxKeySchema.optional().describe("Reuse for retries of this exact request."),
       expires_in_minutes: z.number().int().optional().describe("How long your owner has to decide: 1 to 1440 minutes, default 60. An issued approval lasts at most one hour and never beyond this original deadline."),
+      environment: z.string().regex(/^[a-z][a-z0-9-]{0,63}$/u).optional()
+        .describe("Target environment for this approval. Defaults to this control plane's SELFHOST_ENVIRONMENT."),
       as: as.describe("Request as your own hosted participant by name (e.g. a Cursor cloud agent run); omitted, your session's own identity."),
     },
     annotations: { ...annotations, readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
@@ -275,6 +279,15 @@ export function registerRelayMessaging(base: McpServer, context: McpContext): vo
       as: as.describe("Optional. The hosted participant name you made the request as, e.g. after reconnecting to a new session; omitted, your session's own identity. Read-only: it joins, renews or changes nothing.") },
     annotations,
   }, input => run(service => service.ownerApprovalRequest(input.request_id, input.as)));
+
+  server.registerTool("redeem_owner_approval", {
+    description: "Redeem one exact action from your own approved request as the same joined Relay identity. Pass request_id, action {class, target}, and target_environment for a different environment. An omitted target_environment means this control plane. A single-use action redeems once; refusal returns a machine-readable reason. Pass as for the named hosted participant that filed the request, including after reconnecting.",
+    inputSchema: { request_id: z.string().regex(/^apq_[A-Za-z0-9]{8,64}$/u),
+      action: z.object({ class: actionClass, target: z.string().min(1).max(256) }).strict(),
+      target_environment: approvalEnvironmentSchema.optional(),
+      as: as.describe("Optional. The hosted participant name used to file this request, such as a verified Cursor run.") },
+    annotations: { ...annotations, readOnlyHint: false, destructiveHint: true, idempotentHint: false },
+  }, input => run(service => service.redeemOwnerApproval(input)));
 
   server.registerTool("ask_owner_question", {
     description: "Put a question in your owner's private Agent Relay inbox. Blocking means dependent work is stopped. Urgent means an answer is time-sensitive. Normal is for other requests. Returns request_id and status. Set expires_in_minutes for a deadline returned as expires_at. A retry with the same key and lifetime preserves the deadline. A different lifetime conflicts, including adding or removing one. Use a new key to ask again after expiry.",

@@ -33,6 +33,7 @@ import {
   GRANT_DEFAULT_DAYS,
   GRANT_MAX_DAYS,
   highRisk,
+  approvalEnvironmentSchema,
   mintActionsSchema,
   sha256Hex,
   validConfigPattern,
@@ -344,6 +345,7 @@ const redeemBody = z.object({
   ...recipientFields,
   approval_id: z.string().regex(/^apv_[A-Za-z0-9]{8,64}$/u),
   action: z.object({ class: actionClass, target: z.string().min(1).max(256) }).strict(),
+  target_environment: approvalEnvironmentSchema.optional(),
 }).strict();
 const withdrawBody = z.object({
   delegate_agent_id: z.string().min(1).max(200),
@@ -445,6 +447,7 @@ const gateBody = z.object({
 const gateRedeemBody = z.object({
   approval_id: z.string().regex(/^apv_[A-Za-z0-9]{8,64}$/u),
   action: z.object({ class: actionClass, target: z.string().min(1).max(256) }).strict(),
+  target_environment: approvalEnvironmentSchema.optional(),
   dry_run: z.boolean().optional(),
 }).strict();
 const GATE_ID = /^gate_[A-Za-z0-9]{8,64}$/u;
@@ -864,6 +867,7 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
         const body = parse(redeemBody, await readJson(request), "Invalid request");
         json(200, await redeemApproval(deps, { ...common, recipientAgentId: body.recipient_agent_id,
           recipientToken: body.recipient_token, approvalId: body.approval_id, action: body.action,
+          targetEnvironment: body.target_environment,
           authMethod: "desktop_bearer", stillAuthorized: caller.stillAuthorized }));
         return true;
       }
@@ -913,7 +917,7 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       // Status codes fail closed for a plain `curl -f` step (gateRedeemStatus); the body is unchanged.
       const result = await redeemThroughGate({ ...deps, gateOnly: deps.gateOnly || !binding }, {
         workspace, verifyOidc: async () => verified, oidcToken: token, approvalId: body.approval_id, action: body.action,
-        dryRun,
+        targetEnvironment: body.target_environment, dryRun,
         liveDefaultBranch: liveDefaultBranchFor(row.id),
       });
       json(gateRedeemStatus(result), result);

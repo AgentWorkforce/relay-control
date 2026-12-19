@@ -15,9 +15,11 @@ import { AGENT_IDENTITY_SCOPE, ApiTokenStore } from "../admin/api-tokens.js";
 import { STAFF_READ_GRANT_PREFIX, StaffReadGrants } from "../admin/staff-read-grants.js";
 import { cookieRequestAllowed } from "../auth/device-approval.js";
 import { DesktopMcpCredentials } from "../auth/desktop-mcp-credentials.js";
-import type { SelfhostConfig } from "../config.js";
+import { delegationQuoteSecret, type SelfhostConfig } from "../config.js";
 import { mcpOAuthActive } from "./oauth/config.js";
-import { secureEqual } from "../crypto.js";
+import { hashSecret, secureEqual } from "../crypto.js";
+import { DelegationSigner } from "../delegation/jws.js";
+import { redeemApproval, type DelegationDeps } from "../delegation/service.js";
 import type { AmpDeps } from "../amp/service.js";
 import type { ReplicasDeps } from "../replicas/service.js";
 import type { AgentLinkDeps } from "../events-shim/agent-link.js";
@@ -245,6 +247,10 @@ export function createMcpHandler(input: {
   // Calls made under the hosted-MCP owner lock share one time budget; all others are unchanged.
   const relayFetch = ownerLockFetch(input.fetchImpl);
   const relaycast = createRelaycastClient({ internalOrigin: config.relaycastUrl, fetchImpl: relayFetch });
+  const delegationDeps: DelegationDeps = {
+    database: store.database, relaycast, signer: config.delegationSigning ? new DelegationSigner(config.delegationSigning) : null,
+    gateOnly: Boolean(config.relaygatePublicUrl), quoteKey: delegationQuoteSecret(config), now: input.now ?? (() => new Date()),
+  };
   function reportUnexpected(error: unknown, request: IncomingMessage, response: ServerResponse, path: string): void {
     let errorPath = path;
     try { errorPath = new URL(request.url ?? path, config.publicBaseUrl).pathname; } catch { /* Use the matched route. */ }
@@ -634,6 +640,46 @@ export function createMcpHandler(input: {
         ...(gateClient ? { gateClient } : {}),
         ...(config.spawnMemoryPolicy ? { spawnMemoryPolicy: config.spawnMemoryPolicy } : {}),
       },
+      redeemOwnerApproval: ({ recipientAgentId, recipientToken, approvalId, action, targetEnvironment }) =>
+        redeemApproval(delegationDeps, { workspace: { id: workspace.id, organizationId: workspace.organizationId,
+          relaycastWorkspaceId: workspace.relaycastWorkspaceId, relaycastApiKey: workspace.relaycastApiKey },
+          callerUserId: principal.userId, recipientAgentId, recipientToken, approvalId, action, targetEnvironment,
+          authMethod: "hosted_mcp", stillAuthorized: async (tx) => {
+            const query = tx ?? store.database;
+            const lock = tx ? " FOR SHARE" : "";
+            if (oauth) {
+              const live = await query.query(
+                `SELECT 1 FROM mcp_oauth_grants g JOIN mcp_oauth_sessions s ON s.grant_id = g.id
+                  WHERE g.id = $1 AND g.revoked_at IS NULL AND s.id = $2 AND s.access_token_hash = $3
+                    AND s.revoked_at IS NULL AND s.access_token_expires_at > clock_timestamp()
+                    AND g.user_id = $4 AND g.workspace_id = $5${lock}`,
+                [oauth.access.grantId, principal.sessionId, hashSecret(token), principal.userId, workspace.id]);
+              return live.rows.length === 1;
+            }
+            if (provider) {
+              const live = await query.query(
+                `SELECT 1 FROM token_sessions s JOIN desktop_mcp_credentials c ON c.token_session_id = s.id
+                  JOIN token_sessions p ON p.id = c.parent_session_id
+                  WHERE s.access_token_hash = $1 AND s.id = $2 AND s.user_id = $3 AND s.workspace_id = $4
+                    AND s.organization_id = $5 AND s.token_family_id = $6
+                    AND c.provider = $7 AND 'mcp:desktop' = ANY(s.scopes)
+                    AND s.revoked_at IS NULL AND s.access_token_expires_at > clock_timestamp()
+                    AND p.user_id = s.user_id AND p.workspace_id = s.workspace_id
+                    AND p.organization_id = s.organization_id
+                    AND p.revoked_at IS NULL AND p.refresh_token_expires_at > clock_timestamp()
+                    AND p.desktop_host_name IS NOT NULL AND p.desktop_verified_at IS NOT NULL${lock}`,
+                [hashSecret(token), principal.sessionId, principal.userId, workspace.id,
+                  workspace.organizationId, principal.tokenFamilyId, provider]);
+              return live.rows.length === 1;
+            }
+            const live = await query.query(
+              `SELECT 1 FROM token_sessions s WHERE s.access_token_hash = $1 AND s.id = $2
+                AND s.user_id = $3 AND s.workspace_id = $4 AND s.revoked_at IS NULL
+                AND s.access_token_expires_at > clock_timestamp() AND 'cli:auth' = ANY(s.scopes)
+                AND s.desktop_exchange_challenge IS NULL${lock}`,
+              [hashSecret(token), principal.sessionId, principal.userId, workspace.id]);
+            return live.rows.length === 1;
+          } }),
       ...(!oauth && personOnly && input.amp ? { amp: input.amp } : {}),
       ...(!oauth && personOnly && input.replicas ? { replicas: input.replicas } : {}),
       ...(!oauth && personOnly && input.webhookInbox ? { webhookInbox: input.webhookInbox } : {}),
