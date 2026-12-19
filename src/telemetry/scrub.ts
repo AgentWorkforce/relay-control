@@ -12,7 +12,7 @@
 // IPv4 addresses and UUIDs masked (scrubFreeText).
 import { isSecretKeyName, scrubJson, scrubText } from "./technical-foul-scrub.js";
 
-export const TELEMETRY_SCRUBBER_VERSION = "technical-foul-3+telemetry-1";
+export const TELEMETRY_SCRUBBER_VERSION = "technical-foul-3+telemetry-2";
 const REDACTED = "[REDACTED]";
 const MAX_STRING = 2_000;
 
@@ -31,13 +31,26 @@ export function isBlockedKey(key: string): boolean {
   return isSecretKeyName(key) || isSecretKeyName(normalized) || PERSONAL_KEY.test(normalized);
 }
 
+// Mask the entire credential before the shared Stripe rule can replace
+// only the alphanumeric prefix and leave a base64 suffix behind.
+function maskWebhookKey(text: string): string {
+  return text.replace(/\bwhsec_[A-Za-z0-9_+/-]{8,}={0,2}/g, REDACTED);
+}
+
+function maskWebhookKeys(value: unknown): unknown {
+  if (typeof value === "string") return maskWebhookKey(value);
+  if (Array.isArray(value)) return value.map(maskWebhookKeys);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.entries(value).map(([key, item]) => [maskWebhookKey(key), maskWebhookKeys(item)]));
+}
+
 function bounded(value: string): string {
   return value.length > MAX_STRING ? `${value.slice(0, MAX_STRING)}…[truncated]` : value;
 }
 
 /** Customer-written text (issue reports): also masks IPv4 addresses and UUIDs. */
 export function scrubFreeText(value: string): string {
-  return scrubText(bounded(value)).replace(IPV4, REDACTED).replace(UUID, REDACTED);
+  return scrubText(maskWebhookKey(bounded(value))).replace(IPV4, REDACTED).replace(UUID, REDACTED);
 }
 
 function layerTwo(value: unknown, allowKeys: ReadonlySet<string>): unknown {
@@ -69,6 +82,6 @@ export type ScrubResult<T> = { value: T; redactions: number };
 export function scrubPayload<T>(payload: T): ScrubResult<T> {
   const before = countRedactions(payload);
   // Layer 1 runs on keys and values; layer 2 then applies key policy.
-  const scrubbed = layerTwo(scrubJson(payload), STRUCTURAL_KEYS) as T;
+  const scrubbed = layerTwo(scrubJson(maskWebhookKeys(payload)), STRUCTURAL_KEYS) as T;
   return { value: scrubbed, redactions: Math.max(0, countRedactions(scrubbed) - before) };
 }
