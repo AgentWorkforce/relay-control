@@ -646,6 +646,42 @@ test("microsoft: a new-host-only registration leaves the existing host's login u
   assert.equal(callback.status, 303, callback.text);
 });
 
+test("microsoft: an invite from the old host can continue on the enabled dashboard", async (t) => {
+  const alias = "https://app.agentrelay.test";
+  const ctx = await setup(t, {
+    microsoft: {},
+    extraSites: [{ dashboardOrigin: alias, apiOrigin: alias }],
+    env: { SELFHOST_MICROSOFT_SITE_ORIGINS: alias },
+  });
+  const { organizationId, token, inviteUrl } = await ownerInvite(ctx, "x@outlook.com");
+  assert.equal(new URL(inviteUrl).origin, ctx.origin);
+
+  const oldLogin = await callAsHost(ctx.origin, new URL(ctx.origin).host, `/login?next=%2Fsettings&invite=${token}`);
+  assert.equal(oldLogin.status, 200);
+  assert.doesNotMatch(oldLogin.text, /<a class="btn[^>]*>.*Continue with Microsoft/);
+  assert(oldLogin.text.includes(`href="${alias}/login?next=%2Fsettings&amp;invite=${token}" rel="noreferrer"`), oldLogin.text);
+
+  const newHost = new URL(alias).host;
+  const newLogin = await callAsHost(ctx.origin, newHost, `/login?next=%2Fsettings&invite=${token}`);
+  assert.match(newLogin.text, /Continue with Microsoft/);
+  const start = await callAsHost(ctx.origin, newHost, `/login/microsoft/start?next=%2Fsettings&invite=${token}`);
+  assert.equal(start.status, 302, start.text);
+  assert.equal(new URL(start.location).searchParams.get("redirect_uri"), `${alias}/login/microsoft/callback`);
+  const attempt = start.cookies.find((value) => value.startsWith("agent_relay_microsoft="))?.split(";")[0];
+  assert(attempt);
+  const approved = ctx.msIdp!.approve(start.location, msAccount("x@outlook.com"));
+  const callback = await callAsHost(ctx.origin, newHost,
+    `/login/microsoft/callback?code=${encodeURIComponent(approved.code)}&state=${encodeURIComponent(approved.state)}`,
+    attempt);
+  assert.equal(callback.status, 303, callback.text);
+  assert.equal(callback.location, "/settings");
+  const session = callback.cookies.find((value) => value.startsWith("agent_relay_session="))?.split(";")[0];
+  assert(session);
+  const me = await callAsHost(ctx.origin, newHost, "/cloud/api/v1/auth/whoami", session);
+  assert.equal(me.status, 200, me.text);
+  assert.equal(JSON.parse(me.text).currentOrganization.id, organizationId);
+});
+
 test("oidc: refuses strangers, other domains, unverified email, forged state and bad tokens", async (t) => {
   const ctx = await setup(t, { env: { SELFHOST_OIDC_ALLOWED_DOMAINS: "acme.test" } });
   let result = await oidcSignIn(ctx, { email: "stranger@acme.test" });
@@ -994,7 +1030,7 @@ async function ownerInvite(ctx: Awaited<ReturnType<typeof setup>>, email: string
     method: "POST", cookie: owner, json: { email, role },
   });
   assert.equal(created.status, 201, created.text);
-  return { organizationId, owner, token: new URL(created.body.inviteUrl).searchParams.get("invite")! };
+  return { organizationId, owner, token: new URL(created.body.inviteUrl).searchParams.get("invite")!, inviteUrl: created.body.inviteUrl as string };
 }
 
 test("microsoft config: pairs, tenant, redirect URL, coexists with SELFHOST_OIDC_*", () => {
@@ -1010,6 +1046,16 @@ test("microsoft config: pairs, tenant, redirect URL, coexists with SELFHOST_OIDC
   for (const site of ["http://app.agentrelay.test", "https://app.agentrelay.test/login", "https://user@app.agentrelay.test"]) {
     assert.throws(() => loadIdentityConfig({ ...base, SELFHOST_MICROSOFT_SITE_ORIGINS: site }), /must list HTTPS origins/);
   }
+  assert.throws(() => loadIdentityConfig({
+    ...base,
+    SELFHOST_MICROSOFT_SITE_ORIGINS: "https://app.agentrelay.test",
+    SELFHOST_MICROSOFT_REDIRECT_URL: "https://old.agentrelay.test/login/microsoft/callback",
+  }), /SELFHOST_MICROSOFT_REDIRECT_URL origin must be listed in SELFHOST_MICROSOFT_SITE_ORIGINS/);
+  assert.deepEqual(loadIdentityConfig({
+    ...base,
+    SELFHOST_MICROSOFT_SITE_ORIGINS: "https://app.agentrelay.test",
+    SELFHOST_MICROSOFT_REDIRECT_URL: "https://app.agentrelay.test/login/microsoft/callback",
+  }).microsoftSiteOrigins, ["https://app.agentrelay.test"]);
   assert.deepEqual(microsoft, {
     kind: "microsoft",
     issuer: "https://login.microsoftonline.com/common/v2.0",

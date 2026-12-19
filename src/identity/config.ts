@@ -441,7 +441,7 @@ function loadMicrosoftSiteOrigins(env: Env, microsoft: OidcConfig | null): strin
   const name = "SELFHOST_MICROSOFT_SITE_ORIGINS";
   const entries = env[name]?.trim().split(/[\s,]+/).filter(Boolean) ?? [];
   if (entries.length && !microsoft) throw new Error(`${name} requires Microsoft sign-in`);
-  return [...new Set(entries.map((entry) => {
+  const origins = [...new Set(entries.map((entry) => {
     let url: URL;
     try { url = new URL(entry); } catch { throw new Error(`${name} must list HTTPS origins`); }
     if (url.protocol !== "https:" || url.origin !== entry || url.username || url.password) {
@@ -449,6 +449,10 @@ function loadMicrosoftSiteOrigins(env: Env, microsoft: OidcConfig | null): strin
     }
     return url.origin;
   }))];
+  if (origins.length && microsoft?.redirectUrl && !origins.includes(new URL(microsoft.redirectUrl).origin)) {
+    throw new Error("SELFHOST_MICROSOFT_REDIRECT_URL origin must be listed in SELFHOST_MICROSOFT_SITE_ORIGINS");
+  }
+  return origins;
 }
 
 function loadSmtp(env: Env): SmtpConfig | null {

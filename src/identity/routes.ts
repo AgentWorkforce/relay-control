@@ -784,6 +784,15 @@ export function createIdentityModule(input: {
         await passwordRoutes.inviteSetPasswordOffered(inviteBanner.email, inviteBanner.organizationId)
         ? { minLength: PASSWORD_MIN_LENGTH }
         : null;
+      const microsoftHere = microsoftFor(request, helpers);
+      let microsoftHandoff: { url: string; host: string } | null = null;
+      if (microsoft && !microsoftHere && invite && inviteBanner?.kind === "valid") {
+        const site = config.microsoftSiteOrigins.find((origin) => helpers.browserOrigins.includes(origin));
+        if (site) {
+          const query = new URLSearchParams({ next, invite });
+          microsoftHandoff = { url: `${site}/login?${query}`, host: new URL(site).host };
+        }
+      }
       const started = await controlStore.startDeviceAuthorization(DASHBOARD_DEVICE_CLIENT, null, { reserved: true });
       const cookies = [setCookie(
         DEVICE_COOKIE,
@@ -797,7 +806,8 @@ export function createIdentityModule(input: {
         banner: inviteBanner,
         inviteSetPassword,
         oidc: oidc ? { displayName: oidc.config.displayName } : null,
-        microsoft: microsoftFor(request, helpers) ? { displayName: microsoft!.config.displayName } : null,
+        microsoft: microsoftHere ? { displayName: microsoftHere.config.displayName } : null,
+        microsoftHandoff,
         emailLogin,
         password: passwordRoutes !== null,
         passwordLinks: passwordRoutes?.selfService ? passwordPageLinks(next, invite) : null,

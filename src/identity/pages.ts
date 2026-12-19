@@ -129,6 +129,8 @@ export function loginPage(input: {
   oidc: { displayName: string } | null;
   /** SELFHOST_MICROSOFT_*: "Continue with Microsoft", after the OIDC button. */
   microsoft?: { displayName: string } | null;
+  /** A valid invite on a host where Microsoft is disabled can continue on an enabled dashboard. */
+  microsoftHandoff?: { url: string; host: string } | null;
   emailLogin: boolean;
   /** SELFHOST_SIGNIN_METHODS includes password: a same-origin form to POST /login/password. */
   password?: boolean;
@@ -157,6 +159,9 @@ export function loginPage(input: {
     parts.push(`<h1>Join ${escapeHtml(input.banner.organizationName)}</h1>
 <p class="muted">${escapeHtml(input.banner.inviterName || "Someone")} invited you to join as ${roleText(input.banner.role)}. Sign in with your invited email to continue.</p>
 <dl><dt>Invited email</dt><dd>${escapeHtml(input.banner.email)}</dd><dt>Role</dt><dd>${escapeHtml(input.banner.role)}</dd></dl>`);
+    if (input.microsoftHandoff) {
+      parts.push(`<p class="muted">Use a Microsoft account? <a href="${escapeHtml(input.microsoftHandoff.url)}" rel="noreferrer">Continue on ${escapeHtml(input.microsoftHandoff.host)}</a>.</p>`);
+    }
   } else {
     parts.push(`<h1 class="login-title">Sign in to Agent Relay</h1>`);
     if (input.banner?.kind === "invalid") {
