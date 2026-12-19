@@ -1385,7 +1385,9 @@ function createRelayService(context: McpContext) {
       return joinCursorRun(input.cursor_identity_token, input.description);
     }
     if (managed) {
-      const { sender, original, reason } = await directDesktop();
+      const { sender, original, reason } = await directDesktop().catch(async error => ({
+        sender: await spawnedDesktopAfterMissing(error), original: null, reason: undefined,
+      }));
       const identity = (sender ?? original)!;
       // Desktop no longer strips name/description (a hook that rewrites input
       // breaks Claude Code's auto mode): the verified identity's own name is
@@ -2340,10 +2342,12 @@ function createRelayService(context: McpContext) {
       const { as, ...request } = input;
       const parsed = requests.approvalRequestInputSchema.safeParse(request);
       if (!parsed.success) throw new RelayToolError(`invalid_request: ${requests.approvalRequestIssue(parsed.error)}. Nothing was requested.`);
-      const identity = await requesterIdentity(as);
+      const identity = await requesterIdentity(as, true);
       try {
         return await requests.openApprovalRequest(database, { workspaceId, ownerUserId: owner, authMethod: "hosted_mcp",
-          requester: { agentId: identity.agentId, name: identity.name }, request: parsed.data, origin: context.origin });
+          requester: { agentId: identity.agentId, name: identity.name },
+          verifyCustody: identity.spawned ? tx => verifyRequesterCustody(tx,identity) : undefined,
+          request: parsed.data, origin: context.origin });
       } catch (error) {
         if (error instanceof InboxError) throw new RelayToolError(`${error.code}: Too many new requests; retry after one minute. Nothing was requested.`);
         if (error instanceof requests.ApprovalRequestRefused) throw new RelayToolError(`${error.code}: ${error.message}. Nothing was requested.`);
@@ -2360,10 +2364,11 @@ function createRelayService(context: McpContext) {
      */
     async ownerApprovalRequest(requestId: string, as?: string) {
       const ownerUserId = approvalRequestOwner();
-      const identity = await existingRequesterIdentity(as);
+      const identity = await existingRequesterIdentity(as, executor, true);
       // One answer for a missing id, another identity's request, or no identity yet (no existence oracle).
       const found = identity ? await approvalRequests.readApprovalRequest(database, { workspaceId, ownerUserId, requestId,
-        requesterAgentId: identity.agentId }) : null;
+        requesterAgentId: identity.agentId,
+        verifyCustody: identity.spawned ? tx => verifyRequesterCustody(tx,identity) : undefined }) : null;
       if (!found) throw new RelayToolError(APPROVAL_REQUEST_NOT_FOUND);
       return found;
     },
@@ -2413,7 +2418,7 @@ function createRelayService(context: McpContext) {
 
     async cancelOwnerRequest(requestId: string, as?: string) {
       const ownerUserId = approvalRequestOwner();
-      const allowSpawnedRequest = requestId.startsWith("huq_");
+      const allowSpawnedRequest = true;
       const requester = await existingRequesterIdentity(as, executor, allowSpawnedRequest);
       if (!requester) throw new RelayToolError("Request not found");
       const { ownerInbox } = await import("../human-inbox/requests.js");
@@ -2584,7 +2589,9 @@ function createRelayService(context: McpContext) {
     async status(as?: string) {
       if (managed) {
         await managedActorOnly(as);
-        const { sender, original, reason } = await directDesktop();
+        const { sender, original, reason } = await directDesktop().catch(async error => ({
+          sender: await spawnedDesktopAfterMissing(error), original: null, reason: undefined,
+        }));
         const identity = (sender ?? original)!;
         return { joined: true, linked: "desktop" as const, name: identity.name, address: identity.address,
           unread_count: null, guidance: sender ? DESKTOP_REPLY_GUIDANCE : codexSenderGuidance(reason),
