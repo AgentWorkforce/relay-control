@@ -2457,7 +2457,10 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       (publicPath === "/cloud/api/auth/google/start" || publicPath === "/cloud/api/auth/microsoft/start")
     ) {
       const next = cloudPathForNext(url.searchParams.get("next"));
-      const signIn = publicPath === "/cloud/api/auth/microsoft/start" && identity?.config.microsoft
+      const microsoftSites = identity?.config.microsoftSiteOrigins ?? [];
+      const microsoftHere = identity?.config.microsoft
+        && (!microsoftSites.length || microsoftSites.includes(new URL(siteBaseUrl(request)).origin));
+      const signIn = publicPath === "/cloud/api/auth/microsoft/start" && microsoftHere
         ? "/login/microsoft/start"
         : "/login";
       response.writeHead(302, {

@@ -255,6 +255,11 @@ export function createIdentityModule(input: {
   const microsoft = input.microsoftClient !== undefined
     ? input.microsoftClient
     : config.microsoft ? new OidcClient(config.microsoft) : null;
+  function microsoftFor(request: IncomingMessage, helpers: IdentityRouteHelpers): OidcClient | null {
+    if (!microsoft) return null;
+    const sites = config.microsoftSiteOrigins;
+    return !sites.length || sites.includes(new URL(helpers.siteBaseUrl(request)).origin) ? microsoft : null;
+  }
   /** The browser OIDC providers: /login/<slug>/start and /login/<slug>/callback. */
   type Provider = {
     slug: "oidc" | "microsoft";
@@ -446,7 +451,7 @@ export function createIdentityModule(input: {
 
   /** GET /login/<slug>/start: PKCE + state + nonce in an encrypted cookie, then the provider. */
   async function providerStart(request: IncomingMessage, response: ServerResponse, url: URL, helpers: IdentityRouteHelpers, provider: Provider): Promise<void> {
-    const client = provider.client;
+    const client = provider.slug === "microsoft" ? microsoftFor(request, helpers) : provider.client;
     if (!client) {
       sendHtml(response, 404, messagePage(provider.notConfigured));
       return;
@@ -779,6 +784,15 @@ export function createIdentityModule(input: {
         await passwordRoutes.inviteSetPasswordOffered(inviteBanner.email, inviteBanner.organizationId)
         ? { minLength: PASSWORD_MIN_LENGTH }
         : null;
+      const microsoftHere = microsoftFor(request, helpers);
+      let microsoftHandoff: { url: string; host: string } | null = null;
+      if (microsoft && !microsoftHere && invite && inviteBanner?.kind === "valid") {
+        const site = config.microsoftSiteOrigins.find((origin) => helpers.browserOrigins.includes(origin));
+        if (site) {
+          const query = new URLSearchParams({ next, invite });
+          microsoftHandoff = { url: `${site}/login?${query}`, host: new URL(site).host };
+        }
+      }
       const started = await controlStore.startDeviceAuthorization(DASHBOARD_DEVICE_CLIENT, null, { reserved: true });
       const cookies = [setCookie(
         DEVICE_COOKIE,
@@ -792,7 +806,8 @@ export function createIdentityModule(input: {
         banner: inviteBanner,
         inviteSetPassword,
         oidc: oidc ? { displayName: oidc.config.displayName } : null,
-        microsoft: microsoft ? { displayName: microsoft.config.displayName } : null,
+        microsoft: microsoftHere ? { displayName: microsoftHere.config.displayName } : null,
+        microsoftHandoff,
         emailLogin,
         password: passwordRoutes !== null,
         passwordLinks: passwordRoutes?.selfService ? passwordPageLinks(next, invite) : null,
@@ -819,7 +834,7 @@ export function createIdentityModule(input: {
         return true;
       }
       if (method === "GET" && publicPath === `/login/${provider.slug}/callback`) {
-        if (!provider.client) return false;
+        if (!provider.client || (provider.slug === "microsoft" && !microsoftFor(request, helpers))) return false;
         await providerCallback(request, response, url, provider);
         return true;
       }
@@ -1184,7 +1199,7 @@ export function createIdentityModule(input: {
       sendJson(response, 200, {
         methods: signinMethods,
         oidc: oidc ? { displayName: oidc.config.displayName } : null,
-        microsoft: microsoft ? { displayName: microsoft.config.displayName } : null,
+        microsoft: microsoftFor(request, helpers) ? { displayName: microsoft!.config.displayName } : null,
         logo_url: config.logoUrl,
         // Shown beside the logo, so it is only public once a logo is set.
         org_name: config.logoUrl ? config.loginOrgName : null,
@@ -1228,7 +1243,7 @@ export function createIdentityModule(input: {
       void auth;
       sendJson(response, 200, {
         oidc: oidc ? { displayName: oidc.config.displayName, allowedDomains: oidc.config.allowedDomains } : null,
-        microsoft: microsoft ? { displayName: microsoft.config.displayName } : null,
+        microsoft: microsoftFor(request, helpers) ? { displayName: microsoft!.config.displayName } : null,
         emailLink: emailLogin,
         password: passwordRoutes !== null,
         passwordSelfService: passwordRoutes?.selfService ?? false,

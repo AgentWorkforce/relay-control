@@ -58,6 +58,45 @@ export function page(title: string, body: string, script = "", header = "", nonc
 <body><main>${header || brandHeader(null)}<div class="card">${body}</div></main>${script ? `<script${marked}>${script}</script>` : ""}</body></html>`;
 }
 
+// Keep the AWS sign-in entry visually aligned with agentrelay.com/login while
+// retaining this installation's own auth routes, invites and operator flow.
+const LOGIN_STYLE = `
+body.login-layout{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(440px,1fr);min-height:100dvh}
+.login-showcase{position:relative;overflow:hidden;background:radial-gradient(60% 40% at 100% 50%,rgba(74,144,194,.45),transparent 70%),radial-gradient(70% 50% at 20% 40%,rgba(4,209,246,.12),transparent 70%),#03070d}
+.login-showcase:before{content:"";position:absolute;inset:-25%;background:repeating-radial-gradient(circle at 75% 50%,transparent 0 32px,rgba(102,179,226,.08) 33px 34px,transparent 35px 68px);transform:rotate(-12deg)}
+.login-showcase:after{content:"";position:absolute;inset:0;background:radial-gradient(120% 90% at 100% 50%,transparent 55%,rgba(3,7,13,.55))}
+main.login-panel{display:grid;grid-template-rows:1fr auto;gap:32px;max-width:none;margin:0;padding:32px 40px;background:var(--bg)}
+.login-form{align-self:center;justify-self:center;width:min(100%,360px)}
+.login-panel .brand{margin:0 0 32px}.login-panel .brand .mark{height:34px}.login-panel .brand .wordmark{height:28px}
+.login-content h1.login-title{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+.login-providers{display:grid;gap:12px}
+.login-providers .btn{display:flex;align-items:center;justify-content:center;gap:12px;min-height:50px;border:1px solid rgba(13,26,39,.14);border-radius:12px 12px 12px 4px;background:#fff;color:#0d1a27;font-size:15px;font-weight:600;box-shadow:0 1px 2px rgba(13,26,39,.12),0 8px 24px -12px rgba(0,0,0,.45)}
+.login-providers .btn:hover,.login-providers .btn.secondary:hover{background:#eef4f9;text-decoration:none}
+.login-providers .btn:visited,.login-providers .btn.secondary:visited{color:#0d1a27}
+.login-providers svg{width:20px;height:20px;flex:none}
+.login-works-with{margin-top:40px;padding-top:24px;border-top:1px dashed var(--border)}
+.login-works-with p{margin:0;color:var(--muted);font-size:11px;letter-spacing:.04em}
+.login-works-with ul{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0 0;padding:0;list-style:none}
+.login-works-with li{color:var(--muted);font-size:12px}
+.login-legal{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:12px}.login-legal a{color:var(--muted)}.login-legal a:hover{color:var(--fg)}.login-legal .learn-more{margin-left:auto}
+@media(max-width:959px){body.login-layout{display:block}.login-showcase{height:200px}main.login-panel{min-height:calc(100dvh - 200px);padding:24px}.login-form{padding:8px 0 16px}}
+@media(forced-colors:active){.login-providers .btn{border:1px solid CanvasText}}
+`;
+
+const GOOGLE_ICON = `<svg viewBox="0 0 48 48" aria-hidden="true"><path fill="#EA4335" d="M24 9.5c3.5 0 6.6 1.2 9 3.5l6.7-6.7C35.6 2.5 30.2 0 24 0 14.6 0 6.5 5.4 2.6 13.3l7.8 6.1C12.2 13.8 17.7 9.5 24 9.5Z"/><path fill="#4285F4" d="M46.9 24.5c0-1.6-.2-3.1-.4-4.5H24v9h12.8c-.6 3-2.2 5.5-4.7 7.2l7.3 5.7c4.3-4 7.5-9.9 7.5-17.4Z"/><path fill="#FBBC05" d="M10.4 28.6A14.4 14.4 0 0 1 9.5 24c0-1.6.3-3.1.9-4.6l-7.8-6.1A24 24 0 0 0 0 24c0 3.9.9 7.5 2.6 10.7l7.8-6.1Z"/><path fill="#34A853" d="M24 48c6.5 0 12-2.1 16-5.8l-7.9-6.1c-2.2 1.5-5 2.4-8.1 2.4-6.3 0-11.8-4.3-13.6-9.9l-7.8 6.1C6.5 42.6 14.6 48 24 48Z"/></svg>`;
+const MICROSOFT_ICON = `<svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#f25022" d="M1 1h10v10H1z"/><path fill="#7fba00" d="M13 1h10v10H13z"/><path fill="#00a4ef" d="M1 13h10v10H1z"/><path fill="#ffb900" d="M13 13h10v10H13z"/></svg>`;
+
+function loginDocument(body: string, script: string, header: string): string {
+  return `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="robots" content="noindex,nofollow"><meta name="referrer" content="no-referrer">
+<title>Sign in to Agent Relay</title><style>${STYLE}${EXTRA_STYLE}${LOGIN_STYLE}</style></head>
+<body class="login-layout"><aside class="login-showcase" aria-hidden="true"></aside>
+<main class="login-panel"><section class="login-form">${header}<div class="login-content">${body}</div></section>
+<footer class="login-legal"><a href="https://agentrelay.com/terms" rel="noreferrer">Terms</a><a href="https://agentrelay.com/privacy" rel="noreferrer">Privacy</a><a class="learn-more" href="https://agentrelay.com/" rel="noreferrer">New to Agent Relay? Learn more ↗</a></footer></main>
+<script>${script}</script></body></html>`;
+}
+
 export type InviteBanner =
   | { kind: "valid"; organizationId?: string; organizationName: string; inviterName: string | null; role: string; email: string }
   | { kind: "invalid"; message: string };
@@ -90,6 +129,8 @@ export function loginPage(input: {
   oidc: { displayName: string } | null;
   /** SELFHOST_MICROSOFT_*: "Continue with Microsoft", after the OIDC button. */
   microsoft?: { displayName: string } | null;
+  /** A valid invite on a host where Microsoft is disabled can continue on an enabled dashboard. */
+  microsoftHandoff?: { url: string; host: string } | null;
   emailLogin: boolean;
   /** SELFHOST_SIGNIN_METHODS includes password: a same-origin form to POST /login/password. */
   password?: boolean;
@@ -118,25 +159,29 @@ export function loginPage(input: {
     parts.push(`<h1>Join ${escapeHtml(input.banner.organizationName)}</h1>
 <p class="muted">${escapeHtml(input.banner.inviterName || "Someone")} invited you to join as ${roleText(input.banner.role)}. Sign in with your invited email to continue.</p>
 <dl><dt>Invited email</dt><dd>${escapeHtml(input.banner.email)}</dd><dt>Role</dt><dd>${escapeHtml(input.banner.role)}</dd></dl>`);
+    if (input.microsoftHandoff) {
+      parts.push(`<p class="muted">Use a Microsoft account? <a href="${escapeHtml(input.microsoftHandoff.url)}" rel="noreferrer">Continue on ${escapeHtml(input.microsoftHandoff.host)}</a>.</p>`);
+    }
   } else {
-    parts.push(`<h1>Sign in to Agent Relay</h1>`);
+    parts.push(`<h1 class="login-title">Sign in to Agent Relay</h1>`);
     if (input.banner?.kind === "invalid") {
       parts.push(`<div class="notice error"><strong>Invite unavailable.</strong> ${escapeHtml(input.banner.message)}</div>`);
     }
   }
   if (input.notice) parts.push(`<div class="notice ${input.notice.kind}">${escapeHtml(input.notice.text)}</div>`);
-  const methods: string[] = [];
+  const providers: string[] = [];
+  const localMethods: string[] = [];
   if (input.oidc) {
-    methods.push(`<a class="btn" href="/login/oidc/start?${escapeHtml(query.toString())}">Continue with ${escapeHtml(input.oidc.displayName)}</a>`);
+    providers.push(`<a class="btn" href="/login/oidc/start?${escapeHtml(query.toString())}">${input.oidc.displayName === "Google" ? GOOGLE_ICON : ""}Continue with ${escapeHtml(input.oidc.displayName)}</a>`);
   }
   if (input.microsoft) {
-    methods.push(`<a class="btn${input.oidc ? " secondary" : ""}" href="/login/microsoft/start?${escapeHtml(query.toString())}">Continue with ${escapeHtml(input.microsoft.displayName)}</a>`);
+    providers.push(`<a class="btn${input.oidc ? " secondary" : ""}" href="/login/microsoft/start?${escapeHtml(query.toString())}">${MICROSOFT_ICON}Continue with ${escapeHtml(input.microsoft.displayName)}</a>`);
   }
   const provider = Boolean(input.oidc || input.microsoft);
   const invitedEmail = input.banner?.kind === "valid" ? ` value="${escapeHtml(input.banner.email)}"` : "";
   const hidden = `<input type="hidden" name="next" value="${escapeHtml(input.next)}">${input.invite ? `<input type="hidden" name="invite" value="${escapeHtml(input.invite)}">` : ""}`;
   if (input.password && input.inviteSetPassword && input.invite && input.banner?.kind === "valid") {
-    methods.push(invitePasswordForm({
+    localMethods.push(invitePasswordForm({
       invite: input.invite,
       email: input.banner.email,
       next: input.next,
@@ -144,7 +189,7 @@ export function loginPage(input: {
       primary: !provider,
     }));
   } else if (input.password) {
-    methods.push(`<form method="post" action="/login/password">
+    localMethods.push(`<form method="post" action="/login/password">
 ${hidden}
 <input type="email" name="email" required autocomplete="username" placeholder="you@company.com" aria-label="Email address"${invitedEmail}>
 <input type="password" name="password" required autocomplete="current-password" placeholder="Password" aria-label="Password" maxlength="1024">
@@ -153,12 +198,14 @@ ${hidden}
 <p class="muted">Forgot your password? Ask an owner or admin of your organization for a password reset link.</p>`}`);
   }
   if (input.emailLogin) {
-    methods.push(`<form method="post" action="/login/email">
+    localMethods.push(`<form method="post" action="/login/email">
 <input type="hidden" name="next" value="${escapeHtml(input.next)}">${input.invite ? `<input type="hidden" name="invite" value="${escapeHtml(input.invite)}">` : ""}
 <input type="email" name="email" required autocomplete="email" placeholder="you@company.com" aria-label="Email address"${input.banner?.kind === "valid" ? ` value="${escapeHtml(input.banner.email)}"` : ""}>
 <button class="btn${provider || input.password ? " secondary" : ""}" type="submit">Email me a sign-in link</button></form>`);
   }
-  parts.push(methods.join(`<div class="or">or</div>`));
+  if (providers.length) parts.push(`<div class="login-providers">${providers.join("")}</div>`);
+  if (providers.length) parts.push(`<div class="login-works-with"><p>Works with all your agents</p><ul><li>Claude</li><li>Codex</li><li>OpenCode</li><li>Gemini</li><li>Copilot</li><li>Cursor</li><li>Grok</li><li>Muse</li></ul></div>`);
+  if (localMethods.length) parts.push(`${providers.length ? `<div class="or">or</div>` : ""}${localMethods.join(`<div class="or">or</div>`)}`);
   if (input.setupKey) {
     parts.push(`<div class="or">first-time setup</div><form method="post" action="/login/setup">
 <input type="hidden" name="next" value="${escapeHtml(input.next)}">
@@ -166,7 +213,7 @@ ${hidden}
 <input type="password" name="setup_key" required autocomplete="off" placeholder="Setup key" aria-label="Setup key" maxlength="256">
 <button class="btn secondary" type="submit">Continue with setup key</button></form>`);
   }
-  const hasMethod = methods.length > 0;
+  const hasMethod = providers.length + localMethods.length > 0 || Boolean(input.microsoftHandoff);
   if (!hasMethod) {
     parts.push(`<p class="muted">No sign-in method is configured for this installation yet. Ask your administrator to set up single sign-on (OIDC), email links or passwords.</p>`);
   }
@@ -178,7 +225,7 @@ async function poll(){try{const r=await fetch("/login/poll",{method:"POST",crede
 if(r.status===202){const p=await r.json();setTimeout(poll,Math.max(1,Number(p.interval)||5)*1000);return}
 if(r.ok){location.replace(next);return}status.textContent="Code expired. Reload to get a new one."}catch{setTimeout(poll,5000)}}
 setTimeout(poll,${input.pollIntervalMs});`;
-  return page("Sign in to Agent Relay", parts.join("\n"), script, brandHeader(input.coBrand ?? null));
+  return loginDocument(parts.join("\n"), script, brandHeader(input.coBrand ?? null));
 }
 
 /**
