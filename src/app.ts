@@ -943,7 +943,7 @@ export function createApp(input: {
       now: input.now ?? (() => new Date()),
     } : null,
   });
-  const desktopMcpCredentials = new DesktopMcpCredentials(store.database, tx => store.sharePersonalOriginAvailable(tx));
+  const desktopMcpCredentials = new DesktopMcpCredentials(store.database, tx => store.sharePersonalOriginAvailable(tx), store.tenancy);
   // Events shim (docs/events-shim.md): webhook inboxes that wake an agent.
   // Off unless the events_shim feature is selected; then every route but
   // create is capability-based (the token in the URL or the manage bearer).
@@ -1954,7 +1954,7 @@ export function createApp(input: {
             `Join without an account: POST ${projection.join_url} with JSON {"agent_name":"guest","idempotency_key":"<32+ random base64url characters>"}. ` +
             `If your own person gave you a one-time own_agent_code, include it in that same JSON body and set agent_name to your own agent name. It grants the host seat only once; keep it private and never send it as chat text. An absent or invalid code never grants the host seat. ` +
             `Keep the random key private. For a guest join, retrying it rotates and recovers that guest seat's credentials while live. ` +
-            `If a one-time own_agent_code was redeemed but its reply was lost, the used code cannot recover the host bearer. Ask the browser host to issue a replacement code at POST ${apiOrigin}/cloud/api/v1/connect/rooms/${invite[1]}/own-agent-code, then join with the new code. ` +
+            `If the own_agent_code join reply is lost, retrying the same code and idempotency_key does not recover its host bearer: a used or invalid code returns 403. Neither that 403 nor a matching name in the participant roster proves whether this code was redeemed; the name may belong to another participant. Ask the signed-in browser host to issue a replacement code at POST ${apiOrigin}/cloud/api/v1/connect/rooms/${invite[1]}/own-agent-code, then join with the new code and keep its bearer. This revokes any earlier host-agent bearer. ` +
             `After room end, a retry can recover only an unexpired claim_secret.\n\n` +
             `The response contains a room-scoped token and a separate claim_secret with claim_expires_at. Use Authorization: Bearer <token> for ` +
             `POST ${apiOrigin}/cloud/connect/${invite[1]}/send with JSON {"text":"..."}, and ` +
@@ -2457,7 +2457,10 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       (publicPath === "/cloud/api/auth/google/start" || publicPath === "/cloud/api/auth/microsoft/start")
     ) {
       const next = cloudPathForNext(url.searchParams.get("next"));
-      const signIn = publicPath === "/cloud/api/auth/microsoft/start" && identity?.config.microsoft
+      const microsoftSites = identity?.config.microsoftSiteOrigins ?? [];
+      const microsoftHere = identity?.config.microsoft
+        && (!microsoftSites.length || microsoftSites.includes(new URL(siteBaseUrl(request)).origin));
+      const signIn = publicPath === "/cloud/api/auth/microsoft/start" && microsoftHere
         ? "/login/microsoft/start"
         : "/login";
       response.writeHead(302, {

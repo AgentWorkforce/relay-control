@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Database, SqlExecutor } from "../database.js";
+import type { TenancyMode } from "../tenancy.js";
 import { hashSecret, opaqueToken } from "../crypto.js";
 import { revokeSessionDeviceCredentials, type Principal } from "../store.js";
 
@@ -110,7 +111,8 @@ const CREDENTIAL_COLUMNS = `s.id, s.workspace_id, c.provider, c.installation_id,
 
 export class DesktopMcpCredentials {
   constructor(private readonly database: Database,
-    private readonly originAvailable: boolean | ((executor: Pick<SqlExecutor, "query">) => Promise<boolean>) = false) {}
+    private readonly originAvailable: boolean | ((executor: Pick<SqlExecutor, "query">) => Promise<boolean>) = false,
+    private readonly tenancy: TenancyMode = "single") {}
   private async personalColumns(executor: Pick<SqlExecutor, "query">): Promise<boolean> {
     return typeof this.originAvailable === "function" ? this.originAvailable(executor) : this.originAvailable;
   }
@@ -147,11 +149,11 @@ export class DesktopMcpCredentials {
          FROM organization_memberships m
          JOIN workspaces w ON w.organization_id = m.organization_id AND w.id = $3
         WHERE m.organization_id = $1 AND m.user_id = $2 AND m.role <> 'guest'
-          AND NOT EXISTS (
+          AND ($4::text = 'multi' OR NOT EXISTS (
             SELECT 1 FROM organizations other WHERE other.id <> m.organization_id
-          )
+          ))
         FOR UPDATE OF m`,
-      [row.organization_id, row.user_id, workspaceId],
+      [row.organization_id, row.user_id, workspaceId, this.tenancy],
     );
     if (member.rows.length !== 1) {
       throw new DesktopMcpCredentialError(403, "workspace_access_changed", "Workspace access changed. Refresh and try again.");
@@ -363,10 +365,10 @@ export class DesktopMcpCredentials {
           AND p.organization_id = s.organization_id
           AND p.revoked_at IS NULL AND p.refresh_token_expires_at > now()
           AND p.desktop_host_name IS NOT NULL AND p.desktop_verified_at IS NOT NULL
-          AND NOT EXISTS (
+          AND ($2::text = 'multi' OR NOT EXISTS (
             SELECT 1 FROM organizations other WHERE other.id <> s.organization_id
-          )`,
-      [hashSecret(token)],
+          ))`,
+      [hashSecret(token), this.tenancy],
     );
     const row = result.rows[0];
     if (!row) return null;

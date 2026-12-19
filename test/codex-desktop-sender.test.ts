@@ -9,8 +9,8 @@ import { bindDesktopSession } from "../src/messaging/desktop-identities.js";
 import { copilotDesktopSetup, desktopSecret, identitiesPath, installationId, MCP_PATH, tokensPath } from "./support/copilot-desktop.js";
 import { request } from "./support/harness.js";
 
-async function fixture(t: TestContext, provider = false, withSender = true) {
-  const env = await copilotDesktopSetup(t);
+async function fixture(t: TestContext, provider = false, withSender = true, multi = false) {
+  const env = await copilotDesktopSetup(t, {}, undefined, {}, undefined, multi ? "multi" : "single");
   const parent = await env.desktopSignIn({ hostName: "sf-mini" });
   const sourceId = randomUUID();
   const sid = randomUUID();
@@ -31,6 +31,9 @@ async function fixture(t: TestContext, provider = false, withSender = true) {
   const synced = await sync(withSender ? undefined : [identity(original, "codex")]);
   assert.equal(synced.status, 200, synced.raw);
   assert.equal(synced.body.synced, withSender ? 2 : 1);
+  if (multi) {
+    await env.database.query("INSERT INTO organizations (id, name) VALUES ($1, 'Second tenant')", [randomUUID()]);
+  }
   let bearer = parent.accessToken;
   if (provider) {
     bearer = desktopSecret();
@@ -757,6 +760,15 @@ for (const provider of [false, true]) {
     assert.doesNotMatch(JSON.stringify(warning.mock.calls), /UNTRUSTED_OBSERVED_NAME/);
   });
 }
+
+test("verified_native sends from the correct Codex chat with multiple organizations", async t => {
+  const f = await fixture(t, true, true, true);
+  const args = { to: "peer", text: "native", expected_sender_mode: "verified_native" };
+  const sent = value(await f.call("send_relay_message", args));
+  assert.equal(sent.from_address, f.identity(f.current, "codex_sender").address);
+  error(await f.call("send_relay_message", args, randomUUID()));
+  assert.equal(f.env.world.bodies.filter(r => r.path === "/v1/dm" && r.method === "POST").length, 1);
+});
 
 test("verified_native accepts a verified Codex sender with its own as and refuses another actor", async t => {
   const f = await fixture(t, true);

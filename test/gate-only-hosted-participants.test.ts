@@ -8,6 +8,7 @@ import test, { type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/streamableHttp.js";
 import { decryptSecret, encryptSecret } from "../src/crypto.js";
+import { openApprovalRequest } from "../src/delegation/approval-requests.js";
 import { launcherName } from "../src/mcp/relay-participants.js";
 /** The keyring test/support/copilot-desktop.ts configures. */
 const KEYRING = { active: { id: "test-key", key: Buffer.alloc(32, 7) } };
@@ -427,7 +428,8 @@ test("on a gate-only install a lapsed participant whose name now belongs to anot
 
 test("on a gate-only install polling an approval request renews nothing, even when the relaygate token is rejected", async (t) => {
   const { env, state, issue, connect, rows } = await gateHosted(t);
-  // The install's dashboard serves the approvals page, so a request can be made (SELFHOST_APPROVALS_PAGE).
+  // Previously filed requests remain readable, but this install cannot
+  // redeem with an rg_ token, so new requests fail before being recorded.
   env.config.approvalsPageEnabled = true;
   const desktop = await env.desktopSignIn({ hostName: "owner-box" });
   const enabled = await request(env.origin, `/cloud/api/v1/workspaces/${env.workspaceId}/delegates/policy`,
@@ -435,8 +437,14 @@ test("on a gate-only install polling an approval request renews nothing, even wh
   assert.equal(enabled.status, 200, enabled.raw);
   const client = await connect();
   structured(await client.callTool({ name: "join_relay", arguments: { name: "notes-agent" } }));
-  const asked = structured(await client.callTool({ name: "request_owner_approval",
-    arguments: { actions: [{ class: "merge", target: "acme/web#7", conditions: [{ type: "ci_green" }] }] } }));
+  const actions = [{ class: "merge" as const, target: "acme/web#7", conditions: [{ type: "ci_green" as const }] }];
+  assert.match(toolError(await client.callTool({ name: "request_owner_approval", arguments: { actions } })),
+    /approvals_unavailable: This install routes hosted relay identities through relaygate/);
+  assert.equal((await env.database.query("SELECT 1 FROM delegation_approval_requests")).rows.length, 0);
+  const row = (await rows())[0]!;
+  const asked = await openApprovalRequest(env.database, { workspaceId: env.workspaceId, ownerUserId: env.ownerId,
+    authMethod: "hosted_mcp", requester: { agentId: row.agent_remote_id, name: row.agent_name },
+    request: { actions }, origin: env.origin });
   // The stored relaygate token stops working: any acting call would enrol again.
   issue("notes-agent");
   const before = await rows();
