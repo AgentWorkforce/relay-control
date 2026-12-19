@@ -91,6 +91,8 @@ export type IdentityConfig = {
   oidc: OidcConfig | null;
   /** SELFHOST_MICROSOFT_*: "Continue with Microsoft", beside any generic OIDC provider. */
   microsoft: OidcConfig | null;
+  /** Optional HTTPS dashboard origins where Microsoft is offered; empty means every configured site. */
+  microsoftSiteOrigins: string[];
   smtp: SmtpConfig | null;
   /** Email sign-in links (needs smtp). */
   emailLogin: boolean;
@@ -435,6 +437,20 @@ function loadMicrosoft(env: Env): OidcConfig | null {
   };
 }
 
+function loadMicrosoftSiteOrigins(env: Env, microsoft: OidcConfig | null): string[] {
+  const name = "SELFHOST_MICROSOFT_SITE_ORIGINS";
+  const entries = env[name]?.trim().split(/[\s,]+/).filter(Boolean) ?? [];
+  if (entries.length && !microsoft) throw new Error(`${name} requires Microsoft sign-in`);
+  return [...new Set(entries.map((entry) => {
+    let url: URL;
+    try { url = new URL(entry); } catch { throw new Error(`${name} must list HTTPS origins`); }
+    if (url.protocol !== "https:" || url.origin !== entry || url.username || url.password) {
+      throw new Error(`${name} must list HTTPS origins`);
+    }
+    return url.origin;
+  }))];
+}
+
 function loadSmtp(env: Env): SmtpConfig | null {
   const host = env.SELFHOST_SMTP_HOST?.trim();
   if (!host) return null;
@@ -530,11 +546,13 @@ export function loadIdentityConfig(env: Env = process.env): IdentityConfig {
       throw new Error("SELFHOST_SETUP_KEY requires SELFHOST_SIGNIN_METHODS to include password (the setup key sets the admin's password)");
     }
   }
+  const microsoft = loadMicrosoft(env);
   return {
     bootstrap,
     relaycastInternalSecret,
     oidc: loadOidc(env),
-    microsoft: loadMicrosoft(env),
+    microsoft,
+    microsoftSiteOrigins: loadMicrosoftSiteOrigins(env, microsoft),
     smtp,
     emailLogin,
     autoJoinDomains,
