@@ -439,7 +439,8 @@ export class ChatEventsWorker {
         const body = JSON.stringify({ ...event, data });
         const response = await (this.options.fetchImpl ?? fetch)(destination.url, {
           method: "POST", redirect: "error", signal: this.requestSignal(), body,
-          headers: eventHeaders(destination.secret, row.event_id, Math.floor(now.getTime() / 1000), body),
+          headers: { ...eventHeaders(destination.secret, row.event_id, Math.floor(now.getTime() / 1000), body),
+            "X-MCP-Subscription-Id": row.subscription_id },
         });
         if (response.ok) status = "delivered";
         await response.body?.cancel();
