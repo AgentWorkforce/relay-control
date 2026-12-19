@@ -323,6 +323,25 @@ test("/login page: password links stay on an extra dashboard host", async (t) =>
   assert.doesNotMatch(page.text, /app\.public\.agentrelay\.test\/#\/(forgot-password|register)/);
 });
 
+test("/login page: a double-slash dashboard path cannot replace the extra site's host", async (t) => {
+  const ctx = await setup(t, {
+    dashboardUrl: "https://app.public.agentrelay.test//app/?ref=login",
+    extraSites: [{ dashboardOrigin: "https://app.agentrelay.test", apiOrigin: "https://app.agentrelay.test" }],
+  });
+  const page = await new Promise<{ status: number; text: string }>((resolve, reject) => {
+    const req = request(`${ctx.origin}/login?next=%2F`, { headers: { host: "app.agentrelay.test" } }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("end", () => resolve({ status: res.statusCode ?? 0, text: Buffer.concat(chunks).toString() }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+  assert.equal(page.status, 200);
+  assert.ok(page.text.includes('href="https://app.agentrelay.test//app/#/forgot-password?next=%2F"'));
+  assert.ok(page.text.includes('href="https://app.agentrelay.test//app/#/register?next=%2F"'));
+});
+
 test("/login page: no forgot or register links when password sign-in is off", async (t) => {
   const ctx = await setup(t, { env: { SELFHOST_SIGNIN_METHODS: "email_link" } });
   const page = await call(ctx.origin, "/login?next=%2Fsettings");
