@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { after, before, test } from "node:test";
 import { readFile, mkdir } from "node:fs/promises";
 import { join } from "node:path";
+import { spawn } from "node:child_process";
+import { once } from "node:events";
+import { createInterface } from "node:readline";
 import { demoTransport } from "../demo.mjs";
 
 const { chromium } = await import(process.env.ONBOARDING_PLAYWRIGHT_MODULE ?? "playwright");
@@ -30,11 +33,12 @@ async function setup(context, transport, viewport = { width: 1280, height: 1000 
       return;
     }
     const file = url.pathname === "/" ? "index.html" : url.pathname.slice(1);
-    if (!["index.html", "client.mjs", "demo.mjs", "onboarding.mjs", "onboarding.css"].includes(file)) {
+    if (!["index.html", "client.mjs", "demo.mjs", "onboarding.mjs", "onboarding.css", "assets/inter-latin.woff2", "assets/sora-latin.woff2"].includes(file)) {
       await route.fulfill({ status: 404 }); return;
     }
     await route.fulfill({ body: await readFile(new URL("../" + file, import.meta.url)),
-      contentType: file.endsWith("mjs") ? "text/javascript" : file.endsWith("css") ? "text/css" : "text/html" });
+      contentType: file.endsWith("mjs") ? "text/javascript" : file.endsWith("css") ? "text/css"
+        : file.endsWith("woff2") ? "font/woff2" : "text/html" });
   });
   await page.goto("https://onboarding.test");
   return { page, calls };
@@ -234,9 +238,69 @@ test("outage and expired session do not present a disconnected account as fact",
   assert.equal(await page.getByRole("button", { name: "Disconnect", exact: true }).count(), 0);
 });
 
+test("published branding and local fonts work under the unchanged server CSP", { timeout: 15000 }, async context => {
+  const server = spawn(process.execPath, [new URL("../server.mjs", import.meta.url).pathname], {
+    env: { ...process.env, ONBOARDING_PORT: "0" }, stdio: ["ignore", "pipe", "pipe"],
+  });
+  const lines = createInterface({ input: server.stdout });
+  context.after(async () => {
+    lines.close();
+    if (server.exitCode === null) {
+      const closed = once(server, "exit");
+      server.kill();
+      await closed;
+    }
+  });
+  const [line] = await Promise.race([
+    once(lines, "line"),
+    once(server, "exit").then(() => { throw Error("Example server exited before listening"); }),
+  ]);
+  const origin = line.replace("Fictional onboarding demo: ", "");
+  assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
+  const page = await browser.newPage();
+  context.after(() => page.close());
+  const external = [];
+  await page.route("**/*", route => {
+    if (new URL(route.request().url()).origin !== origin) {
+      external.push(route.request().url());
+      return route.abort();
+    }
+    return route.continue();
+  });
+  await page.addInitScript(() => {
+    window.cspViolations = [];
+    document.addEventListener("securitypolicyviolation", event => window.cspViolations.push(event.violatedDirective));
+  });
+  const response = await page.goto(origin);
+  assert.equal(response.headers()["content-security-policy"], "default-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'; object-src 'none'");
+  await demo(page);
+  await page.evaluate(() => document.fonts.ready);
+  const brand = page.getByRole("link", { name: "Agent Relay home" });
+  assert.equal(await brand.locator("svg").count(), 2);
+  assert.equal(await brand.locator(".mark").getAttribute("viewBox"), "0 0 112 91");
+  assert.equal(await brand.locator(".wordmark").getAttribute("viewBox"), "64 0 264 54");
+  assert.deepEqual(await page.evaluate(() => ({
+    fonts: [...document.fonts].map(font => [font.family, font.status]),
+    primary: getComputedStyle(document.documentElement).getPropertyValue("--primary").trim(),
+    heading: getComputedStyle(document.querySelector("h1")).fontFamily.split(",")[0],
+    tail: getComputedStyle(document.querySelector(".card")).borderBottomLeftRadius,
+  })), { fonts: [["Inter", "loaded"], ["Sora", "loaded"]], primary: "#74b8e2", heading: "Sora", tail: "4px" });
+  for (const font of ["inter", "sora"]) {
+    const asset = await page.request.get(origin + "/assets/" + font + "-latin.woff2");
+    assert.equal(asset.status(), 200);
+    assert.equal(asset.headers()["content-type"], "font/woff2");
+  }
+  await page.getByRole("button", { name: "Connect Dot", exact: true }).click();
+  await consent(page);
+  await page.getByRole("button", { name: "Verify link" }).waitFor();
+  assert.deepEqual(await page.evaluate(() => window.cspViolations), []);
+  assert.deepEqual(external, []);
+});
+
 test("responsive page and confirmation are keyboard accessible without horizontal overflow", async context => {
   const { page } = await setup(context);
   await demo(page);
+  await page.evaluate(() => document.fonts.ready);
   for (const viewport of [{ width: 1280, height: 1000 }, { width: 390, height: 844 }]) {
     await page.setViewportSize(viewport);
     assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= innerWidth), true);

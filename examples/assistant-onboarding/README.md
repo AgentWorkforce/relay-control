@@ -5,6 +5,11 @@ operations introduced in #517 and does not change the backend or assistant
 pilot. Demo mode uses fictional browser-memory fixtures and makes no API calls.
 The local server serves static files only; it does not implement owner sign-in.
 
+The example uses Agent Relay's published dark palette, mark and wordmark,
+message-tail shapes, and locally served Inter/Sora fonts. See
+[`assets/README.md`](assets/README.md) for brand sources and font licensing.
+No external font or asset requests are needed, and the server CSP is unchanged.
+
 From the repository root:
 
 ```sh
@@ -16,7 +21,8 @@ Open `http://127.0.0.1:47933`. Choose **Try demo**. Scenarios include existing
 accounts, existing links, new setup, an addressless Dot account, host-reported
 unavailable accounts, missing choices, an outage and an expired owner session.
 Exit or reload to reset the demo.
-`ONBOARDING_PORT` changes the loopback-only port.
+`ONBOARDING_PORT` changes the loopback-only port; `0` selects an available port
+and prints it at startup (used by the browser CSP regression).
 
 ## What the flow does
 
