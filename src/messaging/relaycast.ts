@@ -130,9 +130,19 @@ export type RelaySpawnTarget = {
   /** The raw node record, for the allowlisted placement reader. */
   raw: Record<string, unknown>;
   approvalProfilesSupported?: boolean;
+  /** The node resolves an omitted profile as `RELAY_APPROVAL_DEFAULT_CAPABILITY` says. */
+  approvalDefaultSupported?: boolean;
 };
 
 export const RELAY_APPROVAL_PROFILE_CAPABILITY = "relay:spawn-approval-profile:v1";
+/**
+ * The node resolves an omitted approval_profile itself: full access where its
+ * owner has it on for the harness, else requester. It reports where a spawned
+ * agent's approvable prompts go (`prompts_to`): the spawning agent, the
+ * machine owner (approvals from spawning agents off) or refused. An omitted
+ * profile is described only for nodes that advertise this.
+ */
+export const RELAY_APPROVAL_DEFAULT_CAPABILITY = "relay:spawn-approval-default:v1";
 export const RELAY_APPROVAL_PROFILES = ["interactive", "requester", "full_access"] as const;
 export type RelayApprovalProfile = typeof RELAY_APPROVAL_PROFILES[number];
 
@@ -149,11 +159,33 @@ export type RelaySpawnInvocation = {
   spawned: boolean;
   ready: boolean;
   taskUnconfirmed: boolean;
+  /**
+   * The approval profile a current node says the spawn runs under, and
+   * whether it chose it (`node_default`), read only when well formed. Its
+   * free-text note is never kept.
+   */
+  applied?: RelaySpawnApplied;
   /** The upstream error code prefix only (never the free-text reason). */
   errorCode: string | null;
   /** A structured spawn refusal code, when Relaycast attached one. */
   errorDetailsCode: string | null;
 };
+
+export type RelaySpawnPromptsTo = "spawning_agent" | "machine_owner" | "refused";
+export type RelaySpawnApplied = { approval_profile: RelayApprovalProfile; approval_profile_source: "requested" | "node_default" | null;
+  /** Without full access: where the node sends the agent's approvable prompts. */
+  prompts_to?: RelaySpawnPromptsTo };
+
+/** The node's own answer about a ready spawn's approval profile, or nothing when absent or malformed. */
+export function spawnApplied(output: Record<string, unknown> | null | undefined): RelaySpawnApplied | undefined {
+  const profile = output?.approval_profile;
+  if (typeof profile !== "string" || !(RELAY_APPROVAL_PROFILES as readonly string[]).includes(profile)) return undefined;
+  const source = output?.approval_profile_source;
+  const promptsTo = output?.prompts_to;
+  return { approval_profile: profile as RelayApprovalProfile,
+    approval_profile_source: source === "requested" || source === "node_default" ? source : null,
+    ...(promptsTo === "spawning_agent" || promptsTo === "machine_owner" || promptsTo === "refused" ? { prompts_to: promptsTo } : {}) };
+}
 
 /** `spawn:<harness id>`: lowercase letters, digits and hyphens, at most 32 characters. */
 export const RELAY_HARNESS_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -247,6 +279,8 @@ function spawnTargetFrom(value: unknown): RelaySpawnTarget[] {
     raw: node,
     ...(node.capabilities.some(item => (typeof item === "string" ? item : text(record(item)?.name)) === RELAY_APPROVAL_PROFILE_CAPABILITY)
       ? { approvalProfilesSupported: true } : {}),
+    ...(node.capabilities.some(item => (typeof item === "string" ? item : text(record(item)?.name)) === RELAY_APPROVAL_DEFAULT_CAPABILITY)
+      ? { approvalDefaultSupported: true } : {}),
   }];
 }
 
@@ -377,6 +411,7 @@ export function createRelaycastClient(input: {
       nodeId: text(data?.dispatched_node_id) ?? text(data?.handler_node_id),
       name: text(output?.name), spawned: output?.spawned === true, ready: output?.ready === true,
       taskUnconfirmed: warning === "spawn_task_unconfirmed" || record(warning)?.code === "spawn_task_unconfirmed",
+      ...(spawnApplied(output) ? { applied: spawnApplied(output) } : {}),
       // Free text can echo tokens: keep only a code-shaped prefix.
       errorCode: error ? (/^([a-z_]{1,64})(?::|$)/.exec(error)?.[1] ?? "spawn_failed") : null,
       errorDetailsCode: text(details?.code),
