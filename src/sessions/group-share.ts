@@ -164,7 +164,7 @@ async function publishedGroups(deps: GroupShareDeps, snapshot: WorkspaceDirector
   return { outcome: "ok", groups: published.groups, directoryVersion: published.directoryVersion };
 }
 
-/** Relaygate answers 403 before it looks the session up. Stop there, before the directory. */
+/** Relaygate returns 403 for anyone who may not administer this session. That answer does not say whether the session exists. Stop there, before the directory. */
 async function requireAdmin(deps: GroupShareDeps, sessionId: string): Promise<GroupShareFailure | null> {
   const current = await getAccess(deps, sessionId);
   return current.outcome === "ok" ? null : current;

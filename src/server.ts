@@ -1,5 +1,8 @@
 #!/usr/bin/env node
 import { ownerInbox } from "./human-inbox/requests.js";
+import { ConnectStore } from "./connect/store.js";
+import { connectMaintenanceTasks } from "./connect/maintenance.js";
+import { createConnectWake } from "./connect/wake.js";
 import { createInboxAlertJob } from "./human-inbox/alert-job.js";
 import { createInboxMaintenance } from "./human-inbox/maintenance.js";
 import { decryptSecret } from "./crypto.js";
@@ -30,7 +33,8 @@ import { IdentityStore } from "./identity/store.js";
 import { smtpMailer } from "./identity/mailer.js";
 import { createIdentityModule } from "./identity/routes.js";
 import { relaycastProvisioner, startBootstrap } from "./identity/bootstrap.js";
-import { FEATURES, gateCredentialVerifier, loadSelectedFeatures } from "./features.js";
+import { FEATURES, gateCredentialVerifier, loadSelectedFeatures, sessionSharesEnabled } from "./features.js";
+import { PipelineShareCheck } from "./sessions/pipeline-share-check.js";
 import { loadAmpConfig } from "./amp/config.js";
 import { createAmpModule } from "./amp/module.js";
 import { loadReplicasConfig } from "./replicas/config.js";
@@ -45,6 +49,7 @@ import { agentDmFetch, releaseOrphanedAgentLinks, type AgentLinkDeps } from "./e
 import { createCapyRuntime } from "./capy/runtime.js";
 import { buildProviderProbes } from "./providers/probes.js";
 import { McpOAuthTeardown,mcpOAuthTeardownFetch } from "./mcp/oauth/teardown.js";
+import { LaunchRetirement } from "./mcp/launch-retirement.js";
 import { mcpOAuthActive } from "./mcp/oauth/config.js";
 import { mcpOAuthActiveNotice } from "./mcp/oauth/routes.js";
 import { GrokRoutines, grokRoutinesOptions } from "./mcp/grok-routines.js";
@@ -196,6 +201,10 @@ const mcpOAuthTeardown = new McpOAuthTeardown({
   database,keyring:config.encryptionKeyring,
   client:createRelaycastClient({internalOrigin:config.relaycastUrl,fetchImpl:mcpOAuthTeardownFetch()}),
 });
+const launchRetirement = new LaunchRetirement({
+  database, keyring: config.encryptionKeyring,
+  client: createRelaycastClient({ internalOrigin: config.relaycastUrl, fetchImpl: mcpOAuthTeardownFetch() }),
+});
 const grokRoutines = new GrokRoutines(grokRoutinesOptions(config, {
   database, tenancyMode: store.tenancy, client: createRelaycastClient({ internalOrigin: config.relaycastUrl }),
 }));
@@ -235,6 +244,12 @@ const delegationRetention = createDelegationRetention({
 });
 const providerCleanupAbort=new AbortController();
 let directoryRenewalTimer: ReturnType<typeof setInterval> | null = null;
+let connectExpiryTimer: ReturnType<typeof setInterval> | null = null;
+let connectWakeTimer: ReturnType<typeof setInterval> | null = null;
+const connectStore = features.connect ? new ConnectStore(database, () => new Date(), createConnectWake(store, {
+  database, keyring: config.encryptionKeyring, relaycastUrl: config.relaycastUrl,
+  relaygatePublicUrl: config.relaygatePublicUrl,
+})) : null;
 let providerCleanup: Promise<void> | undefined;
 const providerCleanupTimer = admin?.flowProviders ? setInterval(() => {
   if (!providerCleanup) providerCleanup = admin.flowProviders!.cleanup(providerCleanupAbort.signal)
@@ -272,11 +287,15 @@ const app = createApp({
   identity,
   factory,
   features,
+  sessionSharesEnabled: sessionSharesEnabled(),
+  shareCheck: sessionSharesEnabled() && config.sessionReadApi && config.relayhistoryUrl ?
+    new PipelineShareCheck(config, store) : undefined,
   amp,
   replicas,
   providerProbes: buildProviderProbes({ factory, amp, config }),
   analytics: { port: analytics, config: analyticsConfig },
   mcpOAuthTeardown,
+  launchRetirement,
   grokRoutines,
 });
 const server = createServer(app);
@@ -292,6 +311,7 @@ async function start(): Promise<void> {
   identity.start();
   amp.start();
   capyCleanup.start();
+  launchRetirement.start();
   flowsWorkspaceDeletions?.start();
   replicasSync?.start();
   eventsShimSweeper?.start();
@@ -308,6 +328,14 @@ async function start(): Promise<void> {
   await once(server, "listening");
   if (bootstrapAbort.signal.aborted) return;
   directoryRenewalTimer = startDirectoryRenewal();
+  if (connectStore) {
+    const sweeps = connectMaintenanceTasks(connectStore, kind =>
+      console.error(`[connect] ${kind} sweep failed`));
+    connectExpiryTimer = setInterval(sweeps.cleanup, 60_000);
+    connectExpiryTimer.unref();
+    connectWakeTimer = setInterval(sweeps.wake, 60_000);
+    connectWakeTimer.unref();
+  }
   inboxMaintenance.start();
   console.log("[selfhost-api] listening", {
     host: config.host,
@@ -421,6 +449,8 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   const inboxStopped = inboxMaintenance.stop();
   if (providerCleanupTimer) clearInterval(providerCleanupTimer);
   if (directoryRenewalTimer) clearInterval(directoryRenewalTimer);
+  if (connectExpiryTimer) clearInterval(connectExpiryTimer);
+  if (connectWakeTimer) clearInterval(connectWakeTimer);
   providerCleanupAbort.abort();
   // SQL is bounded too; never spend the entire shutdown budget waiting for pool acquisition.
   if (providerCleanup) await Promise.race([providerCleanup, delay(600,undefined,{ref:false})]);
@@ -433,6 +463,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   await eventsShimSweeper?.stop();
   delegationRetention.stop();
   await mcpOAuthTeardown.stop();
+  await launchRetirement.stop();
   await grokRoutines.stop();
   await chatEventsWorker?.stop();
   await factory.stop();

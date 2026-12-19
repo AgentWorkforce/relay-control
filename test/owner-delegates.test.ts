@@ -5,7 +5,7 @@ import { loadDelegationSigning } from "../src/config.js";
 import { encryptSecret } from "../src/crypto.js";
 import type { SqlExecutor } from "../src/database.js";
 import { DelegationSigner, verifyDelegationJws } from "../src/delegation/jws.js";
-import { loadPolicy } from "../src/delegation/service.js";
+import { loadPolicy, resolveStanding } from "../src/delegation/service.js";
 import {
   actionIsValid,
   actionsCovered,
@@ -813,6 +813,81 @@ test("attestation refusal reasons", async (t) => {
   assert.ok(!refused.has("not_enabled"), "an unproven refusal is not audited");
 });
 
+test("attestation: each not_pending refusal logs the check that refused it, never ids or tokens (relay#2479)", async (t) => {
+  const { env, recipient, bot } = await ready(t);
+  const merge = [{ class: "merge", target: "AgentWorkforce/relay#2250" }];
+  const lines: string[] = [];
+  setDelegationLogSinkForTesting((_level, line) => { lines.push(line); });
+  t.after(() => setDelegationLogSinkForTesting(null));
+  // The answer stays the single not_pending, as before; only the server log names the step.
+  const refused = async (messageId: string, who: { id: string; token: string } = recipient) => {
+    lines.length = 0;
+    const result = await env.attest(who, messageId);
+    assert.equal(result.status, 200, result.raw);
+    assert.deepEqual(result.body, { verdict: "none", reason: "not_pending" }, result.raw);
+    const logged = lines.map(line => JSON.parse(line) as Record<string, unknown>)
+      .filter(line => line.message === "delegation.refused" && line.op === "attest");
+    assert.equal(logged.length, 1, lines.join("\n"));
+    for (const secret of [who.id, who.token, messageId, recipient.id, recipient.token, bot.id]) {
+      assert.ok(!lines.join("\n").includes(secret), `the log must not carry ${secret}`);
+    }
+    const { level: _level, message: _message, area: _area, op: _op, workspaceId: _workspaceId, reason, ...step } = logged[0]!;
+    assert.equal(reason, "not_pending");
+    return step;
+  };
+
+  // Relaycast holds no pending delivery of the message for this recipient (acked, or never addressed to it).
+  const acked = send(env, bot, recipient, env.approval(merge));
+  env.world.deliveries.find(row => row.message.id === acked)!.acked = true;
+  assert.equal((await refused(acked)).step, "pending_delivery");
+  assert.equal((await refused(send(env, bot, env.world.addAgent("other-recipient"), env.approval(merge)))).step,
+    "pending_delivery");
+
+  // Relaycast refuses the recipient's token.
+  assert.deepEqual(await refused(send(env, bot, recipient, env.approval(merge)), { ...recipient, token: "at_wrong_token_value" }),
+    { step: "recipient_token", relaycast_status: 401 });
+
+  // The recipient is bound to another person.
+  const bobsAgent = await env.desktopIdentity("bob-coder", await env.addMember("bob@acme.test"));
+  assert.deepEqual(await refused(send(env, bot, bobsAgent, env.approval(merge)), bobsAgent),
+    { step: "recipient_binding", binding_rows: 1, binding_sources: "desktop", binding_verified: true, binding_resolved: true,
+      binding_owner_match: false });
+
+  // A second binding row makes the recipient's binding ambiguous: the log names the sources, not the rows.
+  const claim = (await env.database.query<{ claim_id: string; relaycast_workspace_id: string }>(
+    "SELECT claim_id, relaycast_workspace_id FROM delegation_agent_bindings WHERE agent_id = $1", [bot.id])).rows[0]!;
+  await env.database.query(
+    `INSERT INTO delegation_agent_bindings (workspace_id, relaycast_workspace_id, agent_id, agent_name, user_id, claim_id)
+     VALUES ($1, $2, $3, $4, $5, $6)`,
+    [env.workspaceId, claim.relaycast_workspace_id, recipient.id, recipient.name, env.ownerId, claim.claim_id]);
+  assert.deepEqual(await refused(send(env, bot, recipient, env.approval(merge))),
+    { step: "recipient_binding", binding_rows: 2, binding_sources: "claim,desktop", binding_verified: false, binding_resolved: false,
+      binding_owner_match: false });
+});
+
+test("redeem: a not_pending refusal logs the check that refused it, never ids or tokens (relay#2479)", async (t) => {
+  const { env, recipient, bot } = await ready(t);
+  const prod = { class: "deploy", target: "relay:prod" };
+  const attested = await env.attest(recipient, send(env, bot, recipient, env.approval([prod])));
+  assert.equal(attested.body.verdict, "delegate", attested.raw);
+  const approvalId = attested.body.claims.approval_id as string;
+  const lines: string[] = [];
+  setDelegationLogSinkForTesting((_level, line) => { lines.push(line); });
+  t.after(() => setDelegationLogSinkForTesting(null));
+  const result = await env.redeem({ ...recipient, token: "at_wrong_token_value" }, approvalId, prod);
+  assert.deepEqual(result.body, { ok: false, reason: "not_pending" });
+  const logged = lines.map(line => JSON.parse(line) as Record<string, unknown>)
+    .filter(line => line.message === "delegation.refused" && line.op === "redeem");
+  assert.equal(logged.length, 1, lines.join("\n"));
+  assert.equal(logged[0]!.step, "recipient_token");
+  assert.equal(logged[0]!.relaycast_status, 401);
+  for (const secret of [recipient.id, recipient.token, "at_wrong_token_value", approvalId, bot.id]) {
+    assert.ok(!lines.join("\n").includes(secret), `the log must not carry ${secret}`);
+  }
+  // The approval was not spent by the refused redeem.
+  assert.deepEqual((await env.redeem(recipient, approvalId, prod)).body, { ok: true, consumed: true, environment: "production" });
+});
+
 test("attestation: expired grant, relay outage, wrong credentials and a released delegate fail closed", async (t) => {
   const { env, recipient, bot, grantId } = await ready(t);
   const merge = [{ class: "merge", target: "AgentWorkforce/relay#1" }];
@@ -1262,6 +1337,70 @@ test("quote_retention_days is an org setting (1–3650, default 90) that every w
   events = await audit();
   assert.equal(byJti(events, old).quote, null);
   assert.equal(byJti(events, recent).quote, null);
+});
+
+test("push: opening a PR redeems, a branch push fails closed without GitHub, shared branches are refused", async (t) => {
+  const env = await setup(t);
+  await env.enable();
+  const session = await env.desktopIdentity("relay-coder");
+  const bot = await env.claim("assistant");
+  for (const targets of [["acme/web#12"], ["acme/web:*"], ["*"], ["*/*"]]) {
+    const bad = await env.browser("/delegates", "POST", { delegate_agent_id: bot.id, scopes: [{ class: "push", targets }] });
+    assert.equal(bad.status, 400, `${targets} ${bad.raw}`);
+  }
+  await env.grant(bot.id, [{ class: "push", targets: ["acme/*"] }]);
+  const sha = "a".repeat(40);
+  const attest = (target: string, extra: Record<string, unknown> = {}) =>
+    env.attest(session, send(env, bot, session, env.approval([{ class: "push", target, ...extra }])));
+
+  const open = { class: "push", target: "acme/web:pr-open:feat/#12->main" };
+  const opened = await attest(open.target);
+  assert.equal(opened.body.verdict, "delegate", opened.raw);
+  assert.deepEqual((await env.redeem(session, opened.body.claims.approval_id, open)).body, { ok: true, consumed: false, environment: "production" });
+
+  const push = { class: "push", target: `acme/web:feat/x@${sha}` };
+  const pushed = await attest(push.target);
+  assert.equal(pushed.body.verdict, "delegate", pushed.raw);
+  assert.deepEqual((await env.redeem(session, pushed.body.claims.approval_id, push)).body, { ok: false, reason: "condition_unavailable" });
+
+  assert.equal((await attest("other/web:pr-open:feat/x")).body.reason, "out_of_scope");
+  for (const target of [`acme/web:main@${sha}`, `acme/web:refs/heads/main@${sha}`, `acme/web:+main@${sha}`, "acme/web:pr-open:+main", "acme/web:pr-open:feat/x->+main", "acme/web:pr-open:main", "acme/web:feat/x@abc",
+    `acme/web:feat/a]b@${sha}`, "acme/web:pr-open:feat/a\u200bb", `acme/web:feat\u061cx@${sha}`, "acme/web:pr-open:feat\u{e0041}x"]) {
+    assert.equal((await attest(target)).body.reason, "no_approval", target);
+  }
+  assert.equal((await attest(open.target, { conditions: [{ type: "ci_green" }] })).body.reason, "no_approval");
+});
+
+test("push: a target-owners entry never stands in for CODEOWNERS", () => {
+  const push = (target: string) => resolveStanding({ approvalOwnerId: "ada", recipientOwnerId: "bob", accept: "code_owners",
+    actions: [{ class: "push", target }], targetOwners: [{ pattern: "acme/*", owner_ids: ["ada"] }, { pattern: "acme/web", owner_ids: ["ada"] }] });
+  assert.equal(push("acme/web:pr-open:feat/x"), null);
+  assert.equal(push(`acme/web:feat/x@${"a".repeat(40)}`), null);
+});
+
+test("deploy: a target-owners entry never stands in for CODEOWNERS when the target names a repo", () => {
+  const standing = (target: string, pattern = target, recipientOwnerId = "bob") => resolveStanding({ approvalOwnerId: "ada",
+    recipientOwnerId, accept: "code_owners", actions: [{ class: "deploy", target }], targetOwners: [{ pattern, owner_ids: ["ada"] }] });
+  for (const target of ["acme/web:prod", "acme/web:prod:eu"]) {
+    assert.equal(standing(target), null, target);
+    assert.equal(standing(target, "*"), null, target);
+    assert.equal(standing(target, target, "ada"), "own_owner", target);
+  }
+  // A service and environment name no repository: the table still decides.
+  assert.equal(standing("web:staging"), "code_owner");
+});
+
+test("release: a target-owners entry never stands in for CODEOWNERS", () => {
+  const sha = "a".repeat(40);
+  const standing = (cls: "release" | "deploy", target: string, recipientOwnerId = "bob") => resolveStanding({ approvalOwnerId: "ada",
+    recipientOwnerId, accept: "code_owners", actions: [{ class: cls, target }], targetOwners: [{ pattern: target, owner_ids: ["ada"] }] });
+  for (const target of [`acme/web:stable:v1.2.3:${sha}:123`, `acme/web:land:feature/#12:${sha}`, `acme/web:ios:testflight:42:${sha}`]) {
+    assert.equal(standing("release", target), null, target);
+    // The recipient's own owner still has standing over their own agent.
+    assert.equal(standing("release", target, "ada"), "own_owner", target);
+  }
+  // A target that names no repository still uses the table.
+  assert.equal(standing("deploy", "web:staging"), "code_owner");
 });
 
 test("config_change: one exact setting of the recipient's own session, single-use, own owner only", async (t) => {

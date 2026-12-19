@@ -20,6 +20,8 @@ import { gateAuditData, gateRedeemStatus, gateView, gateWorkflowFile, MAX_GATES_
 import type { WorkflowOidcVerifier } from "./oidc.js";
 import {
   ACTION_CLASSES,
+  LEGACY_RULE_CLASSES,
+  validPushPattern,
   actionClass,
   APPROVAL_DEFAULT_MS,
   APPROVAL_MAX_MS,
@@ -208,8 +210,10 @@ const scopeSchema = z.object({
 }).strict().refine(scope => scope.targets.every(target =>
   scope.class === "prompt_approval" ? validPromptPattern(target)
     : scope.class === "config_change" ? validConfigPattern(target)
+    : scope.class === "push" ? validPushPattern(target)
     : scope.class === "release" ? validReleasePattern(target) : validTargetPattern(target)),
 "`*` may only stand for a whole segment; prompt_approval and config_change targets are `<agent id>:*` or `*`; " +
+  "push targets are `owner/repo` or `owner/*`; " +
   "release targets name release fields, such as `owner/repo:stable:*:*:*` or `owner/*:land:*:*`");
 const scopesSchema = z.array(scopeSchema).min(1).max(ACTION_CLASSES.length)
   .refine(scopes => new Set(scopes.map(scope => scope.class)).size === scopes.length, "one scope per class");
@@ -2361,7 +2365,7 @@ function principalName(binding: ReturnType<typeof bindingViewOf>, groupNames: Ma
  */
 function bindingView(row: BindingRow, input: { covered: number; policy: DelegationPolicy; groupNames: Map<string, string> }) {
   const binding = bindingViewOf(row);
-  const classes: ActionClass[] = binding.role === null ? [...ACTION_CLASSES] : binding.classes ?? [];
+  const classes: ActionClass[] = binding.role === null ? [...LEGACY_RULE_CLASSES] : binding.classes ?? [];
   return {
     binding_id: binding.id, owner_id: row.owner_user_id,
     principal: { kind: binding.principalKind, ref: binding.principalRef, name: principalName(binding, input.groupNames) },

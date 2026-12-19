@@ -43,7 +43,8 @@ ul.list{margin:0 0 14px;padding-left:20px}ul.list li{margin:2px 0}
 label{display:block;font-size:.9rem;color:var(--muted);margin:0 0 4px}label:has(input[type=checkbox]){display:flex;align-items:center;gap:8px;color:var(--fg)}
 input:not([type]){width:100%;padding:10px 14px;border-radius:6px;border:1px solid var(--field);background:var(--field-bg);color:var(--fg);font:inherit;font-size:.92rem;margin:4px 0 0;outline:none}input:not([type]):focus{border-color:var(--focus)}
 select{width:100%;padding:9px 12px;border-radius:6px;border:1px solid var(--field);background:var(--field-bg);color:var(--fg);font:inherit;font-size:.92rem;margin:4px 0 10px}
-.btn:disabled{opacity:.5;cursor:not-allowed}.alert{color:var(--danger);font-size:.92rem;margin:12px 0 0}.alert:empty{display:none}`;
+.btn:disabled{opacity:.5;cursor:not-allowed}.alert{color:var(--danger);font-size:.92rem;margin:12px 0 0}.alert:empty{display:none}
+.words{white-space:pre-wrap;overflow-wrap:anywhere}`;
 
 /**
  * One page: the Agent Relay lockup above a card. `nonce` marks the inline
@@ -62,7 +63,7 @@ export type InviteBanner =
   | { kind: "invalid"; message: string };
 
 function roleText(role: string): string {
-  return role === "admin" ? "an admin" : role === "owner" ? "an owner" : "a member";
+  return role === "admin" ? "an admin" : role === "owner" ? "an owner" : role === "guest" ? "a guest" : "a member";
 }
 
 /** A customer logo beside the Agent Relay lockup (SELFHOST_LOGIN_LOGO_URL). */

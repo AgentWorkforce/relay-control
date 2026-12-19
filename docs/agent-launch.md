@@ -54,6 +54,15 @@ before broker, then free capacity and measured load. With the memory policy
 at `rank` or `enforce`, a target that would take the launch now (free slots
 and memory) ranks above everything but permission; see [Free memory](#free-memory).
 
+Each target also carries `usage`, per harness, when its relay node reports the
+subscription usage of that harness's login (`metadata.live.usage`: `used_percent`,
+`exhausted`, `limited_until`, `plan`, `observed_at` and up to six `windows`;
+malformed readings are dropped). When you pass `harness` and that harness's
+login is exhausted with no `limited_until` or one still ahead, the target has
+`admissible: false`, is not offered as an alternative, and ranks after every
+target that is not limited, permission still first. Another harness's usage
+never counts, and launches are not refused for usage.
+
 ## Using the tools
 
 1. `list_relay_spawn_targets`: choose an `allowed` `target_node` and one of its
@@ -202,6 +211,42 @@ cleanup retains the launcher credentials while its journal has active or
 unconfirmed launches. An operator must drain those workers and reconcile their
 journal rows before the deferred cleanup can finish; it never marks a live
 worker released merely because the grant was revoked.
+
+## When the person leaves
+
+Removing someone from the organization, or making them a guest, ends the agents
+they launched, on any machine:
+
+- Their live launches are queued in the same transaction
+  (`relay_spawn_retirements`, migration 0134), and their unused launch and
+  hosted credentials are deleted. A credential of someone who is not a member,
+  or is a guest, also introspects as `unknown`. A launch already past its role
+  check is refused when it is journaled.
+- Right after the commit, Control acts with the workspace key: it revokes the
+  agent's Relaycast token, then releases the agent by its immutable id.
+- If the next attempt, normally a minute later, does not confirm the release
+  either, or it fails, Control removes the agent from Relaycast. Until then that machine
+  could recover the agent's identity; afterwards nothing can. The process
+  itself may keep running on a machine that ignores the release, without
+  access.
+- An unreachable Relaycast is retried with doubling waits up to an hour. Rejoining does not
+  cancel it. A launch that was still starting is released once its agent
+  appears, and given up after 24 hours if none does.
+- Each pass also queues live launches whose person is not a member, so agents
+  of people who left before this version end after the upgrade.
+- Audit event `relay_launch.owner_left`, with the outcome: `released`,
+  `absent` (already gone), `never_started`, or `workspace_mismatch` (the
+  workspace now uses another Relaycast workspace, so nothing was done).
+
+Only launches made through Control are covered. An agent that a launched agent
+started itself, with its own Relaycast token, is not recorded here: check the
+agent list after removing someone who could launch agents. A launch already
+recorded as `failed` is not followed either, and until a launch's status has
+been read once, its agent is recognised by the `fleet` entry in its Relaycast
+metadata, so one that changed that entry is not found.
+
+On a gate-only install relaygate ends the agent's own token as well
+([identity.md](identity.md#membership-check)).
 
 ## Free memory
 

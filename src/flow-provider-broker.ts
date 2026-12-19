@@ -75,7 +75,7 @@ export type FlowRepositoryGrant = z.infer<typeof grantSchema>;
 type Identity = z.infer<typeof identity>;
 type Membership = {
   organizationId: string;
-  role: "owner" | "admin" | "member";
+  role: "owner" | "admin" | "member" | "guest";
 };
 type TokenRow = Record<string, unknown> & {
   id: string;
@@ -281,7 +281,7 @@ export class FlowProviderBroker {
       { ...parsed, runId: randomUUID() },
       parsed.workflows === true,
     );
-    if (member.role === "member") refuse();
+    if (member.role !== "owner" && member.role !== "admin") refuse();
     const repository = repositoryKey(parsed.host, parsed.owner, parsed.repo);
     if (!enabled) {
       await this.deps.database.transaction(async (tx) => {

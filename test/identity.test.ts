@@ -9,7 +9,7 @@ import { loadPolicy } from "../src/delegation/service.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { loadIdentityConfig, type IdentityConfig } from "../src/identity/config.js";
 import { OidcClient, type FetchLike, type OidcError } from "../src/identity/oidc.js";
-import { IdentityStore } from "../src/identity/store.js";
+import { IdentityStore, roleAtLeast } from "../src/identity/store.js";
 import { createIdentityModule } from "../src/identity/routes.js";
 import { bootstrapOnce, relaycastProvisioner, startBootstrap, type RelaycastProvisioner } from "../src/identity/bootstrap.js";
 import type { Mailer, OutgoingEmail } from "../src/identity/mailer.js";
@@ -1345,6 +1345,47 @@ test("memberships: admins cannot grant, change or remove owners; changes are aud
   assert.equal((await put(owner, "ad@acme.test", "owner")).status, 200);
   const audit = await ctx.database.query<{ action: string }>("SELECT action FROM admin_audit_events WHERE action LIKE 'membership.update' ");
   assert.equal(audit.rows.length, 2);
+});
+
+test("guest role: invited or assigned, ranked below member, never an admin", async (t) => {
+  assert.deepEqual((["owner", "admin", "member", "guest"] as const).map((role) =>
+    (["owner", "admin", "member", "guest"] as const).filter((minimum) => roleAtLeast(role, minimum)).length), [4, 3, 2, 1]);
+  const ctx = await setup(t);
+  const owner = (await oidcSignIn(ctx, { email: "admin@acme.test" })).cookie!;
+  const id = (await whoami(ctx.origin, owner)).body.currentOrganization.id;
+  const invitations = `/cloud/api/v1/organizations/${id}/invitations`;
+  const memberships = `/cloud/api/v1/organizations/${id}/memberships`;
+  const invite = (cookie: string, email: string, role: string) => call(ctx.origin, invitations, { method: "POST", cookie, json: { email, role } });
+  const put = (cookie: string, email: string, role: string) => call(ctx.origin, memberships, { method: "POST", cookie, json: { email, name: email, role } });
+
+  // An admin may invite a guest; the invitee lands as one.
+  assert.equal((await invite(owner, "ad@acme.test", "admin")).status, 201);
+  const admin = (await oidcSignIn(ctx, { email: "ad@acme.test" })).cookie!;
+  const invited = await invite(admin, "gus@acme.test", "guest");
+  assert.equal(invited.status, 201, JSON.stringify(invited.body));
+  assert.equal(invited.body.invitation.role, "guest");
+  const guest = (await oidcSignIn(ctx, { email: "gus@acme.test" })).cookie!;
+  assert.equal((await whoami(ctx.origin, guest)).body.currentOrganization.role, "guest");
+
+  // No admin surface, and no raising their own role.
+  assert.equal((await invite(guest, "x@acme.test", "guest")).status, 403);
+  assert.equal((await call(ctx.origin, invitations, { cookie: guest })).status, 403);
+  assert.equal((await put(guest, "gus@acme.test", "member")).status, 403);
+
+  // Assignable in both directions; unknown roles are refused.
+  assert.equal((await put(admin, "gus@acme.test", "member")).status, 200);
+  assert.equal((await whoami(ctx.origin, guest)).body.currentOrganization.role, "member");
+  const demoted = await put(admin, "gus@acme.test", "guest");
+  assert.equal(demoted.status, 200);
+  assert.equal(demoted.body.role, "guest");
+  // As on removal, that signs them out; they come back as a guest.
+  assert.notEqual((await whoami(ctx.origin, guest)).status, 200);
+  const again = (await oidcSignIn(ctx, { email: "gus@acme.test" })).cookie!;
+  assert.equal((await whoami(ctx.origin, again)).body.currentOrganization.role, "guest");
+  assert.equal((await put(owner, "gus@acme.test", "toString")).status, 400);
+  assert.equal((await invite(owner, "y@acme.test", "viewer")).status, 400);
+  // The last owner cannot become a guest.
+  assert.equal((await put(owner, "admin@acme.test", "guest")).status, 409);
 });
 
 test("login page without SSO or email shows the operator code openly", async (t) => {

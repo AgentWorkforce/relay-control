@@ -606,7 +606,7 @@ export class PasswordStore {
       if (targetRole === null) return null;
       if (issuerUserId !== undefined) {
         const issuerRole = await role(issuerUserId);
-        if (issuerRole !== "owner" && !(issuerRole === "admin" && targetRole === "member")) throw new ResetLinkRefused("forbidden");
+        if (issuerRole !== "owner" && !(issuerRole === "admin" && (targetRole === "member" || targetRole === "guest"))) throw new ResetLinkRefused("forbidden");
       }
       if (await this.reachesOtherOrganization(tx, user.email, organizationId)) throw new ResetLinkRefused("other_organization");
       const token = opaqueToken("sh_pr_");
