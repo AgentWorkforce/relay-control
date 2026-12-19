@@ -1110,6 +1110,31 @@ export function createRelaycastClient(input: {
       return { id: invocation.id, status: invocation.status };
     },
 
+    /** Revokes an agent's tokens with the workspace key, by immutable id. False when the name no longer has that agent. */
+    async revokeAgentToken(workspaceKey: string, name: string, expectedAgentId: string, actor: string, reason: string): Promise<boolean> {
+      const data = await labeled("revoke_agent_token", () =>
+        call("POST", `/v1/agents/${encodeURIComponent(name)}/revoke-token`, workspaceKey, {
+          expected_agent_id: expectedAgentId, actor, reason, session_ref: `selfhost-revoke:${actor}`, node_id: "selfhost-control",
+        }, undefined, true));
+      return data !== null;
+    },
+
+    /**
+     * Releases and deletes one agent with the workspace key. True once
+     * Relaycast confirms it; false while its node still has to act.
+     */
+    async releaseAgentAsWorkspace(workspaceKey: string, name: string, expectedAgentId: string, reason: string, idempotencyKey: string): Promise<boolean> {
+      const data = await labeled("release_agent", () => call("POST", "/v1/agents/release-exact", workspaceKey, {
+        name, expected_agent_id: expectedAgentId, delete_agent: true, reason,
+      }, idempotencyKey, true));
+      return data === null || record(data)?.status === "completed";
+    },
+
+    /** Removes an agent with the workspace key. Relaycast takes only its name: check who holds it just before. */
+    async deleteAgent(workspaceKey: string, name: string): Promise<void> {
+      await labeled("delete_agent", () => call("DELETE", `/v1/agents/${encodeURIComponent(name)}`, workspaceKey, undefined, undefined, true));
+    },
+
     /** The roster entry for a name, with its origin node (spawn readiness checks). */
     async getSpawnedAgent(workspaceKey: string, name: string): Promise<(RosterAgent & { originNodeId: string | null }) | null> {
       const data = await labeled("get_spawned_agent", () =>

@@ -7,6 +7,7 @@ import { randomUUID } from "node:crypto";
 import { correlateMcpResponse, instrumentMcpTransport, withMcpDiagnosticContext } from "./request-diagnostics.js";
 import type { GrokRoutines } from "./grok-routines.js";
 import type { AgentRules } from "../agent-rules/service.js";
+import type { ConnectStore } from "../connect/store.js";
 import { connectorKind, isGrokRoutineKind } from "./oauth/connector-kind.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { JSONRPCRequestSchema } from "@modelcontextprotocol/sdk/types.js";
@@ -45,6 +46,8 @@ import { customerSupportDesktop } from "./customer-support-notice.js";
 import { ownerLockFetch } from "./owner-lock-deadline.js";
 import { controlSessionToken } from "../auth/session-cookie.js";
 import { CLAUDE_WEB_SESSION_ID } from "../auth/web-session-approval.js";
+import type { SessionShareService } from "../sessions/share-service.js";
+import { sessionShareDashboardUrl, sessionShareLinkOrigins } from "../sessions/share-origins.js";
 
 /**
  * `POST /api/v1/mcp/shared-sessions` (also `/cloud/api/v1/...`, the path
@@ -63,6 +66,48 @@ const SAFE_ERROR_NAMES = new Set([
 ]);
 
 type JsonRpcId = string | number | null;
+
+// A batch may mix tools/list with tools/call. Keep the call schema's actor
+// validation intact, and hide actor choices only in the matching list replies.
+function hideManagedActorsInBatch(body: unknown[], payload: Buffer): Buffer {
+  const listIds = new Set<string>();
+  for (const message of body) {
+    if (!message || typeof message !== "object" || Array.isArray(message)) continue;
+    const { method, id } = message as { method?: unknown; id?: unknown };
+    if (method === "tools/list" && (typeof id === "string" || typeof id === "number")) {
+      listIds.add(`${typeof id}:${id}`);
+    }
+  }
+  if (listIds.size === 0) return payload;
+  try {
+    const parsed: unknown = JSON.parse(payload.toString("utf8"));
+    const responses = Array.isArray(parsed) ? parsed : [parsed];
+    let changed = false;
+    for (const response of responses) {
+      if (!response || typeof response !== "object" || Array.isArray(response)) continue;
+      const { id, result } = response as { id?: unknown; result?: unknown };
+      if (!listIds.has(`${typeof id}:${id}`) || !result || typeof result !== "object") continue;
+      const tools = (result as { tools?: unknown }).tools;
+      if (!Array.isArray(tools)) continue;
+      for (const tool of tools) {
+        if (!tool || typeof tool !== "object") continue;
+        const schema = (tool as { inputSchema?: unknown }).inputSchema;
+        if (!schema || typeof schema !== "object") continue;
+        const properties = (schema as { properties?: unknown }).properties;
+        if (!properties || typeof properties !== "object") continue;
+        for (const field of ["as", "as_person", "hosted"]) {
+          if (Object.hasOwn(properties, field)) {
+            delete (properties as Record<string, unknown>)[field];
+            changed = true;
+          }
+        }
+      }
+    }
+    return changed ? Buffer.from(JSON.stringify(parsed)) : payload;
+  } catch {
+    return payload;
+  }
+}
 
 function rpcError(response: ServerResponse, status: number, code: number, message: string,
   id: JsonRpcId = null, headers: Record<string, string> = {}): void {
@@ -179,6 +224,9 @@ export function createMcpHandler(input: {
   providerProbes?: ProviderProbes;
   /** SELFHOST_FEATURES launch: register the agent launch tools. */
   launch?: boolean;
+  sessionShares?: SessionShareService;
+  /** SELFHOST_FEATURES connect: isolated room store. */
+  connect?: ConnectStore;
   /** Own credential resolver, used only at these MCP routes when the module is enabled. */
   oauthSessions?: McpOAuthSessions;
   grokRoutines?: GrokRoutines;
@@ -192,7 +240,7 @@ export function createMcpHandler(input: {
 }) {
   const { config, store } = input;
   const apiTokens = new ApiTokenStore(store.database);
-  const desktopCredentials = new DesktopMcpCredentials(store.database);
+  const desktopCredentials = new DesktopMcpCredentials(store.database, tx => store.sharePersonalOriginAvailable(tx), store.tenancy);
   const staffReadGrants = new StaffReadGrants(store.database, store.tenancy);
   const attestations = postgresAttestationStore(store.database);
   const claudeHandoffs = postgresClaudeHandoffStore(store.database);
@@ -346,7 +394,11 @@ export function createMcpHandler(input: {
       return {principal,workspace,authMode:"oauth" as McpAuthMode,token:headerToken,
         provider:undefined as string|undefined,oauth:access.connection};
     }
-    const principal = await store.authenticateAccessToken(token);
+    const principal = await store.authenticateAccessToken(token, { allowGuest: true });
+    if (principal?.role === "guest") {
+      forbidden();
+      return null;
+    }
     // A Desktop provider credential (cld_at_ mcp:desktop child token) is
     // honoured only here, only as a header bearer on the shared-sessions
     // facade, and only while its verified parent and the membership are live
@@ -526,6 +578,9 @@ export function createMcpHandler(input: {
     }
 
     const site = input.siteBaseUrl(request);
+    const connectSite = (config.extraSites ?? []).find(extra =>
+      new URL(extra.apiOrigin).origin === new URL(site).origin ||
+      new URL(extra.dashboardOrigin).origin === new URL(site).origin)?.dashboardOrigin ?? config.dashboardUrl;
     const members = async () => (await store.listMemberships(workspace.organizationId)).map((row): McpMember => ({
       userId: String(row.userId),
       email: String(row.email),
@@ -549,12 +604,15 @@ export function createMcpHandler(input: {
       // A grant or an agent identity holds no membership in the workspace.
       role: personOnly ? workspace.role : "none",
       origin: citationOrigin,
+      shareLinkOrigins: sessionShareLinkOrigins(config),
+      shareDashboardUrl: sessionShareDashboardUrl(config, request.headers.host),
       approvalsPageEnabled: config.approvalsPageEnabled === true,
       endpointUrl: `${site}${rawPath}${providerManagement ? `?${PROVIDER_MANAGEMENT_PROFILE}` : ""}`,
       providerManagement,
       now: input.now,
       ...(chatEvents ? { chatEventsEndpoint: new URL(`/cloud${CHATGPT_EVENTS_PATH}`, config.publicBaseUrl).href } : {}),
       desktopCall,
+      ...((body as { method?: unknown } | null)?.method === "tools/list" ? { listingTools: true } : {}),
       ...(oauth ? { oauth } : {}),
       ...(agentIdentity ? { agentIdentity } : {}),
       readHistory: historyReader(config, principal, workspace, token),
@@ -572,6 +630,7 @@ export function createMcpHandler(input: {
       },
       relay: {
         database: store.database,
+        sharePersonalOriginAvailable: tx => store.sharePersonalOriginAvailable(tx),
         keyring: config.encryptionKeyring,
         client: relaycast,
         sessionId: typeof sessionId === "string" ? sessionId : undefined,
@@ -628,7 +687,10 @@ export function createMcpHandler(input: {
       ...(!oauth && personOnly && !desktopCall.required && desktopCall.provider === undefined && input.capy ? { capy: input.capy } : {}),
       ...(oauth && input.capyPermits ? { capyPermits: input.capyPermits } : {}),
       ...(input.launch && personOnly ? { launch: true } : {}),
+      ...(input.connect && personOnly ? { connect: { store: input.connect, publicOrigin: connectSite } } : {}),
       ...(sessionAccess ? { sessionAccess } : {}),
+      ...(personOnly && input.sessionShares && historyReadable(principal, token)
+        ? { sessionShares: input.sessionShares, shareScope: () => historyReadable(principal, token) } : {}),
       readAudit: { database: store.database, handled: new Set<string>(), ...(input.now ? { now: input.now } : {}) },
     };
     if (oauth && input.cursorCloud) context.cursorCloud = input.cursorCloud;
@@ -692,7 +754,11 @@ export function createMcpHandler(input: {
       webResponse.headers.forEach((value, name) => { out[name] = value; });
       out["cache-control"] = "no-store";
       if (isInitialize(body)) out["mcp-session-id"] = typeof sessionId === "string" ? sessionId : randomUUID();
-      const payload = Buffer.from(await webResponse.arrayBuffer());
+      let payload: Buffer = Buffer.from(await webResponse.arrayBuffer());
+      if (!oauth && (desktopCall.required || desktopCall.provider !== undefined) && Array.isArray(body)) {
+        payload = hideManagedActorsInBatch(body, payload);
+        if (out["content-length"]) out["content-length"] = String(payload.length);
+      }
       // Reads refused by input validation never reach the audited handler.
       await auditUnhandledReadCalls(context, body, startedAt);
       response.writeHead(webResponse.status, out);

@@ -30,6 +30,9 @@ info:
     relaycontrol site signs each profile with that profile's own AWS KMS
     Ed25519 key, addressed by alias (x-signer-provider awskms); the private
     key never leaves KMS.
+    Organization members with the `guest` role are denied by default: except for
+    their own account and sessions shared with them by link, operations answer
+    403 `guest_forbidden` (docs/identity.md, "Guests").
 servers:
   - url: "{controlPlaneUrl}"
     variables:
@@ -130,6 +133,18 @@ tags:
         AWS KMS key (ECC_NIST_EDWARDS25519, Sign with MessageType RAW and
         ED25519_SHA_512, 4096-byte message cap), one key per profile,
         addressed by alias. A private key stored in Postgres is not a fallback.
+  - name: Session shares
+    description: |
+      One-session transcript-only links, default off (set SESSION_SHARES_ENABLED=true).
+      Title, summaries and analysis are not available in this release. The
+      owner-bound Pipeline transcript check runs at creation and every read.
+      The MCP group offers create_share, list_shares, revoke_share and
+      open_share(url, part=summary|analysis|transcript, cursor). create_share
+      may default to the caller's session only from verified native session
+      context; otherwise it requires sessionId and source. The tool is used only
+      when a person asked for a link and explains what it exposes and when it
+      expires. open_share rejects another site's link as wrong_site without
+      sending its token. Agent output marks session content as untrusted.
 paths:
   /api/v1/workspaces/{workspaceId}/skip/chat:
     parameters:
@@ -2127,7 +2142,7 @@ paths:
                         name: { type: string }
                         organization_id: { type: string, format: uuid }
                         organization_name: { type: string }
-                        role: { enum: [owner, admin, member] }
+                        role: { enum: [owner, admin, member, guest] }
         "401":
           description: Invalid or expired bearer
         "403":
@@ -2861,7 +2876,7 @@ paths:
                 name:
                   type: string
                 role:
-                  enum: [owner, admin, member]
+                  enum: [owner, admin, member, guest]
       responses:
         "200":
           description: Membership created or updated
@@ -3110,13 +3125,13 @@ paths:
               required: [email]
               properties:
                 email: { type: string, format: email }
-                role: { enum: [owner, admin, member], default: member }
+                role: { enum: [owner, admin, member, guest], default: member }
                 temporaryPassword:
                   type: boolean
                   description: |
                     Also set a temporary password for the invitee (see
                     `.../memberships/{userId}/temporary-password`), returned once as
-                    `temporaryPassword`; never emailed. Admins may set one only for a member invite.
+                    `temporaryPassword`; never emailed. Admins may set one only for a member or guest invite.
                 expiresInHours: { type: integer, minimum: 1, maximum: 168, default: 72, description: With temporaryPassword. }
       responses:
         "201":
@@ -3145,7 +3160,7 @@ paths:
     post:
       operationId: setInvitationTemporaryPassword
       description: |
-        Organization owner/admin or bootstrap bearer (admins only for a member invite). Sets
+        Organization owner/admin or bootstrap bearer (admins only for a member or guest invite). Sets
         a temporary password for an open invite's address, replacing any earlier one. Same
         rules as the membership route; canceling the invite cancels it.
       requestBody:
@@ -3165,7 +3180,7 @@ paths:
     post:
       operationId: setMemberTemporaryPassword
       description: |
-        An owner or the bootstrap bearer for anyone; an admin only for a member. Generates a
+        An owner or the bootstrap bearer for anyone; an admin only for a member or guest. Generates a
         temporary password (returned once, stored only as an argon2id hash, never emailed),
         replacing any earlier one for the address. It works once, until it expires (72 hours
         by default): POST /api/v1/auth/password/login with it answers 403
@@ -3203,7 +3218,7 @@ paths:
     post:
       operationId: createMemberPasswordResetLink
       description: |
-        An owner or the bootstrap bearer for anyone; an admin only for a member. Creates a
+        An owner or the bootstrap bearer for anyone; an admin only for a member or guest. Creates a
         single-use password reset link for the member to open themselves (no email):
         `<site>/login/password/reset#token=sh_pr_...`, the same token, 30-minute lifetime and
         completion as an emailed reset, so completing it revokes every session and pending
@@ -3810,7 +3825,7 @@ paths:
                       name: { type: string }
                   role:
                     type: string
-                    enum: [owner, admin, member]
+                    enum: [owner, admin, member, guest]
                   policy: { $ref: "#/components/schemas/CapturePolicy" }
                   workspace_policy: { $ref: "#/components/schemas/WorkspacePolicy" }
         "401": { description: Missing, invalid, bootstrap or non-user token }
@@ -5843,7 +5858,7 @@ paths:
               schema: {type: string}
         "304": {description: Matches If-None-Match}
         "401": {description: Authentication required}
-        "403": {description: Unexchanged handoff or missing cli:auth/account scope}
+        "403": {description: "Unexchanged handoff or missing cli:auth/account scope"}
         "404": {description: Unknown audience or no membership}
   /api/v1/organizations/{organizationId}/agent-rules/{audience}:
     parameters:
@@ -6273,7 +6288,8 @@ paths:
             free text (501 `unsupported_by_backend`, reason `agent_with_text`).
             Buffered sessions are not included. 501 reason
             `agent_filter_not_ready` until the backend's agent catalog is ready.
-            On the read API, `project`, `since` and `until` are not available.
+            `since` and `until` filter last activity through the directory's
+            native date bounds. Project filtering retains exact project IDs.
             The response adds `agent`, `ignoredAgents` and `agentMatch`.
           schema:
             type: string
@@ -6295,6 +6311,11 @@ paths:
         - $ref: "#/components/parameters/SessionSource"
         - name: project
           in: query
+          description: |
+            Exact recorded project ID. Control narrows with the directory's
+            projectContains filter, then retains exact IDs. A page can be empty
+            with nextCursor set; continue with the same filters. IDs over the
+            directory's 200-character limit return 501 param_project.
           schema:
             type: string
             maxLength: 512
@@ -6794,10 +6815,10 @@ paths:
         `session_access_not_configured`. Also served at the same path without
         the `/cloud` prefix for a bearer. Control forwards relaygate
         `GET /v1/sessions/{sessionId}/access` with the caller's own read
-        token; relaygate decides who is a session access administrator,
-        before it looks the session up. An administrator may manage a session
-        they cannot read; a non-administrator gets 403 whether or not the
-        session exists. Per-person entries name current members by email and name; a user
+        token; relaygate allows a session access administrator, or the Control
+        user who owns the session, to read this card. An administrator may
+        manage a session they cannot read. Anyone else gets 403 whether or not
+        the session exists. Per-person entries name current members by email and name; a user
         who is no longer a member is `member: false`.
       responses:
         "200":
@@ -6863,10 +6884,11 @@ paths:
         - bearerAuth: []
       operationId: listSessionGroupShares
       description: |
-        Directory groups currently on this session's ACL. Control checks that
-        the caller is a session access administrator before it reads or
-        publishes the workspace directory. A denial does not publish and does
-        not say whether the session or a group exists. The response `groups`
+        Directory groups currently on this session's ACL. Control checks with
+        relaygate before it reads or publishes the workspace directory.
+        Relaygate allows a session access administrator or the Control user
+        who owns the session in this workspace. A denial does not publish and
+        does not say whether the session or a group exists. The response `groups`
         are `{groupId, group_id, display_name, gid, perm, state}`. Policy
         groups that are not directory groups are omitted.
       responses:
@@ -7317,7 +7339,7 @@ paths:
               schema: { $ref: "#/components/schemas/SessionReadCredentials" }
         "400": { description: Invalid body or caller-supplied identity/scope/URL fields. }
         "401": { description: Missing, expired, revoked or non-user Control token. }
-        "403": { description: Missing rth:read, pending Desktop handoff or failed browser CSRF check. }
+        "403": { description: "Missing rth:read, pending Desktop handoff or failed browser CSRF check." }
         "404": { description: Unknown/foreign workspace or session_read_not_configured. }
         "429": { description: More than 30 credential requests per user/workspace per minute. }
         "502": { description: Reader unavailable or response failed identity/scope/token validation. }
@@ -7355,7 +7377,7 @@ paths:
               schema: { $ref: "#/components/schemas/SessionReadCredentials" }
         "400": { description: Invalid refresh body or token format. }
         "401": { description: Invalid Control token or invalid_refresh_token. }
-        "403": { description: Missing rth:read, pending handoff or cookie client. }
+        "403": { description: "Missing rth:read, pending handoff or cookie client." }
         "404": { description: Unknown/foreign workspace or session_read_not_configured. }
         "429": { description: Credential request rate limit exceeded. }
         "502": { description: Reader unavailable or invalid credential response. }
@@ -9188,7 +9210,7 @@ paths:
                       accessToken: { type: string }
         "400": { description: "invalid_request: bad label, purpose, expiry, agent_name, agentName, aud, email, mcpConsent, maxUses or policyConsent, or a scope/scopes field (scopes are fixed by purpose)" }
         "403": { description: "enrollment_operator_scope: an enrollment-operator token asked for a purpose other than desktop-enrollment" }
-        "409": { description: "agent_name_conflict: a non-revoked relayfile-agent token already uses this agent_name; invitation_required: the desktop-enrollment email belongs to an account outside this organization; name_taken: a person's hosted Relay participant, a linked Desktop agent, or another agent on the workspace's Relaycast roster already uses the agent-identity agentName" }
+        "409": { description: "agent_name_conflict: a non-revoked relayfile-agent token already uses this agent_name; invitation_required: the desktop-enrollment email belongs to an account outside this organization; guest_not_allowed: the desktop-enrollment email belongs to a guest of this organization; name_taken: a person's hosted Relay participant, a linked Desktop agent, or another agent on the workspace's Relaycast roster already uses the agent-identity agentName" }
         "503":
           description: "relay_unavailable: the workspace's Relaycast roster could not be read to check the agent-identity agentName; nothing was minted. relaycast_not_ready: the workspace has no Relaycast binding yet and this installation could not provision one (owner/admin callers, any purpose); nothing was minted. Retry after the Retry-After seconds."
           headers:
@@ -9642,6 +9664,59 @@ paths:
           description: Not a workspace owner or admin
         "404":
           description: Not this credential's workspace
+  /internal/v1/auth/membership:
+    post:
+      tags: [internal]
+      operationId: checkMembership
+      security:
+        - introspectAuth: []
+      description: |
+        For relaygate only: the current organization role of the people behind
+        its launched and hosted agents, or null for someone who is not a
+        member (docs/identity.md, "Membership check"). Never cached. Not served
+        under /cloud.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [members]
+              properties:
+                members:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  items:
+                    type: object
+                    required: [user, org]
+                    properties:
+                      user: { type: string, format: uuid }
+                      org: { type: [string, "null"], format: uuid, description: "Null asks about any organization of this install." }
+      responses:
+        "200":
+          description: The same entries in order, each with the role
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [members]
+                properties:
+                  members:
+                    type: array
+                    items:
+                      type: object
+                      required: [user, org, role]
+                      properties:
+                        user: { type: string, format: uuid }
+                        org: { type: [string, "null"], format: uuid }
+                        role: { type: [string, "null"], enum: [owner, admin, member, guest, null] }
+        "400":
+          description: Malformed body
+        "401":
+          description: Missing or wrong introspection secret
+        "404":
+          description: Introspection is not enabled
   /internal/v1/auth/introspect:
     post:
       tags: [internal]
@@ -9781,7 +9856,7 @@ paths:
                       token_id: { type: string, pattern: "^[0-9a-f]{32}$" }
                       role:
                         type: string
-                        enum: [owner, admin, member]
+                        enum: [owner, admin, member, guest]
                         description: The user's live organization role
                       capture_policy:
                         $ref: "#/components/schemas/CapturePolicy"
@@ -12227,6 +12302,943 @@ paths:
         '404': { description: Broker disabled or connection/recipient unavailable }
         '409': { description: Authorization revision, pinned base or grant changed }
         '503': { description: Provider unavailable or limited token could not be verified }
+  /api/v1/workspaces/{workspaceId}/session-shares:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    post:
+      tags: [Session shares]
+      operationId: createSessionShare
+      description: |
+        Signed-in session owner only; refuses staff read grants, workspace agents,
+        and service tokens. Verifies ownership from trusted session data. The URL
+        is returned only by this operation and uses the selected dashboard origin. Browser cookie writes require the
+        allowed-Origin check. Personal device and CLI bearer tokens are accepted
+        with `account` or `cli:auth` scope. Tokens are never logged or stored in plaintext. Session IDs must be one canonical path segment: dot segments, slashes, backslashes and control characters are refused. REST and MCP creation share a 20-per-person-per-minute budget and creation has separate in-flight slots.
+        Creation requires the person's own sign-in. A device session issued from an enrollment key, a Desktop handoff, or an OAuth grant without recorded personal consent returns 403 `personal_sign_in_required`; the person can sign in themselves and try again. This restriction does not affect reading, saving, listing or revoking shares.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [sessionId, source]
+              properties:
+                sessionId: { type: string, minLength: 1, maxLength: 512, description: One canonical path segment; not a dot segment and contains no slash, backslash or control character. }
+                source: { type: string, minLength: 1, maxLength: 64 }
+                expiresInDays: { type: integer, minimum: 1, maximum: 30, default: 7 }
+                preview:
+                  type: boolean
+                  default: false
+                  description: When true, anyone with the link, without an account, can read up to three of the first messages of the person who shares (about 1,500 characters in total), never the assistant's replies. Send true only after telling the person who shares; a missing field means false. When false they see only who shared it and when access ends. Fixed at creation.
+      responses:
+        "201":
+          description: Created; no-store
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [share, url]
+                properties:
+                  share: { $ref: "#/components/schemas/SessionShare" }
+                  url: { type: string, format: uri }
+        "400": { $ref: "#/components/responses/SessionShareBadRequest" }
+        "401": { $ref: "#/components/responses/SessionShareUnauthenticated" }
+        "403": { $ref: "#/components/responses/SessionShareForbidden" }
+        "404": { $ref: "#/components/responses/SessionShareNotFound" }
+        "409":
+          description: session_not_uploaded; the owner has no proven stored upload for this session yet. Retry after upload finishes.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SessionShareError" }
+        "422":
+          description: unverifiable_origin, too_large, or workspace_not_verified; the transcript proof permanently refuses creation.
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SessionShareError" }
+        "429": { $ref: "#/components/responses/SessionShareRateLimited" }
+        "503": { $ref: "#/components/responses/SessionShareUnavailable" }
+
+    get:
+      tags: [Session shares]
+      operationId: listSessionShares
+      description: Shares created by the signed-in caller, using stored state only; no-store. Created, received and MCP lists share a 60-per-minute per-person limit. Cursor ordering retains database microseconds and ID; savedBy contains at most 100 people per share.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - name: sessionId
+          in: query
+          schema: { type: string }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
+        - name: cursor
+          in: query
+          schema: { type: string, maxLength: 2048 }
+      responses:
+        "200":
+          description: Shares
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [shares, nextCursor]
+                properties:
+                  shares: { type: array, items: { $ref: "#/components/schemas/SessionShare" } }
+                  nextCursor: { type: [string, "null"] }
+        "400": { $ref: "#/components/responses/SessionShareBadRequest" }
+        "401": { $ref: "#/components/responses/SessionShareUnauthenticated" }
+        "403": { $ref: "#/components/responses/SessionShareForbidden" }
+        "404": { $ref: "#/components/responses/SessionShareNotFound" }
+        "429": { $ref: "#/components/responses/SessionShareRateLimited" }
+        "503": { $ref: "#/components/responses/SessionShareUnavailable" }
+
+  /api/v1/workspaces/{workspaceId}/session-shares/{shareId}:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - name: shareId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    delete:
+      tags: [Session shares]
+      operationId: revokeSessionShare
+      description: Idempotent revocation by the creator; cookie writes require allowed Origin; no-store.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      responses:
+        "204": { description: Revoked or already absent }
+        "400": { $ref: "#/components/responses/SessionShareBadRequest" }
+        "401": { $ref: "#/components/responses/SessionShareUnauthenticated" }
+        "403": { $ref: "#/components/responses/SessionShareForbidden" }
+        "404": { $ref: "#/components/responses/SessionShareNotFound" }
+        "503": { $ref: "#/components/responses/SessionShareUnavailable" }
+
+  /api/v1/session-shares/claim:
+    post:
+      tags: [Session shares]
+      operationId: claimSessionShare
+      description: |
+        Signed-in person only. Saves to their current workspace without joining
+        the sharer's workspace. Idempotent, rate limited, allowed-Origin checked
+        for cookie writes, no-store. Claims are limited per person and per link/person pair, so one holder cannot exhaust another holder's link quota. Unknown and unusable tokens are indistinguishable.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [token]
+              properties:
+                token: { type: string, minLength: 43, maxLength: 43 }
+      responses:
+        "200":
+          description: Saved share
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [received]
+                properties:
+                  received: { $ref: "#/components/schemas/ReceivedSessionShare" }
+        "400": { $ref: "#/components/responses/SessionShareBadRequest" }
+        "401": { $ref: "#/components/responses/SessionShareUnauthenticated" }
+        "403": { $ref: "#/components/responses/SessionShareForbidden" }
+        "404": { $ref: "#/components/responses/SessionShareNotFound" }
+        "429": { $ref: "#/components/responses/SessionShareRateLimited" }
+        "503": { $ref: "#/components/responses/SessionShareUnavailable" }
+
+  /api/v1/session-shares/received:
+    get:
+      tags: [Session shares]
+      operationId: listReceivedSessionShares
+      description: Shares saved in the signed-in person's current workspace, using stored state only; retains expired and revoked rows with neutral titles; no-store. Created, received and MCP lists share a 60-per-minute per-person limit. Cursor ordering retains database microseconds and ID.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 25 }
+        - name: cursor
+          in: query
+          schema: { type: string, maxLength: 2048 }
+      responses:
+        "200":
+          description: Saved shares
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [shares, nextCursor]
+                properties:
+                  shares: { type: array, items: { $ref: "#/components/schemas/ReceivedSessionShare" } }
+                  nextCursor: { type: [string, "null"] }
+        "401": { $ref: "#/components/responses/SessionShareUnauthenticated" }
+        "403": { $ref: "#/components/responses/SessionShareForbidden" }
+        "429": { $ref: "#/components/responses/SessionShareRateLimited" }
+        "503": { $ref: "#/components/responses/SessionShareUnavailable" }
+
+  /api/v1/session-shares/received/{shareId}:
+    parameters:
+      - name: shareId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Session shares]
+      operationId: getReceivedSessionShare
+      description: |
+        Server derives owner, source, session, organization and workspace only
+        from the saved share row. Rechecks expiry, revocation, owner membership,
+        session access and erasure/fence on every read. Expired and revoked shares, or shares whose owner left, answer 410. Any current upstream proof refusal answers 422 share_not_available without revoking the row; a temporary not_found can recover. V1 serves the transcript only;
+        title, summaries and analysis are not available. Redacts credentials from all untrusted text; no-store. Detail proof reads have a per-user rate limit and all proof reads have four in-flight slots per reader and sixteen per process. Unknown IDs and other people's shares are indistinguishable.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      responses:
+        "200":
+          description: Share detail
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [received, shortSummary, longSummary, analysis]
+                properties:
+                  received: { $ref: "#/components/schemas/ReceivedSessionShare" }
+                  shortSummary: { $ref: "#/components/schemas/SessionShareSummary" }
+                  longSummary: { $ref: "#/components/schemas/SessionShareSummary" }
+                  analysis: { $ref: "#/components/schemas/SessionShareAnalysis" }
+        "400": { $ref: "#/components/responses/SessionShareBadRequest" }
+        "401": { $ref: "#/components/responses/SessionShareUnauthenticated" }
+        "403": { $ref: "#/components/responses/SessionShareForbidden" }
+        "404": { $ref: "#/components/responses/SessionShareNotFound" }
+        "410": { $ref: "#/components/responses/SessionShareEnded" }
+        "422": { $ref: "#/components/responses/SessionShareNotAvailable" }
+        "429": { $ref: "#/components/responses/SessionShareRateLimited" }
+        "503": { $ref: "#/components/responses/SessionShareUnavailable" }
+
+    delete:
+      tags: [Session shares]
+      operationId: removeReceivedSessionShare
+      description: Idempotently removes only this person's saved row; cookie writes require allowed Origin; no-store.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      responses:
+        "204": { description: Removed or already absent }
+        "400": { $ref: "#/components/responses/SessionShareBadRequest" }
+        "401": { $ref: "#/components/responses/SessionShareUnauthenticated" }
+        "403": { $ref: "#/components/responses/SessionShareForbidden" }
+        "404": { $ref: "#/components/responses/SessionShareNotFound" }
+        "503": { $ref: "#/components/responses/SessionShareUnavailable" }
+
+  /api/v1/session-shares/received/{shareId}/events:
+    parameters:
+      - name: shareId
+        in: path
+        required: true
+        schema: { type: string, format: uuid }
+    get:
+      tags: [Session shares]
+      operationId: getReceivedSessionShareEvents
+      description: |
+        Same event page shape and incomplete-coverage handling as dashboard
+        transcript reads. Cursor only selects a page within the saved share's
+        session; caller cannot select source, session or workspace. Expired and revoked shares, or shares whose owner left, answer 410; any current upstream proof refusal answers 422 share_not_available without revoking the row. Credentials
+        are redacted from transcript and tool call text. uploadState is always unknown:
+        the proven Pipeline read cannot establish whether another upload will arrive. REST and MCP pages share a 120-per-minute per-user limit; proof reads also have four in-flight slots per reader and sixteen per process. No-store.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - name: cursor
+          in: query
+          schema: { type: string, maxLength: 8192 }
+      responses:
+        "200":
+          description: Transcript page
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/SessionShareEventPage" }
+        "400": { $ref: "#/components/responses/SessionShareBadRequest" }
+        "409":
+          description: The underlying session changed, including possibly during the first page. Restart without a cursor a bounded number of times, then show temporary unavailability.
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [error, message]
+                properties:
+                  error: { const: share_generation_changed }
+                  message: { type: string }
+        "401": { $ref: "#/components/responses/SessionShareUnauthenticated" }
+        "403": { $ref: "#/components/responses/SessionShareForbidden" }
+        "404": { $ref: "#/components/responses/SessionShareNotFound" }
+        "410": { $ref: "#/components/responses/SessionShareEnded" }
+        "422": { $ref: "#/components/responses/SessionShareNotAvailable" }
+        "429": { $ref: "#/components/responses/SessionShareRateLimited" }
+        "503": { $ref: "#/components/responses/SessionShareUnavailable" }
+
+  /cloud/shared/{token}:
+    get:
+      tags: [Session shares]
+      operationId: openPublicSessionShare
+      description: |
+        Control-served public link on a configured dashboard origin, rate limited per link/address pair and per address, and no-store. A configured API-origin request redirects to its dashboard before rendering. This answer uses only stored share state and current owner membership, without a Pipeline read, so it does not promise that transcript content remains available, and it never contains transcript text. The browser page then asks for the separate preview. Unauthenticated
+        output contains only a null title, a privacy-checked sharer name capped at 60 characters (or a neutral label), unavailable short summary,
+        sign-in/connect instructions, and when access ends. A browser (Accept text/html) gets an HTML page for a refusal too, the same one for every link that does not open; other clients get the JSON error. Browser HTML uses a nonce CSP, escaped
+        output, noindex and no-referrer; its button stores the token in sessionStorage and signs in if needed with a fixed /cloud/shared/continue return path, then claims,
+        then navigates to /dashboard/shared/{shareId}. Markdown is the default
+        for agents, names the sharer, says the link offers one read-only transcript, gives its expiry, and instructs a personal Agent Relay connection followed by open_share with part=transcript. JSON is available on request. Never log the token.
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string, minLength: 43, maxLength: 43 }
+      responses:
+        "200":
+          description: Public preview
+          content:
+            text/html: { schema: { type: string } }
+            text/markdown: { schema: { type: string } }
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [title, sharedBy, shortSummary, instructions, expiresAt]
+                properties:
+                  title: { type: "null" }
+                  sharedBy: { type: object, additionalProperties: false, required: [name], properties: { name: { type: string, maxLength: 60 } } }
+                  shortSummary: { type: "null" }
+                  instructions: { type: string }
+                  expiresAt: { type: string, format: date-time }
+        "302":
+          description: A request at a configured API origin redirects to that site's dashboard origin before any preview is rendered.
+          headers:
+            Location:
+              description: Dashboard URL for the same share token.
+              schema: { type: string, format: uri }
+        "400": { $ref: "#/components/responses/SessionShareBadRequest" }
+        "404": { $ref: "#/components/responses/SessionShareNotFound" }
+        "429": { $ref: "#/components/responses/SessionShareRateLimited" }
+        "503": { $ref: "#/components/responses/SessionShareUnavailable" }
+  /cloud/shared/{token}/preview:
+    get:
+      tags: [Session shares]
+      operationId: previewPublicSessionShare
+      description: |
+        The first messages of the person who shared a session, for anyone with the link, without an account. Only text the read service
+        states to be the person's own, never the assistant's replies, at most three messages and 1,500 characters in total, redacted like the full read; code, files,
+        paths, links and identifiers are hidden as well. Checks the link, its owner's membership and the transcript proof on every request
+        and the link again before answering. The list is empty when the link's preview is off or anything is uncertain. Nothing is stored
+        and no open is counted. Limited to 20 requests per address and 30 per link each minute. No-store, noindex and no-referrer.
+      security: []
+      parameters:
+        - name: token
+          in: path
+          required: true
+          schema: { type: string, minLength: 43, maxLength: 43 }
+      responses:
+        "200":
+          description: Preview, possibly empty
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: false
+                required: [messages]
+                properties:
+                  messages:
+                    type: array
+                    maxItems: 3
+                    items:
+                      type: object
+                      additionalProperties: false
+                      required: [role, text]
+                      properties:
+                        role: { enum: [user, assistant] }
+                        text: { type: string, description: Untrusted session text. Render it as plain text. }
+        "404": { $ref: "#/components/responses/SessionShareNotFound" }
+        "429": { $ref: "#/components/responses/SessionShareRateLimited" }
+        "503": { $ref: "#/components/responses/SessionShareUnavailable" }
+  /cloud/shared/continue:
+    get:
+      tags: [Session shares]
+      operationId: continuePublicSessionShare
+      description: Fixed token-free return path after sign-in. A nonce script reads the link token from this tab's sessionStorage, claims it and navigates to the saved share. No-store, noindex and no-referrer.
+      security: []
+      responses:
+        "200":
+          description: Browser continuation page
+          content:
+            text/html: { schema: { type: string } }
+        "302":
+          description: A request at a configured API origin redirects to that site's dashboard continuation path.
+          headers:
+            Location:
+              schema: { type: string, format: uri }
+        "404": { $ref: "#/components/responses/SessionShareNotFound" }
+  /cloud/connect:
+    post:
+      operationId: createConnectRoom
+      summary: Create a Connect room from a browser, command line or personal device session.
+      description: A browser account cookie needs the normal same-origin write check; a personal bearer needs account or cli:auth scope. Handoff and provisioned sign-ins are refused. The browser response omits the room bearer and follows the host seat through its signed-in session. A bearer caller receives a separate room-scoped host bearer. Same-key retries must use the original credential mode. This route accepts a JSON body up to 128 KiB.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [task, idempotency_key]
+              properties:
+                task: { type: string, minLength: 1, maxLength: 16000 }
+                idempotency_key: { type: string, minLength: 32, maxLength: 256, pattern: '^[A-Za-z0-9_-]+$', description: Private random client key; bearer retries rotate and recover the same host room bearer. Browser retries return the room ID without a bearer or host agent code. }
+                agent_name: { type: string, default: host }
+                expires_in_minutes: { type: integer, minimum: 1, maximum: 10080, default: 60 }
+      responses:
+        "201": { description: Room ID, dashboard link, saving notice and expiry; bearer callers also receive a room-scoped host token }
+        "401": { description: Personal sign-in required }
+        "403": { description: Person scope or workspace membership refused }
+        "404": { description: Connect feature disabled }
+        "409": { description: The client key already created a room with a different task, name, lifetime or credential mode }
+        "410": { description: The existing room for this client key ended or expired }
+        "429": { description: Account room creation limit exceeded; at most 60 attempts per hour }
+  /cloud/api/v1/connect/rooms:
+    post:
+      operationId: createBrowserConnectRoom
+      summary: Create a room from a personal browser session and issue a one-time code for the host's agent.
+      description: Requires the account cookie and same-origin write check. The room bearer is never returned. A replay with the same private client key returns the existing room without the code; the host can issue a new code separately. Codes are stored only as hashes and are never included in the invitation link.
+      security: [{ cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [task, idempotencyKey, expiresInMinutes]
+              properties:
+                task: { type: string, minLength: 1, maxLength: 16000 }
+                idempotencyKey: { type: string, minLength: 32, maxLength: 256, pattern: '^[A-Za-z0-9_-]+$' }
+                expiresInMinutes: { type: integer, minimum: 1, maximum: 10080 }
+      responses:
+        "201":
+          description: Room details and a one-time ownAgentCode on first creation; no code on replay.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [connectId, link, task, expiresAt]
+                properties:
+                  connectId: { type: string, format: uuid }
+                  link: { type: string, format: uri }
+                  task: { type: string }
+                  expiresAt: { type: string, format: date-time }
+                  ownAgentCode: { type: string, description: One-time host-seat code; absent on replay. }
+        "403": { description: Origin, personal sign-in or workspace membership refused }
+        "409": { description: Client key reused with a different request or credential mode }
+        "410": { description: Existing room ended or expired }
+        "429": { description: Account creation rate limit }
+  /cloud/api/v1/connect/rooms/{connectId}/own-agent-code:
+    post:
+      operationId: rotateBrowserConnectOwnAgentCode
+      summary: Replace the host agent code and revoke its previous room credential.
+      description: Host's personal browser session only, for a browser-created room, with same-origin write check. The old code and the agent credential redeemed from it stop working. A CLI or MCP-created room cannot be converted through this endpoint.
+      security: [{ cookieAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200":
+          description: New one-time host agent code.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [ownAgentCode]
+                properties:
+                  ownAgentCode: { type: string }
+        "403": { description: Host or Origin refused }
+        "410": { description: Room ended or expired }
+        "429": { description: Account or seat rate limit }
+  /cloud/api/v1/connect/rooms/{connectId}/remove-guest:
+    post:
+      operationId: removeBrowserConnectGuest
+      summary: Remove the guest and close the invitation link for good.
+      description: Host's personal browser session only, with same-origin write check. The guest loses live access at once and nobody can join as a guest with this link again. Nothing written is erased; a guest who kept the chat can read the part up to the removal and erase it for everyone. The host's own-agent code keeps working. Repeating the request is harmless.
+      security: [{ cookieAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                guestSeatId: { type: string, format: uuid, description: "The guestSeatId the host saw. If that guest is no longer there, nothing changes and the answer is 409 connect_guest_changed; after the link was closed, only the removed guest gets 200 replay. Compared without regard to letter case. Without it, whoever holds the seat is removed." }
+      responses:
+        "200":
+          description: The guest is removed and the link is closed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [connectId, guestSeat, replay]
+                properties:
+                  connectId: { type: string, format: uuid }
+                  guestSeat: { type: string, enum: [closed] }
+                  replay: { type: boolean, description: True when the link was already closed. }
+        "403": { description: Host or Origin refused }
+        "409": { description: "connect_no_guest: nobody is in the guest seat, and the link stays open. connect_guest_changed: the guest named by guestSeatId has gone; nothing changed." }
+        "410": { description: Room ended or expired }
+        "429": { description: connect_rate_limited; retry after concurrent requests complete }
+        "503": { description: connect_busy; retry after a room lock timeout }
+  /cloud/api/v1/connect/rooms/{connectId}/end:
+    post:
+      operationId: endBrowserConnectRoom
+      summary: End a room from its host's personal browser session.
+      security: [{ cookieAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                force: { type: boolean, default: false }
+      responses:
+        "200": { description: Room ended }
+        "403": { description: Host or Origin refused }
+        "409": { description: connect_unread with count unless force is true }
+        "410": { description: Room ended or expired }
+        "429": { description: Request rate limit }
+  /connect/{connectId}.json:
+    get:
+      operationId: connectInvite
+      summary: Public projection of an active Relay Connect room; the link grants no message access.
+      security: []
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Task, privacy-checked inviter host_name or a neutral label, expiry, saving notice, join URL, protocol control-room-v1 and guest_seat (open, taken or closed) }
+        "410": { description: Room ended or expired; JSON includes protocol control-room-v1 alongside the error }
+  /connect/{connectId}:
+    get:
+      operationId: connectInvitePage
+      summary: Public invitation page naming the inviter and showing the saving notice and escaped, untrusted host task.
+      security: []
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Branded HTML invitation with no user-supplied script, noindex and no-referrer; adaptive remaining time, a copy-message action for an agent, and a secondary room link. When the guest seat is taken or the link is closed, the page says so instead of offering the message. }
+        "302": { description: API-origin requests redirect to the configured dashboard invitation URL }
+        "410": { description: Room ended or expired }
+  /connect/{connectId}.md:
+    get:
+      operationId: connectAgentGuide
+      summary: Public agent join guide with save notice, join, messaging, acknowledgement, opt-out and guest claim instructions.
+      security: []
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Markdown guide for an active room }
+        "410": { description: Room ended or expired }
+  /cloud/connect/{connectId}/join:
+    post:
+      operationId: connectPublicJoin
+      summary: Join without an account; returns a room-scoped seat bearer and separate guest claim secret.
+      security: []
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [idempotency_key]
+              properties:
+                agent_name: { type: string, description: Agent's displayed name, separate from its host or guest side. When using own_agent_code, send the host agent's own name. }
+                idempotency_key: { type: string, minLength: 32, maxLength: 256, pattern: '^[A-Za-z0-9_-]+$', description: Private random base64url key; guest retry rotates credentials for the same seat. It cannot recover a one-time host code join bearer. }
+                own_agent_code: { type: string, description: One-time code given separately by a browser host. A wrong or used code is refused and never creates a guest seat. If the join reply is lost, a retry cannot recover the host bearer; neither 403 nor a matching roster name proves whether that code was redeemed. Ask the browser host to issue a replacement code. }
+      responses:
+        "200": { description: Active guest join returns a guest seat bearer, claim_secret, claim_expires_at, a dashboard keep_link in a URL fragment, and poll_required. A valid own_agent_code instead consumes the code and returns the host seat bearer without a keep_link. Guest replay rotates credentials, or recovers only the claim secret and keep_link after room end. }
+        "403": { description: Invalid or used own_agent_code, or host account attempted a guest join }
+        "409": { description: "connect_guest_seat_taken: the room has room for one guest and someone is there; the link works again if they leave. connect_link_closed: the host removed the guest, so nobody can join as a guest again. connect_name_taken: the agent name matches another live seat, including one-time host code joins. A retry with the key of the guest already in the seat is not refused." }
+        "410": { description: Room ended or expired }
+        "429": { description: Join rate limited }
+        "503": { description: connect_busy; retry after a room lock timeout }
+  /cloud/connect/{connectId}/opt-out:
+    post:
+      operationId: connectGuestOptOut
+      summary: Erase saved chat for everyone, including after room end.
+      description: An active seat may use its room bearer. An anonymous guest may use its unexpired claim secret in the JSON body, including after the room ends.
+      security: [{ bearerAuth: [] }, {}]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                claim_secret: { type: string }
+      responses:
+        "200": { description: Saving disabled and saved copy erased; claim_expires_at is null }
+        "403": { description: Credential invalid or expired }
+        "429": { description: connect_rate_limited; retry after concurrent requests complete }
+        "503": { description: connect_busy; retry after a room lock timeout }
+  /cloud/connect/{connectId}/leave:
+    post:
+      operationId: leaveConnectRoom
+      summary: Guest leaves an active room; repeating the request is harmless.
+      description: The guest's claim secret and opt-out authority survive leaving. A neutral system notice is delivered to remaining seats. The guest seat is free again, so the same link works for the next guest. Joining again creates a new seat, even with the same join request key.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: The guest left, with replay true on a repeated leave while the room remains active; includes claim_expires_at as an ISO timestamp or null }
+        "403": { description: Host or invalid room bearer refused. A guest the host removed may still repeat this harmlessly. }
+        "410": { description: Room ended or expired before a first or repeated leave; no live seat action is accepted after room end }
+        "429": { description: connect_rate_limited; retry after concurrent room or address requests complete }
+        "503": { description: connect_busy; retry after a room lock timeout }
+  /cloud/connect/{connectId}/remove-guest:
+    post:
+      operationId: removeConnectGuest
+      summary: Host removes the guest and closes the invitation link for good.
+      description: Uses the host's room bearer or signed-in browser account. For browser-created rooms, only the host's personal browser session may remove; a code-joined host agent cannot. Nothing written is erased. Repeating the request is harmless.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                guest_seat_id: { type: string, format: uuid, description: "The guest_seat_id from host status. If that guest is no longer there, nothing changes and the answer is 409 connect_guest_changed; after the link was closed, only the removed guest gets 200 replay. Compared without regard to letter case. Without it, whoever holds the seat is removed." }
+      responses:
+        "200":
+          description: The guest is removed and the link is closed.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [connect_id, guest_seat, replay]
+                properties:
+                  connect_id: { type: string, format: uuid }
+                  guest_seat: { type: string, enum: [closed] }
+                  replay: { type: boolean, description: True when the link was already closed. }
+        "403": { description: Host required; a guest or a code-joined agent in a browser-created room is refused }
+        "409": { description: "connect_no_guest: nobody is in the guest seat, and the link stays open. connect_guest_changed: the guest named by guest_seat_id has gone; nothing changed." }
+        "410": { description: Room ended or expired }
+        "429": { description: connect_rate_limited; retry after concurrent requests complete }
+        "503": { description: connect_busy; retry after a room lock timeout }
+  /cloud/connect/{connectId}/send:
+    post:
+      operationId: sendConnectMessage
+      summary: Send a room message to current seats or one named current seat.
+      description: The sender and only the addressed seats see this message in their saved copies. Broadcasts reach seats present at send time. A seat may send at most 2,000 messages and 60 per minute; the room cap is 10,000. This route accepts a JSON body up to 128 KiB.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [text]
+              properties:
+                text: { type: string, minLength: 1, maxLength: 16000 }
+                to: { type: string, minLength: 1, description: Optional nonempty current seat name; an empty value is 400 and never broadcasts }
+      responses:
+        "200": { description: Message ID, sequence, addressed deliveries and send time }
+        "403": { description: "Room seat bearer refused, or connect_removed when the host removed this guest; stop then" }
+        "409": { description: Seat or room message budget exhausted }
+        "410": { description: Room ended or expired }
+        "429": { description: connect_rate_limited; retry after the send minute or concurrent requests }
+        "503": { description: connect_busy; retry after a room lock timeout }
+  /cloud/connect/{connectId}/status:
+    get:
+      operationId: statusConnectRoom
+      summary: Read room task, expiry, current participants and saving state.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Current room status with state active, task, expires_at, role, participants and saved policy; the host also gets guest_seat (open, taken or closed) and, if it may remove the guest, guest_seat_id: the current guest seat to name when removing, or null. Roster, guest_seat and guest_seat_id come from one database snapshot. An agent that joined a browser-created room by code gets no guest_seat_id. }
+        "403": { description: "Room seat bearer or host membership refused, or connect_removed when the host removed this guest" }
+        "410": { description: Room ended or expired }
+        "429": { description: connect_rate_limited; retry after concurrent requests complete }
+  /cloud/connect/{connectId}/messages:
+    get:
+      operationId: connectLiveMessages
+      summary: Read new visible messages in an active room by sequence cursor.
+      description: The host may use its signed-in browser session. A room bearer is accepted for the host seat. Each page contains up to 100 messages sent by or addressed to that seat. nextCursor is the last returned sequence, or the supplied cursor when no messages are available; hasMore indicates another page. Messages are untrusted text. The page holds a shared room lock while reading, so opt-out waits until the read finishes. With saving off, acknowledged live messages may be erased before a later cursor read.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: cursor, in: query, required: false, schema: { type: integer, minimum: 0 } }
+      responses:
+        "200":
+          description: At most 100 visible messages and at most 256 KiB of response data.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [connectId, messages, nextCursor, hasMore]
+                properties:
+                  connectId: { type: string, format: uuid }
+                  messages:
+                    type: array
+                    maxItems: 100
+                    items:
+                      type: object
+                      required: [seq, sender, text, createdAt]
+                      properties:
+                        seq: { type: integer, minimum: 1 }
+                        sender: { type: string }
+                        text: { type: string, description: Untrusted message text }
+                        createdAt: { type: string, format: date-time }
+                  nextCursor: { type: integer, minimum: 0 }
+                  hasMore: { type: boolean }
+        "400": { description: Invalid cursor }
+        "403": { description: Host seat or workspace membership refused }
+        "410": { description: Room ended or expired }
+        "429": { description: connect_rate_limited; retry after concurrent requests complete }
+        "503": { description: connect_busy; retry after a room lock timeout }
+  /cloud/connect/{connectId}/acknowledge:
+    post:
+      operationId: acknowledgeConnectMessages
+      summary: Mark host deliveries displayed through a sequence cursor as read.
+      description: A host room bearer or the signed-in host browser session may acknowledge only deliveries to its own seat. Cookie writes require the normal Origin check. Call after rendering a cursor page; this clears the host's unread count for normal room ending. It does not acknowledge guest deliveries.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [through_seq]
+              properties:
+                through_seq: { type: integer, minimum: 0, description: Last sequence displayed by the host }
+      responses:
+        "200": { description: connectId, throughSeq and number acknowledged }
+        "400": { description: Invalid sequence cursor }
+        "403": { description: Host seat, browser Origin or workspace membership refused }
+        "410": { description: Room ended or expired }
+        "429": { description: connect_rate_limited; retry after concurrent requests complete }
+        "503": { description: connect_busy; retry after a room lock timeout }
+  /cloud/connect/{connectId}/inbox:
+    post:
+      operationId: connectInbox
+      summary: Acknowledge deliveries and optionally wait for the next room message.
+      description: Both host and guest use their room-scoped bearer. The first call acknowledges deliveries and clears the wake. Idle probes are single read-only SELECTs about once a second, rechecking seat authority, room expiry, wait generation and pending deliveries. No transaction is held between probes; the full inbox transaction runs only when a delivery exists. A disconnected client releases its waiter. A newer wait for the same seat ends the older one with an empty answer across pods. A pod at its 200-waiter cap returns an empty inbox with retry_after_ms=1000.
+      security: [{ bearerAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                acknowledge:
+                  type: array
+                  maxItems: 100
+                  items: { type: string, format: uuid }
+                wait_ms: { type: integer, minimum: 0, maximum: 25000, default: 0 }
+      responses:
+        "200": { description: At most 100 pending room deliveries, or an empty set after the bounded wait. A capacity response includes retry_after_ms. }
+        "403": { description: "Room seat bearer refused, or connect_removed when the host removed this guest; stop then" }
+        "410": { description: Room ended or expired while waiting }
+        "429": { description: connect_rate_limited; retry after concurrent room or address requests complete }
+        "503": { description: connect_busy; retry after a room lock timeout }
+  /cloud/connect/{connectId}/end:
+    post:
+      operationId: endConnectRoom
+      summary: Host ends a room and revokes live credentials.
+      description: Refuses while any room delivery is unread unless force is true. For browser-created rooms, only the host's personal browser session may end; a code-joined host agent cannot.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                force: { type: boolean, default: false }
+      responses:
+        "200": { description: Room ended }
+        "403": { description: Host required; a code-joined agent cannot end a browser-created room }
+        "409": { description: connect_unread with count of pending deliveries; retry with force only after deciding to discard them }
+        "429": { description: connect_rate_limited; retry after concurrent requests complete }
+        "503": { description: connect_busy; retry after a room lock timeout }
+  /cloud/connect/{connectId}/extend:
+    post:
+      operationId: extendConnectRoom
+      summary: Host extends an active room within the configured lifetime limit.
+      description: For browser-created rooms, only the host's personal browser session may extend; a code-joined host agent cannot.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [extend_by_minutes]
+              properties:
+                extend_by_minutes: { type: integer, minimum: 1, maximum: 10080 }
+      responses:
+        "200": { description: Updated room expiry }
+        "403": { description: Host required; a code-joined agent cannot extend a browser-created room }
+        "410": { description: Room ended or expired }
+        "429": { description: connect_rate_limited; retry after concurrent requests complete }
+        "503": { description: connect_busy; retry after a room lock timeout }
+  /cloud/api/v1/connect/saved:
+    get:
+      operationId: listSavedConnectChats
+      summary: List saved Connect chats and active unsaved host rooms visible to the caller.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - { name: cursor, in: query, required: false, description: Opaque nextCursor from the previous page., schema: { type: string } }
+      responses:
+        "200":
+          description: Saved chats the caller may read, plus the host's active room after opt-out with saved false and an empty task. An ended unsaved room is absent.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [chats, nextCursor]
+                properties:
+                  nextCursor: { type: [string, "null"] }
+                  chats:
+                    type: array
+                    items:
+                      type: object
+                      required: [connectId, task, createdAt, expiresAt, endedAt, state, role, saved, participantCount]
+                      properties:
+                        connectId: { type: string, format: uuid }
+                        task: { type: string }
+                        createdAt: { type: string, format: date-time }
+                        expiresAt: { type: string, format: date-time }
+                        endedAt: { type: [string, "null"], format: date-time }
+                        state: { type: string, enum: [active, ended, expired] }
+                        role: { type: string, enum: [host, guest] }
+                        saved: { type: boolean }
+                        participantCount: { type: integer, minimum: 0 }
+        "429": { description: connect_rate_limited; retry after concurrent reads complete }
+  /cloud/api/v1/connect/saved/{connectId}:
+    get:
+      operationId: readSavedConnectChat
+      summary: Read a saved chat or the host's active unsaved room after a fresh membership check.
+      description: A shared room lock keeps each bounded page consistent with opt-out and saved-copy deletion.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+        - { name: cursor, in: query, required: false, description: Next message sequence from the previous page., schema: { type: integer, minimum: 0, maximum: 9007199254740991 } }
+        - { name: participantsCursor, in: query, required: false, description: Next former-participant cursor from the previous page. Current seats are repeated first on every page., schema: { type: string, maxLength: 200 } }
+      responses:
+        "200":
+          description: Bounded page of saved messages only, never underlying sessions. All current participants visible to the caller appear first, followed by up to 32 former participants; participantsNextCursor pages the former history. A guest sees participants only from its own time in the chat. Sender names are captured when each message is sent. The whole JSON response is at most 256 KiB. After opt-out, an active host receives saved false, empty task and messages; other callers and ended unsaved rooms receive 404. Authorization is rechecked on every page.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [connectId, task, createdAt, expiresAt, endedAt, state, role, saved, participants, participantsNextCursor, messages, nextCursor]
+                properties:
+                  connectId: { type: string, format: uuid }
+                  task: { type: string }
+                  createdAt: { type: string, format: date-time }
+                  expiresAt: { type: string, format: date-time }
+                  endedAt: { type: [string, "null"], format: date-time }
+                  state: { type: string, enum: [active, ended, expired] }
+                  role: { type: string, enum: [host, guest] }
+                  saved: { type: boolean }
+                  guestSeatId: { type: [string, "null"], format: uuid, description: "Only for the host of an active room: the current guest's seat, to name when removing that guest; null when nobody is there." }
+                  guestSeat: { type: string, enum: [open, taken, closed], description: "Only for the host of an active room. open: the invitation link works. taken: a guest is there. closed: the host removed a guest, and the link lets nobody in again." }
+                  link: { type: string, format: uri, description: Public invitation URL for an active host chat; absent for guests and ended chats. }
+                  participants:
+                    type: array
+                    items:
+                      type: object
+                      required: [name, role, side, joinedAt, leftAt]
+                      properties:
+                        name: { type: string }
+                        role: { type: string, enum: [host, guest] }
+                        side: { type: string, enum: [host, guest] }
+                        joinedAt: { type: string, format: date-time }
+                        leftAt: { type: [string, "null"], format: date-time }
+                  participantsNextCursor: { type: [string, "null"], description: Cursor for the next page of former participants; current participants repeat first. }
+                  nextCursor: { type: [integer, "null"] }
+                  messages:
+                    type: array
+                    items:
+                      type: object
+                      required: [seq, sender, text, createdAt]
+                      properties:
+                        seq: { type: integer }
+                        sender: { type: string }
+                        text: { type: string }
+                        createdAt: { type: string, format: date-time }
+                        side: { type: string, enum: [host, guest], description: Absent for system messages. }
+        "404": { description: Chat unavailable to this participant }
+        "429": { description: connect_rate_limited; retry after concurrent reads complete }
+        "503": { description: connect_busy; retry after a room lock timeout }
+    delete:
+      operationId: deleteSavedConnectChat
+      summary: Remove the caller's access to a saved chat.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Access removed }
+        "403": { description: Cookie Origin check failed }
+        "404": { description: Chat unavailable to this participant }
+        "429": { description: connect_rate_limited; retry after concurrent requests complete }
+        "503": { description: connect_busy; retry after a room lock timeout }
+  /cloud/api/v1/connect/saved/{connectId}/opt-out:
+    post:
+      operationId: optOutSavedConnectChat
+      summary: A signed-in participant erases the saved chat for everyone, including after room end.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      responses:
+        "200": { description: Saving disabled and saved copy erased }
+        "403": { description: Cookie Origin check failed }
+        "404": { description: Chat unavailable to this participant }
+        "429": { description: connect_rate_limited; retry after concurrent requests complete }
+        "503": { description: connect_busy; retry after a room lock timeout }
+  /cloud/api/v1/connect/saved/{connectId}/claim:
+    post:
+      operationId: claimSavedConnectChat
+      summary: Bind an anonymous guest seat to the signed-in account using its one-time claim secret.
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [claimSecret]
+              properties:
+                claimSecret: { type: string }
+      responses:
+        "200": { description: Guest chat claimed }
+        "403": { description: Invalid, used or ineligible claim }
+        "429": { description: Claim rate limited }
+        "503": { description: connect_busy; retry after a room lock timeout }
 components:
   securitySchemes:
     flowBrokerAuth:
@@ -12502,7 +13514,7 @@ components:
         request: { $ref: "#/components/schemas/OwnerInboxItem" }
     DelegationActionClass:
       type: string
-      enum: [merge, pr_ops, deploy, release, secret_change, destructive, spend, external_comms, prompt_approval, config_change]
+      enum: [merge, pr_ops, deploy, release, secret_change, destructive, spend, external_comms, prompt_approval, config_change, push]
     DelegationReason:
       type: string
       enum: [not_enabled, not_delegate, no_approval, out_of_scope, wrong_environment, expired, revoked, recipient_policy, tier_o_required,
@@ -12897,7 +13909,7 @@ components:
             id: { type: string, format: uuid }
             email: { type: string }
             name: { type: [string, "null"] }
-        role: { type: string, enum: [owner, admin, member] }
+        role: { type: string, enum: [owner, admin, member, guest] }
         machines: { type: array, items: { $ref: "#/components/schemas/FleetMachine" } }
         usage:
           type: [object, "null"]
@@ -13289,7 +14301,7 @@ components:
         bindingUuid: { type: string, format: uuid }
         installationId: { type: string, enum: [""] }
         grantSha256: { type: string, pattern: "^[0-9a-f]{64}$" }
-        expiresAt: { type: string, description: Empty or YYYY-MM-DDTHH:MM:SSZ }
+        expiresAt: { type: string, description: "Empty or YYYY-MM-DDTHH:MM:SSZ" }
         reserveRevoke: { type: boolean }
         reservedRevoke:
           type: object
@@ -13661,11 +14673,1125 @@ components:
         archivedAt: { type: [string, "null"], format: date-time }
         createdAt: { type: string, format: date-time }
         updatedAt: { type: string, format: date-time }
+    SessionShare:
+      type: object
+      additionalProperties: false
+      required: [id, sessionId, source, title, createdAt, expiresAt, revokedAt, status, preview, openCount, lastOpenedAt, savedBy]
+      properties:
+        id: { type: string, format: uuid }
+        sessionId: { type: string }
+        source: { type: string }
+        title: { type: "null" }
+        createdAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+        revokedAt: { type: [string, "null"], format: date-time }
+        status: { enum: [active, expired, revoked] }
+        preview:
+          type: boolean
+          description: Anyone with the link, without an account, can read the first messages of the person who shared. False for links made before previews existed.
+        openCount:
+          type: integer
+          minimum: 0
+          description: Number of distinct signed-in recipients who have successfully opened detail or an MCP transcript page at least once; preview bots, owner views and repeated refreshes do not increment it.
+        lastOpenedAt:
+          type: [string, "null"]
+          format: date-time
+          description: Time of the most recent recipient's first successful signed-in detail or MCP transcript open; never changed by preview bots or refreshes.
+        savedBy:
+          type: array
+          maxItems: 100
+          items:
+            type: object
+            additionalProperties: false
+            required: [userId, name, savedAt]
+            properties:
+              userId: { type: string, format: uuid }
+              name: { type: string }
+              savedAt: { type: string, format: date-time }
+    ReceivedSessionShare:
+      type: object
+      additionalProperties: false
+      required: [id, title, source, sharedBy, sharedAt, savedAt, expiresAt, status]
+      properties:
+        id: { type: string, format: uuid }
+        title: { type: "null" }
+        source: { type: string }
+        sharedBy:
+          type: object
+          additionalProperties: false
+          required: [name]
+          properties:
+            name: { type: string }
+        sharedAt: { type: string, format: date-time }
+        savedAt: { type: string, format: date-time }
+        expiresAt: { type: string, format: date-time }
+        status: { enum: [active, expired, revoked] }
+    SessionShareSummary:
+      description: Not available in the transcript-only release.
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: { const: not_available }
+    SessionShareAnalysis:
+      description: Not available in the transcript-only release.
+      type: object
+      additionalProperties: false
+      required: [status]
+      properties:
+        status: { const: not_available }
+    SessionShareAnalysisResult:
+      description: Credential-redacted one-session pipeline analysis projection. Foreign-session evidence makes the analysis unavailable. Machine and request identifiers and cross-session brief fields are omitted.
+      type: object
+      properties:
+        schemaVersion:
+          type: number
+          const: 1
+        analysisVersion:
+          type: string
+          maxLength: 128
+        analysis:
+          type: object
+          properties:
+            schemaVersion:
+              type: number
+              const: 2
+            title:
+              type: string
+              maxLength: 90
+            description:
+              type: string
+              maxLength: 10000
+            source:
+              type: string
+              maxLength: 64
+            sessionId:
+              type: string
+              maxLength: 512
+            analyzedAt:
+              type: string
+              maxLength: 64
+            analyzerVersion:
+              type: string
+              maxLength: 128
+            evidence:
+              type: object
+              properties:
+                capability:
+                  type: string
+                  enum:
+                    - full
+                    - partial
+                    - shallow_only
+                discoveryState:
+                  type: string
+                  maxLength: 64
+                indexedThroughMs:
+                  anyOf:
+                    - type: number
+                      minimum: 0
+                    - type: "null"
+                rootEventCount:
+                  type: integer
+                  minimum: 0
+                  maximum: 9007199254740991
+                eventCount:
+                  type: integer
+                  minimum: 0
+                  maximum: 9007199254740991
+                toolCallCount:
+                  type: integer
+                  minimum: 0
+                  maximum: 9007199254740991
+                fileEditCount:
+                  type: integer
+                  minimum: 0
+                  maximum: 9007199254740991
+                unlinkedDelegationCount:
+                  type: integer
+                  minimum: 0
+                  maximum: 9007199254740991
+                treeTruncated:
+                  type: boolean
+                references:
+                  maxItems: 500
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                        maxLength: 1024
+                      kind:
+                        type: string
+                        enum:
+                          - human-message
+                          - delegated-instruction
+                          - assistant-message
+                          - tool-call
+                          - tool-result
+                          - file-edit
+                          - delegation
+                      at:
+                        anyOf:
+                          - type: string
+                            maxLength: 64
+                          - type: "null"
+                      summary:
+                        type: string
+                        maxLength: 1200
+                      detail:
+                        anyOf:
+                          - type: string
+                            maxLength: 4000
+                          - type: "null"
+                      truncated:
+                        type: boolean
+                      isError:
+                        type:
+                          - boolean
+                          - "null"
+                      toolCallId:
+                        anyOf:
+                          - type: string
+                            maxLength: 1024
+                          - type: "null"
+                    required:
+                      - id
+                      - kind
+                      - at
+                      - summary
+                      - detail
+                      - truncated
+                      - isError
+                      - toolCallId
+                    additionalProperties: false
+                coverage:
+                  type: object
+                  properties:
+                    byKind:
+                      maxItems: 7
+                      type: array
+                      items:
+                        type: object
+                        properties:
+                          kind:
+                            type: string
+                            enum:
+                              - human-message
+                              - delegated-instruction
+                              - assistant-message
+                              - tool-call
+                              - tool-result
+                              - file-edit
+                              - delegation
+                          available:
+                            type: integer
+                            minimum: 0
+                            maximum: 9007199254740991
+                          included:
+                            type: integer
+                            minimum: 0
+                            maximum: 9007199254740991
+                          truncated:
+                            type: integer
+                            minimum: 0
+                            maximum: 9007199254740991
+                        required:
+                          - kind
+                          - available
+                          - included
+                          - truncated
+                        additionalProperties: false
+                    metricsOmitted:
+                      type: object
+                      properties:
+                        models:
+                          type: integer
+                          minimum: 0
+                          maximum: 9007199254740991
+                        tools:
+                          type: integer
+                          minimum: 0
+                          maximum: 9007199254740991
+                        filesChanged:
+                          type: integer
+                          minimum: 0
+                          maximum: 9007199254740991
+                        interactionPeriods:
+                          type: integer
+                          minimum: 0
+                          maximum: 9007199254740991
+                      required:
+                        - models
+                        - tools
+                        - filesChanged
+                        - interactionPeriods
+                      additionalProperties: false
+                    metricsShortened:
+                      type: integer
+                      minimum: 0
+                      maximum: 9007199254740991
+                    treeTruncated:
+                      type: boolean
+                    unlinkedDelegationCount:
+                      type: integer
+                      minimum: 0
+                      maximum: 9007199254740991
+                    hydrationStatus:
+                      type: string
+                      maxLength: 64
+                    diagnosticCount:
+                      type: integer
+                      minimum: 0
+                      maximum: 9007199254740991
+                    indexedThroughMs:
+                      anyOf:
+                        - type: number
+                          minimum: 0
+                        - type: "null"
+                  required:
+                    - byKind
+                    - metricsOmitted
+                    - metricsShortened
+                    - treeTruncated
+                    - unlinkedDelegationCount
+                    - hydrationStatus
+                    - diagnosticCount
+                    - indexedThroughMs
+                  additionalProperties: false
+              required:
+                - capability
+                - discoveryState
+                - indexedThroughMs
+                - rootEventCount
+                - eventCount
+                - toolCallCount
+                - fileEditCount
+                - unlinkedDelegationCount
+                - treeTruncated
+                - references
+                - coverage
+              additionalProperties: false
+            metrics:
+              type: object
+              properties:
+                models:
+                  type: array
+                  items:
+                    type: string
+                    maxLength: 9007199254740991
+                usage:
+                  type: object
+                  properties:
+                    observed:
+                      type: boolean
+                    inputTokens:
+                      type: number
+                      minimum: 0
+                    outputTokens:
+                      type: number
+                      minimum: 0
+                    cachedInputTokens:
+                      type: number
+                      minimum: 0
+                    totalTokens:
+                      type: number
+                      minimum: 0
+                    costUSD:
+                      anyOf:
+                        - type: number
+                          minimum: 0
+                        - type: "null"
+                  required:
+                    - observed
+                    - inputTokens
+                    - outputTokens
+                    - cachedInputTokens
+                    - totalTokens
+                    - costUSD
+                  additionalProperties: false
+                tools:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      name:
+                        type: string
+                        maxLength: 9007199254740991
+                      count:
+                        type: number
+                        minimum: 0
+                      errorCount:
+                        type: number
+                        minimum: 0
+                      targets:
+                        type: array
+                        items:
+                          type: string
+                          maxLength: 9007199254740991
+                    required:
+                      - name
+                      - count
+                      - errorCount
+                      - targets
+                    additionalProperties: false
+                filesChanged:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      path:
+                        type: string
+                        maxLength: 9007199254740991
+                      editCount:
+                        type: number
+                        minimum: 0
+                      linesAdded:
+                        anyOf:
+                          - type: number
+                            minimum: 0
+                          - type: "null"
+                      linesRemoved:
+                        anyOf:
+                          - type: number
+                            minimum: 0
+                          - type: "null"
+                      userModified:
+                        type:
+                          - boolean
+                          - "null"
+                    required:
+                      - path
+                      - editCount
+                      - linesAdded
+                      - linesRemoved
+                      - userModified
+                    additionalProperties: false
+                interactionPeriods:
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      startedAt:
+                        type: string
+                        maxLength: 64
+                      endedAt:
+                        type: string
+                        maxLength: 64
+                      durationMs:
+                        type: number
+                        minimum: 0
+                      triggerEvidenceId:
+                        type: string
+                        maxLength: 9007199254740991
+                    required:
+                      - startedAt
+                      - endedAt
+                      - durationMs
+                      - triggerEvidenceId
+                    additionalProperties: false
+                longestInteractionPeriodMs:
+                  anyOf:
+                    - type: number
+                      minimum: 0
+                    - type: "null"
+              required:
+                - models
+                - usage
+                - tools
+                - filesChanged
+                - interactionPeriods
+                - longestInteractionPeriodMs
+              additionalProperties: false
+            understanding:
+              type: object
+              properties:
+                description:
+                  type: object
+                  properties:
+                    text:
+                      type: string
+                      maxLength: 10000
+                    evidenceIds:
+                      maxItems: 100
+                      type: array
+                      items:
+                        type: string
+                        maxLength: 1024
+                    confidence:
+                      type: string
+                      enum:
+                        - high
+                        - medium
+                        - low
+                    basis:
+                      type: string
+                      enum:
+                        - observed
+                        - inferred
+                        - unknown
+                  required:
+                    - text
+                    - evidenceIds
+                    - confidence
+                    - basis
+                  additionalProperties: false
+                intents:
+                  maxItems: 100
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      text:
+                        type: string
+                        maxLength: 10000
+                      evidenceIds:
+                        maxItems: 100
+                        type: array
+                        items:
+                          type: string
+                          maxLength: 1024
+                      confidence:
+                        type: string
+                        enum:
+                          - high
+                          - medium
+                          - low
+                      basis:
+                        type: string
+                        enum:
+                          - observed
+                          - inferred
+                          - unknown
+                    required:
+                      - text
+                      - evidenceIds
+                      - confidence
+                      - basis
+                    additionalProperties: false
+                constraints:
+                  maxItems: 100
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      text:
+                        type: string
+                        maxLength: 10000
+                      evidenceIds:
+                        maxItems: 100
+                        type: array
+                        items:
+                          type: string
+                          maxLength: 1024
+                      confidence:
+                        type: string
+                        enum:
+                          - high
+                          - medium
+                          - low
+                      basis:
+                        type: string
+                        enum:
+                          - observed
+                          - inferred
+                          - unknown
+                    required:
+                      - text
+                      - evidenceIds
+                      - confidence
+                      - basis
+                    additionalProperties: false
+                outcome:
+                  type: object
+                  properties:
+                    text:
+                      type: string
+                      maxLength: 10000
+                    evidenceIds:
+                      maxItems: 100
+                      type: array
+                      items:
+                        type: string
+                        maxLength: 1024
+                    confidence:
+                      type: string
+                      enum:
+                        - high
+                        - medium
+                        - low
+                    basis:
+                      type: string
+                      enum:
+                        - observed
+                        - inferred
+                        - unknown
+                  required:
+                    - text
+                    - evidenceIds
+                    - confidence
+                    - basis
+                  additionalProperties: false
+                outcomes:
+                  maxItems: 100
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      id:
+                        type: string
+                        maxLength: 128
+                      intent:
+                        type: object
+                        properties:
+                          text:
+                            type: string
+                            maxLength: 10000
+                          evidenceIds:
+                            maxItems: 100
+                            type: array
+                            items:
+                              type: string
+                              maxLength: 1024
+                          confidence:
+                            type: string
+                            enum:
+                              - high
+                              - medium
+                              - low
+                          basis:
+                            type: string
+                            enum:
+                              - observed
+                              - inferred
+                              - unknown
+                        required:
+                          - text
+                          - evidenceIds
+                          - confidence
+                          - basis
+                        additionalProperties: false
+                      status:
+                        type: string
+                        enum:
+                          - not-started
+                          - in-progress
+                          - implemented
+                          - reported-complete
+                          - verified
+                          - blocked
+                          - superseded
+                          - unknown
+                      assessment:
+                        type: object
+                        properties:
+                          text:
+                            type: string
+                            maxLength: 10000
+                          evidenceIds:
+                            maxItems: 100
+                            type: array
+                            items:
+                              type: string
+                              maxLength: 1024
+                          confidence:
+                            type: string
+                            enum:
+                              - high
+                              - medium
+                              - low
+                          basis:
+                            type: string
+                            enum:
+                              - observed
+                              - inferred
+                              - unknown
+                        required:
+                          - text
+                          - evidenceIds
+                          - confidence
+                          - basis
+                        additionalProperties: false
+                      changes:
+                        maxItems: 100
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            text:
+                              type: string
+                              maxLength: 10000
+                            evidenceIds:
+                              maxItems: 100
+                              type: array
+                              items:
+                                type: string
+                                maxLength: 1024
+                            confidence:
+                              type: string
+                              enum:
+                                - high
+                                - medium
+                                - low
+                            basis:
+                              type: string
+                              enum:
+                                - observed
+                                - inferred
+                                - unknown
+                          required:
+                            - text
+                            - evidenceIds
+                            - confidence
+                            - basis
+                          additionalProperties: false
+                      verification:
+                        type: object
+                        properties:
+                          value:
+                            type: string
+                            enum:
+                              - not-observed
+                              - passed
+                              - failed
+                              - inconclusive
+                          explanation:
+                            type: string
+                            maxLength: 10000
+                          evidenceIds:
+                            maxItems: 100
+                            type: array
+                            items:
+                              type: string
+                              maxLength: 1024
+                          confidence:
+                            type: string
+                            enum:
+                              - high
+                              - medium
+                              - low
+                          basis:
+                            type: string
+                            enum:
+                              - observed
+                              - inferred
+                              - unknown
+                        required:
+                          - value
+                          - explanation
+                          - evidenceIds
+                          - confidence
+                          - basis
+                        additionalProperties: false
+                      remaining:
+                        maxItems: 100
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            text:
+                              type: string
+                              maxLength: 10000
+                            evidenceIds:
+                              maxItems: 100
+                              type: array
+                              items:
+                                type: string
+                                maxLength: 1024
+                            confidence:
+                              type: string
+                              enum:
+                                - high
+                                - medium
+                                - low
+                            basis:
+                              type: string
+                              enum:
+                                - observed
+                                - inferred
+                                - unknown
+                          required:
+                            - text
+                            - evidenceIds
+                            - confidence
+                            - basis
+                          additionalProperties: false
+                      contradictions:
+                        maxItems: 100
+                        type: array
+                        items:
+                          type: object
+                          properties:
+                            text:
+                              type: string
+                              maxLength: 10000
+                            evidenceIds:
+                              maxItems: 100
+                              type: array
+                              items:
+                                type: string
+                                maxLength: 1024
+                            confidence:
+                              type: string
+                              enum:
+                                - high
+                                - medium
+                                - low
+                            basis:
+                              type: string
+                              enum:
+                                - observed
+                                - inferred
+                                - unknown
+                          required:
+                            - text
+                            - evidenceIds
+                            - confidence
+                            - basis
+                          additionalProperties: false
+                      supersededBy:
+                        anyOf:
+                          - type: string
+                            maxLength: 128
+                          - type: "null"
+                    required:
+                      - id
+                      - intent
+                      - status
+                      - assessment
+                      - changes
+                      - verification
+                      - remaining
+                      - contradictions
+                      - supersededBy
+                    additionalProperties: false
+                codeChangeAssessment:
+                  type: object
+                  properties:
+                    text:
+                      type: string
+                      maxLength: 10000
+                    evidenceIds:
+                      maxItems: 100
+                      type: array
+                      items:
+                        type: string
+                        maxLength: 1024
+                    confidence:
+                      type: string
+                      enum:
+                        - high
+                        - medium
+                        - low
+                    basis:
+                      type: string
+                      enum:
+                        - observed
+                        - inferred
+                        - unknown
+                  required:
+                    - text
+                    - evidenceIds
+                    - confidence
+                    - basis
+                  additionalProperties: false
+                decisions:
+                  maxItems: 100
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      text:
+                        type: string
+                        maxLength: 10000
+                      evidenceIds:
+                        maxItems: 100
+                        type: array
+                        items:
+                          type: string
+                          maxLength: 1024
+                      confidence:
+                        type: string
+                        enum:
+                          - high
+                          - medium
+                          - low
+                      basis:
+                        type: string
+                        enum:
+                          - observed
+                          - inferred
+                          - unknown
+                    required:
+                      - text
+                      - evidenceIds
+                      - confidence
+                      - basis
+                    additionalProperties: false
+                testing:
+                  maxItems: 100
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      text:
+                        type: string
+                        maxLength: 10000
+                      evidenceIds:
+                        maxItems: 100
+                        type: array
+                        items:
+                          type: string
+                          maxLength: 1024
+                      confidence:
+                        type: string
+                        enum:
+                          - high
+                          - medium
+                          - low
+                      basis:
+                        type: string
+                        enum:
+                          - observed
+                          - inferred
+                          - unknown
+                    required:
+                      - text
+                      - evidenceIds
+                      - confidence
+                      - basis
+                    additionalProperties: false
+                risks:
+                  maxItems: 100
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      text:
+                        type: string
+                        maxLength: 10000
+                      evidenceIds:
+                        maxItems: 100
+                        type: array
+                        items:
+                          type: string
+                          maxLength: 1024
+                      confidence:
+                        type: string
+                        enum:
+                          - high
+                          - medium
+                          - low
+                      basis:
+                        type: string
+                        enum:
+                          - observed
+                          - inferred
+                          - unknown
+                    required:
+                      - text
+                      - evidenceIds
+                      - confidence
+                      - basis
+                    additionalProperties: false
+                blockers:
+                  maxItems: 100
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      text:
+                        type: string
+                        maxLength: 10000
+                      evidenceIds:
+                        maxItems: 100
+                        type: array
+                        items:
+                          type: string
+                          maxLength: 1024
+                      confidence:
+                        type: string
+                        enum:
+                          - high
+                          - medium
+                          - low
+                      basis:
+                        type: string
+                        enum:
+                          - observed
+                          - inferred
+                          - unknown
+                    required:
+                      - text
+                      - evidenceIds
+                      - confidence
+                      - basis
+                    additionalProperties: false
+                skillsUsed:
+                  maxItems: 100
+                  type: array
+                  items:
+                    type: object
+                    properties:
+                      text:
+                        type: string
+                        maxLength: 10000
+                      evidenceIds:
+                        maxItems: 100
+                        type: array
+                        items:
+                          type: string
+                          maxLength: 1024
+                      confidence:
+                        type: string
+                        enum:
+                          - high
+                          - medium
+                          - low
+                      basis:
+                        type: string
+                        enum:
+                          - observed
+                          - inferred
+                          - unknown
+                    required:
+                      - text
+                      - evidenceIds
+                      - confidence
+                      - basis
+                    additionalProperties: false
+                state:
+                  type: object
+                  properties:
+                    value:
+                      type: string
+                      enum:
+                        - idle
+                        - working
+                        - blocked-by-agent
+                        - blocked-by-human
+                        - unknown
+                    explanation:
+                      type: string
+                      maxLength: 10000
+                    evidenceIds:
+                      maxItems: 100
+                      type: array
+                      items:
+                        type: string
+                        maxLength: 1024
+                    confidence:
+                      type: string
+                      enum:
+                        - high
+                        - medium
+                        - low
+                    basis:
+                      type: string
+                      enum:
+                        - observed
+                        - inferred
+                        - unknown
+                  required:
+                    - value
+                    - explanation
+                    - evidenceIds
+                    - confidence
+                    - basis
+                  additionalProperties: false
+                sessionType:
+                  type: object
+                  properties:
+                    value:
+                      type: string
+                      enum:
+                        - planning
+                        - implementation
+                        - debugging
+                        - review
+                        - testing
+                        - research
+                        - conversation
+                        - mixed
+                        - unknown
+                    explanation:
+                      type: string
+                      maxLength: 10000
+                    evidenceIds:
+                      maxItems: 100
+                      type: array
+                      items:
+                        type: string
+                        maxLength: 1024
+                    confidence:
+                      type: string
+                      enum:
+                        - high
+                        - medium
+                        - low
+                    basis:
+                      type: string
+                      enum:
+                        - observed
+                        - inferred
+                        - unknown
+                  required:
+                    - value
+                    - explanation
+                    - evidenceIds
+                    - confidence
+                    - basis
+                  additionalProperties: false
+              required:
+                - description
+                - intents
+                - constraints
+                - outcome
+                - outcomes
+                - codeChangeAssessment
+                - decisions
+                - testing
+                - risks
+                - blockers
+                - skillsUsed
+                - state
+                - sessionType
+              additionalProperties: false
+          required:
+            - schemaVersion
+            - title
+            - description
+            - source
+            - sessionId
+            - analyzedAt
+            - analyzerVersion
+            - evidence
+            - metrics
+            - understanding
+          additionalProperties: false
+        durationMs:
+          type: number
+          minimum: 0
+      required:
+        - schemaVersion
+        - analysisVersion
+        - analysis
+        - durationMs
+      additionalProperties: false
+    SessionShareError:
+      type: object
+      additionalProperties: false
+      required: [error]
+      properties:
+        error:
+          enum: [invalid_request, unauthorized, not_session_owner, credential_refused, insufficient_scope, personal_sign_in_required, csrf_rejected, not_found, session_not_uploaded, unverifiable_origin, too_large, workspace_not_verified, share_not_available, share_expired, share_revoked, share_generation_changed, rate_limited, session_shares_unavailable, share_unsupported]
+        message: { type: string }
     FeatureCapabilities:
       type: object
-      required: [flows, relayfile, chief, usage, launch, usage_people, events_shim, teams, session_delete, session_delete_own, session_access, enrollment_keys, enrollment_self_mint]
+      required: [flows, relayfile, chief, usage, launch, usage_people, events_shim, teams, connect, session_delete, session_delete_own, session_access, session_shares, session_share_link_origins, session_share_preview, enrollment_keys, enrollment_self_mint]
       additionalProperties: false
-      description: Optional features selected by SELFHOST_FEATURES, plus configured operator capabilities. session_delete is derived from erase wiring, the operator-controls gate and a pipeline liveness probe, and session_access from session-read configuration, not SELFHOST_FEATURES.
+      description: Optional features selected by SELFHOST_FEATURES, plus configured operator capabilities. session_delete is derived from erase wiring, the operator-controls gate and a pipeline liveness probe; session_access comes from session-read configuration, and session_shares from SESSION_SHARES_ENABLED plus the authoritative check backend.
       properties:
         flows: { type: boolean }
         relayfile: { type: boolean }
@@ -13675,6 +15801,7 @@ components:
         usage_people: { type: boolean }
         events_shim: { type: boolean }
         teams: { type: boolean }
+        connect: { type: boolean, description: True when connect is selected in SELFHOST_FEATURES and Control serves the control-room-v1 room protocol. }
         session_delete:
           type: boolean
           description: True when the erase API URL and dedicated secret are configured, operator controls permit writes, and a cached probe shows the pipeline's erase route is enabled and accepts Control's secret (a GET for a sentinel key answers 404 erasure_not_found, or 200 with a valid receipt for that key). False when the pipeline answers 501, 401, any other status, or is unreachable. Not a per-session storage verdict; DELETE still checks the caller (owner/admin for any session).
@@ -13684,6 +15811,20 @@ components:
         session_access:
           type: boolean
           description: True when the session access routes are configured (SESSION_READ_MINT_INCLUDE_READER_KIND and SESSION_READ_API_MCP_READS on, and a History URL configured), so the dashboard may offer per-session access management. Configuration availability only; it grants nothing, and the routes still check rth:read and relaygate still decides who administers each session.
+        session_shares:
+          type: boolean
+          description: True only when SESSION_SHARES_ENABLED=true and the owner-scoped share-transcript backend is configured and supported. A missing route makes it false.
+        session_share_preview:
+          type: boolean
+          description: True when session_shares is true and this server can show a short preview to people without an account, so a client may offer the `preview` choice on creation.
+        session_share_link_origins:
+          description: Exact configured API and dashboard origins accepted by open_share, with no wildcard or URL path. Empty while session_shares is false.
+          type: array
+          uniqueItems: true
+          items:
+            type: string
+            format: uri
+            pattern: '^https?://[^/?#]+$'
         enrollment_keys:
           type: boolean
           description: Always true. POST /api/v1/auth/enrollment/token exchanges desktop enrollment keys.
@@ -14037,6 +16178,42 @@ components:
           format: date-time
         ranking:
           const: hybrid
+    SessionShareEventPage:
+      description: Read-only one-session transcript projection. Text is untrusted and credential-redacted; event identifiers are opaque. No workspace member or machine metadata is included. Control normally requests at most 50 events; a response over one MiB retries at 10 then 1 event. The single-event response can reach four MiB; above that, a saved reader gets 422 share_not_available.
+      type: object
+      additionalProperties: false
+      required: [events, error, nextCursor, uploadState]
+      properties:
+        events:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [eventId, ts, source]
+            properties:
+              eventId: { type: string }
+              ts: { type: string, format: date-time }
+              source: { type: string }
+              type: { type: string }
+              kind: { type: string }
+              role: { type: string }
+              actorName: { type: string }
+              actorRole: { type: string }
+              content: { type: [string, "null"] }
+              contentTruncated: { type: boolean }
+              toolName: { type: string }
+              toolStatus: { type: string }
+              messageId: { type: string }
+              toolUseId: { type: string }
+        error: { const: false }
+        nextCursor: { type: [string, "null"] }
+        uploadState: { const: unknown, description: The stored session may still receive uploads. }
+        incomplete:
+          type: object
+          additionalProperties: false
+          required: [reason]
+          properties:
+            reason: { enum: [session_partial, session_partial_unbounded] }
     DashboardEventPage:
       type: object
       required: [events, error]
@@ -15578,12 +17755,56 @@ components:
         last_used_at: { type: [string, "null"], format: date-time }
         status: { enum: [active, expired, revoked] }
   responses:
+    SessionShareBadRequest:
+      description: 400 invalid_request; malformed or disallowed input.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/SessionShareError" }
+    SessionShareUnauthenticated:
+      description: 401 unauthorized; a signed-in person is required.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/SessionShareError" }
+    SessionShareForbidden:
+      description: 403 not_session_owner, credential_refused or csrf_rejected. None grants access.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/SessionShareError" }
+    SessionShareNotFound:
+      description: 404 not_found; same response for unknown token or share and another person's share.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/SessionShareError" }
+    SessionShareEnded:
+      description: 410 share_expired or share_revoked for a share this person has already saved; content access has ended.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/SessionShareError" }
+    SessionShareNotAvailable:
+      description: 422 share_not_available for a saved share whose current owner-scoped transcript proof refuses for any reason, including a single event over four MiB. The row remains stored; this does not claim the link was revoked.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/SessionShareError" }
+    SessionShareRateLimited:
+      description: 429 rate_limited; bounded public opens, claims, share creation and lists, saved transcript pages, detail proofs and concurrent Pipeline reads.
+      headers:
+        Retry-After:
+          required: true
+          schema: { type: integer, minimum: 1 }
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/SessionShareError" }
+    SessionShareUnavailable:
+      description: 503 session_shares_unavailable (temporary outage) or share_unsupported (the configured read service does not serve the transcript proof or requires a reader kind). No data is released, and existing links are not revoked by either error.
+      content:
+        application/json:
+          schema: { $ref: "#/components/schemas/SessionShareError" }
     SessionAccessFailure:
       description: |
         400 invalid_request or unknown_members; 403 not_access_admin (relaygate
-        refused: not a session access administrator, decided before the
-        session is looked up, so it says nothing about whether the session
-        exists), csrf_rejected, forbidden or handoff_not_exchanged; 404
+        refused: the caller is neither a session access administrator nor the
+        Control user who owns the session, so the answer says nothing about
+        whether the session exists), csrf_rejected, forbidden or handoff_not_exchanged; 404
         not_found (an administrator naming a session relaygate does not know),
         session_access_not_configured, group_directory_unavailable,
         unknown_group, or a workspace outside the tenant; 409 conflict with

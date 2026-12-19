@@ -120,6 +120,9 @@ export async function approveDeviceForWebSession(database: Database, input: {
   oauthGrantId: string;
   /** Device session refresh lifetime: a session counts as signed in this long after approval. */
   signedInWindowMs: number;
+  /** A token-level OAuth consent proof; missing means not personal. */
+  approverPersonalSignIn?: boolean;
+  sharePersonalOriginAvailable?: (executor: Pick<SqlExecutor, "query">) => Promise<boolean>;
   /** Runs first inside the approval transaction; throws when the caller's credential is no longer live. */
   fence?: (tx: SqlExecutor) => Promise<void>;
   now?: () => Date;
@@ -151,6 +154,7 @@ export async function approveDeviceForWebSession(database: Database, input: {
   }
 
   const outcome = await database.transaction(async (tx) => {
+    const personalColumns = await input.sharePersonalOriginAvailable?.(tx) ?? false;
     // The OAuth grant must still be live (user and organization locks), then
     // session, then person: serializes starts, approvals and both caps.
     if (input.fence) await input.fence(tx);
@@ -181,7 +185,7 @@ export async function approveDeviceForWebSession(database: Database, input: {
     // Membership in the connection's workspace, in its organization, read under a share lock.
     const member = await tx.query<{ id: string }>(
       `SELECT w.id FROM workspaces w
-         JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = $2
+         JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = $2 AND m.role <> 'guest'
         WHERE w.id = $1 AND w.organization_id = $3
         FOR SHARE OF m`,
       [input.workspaceId, input.userId, input.organizationId],
@@ -194,11 +198,13 @@ export async function approveDeviceForWebSession(database: Database, input: {
               desktop_host_name = CASE WHEN desktop_proof_required THEN NULL ELSE desktop_host_name END,
               desktop_consent_checked_at = CASE WHEN desktop_proof_required THEN clock_timestamp() END,
               updated_at = $2
+              ${personalColumns ? ", approved_by_personal_sign_in = $9" : ""}
         WHERE id = $1 AND status = 'pending' AND expires_at > $2
           AND web_session_id = $8 AND web_session_contested_at IS NULL
         RETURNING id`,
       [existing.id, now, input.userId, input.organizationId, input.workspaceId,
-        WEB_SESSION_APPROVAL_CHANNEL, input.oauthGrantId, webSessionId],
+        WEB_SESSION_APPROVAL_CHANNEL, input.oauthGrantId, webSessionId,
+        ...(personalColumns ? [input.approverPersonalSignIn === true] : [])],
     );
     if (!updated.rows[0]) return "lost" as const;
     // Durable audit, in the same transaction as the approval. Never a code or the raw session id.

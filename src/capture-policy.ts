@@ -143,7 +143,7 @@ function withDefaulted(policy: CapturePolicy, stored: CaptureSettings): CaptureP
   return keys.length > 0 ? { ...policy, defaulted: keys } : policy;
 }
 
-/** An organization role as served (`owner`, `admin`, `member`). */
+/** An organization role as served (`owner`, `admin`, `member`, `guest`). */
 type CallerRole = string | null | undefined;
 
 /**

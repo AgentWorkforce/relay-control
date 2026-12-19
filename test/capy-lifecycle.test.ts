@@ -49,7 +49,7 @@ test("Capy lifecycle revocation commits with its owning control operation", asyn
   });
   await t.test("manager demotion retires authority, last-owner refusal preserves it, promotion never revives it",async()=>{
     const id=await seed();
-    const change=(role:"owner"|"admin"|"member")=>c.store.putMembership({organizationId:actor.organizationId,email:"owner@acme.test",name:"Owner",role,operator:true});
+    const change=(role:"owner"|"admin"|"member"|"guest")=>c.store.putMembership({organizationId:actor.organizationId,email:"owner@acme.test",name:"Owner",role,operator:true});
     await assert.rejects(change("member"),/last owner cannot be demoted/);
     assert.equal((await row(id)).state,"bound");
     const second=await c.store.putMembership({organizationId:actor.organizationId,email:"demotion-guard@acme.test",name:"Guard",role:"owner",operator:true});
@@ -57,6 +57,8 @@ test("Capy lifecycle revocation commits with its owning control operation", asyn
       await change("admin");assert.equal((await row(id)).state,"bound");
       await change("member");await retired(id);assert.equal((await row(id)).last_error,"capy_member_demoted");
       await change("owner");await retired(id);
+      const beforeGuest=await seed();
+      await change("guest");await retired(beforeGuest);assert.equal((await row(beforeGuest)).last_error,"capy_member_demoted");
     } finally {await change("owner");await c.store.deleteMembership(actor.organizationId,String(second.userId));}
   });
   await t.test("last-owner refusal leaves bindings live; membership removal retires them atomically",async()=>{
