@@ -28,7 +28,7 @@ const BOOTSTRAP_TOKEN = "fake-bootstrap-token-at-least-thirty-two-bytes";
 
 type Subscription = { id: string; agent_name: string; status: string; chat_identity_id: string | null };
 type Check = { id: string; subscription_id: string; check_trigger: string };
-type Callback = { path: string; eventId: string; name: string; data: { identityCheck?: boolean; messageId: string } };
+type Callback = { subscriptionHeader: string | null; path: string; eventId: string; name: string; data: { identityCheck?: boolean; messageId: string } };
 
 async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp"]) {
   const database = new PGliteDatabase();
@@ -70,7 +70,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
     const path = new URL(String(input)).pathname;
     const headers = new Headers(init?.headers);
     const body = String(init?.body);
-    const event = { path, ...JSON.parse(body) } as Callback;
+    const event = { path, ...JSON.parse(body), subscriptionHeader: headers.get("X-MCP-Subscription-Id") } as Callback;
     assert.equal(headers.get("webhook-id"), event.eventId);
     const signature = createHmac("sha256", WEBHOOK_KEY)
       .update(`${event.eventId}.${headers.get("webhook-timestamp")}.${body}`).digest("base64");
@@ -487,6 +487,7 @@ test("a Work chat passes its identity to the automation it runs, which ignores a
   const sub = await f.subscribe("automation");
   await f.worker.deliver();
   const check = f.callbacks[0]!;
+  assert.equal(check.subscriptionHeader, sub.id);
   await f.dm(DEFAULT_AGENT, "for the default agent");
   await f.worker.runOnce();
   const forDefault = f.callbacks.at(-1)!;
