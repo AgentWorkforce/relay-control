@@ -100,7 +100,7 @@ export async function openQuestion(database: Database, owner: Owner, requester: 
       await recordDelegationAudit(tx, { ...owner, event: "human_inbox.requested", actorUserId: owner.ownerUserId,
         actorAgentId: requester.agentId, authMethod: "mcp", data: { request_id: inserted.id, kind: "question", severity: input.severity,
           client: "mcp", expires_at: expiresAt?.toISOString() ?? null } });
-      await enqueueInboxAlerts(tx, owner, inserted.id, input.severity);
+      await enqueueInboxAlerts(tx, owner, inserted.id, input.severity, "question");
       return view(inserted, now);
     }
     const existing = (await tx.query<QuestionRow>(
