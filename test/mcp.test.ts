@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { enableWorkspaceLeaderSelf } from "./support/workspace-leader-rollout.js";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { createServer, type Server } from "node:http";
 import test, { type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -208,7 +208,7 @@ function fakeRelaycast(state: {
 
 const PUBLIC_ORIGIN = "https://control.internal.example";
 
-async function setup(t: TestContext, telemetry?: TelemetryModule) {
+async function setup(t: TestContext, telemetry?: TelemetryModule, shares = false) {
   const historyAudience = "https://history.selfhosted.test";
   const history = await startHistory(t);
   const agents: unknown[] = [];
@@ -234,7 +234,12 @@ async function setup(t: TestContext, telemetry?: TelemetryModule) {
     host: "127.0.0.1",
   };
   const store = new ControlPlaneStore(database, config.encryptionKeyring, 0);
-  const control = createServer(createApp({ config, store, messagingFetch: fakeRelaycast(relay), telemetry }));
+  const control = createServer(createApp({ config, store, messagingFetch: fakeRelaycast(relay), telemetry,
+    ...(shares ? { sessionSharesEnabled: true, shareCheck: {
+      async verify() { return { outcome: "unavailable" as const }; },
+      async events() { throw Error(); },
+    } } : {}),
+  }));
   const origin = await listen(control);
   t.after(async () => {
     await close(control);
@@ -365,6 +370,7 @@ test("initialize advertises the self-host server and its tools on both paths", a
       "post_relay_channel",
       "read_relay_channel",
       "read_relay_conversation",
+      "redeem_owner_approval",
       "relay_status",
       "relayfacts_get",
       "relayfacts_list",
@@ -419,6 +425,35 @@ function telemetryWithObserver(observeError: TelemetryModule["observeError"]): T
   // The app boundary consumes these callbacks; module storage has its own suite.
   return { observeError, observeRequest: () => {}, handle: async () => false } as unknown as TelemetryModule;
 }
+
+test("a failed capability-link request redacts its token from every app error sink", async t => {
+  const token = "a".repeat(43);
+  const errors: unknown[] = [];
+  const requests: unknown[] = [];
+  const telemetry = {
+    observeError: (error: unknown, context: unknown) => errors.push({ error: String(error), context }),
+    observeRequest: (request: unknown) => requests.push(request),
+    handle: async () => false,
+  } as unknown as TelemetryModule;
+  const env = await setup(t, telemetry, true);
+  await env.database.query(`INSERT INTO session_shares
+    (id,owner_user_id,owner_organization_id,owner_workspace_id,session_id,source,token_hash,expires_at)
+    VALUES ($1,$2,$3,$4,'own-session','codex',$5,now()+interval '1 day')`,
+  [randomUUID(), env.ownerId, env.orgId, env.workspaceId, createHash("sha256").update(token).digest("hex")]);
+  const query = env.database.query.bind(env.database);
+  t.mock.method(env.database, "query", async (sql: string, params?: unknown[]) => {
+    if (sql.includes("SELECT name,email FROM users")) throw new Error(`failed /cloud/shared/${token}`);
+    return query(sql, params);
+  });
+  const log = t.mock.method(console, "error", () => {});
+  const response = await fetch(`${env.origin}/cloud/shared/${token}?cursor=${token}`);
+  assert.equal(response.status, 500);
+  const body = await response.text();
+  const captured = JSON.stringify({ errors, requests, logs: log.mock.calls.map(call => call.arguments), body });
+  assert.ok(!captured.includes(token));
+  assert.ok(!captured.includes("cursor="));
+  assert.match(captured, /\/cloud\/shared\/\[redacted\]/);
+});
 
 test("MCP telemetry failures and writable error names never leak or change the response", async t => {
   const observed = t.mock.fn((_error: unknown, _context: { path: string; status: number }) => { throw Error("SECRET observer failure"); });
@@ -550,7 +585,8 @@ test("describe_capabilities reports the served groups and the bound workspace", 
   assert.deepEqual(available.sort(), ["agent_rules", "capability_discovery", "relay_messaging", "relayfacts", "shared_session_reads", "team_activity"]);
   const messaging = data.groups.find((group: any) => group.id === "relay_messaging");
   assert.equal(messaging.status, "available");
-  assert.equal(messaging.tools.length, 20);
+  assert.equal(messaging.tools.length, 21);
+  assert.ok(messaging.tools.includes("redeem_owner_approval"));
   assert.ok(!messaging.tools.includes("become_workspace_leader"));
   assert.ok(!messaging.tools.includes("leave_workspace_leader"));
   assert.ok(messaging.tools.includes("ask_owner_question"));
@@ -560,9 +596,8 @@ test("describe_capabilities reports the served groups and the bound workspace", 
   const connectRooms = data.groups.find((group: any) => group.id === "connect");
   assert.equal(connectRooms.status, "unavailable");
   assert.equal(connectRooms.tools.length, 11);
-  assert.equal(connectRooms.reason, "Relay Connect rooms are not available on this self-hosted installation.");
-  assert.match(connectRooms.how_to_enable, /no setting for this on the self-hosted server/);
-  assert.match(connectRooms.how_to_enable, /Joining a public hosted Connect invite from Agent Relay Desktop is separate/);
+  assert.equal(connectRooms.reason, "Relay Connect is off on this installation.");
+  assert.match(connectRooms.how_to_enable, /adds connect to SELFHOST_FEATURES/);
   assert(!connectRooms.reason.includes("edition"));
 });
 
@@ -585,6 +620,16 @@ test("describe_capabilities reports provider opt-in and owner or admin restricti
   const capy = oauth.groups.find(group => group.id === "capy_binding");
   assert.equal(capy?.status, "unavailable");
   assert.match(capy.how_to_enable ?? "", /\?tool_profile=provider-management/);
+});
+
+test("describe_capabilities advertises only the implemented Connect tools when enabled", () => {
+  const report = describeCapabilities({ endpointUrl: "https://relay.example.test/mcp", authMode: "cli_login",
+    scopes: ["cli:auth"], workspaceId: "workspace", role: "owner", providers: [], connect: true });
+  const connect = report.groups.find(group => group.id === "connect");
+  assert.equal(connect?.status, "available");
+  assert.deepEqual(connect?.tools, ["create_connect", "join_connect", "recover_connect", "connect_send",
+    "connect_inbox", "connect_status", "leave_connect", "remove_connect_guest", "extend_connect", "connect_opt_out", "end_connect"]);
+  assert.match(connect.call_requirements ?? "", /Hosted agents and observer links are not available/);
 });
 
 test("describe_capabilities does not advertise managed relay tools without a synced native identity", () => {

@@ -258,6 +258,37 @@ async function fixture(t:test.TestContext) {
   return {database,owner,clientId,sessions,pair,connection:admitted.connection,issue};
 }
 
+test("OAuth Share tools need relay:history for discovery and direct calls", async t => {
+  const f = await fixture(t);
+  const store = new ControlPlaneStore(f.database, KEYRING, 0, { tenancy: "multi" });
+  const server = createServer(createApp({ config: appConfig(), store, sessionSharesEnabled: true,
+    shareCheck: { async verify() { return { outcome: "unavailable" as const }; },
+      async events() { throw Error("not used"); } } }));
+  const base = await listen(server); t.after(() => close(server));
+  const connect = async (token: string) => {
+    const client = new Client({ name: "share-scope", version: "1" });
+    await client.connect(new StreamableHTTPClientTransport(new URL(base + SHARED), {
+      requestInit: { headers: { authorization: `Bearer ${token}` } },
+    }));
+    t.after(() => client.close());
+    return client;
+  };
+  const limited = await connect(f.pair.accessToken);
+  for (const name of ["create_share", "list_shares", "revoke_share", "open_share"]) {
+    assert.ok(!(await limited.listTools()).tools.some(tool => tool.name === name));
+  }
+  assert.equal((await limited.callTool({ name: "list_shares", arguments: {} })).isError, true);
+  await f.database.query("UPDATE mcp_oauth_grants SET scopes=$2 WHERE id=$1",
+    [f.owner.grantId, ["relay:mcp", "relay:history", "openid"]]);
+  const history = await f.issue(["relay:mcp", "relay:history"]);
+  const readable = await connect(history.accessToken);
+  for (const name of ["create_share", "list_shares", "revoke_share", "open_share"]) {
+    assert.ok((await readable.listTools()).tools.some(tool => tool.name === name));
+  }
+  const listed = await readable.callTool({ name: "list_shares", arguments: {} });
+  assert.notEqual(listed.isError, true);
+});
+
 async function relayFixture(t:test.TestContext) {
   const f=await fixture(t),world=createRelaycastWorld([]);
   const keyring=KEYRING;

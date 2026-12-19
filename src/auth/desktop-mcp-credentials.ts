@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { Database, SqlExecutor } from "../database.js";
+import type { TenancyMode } from "../tenancy.js";
 import { hashSecret, opaqueToken } from "../crypto.js";
 import { revokeSessionDeviceCredentials, type Principal } from "../store.js";
 
@@ -86,6 +87,7 @@ type ParentRow = {
   workspace_id: string;
   token_family_id: string;
   refresh_token_expires_at: Date | string;
+  non_personal_sign_in: boolean;
 };
 
 type CredentialRow = {
@@ -133,7 +135,12 @@ const CREDENTIAL_COLUMNS = `s.id, s.workspace_id, c.provider, c.installation_id,
        s.access_token_expires_at, c.created_at, s.scopes`;
 
 export class DesktopMcpCredentials {
-  constructor(private readonly database: Database) {}
+  constructor(private readonly database: Database,
+    private readonly originAvailable: boolean | ((executor: Pick<SqlExecutor, "query">) => Promise<boolean>) = false,
+    private readonly tenancy: TenancyMode = "single") {}
+  private async personalColumns(executor: Pick<SqlExecutor, "query">): Promise<boolean> {
+    return typeof this.originAvailable === "function" ? this.originAvailable(executor) : this.originAvailable;
+  }
 
   /**
    * The caller's own verified Desktop sign-in, locked. `parentToken` is the
@@ -144,10 +151,13 @@ export class DesktopMcpCredentials {
    * locked first so a concurrent removal cannot race the issue.
    */
   private async lockParent(tx: SqlExecutor, parentToken: string, workspaceId: string): Promise<ParentRow> {
+    const personalColumns = await this.personalColumns(tx);
     // Discover scope without locking the session. Inbox calls and member
     // removal take membership first; credential management must do the same.
     const parentSql = `SELECT p.id, p.user_id, p.organization_id, p.workspace_id, p.token_family_id,
-              p.refresh_token_expires_at
+              p.refresh_token_expires_at,
+              (${personalColumns ? "p.non_personal_sign_in OR" : ""}
+                p.provisioned_by_token_id IS NOT NULL) AS non_personal_sign_in
          FROM token_sessions p
         WHERE p.access_token_hash = $1 AND p.workspace_id = $2
           AND p.revoked_at IS NULL
@@ -162,12 +172,12 @@ export class DesktopMcpCredentials {
       `SELECT m.role
          FROM organization_memberships m
          JOIN workspaces w ON w.organization_id = m.organization_id AND w.id = $3
-        WHERE m.organization_id = $1 AND m.user_id = $2
-          AND NOT EXISTS (
+        WHERE m.organization_id = $1 AND m.user_id = $2 AND m.role <> 'guest'
+          AND ($4::text = 'multi' OR NOT EXISTS (
             SELECT 1 FROM organizations other WHERE other.id <> m.organization_id
-          )
+          ))
         FOR UPDATE OF m`,
-      [row.organization_id, row.user_id, workspaceId],
+      [row.organization_id, row.user_id, workspaceId, this.tenancy],
     );
     if (member.rows.length !== 1) {
       throw new DesktopMcpCredentialError(403, "workspace_access_changed", "Workspace access changed. Refresh and try again.");
@@ -220,6 +230,7 @@ export class DesktopMcpCredentials {
     const installationId = input.installationId.toLowerCase();
     try {
       return await this.database.transaction(async (tx) => {
+        const personalColumns = await this.personalColumns(tx);
         const parent = await this.lockParent(tx, input.parentToken, input.workspaceId);
         const existing = await tx.query<{ id: string; access_token_hash: string; revoked: boolean }>(
           `SELECT s.id, s.access_token_hash, s.revoked_at IS NOT NULL AS revoked
@@ -247,10 +258,12 @@ export class DesktopMcpCredentials {
         await tx.query(
           `INSERT INTO token_sessions
             (id, token_family_id, user_id, organization_id, workspace_id, label, scopes,
-             access_token_hash, refresh_token_hash, access_token_expires_at, refresh_token_expires_at)
+             access_token_hash, refresh_token_hash, access_token_expires_at, refresh_token_expires_at
+             ${personalColumns ? ", non_personal_sign_in" : ""})
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
                    LEAST(now() + make_interval(secs => $10), $11::timestamptz),
-                   LEAST(now() + make_interval(secs => $10), $11::timestamptz))`,
+                   LEAST(now() + make_interval(secs => $10), $11::timestamptz)
+                   ${personalColumns ? ", $12" : ""})`,
           [
             childId,
             parent.token_family_id,
@@ -264,6 +277,7 @@ export class DesktopMcpCredentials {
             hashSecret(opaqueToken("sh_rt_")),
             DESKTOP_MCP_LEASE_SECONDS,
             new Date(parent.refresh_token_expires_at),
+            ...(personalColumns ? [parent.non_personal_sign_in] : []),
           ],
         );
         await tx.query(
@@ -343,6 +357,7 @@ export class DesktopMcpCredentials {
    */
   async resolve(token: string): Promise<{ principal: Principal; provider: string } | null> {
     if (!DESKTOP_MCP_TOKEN.test(token)) return null;
+    const personalColumns = await this.personalColumns(this.database);
     const result = await this.database.query<{
       session_id: string;
       token_family_id: string;
@@ -356,10 +371,13 @@ export class DesktopMcpCredentials {
       role: Principal["role"];
       scopes: string[];
       provider: string;
+      non_personal_sign_in: boolean;
     }>(
       `SELECT s.id AS session_id, s.token_family_id, s.user_id, u.email,
               u.name AS user_name, s.organization_id, o.name AS organization_name,
-              s.workspace_id, w.name AS workspace_name, m.role, s.scopes, c.provider
+              s.workspace_id, w.name AS workspace_name, m.role, s.scopes, c.provider,
+              (${personalColumns ? "p.non_personal_sign_in OR" : ""}
+                p.provisioned_by_token_id IS NOT NULL) AS non_personal_sign_in
          FROM token_sessions s
          JOIN desktop_mcp_credentials c ON c.token_session_id = s.id
          JOIN token_sessions p ON p.id = c.parent_session_id
@@ -368,7 +386,7 @@ export class DesktopMcpCredentials {
          JOIN workspaces w
            ON w.id = s.workspace_id AND w.organization_id = s.organization_id
          JOIN organization_memberships m
-           ON m.organization_id = s.organization_id AND m.user_id = s.user_id
+           ON m.organization_id = s.organization_id AND m.user_id = s.user_id AND m.role <> 'guest'
         WHERE s.access_token_hash = $1
           AND 'mcp:desktop' = ANY(s.scopes)
           AND s.revoked_at IS NULL AND s.access_token_expires_at > now()
@@ -376,10 +394,10 @@ export class DesktopMcpCredentials {
           AND p.organization_id = s.organization_id
           AND p.revoked_at IS NULL AND p.refresh_token_expires_at > now()
           AND p.desktop_host_name IS NOT NULL AND p.desktop_verified_at IS NOT NULL
-          AND NOT EXISTS (
+          AND ($2::text = 'multi' OR NOT EXISTS (
             SELECT 1 FROM organizations other WHERE other.id <> s.organization_id
-          )`,
-      [hashSecret(token)],
+          ))`,
+      [hashSecret(token), this.tenancy],
     );
     const row = result.rows[0];
     if (!row) return null;
@@ -397,6 +415,8 @@ export class DesktopMcpCredentials {
         workspaceName: row.workspace_name,
         role: row.role,
         scopes: row.scopes,
+        ...(personalColumns ? { nonPersonalSignIn: row.non_personal_sign_in }
+          : row.non_personal_sign_in ? { nonPersonalSignIn: true } : {}),
       },
     };
   }

@@ -16,6 +16,7 @@
     "migrations",
     "agent-rules",
     "openapi.yaml",
+    "docs/directory-groups-openapi.yaml",
     "README.md",
     "LICENSE",
     "NOTICE",

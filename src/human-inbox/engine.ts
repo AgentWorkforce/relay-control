@@ -1,4 +1,5 @@
 import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
+import { approvalEnvironment } from "../delegation/scope.js";
 
 /** Portable HTTP contract implementation. Each service supplies its own DB and authority adapters. */
 export interface InboxSql {
@@ -56,7 +57,8 @@ export function inboxActionDigest(row: InboxRow): string {
       ? a.conditions.map(canonical).sort((x, y) => compareCanonical(x, y)) : [] });
   }).sort((a, b) => compareCanonical(a, b)) : null;
   return digest(["owner-inbox-v1", row.workspace_id, row.owner_user_id, row.id,
-    actions ?? canonical({ question: row.question, choices: row.choices ?? null })]);
+    actions ?? canonical({ question: row.question, choices: row.choices ?? null }),
+    ...(actions && row.environment != null ? [approvalEnvironment(row.environment as string)] : [])]);
 }
 function table(id: string): string {
   if (!INBOX_REQUEST_ID.test(id)) throw new InboxError("not_found", 404);
@@ -88,6 +90,7 @@ export function inboxView(row: InboxRow, owner: InboxOwner, actor: InboxActor, n
     created_at: iso(row.created_at), expires_at: iso(row.expires_at), cancelled_at: iso(row.cancelled_at),
     action_digest: inboxActionDigest(row), approve_url: inboxDetailUrl(origin, basePath, owner, row.id),
     ...(kind === "approval" ? { actions: row.actions, note: row.note, single_use: row.single_use,
+      ...(row.environment !== undefined ? { environment: approvalEnvironment(row.environment as string | null) } : {}),
       approval_id: actor.kind === "reviewer" ? null : row.approval_id,
       decided_at: iso(row.decided_at), replacement_required: row.single_use !== true } : {
       question: row.question, choices: row.choices ?? null, answered_at: iso(row.answered_at),

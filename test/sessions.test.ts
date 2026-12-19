@@ -600,6 +600,75 @@ test("relaygate group labels reach the dashboard on the list and the catalog, an
   }
 });
 
+test("dashboard Updated filters use directory bounds and keep their cursor and workspace", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const base = `/cloud/api/v1/workspaces/${env.alpha}/sessions`;
+  const rows = [
+    { sessionId: "before", lastTs: "2026-10-01T23:59:59.999Z" },
+    { sessionId: "start", lastTs: "2026-10-02T00:00:00.000Z" },
+    { sessionId: "end", lastTs: "2026-10-02T23:59:59.999Z" },
+    { sessionId: "after", lastTs: "2026-10-03T00:00:00.000Z" },
+  ];
+  env.history.overrides.set("/v1/sessions", (_request, url) => {
+    // The native directory explicitly refuses the event API's date names.
+    for (const name of ["since", "until"]) if (url.searchParams.has(name))
+      return { status: 501, body: { error: "unsupported_by_backend", reason: `param_${name}` } };
+    const after = url.searchParams.get("lastTsAfter");
+    const before = url.searchParams.get("lastTsBefore");
+    const selected = rows.filter(row => (!after || row.lastTs >= after) && (!before || row.lastTs < before));
+    return { body: {
+      sessions: selected.map(row => ({ ...row, source: "codex", firstTs: "2026-09-01T00:00:00.000Z" })),
+      nextCursor: "date-page-2",
+    } };
+  });
+  for (const cursor of [undefined, "date-page-2"]) {
+    const query = new URLSearchParams({ since: "2026-10-02", until: "2026-10-02T23:59:59.999Z", source: "codex" });
+    if (cursor) query.set("cursor", cursor);
+    const result = await call(env.origin, `${base}?${query}`, { token });
+    assert.equal(result.status, 200);
+    assert.deepEqual(result.body.items.map((row: any) => row.sessionId), ["start", "end"]);
+    assert.equal(result.body.nextCursor, "date-page-2");
+    const read = lastRequest(env.history.requests, entry => entry.path === "/v1/sessions")!;
+    assert.deepEqual(read.workspaceParams, [env.alpha]);
+    assert.equal(read.query.source, "codex");
+    assert.equal(read.query.cursor, cursor);
+  }
+});
+
+test("dashboard project picks preserve exact IDs and continue past substring-only pages", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const base = `/cloud/api/v1/workspaces/${env.alpha}/sessions`;
+  env.history.overrides.set("/v1/sessions", (_request, url) => {
+    if (url.searchParams.has("project")) return { status: 501, body: { reason: "param_project" } };
+    assert.equal(url.searchParams.get("projectContains"), "relay");
+    const continued = url.searchParams.get("cursor") === "substring-page";
+    return { body: {
+      sessions: [{ sessionId: continued ? "exact" : "substring", source: "claude", projectId: continued ? "relay" : "relay-web" }],
+      nextCursor: continued ? null : "substring-page",
+      incomplete: { reason: "session_partial" },
+    } };
+  });
+  const first = await call(env.origin, `${base}?project=relay`, { token });
+  assert.equal(first.status, 200);
+  assert.deepEqual(first.body.items, []);
+  assert.equal(first.body.nextCursor, "substring-page");
+  assert.deepEqual(first.body.incomplete, { reason: "session_partial" });
+  const next = await call(env.origin, `${base}?project=relay&cursor=substring-page`, { token });
+  assert.equal(next.status, 200);
+  assert.deepEqual(next.body.items.map((row: any) => row.sessionId), ["exact"]);
+  assert.equal(next.body.nextCursor, null);
+  const reads = env.history.requests.length;
+  const tooLong = await call(env.origin, `${base}?project=${"x".repeat(201)}`, { token });
+  assert.equal(tooLong.status, 501);
+  assert.equal(tooLong.body.reason, "param_project");
+  assert.equal(env.history.requests.length, reads);
+  const otherWorkspace = await call(env.origin, `/cloud/api/v1/workspaces/${env.beta}/sessions?project=relay`, { token });
+  assert.equal(otherWorkspace.status, 404);
+  assert.equal(env.history.requests.length, reads);
+});
+
 test("list, search, transcript, timing, and subagent catalog for the dashboard", async (t) => {
   const env = await setup(t);
   const token = await env.login(env.ownerId, env.alpha);
@@ -624,9 +693,9 @@ test("list, search, transcript, timing, and subagent catalog for the dashboard",
     limit: "50",
     q: "work",
     source: "codex",
-    project: "relay",
-    since: "2026-10-01T00:00:00.000Z",
-    until: "2026-11-02T23:59:59.000Z",
+    projectContains: "relay",
+    lastTsAfter: "2026-10-01T00:00:00.000Z",
+    lastTsBefore: "2026-11-02T23:59:59.001Z",
     cursor: "c1",
   });
 
@@ -667,6 +736,18 @@ test("list, search, transcript, timing, and subagent catalog for the dashboard",
     includeMessageId: "true",
     cursor: "p2",
   });
+
+  assert.equal("incomplete" in events.body, false);
+  env.history.overrides.set("/v1/sessions/alpha-1/events", () => ({
+    status: 200,
+    headers: { "x-sessions-read-incomplete": "session_partial" },
+    body: { events: [], nextCursor: null },
+  }));
+  const partial = await call(env.origin, `${base}/sessions/alpha-1/events?source=codex`, { token });
+  assert.equal(partial.status, 200);
+  assert.equal(partial.headers.get("x-sessions-read-incomplete"), "session_partial");
+  assert.deepEqual(partial.body.incomplete, { reason: "session_partial" });
+  env.history.overrides.delete("/v1/sessions/alpha-1/events");
 
   const turns = await call(env.origin, `${base}/sessions/alpha-1/turns?source=codex`, { token });
   assert.equal(turns.status, 200);

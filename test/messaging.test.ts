@@ -954,6 +954,18 @@ test("removing a member revokes the human credential and drops them from the dir
   assert.equal(JSON.stringify(blocked.body).includes("ar_ag_"), false);
   assert.equal((await raced.database.query("SELECT id FROM person_identities")).rows.length, 0);
   assert.equal(raced.state.revokeCalls, 1);
+
+  // Made a guest at the same moment: nothing is returned or kept, and the new identity is revoked.
+  const demoted = await harness(t);
+  demoted.hooks.beforeMembershipRecheck = async (tx) => {
+    await tx.query("DELETE FROM organization_memberships WHERE user_id = $1", [demoted.userId]);
+    await tx.query("INSERT INTO organization_memberships (organization_id, user_id, role) VALUES ($1, $2, 'guest')", [demoted.orgId, demoted.userId]);
+  };
+  const refused = await jsonRequest(demoted.origin, credentialPath(demoted.workspaceId), { method: "POST", token: demoted.accessToken });
+  assert.equal(refused.status, 403);
+  assert.equal(JSON.stringify(refused.body).includes("ar_ag_"), false);
+  assert.equal((await demoted.database.query("SELECT id FROM person_identities")).rows.length, 0);
+  assert.equal(demoted.state.revokeCalls, 1);
 });
 
 test("reads do not mint, malformed paths are 400, and send errors keep their codes", async (t) => {

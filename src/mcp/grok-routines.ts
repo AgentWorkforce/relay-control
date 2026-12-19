@@ -132,7 +132,7 @@ export class GrokRoutines {
         ${usedRedirectUrisSql("g.id", "g.client_id")} AS used
       FROM mcp_oauth_grants g JOIN mcp_oauth_clients c ON c.client_id=g.client_id
       JOIN workspaces w ON w.id=g.workspace_id AND w.organization_id=g.organization_id
-      JOIN organization_memberships m ON m.organization_id=g.organization_id AND m.user_id=g.user_id
+      JOIN organization_memberships m ON m.organization_id=g.organization_id AND m.user_id=g.user_id AND m.role <> 'guest'
       WHERE g.id=$1 AND g.user_id=$2 AND g.organization_id=$3 AND g.workspace_id=$4
         AND g.revoked_at IS NULL AND 'relay:mcp'=ANY(g.scopes)
         AND g.resource=ANY($5::text[])

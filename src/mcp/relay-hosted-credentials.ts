@@ -68,13 +68,18 @@ export function relayHostedCredentials(database: Database) {
   async function peek(token: string): Promise<RelayHostedCredentialLookup> {
     if (!token.startsWith(RELAY_HOSTED_CREDENTIAL_PREFIX)) return { state: "unknown" };
     const result = await database.query(
-      `SELECT ${COLUMNS}, redeemed_at, expires_at <= now() AS expired FROM relay_hosted_credentials WHERE token_hash = $1`,
+      `SELECT ${COLUMNS}, redeemed_at, expires_at <= now() AS expired,
+              EXISTS (SELECT 1 FROM organization_memberships m
+                       WHERE m.organization_id = relay_hosted_credentials.organization_id AND m.user_id = relay_hosted_credentials.user_id AND m.role <> 'guest') AS member
+         FROM relay_hosted_credentials WHERE token_hash = $1`,
       [hashSecret(token)],
     );
     const row = result.rows[0];
     if (!row) return { state: "unknown" };
     if (row.redeemed_at) return { state: "redeemed" };
     if (row.expired === true) return { state: "expired" };
+    // Its person was removed or made a guest: it never works again.
+    if (row.member !== true) return { state: "unknown" };
     return { state: "active", credential: rowFrom(row) };
   }
 
@@ -117,9 +122,15 @@ export function relayHostedCredentials(database: Database) {
     async redeem(token: string): Promise<RelayHostedCredentialLookup> {
       if (!token.startsWith(RELAY_HOSTED_CREDENTIAL_PREFIX)) return { state: "unknown" };
       const burned = await database.transaction(async (tx) => {
+        // The organization before the credential, as a membership removal locks them.
+        await tx.query(
+          `SELECT 1 FROM organizations WHERE id = (SELECT organization_id FROM relay_hosted_credentials WHERE token_hash = $1) FOR KEY SHARE`,
+          [hashSecret(token)]);
         const result = await tx.query(
           `UPDATE relay_hosted_credentials SET redeemed_at = now()
             WHERE token_hash = $1 AND redeemed_at IS NULL AND expires_at > now()
+              AND EXISTS (SELECT 1 FROM organization_memberships m
+                           WHERE m.organization_id = relay_hosted_credentials.organization_id AND m.user_id = relay_hosted_credentials.user_id AND m.role <> 'guest')
             RETURNING ${COLUMNS}`,
           [hashSecret(token)],
         );

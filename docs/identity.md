@@ -755,7 +755,7 @@ in without a reset email.
   emailed and never shown again. A newer one replaces the older; canceling the
   invite cancels it.
 - Owners (and the bootstrap bearer) may set one for anyone; admins only for a
-  member. A user principal needs the dashboard's account session (not a CLI
+  member or guest. A user principal needs the dashboard's account session (not a CLI
   or Desktop token). Refused with 409 `member_of_other_organizations` for
   someone who also belongs to another organization, so an owner here cannot
   take over an account that is used elsewhere.
@@ -814,7 +814,7 @@ afterwards; a failed notice does not affect the result:
   exchange issues at that moment, and one minted from an enrollment key
   (relay-control#439). The same rules as temporary passwords decide who may
   create one (owners and the bootstrap bearer for anyone,
-  admins for members, from the dashboard's account session). Both roles are
+  admins for members and guests, from the dashboard's account session). Both roles are
   read again inside the creating transaction, under share locks, so a
   promotion or demotion that lands after the route's own check still counts
   (403 `forbidden`). A path segment that is not valid percent-encoding
@@ -1824,10 +1824,43 @@ Audit actions:
 | Role | Can |
 |---|---|
 | `owner` | Everything, including granting or removing `owner` |
-| `admin` | Invite `admin`/`member`, change and remove admins and members, manage workspace settings |
+| `admin` | Invite `admin`/`member`/`guest`, change and remove admins, members and guests, manage workspace settings |
 | `member` | Use the workspace and view settings and members |
+| `guest` | Nothing by default: their own account, and sessions shared with them by link |
 
 The last owner cannot be demoted or removed.
+
+### Guests
+
+`guest` ranks below `member` and is denied by default. A guest sees no member
+list, workspace list, sessions, policy or Relay messages.
+
+- **What a guest can call** is the list in `src/auth/guest-access.ts`: who they
+  are, changing their own password, the installation's capabilities, the
+  organizations they belong to, and claiming and reading sessions shared with
+  them by link (docs/session-shares.md). Every other route answers 403
+  `guest_forbidden`, or 401 where it authenticates on its own. A new route is
+  closed to guests until it is listed there.
+- **Only the first workspace** of the organization is named to a guest. Their
+  sign-in has to be bound to one.
+- **Other services** see `role: "guest"` with empty `scopes` from token
+  introspection, so a service that does not know the role grants nothing. Control
+  mints no session-read token for a guest.
+- **Making a member a guest** ends what removal ends, because the membership row
+  is replaced: they are signed out everywhere and lose MCP connections, desktop
+  enrollment keys, Relay and Desktop identities, provider bindings, machines,
+  Connect host seats, team and directory membership, and the shares they
+  created. They sign in again as a guest. Sessions shared with them stay. As on
+  removal, a Relaycast workspace key their machine already holds is not rotated,
+  and a session-read token issued earlier works until it expires.
+- **New checks of membership** must exclude guests (`role <> 'guest'`) unless
+  they serve the routes above. A membership row alone does not mean access.
+- Auto-join domains and enrollment keys add people as `member`. Auto-join does
+  not change an existing guest, and an enrollment key for one is refused (409
+  `guest_not_allowed`).
+
+Per-person and per-group session access (relaygate) does not reach guests:
+Control gives them no read token, and they see only sessions shared by link. Migration 0127 allows the role.
 
 ## Tenancy
 
@@ -2154,6 +2187,20 @@ launched agent presents to relaygate's `POST /v1/register`:
   `relay_launch.credential.redeemed` (actor: the launching user; target: the
   credential id, spawn id, node name and agent name, plus the expiry on
   issue). The token and its hash are never logged or audited.
+
+#### Membership check
+
+A launched or hosted agent presents its credential once and then renews its own
+relaygate token, so relaygate asks Control whether the person behind it is still
+a member, at each renewal and in a regular sweep:
+`POST /internal/v1/auth/membership` with
+`{"members": [{"user": "<uuid>", "org": "<uuid>"}]}`, 1 to 100 entries,
+authenticated with `RELAYCONTROL_INTROSPECT_SECRET` like introspection (unset:
+404). It answers the same list with `role`: the current organization role, or
+null for someone who is not a member. `org` may be null, for an agent enrolled
+before relaygate kept it: the role is then the person's highest in any
+organization of this install. Nothing is cached or held. Upgrade Control before
+relaygate: a relaygate that gets a 404 here renews without the check.
 
 #### Launch check
 

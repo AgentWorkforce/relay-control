@@ -18,9 +18,8 @@ jobs:
     needs: owner-inbox-parity
     if: always()
     runs-on: ${{ (github.event_name == 'pull_request' && github.event.pull_request.head.repo.fork) && 'ubuntu-latest' || vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
-    # Run 50048067919 reached test 2676 with no assertion failure before the
-    # 30-minute job deadline. Keep the serial full suite bounded, with room
-    # for slower runners to finish; do not skip tests to meet the old budget.
+    # The growing suite can exceed 30 minutes on a slower runner while tests are
+    # still passing; allow it to finish rather than cancelling mid-suite.
     timeout-minutes: 45
     steps:
       - name: Require paired inbox validation
@@ -61,7 +60,8 @@ jobs:
     timeout-minutes: 20
     services:
       postgres:
-        image: postgres:15
+        # The official image from its public ECR copy: Docker Hub rate-limits GitHub-hosted runners.
+        image: public.ecr.aws/docker/library/postgres:15
         env:
           POSTGRES_PASSWORD: postgres
         ports:

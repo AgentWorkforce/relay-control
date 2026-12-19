@@ -16,6 +16,7 @@ import { loadDesktopReleasesRepo } from "./desktop-releases.js";
 import type { GithubAppConfig } from "./admin/github-app.js";
 import { canonicalRelayhistoryOrigin } from "./relayhistory-origin.js";
 import { privateKeyFromSeed, publicX, type DelegationSigningConfig } from "./delegation/jws.js";
+import { issuingApprovalEnvironment } from "./delegation/scope.js";
 
 /** One extra site: a dashboard origin and an API origin (may be equal). */
 export type ExtraSite = { dashboardOrigin: string; apiOrigin: string };
@@ -94,6 +95,8 @@ export type SelfhostConfig = {
   sessionErasureApi?: { url: string; secret: string } | null;
   /** SESSION_READ_API_MCP_READS: MCP session reads use the read API. Default off. */
   sessionReadMcpReads?: boolean;
+  /** Opt in to viewer-bound work groups on a direct Reader without reader_kind. */
+  directReaderWorkGroups?: boolean;
   /**
    * SESSION_READ_MINT_INCLUDE_ROLE: send the member's org role in the read API
    * mint/refresh bodies. Default off; enable only after the read API accepts it.
@@ -597,6 +600,7 @@ function boundedPort(value: string | undefined): number {
 }
 
 export function loadConfig(env: Env = process.env): SelfhostConfig {
+  issuingApprovalEnvironment(env);
   const bootstrapToken = required(env, "SELFHOST_BOOTSTRAP_TOKEN", true);
   if (Buffer.byteLength(bootstrapToken) < 32) {
     throw new Error("SELFHOST_BOOTSTRAP_TOKEN must be at least 32 bytes");
@@ -640,6 +644,7 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     customerSupport: loadCustomerSupportConfig(env),
     sessionErasureApi: loadSessionErasureApiConfig(env),
     sessionReadMcpReads: loadSessionReadMcpReads(env),
+    directReaderWorkGroups: env.SESSION_READ_DIRECT_WORK_GROUPS?.trim() === "true",
     sessionSearchAgentTokens: loadSessionSearchAgentTokens(env),
     sessionReadMintIncludeRole: loadSessionReadMintIncludeRole(env),
     ...introspection,
