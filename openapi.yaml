@@ -176,6 +176,7 @@ paths:
     post:
       operationId: workspaceSkipVoiceStart
       summary: Exchange a WebRTC offer for a Relay agent voice session
+      description: Unknown fields are ignored. An unrecognized or null voice or persona falls back to the default rather than being refused. Each history turn keeps its newest 2000 Unicode code points.
       security: [{bearerAuth: []}]
       requestBody:
         required: true
@@ -187,9 +188,9 @@ paths:
               properties:
                 sdp: {type: string, maxLength: 65536}
                 agent: {type: string, pattern: '^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'}
-                persona: {type: string, enum: [standard, pirate, noir, hype, narrator]}
-                voice: {type: string, enum: [alloy, ash, ballad, beacon, bossa, cedar, cinder, coral, delta, echo, gleam, marin, meridian, quartz, ripple, sage, shida, shimmer, stone, tempo, verse, vesper, willow]}
-                history: {type: array, maxItems: 20, items: {type: object, required: [role, text], properties: {role: {enum: [user, assistant]}, text: {type: string, maxLength: 2000}}}}
+                persona: {anyOf: [{enum: [standard, pirate, noir, hype, narrator]}, {type: [string, 'null'], description: Any other value falls back to the default}]}
+                voice: {anyOf: [{enum: [alloy, ash, ballad, beacon, bossa, cedar, cinder, coral, delta, echo, gleam, marin, meridian, quartz, ripple, sage, shida, shimmer, stone, tempo, verse, vesper, willow]}, {type: [string, 'null'], description: Any other value falls back to the default}]}
+                history: {type: [array, 'null'], maxItems: 20, items: {type: object, required: [role, text], properties: {role: {enum: [user, assistant]}, text: {type: string, maxLength: 16000}}}}
       responses:
         "201": {description: JSON sessionId, SDP answer and remainingSeconds}
         "429": {description: Concurrent call or monthly voice limit reached}
