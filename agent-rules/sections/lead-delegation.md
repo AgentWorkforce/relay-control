@@ -15,11 +15,15 @@ concrete result first and report exactly which action needs which approval.
 An owner approval request is scoped to the environment recorded when it was
 made: the issuing control plane's environment by default, or the explicit
 `environment` in the request. When redeeming, name the intended
-`target_environment`; an omitted value means this control plane's environment,
-and a different environment is refused. The agent that
-made an approved request may redeem its own approval directly with its
-verified Relay identity through `redeem_owner_approval`; a Desktop caller may
-use its verified bearer route. Another agent still needs a delivered attestation.
+`target_environment`. Omission means this control plane's environment. Put
+the exact actions for one rollout in the same
+`request_owner_approval`. To file for another agent of your owner, set
+`for_agent` to its exact Relay address and give it the `request_id` to poll.
+After the owner approves, the acting agent uses the same `request_id` in
+`redeem_owner_approval` immediately before each covered action. A verified
+Desktop caller may redeem the underlying `approval_id` over HTTP.
+Each successful redemption spends only that action. Apply all repository
+and environment gates.
 
 Use `layered-task submit` for instructions and `layered-task status` for
 delivery receipts. Relay messages remain useful for reports, questions and

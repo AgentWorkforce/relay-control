@@ -1,5 +1,5 @@
 {
-  "version": "2026.12.1",
+  "version": "2026.12.2",
   "bootstrap_version": 1,
   "sources": {
     "grok-inbox": "Agent Relay Cloud's Grok routine prompt, copied in Phase 1 (rendered per grant)",
@@ -69,5 +69,5 @@
       ]
     }
   ],
-  "sections_sha256": "358f58e6aa28b4301993953eb7be51700569496ebbb927c6cc1938746a4b60d0"
+  "sections_sha256": "c47ce97eac4715b6a920d1ea455e9a2fe4d4ecb8a93ef6a02ae8bc2c61d98903"
 }

@@ -1,6 +1,6 @@
 # Reviewed target schema and verification scope
 
-`schema-manifest.json` is a committed reference built from all 133 checked-in
+`schema-manifest.json` is a committed reference built from all 134 checked-in
 Control migrations (including Codex sender adoption, Skip task grants, Grok
 routine receipts, the workspace group directory and the device web-session
 binding, operator-approved OP runtime authority, human inbox requests,
@@ -12,7 +12,7 @@ Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 177 tables and 3,221 logical catalogue objects.
+The mandatory inventory has 177 tables and 3,224 logical catalogue objects.
 
 0135_delegation_approval_environment.sql adds two nullable environment columns
 on approval requests and approvals. Existing rows resolve to the issuing
@@ -220,3 +220,5 @@ names migration. The manifest was regenerated in a fresh synthetic PostgreSQL
 retirement migration retains its original checksum. Native proof adds eight
 catalogue objects relative to main; desktop column positions reflect the
 preceding 0117 columns. No earlier migration was changed.
+
+0136_delegation_approval_delegatee.sql adds three nullable acting-agent columns.

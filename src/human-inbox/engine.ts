@@ -19,6 +19,7 @@ export type InboxActor = {
 };
 export type InboxRow = Record<string, unknown> & {
   id: string; workspace_id: string; owner_user_id: string; requester_agent_id: string; requester_agent_name: string;
+  delegatee_agent_id?: string | null; delegatee_address?: string | null;
   severity: "normal" | "urgent" | "blocking"; created_at: Date | string; expires_at: Date | string | null;
   cancelled_at: Date | string | null; inbox_version: number;
 };
@@ -58,7 +59,8 @@ export function inboxActionDigest(row: InboxRow): string {
   }).sort((a, b) => compareCanonical(a, b)) : null;
   return digest(["owner-inbox-v1", row.workspace_id, row.owner_user_id, row.id,
     actions ?? canonical({ question: row.question, choices: row.choices ?? null }),
-    ...(actions && row.environment != null ? [approvalEnvironment(row.environment as string)] : [])]);
+    ...(actions && row.environment != null ? [approvalEnvironment(row.environment as string)] : []),
+    ...(actions && row.delegatee_agent_id ? [[row.delegatee_agent_id, row.delegatee_address]] : [])]);
 }
 function table(id: string): string {
   if (!INBOX_REQUEST_ID.test(id)) throw new InboxError("not_found", 404);
@@ -91,6 +93,8 @@ export function inboxView(row: InboxRow, owner: InboxOwner, actor: InboxActor, n
     action_digest: inboxActionDigest(row), approve_url: inboxDetailUrl(origin, basePath, owner, row.id),
     ...(kind === "approval" ? { actions: row.actions, note: row.note, single_use: row.single_use,
       ...(row.environment !== undefined ? { environment: approvalEnvironment(row.environment as string | null) } : {}),
+      ...(row.delegatee_agent_id && row.delegatee_address
+        ? { delegatee: { agent_id: row.delegatee_agent_id, address: row.delegatee_address } } : {}),
       approval_id: actor.kind === "reviewer" ? null : row.approval_id,
       decided_at: iso(row.decided_at), replacement_required: row.single_use !== true } : {
       question: row.question, choices: row.choices ?? null, answered_at: iso(row.answered_at),

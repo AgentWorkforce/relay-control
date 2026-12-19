@@ -6,6 +6,7 @@ import type { McpContext } from "./context.js";
 import { setCardInputSchema } from "./relay-agent-cards.js";
 import { CHANNEL_REPLIES_PER_POST, ownerHash, relayFailure, relayService, type RelayToolOperation } from "./relay-participants.js";
 import { workspaceLeaderSelfEnabled } from "./workspace-leader-rollout.js";
+import { approvalDelegateeAddress } from "../delegation/approval-requests.js";
 import { actionClass, approvalEnvironmentSchema } from "../delegation/scope.js";
 
 /**
@@ -254,13 +255,15 @@ export function registerRelayMessaging(base: McpServer, context: McpContext): vo
   server.registerTool("request_owner_approval", {
     description: [
       "Ask your owner to approve exact actions (a Tier O approval request). This grants nothing: it returns a request_id and an approve_url to give your owner, who approves or denies in their own signed-in Agent Relay session. Nothing is approved until they do.",
-      "Poll the request by its request_id. Once approved, redeem one exact action with redeem_owner_approval as the same joined Relay identity. A Desktop-verified client may use the Desktop redeem route. Pass target_environment for the action's environment; if omitted, this control plane's environment applies. A different recipient sends the same actions in owner_approval with approval_ref and attests before redeeming.",
+      "Use for_agent to file for another agent of your owner and give that agent the request_id. The filer and that agent can poll it. Without for_agent, the authenticated requester may redeem directly. With for_agent, only that named agent may redeem.",
+      "One owner decision grants one approval_id. Call redeem_owner_approval with the same request_id immediately before each exact action, or use the Desktop redemption endpoint with the approval_id. Each action is single use. Pass target_environment when the action runs in a different environment.",
       "actions use the owner_approval action shapes: {class, target, conditions?}, one per class and target. The request is made as your own Agent Relay identity, to your own owner.",
       "On an install whose dashboard has no approvals page, this refuses with approvals_unavailable and requests nothing; ask your owner directly instead.",
       "On a relaygate-only install, requester redemption is unavailable, so this tool also refuses with approvals_unavailable before filing a request.",
     ].join(" "),
     inputSchema: {
       actions: z.array(z.record(z.string(), z.unknown())).min(1).max(20).describe("The exact actions to approve, each {class, target, conditions?}."),
+      for_agent: approvalDelegateeAddress.optional().describe("Exact name@machine address of another acting agent of your owner in this workspace."),
       note: z.string().optional().describe("Why you need it, shown to your owner (at most 500 characters). Never put your owner's words here."),
       single_use: z.literal(true).optional().describe("Every new request is single use; false is refused."),
       severity: severitySchema.optional().describe("Inbox priority. Use blocking if dependent work is stopped, urgent for a time-sensitive decision, or normal."),
@@ -274,18 +277,18 @@ export function registerRelayMessaging(base: McpServer, context: McpContext): vo
   }, input => run(service => service.requestOwnerApproval(input)));
 
   server.registerTool("get_owner_approval_request", {
-    description: "Read one of your approval requests: status pending, approved, denied or expired, and the approval_id once your owner approved. Only requests this identity made to your own owner are visible. Poll it; Agent Relay does not message you when it changes.",
+    description: "Read a request you filed or one naming this identity in for_agent. Poll the request_id for its status and the approval_id once your owner approves.",
     inputSchema: { request_id: z.string().regex(/^apq_[A-Za-z0-9]{8,64}$/u),
-      as: as.describe("Optional. The hosted participant name you made the request as, e.g. after reconnecting to a new session; omitted, your session's own identity. Read-only: it joins, renews or changes nothing.") },
+      as: as.describe("Optional. Your own hosted participant name, for example after reconnecting. This read joins, renews and changes nothing.") },
     annotations,
   }, input => run(service => service.ownerApprovalRequest(input.request_id, input.as)));
 
   server.registerTool("redeem_owner_approval", {
-    description: "Redeem one exact action from your own approved request as the same joined Relay identity. Pass request_id, action {class, target}, and target_environment for a different environment. An omitted target_environment means this control plane. A single-use action redeems once; refusal returns a machine-readable reason. Pass as for the named hosted participant that filed the request, including after reconnecting.",
+    description: "Redeem one exact action from an approved request you filed for yourself or that names your joined identity in for_agent. Pass request_id, action {class, target}, and target_environment for a different environment. An omitted target_environment means this control plane. Each action from the same approval can be redeemed once. Pass as to redeem as your named hosted acting participant, including after reconnecting.",
     inputSchema: { request_id: z.string().regex(/^apq_[A-Za-z0-9]{8,64}$/u),
       action: z.object({ class: actionClass, target: z.string().min(1).max(256) }).strict(),
       target_environment: approvalEnvironmentSchema.optional(),
-      as: as.describe("Optional. The hosted participant name used to file this request, such as a verified Cursor run.") },
+      as: as.describe("Optional. Your hosted acting participant name, such as a verified Cursor run.") },
     annotations: { ...annotations, readOnlyHint: false, destructiveHint: true, idempotentHint: false },
   }, input => run(service => service.redeemOwnerApproval(input)));
 
