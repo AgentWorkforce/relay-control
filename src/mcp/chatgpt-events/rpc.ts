@@ -1,3 +1,4 @@
+import { CallbackError } from "./callback.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { LATEST_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS } from "@modelcontextprotocol/sdk/types.js";
@@ -108,6 +109,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         return error(-32601, "Method not found.");
     }
   } catch (cause) {
+    if (cause instanceof CallbackError) return envelope({ error: { code: cause.code, message: cause.message, data: { reason: cause.reason } } });
     if (cause instanceof ChatEventsError) return error(cause.code, cause.message);
     if (cause instanceof McpOAuthAccessRefused || cause instanceof McpOAuthActorRefused) return error(-32003, cause.message, 403);
     throw cause;

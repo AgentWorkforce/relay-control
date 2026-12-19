@@ -1,3 +1,4 @@
+import { postCallback } from "./callback.js";
 import { decryptSecret, encryptSecret, hashSecret, type EncryptionKeyring } from "../../crypto.js";
 import type { Database, SqlExecutor } from "../../database.js";
 import { isChannelDelivery, ownerHash, HOSTED_SOURCE } from "../relay-participants.js";
@@ -437,11 +438,10 @@ export class ChatEventsWorker {
         const { text: _text, ...data } = row.payload.data;
         const { detail: _detail, ...event } = row.payload;
         const body = JSON.stringify({ ...event, data });
-        const response = await (this.options.fetchImpl ?? fetch)(destination.url, {
-          method: "POST", redirect: "error", signal: this.requestSignal(), body,
-          headers: { ...eventHeaders(destination.secret, row.event_id, Math.floor(now.getTime() / 1000), body),
+        const response = await postCallback(destination.url,
+          { ...eventHeaders(destination.secret, row.event_id, Math.floor(now.getTime() / 1000), body),
             "X-MCP-Subscription-Id": row.subscription_id },
-        });
+          body, this.requestSignal(), false, this.options.fetchImpl);
         if (response.ok) status = "delivered";
         await response.body?.cancel();
       } finally {

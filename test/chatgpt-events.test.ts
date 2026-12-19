@@ -53,9 +53,24 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
   await database.query("UPDATE mcp_oauth_sessions SET access_token_expires_at = $2 WHERE grant_id = $1",
     [owner.grantId, new Date(now.getTime() + 7 * 24 * 60 * 60_000)]);
   const world = createRelaycastWorld([]);
+  const verification = { count: 0, fail: false, id: "" };
   const relayFetch: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
     const headers = new Headers(init?.headers);
+    if (url.hostname === "connectors.api.openai.com") {
+      const body = String(init?.body);
+      const { type, challenge } = JSON.parse(body);
+      assert.equal(type, "verification");
+      assert.equal(init?.redirect, "error");
+      const id = headers.get("webhook-id")!;
+      assert.match(id, /^msg_verification_/);
+      const signature = createHmac("sha256", WEBHOOK_KEY)
+        .update(`${id}.${headers.get("webhook-timestamp")}.${body}`).digest("base64");
+      assert.equal(headers.get("webhook-signature"), `v1,${signature}`);
+      verification.count++;
+      verification.id = headers.get("x-mcp-subscription-id")!;
+      return Response.json({ challenge: verification.fail ? "wrong" : challenge });
+    }
     const result = await world.handle(init?.method ?? "GET", url.pathname, url.searchParams,
       (headers.get("authorization") ?? "").replace(/^Bearer /, ""), init?.body ? JSON.parse(String(init.body)) : null, headers.get("idempotency-key"));
     if (url.pathname === "/v1/agent" && result?.status === 200) {
@@ -129,7 +144,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
   const dm = async (to: string, text: string, from = "sender") => cast.sendDirectMessage({
     token: (world.agents.get(from) ?? world.addAgent(from, {})).token, to, text, idempotencyKey: randomUUID(),
   });
-  return { rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base,
+  return { verification, rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base,
     clock: () => now, advance: (ms = 1_000) => { now = new Date(now.getTime() + ms); } };
 }
 
@@ -687,4 +702,22 @@ test("a replacement recovers a retry when the first sender loses its delivery le
   assert.deepEqual(f.callbacks.map(event => [event.path, event.eventId]), [
     ["/first", original.eventId], ["/replacement", original.eventId],
   ]);
+});
+
+test("a signed challenge must succeed before subscription and only verified callbacks are cached", async t => {
+  const f = await fixture(t);
+  f.verification.fail = true;
+  const refused = await f.requestRpc("events/subscribe", {
+    name: "relay.message", arguments: {},
+    delivery: { url: "https://connectors.api.openai.com/probe", secret: WEBHOOK_SECRET },
+  });
+  assert.deepEqual(refused.error, { code: -32015, message: "CallbackEndpointError", data: { reason: "challenge_failed" } });
+  assert.equal((await f.database.query("SELECT id FROM mcp_chat_event_subscriptions")).rows.length, 0);
+  f.verification.fail = false;
+  const sub = await f.subscribe("probe");
+  assert.equal(f.verification.id, sub.id);
+  await f.subscribe("probe");
+  assert.equal(f.verification.count, 2);
+  await f.subscribe("different");
+  assert.equal(f.verification.count, 3);
 });
