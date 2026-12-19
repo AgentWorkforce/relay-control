@@ -2381,6 +2381,7 @@ export function createApp(input: {
       requestObject,
       bearer,
       siteBaseUrl,
+      dashboardUrl: dashboardUrlFor,
       browserOrigins,
     })) {
       return;
