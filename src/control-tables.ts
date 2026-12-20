@@ -154,6 +154,7 @@ export const CONTROL_TABLES: readonly string[] = [
   "skip_voice_calls",
   "shared_session_read_audit",
   "spawned_desktop_actors",
+  "spawned_claude_actors",
   "staff_read_grants",
   "telemetry_counters",
   "telemetry_error_index",

@@ -1,3 +1,4 @@
+import { claudeSigner, toolUseId } from "./support/claude-signer.js";
 import assert from "node:assert/strict";
 import { enableWorkspaceLeaderSelf } from "./support/workspace-leader-rollout.js";
 import { hashSecret } from "../src/crypto.js";
@@ -1007,4 +1008,93 @@ test("verified_native is advertised and refuses ordinary and header-only calls b
   assert.equal((await f.env.database.query("SELECT 1 FROM hosted_relay_participants")).rows.length, 0);
   assert.equal(f.env.world.bodies.some(r => r.path === "/v1/dm" && r.method === "POST"), false);
   assert.equal(value(await f.call("send_relay_message", { to: "peer", text: "legacy" })).from, f.current.name);
+});
+test("only the verified launch and attested Claude session can use a scoped worker", async t => {
+  const f = await spawnedFixture(t);
+  const { env, parent, sourceId, worker, scoped, thread } = f;
+  const invocation = randomUUID();
+  const node = scoped.spawn_node_id;
+  const url = identitiesPath(env.workspaceId);
+  const receipts = async () => (await request(env.origin, url + `?source_id=${sourceId}&spawn_node_id=${node}`,
+    { method: "GET", token: parent.accessToken })).body.spawn_receipts;
+  assert.deepEqual(await receipts(), []);
+  await env.database.query(`INSERT INTO relay_spawns
+    (id,workspace_id,user_id,authority_hash,relaycast_workspace_id,actor_id,idempotency_hash,
+      request_hash,agent_name,cli,node_id,state,invocation_id,worker_id,worker_address,audit)
+    VALUES ($1,$2,$3,'private','rw_primary','launcher',$4,'request',$5,'claude',$6,'ready',$7,$8,$9,'[]')`,
+    [randomUUID(),env.workspaceId,env.ownerId,randomUUID(),worker.name,node,invocation,worker.id,scoped.address]);
+  assert.deepEqual(await receipts(), [{ relay_workspace_id: "rw_primary", invocation_id: invocation, node_id: node, agent_id: worker.id,
+    name: worker.name, address: scoped.address, kind: "claude" }]);
+  const signer = await claudeSigner();
+  const identity = { ...scoped, native_session: { kind: "claude", id: thread }, spawn_invocation_id: invocation };
+  const syncWorker = (item: object) => request(env.origin, url, { method: "PUT", token: parent.accessToken,
+    body: { source_id: sourceId, identities: [item],
+      attestation_key: { kid: signer.kid, alg: "Ed25519", public_key: signer.publicKey } } });
+  assert.equal((await syncWorker({ ...identity, spawn_invocation_id: undefined })).status, 400);
+  assert.equal((await syncWorker({ ...identity, spawn_invocation_id: randomUUID() })).body.synced, 0);
+  assert.equal((await syncWorker({ ...scoped, spawn_invocation_id: invocation })).body.synced, 0);
+  assert.equal((await syncWorker(scoped)).body.synced, 0);
+  assert.equal((await syncWorker(identity)).body.synced, 1);
+  assert.match(error(await f.call("relay_status", {}, thread)), /not synced/);
+  const bearer = desktopSecret();
+  const registered = await request(env.origin, tokensPath(env.workspaceId), {
+    method: "POST", token: parent.accessToken,
+    body: { provider: "claude", installationId: installationId(), accessToken: bearer },
+  });
+  assert.equal(registered.status, 201, registered.raw);
+  const call = async (name: string, args: object = {}) => {
+    const tuid = toolUseId();
+    const proof = await signer.sign({ tool: name, sid: thread, src: sourceId, tuid });
+    const response = await fetch(env.origin + MCP_PATH, {
+      method: "POST", headers: { authorization: `Bearer ${bearer}`, "content-type": "application/json",
+        accept: "application/json, text/event-stream" },
+      body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call",
+        params: { name, arguments: { ...args, _agent_relay_attestation: proof }, _meta: { "claudecode/toolUseId": tuid } } }),
+    });
+    const result = await response.json() as Record<string, any>;
+    assert.equal(response.status, 200, JSON.stringify(result));
+    return result.result;
+  };
+  assert.equal(value(await call("join_relay")).address, scoped.address);
+  assert.equal(value(await call("relay_status")).name, worker.name);
+  await env.database.query("INSERT INTO delegation_policies(workspace_id,delegation_enabled) VALUES ($1,true) ON CONFLICT(workspace_id) DO UPDATE SET delegation_enabled=true",[env.workspaceId]);
+  const action = { class: "config_change", target: `${worker.id}:approval_demo=noop` };
+  const own = value(await call("request_owner_approval", { actions: [action], note: "Test only", idempotency_key: "claude-worker" }));
+  assert.equal(own.requester.agent_id, worker.id);
+  const id = { request_id: own.request_id };
+  assert.equal(value(await call("get_owner_approval_request", id)).status, "pending");
+  assert.match(error(await call("redeem_owner_approval", { ...id, action })), /No approval request/);
+  assert.equal(value(await call("cancel_owner_request", id)).status, "cancelled");
+  await env.database.query("UPDATE relay_spawns SET state='released' WHERE invocation_id=$1", [invocation]);
+  assert.deepEqual(await receipts(), []);
+  assert.match(error(await call("relay_status")), /not synced/);
+  assert.equal((await syncWorker(identity)).body.synced, 0);
+  assert.deepEqual((await env.database.query("SELECT agent_id FROM spawned_claude_actors WHERE agent_id=$1", [worker.id])).rows, []);
+});
+
+
+test("a Codex launch needs its original claim and cannot inherit a replacement", async t => {
+  const f = await spawnedFixture(t);
+  const { env, worker, scoped, thread } = f;
+  const invocation = randomUUID();
+  const identity = { ...scoped, spawn_invocation_id: invocation };
+  await env.database.query(`INSERT INTO relay_spawns
+    (id,workspace_id,user_id,authority_hash,relaycast_workspace_id,actor_id,idempotency_hash,
+      request_hash,agent_name,cli,node_id,state,invocation_id,worker_id,worker_address,audit)
+    VALUES ($1,$2,$3,'private','rw_primary','launcher',$4,'request',$5,'codex',$6,'ready',$7,$8,$9,'[]')`,
+    [randomUUID(),env.workspaceId,env.ownerId,randomUUID(),worker.name,scoped.spawn_node_id,invocation,worker.id,scoped.address]);
+  const sync = () => request(env.origin, identitiesPath(env.workspaceId), { method: "PUT", token: f.parent.accessToken,
+    body: { source_id: f.sourceId, identities: [identity] } });
+  assert.equal((await sync()).body.synced, 1);
+  assert.equal(value(await f.call("join_relay", {}, thread)).address, scoped.address);
+  await env.database.query("UPDATE relay_spawns SET state='releasing' WHERE invocation_id=$1", [invocation]);
+  assert.match(error(await f.call("relay_status", {}, thread)), /not synced/);
+  await env.database.query("UPDATE relay_spawns SET state='ready' WHERE invocation_id=$1", [invocation]);
+  await env.database.query("DELETE FROM fleet_node_owners WHERE id=$1", [f.claimId]);
+  await env.database.query(`INSERT INTO fleet_node_owners
+    (id, workspace_id, organization_id, relaycast_workspace_id, node_id, node_name, user_id)
+    SELECT $1, id, organization_id, relaycast_workspace_id, $2, 'new-node', $3 FROM workspaces WHERE id=$4`,
+    [randomUUID(),scoped.spawn_node_id,env.ownerId,env.workspaceId]);
+  assert.equal((await sync()).body.synced, 0);
+  assert.match(error(await f.call("relay_status", {}, thread)), /not synced/);
 });

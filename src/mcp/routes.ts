@@ -612,7 +612,7 @@ export function createMcpHandler(input: {
       now: input.now,
       ...(chatEvents ? { chatEventsEndpoint: new URL(`/cloud${CHATGPT_EVENTS_PATH}`, config.publicBaseUrl).href } : {}),
       desktopCall,
-      verifyRequesterCredential: tx => provider === "codex"
+      verifyRequesterCredential: tx => provider === "codex" || provider === "claude"
         ? lockDesktopMcpCredential(tx,token,principal,provider) : Promise.resolve(false),
       ...((body as { method?: unknown } | null)?.method === "tools/list" ? { listingTools: true } : {}),
       ...(oauth ? { oauth } : {}),
