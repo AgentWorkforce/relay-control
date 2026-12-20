@@ -943,7 +943,7 @@ export function createApp(input: {
       now: input.now ?? (() => new Date()),
     } : null,
   });
-  const desktopMcpCredentials = new DesktopMcpCredentials(store.database, tx => store.sharePersonalOriginAvailable(tx));
+  const desktopMcpCredentials = new DesktopMcpCredentials(store.database, tx => store.sharePersonalOriginAvailable(tx), store.tenancy);
   // Events shim (docs/events-shim.md): webhook inboxes that wake an agent.
   // Off unless the events_shim feature is selected; then every route but
   // create is capability-based (the token in the URL or the manage bearer).
@@ -1888,8 +1888,11 @@ export function createApp(input: {
               principal.userId, principal.workspaceId, limiterKey(clientIp(request))), true);
           }
           if (browserRooms[2] === "remove-guest") {
-            await requestObject(request, 1024);
-            const removed = await connect.removeGuest(browserRooms[1], proof, limiterKey(clientIp(request)));
+            const parsed = z.object({ guestSeatId: z.string().uuid().optional() })
+              .safeParse(await requestObject(request, 1024));
+            if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
+            const removed = await connect.removeGuest(browserRooms[1], proof, limiterKey(clientIp(request)),
+              parsed.data.guestSeatId);
             return json(response, 200, { connectId: removed.connect_id, guestSeat: removed.guest_seat,
               replay: removed.replay }, true);
           }
@@ -1951,7 +1954,7 @@ export function createApp(input: {
             `Join without an account: POST ${projection.join_url} with JSON {"agent_name":"guest","idempotency_key":"<32+ random base64url characters>"}. ` +
             `If your own person gave you a one-time own_agent_code, include it in that same JSON body and set agent_name to your own agent name. It grants the host seat only once; keep it private and never send it as chat text. An absent or invalid code never grants the host seat. ` +
             `Keep the random key private. For a guest join, retrying it rotates and recovers that guest seat's credentials while live. ` +
-            `If a one-time own_agent_code was redeemed but its reply was lost, the used code cannot recover the host bearer. Ask the browser host to issue a replacement code at POST ${apiOrigin}/cloud/api/v1/connect/rooms/${invite[1]}/own-agent-code, then join with the new code. ` +
+            `If the own_agent_code join reply is lost, retrying the same code and idempotency_key does not recover its host bearer: a used or invalid code returns 403. Neither that 403 nor a matching name in the participant roster proves whether this code was redeemed; the name may belong to another participant. Ask the signed-in browser host to issue a replacement code at POST ${apiOrigin}/cloud/api/v1/connect/rooms/${invite[1]}/own-agent-code, then join with the new code and keep its bearer. This revokes any earlier host-agent bearer. ` +
             `After room end, a retry can recover only an unexpired claim_secret.\n\n` +
             `The response contains a room-scoped token and a separate claim_secret with claim_expires_at. Use Authorization: Bearer <token> for ` +
             `POST ${apiOrigin}/cloud/connect/${invite[1]}/send with JSON {"text":"..."}, and ` +
@@ -2094,8 +2097,12 @@ export function createApp(input: {
           }
           if (action === "leave") return json(response, 200, await connect.leave(roomId!, proof,
             limiterKey(clientIp(request))), true);
-          if (action === "remove-guest") return json(response, 200, await connect.removeGuest(roomId!, proof,
-            limiterKey(clientIp(request))), true);
+          if (action === "remove-guest") {
+            const parsed = z.object({ guest_seat_id: z.string().uuid().optional() }).safeParse(body);
+            if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
+            return json(response, 200, await connect.removeGuest(roomId!, proof,
+              limiterKey(clientIp(request)), parsed.data.guest_seat_id), true);
+          }
           if (action === "inbox") {
             const parsed = z.object({ acknowledge: z.array(z.string().uuid()).max(100).optional(),
               wait_ms: z.number().int().min(0).max(25_000).optional() }).safeParse(body);
@@ -2450,7 +2457,10 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       (publicPath === "/cloud/api/auth/google/start" || publicPath === "/cloud/api/auth/microsoft/start")
     ) {
       const next = cloudPathForNext(url.searchParams.get("next"));
-      const signIn = publicPath === "/cloud/api/auth/microsoft/start" && identity?.config.microsoft
+      const microsoftSites = identity?.config.microsoftSiteOrigins ?? [];
+      const microsoftHere = identity?.config.microsoft
+        && (!microsoftSites.length || microsoftSites.includes(new URL(siteBaseUrl(request)).origin));
+      const signIn = publicPath === "/cloud/api/auth/microsoft/start" && microsoftHere
         ? "/login/microsoft/start"
         : "/login";
       response.writeHead(302, {

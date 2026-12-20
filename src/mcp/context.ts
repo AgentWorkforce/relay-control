@@ -25,6 +25,8 @@ import type { CustomerSupportConnection } from "./customer-support.js";
 import type { GrokRoutines } from "./grok-routines.js";
 import type { AgentRules } from "../agent-rules/service.js";
 import type { RelayLaunchCheck } from "./relay-launch-check.js";
+import type { ActionClass, ApprovalEnvironment } from "../delegation/scope.js";
+import type { RedeemResult } from "../delegation/service.js";
 import type { SessionShareService } from "../sessions/share-service.js";
 import type { ConnectStore } from "../connect/store.js";
 
@@ -59,6 +61,9 @@ export type McpContext = {
   now?: () => Date;
   chatEventsEndpoint?: string;
   desktopCall: DesktopCallContext;
+  /** Server-bound exact bearer recheck. Scoped worker inbox transactions fail
+   * closed if the runtime did not supply this credential adapter. */
+  verifyRequesterCredential?: (tx: SqlExecutor) => Promise<boolean>;
   /** This request is tools/list. A desktop-managed chat is not offered a choice of actor there. */
   listingTools?: boolean;
   /** Present only after the MCP-only OAuth resolver admits its exact resource. */
@@ -128,6 +133,9 @@ export type McpContext = {
      */
     gateClient?: RelaycastClient;
   };
+  /** Redeem the exact approved action as this authenticated MCP request's own Relay identity. */
+  redeemOwnerApproval?: (input: { recipientAgentId: string; recipientToken: string; approvalId: string;
+    action: { class: ActionClass; target: string }; targetEnvironment?: ApprovalEnvironment }) => Promise<RedeemResult>;
   /** Amp control (SELFHOST_AMP_ENABLED); absent when the feature is off. */
   amp?: AmpDeps;
   /** Replicas agents (SELFHOST_REPLICAS_ENABLED); absent when the feature is off. */

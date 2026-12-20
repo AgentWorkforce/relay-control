@@ -1,6 +1,6 @@
 # Reviewed target schema and verification scope
 
-`schema-manifest.json` is a committed reference built from all 132 checked-in
+`schema-manifest.json` is a committed reference built from all 135 checked-in
 Control migrations (including Codex sender adoption, Skip task grants, Grok
 routine receipts, the workspace group directory and the device web-session
 binding, operator-approved OP runtime authority, human inbox requests,
@@ -12,7 +12,24 @@ Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 177 tables and 3,219 logical catalogue objects.
+The mandatory inventory has 179 tables and 3,263 logical catalogue objects.
+
+0138 adds 24 catalogue objects for scoped worker identity. The Claude
+binding adds one table, twelve columns, five constraints and four indexes.
+The Codex binding gains a nullable launch ID and its foreign key. The
+disposable PostgreSQL 15 candidate preserves all 3,239 prior definitions
+and 134 migration hashes.
+
+0136 adds 18 catalogue objects for `spawned_desktop_actors`. The addition
+contains one table, ten columns, three constraints and four indexes. The
+prior 3,221 definitions and 133 migration hashes remain unchanged.
+
+0135_delegation_approval_environment.sql adds two nullable environment columns
+on approval requests and approvals. Existing rows resolve to the issuing
+control plane at read time. New requests and approvals store their configured
+environment. The candidate from the disposable PostgreSQL 15 harness adds only
+these two catalogue objects and the 0135 migration hash; all 3,219 prior
+objects and 132 migration hashes remain unchanged.
 
 0134 adds the `relay_spawn_retirements` table and 13 catalogue objects in total,
 including an index on live `relay_spawns` rows.
