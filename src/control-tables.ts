@@ -80,6 +80,7 @@ export const CONTROL_TABLES: readonly string[] = [
   "human_inbox_quota_locks",
   "human_inbox_outbox",
   "human_inbox_alert_producers",
+  "human_inbox_task_links",
   "grok_bot_answered_messages",
   "grok_bot_events",
   "grok_bot_routines",

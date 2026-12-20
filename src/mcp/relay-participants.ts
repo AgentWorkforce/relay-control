@@ -1,5 +1,6 @@
 import { InboxError } from "../human-inbox/engine.js";
 import * as humanInbox from "../human-inbox/questions.js";
+import { taskLineageSchema, withTaskView, type TaskLineage } from "../human-inbox/task-ledger.js";
 import { DAY_MS } from "./chatgpt-events/protocol.js";
 import { MAX_CHAT_NAMES, pruneChatSessions } from "./chatgpt-events/identities.js";
 import { isBindingOwnedIdentity } from "../messaging/binding-identities.js";
@@ -148,6 +149,7 @@ export const DESKTOP_REPLY_GUIDANCE = "replies will be injected into your sessio
  * recovery step for a hosted agent that reconnected to a new MCP session.
  */
 export const APPROVAL_REQUEST_NOT_FOUND = "No approval request with that id was made by you to your owner in this workspace. If you reconnected to a new session, poll again with as set to the hosted name you made the request as.";
+export const DEDUPE_KIND_CONFLICT = "dedupe_kind_conflict: An open request of the other kind already holds this dedupe_key. Nothing was requested.";
 const CODEX_SENDER_NOT_SYNCED = "The current Codex DM sender is not synced. Update Agent Relay Desktop, check that it is signed in to this workspace, and retry. You can still reply to messages in your original DM conversations.";
 const CODEX_LEGACY_SENDER_GUIDANCE = "This Desktop has not adopted current Codex sender sync. New DMs use the verified original registration. Update Agent Relay Desktop to send as the renamed chat.";
 const CODEX_SENDER_GUIDANCE = {
@@ -2348,16 +2350,19 @@ function createRelayService(context: McpContext) {
       }
       const requests = approvalRequests;
       const owner = approvalRequestOwner();
-      const { as, ...request } = input;
+      const { as, task: rawTask, ...request } = input;
       const parsed = requests.approvalRequestInputSchema.safeParse(request);
       if (!parsed.success) throw new RelayToolError(`invalid_request: ${requests.approvalRequestIssue(parsed.error)}. Nothing was requested.`);
+      const task = rawTask === undefined ? undefined : taskLineageSchema.safeParse(rawTask);
+      if (task && !task.success) throw new RelayToolError(`invalid_request: task: ${task.error.issues[0]?.message ?? "invalid lineage"}. Nothing was requested.`);
       const identity = await requesterIdentity(as, true);
       try {
         return await requests.openApprovalRequest(database, { workspaceId, ownerUserId: owner, authMethod: "hosted_mcp",
           requester: { agentId: identity.agentId, name: identity.name },
           verifyCustody: identity.spawned ? tx => verifyRequesterCustody(tx,identity) : undefined,
-          request: parsed.data, origin: context.origin });
+          request: parsed.data, origin: context.origin, task: task?.data });
       } catch (error) {
+        if (error instanceof InboxError && error.code === "dedupe_kind_conflict") throw new RelayToolError(DEDUPE_KIND_CONFLICT);
         if (error instanceof InboxError) throw new RelayToolError(`${error.code}: Too many new requests; retry after one minute. Nothing was requested.`);
         if (error instanceof requests.ApprovalRequestRefused) throw new RelayToolError(`${error.code}: ${error.message}. Nothing was requested.`);
         if (error instanceof requests.ApprovalRequestMembershipGone) throw new RelayToolError("You are not a current member of this workspace.");
@@ -2379,7 +2384,7 @@ function createRelayService(context: McpContext) {
         requesterAgentId: identity.agentId,
         verifyCustody: identity.spawned ? tx => verifyRequesterCustody(tx,identity) : undefined }) : null;
       if (!found) throw new RelayToolError(APPROVAL_REQUEST_NOT_FOUND);
-      return found;
+      return withTaskView(database, { workspaceId, ownerUserId }, found);
     },
 
     /** The same caller-owned Relay identity and server-held token used for an approval request. */
@@ -2402,20 +2407,21 @@ function createRelayService(context: McpContext) {
         approvalId: request.approval_id, action: input.action, targetEnvironment: input.target_environment });
     },
 
-    async askOwnerQuestion(input: Parameters<typeof humanInbox.openQuestion>[3] & { as?: string }) {
+    async askOwnerQuestion(input: Parameters<typeof humanInbox.openQuestion>[3] & { as?: string; task?: TaskLineage }) {
       if (!context.approvalsPageEnabled) {
         throw new RelayToolError("owner_inbox_unavailable: The owner decision inbox is disabled on this install. "
           + "Report the blocker and continue any independent work.");
       }
       const caller = questionCaller();
-      const { as, ...question } = input;
+      const { as, task, ...question } = input;
       const requester:OwnerRequester|null = agent ? workspaceQuestionRequester(as) : await requesterIdentity(as, true);
       if (!requester) throw new RelayToolError(agentIdentityOnly(agent!.name));
       try {
         const scopedCaller = "ownerUserId" in caller && requester.spawned
           ? {...caller,verifyCustody:(tx:SqlExecutor)=>verifyRequesterCustody(tx,requester)} : caller;
-        return await humanInbox.openQuestion(database, scopedCaller, requester, question, context.now);
+        return await humanInbox.openQuestion(database, scopedCaller, requester, question, context.now, { task });
       } catch (error) {
+        if (error instanceof InboxError && error.code === "dedupe_kind_conflict") throw new RelayToolError(DEDUPE_KIND_CONFLICT);
         if (error instanceof InboxError) throw new RelayToolError(`${error.code}: ${error.code === "inbox_request_rate_limit" ? "Too many new requests; retry after one minute." : error.status === 429 ? "Too many pending questions; wait for a decision or cancel an existing question." : "Invalid question lifetime."}`);
         if (error instanceof humanInbox.InboxKeyConflict) throw new RelayToolError("idempotency_conflict: This request key was used for a different question, severity or lifetime.");
         if (error instanceof humanInbox.InboxMembershipGone) throw new RelayToolError("You are not a current member of this workspace.");

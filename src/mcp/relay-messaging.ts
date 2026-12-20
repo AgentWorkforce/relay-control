@@ -1,4 +1,5 @@
 import { inboxKeySchema, questionIdSchema, questionInputSchema, severitySchema } from "../human-inbox/questions.js";
+import { taskLineageSchema } from "../human-inbox/task-ledger.js";
 import { randomUUID } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -240,6 +241,14 @@ export function registerRelayMessaging(base: McpServer, context: McpContext): vo
     }, () => run(service => service.workspaceLeader(action), "leadership"));
   }
 
+  /**
+   * One-tap Tier O approval requests (Cloud's twin, cloud#6704), after the
+   * channel tools in catalog order. Not offered to a workspace agent identity
+   * token, which has no person to ask (catalog.ts APPROVAL_REQUEST_TOOLS).
+   */
+  const taskLineage = taskLineageSchema.optional().describe("Optional Task Ledger lineage: the task_id this request belongs to, "
+    + "with its group, orchestrator, origin and pull requests. With dedupe_key, an open request holding that key is returned "
+    + "(deduplicated: true) instead of a new one. Lineage is shown to your owner and never grants anything.");
   // Workspace agent credentials may ask questions. Approval and cancellation require a person-bound identity.
   if (context.authMode !== "agent_identity") {
     server.registerTool("cancel_owner_request", {
@@ -264,6 +273,7 @@ export function registerRelayMessaging(base: McpServer, context: McpContext): vo
         expires_in_minutes: z.number().int().optional().describe("How long your owner has to decide: 1 to 1440 minutes, default 60. An issued approval lasts at most one hour and never beyond this original deadline."),
         environment: z.string().regex(/^[a-z][a-z0-9-]{0,63}$/u).optional()
           .describe("Target environment for this approval. Defaults to this control plane's SELFHOST_ENVIRONMENT."),
+        task: taskLineage,
         as: as.describe("Request as your own hosted participant by name (e.g. a Cursor cloud agent run); omitted, your session's own identity."),
       },
       annotations: { ...annotations, readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
@@ -287,7 +297,7 @@ export function registerRelayMessaging(base: McpServer, context: McpContext): vo
   }
   server.registerTool("ask_owner_question", {
     description: "Put a question in your owner's private Agent Relay inbox. Blocking means dependent work is stopped. Urgent means an answer is time-sensitive. Normal is for other requests. Returns request_id and status. Set expires_in_minutes for a deadline returned as expires_at. A retry with the same key and lifetime preserves the deadline. A different lifetime conflicts, including adding or removing one. Use a new key to ask again after expiry.",
-    inputSchema: { ...questionInputSchema.shape, as },
+    inputSchema: { ...questionInputSchema.shape, task: taskLineage, as },
     annotations: { ...annotations, readOnlyHint: false },
   }, input => run(service => service.askOwnerQuestion(input)));
 

@@ -45,10 +45,12 @@ Every role on a record or an event has its **own** principal field. Each field i
 
 | Hook | relay-control | Cloud drizzle | Contents |
 |---|---|---|---|
-| 1 | `0135_human_inbox_task_links.sql` | `0518_human_inbox_task_links.sql` | `human_inbox_task_links` |
-| 2 | `0136_human_inbox_task_controllers.sql` | `0519_human_inbox_task_controllers.sql` | `human_inbox_task_controllers`, `human_inbox_resolutions` |
-| 3 | `0137_human_inbox_events.sql` | `0520_human_inbox_events.sql` | `human_inbox_events`, `human_inbox_event_deliveries`, trigger functions |
+| 1 | `0142_human_inbox_task_links.sql` | `0528_human_inbox_task_links.sql` | `human_inbox_task_links` |
+| 2 | `0143_human_inbox_task_controllers.sql` | `0529_human_inbox_task_controllers.sql` | `human_inbox_task_controllers`, `human_inbox_resolutions` |
+| 3 | `0144_human_inbox_events.sql` | `0530_human_inbox_events.sql` | `human_inbox_events`, `human_inbox_event_deliveries`, trigger functions |
 | 4 | none | none | Uses the hook 1 columns |
+
+Renumbered on 2026-12-20 after relay-control#497 landed `0141_relay_tasks` (main now ends at `0141`) and Cloud landed `0526_relay_tasks` (`migration-assignment:check` recommended `0528`). The original 2026-12-18 reservations below were `0135`–`0137` and `0518`–`0520`.
 
 Collision check on 2026-12-18:
 - **relay-control:** main ends at `0134`. Open PRs #476, #481 and #486 claim `0121`, #485 and #490 claim `0122`, #497 claims `0124`, and #466 claims `0112` and `0116`. None claims `0135`–`0137`. Those open PRs already collide with main and must renumber above whatever lands first. If one lands first in `0135`–`0137`, this stack renumbers.
@@ -398,7 +400,7 @@ The payload never carries the answer text, the question, the actions, `approval_
 | Item | relay-control | Cloud |
 |---|---|---|
 | Portable module | `src/human-inbox/task-ledger.ts` | `packages/web/lib/human-inbox/task-ledger.ts` (byte-identical; CI `cmp` added to parity) |
-| SQL | `migrations/0135`–`0137` | `packages/web/drizzle/0518`–`0520` (same statements, `--> statement-breakpoint` separators, journal entries, drizzle schema and snapshot) |
+| SQL | `migrations/0142`–`0144` | `packages/web/drizzle/0528`–`0530` (same statements, `--> statement-breakpoint` separators, journal entries, drizzle schema and snapshot) |
 | Routes | `src/delegation/routes.ts` | `app/api/v1/workspaces/[workspaceId]/delegates/inbox/{requests/[requestId]/resolve,requests/[requestId]/dismiss,escalations,events/{claim,ack,replay},events,task-controllers/…}/route.ts` (thin wrappers) |
 | MCP | `src/mcp/relay-messaging.ts`, `relay-participants.ts`, `catalog.ts` | `packages/web/lib/mcp/{owner-inbox,relay-tools,tool-catalog}.ts` |
 | OpenAPI | `openapi.yaml` | `packages/web/lib/human-inbox/openapi.ts` |
