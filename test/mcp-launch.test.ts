@@ -37,9 +37,11 @@ const KEYRING = { active: { id: "test-key", key: Buffer.alloc(32, 7) } };
 
 function node(id: string, name: string, options: { machine?: string; kind?: "desktop" | "broker" | null; teammates?: boolean; live?: boolean;
   harnesses?: string[]; max?: number; active?: number; memory?: { availableGiB: number; totalGiB: number }; profiles?: boolean;
-  usage?: Record<string, Record<string, unknown>> } = {}) {
+  fullAccess?: boolean | Record<string, boolean>; defaults?: boolean; usage?: Record<string, Record<string, unknown>> } = {}) {
   const configured: Record<string, unknown> = {};
   if (options.machine) configured.machine = options.machine;
+  const fullAccessFor = (harness: string) =>
+    typeof options.fullAccess === "object" ? options.fullAccess[harness] : options.fullAccess;
   // A fresh relay-node sample (metadata.live) when the test gives one.
   const live = options.memory ? { live: { observed_at: new Date().toISOString(), resources: { cpus: 8, load_1m: 1,
     memory_available_bytes: options.memory.availableGiB * 1024 ** 3, memory_total_bytes: options.memory.totalGiB * 1024 ** 3 } } } : {};
@@ -48,9 +50,11 @@ function node(id: string, name: string, options: { machine?: string; kind?: "des
   return {
     id, name, live: options.live ?? true, handlers_live: options.live ?? true,
     active_agents: options.active ?? 0, max_agents: options.max ?? 0, reserved_agents: 0,
-    capabilities: [...(options.harnesses ?? ["codex", "claude"]).map(harness => ({ name: `spawn:${harness}`,
-      metadata: { configured, ...(options.usage?.[harness] ? { live: { ...live.live, usage: options.usage[harness] } } : live) } })),
-      ...(options.profiles ? [{ name: "relay:spawn-approval-profile:v1" }] : [])],
+    capabilities: [...(options.harnesses ?? ["codex", "claude"]).map(harness => ({ name: `spawn:${harness}`, metadata: {
+      configured: { ...configured, ...(fullAccessFor(harness) === undefined ? {} : { full_access: fullAccessFor(harness) }) },
+      ...(options.usage?.[harness] ? { live: { ...live.live, usage: options.usage[harness] } } : live) } })),
+      ...(options.profiles ? [{ name: "relay:spawn-approval-profile:v1" }] : []),
+      ...(options.defaults ? [{ name: "relay:spawn-approval-default:v1" }] : [])],
     tags: ["repo:acme/app"],
   };
 }
@@ -301,6 +305,184 @@ test("targets: only this workspace's relay nodes and claims; unclaimed desktops 
   assert.equal(byId.get("broker")!.allowed, true);
   // The other workspace's node is never listed, and its key is never used.
   assert.equal(env.world.bodies.filter(body => body.path === "/v1/nodes").length, 1);
+});
+
+test("an omitted approval profile says what it comes to on a node that reports its default", async (t) => {
+  const env = await setup(t);
+  // Per harness: Codex off, Claude on.
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, defaults: true, fullAccess: { codex: false, claude: true } })]);
+  await env.claim("node-1");
+  const client = await env.connect();
+  const targets = data(await client.callTool({ name: "list_relay_spawn_targets", arguments: {} })).targets as Array<Record<string, any>>;
+  assert.deepEqual(targets[0]!.full_access, { codex: false, claude: true });
+  env.world.spawnOutcome.mode = "pending";
+  const receipt = data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") }));
+  assert.equal(receipt.approval_profile, "node_default");
+  assert.equal(receipt.node_default_profile, "requester");
+  assert.equal(receipt.full_access_available, false);
+  assert.match(String(receipt.full_access_note), /unless the machine owner turned approvals from spawning agents off/);
+  assert.match(String(receipt.full_access_note), /spawn settings/);
+  assert.equal("approval_profile" in env.world.bodies.find(body => body.path === "/v1/actions/spawn/invoke")!.body!.input, false);
+  const status = data(await client.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } }));
+  assert.equal(status.node_default_profile, "requester");
+  const claude = data(await client.callTool({ name: "spawn_relay_agent",
+    arguments: launch("node-1", { name: "worker-claude", idempotency_key: "claude-key-1", cli: "claude" }) }));
+  assert.equal(claude.node_default_profile, "full_access");
+  assert.equal("full_access_note" in claude, false);
+  // An explicit profile records no default.
+  const explicit = data(await client.callTool({ name: "spawn_relay_agent",
+    arguments: launch("node-1", { name: "worker-explicit", idempotency_key: "explicit", approval_profile: "requester" }) }));
+  assert.equal("node_default_profile" in explicit, false);
+});
+
+test("a node that advertises full access but not its default gets no described default", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, fullAccess: false })]);
+  await env.claim("node-1");
+  const client = await env.connect();
+  const receipt = data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") }));
+  assert.equal(receipt.approval_profile, "node_default");
+  assert.equal("node_default_profile" in receipt, false);
+  assert.equal("full_access_note" in receipt, false);
+  const rows = await env.database.query<{ audit: Array<Record<string, unknown>> }>("SELECT audit FROM relay_spawns WHERE id = $1", [receipt.spawn_id]);
+  assert.equal("full_access" in rows.rows[0]!.audit[0]!, false);
+});
+
+test("once ready, the node's own approval profile replaces what the target advertised", async (t) => {
+  const env = await setup(t);
+  // Advertised on; the node applied requester (full access turned off since), with a note it is not trusted to word.
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, defaults: true, fullAccess: true })]);
+  env.world.spawnOutcome.output = { approval_profile: "requester", approval_profile_source: "node_default",
+    prompts_to: "spawning_agent", full_access_note: "free text token at_secret" };
+  await env.claim("node-1");
+  const client = await env.connect();
+  const receipt = data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") }));
+  const status = data(await client.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } }));
+  assert.equal(status.status, "ready");
+  assert.equal(status.applied_approval_profile, "requester");
+  assert.equal(status.applied_approval_profile_source, "node_default");
+  assert.equal(status.node_default_profile, "requester");
+  assert.equal(status.prompts_to, "spawning_agent");
+  assert.equal(status.full_access_available, false);
+  assert.match(String(status.full_access_note), /go to the agent that spawned it/);
+  assert.doesNotMatch(JSON.stringify(status), /at_secret/);
+  const rows = await env.database.query<{ audit: Array<Record<string, any>> }>("SELECT audit FROM relay_spawns WHERE id = $1", [receipt.spawn_id]);
+  const ready = rows.rows[0]!.audit.find(entry => entry.event === "ready")!;
+  assert.deepEqual(ready.applied, { approval_profile: "requester", approval_profile_source: "node_default", prompts_to: "spawning_agent" });
+});
+
+test("once ready, a profile the node says was requested is not called the default", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, defaults: true, fullAccess: false })]);
+  env.world.spawnOutcome.output = { approval_profile: "full_access", approval_profile_source: "requested" };
+  await env.claim("node-1");
+  const client = await env.connect();
+  const receipt = data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") }));
+  const status = data(await client.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } }));
+  assert.equal(status.status, "ready");
+  assert.equal(status.applied_approval_profile, "full_access");
+  assert.equal(status.applied_approval_profile_source, "requested");
+  for (const field of ["node_default_profile", "full_access_available", "full_access_note"]) {
+    assert.equal(field in status, false, field);
+  }
+});
+
+test("once ready, a node that does not report its default gets no described default", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, fullAccess: false })]);
+  env.world.spawnOutcome.output = { approval_profile: "requester", approval_profile_source: "node_default", prompts_to: "machine_owner" };
+  await env.claim("node-1");
+  const client = await env.connect();
+  const receipt = data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") }));
+  const status = data(await client.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } }));
+  assert.equal(status.status, "ready");
+  assert.equal(status.applied_approval_profile, "requester");
+  assert.equal(status.prompts_to, "machine_owner");
+  assert.equal("node_default_profile" in status, false);
+  assert.equal("full_access_available" in status, false);
+  assert.equal("full_access_note" in status, false);
+});
+
+test("once ready, a node that reports no applied profile gets no described default, not the advertisement", async (t) => {
+  const env = await setup(t);
+  // Advertised full access with the default contract, but the ready answer carries no applied profile.
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, defaults: true, fullAccess: true })]);
+  env.world.spawnOutcome.output = {};
+  await env.claim("node-1");
+  const client = await env.connect();
+  const receipt = data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") }));
+  const status = data(await client.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } }));
+  assert.equal(status.status, "ready");
+  assert.equal(status.approval_profile, "node_default");
+  for (const field of ["applied_approval_profile", "node_default_profile", "prompts_to", "full_access_available", "full_access_note"]) {
+    assert.equal(field in status, false, field);
+  }
+  const rows = await env.database.query<{ audit: Array<Record<string, unknown>> }>("SELECT audit FROM relay_spawns WHERE id = $1", [receipt.spawn_id]);
+  assert.equal(rows.rows[0]!.audit[0]!.full_access, true);
+});
+
+test("a launch that failed before readiness describes no default", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, defaults: true, fullAccess: false })]);
+  env.world.spawnOutcome.mode = "failed";
+  await env.claim("node-1");
+  const client = await env.connect();
+  const spawned = await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") });
+  const receipt = spawned.structuredContent as Record<string, any>;
+  // While the launch is under way, the advertised default is described.
+  assert.equal(receipt.node_default_profile, "requester");
+  const status = (await client.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } })).structuredContent as Record<string, any>;
+  assert.equal(status.status, "failed");
+  assert.equal(status.approval_profile, "node_default");
+  for (const field of ["node_default_profile", "full_access_available", "full_access_note"]) {
+    assert.equal(field in status, false, field);
+  }
+  const rows = await env.database.query<{ audit: Array<Record<string, unknown>> }>("SELECT audit FROM relay_spawns WHERE id = $1", [receipt.spawn_id]);
+  assert.equal(rows.rows[0]!.audit[0]!.full_access, false);
+});
+
+for (const promptsTo of ["spawning_agent", "machine_owner", undefined]) {
+  test(`once ready, an applied interactive default passes through without a full-access note (prompts_to ${promptsTo})`, async (t) => {
+    const env = await setup(t);
+    // A node that reports its default, but not this harness's full-access setting.
+    env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, defaults: true })]);
+    env.world.spawnOutcome.output = { approval_profile: "interactive", approval_profile_source: "node_default",
+      ...(promptsTo ? { prompts_to: promptsTo } : {}) };
+    await env.claim("node-1");
+    const client = await env.connect();
+    const receipt = data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") }));
+    const rows = await env.database.query<{ audit: Array<Record<string, unknown>> }>("SELECT audit FROM relay_spawns WHERE id = $1", [receipt.spawn_id]);
+    assert.equal(rows.rows[0]!.audit[0]!.approval_default, true);
+    assert.equal("full_access" in rows.rows[0]!.audit[0]!, false);
+    const status = data(await client.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } }));
+    assert.equal(status.applied_approval_profile, "interactive");
+    assert.equal(status.node_default_profile, "interactive");
+    if (promptsTo) assert.equal(status.prompts_to, promptsTo);
+    else assert.equal("prompts_to" in status, false);
+    assert.equal("full_access_available" in status, false);
+    assert.equal("full_access_note" in status, false);
+  });
+}
+
+test("the note says a harness the node refuses prompts for refuses what would ask", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, defaults: true, fullAccess: false, harnesses: ["opencode"] })]);
+  env.world.spawnOutcome.output = { approval_profile: "requester", approval_profile_source: "node_default", prompts_to: "refused" };
+  await env.claim("node-1");
+  const client = await env.connect();
+  const receipt = data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1", { cli: "opencode" }) }));
+  const status = data(await client.callTool({ name: "get_relay_spawn_status", arguments: { spawn_id: receipt.spawn_id } }));
+  assert.match(String(status.full_access_note), /refused or cannot be answered remotely/);
+});
+
+test("an omitted approval profile on a node with full access on reports full access without a note", async (t) => {
+  const env = await setup(t);
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop", { profiles: true, defaults: true, fullAccess: true })]);
+  await env.claim("node-1");
+  const client = await env.connect();
+  const receipt = data(await client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1") }));
+  assert.equal(receipt.node_default_profile, "full_access");
+  assert.equal("full_access_note" in receipt, false);
 });
 
 test("approval profiles: strict discovery, unchanged omission, explicit forwarding, audit and replay isolation", async (t) => {

@@ -28,6 +28,17 @@ export type PlacedTarget = {
   allowed: boolean;
   repositories: string[];
   harness_versions: Record<string, string>;
+  /**
+   * Whether each harness runs spawned agents without permission prompts
+   * (the machine owner's full-access setting), where the node says. It
+   * decides what an omitted approval_profile comes to only on nodes that
+   * advertise `relay:spawn-approval-default:v1`. Where it is off on such a
+   * node, where the prompts go is the node's
+   * call (the spawning agent, or refused for some harnesses such as
+   * opencode), reported at readiness as `prompts_to`. Absent for nodes that
+   * do not say.
+   */
+  full_access?: Record<string, boolean>;
   load: PlacementLoad | null;
   /** Per harness, the subscription usage the node reports; absent when it reports none. */
   usage?: Record<string, HarnessUsage>;
@@ -73,6 +84,7 @@ function candidate(target: RelaySpawnTarget, owner: SpawnNodeOwner | undefined, 
     allowed: decision.allowed,
     repositories: placement.repositories,
     harness_versions: placement.harnessVersions,
+    ...(Object.keys(placement.fullAccess).length > 0 ? { full_access: placement.fullAccess } : {}),
     load: placement.load,
     ...(Object.keys(placement.usage).length > 0 ? { usage: placement.usage } : {}),
     why: why(kind, owner, decision),

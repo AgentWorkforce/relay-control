@@ -18,6 +18,18 @@ export type Placement = {
   teammates: boolean | null;
   repositories: string[];
   harnessVersions: Record<string, string>;
+  /**
+   * Each harness's `metadata.configured.full_access`: whether the machine
+   * owner lets agents spawned there run without permission prompts. Empty
+   * when no harness states it (older nodes). With an omitted approval
+   * profile, nodes that advertise `relay:spawn-approval-default:v1` run a
+   * harness with full access where it is on; other nodes keep their own
+   * default.
+   * Where it is off, the node decides: it may send the harness's prompts to
+   * the spawning agent or refuse them (some harnesses, such as opencode),
+   * and reports which at readiness (`prompts_to`).
+   */
+  fullAccess: Record<string, boolean>;
   load: PlacementLoad | null;
   /** The newest `metadata.live` memory sample across the node's spawn capabilities. */
   memory: MemorySample | null;
@@ -66,6 +78,11 @@ export function spawnPlacement(node: Record<string, unknown>): Placement {
     const version = label(entry.configured?.version, 64) ?? label(entry.live?.version, 64);
     if (version && !(entry.harness in harnessVersions)) harnessVersions[entry.harness] = version;
   }
+  const fullAccess: Record<string, boolean> = {};
+  for (const entry of configured) {
+    const value = entry.configured?.full_access;
+    if (typeof value === "boolean" && !Object.hasOwn(fullAccess, entry.harness)) fullAccess[entry.harness] = value;
+  }
   const usage: Record<string, HarnessUsage> = {};
   for (const entry of configured) {
     // One usage object per `spawn:<harness>` capability (relay-node spawn/wire.rs); the first of a repeated harness wins.
@@ -103,6 +120,7 @@ export function spawnPlacement(node: Record<string, unknown>): Placement {
     teammates: teammates.length === 0 ? null : teammates.every(flag => flag === true),
     repositories: [...repositories].slice(0, MAX_REPOSITORIES),
     harnessVersions,
+    fullAccess,
     load: Object.values(load).some(value => value !== null) ? load : null,
     memory,
     nodeFloorBytes: floors.length === 0 ? null : Math.max(...floors),
