@@ -19,6 +19,8 @@ export type StatusFact = { context: string; state: string; updatedAt?: string | 
 
 /** As Cloud's GitHub reader: never decide on a partial list. */
 const MAX_PAGES = 10;
+/** The whole read (token, pull request, check runs, statuses) has one deadline (as Cloud). */
+export const TASK_PULL_REQUEST_TIMEOUT_MS = 4_000;
 
 export function pullRequestState(pull: { state: string; draft?: boolean; merged?: boolean }): PrState | null {
   if (pull.merged) return "merged";
@@ -84,10 +86,37 @@ export async function readTaskPullRequest(
   github: TaskGithub | undefined,
   workspaceId: string,
   url: string,
+  options: { timeoutMs?: number } = {},
 ): Promise<{ prState: PrState | null; ciState: CiState }> {
   const target = parsePullRequestUrl(url);
   if (!target || !github) return { prState: null, ciState: "unknown" };
+  const deadline = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      deadline.abort();
+      reject(new GithubUnreadable("timeout"));
+    }, options.timeoutMs ?? TASK_PULL_REQUEST_TIMEOUT_MS);
+  });
   try {
+    const work = readWithin(github, workspaceId, target, deadline.signal);
+    work.catch(() => undefined);
+    return await Promise.race([work, expired]);
+  } catch (error) {
+    console.warn("[relay-tasks] pull_request_unreadable", { type: error instanceof Error ? error.name : "unknown" });
+    return { prState: null, ciState: "unknown" };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readWithin(
+  github: TaskGithub,
+  workspaceId: string,
+  target: { owner: string; repo: string; number: number },
+  signal: AbortSignal,
+): Promise<{ prState: PrState | null; ciState: CiState }> {
+  {
     let token: string | null = null;
     try {
       token = await github.token(workspaceId);
@@ -104,7 +133,7 @@ export async function readTaskPullRequest(
           ...(token ? { authorization: `Bearer ${token}` } : {}),
         },
         redirect: "manual",
-        signal: AbortSignal.timeout(10_000),
+        signal,
       });
       if (!response.ok) {
         await response.body?.cancel().catch(() => undefined);
@@ -162,8 +191,5 @@ export async function readTaskPullRequest(
       ),
     ]);
     return { prState: pullRequestState(pull), ciState: ciState(runs, statuses) };
-  } catch (error) {
-    console.warn("[relay-tasks] pull_request_unreadable", { type: error instanceof Error ? error.name : "unknown" });
-    return { prState: null, ciState: "unknown" };
   }
 }

@@ -6,7 +6,7 @@ import type { McpContext } from "./context.js";
 import { relaySpawnDeps, relaySpawnService, RelaySpawnAdmissionError } from "./relay-spawn.js";
 import { ownerHash, RelayToolError } from "./relay-participants.js";
 import { readTaskPullRequest } from "./relay-task-github.js";
-import { pageSessions, redactHiddenAgents, UNAVAILABLE_VISIBILITY } from "./relay-task-visibility.js";
+import { pageSessions, redactHiddenAgents, sessionKey, UNAVAILABLE_VISIBILITY } from "./relay-task-visibility.js";
 import { type SpawnOrchestrator, type RelayAgentRef } from "../messaging/relaycast.js";
 import {
   createTaskInput,
@@ -25,6 +25,9 @@ import {
 } from "./relay-task-input.js";
 
 const taskId = z.string().uuid();
+/** Most pull request reads one workspace may make per minute, and the shortest gap between refreshes of one task (as Cloud). */
+export const PR_READS_PER_WORKSPACE_MINUTE = 30;
+export const PR_REFRESH_MIN_INTERVAL_MS = 30_000;
 type Row = Record<string, unknown> & {
   id: string;
   spawn_id: string | null;
@@ -220,6 +223,29 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
     };
   }
   const redactOne = async (task: TaskView) => (await redact([task])).tasks[0]!;
+  type SpawnReceipt = Record<string, unknown> & {
+    owner?: { agent_ref?: { session?: { source: string | null; sessionId: string } | null } | null } | null;
+  };
+  /**
+   * A task with the spawn receipt that accompanies it, redacted together under one batched check
+   * (as Cloud): the receipt's relay#2499 owner is the same identity as spawn_orchestrator, so a
+   * hidden (or unverifiable) session drops it from the receipt exactly as it is dropped from the task.
+   */
+  async function withReceipt<R extends SpawnReceipt>(taskId: string, receipt: R) {
+    const row = await db.transaction(async (tx) => {
+      await authorize(tx);
+      return read(tx, taskId);
+    });
+    const rendered = view(row);
+    const ownerSession = receipt.owner?.agent_ref?.session ?? null;
+    const sessions = pageSessions([rendered]);
+    if (ownerSession?.source && !sessions.some((ref) => ref.source === ownerSession.source && ref.sessionId === ownerSession.sessionId))
+      sessions.push({ source: ownerSession.source, sessionId: ownerSession.sessionId });
+    const visible = sessions.length === 0 ? new Set<string>() : await visibilityCheck(sessions).catch(() => null);
+    const hidden = !!ownerSession && (!ownerSession.source || !visible ||
+      !visible.has(sessionKey({ source: ownerSession.source, sessionId: ownerSession.sessionId })));
+    return { task: redactHiddenAgents(rendered, visible), spawn: hidden ? { ...receipt, owner: null } : receipt };
+  }
   async function role(tx: SqlExecutor, id: string) {
     return (
       await tx.query(
@@ -267,15 +293,60 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
     );
     if (rows.length === 0) throw new RelayTaskError(400, "parent_not_found");
     if (childId && rows.some((row) => row.id === childId)) throw new RelayTaskError(409, "parent_cycle");
-    if (rows.length > TASK_TREE_MAX_DEPTH) throw new RelayTaskError(409, "parent_too_deep");
+    // The moved task brings its whole subtree: its deepest descendant must stay within the limit.
+    let height = 0;
+    if (childId) {
+      const below = await tx.query<{ height: number | null }>(
+        `WITH RECURSIVE down(id, depth) AS (
+          SELECT id, 0 FROM relay_tasks WHERE workspace_id=$1 AND id=$2
+          UNION ALL
+          SELECT t.id, down.depth + 1 FROM relay_tasks t JOIN down ON t.parent_task_id = down.id
+          WHERE t.workspace_id=$1 AND down.depth < ${TASK_TREE_MAX_DEPTH}
+        ) SELECT max(depth)::int AS height FROM down`,
+        [ws, childId],
+      );
+      height = Number(below.rows[0]?.height ?? 0);
+    }
+    if (rows.length + 1 + height > TASK_TREE_MAX_DEPTH) throw new RelayTaskError(409, "parent_too_deep");
   }
-  /** GitHub is read before the write and never inside a transaction. A value the caller supplied wins. */
+  /**
+   * Reserves one GitHub read against the workspace's budget before the read is
+   * made: a single atomic upsert on the policy row (fixed one-minute window), so
+   * concurrent requests, repeated refreshes of one task and reads whose write
+   * later conflicts all count. False when the budget is spent (as Cloud).
+   */
+  async function reservePullRequestRead() {
+    const { rows } = await db.query<{ reads: number }>(
+      `INSERT INTO relay_task_policies (workspace_id, pr_read_window_start, pr_read_count)
+        VALUES ($1, now(), 1)
+        ON CONFLICT (workspace_id) DO UPDATE SET
+          pr_read_count = CASE WHEN relay_task_policies.pr_read_window_start > now() - interval '1 minute'
+            THEN relay_task_policies.pr_read_count + 1 ELSE 1 END,
+          pr_read_window_start = CASE WHEN relay_task_policies.pr_read_window_start > now() - interval '1 minute'
+            THEN relay_task_policies.pr_read_window_start ELSE now() END
+        RETURNING pr_read_count AS reads`,
+      [ws],
+    );
+    return Number(rows[0]?.reads ?? Number.POSITIVE_INFINITY) <= PR_READS_PER_WORKSPACE_MINUTE;
+  }
+  /** GitHub is read (bounded) before the write and never inside a transaction. A value the caller supplied wins. */
   async function pullRequestColumns(
     prUrl: string | null | undefined,
     explicit: { pr_state?: unknown; ci_state?: unknown },
+    refresh = false,
   ): Promise<Record<string, unknown>> {
     if (prUrl === null) return { pr_state: null, ci_state: null, pr_checked_at: null };
     if (!prUrl) return {};
+    if (!(await reservePullRequestRead())) {
+      // An explicit refresh is refused; a new pr_url is still recorded, with CI unknown until a later refresh.
+      if (refresh) throw new RelayTaskError(429, "pr_refresh_throttled");
+      console.info("[relay-tasks] pull_request_read_throttled");
+      return {
+        ...(explicit.pr_state === undefined ? { pr_state: null } : {}),
+        ...(explicit.ci_state === undefined ? { ci_state: "unknown" } : {}),
+        pr_checked_at: null,
+      };
+    }
     const facts = await readTaskPullRequest(context.taskGithub, ws, prUrl);
     return {
       ...(explicit.pr_state === undefined ? { pr_state: facts.prState } : {}),
@@ -287,20 +358,45 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
     const { refresh_pr, ...data } = (id ? updateTaskInput.parse(raw) : createTaskInput.parse(raw)) as ReturnType<
       typeof updateTaskInput.parse
     > & { title?: string };
+    // Existence and revision are checked before any roster lookup or GitHub read, so a stale request
+    // costs neither; the write below repeats the compare-and-swap.
     const current = await db.transaction(async (tx) => {
       await authorize(tx);
-      return id ? read(tx, id) : undefined;
+      const row = id ? await read(tx, id) : undefined;
+      if (row && (!("revision" in data) || row.revision !== data.revision)) throw new RelayTaskError(409, "revision_conflict");
+      return row;
     });
     const currentUrl = text(current?.pr_url);
     const prUrl = data.pr_url !== undefined ? data.pr_url : currentUrl;
     if (id && refresh_pr && !prUrl) throw new RelayTaskError(400, "pr_url_missing");
-    const pr = !id
-      ? await pullRequestColumns(data.pr_url, data)
+    // The 30 s wait applies whenever the URL is unchanged, including a request that repeats the current
+    // pr_url. The slot is reserved atomically before GitHub is called, so concurrent refreshes of one task
+    // after the wait spend one read, not one each (as Cloud).
+    let slot: { at: Date; previous: unknown } | null = null;
+    if (id && refresh_pr && (data.pr_url === undefined || data.pr_url === currentUrl)) {
+      const at = new Date();
+      const reserved = await db.query(
+        `UPDATE relay_tasks SET pr_checked_at=$3 WHERE workspace_id=$1 AND id=$2
+          AND (pr_checked_at IS NULL OR pr_checked_at <= now() - make_interval(secs => $4)) RETURNING id`,
+        [ws, id, at, PR_REFRESH_MIN_INTERVAL_MS / 1000],
+      );
+      if (!reserved.rows.length) throw new RelayTaskError(429, "pr_refresh_throttled");
+      slot = { at, previous: current?.pr_checked_at ?? null };
+    }
+    const pr = await (!id
+      ? pullRequestColumns(data.pr_url, data)
       : data.pr_url === null
-        ? await pullRequestColumns(null, data)
+        ? pullRequestColumns(null, data)
         : refresh_pr || (data.pr_url !== undefined && data.pr_url !== currentUrl)
-          ? await pullRequestColumns(prUrl, data)
-          : {};
+          ? pullRequestColumns(prUrl, data, Boolean(refresh_pr))
+          : Promise.resolve({})
+    ).catch(async (error) => {
+      // Refused by the workspace budget before any read: give the task's slot back (only if it is still ours).
+      if (slot && error instanceof RelayTaskError && error.code === "pr_refresh_throttled")
+        await db.query("UPDATE relay_tasks SET pr_checked_at=$3 WHERE workspace_id=$1 AND id=$2 AND pr_checked_at=$4",
+          [ws, id, slot.previous, slot.at]);
+      throw error;
+    });
     return db.transaction(async (tx) => {
       await authorize(tx);
       if (data.parent_task_id) await lockTree(tx);
@@ -358,6 +454,8 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
           owner_registration_ref: o.ownerRegistrationRef,
           owner_relay_address: o.ownerRelayAddress,
           owner_spawn_id: null,
+          // A new owner never inherits the previous owner's session unless the same request names one.
+          ...(data.session_id === undefined ? { session_id: null, session_source: null } : {}),
         });
       }
       if (data.orchestrator !== undefined) Object.assign(columns, orchestratorColumns(data.orchestrator));
@@ -416,7 +514,7 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
       const service = relaySpawnService(context, { ...relaySpawnDeps(context), taskAuthority });
       try {
         const spawn = await service[operation](spawnId);
-        return { ...(await get(id)), spawn };
+        return await withReceipt(id, spawn as SpawnReceipt);
       } catch (error) {
         console.warn("Task lifecycle failed", operation, error instanceof RelayToolError ? "refusal" : "unavailable");
         throw error;
@@ -696,7 +794,8 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
         const receipt = (
           await db.query("SELECT * FROM relay_spawns WHERE workspace_id=$1 AND id=$2", [ws, row.spawn_id])
         ).rows[0];
-        if (!receipt) throw new RelayTaskError(409, "task_changed");
+        // A receipt from another workspace (or one already pruned) is never shown or relaunched.
+        if (!receipt) throw new RelayTaskError(409, "spawn_not_found");
         // A repeated request can come from any workspace admin. The stored receipt may hold a worker
         // address or an orchestrator session this caller cannot read, so only launch state is shown (as Cloud).
         const current = await redactOne(view(row));
@@ -712,7 +811,8 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
         if (current !== "owner" && current !== "admin") throw new RelayTaskError(403, "forbidden");
         if (!selected || (await policy(tx))(selected)) throw new RelayTaskError(409, "spawn_target_denied");
         const bound = await tx.query(
-          `UPDATE relay_tasks SET spawn_id=$3,owner_spawn_id=$3,revision=revision+1,updated_at=now()
+          `UPDATE relay_tasks SET spawn_id=$3,owner_spawn_id=$3,revision=revision+1,updated_at=now(),
+            spawn_prior_status=CASE WHEN status='done' THEN NULL ELSE status END
           WHERE workspace_id=$1 AND id=$2 AND revision=$4 AND spawn_id IS NULL AND owner_kind IS NULL AND status<>'done' RETURNING id`,
           [ws, row.id, spawnId, row.revision],
         );
@@ -737,7 +837,7 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
         { ...input, name: "task-" + row.id, task },
         deps.taskKey,
       );
-      return { ...(await get(row.id)), spawn };
+      return await withReceipt(row.id, spawn as SpawnReceipt);
     },
   };
 }

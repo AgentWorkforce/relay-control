@@ -10,7 +10,7 @@
  */
 import { z } from "zod";
 import type { SelfhostConfig } from "../config.js";
-import { postWorkspaceHistory, type HistoryIdentity } from "../sessions/history.js";
+import { postWorkspaceHistory, warmReadToken, type HistoryIdentity } from "../sessions/history.js";
 
 export type SessionRef = { source: string | null; sessionId: string };
 /** `source:sessionId`; a harness source has no colon, so the first colon splits. */
@@ -24,8 +24,14 @@ export type SessionVisibility = (refs: Array<{ source: string; sessionId: string
 
 export const SESSION_VISIBILITY_READER_PATH = "/v1/sessions/visibility";
 export const SESSION_VISIBILITY_TIMEOUT_MS = 4_000;
-/** The most distinct sessions one check sends; a page holds at most three references per task. */
-export const SESSION_VISIBILITY_MAX_REFS = 3_000;
+/** The most distinct sessions one Reader request carries (the contract sent to the sessions pipeline). */
+export const SESSION_VISIBILITY_BATCH = 3_000;
+/**
+ * The most distinct sessions one answer checks: the tree's 5,000-task scope
+ * times the three session references a task can carry (owner, orchestrator,
+ * spawn orchestrator). Larger is refused (fail closed), never cut.
+ */
+export const SESSION_VISIBILITY_MAX_REFS = 15_000;
 const visibleAnswer = z.object({ visible: z.array(z.object({ source: z.string(), sessionId: z.string() }).passthrough()) }).passthrough();
 
 /** Visibility cannot be established: every session-bearing reference is hidden. */
@@ -54,16 +60,26 @@ export function readerSessionVisibility(
       return null;
     }
     try {
-      const body = await postWorkspaceHistory(config, identity, SESSION_VISIBILITY_READER_PATH, { sessions: refs },
-        { timeoutMs: SESSION_VISIBILITY_TIMEOUT_MS });
-      const parsed = visibleAnswer.safeParse(body);
-      if (!parsed.success) {
-        log("[relay-tasks] session_visibility_unavailable", { reason: "contract" });
-        return null;
-      }
-      // Only sessions that were asked about can be made visible.
-      const asked = new Set(refs.map(sessionKey));
-      return new Set(parsed.data.visible.map(sessionKey).filter((key) => asked.has(key)));
+      // One person-bound read token (cached per caller), then the sessions in bounded batches sent
+      // together. Any failed batch fails the whole answer closed.
+      const ask = async (batch: typeof refs) => {
+        const body = await postWorkspaceHistory(config, identity, SESSION_VISIBILITY_READER_PATH, { sessions: batch },
+          { timeoutMs: SESSION_VISIBILITY_TIMEOUT_MS });
+        const parsed = visibleAnswer.safeParse(body);
+        if (!parsed.success) {
+          log("[relay-tasks] session_visibility_unavailable", { reason: "contract" });
+          return null;
+        }
+        // Only sessions that were asked about in this batch can be made visible.
+        const asked = new Set(batch.map(sessionKey));
+        return parsed.data.visible.map(sessionKey).filter((key) => asked.has(key));
+      };
+      await warmReadToken(config, identity);
+      const batches: Array<typeof refs> = [];
+      for (let index = 0; index < refs.length; index += SESSION_VISIBILITY_BATCH) batches.push(refs.slice(index, index + SESSION_VISIBILITY_BATCH));
+      const answers = await Promise.all(batches.map(ask));
+      if (answers.some((answer) => answer === null)) return null;
+      return new Set(answers.flatMap((answer) => answer!));
     } catch (error) {
       log("[relay-tasks] session_visibility_unavailable", { reason: error instanceof Error ? error.name : "unknown" });
       return null;

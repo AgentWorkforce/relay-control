@@ -13,6 +13,7 @@ import { LaunchRetirement } from "../src/mcp/launch-retirement.js";
 import { launcherName, ownerHash } from "../src/mcp/relay-participants.js";
 import { relaySpawnDeps, relaySpawnService, spawnStore } from "../src/mcp/relay-spawn.js";
 import { createRelaycastClient, type RelaycastClient } from "../src/messaging/relaycast.js";
+import { readerSessionVisibility, SESSION_VISIBILITY_BATCH, SESSION_VISIBILITY_MAX_REFS } from "../src/mcp/relay-task-visibility.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { copilotDesktopSetup, identitiesPath } from "./support/copilot-desktop.js";
 import { createRelaycastWorld } from "./support/relaycast-world.js";
@@ -60,12 +61,16 @@ function node(id: string, name: string, options: { machine?: string; kind?: "des
  */
 async function sessionReader(t: TestContext, visible: Set<string>) {
   const visibilityChecks: Array<Array<{ source: string; sessionId: string }>> = [];
+  /** Visibility requests (counted from 1) answered with a 500. */
+  const failing = new Set<number>();
+  const mints: number[] = [];
   const upstream = createServer(async (incoming, response) => {
     const chunks: Buffer[] = [];
     for await (const chunk of incoming) chunks.push(Buffer.from(chunk));
     const url = new URL(incoming.url!, "http://reader.test");
     if (url.pathname === "/internal/v1/session-read/sessions") {
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      mints.push(Date.now());
       response.writeHead(200, { "content-type": "application/json" });
       response.end(JSON.stringify({
         sessionId: "reader-session", userId: body.userId, orgId: body.orgId, workspaceId: body.workspaceId,
@@ -79,6 +84,11 @@ async function sessionReader(t: TestContext, visible: Set<string>) {
       // The batched check: only sessions this person may read come back (keys are source:sessionId).
       const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { workspace: string; sessions: Array<{ source: string; sessionId: string }> };
       visibilityChecks.push(body.sessions);
+      if (failing.has(visibilityChecks.length)) {
+        response.writeHead(500, { "content-type": "application/json" });
+        response.end("{}");
+        return;
+      }
       response.writeHead(200, { "content-type": "application/json", "x-relayhistory-workspace-id": body.workspace });
       response.end(JSON.stringify({ visible: body.sessions.filter(ref => visible.has(`${ref.source}:${ref.sessionId}`)) }));
       return;
@@ -88,7 +98,7 @@ async function sessionReader(t: TestContext, visible: Set<string>) {
   });
   const url = await listen(upstream);
   t.after(() => new Promise<void>((resolve) => { upstream.closeAllConnections(); upstream.close(() => resolve()); }));
-  return { url, visibilityChecks };
+  return { url, visibilityChecks, failing, mints };
 }
 
 async function setup(t: TestContext, options: { launch?: boolean; env?: Record<string, string>; githubFetch?: typeof fetch;
@@ -1300,7 +1310,8 @@ test("Relay task tree mirrors cloud#7091 work-groups/2 M3-M5: parents, agentRefs
       default: return json({ message: "Not Found" }, 404);
     }
   }) as typeof fetch;
-  const reader = await sessionReader(t, new Set(["claude:sess-lead", "codex:s-p"]));
+  const readable = new Set(["claude:sess-lead", "codex:s-p"]);
+  const reader = await sessionReader(t, readable);
   const env = await setup(t, { githubFetch, readerUrl: reader.url });
   env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop")]);
   await env.claim("node-1");
@@ -1324,6 +1335,11 @@ test("Relay task tree mirrors cloud#7091 work-groups/2 M3-M5: parents, agentRefs
   assert.equal(ready.spawn.status, "ready");
   assert.deepEqual(ready.spawn.owner, { name: "lead", agent_id: "ag_lead", agent_ref: leadRef, verified: true });
   assert.equal(ready.spawn.task_id, root.id);
+  // The receipt's relay#2499 owner is redacted with the task: hidden from a caller who cannot read its session.
+  readable.delete("claude:sess-lead");
+  const unreadable = (await call(`/tasks/${root.id}/spawn`)).body;
+  assert.deepEqual([unreadable.spawn.owner, unreadable.task.spawn_orchestrator, unreadable.task.orchestrator], [null, null, null]);
+  readable.add("claude:sess-lead");
   const owned = (await call(`/tasks/${root.id}`)).body.task;
   const journal = (await env.database.query<{ orchestrator: any; task_id: string; worker_address: string }>(
     "SELECT orchestrator, task_id, worker_address FROM relay_spawns WHERE id=$1", [owned.spawn_id])).rows[0]!;
@@ -1357,6 +1373,9 @@ test("Relay task tree mirrors cloud#7091 work-groups/2 M3-M5: parents, agentRefs
   let calls = githubCalls.length;
   const noted = (await call(`/tasks/${child.id}`, "PATCH", { revision: child.revision, next_step: "rerun" })).body.task;
   assert.equal(githubCalls.length, calls, "an unchanged pr_url is not re-read");
+  // An explicit refresh waits 30 s after the last read; past it, GitHub is read again.
+  assert.equal((await call(`/tasks/${child.id}`, "PATCH", { revision: noted.revision, refresh_pr: true })).status, 429);
+  await env.database.query("UPDATE relay_tasks SET pr_checked_at=now() - interval '1 minute' WHERE id=$1", [child.id]);
   const refreshed = (await call(`/tasks/${child.id}`, "PATCH", { revision: noted.revision, refresh_pr: true })).body.task;
   assert.ok(githubCalls.length > calls);
   const cleared = (await call(`/tasks/${missing.id}`, "PATCH", { revision: missing.revision, pr_url: null })).body.task;
@@ -1567,6 +1586,88 @@ test("Relay task tree redacts hidden managers before grouping, counting and pagi
   assert.equal(closedTree.counts.managers, 0);
   const node = closedTree.unmanaged.find((item: any) => item.id === made.id);
   assert.deepEqual([node.owner_agent_name, node.agentRef, node.session_id, node.reports_to], [null, null, null, null]);
+});
+
+test("Session visibility sends 3,000-session batches under one read token, fails the whole answer closed, refuses over 15,000", async t => {
+  const refs = Array.from({ length: 7_001 }, (_, index) => ({ source: index % 2 ? "claude" : "codex", sessionId: `s-${index}` }));
+  const visibleKeys = new Set(refs.filter((_, index) => index % 3 === 0).map(ref => `${ref.source}:${ref.sessionId}`));
+  const reader = await sessionReader(t, visibleKeys);
+  const config = {
+    relayhistoryUrl: reader.url, relayhistoryPublicUrl: reader.url,
+    sessionReadApi: { url: reader.url, publicUrl: reader.url, secret: "session-read-secret-session-read-secret-", mintReaderKind: true },
+  } as unknown as SelfhostConfig;
+  const identity = { userId: randomUUID(), organizationId: randomUUID(), workspaceId: randomUUID(), role: "owner" as const,
+    callerToken: "sh_at_" + randomUUID(), readerKind: "device" as const };
+  const logs: string[] = [];
+  const check = readerSessionVisibility(config, identity, (line, fields) => logs.push(line + " " + JSON.stringify(fields)));
+  // Multi-batch parity: the same answer as one unbounded check, from ceil(7001 / 3000) = 3 requests, one token mint.
+  const answer = await check(refs);
+  assert.equal(SESSION_VISIBILITY_BATCH, 3_000);
+  assert.deepEqual(reader.visibilityChecks.map(batch => batch.length), [3_000, 3_000, 1_001]);
+  assert.deepEqual(reader.visibilityChecks.flat(), refs);
+  assert.equal(reader.mints.length, 1);
+  assert.deepEqual([...answer!].sort(), [...visibleKeys].sort());
+  // Any failed batch fails the whole answer closed (null: every reference hidden), never a partial set.
+  reader.failing.add(reader.visibilityChecks.length + 2);
+  assert.equal(await check(refs), null);
+  // Over 15,000 sessions is refused before any request, never truncated.
+  const before = reader.visibilityChecks.length;
+  const tooMany = Array.from({ length: SESSION_VISIBILITY_MAX_REFS + 1 }, (_, index) => ({ source: "claude", sessionId: `x-${index}` }));
+  assert.equal(await check(tooMany), null);
+  assert.equal(reader.visibilityChecks.length, before);
+  assert.ok(logs.some(line => line.includes("too_many")));
+  // No read scope (no identity) is unavailable too.
+  assert.equal(await readerSessionVisibility(config, null, () => undefined)(refs.slice(0, 2)), null);
+});
+
+test("Relay task PR reads: atomic workspace budget, 30 s refresh wait (also for a resent pr_url), slot given back", async t => {
+  const githubCalls: string[] = [];
+  const githubFetch = (async (input: string | URL | Request) => {
+    const url = new URL(String(input instanceof Request ? input.url : input));
+    githubCalls.push(url.pathname);
+    const json = (body: unknown) => new Response(JSON.stringify(body), { status: 200, headers: { "content-type": "application/json" } });
+    if (/\/pulls\/\d+$/.test(url.pathname)) return json({ state: "open", draft: false, merged: false, head: { sha: "d".repeat(40) } });
+    if (url.pathname.endsWith("/check-runs")) return json({ total_count: 1, check_runs: [{ status: "completed", conclusion: "success" }] });
+    return json({ state: "success", statuses: [] });
+  }) as typeof fetch;
+  const env = await setup(t, { githubFetch });
+  const base = env.origin + "/api/v1/workspaces/" + env.workspaceId;
+  const headers = { authorization: "Bearer " + env.ownerToken, "content-type": "application/json" };
+  const call = async (path: string, method = "GET", body?: unknown) => {
+    const res = await fetch(base + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    return { status: res.status, body: await res.json() as Record<string, any> };
+  };
+  const pr = (n: number) => `https://github.com/acme/app/pull/${n}`;
+  const first = (await call("/tasks", "POST", { title: "PR", pr_url: pr(1) })).body.task;
+  assert.deepEqual([first.pr_state, first.ci_state], ["open", "passing"]);
+  // The 30 s wait applies to an explicit refresh and to a request that resends the same pr_url.
+  assert.deepEqual(await call(`/tasks/${first.id}`, "PATCH", { revision: first.revision, refresh_pr: true }),
+    { status: 429, body: { error: { code: "pr_refresh_throttled" } } });
+  assert.deepEqual(await call(`/tasks/${first.id}`, "PATCH", { revision: first.revision, refresh_pr: true, pr_url: pr(1) }),
+    { status: 429, body: { error: { code: "pr_refresh_throttled" } } });
+  // A stale revision costs no GitHub read.
+  const calls = githubCalls.length;
+  assert.deepEqual(await call(`/tasks/${first.id}`, "PATCH", { revision: first.revision + 5, pr_url: pr(2) }),
+    { status: 409, body: { error: { code: "revision_conflict" } } });
+  assert.equal(githubCalls.length, calls);
+  // The workspace budget: 30 reads a minute, reserved atomically before each read.
+  for (let n = 2; n <= 30; n++) assert.equal((await call("/tasks", "POST", { title: "PR " + n, pr_url: pr(n) })).body.task.ci_state, "passing");
+  const reads = githubCalls.length;
+  const over = (await call("/tasks", "POST", { title: "Over budget", pr_url: pr(31) })).body.task;
+  assert.deepEqual([over.pr_url, over.pr_state, over.ci_state, over.pr_checked_at], [pr(31), null, "unknown", null]);
+  assert.equal(githubCalls.length, reads, "a refused read never calls GitHub");
+  // An explicit refresh past the budget is refused and gives the task's refresh slot back.
+  await env.database.query("UPDATE relay_tasks SET pr_checked_at=now() - interval '1 hour' WHERE id=$1", [first.id]);
+  const before = (await env.database.query<{ pr_checked_at: Date }>("SELECT pr_checked_at FROM relay_tasks WHERE id=$1", [first.id])).rows[0]!.pr_checked_at;
+  assert.deepEqual(await call(`/tasks/${first.id}`, "PATCH", { revision: first.revision, refresh_pr: true }),
+    { status: 429, body: { error: { code: "pr_refresh_throttled" } } });
+  const after = (await env.database.query<{ pr_checked_at: Date }>("SELECT pr_checked_at FROM relay_tasks WHERE id=$1", [first.id])).rows[0]!.pr_checked_at;
+  assert.equal(after.getTime(), before.getTime());
+  // A new window: the read is allowed again.
+  await env.database.query("UPDATE relay_task_policies SET pr_read_window_start=now() - interval '2 minutes' WHERE workspace_id=$1", [env.workspaceId]);
+  const refreshed = (await call(`/tasks/${first.id}`, "PATCH", { revision: first.revision, refresh_pr: true })).body.task;
+  assert.equal(refreshed.ci_state, "passing");
+  assert.ok(Date.parse(refreshed.pr_checked_at) > before.getTime());
 });
 
 test("Relay tasks REST requester launches in_progress, refreshes and releases without implicit GET activity",async t=>{

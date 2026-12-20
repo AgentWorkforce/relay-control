@@ -22,8 +22,9 @@ CREATE TABLE "relay_tasks" (
   "owner_principal_id" text,
   "owner_registration_ref" text,
   "owner_relay_address" text,
-  "spawn_id" uuid REFERENCES "relay_spawns"("id"),
-  "owner_spawn_id" uuid REFERENCES "relay_spawns"("id"),
+  "spawn_id" uuid REFERENCES "relay_spawns"("id") ON DELETE SET NULL,
+  "owner_spawn_id" uuid REFERENCES "relay_spawns"("id") ON DELETE SET NULL,
+  "spawn_prior_status" text,
   "session_id" text,
   "session_source" text,
   "orchestrator_agent_id" text,
@@ -54,6 +55,7 @@ CREATE TABLE "relay_tasks" (
     OR ("owner_kind" = 'agent' AND "owner_agent_name" IS NOT NULL AND "owner_user_id" IS NULL)
     OR ("owner_kind" = 'person' AND "owner_user_id" IS NOT NULL AND "owner_agent_id" IS NULL AND "owner_agent_name" IS NULL)
   ),
+  CONSTRAINT "relay_tasks_spawn_prior_status" CHECK ("spawn_prior_status" IS NULL OR "spawn_prior_status" IN ('todo','in_progress')),
   CONSTRAINT "relay_tasks_not_own_parent" CHECK ("parent_task_id" IS NULL OR "parent_task_id" <> "id"),
   CONSTRAINT "relay_tasks_pr_state" CHECK ("pr_state" IS NULL OR "pr_state" IN ('open','draft','merged','closed')),
   CONSTRAINT "relay_tasks_ci_state" CHECK ("ci_state" IS NULL OR "ci_state" IN ('pending','passing','failing','unknown')),
@@ -65,7 +67,11 @@ CREATE INDEX "relay_tasks_workspace_parent" ON "relay_tasks" ("workspace_id","pa
 CREATE INDEX "relay_tasks_workspace_group" ON "relay_tasks" ("workspace_id","task_group_id") WHERE "task_group_id" IS NOT NULL;
 CREATE TABLE "relay_task_policies" (
   "workspace_id" uuid PRIMARY KEY REFERENCES "workspaces"("id") ON DELETE CASCADE,
-  "denied_node_patterns" jsonb NOT NULL DEFAULT '["ip-10-*"]'::jsonb
+  "denied_node_patterns" jsonb NOT NULL DEFAULT '["ip-10-*"]'::jsonb,
+  -- The workspace's GitHub pull request read budget: a fixed one-minute window,
+  -- reserved atomically before each read.
+  "pr_read_window_start" timestamptz,
+  "pr_read_count" integer NOT NULL DEFAULT 0
 );
 -- Spawn provenance from relay#2499's spawn answer: output.owner (the agent that
 -- spawned the worker, provenance only, never authority) and output.task_id.
@@ -82,7 +88,9 @@ BEGIN
     WHERE workspace_id=NEW.workspace_id AND owner_spawn_id=NEW.id AND spawn_id=NEW.id;
   ELSIF NEW.state IN ('failed','released') THEN
     UPDATE relay_tasks SET owner_kind=NULL, owner_agent_name=NULL, owner_agent_id=NULL, owner_spawn_id=NULL,
-      status=CASE WHEN status='done' OR owner_kind IS NULL THEN status ELSE 'todo' END,
+      owner_principal_id=NULL, owner_registration_ref=NULL, owner_relay_address=NULL,
+      -- Restore the unfinished status the task had before this launch; completion is kept.
+      status=CASE WHEN owner_kind IS NULL THEN status WHEN status='done' THEN 'done' ELSE COALESCE(spawn_prior_status,'todo') END,
       revision=revision+1, updated_at=now()
     WHERE workspace_id=NEW.workspace_id AND owner_spawn_id=NEW.id AND spawn_id=NEW.id;
   END IF;

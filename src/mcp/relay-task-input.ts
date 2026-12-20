@@ -184,6 +184,8 @@ export function orchestratorColumns(orchestrator: z.infer<typeof taskOrchestrato
     orchestrator_session_id: orchestrator?.session_id ?? null,
   };
 }
+/** Stored states a passed due date overrides: a stale "on track" must never hide an overdue task. */
+const OPTIMISTIC_RECONCILE_STATES = new Set(["on_track", "due_soon", "unknown"]);
 /**
  * The derived reconcile state when no reconciler has set one (as Cloud):
  * settled tasks are completed; otherwise the due date decides.
@@ -193,8 +195,9 @@ export function derivedReconcileState(
   now = new Date(),
 ) {
   if (input.status === "done") return "completed";
+  // A stale optimistic state never hides an overdue task (as Cloud).
+  if (input.overdue && (!input.stored || OPTIMISTIC_RECONCILE_STATES.has(input.stored))) return "overdue";
   if (input.stored) return input.stored;
-  if (input.overdue) return "overdue";
   if (input.dueAt && input.dueAt.getTime() - now.getTime() <= TASK_DUE_SOON_MS) return "due_soon";
   return input.dueAt ? "on_track" : "unknown";
 }

@@ -91,12 +91,31 @@ a verified one. A spawn answer whose `output.task_id` names another task is
 ignored. Neither is authority: they grant no owner input, approval or
 release, and consumers must not treat them as such.
 
+Changing `owner` clears `session_id`/`session_source` unless the same request
+sets them, so a new owner never inherits the previous owner's chat. A
+launched worker's Desktop session and address stand in only while that launch
+still owns the task.
+
 ### Pull request, CI and reconcile state
 
 `pr_url` accepts only `https://github.com/{owner}/{repo}/pull/{number}`.
 Setting or changing it, or PATCH `refresh_pr: true`, reads the pull request
 through the workspace's GitHub connection (App installation or OAuth) when it
-has one, else the public API, before the write:
+has one, else the public API, before the write, after the
+task's existence and `revision` are checked (a stale request makes no GitHub
+call and makes no roster lookup). The whole read (connection token, pull
+request, check runs, statuses) has one 4 second deadline. A workspace makes at
+most 30 reads a minute, reserved atomically on its `relay_task_policies` row
+(`pr_read_window_start`, `pr_read_count`, a fixed one-minute window) before
+each GitHub call, so concurrent requests, repeated refreshes of one task and
+reads whose write later conflicts all count. Past that an explicit
+`refresh_pr` returns 429 `pr_refresh_throttled`, and a new `pr_url` is still
+recorded with `ci_state: "unknown"`. One task refreshes at most every 30
+seconds, including a `refresh_pr` that resends the same `pr_url` (429
+`pr_refresh_throttled`). Only repositories the workspace's GitHub connection (or the public API) can
+read are known; others read as unknown. Any workspace member can therefore
+learn the PR and CI state of a repository that connection covers, including
+private ones: this is deliberate, since the connection is the workspace's own. The resulting values are:
 `pr_state` is `open | draft | merged | closed`; `ci_state` is
 `pending | passing | failing | unknown` from the head commit's GitHub Check
 Runs, falling back to commit statuses (latest per context) when the head has
@@ -107,11 +126,10 @@ check runs. An unreadable pull request records `pr_state: null` and
 
 `reconcile_state` is `on_track | due_soon | overdue | stalled | dropped |
 blocked_on_decision | completed | unknown`. A completed task is always
-`completed`. Otherwise a stored value (set by a reconciler) wins, else it is
-derived from the due date: `overdue`, `due_soon` (within 24 hours,
-`TASK_DUE_SOON_MS`; provisional, work-groups/2 did not lock it),
-`on_track`, or `unknown` without a due date. Nothing derives `stalled`,
-`dropped` or `blocked_on_decision`; a reconciler stores them. `last_update_at` is the last
+`completed`. Once a task is overdue, an optimistic stored value (`on_track`,
+`due_soon`, `unknown`) reads `overdue`. Otherwise a stored value (set by a
+reconciler) wins, else it is derived from the due date: `overdue`, `due_soon`
+(within 24 hours, `TASK_DUE_SOON_MS`; provisional), `on_track`, or `unknown` without a due date. `last_update_at` is the last
 create/patch time; launch-state syncs change only `updated_at`.
 
 `due_at` accepts and returns either `YYYY-MM-DD` (a calendar date, preserved
@@ -194,7 +212,9 @@ Under `/api/v1/workspaces/{ws}`:
   **Visibility** (approved 2026-12-20): an agent reference is hidden when its
   session is not visible to the caller through the sessions Reader, the same
   person-bound boundary `GET /session-intel/work-groups` uses. Control makes one
-  batched Reader check per page (`POST /v1/sessions/visibility`
+  batched Reader check per answer: 3,000 sessions per request under one read
+  token, up to 15,000 sessions (more is refused, fail closed, never cut), and
+  any failed batch fails the whole answer closed (`POST /v1/sessions/visibility`
   `{"workspace","sessions":[{"source","sessionId"}]}` answering
   `{"visible":[{"source","sessionId"}]}`) with a person-bound read-only
   assertion (Control: the person-bound read token minted for this user,
@@ -258,8 +278,14 @@ reserved/unknown outcomes; `error` for a terminal structured spawn failure;
 `alternatives` on an initial terminal rejection. An accepted receipt assigns
 the agent and marks the task in progress, including tasks that were already unassigned and `in_progress`. Reservation records permission for the first automatic assignment; a later manual owner edit clears it, preventing readiness from undoing a manual unassignment. A failed launch leaves initial
 ownership/status unchanged. Later failure or release clears only ownership
-assigned by that spawn; a manual reassignment clears the spawn provenance.
-Completed status is preserved.
+assigned by that spawn and restores the unfinished status the task had when
+the launch was reserved (`todo` or `in_progress`); a manual reassignment
+clears the spawn provenance. Completed status is preserved. Task references
+to a launch are cleared (`ON DELETE SET NULL`) if launches are ever pruned; a
+task whose recorded launch is missing or belongs to another workspace returns
+409 `spawn_not_found` from spawn. Spawn, status and release receipts carry
+the relay#2499 `owner` only when the caller can see its session (it is
+redacted together with the task under one visibility check).
 
 The brief contains title, notes, due date, task ID, and instructions to report
 completion via `update_relay_task`. Idempotency key is exactly `task:{id}`.

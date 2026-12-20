@@ -38,6 +38,7 @@ test("reconcile_state as Cloud: completed, then a stored state, then the due dat
   assert.equal(TASK_DUE_SOON_MS, 24 * 60 * 60 * 1000);
   assert.equal(derive({ status: "done", stored: "stalled" }), "completed");
   assert.equal(derive({ stored: "stalled", overdue: true }), "stalled");
+  assert.equal(derive({ stored: "on_track", overdue: true }), "overdue", "a stale optimistic state never hides an overdue task");
   assert.equal(derive({ overdue: true, dueAt: new Date("2026-12-19T00:00:00Z") }), "overdue");
   assert.equal(derive({ dueAt: new Date(now.getTime() + TASK_DUE_SOON_MS) }), "due_soon");
   assert.equal(derive({ dueAt: new Date(now.getTime() + TASK_DUE_SOON_MS + 1) }), "on_track");

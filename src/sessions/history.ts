@@ -129,6 +129,11 @@ async function readToken(
   return nativeReadToken(config, identity, cache, key, now, cached);
 }
 
+/** Mints (or reuses) this person's read token now, so concurrent reads that follow share one mint. */
+export async function warmReadToken(config: SelfhostConfig, identity: HistoryIdentity): Promise<void> {
+  await readToken(config, identity);
+}
+
 export function forgetHistoryTokens(config: SelfhostConfig): void {
   tokenCaches.delete(config);
 }

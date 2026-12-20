@@ -12,9 +12,9 @@ Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 181 tables and 3,338 logical catalogue objects.
+The mandatory inventory has 181 tables and 3,342 logical catalogue objects.
 
-0139 adds 75 catalogue objects for Relay Tasks, mirroring Cloud's
+0139 adds 79 catalogue objects for Relay Tasks, mirroring Cloud's
 0526_relay_tasks: the `relay_tasks` and `relay_task_policies` tables with
 their columns, ownership/status/PR/CI/reconcile checks, the parent foreign
 key, keys and indexes, the
