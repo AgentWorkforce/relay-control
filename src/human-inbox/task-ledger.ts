@@ -178,7 +178,7 @@ export const DEDUPE_REPLAY_RETENTION_MS = 30 * 86_400_000;
  * replay older than DEDUPE_REPLAY_RETENTION_MS whose request is no longer
  * pending is deleted; a retry with its key after that files a new request.
  */
-export async function pruneDedupeReplays(deps: TaskLedgerDeps, limit = 100, signal?: AbortSignal): Promise<number> {
+export async function pruneDedupeReplays(deps: TaskLedgerDeps, limit = 100): Promise<number> {
   if (!Number.isInteger(limit) || limit < 1 || limit > 500) throw new InboxError("invalid_request", 400);
   return deps.database.transaction(async tx => {
     await tx.query("SELECT set_config('lock_timeout', '250ms', true), set_config('statement_timeout', '1s', true)");
@@ -194,7 +194,7 @@ export async function pruneDedupeReplays(deps: TaskLedgerDeps, limit = 100, sign
       WHERE d.workspace_id=old.workspace_id AND d.owner_user_id=old.owner_user_id AND d.requester_agent_id=old.requester_agent_id
         AND d.item_kind=old.item_kind AND d.idempotency_ref=old.idempotency_ref RETURNING 1`,
     [new Date(now.getTime() - DEDUPE_REPLAY_RETENTION_MS), now, limit])).rows.length;
-  }, signal);
+  });
 }
 
 /** Records lineage for a request inserted in this same transaction. */
@@ -306,10 +306,10 @@ export class TaskAwareOwnerInbox extends OwnerInbox {
   override async cancel(owner: InboxOwner, id: string, actor: InboxActor) {
     return withTaskView(this.deps.database, owner, await super.cancel(owner, id, actor));
   }
-  /** The engine's bounded expiry maintenance, then dedupe replay retention. */
-  override async sweep(limit = 100, signal?: AbortSignal) {
-    const swept = await super.sweep(limit, signal);
-    return { ...swept, dedupe_replays_pruned: await pruneDedupeReplays(this.deps, limit, signal) };
+  /** The engine's bounded expiry maintenance, then dedupe replay retention (each engine's own sweep arguments). */
+  override async sweep(...args: Parameters<OwnerInbox["sweep"]>) {
+    const swept = await super.sweep(...args);
+    return { ...swept, dedupe_replays_pruned: await pruneDedupeReplays(this.deps, args[0] ?? 100) };
   }
 }
 
