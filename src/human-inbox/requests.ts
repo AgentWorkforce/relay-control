@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import type { Database, SqlExecutor } from "../database.js";
 import { approvalRequestRefusal, insertOwnerApproval } from "../delegation/approval-requests.js";
 import { loadPolicy, memberRole, recordDelegationAudit } from "../delegation/service.js";
-import type { Action } from "../delegation/scope.js";
+import { approvalEnvironment, type Action } from "../delegation/scope.js";
 import { InboxError, OwnerInbox, type InboxActor } from "./engine.js";
 
 export function inboxClientBinding(credential: string): string {
@@ -24,7 +24,8 @@ export function ownerInbox(database: Database, origin: string, clock?: () => Dat
     },
     approve: (tx, owner, row, actor, expiresAt) => {
       return insertOwnerApproval(tx as SqlExecutor, { ...owner, actions:row.actions as Action[], singleUse: true, expiresAt,
-        actorUserId: owner.ownerUserId, authMethod: actor.authMethod, requestId: row.id });
+        actorUserId: owner.ownerUserId, authMethod: actor.authMethod, requestId: row.id,
+        environment: approvalEnvironment(row.environment as string | null) });
     },
   });
 }

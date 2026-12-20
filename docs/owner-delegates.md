@@ -15,7 +15,8 @@ either.
 uses Cloud's delegation error body, `{"error": "<message>", "code": "<code>"}`,
 with `Cache-Control: no-store`. An unexpected failure is `503 unavailable`.
 
-**Off by default.** Nothing changes until a workspace owner or admin sets
+New workspaces start with delegation enabled. Workspaces without a stored
+policy use the disabled fallback. An organization owner or admin can set
 `delegation_enabled` with `PUT /api/v1/workspaces/{ws}/delegates/policy`.
 Attestation also needs a signing key (below).
 
@@ -76,8 +77,7 @@ key and move the old public key into the previous list.
 
 ## Enablement checklist
 
-Delegation is off by default. Before a workspace turns `delegation_enabled`
-on in production, check each of these (decided 2026-11-23):
+Before using delegation in production, check each of these (decided 2026-11-23):
 
 - [ ] The real-Postgres delegation tests run in CI, not only locally (#286):
       they prove commit-safe audit paging, serialized consumption and the
@@ -153,9 +153,11 @@ code is `dlg_` followed by 24 random bytes in base64url. It is valid for 10
 minutes and stored only as its SHA-256. `claims/complete` answers
 `{claim_id, agent_id, owner_id}`. It refuses with:
 
-- `404 invalid_code` for an unknown, used or expired code;
-- `403 invalid_agent` when the token does not prove `agent_id`;
-- `409 already_bound`.
+- `404 invalid_code` when the pending code or the agent's Relaycast workspace
+  membership cannot be proven.
+- `403 not_enabled` when both proofs pass and delegation is disabled.
+- `409 already_bound` when the agent already has a binding or claim completion
+  loses a race.
 
 ## Grants
 
@@ -349,7 +351,9 @@ stripped. The cut is at 80 characters on a code point boundary, so an emoji is n
 - `own_owner`: the approval's owner is the recipient's owner.
 - `code_owners` (the relay-node default): additionally a code owner of each
   action's target.
-  - **Repo targets** (`owner/repo`, `owner/repo#N`) need CODEOWNERS from
+  - **Repo targets** (`owner/repo`, `owner/repo#N`, every `release`
+    target, and a `deploy` target that starts with a repo, such as
+    `owner/repo:prod`) need CODEOWNERS from
     GitHub, read through a verified, linked GitHub account. relay-control has
     no verified person-to-GitHub link, so these **fail closed** with
     `recipient_policy`. When they are supported, the rules are Cloud's: a
@@ -378,6 +382,20 @@ Cloud: a PR's number exists only once it is opened, so such a target could
 never be redeemed; it is refused at validation. A grant of `owner/repo`,
 `owner/repo#N` or `owner/*` covers every op on a covered PR. PR conditions and
 CODEOWNERS standing use the PR part.
+
+### push
+
+- **Approval target:** `owner/repo:<branch>@<40-hex sha>` (push that commit)
+  or `owner/repo:pr-open:<head>[-><base>]` (open a PR). The branch pushed, and
+  a PR's head, is never a shared branch such as `main`, `trunk` or `release/*`.
+- **Grant target:** `owner/repo` or `owner/*`, covering both operations.
+- **Conditions:** `not_before` only. Not single use by itself, but an approval
+  can be: one made through `request_owner_approval` always is, so a second
+  redeem answers `consumed`.
+- **Redeem:** opening a PR redeems. A branch push is always
+  `condition_unavailable` here: Cloud checks the live default branch and
+  protection first, and relay-control reads no GitHub state.
+- No preset and no legacy rule covers it: name it in a custom role or a grant.
 
 ### config_change (§5.1, §5.3)
 
@@ -423,9 +441,10 @@ use as a whole, and only that choice sets the claims' `single_use` (a
 delegate's approval always has `single_use: false`). A multi-use action is
 re-checked on every redeem and never consumed. Control:
 
-- requires an earlier attestation of that approval to this recipient
-  (otherwise `no_approval`), and re-checks standing under that attestation's
-  `accept`;
+- requires an earlier attestation of that approval to this recipient, or an
+  approved owner approval request made by this exact token-proven agent
+  (otherwise `no_approval`), and re-checks standing under the attestation's
+  `accept` or `own_owner` for requester self-redeem;
 - re-checks revocation, the delegate's binding, scope, policy and expiry;
 - evaluates conditions:
   - `not_before` is checked here.
@@ -524,7 +543,7 @@ human session mints the tier O approval, exactly as `POST
 delegates/approvals` would. The requester never mints anything.
 
 1. The delegate calls the MCP tool `request_owner_approval {actions, note?,
-   single_use?, expires_in_minutes?}` and gets `{request_id, approve_url,
+   single_use?, expires_in_minutes?, environment?, as?}` and gets `{request_id, approve_url,
    status: "pending", expires_at, ...}`. Nothing is approved yet.
    On an install without `SELFHOST_APPROVALS_PAGE`, the tool refuses with
    `approvals_unavailable` and nothing is requested, because its dashboard
@@ -533,6 +552,10 @@ delegates/approvals` would. The requester never mints anything.
    a **Needs your input** inbox at `#/approvals`); an older dashboard has no
    such page. Set the flag once the deployed relay-webapp image includes it.
    Without it, the owner gives an `owner_approval` directly instead.
+   A relaygate-only install also refuses a new requester approval: its hosted
+   relaygate token cannot yet be verified for self-redemption. Existing
+   requests remain readable; the owner must carry out the action through
+   another supported authority path.
 2. It gives its owner the `approve_url`
    (`<origin>/dashboard/approvals/<request_id>?workspace=<workspace_id>`).
 3. The owner approves or denies with `POST
@@ -541,11 +564,29 @@ delegates/approvals` would. The requester never mints anything.
 4. On approve, Control mints a tier O approval for exactly the requested
    actions (default 1-hour window from the approval, `single_use` as
    requested) and stores its `approval_id` on the request.
-5. The delegate polls `get_owner_approval_request {request_id}`. Once it is
-   approved, the delegate sends the actions with `owner_approval.approval_ref`
-   set to the `approval_id`, and attest and redeem decide as for any tier O
-   approval: that still needs a live grant and the owner's standing, and
-   redeem still runs right before acting.
+5. The requester polls `get_owner_approval_request {request_id}`. Once it is
+   approved, the same joined Relay identity calls `redeem_owner_approval
+   {request_id, action: {class, target}, target_environment?, as?}` before acting.
+   A named hosted participant, including a verified Cursor run, passes the
+   same `as` name used to file the request.
+   A Desktop-verified caller may also use the Desktop bearer redeem route.
+   A different recipient still needs a delivered
+   `owner_approval.approval_ref` and attestation. The requester self path
+   checks a live grant when one exists; otherwise the owner's own-identity
+   standing applies. All scope, standing, condition, expiry and single-use
+   checks run at redeem.
+
+An approval is scoped to the environment of the control plane that minted it.
+`SELFHOST_ENVIRONMENT` sets that environment (for example `staging` or
+`production`; default `production`). A requester may explicitly select another
+`environment` in `request_owner_approval`; the owner sees that choice in
+the request. Redeem accepts `target_environment` and refuses
+`wrong_environment` when it differs from the approval's stored environment.
+If omitted, `target_environment` means the issuing control plane's environment.
+The request read and redeem result return the stored environment.
+Owner Inbox review cards display that environment and bind it into the
+confirmation digest. Release gates apply the same environment check to
+`target_environment` before consuming an approval.
 
 Rules:
 
@@ -1110,7 +1151,8 @@ Turning `delegation_enabled` off makes every attestation and redeem
 
 - `grant.created`, `grant.updated`, `grant.revoked`
 - `delegate.claimed`
-- `approval.minted` (with `request_id` when it decides an approval request), `approval.attested`, `approval.refused`
+- `approval.minted` (with `request_id` when it decides an approval request), `approval.attested`,
+  `approval.self_attested` (the requester self path's durable proof), `approval.refused`
 - `approval_request.requested`, `approval_request.approved`, `approval_request.denied`, `approval_request.expired`
 - `approval.redeemed`, `redeem.refused`
 - `policy.updated`, `target_owners.updated`

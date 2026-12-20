@@ -125,6 +125,8 @@ export type AccessFailure =
   | { outcome: "not_found"; message: string }
   | { outcome: "not_access_admin"; message: string }
   | { outcome: "conflict"; currentVersion: number | null; message: string }
+  | { outcome: "directory_stale"; directoryVersion: number | null; message: string }
+  | { outcome: "directory_expired"; directoryVersion: number | null; message: string }
   | { outcome: "unknown_members"; emails: string[]; message: string }
   | { outcome: "invalid_request"; message: string }
   | { outcome: "unavailable"; message: string }
@@ -165,6 +167,10 @@ export type AccessChange = {
   label?: unknown;
   reason?: unknown;
   expectedVersion?: unknown;
+  /** Workspace the directory gid belongs to. Sent with expectedDirectoryVersion, never taken from the client body. */
+  workspaceId?: unknown;
+  /** Directory version read with the gid. Compared in the same transaction as the ACL write. */
+  expectedDirectoryVersion?: unknown;
 };
 
 export type ResetInput = { reason?: unknown; expectedVersion?: unknown };
@@ -174,7 +180,7 @@ function invalid(message: string): AccessFailure {
   return { outcome: "invalid_request", message };
 }
 
-function failure(outcome: Exclude<AccessFailure["outcome"], "conflict" | "unknown_members" | "invalid_request">): AccessFailure {
+function failure(outcome: Exclude<AccessFailure["outcome"], "conflict" | "directory_stale" | "directory_expired" | "unknown_members" | "invalid_request">): AccessFailure {
   return { outcome, message: ACCESS_MESSAGES[outcome] };
 }
 
@@ -234,6 +240,8 @@ type ValidChange = {
   labelGiven: boolean;
   reason: string;
   expectedVersion?: number;
+  workspaceId?: string;
+  expectedDirectoryVersion?: number;
 };
 
 function validateChange(change: AccessChange): ValidChange | AccessFailure {
@@ -295,6 +303,17 @@ function validateChange(change: AccessChange): ValidChange | AccessFailure {
   const version = versionOf(change.expectedVersion);
   if (isFailure(version)) return version;
   if (version !== undefined) result.expectedVersion = version;
+  if (change.workspaceId !== undefined || change.expectedDirectoryVersion !== undefined) {
+    if (typeof change.workspaceId !== "string" || !SESSION_ID.test(change.workspaceId)) {
+      return invalid("workspaceId must be the session workspace");
+    }
+    const directoryVersion = versionOf(change.expectedDirectoryVersion);
+    if (typeof directoryVersion !== "number") {
+      return isFailure(directoryVersion) ? directoryVersion : invalid("expected directory version must be a non-negative integer");
+    }
+    result.workspaceId = change.workspaceId;
+    result.expectedDirectoryVersion = directoryVersion;
+  }
   return result;
 }
 
@@ -482,6 +501,22 @@ function mapFailure(reply: AccessReply, write: boolean): AccessFailure | null {
   if (status >= 200 && status < 300) return null;
   if (status === 404) return failure("not_found");
   if (status === 403) return failure("not_access_admin");
+  if (status === 409 && isRecord(body) && (body.detail === "directory_stale" || body.detail === "directory_expired")) {
+    const version = body.directoryVersion;
+    const directoryVersion = typeof version === "number" && Number.isSafeInteger(version) && version >= 0 ? version : null;
+    if (body.detail === "directory_expired") {
+      return {
+        outcome: "directory_expired",
+        directoryVersion,
+        message: "The workspace directory lease has ended. Nothing was changed. Publish the directory and retry.",
+      };
+    }
+    return {
+      outcome: "directory_stale",
+      directoryVersion,
+      message: "The workspace directory changed before the session was updated. Nothing was changed.",
+    };
+  }
   if (status === 409) {
     return { outcome: "conflict", currentVersion: currentVersionOf(body), message: ACCESS_MESSAGES.conflict };
   }
@@ -576,6 +611,7 @@ export async function setAccess(deps: AccessDeps, sessionId: unknown, change: Ac
     ...(valid.groups !== undefined ? { acl: valid.groups } : {}),
     ...(users !== undefined ? { users } : {}),
     ...(valid.labelGiven ? { label: valid.label ?? null } : {}),
+    ...(valid.workspaceId !== undefined ? { workspaceId: valid.workspaceId, expectedDirectoryVersion: valid.expectedDirectoryVersion } : {}),
     expectedVersion,
     reason: valid.reason,
   };

@@ -18,7 +18,9 @@ import {
   type CloudBridgeRefusalReason,
 } from "./cloud-bridge.js";
 import { choosePasswordPage, confirmEmailPage, invitePasswordPage, loginPage, messagePage, PAGE_CSP, passwordLinkPage, type InviteBanner } from "./pages.js";
-import { IdentityError, IdentityStore, type CloudBridgeAccountReason, type Role } from "./store.js";
+import {
+  IdentityError, IdentityStore, isRole, ROLE_INVALID, roleAtLeast, type CloudBridgeAccountReason, type Role,
+} from "./store.js";
 import type { Database } from "../database.js";
 import { PasswordHasher } from "./password/hashing.js";
 import { PASSWORD_MAX_LENGTH, PASSWORD_MIN_LENGTH, type HibpFetch } from "./password/policy.js";
@@ -253,6 +255,11 @@ export function createIdentityModule(input: {
   const microsoft = input.microsoftClient !== undefined
     ? input.microsoftClient
     : config.microsoft ? new OidcClient(config.microsoft) : null;
+  function microsoftFor(request: IncomingMessage, helpers: IdentityRouteHelpers): OidcClient | null {
+    if (!microsoft) return null;
+    const sites = config.microsoftSiteOrigins;
+    return !sites.length || sites.includes(new URL(helpers.siteBaseUrl(request)).origin) ? microsoft : null;
+  }
   /** The browser OIDC providers: /login/<slug>/start and /login/<slug>/callback. */
   type Provider = {
     slug: "oidc" | "microsoft";
@@ -384,15 +391,16 @@ export function createIdentityModule(input: {
     throw error;
   }
 
-  /** Owners and the operator may set anyone's; admins only a member's. */
+  /** Owners and the operator may set anyone's; admins only a member's or guest's. */
   function temporaryPasswordAllowed(auth: Auth, targetRole: Role, action = "set a temporary password"): void {
     if (auth.kind === "bootstrap") return;
     // Setting a password is an account action: only the dashboard's account
     // session carries it, never a CLI, Desktop or legacy token.
-    if (!auth.principal.scopes.includes(ACCOUNT_SCOPE) || auth.principal.pendingHandoff || auth.principal.handoff) {
+    if (!auth.principal.scopes.includes(ACCOUNT_SCOPE) || auth.principal.pendingHandoff || auth.principal.handoff ||
+        auth.principal.nonPersonalSignIn || auth.principal.provisionedByTokenId) {
       throw new IdentityHttpError(403, "reauthentication_required", `Sign in to the dashboard to ${action}`);
     }
-    if (auth.principal.role !== "owner" && targetRole !== "member") {
+    if (auth.principal.role !== "owner" && roleAtLeast(targetRole, "admin")) {
       throw new IdentityHttpError(403, "forbidden", `Only an owner can ${action} for an owner or admin.`);
     }
   }
@@ -443,7 +451,7 @@ export function createIdentityModule(input: {
 
   /** GET /login/<slug>/start: PKCE + state + nonce in an encrypted cookie, then the provider. */
   async function providerStart(request: IncomingMessage, response: ServerResponse, url: URL, helpers: IdentityRouteHelpers, provider: Provider): Promise<void> {
-    const client = provider.client;
+    const client = provider.slug === "microsoft" ? microsoftFor(request, helpers) : provider.client;
     if (!client) {
       sendHtml(response, 404, messagePage(provider.notConfigured));
       return;
@@ -776,6 +784,15 @@ export function createIdentityModule(input: {
         await passwordRoutes.inviteSetPasswordOffered(inviteBanner.email, inviteBanner.organizationId)
         ? { minLength: PASSWORD_MIN_LENGTH }
         : null;
+      const microsoftHere = microsoftFor(request, helpers);
+      let microsoftHandoff: { url: string; host: string } | null = null;
+      if (microsoft && !microsoftHere && invite && inviteBanner?.kind === "valid") {
+        const site = config.microsoftSiteOrigins.find((origin) => helpers.browserOrigins.includes(origin));
+        if (site) {
+          const query = new URLSearchParams({ next, invite });
+          microsoftHandoff = { url: `${site}/login?${query}`, host: new URL(site).host };
+        }
+      }
       const started = await controlStore.startDeviceAuthorization(DASHBOARD_DEVICE_CLIENT, null, { reserved: true });
       const cookies = [setCookie(
         DEVICE_COOKIE,
@@ -789,7 +806,8 @@ export function createIdentityModule(input: {
         banner: inviteBanner,
         inviteSetPassword,
         oidc: oidc ? { displayName: oidc.config.displayName } : null,
-        microsoft: microsoft ? { displayName: microsoft.config.displayName } : null,
+        microsoft: microsoftHere ? { displayName: microsoftHere.config.displayName } : null,
+        microsoftHandoff,
         emailLogin,
         password: passwordRoutes !== null,
         passwordLinks: passwordRoutes?.selfService ? passwordPageLinks(next, invite) : null,
@@ -816,7 +834,7 @@ export function createIdentityModule(input: {
         return true;
       }
       if (method === "GET" && publicPath === `/login/${provider.slug}/callback`) {
-        if (!provider.client) return false;
+        if (!provider.client || (provider.slug === "microsoft" && !microsoftFor(request, helpers))) return false;
         await providerCallback(request, response, url, provider);
         return true;
       }
@@ -1181,7 +1199,7 @@ export function createIdentityModule(input: {
       sendJson(response, 200, {
         methods: signinMethods,
         oidc: oidc ? { displayName: oidc.config.displayName } : null,
-        microsoft: microsoft ? { displayName: microsoft.config.displayName } : null,
+        microsoft: microsoftFor(request, helpers) ? { displayName: microsoft!.config.displayName } : null,
         logo_url: config.logoUrl,
         // Shown beside the logo, so it is only public once a logo is set.
         org_name: config.logoUrl ? config.loginOrgName : null,
@@ -1225,7 +1243,7 @@ export function createIdentityModule(input: {
       void auth;
       sendJson(response, 200, {
         oidc: oidc ? { displayName: oidc.config.displayName, allowedDomains: oidc.config.allowedDomains } : null,
-        microsoft: microsoft ? { displayName: microsoft.config.displayName } : null,
+        microsoft: microsoftFor(request, helpers) ? { displayName: microsoft!.config.displayName } : null,
         emailLink: emailLogin,
         password: passwordRoutes !== null,
         passwordSelfService: passwordRoutes?.selfService ?? false,
@@ -1520,9 +1538,9 @@ export function createIdentityModule(input: {
     if (collection && method === "POST") {
       const body = await helpers.requestObject(request);
       const email = typeof body.email === "string" ? body.email : "";
-      const role = (typeof body.role === "string" ? body.role : "member") as Role;
-      if (role !== "owner" && role !== "admin" && role !== "member") {
-        throw new IdentityHttpError(400, "invalid_request", "role must be owner, admin, or member");
+      const role = typeof body.role === "string" ? body.role : "member";
+      if (!isRole(role)) {
+        throw new IdentityHttpError(400, "invalid_request", ROLE_INVALID);
       }
       // temporaryPassword: true also sets a temporary password for the
       // invitee (returned once), so a copied invite link works without email.
