@@ -494,8 +494,11 @@ export const replayInputSchema = z.object({
   from_seq: z.number().int().min(0).optional(),
   include_delivered: z.boolean().optional(),
 }).strict().refine(input => input.delivery_ids === undefined || input.from_seq === undefined, "use delivery_ids or from_seq, not both");
+/** An opaque feed position: the (writer transaction, seq) of the last event a page returned. */
+const FEED_CURSOR = /^tc1\.([0-9]{1,20})\.([0-9]{1,20})$/u;
+const FEED_START = "tc1.0.0";
 export const feedInputSchema = z.object({
-  after_seq: z.number().int().min(0).optional(),
+  after: z.string().regex(FEED_CURSOR, "use next_cursor from a previous page").optional(),
   limit: z.number().int().min(1).max(500).optional(),
 }).strict();
 
@@ -610,31 +613,40 @@ export async function replayTaskEvents(deps: TaskLedgerDeps, scope: { owner: Inb
 }
 
 /**
- * The read-only event feed, oldest first. It is gap-free: it stops before
- * the first event whose transaction may still be open, so a cursor never
- * moves past an event that commits later with a lower seq. The owner reads
- * their own events; a controller reads events of owners and groups it holds
- * a live event-receiving grant for.
+ * The read-only event feed. It is gap-free: it returns only events whose
+ * writer transaction is older than every transaction still open, in
+ * (transaction id, seq) order, and pages by that pair. A transaction's id is
+ * fixed at its first write, not at the event insert, so seq alone is not
+ * commit order: an open writer can hold a lower seq than an event already
+ * committed. Every transaction id below the horizon has finished, so no
+ * event can later appear behind the cursor. Resume with `after` set to the
+ * previous page's `next_cursor`. The owner reads their own events; a
+ * controller reads events of owners and groups it holds a live
+ * event-receiving grant for.
  */
 export async function feedTaskEvents(deps: TaskLedgerDeps, scope: { owner: InboxOwner; actor: TaskActor & { kind: "owner" } }
   | { workspaceId: string; actor: TaskActor & { kind: "agent" } }, input: z.infer<typeof feedInputSchema> = {}) {
-  const limit = input.limit ?? 100, after = input.after_seq ?? 0;
+  const limit = input.limit ?? 100, after = input.after ?? FEED_START;
+  const [, afterXact, afterSeq] = FEED_CURSOR.exec(after) ?? [];
+  if (afterXact === undefined || afterSeq === undefined) throw new InboxError("invalid_request", 400);
   const owner = "owner" in scope ? scope.owner : null;
   const authorizedNow = await deps.database.transaction(async tx =>
     owner ? authorized(deps, tx, owner, scope.actor) : scope.actor.authorize(tx));
   if (!authorizedNow) throw new InboxError("not_found", 404);
   const workspaceId = owner ? owner.workspaceId : (scope as { workspaceId: string }).workspaceId;
   // Not in a transaction: the horizon must be this statement's own snapshot.
-  const rows = (await deps.database.query<{ seq: string; payload: Record<string, unknown> }>(`SELECT e.seq::text AS seq, e.payload
+  const rows = (await deps.database.query<{ xact_id: string; seq: string; payload: Record<string, unknown> }>(`SELECT
+      e.xact_id::text AS xact_id, e.seq::text AS seq, e.payload
     FROM human_inbox_events e
-    WHERE e.workspace_id=$1 AND e.seq>$2 AND e.xact_id < pg_snapshot_xmin(pg_current_snapshot())
-      AND ($3::text IS NULL OR e.owner_user_id=$3::uuid)
-      AND ($4::text IS NULL OR EXISTS (SELECT 1 FROM human_inbox_task_controllers c WHERE c.workspace_id=e.workspace_id
-        AND c.owner_user_id=e.owner_user_id AND c.agent_id=$4 AND c.revoked_at IS NULL AND c.receive_events
+    WHERE e.workspace_id=$1 AND (e.xact_id, e.seq) > ($2::text::xid8, $3::bigint)
+      AND e.xact_id < pg_snapshot_xmin(pg_current_snapshot())
+      AND ($4::text IS NULL OR e.owner_user_id=$4::uuid)
+      AND ($5::text IS NULL OR EXISTS (SELECT 1 FROM human_inbox_task_controllers c WHERE c.workspace_id=e.workspace_id
+        AND c.owner_user_id=e.owner_user_id AND c.agent_id=$5 AND c.revoked_at IS NULL AND c.receive_events
         AND (c.task_group_id IS NULL OR c.task_group_id=e.task_group_id)))
-    ORDER BY e.seq LIMIT $5`,
-  [workspaceId, after, owner?.ownerUserId ?? null, scope.actor.kind === "agent" ? scope.actor.agentId : null, limit + 1])).rows;
-  // Stop at the first gap the horizon could still fill: everything returned is final in order.
-  const events = rows.slice(0, limit).map(row => ({ seq: Number(row.seq), event: row.payload }));
-  return { events, next_seq: events.length ? events[events.length - 1]!.seq : after, more: rows.length > limit };
+    ORDER BY e.xact_id, e.seq LIMIT $6`,
+  [workspaceId, afterXact, afterSeq, owner?.ownerUserId ?? null, scope.actor.kind === "agent" ? scope.actor.agentId : null, limit + 1])).rows;
+  const page = rows.slice(0, limit), last = page[page.length - 1];
+  return { events: page.map(row => ({ seq: Number(row.seq), event: row.payload })),
+    next_cursor: last ? `tc1.${last.xact_id}.${last.seq}` : after, more: rows.length > limit };
 }

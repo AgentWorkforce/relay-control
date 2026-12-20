@@ -1114,7 +1114,7 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       try {
         if (action === "feed") {
           const query = new URL(request.url ?? "/", "http://localhost").searchParams;
-          const feed = parse(feedInputSchema, { ...(query.has("after_seq") ? { after_seq: Number(query.get("after_seq")) } : {}),
+          const feed = parse(feedInputSchema, { ...(query.has("after") ? { after: query.get("after") } : {}),
             ...(query.has("limit") ? { limit: Number(query.get("limit")) } : {}) }, "Invalid event feed query");
           json(200, await feedTaskEvents(deps, { workspaceId, actor }, feed));
         } else if (action === "claim") json(200, await claimTaskEvents(deps, workspaceId, actor, parse(claimInputSchema, await readJson(request), "Invalid claim")));
@@ -1143,7 +1143,7 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
         if (replay) json(200, await replayTaskEvents(deps, { owner, actor }, parse(replayInputSchema, await readJson(request), "Invalid replay")));
         else {
           const query = new URL(request.url ?? "/", "http://localhost").searchParams;
-          const feed = parse(feedInputSchema, { ...(query.has("after_seq") ? { after_seq: Number(query.get("after_seq")) } : {}),
+          const feed = parse(feedInputSchema, { ...(query.has("after") ? { after: query.get("after") } : {}),
             ...(query.has("limit") ? { limit: Number(query.get("limit")) } : {}) }, "Invalid event feed query");
           json(200, await feedTaskEvents(deps, { owner, actor }, feed));
         }
