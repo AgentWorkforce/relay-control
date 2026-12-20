@@ -4,6 +4,8 @@ Notable changes to the self-hosted control plane. Dates and versions are
 assigned at release.
 
 ## Unreleased
+- Added workspace tasks and task-bound launches for Desktop and MCP under the launch feature, with the work-groups task tree (parent tasks, owner and orchestrator agent references, PR/CI and reconcile state, `GET /tasks/tree`). Migration 0141 adds the tables. See [Relay tasks](docs/relay-tasks.md).
+
 
 - Added: `list_relay_spawn_targets` shows each harness's `full_access` where the node advertises it. On nodes advertising `relay:spawn-approval-default:v1`, a `spawn_relay_agent` launch that omits `approval_profile` reports what the default comes to (`node_default_profile`): first from the target's advertisement, then from the node's own answer once ready (`applied_approval_profile`, `applied_approval_profile_source`, `prompts_to`). When full access is off, the receipt adds `full_access_available: false` and a one-line `full_access_note` saying where the agent's prompts go and how to turn full access on in the node's spawn settings. A ready spawn whose node reported no applied profile also gets no described default, rather than the reservation-time advertisement, and neither does a launch that failed or was released before it was confirmed ready. Older nodes get no described default. Tool descriptions and docs describe explicit `requester` routing to the spawning agent only on nodes advertising `relay:spawn-approval-default:v1`; on older nodes the spawning agent and the machine owner can both answer (docs/agent-launch.md).
 

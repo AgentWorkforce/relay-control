@@ -1,6 +1,6 @@
 # Reviewed target schema and verification scope
 
-`schema-manifest.json` is a committed reference built from all 135 checked-in
+`schema-manifest.json` is a committed reference built from all 137 checked-in
 Control migrations (including Codex sender adoption, Skip task grants, Grok
 routine receipts, the workspace group directory and the device web-session
 binding, operator-approved OP runtime authority, human inbox requests,
@@ -12,7 +12,16 @@ Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 183 tables and 3,302 logical catalogue objects.
+The mandatory inventory has 185 tables and 3,381 logical catalogue objects.
+
+0141 adds 79 catalogue objects for Relay Tasks, mirroring Cloud's
+0526_relay_tasks: the `relay_tasks` and `relay_task_policies` tables with
+their columns, ownership/status/PR/CI/reconcile checks, the parent and
+launch foreign keys, keys and indexes, the `relay_task_sync_spawn` function
+and trigger on `relay_spawns`, and two nullable `relay_spawns` columns
+(`orchestrator`, `task_id`) for the spawn answer's owner and task. The
+disposable PostgreSQL 15 candidate preserves all 3,302 prior definitions and
+136 migration hashes.
 
 0140 adds 39 catalogue objects for team-scoped sessions
 (docs/team-scoped-sessions.md): four tables

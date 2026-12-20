@@ -140,6 +140,8 @@ import { GITHUB_ACTIONS_OIDC_ISSUER, workflowOidcVerifier } from "./delegation/o
 import { isBindingOwnedIdentity } from "./messaging/binding-identities.js";
 import type { McpContext } from "./mcp/context.js";
 import { createFactoryModule, mountFactoryRoutes, type FactoryModule } from "./factory/routes.js";
+import { taskService, taskFailure } from "./mcp/relay-tasks.js";
+import { readerSessionVisibility } from "./mcp/relay-task-visibility.js";
 import { createMcpHandler } from "./mcp/routes.js";
 import { createCustomerSupportNoticeHandler } from "./mcp/customer-support-notice.js";
 import type { AmpModule } from "./amp/module.js";
@@ -522,6 +524,8 @@ export function createApp(input: {
   delegationOidcFetch?: typeof fetch;
   /** GitHub's REST API, for resolving a gate's repository ids at registration (tests inject it). */
   delegationGithubFetch?: typeof fetch;
+  /** Relay Tasks PR/CI reads (tests inject a simulated GitHub). */
+  taskGithubFetch?: typeof fetch;
   /** RELAYCAST_INTERNAL_SECRET: lets webhook inboxes issue temporary Agent Relay workspaces. */
   relaycastInternalSecret?: string | null;
   /** Factory sessions (dormant unless SELFHOST_FACTORY_ENABLED). The server passes its module so it can run the worker. */
@@ -923,7 +927,19 @@ export function createApp(input: {
     ...(replicas ? { replicas: replicas.deps } : {}),
     ...(factory.enabled ? { factory: factory.mcp } : {}),
     ...(input.capy ? { capy: input.capy } : {}),
-    ...(features.launch ? { launch: true } : {}),
+    ...(features.launch ? { launch: true, taskGithub: {
+      fetchImpl: input.taskGithubFetch ?? globalThis.fetch,
+      // The workspace's GitHub connection when it has one; otherwise the public API (public repositories only).
+      token: async (workspaceId: string) => {
+        if (!admin) return null;
+        try {
+          return (await admin.connections.runtimeToken({ workspaceId, provider: "github",
+            actor: { kind: "service", subject: "relay-task-pr-state" } })).accessToken;
+        } catch {
+          return null;
+        }
+      },
+    } } : {}),
     ...(shareService ? { sessionShares: shareService } : {}),
     ...(connect ? { connect } : {}),
     ...(mcpOAuth.store ? {oauthSessions:mcpOAuth.store.sessions} : {}),
@@ -1665,6 +1681,55 @@ export function createApp(input: {
     const url = new URL(request.url ?? "/", config.publicBaseUrl);
     const publicPath = url.pathname.replace(/\/+$/, "") || "/";
     const path = normalizeRoutePath(publicPath);
+
+    const taskRoute = /^\/api\/v1\/workspaces\/([^/]+)\/(spawn-targets|tasks(?:\/([^/]+)(\/(?:spawn|release))?)?)$/.exec(path);
+    if (features.launch && taskRoute) {
+      try {
+        const principal = await enrollmentKeyOwner(request);
+        const workspace = await store.workspaceForUser(principal.workspaceId, principal.userId);
+        if (!workspace || principal.handoff || ![workspace.id, workspace.cloudRelayWorkspaceId, workspace.relaycastWorkspaceId].includes(taskRoute[1]!))
+          return json(response, 403, { error: { code: "forbidden" } }, true);
+        // Task answers hide agent references whose session this person cannot read through the
+        // sessions Reader: the same boundary as GET /session-intel/work-groups (rth:read,
+        // person-bound read token). Without it every session-bearing reference is hidden.
+        const auth = await authenticate(request);
+        const identity = auth.kind === "user" && auth.principal.userId === principal.userId &&
+          !principal.pendingHandoff && principal.scopes.includes("rth:read")
+          ? { userId: principal.userId, organizationId: workspace.organizationId, workspaceId: workspace.id,
+            role: workspace.role, callerToken: auth.token, readerKind: readerKindOf(request) }
+          : null;
+        if (taskRoute[2] === "tasks/tree") rateLimit(response, `tasks-tree:${principal.userId}:${workspace.id}`,
+          { limit: 30, windowMs: 60_000 }, "rate_limited", "Too many task tree requests");
+        const service = taskService(mcp.taskContext(principal, workspace, readerSessionVisibility(config, identity)),
+          bearer(request) ? "bearer" : "cookie");
+        const [, , route, id, spawn] = taskRoute;
+        const query: Record<string, unknown> = Object.fromEntries(url.searchParams);
+        if (id && ((method === "GET" && spawn === "/spawn") || (method === "POST" && spawn === "/release"))) {
+          return json(response, 200, await service.lifecycle(id, method === "GET" ? "status" : "release"), true);
+        }
+        if (method === "GET" && !spawn) {
+          for (const key of ["owned", "overdue", "archived"]) {
+            if (query[key] === "true" || query[key] === "false") query[key] = query[key] === "true";
+          }
+          const result = route === "spawn-targets" ? await service.targets(query)
+            : id === "tree" ? await service.tree(query)
+            : id ? await service.get(id, url.searchParams.get("timezone") ?? "UTC") : await service.list(query);
+          return json(response, 200, result, true);
+        }
+        if (route !== "spawn-targets" && (method === "POST" && (!id || spawn === "/spawn") || method === "PATCH" && id && !spawn)) {
+          const raw = await bodyText(request);
+          let data: unknown;
+          try { data = JSON.parse(raw); }
+          catch { return json(response, 400, { error: { code: "invalid_json" } }, true); }
+          const result = !id ? await service.create(data) : spawn ? await service.spawn(id, data) : await service.update(id, data);
+          return json(response, id ? 200 : 201, result, true);
+        }
+        return json(response, 405, { error: { code: "method_not_allowed" } }, true);
+      } catch (error) {
+        const failure = error instanceof HttpError ? { status: error.status, error: { code: error.code } } : taskFailure(error);
+        return json(response, failure.status, { error: failure.error }, true);
+      }
+    }
 
     const sharePublic = /^\/cloud\/shared\/([^/]+?)(\/preview)?$/.exec(publicPath);
     const shareContinue = publicPath === "/cloud/shared/continue";

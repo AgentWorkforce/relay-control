@@ -13,6 +13,7 @@ import { CLAUDE_ATTESTATION_CAPABILITY, CURSOR_ATTESTATION_CAPABILITY } from "./
 import { COPILOT_ATTESTATION_CAPABILITY } from "./copilot-attestation.js";
 import { DESKTOP_MCP_CAPABILITY, DESKTOP_MCP_LEASE_SECONDS } from "../auth/desktop-mcp-credentials.js";
 import { registerRelayMessaging } from "./relay-messaging.js";
+import { registerTaskTools } from "./relay-tasks.js";
 import { registerRelaySpawnTools } from "./relay-spawn.js";
 import { DESKTOP_CHAT_RELAY_GUIDANCE, RELAY_COORDINATION_GUIDANCE } from "./relay-participants.js";
 import { registerSharedSessionReads } from "./shared-session-reads.js";
@@ -118,7 +119,7 @@ export function buildMcpServer(context: McpContext): McpServer {
     agent_rules: () => registerAgentRulesTools(server, context),
     slashy_inbox: () => registerSlashyInboxTools(server, context),
     device_approval: () => registerDeviceApprovalTool(server, context),
-    ...(launch ? { hosted_launch: () => registerRelaySpawnTools(server, context) } : {}),
+    ...(launch ? { hosted_launch: () => { registerRelaySpawnTools(server, context); registerTaskTools(server, context); } } : {}),
     ...(amp ? { amp: () => registerAmpTools(server, context, amp) } : {}),
     ...(factory ? { factory: () => registerFactoryTools(server, context, factory) } : {}),
     ...(replicas ? { replicas: () => registerReplicasTools(server, context, replicas) } : {}),

@@ -133,6 +133,8 @@ export const CONTROL_TABLES: readonly string[] = [
   "relay_node_credentials",
   "relay_spawn_retirements",
   "relay_spawns",
+  "relay_task_policies",
+  "relay_tasks",
   "relaycast_rekey_backups",
   "remote_agent_connections",
   "replica_deliveries",
