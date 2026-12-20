@@ -286,7 +286,8 @@ against AWS before an operator sets `SELFHOST_HISTORY_UPLOAD_DIRECT=on`; run
 
 The read API serves the recall contract that `src/sessions/routes.ts`
 proxies: `GET /v1/sessions`, `/v1/sessions/activity`,
-`/v1/sessions/:id/events`, `/v1/events?session=&q=`, `/v1/sessions/:id/turns`,
+`/v1/sessions/:id/events`, `/v1/sessions/:id/live` (server-sent events),
+`/v1/events?session=&q=`, `/v1/sessions/:id/turns`,
 `/timing`, `/metadata`, `/catalog`, `/v1/sessions/titles`,
 `/v1/delivery/records`. Every read is a GET with the read token as `Bearer`
 and `workspace=` set to the authorized workspace; the response must attest the

@@ -952,6 +952,12 @@ The dashboard session endpoints are deliberately not a general proxy:
   it is meant for a dashboard that reads sessions directly from the read API.
 - `GET /cloud/api/v1/workspaces/:id/sessions/:sessionId/events` forwards only
   `source` to the fixed session-events path and requests ascending order.
+- `GET /cloud/api/v1/workspaces/:id/sessions/:sessionId/live?source=` (and
+  `GET /api/v1/workspaces/:id/reflex/sessions/:sessionId/live` for Desktop and
+  iPad) relays the read API's live stream as server-sent events. A connection
+  lasts about 30 seconds and the client reconnects with the last `cursor`, so
+  workspace access is checked again each time. A refusal keeps its status and
+  code (404, 409, 429, 501, 503), and the client reads `/events` pages instead.
 - `GET /cloud/api/v1/workspaces/:id/sessions/:sessionId/summary` accepts the
   required `source` and optional `kind=short`. It returns the backend's recorded
   description, model and generation time; missing provenance is an upstream

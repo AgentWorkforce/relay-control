@@ -242,6 +242,76 @@ export async function readWorkspaceHistory(
   throw new UpstreamError("read", 401);
 }
 
+/** Longest a relayed live stream may stay open; the read API ends each one itself after 30 seconds. */
+const LIVE_STREAM_MAX_MS = 60_000;
+/** The read API refused to open a stream: the caller keeps reading pages instead. */
+export type LiveRefusal = { status: 404 | 409 | 429 | 501 | 503; reason: string; retryAfter: string | null };
+
+/**
+ * Opens a session's live stream for one authorized workspace. Same token, origin and
+ * attestation rules as readWorkspaceHistory, except that the body is returned unread.
+ * `signal` ends the upstream read when the caller leaves.
+ */
+export async function openWorkspaceStream(
+  config: SelfhostConfig,
+  identity: HistoryIdentity,
+  path: string,
+  params: URLSearchParams,
+  signal: AbortSignal,
+): Promise<{ body: ReadableStream<Uint8Array> } | LiveRefusal> {
+  const query = new URLSearchParams(params);
+  query.set("workspace", identity.workspaceId);
+  const origin = config.relayhistoryUrl;
+  const url = new URL(`${path}?${query}`, `${origin}/`);
+  if (url.origin !== new URL(origin).origin || !url.pathname.startsWith("/v1/")) {
+    throw new UpstreamError("read", undefined, "RelayHistory read origin mismatch");
+  }
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const accessToken = await readToken(config, identity);
+    // The opening answer is bounded like any read; after it, only the stream's own limit applies.
+    const opening = new AbortController();
+    const timer = setTimeout(() => opening.abort(), 15_000);
+    let response: Response;
+    try {
+      response = await globalThis.fetch(url, {
+        method: "GET",
+        redirect: "error",
+        signal: AbortSignal.any([signal, opening.signal, AbortSignal.timeout(LIVE_STREAM_MAX_MS)]),
+        headers: { accept: "text/event-stream", authorization: `Bearer ${accessToken}` },
+      });
+    } catch (error) {
+      throw new UpstreamError("read", undefined, error instanceof Error ? error.message : undefined);
+    } finally {
+      clearTimeout(timer);
+    }
+    if (response.status === 401 && attempt === 0) {
+      await response.body?.cancel().catch(() => {});
+      cacheFor(config).delete(cacheKey(identity));
+      continue;
+    }
+    if ([404, 409, 429, 501, 503].includes(response.status)) {
+      const retryAfter = response.headers.get("retry-after");
+      const reason = await unsupportedReason(response);
+      return {
+        status: response.status as LiveRefusal["status"],
+        // A code token only: nothing else of an upstream refusal reaches the caller.
+        reason: /^[a-z][a-z0-9_]{0,63}$/.test(reason) ? reason : "unavailable",
+        retryAfter: retryAfter && /^\d{1,4}$/.test(retryAfter) ? retryAfter : null,
+      };
+    }
+    if (!response.ok || !response.body || !(response.headers.get("content-type") ?? "").startsWith("text/event-stream")) {
+      await response.body?.cancel().catch(() => {});
+      throw new UpstreamError("read", response.status);
+    }
+    if (response.headers.get(WORKSPACE_ATTESTATION_HEADER) !== identity.workspaceId) {
+      await response.body.cancel().catch(() => {});
+      throw new UpstreamError("read", response.status, "RelayHistory did not attest the workspace");
+    }
+    return { body: response.body };
+  }
+  throw new UpstreamError("read", 401);
+}
+
 export function isRecord(value: unknown): value is Record<string, unknown> {
   return !!value && typeof value === "object" && !Array.isArray(value);
 }
