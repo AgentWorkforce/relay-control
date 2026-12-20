@@ -756,7 +756,8 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
           agent_id: unit.manager!.agent_id,
           agent_name: unit.manager!.agent_name,
           kind: text(agent?.kind),
-          online: agent && presence ? status === "online" || status === "active" : null,
+          // Live presence only when a presence row reports this agent; no row (or no presence read) is unknown: null.
+          online: live ? status === "online" || status === "active" : null,
           tasks: unit.roots.map((root) => root.tree),
         };
       });

@@ -1475,8 +1475,11 @@ test("Relay task tree redacts hidden managers before grouping, counting and pagi
   const visibleOwner = await create({ title: "Visible owner", session_id: "s-owner-visible", session_source: "claude",
     owner: { kind: "agent", agent_name: "visible-worker" } });
   const leadRoot = await create({ title: "Managed by visible lead", orchestrator: lead });
-  // A manager known by name alone forms no group (as Cloud): its root is unmanaged.
+  // A second root of the same visible agent_id, even under a different name, joins the same group.
+  const leadRoot2 = await create({ title: "Also managed by lead", orchestrator: { ...lead, agent_name: "lead-renamed" } });
+  // A manager known by name alone forms no group (as Cloud): two such roots with the same name are two unmanaged units.
   const nameOnly = await create({ title: "Name-only manager", orchestrator: { agent_name: "lead" } });
+  const nameOnly2 = await create({ title: "Name-only manager again", orchestrator: { agent_name: "lead" } });
   const settledRoot = await create({ title: "Done", status: "done", orchestrator: hiddenManager });
   const archived = await create({ title: "Archived", archived: true, orchestrator: hiddenManager });
   // Every task answer is redacted, not only the tree; the stored row is unchanged.
@@ -1498,9 +1501,9 @@ test("Relay task tree redacts hidden managers before grouping, counting and pagi
   // live presence. The hidden manager's root, a root with no manager and a name-only manager's root are
   // all unmanaged, identically: no synthetic manager row and no reason field.
   assert.deepEqual(tree.managers.map((item: any) => [item.agent_id, item.agent_name, item.kind, item.online, item.tasks.map((task: any) => task.id)]),
-    [[leadAgent.id, "lead", "agent", true, [leadRoot.id]]]);
+    [[leadAgent.id, "lead", "agent", true, [leadRoot.id, leadRoot2.id]]]);
   assert.deepEqual(Object.keys(tree.managers[0]), ["agent_id", "agent_name", "kind", "online", "tasks"]);
-  const unmanagedIds = [managed.id, otherRoot.id, visibleOwner.id, nameOnly.id].sort();
+  const unmanagedIds = [managed.id, otherRoot.id, visibleOwner.id, nameOnly.id, nameOnly2.id].sort();
   assert.deepEqual(tree.unmanaged.map((node: any) => node.id), unmanagedIds);
   const nodeOf = (id: string) => tree.unmanaged.find((node: any) => node.id === id);
   for (const id of unmanagedIds) assert.deepEqual(Object.keys(nodeOf(id)), Object.keys(tree.managers[0].tasks[0]));
@@ -1515,7 +1518,7 @@ test("Relay task tree redacts hidden managers before grouping, counting and pagi
   assert.deepEqual([tree.settled.map((node: any) => node.id), tree.archived.map((node: any) => [node.id, node.reports_to])],
     [[settledRoot.id], [[archived.id, null]]]);
   // Task nodes by root lifecycle (the settled child of an active root is active); one visible manager group.
-  assert.deepEqual(tree.counts, { managers: 1, active: 7, settled: 1, archived: 1 });
+  assert.deepEqual(tree.counts, { managers: 1, active: 9, settled: 1, archived: 1 });
   // One batched Reader check per answer, naming each distinct session once.
   const checks = reader.visibilityChecks.length;
   await call(all);
@@ -1545,14 +1548,16 @@ test("Relay task tree redacts hidden managers before grouping, counting and pagi
   const everyId = (page: Record<string, any>) =>
     ids([...page.managers.flatMap((item: any) => item.tasks), ...page.unmanaged, ...page.settled, ...page.archived]);
   const pages = await walk();
+  // limit=1: both roots of the one visible agent_id are one unit on one page; the two name-only roots are two units.
   assert.deepEqual(pages.map(units), [
-    [["lead", [leadRoot.id]]], ...unmanagedIds.map(id => [["unmanaged", [id]]]),
+    [["lead", [leadRoot.id, leadRoot2.id]]], ...unmanagedIds.map(id => [["unmanaged", [id]]]),
     [["settled", [settledRoot.id]]], [["archived", [archived.id]]]]);
   const parentPage = pages.find(page => page.unmanaged[0]?.id === managed.id)!;
   assert.deepEqual(everyId(parentPage), [managed.id, child.id, settledChild.id]);
   assert.deepEqual(parentPage.unmanaged[0].children.map((node: any) => node.status), ["todo", "settled"]);
   assert.deepEqual(pages.flatMap(everyId).sort(),
-    [managed.id, otherRoot.id, child.id, settledChild.id, visibleOwner.id, leadRoot.id, nameOnly.id, settledRoot.id, archived.id].sort());
+    [managed.id, otherRoot.id, child.id, settledChild.id, visibleOwner.id, leadRoot.id, leadRoot2.id, nameOnly.id, nameOnly2.id,
+      settledRoot.id, archived.id].sort());
   for (const page of pages) {
     assert.deepEqual(page.counts, tree.counts);
     assert.deepEqual(leaks(page), []);
@@ -1564,12 +1569,18 @@ test("Relay task tree redacts hidden managers before grouping, counting and pagi
   // pages and counts show no trace of it.
   for (const key of ["claude:s-manager-hidden", "claude:s-owner-hidden"]) visibleSessions.add(key);
   const seeing = await walk();
-  const groupOrder = [[leadAgent.id, "lead", leadRoot.id], [secretAgent.id, "secret-manager", managed.id]]
-    .sort((a, b) => (a[0]! < b[0]! ? -1 : 1)).map(([, name, id]) => [[name, [id]]]);
+  const groupOrder = [[leadAgent.id, "lead", [leadRoot.id, leadRoot2.id]], [secretAgent.id, "secret-manager", [managed.id]]]
+    .sort((a, b) => ((a[0] as string) < (b[0] as string) ? -1 : 1)).map(([, name, ids]) => [[name, ids]]);
   assert.deepEqual(seeing.map(units), [...groupOrder,
-    ...[otherRoot.id, visibleOwner.id, nameOnly.id].sort().map(id => [["unmanaged", [id]]]),
+    ...[otherRoot.id, visibleOwner.id, nameOnly.id, nameOnly2.id].sort().map(id => [["unmanaged", [id]]]),
     [["settled", [settledRoot.id]]], [["archived", [archived.id]]]]);
-  assert.deepEqual(seeing[0]!.counts, { managers: 2, active: 7, settled: 1, archived: 1 });
+  assert.deepEqual(seeing[0]!.counts, { managers: 2, active: 9, settled: 1, archived: 1 });
+  // A roster agent with no presence row: online is unknown (null), never false.
+  env.presence.splice(0, env.presence.length);
+  const noPresence = (await call(all)).body.managers.find((item: any) => item.agent_id === leadAgent.id);
+  assert.deepEqual([noPresence.kind, noPresence.online], ["agent", null]);
+  env.presence.push({ agent_id: leadAgent.id, agent_name: "lead", status: "offline" });
+  assert.equal((await call(all)).body.managers.find((item: any) => item.agent_id === leadAgent.id).online, false);
   for (const key of ["claude:s-manager-hidden", "claude:s-owner-hidden"]) visibleSessions.delete(key);
 
   // Fail closed: with the sessions Reader unavailable, every session-scoped reference is hidden.
