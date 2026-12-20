@@ -5092,10 +5092,10 @@ paths:
     get:
       operationId: readOwnerInboxTaskEventFeed
       tags: [Owner delegates]
-      description: "Read-only, gap-free task event feed for this agent's live event-receiving grants, oldest first. It never returns an event behind a still-open writer, so resuming from next_seq cannot skip one."
+      description: "Read-only, gap-free task event feed for this agent's live event-receiving grants, oldest first. It never returns an event behind a still-open writer, so resuming from next_cursor cannot skip one. Ordered by writer transaction, then seq."
       security: [{bearerAuth: []}]
       parameters:
-        - { name: after_seq, in: query, schema: { type: integer, minimum: 0 } }
+        - { name: after, in: query, description: "next_cursor from the previous page; omit to start from the oldest event.", schema: { type: string, pattern: "^tc1\\.[0-9]{1,20}\\.[0-9]{1,20}$" } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
       responses:
         "200": { description: Events, content: { application/json: { schema: { $ref: "#/components/schemas/OwnerInboxTaskEventFeed" } } } }
@@ -5108,7 +5108,7 @@ paths:
       description: The owner's own gap-free task event feed.
       security: [{bearerAuth: []}, {cookieAuth: []}]
       parameters:
-        - { name: after_seq, in: query, schema: { type: integer, minimum: 0 } }
+        - { name: after, in: query, description: "next_cursor from the previous page; omit to start from the oldest event.", schema: { type: string, pattern: "^tc1\\.[0-9]{1,20}\\.[0-9]{1,20}$" } }
         - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
       responses:
         "200": { description: Events, content: { application/json: { schema: { $ref: "#/components/schemas/OwnerInboxTaskEventFeed" } } } }
@@ -13881,10 +13881,10 @@ components:
         include_delivered: { type: boolean, default: false }
     OwnerInboxTaskEventFeed:
       type: object
-      required: [events, next_seq, more]
+      required: [events, next_cursor, more]
       properties:
         events: { type: array, items: { type: object, required: [seq, event], properties: { seq: { type: integer }, event: { $ref: "#/components/schemas/OwnerInboxTaskEvent" } } } }
-        next_seq: { type: integer }
+        next_cursor: { type: string, description: "Opaque position after the last returned event. Pass it back as after." }
         more: { type: boolean }
     OwnerInboxTaskEvent:
       type: object

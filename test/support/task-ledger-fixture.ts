@@ -94,7 +94,7 @@ export async function taskLedgerFixture(t: test.TestContext, db: Database = new 
     replay: (who: string, input: { delivery_ids?: string[]; from_seq?: number; include_delivered?: boolean }) => who === "owner"
       ? replayTaskEvents(service.deps, { owner, actor: ownerActor }, input)
       : replayTaskEvents(service.deps, { workspaceId: owner.workspaceId, actor: agent(who) as TaskActor & { kind: "agent" } }, input),
-    feed: (who: string, input: { after_seq?: number; limit?: number } = {}) => who === "owner"
+    feed: (who: string, input: { after?: string; limit?: number } = {}) => who === "owner"
       ? feedTaskEvents(service.deps, { owner, actor: ownerActor }, input)
       : feedTaskEvents(service.deps, { workspaceId: owner.workspaceId, actor: agent(who) as TaskActor & { kind: "agent" } }, input),
     sweep: () => service.sweep(),

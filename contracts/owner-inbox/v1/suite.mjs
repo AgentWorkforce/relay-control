@@ -665,14 +665,17 @@ export async function runOwnerInboxTaskLedgerContract(f) {
   });
   await check("the feed is ordered, scoped and resumable",async()=>{
     const page=await f.feed("owner",{limit:500});
-    const seqs=page.events.map(e=>e.seq);assert.deepEqual(seqs,[...seqs].sort((a,b)=>a-b));
-    assert.equal(new Set(page.events.map(e=>e.event.event_id)).size,seqs.length);
-    const tail=await f.feed("owner",{after_seq:page.next_seq});assert.equal(tail.events.length,0);
-    const q=await emit();const next=await f.feed("owner",{after_seq:page.next_seq});
+    assert.equal(new Set(page.events.map(e=>e.event.event_id)).size,page.events.length);
+    assert.equal(typeof page.next_cursor,"string");
+    const tail=await f.feed("owner",{after:page.next_cursor});assert.equal(tail.events.length,0);
+    assert.equal(tail.next_cursor,page.next_cursor);
+    const q=await emit();const next=await f.feed("owner",{after:page.next_cursor});
     assert.deepEqual(next.events.map(e=>e.event.request_id),[q.request_id]);
     assert.equal((await f.feed("bus-elsewhere",{limit:500})).events.some(e=>e.event.task.task_group_id===busGroup),false);
     assert.ok((await f.feed(receiver,{limit:500})).events.some(e=>e.event.request_id===q.request_id));
     const limited=await f.feed("owner",{limit:1});assert.equal(limited.events.length,1);assert.equal(limited.more,true);
+    const rest=await f.feed("owner",{after:limited.next_cursor,limit:500}),whole=await f.feed("owner",{limit:500});
+    assert.deepEqual([...limited.events,...rest.events].map(e=>e.event.event_id),whole.events.map(e=>e.event.event_id));
   });
 
   // Hook 4: orchestrator-filed escalations.

@@ -333,7 +333,7 @@ The payload never carries the answer text, the question, the actions, `approval_
 - **Dead letter.** A row that reaches 10 attempts gets `dead_lettered_at` at claim time and is reported in `dead_lettered`, not delivered.
 - **Replay.**
   - `POST …/events/replay {delivery_ids?|from_seq?, include_delivered?}` resets matching rows (by default the dead-lettered ones) to due, with attempts reset. The owner can replay all; a controller can replay its own.
-  - `GET …/events?after_seq=&limit=` is a read-only feed. It is gap-free because it returns only rows whose `xact_id` is below `pg_snapshot_xmin(pg_current_snapshot())`, so a slow transaction can never be skipped behind a cursor.
+  - `GET …/events?after=&limit=` is a read-only feed. It is gap-free because it returns only rows whose `xact_id` is below `pg_snapshot_xmin(pg_current_snapshot())`, ordered and paged by `(xact_id, seq)` through the opaque `next_cursor`. A transaction's id is fixed at its first write, so `seq` alone is not commit order; paging by seq could skip an open writer's lower seq. Every id below the horizon has finished, so nothing can later land behind the cursor.
 - **Auth.** A controller agent gets its own deliveries and the feed for its scope. The owner gets everything for the owner.
 
 **Alignment with cloud#7111 and PER-49.**
