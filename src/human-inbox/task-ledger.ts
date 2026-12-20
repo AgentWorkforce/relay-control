@@ -1,5 +1,7 @@
+import { randomBytes } from "node:crypto";
 import { z } from "zod";
-import { InboxError, inboxRequestStatus, OwnerInbox, type InboxActor, type InboxOwner, type InboxRow, type InboxSql } from "./engine.js";
+import { INBOX_REQUEST_ID, InboxError, inboxRequestStatus, OwnerInbox, type InboxActor, type InboxDatabase, type InboxDeps,
+  type InboxOwner, type InboxRow, type InboxSql } from "./engine.js";
 
 /**
  * Task Ledger hooks for the Owner Inbox (docs/owner-inbox-task-ledger-hooks.md).
@@ -64,13 +66,17 @@ export type TaskLinkRow = {
   dedupe_key: string | null; dedupe_released_at: Date | string | null; prs: unknown;
   escalation_kind: EscalationKind | null; filed_by_agent_id: string | null; filed_by_name: string | null;
   created_by_agent_id: string; created_at: Date | string;
+  /** From human_inbox_resolutions, when the request was auto-resolved or dismissed. */
+  resolution?: string | null; resolution_reason?: string | null; resolution_reason_detail?: string | null;
+  resolution_evidence_ref?: string | null; resolution_actor_kind?: string | null; resolved_at?: Date | string | null;
 };
 
-const LINK_COLUMNS = `request_id, workspace_id::text AS workspace_id, owner_user_id::text AS owner_user_id, item_kind,
-  task_id::text AS task_id, task_group_id::text AS task_group_id, work_group_id, orchestrator_id,
-  ledger_origin_source, ledger_origin_session_id, origin_agent_id, origin_registration_ref,
-  orchestrator_principal_id, origin_principal_id, filer_principal_id, dedupe_key,
-  dedupe_released_at, prs, escalation_kind, filed_by_agent_id, filed_by_name, created_by_agent_id, created_at`;
+const linkColumns = (p = "") => `${p}request_id, ${p}workspace_id::text AS workspace_id, ${p}owner_user_id::text AS owner_user_id,
+  ${p}item_kind, ${p}task_id::text AS task_id, ${p}task_group_id::text AS task_group_id, ${p}work_group_id, ${p}orchestrator_id,
+  ${p}ledger_origin_source, ${p}ledger_origin_session_id, ${p}origin_agent_id, ${p}origin_registration_ref,
+  ${p}orchestrator_principal_id, ${p}origin_principal_id, ${p}filer_principal_id, ${p}dedupe_key,
+  ${p}dedupe_released_at, ${p}prs, ${p}escalation_kind, ${p}filed_by_agent_id, ${p}filed_by_name, ${p}created_by_agent_id, ${p}created_at`;
+const LINK_COLUMNS = linkColumns();
 
 const itemKind = (requestId: string): "approval" | "question" => requestId.startsWith("apq_") ? "approval" : "question";
 const requestTable = (requestId: string) => itemKind(requestId) === "approval" ? "delegation_approval_requests" : "human_inbox_questions";
@@ -146,8 +152,12 @@ export async function linkTaskRequest(tx: InboxSql, owner: InboxOwner, input: { 
 
 export async function taskLinks(executor: InboxSql, owner: InboxOwner, requestIds: readonly string[]): Promise<Map<string, TaskLinkRow>> {
   if (!requestIds.length) return new Map();
-  const rows = (await executor.query<TaskLinkRow>(`SELECT ${LINK_COLUMNS} FROM human_inbox_task_links
-    WHERE workspace_id=$1 AND owner_user_id=$2 AND request_id IN (SELECT jsonb_array_elements_text($3::jsonb))`,
+  const rows = (await executor.query<TaskLinkRow>(`SELECT ${linkColumns("l.")},
+      r.resolution, r.reason AS resolution_reason, r.reason_detail AS resolution_reason_detail,
+      r.evidence_ref AS resolution_evidence_ref, r.actor_kind AS resolution_actor_kind, r.created_at AS resolved_at
+    FROM human_inbox_task_links l LEFT JOIN human_inbox_resolutions r ON r.request_id=l.request_id
+      AND r.workspace_id=l.workspace_id AND r.owner_user_id=l.owner_user_id
+    WHERE l.workspace_id=$1 AND l.owner_user_id=$2 AND l.request_id IN (SELECT jsonb_array_elements_text($3::jsonb))`,
   [owner.workspaceId, owner.ownerUserId, JSON.stringify([...new Set(requestIds)])])).rows;
   return new Map(rows.map(row => [row.request_id, row]));
 }
@@ -167,11 +177,14 @@ export function taskBlock(link: TaskLinkRow, status: string) {
       filer_principal_id: link.filer_principal_id ?? null },
     escalation: link.escalation_kind ? { kind: link.escalation_kind,
       filed_by: { agent_id: link.filed_by_agent_id, name: link.filed_by_name } } : null,
+    resolution: link.resolution ? { resolution: link.resolution, reason: link.resolution_reason ?? null,
+      reason_detail: link.resolution_reason_detail ?? null, evidence_ref: link.resolution_evidence_ref ?? null,
+      actor_kind: link.resolution_actor_kind ?? null, resolved_at: link.resolved_at ? new Date(link.resolved_at).toISOString() : null } : null,
     // An inbox decision summary in the session-intel-work-groups/1 Decision shape: id is the request id and
     // evidence resolves to this inbox item. owner is the inbox owner's user id, not a T2270 principalId.
     // The ledger, not the inbox, reopens.
     decisions: [{ id: link.request_id, owner: link.owner_user_id, action, status: (pending ? "pending" : "resolved") as TaskDecisionStatus,
-      resolution: pending ? null : status,
+      resolution: pending ? null : link.resolution ?? status,
       evidence: [{ kind: "owner_inbox_request" as const, request_id: link.request_id }] }],
   };
 }
@@ -228,4 +241,236 @@ export class TaskAwareOwnerInbox extends OwnerInbox {
   override async cancel(owner: InboxOwner, id: string, actor: InboxActor) {
     return withTaskView(this.deps.database, owner, await super.cancel(owner, id, actor));
   }
+}
+
+// --- Hook 2: the owner's task controllers, auto-resolve and dismiss --------------------------------
+
+export const TASK_CONTROLLER_ROLES = ["orchestrator", "reconciler"] as const;
+export type TaskControllerRole = typeof TASK_CONTROLLER_ROLES[number];
+export const RESOLUTION_REASONS = ["agent_recovered", "pr_unblocked", "delivery_acked", "task_completed", "task_cancelled",
+  "superseded", "duplicate", "other"] as const;
+
+export const taskControllerInputSchema = z.object({
+  agent_id: ref(128).describe("The Relay agent id allowed to act for this owner."),
+  role: z.enum(TASK_CONTROLLER_ROLES),
+  task_group_id: uuid.optional().describe("Limit the grant to one task group; omitted, every group of this owner."),
+  receive_events: z.boolean().optional().describe("Deliver this owner's task events to the agent. Default true."),
+}).strict();
+export const resolveInputSchema = z.object({
+  resolution: z.enum(["auto_resolved", "dismissed"]),
+  reason: z.enum(RESOLUTION_REASONS),
+  reason_detail: ref(500).optional(),
+  evidence_ref: ref(512).describe("What shows the card is stale: a URL or an opaque ledger reference."),
+  idempotency_key: ref(128),
+}).strict().refine(input => input.reason !== "other" || input.reason_detail !== undefined,
+  { message: "reason_detail is required when reason is other", path: ["reason_detail"] });
+export const dismissInputSchema = z.object({ reason_detail: ref(500).optional(), idempotency_key: ref(128) }).strict();
+export type ResolveInput = z.infer<typeof resolveInputSchema>;
+
+/**
+ * An agent acting through a Relay identity, or the inbox's own human owner.
+ * `authorize` re-proves the live credential inside the transaction, as the
+ * engine's actors do; `client` is a server-derived binding for the audit.
+ */
+export type TaskActor =
+  | { kind: "agent"; agentId: string; authMethod: string; client: string; authorize: (tx: InboxSql) => Promise<boolean>;
+      /** The caller's principal from a server-verified binding; never request input. Unset until a resolver exists. */
+      principalId?: string | null }
+  | { kind: "owner"; authMethod: string; client: string; authorize: (tx: InboxSql) => Promise<boolean> };
+export type TaskLedgerDeps = Pick<InboxDeps, "member" | "audit" | "clock"> & { database: InboxDatabase };
+
+function auditActor(actor: TaskActor): InboxActor {
+  return actor.kind === "owner" ? { kind: "owner", authMethod: actor.authMethod, client: actor.client, authorize: actor.authorize }
+    : { kind: "requester", authMethod: actor.authMethod, client: actor.client, agentId: actor.agentId, authorize: actor.authorize };
+}
+async function ledgerNow(deps: TaskLedgerDeps, tx: InboxSql): Promise<Date> {
+  if (deps.clock) return deps.clock();
+  return new Date((await tx.query<{ at: Date | string }>("SELECT clock_timestamp() AS at")).rows[0]!.at);
+}
+async function authorized(deps: TaskLedgerDeps, tx: InboxSql, owner: InboxOwner, actor: TaskActor): Promise<boolean> {
+  return await actor.authorize(tx) && await deps.member(tx, owner);
+}
+
+export type TaskControllerRow = { id: string; agent_id: string; role: TaskControllerRole; task_group_id: string | null;
+  receive_events: boolean; created_at: Date | string; revoked_at: Date | string | null };
+const CONTROLLER_COLUMNS = `id, agent_id, role, task_group_id::text AS task_group_id, receive_events, created_at, revoked_at`;
+export function taskControllerView(row: TaskControllerRow) {
+  return { controller_id: row.id, agent_id: row.agent_id, role: row.role, task_group_id: row.task_group_id,
+    receive_events: row.receive_events, created_at: new Date(row.created_at).toISOString(),
+    revoked_at: row.revoked_at ? new Date(row.revoked_at).toISOString() : null };
+}
+
+/**
+ * The roles an agent holds for this owner and task group. Rows are share
+ * locked: a concurrent revocation either commits first and is seen, or waits
+ * for the action that relied on the grant.
+ */
+export async function controllerRoles(tx: InboxSql, owner: InboxOwner, agentId: string, taskGroupId: string | null):
+  Promise<Set<TaskControllerRole>> {
+  const rows = (await tx.query<{ role: TaskControllerRole }>(`SELECT role FROM human_inbox_task_controllers
+    WHERE workspace_id=$1 AND owner_user_id=$2 AND agent_id=$3 AND revoked_at IS NULL
+      AND (task_group_id IS NULL OR task_group_id=$4::uuid) ORDER BY id FOR SHARE`,
+  [owner.workspaceId, owner.ownerUserId, agentId, taskGroupId])).rows;
+  return new Set(rows.map(row => row.role));
+}
+
+/** Owner only: one active grant per agent, role and group. Repeat-safe; a changed receive_events is updated and audited. */
+export async function grantTaskController(deps: TaskLedgerDeps, owner: InboxOwner, actor: TaskActor & { kind: "owner" },
+  input: z.infer<typeof taskControllerInputSchema>) {
+  const result = await deps.database.transaction(async tx => {
+    if (!await authorized(deps, tx, owner, actor)) return new InboxError("not_found", 404);
+    const now = await ledgerNow(deps, tx);
+    const receive = input.receive_events ?? true, group = input.task_group_id ?? null;
+    const inserted = (await tx.query<TaskControllerRow>(`INSERT INTO human_inbox_task_controllers
+        (id, workspace_id, owner_user_id, agent_id, role, task_group_id, receive_events, granted_by_user_id, created_at)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$3,$8) ON CONFLICT DO NOTHING RETURNING ${CONTROLLER_COLUMNS}`,
+    [`itc_${randomBytes(16).toString("hex")}`, owner.workspaceId, owner.ownerUserId, input.agent_id, input.role, group, receive, now])).rows[0];
+    if (inserted) {
+      await deps.audit(tx, owner, "human_inbox.task_controller_granted", auditActor(actor), { controller_id: inserted.id,
+        agent_id: input.agent_id, role: input.role, task_group_id: group, receive_events: receive });
+      return { created: true, controller: taskControllerView(inserted) };
+    }
+    const existing = (await tx.query<TaskControllerRow>(`SELECT ${CONTROLLER_COLUMNS} FROM human_inbox_task_controllers
+      WHERE workspace_id=$1 AND owner_user_id=$2 AND agent_id=$3 AND role=$4 AND task_group_id IS NOT DISTINCT FROM $5::uuid
+        AND revoked_at IS NULL FOR UPDATE`, [owner.workspaceId, owner.ownerUserId, input.agent_id, input.role, group])).rows[0]!;
+    if (existing.receive_events !== receive) {
+      await tx.query("UPDATE human_inbox_task_controllers SET receive_events=$2 WHERE id=$1", [existing.id, receive]);
+      existing.receive_events = receive;
+      await deps.audit(tx, owner, "human_inbox.task_controller_changed", auditActor(actor), { controller_id: existing.id, receive_events: receive });
+    }
+    return { created: false, controller: taskControllerView(existing) };
+  });
+  if (result instanceof InboxError) throw result;
+  return result;
+}
+
+export async function revokeTaskController(deps: TaskLedgerDeps, owner: InboxOwner, actor: TaskActor & { kind: "owner" }, controllerId: string) {
+  const result = await deps.database.transaction(async tx => {
+    if (!await authorized(deps, tx, owner, actor)) return new InboxError("not_found", 404);
+    const now = await ledgerNow(deps, tx);
+    const row = (await tx.query<TaskControllerRow>(`SELECT ${CONTROLLER_COLUMNS} FROM human_inbox_task_controllers
+      WHERE workspace_id=$1 AND owner_user_id=$2 AND id=$3 FOR UPDATE`, [owner.workspaceId, owner.ownerUserId, controllerId])).rows[0];
+    if (!row) return new InboxError("not_found", 404);
+    if (row.revoked_at) return taskControllerView(row);
+    const revoked = (await tx.query<TaskControllerRow>(`UPDATE human_inbox_task_controllers SET revoked_at=$2, revoked_by_user_id=$3
+      WHERE id=$1 RETURNING ${CONTROLLER_COLUMNS}`, [row.id, now, owner.ownerUserId])).rows[0]!;
+    await deps.audit(tx, owner, "human_inbox.task_controller_revoked", auditActor(actor), { controller_id: row.id,
+      agent_id: row.agent_id, role: row.role, task_group_id: row.task_group_id });
+    return taskControllerView(revoked);
+  });
+  if (result instanceof InboxError) throw result;
+  return result;
+}
+
+export async function listTaskControllers(deps: TaskLedgerDeps, owner: InboxOwner, actor: TaskActor & { kind: "owner" }, includeRevoked = false) {
+  const result = await deps.database.transaction(async tx => {
+    if (!await authorized(deps, tx, owner, actor)) return new InboxError("not_found", 404);
+    return (await tx.query<TaskControllerRow>(`SELECT ${CONTROLLER_COLUMNS} FROM human_inbox_task_controllers
+      WHERE workspace_id=$1 AND owner_user_id=$2 AND ($3::boolean OR revoked_at IS NULL) ORDER BY created_at, id LIMIT 500`,
+    [owner.workspaceId, owner.ownerUserId, includeRevoked])).rows.map(taskControllerView);
+  });
+  if (result instanceof InboxError) throw result;
+  return { controllers: result };
+}
+
+type ResolutionRow = { request_id: string; resolution: string; reason: string; reason_detail: string | null; evidence_ref: string | null;
+  idempotency_key: string; actor_kind: string; actor_agent_id: string | null; actor_user_id: string | null; created_at: Date | string };
+function resolutionResult(requestId: string, row: ResolutionRow, replayed: boolean) {
+  return { request_id: requestId, kind: requestId.startsWith("apq_") ? "approval" as const : "question" as const,
+    status: "cancelled" as const, replayed,
+    resolution: { resolution: row.resolution, reason: row.reason, reason_detail: row.reason_detail, evidence_ref: row.evidence_ref,
+      actor_kind: row.actor_kind, resolved_at: new Date(row.created_at).toISOString() } };
+}
+
+/**
+ * Who may resolve this request, or null. The request's own requester may
+ * resolve any of its requests. For a linked request: a reconciler for the
+ * owner and group; or an orchestrator for them whose own verified principal
+ * equals the request's resolved orchestrator_principal_id. Fail-closed
+ * (T2273): a claimed orchestrator_id never confers authority, and an
+ * unresolved, missing or mismatched principal grants nothing. The owner
+ * dismisses only through the human route.
+ */
+async function resolverKind(tx: InboxSql, owner: InboxOwner, row: InboxRow, link: TaskLinkRow | undefined, actor: TaskActor) {
+  if (actor.kind === "owner") return "owner" as const;
+  if (row.requester_agent_id === actor.agentId) return "requester" as const;
+  if (!link) return null;
+  const roles = await controllerRoles(tx, owner, actor.agentId, link.task_group_id);
+  if (roles.has("reconciler")) return "reconciler" as const;
+  if (roles.has("orchestrator") && link.orchestrator_principal_id !== null && actor.principalId != null
+    && actor.principalId === link.orchestrator_principal_id) return "orchestrator" as const;
+  return null;
+}
+
+/**
+ * Auto-resolve or dismiss one still-pending request: compare-and-set on the
+ * locked request row, in the engine's lock order (request, then everything
+ * else). It cancels the request with a recorded reason. It never decides it,
+ * never mints an approval and never writes an answer. A request a human
+ * already decided, or that expired, is left as it is (409). A replay of the
+ * recorded resolution returns it; any other replay conflicts. Origin-only
+ * cancel is unchanged and separate.
+ */
+export async function resolveOwnerRequest(deps: TaskLedgerDeps, owner: InboxOwner, id: string, actor: TaskActor,
+  input: ResolveInput | { resolution: "dismissed"; reason: "owner_dismissed"; reason_detail?: string; evidence_ref?: undefined; idempotency_key: string }) {
+  if (!INBOX_REQUEST_ID.test(id)) throw new InboxError("not_found", 404);
+  if ((actor.kind === "owner") !== (input.reason === "owner_dismissed")) throw new InboxError("invalid_request", 400);
+  const table = requestTable(id);
+  const result = await deps.database.transaction(async tx => {
+    if (!await authorized(deps, tx, owner, actor)) return new InboxError("not_found", 404);
+    const row = (await tx.query<InboxRow>(`SELECT * FROM ${table} WHERE workspace_id=$1 AND owner_user_id=$2 AND id=$3 FOR UPDATE`,
+      [owner.workspaceId, owner.ownerUserId, id])).rows[0];
+    if (!row) return new InboxError("not_found", 404);
+    const link = await taskLink(tx, owner, id);
+    const kind = await resolverKind(tx, owner, row, link, actor);
+    if (!kind) return new InboxError("not_found", 404);
+    const agentId = actor.kind === "agent" ? actor.agentId : null;
+    const recorded = (await tx.query<ResolutionRow>(`SELECT * FROM human_inbox_resolutions WHERE request_id=$1 AND workspace_id=$2
+      AND owner_user_id=$3`, [id, owner.workspaceId, owner.ownerUserId])).rows[0];
+    if (recorded) {
+      const same = recorded.idempotency_key === input.idempotency_key && recorded.resolution === input.resolution &&
+        recorded.reason === input.reason && recorded.reason_detail === (input.reason_detail ?? null) &&
+        recorded.evidence_ref === (input.evidence_ref ?? null) && recorded.actor_kind === kind && recorded.actor_agent_id === agentId;
+      return same ? resolutionResult(id, recorded, true) : new InboxError("resolution_conflict", 409);
+    }
+    let now = await ledgerNow(deps, tx);
+    const settled = async () => {
+      const status = inboxRequestStatus(row, now);
+      if (status === "pending") return null;
+      if (status === "expired") {
+        const marked = await tx.query(`UPDATE ${table} SET inbox_expired_at=$4 WHERE workspace_id=$1 AND owner_user_id=$2 AND id=$3
+          AND inbox_expired_at IS NULL RETURNING id`, [owner.workspaceId, owner.ownerUserId, id, now]);
+        if (marked.rows.length) await deps.audit(tx, owner, "human_inbox.expired", null, { request_id: id });
+        return new InboxError("expired", 409);
+      }
+      return new InboxError("already_decided", 409);
+    };
+    const refused = await settled();
+    if (refused) return refused;
+    // Grants and credentials can wait on locks: re-prove and re-sample before writing.
+    if (!await authorized(deps, tx, owner, actor) || await resolverKind(tx, owner, row, link, actor) !== kind) return new InboxError("not_found", 404);
+    now = await ledgerNow(deps, tx);
+    const late = await settled();
+    if (late) return late;
+    const resolution = (await tx.query<ResolutionRow>(`INSERT INTO human_inbox_resolutions (request_id, workspace_id, owner_user_id,
+        resolution, reason, reason_detail, evidence_ref, idempotency_key, actor_kind, actor_agent_id, actor_user_id, auth_method,
+        before_status, after_status, created_at)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,'pending','cancelled',$13) RETURNING *`,
+    [id, owner.workspaceId, owner.ownerUserId, input.resolution, input.reason, input.reason_detail ?? null, input.evidence_ref ?? null,
+      input.idempotency_key, kind, agentId, actor.kind === "owner" ? owner.ownerUserId : null, actor.authMethod, now])).rows[0]!;
+    await tx.query(`UPDATE ${table} SET cancelled_at=$4 WHERE workspace_id=$1 AND owner_user_id=$2 AND id=$3 AND cancelled_at IS NULL`,
+      [owner.workspaceId, owner.ownerUserId, id, now]);
+    await tx.query(`UPDATE human_inbox_confirmations SET consumed_at=$4 WHERE workspace_id=$1 AND owner_user_id=$2 AND request_id=$3
+      AND consumed_at IS NULL`, [owner.workspaceId, owner.ownerUserId, id, now]);
+    await tx.query(`UPDATE human_inbox_outbox SET settled_at=$4 WHERE workspace_id=$1 AND owner_user_id=$2 AND request_id=$3
+      AND settled_at IS NULL`, [owner.workspaceId, owner.ownerUserId, id, now]);
+    await tx.query(`UPDATE human_inbox_task_links SET dedupe_released_at=$4 WHERE workspace_id=$1 AND owner_user_id=$2 AND request_id=$3
+      AND dedupe_key IS NOT NULL AND dedupe_released_at IS NULL`, [owner.workspaceId, owner.ownerUserId, id, now]);
+    await deps.audit(tx, owner, input.resolution === "auto_resolved" ? "human_inbox.auto_resolved" : "human_inbox.dismissed",
+      auditActor(actor), { request_id: id, resolution: input.resolution, reason: input.reason, evidence_ref: input.evidence_ref ?? null,
+        actor_kind: kind, before_status: "pending", after_status: "cancelled", task_id: link?.task_id ?? null });
+    return resolutionResult(id, resolution, false);
+  });
+  if (result instanceof InboxError) throw result;
+  return withTaskView(deps.database, owner, result);
 }

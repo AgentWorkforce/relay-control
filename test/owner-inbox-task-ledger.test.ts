@@ -7,7 +7,8 @@ import { ApprovalRequestRefused, openApprovalRequest } from "../src/delegation/a
 import { InboxKeyConflict, openQuestion } from "../src/human-inbox/questions.js";
 import { listPendingOwnerRequests } from "../src/human-inbox/inbox.js";
 import { ownerInbox } from "../src/human-inbox/requests.js";
-import { taskLineageSchema, type TaskLineage } from "../src/human-inbox/task-ledger.js";
+import { grantTaskController, listTaskControllers, resolveInputSchema, resolveOwnerRequest, revokeTaskController, taskLineageSchema,
+  type ResolveInput, type TaskActor, type TaskLineage } from "../src/human-inbox/task-ledger.js";
 import type { InboxActor } from "../src/human-inbox/engine.js";
 import { PGliteDatabase } from "./support/harness.js";
 
@@ -36,6 +37,8 @@ export async function taskLedgerFixture(t: test.TestContext) {
   const human: InboxActor = { kind: "owner", authMethod: "test_verified", client: "owner-client", authorize: async () => true };
   const requester = (agentId: string): InboxActor => ({ kind: "requester", authMethod: "agent_token", client: "agent-client", agentId,
     authorize: async () => true });
+  const ownerActor: TaskActor & { kind: "owner" } = { kind: "owner", authMethod: "test_verified", client: "owner-client", authorize: async () => true };
+  const agent = (agentId: string): TaskActor => ({ kind: "agent", agentId, authMethod: "agent_token", client: "agent-client", authorize: async () => true });
   const f = {
     owner, db, clock, service,
     advance: (ms: number) => { time += ms; },
@@ -58,6 +61,21 @@ export async function taskLedgerFixture(t: test.TestContext) {
       return service.confirm(owner, id, card.confirmation_id, human, card);
     },
     cancel: (id: string, agentId: string) => service.cancel(owner, id, requester(agentId)),
+    prepare: async (id: string, decision: "approve" | "deny" | "answer", answer?: string) => {
+      const item = await service.get(owner, id, human);
+      return service.prepare(owner, id, human, { decision, action_digest: item.action_digest, answer });
+    },
+    confirm: (id: string, card: { confirmation_id: string; confirmation_token: string; action_digest: string }) =>
+      service.confirm(owner, id, card.confirmation_id, human, card),
+    parseResolve: (value: unknown) => resolveInputSchema.safeParse(value),
+    grant: (agentId: string, role: "orchestrator" | "reconciler", group: string | null, receiveEvents?: boolean) =>
+      grantTaskController(service.deps, owner, ownerActor, { agent_id: agentId, role, ...(group ? { task_group_id: group } : {}),
+        ...(receiveEvents === undefined ? {} : { receive_events: receiveEvents }) }).then(result => result.controller),
+    revokeController: (id: string) => revokeTaskController(service.deps, owner, ownerActor, id),
+    controllers: () => listTaskControllers(service.deps, owner, ownerActor),
+    resolve: (agentId: string, id: string, body: ResolveInput) => resolveOwnerRequest(service.deps, owner, id, agent(agentId), body),
+    dismiss: (id: string, body: { idempotency_key: string; reason_detail?: string }) => resolveOwnerRequest(service.deps, owner, id, ownerActor,
+      { resolution: "dismissed", reason: "owner_dismissed", ...body }),
     sweep: () => service.sweep(),
     approvalCount: async () => Number((await db.query<{ n: string }>("SELECT count(*)::text n FROM delegation_approvals")).rows[0]!.n),
     audit: async () => (await db.query("SELECT event,data FROM delegation_audit_events ORDER BY id")).rows,
@@ -69,7 +87,7 @@ test("owner-inbox v1 Task Ledger contract, Control adapter and production stores
   const f = await taskLedgerFixture(t);
   const checked = await runOwnerInboxTaskLedgerContract(f);
   t.diagnostic(checked.join("; "));
-  assert.ok(checked.length >= 6);
+  assert.ok(checked.length >= 15);
 });
 
 test("lineage never changes the legacy creation or read shapes", async t => {
