@@ -14,6 +14,7 @@ import { launcherName, ownerHash } from "../src/mcp/relay-participants.js";
 import { relaySpawnDeps, relaySpawnService, spawnStore } from "../src/mcp/relay-spawn.js";
 import { createRelaycastClient, type RelaycastClient } from "../src/messaging/relaycast.js";
 import { readerSessionVisibility, SESSION_VISIBILITY_BATCH, SESSION_VISIBILITY_MAX_REFS } from "../src/mcp/relay-task-visibility.js";
+import { taskService } from "../src/mcp/relay-tasks.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { copilotDesktopSetup, identitiesPath } from "./support/copilot-desktop.js";
 import { createRelaycastWorld } from "./support/relaycast-world.js";
@@ -1679,6 +1680,48 @@ test("Relay task PR reads: atomic workspace budget, 30 s refresh wait (also for 
   const refreshed = (await call(`/tasks/${first.id}`, "PATCH", { revision: first.revision, refresh_pr: true })).body.task;
   assert.equal(refreshed.ci_state, "passing");
   assert.ok(Date.parse(refreshed.pr_checked_at) > before.getTime());
+});
+
+test("Relay task refresh slot is bound to the loaded revision and pr_url: a stale refresh is 409 and moves nothing", async t => {
+  const env = await setup(t);
+  const base = env.origin + "/api/v1/workspaces/" + env.workspaceId;
+  const headers = { authorization: "Bearer " + env.ownerToken, "content-type": "application/json" };
+  // No GitHub connection here: the PR read answers unknown without a network call.
+  const created = await (await fetch(base + "/tasks", { method: "POST", headers,
+    body: JSON.stringify({ title: "PR", pr_url: "https://github.com/acme/app/pull/1" }) })).json() as Record<string, any>;
+  const id = created.task.id as string;
+  await env.database.query("UPDATE relay_tasks SET pr_checked_at=now() - interval '1 hour' WHERE id=$1", [id]);
+  const workspace = (await env.database.query<{ relaycast_api_key: string }>("SELECT * FROM workspaces WHERE id=$1", [env.workspaceId])).rows[0]!;
+  // Another client changes the task (new revision, pr_url cleared) after this request loaded it and before
+  // it claims the refresh slot: the window where the claim must not touch the newer task.
+  let raced = false;
+  const database = {
+    query: async (sql: string, params?: unknown[]) => {
+      if (!raced && sql.includes("UPDATE relay_tasks SET pr_checked_at=$3")) {
+        raced = true;
+        await env.database.query("UPDATE relay_tasks SET revision=revision+1, pr_url=NULL, pr_checked_at=NULL WHERE id=$1", [id]);
+      }
+      return env.database.query(sql, params as never);
+    },
+    transaction: <T,>(run: (tx: never) => Promise<T>) => env.database.transaction(run as never) as Promise<T>,
+  };
+  const context = {
+    launch: true, authMode: "cli_login",
+    principal: { userId: env.ownerId, scopes: ["cli:auth"], pendingHandoff: false, handoff: false },
+    workspace: { id: env.workspaceId, relaycastApiKey: workspace.relaycast_api_key, relaycastWorkspaceId: "rc-first" },
+    relay: { database, client: {} },
+  } as unknown as McpContext;
+  await assert.rejects(taskService(context, "bearer").update(id, { revision: created.task.revision, refresh_pr: true }),
+    (error: any) => error.status === 409 && error.code === "revision_conflict");
+  assert.ok(raced);
+  const row = (await env.database.query<{ revision: number; pr_url: string | null; pr_checked_at: Date | null }>(
+    "SELECT revision, pr_url, pr_checked_at FROM relay_tasks WHERE id=$1", [id])).rows[0]!;
+  assert.deepEqual([row.revision, row.pr_url, row.pr_checked_at], [created.task.revision + 1, null, null], "the newer task is untouched");
+  // Unchanged task within the 30 s wait: still a throttle, not a conflict.
+  const fresh = await (await fetch(base + "/tasks", { method: "POST", headers,
+    body: JSON.stringify({ title: "PR 2", pr_url: "https://github.com/acme/app/pull/2" }) })).json() as Record<string, any>;
+  assert.deepEqual(await (await fetch(base + "/tasks/" + fresh.task.id, { method: "PATCH", headers,
+    body: JSON.stringify({ revision: fresh.task.revision, refresh_pr: true }) })).json(), { error: { code: "pr_refresh_throttled" } });
 });
 
 test("Relay tasks REST requester launches in_progress, refreshes and releases without implicit GET activity",async t=>{

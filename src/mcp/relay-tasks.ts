@@ -375,12 +375,21 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
     let slot: { at: Date; previous: unknown } | null = null;
     if (id && refresh_pr && (data.pr_url === undefined || data.pr_url === currentUrl)) {
       const at = new Date();
+      // The claim is bound to the revision and pr_url this request loaded: a stale request (the task changed
+      // while it waited) can never move pr_checked_at on a newer task (as cloud#7091 0fe160af).
       const reserved = await db.query(
         `UPDATE relay_tasks SET pr_checked_at=$3 WHERE workspace_id=$1 AND id=$2
+          AND revision=$5 AND pr_url IS NOT DISTINCT FROM $6
           AND (pr_checked_at IS NULL OR pr_checked_at <= now() - make_interval(secs => $4)) RETURNING id`,
-        [ws, id, at, PR_REFRESH_MIN_INTERVAL_MS / 1000],
+        [ws, id, at, PR_REFRESH_MIN_INTERVAL_MS / 1000, current!.revision, currentUrl],
       );
-      if (!reserved.rows.length) throw new RelayTaskError(429, "pr_refresh_throttled");
+      if (!reserved.rows.length) {
+        const latest = (await db.query<{ revision: number; pr_url: string | null }>(
+          "SELECT revision, pr_url FROM relay_tasks WHERE workspace_id=$1 AND id=$2", [ws, id])).rows[0];
+        if (!latest || latest.revision !== current!.revision || text(latest.pr_url) !== currentUrl)
+          throw new RelayTaskError(409, "revision_conflict");
+        throw new RelayTaskError(429, "pr_refresh_throttled");
+      }
       slot = { at, previous: current?.pr_checked_at ?? null };
     }
     const pr = await (!id
