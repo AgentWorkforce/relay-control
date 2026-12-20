@@ -8,7 +8,7 @@ import { NO_FEATURES, type SelectedFeatures } from "../src/features.js";
 import { migrate } from "../src/migrations.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { createAdminModule } from "../src/admin/routes.js";
-import { syncTeamDirectory, teamGroupsFor } from "../src/teams/directory-sync.js";
+import { syncedGroupIds, teamGroupsFor } from "../src/teams/directory-sync.js";
 import { close, listen, PGliteDatabase, request } from "./support/harness.js";
 
 /**
@@ -569,6 +569,17 @@ test("team-scoped sessions: extra access members, the workspace audience setting
   assert.equal((await env.api(env.owner, "PUT", `/teams/${finance.id}/access-members/${guestId}`)).body.error, "membership_not_found");
   assert.ok((await env.teamAudit()).some((row) => row.action === "team.access_member.add"));
 
+  // Joining a team reads its sessions: an admin cannot add themselves; another owner or admin can.
+  const adminId = await env.addMember(env.a.id, "admin@acme.test", "admin");
+  const admin = await env.tokenFor(adminId, env.a.workspaceId);
+  for (const path of [`/teams/${design.id}/members/${adminId}`, `/teams/${finance.id}/access-members/${adminId}`]) {
+    const self = await env.api(admin, "PUT", path);
+    assert.equal(self.status, 403, self.raw);
+    assert.equal(self.body.error, "self_team_join");
+  }
+  assert.equal((await env.api(env.owner, "PUT", `/teams/${finance.id}/access-members/${adminId}`)).status, 200);
+  assert.equal((await env.api(admin, "DELETE", `/teams/${finance.id}/access-members/${adminId}`)).status, 200);
+
   // Workspace audience settings: any member reads, owner/admin writes, only known values.
   const settings = `/api/v1/workspaces/${env.a.workspaceId}/session-audience`;
   const read = await request(env.origin, settings, { token: member });
@@ -581,8 +592,7 @@ test("team-scoped sessions: extra access members, the workspace audience setting
   assert.equal(on.status, 200, on.raw);
   assert.deepEqual(on.body, { teamSync: true, defaultAudience: "single_team" });
 
-  // A synced group changes only through its team.
-  await syncTeamDirectory(env.database, env.a.workspaceId);
+  // Turning sync on makes the groups at once, without waiting for a renewal.
   const groupId = (await teamGroupsFor(env.database, env.a.workspaceId)).get(design.id)!;
   const base = `/api/v1/workspaces/${env.a.workspaceId}/directory/groups/${groupId}`;
   const renamed = await request(env.origin, base, { method: "PATCH", token: env.owner, body: { display_name: "Other" } });
@@ -591,7 +601,17 @@ test("team-scoped sessions: extra access members, the workspace audience setting
   assert.equal((await request(env.origin, `${base}/members`, { method: "POST", token: env.owner, body: { user_id: env.a.ownerId } })).status, 409);
   assert.equal((await request(env.origin, `${base}/members/${memberId}`, { method: "DELETE", token: env.owner })).status, 409);
   assert.equal((await request(env.origin, base, { method: "DELETE", token: env.owner })).status, 409);
+  // The id's letter case does not get around it.
+  const upper = `/api/v1/workspaces/${env.a.workspaceId}/directory/groups/${groupId.toUpperCase()}`;
+  assert.equal((await request(env.origin, upper, { method: "DELETE", token: env.owner })).status, 409);
+  assert.equal((await request(env.origin, `${upper}/members/${memberId}`, { method: "DELETE", token: env.owner })).status, 409);
   const listed = await request(env.origin, `${base}/members`, { token: env.owner });
   assert.equal(listed.status, 200);
   assert.deepEqual(listed.body.user_ids, [memberId]);
+
+  // Turning sync off retires the synced groups, which administrators may then not reuse.
+  const off = await request(env.origin, settings, { method: "PATCH", token: env.owner, body: { teamSync: false } });
+  assert.equal(off.status, 200, off.raw);
+  assert.equal((await syncedGroupIds(env.database, env.a.workspaceId)).size, 0);
+  assert.equal((await teamGroupsFor(env.database, env.a.workspaceId)).size, 0);
 });

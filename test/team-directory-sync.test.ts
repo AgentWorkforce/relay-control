@@ -185,3 +185,45 @@ test("a new session's default audience: one team, otherwise private; never a uni
   await setWorkspaceAudienceSettings(w.db, w.ws, { defaultAudience: "private" });
   assert.deepEqual(await defaultAudienceFor(w.db, w.ws, w.people.dana!), { audience: "private" });
 });
+
+test("turning team sync off retires its groups, and turning it back on makes new ones", async (t) => {
+  const w = await world(t);
+  await setWorkspaceAudienceSettings(w.db, w.ws, { teamSync: true });
+  const first = await syncTeamDirectory(w.db, w.ws);
+  const before = await teamGroupsFor(w.db, w.ws);
+  const designGroup = before.get(w.design.id)!;
+  assert.ok(designGroup && first.memberGroupId);
+
+  await setWorkspaceAudienceSettings(w.db, w.ws, { teamSync: false });
+  const off = await syncTeamDirectory(w.db, w.ws);
+  assert.equal(off.synced, false);
+  assert.equal(off.retiredGroups, 3);
+  assert.equal((await syncedGroupIds(w.db, w.ws)).size, 0);
+  // Retired: no members, so a session shared with the team loses that read.
+  assert.deepEqual((await w.membersOf(designGroup)) ?? [], []);
+  const active = (await w.directory.listGroups()).filter((group) => group.state === "active").map((group) => group.id);
+  assert.ok(!active.includes(designGroup) && !active.includes(first.memberGroupId!));
+  // A second sync with sync off has nothing left to do.
+  assert.equal((await syncTeamDirectory(w.db, w.ws)).retiredGroups, 0);
+
+  await setWorkspaceAudienceSettings(w.db, w.ws, { teamSync: true });
+  const again = await syncTeamDirectory(w.db, w.ws);
+  const after = await teamGroupsFor(w.db, w.ws);
+  assert.notEqual(after.get(w.design.id), designGroup);
+  assert.notEqual(again.memberGroupId, first.memberGroupId);
+  assert.deepEqual(await w.membersOf(after.get(w.design.id)!), [w.people.dana, w.people.dev, w.people.dual].sort());
+});
+
+test("a live team whose group was retired gets a new group, never the old one back", async (t) => {
+  const w = await world(t);
+  await setWorkspaceAudienceSettings(w.db, w.ws, { teamSync: true });
+  const first = await syncTeamDirectory(w.db, w.ws);
+  const designGroup = (await teamGroupsFor(w.db, w.ws)).get(w.design.id)!;
+  assert.ok(await w.directory.removeGroup(designGroup));
+  assert.ok(await w.directory.removeGroup(first.memberGroupId!));
+  const second = await syncTeamDirectory(w.db, w.ws);
+  const replacement = (await teamGroupsFor(w.db, w.ws)).get(w.design.id)!;
+  assert.ok(replacement && replacement !== designGroup);
+  assert.ok(second.memberGroupId && second.memberGroupId !== first.memberGroupId);
+  assert.deepEqual(await w.membersOf(replacement), [w.people.dana, w.people.dev, w.people.dual].sort());
+});

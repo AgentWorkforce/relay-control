@@ -23,7 +23,13 @@ plus one **internal members** group of every non-guest member.
 
 - A team's group is created once and never reused. Archiving the team
   retires (tombstones) it, so its gid stops granting. A new team with the
-  same name gets a new group.
+  same name gets a new group, and so does a live team whose group was
+  retired.
+- Turning sync on (`PATCH .../session-audience`) creates the directory and
+  its groups at once. Turning it off retires every synced group: sessions
+  shared with a team or the workspace lose that read (fail closed), the
+  groups are no longer `group_managed_by_team`, and turning sync on again
+  makes new groups. Reshare sessions after turning it back on.
 - Members are the team's primary members (the one current team usage
   reports, [teams.md](teams.md)) and its **extra access members**. Guests
   are never enrolled, whatever their team rows say.
@@ -32,7 +38,12 @@ plus one **internal members** group of every non-guest member.
   does not advance the directory version.
 - A synced group changes only through its team. Renaming, deleting or
   editing members of one through the directory routes is 409
-  `group_managed_by_team`. Groups an administrator made are not touched.
+  `group_managed_by_team`, whatever the id's letter case. Groups an
+  administrator made are not touched.
+- Joining a team reads its sessions, so an admin cannot add themselves as
+  a primary or extra member (403 `self_team_join`); another owner or admin
+  does it. Owners may. Two admins adding each other is still possible and is
+  audited.
 - Tables (migration 0140, expand-only): `organization_team_access_members`,
   `workspace_session_audience`, `workspace_team_directory_groups`,
   `workspace_member_directory_groups`.
@@ -53,8 +64,11 @@ plus one **internal members** group of every non-guest member.
 
 - `members` adds named people (current members, by email) to any audience.
 - The mode keeps its owner digit and loses the group and other digits, so
-  no policy group reads the session through its mode. Every other read
-  grant is replaced; non-read grants an administrator set are kept.
+  no policy group reads the session through its mode. The audience is the
+  whole read set: every other read is dropped. Write grants an
+  administrator set on a person or a directory group stay as write only
+  (`rw` becomes `w`), and read again only if the audience names them. Grants
+  on gids outside the directory are dropped.
 - The write carries this workspace and the directory version just
   published, so relaygate binds the session to this workspace. Private
   creates the workspace's empty directory head if there is none.
@@ -69,6 +83,9 @@ In a team-synced workspace the older routes cannot widen around this:
   `invalid_request`.
 - `POST .../access/groups` refuses a team's group (409
   `group_managed_by_team`); share with a team as an audience.
+- `POST .../access/reset` and MCP `reset_session_access` are refused (400):
+  the installation defaults may read wider than the audience. Set the
+  audience to Private instead.
 - A direct Reader (`directReaderWorkGroups`) never applies per-session
   access, so work groups answer 501 with reason `team_scoped_sessions`.
 

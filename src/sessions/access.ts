@@ -69,8 +69,10 @@ export type AccessDeps = {
   /**
    * True when the workspace has team-scoped sessions on
    * (docs/team-scoped-sessions.md). A raw change may then only narrow group
-   * reads; adding a group goes through the validated audience call. Absent or
-   * throwing means scoped (fail closed).
+   * reads, and a reset is refused; adding a group goes through the validated
+   * audience call. A throwing check means scoped (fail closed). Absent means
+   * not scoped: only the audience and group-share calls, which validate the
+   * groups themselves, leave it out. Every raw route must pass it.
    */
   scopedWorkspace?: () => Promise<boolean>;
 };
@@ -665,6 +667,11 @@ export async function resetAccess(deps: AccessDeps, sessionId: unknown, input: R
   if (typeof reason !== "string") return reason;
   const given = versionOf(input.expectedVersion);
   if (isFailure(given)) return given;
+  // A reset restores the installation defaults, which may read wider than the
+  // audience; in a team-scoped workspace, Private is the way back.
+  if (deps.scopedWorkspace && await deps.scopedWorkspace().catch(() => true)) {
+    return invalid("This workspace has team-scoped sessions. Set the session's audience to Private instead of resetting it.");
+  }
   const members = await loadMembers(deps);
   if (!members) return failure("unavailable");
   const index = memberIndex(members);

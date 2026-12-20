@@ -30,7 +30,7 @@ export type WorkspaceAudienceSettings = {
 };
 
 export type TeamSyncResult = {
-  /** False when team sync is off for the workspace; nothing was read or written. */
+  /** False when team sync is off for the workspace; any groups an earlier sync made are retired. */
   synced: boolean;
   teamGroups: number;
   retiredGroups: number;
@@ -92,7 +92,8 @@ async function createGroup(tx: SqlExecutor, workspaceId: string, base: string): 
 }
 
 /**
- * Bring the workspace's synced groups to the desired membership. Off: a no-op.
+ * Bring the workspace's synced groups to the desired membership. Off: retire
+ * the groups an earlier sync made, otherwise a no-op.
  * `queryTimeoutMs` bounds the transaction's statements and lock waits, like the
  * renewal snapshot.
  */
@@ -107,7 +108,27 @@ export async function syncTeamDirectory(
       await tx.query("SELECT set_config('statement_timeout', $1, true), set_config('lock_timeout', $1, true)", [deadline]);
     }
     const settings = await workspaceAudienceSettings(tx, workspaceId);
-    if (!settings.teamSync) return { synced: false, teamGroups: 0, retiredGroups: 0, memberGroupId: null };
+    if (!settings.teamSync) {
+      // Off: groups a past sync made would otherwise keep their members for good
+      // and stay closed to hand edits. Retire them, so sessions shared with a team
+      // lose that read (fail closed) and turning sync back on starts afresh.
+      const { rows: synced } = await tx.query<{ group_id: string }>(
+        `SELECT group_id FROM workspace_team_directory_groups WHERE workspace_id = $1
+         UNION SELECT group_id FROM workspace_member_directory_groups WHERE workspace_id = $1`,
+        [workspaceId],
+      );
+      if (synced.length === 0) return { synced: false, teamGroups: 0, retiredGroups: 0, memberGroupId: null };
+      await tx.query("SELECT version FROM workspace_directory_heads WHERE workspace_id = $1 FOR UPDATE", [workspaceId]);
+      const ids = synced.map((row) => row.group_id);
+      await tx.query("DELETE FROM workspace_directory_assignments WHERE workspace_id = $1 AND group_id = ANY($2::uuid[])", [workspaceId, ids]);
+      const { rows: retired } = await tx.query<{ group_id: string }>(
+        "UPDATE workspace_directory_groups SET active = false WHERE workspace_id = $1 AND group_id = ANY($2::uuid[]) AND active RETURNING group_id",
+        [workspaceId, ids],
+      );
+      await tx.query("DELETE FROM workspace_team_directory_groups WHERE workspace_id = $1", [workspaceId]);
+      await tx.query("DELETE FROM workspace_member_directory_groups WHERE workspace_id = $1", [workspaceId]);
+      return { synced: false, teamGroups: 0, retiredGroups: retired.length, memberGroupId: null };
+    }
 
     const { rows: [workspace] } = await tx.query<{ organization_id: string }>(
       "SELECT organization_id FROM workspaces WHERE id = $1",
@@ -119,11 +140,17 @@ export async function syncTeamDirectory(
     await tx.query("INSERT INTO workspace_directory_heads (workspace_id) VALUES ($1) ON CONFLICT DO NOTHING", [workspaceId]);
     await tx.query("SELECT version FROM workspace_directory_heads WHERE workspace_id = $1 FOR UPDATE", [workspaceId]);
 
-    // The internal-members group, created once.
-    let memberGroupId = (await tx.query<{ group_id: string }>(
-      "SELECT group_id FROM workspace_member_directory_groups WHERE workspace_id = $1",
+    // The internal-members group, created once, and again if it was retired.
+    const member = (await tx.query<{ group_id: string; active: boolean | null }>(
+      `SELECT m.group_id, g.active FROM workspace_member_directory_groups m
+         LEFT JOIN workspace_directory_groups g ON g.workspace_id = m.workspace_id AND g.group_id = m.group_id
+        WHERE m.workspace_id = $1`,
       [workspaceId],
-    )).rows[0]?.group_id ?? null;
+    )).rows[0];
+    let memberGroupId = member?.active ? member.group_id : null;
+    if (member && !member.active) {
+      await tx.query("DELETE FROM workspace_member_directory_groups WHERE workspace_id = $1", [workspaceId]);
+    }
     if (!memberGroupId) {
       memberGroupId = await createGroup(tx, workspaceId, "Workspace members");
       await tx.query(
@@ -132,7 +159,8 @@ export async function syncTeamDirectory(
       );
     }
 
-    // One group per live team, created once; archived teams retire theirs.
+    // One group per live team; archived teams retire theirs. A live team whose
+    // group was retired (archived and restored) gets a new one, never the old gid.
     const { rows: teams } = await tx.query<{ id: string; name: string; archived: boolean; group_id: string | null; active: boolean | null }>(
       `SELECT t.id, t.name, t.archived_at IS NOT NULL AS archived, m.group_id, g.active
          FROM organization_teams t
@@ -153,7 +181,10 @@ export async function syncTeamDirectory(
         }
         continue;
       }
-      if (!team.group_id) {
+      if (!team.group_id || !team.active) {
+        if (team.group_id) {
+          await tx.query("DELETE FROM workspace_team_directory_groups WHERE workspace_id = $1 AND team_id = $2", [workspaceId, team.id]);
+        }
         const groupId = await createGroup(tx, workspaceId, team.name);
         await tx.query(
           "INSERT INTO workspace_team_directory_groups (workspace_id, team_id, group_id) VALUES ($1, $2, $3)",

@@ -116,7 +116,7 @@ import {
 import { createFlowsHandler } from "./flows/routes.js";
 import { isUuid, type FlowsStore } from "./flows/store.js";
 import { OrganizationTeams, TeamsError, teamName } from "./teams/store.js";
-import { setWorkspaceAudienceSettings, workspaceAudienceSettings, type DefaultAudience } from "./teams/directory-sync.js";
+import { setWorkspaceAudienceSettings, syncTeamDirectory, workspaceAudienceSettings, type DefaultAudience } from "./teams/directory-sync.js";
 import {
   grantJson,
   parseMintRequest,
@@ -3854,6 +3854,13 @@ finally {button.disabled=false}
       const actor = auth.kind === "user"
         ? { kind: "user" as const, userId: auth.principal.userId }
         : { kind: "bootstrap" as const };
+      // Joining a team reads its sessions, and an administrator never reads by
+      // role (docs/team-scoped-sessions.md): another owner or admin adds them.
+      const joinTarget = method === "PUT" ? (teamMember?.[2] ?? teamAccessMember?.[2]) : undefined;
+      if (joinTarget !== undefined && actor.kind === "user" && joinTarget === actor.userId &&
+          await store.memberRole(organizationId, actor.userId) === "admin") {
+        throw new HttpError(403, "self_team_join", "An administrator cannot add themselves to a team; ask another owner or admin");
+      }
       if (teamCollection && method === "GET") {
         const archived = url.searchParams.getAll("archived");
         if (archived.length > 1 || (archived.length === 1 && archived[0] !== "true")) {
@@ -3923,10 +3930,14 @@ finally {button.disabled=false}
       if (body.defaultAudience !== undefined && !["single_team", "private", "workspace"].includes(body.defaultAudience as string)) {
         throw new HttpError(400, "invalid_request", "defaultAudience must be single_team, private or workspace");
       }
-      json(response, 200, await setWorkspaceAudienceSettings(store.database, workspace.id, {
+      const settings = await setWorkspaceAudienceSettings(store.database, workspace.id, {
         ...(body.teamSync === undefined ? {} : { teamSync: body.teamSync as boolean }),
         ...(body.defaultAudience === undefined ? {} : { defaultAudience: body.defaultAudience as DefaultAudience }),
-      }), true);
+      });
+      // Sync now: on creates the directory and its groups, off retires them. The
+      // renewal publishes the result to the gate within one interval.
+      if (body.teamSync !== undefined) await syncTeamDirectory(store.database, workspace.id);
+      json(response, 200, settings, true);
       return;
     }
 

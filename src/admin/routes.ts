@@ -577,7 +577,7 @@ export function createAdminModule(input: {
         }
         if (!groupId) return false;
         // Groups the team sync manages change only through teams (docs/team-scoped-sessions.md).
-        if (method !== "GET" && UUID_PATTERN.test(groupId) && (await syncedGroupIds(database, access.workspace.id)).has(groupId)) {
+        if (method !== "GET" && UUID_PATTERN.test(groupId) && (await syncedGroupIds(database, access.workspace.id)).has(groupId.toLowerCase())) {
           throw new AdminHttpError(409, "group_managed_by_team", "This group follows a team; change the team's members instead");
         }
         if (members && memberId && method === "DELETE") {

@@ -161,15 +161,28 @@ export async function setSessionAudience(deps: AudienceDeps, sessionId: string, 
     gids.push(gid);
   }
 
-  // Keep administrator-set grants that are not plain reads; drop every other read.
-  const keptGroups = current.value.groups.filter((entry) => entry.perm !== "r" && view.directoryGids.has(entry.gid));
-  const acl: Array<{ gid: number; perm: Perm }> = [...keptGroups, ...gids.filter((gid) => !keptGroups.some((k) => k.gid === gid)).map((gid) => ({ gid, perm: "r" as const }))];
-  const keptMembers = current.value.members.filter((grant) => grant.perm !== "r");
+  // The audience is the whole read set. Administrator-set write grants stay as
+  // write only (`rw` loses its read); every other read is dropped, then the
+  // audience's reads are added. A grant outside the directory is dropped.
+  const keptGroups = current.value.groups
+    .filter((entry) => entry.perm !== "r" && view.directoryGids.has(entry.gid))
+    .map((entry) => ({ gid: entry.gid, perm: "w" as Perm }));
+  const acl: Array<{ gid: number; perm: Perm }> = [
+    ...keptGroups.map((entry) => (gids.includes(entry.gid) ? { gid: entry.gid, perm: "rw" as Perm } : entry)),
+    ...gids.filter((gid) => !keptGroups.some((k) => k.gid === gid)).map((gid) => ({ gid, perm: "r" as const })),
+  ];
+  const keptMembers = current.value.members
+    .filter((grant) => grant.perm !== "r")
+    .map((grant) => ({ ...grant, perm: "w" as Perm }));
   if (keptMembers.some((grant) => !grant.member)) {
     return invalid("This session has a non-read grant for someone who is no longer a member; an administrator must clear it first.");
   }
+  const named = new Set((request.members ?? []).map((email) => email.trim().toLowerCase()));
   const members = [
-    ...keptMembers.map((grant) => ({ email: (grant as { email: string }).email, perm: grant.perm })),
+    ...keptMembers.map((grant) => {
+      const email = (grant as { email: string }).email;
+      return { email, perm: (named.has(email.toLowerCase()) ? "rw" : "w") as Perm };
+    }),
     ...(request.members ?? [])
       .filter((email) => !keptMembers.some((grant) => (grant as { email: string }).email.toLowerCase() === email.trim().toLowerCase()))
       .map((email) => ({ email, perm: "r" as const })),

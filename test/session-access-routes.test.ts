@@ -980,11 +980,15 @@ test("dashboard: a session audience is private, the caller's own teams, or the w
   assert.equal(patches().length, 0);
 
   // Private needs no team sync: owner digit kept, every read grant dropped, workspace bound.
+  // A write grant stays, without its read: `rw` becomes `w`.
+  env.gate.policies.set(SESSION, {
+    version: 1, mode: "640", acl: [{ gid: 12, perm: "r" }], users: [{ userId: env.teammate.userId, perm: "rw" }], label: null,
+  });
   const privateOnly = await put({ audience: "private" });
   assert.equal(privateOnly.status, 200, JSON.stringify(privateOnly.body));
   assert.equal(patches().at(-1)!.body.mode, "600");
   assert.deepEqual(patches().at(-1)!.body.acl, []);
-  assert.deepEqual(patches().at(-1)!.body.users, []);
+  assert.deepEqual(patches().at(-1)!.body.users, [{ userId: env.teammate.userId, perm: "w" }]);
   assert.equal(patches().at(-1)!.body.workspaceId, env.workspace.id);
   assert.equal(patches().at(-1)!.body.reason, "set session audience: private");
 
@@ -1016,7 +1020,8 @@ test("dashboard: a session audience is private, the caller's own teams, or the w
   assert.equal(acl.length, 1);
   assert.equal(acl[0]!.perm, "r");
   assert.ok(acl[0]!.gid >= 1_000_000);
-  assert.deepEqual(teamPatch.body.users, [{ userId: env.teammate.userId, perm: "r" }]);
+  // Named in the audience, the kept write grant reads again.
+  assert.deepEqual(teamPatch.body.users, [{ userId: env.teammate.userId, perm: "rw" }]);
   assert.equal(typeof teamPatch.body.expectedDirectoryVersion, "number");
 
   const workspace = await put({ audience: "workspace" });
@@ -1024,7 +1029,7 @@ test("dashboard: a session audience is private, the caller's own teams, or the w
   const workspaceAcl = patches().at(-1)!.body.acl as Array<{ gid: number; perm: string }>;
   assert.equal(workspaceAcl.length, 1);
   assert.notEqual(workspaceAcl[0]!.gid, acl[0]!.gid);
-  assert.deepEqual(patches().at(-1)!.body.users, []);
+  assert.deepEqual(patches().at(-1)!.body.users, [{ userId: env.teammate.userId, perm: "w" }]);
   assert.equal((await teamGroupsFor(env.database, env.workspace.id)).size, 2);
 });
 
@@ -1047,7 +1052,12 @@ test("dashboard: in a team-scoped workspace a raw change only narrows group read
   assert.equal((await patch({ groups: [{ gid: 12, perm: "rw" }] })).status, 400);
   assert.equal((await patch({ mode: "660" })).status, 400);
   assert.equal((await patch({ mode: "604" })).status, 400);
+  // A reset restores the installation defaults, which may read wider: refused.
+  const reset = await env.http("POST", env.route("/reset"), { body: { reason: "fixture" } });
+  assert.equal(reset.status, 400);
+  assert.match(reset.body.message, /audience to Private/);
   assert.equal(writes(), before, "nothing widening reaches relaygate");
+  assert.equal(env.gate.access.filter((call) => call.path.endsWith("/reset")).length, 0);
   assert.equal((await patch({ mode: "600", groups: [] })).status, 200);
   assert.equal((await patch({ members: [{ email: "teammate@example.test", perm: "r" }] })).status, 200);
 

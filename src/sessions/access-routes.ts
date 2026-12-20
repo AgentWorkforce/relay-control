@@ -278,7 +278,10 @@ export async function handleSessionAccessRoutes(ctx: AccessRouteContext): Promis
   if (action === "reset") {
     if (!ctx.readBody) throw ctx.httpError(400, "invalid_request", "Body required");
     const body = await ctx.readBody();
-    reply(ctx, await resetAccess(deps, sessionId, {
+    reply(ctx, await resetAccess({
+      ...deps,
+      scopedWorkspace: async () => (await workspaceAudienceSettings(store.database, access.workspace.id)).teamSync,
+    }, sessionId, {
       reason: body.reason,
       ...("expectedVersion" in body ? { expectedVersion: body.expectedVersion } : {}),
     }), (policy) => ({ access: policy }));
