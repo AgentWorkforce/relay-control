@@ -530,8 +530,10 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
       const byId = new Map(rows.map((row, index) => [row.id, { row, task: visible[index]! }]));
       const lifecycleOf = (row: Row) => (row.archived_at ? "archived" : row.status === "done" ? "settled" : "active");
       const due = (row: Row) => (row.due_at ? new Date(row.due_at).getTime() : Number.POSITIVE_INFINITY);
-      const created = (row: Row) => new Date(row.created_at as string | Date).getTime();
-      const siblings = (a: Row, b: Row) => due(a) - due(b) || created(a) - created(b) || a.id.localeCompare(b.id);
+      // Postgres's own timestamptz text keeps microseconds, so tasks created within one millisecond still order by creation.
+      const created = (row: Row) => String(row.created_key);
+      const siblings = (a: Row, b: Row) =>
+        due(a) - due(b) || (created(a) < created(b) ? -1 : created(a) > created(b) ? 1 : 0) || a.id.localeCompare(b.id);
       const node = (row: Row): TaskNode => {
         const task = byId.get(row.id)!.task;
         const started = new Date((row.spawn_created_at ?? row.created_at) as string | Date);
