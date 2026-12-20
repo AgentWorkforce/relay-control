@@ -1,5 +1,5 @@
 import { inboxKeySchema, questionIdSchema, questionInputSchema, severitySchema } from "../human-inbox/questions.js";
-import { RESOLUTION_REASONS, taskLineageSchema } from "../human-inbox/task-ledger.js";
+import { escalationInputSchema, RESOLUTION_REASONS, taskLineageSchema } from "../human-inbox/task-ledger.js";
 import { randomUUID } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -269,6 +269,15 @@ export function registerRelayMessaging(base: McpServer, context: McpContext): vo
         idempotency_key: inboxKeySchema, as },
       annotations: { ...annotations, readOnlyHint: false, destructiveHint: true, idempotentHint: true },
     }, input => run(service => service.resolveOwnerRequest(input)));
+    server.registerTool("file_task_escalation", {
+      description: [
+        "As your owner's registered task orchestrator or reconciler, put a stalled-task or unconfirmed-delivery card in your owner's inbox for a task whose own agent is wedged, unreachable or not linked to this workspace.",
+        "You are the requester: you can read the answer with get_owner_question and cancel it. The task's agent is recorded only as task lineage (origin_agent_id, origin_registration_ref, ledger_origin_session_id).",
+        "One open card per task and kind by default (dedupe_key), returned with deduplicated: true. Clear it with resolve_owner_request once the agent recovers or delivery is acknowledged.",
+      ].join(" "),
+      inputSchema: { ...escalationInputSchema.omit({ owner_user_id: true }).shape, as },
+      annotations: { ...annotations, readOnlyHint: false },
+    }, input => run(service => service.fileTaskEscalation(input)));
     server.registerTool("request_owner_approval", {
       description: [
         "Ask your owner to approve exact actions (a Tier O approval request). This grants nothing: it returns a request_id and an approve_url to give your owner, who approves or denies in their own signed-in Agent Relay session. Nothing is approved until they do.",

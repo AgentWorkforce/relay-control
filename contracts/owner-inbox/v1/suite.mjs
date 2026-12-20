@@ -677,5 +677,90 @@ export async function runOwnerInboxTaskLedgerContract(f) {
     const rest=await f.feed("owner",{after:limited.next_cursor,limit:500}),whole=await f.feed("owner",{limit:500});
     assert.deepEqual([...limited.events,...rest.events].map(e=>e.event.event_id),whole.events.map(e=>e.event.event_id));
   });
+
+  // Hook 4: orchestrator-filed escalations.
+  const escGroup=uuid(9201);
+  const escalation=(extra={},taskExtra={})=>({escalation_kind:"stalled_task",question:"Task stalled: no heartbeat for 30 minutes",severity:"urgent",
+    idempotency_key:key(),task:{task_id:uuid(9300+serial),task_group_id:escGroup,ledger_origin_source:"codex",ledger_origin_session_id:"wedged-session-9401",
+      origin_agent_id:"wedged-agent",origin_registration_ref:"reg_wedged_foreign_workspace",...taskExtra},...extra});
+  await check("only the owner's live controllers for the task's group file escalations",async()=>{
+    await assert.rejects(f.file("esc-stranger",escalation()),error("not_a_task_controller",403));
+    await f.grant("esc-orchestrator","orchestrator",uuid(9202));
+    await assert.rejects(f.file("esc-orchestrator",escalation()),error("not_a_task_controller",403));
+    await f.grant("esc-orchestrator","orchestrator",escGroup);
+    assert.equal((await f.file("esc-orchestrator",escalation())).kind,"question");
+    const revoked=await f.grant("esc-revoked","reconciler",null);await f.revokeController(revoked.controller_id);
+    await assert.rejects(f.file("esc-revoked",escalation()),error("not_a_task_controller",403));
+    for(const bad of [{...escalation(),escalation_kind:"other"},{...escalation(),task:undefined},{...escalation(),question:""},
+      {...escalation(),expires_in_minutes:1441}])assert.equal(f.parseEscalation(bad).success,false);
+  });
+  await check("the filer is the requester and the unreachable task agent stays lineage only",async()=>{
+    const card=await f.file("esc-orchestrator",escalation());
+    assert.equal(card.requester.agent_id,"esc-orchestrator");assert.equal(card.status,"pending");
+    for(const view of [card,await f.get(card.request_id),(await f.list()).items.find(i=>i.request_id===card.request_id)]){
+      assert.equal(view.kind,"question");
+      assert.deepEqual(view.task.escalation,{kind:"stalled_task",filed_by:{agent_id:"esc-orchestrator",name:card.requester.name}});
+      assert.equal(view.task.origin_agent_id,"wedged-agent");assert.equal(view.task.origin_registration_ref,"reg_wedged_foreign_workspace");
+      assert.equal(view.task.ledger_origin_session_id,"wedged-session-9401");assert.equal(view.task.orchestrator_id,"esc-orchestrator");
+      assert.equal(view.task.dedupe_key,`stalled_task:${view.task.task_id}`);
+      assert.equal(view.task.decisions[0].action,"escalation");
+      // The filer is authenticated, but its agent id is not yet a proven principal (T2273).
+      assert.deepEqual(view.task.principals,{orchestrator_principal_id:null,origin_principal_id:null,filer_principal_id:null});
+    }
+    assert.ok(Date.parse(card.expires_at)-Date.parse(card.created_at)===3_600_000);
+    await assert.rejects(f.cancel(card.request_id,"wedged-agent"),error("not_found",404));
+    await assert.rejects(f.resolve("wedged-agent",card.request_id,resolution()),error("not_found",404));
+    const filed=(await f.audit()).filter(e=>e.event==="human_inbox.requested"&&e.data.request_id===card.request_id);
+    assert.equal(filed.length,1);assert.equal(filed[0].data.escalation_kind,"stalled_task");
+    assert.equal(filed[0].data.filed_by,"esc-orchestrator");assert.equal(filed[0].data.origin_agent_id,"wedged-agent");
+    assert.equal(filed[0].data.task_id,card.task.task_id);
+  });
+  await check("one open card per task and kind, shared with the reconciler",async()=>{
+    const first=await f.file("esc-orchestrator",escalation({},{task_id:uuid(9501)}));
+    const again=await f.file("esc-orchestrator",escalation({question:"Still stalled"},{task_id:uuid(9501)}));
+    assert.equal(again.request_id,first.request_id);assert.equal(again.deduplicated,true);
+    const delivery=await f.file("esc-orchestrator",escalation({escalation_kind:"unconfirmed_delivery"},{task_id:uuid(9501)}));
+    assert.notEqual(delivery.request_id,first.request_id);
+    await f.grant("esc-reconciler","reconciler",null);
+    const foreign=await f.file("esc-reconciler",escalation({},{task_id:uuid(9501)}));
+    assert.equal(foreign.request_id,first.request_id);assert.equal(foreign.deduplicated,true);assert.equal(Object.hasOwn(foreign,"question"),false);
+  });
+  await check("a plain question or approval cannot squat or answer an escalation's dedupe key",async()=>{
+    const taskId=uuid(9601),stalled=`stalled_task:${taskId}`;
+    // The default escalation keys are reserved: a plain item cannot hold one and block or answer the controller's filing.
+    for(const dedupe_key of [stalled,`unconfirmed_delivery:${taskId}`]){
+      await assert.rejects(f.ask("wedged-agent",{idempotency_key:key(),task:task({task_id:taskId,dedupe_key})}),error("reserved_dedupe_key",409));
+      await assert.rejects(f.requestApproval("wedged-agent",{idempotency_key:key(),task:task({task_id:taskId,dedupe_key})}),error("reserved_dedupe_key",409));
+    }
+    await assert.rejects(f.file("esc-orchestrator",escalation({escalation_kind:"unconfirmed_delivery"},{task_id:taskId,dedupe_key:stalled})),
+      error("reserved_dedupe_key",409));
+    const card=await f.file("esc-orchestrator",escalation({},{task_id:taskId}));
+    assert.notEqual(card.deduplicated,true);assert.equal(card.task.escalation.kind,"stalled_task");assert.equal(card.task.dedupe_key,stalled);
+    // A shared custom key answers only the same kind of item, in either order.
+    const plainKey=key(),plain=await f.ask("wedged-agent",{idempotency_key:key(),task:task({task_id:uuid(9602),dedupe_key:plainKey})});
+    await assert.rejects(f.file("esc-orchestrator",escalation({},{task_id:uuid(9602),dedupe_key:plainKey})),error("dedupe_kind_conflict",409));
+    const escKey=key(),esc=await f.file("esc-orchestrator",escalation({},{task_id:uuid(9603),dedupe_key:escKey}));
+    await assert.rejects(f.ask("wedged-agent",{idempotency_key:key(),task:task({task_id:uuid(9603),dedupe_key:escKey})}),error("dedupe_kind_conflict",409));
+    await assert.rejects(f.file("esc-orchestrator",escalation({escalation_kind:"unconfirmed_delivery"},{task_id:uuid(9603),dedupe_key:escKey})),
+      error("dedupe_kind_conflict",409));
+    assert.equal((await f.get(plain.request_id)).status,"pending");assert.equal((await f.get(esc.request_id)).status,"pending");
+    assert.equal((await f.get(esc.request_id)).task.escalation.kind,"stalled_task");
+  });
+  await check("escalations follow the question lifecycle and emit escalation events",async()=>{
+    await f.grant("esc-listener","reconciler",escGroup);
+    const answered=await f.file("esc-orchestrator",escalation());
+    await f.decide(answered.request_id,"answer","restart it on another node");
+    assert.equal((await f.readQuestion("esc-orchestrator",answered.request_id)).answer,"restart it on another node");
+    const recovered=await f.file("esc-orchestrator",escalation({escalation_kind:"unconfirmed_delivery"}));
+    await f.resolve("esc-reconciler",recovered.request_id,resolution({reason:"delivery_acked",evidence_ref:"ledger:delivery/9"}));
+    const withdrawn=await f.file("esc-orchestrator",escalation());await f.cancel(withdrawn.request_id,"esc-orchestrator");
+    const types=Object.fromEntries((await f.claim("esc-listener",{limit:100})).deliveries.map(d=>[d.event.request_id,d.event]));
+    assert.equal(types[answered.request_id].type,"escalation.answered");
+    assert.equal(types[recovered.request_id].type,"escalation.resolved");
+    assert.equal(types[recovered.request_id].task.escalation_kind,"unconfirmed_delivery");
+    assert.equal(types[withdrawn.request_id].type,"escalation.cancelled");
+    assert.equal(types[answered.request_id].task.origin_agent_id,"wedged-agent");
+    assert.equal(JSON.stringify(types).includes("restart it on another node"),false);
+  });
   return checked;
 }

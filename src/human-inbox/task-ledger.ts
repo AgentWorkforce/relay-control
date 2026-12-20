@@ -40,7 +40,7 @@ export const taskLineageSchema = z.object({
   ledger_origin_session_id: ref(255).optional().describe("The ledger's claimed originating work-groups sessionId (1-255 chars), unique only with ledger_origin_source. Not a verified attestation."),
   origin_agent_id: ref(128).optional().describe("Relay agent id of the task's agent, as claimed."),
   origin_registration_ref: ref(256).optional().describe("The task agent's session_directory_agents.registration_ref, as claimed."),
-  dedupe_key: ref(128).optional().describe("At most one open item per owner carries this key. A second request with it returns the open item."),
+  dedupe_key: ref(128).optional().describe("At most one open item per owner carries this key. A second request of the same kind with it returns the open item; another kind conflicts. Keys starting stalled_task: or unconfirmed_delivery: are reserved for escalations of that kind."),
   prs: z.array(taskPrSchema).max(20).optional()
     .refine(prs => !prs || new Set(prs.map(pr => `${pr.repository.toLowerCase()}#${pr.number}`)).size === prs.length, "one entry per pull request")
     .describe("Claimed PR hints: {repository, number, relation: owner|mention}. Not the verified work-groups pullRequests evidence."),
@@ -118,14 +118,16 @@ export async function sameTaskLineage(executor: InboxSql, owner: InboxOwner, req
  * deadline or sweep) releases the key here.
  */
 export async function openDedupeHolder(tx: InboxSql, owner: InboxOwner, dedupeKey: string, now: Date):
-  Promise<{ requestId: string; itemKind: "approval" | "question"; row: InboxRow } | null> {
-  const link = (await tx.query<{ request_id: string }>(`SELECT request_id FROM human_inbox_task_links
-    WHERE workspace_id=$1 AND owner_user_id=$2 AND dedupe_key=$3 AND dedupe_released_at IS NULL`,
+  Promise<{ requestId: string; itemKind: "approval" | "question"; escalationKind: EscalationKind | null; row: InboxRow } | null> {
+  const link = (await tx.query<{ request_id: string; escalation_kind: EscalationKind | null }>(`SELECT request_id, escalation_kind
+    FROM human_inbox_task_links WHERE workspace_id=$1 AND owner_user_id=$2 AND dedupe_key=$3 AND dedupe_released_at IS NULL`,
   [owner.workspaceId, owner.ownerUserId, dedupeKey])).rows[0];
   if (!link) return null;
   const row = (await tx.query<InboxRow>(`SELECT * FROM ${requestTable(link.request_id)}
     WHERE workspace_id=$1 AND owner_user_id=$2 AND id=$3 FOR SHARE`, [owner.workspaceId, owner.ownerUserId, link.request_id])).rows[0];
-  if (row && inboxRequestStatus(row, now) === "pending") return { requestId: link.request_id, itemKind: itemKind(link.request_id), row };
+  if (row && inboxRequestStatus(row, now) === "pending") {
+    return { requestId: link.request_id, itemKind: itemKind(link.request_id), escalationKind: link.escalation_kind ?? null, row };
+  }
   await tx.query(`UPDATE human_inbox_task_links SET dedupe_released_at=$4
     WHERE workspace_id=$1 AND owner_user_id=$2 AND request_id=$3 AND dedupe_released_at IS NULL`,
   [owner.workspaceId, owner.ownerUserId, link.request_id, now]);
@@ -649,4 +651,54 @@ export async function feedTaskEvents(deps: TaskLedgerDeps, scope: { owner: Inbox
   const page = rows.slice(0, limit), last = page[page.length - 1];
   return { events: page.map(row => ({ seq: Number(row.seq), event: row.payload })),
     next_cursor: last ? `tc1.${last.xact_id}.${last.seq}` : after, more: rows.length > limit };
+}
+
+// --- Hook 4: orchestrator-filed escalations ---------------------------------------------------------
+
+export const escalationInputSchema = z.object({
+  escalation_kind: z.enum(ESCALATION_KINDS).describe("stalled_task: the task's agent stopped making progress. unconfirmed_delivery: delivery was not acknowledged."),
+  question: z.string().trim().min(1).max(4_000).describe("What the owner should know or decide."),
+  severity: z.enum(["blocking", "urgent", "normal"]),
+  idempotency_key: ref(128),
+  expires_in_minutes: z.number().int().min(1).max(1_440).optional().describe("Default 60."),
+  owner_user_id: uuid.optional().describe("HTTP only, when this agent is a controller for more than one owner in the workspace."),
+  task: taskLineageSchema.describe("The task this card is about. origin_* identify the task's agent, which need not be reachable or in this workspace."),
+}).strict();
+export type EscalationInput = z.infer<typeof escalationInputSchema>;
+
+/** The escalation's lineage: one open card per task and kind by default, and the filer as orchestrator unless named. */
+export function escalationLineage(input: EscalationInput, filerAgentId: string): TaskLineage {
+  return { ...input.task, dedupe_key: input.task.dedupe_key ?? `${input.escalation_kind}:${input.task.task_id}`,
+    orchestrator_id: input.task.orchestrator_id ?? filerAgentId };
+}
+
+/**
+ * Dedupe keys starting `<escalation_kind>:` (the default escalation keys) are
+ * reserved for escalations of that kind, so a plain question or approval
+ * cannot hold one and block or answer a controller's filing. Returns the
+ * refusal for this lineage, or null.
+ */
+export function dedupeKeyRefusal(task: TaskLineage | null | undefined, escalation?: EscalationKind | null): InboxError | null {
+  const reserved = ESCALATION_KINDS.find(kind => task?.dedupe_key?.startsWith(`${kind}:`));
+  return reserved !== undefined && reserved !== escalation ? new InboxError("reserved_dedupe_key", 409) : null;
+}
+
+/** A dedupe holder answers a filing only when it is the same kind of item: approval, question, or escalation of one kind. */
+export function sameDedupeKind(holder: { itemKind: "approval" | "question"; escalationKind: EscalationKind | null },
+  itemKind: "approval" | "question", escalation?: EscalationKind | null): boolean {
+  return holder.itemKind === itemKind && holder.escalationKind === (escalation ?? null);
+}
+
+/** Inside the creating transaction: the filer must hold a live controller grant from this owner for the task's group. */
+export async function requireTaskController(tx: InboxSql, owner: InboxOwner, agentId: string, taskGroupId: string | null) {
+  const roles = await controllerRoles(tx, owner, agentId, taskGroupId);
+  if (!roles.size) throw new InboxError("not_a_task_controller", 403);
+  return roles;
+}
+
+/** The owners in this workspace that hold a live grant for the agent, for routes that authenticate only the agent. */
+export async function controllerOwners(executor: InboxSql, workspaceId: string, agentId: string): Promise<string[]> {
+  return (await executor.query<{ owner_user_id: string }>(`SELECT DISTINCT owner_user_id::text AS owner_user_id
+    FROM human_inbox_task_controllers WHERE workspace_id=$1 AND agent_id=$2 AND revoked_at IS NULL ORDER BY 1`,
+  [workspaceId, agentId])).rows.map(row => row.owner_user_id);
 }

@@ -212,8 +212,9 @@ CREATE TABLE human_inbox_event_deliveries (
 1. Idempotency replay, unchanged: the same requester and `idempotency_key` return the original or `idempotency_conflict`.
 2. Look up the link holding the key. If its request is no longer pending (decided, answered, cancelled, expired by time or by sweep), release it lazily by setting `dedupe_released_at`.
 3. If a pending holder exists:
-   - same `item_kind` → return the holder with `deduplicated: true`. Nothing is inserted and no quota is charged. The caller's own holder comes back in full. Another identity's holder comes back as routing facts and lineage only (`kind`, `request_id`, `status`, `severity`, `created_at`, `expires_at`, `task`), never its text, actions or requester, so dedupe is not a cross-agent read path.
-   - different kind → `409 dedupe_kind_conflict`.
+   - same kind → return the holder with `deduplicated: true`. Nothing is inserted and no quota is charged. The caller's own holder comes back in full. Another identity's holder comes back as routing facts and lineage only (`kind`, `request_id`, `status`, `severity`, `created_at`, `expires_at`, `task`), never its text, actions or requester, so dedupe is not a cross-agent read path.
+   - different kind → `409 dedupe_kind_conflict`. Kind is the pair `(item_kind, escalation_kind)`: an approval, a plain question, a `stalled_task` escalation and an `unconfirmed_delivery` escalation are four kinds, so a plain question never answers an escalation filing or the reverse.
+   - Keys starting `stalled_task:` or `unconfirmed_delivery:` (the default escalation keys) are reserved for escalations of that kind; any other filing with one gets `409 reserved_dedupe_key` before anything is written, so no agent can squat a task's default escalation key.
 4. Insert the request, then the link. The partial unique index backs up the lock.
 
 The hook 3 trigger also releases the key eagerly on every terminal transition.
@@ -365,7 +366,7 @@ The payload never carries the answer text, the question, the actions, `approval_
 - **Identity.** `requester_agent_id` and `requester_agent_name` are the **authenticated filer**, so origin-only cancel and quotas apply to the filer. The task's agent is kept as claimed lineage in `task.origin_agent_id`, `task.origin_registration_ref` and `task.ledger_origin_session_id`. Its own identity is never put into `requester_*`, so a card cannot impersonate an agent.
 - **Filer recording.** The filer is recorded in `filed_by_agent_id` and `filed_by_name`. `orchestrator_id` defaults to the filer when the body names none.
 - **Reachability.** The origin agent does not need to be reachable, registered, or in the filer's Relaycast workspace. This covers Skip and the layered agents, where the workspace identity and Desktop identity differ.
-- **Behaviour.** It is an inbox-v1 question. Existing quotas, rates, alerts (urgent and blocking alert immediately), confirmation flow and expiry apply. Dedupe returns the open card for the same `dedupe_key`, which is one stalled card per task by default. Hook 2 clears it with `escalation.resolved` once the agent recovers or delivery is acknowledged.
+- **Behaviour.** It is an inbox-v1 question. Existing quotas, rates, alerts (urgent and blocking alert immediately), confirmation flow and expiry apply. Dedupe returns the open card of the same escalation kind for the same `dedupe_key`, which is one stalled card per task by default; a holder of any other kind conflicts, and the default keys are reserved (hook 1 dedupe). Hook 2 clears it with `escalation.resolved` once the agent recovers or delivery is acknowledged.
 - **Audit.** Each filing records `human_inbox.requested` with `kind: "question"`, `escalation_kind`, `task_id`, `filed_by` and `origin_agent_id`.
 
 ## 7. Contract and parity plan

@@ -4,7 +4,7 @@ import { inboxKeySchema, severitySchema, type Severity } from "../human-inbox/qu
 import { z } from "zod";
 import { signalInboxAlerts } from "../human-inbox/alert-wake.js";
 import { InboxError, type InboxSql } from "../human-inbox/engine.js";
-import { dedupedView, linkTaskRequest, openDedupeHolder, taskLineageFingerprint, withTaskView,
+import { dedupedView, dedupeKeyRefusal, linkTaskRequest, openDedupeHolder, sameDedupeKind, taskLineageFingerprint, withTaskView,
   type TaskLineage } from "../human-inbox/task-ledger.js";
 import type { Database, SqlExecutor } from "../database.js";
 import { loadPolicy, memberRole, mintId, recordDelegationAudit, type DelegationPolicy } from "./service.js";
@@ -188,6 +188,8 @@ export async function openApprovalRequest(database: Database, input: { workspace
   const id = key ? `apq_${digest(["approval-inbox-v1", input.workspaceId, input.ownerUserId, input.requester.agentId, key]).slice(0, 48)}` : mintId("apq");
   // Lineage joins the fingerprint only when present, so earlier keys replay unchanged.
   const task = input.task;
+  const reserved = dedupeKeyRefusal(task);
+  if (reserved) throw reserved;
   const lineage = task ? [taskLineageFingerprint(task)] : [];
   const fingerprint = key ? digest([actions, note, singleUse, minutes, severity, environment, ...lineage]) : null;
   const owner = { workspaceId: input.workspaceId, ownerUserId: input.ownerUserId };
@@ -203,7 +205,7 @@ export async function openApprovalRequest(database: Database, input: { workspace
     // An idempotent retry resolves before dedupe, exactly as without lineage.
     if (task?.dedupe_key && !(key && (await tx.query("SELECT 1 FROM delegation_approval_requests WHERE id=$1", [id])).rows.length)) {
       const holder = await openDedupeHolder(tx as InboxSql, owner, task.dedupe_key, now);
-      if (holder && holder.itemKind !== "approval") throw new InboxError("dedupe_kind_conflict", 409);
+      if (holder && !sameDedupeKind(holder, "approval")) throw new InboxError("dedupe_kind_conflict", 409);
       if (holder) return { request: recordFrom(holder.row as unknown as ApprovalRequestRow), deduplicatedFrom: holder.row.requester_agent_id };
     }
     const row = (await tx.query<ApprovalRequestRow>(

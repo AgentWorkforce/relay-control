@@ -2,10 +2,10 @@ import { IOS_NATIVE_CLIENT, IOS_NATIVE_INBOX_SCOPE } from "../auth/ios-native-pr
 import { listPendingOwnerRequests } from "../human-inbox/inbox.js";
 import { ownerInbox, inboxClientBinding } from "../human-inbox/requests.js";
 import { ackInputSchema, claimInputSchema, claimTaskEvents, ackTaskEvents, dismissInputSchema, feedInputSchema, feedTaskEvents,
-  grantTaskController, listTaskControllers, replayInputSchema, replayTaskEvents, resolveInputSchema, resolveOwnerRequest,
-  revokeTaskController, taskControllerInputSchema, type TaskActor } from "../human-inbox/task-ledger.js";
+  controllerOwners, escalationInputSchema, grantTaskController, listTaskControllers, replayInputSchema, replayTaskEvents, resolveInputSchema,
+  resolveOwnerRequest, revokeTaskController, taskControllerInputSchema, type TaskActor } from "../human-inbox/task-ledger.js";
 import { InboxError, INBOX_REQUEST_ID, INBOX_CONFIRMATION_ID, type InboxActor } from "../human-inbox/engine.js";
-import { answerInputSchema, answerQuestion, InboxKeyConflict, InboxMembershipGone, InboxQuestionExpired, questionIdSchema } from "../human-inbox/questions.js";
+import { answerInputSchema, answerQuestion, fileTaskEscalation, InboxKeyConflict, InboxMembershipGone, InboxQuestionExpired, questionIdSchema } from "../human-inbox/questions.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
 import { cookieRequestAllowed } from "../auth/device-approval.js";
@@ -1092,6 +1092,32 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       });
       if (!changed) fail("not_found", "Connection not found", 404);
       json(200, { grant_id: grantId, enabled });
+      return true;
+    }
+    // Task Ledger hook 4: an owner's registered orchestrator or reconciler files a stalled-task or
+    // unconfirmed-delivery card for a task's agent. The owner is one who granted this agent.
+    if (sub === "inbox/escalations") {
+      if (method !== "POST") fail("method_not_allowed", "Method not allowed", 405);
+      const token = bearer(request);
+      if (!token) fail("unauthorized", "Unauthorized", 401);
+      input.rateLimit(response, `owner-inbox-escalations:${input.clientKey(request)}`, AGENT_ROUTE_RATE);
+      const identity = await input.relaycast.authenticatedAgent(token!);
+      const binding = await input.relaycastBinding(workspaceId);
+      if (!binding || identity.workspaceId !== binding.relaycastWorkspaceId) fail("not_found", "Not found", 404);
+      const body = parse(escalationInputSchema, await readJson(request), "Invalid escalation");
+      const owners = await controllerOwners(input.database, workspaceId, identity.id);
+      const ownerUserId = body.owner_user_id ?? (owners.length === 1 ? owners[0] : undefined);
+      if (!owners.length || (body.owner_user_id && !owners.includes(body.owner_user_id))) fail("not_a_task_controller", "This agent is not a task controller for that owner", 403);
+      if (!ownerUserId) fail("owner_required", "This agent is a task controller for more than one owner; set owner_user_id", 400);
+      try {
+        json(200, await fileTaskEscalation(input.database, { workspaceId, ownerUserId: ownerUserId! }, { agentId: identity.id, name: identity.name },
+          body, input.now));
+      } catch (error) {
+        if (error instanceof InboxError) { if (error.status === 429) response.setHeader("retry-after", "60"); fail(error.code, error.message, error.status); }
+        if (error instanceof InboxKeyConflict) fail("idempotency_conflict", "This request key was used for a different escalation", 409);
+        if (error instanceof InboxMembershipGone) fail("not_found", "Not found", 404);
+        throw error;
+      }
       return true;
     }
     // Task Ledger hook 3: a controller agent leases, acknowledges, replays and reads its task events.

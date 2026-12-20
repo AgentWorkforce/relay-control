@@ -2,11 +2,12 @@ import { randomUUID } from "node:crypto";
 import type test from "node:test";
 import { migrate } from "../../src/migrations.js";
 import { ApprovalRequestRefused, getApprovalRequest, openApprovalRequest } from "../../src/delegation/approval-requests.js";
-import { InboxKeyConflict, openQuestion } from "../../src/human-inbox/questions.js";
+import { fileTaskEscalation, InboxKeyConflict, openQuestion, readQuestion } from "../../src/human-inbox/questions.js";
 import { listPendingOwnerRequests } from "../../src/human-inbox/inbox.js";
 import { ownerInbox } from "../../src/human-inbox/requests.js";
 import { ackTaskEvents, claimTaskEvents, feedTaskEvents, grantTaskController, listTaskControllers, replayTaskEvents, resolveInputSchema,
-  resolveOwnerRequest, revokeTaskController, taskLineageSchema, type ResolveInput, type TaskActor, type TaskLineage } from "../../src/human-inbox/task-ledger.js";
+  escalationInputSchema, resolveOwnerRequest, revokeTaskController, taskLineageSchema, type EscalationInput, type ResolveInput, type TaskActor,
+  type TaskLineage } from "../../src/human-inbox/task-ledger.js";
 import type { InboxActor } from "../../src/human-inbox/engine.js";
 import type { Database } from "../../src/database.js";
 import { PGliteDatabase } from "./harness.js";
@@ -77,6 +78,12 @@ export async function taskLedgerFixture(t: test.TestContext, db: Database = new 
     dismiss: (id: string, body: { idempotency_key: string; reason_detail?: string }) => resolveOwnerRequest(service.deps, owner, id, ownerActor,
       { resolution: "dismissed", reason: "owner_dismissed", ...body }),
     expireLegacy: (id: string) => getApprovalRequest(db, owner.workspaceId, id, clock()),
+    parseEscalation: (value: unknown) => escalationInputSchema.safeParse(value),
+    file: (agentId: string, body: unknown) => normalized(() => {
+      const parsed = escalationInputSchema.parse(body) as EscalationInput;
+      return fileTaskEscalation(db, owner, { agentId, name: `Agent ${agentId}` }, parsed, clock);
+    }),
+    readQuestion: (agentId: string, id: string) => readQuestion(db, owner, agentId, id, clock),
     inRollback: (run: (tx: { query: typeof db.query }) => Promise<unknown>) => db.transaction(async tx => {
       await run(tx); throw new Error("rolled back by the contract");
     }),
