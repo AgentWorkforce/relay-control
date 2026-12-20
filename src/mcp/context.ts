@@ -42,6 +42,9 @@ export type McpWorkspace = {
 export type McpMember = { userId: string; email: string; name: string | null };
 
 /** Everything one MCP request's tools may use. Built after admission. */
+import type { TaskGithub } from "./relay-task-github.js";
+import type { SessionVisibility } from "./relay-task-visibility.js";
+
 export type McpContext = {
   principal: Principal;
   workspace: McpWorkspace;
@@ -85,6 +88,17 @@ export type McpContext = {
   slashy?: boolean;
   /** The rules source for get_agent_rules (docs/agent-rules.md); absent for staff read grants. */
   agentRules?: AgentRules;
+  /**
+   * Relay Tasks PR/CI reads (src/mcp/relay-task-github.ts): GitHub through the
+   * workspace's GitHub connection when it has one, else the public API.
+   */
+  taskGithub?: TaskGithub;
+  /**
+   * Relay task answers' caller-scoped session visibility (the sessions Reader
+   * as this person). Absent means unavailable: every session-bearing agent
+   * reference in a task answer is hidden (fail closed).
+   */
+  taskVisibility?: SessionVisibility;
   /** Cursor cloud agent runs (./cursor-cloud.ts); present only for OAuth contexts when the feature is on. */
   cursorCloud?: CursorCloudDeps;
   customerSupport?: CustomerSupportConnection;
@@ -331,6 +345,7 @@ export function sessionAccessDeps(
   workspace: McpWorkspace,
   callerToken: string,
   members: () => Promise<McpMember[]>,
+  scopedWorkspace?: () => Promise<boolean>,
 ): AccessDeps {
   const identity = {
     userId: principal.userId,
@@ -341,7 +356,7 @@ export function sessionAccessDeps(
     readerKind: "mcp" as const,
   };
   const marker = mcpReaderMarker(config.sessionReadApi.secret);
-  return { send: request => accessViaSessionRead(config, identity, request, marker), members };
+  return { send: request => accessViaSessionRead(config, identity, request, marker), members, ...(scopedWorkspace ? { scopedWorkspace } : {}) };
 }
 
 export function toolError(error: unknown, options: { correlationId?: string } = {}) {
