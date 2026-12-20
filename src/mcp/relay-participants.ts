@@ -149,7 +149,8 @@ export const DESKTOP_REPLY_GUIDANCE = "replies will be injected into your sessio
  * recovery step for a hosted agent that reconnected to a new MCP session.
  */
 export const APPROVAL_REQUEST_NOT_FOUND = "No approval request with that id was made by you to your owner in this workspace. If you reconnected to a new session, poll again with as set to the hosted name you made the request as.";
-export const DEDUPE_KIND_CONFLICT = "dedupe_kind_conflict: An open request of the other kind already holds this dedupe_key. Nothing was requested.";
+export const DEDUPE_KIND_CONFLICT = "dedupe_kind_conflict: An open request of a different kind (approval, question or escalation kind) already holds this dedupe_key. Nothing was requested.";
+export const RESERVED_DEDUPE_KEY = "reserved_dedupe_key: dedupe_key values starting stalled_task: or unconfirmed_delivery: are reserved for task escalations of that kind (file_task_escalation). Use another key. Nothing was requested.";
 const CODEX_SENDER_NOT_SYNCED = "The current Codex DM sender is not synced. Update Agent Relay Desktop, check that it is signed in to this workspace, and retry. You can still reply to messages in your original DM conversations.";
 const CODEX_LEGACY_SENDER_GUIDANCE = "This Desktop has not adopted current Codex sender sync. New DMs use the verified original registration. Update Agent Relay Desktop to send as the renamed chat.";
 const CODEX_SENDER_GUIDANCE = {
@@ -2363,6 +2364,7 @@ function createRelayService(context: McpContext) {
           request: parsed.data, origin: context.origin, task: task?.data });
       } catch (error) {
         if (error instanceof InboxError && error.code === "dedupe_kind_conflict") throw new RelayToolError(DEDUPE_KIND_CONFLICT);
+        if (error instanceof InboxError && error.code === "reserved_dedupe_key") throw new RelayToolError(RESERVED_DEDUPE_KEY);
         if (error instanceof InboxError) throw new RelayToolError(`${error.code}: Too many new requests; retry after one minute. Nothing was requested.`);
         if (error instanceof requests.ApprovalRequestRefused) throw new RelayToolError(`${error.code}: ${error.message}. Nothing was requested.`);
         if (error instanceof requests.ApprovalRequestMembershipGone) throw new RelayToolError("You are not a current member of this workspace.");
@@ -2422,6 +2424,7 @@ function createRelayService(context: McpContext) {
         return await humanInbox.openQuestion(database, scopedCaller, requester, question, context.now, { task });
       } catch (error) {
         if (error instanceof InboxError && error.code === "dedupe_kind_conflict") throw new RelayToolError(DEDUPE_KIND_CONFLICT);
+        if (error instanceof InboxError && error.code === "reserved_dedupe_key") throw new RelayToolError(RESERVED_DEDUPE_KEY);
         if (error instanceof InboxError) throw new RelayToolError(`${error.code}: ${error.code === "inbox_request_rate_limit" ? "Too many new requests; retry after one minute." : error.status === 429 ? "Too many pending questions; wait for a decision or cancel an existing question." : "Invalid question lifetime."}`);
         if (error instanceof humanInbox.InboxKeyConflict) throw new RelayToolError("idempotency_conflict: This request key was used for a different question, severity or lifetime.");
         if (error instanceof humanInbox.InboxMembershipGone) throw new RelayToolError("You are not a current member of this workspace.");
@@ -2471,6 +2474,7 @@ function createRelayService(context: McpContext) {
       } catch (error) {
         if (error instanceof InboxError && error.code === "not_a_task_controller") throw new RelayToolError("not_a_task_controller: Your owner has not registered this identity as a task orchestrator or reconciler for this task group. Nothing was filed.");
         if (error instanceof InboxError && error.code === "dedupe_kind_conflict") throw new RelayToolError(DEDUPE_KIND_CONFLICT);
+        if (error instanceof InboxError && error.code === "reserved_dedupe_key") throw new RelayToolError(RESERVED_DEDUPE_KEY);
         if (error instanceof InboxError) throw new RelayToolError(`${error.code}: ${error.status === 429 ? "Too many new or pending requests; retry later." : "Escalation refused."} Nothing was filed.`);
         if (error instanceof humanInbox.InboxKeyConflict) throw new RelayToolError("idempotency_conflict: This request key was used for a different escalation.");
         if (error instanceof humanInbox.InboxMembershipGone) throw new RelayToolError("You are not a current member of this workspace.");

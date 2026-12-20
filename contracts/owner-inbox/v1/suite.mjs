@@ -725,6 +725,27 @@ export async function runOwnerInboxTaskLedgerContract(f) {
     const foreign=await f.file("esc-reconciler",escalation({},{task_id:uuid(9501)}));
     assert.equal(foreign.request_id,first.request_id);assert.equal(foreign.deduplicated,true);assert.equal(Object.hasOwn(foreign,"question"),false);
   });
+  await check("a plain question or approval cannot squat or answer an escalation's dedupe key",async()=>{
+    const taskId=uuid(9601),stalled=`stalled_task:${taskId}`;
+    // The default escalation keys are reserved: a plain item cannot hold one and block or answer the controller's filing.
+    for(const dedupe_key of [stalled,`unconfirmed_delivery:${taskId}`]){
+      await assert.rejects(f.ask("wedged-agent",{idempotency_key:key(),task:task({task_id:taskId,dedupe_key})}),error("reserved_dedupe_key",409));
+      await assert.rejects(f.requestApproval("wedged-agent",{idempotency_key:key(),task:task({task_id:taskId,dedupe_key})}),error("reserved_dedupe_key",409));
+    }
+    await assert.rejects(f.file("esc-orchestrator",escalation({escalation_kind:"unconfirmed_delivery"},{task_id:taskId,dedupe_key:stalled})),
+      error("reserved_dedupe_key",409));
+    const card=await f.file("esc-orchestrator",escalation({},{task_id:taskId}));
+    assert.notEqual(card.deduplicated,true);assert.equal(card.task.escalation.kind,"stalled_task");assert.equal(card.task.dedupe_key,stalled);
+    // A shared custom key answers only the same kind of item, in either order.
+    const plainKey=key(),plain=await f.ask("wedged-agent",{idempotency_key:key(),task:task({task_id:uuid(9602),dedupe_key:plainKey})});
+    await assert.rejects(f.file("esc-orchestrator",escalation({},{task_id:uuid(9602),dedupe_key:plainKey})),error("dedupe_kind_conflict",409));
+    const escKey=key(),esc=await f.file("esc-orchestrator",escalation({},{task_id:uuid(9603),dedupe_key:escKey}));
+    await assert.rejects(f.ask("wedged-agent",{idempotency_key:key(),task:task({task_id:uuid(9603),dedupe_key:escKey})}),error("dedupe_kind_conflict",409));
+    await assert.rejects(f.file("esc-orchestrator",escalation({escalation_kind:"unconfirmed_delivery"},{task_id:uuid(9603),dedupe_key:escKey})),
+      error("dedupe_kind_conflict",409));
+    assert.equal((await f.get(plain.request_id)).status,"pending");assert.equal((await f.get(esc.request_id)).status,"pending");
+    assert.equal((await f.get(esc.request_id)).task.escalation.kind,"stalled_task");
+  });
   await check("escalations follow the question lifecycle and emit escalation events",async()=>{
     await f.grant("esc-listener","reconciler",escGroup);
     const answered=await f.file("esc-orchestrator",escalation());

@@ -50,7 +50,8 @@ test("Task Ledger owner routes: controllers, dismissal and the owner event feed 
   const feed = await request(env.origin, `${base}/owner-events`, { cookie: desktop.session });
   assert.equal(feed.status, 200, feed.raw);
   assert.deepEqual(feed.body.events.map((e: { event: { type: string } }) => e.event.type), ["question.dismissed"]);
-  assert.equal((await request(env.origin, `${base}/owner-events?after_seq=${feed.body.next_seq}`, { cookie: desktop.session })).body.events.length, 0);
+  assert.equal((await request(env.origin, `${base}/owner-events?after=${encodeURIComponent(feed.body.next_cursor)}`, { cookie: desktop.session })).body.events.length, 0);
+  assert.equal((await request(env.origin, `${base}/owner-events?after=12`, { cookie: desktop.session })).status, 400, "a seq is not a cursor");
   assert.equal((await request(env.origin, `${base}/owner-events`, { cookie: otherSession })).body.events.length, 0);
   assert.equal((await request(env.origin, `${base}/owner-events?limit=0`, { cookie: desktop.session })).status, 400);
   const claimed = await request(env.origin, `${base}/events/claim`, { method: "POST", body: {} });

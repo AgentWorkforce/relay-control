@@ -3,7 +3,8 @@ import type { Database, SqlExecutor } from "../database.js";
 import { memberRole, mintId, recordDelegationAudit } from "../delegation/service.js";
 import { enforceInboxCreationRate, enqueueInboxAlerts, InboxError, lockInboxQuota } from "./engine.js";
 import { signalInboxAlerts } from "./alert-wake.js";
-import { dedupedView, escalationLineage, linkTaskRequest, openDedupeHolder, requireTaskController, sameTaskLineage, withTaskView,
+import { dedupedView, dedupeKeyRefusal, escalationLineage, linkTaskRequest, openDedupeHolder, requireTaskController, sameDedupeKind,
+  sameTaskLineage, withTaskView,
   type EscalationInput, type TaskEscalation, type TaskLineage } from "./task-ledger.js";
 
 export const severitySchema = z.enum(["blocking", "urgent", "normal"]);
@@ -104,6 +105,8 @@ export async function openQuestion(database: Database, caller: QuestionCaller, r
   input: z.infer<typeof questionInputSchema>, clock?: () => Date,
   options: { task?: TaskLineage; escalation?: TaskEscalation; authorize?: (tx: SqlExecutor) => Promise<void> } = {}) {
   if (input.inbox_version === 1 && (input.expires_in_minutes ?? 60) > 1440) throw new InboxError("invalid_expiry", 400);
+  const reserved = dedupeKeyRefusal(options.task, options.escalation?.kind);
+  if (reserved) throw reserved;
   const lifetime = input.expires_in_minutes === undefined ? input.inbox_version === 1 ? 3_600_000 : null : input.expires_in_minutes * 60_000;
   async function replayQuestion(tx: SqlExecutor, owner: Owner, replay: QuestionRow, now: Date) {
     const previousLifetime = replay.expires_at === null ? null : new Date(replay.expires_at).getTime() - new Date(replay.created_at).getTime();
@@ -147,7 +150,8 @@ export async function openQuestion(database: Database, caller: QuestionCaller, r
     if (replay) return replayQuestion(tx, owner, replay, now);
     if (options.task?.dedupe_key) {
       const holder = await openDedupeHolder(tx, owner, options.task.dedupe_key, now);
-      if (holder && holder.itemKind !== "question") throw new InboxError("dedupe_kind_conflict", 409);
+      // Only the same kind of item answers: a plain question never stands in for an escalation, nor one escalation kind for another.
+      if (holder && !sameDedupeKind(holder, "question", options.escalation?.kind)) throw new InboxError("dedupe_kind_conflict", 409);
       if (holder) return dedupedView(await withTaskView(tx, owner, view(holder.row as unknown as QuestionRow, now)),
         holder.row.requester_agent_id === requester.agentId);
     }
