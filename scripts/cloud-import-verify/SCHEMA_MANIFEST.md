@@ -1,6 +1,6 @@
 # Reviewed target schema and verification scope
 
-`schema-manifest.json` is a committed reference built from all 134 checked-in
+`schema-manifest.json` is a committed reference built from all 135 checked-in
 Control migrations (including Codex sender adoption, Skip task grants, Grok
 routine receipts, the workspace group directory and the device web-session
 binding, operator-approved OP runtime authority, human inbox requests,
@@ -12,7 +12,13 @@ Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 178 tables and 3,239 logical catalogue objects.
+The mandatory inventory has 179 tables and 3,260 logical catalogue objects.
+
+0138 adds 21 catalogue objects for scoped worker identity. The Claude
+binding adds one table, eleven columns, four constraints and three indexes.
+The Codex binding gains a nullable launch ID and its foreign key. The
+disposable PostgreSQL 15 candidate preserves all 3,239 prior definitions
+and 134 migration hashes.
 
 0136 adds 18 catalogue objects for `spawned_desktop_actors`. The addition
 contains one table, ten columns, three constraints and four indexes. The
