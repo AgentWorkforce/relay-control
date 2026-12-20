@@ -7,6 +7,8 @@ import type { SelfhostConfig } from "../src/config.js";
 import { NO_FEATURES, type SelectedFeatures } from "../src/features.js";
 import { migrate } from "../src/migrations.js";
 import { ControlPlaneStore } from "../src/store.js";
+import { createAdminModule } from "../src/admin/routes.js";
+import { syncTeamDirectory, teamGroupsFor } from "../src/teams/directory-sync.js";
 import { close, listen, PGliteDatabase, request } from "./support/harness.js";
 
 /**
@@ -21,7 +23,7 @@ const KEYRING = { active: { id: "test-key", key: Buffer.alloc(32, 7) } };
 const HISTORY = "https://history.selfhosted.test";
 const TEAMS_ON: SelectedFeatures = { ...NO_FEATURES, teams: true };
 
-type Role = "owner" | "admin" | "member";
+type Role = "owner" | "admin" | "member" | "guest";
 
 async function setup(t: TestContext, features: SelectedFeatures = TEAMS_ON) {
   const database = new PGliteDatabase();
@@ -45,7 +47,10 @@ async function setup(t: TestContext, features: SelectedFeatures = TEAMS_ON) {
     host: "127.0.0.1",
   };
   const store = new ControlPlaneStore(database, KEYRING, 0, { tenancy: "multi" });
-  control.on("request", createApp({ config, store, features }));
+  // The admin module serves the directory group routes a synced group refuses.
+  const admin = createAdminModule({ config, database, keyring: KEYRING,
+    flowMembership: (workspaceId, userId) => store.workspaceMembershipForUser(workspaceId, userId) });
+  control.on("request", createApp({ config, store, features, admin }));
   t.after(async () => {
     await close(control);
     await database.close();
@@ -543,4 +548,50 @@ test("audit: one organization-level row per effective change, with ids and no te
     assert.equal(row.actor_id, env.a.ownerId);
     assert.doesNotMatch(row.target, /Project|Apps/);
   }
+});
+
+test("team-scoped sessions: extra access members, the workspace audience settings, and synced groups that follow their team", async (t) => {
+  const env = await setup(t);
+  const memberId = await env.addMember(env.a.id, "member@acme.test");
+  const guestId = await env.addMember(env.a.id, "guest@acme.test", "guest");
+  const member = await env.tokenFor(memberId, env.a.workspaceId);
+  const design = await env.createTeam("Design");
+  const finance = await env.createTeam("Finance");
+  assert.equal((await env.api(env.owner, "PUT", `/teams/${design.id}/members/${memberId}`)).status, 200);
+
+  // Extra access membership: owners and admins only; the primary team is a no-op; guests refused.
+  assert.equal((await env.api(member, "PUT", `/teams/${finance.id}/access-members/${memberId}`)).status, 403);
+  const added = await env.api(env.owner, "PUT", `/teams/${finance.id}/access-members/${memberId}`);
+  assert.equal(added.status, 200, added.raw);
+  assert.deepEqual(added.body, { added: true });
+  assert.deepEqual((await env.api(env.owner, "PUT", `/teams/${design.id}/access-members/${memberId}`)).body, { added: false });
+  assert.deepEqual((await env.api(env.owner, "GET", `/teams/${finance.id}/access-members`)).body, { userIds: [memberId] });
+  assert.equal((await env.api(env.owner, "PUT", `/teams/${finance.id}/access-members/${guestId}`)).body.error, "membership_not_found");
+  assert.ok((await env.teamAudit()).some((row) => row.action === "team.access_member.add"));
+
+  // Workspace audience settings: any member reads, owner/admin writes, only known values.
+  const settings = `/api/v1/workspaces/${env.a.workspaceId}/session-audience`;
+  const read = await request(env.origin, settings, { token: member });
+  assert.deepEqual(read.body, { teamSync: false, defaultAudience: "single_team" });
+  assert.equal((await request(env.origin, settings, { method: "PATCH", token: member, body: { teamSync: true } })).status, 403);
+  assert.equal((await request(env.origin, settings, { method: "PATCH", token: env.owner, body: { defaultAudience: "all" } })).status, 400);
+  assert.equal((await request(env.origin, settings, { method: "PATCH", token: env.owner, body: { teamSync: "yes" } })).status, 400);
+  assert.equal((await request(env.origin, settings, { method: "PATCH", token: env.owner, body: { other: 1 } })).status, 400);
+  const on = await request(env.origin, settings, { method: "PATCH", token: env.owner, body: { teamSync: true } });
+  assert.equal(on.status, 200, on.raw);
+  assert.deepEqual(on.body, { teamSync: true, defaultAudience: "single_team" });
+
+  // A synced group changes only through its team.
+  await syncTeamDirectory(env.database, env.a.workspaceId);
+  const groupId = (await teamGroupsFor(env.database, env.a.workspaceId)).get(design.id)!;
+  const base = `/api/v1/workspaces/${env.a.workspaceId}/directory/groups/${groupId}`;
+  const renamed = await request(env.origin, base, { method: "PATCH", token: env.owner, body: { display_name: "Other" } });
+  assert.equal(renamed.status, 409, renamed.raw);
+  assert.equal(renamed.body.error, "group_managed_by_team");
+  assert.equal((await request(env.origin, `${base}/members`, { method: "POST", token: env.owner, body: { user_id: env.a.ownerId } })).status, 409);
+  assert.equal((await request(env.origin, `${base}/members/${memberId}`, { method: "DELETE", token: env.owner })).status, 409);
+  assert.equal((await request(env.origin, base, { method: "DELETE", token: env.owner })).status, 409);
+  const listed = await request(env.origin, `${base}/members`, { token: env.owner });
+  assert.equal(listed.status, 200);
+  assert.deepEqual(listed.body.user_ids, [memberId]);
 });

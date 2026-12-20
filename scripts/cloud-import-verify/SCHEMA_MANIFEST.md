@@ -12,7 +12,15 @@ Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 179 tables and 3,263 logical catalogue objects.
+The mandatory inventory has 183 tables and 3,302 logical catalogue objects.
+
+0140 adds 39 catalogue objects for team-scoped sessions
+(docs/team-scoped-sessions.md): four tables
+(`organization_team_access_members`, `workspace_session_audience`,
+`workspace_team_directory_groups`, `workspace_member_directory_groups`),
+15 columns, 13 constraints and seven indexes. It is expand-only. The
+candidate from the disposable PostgreSQL 15 harness changes no prior
+definition, and the 135 prior migration hashes remain unchanged.
 
 0138 adds 24 catalogue objects for scoped worker identity. The Claude
 binding adds one table, twelve columns, five constraints and four indexes.

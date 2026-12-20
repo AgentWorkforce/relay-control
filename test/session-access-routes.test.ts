@@ -964,3 +964,99 @@ test("dashboard: a group share writes nothing when the directory or the access c
   assert.equal(invalid.body.error, "invalid_request");
   assert.equal(env.gate.directoryTrace.length, published);
 });
+
+test("dashboard: a session audience is private, the caller's own teams, or the workspace, and never a team the caller is not in", async (t) => {
+  const env = await setup(t);
+  const patches = () => env.gate.access.filter((call) => call.method === "PATCH");
+  const put = (body: unknown, cookie = false) => env.http("PUT", env.route("/audience"), { body, cookie });
+
+  assert.equal((await put({ audience: "everyone" })).status, 400);
+  assert.equal((await put({ audience: "teams" })).status, 400);
+  assert.equal((await put({ audience: "private", teamIds: [randomUUID()] })).status, 400);
+  assert.equal((await put({ audience: "private" }, true)).body.error, "csrf_rejected");
+  const off = await put({ audience: "workspace" });
+  assert.equal(off.status, 409);
+  assert.equal(off.body.error, "team_sync_off");
+  assert.equal(patches().length, 0);
+
+  // Private needs no team sync: owner digit kept, every read grant dropped, workspace bound.
+  const privateOnly = await put({ audience: "private" });
+  assert.equal(privateOnly.status, 200, JSON.stringify(privateOnly.body));
+  assert.equal(patches().at(-1)!.body.mode, "600");
+  assert.deepEqual(patches().at(-1)!.body.acl, []);
+  assert.deepEqual(patches().at(-1)!.body.users, []);
+  assert.equal(patches().at(-1)!.body.workspaceId, env.workspace.id);
+  assert.equal(patches().at(-1)!.body.reason, "set session audience: private");
+
+  const { OrganizationTeams } = await import("../src/teams/store.js");
+  const { setWorkspaceAudienceSettings, syncTeamDirectory, teamGroupsFor } = await import("../src/teams/directory-sync.js");
+  const teams = new OrganizationTeams(env.database);
+  const actor = { kind: "bootstrap" } as const;
+  const design = await teams.create({ organizationId: env.org.id, name: "Design", actor });
+  const finance = await teams.create({ organizationId: env.org.id, name: "Finance", actor });
+  await teams.assign({ organizationId: env.org.id, teamId: design.id, userId: env.ownerId, actor });
+  await teams.assign({ organizationId: env.org.id, teamId: finance.id, userId: env.teammate.userId, actor });
+  await setWorkspaceAudienceSettings(env.database, env.workspace.id, { teamSync: true });
+  await syncTeamDirectory(env.database, env.workspace.id);
+
+  const outside = await put({ audience: "teams", teamIds: [finance.id] });
+  assert.equal(outside.status, 403);
+  assert.equal(outside.body.error, "not_in_team");
+  const unknown = await put({ audience: "teams", teamIds: [randomUUID()] });
+  assert.equal(unknown.status, 404);
+  assert.equal(unknown.body.error, "unknown_team");
+  const before = patches().length;
+
+  const team = await put({ audience: "teams", teamIds: [design.id], members: ["teammate@example.test"] });
+  assert.equal(team.status, 200, JSON.stringify(team.body));
+  assert.equal(patches().length, before + 1);
+  const teamPatch = patches().at(-1)!;
+  assert.equal(teamPatch.body.mode, "600");
+  const acl = teamPatch.body.acl as Array<{ gid: number; perm: string }>;
+  assert.equal(acl.length, 1);
+  assert.equal(acl[0]!.perm, "r");
+  assert.ok(acl[0]!.gid >= 1_000_000);
+  assert.deepEqual(teamPatch.body.users, [{ userId: env.teammate.userId, perm: "r" }]);
+  assert.equal(typeof teamPatch.body.expectedDirectoryVersion, "number");
+
+  const workspace = await put({ audience: "workspace" });
+  assert.equal(workspace.status, 200, JSON.stringify(workspace.body));
+  const workspaceAcl = patches().at(-1)!.body.acl as Array<{ gid: number; perm: string }>;
+  assert.equal(workspaceAcl.length, 1);
+  assert.notEqual(workspaceAcl[0]!.gid, acl[0]!.gid);
+  assert.deepEqual(patches().at(-1)!.body.users, []);
+  assert.equal((await teamGroupsFor(env.database, env.workspace.id)).size, 2);
+});
+
+test("dashboard: in a team-scoped workspace a raw change only narrows group reads, and a team's group is shared only as an audience", async (t) => {
+  const env = await setup(t);
+  const { OrganizationTeams } = await import("../src/teams/store.js");
+  const { setWorkspaceAudienceSettings, syncTeamDirectory, teamGroupsFor } = await import("../src/teams/directory-sync.js");
+  const patch = (body: Record<string, unknown>) => env.http("PATCH", env.route(""), { body: { reason: "fixture", ...body } });
+
+  // Off: the raw change is unchanged (relaygate decides).
+  assert.equal((await patch({ groups: [{ gid: 12, perm: "r" }, { gid: 99, perm: "r" }] })).status, 200);
+  env.gate.policies.get(SESSION)!.acl = [{ gid: 12, perm: "r" }];
+
+  await setWorkspaceAudienceSettings(env.database, env.workspace.id, { teamSync: true });
+  const writes = () => env.gate.access.filter((call) => call.method === "PATCH").length;
+  const before = writes();
+  const added = await patch({ groups: [{ gid: 12, perm: "r" }, { gid: 99, perm: "r" }] });
+  assert.equal(added.status, 400);
+  assert.match(added.body.message, /session audience/);
+  assert.equal((await patch({ groups: [{ gid: 12, perm: "rw" }] })).status, 400);
+  assert.equal((await patch({ mode: "660" })).status, 400);
+  assert.equal((await patch({ mode: "604" })).status, 400);
+  assert.equal(writes(), before, "nothing widening reaches relaygate");
+  assert.equal((await patch({ mode: "600", groups: [] })).status, 200);
+  assert.equal((await patch({ members: [{ email: "teammate@example.test", perm: "r" }] })).status, 200);
+
+  const teams = new OrganizationTeams(env.database);
+  const actor = { kind: "bootstrap" } as const;
+  const design = await teams.create({ organizationId: env.org.id, name: "Design", actor });
+  await syncTeamDirectory(env.database, env.workspace.id);
+  const designGroup = (await teamGroupsFor(env.database, env.workspace.id)).get(design.id)!;
+  const shared = await env.http("POST", env.route("/groups"), { body: { groupId: designGroup } });
+  assert.equal(shared.status, 409);
+  assert.equal(shared.body.error, "group_managed_by_team");
+});

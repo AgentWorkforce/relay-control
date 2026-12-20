@@ -331,6 +331,7 @@ export function sessionAccessDeps(
   workspace: McpWorkspace,
   callerToken: string,
   members: () => Promise<McpMember[]>,
+  scopedWorkspace?: () => Promise<boolean>,
 ): AccessDeps {
   const identity = {
     userId: principal.userId,
@@ -341,7 +342,7 @@ export function sessionAccessDeps(
     readerKind: "mcp" as const,
   };
   const marker = mcpReaderMarker(config.sessionReadApi.secret);
-  return { send: request => accessViaSessionRead(config, identity, request, marker), members };
+  return { send: request => accessViaSessionRead(config, identity, request, marker), members, ...(scopedWorkspace ? { scopedWorkspace } : {}) };
 }
 
 export function toolError(error: unknown, options: { correlationId?: string } = {}) {
