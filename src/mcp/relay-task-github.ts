@@ -1,87 +1,169 @@
 /**
- * Relay Tasks PR and CI state (work-groups/2 M4), as Cloud: a task's `pr_url`
- * is read from GitHub when the task is written. `pr_state` comes from the pull
- * request; `ci_state` from the head commit's Check Runs, falling back to the
- * commit's combined status when it has no check runs. Any failure answers
- * `unknown`; it never fails the task write.
+ * Relay Tasks PR and CI state (work-groups/2 M4), as Cloud's
+ * relay-task-github.ts: a task's `pr_url` is read from GitHub before the task
+ * write. `pr_state` comes from the pull request; `ci_state` from the head
+ * commit's Check Runs, with commit statuses as the fallback. Any failure
+ * answers `pr_state: null, ci_state: "unknown"`; it never fails the write.
  */
+import { parsePullRequestUrl, type TASK_CI_STATES, type TASK_PR_STATES } from "./relay-task-input.js";
 
 export type TaskGithub = {
   fetchImpl: typeof fetch;
   /** The workspace's GitHub connection token, or null for the public API. */
   token: (workspaceId: string) => Promise<string | null>;
 };
-export type PrState = "open" | "draft" | "merged" | "closed";
-export type CiState = "pending" | "passing" | "failing" | "unknown";
+type PrState = (typeof TASK_PR_STATES)[number];
+type CiState = (typeof TASK_CI_STATES)[number];
+export type CheckRunFact = { status: string; conclusion: string | null };
+export type StatusFact = { context: string; state: string; updatedAt?: string | null; id?: number | null };
 
-const PR_URL = /^https:\/\/github\.com\/([A-Za-z0-9-]{1,39})\/([A-Za-z0-9._-]{1,100})\/pull\/([1-9][0-9]{0,9})(?:[/?#].*)?$/;
-const FAILED_CONCLUSIONS = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure"]);
-const PASSED_CONCLUSIONS = new Set(["success", "neutral", "skipped"]);
+/** As Cloud's GitHub reader: never decide on a partial list. */
+const MAX_PAGES = 10;
 
-export function parsePrUrl(url: string): { owner: string; repo: string; number: string } | null {
-  const match = PR_URL.exec(url);
-  return match ? { owner: match[1]!, repo: match[2]!, number: match[3]! } : null;
+export function pullRequestState(pull: { state: string; draft?: boolean; merged?: boolean }): PrState | null {
+  if (pull.merged) return "merged";
+  if (pull.state === "closed") return "closed";
+  if (pull.state === "open") return pull.draft ? "draft" : "open";
+  return null;
 }
 
-/** Check Runs are authoritative when present: any failure fails, then anything unfinished is pending. */
-export function ciFromCheckRuns(runs: Array<{ status?: unknown; conclusion?: unknown }>): CiState | null {
-  if (!runs.length) return null;
-  if (runs.some(run => run.status === "completed" && FAILED_CONCLUSIONS.has(String(run.conclusion)))) return "failing";
-  if (runs.some(run => run.status !== "completed")) return "pending";
-  return runs.every(run => PASSED_CONCLUSIONS.has(String(run.conclusion))) ? "passing" : "unknown";
+const FAILING_CONCLUSIONS = new Set(["failure", "timed_out", "cancelled", "action_required", "startup_failure", "stale"]);
+const PASSING_CONCLUSIONS = new Set(["success", "neutral", "skipped"]);
+
+/** Check runs on the head commit: null when there are none to read. */
+function checkRunsState(runs: CheckRunFact[]): CiState | null {
+  if (runs.length === 0) return null;
+  if (runs.some((run) => run.status === "completed" && FAILING_CONCLUSIONS.has(run.conclusion ?? ""))) return "failing";
+  if (runs.some((run) => run.status !== "completed")) return "pending";
+  return runs.every((run) => PASSING_CONCLUSIONS.has(run.conclusion ?? "")) ? "passing" : "unknown";
 }
 
-/** The combined commit status: only a commit with at least one status has an answer. */
-export function ciFromCombinedStatus(body: { state?: unknown; total_count?: unknown; statuses?: unknown }): CiState {
-  const count = typeof body.total_count === "number" ? body.total_count : Array.isArray(body.statuses) ? body.statuses.length : 0;
-  if (!count) return "unknown";
-  if (body.state === "success") return "passing";
-  if (body.state === "failure" || body.state === "error") return "failing";
-  return body.state === "pending" ? "pending" : "unknown";
+/** Commit statuses on the head commit, latest per context: null when there are none. */
+function statusesState(statuses: StatusFact[]): CiState | null {
+  const latest = new Map<string, StatusFact>();
+  for (const status of statuses) {
+    const prior = latest.get(status.context);
+    const newer =
+      !prior ||
+      (status.updatedAt ?? "") > (prior.updatedAt ?? "") ||
+      ((status.updatedAt ?? "") === (prior.updatedAt ?? "") && (status.id ?? 0) > (prior.id ?? 0));
+    if (newer) latest.set(status.context, status);
+  }
+  const states = [...latest.values()].map((status) => status.state);
+  if (states.length === 0) return null;
+  if (states.some((state) => state === "failure" || state === "error")) return "failing";
+  if (states.some((state) => state === "pending")) return "pending";
+  return states.every((state) => state === "success") ? "passing" : "unknown";
 }
 
-export function prStateFrom(body: Record<string, unknown>): PrState | null {
-  if (body.merged === true || (typeof body.merged_at === "string" && body.merged_at)) return "merged";
-  if (body.state === "closed") return "closed";
-  if (body.state !== "open") return null;
-  return body.draft === true ? "draft" : "open";
+/**
+ * GitHub Check Runs are primary; commit statuses are the fallback when a head
+ * has no check runs. A failing or pending commit status still holds back a
+ * head whose check runs pass, because GitHub's own merge box counts both.
+ */
+export function ciState(runs: CheckRunFact[], statuses: StatusFact[]): CiState {
+  const primary = checkRunsState(runs),
+    fallback = statusesState(statuses);
+  if (primary === null) return fallback ?? "unknown";
+  if (primary === "failing" || fallback === "failing") return "failing";
+  if (primary === "pending" || fallback === "pending") return "pending";
+  return primary;
 }
 
-/** `pr_state` null and `ci_state` unknown when the URL is not a GitHub pull request or GitHub cannot answer. */
-export async function readPullRequest(github: TaskGithub | undefined, workspaceId: string, url: string | null):
-  Promise<{ pr_state: PrState | null; ci_state: CiState | null }> {
-  if (!url) return { pr_state: null, ci_state: null };
-  const pr = parsePrUrl(url);
-  if (!pr || !github) return { pr_state: null, ci_state: "unknown" };
-  let token: string | null = null;
-  try { token = await github.token(workspaceId); } catch { token = null; }
-  const base = `https://api.github.com/repos/${encodeURIComponent(pr.owner)}/${encodeURIComponent(pr.repo)}`;
-  const get = async (path: string): Promise<Record<string, unknown> | null> => {
+class GithubUnreadable extends Error {
+  override name = "GithubUnreadable";
+}
+const record = (value: unknown): Record<string, unknown> =>
+  value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : {};
+
+/**
+ * Reads pr_state and ci_state for a task's pull request through the
+ * workspace's GitHub connection (else the public API). Never throws.
+ */
+export async function readTaskPullRequest(
+  github: TaskGithub | undefined,
+  workspaceId: string,
+  url: string,
+): Promise<{ prState: PrState | null; ciState: CiState }> {
+  const target = parsePullRequestUrl(url);
+  if (!target || !github) return { prState: null, ciState: "unknown" };
+  try {
+    let token: string | null = null;
     try {
+      token = await github.token(workspaceId);
+    } catch {
+      token = null;
+    }
+    const base = `https://api.github.com/repos/${encodeURIComponent(target.owner)}/${encodeURIComponent(target.repo)}`;
+    const get = async (path: string): Promise<unknown> => {
       const response = await github.fetchImpl(base + path, {
-        headers: { accept: "application/vnd.github+json", "user-agent": "relay-control", "x-github-api-version": "2022-11-28",
-          ...(token ? { authorization: `Bearer ${token}` } : {}) },
-        redirect: "manual", signal: AbortSignal.timeout(10_000),
+        headers: {
+          accept: "application/vnd.github+json",
+          "user-agent": "relay-control",
+          "x-github-api-version": "2022-11-28",
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+        },
+        redirect: "manual",
+        signal: AbortSignal.timeout(10_000),
       });
       if (!response.ok) {
         await response.body?.cancel().catch(() => undefined);
-        return null;
+        throw new GithubUnreadable(path);
       }
-      const body = await response.json().catch(() => null) as unknown;
-      return body && typeof body === "object" && !Array.isArray(body) ? body as Record<string, unknown> : null;
-    } catch {
-      return null;
-    }
-  };
-  const pull = await get(`/pulls/${pr.number}`);
-  if (!pull) return { pr_state: null, ci_state: "unknown" };
-  const pr_state = prStateFrom(pull);
-  const sha = (pull.head as Record<string, unknown> | undefined)?.sha;
-  if (typeof sha !== "string" || !/^[0-9a-f]{40}$/i.test(sha)) return { pr_state, ci_state: "unknown" };
-  const checks = await get(`/commits/${sha}/check-runs?per_page=100`);
-  const fromChecks = checks && Array.isArray(checks.check_runs)
-    ? ciFromCheckRuns(checks.check_runs as Array<{ status?: unknown; conclusion?: unknown }>) : null;
-  if (fromChecks) return { pr_state, ci_state: fromChecks };
-  const status = await get(`/commits/${sha}/status`);
-  return { pr_state, ci_state: status ? ciFromCombinedStatus(status) : "unknown" };
+      return response.json();
+    };
+    const pages = async <T>(path: string, pick: (body: unknown) => unknown[], map: (item: Record<string, unknown>) => T) => {
+      const out: T[] = [];
+      for (let page = 1; page <= MAX_PAGES; page += 1) {
+        const items = pick(await get(`${path}?per_page=100&page=${page}`));
+        out.push(...items.map((item) => map(record(item))));
+        if (items.length < 100) return out;
+      }
+      throw new GithubUnreadable(`${path}:too_many_pages`);
+    };
+    const body = record(await get(`/pulls/${target.number}`));
+    const headSha = record(body.head).sha;
+    if (typeof headSha !== "string") throw new GithubUnreadable("pull");
+    const pull = {
+      state: String(body.state ?? ""),
+      ...(typeof body.draft === "boolean" ? { draft: body.draft } : {}),
+      ...(typeof body.merged === "boolean" ? { merged: body.merged } : {}),
+    };
+    const sha = encodeURIComponent(headSha);
+    const [runs, statuses] = await Promise.all([
+      pages(
+        `/commits/${sha}/check-runs`,
+        (value) => {
+          const runs = record(value).check_runs;
+          return Array.isArray(runs) ? runs : [];
+        },
+        (item): CheckRunFact => ({
+          status: String(item.status ?? ""),
+          conclusion: typeof item.conclusion === "string" ? item.conclusion : null,
+        }),
+      ),
+      pages(
+        `/commits/${sha}/status`,
+        (value) => {
+          const items = record(value).statuses;
+          return Array.isArray(items) ? items : [];
+        },
+        (item): StatusFact => ({
+          context: String(item.context ?? ""),
+          state: String(item.state ?? ""),
+          updatedAt:
+            typeof item.updated_at === "string"
+              ? item.updated_at
+              : typeof item.created_at === "string"
+                ? item.created_at
+                : null,
+          id: typeof item.id === "number" ? item.id : null,
+        }),
+      ),
+    ]);
+    return { prState: pullRequestState(pull), ciState: ciState(runs, statuses) };
+  } catch (error) {
+    console.warn("[relay-tasks] pull_request_unreadable", { type: error instanceof Error ? error.name : "unknown" });
+    return { prState: null, ciState: "unknown" };
+  }
 }

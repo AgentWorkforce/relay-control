@@ -5,14 +5,17 @@ import type { SqlExecutor } from "../database.js";
 import type { McpContext } from "./context.js";
 import { relaySpawnDeps, relaySpawnService, RelaySpawnAdmissionError, taskReceipt } from "./relay-spawn.js";
 import { ownerHash, RelayToolError } from "./relay-participants.js";
-import { readPullRequest } from "./relay-task-github.js";
+import { readTaskPullRequest } from "./relay-task-github.js";
+import { type SpawnOrchestrator, type RelayAgentRef } from "../messaging/relaycast.js";
 import {
   createTaskInput,
   updateTaskInput,
   listTaskInput,
   treeTaskInput,
   spawnTaskInput,
-  RECONCILE_STATES,
+  orchestratorColumns,
+  derivedReconcileState,
+  TASK_TREE_MAX_DEPTH,
   taskDateFlags,
   taskTimezone,
   deniedTaskNode,
@@ -30,133 +33,160 @@ type Row = Record<string, unknown> & {
   due_at: Date | null;
   due_date_only: boolean;
 };
-const select = `SELECT t.*, s.state AS spawn_state, d.native_session_id AS synced_session,
-    d.native_session_kind AS synced_session_source
+const select = `SELECT t.*, s.state AS spawn_state, s.worker_address AS spawn_worker_address,
+    s.orchestrator AS spawn_orchestrator, s.task_id AS spawn_task_id,
+    d.native_session_id AS synced_session, d.native_session_kind AS synced_session_source
   FROM relay_tasks t LEFT JOIN relay_spawns s ON s.id=t.spawn_id AND s.workspace_id=t.workspace_id
   LEFT JOIN desktop_relay_identities d ON d.workspace_id=t.workspace_id
     AND d.relaycast_workspace_id=s.relaycast_workspace_id AND d.agent_remote_id=s.worker_id
   WHERE t.workspace_id=$1`;
-/** A task with no update for this long while in progress is `stalled`. */
-export const TASK_STALL_MS = 24 * 60 * 60 * 1000;
-/** A timestamp due within this window is `due_soon`; a date-only task is due soon on its day. */
-export const TASK_DUE_SOON_MS = 24 * 60 * 60 * 1000;
-/** Parent chains deeper than this are refused. */
-export const TASK_TREE_MAX_DEPTH = 64;
-export type ReconcileState = (typeof RECONCILE_STATES)[number];
-type AgentRef = {
-  session: { source: string | null; sessionId: string } | null;
-  registrationRef: string | null;
-  relayAddress: string | null;
-};
 const text = (value: unknown) => (typeof value === "string" && value ? value : null);
-function agentRef(sessionId: unknown, source: unknown, registrationRef: unknown, relayAddress: unknown): AgentRef | null {
-  const ref: AgentRef = {
-    session: text(sessionId) ? { source: text(source), sessionId: text(sessionId)! } : null,
-    registrationRef: text(registrationRef),
-    relayAddress: text(relayAddress),
-  };
-  return ref.session || ref.registrationRef || ref.relayAddress ? ref : null;
-}
-/**
- * Facts first (done, past due, idle, due soon), then what the owner or
- * orchestrator reported, then ownership. `dropped` and `blocked_on_decision`
- * are only known from a report (or a closed, unmerged pull request).
- */
-export function reconcileState(
-  task: {
-    status: string;
-    reported: string | null;
-    pr_state: string | null;
-    due_at: Date | null;
-    due_date_only: boolean;
-    last_update_at: Date | null;
-    owner_kind: string | null;
-  },
-  flags: { overdue: boolean; due_today: boolean },
-  now: Date,
-): ReconcileState {
-  if (task.status === "done") return "completed";
-  if (task.reported === "dropped" || task.pr_state === "closed") return "dropped";
-  if (task.reported === "blocked_on_decision") return "blocked_on_decision";
-  const due = task.due_at?.getTime();
-  if (flags.overdue || (due !== undefined && !task.due_date_only && due < now.getTime())) return "overdue";
-  if (task.status === "in_progress" && task.last_update_at && now.getTime() - task.last_update_at.getTime() > TASK_STALL_MS)
-    return "stalled";
-  if (flags.due_today || (due !== undefined && !task.due_date_only && due - now.getTime() <= TASK_DUE_SOON_MS)) return "due_soon";
-  if (task.reported && task.reported !== "completed") return task.reported as ReconcileState;
-  if (task.owner_kind || task.status === "in_progress") return "on_track";
-  return "unknown";
-}
-const nativeSource = (kind: unknown) => (text(kind)?.trim() === "codex_sender" ? "codex" : (text(kind)?.trim() ?? null));
-function view(row: Row, timezone = "UTC", now = new Date()) {
-  const { due_date_only, owner_spawn_id, synced_session, synced_session_source, reconcile_state: reported, ...task } = row;
-  const date = task.due_at && new Date(task.due_at);
-  const lastUpdate = (task.last_update_at ?? task.updated_at) as Date | string | null;
-  const session_id = text(task.session_id) ?? text(synced_session);
-  const session_source = text(task.session_id) ? text(task.session_source) : session_id ? nativeSource(synced_session_source) : null;
-  const flags = taskDateFlags(date, task.status, timezone, now, due_date_only);
+const iso = (value: unknown) => (value ? new Date(value as string | Date).toISOString() : null);
+const agentRef = (ref: RelayAgentRef): RelayAgentRef | null =>
+  ref.session || ref.registrationRef || ref.relayAddress ? ref : null;
+/** The launch journal's relay#2499 owner, as stored by the spawn store. */
+function spawnOrchestrator(value: unknown): SpawnOrchestrator | null {
+  const data = typeof value === "string" ? (JSON.parse(value) as unknown) : value;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const owner = data as Record<string, unknown>;
+  if (!text(owner.name) && !text(owner.agentId)) return null;
   return {
-    ...task,
+    name: text(owner.name),
+    agentId: text(owner.agentId),
+    agentRef: (owner.agentRef as RelayAgentRef | null) ?? null,
+    verified: owner.verified === true,
+  };
+}
+/** As Cloud's taskJson: the owner, with its agentRef (person owners have none). */
+function ownerJson(row: Row, sessionId: string | null, sessionSource: string | null) {
+  if (row.owner_kind === "person")
+    return { kind: "person" as const, user_id: row.owner_user_id, principal_id: row.owner_principal_id ?? null, agentRef: null };
+  if (row.owner_kind !== "agent") return null;
+  // The launch's worker address stands in only while that launch still owns the task.
+  const launched = row.owner_spawn_id !== null && row.owner_spawn_id === row.spawn_id;
+  return {
+    kind: "agent" as const,
+    agent_id: row.owner_agent_id ?? null,
+    agent_name: row.owner_agent_name ?? null,
+    principal_id: row.owner_principal_id ?? null,
+    agentRef: agentRef({
+      session: sessionId ? { source: sessionSource, sessionId } : null,
+      registrationRef: text(row.owner_registration_ref),
+      relayAddress: text(row.owner_relay_address) ?? (launched ? text(row.spawn_worker_address) : null),
+    }),
+  };
+}
+/** A named orchestrator is claimed provenance; otherwise relay#2499's spawn answer, unless it names another task. */
+function orchestratorJson(row: Row) {
+  if (text(row.orchestrator_agent_name))
+    return {
+      agent_id: row.orchestrator_agent_id ?? null,
+      agent_name: row.orchestrator_agent_name,
+      principal_id: row.orchestrator_principal_id ?? null,
+      source: "task" as const,
+      verified: false,
+      agentRef: agentRef({
+        session: text(row.orchestrator_session_id)
+          ? { source: text(row.orchestrator_session_source), sessionId: text(row.orchestrator_session_id)! }
+          : null,
+        registrationRef: text(row.orchestrator_registration_ref),
+        relayAddress: text(row.orchestrator_relay_address),
+      }),
+    };
+  const reported = spawnOrchestrator(row.spawn_orchestrator);
+  if (!reported || (text(row.spawn_task_id) && row.spawn_task_id !== row.id)) return null;
+  return {
+    agent_id: reported.agentId,
+    agent_name: reported.name,
+    principal_id: null,
+    source: "spawn" as const,
+    verified: reported.verified,
+    agentRef: reported.agentRef,
+  };
+}
+/** The Task JSON, field for field as Cloud's taskJson (cloud#7091). */
+function view(row: Row, timezone = "UTC") {
+  const date = row.due_at ? new Date(row.due_at) : null;
+  const flags = taskDateFlags(date, row.status, timezone, new Date(), row.due_date_only);
+  const session_id = text(row.session_id) ?? text(row.synced_session);
+  // A derived Desktop session names its kind; a written one keeps the written source.
+  const session_source = session_id
+    ? (text(row.session_source) ?? (text(row.session_id) ? null : text(row.synced_session_source)))
+    : null;
+  return {
+    id: row.id,
+    workspace_id: row.workspace_id as string,
+    created_by_user_id: row.created_by_user_id as string,
+    created_by_actor: (row.created_by_actor as string | null) ?? null,
+    title: row.title as string,
+    notes: row.notes as string,
+    due_at: date && (row.due_date_only ? date.toISOString().slice(0, 10) : date.toISOString()),
+    status: row.status,
+    completed_at: iso(row.completed_at),
+    owner_kind: row.owner_kind,
+    owner_agent_id: (row.owner_agent_id as string | null) ?? null,
+    owner_agent_name: (row.owner_agent_name as string | null) ?? null,
+    owner_user_id: (row.owner_user_id as string | null) ?? null,
+    owned: !!row.owner_kind,
+    owner: ownerJson(row, session_id, session_source),
+    orchestrator: orchestratorJson(row),
+    spawn_id: row.spawn_id,
     session_id,
     session_source,
-    owned: !!task.owner_kind,
-    due_at: date && (due_date_only ? date.toISOString().slice(0, 10) : date.toISOString()),
-    archived: task.archived_at != null,
-    owner_agent_ref:
-      task.owner_kind === "agent"
-        ? agentRef(session_id, session_source, task.owner_registration_ref, task.owner_relay_address)
-        : null,
-    orchestrator_agent_ref: agentRef(
-      task.orchestrator_session_id,
-      task.orchestrator_session_source,
-      task.orchestrator_registration_ref,
-      task.orchestrator_relay_address,
-    ),
-    reconcile_state: reconcileState(
-      {
-        status: task.status,
-        reported: text(reported),
-        pr_state: text(task.pr_state),
-        due_at: date || null,
-        due_date_only,
-        last_update_at: lastUpdate ? new Date(lastUpdate) : null,
-        owner_kind: task.owner_kind,
-      },
-      flags,
-      now,
-    ),
+    spawn_state: (row.spawn_state as string | null) ?? null,
+    parent_task_id: (row.parent_task_id as string | null) ?? null,
+    task_group_id: (row.task_group_id as string | null) ?? null,
+    pr_url: text(row.pr_url),
+    pr_state: text(row.pr_state),
+    ci_state: text(row.pr_url) ? (text(row.ci_state) ?? "unknown") : null,
+    pr_checked_at: iso(row.pr_checked_at),
+    reconcile_state: derivedReconcileState({ status: row.status, dueAt: date, overdue: flags.overdue, stored: text(row.reconcile_state) }),
+    next_step: text(row.next_step),
+    expected_state: text(row.expected_state),
+    last_update_at: iso(row.last_update_at ?? row.updated_at),
+    archived: row.archived_at != null,
+    archived_at: iso(row.archived_at),
+    result_summary: (row.result_summary as string | null) ?? null,
+    result_url: (row.result_url as string | null) ?? null,
+    label: (row.label as string | null) ?? null,
+    revision: row.revision,
+    created_at: iso(row.created_at),
+    updated_at: iso(row.updated_at),
     ...flags,
   };
 }
 type TaskView = ReturnType<typeof view>;
 export type TaskTreeNode = Omit<TaskView, "status"> & {
-  status: "active" | "settled" | "archived";
+  status: "active" | "settled";
   task_status: string;
   children: TaskTreeNode[];
 };
-/** Builds the forest: a node whose parent is not in the page (or that would close a cycle) is a root. */
+/** The tree's lifecycle, as Cloud: completed tasks are settled; archive is separate (archived_at). */
+export const treeStatus = (status: string) => (status === "done" ? ("settled" as const) : ("active" as const));
+/**
+ * As Cloud's tree: a task whose parent is not in the answer is a root; nodes
+ * are placed depth-first from the roots, once each, so a cycle cannot loop
+ * (any node left over is placed as a root).
+ */
 export function taskForest(tasks: TaskView[]): TaskTreeNode[] {
-  const nodes = new Map<string, TaskTreeNode>();
-  for (const task of tasks)
-    nodes.set(task.id, {
-      ...task,
-      status: task.archived ? "archived" : task.status === "done" ? "settled" : "active",
-      task_status: task.status,
-      children: [],
-    });
-  const parentOf = (item: TaskTreeNode) => text((item as Record<string, unknown>).parent_task_id);
-  const roots: TaskTreeNode[] = [];
-  for (const node of nodes.values()) {
-    let parent = parentOf(node) ? nodes.get(parentOf(node)!) : undefined;
-    for (let cursor = parent, steps = 0; cursor && steps <= nodes.size; steps++) {
-      if (cursor.id === node.id) {
-        parent = undefined;
-        break;
-      }
-      cursor = parentOf(cursor) ? nodes.get(parentOf(cursor)!) : undefined;
+  const nodes = new Map<string, TaskTreeNode>(
+    tasks.map((task) => [task.id, { ...task, status: treeStatus(task.status), task_status: task.status, children: [] }]),
+  );
+  const children = new Map<string, TaskTreeNode[]>();
+  for (const node of nodes.values())
+    if (node.parent_task_id && nodes.has(node.parent_task_id)) {
+      const list = children.get(node.parent_task_id) ?? [];
+      list.push(node);
+      children.set(node.parent_task_id, list);
     }
-    (parent ? parent.children : roots).push(node);
-  }
+  const placed = new Set<string>();
+  const place = (node: TaskTreeNode): TaskTreeNode => {
+    placed.add(node.id);
+    node.children = (children.get(node.id) ?? []).filter((child) => !placed.has(child.id)).map(place);
+    return node;
+  };
+  const roots = [...nodes.values()].filter((node) => !node.parent_task_id || !nodes.has(node.parent_task_id)).map(place);
+  for (const node of nodes.values()) if (!placed.has(node.id)) roots.push(place(node));
   return roots;
 }
 type NodeInfo = { target_node: string; name: string; machine: string };
@@ -195,86 +225,79 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
     if (!row) throw new RelayTaskError(404, "task_not_found");
     return row;
   }
-  /** A roster agent the caller named, with its reference checked against the roster rather than trusted. */
-  async function rosterAgent(
-    named: { agent_name: string; agent_id?: string; agent_ref?: { registrationRef?: string | null; relayAddress?: string | null } },
-    code: string,
-  ) {
-    const agent = await context.relay.client.getRosterAgent(context.workspace.relaycastApiKey, named.agent_name);
-    if (
-      !agent ||
-      agent.status === "released" ||
-      agent.status === "archived" ||
-      (named.agent_id && agent.id !== named.agent_id) ||
-      (named.agent_ref?.registrationRef && named.agent_ref.registrationRef !== agent.id) ||
-      (named.agent_ref?.relayAddress && agent.address && named.agent_ref.relayAddress !== agent.address)
-    )
-      throw new RelayTaskError(400, code);
-    return agent;
+  /** Serializes parent edits per workspace so two concurrent edits cannot close a cycle (taken before row locks). */
+  const lockTree = (tx: SqlExecutor) => tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["relay-task-tree:" + ws]);
+  /** The parent must be a task in this workspace, and never the task itself or one of its descendants. */
+  async function checkParent(tx: SqlExecutor, parentId: string, childId: string | null) {
+    if (parentId === childId) throw new RelayTaskError(409, "parent_cycle");
+    const { rows } = await tx.query<{ id: string }>(
+      `WITH RECURSIVE up(id, parent, depth) AS (
+        SELECT id, parent_task_id, 0 FROM relay_tasks WHERE workspace_id=$1 AND id=$2
+        UNION ALL
+        SELECT t.id, t.parent_task_id, up.depth + 1 FROM relay_tasks t JOIN up ON t.id = up.parent
+        WHERE t.workspace_id=$1 AND up.depth < ${TASK_TREE_MAX_DEPTH}
+      ) SELECT id::text AS id FROM up`,
+      [ws, parentId],
+    );
+    if (rows.length === 0) throw new RelayTaskError(400, "parent_not_found");
+    if (childId && rows.some((row) => row.id === childId)) throw new RelayTaskError(409, "parent_cycle");
+    if (rows.length > TASK_TREE_MAX_DEPTH) throw new RelayTaskError(409, "parent_too_deep");
+  }
+  /** GitHub is read before the write and never inside a transaction. A value the caller supplied wins. */
+  async function pullRequestColumns(
+    prUrl: string | null | undefined,
+    explicit: { pr_state?: unknown; ci_state?: unknown },
+  ): Promise<Record<string, unknown>> {
+    if (prUrl === null) return { pr_state: null, ci_state: null, pr_checked_at: null };
+    if (!prUrl) return {};
+    const facts = await readTaskPullRequest(context.taskGithub, ws, prUrl);
+    return {
+      ...(explicit.pr_state === undefined ? { pr_state: facts.prState } : {}),
+      ...(explicit.ci_state === undefined ? { ci_state: facts.ciState } : {}),
+      pr_checked_at: new Date(),
+    };
   }
   async function write(raw: unknown, id?: string) {
-    const data = id ? updateTaskInput.parse(raw) : createTaskInput.parse(raw);
-    // PR and CI state are read from GitHub before the write transaction, never while it is open.
-    let prUrl: string | null | undefined = data.pr_url;
-    if (prUrl === undefined && id)
-      prUrl = await db.transaction(async (tx) => {
-        await authorize(tx);
-        return text((await read(tx, id)).pr_url);
-      });
-    else if (prUrl) await db.transaction((tx) => authorize(tx));
-    const pr = prUrl === undefined ? undefined : await readPullRequest(context.taskGithub, ws, prUrl);
+    const { refresh_pr, ...data } = (id ? updateTaskInput.parse(raw) : createTaskInput.parse(raw)) as ReturnType<
+      typeof updateTaskInput.parse
+    > & { title?: string };
+    const current = await db.transaction(async (tx) => {
+      await authorize(tx);
+      return id ? read(tx, id) : undefined;
+    });
+    const currentUrl = text(current?.pr_url);
+    const prUrl = data.pr_url !== undefined ? data.pr_url : currentUrl;
+    if (id && refresh_pr && !prUrl) throw new RelayTaskError(400, "pr_url_missing");
+    const pr = !id
+      ? await pullRequestColumns(data.pr_url, data)
+      : data.pr_url === null
+        ? await pullRequestColumns(null, data)
+        : refresh_pr || (data.pr_url !== undefined && data.pr_url !== currentUrl)
+          ? await pullRequestColumns(prUrl, data)
+          : {};
     return db.transaction(async (tx) => {
       await authorize(tx);
+      if (data.parent_task_id) await lockTree(tx);
       const old = id ? await read(tx, id, true) : undefined;
       if (old && (!("revision" in data) || old.revision !== data.revision))
         throw new RelayTaskError(409, "revision_conflict");
+      if (data.parent_task_id) await checkParent(tx, data.parent_task_id, id ?? null);
       const owner = data.owner;
-      const columns: Record<string, unknown> = {};
       if (owner?.kind === "person" && !(await role(tx, owner.user_id)))
         throw new RelayTaskError(400, "owner_not_in_workspace");
       if (owner?.kind === "agent") {
-        const agent = await rosterAgent(owner, "owner_not_in_workspace");
+        const agent = await context.relay.client.getRosterAgent(context.workspace.relaycastApiKey, owner.agent_name);
+        if (
+          !agent ||
+          agent.status === "released" ||
+          agent.status === "archived" ||
+          (owner.agent_id && agent.id !== owner.agent_id)
+        )
+          throw new RelayTaskError(400, "owner_not_in_workspace");
         owner.agent_id = agent.id;
         owner.agent_name = agent.name;
-        Object.assign(columns, {
-          owner_registration_ref: agent.id,
-          owner_relay_address: owner.agent_ref?.relayAddress ?? agent.address,
-        });
-        const session = owner.agent_ref?.session;
-        if (session && data.session_id === undefined)
-          Object.assign(columns, { session_id: session.sessionId, session_source: session.source ?? null });
-      } else if (owner !== undefined)
-        Object.assign(columns, { owner_registration_ref: null, owner_relay_address: null, owner_principal_id: null });
-      const orchestrator = data.orchestrator;
-      if (orchestrator) {
-        const agent = await rosterAgent(orchestrator, "orchestrator_not_in_workspace");
-        const session = orchestrator.agent_ref?.session;
-        Object.assign(columns, {
-          orchestrator_agent_id: agent.id,
-          orchestrator_agent_name: agent.name,
-          orchestrator_registration_ref: agent.id,
-          orchestrator_relay_address: orchestrator.agent_ref?.relayAddress ?? agent.address,
-          orchestrator_session_id: session?.sessionId ?? null,
-          orchestrator_session_source: session?.source ?? null,
-        });
-      } else if (orchestrator === null)
-        for (const key of ["agent_id", "agent_name", "registration_ref", "relay_address", "session_id", "session_source", "principal_id"])
-          columns["orchestrator_" + key] = null;
-      if (data.parent_task_id) {
-        // One tree writer at a time per workspace, so two re-parentings cannot close a cycle together.
-        await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["relay-task-tree:" + ws]);
-        const chain = await tx.query<{ id: string }>(
-          `WITH RECURSIVE up(id, parent_task_id, depth) AS (
-            SELECT id, parent_task_id, 1 FROM relay_tasks WHERE workspace_id=$1 AND id=$2
-            UNION ALL SELECT t.id, t.parent_task_id, up.depth+1 FROM relay_tasks t JOIN up ON t.id=up.parent_task_id
-              WHERE t.workspace_id=$1 AND up.depth<${TASK_TREE_MAX_DEPTH})
-          SELECT id FROM up`,
-          [ws, data.parent_task_id],
-        );
-        if (!chain.rows.length) throw new RelayTaskError(400, "parent_not_found");
-        if (id && chain.rows.some((row) => row.id === id)) throw new RelayTaskError(409, "task_parent_cycle");
-        if (chain.rows.length >= TASK_TREE_MAX_DEPTH) throw new RelayTaskError(400, "task_tree_too_deep");
       }
+      const columns: Record<string, unknown> = {};
       for (const key of [
         "title",
         "notes",
@@ -287,16 +310,13 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
         "session_id",
         "session_source",
         "pr_url",
+        "pr_state",
+        "ci_state",
         "reconcile_state",
         "next_step",
         "expected_state",
       ] as const)
         if (data[key] !== undefined) columns[key] = data[key];
-      // The GitHub answer applies only to the pull request it was read for.
-      if (pr && (data.pr_url !== undefined || text(old?.pr_url) === prUrl))
-        Object.assign(columns, { pr_state: pr.pr_state, ci_state: pr.ci_state });
-      if (data.archived !== undefined)
-        columns.archived_at = data.archived ? ((old?.archived_at as Date | null | undefined) ?? new Date()) : null;
       if (data.due_at !== undefined) {
         columns.due_at = data.due_at ? new Date(data.due_at) : null;
         columns.due_date_only = data.due_at?.length === 10;
@@ -308,10 +328,17 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
           owner_user_id: o.ownerUserId,
           owner_agent_name: o.ownerAgentName,
           owner_agent_id: o.ownerAgentId,
+          owner_principal_id: o.ownerPrincipalId,
+          owner_registration_ref: o.ownerRegistrationRef,
+          owner_relay_address: o.ownerRelayAddress,
           owner_spawn_id: null,
         });
       }
+      if (data.orchestrator !== undefined) Object.assign(columns, orchestratorColumns(data.orchestrator));
+      Object.assign(columns, pr);
       if (data.status && old?.status !== data.status) columns.completed_at = data.status === "done" ? new Date() : null;
+      if (data.archived !== undefined)
+        columns.archived_at = data.archived ? ((old?.archived_at as Date | null | undefined) ?? new Date()) : null;
       // Only the fixed column names above enter SQL. All client values are parameters.
       const keys = Object.keys(columns);
       const values = keys.map((_, i) => "$" + (i + 3));
@@ -378,6 +405,8 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
         const args: unknown[] = [ws];
         const bind = (value: unknown) => "$" + args.push(value);
         const where: string[] = [];
+        // Archived tasks leave the list unless asked for.
+        where.push(filter.archived ? "t.archived_at IS NOT NULL" : "t.archived_at IS NULL");
         if (filter.owned !== undefined) where.push(filter.owned ? "t.owner_kind IS NOT NULL" : "t.owner_kind IS NULL");
         if (filter.status) where.push("t.status=" + bind(filter.status));
         if (filter.due_before) where.push("t.due_at<" + bind(new Date(filter.due_before)));
@@ -425,21 +454,22 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
         return { owned: tasks.filter((t) => t.owned), unassigned: tasks.filter((t) => !t.owned), next_cursor };
       });
     },
-    /** GET /tasks/tree: the workspace forest, roots and children ordered by due date, then creation. */
+    /**
+     * GET /tasks/tree (as Cloud): tasks nested by parent_task_id. include selects
+     * active (unfinished), settled (completed) and archived tasks. Bounded by
+     * limit; truncated says so. SQL only: no GitHub, Relaycast or revision change.
+     */
     async tree(raw: unknown) {
       const input = treeTaskInput.parse(raw);
       return db.transaction(async (tx) => {
         await authorize(tx);
         const args: unknown[] = [ws];
         const bind = (value: unknown) => "$" + args.push(value);
-        const buckets = input.include.map((item) =>
-          item === "active"
-            ? "(t.archived_at IS NULL AND t.status<>'done')"
-            : item === "settled"
-              ? "(t.archived_at IS NULL AND t.status='done')"
-              : "t.archived_at IS NOT NULL",
-        );
-        const where = ["(" + buckets.join(" OR ") + ")"];
+        const groups: string[] = [];
+        if (input.include.includes("active")) groups.push("(t.archived_at IS NULL AND t.status<>'done')");
+        if (input.include.includes("settled")) groups.push("(t.archived_at IS NULL AND t.status='done')");
+        if (input.include.includes("archived")) groups.push("t.archived_at IS NOT NULL");
+        const where = ["(" + groups.join(" OR ") + ")"];
         if (input.task_group_id) where.push("t.task_group_id=" + bind(input.task_group_id));
         const { rows } = await tx.query<Row>(
           select +
@@ -448,11 +478,15 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
             bind(input.limit + 1),
           args,
         );
-        const now = new Date();
+        const page = rows.slice(0, input.limit);
         return {
-          tasks: taskForest(rows.slice(0, input.limit).map((row) => view(row, input.timezone, now))),
+          contract: "relay-tasks-tree/1",
+          workspace_id: ws,
+          as_of: new Date().toISOString(),
           include: input.include,
+          count: page.length,
           truncated: rows.length > input.limit,
+          roots: taskForest(page.map((row) => view(row, input.timezone))),
         };
       });
     },
@@ -503,8 +537,7 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
         row.notes,
         "Due: " + (view(row).due_at ?? "none"),
         "Task ID: " + row.id,
-        ...(row.parent_task_id ? ["Parent task ID: " + String(row.parent_task_id)] : []),
-        "Report progress (next_step, expected_state, pr_url) and completion via update_relay_task with the current revision and result summary.",
+        "Report completion via update_relay_task with the current revision and result summary.",
       ].join("\n");
       const spawn = await relaySpawnService(context, deps).spawn(
         { ...input, name: "task-" + row.id, task },

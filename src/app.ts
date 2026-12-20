@@ -1694,7 +1694,7 @@ export function createApp(input: {
           return json(response, 200, await service.lifecycle(id, method === "GET" ? "status" : "release"), true);
         }
         if (method === "GET" && !spawn) {
-          for (const key of ["owned", "overdue"]) {
+          for (const key of ["owned", "overdue", "archived"]) {
             if (query[key] === "true" || query[key] === "false") query[key] = query[key] === "true";
           }
           const result = route === "spawn-targets" ? await service.targets(query)

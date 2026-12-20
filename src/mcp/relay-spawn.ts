@@ -138,6 +138,18 @@ function ownedClause(owner: SpawnOwner, lookup: SpawnLookup): { clause: string; 
     : { clause: NATIVE_OWNED, params: [owner.workspaceId, owner.userId, owner.relaycastWorkspaceId, owner.actorId] };
 }
 
+/** The journal keeps `output.owner` as Cloud stores it: `{ name, agentId, agentRef, verified }`. */
+function storedOrchestrator(value: unknown): SpawnOrchestrator | null {
+  const data = typeof value === "string" ? JSON.parse(value) as unknown : value;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const owner = data as Record<string, unknown>;
+  return spawnOrchestratorFrom({ name: owner.name, agent_id: owner.agentId, agent_ref: owner.agentRef, verified: owner.verified });
+}
+/** relay#2499 `output.owner` in the spawn answer's snake_case, with `agent_ref` in the work-groups shape. */
+export function spawnOwnerJson(owner: SpawnOrchestrator) {
+  return { name: owner.name, agent_id: owner.agentId, agent_ref: owner.agentRef, verified: owner.verified };
+}
+
 function rowFrom(row: Record<string, unknown>): SpawnRow {
   const nullable = (value: unknown) => typeof value === "string" ? value : null;
   return {
@@ -149,7 +161,7 @@ function rowFrom(row: Record<string, unknown>): SpawnRow {
     releaseInvocationId: nullable(row.release_invocation_id), taskUnconfirmed: row.task_unconfirmed === true,
     revision: Number(row.revision), audit: (typeof row.audit === "string" ? JSON.parse(row.audit) : row.audit) as SpawnAudit[],
     updatedAt: new Date(row.updated_at as string | Date),
-    orchestrator: spawnOrchestratorFrom(typeof row.orchestrator === "string" ? JSON.parse(row.orchestrator) : row.orchestrator),
+    orchestrator: storedOrchestrator(row.orchestrator),
     taskId: nullable(row.task_id),
   };
 }
@@ -168,6 +180,9 @@ function assertSpawnPatch(row: SpawnRow, patch: SpawnPatch): void {
   if (recordsIdentity && patch.state !== "ready" && !releaseBinding) {
     throw new RelayToolError("Worker identity may be recorded only at readiness or when releasing an unbound launch.");
   }
+  // relay#2499 spawn provenance comes from the completed spawn answer, read once at readiness.
+  if ((patch.orchestrator !== undefined || patch.taskId !== undefined) && patch.state !== "ready")
+    throw new RelayToolError("Spawn owner and task provenance are recorded only at readiness.");
 }
 
 export function spawnStore(database: { query: SqlExecutor["query"]; transaction<T>(run: (tx: SqlExecutor) => Promise<T>): Promise<T> },
@@ -324,6 +339,7 @@ function result(row: SpawnRow) {
   return {
     approval_profile: row.audit.find(entry => entry.event === "reserved")?.approval_profile ?? "node_default",
     spawn_id: row.id, name: row.agentName, cli: row.cli, target_node: row.nodeId, status: row.state,
+    ...(row.orchestrator ? { owner: spawnOwnerJson(row.orchestrator) } : {}), ...(row.taskId ? { task_id: row.taskId } : {}),
     ready: row.state === "ready", address: row.state === "ready" ? row.workerAddress : null,
     ...(row.taskUnconfirmed ? { warning: "spawn_task_unconfirmed" } : {}),
     ...(row.state === "releasing" && row.audit.at(-1)?.event === "release_failed"
@@ -439,7 +455,8 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
       throw new RelayToolError("The launched agent identity is not yet verified. Check status again; do not launch a replacement.");
     }
     return deps.store.update(row, { state: "ready", workerId: agent.id, workerAddress: agent.address!,
-      taskUnconfirmed: invocation.taskUnconfirmed, orchestrator: invocation.owner ?? null, taskId: invocation.taskId ?? null });
+      // relay#2499: kept as reported (provenance, never authority); older nodes send neither.
+      taskUnconfirmed: invocation.taskUnconfirmed, orchestrator: invocation.orchestrator ?? null, taskId: invocation.taskId ?? null });
   }
 
   const memoryPolicy = deps.memoryPolicy ?? DEFAULT_MEMORY_POLICY;

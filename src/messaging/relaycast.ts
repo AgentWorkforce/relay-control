@@ -158,51 +158,53 @@ export type RelaySpawnInvocation = {
    * the spawn (verified against the invoker, or a claim with `verified` unset).
    * Provenance only; it never grants authority.
    */
-  owner?: SpawnOrchestrator | null;
+  orchestrator?: SpawnOrchestrator | null;
   /** relay#2499 `output.task_id`: the Relay task the spawn works on. */
   taskId?: string | null;
 };
 
-/** The work-groups agent reference: `{ session: { source, sessionId }, registrationRef, relayAddress }`. */
+/** The work-groups agent reference: a session, a registration and a direct address, each optional. */
 export type RelayAgentRef = {
   session: { source: string | null; sessionId: string } | null;
   registrationRef: string | null;
   relayAddress: string | null;
 };
-export type SpawnOrchestrator = {
-  name: string | null; agent_id: string | null; verified: boolean | null; agent_ref: RelayAgentRef | null;
-};
+/**
+ * relay#2499 spawn answer `output.owner`: the agent that spawned the worker.
+ * `verified` is the node's check against Relaycast's invocation record.
+ * Provenance only: it never grants owner input, approval or release.
+ */
+export type SpawnOrchestrator = { name: string | null; agentId: string | null; agentRef: RelayAgentRef | null; verified: boolean };
 
-const shortText = (value: unknown, max = 512): string | null =>
-  typeof value === "string" && value.trim() && value.length <= max ? value.trim() : null;
-
-/** Reads the work-groups agentRef shape, accepting relay#2499's snake_case aliases. */
+const SPAWN_PROVENANCE_MAX = 256;
+const bounded = (value: unknown): string | null =>
+  typeof value === "string" && value && value.length <= SPAWN_PROVENANCE_MAX ? value : null;
+const objectOf = (value: unknown): Record<string, unknown> | null =>
+  value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+/** Reads relay#2499's `agent_ref`, camelCase or snake_case; anything unreadable is null, never an error. */
 export function agentRefFrom(value: unknown): RelayAgentRef | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const data = value as Record<string, unknown>;
-  const rawSession = data.session;
-  const session = rawSession && typeof rawSession === "object" && !Array.isArray(rawSession)
-    ? rawSession as Record<string, unknown> : null;
-  const sessionId = shortText(session?.sessionId ?? session?.session_id);
-  const ref: RelayAgentRef = {
-    session: sessionId ? { source: shortText(session?.source, 64), sessionId } : null,
-    registrationRef: shortText(data.registrationRef ?? data.registration_ref),
-    relayAddress: shortText(data.relayAddress ?? data.relay_address),
+  const ref = objectOf(value);
+  if (!ref) return null;
+  const session = objectOf(ref.session);
+  const sessionId = bounded(session?.sessionId ?? session?.session_id);
+  const parsed: RelayAgentRef = {
+    session: sessionId ? { source: bounded(session?.source), sessionId } : null,
+    registrationRef: bounded(ref.registrationRef ?? ref.registration_ref),
+    relayAddress: bounded(ref.relayAddress ?? ref.relay_address),
   };
-  return ref.session || ref.registrationRef || ref.relayAddress ? ref : null;
+  return parsed.session || parsed.registrationRef || parsed.relayAddress ? parsed : null;
 }
-
-/** relay#2499 `output.owner`; null when absent or unreadable, as the node treats it. */
+/** relay#2499 `output.owner`; null when absent or naming nobody. Older nodes never send it. */
 export function spawnOrchestratorFrom(value: unknown): SpawnOrchestrator | null {
-  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
-  const data = value as Record<string, unknown>;
-  const owner: SpawnOrchestrator = {
-    name: shortText(data.name ?? data.agent_name, 128),
-    agent_id: shortText(data.agent_id ?? data.agentId, 200),
-    verified: typeof data.verified === "boolean" ? data.verified : null,
-    agent_ref: agentRefFrom(data.agent_ref ?? data.agentRef),
-  };
-  return owner.name || owner.agent_id || owner.agent_ref ? owner : null;
+  const owner = objectOf(value);
+  if (!owner) return null;
+  const name = bounded(owner.name ?? owner.agent_name), agentId = bounded(owner.agent_id ?? owner.agentId);
+  if (!name && !agentId) return null;
+  return { name, agentId, agentRef: agentRefFrom(owner.agent_ref ?? owner.agentRef), verified: owner.verified === true };
+}
+/** relay#2499 `output.task_id`: up to 128 letters, digits, `.`, `_`, `:` or `-`. */
+export function spawnTaskIdFrom(value: unknown): string | null {
+  return typeof value === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(value) ? value : null;
 }
 
 /** `spawn:<harness id>`: lowercase letters, digits and hyphens, at most 32 characters. */
@@ -430,8 +432,8 @@ export function createRelaycastClient(input: {
       // Free text can echo tokens: keep only a code-shaped prefix.
       errorCode: error ? (/^([a-z_]{1,64})(?::|$)/.exec(error)?.[1] ?? "spawn_failed") : null,
       errorDetailsCode: text(details?.code),
-      owner: spawnOrchestratorFrom(output?.owner),
-      taskId: shortText(output?.task_id, 200),
+      orchestrator: spawnOrchestratorFrom(output?.owner),
+      taskId: spawnTaskIdFrom(output?.task_id),
     };
   }
 

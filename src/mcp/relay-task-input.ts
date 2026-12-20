@@ -23,41 +23,42 @@ const due = z
     "Use an ISO date or timestamp with timezone.",
   )
   .nullable();
-/** The work-groups agent reference `{ session: { source, sessionId }, registrationRef, relayAddress }`. */
-export const taskAgentRef = z
-  .object({
-    session: z
-      .object({ source: z.string().min(1).max(64).nullable().optional(), sessionId: z.string().min(1).max(512) })
-      .strict()
-      .nullable()
-      .optional(),
-    registrationRef: z.string().min(1).max(512).nullable().optional(),
-    relayAddress: z.string().min(1).max(512).nullable().optional(),
-  })
-  .strict();
+const ref = (max = 256) => z.string().min(1).max(max).nullable().optional();
+/** Nullable until T2273 principals exist; stored as given. */
+const principal = ref().describe("Principal id, when known (T2273). Optional.");
+/** The work-groups agentRef pieces, snake_case on input; tasks answer them as agentRef. */
+const agentRefFields = {
+  registration_ref: ref().describe("The agent's registration ref (relay#2499 sends its agent id)."),
+  relay_address: ref().describe("The agent's direct Relay address."),
+  principal_id: principal,
+};
 export const taskOwner = z
   .discriminatedUnion("kind", [
-    z.object({ kind: z.literal("person"), user_id: z.string().uuid() }).strict(),
+    z.object({ kind: z.literal("person"), user_id: z.string().uuid(), principal_id: principal }).strict(),
     z
       .object({
         kind: z.literal("agent"),
         agent_id: z.string().min(1).max(200).optional(),
         agent_name: z.string().min(1).max(128),
-        agent_ref: taskAgentRef.optional(),
+        ...agentRefFields,
       })
       .strict(),
   ])
   .nullable();
-/** The orchestrating agent (provenance only): who spawned or coordinates the owner. */
+/** Who coordinates the task. Claimed provenance only: it grants no owner input, approval or release. */
 export const taskOrchestrator = z
   .object({
-    agent_id: z.string().min(1).max(200).optional(),
+    agent_id: ref(200),
     agent_name: z.string().min(1).max(128),
-    agent_ref: taskAgentRef.optional(),
+    ...agentRefFields,
+    session_source: ref(64),
+    session_id: ref(),
   })
   .strict()
   .nullable();
-export const RECONCILE_STATES = [
+export const TASK_PR_STATES = ["open", "draft", "merged", "closed"] as const;
+export const TASK_CI_STATES = ["pending", "passing", "failing", "unknown"] as const;
+export const TASK_RECONCILE_STATES = [
   "on_track",
   "due_soon",
   "overdue",
@@ -67,12 +68,18 @@ export const RECONCILE_STATES = [
   "completed",
   "unknown",
 ] as const;
-export const TREE_INCLUDE = ["active", "settled", "archived"] as const;
-const httpUrl = z
-  .string()
-  .url()
-  .max(2048)
-  .refine((v) => /^https?:\/\//.test(v));
+export const TASK_TREE_INCLUDE = ["active", "settled", "archived"] as const;
+/** Provisional (work-groups/2 did not lock it): a task due within this window is `due_soon`. */
+export const TASK_DUE_SOON_MS = 24 * 60 * 60 * 1000;
+/** Parent chains deeper than this are refused (409 parent_too_deep). */
+export const TASK_TREE_MAX_DEPTH = 64;
+/** A GitHub pull request URL: https://github.com/<owner>/<repo>/pull/<number>. */
+export const PULL_REQUEST_URL =
+  /^https:\/\/github\.com\/([A-Za-z0-9](?:[A-Za-z0-9-]{0,38}))\/([A-Za-z0-9._-]{1,100})\/pull\/([1-9][0-9]{0,9})\/?$/;
+export function parsePullRequestUrl(url: string) {
+  const match = PULL_REQUEST_URL.exec(url);
+  return match ? { owner: match[1]!, repo: match[2]!, number: Number(match[3]) } : null;
+}
 const fields = z.object({
   title: z
     .string()
@@ -88,53 +95,64 @@ const fields = z.object({
   status: z.enum(["todo", "in_progress", "done"]),
   owner: taskOwner,
   result_summary: z.string().max(16000).nullable(),
-  result_url: httpUrl.nullable(),
+  result_url: z
+    .string()
+    .url()
+    .max(2048)
+    .refine((v) => /^https?:\/\//.test(v))
+    .nullable(),
   label: z.string().max(80).nullable(),
-  parent_task_id: z.string().uuid().nullable(),
-  task_group_id: z.string().trim().min(1).max(200).nullable(),
-  session_id: z.string().min(1).max(512).nullable(),
-  session_source: z.string().min(1).max(64).nullable(),
+  parent_task_id: z.string().uuid().nullable().describe("The parent task in this workspace; the tree nests under it."),
+  task_group_id: z.string().uuid().nullable(),
+  session_id: z.string().min(1).max(256).nullable().describe("The owner's session id (agentRef.session.sessionId)."),
+  session_source: z.string().min(1).max(64).nullable().describe("Where session_id comes from, such as claude or codex."),
   orchestrator: taskOrchestrator,
-  pr_url: httpUrl.nullable(),
-  reconcile_state: z.enum(RECONCILE_STATES).nullable(),
+  pr_url: z.string().max(2048).regex(PULL_REQUEST_URL, "Use a GitHub pull request URL.").nullable(),
+  pr_state: z.enum(TASK_PR_STATES).nullable(),
+  ci_state: z.enum(TASK_CI_STATES).nullable(),
+  reconcile_state: z.enum(TASK_RECONCILE_STATES).nullable(),
   next_step: z.string().max(2000).nullable(),
   expected_state: z.string().max(2000).nullable(),
   archived: z.boolean(),
 });
 export const createTaskInput = fields.partial().extend({ title: fields.shape.title }).strict();
-export const updateTaskInput = fields.partial().extend({ revision: z.number().int().nonnegative() }).strict();
+export const updateTaskInput = fields
+  .partial()
+  .extend({
+    revision: z.number().int().nonnegative(),
+    refresh_pr: z.boolean().optional().describe("Re-read pr_state and ci_state from GitHub for pr_url."),
+  })
+  .strict();
 export const listTaskInput = z
   .object({
     limit: z.coerce.number().int().min(1).max(200).default(100),
     cursor: z.string().max(1024).optional(),
     owned: z.boolean().optional(),
     status: fields.shape.status.optional(),
+    archived: z.boolean().optional(),
     due_before: due.unwrap().optional(),
     overdue: z.boolean().optional(),
     timezone: taskTimezone,
   })
   .strict();
-const includeList = z
-  .union([z.string().max(64), z.array(z.enum(TREE_INCLUDE)).max(3)])
+const treeInclude = z
+  .string()
+  .max(64)
+  .default("active,settled")
   .transform((value, ctx) => {
-    const items = typeof value === "string" ? value.split(",").map((v) => v.trim()).filter(Boolean) : value;
-    if (!items.length) {
-      ctx.addIssue({ code: "custom", message: "include names at least one of active, settled, archived." });
+    const parts = [...new Set(value.split(",").map((part) => part.trim()).filter(Boolean))];
+    if (parts.length === 0 || parts.some((part) => !(TASK_TREE_INCLUDE as readonly string[]).includes(part))) {
+      ctx.addIssue({ code: "custom", message: "Use a comma list of active, settled and archived." });
       return z.NEVER;
     }
-    for (const item of items)
-      if (!(TREE_INCLUDE as readonly string[]).includes(item)) {
-        ctx.addIssue({ code: "custom", message: "include is a comma list of active, settled, archived." });
-        return z.NEVER;
-      }
-    return [...new Set(items)] as Array<(typeof TREE_INCLUDE)[number]>;
+    return parts as Array<(typeof TASK_TREE_INCLUDE)[number]>;
   });
 export const treeTaskInput = z
   .object({
-    include: includeList.default(["active"]),
-    task_group_id: fields.shape.task_group_id.unwrap().optional(),
-    limit: z.coerce.number().int().min(1).max(1000).default(500),
+    include: treeInclude,
     timezone: taskTimezone,
+    task_group_id: z.string().uuid().optional(),
+    limit: z.coerce.number().int().min(1).max(1000).default(500),
   })
   .strict();
 export const spawnTaskInput = spawnInput.pick({
@@ -149,7 +167,35 @@ export function ownerColumns(owner: z.infer<typeof taskOwner>) {
     ownerUserId: owner?.kind === "person" ? owner.user_id : null,
     ownerAgentId: owner?.kind === "agent" ? (owner.agent_id ?? null) : null,
     ownerAgentName: owner?.kind === "agent" ? owner.agent_name : null,
+    ownerPrincipalId: owner?.principal_id ?? null,
+    ownerRegistrationRef: owner?.kind === "agent" ? (owner.registration_ref ?? null) : null,
+    ownerRelayAddress: owner?.kind === "agent" ? (owner.relay_address ?? null) : null,
   };
+}
+export function orchestratorColumns(orchestrator: z.infer<typeof taskOrchestrator>) {
+  return {
+    orchestrator_agent_id: orchestrator?.agent_id ?? null,
+    orchestrator_agent_name: orchestrator?.agent_name ?? null,
+    orchestrator_principal_id: orchestrator?.principal_id ?? null,
+    orchestrator_registration_ref: orchestrator?.registration_ref ?? null,
+    orchestrator_relay_address: orchestrator?.relay_address ?? null,
+    orchestrator_session_source: orchestrator?.session_source ?? null,
+    orchestrator_session_id: orchestrator?.session_id ?? null,
+  };
+}
+/**
+ * The derived reconcile state when no reconciler has set one (as Cloud):
+ * settled tasks are completed; otherwise the due date decides.
+ */
+export function derivedReconcileState(
+  input: { status: string; dueAt: Date | null; overdue: boolean; stored: string | null },
+  now = new Date(),
+) {
+  if (input.status === "done") return "completed";
+  if (input.stored) return input.stored;
+  if (input.overdue) return "overdue";
+  if (input.dueAt && input.dueAt.getTime() - now.getTime() <= TASK_DUE_SOON_MS) return "due_soon";
+  return input.dueAt ? "on_track" : "unknown";
 }
 export function taskDateFlags(
   dueAt: Date | null,

@@ -1,6 +1,6 @@
 # Relay task API
 
-Control exposes both /api/v1 and /cloud/api/v1 under SELFHOST_FEATURES launch. Migration 0139 reuses the 0041 journal. Base contract pinned to AgentWorkforce/cloud#7091 at 41ac0f34116a260d1e0510f544b35ac2112d75a6; the work-groups/2 M3-M5 fields and `GET /tasks/tree` below follow the same contract for cloud#7091.
+Control exposes both /api/v1 and /cloud/api/v1 under SELFHOST_FEATURES launch. Migration 0139 reuses the 0041 journal. Contract mirrors AgentWorkforce/cloud#7091 at 8d847c6365a7dd26dfa27dcc1a0e30f5a9b83a6c, including the work-groups/2 M3-M5 task-tree fields and `GET /tasks/tree`.
 
 Workspace paths accept the same Cloud workspace ID or Desktop Relay workspace
 alias as the shared-session APIs. Login and current membership are required;
@@ -29,9 +29,24 @@ their unassigned/default value:
   "owner_agent_name": null,
   "owner_user_id": null,
   "owned": false,
+  "owner": null,
+  "orchestrator": null,
   "spawn_id": null,
   "session_id": null,
+  "session_source": null,
   "spawn_state": null,
+  "parent_task_id": null,
+  "task_group_id": null,
+  "pr_url": null,
+  "pr_state": null,
+  "ci_state": null,
+  "pr_checked_at": null,
+  "reconcile_state": "unknown",
+  "next_step": null,
+  "expected_state": null,
+  "last_update_at": "2026-12-16T00:00:00.000Z",
+  "archived": false,
+  "archived_at": null,
   "result_summary": null,
   "result_url": null,
   "label": null,
@@ -39,31 +54,7 @@ their unassigned/default value:
   "created_at": "2026-12-16T00:00:00.000Z",
   "updated_at": "2026-12-16T00:00:00.000Z",
   "overdue": false,
-  "due_today": false,
-  "parent_task_id": null,
-  "task_group_id": null,
-  "session_source": null,
-  "owner_registration_ref": null,
-  "owner_relay_address": null,
-  "owner_principal_id": null,
-  "owner_agent_ref": null,
-  "orchestrator_agent_id": null,
-  "orchestrator_agent_name": null,
-  "orchestrator_session_id": null,
-  "orchestrator_session_source": null,
-  "orchestrator_registration_ref": null,
-  "orchestrator_relay_address": null,
-  "orchestrator_principal_id": null,
-  "orchestrator_agent_ref": null,
-  "pr_url": null,
-  "pr_state": null,
-  "ci_state": null,
-  "reconcile_state": "unknown",
-  "next_step": null,
-  "expected_state": null,
-  "last_update_at": "2026-12-16T00:00:00.000Z",
-  "archived_at": null,
-  "archived": false
+  "due_today": false
 }
 ```
 
@@ -72,7 +63,53 @@ their unassigned/default value:
 immutable Relaycast ID; person ownership has a Cloud user UUID. `owned` is
 derived. `spawn_state` is the last observed hosted launch state:
 `reserved | accepted | unknown | ready | failed | releasing | released | null`.
-A synced Desktop native session ID is derived into `session_id` once discoverable; reads never update task revisions or provision Relay participants.
+A synced Desktop native session ID is derived into `session_id` (and its kind into `session_source`) once discoverable; reads never update task revisions or provision Relay participants.
+
+### Owner, orchestrator and agentRef
+
+`owner` and `orchestrator` carry the work-groups/2 `agentRef`
+(`{"session": {"source", "sessionId"} | null, "registrationRef", "relayAddress"}`,
+null when none is known). `principal_id` is nullable until T2273 principals exist.
+
+```json
+"owner": { "kind": "agent", "agent_id": "id", "agent_name": "helper", "principal_id": null,
+  "agentRef": { "session": { "source": "claude", "sessionId": "s-1" }, "registrationRef": "id", "relayAddress": "helper@desktop" } },
+"orchestrator": { "agent_id": "lead-id", "agent_name": "lead", "principal_id": null, "source": "spawn", "verified": true,
+  "agentRef": { "session": null, "registrationRef": "lead-id", "relayAddress": "lead@desktop" } }
+```
+
+A person owner is `{"kind":"person","user_id","principal_id","agentRef":null}`.
+The owner's session is the task's `session_id`/`session_source`; its
+`relayAddress` falls back to the launched worker's address while that launch
+still owns the task. `orchestrator.source` is `task` when the task names one
+(claimed provenance, `verified: false`) and `spawn` when it comes from the
+launch's relay#2499 spawn answer (`output.owner`, `verified` as the node
+checked it). A spawn answer whose `output.task_id` names another task is
+ignored. The orchestrator is provenance only: it grants no owner input,
+approval or release.
+
+### Pull request, CI and reconcile state
+
+`pr_url` accepts only `https://github.com/{owner}/{repo}/pull/{number}`.
+Setting or changing it, or PATCH `refresh_pr: true`, reads the pull request
+through the workspace's GitHub connection (App installation or OAuth) when it
+has one, else the public API, before the write:
+`pr_state` is `open | draft | merged | closed`; `ci_state` is
+`pending | passing | failing | unknown` from the head commit's GitHub Check
+Runs, falling back to commit statuses (latest per context) when the head has
+no check runs. A failing or pending commit status still holds back passing
+check runs. An unreadable pull request records `pr_state: null` and
+`ci_state: "unknown"`; it never fails the write. Explicit `pr_state` or
+`ci_state` values in the same request win. `pr_url: null` clears all three.
+
+`reconcile_state` is `on_track | due_soon | overdue | stalled | dropped |
+blocked_on_decision | completed | unknown`. A completed task is always
+`completed`. Otherwise a stored value (set by a reconciler) wins, else it is
+derived from the due date: `overdue`, `due_soon` (within 24 hours,
+`TASK_DUE_SOON_MS`; provisional, work-groups/2 did not lock it),
+`on_track`, or `unknown` without a due date. Nothing derives `stalled`,
+`dropped` or `blocked_on_decision`; a reconciler stores them. `last_update_at` is the last
+create/patch time; launch-state syncs change only `updated_at`.
 
 `due_at` accepts and returns either `YYYY-MM-DD` (a calendar date, preserved
 across caller timezones), a UTC ISO timestamp, or null. Timestamp input may
@@ -90,86 +127,40 @@ Under `/api/v1/workspaces/{ws}`:
   optional; boolean values must be `true` or `false`. Each group sorts by
   due date ascending, nulls last, with task ID as a stable tie breaker. `limit` defaults to 100 (maximum 200); pass the returned `next_cursor` as `cursor` until null. Pagination orders all matching tasks by due date/ID before splitting each page into the two sections. Filters execute in SQL, and each list page uses one joined query. `due_before` is an exclusive UTC-instant comparison, including UTC midnight for date-only values; timezone affects calendar-day flags only.
 - `POST /tasks` requires `title` (up to 512 UTF-8 bytes); `notes` is limited to 6000 UTF-8 bytes so the generated launch brief fits the existing launcher. Optional fields are `notes`, `due_at`,
-  `status`, `owner`, `result_summary`, `result_url`, `label`.
+  `status`, `owner`, `result_summary`, `result_url`, `label`, `parent_task_id`,
+  `task_group_id`, `session_id`, `session_source`, `orchestrator`
+  (`{"agent_name", "agent_id"?, "registration_ref"?, "relay_address"?, "session_source"?, "session_id"?, "principal_id"?}`),
+  `pr_url`, `pr_state`, `ci_state`, `reconcile_state`, `next_step`,
+  `expected_state` and `archived` (boolean; sets or clears `archived_at`).
+  `parent_task_id` must name a task in the same workspace that is not the
+  task itself or one of its descendants (400 `parent_not_found`, 409
+  `parent_cycle`, 409 `parent_too_deep` past 64 levels). Deleting a parent
+  leaves its children as roots.
+- `GET /tasks` excludes archived tasks; pass `archived=true` to list only
+  archived ones.
+- `GET /tasks/tree?include=active,settled,archived&timezone=UTC&task_group_id=UUID&limit=500`
+  nests tasks by `parent_task_id`. `include` is a comma list (default
+  `active,settled`): `active` is unarchived unfinished tasks, `settled` is
+  unarchived completed tasks, `archived` is `archived_at != null`. It returns
+  `{"contract":"relay-tasks-tree/1","workspace_id","as_of","include":[...],"count","truncated","roots":[Node]}`.
+  A Node is a Task whose `status` is the tree lifecycle `active | settled`
+  (completed tasks are `settled`), with the task's own status in
+  `task_status` and its children in `children`. A task whose parent is not in
+  the answer is a root. `limit` defaults to 500 (maximum 1000);
+  `truncated: true` says more tasks matched. Reads are side-effect free.
 - `GET /tasks/{id}?timezone=Europe/Oslo` returns the last durable task and spawn state without network refresh or writes. Every authorized workspace client can read it.
 - `GET /tasks/{id}/spawn` explicitly refreshes the launch through the existing hosted status service. It returns `{"task": Task, "spawn": SpawnReceipt}`.
 - `POST /tasks/{id}/release` explicitly stops the verified launched agent through the existing hosted release service, with the same envelope. No body is required. Both lifecycle operations require current owner/admin role and the original requester's user and connection authority; other users or connections receive 403 `spawn_not_owned` before actor resolution. A task without a launch returns 409 `spawn_not_started`. REST launches use stable task authority across that requester's app sessions with the same authentication source. MCP launches retain their original MCP session or OAuth grant and use the existing MCP status/release tools.
 - `PATCH /tasks/{id}` accepts those same fields with mandatory integer
-  `revision`. Stale revisions return 409. Ownership is set with
-  `{"owner":{"kind":"person","user_id":"UUID"}}`,
-  `{"owner":{"kind":"agent","agent_name":"helper","agent_id":"optional-id"}}`,
+  `revision`, plus optional `refresh_pr`. Stale revisions return 409. Ownership is set with
+  `{"owner":{"kind":"person","user_id":"UUID","principal_id":"optional"}}`,
+  `{"owner":{"kind":"agent","agent_name":"helper","agent_id":"optional-id","registration_ref":"optional","relay_address":"optional"}}`,
   or `{"owner":null}`.
 - `POST /tasks/{id}/spawn` accepts
   `{"target_node":"node-id","cli":"codex","worker_cwd":"/absolute/repo","approval_profile":"requester"}`.
   The last two fields are optional. Only unassigned, unfinished tasks can
   start a new launch. Existing receipts are returned on subsequent calls,
   including calls from other clients, without starting another agent.
-
-## Work-groups task tree (work-groups/2 M3-M5)
-
-These fields are on every Task (create, get, patch, list and tree):
-
-- `parent_task_id` (task UUID or null) and `task_group_id` (string up to 200
-  characters or null) are writable. A parent must be a task in the same
-  workspace (400 `parent_not_found`); a change that would make a task its own
-  ancestor is 409 `task_parent_cycle`; chains are limited to 64 levels (400
-  `task_tree_too_deep`).
-- `session_id` and `session_source` name the owner's session; both are
-  writable. When none is written, a synced Desktop identity's native session
-  is derived (`session_source` is its harness, for example `codex`).
-- Agent references use the work-groups shape
-  `{"session": {"source": "claude", "sessionId": "..."} | null, "registrationRef": "...", "relayAddress": "..."}`.
-  `owner_agent_ref` is set only for agent owners; `orchestrator_agent_ref`
-  for the orchestrating agent. Each is null when it has no parts. The flat
-  `owner_registration_ref`/`owner_relay_address` and `orchestrator_*` columns
-  carry the same values. `owner_principal_id` and `orchestrator_principal_id`
-  are reserved and null until principals land (T2273).
-- An agent `owner` may carry `agent_ref`; `orchestrator` is
-  `{"agent_name": "...", "agent_id": "optional", "agent_ref": {...}}` or null.
-  Both are checked against the workspace roster, not trusted: a
-  `registrationRef` other than the agent's ID, or a `relayAddress` other than
-  its address, is refused (400 `owner_not_in_workspace` or
-  `orchestrator_not_in_workspace`). A launched agent's reference comes from
-  its verified registration. A spawn answer's `output.owner` and
-  `output.task_id` (relay#2499) are recorded on the launch journal
-  (`relay_spawns.orchestrator`, `relay_spawns.task_id`) at readiness and
-  fill the task's orchestrator fields. They are provenance only and never
-  grant authority. Control does not send `owner` or `task_id` with a launch.
-- `pr_url` (http(s) URL or null) is writable. `pr_state` is
-  `open | draft | merged | closed | null` and `ci_state` is
-  `pending | passing | failing | unknown | null`. Both are read from GitHub
-  each time the task is written (create or patch) while it has a GitHub pull
-  request URL, through the workspace's GitHub connection when it has one,
-  else the public API. CI uses the head commit's Check Runs (any failed
-  conclusion is `failing`, then anything unfinished is `pending`, else
-  `passing`); a commit with no check runs uses its combined commit status. A
-  URL that is not a GitHub pull request, or a GitHub failure, gives
-  `pr_state: null, ci_state: "unknown"`. Reads never call GitHub.
-- `next_step` and `expected_state` (up to 2000 characters or null) are
-  writable. `last_update_at` is set on every write and launch transition.
-- `archived` (boolean) is writable; `archived_at` records when. `archived`
-  is derived from `archived_at != null`.
-- `reconcile_state` is one of `on_track | due_soon | overdue | stalled |
-  dropped | blocked_on_decision | completed | unknown`. A writer may report
-  one (or null); the response derives it in this order: `completed` when
-  done; `dropped` when reported or the pull request closed unmerged;
-  `blocked_on_decision` when reported; `overdue` past due; `stalled` in
-  progress with no update for 24 hours; `due_soon` due within 24 hours (a
-  date-only task on its day); otherwise the reported state (a reported
-  `completed` counts only once the task is done); `on_track` when
-  owned or in progress; else `unknown`.
-
-`GET /tasks/tree?include=active,settled,archived&task_group_id=wg-1&limit=500&timezone=UTC`
-returns `{"tasks": [TreeNode], "include": ["active", ...], "truncated": false}`.
-`include` is a comma list (default `active`): `active` is unarchived and not
-done, `settled` is unarchived and done, `archived` has `archived_at`. A
-TreeNode is the Task with `status` replaced by `active | settled | archived`
-(a completed task is `settled`), the stored status in `task_status`, and
-`children: [TreeNode]`. Nodes are ordered by due date (nulls last), creation
-time and ID. A task whose parent is not in the result is a root, keeping its
-`parent_task_id`. `limit` defaults to 500 (maximum 1000); `truncated` is true
-when more tasks matched. Reads are SQL only: no GitHub, Relaycast or
-revision change.
 
 ## Spawn response
 
@@ -189,7 +180,10 @@ existing hosted launch response shape:
 }
 ```
 
-Optional receipt fields: `warning: "spawn_task_unconfirmed"`; `note` for
+Optional receipt fields: `owner` and `task_id` from a relay#2499 node's spawn
+answer, recorded at readiness (`owner` is `{"name","agent_id","agent_ref","verified"}`
+with `agent_ref` in the work-groups shape; older nodes send neither);
+`warning: "spawn_task_unconfirmed"`; `note` for
 reserved/unknown outcomes; `error` for a terminal structured spawn failure;
 `alternatives` on an initial terminal rejection. An accepted receipt assigns
 the agent and marks the task in progress, including tasks that were already unassigned and `in_progress`. Reservation records permission for the first automatic assignment; a later manual owner edit clears it, preventing readiness from undoing a manual unassignment. A failed launch leaves initial
@@ -243,7 +237,7 @@ REST errors are `{"error":{"code":"..."}}`, with optional `message` for
 hosted launch refusals. Codes include `unauthorized` (401), `forbidden` (403),
 `invalid_input`/`invalid_json`/`owner_not_in_workspace` (400), `task_not_found` (404),
 `revision_conflict`/`task_changed`/`task_not_unassigned`/
-`spawn_target_denied`/`spawn_not_started`/`task_parent_cycle` (409), `spawn_not_owned` (403), `spawn_conflict` (409), and `invalid_cursor`/`invalid_spawn_context`/`parent_not_found`/`task_tree_too_deep`/`orchestrator_not_in_workspace` (400). Hosted admission refusals use the existing
+`spawn_target_denied`/`spawn_not_started` (409), `spawn_not_owned` (403), `spawn_conflict` (409), and `invalid_cursor`/`invalid_spawn_context` (400). Hosted admission refusals use the existing
 structured `{"error": HostedSpawnRefusal}` (409).
 
 MCP tools expose the same data as `structuredContent` plus JSON text:
