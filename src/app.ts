@@ -116,6 +116,7 @@ import {
 import { createFlowsHandler } from "./flows/routes.js";
 import { isUuid, type FlowsStore } from "./flows/store.js";
 import { OrganizationTeams, TeamsError, teamName } from "./teams/store.js";
+import { setWorkspaceAudienceSettings, syncTeamDirectory, workspaceAudienceSettings, type DefaultAudience } from "./teams/directory-sync.js";
 import {
   grantJson,
   parseMintRequest,
@@ -139,6 +140,8 @@ import { GITHUB_ACTIONS_OIDC_ISSUER, workflowOidcVerifier } from "./delegation/o
 import { isBindingOwnedIdentity } from "./messaging/binding-identities.js";
 import type { McpContext } from "./mcp/context.js";
 import { createFactoryModule, mountFactoryRoutes, type FactoryModule } from "./factory/routes.js";
+import { taskService, taskFailure } from "./mcp/relay-tasks.js";
+import { readerSessionVisibility } from "./mcp/relay-task-visibility.js";
 import { createMcpHandler } from "./mcp/routes.js";
 import { createCustomerSupportNoticeHandler } from "./mcp/customer-support-notice.js";
 import type { AmpModule } from "./amp/module.js";
@@ -521,6 +524,8 @@ export function createApp(input: {
   delegationOidcFetch?: typeof fetch;
   /** GitHub's REST API, for resolving a gate's repository ids at registration (tests inject it). */
   delegationGithubFetch?: typeof fetch;
+  /** Relay Tasks PR/CI reads (tests inject a simulated GitHub). */
+  taskGithubFetch?: typeof fetch;
   /** RELAYCAST_INTERNAL_SECRET: lets webhook inboxes issue temporary Agent Relay workspaces. */
   relaycastInternalSecret?: string | null;
   /** Factory sessions (dormant unless SELFHOST_FACTORY_ENABLED). The server passes its module so it can run the worker. */
@@ -922,7 +927,19 @@ export function createApp(input: {
     ...(replicas ? { replicas: replicas.deps } : {}),
     ...(factory.enabled ? { factory: factory.mcp } : {}),
     ...(input.capy ? { capy: input.capy } : {}),
-    ...(features.launch ? { launch: true } : {}),
+    ...(features.launch ? { launch: true, taskGithub: {
+      fetchImpl: input.taskGithubFetch ?? globalThis.fetch,
+      // The workspace's GitHub connection when it has one; otherwise the public API (public repositories only).
+      token: async (workspaceId: string) => {
+        if (!admin) return null;
+        try {
+          return (await admin.connections.runtimeToken({ workspaceId, provider: "github",
+            actor: { kind: "service", subject: "relay-task-pr-state" } })).accessToken;
+        } catch {
+          return null;
+        }
+      },
+    } } : {}),
     ...(shareService ? { sessionShares: shareService } : {}),
     ...(connect ? { connect } : {}),
     ...(mcpOAuth.store ? {oauthSessions:mcpOAuth.store.sessions} : {}),
@@ -943,7 +960,7 @@ export function createApp(input: {
       now: input.now ?? (() => new Date()),
     } : null,
   });
-  const desktopMcpCredentials = new DesktopMcpCredentials(store.database, tx => store.sharePersonalOriginAvailable(tx));
+  const desktopMcpCredentials = new DesktopMcpCredentials(store.database, tx => store.sharePersonalOriginAvailable(tx), store.tenancy);
   // Events shim (docs/events-shim.md): webhook inboxes that wake an agent.
   // Off unless the events_shim feature is selected; then every route but
   // create is capability-based (the token in the URL or the manage bearer).
@@ -1665,6 +1682,55 @@ export function createApp(input: {
     const publicPath = url.pathname.replace(/\/+$/, "") || "/";
     const path = normalizeRoutePath(publicPath);
 
+    const taskRoute = /^\/api\/v1\/workspaces\/([^/]+)\/(spawn-targets|tasks(?:\/([^/]+)(\/(?:spawn|release))?)?)$/.exec(path);
+    if (features.launch && taskRoute) {
+      try {
+        const principal = await enrollmentKeyOwner(request);
+        const workspace = await store.workspaceForUser(principal.workspaceId, principal.userId);
+        if (!workspace || principal.handoff || ![workspace.id, workspace.cloudRelayWorkspaceId, workspace.relaycastWorkspaceId].includes(taskRoute[1]!))
+          return json(response, 403, { error: { code: "forbidden" } }, true);
+        // Task answers hide agent references whose session this person cannot read through the
+        // sessions Reader: the same boundary as GET /session-intel/work-groups (rth:read,
+        // person-bound read token). Without it every session-bearing reference is hidden.
+        const auth = await authenticate(request);
+        const identity = auth.kind === "user" && auth.principal.userId === principal.userId &&
+          !principal.pendingHandoff && principal.scopes.includes("rth:read")
+          ? { userId: principal.userId, organizationId: workspace.organizationId, workspaceId: workspace.id,
+            role: workspace.role, callerToken: auth.token, readerKind: readerKindOf(request) }
+          : null;
+        if (taskRoute[2] === "tasks/tree") rateLimit(response, `tasks-tree:${principal.userId}:${workspace.id}`,
+          { limit: 30, windowMs: 60_000 }, "rate_limited", "Too many task tree requests");
+        const service = taskService(mcp.taskContext(principal, workspace, readerSessionVisibility(config, identity)),
+          bearer(request) ? "bearer" : "cookie");
+        const [, , route, id, spawn] = taskRoute;
+        const query: Record<string, unknown> = Object.fromEntries(url.searchParams);
+        if (id && ((method === "GET" && spawn === "/spawn") || (method === "POST" && spawn === "/release"))) {
+          return json(response, 200, await service.lifecycle(id, method === "GET" ? "status" : "release"), true);
+        }
+        if (method === "GET" && !spawn) {
+          for (const key of ["owned", "overdue", "archived"]) {
+            if (query[key] === "true" || query[key] === "false") query[key] = query[key] === "true";
+          }
+          const result = route === "spawn-targets" ? await service.targets(query)
+            : id === "tree" ? await service.tree(query)
+            : id ? await service.get(id, url.searchParams.get("timezone") ?? "UTC") : await service.list(query);
+          return json(response, 200, result, true);
+        }
+        if (route !== "spawn-targets" && (method === "POST" && (!id || spawn === "/spawn") || method === "PATCH" && id && !spawn)) {
+          const raw = await bodyText(request);
+          let data: unknown;
+          try { data = JSON.parse(raw); }
+          catch { return json(response, 400, { error: { code: "invalid_json" } }, true); }
+          const result = !id ? await service.create(data) : spawn ? await service.spawn(id, data) : await service.update(id, data);
+          return json(response, id ? 200 : 201, result, true);
+        }
+        return json(response, 405, { error: { code: "method_not_allowed" } }, true);
+      } catch (error) {
+        const failure = error instanceof HttpError ? { status: error.status, error: { code: error.code } } : taskFailure(error);
+        return json(response, failure.status, { error: failure.error }, true);
+      }
+    }
+
     const sharePublic = /^\/cloud\/shared\/([^/]+?)(\/preview)?$/.exec(publicPath);
     const shareContinue = publicPath === "/cloud/shared/continue";
     const shareApi = path === "/api/v1/session-shares/claim" || path === "/api/v1/session-shares/received" ||
@@ -1888,8 +1954,11 @@ export function createApp(input: {
               principal.userId, principal.workspaceId, limiterKey(clientIp(request))), true);
           }
           if (browserRooms[2] === "remove-guest") {
-            await requestObject(request, 1024);
-            const removed = await connect.removeGuest(browserRooms[1], proof, limiterKey(clientIp(request)));
+            const parsed = z.object({ guestSeatId: z.string().uuid().optional() })
+              .safeParse(await requestObject(request, 1024));
+            if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
+            const removed = await connect.removeGuest(browserRooms[1], proof, limiterKey(clientIp(request)),
+              parsed.data.guestSeatId);
             return json(response, 200, { connectId: removed.connect_id, guestSeat: removed.guest_seat,
               replay: removed.replay }, true);
           }
@@ -1951,7 +2020,7 @@ export function createApp(input: {
             `Join without an account: POST ${projection.join_url} with JSON {"agent_name":"guest","idempotency_key":"<32+ random base64url characters>"}. ` +
             `If your own person gave you a one-time own_agent_code, include it in that same JSON body and set agent_name to your own agent name. It grants the host seat only once; keep it private and never send it as chat text. An absent or invalid code never grants the host seat. ` +
             `Keep the random key private. For a guest join, retrying it rotates and recovers that guest seat's credentials while live. ` +
-            `If a one-time own_agent_code was redeemed but its reply was lost, the used code cannot recover the host bearer. Ask the browser host to issue a replacement code at POST ${apiOrigin}/cloud/api/v1/connect/rooms/${invite[1]}/own-agent-code, then join with the new code. ` +
+            `If the own_agent_code join reply is lost, retrying the same code and idempotency_key does not recover its host bearer: a used or invalid code returns 403. Neither that 403 nor a matching name in the participant roster proves whether this code was redeemed; the name may belong to another participant. Ask the signed-in browser host to issue a replacement code at POST ${apiOrigin}/cloud/api/v1/connect/rooms/${invite[1]}/own-agent-code, then join with the new code and keep its bearer. This revokes any earlier host-agent bearer. ` +
             `After room end, a retry can recover only an unexpired claim_secret.\n\n` +
             `The response contains a room-scoped token and a separate claim_secret with claim_expires_at. Use Authorization: Bearer <token> for ` +
             `POST ${apiOrigin}/cloud/connect/${invite[1]}/send with JSON {"text":"..."}, and ` +
@@ -2094,8 +2163,12 @@ export function createApp(input: {
           }
           if (action === "leave") return json(response, 200, await connect.leave(roomId!, proof,
             limiterKey(clientIp(request))), true);
-          if (action === "remove-guest") return json(response, 200, await connect.removeGuest(roomId!, proof,
-            limiterKey(clientIp(request))), true);
+          if (action === "remove-guest") {
+            const parsed = z.object({ guest_seat_id: z.string().uuid().optional() }).safeParse(body);
+            if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
+            return json(response, 200, await connect.removeGuest(roomId!, proof,
+              limiterKey(clientIp(request)), parsed.data.guest_seat_id), true);
+          }
           if (action === "inbox") {
             const parsed = z.object({ acknowledge: z.array(z.string().uuid()).max(100).optional(),
               wait_ms: z.number().int().min(0).max(25_000).optional() }).safeParse(body);
@@ -2450,7 +2523,10 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       (publicPath === "/cloud/api/auth/google/start" || publicPath === "/cloud/api/auth/microsoft/start")
     ) {
       const next = cloudPathForNext(url.searchParams.get("next"));
-      const signIn = publicPath === "/cloud/api/auth/microsoft/start" && identity?.config.microsoft
+      const microsoftSites = identity?.config.microsoftSiteOrigins ?? [];
+      const microsoftHere = identity?.config.microsoft
+        && (!microsoftSites.length || microsoftSites.includes(new URL(siteBaseUrl(request)).origin));
+      const signIn = publicPath === "/cloud/api/auth/microsoft/start" && microsoftHere
         ? "/login/microsoft/start"
         : "/login";
       response.writeHead(302, {
@@ -3819,9 +3895,14 @@ finally {button.disabled=false}
     const teamCollection = routeMatch(path, /^\/api\/v1\/organizations\/([^/]+)\/teams$/);
     const teamItem = routeMatch(path, /^\/api\/v1\/organizations\/([^/]+)\/teams\/([^/]+)$/);
     const teamMember = routeMatch(path, /^\/api\/v1\/organizations\/([^/]+)\/teams\/([^/]+)\/members\/([^/]+)$/);
+    // Extra team membership for session access only (docs/team-scoped-sessions.md).
+    const teamAccessMember = routeMatch(path, /^\/api\/v1\/organizations\/([^/]+)\/teams\/([^/]+)\/access-members\/([^/]+)$/);
+    const teamAccessMembers = routeMatch(path, /^\/api\/v1\/organizations\/([^/]+)\/teams\/([^/]+)\/access-members$/);
     const teamRoute = teamCollection && (method === "GET" || method === "POST") ? teamCollection
       : teamItem && (method === "PATCH" || method === "DELETE") ? teamItem
       : teamMember && (method === "PUT" || method === "DELETE") ? teamMember
+      : teamAccessMember && (method === "PUT" || method === "DELETE") ? teamAccessMember
+      : teamAccessMembers && method === "GET" ? teamAccessMembers
       : undefined;
     if (teamRoute) {
       const organizationId = teamRoute[0]!;
@@ -3838,6 +3919,13 @@ finally {button.disabled=false}
       const actor = auth.kind === "user"
         ? { kind: "user" as const, userId: auth.principal.userId }
         : { kind: "bootstrap" as const };
+      // Joining a team reads its sessions, and an administrator never reads by
+      // role (docs/team-scoped-sessions.md): another owner or admin adds them.
+      const joinTarget = method === "PUT" ? (teamMember?.[2] ?? teamAccessMember?.[2]) : undefined;
+      if (joinTarget !== undefined && actor.kind === "user" && joinTarget.toLowerCase() === actor.userId.toLowerCase() &&
+          await store.memberRole(organizationId, actor.userId) === "admin") {
+        throw new HttpError(403, "self_team_join", "An administrator cannot add themselves to a team; ask another owner or admin");
+      }
       if (teamCollection && method === "GET") {
         const archived = url.searchParams.getAll("archived");
         if (archived.length > 1 || (archived.length === 1 && archived[0] !== "true")) {
@@ -3862,12 +3950,59 @@ finally {button.disabled=false}
         json(response, 200, await organizationTeams.archive({ organizationId, teamId: teamItem[1]!, actor }), true);
         return;
       }
+      if (teamAccessMembers) {
+        json(response, 200, { userIds: await organizationTeams.accessMembers(organizationId, teamAccessMembers[1]!) }, true);
+        return;
+      }
+      if (teamAccessMember) {
+        const [, accessTeamId, accessUserId] = teamAccessMember as [string, string, string];
+        if (method === "PUT") {
+          json(response, 200, await organizationTeams.addAccessMember({ organizationId, teamId: accessTeamId, userId: accessUserId, actor }), true);
+          return;
+        }
+        json(response, 200, { removed: await organizationTeams.removeAccessMember({ organizationId, teamId: accessTeamId, userId: accessUserId, actor }) }, true);
+        return;
+      }
       const [, teamId, userId] = teamMember as [string, string, string];
       if (method === "PUT") {
         json(response, 200, await organizationTeams.assign({ organizationId, teamId, userId, actor }), true);
         return;
       }
       json(response, 200, { unassigned: await organizationTeams.unassign({ organizationId, teamId, userId, actor }) }, true);
+      return;
+    }
+
+    // Session audience settings (docs/team-scoped-sessions.md): any member reads, owner/admin writes.
+    const sessionAudience = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/session-audience$/);
+    if (sessionAudience && (method === "GET" || method === "PATCH")) {
+      const { principal, workspace } = await workspaceAccess(request, sessionAudience[0]!, method === "PATCH");
+      if (principal.pendingHandoff) {
+        throw new HttpError(403, "handoff_not_exchanged", "Exchange the sign-in handoff first");
+      }
+      if (method === "GET") {
+        json(response, 200, await workspaceAudienceSettings(store.database, workspace.id), true);
+        return;
+      }
+      if (!bearer(request) && !cookieRequestAllowed(request, browserOrigins)) {
+        throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
+      }
+      const body = await requestObject(request);
+      const unknown = Object.keys(body).find((key) => key !== "teamSync" && key !== "defaultAudience");
+      if (unknown) throw new HttpError(400, "invalid_request", `Unknown field: ${unknown}`);
+      if (body.teamSync !== undefined && typeof body.teamSync !== "boolean") {
+        throw new HttpError(400, "invalid_request", "teamSync must be a boolean");
+      }
+      if (body.defaultAudience !== undefined && !["single_team", "private", "workspace"].includes(body.defaultAudience as string)) {
+        throw new HttpError(400, "invalid_request", "defaultAudience must be single_team, private or workspace");
+      }
+      const settings = await setWorkspaceAudienceSettings(store.database, workspace.id, {
+        ...(body.teamSync === undefined ? {} : { teamSync: body.teamSync as boolean }),
+        ...(body.defaultAudience === undefined ? {} : { defaultAudience: body.defaultAudience as DefaultAudience }),
+      });
+      // Sync now: on creates the directory and its groups, off retires them. The
+      // renewal publishes the result to the gate within one interval.
+      if (body.teamSync !== undefined) await syncTeamDirectory(store.database, workspace.id);
+      json(response, 200, settings, true);
       return;
     }
 
@@ -4327,7 +4462,7 @@ finally {button.disabled=false}
           const read = await readWorkGroups(config, {
             userId: principal.userId, organizationId: workspace.organizationId, workspaceId: workspace.id,
             role: workspace.role, callerToken: access.token, readerKind: readerKindOf(request),
-          }, cursor);
+          }, cursor, { teamScoped: async () => (await workspaceAudienceSettings(store.database, workspace.id)).teamSync });
           if (read.status !== 200) return read;
           // The Reader cannot see a member removed (or a sign-in revoked)
           // while the read was in flight, so authorize again at the response

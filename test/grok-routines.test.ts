@@ -11,7 +11,7 @@ import { migrate } from "../src/migrations.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { createRelaycastClient, RelaycastCallError } from "../src/messaging/relaycast.js";
 import { GrokRoutines, GROK_SETUP_PATH } from "../src/mcp/grok-routines.js";
-import { parseGrokRoutineCredentials } from "../src/mcp/grok-routine.js";
+import { parseGrokRoutineCredentials, parseGrokRoutineDetails } from "../src/mcp/grok-routine.js";
 import { createMcpOAuthProtocol } from "../src/mcp/oauth/protocol.js";
 import { McpOAuthSessions } from "../src/mcp/oauth/sessions.js";
 import { revokeMcpOAuthGrantRows } from "../src/mcp/oauth/revocations.js";
@@ -192,6 +192,34 @@ test("worker shutdown aborts either Relaycast read without waiting for its deadl
       assert.equal(row.failures, 1); assert.equal(row.last_error, "delivery_unavailable");
     });
   }
+});
+
+test("accepts webhook secrets in either form and sends only Bearer authentication", async t => {
+  const key = "whsec_fake_routine_key_+/AA==";
+  assert.deepEqual(parseGrokRoutineDetails(`${URL} Secret: ${key}`), { webhookUrl: URL, apiKey: key });
+  assert.throws(() => parseGrokRoutineDetails(`${URL} ${key} ${KEY}`));
+  // A key ending a sentence keeps working; an overlong or over-padded key is refused, not truncated.
+  assert.deepEqual(parseGrokRoutineDetails(`${URL}\nAuthorization: Bearer ${KEY}.`), { webhookUrl: URL, apiKey: KEY });
+  assert.deepEqual(parseGrokRoutineDetails(`${URL}\nSecret: ${key}.`), { webhookUrl: URL, apiKey: key });
+  assert.throws(() => parseGrokRoutineDetails(`${URL} ${key}=`));
+  assert.throws(() => parseGrokRoutineDetails(`${URL} crsr_${"a".repeat(513)}`));
+  // A field name's = starts a whsec_ key; = or / inside a base64 run does not.
+  for (const label of ["secret=", "api_key=", "?secret=", "Secret: "]) {
+    assert.deepEqual(parseGrokRoutineDetails(`${URL}\n${label}${key}`), { webhookUrl: URL, apiKey: key }, label);
+  }
+  assert.throws(() => parseGrokRoutineDetails(`${URL} AB==${key}`));
+  assert.throws(() => parseGrokRoutineDetails(`${URL} abc/${key}`));
+  assert.throws(() => parseGrokRoutineCredentials(URL, "whsec_short"), error =>
+    error instanceof Error && !error.message.includes("whsec_short"));
+  const f = await fixture(t, "/mcp");
+  await f.tool("connect_grok_bot_routine");
+  const result = await f.setup("POST", { webhook_url: URL, authorization: key });
+  assert.equal(result.status, 200);
+  assert.ok(!(await result.text()).includes(key));
+  await f.message();
+  await f.routines.tick();
+  assert.equal(f.calls[0]!.headers.get("authorization"), `Bearer ${key}`);
+  assert.equal(f.calls[0]!.headers.get("webhook-signature"), null);
 });
 
 test("worker wakes pending inbox once across restarts, includes no message text and leaves acknowledgement to the bot", async t => {

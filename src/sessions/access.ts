@@ -66,6 +66,15 @@ export type AccessDeps = {
   send: AccessTransport;
   /** Current members of the caller's organization. */
   members: () => Promise<AccessMember[]>;
+  /**
+   * True when the workspace has team-scoped sessions on
+   * (docs/team-scoped-sessions.md). A raw change may then only narrow group
+   * reads, and a reset is refused; adding a group goes through the validated
+   * audience call. A throwing check means scoped (fail closed). Absent means
+   * not scoped: only the audience and group-share calls, which validate the
+   * groups themselves, leave it out. Every raw route must pass it.
+   */
+  scopedWorkspace?: () => Promise<boolean>;
 };
 
 export type Perm = "r" | "w" | "rw";
@@ -600,10 +609,16 @@ export async function setAccess(deps: AccessDeps, sessionId: unknown, change: Ac
   }
   const index = memberIndex(members);
   let expectedVersion = valid.expectedVersion;
-  if (expectedVersion === undefined) {
+  const scoped = (valid.groups !== undefined || valid.mode !== undefined) && deps.scopedWorkspace
+    ? await deps.scopedWorkspace().catch(() => true) : false;
+  if (expectedVersion === undefined || scoped) {
     const current = await readPolicy(deps, sessionId, index);
     if (current.outcome !== "ok") return current;
-    expectedVersion = current.value.version;
+    if (scoped) {
+      const widened = scopedWidening(current.value, valid);
+      if (widened) return invalid(widened);
+    }
+    expectedVersion ??= current.value.version;
   }
   // Only opaque user ids go upstream: never an email or a name.
   const body: Record<string, unknown> = {
@@ -618,6 +633,32 @@ export async function setAccess(deps: AccessDeps, sessionId: unknown, change: Ac
   return writePolicy(deps, sessionId, { method: "PATCH", path: sessionPath(sessionId), body }, index);
 }
 
+function permWithin(next: Perm, held: Perm): boolean {
+  return next === held || held === "rw";
+}
+
+/**
+ * In a team-scoped workspace, a raw change may only narrow what groups read:
+ * the mode's group and other digits may lose bits, never gain them, and each
+ * group entry must already be there with at least that perm.
+ */
+export function scopedWidening(current: Pick<AccessPolicy, "mode" | "groups">, next: { mode?: string; groups?: Array<{ gid: number; perm: Perm }> }): string | null {
+  if (next.mode !== undefined) {
+    for (const digit of [1, 2]) {
+      const have = Number(current.mode[digit] ?? "0");
+      const want = Number(next.mode[digit]);
+      if ((want & ~have) !== 0) return "In this workspace, choose a session audience to widen access; mode may only narrow";
+    }
+  }
+  for (const entry of next.groups ?? []) {
+    const held = current.groups.find((group) => group.gid === entry.gid);
+    if (!held || !permWithin(entry.perm, held.perm)) {
+      return "In this workspace, choose a session audience to share with a team or the workspace; groups may only be removed or narrowed";
+    }
+  }
+  return null;
+}
+
 /** Remove the runtime override: authorization follows the policy defaults again. */
 export async function resetAccess(deps: AccessDeps, sessionId: unknown, input: ResetInput): Promise<AccessResult<AccessPolicy>> {
   if (!validSessionId(sessionId)) return invalid("Invalid session id");
@@ -626,6 +667,11 @@ export async function resetAccess(deps: AccessDeps, sessionId: unknown, input: R
   if (typeof reason !== "string") return reason;
   const given = versionOf(input.expectedVersion);
   if (isFailure(given)) return given;
+  // A reset restores the installation defaults, which may read wider than the
+  // audience; in a team-scoped workspace, Private is the way back.
+  if (deps.scopedWorkspace && await deps.scopedWorkspace().catch(() => true)) {
+    return invalid("This workspace has team-scoped sessions. Set the session's audience to Private instead of resetting it.");
+  }
   const members = await loadMembers(deps);
   if (!members) return failure("unavailable");
   const index = memberIndex(members);

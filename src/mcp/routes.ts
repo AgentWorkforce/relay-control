@@ -14,10 +14,12 @@ import { JSONRPCRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { AGENT_IDENTITY_SCOPE, ApiTokenStore } from "../admin/api-tokens.js";
 import { STAFF_READ_GRANT_PREFIX, StaffReadGrants } from "../admin/staff-read-grants.js";
 import { cookieRequestAllowed } from "../auth/device-approval.js";
-import { DesktopMcpCredentials } from "../auth/desktop-mcp-credentials.js";
-import type { SelfhostConfig } from "../config.js";
+import { DesktopMcpCredentials, lockDesktopMcpCredential } from "../auth/desktop-mcp-credentials.js";
+import { delegationQuoteSecret, type SelfhostConfig } from "../config.js";
 import { mcpOAuthActive } from "./oauth/config.js";
-import { secureEqual } from "../crypto.js";
+import { hashSecret, secureEqual } from "../crypto.js";
+import { DelegationSigner } from "../delegation/jws.js";
+import { redeemApproval, type DelegationDeps } from "../delegation/service.js";
 import type { AmpDeps } from "../amp/service.js";
 import type { ReplicasDeps } from "../replicas/service.js";
 import type { AgentLinkDeps } from "../events-shim/agent-link.js";
@@ -26,8 +28,10 @@ import { createRelaycastClient } from "../messaging/relaycast.js";
 import { relayLaunchCheck } from "./relay-launch-check.js";
 import { providerStatuses, type ProviderProbes } from "../providers/registry.js";
 import type { ControlPlaneStore, Principal } from "../store.js";
+import { workspaceAudienceSettings } from "../teams/directory-sync.js";
 import { AGENT_IDENTITY_TOOLS, MCP_FACADE, STAFF_READ_GRANT_TOOLS, type McpAuthMode } from "./catalog.js";
 import { hasProviderManagementProfile, PROVIDER_MANAGEMENT_PROFILE } from "./provider-management-profile.js";
+import { readerSessionVisibility } from "./relay-task-visibility.js";
 import { historyReadable, historyReader, sessionAccessDeps, type McpContext, type McpMember, type McpWorkspace } from "./context.js";
 import { sessionAccessConfigured } from "../sessions/access.js";
 import { ClaudeAttestationError, claudeAttestationFor, postgresClaudeHandoffStore, type ClaudeAttestation } from "./claude-attestation.js";
@@ -222,6 +226,8 @@ export function createMcpHandler(input: {
   providerProbes?: ProviderProbes;
   /** SELFHOST_FEATURES launch: register the agent launch tools. */
   launch?: boolean;
+  /** Relay Tasks PR/CI state reads; only used with launch. */
+  taskGithub?: McpContext["taskGithub"];
   sessionShares?: SessionShareService;
   /** SELFHOST_FEATURES connect: isolated room store. */
   connect?: ConnectStore;
@@ -238,13 +244,17 @@ export function createMcpHandler(input: {
 }) {
   const { config, store } = input;
   const apiTokens = new ApiTokenStore(store.database);
-  const desktopCredentials = new DesktopMcpCredentials(store.database, tx => store.sharePersonalOriginAvailable(tx));
+  const desktopCredentials = new DesktopMcpCredentials(store.database, tx => store.sharePersonalOriginAvailable(tx), store.tenancy);
   const staffReadGrants = new StaffReadGrants(store.database, store.tenancy);
   const attestations = postgresAttestationStore(store.database);
   const claudeHandoffs = postgresClaudeHandoffStore(store.database);
   // Calls made under the hosted-MCP owner lock share one time budget; all others are unchanged.
   const relayFetch = ownerLockFetch(input.fetchImpl);
   const relaycast = createRelaycastClient({ internalOrigin: config.relaycastUrl, fetchImpl: relayFetch });
+  const delegationDeps: DelegationDeps = {
+    database: store.database, relaycast, signer: config.delegationSigning ? new DelegationSigner(config.delegationSigning) : null,
+    gateOnly: Boolean(config.relaygatePublicUrl), quoteKey: delegationQuoteSecret(config), now: input.now ?? (() => new Date()),
+  };
   function reportUnexpected(error: unknown, request: IncomingMessage, response: ServerResponse, path: string): void {
     let errorPath = path;
     try { errorPath = new URL(request.url ?? path, config.publicBaseUrl).pathname; } catch { /* Use the matched route. */ }
@@ -267,7 +277,7 @@ export function createMcpHandler(input: {
   const oauthSessions = mcpOAuthActive(config) ? input.oauthSessions : undefined;
   const oauthProtocol = oauthSessions?.options.protocol;
   const chatEvents = oauthProtocol?.mcpOAuthResourceAvailable(CHATGPT_EVENTS_PATH)
-    ? new ChatEvents(store.database, config.encryptionKeyring, input.now, Boolean(config.mcpOAuth?.providerEventsToken)) : null;
+    ? new ChatEvents(store.database, config.encryptionKeyring, input.now, Boolean(config.mcpOAuth?.providerEventsToken), input.fetchImpl) : null;
   const matches = (path: string) => path === MCP_FACADE.path
     || Boolean(oauthSessions && (path === "/mcp" || path === "/cloud/mcp"))
     || Boolean(chatEvents && (path === CHATGPT_EVENTS_PATH || path === "/cloud" + CHATGPT_EVENTS_PATH));
@@ -585,7 +595,8 @@ export function createMcpHandler(input: {
     // identity), on a relaygate read path.
     const sessionAccess = !oauth && personOnly && provider === undefined && sessionAccessConfigured(config) &&
       token.startsWith("sh_at_") && principal.scopes.includes("rth:read") && !principal.pendingHandoff
-      ? sessionAccessDeps(config, principal, workspace, token, members) : undefined;
+      ? sessionAccessDeps(config, principal, workspace, token, members,
+        async () => (await workspaceAudienceSettings(store.database, workspace.id)).teamSync) : undefined;
     // A Claude Code on the web session names itself; anything that is not a
     // session id is ignored, never an error (as Cloud's shared-sessions route).
     const rawWebSession = request.headers["x-agent-relay-web-session"];
@@ -606,6 +617,8 @@ export function createMcpHandler(input: {
       now: input.now,
       ...(chatEvents ? { chatEventsEndpoint: new URL(`/cloud${CHATGPT_EVENTS_PATH}`, config.publicBaseUrl).href } : {}),
       desktopCall,
+      verifyRequesterCredential: tx => provider === "codex" || provider === "claude"
+        ? lockDesktopMcpCredential(tx,token,principal,provider) : Promise.resolve(false),
       ...((body as { method?: unknown } | null)?.method === "tools/list" ? { listingTools: true } : {}),
       ...(oauth ? { oauth } : {}),
       ...(agentIdentity ? { agentIdentity } : {}),
@@ -634,6 +647,46 @@ export function createMcpHandler(input: {
         ...(gateClient ? { gateClient } : {}),
         ...(config.spawnMemoryPolicy ? { spawnMemoryPolicy: config.spawnMemoryPolicy } : {}),
       },
+      redeemOwnerApproval: ({ recipientAgentId, recipientToken, approvalId, action, targetEnvironment }) =>
+        redeemApproval(delegationDeps, { workspace: { id: workspace.id, organizationId: workspace.organizationId,
+          relaycastWorkspaceId: workspace.relaycastWorkspaceId, relaycastApiKey: workspace.relaycastApiKey },
+          callerUserId: principal.userId, recipientAgentId, recipientToken, approvalId, action, targetEnvironment,
+          authMethod: "hosted_mcp", stillAuthorized: async (tx) => {
+            const query = tx ?? store.database;
+            const lock = tx ? " FOR SHARE" : "";
+            if (oauth) {
+              const live = await query.query(
+                `SELECT 1 FROM mcp_oauth_grants g JOIN mcp_oauth_sessions s ON s.grant_id = g.id
+                  WHERE g.id = $1 AND g.revoked_at IS NULL AND s.id = $2 AND s.access_token_hash = $3
+                    AND s.revoked_at IS NULL AND s.access_token_expires_at > clock_timestamp()
+                    AND g.user_id = $4 AND g.workspace_id = $5${lock}`,
+                [oauth.access.grantId, principal.sessionId, hashSecret(token), principal.userId, workspace.id]);
+              return live.rows.length === 1;
+            }
+            if (provider) {
+              const live = await query.query(
+                `SELECT 1 FROM token_sessions s JOIN desktop_mcp_credentials c ON c.token_session_id = s.id
+                  JOIN token_sessions p ON p.id = c.parent_session_id
+                  WHERE s.access_token_hash = $1 AND s.id = $2 AND s.user_id = $3 AND s.workspace_id = $4
+                    AND s.organization_id = $5 AND s.token_family_id = $6
+                    AND c.provider = $7 AND 'mcp:desktop' = ANY(s.scopes)
+                    AND s.revoked_at IS NULL AND s.access_token_expires_at > clock_timestamp()
+                    AND p.user_id = s.user_id AND p.workspace_id = s.workspace_id
+                    AND p.organization_id = s.organization_id
+                    AND p.revoked_at IS NULL AND p.refresh_token_expires_at > clock_timestamp()
+                    AND p.desktop_host_name IS NOT NULL AND p.desktop_verified_at IS NOT NULL${lock}`,
+                [hashSecret(token), principal.sessionId, principal.userId, workspace.id,
+                  workspace.organizationId, principal.tokenFamilyId, provider]);
+              return live.rows.length === 1;
+            }
+            const live = await query.query(
+              `SELECT 1 FROM token_sessions s WHERE s.access_token_hash = $1 AND s.id = $2
+                AND s.user_id = $3 AND s.workspace_id = $4 AND s.revoked_at IS NULL
+                AND s.access_token_expires_at > clock_timestamp() AND 'cli:auth' = ANY(s.scopes)
+                AND s.desktop_exchange_challenge IS NULL${lock}`,
+              [hashSecret(token), principal.sessionId, principal.userId, workspace.id]);
+            return live.rows.length === 1;
+          } }),
       ...(!oauth && personOnly && input.amp ? { amp: input.amp } : {}),
       ...(!oauth && personOnly && input.replicas ? { replicas: input.replicas } : {}),
       ...(!oauth && personOnly && input.webhookInbox ? { webhookInbox: input.webhookInbox } : {}),
@@ -641,6 +694,11 @@ export function createMcpHandler(input: {
       ...(!oauth && personOnly && !desktopCall.required && desktopCall.provider === undefined && input.capy ? { capy: input.capy } : {}),
       ...(oauth && input.capyPermits ? { capyPermits: input.capyPermits } : {}),
       ...(input.launch && personOnly ? { launch: true } : {}),
+      ...(input.launch && personOnly && input.taskGithub ? { taskGithub: input.taskGithub } : {}),
+      // Task answers hide agent references whose session this person cannot read (fail closed without rth:read).
+      ...(input.launch && personOnly ? { taskVisibility: readerSessionVisibility(config, historyReadable(principal, token) ? {
+        userId: principal.userId, organizationId: workspace.organizationId, workspaceId: workspace.id, role: workspace.role,
+        callerToken: token, readerKind: "mcp" as const } : null) } : {}),
       ...(input.connect && personOnly ? { connect: { store: input.connect, publicOrigin: connectSite } } : {}),
       ...(sessionAccess ? { sessionAccess } : {}),
       ...(personOnly && input.sessionShares && historyReadable(principal, token)
@@ -727,7 +785,7 @@ export function createMcpHandler(input: {
     return true;
   }
 
-  return async function handle(request: IncomingMessage, response: ServerResponse, path: string, method: string): Promise<boolean> {
+  return Object.assign(async function handle(request: IncomingMessage, response: ServerResponse, path: string, method: string): Promise<boolean> {
     if (!matches(path)) return false;
     response.setHeader("x-correlation-id", randomUUID());
     try {
@@ -741,5 +799,23 @@ export function createMcpHandler(input: {
       else response.end();
       return true;
     }
-  };
+  }, {
+    taskContext(principal: Principal, workspace: McpWorkspace, taskVisibility?: McpContext["taskVisibility"]): McpContext {
+      return {
+        ...(taskVisibility ? { taskVisibility } : {}),
+        principal, workspace, role: workspace.role, authMode: "cli_login", origin: citationOrigin,
+        approvalsPageEnabled: false, endpointUrl: config.publicBaseUrl, desktopCall: { required: false },
+        launch: input.launch, members: async () => [], providers: async () => [],
+        ...(input.taskGithub ? { taskGithub: input.taskGithub } : {}),
+        readHistory: async () => { throw new Error("History unavailable"); },
+        relaycast: {
+          listAgents: status => relaycast.listAgents(workspace.relaycastApiKey, status),
+          listPresence: () => relaycast.listPresence(workspace.relaycastApiKey),
+        },
+        relay: { database: store.database, keyring: config.encryptionKeyring, client: relaycast,
+          sessionId: principal.sessionId, relaycastPublicUrl: config.relaycastPublicUrl,
+          relaygatePublicUrl: config.relaygatePublicUrl ?? undefined, gateClient, launchCheck, spawnMemoryPolicy: config.spawnMemoryPolicy },
+      };
+    },
+  });
 }
