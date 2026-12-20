@@ -294,7 +294,10 @@ async function verify(
       }
       let spawnId: string | undefined;
       if (item.spawn_invocation_id) {
-        const receipts = receiptsByNode.get(item.spawn_node_id) ?? await launchReceipts(database, scope, item.spawn_node_id);
+        const receipts = receiptsByNode.get(item.spawn_node_id) ?? await launchReceipts(
+          database, scope, item.spawn_node_id,
+          items.flatMap(i => i.spawn_node_id === item.spawn_node_id && i.spawn_invocation_id ? [i.spawn_invocation_id] : []),
+        );
         receiptsByNode.set(item.spawn_node_id, receipts);
         const matches = receipts
           .filter(r => r.invocation_id === item.spawn_invocation_id);
@@ -642,10 +645,13 @@ export async function handleDesktopIdentityRoutes(
         [access.workspace.id, access.principal.userId, source, access.workspace.relaycastWorkspaceId],
       );
       const links = await desktopIdentityLinks(deps.database, access.workspace.id, access.principal.userId, source);
-      const node = new URL(request.url ?? "/", "http://local").searchParams.get("spawn_node_id");
-      const receipts = !deps.relaygatePublicUrl && node && /^[A-Za-z0-9._:-]{1,200}$/.test(node)
+      const params = new URL(request.url ?? "/", "http://local").searchParams;
+      const node = params.get("spawn_node_id");
+      const requested = params.getAll("spawn_invocation_id");
+      const valid = requested.length <= 200 && requested.every(id => id.length > 0 && id.length <= 256);
+      const receipts = valid && !deps.relaygatePublicUrl && node && /^[A-Za-z0-9._:-]{1,200}$/.test(node)
         ? await launchReceipts(deps.database, { workspaceId: access.workspace.id, userId: access.principal.userId,
-          relayWorkspaceId: access.workspace.relaycastWorkspaceId }, node) : undefined;
+          relayWorkspaceId: access.workspace.relaycastWorkspaceId }, node, requested.length ? requested : undefined) : undefined;
       deps.json(response, 200, {
         ...(receipts && { spawn_receipts: receipts.map(({ spawn_id: _id, ...row }) => row) }),
         identities: reportLinks(rows.rows.map(row => row.agent_remote_id), links),

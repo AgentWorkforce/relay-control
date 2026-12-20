@@ -20,20 +20,24 @@ export async function currentSpawnedNodeClaim(database: SqlExecutor, scope: Scop
 /** Only the authenticated launch journal can supply missing spawn-time
  * ownership. A subsequent claim on the same node cannot inherit a launch.
  * Return no credentials, authority hashes, tasks or other owners' rows. */
-export async function launchReceipts(database: SqlExecutor, scope: Scope, nodeId: string) {
+export async function launchReceipts(database: SqlExecutor, scope: Scope, nodeId: string, invocations?: string[]) {
   return (await database.query<{
     relay_workspace_id: string; spawn_id: string; invocation_id: string; node_id: string; agent_id: string; name: string; address: string; kind: string;
-  }>(`SELECT s.relaycast_workspace_id AS relay_workspace_id, s.id AS spawn_id, s.invocation_id, s.node_id, s.worker_id AS agent_id, s.agent_name AS name,
-           s.worker_address AS address, s.cli AS kind
+  }>(`SELECT relay_workspace_id, spawn_id, invocation_id, node_id, agent_id, name, address, kind FROM (
+    SELECT s.relaycast_workspace_id AS relay_workspace_id, s.id AS spawn_id, s.invocation_id, s.node_id, s.worker_id AS agent_id, s.agent_name AS name,
+           s.worker_address AS address, s.cli AS kind, s.created_at,
+           count(*) OVER (PARTITION BY s.invocation_id) AS matches
       FROM relay_spawns s JOIN fleet_node_owners n
         ON n.node_id=s.node_id AND n.workspace_id=s.workspace_id AND n.user_id=s.user_id
         AND n.relaycast_workspace_id=s.relaycast_workspace_id AND n.created_at<=s.created_at
       WHERE s.workspace_id=$1 AND s.user_id=$2 AND s.relaycast_workspace_id=$3 AND s.node_id=$4
+        AND ($5::text[] IS NULL OR s.invocation_id = ANY($5::text[]))
         AND s.state='ready' AND s.cli IN ('codex','claude') AND s.invocation_id IS NOT NULL
         AND s.worker_id IS NOT NULL AND s.worker_address IS NOT NULL
         AND NOT EXISTS (SELECT 1 FROM relay_spawn_retirements r WHERE r.spawn_id=s.id)
-      ORDER BY s.created_at DESC, s.id LIMIT 512`,
-    [scope.workspaceId, scope.userId, scope.relayWorkspaceId, nodeId])).rows;
+       ) candidates WHERE matches=1
+    ORDER BY created_at DESC, spawn_id LIMIT 512`,
+    [scope.workspaceId, scope.userId, scope.relayWorkspaceId, nodeId, invocations ?? null])).rows;
 }
 
 // Only these two constant table names reach the SQL templates.
@@ -45,7 +49,12 @@ export function workerTable(kind?: string) {
 
 // Legacy Codex bindings have no journal id. Receipted workers lose access
 // immediately when release begins, including between admission and a write.
-const liveLaunch = (lock: boolean) => `(s.spawn_id IS NULL OR EXISTS (
+// NULL also covers pre-upgrade rows. Do not grandfather a binding once
+// Control knows this agent belongs to a launch, even if it has since ended.
+const liveLaunch = (lock: boolean) => `((s.spawn_id IS NULL AND NOT EXISTS (
+  SELECT 1 FROM relay_spawns known
+    WHERE known.relaycast_workspace_id=s.relaycast_workspace_id AND known.worker_id=s.agent_id
+)) OR EXISTS (
   SELECT 1 FROM relay_spawns l WHERE l.id=s.spawn_id AND l.state='ready'
     AND l.workspace_id=s.workspace_id AND l.user_id=s.user_id AND l.worker_id=s.agent_id
     AND l.relaycast_workspace_id=s.relaycast_workspace_id
