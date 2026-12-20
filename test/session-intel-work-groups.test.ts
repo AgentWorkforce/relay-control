@@ -1,3 +1,4 @@
+import { setWorkspaceAudienceSettings } from "../src/teams/directory-sync.js";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { createServer, type ServerResponse } from "node:http";
@@ -299,6 +300,19 @@ test("direct Reader opt-in keeps the caller binding without reader_kind and requ
   assert.equal(mint.workspaceId, env.alpha.id);
   assert.deepEqual(mint.scopes, ["rth:read"]);
   assert.equal(env.readerCalls()[0]!.authorization, `Bearer ${READ_TOKEN}`);
+});
+
+test("a team-scoped workspace never reads work groups from a direct Reader", async (t) => {
+  const env = await setup(t);
+  env.config.sessionReadApi.mintReaderKind = false;
+  env.config.directReaderWorkGroups = true;
+  env.config.relaygatePublicUrl = null;
+  await setWorkspaceAudienceSettings(env.database, env.alpha.id, { teamSync: true });
+  env.reply(page("page-one"));
+  assertError(await env.get(), 501, "unsupported_by_backend", "team_scoped_sessions");
+  assert.equal(env.calls.length, 0);
+  await setWorkspaceAudienceSettings(env.database, env.alpha.id, { teamSync: false });
+  assert.equal((await env.get()).status, 200);
 });
 
 test("answers 501 work_groups_not_configured when session access or the Reader is not configured", async (t) => {

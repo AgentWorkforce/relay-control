@@ -72,7 +72,7 @@ never counts, and launches are not refused for usage.
    `task` (at most
    8,192 UTF-8 bytes), optional `worker_cwd` (literal absolute path) and a
    stable `idempotency_key`. Optional `approval_profile` accepts `interactive`,
-   `requester`, or `full_access`; omit it to preserve the node default. `accepted` means dispatch receipt, not readiness.
+   `requester`, or `full_access`; omit it for the node default (on nodes that advertise `relay:spawn-approval-default:v1`: full access where the machine owner enabled it for the harness, otherwise `requester`, where approvable prompts go to the spawning agent for harnesses that send them over Relay, such as Codex and Claude, and other harnesses refuse what would ask). `accepted` means dispatch receipt, not readiness.
    Refusals (`spawn_target_not_allowed`, `spawn_target_offline`,
    `spawn_target_unavailable`, `spawn_harness_unavailable`,
    `spawn_capacity_exceeded`, `spawn_memory_low` (retryable; under the
@@ -308,8 +308,9 @@ the existing node default and keep pre-profile idempotency hashes unchanged.
 Explicit profile changes under an existing key are refused as a different launch.
 
 `interactive` excludes the spawning requester; the owner and independently
-authorized workspace leaders retain access. `requester` also permits the
-authenticated spawning agent to answer over Relay, subject to the node's
+authorized workspace leaders retain access. On nodes without
+`relay:spawn-approval-default:v1`, `requester` also permits the authenticated
+spawning agent to answer over Relay, subject to the node's
 requester/native-input controls. `full_access` disables prompts only when the
 machine owner enabled full access for that harness. The node enforces approval
 authorization and competing answers; the control plane does not grant it.
@@ -321,7 +322,28 @@ remain recoverable and omitted profiles preserve the prior path.
 
 The reservation audit and spawn/status receipts include `approval_profile`, or
 `node_default` for omitted profiles and older rows. This records the requested
-policy rather than proving what a node applied. A profile refusal from an older
+policy rather than proving what a node applied. With `node_default`, on a node
+advertising `relay:spawn-approval-default:v1`, the reservation also records the
+target's advertised `full_access` for the harness (capability
+`metadata.configured.full_access`) when it reports one for that harness.
+Only then do receipts before readiness add `node_default_profile` (`full_access`
+or `requester`) and, when full access is off, `full_access_available: false` with a one-line `full_access_note` on
+turning it on once in the node's spawn settings. Once the spawn is ready, the
+node's own `approval_profile`, `approval_profile_source` and `prompts_to`
+replace the advertisement (`applied_approval_profile`,
+`applied_approval_profile_source`, `prompts_to`, and `node_default_profile`
+derived from them, also when no `full_access` was advertised); the node's
+free-text note is never kept. The reservation records `approval_default: true`
+for such a target, and only then is a default described after readiness:
+`node_default_profile` is the profile the node applied, with the full-access
+note only for `requester`. A launch that failed or was released without becoming ready describes no default, since it was never confirmed ready. A ready spawn whose node reported no applied profile describes no default either, since what was advertised at reservation is not known to be what the node applied. Older nodes keep their earlier default, and no default is described
+for them, before or after readiness. `list_relay_spawn_targets` shows the per-harness `full_access`.
+
+On nodes that advertise `relay:spawn-approval-default:v1`, explicit `requester`
+sends approvable prompts to the authenticated spawning agent, not to the machine owner, who may still answer and is sent them only if
+the spawning agent cannot answer them. That holds for harnesses that send
+prompts over Relay; on others, such as opencode, actions that would ask are
+refused, and the ready result says which in `prompts_to`. A profile refusal from an older
 or owner-restricted node is terminal for that receipt (`spawn_failed`,
 `retryable: false`), with any allowed alternatives. Retain the original receipt
 for investigation; only a new intentional launch uses a new key.

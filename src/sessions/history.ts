@@ -129,6 +129,11 @@ async function readToken(
   return nativeReadToken(config, identity, cache, key, now, cached);
 }
 
+/** Mints (or reuses) this person's read token now, so concurrent reads that follow share one mint. */
+export async function warmReadToken(config: SelfhostConfig, identity: HistoryIdentity): Promise<void> {
+  await readToken(config, identity);
+}
+
 export function forgetHistoryTokens(config: SelfhostConfig): void {
   tokenCaches.delete(config);
 }
@@ -308,6 +313,61 @@ export async function openWorkspaceStream(
       throw new UpstreamError("read", response.status, "RelayHistory did not attest the workspace");
     }
     return { body: response.body };
+  }
+  throw new UpstreamError("read", 401);
+}
+
+/**
+ * POST a JSON body to a read API path as the person in `identity` (the same
+ * person-bound read token as readWorkspaceHistory, minted for exactly this
+ * {user, organization, workspace}; never the caller's bearer). Used only for
+ * batched read checks such as POST /v1/sessions/visibility. A 401 mints a
+ * fresh read token once. A workspace attestation header, when the Reader sends
+ * one, must name this workspace. Every other non-200 answer throws.
+ */
+export async function postWorkspaceHistory(
+  config: SelfhostConfig,
+  identity: HistoryIdentity,
+  path: string,
+  body: Record<string, unknown>,
+  options: { timeoutMs?: number } = {},
+): Promise<Record<string, unknown>> {
+  const origin = config.relayhistoryUrl;
+  const url = new URL(path, `${origin}/`);
+  if (url.origin !== new URL(origin).origin || !url.pathname.startsWith("/v1/") || url.search) {
+    throw new UpstreamError("read", undefined, "RelayHistory read origin mismatch");
+  }
+  for (let attempt = 0; attempt < 2; attempt += 1) {
+    const accessToken = await readToken(config, identity);
+    let response: Response;
+    try {
+      response = await globalThis.fetch(url, {
+        method: "POST",
+        redirect: "error",
+        signal: AbortSignal.timeout(options.timeoutMs ?? 15_000),
+        headers: { accept: "application/json", "content-type": "application/json", authorization: `Bearer ${accessToken}` },
+        body: JSON.stringify({ ...body, workspace: identity.workspaceId }),
+      });
+    } catch (error) {
+      throw new UpstreamError("read", undefined, error instanceof Error ? error.message : undefined);
+    }
+    if (response.status === 401 && attempt === 0) {
+      await response.body?.cancel().catch(() => {});
+      cacheFor(config).delete(cacheKey(identity));
+      continue;
+    }
+    if (response.status !== 200) {
+      await response.body?.cancel().catch(() => {});
+      throw new UpstreamError("read", response.status);
+    }
+    const attested = response.headers.get(WORKSPACE_ATTESTATION_HEADER);
+    if (attested !== null && attested !== identity.workspaceId) {
+      await response.body?.cancel().catch(() => {});
+      throw new UpstreamError("read", response.status, "RelayHistory did not attest the workspace");
+    }
+    const parsed: unknown = await response.json().catch(() => null);
+    if (!isRecord(parsed)) throw new UpstreamError("read", response.status, "RelayHistory returned invalid JSON");
+    return parsed;
   }
   throw new UpstreamError("read", 401);
 }

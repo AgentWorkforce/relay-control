@@ -84,3 +84,12 @@ test("config: defaults to observe and refuses invalid values naming the variable
     assert.throws(() => loadSpawnMemoryPolicy({ [name]: value }), new RegExp(`^Error: ${name} is invalid`), name);
   }
 });
+
+test("full access is read per harness, booleans only, prototype-named harnesses included", () => {
+  const placement = spawnPlacement({ capabilities: [
+    { name: "spawn:codex", metadata: { configured: { full_access: false } } },
+    { name: "spawn:claude", metadata: { configured: { full_access: "yes" } } },
+    { name: "spawn:constructor", metadata: { configured: { full_access: true } } },
+  ] });
+  assert.deepEqual(placement.fullAccess, { codex: false, constructor: true });
+});
