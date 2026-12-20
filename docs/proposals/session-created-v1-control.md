@@ -117,7 +117,9 @@ session_audience_init            -- intent; one row per creation key
 session_audience_obligations     -- remote work not yet proven done
   key (as above), kind  'default_write' | 'fence' | 'revoke'
   revision          -- the intent revision this work is for
-  target_policy     -- exact policy for that revision
+  target_policy     -- the policy the person asked for at that revision
+  proof_policy      -- what must be read back to prove it; normally target_policy
+  share_outcome     -- 'applied' | 'failed' | null; never remote proof
   last_seen_version, attempts, created_at, proven_at, superseded_at
 ```
 
@@ -142,13 +144,32 @@ session_audience_obligations     -- remote work not yet proven done
 
 ## Proving an obligation
 
-An obligation is proven (`proven_at`) only when, under the row lock:
+Each obligation has two separate outcomes:
 
-1. its `revision` still equals the intent's current `revision`; and
-2. relaygate's current policy, read back after the write, equals its
-   `target_policy` exactly (mode, ACL, per-person grants, gid and label);
-   and
-3. the history row for the write carries this obligation's `reason`.
+- **Remote proof** (`proven_at`): what relaygate holds now.
+- **Share outcome** (`share_outcome`: `applied`, `failed` or null): what the
+  person is told about their request.
+
+A failed share never counts as remote proof.
+
+An obligation is proven only when, under the row lock:
+
+1. its `revision` still equals the intent's current `revision`;
+2. a write by the expected actor (the person, or the deny-only writer)
+   carries this obligation's `reason` for the current revision, and its
+   version is at least 1;
+3. relaygate's current policy, read back after that write, equals the
+   obligation's `proof_policy` exactly (mode, ACL, per-person grants, gid and
+   label), and its version is the one that write produced or later, with no
+   later write by anyone else.
+
+`proof_policy` is normally `target_policy`. When recovery cannot apply a
+widening target (see Recovery), `proof_policy` becomes the intersection that
+recovery writes, and `share_outcome` becomes `failed`. The fence stays open
+until that intersection, or a same-policy version bump, is proven by the
+three conditions. Until then, a lost response, a 409, or a delayed default
+landing at version 0 all send recovery back to read the current policy,
+recompute the intersection against it, and write again.
 
 A superseded obligation is never proven and never retried. A late 200 for
 an older revision A proves nothing about a newer revision B. B's obligation
@@ -223,10 +244,18 @@ never acts as the person.
   - `target_policy` is a subset of the current policy, for example a late
     default added a team: the deny-only writer narrows to it.
   - `target_policy` would widen the current policy, for example the
-    person's share never landed: recovery cannot apply it. The deny-only
-    writer narrows to the intersection of the two, and the obligation is
-    closed as `failed`. The person is told their share was not applied and
-    must make it again. Recovery never grants.
+    person's share never landed: recovery cannot apply it.
+    - Set `share_outcome = failed` right away, and tell the person their
+      share was not applied and must be made again.
+    - Separately, set `proof_policy` to the intersection of the target and
+      the current policy, and write it through the deny-only writer. If the
+      intersection equals the current policy, this is a same-policy fence.
+    - The obligation stays open until the intersection is proven. On a 409
+      or a lost response, recompute the intersection against the newly read
+      policy before writing again. This covers a delayed default that lands
+      at version 0 in between.
+
+    Recovery never grants.
 - **`revoke` open.** The deny-only writer writes private: mode 600, no ACL,
   no per-person grants. It does this at the current version, re-reading on
   every 409, until the obligation is proven.
@@ -279,7 +308,8 @@ sessions accepted before the history exists are private.
 | Manual A in flight, manual B committed, then A's late 200 | A's obligation is superseded; A proves nothing; B reads the current policy and writes over A's result |
 | Manual B committed, then A's late 409 or retry | A is superseded and never retries at a newer version |
 | Manual share in flight, then erase (and the reverse) | Revoke takes precedence: the session ends private in both orders, and manual requests after the erase are refused |
-| Crash with a fence obligation open and the person's credential expired | The deny-only writer narrows or fences; a widening target is closed `failed` and never granted |
+| Crash with a fence obligation open and the person's credential expired | The deny-only writer narrows or fences; a widening target gets `share_outcome = failed` and is never granted |
+| Widening target with an expired credential, the intersection write's response lost, and a delayed default landing at version 0 | The fence stays open, the intersection is recomputed against the new policy and rewritten, and it is proven only from current-revision history plus read-back |
 | Late default landed, then recovery for a manual Private with an expired credential | The deny-only writer narrows to private and the obligation is proven |
 | Late alias merge | The fence propagates; no new event, no widening, no reapplied default |
 | Erase before the event | `suppressed`; no write, including a delayed PATCH |
