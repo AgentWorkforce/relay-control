@@ -12,13 +12,15 @@ Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 181 tables and 3,307 logical catalogue objects.
+The mandatory inventory has 181 tables and 3,337 logical catalogue objects.
 
-0139 adds 44 catalogue objects for Relay Tasks: the `relay_tasks` and
-`relay_task_policies` tables with their columns, ownership/status checks,
-keys and indexes, and the `relay_task_sync_spawn` function and trigger on
-`relay_spawns`. The disposable PostgreSQL 15 candidate preserves all 3,263
-prior definitions and 135 migration hashes.
+0139 adds 74 catalogue objects for Relay Tasks: the `relay_tasks` and
+`relay_task_policies` tables with their columns, ownership/status/PR/CI/
+reconcile checks, the parent foreign key, keys and indexes, the
+`relay_task_sync_spawn` function and trigger on `relay_spawns`, and two
+nullable `relay_spawns` columns (`orchestrator`, `task_id`) for the spawn
+answer's owner and task. The disposable PostgreSQL 15 candidate preserves all
+3,263 prior definitions and 135 migration hashes.
 
 0138 adds 24 catalogue objects for scoped worker identity. The Claude
 binding adds one table, twelve columns, five constraints and four indexes.

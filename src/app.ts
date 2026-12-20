@@ -522,6 +522,8 @@ export function createApp(input: {
   delegationOidcFetch?: typeof fetch;
   /** GitHub's REST API, for resolving a gate's repository ids at registration (tests inject it). */
   delegationGithubFetch?: typeof fetch;
+  /** Relay Tasks PR/CI reads (tests inject a simulated GitHub). */
+  taskGithubFetch?: typeof fetch;
   /** RELAYCAST_INTERNAL_SECRET: lets webhook inboxes issue temporary Agent Relay workspaces. */
   relaycastInternalSecret?: string | null;
   /** Factory sessions (dormant unless SELFHOST_FACTORY_ENABLED). The server passes its module so it can run the worker. */
@@ -923,7 +925,19 @@ export function createApp(input: {
     ...(replicas ? { replicas: replicas.deps } : {}),
     ...(factory.enabled ? { factory: factory.mcp } : {}),
     ...(input.capy ? { capy: input.capy } : {}),
-    ...(features.launch ? { launch: true } : {}),
+    ...(features.launch ? { launch: true, taskGithub: {
+      fetchImpl: input.taskGithubFetch ?? globalThis.fetch,
+      // The workspace's GitHub connection when it has one; otherwise the public API (public repositories only).
+      token: async (workspaceId: string) => {
+        if (!admin) return null;
+        try {
+          return (await admin.connections.runtimeToken({ workspaceId, provider: "github",
+            actor: { kind: "service", subject: "relay-task-pr-state" } })).accessToken;
+        } catch {
+          return null;
+        }
+      },
+    } } : {}),
     ...(shareService ? { sessionShares: shareService } : {}),
     ...(connect ? { connect } : {}),
     ...(mcpOAuth.store ? {oauthSessions:mcpOAuth.store.sessions} : {}),
@@ -1684,6 +1698,7 @@ export function createApp(input: {
             if (query[key] === "true" || query[key] === "false") query[key] = query[key] === "true";
           }
           const result = route === "spawn-targets" ? await service.targets(query)
+            : id === "tree" ? await service.tree(query)
             : id ? await service.get(id, url.searchParams.get("timezone") ?? "UTC") : await service.list(query);
           return json(response, 200, result, true);
         }

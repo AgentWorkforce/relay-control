@@ -6,7 +6,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { SqlExecutor } from "../database.js";
 import {
-  RELAY_HARNESS_ID_PATTERN, RELAY_APPROVAL_PROFILES, RELAY_NODE_PAGE_LIMIT, RelaycastCallError, type RelayApprovalProfile, type RelaycastClient, type RelaySpawnInvocation, type RelaySpawnTarget,
+  RELAY_HARNESS_ID_PATTERN, RELAY_APPROVAL_PROFILES, RELAY_NODE_PAGE_LIMIT, RelaycastCallError, type RelayApprovalProfile, type RelaycastClient, type RelaySpawnInvocation, type RelaySpawnTarget, spawnOrchestratorFrom, type SpawnOrchestrator,
 } from "../messaging/relaycast.js";
 import { LAUNCH_ROLE_REFUSAL } from "./catalog.js";
 import type { McpContext } from "./context.js";
@@ -108,13 +108,16 @@ export type SpawnRow = SpawnOwner & {
   id: string; idempotencyHash: string; requestHash: string; agentName: string; cli: string; nodeId: string; state: SpawnState;
   invocationId: string | null; workerId: string | null; workerAddress: string | null; releaseInvocationId: string | null;
   taskUnconfirmed: boolean; revision: number; audit: SpawnAudit[]; updatedAt: Date;
+  /** relay#2499 spawn answer provenance (`output.owner`, `output.task_id`); null until a ready answer carries them. */
+  orchestrator?: SpawnOrchestrator | null; taskId?: string | null;
 };
-type SpawnPatch = Partial<Pick<SpawnRow, "state" | "invocationId" | "workerId" | "workerAddress" | "releaseInvocationId" | "taskUnconfirmed">> &
+type SpawnPatch = Partial<Pick<SpawnRow, "state" | "invocationId" | "workerId" | "workerAddress" | "releaseInvocationId" | "taskUnconfirmed"
+  | "orchestrator" | "taskId">> &
   { failure?: SpawnFailure; event?: string; clearReleaseInvocation?: boolean };
 
 const COLUMNS = `id, workspace_id, user_id, authority_hash, relaycast_workspace_id, actor_id, idempotency_hash, request_hash,
   agent_name, cli, node_id, state, invocation_id, worker_id, worker_address, release_invocation_id, task_unconfirmed,
-  revision, audit, updated_at`;
+  revision, audit, updated_at, orchestrator, task_id`;
 const OWNED = `workspace_id = $1 AND user_id = $2 AND authority_hash = $3 AND relaycast_workspace_id = $4 AND actor_id = $5`;
 const ownedParams = (owner: SpawnOwner) =>
   [owner.workspaceId, owner.userId, owner.authorityHash, owner.relaycastWorkspaceId, owner.actorId];
@@ -146,6 +149,8 @@ function rowFrom(row: Record<string, unknown>): SpawnRow {
     releaseInvocationId: nullable(row.release_invocation_id), taskUnconfirmed: row.task_unconfirmed === true,
     revision: Number(row.revision), audit: (typeof row.audit === "string" ? JSON.parse(row.audit) : row.audit) as SpawnAudit[],
     updatedAt: new Date(row.updated_at as string | Date),
+    orchestrator: spawnOrchestratorFrom(typeof row.orchestrator === "string" ? JSON.parse(row.orchestrator) : row.orchestrator),
+    taskId: nullable(row.task_id),
   };
 }
 
@@ -215,11 +220,12 @@ export function spawnStore(database: { query: SqlExecutor["query"]; transaction<
         `UPDATE relay_spawns SET state = COALESCE($8, state), invocation_id = COALESCE($9, invocation_id),
            worker_id = COALESCE($10, worker_id), worker_address = COALESCE($11, worker_address),
            release_invocation_id = CASE WHEN $15 THEN NULL ELSE COALESCE($12, release_invocation_id) END, task_unconfirmed = COALESCE($13, task_unconfirmed),
-           audit = $14::jsonb, revision = revision + 1, updated_at = now()
+           audit = $14::jsonb, orchestrator = COALESCE($16::jsonb, orchestrator), task_id = COALESCE($17, task_id),
+           revision = revision + 1, updated_at = now()
          WHERE ${OWNED} AND id = $6 AND revision = $7 RETURNING ${COLUMNS}`,
         [...ownedParams(row), row.id, row.revision, columns.state ?? null, columns.invocationId ?? null, columns.workerId ?? null,
           columns.workerAddress ?? null, columns.releaseInvocationId ?? null, columns.taskUnconfirmed ?? null, JSON.stringify(audit),
-          clearReleaseInvocation === true],
+          clearReleaseInvocation === true, columns.orchestrator ? JSON.stringify(columns.orchestrator) : null, columns.taskId ?? null],
       );
       if (changed.rows[0]) return rowFrom(changed.rows[0]);
       const current = await find(row, row.id);
@@ -433,7 +439,7 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
       throw new RelayToolError("The launched agent identity is not yet verified. Check status again; do not launch a replacement.");
     }
     return deps.store.update(row, { state: "ready", workerId: agent.id, workerAddress: agent.address!,
-      taskUnconfirmed: invocation.taskUnconfirmed });
+      taskUnconfirmed: invocation.taskUnconfirmed, orchestrator: invocation.owner ?? null, taskId: invocation.taskId ?? null });
   }
 
   const memoryPolicy = deps.memoryPolicy ?? DEFAULT_MEMORY_POLICY;

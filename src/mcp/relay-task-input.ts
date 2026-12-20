@@ -23,6 +23,18 @@ const due = z
     "Use an ISO date or timestamp with timezone.",
   )
   .nullable();
+/** The work-groups agent reference `{ session: { source, sessionId }, registrationRef, relayAddress }`. */
+export const taskAgentRef = z
+  .object({
+    session: z
+      .object({ source: z.string().min(1).max(64).nullable().optional(), sessionId: z.string().min(1).max(512) })
+      .strict()
+      .nullable()
+      .optional(),
+    registrationRef: z.string().min(1).max(512).nullable().optional(),
+    relayAddress: z.string().min(1).max(512).nullable().optional(),
+  })
+  .strict();
 export const taskOwner = z
   .discriminatedUnion("kind", [
     z.object({ kind: z.literal("person"), user_id: z.string().uuid() }).strict(),
@@ -31,10 +43,36 @@ export const taskOwner = z
         kind: z.literal("agent"),
         agent_id: z.string().min(1).max(200).optional(),
         agent_name: z.string().min(1).max(128),
+        agent_ref: taskAgentRef.optional(),
       })
       .strict(),
   ])
   .nullable();
+/** The orchestrating agent (provenance only): who spawned or coordinates the owner. */
+export const taskOrchestrator = z
+  .object({
+    agent_id: z.string().min(1).max(200).optional(),
+    agent_name: z.string().min(1).max(128),
+    agent_ref: taskAgentRef.optional(),
+  })
+  .strict()
+  .nullable();
+export const RECONCILE_STATES = [
+  "on_track",
+  "due_soon",
+  "overdue",
+  "stalled",
+  "dropped",
+  "blocked_on_decision",
+  "completed",
+  "unknown",
+] as const;
+export const TREE_INCLUDE = ["active", "settled", "archived"] as const;
+const httpUrl = z
+  .string()
+  .url()
+  .max(2048)
+  .refine((v) => /^https?:\/\//.test(v));
 const fields = z.object({
   title: z
     .string()
@@ -50,13 +88,18 @@ const fields = z.object({
   status: z.enum(["todo", "in_progress", "done"]),
   owner: taskOwner,
   result_summary: z.string().max(16000).nullable(),
-  result_url: z
-    .string()
-    .url()
-    .max(2048)
-    .refine((v) => /^https?:\/\//.test(v))
-    .nullable(),
+  result_url: httpUrl.nullable(),
   label: z.string().max(80).nullable(),
+  parent_task_id: z.string().uuid().nullable(),
+  task_group_id: z.string().trim().min(1).max(200).nullable(),
+  session_id: z.string().min(1).max(512).nullable(),
+  session_source: z.string().min(1).max(64).nullable(),
+  orchestrator: taskOrchestrator,
+  pr_url: httpUrl.nullable(),
+  reconcile_state: z.enum(RECONCILE_STATES).nullable(),
+  next_step: z.string().max(2000).nullable(),
+  expected_state: z.string().max(2000).nullable(),
+  archived: z.boolean(),
 });
 export const createTaskInput = fields.partial().extend({ title: fields.shape.title }).strict();
 export const updateTaskInput = fields.partial().extend({ revision: z.number().int().nonnegative() }).strict();
@@ -68,6 +111,29 @@ export const listTaskInput = z
     status: fields.shape.status.optional(),
     due_before: due.unwrap().optional(),
     overdue: z.boolean().optional(),
+    timezone: taskTimezone,
+  })
+  .strict();
+const includeList = z
+  .union([z.string().max(64), z.array(z.enum(TREE_INCLUDE)).max(3)])
+  .transform((value, ctx) => {
+    const items = typeof value === "string" ? value.split(",").map((v) => v.trim()).filter(Boolean) : value;
+    if (!items.length) {
+      ctx.addIssue({ code: "custom", message: "include names at least one of active, settled, archived." });
+      return z.NEVER;
+    }
+    for (const item of items)
+      if (!(TREE_INCLUDE as readonly string[]).includes(item)) {
+        ctx.addIssue({ code: "custom", message: "include is a comma list of active, settled, archived." });
+        return z.NEVER;
+      }
+    return [...new Set(items)] as Array<(typeof TREE_INCLUDE)[number]>;
+  });
+export const treeTaskInput = z
+  .object({
+    include: includeList.default(["active"]),
+    task_group_id: fields.shape.task_group_id.unwrap().optional(),
+    limit: z.coerce.number().int().min(1).max(1000).default(500),
     timezone: taskTimezone,
   })
   .strict();

@@ -53,7 +53,7 @@ function node(id: string, name: string, options: { machine?: string; kind?: "des
   };
 }
 
-async function setup(t: TestContext, options: { launch?: boolean; env?: Record<string, string> } = {}) {
+async function setup(t: TestContext, options: { launch?: boolean; env?: Record<string, string>; githubFetch?: typeof fetch } = {}) {
   const agents: unknown[] = [];
   const world = createRelaycastWorld(agents);
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -88,7 +88,8 @@ async function setup(t: TestContext, options: { launch?: boolean; env?: Record<s
   };
   const store = new ControlPlaneStore(database, config.encryptionKeyring, 0);
   const features = { ...NO_FEATURES, launch: options.launch ?? true };
-  const server = createServer(createApp({ config, store, messagingFetch: fetchImpl, features }));
+  const server = createServer(createApp({ config, store, messagingFetch: fetchImpl, features,
+    ...(options.githubFetch ? { taskGithubFetch: options.githubFetch } : {}) }));
   const origin = await listen(server);
   t.after(async () => {
     server.closeAllConnections();
@@ -1229,6 +1230,118 @@ test("Relay tasks paginate globally before grouping and leave reads unchanged", 
   assert.equal((await page("cursor=bad")).error.code,"invalid_cursor");
   assert.equal((await page("limit=201")).error.code,"invalid_input");
   assert.equal((await env.database.query("SELECT count(*)::int AS n FROM relay_tasks WHERE revision<>0")).rows[0]!.n,0);
+});
+
+test("Relay task tree mirrors work-groups/2 M3-M5: parents, agent refs, PR/CI, reconcile and include filters", async t => {
+  const SHA_OPEN = "a".repeat(40), SHA_MERGED = "b".repeat(40);
+  const githubCalls: string[] = [];
+  const githubFetch = (async (input: string | URL | Request) => {
+    const url = new URL(String(input instanceof Request ? input.url : input));
+    githubCalls.push(url.pathname);
+    const json = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+    switch (url.pathname) {
+      case "/repos/acme/app/pulls/7": return json({ state: "open", draft: false, merged: false, head: { sha: SHA_OPEN } });
+      case `/repos/acme/app/commits/${SHA_OPEN}/check-runs`:
+        return json({ total_count: 2, check_runs: [{ status: "completed", conclusion: "success" }, { status: "completed", conclusion: "failure" }] });
+      case "/repos/acme/app/pulls/8": return json({ state: "closed", merged_at: "2026-12-19T00:00:00Z", head: { sha: SHA_MERGED } });
+      case `/repos/acme/app/commits/${SHA_MERGED}/check-runs`: return json({ total_count: 0, check_runs: [] });
+      case `/repos/acme/app/commits/${SHA_MERGED}/status`: return json({ state: "success", total_count: 1, statuses: [{ state: "success" }] });
+      case "/repos/acme/app/pulls/9": return json({ message: "Not Found" }, 404);
+      default: return json({ message: "unexpected" }, 500);
+    }
+  }) as typeof fetch;
+  const env = await setup(t, { githubFetch });
+  env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop")]);
+  await env.claim("node-1");
+  const base = env.origin + "/api/v1/workspaces/" + env.workspaceId;
+  const headers = { authorization: "Bearer " + env.ownerToken, "content-type": "application/json" };
+  const call = async (path: string, method = "GET", body?: unknown) => {
+    const res = await fetch(base + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    return { status: res.status, body: await res.json() as Record<string, any> };
+  };
+
+  // M3: a launched owner, with the orchestrator relay#2499 reports in the spawn answer.
+  const root = (await call("/tasks", "POST", { title: "Lead the change", status: "in_progress", task_group_id: "wg-1" })).body.task;
+  assert.equal(root.reconcile_state, "on_track");
+  assert.equal(root.archived, false);
+  assert.equal(root.owner_agent_ref, null);
+  assert.equal((await call(`/tasks/${root.id}/spawn`, "POST", { cli: "codex", target_node: "node-1" })).status, 200);
+  const invocation = [...env.world.invocations.values()].find(item => item.input?.name === "task-" + root.id)!;
+  invocation.output = { ...invocation.output, task_id: root.id, owner: { name: "lead", agent_id: "ag_lead", verified: true,
+    agent_ref: { session: { source: "claude", sessionId: "sess-lead" }, registrationRef: "ag_lead", relayAddress: "lead@host" } } };
+  assert.equal((await call(`/tasks/${root.id}/spawn`)).body.spawn.status, "ready");
+  const spawned = (await env.database.query<{ orchestrator: any; task_id: string; worker_id: string; worker_address: string }>(
+    "SELECT orchestrator, task_id, worker_id, worker_address FROM relay_spawns WHERE id=$1", [root.spawn_id ?? (await call(`/tasks/${root.id}`)).body.task.spawn_id])).rows[0]!;
+  assert.equal(spawned.task_id, root.id);
+  assert.equal(spawned.orchestrator.name, "lead");
+  const owned = (await call(`/tasks/${root.id}`)).body.task;
+  assert.equal(owned.orchestrator_agent_name, "lead");
+  assert.deepEqual(owned.orchestrator_agent_ref,
+    { session: { source: "claude", sessionId: "sess-lead" }, registrationRef: "ag_lead", relayAddress: "lead@host" });
+  assert.equal(owned.owner_agent_ref.registrationRef, spawned.worker_id);
+  assert.equal(owned.owner_agent_ref.relayAddress, spawned.worker_address);
+  assert.equal(owned.owner_principal_id, null);
+  assert.equal(owned.orchestrator_principal_id, null);
+  const worker = owned.owner_agent_name as string;
+
+  // M4: PR state from the pull request, CI from Check Runs, else the combined status.
+  const child = (await call("/tasks", "POST", { title: "Fix CI", parent_task_id: root.id, task_group_id: "wg-1",
+    pr_url: "https://github.com/acme/app/pull/7", next_step: "fix the failing check", expected_state: "CI green",
+    orchestrator: { agent_name: worker } })).body.task;
+  assert.equal(child.parent_task_id, root.id);
+  assert.equal(child.pr_state, "open");
+  assert.equal(child.ci_state, "failing");
+  assert.equal(child.orchestrator_agent_id, spawned.worker_id);
+  assert.equal(child.next_step, "fix the failing check");
+  assert.equal(child.expected_state, "CI green");
+  assert.ok(child.last_update_at);
+  const grand = (await call("/tasks", "POST", { title: "Ship", parent_task_id: child.id, pr_url: "https://github.com/acme/app/pull/8" })).body.task;
+  assert.deepEqual([grand.pr_state, grand.ci_state], ["merged", "passing"]);
+  const missing = (await call("/tasks", "POST", { title: "Gone", pr_url: "https://github.com/acme/app/pull/9" })).body.task;
+  assert.deepEqual([missing.pr_state, missing.ci_state], [null, "unknown"]);
+  const elsewhere = (await call("/tasks", "POST", { title: "Doc", pr_url: "https://example.com/review/1" })).body.task;
+  assert.deepEqual([elsewhere.pr_state, elsewhere.ci_state], [null, "unknown"]);
+  const refused = await call("/tasks", "POST", { title: "Spoof", orchestrator: { agent_name: worker, agent_ref: { registrationRef: "ag_other" } } });
+  assert.deepEqual(refused, { status: 400, body: { error: { code: "orchestrator_not_in_workspace" } } });
+
+  // Parent edges stay a forest.
+  assert.deepEqual(await call(`/tasks/${root.id}`, "PATCH", { revision: owned.revision, parent_task_id: grand.id }),
+    { status: 409, body: { error: { code: "task_parent_cycle" } } });
+  assert.deepEqual(await call(`/tasks/${child.id}`, "PATCH", { revision: child.revision, parent_task_id: child.id }),
+    { status: 409, body: { error: { code: "task_parent_cycle" } } });
+  assert.deepEqual(await call("/tasks", "POST", { title: "Orphan", parent_task_id: randomUUID() }),
+    { status: 400, body: { error: { code: "parent_not_found" } } });
+
+  // M5: reconcile_state and the active/settled/archived lifecycle.
+  const settled = (await call(`/tasks/${grand.id}`, "PATCH", { revision: grand.revision, status: "done" })).body.task;
+  assert.equal(settled.reconcile_state, "completed");
+  const archived = (await call("/tasks", "POST", { title: "Old", archived: true })).body.task;
+  assert.equal(archived.archived, true);
+  assert.ok(archived.archived_at);
+  assert.equal((await call("/tasks", "POST", { title: "Wait", reconcile_state: "blocked_on_decision" })).body.task.reconcile_state, "blocked_on_decision");
+  assert.equal((await call("/tasks", "POST", { title: "Late", due_at: "2020-01-01" })).body.task.reconcile_state, "overdue");
+  assert.equal((await call("/tasks", "POST", { title: "Idea" })).body.task.reconcile_state, "unknown");
+
+  const calls = githubCalls.length;
+  const active = (await call("/tasks/tree")).body;
+  assert.equal(githubCalls.length, calls, "tree reads never call GitHub");
+  assert.deepEqual(active.include, ["active"]);
+  assert.equal(active.truncated, false);
+  const lead = active.tasks.find((item: any) => item.id === root.id);
+  assert.deepEqual([lead.status, lead.task_status, lead.reconcile_state], ["active", "in_progress", "on_track"]);
+  assert.deepEqual(lead.children.map((item: any) => item.id), [child.id]);
+  assert.deepEqual(lead.children[0].children, []);
+  assert.ok(!active.tasks.some((item: any) => item.id === grand.id || item.id === archived.id));
+  const all = (await call("/tasks/tree?include=active,settled,archived")).body;
+  const fullLead = all.tasks.find((item: any) => item.id === root.id);
+  assert.equal(fullLead.children[0].children[0].id, grand.id);
+  assert.equal(fullLead.children[0].children[0].status, "settled");
+  assert.equal(all.tasks.find((item: any) => item.id === archived.id).status, "archived");
+  assert.deepEqual((await call("/tasks/tree?include=archived")).body.tasks.map((item: any) => item.id), [archived.id]);
+  const group = (await call("/tasks/tree?include=active,settled&task_group_id=wg-1")).body.tasks;
+  assert.deepEqual(group.map((item: any) => [item.id, item.children.length]), [[root.id, 1]]);
+  assert.equal((await call("/tasks/tree?limit=1&include=archived,settled")).body.truncated, true);
+  assert.deepEqual(await call("/tasks/tree?include=everything"), { status: 400, body: { error: { code: "invalid_input" } } });
 });
 
 test("Relay tasks REST requester launches in_progress, refreshes and releases without implicit GET activity",async t=>{

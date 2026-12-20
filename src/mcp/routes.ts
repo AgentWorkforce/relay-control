@@ -224,6 +224,8 @@ export function createMcpHandler(input: {
   providerProbes?: ProviderProbes;
   /** SELFHOST_FEATURES launch: register the agent launch tools. */
   launch?: boolean;
+  /** Relay Tasks PR/CI state reads; only used with launch. */
+  taskGithub?: McpContext["taskGithub"];
   sessionShares?: SessionShareService;
   /** SELFHOST_FEATURES connect: isolated room store. */
   connect?: ConnectStore;
@@ -689,6 +691,7 @@ export function createMcpHandler(input: {
       ...(!oauth && personOnly && !desktopCall.required && desktopCall.provider === undefined && input.capy ? { capy: input.capy } : {}),
       ...(oauth && input.capyPermits ? { capyPermits: input.capyPermits } : {}),
       ...(input.launch && personOnly ? { launch: true } : {}),
+      ...(input.launch && personOnly && input.taskGithub ? { taskGithub: input.taskGithub } : {}),
       ...(input.connect && personOnly ? { connect: { store: input.connect, publicOrigin: connectSite } } : {}),
       ...(sessionAccess ? { sessionAccess } : {}),
       ...(personOnly && input.sessionShares && historyReadable(principal, token)
@@ -795,6 +798,7 @@ export function createMcpHandler(input: {
         principal, workspace, role: workspace.role, authMode: "cli_login", origin: citationOrigin,
         approvalsPageEnabled: false, endpointUrl: config.publicBaseUrl, desktopCall: { required: false },
         launch: input.launch, members: async () => [], providers: async () => [],
+        ...(input.taskGithub ? { taskGithub: input.taskGithub } : {}),
         readHistory: async () => { throw new Error("History unavailable"); },
         relaycast: {
           listAgents: status => relaycast.listAgents(workspace.relaycastApiKey, status),

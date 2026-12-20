@@ -4,9 +4,7 @@ Notable changes to the self-hosted control plane. Dates and versions are
 assigned at release.
 
 ## Unreleased
-- Added workspace tasks and task-bound launches for Desktop and MCP under the launch feature. See [Relay tasks](docs/relay-tasks.md).
-
-- Added workspace tasks and task-bound launches for Desktop and MCP under the launch feature. See [Relay tasks](docs/relay-tasks.md).
+- Added workspace tasks and task-bound launches for Desktop and MCP under the launch feature, with the work-groups task tree (parent tasks, owner and orchestrator agent references, PR/CI and reconcile state, `GET /tasks/tree`). Migration 0139 adds the tables. See [Relay tasks](docs/relay-tasks.md).
 
 
 - Fixed: an agent that filed its own approved owner request can redeem the exact action through the verified Desktop route or the new `redeem_owner_approval` MCP tool. Requests and approvals record their environment; redemption refuses a different target environment, and an omitted target environment means this control plane. Migration 0135 adds the environment columns.

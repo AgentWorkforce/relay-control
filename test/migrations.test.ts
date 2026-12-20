@@ -223,6 +223,23 @@ async function rowCounts(database: PGliteDatabase, tables: string[]): Promise<Ma
   return counts;
 }
 
+/** Whether a migration declares this table, with a quoted or an unquoted identifier. */
+function declaresTable(sql: string, table: string): boolean {
+  const name = table.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`CREATE TABLE (?:IF NOT EXISTS )?(?:"${name}"|${name}\\b(?!"))`).test(sql);
+}
+
+test("the CREATE TABLE matcher accepts quoted and unquoted declarations and rejects a missing one", () => {
+  assert.ok(declaresTable('CREATE TABLE "relay_tasks" (', "relay_tasks"));
+  assert.ok(declaresTable('CREATE TABLE "relay_task_policies" (', "relay_task_policies"));
+  assert.ok(declaresTable("CREATE TABLE IF NOT EXISTS relay_tasks (", "relay_tasks"));
+  assert.ok(declaresTable('CREATE TABLE IF NOT EXISTS "relay_tasks"(', "relay_tasks"));
+  assert.ok(!declaresTable('CREATE TABLE "relay_tasks" (', "relay_task_policies"));
+  assert.ok(!declaresTable("CREATE TABLE relay_tasks_archive (", "relay_tasks"));
+  assert.ok(!declaresTable('CREATE TABLE "relay_tasks_archive" (', "relay_tasks"));
+  assert.ok(!declaresTable("ALTER TABLE relay_tasks ADD COLUMN note text", "relay_tasks"));
+});
+
 function renamedTable(table: string): string {
   return table === PRIOR_LEDGER ? LEDGER : table.replace(/^selfhost_/, "");
 }
@@ -249,7 +266,7 @@ test("an install at the previous schema upgrades in place with row counts unchan
   // Any other table is one a migration after the rename creates.
   for (const table of after.tables.filter((name) => !renamed.includes(name))) {
     assert.ok(
-      later.some((migration) => new RegExp(`CREATE TABLE (IF NOT EXISTS )?${table}\\b`).test(migration.sql)),
+      later.some((migration) => declaresTable(migration.sql, table)),
       `${table} appeared without a later migration creating it`,
     );
   }
