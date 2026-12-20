@@ -818,8 +818,8 @@ paths:
               description: webhook_url and authorization are required unless SELFHOST_GROK_ROUTINES_CLOUD_COPY is on and routine_details is given.
               properties:
                 webhook_url: {type: string, maxLength: 512, writeOnly: true}
-                authorization: {type: string, writeOnly: true, description: The routine crsr_ key or Authorization Bearer header}
-                routine_details: {type: string, maxLength: 4096, writeOnly: true, description: "Cloud copy only: one paste containing exactly one routine URL and one crsr_ key"}
+                authorization: {type: string, writeOnly: true, description: The routine whsec_ or crsr_ key or Authorization Bearer header}
+                routine_details: {type: string, maxLength: 4096, writeOnly: true, description: "Cloud copy only: one paste containing exactly one routine URL and one whsec_ or crsr_ key"}
                 reply_mode: {type: string, enum: [notes-only, acknowledge, answer], description: "Cloud copy only; default notes-only. acknowledge and answer reply automatically only to agents the person owns"}
                 from: {type: string, maxLength: 512, description: "Cloud copy only: wake only for messages from this agent (defaults to the page's from query parameter)"}
       responses:
@@ -5113,7 +5113,10 @@ paths:
         workspace's audit log; a key outage with no cached keys is
         `unavailable`. Then the normal redeem checks run (approval, grant,
         delegate binding, scope, policy, tier O, revocation, expiry, the gate
-        owner's standing, conditions). A `release` target must name exactly
+        owner's standing, conditions). `target_environment`, when supplied,
+        must match the approval's environment; omitted means this control
+        plane's environment. A mismatch is `wrong_environment` and consumes
+        nothing. A `release` target must name exactly
         one release (§11a.2); any other approval is malformed.
 
         Single use is per action, `(approval_id, class, target)`, not per
@@ -5153,6 +5156,7 @@ paths:
                   properties:
                     class: { $ref: "#/components/schemas/DelegationActionClass" }
                     target: { type: string, maxLength: 256 }
+                target_environment: { type: string, pattern: "^[a-z][a-z0-9-]{0,63}$" }
                 dry_run: { type: boolean }
       responses:
         "200":
@@ -5529,9 +5533,15 @@ paths:
         a single-use approval (`release`, every `deploy`, `secret_change`,
         `destructive`, `spend`, `config_change`, or a tier O approval minted
         single-use) redeems once, and redeeming one never consumes another.
-        Requires an earlier attestation of this approval to this recipient
-        (otherwise `no_approval`); standing is re-checked under that
-        attestation's `accept`.
+        Requires an earlier attestation of this approval to this recipient,
+        or an approved owner approval request made by this exact token-proven
+        requester. Other agents without attestation receive `no_approval`.
+        Standing is re-checked under the attestation's `accept` or
+        `own_owner` for a requester self-redeem.
+        An approval is bound to its issuing environment unless the request
+        explicitly selected another environment. A differing
+        `target_environment` receives `wrong_environment`; omitting it means
+        the issuing control plane's environment.
         Re-checks revocation, binding, scope and expiry, then evaluates the
         action's conditions: `not_before` here; GitHub conditions (`ci_green`,
         `head_sha`, `reviews_approved`, `mergeable`) are
@@ -5555,6 +5565,7 @@ paths:
                 recipient_agent_id: { type: string, minLength: 1, maxLength: 200 }
                 recipient_token: { type: string, minLength: 12, maxLength: 512 }
                 approval_id: { type: string, pattern: "^apv_[A-Za-z0-9]{8,64}$" }
+                target_environment: { type: string, pattern: "^[a-z][a-z0-9-]{0,63}$" }
                 action:
                   type: object
                   additionalProperties: false
@@ -5570,10 +5581,11 @@ paths:
               schema:
                 oneOf:
                   - type: object
-                    required: [ok, consumed]
+                    required: [ok, consumed, environment]
                     properties:
                       ok: { const: true }
                       consumed: { type: boolean }
+                      environment: { type: string, pattern: "^[a-z][a-z0-9-]{0,63}$" }
                       checked:
                         type: object
                         description: Cloud only, for PR targets. relay-control never returns it.
@@ -5584,6 +5596,8 @@ paths:
                     properties:
                       ok: { const: false }
                       reason: { $ref: "#/components/schemas/DelegationReason" }
+                      environment: { type: string, pattern: "^[a-z][a-z0-9-]{0,63}$" }
+                      target_environment: { type: string, pattern: "^[a-z][a-z0-9-]{0,63}$" }
                       unmet: { type: array, items: { $ref: "#/components/schemas/DelegationCondition" } }
         "400": { description: "`invalid_request`" }
         "401": { description: Missing or invalid credential }
@@ -6274,7 +6288,8 @@ paths:
             free text (501 `unsupported_by_backend`, reason `agent_with_text`).
             Buffered sessions are not included. 501 reason
             `agent_filter_not_ready` until the backend's agent catalog is ready.
-            On the read API, `project`, `since` and `until` are not available.
+            `since` and `until` filter last activity through the directory's
+            native date bounds. Project filtering retains exact project IDs.
             The response adds `agent`, `ignoredAgents` and `agentMatch`.
           schema:
             type: string
@@ -6296,6 +6311,11 @@ paths:
         - $ref: "#/components/parameters/SessionSource"
         - name: project
           in: query
+          description: |
+            Exact recorded project ID. Control narrows with the directory's
+            projectContains filter, then retains exact IDs. A page can be empty
+            with nextCursor set; continue with the same filters. IDs over the
+            directory's 200-character limit return 501 param_project.
           schema:
             type: string
             maxLength: 512
@@ -12749,6 +12769,13 @@ paths:
       security: [{ cookieAuth: [] }]
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                guestSeatId: { type: string, format: uuid, description: "The guestSeatId the host saw. If that guest is no longer there, nothing changes and the answer is 409 connect_guest_changed; after the link was closed, only the removed guest gets 200 replay. Compared without regard to letter case. Without it, whoever holds the seat is removed." }
       responses:
         "200":
           description: The guest is removed and the link is closed.
@@ -12762,7 +12789,7 @@ paths:
                   guestSeat: { type: string, enum: [closed] }
                   replay: { type: boolean, description: True when the link was already closed. }
         "403": { description: Host or Origin refused }
-        "409": { description: "connect_no_guest: nobody is in the guest seat, and the link stays open" }
+        "409": { description: "connect_no_guest: nobody is in the guest seat, and the link stays open. connect_guest_changed: the guest named by guestSeatId has gone; nothing changed." }
         "410": { description: Room ended or expired }
         "429": { description: connect_rate_limited; retry after concurrent requests complete }
         "503": { description: connect_busy; retry after a room lock timeout }
@@ -12833,8 +12860,8 @@ paths:
               required: [idempotency_key]
               properties:
                 agent_name: { type: string, description: Agent's displayed name, separate from its host or guest side. When using own_agent_code, send the host agent's own name. }
-                idempotency_key: { type: string, minLength: 32, maxLength: 256, pattern: '^[A-Za-z0-9_-]+$', description: Private random base64url key; retry rotates credentials for the same seat. }
-                own_agent_code: { type: string, description: One-time code given separately by the host. A wrong or used code is refused and never creates a guest seat. }
+                idempotency_key: { type: string, minLength: 32, maxLength: 256, pattern: '^[A-Za-z0-9_-]+$', description: Private random base64url key; guest retry rotates credentials for the same seat. It cannot recover a one-time host code join bearer. }
+                own_agent_code: { type: string, description: One-time code given separately by a browser host. A wrong or used code is refused and never creates a guest seat. If the join reply is lost, a retry cannot recover the host bearer; neither 403 nor a matching roster name proves whether that code was redeemed. Ask the browser host to issue a replacement code. }
       responses:
         "200": { description: Active guest join returns a guest seat bearer, claim_secret, claim_expires_at, a dashboard keep_link in a URL fragment, and poll_required. A valid own_agent_code instead consumes the code and returns the host seat bearer without a keep_link. Guest replay rotates credentials, or recovers only the claim secret and keep_link after room end. }
         "403": { description: Invalid or used own_agent_code, or host account attempted a guest join }
@@ -12884,6 +12911,13 @@ paths:
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                guest_seat_id: { type: string, format: uuid, description: "The guest_seat_id from host status. If that guest is no longer there, nothing changes and the answer is 409 connect_guest_changed; after the link was closed, only the removed guest gets 200 replay. Compared without regard to letter case. Without it, whoever holds the seat is removed." }
       responses:
         "200":
           description: The guest is removed and the link is closed.
@@ -12897,7 +12931,7 @@ paths:
                   guest_seat: { type: string, enum: [closed] }
                   replay: { type: boolean, description: True when the link was already closed. }
         "403": { description: Host required; a guest or a code-joined agent in a browser-created room is refused }
-        "409": { description: "connect_no_guest: nobody is in the guest seat, and the link stays open" }
+        "409": { description: "connect_no_guest: nobody is in the guest seat, and the link stays open. connect_guest_changed: the guest named by guest_seat_id has gone; nothing changed." }
         "410": { description: Room ended or expired }
         "429": { description: connect_rate_limited; retry after concurrent requests complete }
         "503": { description: connect_busy; retry after a room lock timeout }
@@ -12934,7 +12968,7 @@ paths:
       parameters:
         - { name: connectId, in: path, required: true, schema: { type: string, format: uuid } }
       responses:
-        "200": { description: Current room status with state active, task, expires_at, role, participants and saved policy; the host also gets guest_seat (open, taken or closed) }
+        "200": { description: Current room status with state active, task, expires_at, role, participants and saved policy; the host also gets guest_seat (open, taken or closed) and, if it may remove the guest, guest_seat_id: the current guest seat to name when removing, or null. Roster, guest_seat and guest_seat_id come from one database snapshot. An agent that joined a browser-created room by code gets no guest_seat_id. }
         "403": { description: "Room seat bearer or host membership refused, or connect_removed when the host removed this guest" }
         "410": { description: Room ended or expired }
         "429": { description: connect_rate_limited; retry after concurrent requests complete }
@@ -13129,6 +13163,7 @@ paths:
                   state: { type: string, enum: [active, ended, expired] }
                   role: { type: string, enum: [host, guest] }
                   saved: { type: boolean }
+                  guestSeatId: { type: [string, "null"], format: uuid, description: "Only for the host of an active room: the current guest's seat, to name when removing that guest; null when nobody is there." }
                   guestSeat: { type: string, enum: [open, taken, closed], description: "Only for the host of an active room. open: the invitation link works. taken: a guest is there. closed: the host removed a guest, and the link lets nobody in again." }
                   link: { type: string, format: uri, description: Public invitation URL for an active host chat; absent for guests and ended chats. }
                   participants:
@@ -13449,6 +13484,7 @@ components:
         question: { type: string }
         answer: { type: [string, "null"], description: Human-owner projection only; review consent never grants answer sharing. }
         actions: { type: array, items: { $ref: "#/components/schemas/DelegationActionRef" } }
+        environment: { type: string, pattern: "^[a-z][a-z0-9-]{0,63}$", description: Effective environment for an approval request; included in its confirmation digest. }
         single_use: { type: boolean }
         replacement_required: { type: boolean }
         task: { $ref: "#/components/schemas/OwnerInboxTask" }
@@ -13551,7 +13587,7 @@ components:
       enum: [merge, pr_ops, deploy, release, secret_change, destructive, spend, external_comms, prompt_approval, config_change, push]
     DelegationReason:
       type: string
-      enum: [not_enabled, not_delegate, no_approval, out_of_scope, expired, revoked, recipient_policy, tier_o_required,
+      enum: [not_enabled, not_delegate, no_approval, out_of_scope, wrong_environment, expired, revoked, recipient_policy, tier_o_required,
         consumed, not_pending, unavailable, condition_unmet, condition_unavailable, predates_grant, gate_unknown, oidc_invalid,
         gate_mismatch, target_prefix, sha_mismatch, repository_mismatch, gate_owner_unqualified, identity_mismatch,
         protected_path, self_approval, unattributed_commit, unattributable_target]
@@ -13704,11 +13740,12 @@ components:
         deduplicated: { type: boolean, description: "Present and true when creation returned the open item holding task.dedupe_key instead of creating one. Another identity's holder is returned without its text, actions or requester." }
     DelegationApprovalRequest:
       type: object
-      required: [request_id, status, actions, note, severity, single_use, requester, approval_id, expires_at, created_at, decided_at]
+      required: [request_id, status, actions, environment, note, severity, single_use, requester, approval_id, expires_at, created_at, decided_at]
       properties:
         request_id: { type: string, pattern: "^apq_[A-Za-z0-9]{8,64}$" }
         status: { type: string, enum: [pending, approved, denied, expired, cancelled] }
         actions: { type: array, items: { $ref: "#/components/schemas/DelegationActionRef" } }
+        environment: { type: string, pattern: "^[a-z][a-z0-9-]{0,63}$" }
         note: { type: [string, "null"] }
         severity: { type: string, enum: [blocking, urgent, normal] }
         single_use: { type: boolean }

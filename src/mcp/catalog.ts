@@ -49,18 +49,18 @@ export function ensureToolTitles(server: McpServer): void {
 
 export const RELAY_TOOLS = ["list_relay_agents", "get_relay_agent_card", "set_relay_agent_card", "send_relay_message", "get_relay_message_status", "read_relay_conversation", "join_relay", "leave_relay",
   "relay_status", "check_relay_inbox", "list_relay_channels", "subscribe_relay_channel", "unsubscribe_relay_channel",
-  "post_relay_channel", "read_relay_channel", "become_workspace_leader", "leave_workspace_leader", "request_owner_approval", "get_owner_approval_request", "ask_owner_question", "get_owner_question", "cancel_owner_request"] as const;
+  "post_relay_channel", "read_relay_channel", "become_workspace_leader", "leave_workspace_leader", "request_owner_approval", "get_owner_approval_request", "redeem_owner_approval", "ask_owner_question", "get_owner_question", "cancel_owner_request"] as const;
 /**
  * One-tap Tier O approval requests ask the caller's own person. A workspace
  * agent identity token has none, so it is not offered them (as Cloud,
  * cloud#6704 c2ddd8ed).
  */
-export const APPROVAL_REQUEST_TOOLS: readonly string[] = ["request_owner_approval", "get_owner_approval_request"];
-const PERSON_ONLY_RELAY_TOOLS = [...APPROVAL_REQUEST_TOOLS, "ask_owner_question", "get_owner_question", "cancel_owner_request"];
+export const APPROVAL_REQUEST_TOOLS: readonly string[] = ["request_owner_approval", "get_owner_approval_request", "redeem_owner_approval"];
+const PERSON_ONLY_RELAY_TOOLS = [...APPROVAL_REQUEST_TOOLS, "cancel_owner_request"];
 const AGENT_IDENTITY_RELAY_TOOLS: readonly string[] = RELAY_TOOLS.filter(tool => !PERSON_ONLY_RELAY_TOOLS.includes(tool));
 /** Directory reads do not act as the managed chat, so they survive a missing synced Desktop identity. */
 const RELAY_DIRECTORY_TOOLS = ["list_relay_agents", "get_relay_agent_card"] as const;
-const RELAY_SPAWN_TOOLS = ["list_relay_spawn_targets", "spawn_relay_agent", "get_relay_spawn_status", "release_relay_agent"] as const;
+const RELAY_SPAWN_TOOLS = ["list_relay_spawn_targets", "spawn_relay_agent", "get_relay_spawn_status", "release_relay_agent", "create_relay_task", "list_relay_tasks", "update_relay_task", "spawn_relay_task_agent"] as const;
 const AMP_TOOLS = ["list_amp_threads", "bind_amp_thread", "unbind_amp_thread"] as const;
 const WEBHOOK_INBOX_TOOLS = ["link_webhook_inbox", "unlink_webhook_inbox"] as const;
 const FACTORY_TOOLS = ["list_factory_sessions", "bind_factory_session", "unbind_factory_session"] as const;
@@ -342,7 +342,7 @@ export function describeCapabilities(input: {
     }
     if (item && id === "hosted_launch" && !launchRole) {
       return { ...base, status: "restricted", tools: [...item.tools],
-        reason: LAUNCH_ROLE_REFUSAL,
+        reason: LAUNCH_ROLE_REFUSAL + " Members can still create, list and update tasks.",
         how_to_enable: "Ask a workspace owner to make you an owner or admin." };
     }
     if (item && (id === "amp" || id === "factory" || id === "replicas") && !launchRole) {

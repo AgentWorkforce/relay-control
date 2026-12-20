@@ -201,6 +201,7 @@ is explicit. History is served only by the sessions pipeline: see
 | `DATABASE_MIGRATIONS_URL` | Migration-owner Postgres connection; migrate CLI only |
 | `SELFHOST_RUNTIME_DATABASE_ROLE` | Runtime Postgres role granted CRUD on application tables, but not migration metadata or schema creation |
 | `SELFHOST_PUBLIC_URL` | Public origin of this API |
+| `SELFHOST_ENVIRONMENT` | Owner approval environment name (lowercase letters, digits and hyphens; default `production`). Set `staging` on staging control planes so new approval requests default to staging. |
 | `SELFHOST_CUSTOMER_SUPPORT_URL` | Optional support service origin. Configure with the dedicated token below; all current members can use the tool without staff enrollment. |
 | `SELFHOST_CUSTOMER_SUPPORT_TOKEN` | Dedicated support service credential, at least 32 bytes (`_FILE` supported). Paired with relay-agent's `SUPPORT_CONTROL_TOKEN` and exact `SUPPORT_CONTROL_ORIGIN`; never returned to clients. |
 | `RELAYCAST_URL` | Internal Relaycast origin for server-to-server traffic |
@@ -939,8 +940,13 @@ JavaScript and returns no access or refresh token to the browser.
 
 The dashboard session endpoints are deliberately not a general proxy:
 
-- `GET /cloud/api/v1/workspaces/:id/sessions` forwards only `q` and `cursor`
-  to RelayHistory's fixed `/v1/sessions` path.
+- `GET /cloud/api/v1/workspaces/:id/sessions` reads RelayHistory's fixed
+  `/v1/sessions` path. Dashboard `since` and `until` filter last activity:
+  Control maps them to the directory's `lastTsAfter` and `lastTsBefore`,
+  preserving the dashboard's inclusive upper bound. A `project` pick narrows
+  with `projectContains`, then retains exact recorded project IDs; continue
+  `nextCursor` even if a page contains no exact matches. Project IDs over
+  the reader's 200-character bound remain explicitly unsupported.
 - `GET /api/v1/workspaces/:id/sessions/members` returns `{ members: [{ id, name }] }`
   (organization members, display names only, no email) and never reads History;
   it is meant for a dashboard that reads sessions directly from the read API.

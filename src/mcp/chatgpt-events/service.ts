@@ -1,3 +1,4 @@
+import { CallbackVerifier } from "./callback.js";
 import { randomUUID } from "node:crypto";
 import { encryptSecret, hashSecret, secureEqual, type EncryptionKeyring } from "../../crypto.js";
 import type { Database, SqlExecutor } from "../../database.js";
@@ -62,7 +63,8 @@ function subscriptionKey(grant: string, args: ReturnType<typeof parseSubscriptio
 
 export class ChatEvents {
   constructor(readonly database: Database, readonly keyring: EncryptionKeyring, readonly clock = () => new Date(),
-    readonly providerEventsEnabled = false) {}
+    readonly providerEventsEnabled = false, transport?: typeof fetch) { this.verifier = new CallbackVerifier(transport); }
+  private readonly verifier: CallbackVerifier;
 
   async withGrant<T>(oauth: McpOAuthConnection, work: (tx: SqlExecutor, grant: string, now: Date) => Promise<T>) {
     return this.database.transaction(async tx => {
@@ -118,6 +120,7 @@ export class ChatEvents {
       throw new ChatEventsError("This event is unavailable on this connection.", -32020);
     }
     const { id, callbackHash } = subscriptionKey(oauth.access.grantId, args);
+    await this.verifier.verify(oauth.access.grantId, id, args.url, args.secret);
     const relayWake = args.name === RELAY_MESSAGE_EVENT;
     // The callback identifies a ChatGPT automation across refreshes, even
     // when the host drops its chat key or repeats a previously ignored filter.

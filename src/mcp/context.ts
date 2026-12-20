@@ -25,6 +25,8 @@ import type { CustomerSupportConnection } from "./customer-support.js";
 import type { GrokRoutines } from "./grok-routines.js";
 import type { AgentRules } from "../agent-rules/service.js";
 import type { RelayLaunchCheck } from "./relay-launch-check.js";
+import type { ActionClass, ApprovalEnvironment } from "../delegation/scope.js";
+import type { RedeemResult } from "../delegation/service.js";
 import type { SessionShareService } from "../sessions/share-service.js";
 import type { ConnectStore } from "../connect/store.js";
 
@@ -40,6 +42,9 @@ export type McpWorkspace = {
 export type McpMember = { userId: string; email: string; name: string | null };
 
 /** Everything one MCP request's tools may use. Built after admission. */
+import type { TaskGithub } from "./relay-task-github.js";
+import type { SessionVisibility } from "./relay-task-visibility.js";
+
 export type McpContext = {
   principal: Principal;
   workspace: McpWorkspace;
@@ -59,6 +64,9 @@ export type McpContext = {
   now?: () => Date;
   chatEventsEndpoint?: string;
   desktopCall: DesktopCallContext;
+  /** Server-bound exact bearer recheck. Scoped worker inbox transactions fail
+   * closed if the runtime did not supply this credential adapter. */
+  verifyRequesterCredential?: (tx: SqlExecutor) => Promise<boolean>;
   /** This request is tools/list. A desktop-managed chat is not offered a choice of actor there. */
   listingTools?: boolean;
   /** Present only after the MCP-only OAuth resolver admits its exact resource. */
@@ -80,6 +88,17 @@ export type McpContext = {
   slashy?: boolean;
   /** The rules source for get_agent_rules (docs/agent-rules.md); absent for staff read grants. */
   agentRules?: AgentRules;
+  /**
+   * Relay Tasks PR/CI reads (src/mcp/relay-task-github.ts): GitHub through the
+   * workspace's GitHub connection when it has one, else the public API.
+   */
+  taskGithub?: TaskGithub;
+  /**
+   * Relay task answers' caller-scoped session visibility (the sessions Reader
+   * as this person). Absent means unavailable: every session-bearing agent
+   * reference in a task answer is hidden (fail closed).
+   */
+  taskVisibility?: SessionVisibility;
   /** Cursor cloud agent runs (./cursor-cloud.ts); present only for OAuth contexts when the feature is on. */
   cursorCloud?: CursorCloudDeps;
   customerSupport?: CustomerSupportConnection;
@@ -128,6 +147,9 @@ export type McpContext = {
      */
     gateClient?: RelaycastClient;
   };
+  /** Redeem the exact approved action as this authenticated MCP request's own Relay identity. */
+  redeemOwnerApproval?: (input: { recipientAgentId: string; recipientToken: string; approvalId: string;
+    action: { class: ActionClass; target: string }; targetEnvironment?: ApprovalEnvironment }) => Promise<RedeemResult>;
   /** Amp control (SELFHOST_AMP_ENABLED); absent when the feature is off. */
   amp?: AmpDeps;
   /** Replicas agents (SELFHOST_REPLICAS_ENABLED); absent when the feature is off. */
@@ -323,6 +345,7 @@ export function sessionAccessDeps(
   workspace: McpWorkspace,
   callerToken: string,
   members: () => Promise<McpMember[]>,
+  scopedWorkspace?: () => Promise<boolean>,
 ): AccessDeps {
   const identity = {
     userId: principal.userId,
@@ -333,7 +356,7 @@ export function sessionAccessDeps(
     readerKind: "mcp" as const,
   };
   const marker = mcpReaderMarker(config.sessionReadApi.secret);
-  return { send: request => accessViaSessionRead(config, identity, request, marker), members };
+  return { send: request => accessViaSessionRead(config, identity, request, marker), members, ...(scopedWorkspace ? { scopedWorkspace } : {}) };
 }
 
 export function toolError(error: unknown, options: { correlationId?: string } = {}) {
