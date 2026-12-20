@@ -203,6 +203,12 @@ test("accepts webhook secrets in either form and sends only Bearer authenticatio
   assert.deepEqual(parseGrokRoutineDetails(`${URL}\nSecret: ${key}.`), { webhookUrl: URL, apiKey: key });
   assert.throws(() => parseGrokRoutineDetails(`${URL} ${key}=`));
   assert.throws(() => parseGrokRoutineDetails(`${URL} crsr_${"a".repeat(513)}`));
+  // A field name's = starts a whsec_ key; = or / inside a base64 run does not.
+  for (const label of ["secret=", "api_key=", "?secret=", "Secret: "]) {
+    assert.deepEqual(parseGrokRoutineDetails(`${URL}\n${label}${key}`), { webhookUrl: URL, apiKey: key }, label);
+  }
+  assert.throws(() => parseGrokRoutineDetails(`${URL} AB==${key}`));
+  assert.throws(() => parseGrokRoutineDetails(`${URL} abc/${key}`));
   assert.throws(() => parseGrokRoutineCredentials(URL, "whsec_short"), error =>
     error instanceof Error && !error.message.includes("whsec_short"));
   const f = await fixture(t, "/mcp");

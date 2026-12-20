@@ -101,7 +101,9 @@ export function parseGrokRoutineDetails(raw: unknown): { webhookUrl: string; api
   // after a key (a sentence's period) ends it and an overlong key is refused.
   const keys = [
     ...text.matchAll(/(?:^|[^A-Za-z0-9_-])(crsr_[A-Za-z0-9_-]{16,512})(?=$|[^A-Za-z0-9_-])/gmu),
-    ...text.matchAll(/(?:^|[^A-Za-z0-9_+/=-])(whsec_[A-Za-z0-9_+/-]{16,512}={0,2})(?=$|[^A-Za-z0-9_+/=-])/gmu),
+    // `=` and `/` can continue a base64 run, so they start a whsec_ key only
+    // after a field name (`secret=whsec_…`), never mid-value.
+    ...text.matchAll(/(?:(?<![A-Za-z0-9_+/=-])|(?<=[A-Za-z_]=))(whsec_[A-Za-z0-9_+/-]{16,512}={0,2})(?=$|[^A-Za-z0-9_+/=-])/gmu),
   ].map((match) => match[1]!);
   if (keys.length !== 1) {
     throw new RoutineConfigError("routine_details must include one routine key (whsec_ or crsr_).");
