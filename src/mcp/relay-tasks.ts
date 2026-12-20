@@ -6,6 +6,7 @@ import type { McpContext } from "./context.js";
 import { relaySpawnDeps, relaySpawnService, RelaySpawnAdmissionError, taskReceipt } from "./relay-spawn.js";
 import { ownerHash, RelayToolError } from "./relay-participants.js";
 import { readTaskPullRequest } from "./relay-task-github.js";
+import { NO_SESSION_VISIBILITY, type TaskSessionVisibility } from "./relay-task-visibility.js";
 import { type SpawnOrchestrator, type RelayAgentRef } from "../messaging/relaycast.js";
 import {
   createTaskInput,
@@ -41,6 +42,7 @@ const select = `SELECT t.*, s.state AS spawn_state, s.worker_address AS spawn_wo
     AND d.relaycast_workspace_id=s.relaycast_workspace_id AND d.agent_remote_id=s.worker_id
   WHERE t.workspace_id=$1`;
 const text = (value: unknown) => (typeof value === "string" && value ? value : null);
+const counted = (value: unknown) => Number(value ?? 0);
 const iso = (value: unknown) => (value ? new Date(value as string | Date).toISOString() : null);
 const agentRef = (ref: RelayAgentRef): RelayAgentRef | null =>
   ref.session || ref.registrationRef || ref.relayAddress ? ref : null;
@@ -189,6 +191,38 @@ export function taskForest(tasks: TaskView[]): TaskTreeNode[] {
   for (const node of nodes.values()) if (!placed.has(node.id)) roots.push(place(node));
   return roots;
 }
+/**
+ * The approved tree visibility rule: a reference to an agent whose session the
+ * caller cannot read is nulled, and the task is kept. A hidden agent owner
+ * loses its identity (owner, owner_agent_id/name) and its session
+ * (session_id/source). owner_kind and owned are ownership state, not identity,
+ * so they stay. A hidden orchestrator (reports_to) becomes null. A reference
+ * with no session has nothing caller-scoped to check and stays.
+ */
+export function withoutHiddenAgents(task: TaskView, visible: Set<string>): TaskView {
+  let next = task;
+  if (task.session_id && !visible.has(task.session_id)) {
+    next = { ...next, session_id: null, session_source: null };
+    if (task.owner_kind === "agent") next = { ...next, owner: null, owner_agent_id: null, owner_agent_name: null };
+    else if (task.owner?.kind === "person") next = { ...next, owner: { ...task.owner, agentRef: null } };
+  }
+  const orchestratorSession = task.orchestrator?.agentRef?.session?.sessionId;
+  if (orchestratorSession && !visible.has(orchestratorSession)) next = { ...next, orchestrator: null };
+  return next;
+}
+/** The sessions a page's agent references name: owner sessions and orchestrator (reports_to) sessions. */
+export function referencedSessions(tasks: TaskView[]): string[] {
+  const sessions = new Set<string>();
+  for (const task of tasks) {
+    if (task.session_id) sessions.add(task.session_id);
+    const orchestrator = task.orchestrator?.agentRef?.session?.sessionId;
+    if (orchestrator) sessions.add(orchestrator);
+  }
+  return [...sessions];
+}
+const treeCursor = z
+  .object({ due_at: z.string().max(64).nullable(), created_at: z.string().min(1).max(64), id: taskId })
+  .strict();
 type NodeInfo = { target_node: string; name: string; machine: string };
 export function taskService(context: McpContext, source?: "bearer" | "cookie") {
   const db = context.relay.database;
@@ -455,40 +489,91 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
       });
     },
     /**
-     * GET /tasks/tree (as Cloud): tasks nested by parent_task_id. include selects
-     * active (unfinished), settled (completed) and archived tasks. Bounded by
-     * limit; truncated says so. SQL only: no GitHub, Relaycast or revision change.
+     * GET /tasks/tree: tasks nested by parent_task_id. include selects active
+     * (unfinished), settled (completed) and archived tasks. Order of work:
+     * SQL candidates (include and group filters, keyset cursor, LIMIT+1), then
+     * hidden agent references nulled on every candidate (one batched Reader
+     * check), then nesting. Counts are task counts over the group, so agent
+     * visibility never changes them. No GitHub, Relaycast or revision change.
      */
-    async tree(raw: unknown) {
+    async tree(raw: unknown, visibility: TaskSessionVisibility = NO_SESSION_VISIBILITY) {
       const input = treeTaskInput.parse(raw);
-      return db.transaction(async (tx) => {
+      let cursor: z.infer<typeof treeCursor> | undefined;
+      if (input.cursor) {
+        try {
+          cursor = treeCursor.parse(JSON.parse(Buffer.from(input.cursor, "base64url").toString("utf8")));
+          for (const value of [cursor.due_at, cursor.created_at])
+            if (value !== null && !Number.isFinite(Date.parse(value))) throw new Error("cursor");
+        } catch {
+          throw new RelayTaskError(400, "invalid_cursor");
+        }
+      }
+      const { rows, counts } = await db.transaction(async (tx) => {
         await authorize(tx);
         const args: unknown[] = [ws];
         const bind = (value: unknown) => "$" + args.push(value);
+        const group = input.task_group_id ? " AND t.task_group_id=" + bind(input.task_group_id) : "";
+        const totals = (
+          await tx.query<{ active: number; settled: number; archived: number }>(
+            `SELECT count(*) FILTER (WHERE t.archived_at IS NULL AND t.status<>'done')::int AS active,
+              count(*) FILTER (WHERE t.archived_at IS NULL AND t.status='done')::int AS settled,
+              count(*) FILTER (WHERE t.archived_at IS NOT NULL)::int AS archived
+            FROM relay_tasks t WHERE t.workspace_id=$1${group}`,
+            [...args],
+          )
+        ).rows[0]!;
         const groups: string[] = [];
         if (input.include.includes("active")) groups.push("(t.archived_at IS NULL AND t.status<>'done')");
         if (input.include.includes("settled")) groups.push("(t.archived_at IS NULL AND t.status='done')");
         if (input.include.includes("archived")) groups.push("t.archived_at IS NOT NULL");
         const where = ["(" + groups.join(" OR ") + ")"];
-        if (input.task_group_id) where.push("t.task_group_id=" + bind(input.task_group_id));
-        const { rows } = await tx.query<Row>(
-          select +
+        if (cursor) {
+          // Keyset on (due_at ASC NULLS LAST, created_at, id), compared in the database's own precision.
+          const after = `(t.created_at,t.id)>(${bind(cursor.created_at)}::timestamptz,${bind(cursor.id)}::uuid)`;
+          where.push(
+            cursor.due_at === null
+              ? `(t.due_at IS NULL AND ${after})`
+              : `(t.due_at IS NULL OR t.due_at>${bind(cursor.due_at)}::timestamptz OR (t.due_at=$${args.length}::timestamptz AND ${after}))`,
+          );
+        }
+        const page = await tx.query<Row>(
+          select.replace("SELECT t.*,", "SELECT t.*, t.due_at::text AS due_key, t.created_at::text AS created_key,") +
+            group +
             where.map((v) => " AND " + v).join("") +
             " ORDER BY t.due_at ASC NULLS LAST,t.created_at,t.id LIMIT " +
             bind(input.limit + 1),
           args,
         );
-        const page = rows.slice(0, input.limit);
-        return {
-          contract: "relay-tasks-tree/1",
-          workspace_id: ws,
-          as_of: new Date().toISOString(),
-          include: input.include,
-          count: page.length,
-          truncated: rows.length > input.limit,
-          roots: taskForest(page.map((row) => view(row, input.timezone))),
-        };
+        return { rows: page.rows, counts: totals };
       });
+      const page = rows.slice(0, input.limit);
+      const last = page.at(-1);
+      const next_cursor =
+        rows.length > input.limit && last
+          ? Buffer.from(
+              JSON.stringify({ due_at: (last.due_key as string | null) ?? null, created_at: last.created_key, id: last.id }),
+            ).toString("base64url")
+          : null;
+      // Visibility before nesting: hidden references never reach a node, a parent or a child.
+      const tasks = page.map((row) => view(row, input.timezone));
+      let visible: Set<string>;
+      try {
+        visible = await visibility(referencedSessions(tasks));
+      } catch {
+        visible = new Set();
+      }
+      const roots = taskForest(tasks.map((task) => withoutHiddenAgents(task, visible)));
+      return {
+        contract: "relay-tasks-tree/1",
+        workspace_id: ws,
+        as_of: new Date().toISOString(),
+        include: input.include,
+        count: page.length,
+        counts: { active: counted(counts.active), settled: counted(counts.settled), archived: counted(counts.archived) },
+        truncated: next_cursor !== null,
+        next_cursor,
+        roots,
+      };
     },
     async targets(raw: unknown) {
       const denied = await db.transaction(async (tx) => {

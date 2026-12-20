@@ -153,6 +153,7 @@ export const treeTaskInput = z
     timezone: taskTimezone,
     task_group_id: z.string().uuid().optional(),
     limit: z.coerce.number().int().min(1).max(1000).default(500),
+    cursor: z.string().max(1024).optional(),
   })
   .strict();
 export const spawnTaskInput = spawnInput.pick({

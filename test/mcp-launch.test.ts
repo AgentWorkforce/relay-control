@@ -53,7 +53,48 @@ function node(id: string, name: string, options: { machine?: string; kind?: "des
   };
 }
 
-async function setup(t: TestContext, options: { launch?: boolean; env?: Record<string, string>; githubFetch?: typeof fetch } = {}) {
+/**
+ * A sessions Reader for the task tree's visibility check: it mints the
+ * person-bound read token and answers a session's metadata only for the
+ * sessions in `visible`, attesting the workspace the way the Reader does.
+ */
+async function sessionReader(t: TestContext, visible: Set<string>) {
+  const metadataReads: string[] = [];
+  const upstream = createServer(async (incoming, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of incoming) chunks.push(Buffer.from(chunk));
+    const url = new URL(incoming.url!, "http://reader.test");
+    if (url.pathname === "/internal/v1/session-read/sessions") {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({
+        sessionId: "reader-session", userId: body.userId, orgId: body.orgId, workspaceId: body.workspaceId,
+        audience: body.audience, scopes: ["rth:read"], tokenType: "Bearer", accessToken: `rth_at_read_${"m".repeat(43)}`,
+        accessTokenExpiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+        refreshToken: `rth_rt_read_${"n".repeat(43)}`, refreshTokenExpiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+      }));
+      return;
+    }
+    const metadata = /^\/v1\/sessions\/([^/]+)\/metadata$/.exec(url.pathname);
+    const workspace = url.searchParams.get("workspace") ?? "";
+    if (metadata) {
+      const sessionId = decodeURIComponent(metadata[1]!);
+      metadataReads.push(sessionId);
+      const readable = visible.has(sessionId);
+      response.writeHead(readable ? 200 : 404, { "content-type": "application/json", "x-relayhistory-workspace-id": workspace });
+      response.end(JSON.stringify(readable ? { sessionId, source: "claude" } : { error: { code: "not_found" } }));
+      return;
+    }
+    response.writeHead(404, { "content-type": "application/json" });
+    response.end("{}");
+  });
+  const url = await listen(upstream);
+  t.after(() => new Promise<void>((resolve) => { upstream.closeAllConnections(); upstream.close(() => resolve()); }));
+  return { url, metadataReads };
+}
+
+async function setup(t: TestContext, options: { launch?: boolean; env?: Record<string, string>; githubFetch?: typeof fetch;
+  readerUrl?: string } = {}) {
   const agents: unknown[] = [];
   const world = createRelaycastWorld(agents);
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
@@ -85,6 +126,8 @@ async function setup(t: TestContext, options: { launch?: boolean; env?: Record<s
     port: 3000,
     host: "127.0.0.1",
     ...(options.env ? { spawnMemoryPolicy: loadSpawnMemoryPolicy(options.env) } : {}),
+    ...(options.readerUrl ? { relayhistoryUrl: options.readerUrl, relayhistoryPublicUrl: options.readerUrl,
+      sessionReadApi: { url: options.readerUrl, publicUrl: options.readerUrl, secret: "session-read-secret-session-read-secret-", mintReaderKind: true } } : {}),
   };
   const store = new ControlPlaneStore(database, config.encryptionKeyring, 0);
   const features = { ...NO_FEATURES, launch: options.launch ?? true };
@@ -1359,6 +1402,85 @@ test("Relay task tree mirrors cloud#7091 work-groups/2 M3-M5: parents, agentRefs
   assert.deepEqual(grouped.map((item: any) => [item.id, item.children.map((c: any) => c.id)]), [[root.id, [child.id]]]);
   assert.equal((await call("/tasks/tree?limit=1&include=archived,settled")).body.truncated, true);
   assert.deepEqual(await call("/tasks/tree?include=everything"), { status: 400, body: { error: { code: "invalid_input" } } });
+});
+
+test("Relay task tree nulls hidden agent references before nesting, paging and counts (owner-approved visibility)", async t => {
+  const reader = await sessionReader(t, new Set(["s-owner-visible", "s-lead-visible"]));
+  const env = await setup(t, { readerUrl: reader.url });
+  env.world.addAgent("hidden-worker");
+  env.world.addAgent("visible-worker");
+  const base = env.origin + "/api/v1/workspaces/" + env.workspaceId;
+  const headers = { authorization: "Bearer " + env.ownerToken, "content-type": "application/json" };
+  const call = async (path: string, method = "GET", body?: unknown) => {
+    const res = await fetch(base + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+    return { status: res.status, body: await res.json() as Record<string, any> };
+  };
+  const create = async (body: Record<string, unknown>) => (await call("/tasks", "POST", body)).body.task;
+  // A hidden manager (reports_to) with children, and a hidden agent owner.
+  const manager = await create({ title: "Managed", due_at: "2030-01-01",
+    orchestrator: { agent_name: "secret-manager", registration_ref: "ag_secret", relay_address: "secret-manager@host", session_id: "s-manager-hidden", session_source: "claude" } });
+  const child = await create({ title: "Child of managed", due_at: "2030-01-02", parent_task_id: manager.id,
+    orchestrator: { agent_name: "lead", session_id: "s-lead-visible", session_source: "codex" } });
+  const hiddenOwner = await create({ title: "Hidden owner", due_at: "2030-01-03", session_id: "s-owner-hidden", session_source: "claude",
+    owner: { kind: "agent", agent_name: "hidden-worker", relay_address: "hidden-worker@host" } });
+  const visibleOwner = await create({ title: "Visible owner", due_at: "2030-01-04", session_id: "s-owner-visible", session_source: "claude",
+    owner: { kind: "agent", agent_name: "visible-worker" } });
+  const settled = await create({ title: "Settled under managed", due_at: "2030-01-05", parent_task_id: manager.id, status: "done",
+    orchestrator: { agent_name: "secret-manager", session_id: "s-manager-hidden" } });
+  const archived = await create({ title: "Archived", archived: true, orchestrator: { agent_name: "secret-manager", session_id: "s-manager-hidden" } });
+  // The flat task read is unchanged (scope: the tree).
+  assert.equal(manager.orchestrator.agent_name, "secret-manager");
+
+  const tree = (await call("/tasks/tree?include=active,settled,archived")).body;
+  const text = JSON.stringify(tree);
+  for (const secret of ["secret-manager", "ag_secret", "s-manager-hidden", "hidden-worker", "s-owner-hidden"])
+    assert.ok(!text.includes(secret), `the tree leaks ${secret}`);
+  // Tasks are kept, nesting still follows parent_task_id, and there are no placeholder nodes.
+  const managed = tree.roots.find((node: any) => node.id === manager.id);
+  assert.equal(managed.orchestrator, null);
+  assert.deepEqual(managed.children.map((node: any) => node.id), [child.id, settled.id]);
+  assert.deepEqual(managed.children[0].orchestrator.agentRef,
+    { session: { source: "codex", sessionId: "s-lead-visible" }, registrationRef: null, relayAddress: null });
+  assert.equal(managed.children[1].orchestrator, null);
+  const hidden = tree.roots.find((node: any) => node.id === hiddenOwner.id);
+  assert.deepEqual([hidden.owner, hidden.owner_agent_id, hidden.owner_agent_name, hidden.session_id, hidden.session_source, hidden.owner_kind, hidden.owned],
+    [null, null, null, null, null, "agent", true]);
+  const visible = tree.roots.find((node: any) => node.id === visibleOwner.id);
+  assert.equal(visible.owner.agent_name, "visible-worker");
+  assert.deepEqual(visible.owner.agentRef.session, { source: "claude", sessionId: "s-owner-visible" });
+  assert.equal(tree.roots.find((node: any) => node.id === archived.id).orchestrator, null);
+  assert.equal(tree.count, 6);
+  assert.deepEqual(tree.counts, { active: 4, settled: 1, archived: 1 });
+  assert.deepEqual([tree.truncated, tree.next_cursor], [false, null]);
+  // One batched Reader check for the page: each distinct referenced session once.
+  assert.deepEqual([...reader.metadataReads].sort(), ["s-lead-visible", "s-manager-hidden", "s-owner-hidden", "s-owner-visible"]);
+
+  // Keyset pages: every task once, in order, hidden references nulled on every page, counts unchanged.
+  const seen: string[] = [];
+  let cursor: string | null = null;
+  do {
+    const page: Record<string, any> = (await call("/tasks/tree?include=active,settled,archived&limit=2" + (cursor ? "&cursor=" + cursor : ""))).body;
+    assert.deepEqual(page.counts, { active: 4, settled: 1, archived: 1 });
+    assert.ok(!JSON.stringify(page).includes("secret-manager") && !JSON.stringify(page).includes("hidden-worker"));
+    const walk = (nodes: any[]): void => { for (const node of nodes) { seen.push(node.id); walk(node.children); } };
+    walk(page.roots);
+    assert.equal(page.truncated, page.next_cursor !== null);
+    cursor = page.next_cursor;
+  } while (cursor);
+  assert.deepEqual(seen, [manager.id, child.id, hiddenOwner.id, visibleOwner.id, settled.id, archived.id]);
+  assert.deepEqual(await call("/tasks/tree?cursor=not-a-cursor"), { status: 400, body: { error: { code: "invalid_cursor" } } });
+
+  // Fail closed: with the sessions Reader unavailable, every session-scoped reference is hidden.
+  const closed = await setup(t);
+  closed.world.addAgent("visible-worker");
+  const closedHeaders = { authorization: "Bearer " + closed.ownerToken, "content-type": "application/json" };
+  const closedBase = closed.origin + "/api/v1/workspaces/" + closed.workspaceId;
+  const made = (await (await fetch(closedBase + "/tasks", { method: "POST", headers: closedHeaders, body: JSON.stringify({ title: "Visible elsewhere",
+    session_id: "s-owner-visible", owner: { kind: "agent", agent_name: "visible-worker" },
+    orchestrator: { agent_name: "lead", session_id: "s-lead-visible" } }) })).json() as Record<string, any>).task;
+  const closedTree = await (await fetch(closedBase + "/tasks/tree", { headers: closedHeaders })).json() as Record<string, any>;
+  const node = closedTree.roots.find((item: any) => item.id === made.id);
+  assert.deepEqual([node.owner, node.owner_agent_name, node.session_id, node.orchestrator], [null, null, null, null]);
 });
 
 test("Relay tasks REST requester launches in_progress, refreshes and releases without implicit GET activity",async t=>{

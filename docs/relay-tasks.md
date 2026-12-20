@@ -138,16 +138,37 @@ Under `/api/v1/workspaces/{ws}`:
   leaves its children as roots.
 - `GET /tasks` excludes archived tasks; pass `archived=true` to list only
   archived ones.
-- `GET /tasks/tree?include=active,settled,archived&timezone=UTC&task_group_id=UUID&limit=500`
+- `GET /tasks/tree?include=active,settled,archived&timezone=UTC&task_group_id=UUID&limit=500&cursor=...`
   nests tasks by `parent_task_id`. `include` is a comma list (default
   `active,settled`): `active` is unarchived unfinished tasks, `settled` is
   unarchived completed tasks, `archived` is `archived_at != null`. It returns
-  `{"contract":"relay-tasks-tree/1","workspace_id","as_of","include":[...],"count","truncated","roots":[Node]}`.
+  `{"contract":"relay-tasks-tree/1","workspace_id","as_of","include":[...],"count","counts":{"active","settled","archived"},"truncated","next_cursor","roots":[Node]}`.
   A Node is a Task whose `status` is the tree lifecycle `active | settled`
   (completed tasks are `settled`), with the task's own status in
   `task_status` and its children in `children`. A task whose parent is not in
-  the answer is a root. `limit` defaults to 500 (maximum 1000);
-  `truncated: true` says more tasks matched. Reads are side-effect free.
+  the page is a root (its `parent_task_id` is kept). Pages are keyset pages in
+  the order due date (nulls last), creation time, ID: `limit` defaults to 500
+  (maximum 1000); pass `next_cursor` as `cursor` until it is null (`truncated`
+  is true while it is not); a malformed cursor is 400 `invalid_cursor`.
+  `count` is the nodes on this page; `counts` is every task matching
+  `task_group_id`, by bucket, independent of `include` and paging. Reads are
+  SQL plus the visibility check below: no GitHub, Relaycast or revision change.
+
+  **Visibility (owner-approved 2026-12-20).** An agent reference is hidden
+  when the caller cannot read its session through the sessions Reader: the
+  same caller-scoped boundary as `GET /session-intel/work-groups` (the
+  person-bound read token for this user, organization and workspace, which
+  needs `rth:read`). It fails closed: no Reader, no `rth:read`, an outage or
+  an error for a session all mean hidden. Each page makes one batched check of
+  its distinct referenced sessions (the owner's `session_id`, and the
+  orchestrator's `agentRef.session`), at most 200, read 4 at a time. A hidden
+  agent owner loses `owner`, `owner_agent_id`, `owner_agent_name`,
+  `session_id` and `session_source` (`owner_kind` and `owned` stay); a hidden
+  orchestrator (reports_to) becomes `null`. The task itself is always kept,
+  with no placeholder node. A reference with no session has nothing
+  caller-scoped to check and stays. The check runs after the SQL page is
+  chosen and before nesting; `counts` and cursors are task-based, so hidden
+  agents never change or leak through them.
 - `GET /tasks/{id}?timezone=Europe/Oslo` returns the last durable task and spawn state without network refresh or writes. Every authorized workspace client can read it.
 - `GET /tasks/{id}/spawn` explicitly refreshes the launch through the existing hosted status service. It returns `{"task": Task, "spawn": SpawnReceipt}`.
 - `POST /tasks/{id}/release` explicitly stops the verified launched agent through the existing hosted release service, with the same envelope. No body is required. Both lifecycle operations require current owner/admin role and the original requester's user and connection authority; other users or connections receive 403 `spawn_not_owned` before actor resolution. A task without a launch returns 409 `spawn_not_started`. REST launches use stable task authority across that requester's app sessions with the same authentication source. MCP launches retain their original MCP session or OAuth grant and use the existing MCP status/release tools.

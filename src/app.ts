@@ -140,6 +140,7 @@ import { isBindingOwnedIdentity } from "./messaging/binding-identities.js";
 import type { McpContext } from "./mcp/context.js";
 import { createFactoryModule, mountFactoryRoutes, type FactoryModule } from "./factory/routes.js";
 import { taskService, taskFailure } from "./mcp/relay-tasks.js";
+import { readerSessionVisibility } from "./mcp/relay-task-visibility.js";
 import { createMcpHandler } from "./mcp/routes.js";
 import { createCustomerSupportNoticeHandler } from "./mcp/customer-support-notice.js";
 import type { AmpModule } from "./amp/module.js";
@@ -1698,7 +1699,20 @@ export function createApp(input: {
             if (query[key] === "true" || query[key] === "false") query[key] = query[key] === "true";
           }
           const result = route === "spawn-targets" ? await service.targets(query)
-            : id === "tree" ? await service.tree(query)
+            : id === "tree" ? await (async () => {
+              // Session-scoped visibility, the same boundary as GET /session-intel/work-groups:
+              // the person-bound read token for this {user, organization, workspace}. Without
+              // rth:read every session-scoped agent reference is hidden (fail closed).
+              rateLimit(response, `tasks-tree:${principal.userId}:${workspace.id}`,
+                { limit: 30, windowMs: 60_000 }, "rate_limited", "Too many task tree requests");
+              const auth = await authenticate(request);
+              const identity = auth.kind === "user" && auth.principal.userId === principal.userId &&
+                !principal.pendingHandoff && principal.scopes.includes("rth:read")
+                ? { userId: principal.userId, organizationId: workspace.organizationId, workspaceId: workspace.id,
+                  role: workspace.role, callerToken: auth.token, readerKind: readerKindOf(request) }
+                : null;
+              return service.tree(query, readerSessionVisibility(config, identity));
+            })()
             : id ? await service.get(id, url.searchParams.get("timezone") ?? "UTC") : await service.list(query);
           return json(response, 200, result, true);
         }
