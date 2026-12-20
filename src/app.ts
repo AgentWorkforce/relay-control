@@ -1688,7 +1688,19 @@ export function createApp(input: {
         const workspace = await store.workspaceForUser(principal.workspaceId, principal.userId);
         if (!workspace || principal.handoff || ![workspace.id, workspace.cloudRelayWorkspaceId, workspace.relaycastWorkspaceId].includes(taskRoute[1]!))
           return json(response, 403, { error: { code: "forbidden" } }, true);
-        const service = taskService(mcp.taskContext(principal, workspace), bearer(request) ? "bearer" : "cookie");
+        // Task answers hide agent references whose session this person cannot read through the
+        // sessions Reader: the same boundary as GET /session-intel/work-groups (rth:read,
+        // person-bound read token). Without it every session-bearing reference is hidden.
+        const auth = await authenticate(request);
+        const identity = auth.kind === "user" && auth.principal.userId === principal.userId &&
+          !principal.pendingHandoff && principal.scopes.includes("rth:read")
+          ? { userId: principal.userId, organizationId: workspace.organizationId, workspaceId: workspace.id,
+            role: workspace.role, callerToken: auth.token, readerKind: readerKindOf(request) }
+          : null;
+        if (taskRoute[2] === "tasks/tree") rateLimit(response, `tasks-tree:${principal.userId}:${workspace.id}`,
+          { limit: 30, windowMs: 60_000 }, "rate_limited", "Too many task tree requests");
+        const service = taskService(mcp.taskContext(principal, workspace, readerSessionVisibility(config, identity)),
+          bearer(request) ? "bearer" : "cookie");
         const [, , route, id, spawn] = taskRoute;
         const query: Record<string, unknown> = Object.fromEntries(url.searchParams);
         if (id && ((method === "GET" && spawn === "/spawn") || (method === "POST" && spawn === "/release"))) {
@@ -1699,20 +1711,7 @@ export function createApp(input: {
             if (query[key] === "true" || query[key] === "false") query[key] = query[key] === "true";
           }
           const result = route === "spawn-targets" ? await service.targets(query)
-            : id === "tree" ? await (async () => {
-              // Session-scoped visibility, the same boundary as GET /session-intel/work-groups:
-              // the person-bound read token for this {user, organization, workspace}. Without
-              // rth:read every session-scoped agent reference is hidden (fail closed).
-              rateLimit(response, `tasks-tree:${principal.userId}:${workspace.id}`,
-                { limit: 30, windowMs: 60_000 }, "rate_limited", "Too many task tree requests");
-              const auth = await authenticate(request);
-              const identity = auth.kind === "user" && auth.principal.userId === principal.userId &&
-                !principal.pendingHandoff && principal.scopes.includes("rth:read")
-                ? { userId: principal.userId, organizationId: workspace.organizationId, workspaceId: workspace.id,
-                  role: workspace.role, callerToken: auth.token, readerKind: readerKindOf(request) }
-                : null;
-              return service.tree(query, readerSessionVisibility(config, identity));
-            })()
+            : id === "tree" ? await service.tree(query)
             : id ? await service.get(id, url.searchParams.get("timezone") ?? "UTC") : await service.list(query);
           return json(response, 200, result, true);
         }

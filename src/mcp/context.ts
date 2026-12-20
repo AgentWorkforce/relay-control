@@ -43,6 +43,7 @@ export type McpMember = { userId: string; email: string; name: string | null };
 
 /** Everything one MCP request's tools may use. Built after admission. */
 import type { TaskGithub } from "./relay-task-github.js";
+import type { SessionVisibility } from "./relay-task-visibility.js";
 
 export type McpContext = {
   principal: Principal;
@@ -92,6 +93,12 @@ export type McpContext = {
    * workspace's GitHub connection when it has one, else the public API.
    */
   taskGithub?: TaskGithub;
+  /**
+   * Relay task answers' caller-scoped session visibility (the sessions Reader
+   * as this person). Absent means unavailable: every session-bearing agent
+   * reference in a task answer is hidden (fail closed).
+   */
+  taskVisibility?: SessionVisibility;
   /** Cursor cloud agent runs (./cursor-cloud.ts); present only for OAuth contexts when the feature is on. */
   cursorCloud?: CursorCloudDeps;
   customerSupport?: CustomerSupportConnection;

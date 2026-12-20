@@ -1,50 +1,122 @@
 /**
- * Relay task tree visibility (approved by the owner on 2026-12-20): an agent
- * reference is hidden from a caller when the caller cannot read its session
- * through the sessions Reader. This is the same caller-scoped boundary as
- * GET /session-intel/work-groups: the person-bound read token minted for
- * exactly this {user, organization, workspace}, never a broader read.
- *
- * It fails closed. With no Reader configured, no `rth:read`, a Reader outage,
- * or any error for one session, that session counts as hidden. Each tree page
- * makes one batched check: the page's distinct sessions are read concurrently,
- * and the bound keeps one page's work finite.
+ * Caller-scoped session visibility for Relay task answers (approved by the
+ * owner on 2026-12-20, as Cloud's relay-task-visibility.ts in cloud#7091). An
+ * owner, orchestrator or spawn-reported orchestrator is hidden when its
+ * session is not visible to the caller through the sessions Reader. This is
+ * the same person-bound boundary as GET /session-intel/work-groups. Hidden
+ * references are nulled and the task stays. Each answer makes one batched
+ * Reader check. It fails closed: when the Reader cannot answer, every
+ * session-bearing reference is treated as hidden.
  */
+import { z } from "zod";
 import type { SelfhostConfig } from "../config.js";
-import { SESSION_ID } from "../sessions/access.js";
-import { isRecord, readWorkspaceHistory, type HistoryIdentity } from "../sessions/history.js";
+import { postWorkspaceHistory, type HistoryIdentity } from "../sessions/history.js";
 
-/** The sessions (by session ID) the caller may read, out of those asked about. */
-export type TaskSessionVisibility = (sessionIds: string[]) => Promise<Set<string>>;
+export type SessionRef = { source: string | null; sessionId: string };
+/** `source:sessionId`; a harness source has no colon, so the first colon splits. */
+export const sessionKey = (ref: { source: string; sessionId: string }) => `${ref.source}:${ref.sessionId}`;
 
-export const TASK_VISIBILITY_CONCURRENCY = 4;
-/** Distinct sessions one page checks; any beyond it stay hidden. */
-export const TASK_VISIBILITY_MAX_SESSIONS = 200;
+/**
+ * Answers which of `refs` the caller may see, as session keys, or null when
+ * visibility cannot be established (every reference is then hidden).
+ */
+export type SessionVisibility = (refs: Array<{ source: string; sessionId: string }>) => Promise<Set<string> | null>;
 
-/** Nothing is visible: the fail-closed answer when the caller cannot read sessions at all. */
-export const NO_SESSION_VISIBILITY: TaskSessionVisibility = async () => new Set();
+export const SESSION_VISIBILITY_READER_PATH = "/v1/sessions/visibility";
+export const SESSION_VISIBILITY_TIMEOUT_MS = 4_000;
+/** The most distinct sessions one check sends; a page holds at most three references per task. */
+export const SESSION_VISIBILITY_MAX_REFS = 3_000;
+const visibleAnswer = z.object({ visible: z.array(z.object({ source: z.string(), sessionId: z.string() }).passthrough()) }).passthrough();
 
-export function readerSessionVisibility(config: SelfhostConfig, identity: HistoryIdentity | null): TaskSessionVisibility {
-  if (!identity || !config.sessionReadApi?.url || !config.relayhistoryUrl) return NO_SESSION_VISIBILITY;
-  return async (sessionIds) => {
-    const visible = new Set<string>();
-    const pending = [...new Set(sessionIds)].filter((id) => SESSION_ID.test(id)).slice(0, TASK_VISIBILITY_MAX_SESSIONS);
-    let next = 0;
-    const worker = async () => {
-      while (next < pending.length) {
-        const sessionId = pending[next++]!;
-        try {
-          // The workspace attestation and the person-bound read token are
-          // readWorkspaceHistory's; only the Reader's own answer proves access.
-          const read = await readWorkspaceHistory(config, identity,
-            `/v1/sessions/${encodeURIComponent(sessionId)}/metadata`, new URLSearchParams());
-          if (read.status === "ok" && isRecord(read.body) && read.body.sessionId === sessionId) visible.add(sessionId);
-        } catch {
-          // Fail closed: the session stays hidden.
-        }
+/** Visibility cannot be established: every session-bearing reference is hidden. */
+export const UNAVAILABLE_VISIBILITY: SessionVisibility = async (refs) => (refs.length === 0 ? new Set() : null);
+
+/**
+ * The Reader check, as the signed-in person: the person-bound read token for
+ * exactly this workspace (never the caller's bearer), one POST with every
+ * session in the answer. Any failure returns null: no Reader configured, no
+ * identity (no `rth:read`), the token mint, a timeout, a non-200 or a
+ * malformed answer.
+ */
+export function readerSessionVisibility(
+  config: SelfhostConfig,
+  identity: HistoryIdentity | null,
+  log: (line: string, fields: Record<string, unknown>) => void = (line, fields) => console.warn(line, fields),
+): SessionVisibility {
+  return async (refs) => {
+    if (refs.length === 0) return new Set();
+    if (refs.length > SESSION_VISIBILITY_MAX_REFS) {
+      log("[relay-tasks] session_visibility_unavailable", { reason: "too_many" });
+      return null;
+    }
+    if (!identity || !config.sessionReadApi?.url || !config.relayhistoryUrl) {
+      log("[relay-tasks] session_visibility_unavailable", { reason: identity ? "not_configured" : "no_read_scope" });
+      return null;
+    }
+    try {
+      const body = await postWorkspaceHistory(config, identity, SESSION_VISIBILITY_READER_PATH, { sessions: refs },
+        { timeoutMs: SESSION_VISIBILITY_TIMEOUT_MS });
+      const parsed = visibleAnswer.safeParse(body);
+      if (!parsed.success) {
+        log("[relay-tasks] session_visibility_unavailable", { reason: "contract" });
+        return null;
       }
-    };
-    await Promise.all(Array.from({ length: Math.min(TASK_VISIBILITY_CONCURRENCY, pending.length) }, worker));
-    return visible;
+      // Only sessions that were asked about can be made visible.
+      const asked = new Set(refs.map(sessionKey));
+      return new Set(parsed.data.visible.map(sessionKey).filter((key) => asked.has(key)));
+    } catch (error) {
+      log("[relay-tasks] session_visibility_unavailable", { reason: error instanceof Error ? error.name : "unknown" });
+      return null;
+    }
   };
+}
+
+type AgentRefLike = { session: SessionRef | null } | null | undefined;
+type IdentityLike = { agentRef?: AgentRefLike } | null;
+/** The task fields redaction touches; everything else passes through unchanged. */
+export type RedactableTask = {
+  owner: (IdentityLike & { kind: "agent" | "person" }) | null;
+  owner_agent_id: string | null;
+  owner_agent_name: string | null;
+  orchestrator: IdentityLike;
+  spawn_orchestrator: IdentityLike;
+  session_id: string | null;
+  session_source: string | null;
+};
+
+/** Every session the tasks' references name, de-duplicated; a reference without a source cannot be checked. */
+export function pageSessions(tasks: RedactableTask[]) {
+  const refs = new Map<string, { source: string; sessionId: string }>();
+  const add = (ref: SessionRef | null | undefined) => {
+    if (ref?.source) refs.set(sessionKey({ source: ref.source, sessionId: ref.sessionId }), { source: ref.source, sessionId: ref.sessionId });
+  };
+  for (const task of tasks) {
+    add(task.owner?.agentRef?.session);
+    add(task.orchestrator?.agentRef?.session);
+    add(task.spawn_orchestrator?.agentRef?.session);
+    if (task.session_id) add({ source: task.session_source, sessionId: task.session_id });
+  }
+  return [...refs.values()];
+}
+
+/**
+ * Nulls every agent reference whose session the caller cannot see. `visible`
+ * null (the Reader could not answer) hides every session-bearing reference. A
+ * reference without a session names no session to protect and is kept; one
+ * whose session has no source cannot be checked and is hidden. The task, its
+ * ownership kind and its place in the tree never change.
+ */
+export function redactHiddenAgents<T extends RedactableTask>(task: T, visible: Set<string> | null): T {
+  const hidden = (ref: SessionRef | null | undefined) =>
+    !!ref && (!ref.source || !visible || !visible.has(sessionKey({ source: ref.source, sessionId: ref.sessionId })));
+  const out = { ...task };
+  if (out.owner?.kind === "agent" && hidden(out.owner.agentRef?.session)) {
+    Object.assign(out, { owner: null, owner_agent_id: null, owner_agent_name: null });
+  }
+  if (hidden(out.orchestrator?.agentRef?.session)) out.orchestrator = null;
+  if (hidden(out.spawn_orchestrator?.agentRef?.session)) out.spawn_orchestrator = null;
+  if (out.session_id && hidden({ source: out.session_source, sessionId: out.session_id })) {
+    Object.assign(out, { session_id: null, session_source: null });
+  }
+  return out;
 }

@@ -59,7 +59,7 @@ function node(id: string, name: string, options: { machine?: string; kind?: "des
  * sessions in `visible`, attesting the workspace the way the Reader does.
  */
 async function sessionReader(t: TestContext, visible: Set<string>) {
-  const metadataReads: string[] = [];
+  const visibilityChecks: Array<Array<{ source: string; sessionId: string }>> = [];
   const upstream = createServer(async (incoming, response) => {
     const chunks: Buffer[] = [];
     for await (const chunk of incoming) chunks.push(Buffer.from(chunk));
@@ -75,14 +75,12 @@ async function sessionReader(t: TestContext, visible: Set<string>) {
       }));
       return;
     }
-    const metadata = /^\/v1\/sessions\/([^/]+)\/metadata$/.exec(url.pathname);
-    const workspace = url.searchParams.get("workspace") ?? "";
-    if (metadata) {
-      const sessionId = decodeURIComponent(metadata[1]!);
-      metadataReads.push(sessionId);
-      const readable = visible.has(sessionId);
-      response.writeHead(readable ? 200 : 404, { "content-type": "application/json", "x-relayhistory-workspace-id": workspace });
-      response.end(JSON.stringify(readable ? { sessionId, source: "claude" } : { error: { code: "not_found" } }));
+    if (url.pathname === "/v1/sessions/visibility" && incoming.method === "POST") {
+      // The batched check: only sessions this person may read come back (keys are source:sessionId).
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as { workspace: string; sessions: Array<{ source: string; sessionId: string }> };
+      visibilityChecks.push(body.sessions);
+      response.writeHead(200, { "content-type": "application/json", "x-relayhistory-workspace-id": body.workspace });
+      response.end(JSON.stringify({ visible: body.sessions.filter(ref => visible.has(`${ref.source}:${ref.sessionId}`)) }));
       return;
     }
     response.writeHead(404, { "content-type": "application/json" });
@@ -90,7 +88,7 @@ async function sessionReader(t: TestContext, visible: Set<string>) {
   });
   const url = await listen(upstream);
   t.after(() => new Promise<void>((resolve) => { upstream.closeAllConnections(); upstream.close(() => resolve()); }));
-  return { url, metadataReads };
+  return { url, visibilityChecks };
 }
 
 async function setup(t: TestContext, options: { launch?: boolean; env?: Record<string, string>; githubFetch?: typeof fetch;
@@ -1300,7 +1298,8 @@ test("Relay task tree mirrors cloud#7091 work-groups/2 M3-M5: parents, agentRefs
       default: return json({ message: "Not Found" }, 404);
     }
   }) as typeof fetch;
-  const env = await setup(t, { githubFetch });
+  const reader = await sessionReader(t, new Set(["claude:sess-lead", "codex:s-p"]));
+  const env = await setup(t, { githubFetch, readerUrl: reader.url });
   env.world.nodes.set(FIRST_KEY, [node("node-1", "studio-desktop")]);
   await env.claim("node-1");
   const base = env.origin + "/api/v1/workspaces/" + env.workspaceId;
@@ -1405,7 +1404,7 @@ test("Relay task tree mirrors cloud#7091 work-groups/2 M3-M5: parents, agentRefs
 });
 
 test("Relay task tree nulls hidden agent references before nesting, paging and counts (owner-approved visibility)", async t => {
-  const reader = await sessionReader(t, new Set(["s-owner-visible", "s-lead-visible"]));
+  const reader = await sessionReader(t, new Set(["claude:s-owner-visible", "codex:s-lead-visible"]));
   const env = await setup(t, { readerUrl: reader.url });
   env.world.addAgent("hidden-worker");
   env.world.addAgent("visible-worker");
@@ -1428,8 +1427,14 @@ test("Relay task tree nulls hidden agent references before nesting, paging and c
   const settled = await create({ title: "Settled under managed", due_at: "2030-01-05", parent_task_id: manager.id, status: "done",
     orchestrator: { agent_name: "secret-manager", session_id: "s-manager-hidden" } });
   const archived = await create({ title: "Archived", archived: true, orchestrator: { agent_name: "secret-manager", session_id: "s-manager-hidden" } });
-  // The flat task read is unchanged (scope: the tree).
-  assert.equal(manager.orchestrator.agent_name, "secret-manager");
+  // Every task answer is redacted, not only the tree; the stored row is unchanged.
+  assert.equal(manager.orchestrator, null);
+  assert.equal((await env.database.query<{ orchestrator_agent_name: string }>("SELECT orchestrator_agent_name FROM relay_tasks WHERE id=$1",
+    [manager.id])).rows[0]!.orchestrator_agent_name, "secret-manager");
+  assert.equal((await call(`/tasks/${hiddenOwner.id}`)).body.task.owner, null);
+  const listed = (await call("/tasks?limit=200")).body;
+  assert.equal(listed.visibility, "checked");
+  assert.ok(!JSON.stringify(listed).includes("secret-manager") && !JSON.stringify(listed).includes("hidden-worker"));
 
   const tree = (await call("/tasks/tree?include=active,settled,archived")).body;
   const text = JSON.stringify(tree);
@@ -1452,8 +1457,13 @@ test("Relay task tree nulls hidden agent references before nesting, paging and c
   assert.equal(tree.count, 6);
   assert.deepEqual(tree.counts, { active: 4, settled: 1, archived: 1 });
   assert.deepEqual([tree.truncated, tree.next_cursor], [false, null]);
-  // One batched Reader check for the page: each distinct referenced session once.
-  assert.deepEqual([...reader.metadataReads].sort(), ["s-lead-visible", "s-manager-hidden", "s-owner-hidden", "s-owner-visible"]);
+  assert.equal(tree.visibility, "checked");
+  // One batched Reader check for the page, naming each distinct referenced session once.
+  const checks = reader.visibilityChecks.length;
+  await call("/tasks/tree?include=active,settled,archived");
+  assert.equal(reader.visibilityChecks.length, checks + 1);
+  assert.deepEqual(reader.visibilityChecks.at(-1)!.map(ref => ref.source + ":" + ref.sessionId).sort(),
+    ["claude:s-manager-hidden", "claude:s-owner-hidden", "claude:s-owner-visible", "codex:s-lead-visible"]);
 
   // Keyset pages: every task once, in order, hidden references nulled on every page, counts unchanged.
   const seen: string[] = [];
@@ -1476,11 +1486,12 @@ test("Relay task tree nulls hidden agent references before nesting, paging and c
   const closedHeaders = { authorization: "Bearer " + closed.ownerToken, "content-type": "application/json" };
   const closedBase = closed.origin + "/api/v1/workspaces/" + closed.workspaceId;
   const made = (await (await fetch(closedBase + "/tasks", { method: "POST", headers: closedHeaders, body: JSON.stringify({ title: "Visible elsewhere",
-    session_id: "s-owner-visible", owner: { kind: "agent", agent_name: "visible-worker" },
-    orchestrator: { agent_name: "lead", session_id: "s-lead-visible" } }) })).json() as Record<string, any>).task;
+    session_id: "s-owner-visible", session_source: "claude", owner: { kind: "agent", agent_name: "visible-worker" },
+    orchestrator: { agent_name: "lead", session_id: "s-lead-visible", session_source: "codex" } }) })).json() as Record<string, any>).task;
   const closedTree = await (await fetch(closedBase + "/tasks/tree", { headers: closedHeaders })).json() as Record<string, any>;
   const node = closedTree.roots.find((item: any) => item.id === made.id);
-  assert.deepEqual([node.owner, node.owner_agent_name, node.session_id, node.orchestrator], [null, null, null, null]);
+  assert.deepEqual([node.owner, node.owner_agent_name, node.session_id, node.orchestrator, closedTree.visibility],
+    [null, null, null, null, "unavailable"]);
 });
 
 test("Relay tasks REST requester launches in_progress, refreshes and releases without implicit GET activity",async t=>{

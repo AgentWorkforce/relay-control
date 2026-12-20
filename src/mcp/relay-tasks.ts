@@ -6,7 +6,7 @@ import type { McpContext } from "./context.js";
 import { relaySpawnDeps, relaySpawnService, RelaySpawnAdmissionError, taskReceipt } from "./relay-spawn.js";
 import { ownerHash, RelayToolError } from "./relay-participants.js";
 import { readTaskPullRequest } from "./relay-task-github.js";
-import { NO_SESSION_VISIBILITY, type TaskSessionVisibility } from "./relay-task-visibility.js";
+import { pageSessions, redactHiddenAgents, UNAVAILABLE_VISIBILITY } from "./relay-task-visibility.js";
 import { type SpawnOrchestrator, type RelayAgentRef } from "../messaging/relaycast.js";
 import {
   createTaskInput,
@@ -95,6 +95,10 @@ function orchestratorJson(row: Row) {
         relayAddress: text(row.orchestrator_relay_address),
       }),
     };
+  return spawnOrchestratorJson(row);
+}
+/** relay#2499: the node's record of who spawned this task's worker, unless it names another task. Always shown, so a claim cannot hide it. */
+function spawnOrchestratorJson(row: Row) {
   const reported = spawnOrchestrator(row.spawn_orchestrator);
   if (!reported || (text(row.spawn_task_id) && row.spawn_task_id !== row.id)) return null;
   return {
@@ -132,6 +136,7 @@ function view(row: Row, timezone = "UTC") {
     owned: !!row.owner_kind,
     owner: ownerJson(row, session_id, session_source),
     orchestrator: orchestratorJson(row),
+    spawn_orchestrator: spawnOrchestratorJson(row),
     spawn_id: row.spawn_id,
     session_id,
     session_source,
@@ -191,35 +196,6 @@ export function taskForest(tasks: TaskView[]): TaskTreeNode[] {
   for (const node of nodes.values()) if (!placed.has(node.id)) roots.push(place(node));
   return roots;
 }
-/**
- * The approved tree visibility rule: a reference to an agent whose session the
- * caller cannot read is nulled, and the task is kept. A hidden agent owner
- * loses its identity (owner, owner_agent_id/name) and its session
- * (session_id/source). owner_kind and owned are ownership state, not identity,
- * so they stay. A hidden orchestrator (reports_to) becomes null. A reference
- * with no session has nothing caller-scoped to check and stays.
- */
-export function withoutHiddenAgents(task: TaskView, visible: Set<string>): TaskView {
-  let next = task;
-  if (task.session_id && !visible.has(task.session_id)) {
-    next = { ...next, session_id: null, session_source: null };
-    if (task.owner_kind === "agent") next = { ...next, owner: null, owner_agent_id: null, owner_agent_name: null };
-    else if (task.owner?.kind === "person") next = { ...next, owner: { ...task.owner, agentRef: null } };
-  }
-  const orchestratorSession = task.orchestrator?.agentRef?.session?.sessionId;
-  if (orchestratorSession && !visible.has(orchestratorSession)) next = { ...next, orchestrator: null };
-  return next;
-}
-/** The sessions a page's agent references name: owner sessions and orchestrator (reports_to) sessions. */
-export function referencedSessions(tasks: TaskView[]): string[] {
-  const sessions = new Set<string>();
-  for (const task of tasks) {
-    if (task.session_id) sessions.add(task.session_id);
-    const orchestrator = task.orchestrator?.agentRef?.session?.sessionId;
-    if (orchestrator) sessions.add(orchestrator);
-  }
-  return [...sessions];
-}
 const treeCursor = z
   .object({ due_at: z.string().max(64).nullable(), created_at: z.string().min(1).max(64), id: taskId })
   .strict();
@@ -228,6 +204,22 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
   const db = context.relay.database;
   const ws = context.workspace.id,
     user = context.principal.userId;
+  const visibilityCheck = context.taskVisibility ?? UNAVAILABLE_VISIBILITY;
+  /**
+   * Every task answer (tree, list, get, write and lifecycle receipts) nulls the
+   * agent references whose session the caller cannot see: one batched sessions
+   * Reader check per answer, fail closed. Tasks are never dropped and stored
+   * rows never change.
+   */
+  async function redact<T extends TaskView>(tasks: T[]) {
+    const sessions = pageSessions(tasks);
+    const visible = sessions.length === 0 ? new Set<string>() : await visibilityCheck(sessions).catch(() => null);
+    return {
+      tasks: tasks.map((task) => redactHiddenAgents(task, visible)),
+      visibility: visible === null ? ("unavailable" as const) : ("checked" as const),
+    };
+  }
+  const redactOne = async (task: TaskView) => (await redact([task])).tasks[0]!;
   async function role(tx: SqlExecutor, id: string) {
     return (
       await tx.query(
@@ -382,8 +374,8 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
         : `INSERT INTO relay_tasks(workspace_id,created_by_user_id,last_update_at${keys.map((key) => "," + key).join("")})
           VALUES($1,$2,now()${values.map((value) => "," + value).join("")}) RETURNING id`;
       const result = await tx.query<{ id: string }>(sql, [ws, id ?? user, ...Object.values(columns)]);
-      return { task: view(await read(tx, result.rows[0]!.id)) };
-    });
+      return view(await read(tx, result.rows[0]!.id));
+    }).then(async (task) => ({ task: await redactOne(task) }));
   }
   async function policy(tx: SqlExecutor) {
     const row = (
@@ -402,8 +394,8 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
     const zone = taskTimezone.parse(timezone);
     return db.transaction(async (tx) => {
       await authorize(tx);
-      return { task: view(await read(tx, id), zone) };
-    });
+      return view(await read(tx, id), zone);
+    }).then(async (task) => ({ task: await redactOne(task) }));
   }
   return {
     get,
@@ -473,9 +465,10 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
             bind(filter.limit + 1),
           args,
         );
-        const page = rows.slice(0, filter.limit),
-          last = page.at(-1);
-        const tasks = page.map((row) => view(row, filter.timezone));
+        return { page: rows.slice(0, filter.limit), rows };
+      }).then(async ({ page, rows }) => {
+        const last = page.at(-1);
+        const { tasks, visibility } = await redact(page.map((row) => view(row, filter.timezone)));
         const next_cursor =
           rows.length > filter.limit && last
             ? Buffer.from(
@@ -485,7 +478,7 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
                 }),
               ).toString("base64url")
             : null;
-        return { owned: tasks.filter((t) => t.owned), unassigned: tasks.filter((t) => !t.owned), next_cursor };
+        return { owned: tasks.filter((t) => t.owned), unassigned: tasks.filter((t) => !t.owned), next_cursor, visibility };
       });
     },
     /**
@@ -496,7 +489,7 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
      * check), then nesting. Counts are task counts over the group, so agent
      * visibility never changes them. No GitHub, Relaycast or revision change.
      */
-    async tree(raw: unknown, visibility: TaskSessionVisibility = NO_SESSION_VISIBILITY) {
+    async tree(raw: unknown) {
       const input = treeTaskInput.parse(raw);
       let cursor: z.infer<typeof treeCursor> | undefined;
       if (input.cursor) {
@@ -556,18 +549,14 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
           : null;
       // Visibility before nesting: hidden references never reach a node, a parent or a child.
       const tasks = page.map((row) => view(row, input.timezone));
-      let visible: Set<string>;
-      try {
-        visible = await visibility(referencedSessions(tasks));
-      } catch {
-        visible = new Set();
-      }
-      const roots = taskForest(tasks.map((task) => withoutHiddenAgents(task, visible)));
+      const { tasks: visibleTasks, visibility } = await redact(tasks);
+      const roots = taskForest(visibleTasks);
       return {
         contract: "relay-tasks-tree/1",
         workspace_id: ws,
         as_of: new Date().toISOString(),
         include: input.include,
+        visibility,
         count: page.length,
         counts: { active: counted(counts.active), settled: counted(counts.settled), archived: counted(counts.archived) },
         truncated: next_cursor !== null,
@@ -594,7 +583,7 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
           await db.query("SELECT * FROM relay_spawns WHERE workspace_id=$1 AND id=$2", [ws, row.spawn_id])
         ).rows[0];
         if (!receipt) throw new RelayTaskError(409, "task_changed");
-        return { task: view(row), spawn: taskReceipt(receipt) };
+        return { task: await redactOne(view(row)), spawn: taskReceipt(receipt) };
       }
       if (row.owner_kind || row.status === "done") throw new RelayTaskError(409, "task_not_unassigned");
       let selected: NodeInfo | undefined;

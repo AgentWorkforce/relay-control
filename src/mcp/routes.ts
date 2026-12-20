@@ -30,6 +30,7 @@ import { providerStatuses, type ProviderProbes } from "../providers/registry.js"
 import type { ControlPlaneStore, Principal } from "../store.js";
 import { AGENT_IDENTITY_TOOLS, MCP_FACADE, STAFF_READ_GRANT_TOOLS, type McpAuthMode } from "./catalog.js";
 import { hasProviderManagementProfile, PROVIDER_MANAGEMENT_PROFILE } from "./provider-management-profile.js";
+import { readerSessionVisibility } from "./relay-task-visibility.js";
 import { historyReadable, historyReader, sessionAccessDeps, type McpContext, type McpMember, type McpWorkspace } from "./context.js";
 import { sessionAccessConfigured } from "../sessions/access.js";
 import { ClaudeAttestationError, claudeAttestationFor, postgresClaudeHandoffStore, type ClaudeAttestation } from "./claude-attestation.js";
@@ -692,6 +693,10 @@ export function createMcpHandler(input: {
       ...(oauth && input.capyPermits ? { capyPermits: input.capyPermits } : {}),
       ...(input.launch && personOnly ? { launch: true } : {}),
       ...(input.launch && personOnly && input.taskGithub ? { taskGithub: input.taskGithub } : {}),
+      // Task answers hide agent references whose session this person cannot read (fail closed without rth:read).
+      ...(input.launch && personOnly ? { taskVisibility: readerSessionVisibility(config, historyReadable(principal, token) ? {
+        userId: principal.userId, organizationId: workspace.organizationId, workspaceId: workspace.id, role: workspace.role,
+        callerToken: token, readerKind: "mcp" as const } : null) } : {}),
       ...(input.connect && personOnly ? { connect: { store: input.connect, publicOrigin: connectSite } } : {}),
       ...(sessionAccess ? { sessionAccess } : {}),
       ...(personOnly && input.sessionShares && historyReadable(principal, token)
@@ -793,8 +798,9 @@ export function createMcpHandler(input: {
       return true;
     }
   }, {
-    taskContext(principal: Principal, workspace: McpWorkspace): McpContext {
+    taskContext(principal: Principal, workspace: McpWorkspace, taskVisibility?: McpContext["taskVisibility"]): McpContext {
       return {
+        ...(taskVisibility ? { taskVisibility } : {}),
         principal, workspace, role: workspace.role, authMode: "cli_login", origin: citationOrigin,
         approvalsPageEnabled: false, endpointUrl: config.publicBaseUrl, desktopCall: { required: false },
         launch: input.launch, members: async () => [], providers: async () => [],
