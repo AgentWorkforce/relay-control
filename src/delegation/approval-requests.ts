@@ -183,6 +183,7 @@ export async function openApprovalRequest(database: Database, input: { workspace
   const key = input.request.idempotency_key;
   const id = key ? `apq_${digest(["approval-inbox-v1", input.workspaceId, input.ownerUserId, input.requester.agentId, key]).slice(0, 48)}` : mintId("apq");
   const fingerprint = key ? digest([actions, note, singleUse, minutes, severity, environment]) : null;
+  let created = false;
   const request = await database.transaction(async (tx) => {
     if (!await memberRole(tx, input.workspaceId, input.ownerUserId, true)) throw new ApprovalRequestMembershipGone();
     await lockInboxQuota(tx,{workspaceId:input.workspaceId,ownerUserId:input.ownerUserId});
@@ -228,10 +229,11 @@ export async function openApprovalRequest(database: Database, input: { workspace
       data: { request_id: row.id, requester_agent_name: input.requester.name, actions, single_use: singleUse, environment,
         expires_at: expiresAt.toISOString(), severity, client: "mcp", actor_kind: "requester" },
     });
-    await enqueueInboxAlerts(tx, { workspaceId: input.workspaceId, ownerUserId: input.ownerUserId }, row.id, severity);
+    await enqueueInboxAlerts(tx, { workspaceId: input.workspaceId, ownerUserId: input.ownerUserId }, row.id, severity, "approval");
+    created = true;
     return recordFrom(row);
   });
-  if(severity!=="normal")signalInboxAlerts();
+  if (created) signalInboxAlerts();
   return { ...approvalRequestView(request), approve_url: approveUrl(input.origin, input.workspaceId, request.id) };
 }
 
