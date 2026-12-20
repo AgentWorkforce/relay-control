@@ -3857,7 +3857,7 @@ finally {button.disabled=false}
       // Joining a team reads its sessions, and an administrator never reads by
       // role (docs/team-scoped-sessions.md): another owner or admin adds them.
       const joinTarget = method === "PUT" ? (teamMember?.[2] ?? teamAccessMember?.[2]) : undefined;
-      if (joinTarget !== undefined && actor.kind === "user" && joinTarget === actor.userId &&
+      if (joinTarget !== undefined && actor.kind === "user" && joinTarget.toLowerCase() === actor.userId.toLowerCase() &&
           await store.memberRole(organizationId, actor.userId) === "admin") {
         throw new HttpError(403, "self_team_join", "An administrator cannot add themselves to a team; ask another owner or admin");
       }

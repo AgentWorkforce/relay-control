@@ -572,7 +572,8 @@ test("team-scoped sessions: extra access members, the workspace audience setting
   // Joining a team reads its sessions: an admin cannot add themselves; another owner or admin can.
   const adminId = await env.addMember(env.a.id, "admin@acme.test", "admin");
   const admin = await env.tokenFor(adminId, env.a.workspaceId);
-  for (const path of [`/teams/${design.id}/members/${adminId}`, `/teams/${finance.id}/access-members/${adminId}`]) {
+  for (const path of [`/teams/${design.id}/members/${adminId}`, `/teams/${finance.id}/access-members/${adminId}`,
+    `/teams/${design.id}/members/${adminId.toUpperCase()}`, `/teams/${finance.id}/access-members/${adminId.toUpperCase()}`]) {
     const self = await env.api(admin, "PUT", path);
     assert.equal(self.status, 403, self.raw);
     assert.equal(self.body.error, "self_team_join");
