@@ -83,6 +83,8 @@ export const CONTROL_TABLES: readonly string[] = [
   "human_inbox_task_links",
   "human_inbox_task_controllers",
   "human_inbox_resolutions",
+  "human_inbox_events",
+  "human_inbox_event_deliveries",
   "grok_bot_answered_messages",
   "grok_bot_events",
   "grok_bot_routines",
@@ -194,6 +196,7 @@ export const CONTROL_SEQUENCES: readonly string[] = [
   "delegation_audit_events_id_seq",
   "desktop_feed_publish_seq",
   "desktop_feed_publisher_tokens_seq_seq",
+  "human_inbox_events_seq_seq",
 ];
 
 // Tables a migration creates that the runtime role must NOT be granted:

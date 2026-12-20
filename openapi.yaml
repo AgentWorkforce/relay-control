@@ -4971,6 +4971,130 @@ paths:
         "200": { description: Revoked, content: { application/json: { schema: { $ref: "#/components/schemas/OwnerInboxTaskController" } } } }
         "401": { description: Missing or invalid credential }
         "404": { description: Not found }
+  /api/v1/workspaces/{workspaceId}/delegates/inbox/events/claim:
+    parameters: [{ $ref: "#/components/parameters/WorkspaceId" }]
+    post:
+      operationId: claimOwnerInboxTaskEvents
+      tags: [Owner delegates]
+      description: "Task Ledger hook 3. Lease this agent's due task-event deliveries in the workspace, oldest event first (at-least-once). Only an owner's registered controller that receives events gets deliveries. An unacknowledged lease becomes due again after the lease plus exponential backoff; the tenth attempt's expiry dead-letters the delivery. Consumers deduplicate on event.event_id."
+      security: [{bearerAuth: []}]
+      requestBody:
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              properties:
+                limit: { type: integer, minimum: 1, maximum: 100, default: 50 }
+                lease_seconds: { type: integer, minimum: 30, maximum: 600, default: 120 }
+      responses:
+        "200":
+          description: Leased deliveries
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [lease_id, lease_expires_at, deliveries, dead_lettered]
+                properties:
+                  lease_id: { type: [string, "null"], pattern: "^ile_[a-f0-9]{32}$" }
+                  lease_expires_at: { type: [string, "null"], format: date-time }
+                  deliveries:
+                    type: array
+                    items:
+                      type: object
+                      required: [delivery_id, attempt, seq, event]
+                      properties:
+                        delivery_id: { type: string, pattern: "^hid_[a-f0-9]{48}$" }
+                        attempt: { type: integer, minimum: 1 }
+                        seq: { type: integer }
+                        event: { $ref: "#/components/schemas/OwnerInboxTaskEvent" }
+                  dead_lettered: { type: array, items: { type: string } }
+        "401": { description: Missing or invalid credential }
+        "404": { description: Not found }
+  /api/v1/workspaces/{workspaceId}/delegates/inbox/events/ack:
+    parameters: [{ $ref: "#/components/parameters/WorkspaceId" }]
+    post:
+      operationId: ackOwnerInboxTaskEvents
+      tags: [Owner delegates]
+      description: "Settle leased deliveries. delivered is final, accepted from the holding lease or after it lapsed, never over a newer live lease. retry releases rows this live lease still holds, with backoff. Rows that do not qualify are listed in ignored."
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [lease_id, delivery_ids, outcome]
+              properties:
+                lease_id: { type: string, pattern: "^ile_[a-f0-9]{32}$" }
+                delivery_ids: { type: array, minItems: 1, maxItems: 100, items: { type: string, pattern: "^hid_[a-f0-9]{48}$" } }
+                outcome: { type: string, enum: [delivered, retry] }
+      responses:
+        "200":
+          description: Settlement
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [outcome, acknowledged, ignored]
+                properties:
+                  outcome: { type: string, enum: [delivered, retry] }
+                  acknowledged: { type: array, items: { type: string } }
+                  ignored: { type: array, items: { type: string } }
+        "401": { description: Missing or invalid credential }
+  /api/v1/workspaces/{workspaceId}/delegates/inbox/events/replay:
+    parameters: [{ $ref: "#/components/parameters/WorkspaceId" }]
+    post:
+      operationId: replayOwnerInboxTaskEvents
+      tags: [Owner delegates]
+      description: Make this agent's dead-lettered deliveries (and, with include_delivered, delivered ones) due again with attempts reset. Audited.
+      security: [{bearerAuth: []}]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/OwnerInboxTaskEventReplay" } } }
+      responses:
+        "200": { description: Replayed, content: { application/json: { schema: { type: object, required: [replayed], properties: { replayed: { type: integer } } } } } }
+        "401": { description: Missing or invalid credential }
+  /api/v1/workspaces/{workspaceId}/delegates/inbox/events/feed:
+    parameters: [{ $ref: "#/components/parameters/WorkspaceId" }]
+    get:
+      operationId: readOwnerInboxTaskEventFeed
+      tags: [Owner delegates]
+      description: "Read-only, gap-free task event feed for this agent's live event-receiving grants, oldest first. It never returns an event behind a still-open writer, so resuming from next_cursor cannot skip one. Ordered by writer transaction, then seq."
+      security: [{bearerAuth: []}]
+      parameters:
+        - { name: after, in: query, description: "next_cursor from the previous page; omit to start from the oldest event.", schema: { type: string, pattern: "^tc1\\.[0-9]{1,20}\\.[0-9]{1,20}$" } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+      responses:
+        "200": { description: Events, content: { application/json: { schema: { $ref: "#/components/schemas/OwnerInboxTaskEventFeed" } } } }
+        "401": { description: Missing or invalid credential }
+  /api/v1/workspaces/{workspaceId}/delegates/inbox/owner-events:
+    parameters: [{ $ref: "#/components/parameters/WorkspaceId" }]
+    get:
+      operationId: readOwnerInboxOwnTaskEventFeed
+      tags: [Owner delegates]
+      description: The owner's own gap-free task event feed.
+      security: [{bearerAuth: []}, {cookieAuth: []}]
+      parameters:
+        - { name: after, in: query, description: "next_cursor from the previous page; omit to start from the oldest event.", schema: { type: string, pattern: "^tc1\\.[0-9]{1,20}\\.[0-9]{1,20}$" } }
+        - { name: limit, in: query, schema: { type: integer, minimum: 1, maximum: 500, default: 100 } }
+      responses:
+        "200": { description: Events, content: { application/json: { schema: { $ref: "#/components/schemas/OwnerInboxTaskEventFeed" } } } }
+        "401": { description: Missing or invalid credential }
+  /api/v1/workspaces/{workspaceId}/delegates/inbox/owner-events/replay:
+    parameters: [{ $ref: "#/components/parameters/WorkspaceId" }]
+    post:
+      operationId: replayOwnerInboxOwnTaskEvents
+      tags: [Owner delegates]
+      description: The owner replays any of their own deliveries. Audited.
+      security: [{bearerAuth: []}, {cookieAuth: []}]
+      requestBody:
+        required: true
+        content: { application/json: { schema: { $ref: "#/components/schemas/OwnerInboxTaskEventReplay" } } }
+      responses:
+        "200": { description: Replayed, content: { application/json: { schema: { type: object, required: [replayed], properties: { replayed: { type: integer } } } } } }
+        "401": { description: Missing or invalid credential }
   /api/v1/workspaces/{workspaceId}/delegates/inbox/reviewers/{grantId}:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -13717,6 +13841,72 @@ components:
         receive_events: { type: boolean }
         created_at: { type: string, format: date-time }
         revoked_at: { type: [string, "null"], format: date-time }
+    OwnerInboxTaskEventReplay:
+      type: object
+      additionalProperties: false
+      properties:
+        delivery_ids: { type: array, minItems: 1, maxItems: 500, items: { type: string, pattern: "^hid_[a-f0-9]{48}$" } }
+        from_seq: { type: integer, minimum: 0 }
+        include_delivered: { type: boolean, default: false }
+    OwnerInboxTaskEventFeed:
+      type: object
+      required: [events, next_cursor, more]
+      properties:
+        events: { type: array, items: { type: object, required: [seq, event], properties: { seq: { type: integer }, event: { $ref: "#/components/schemas/OwnerInboxTaskEvent" } } } }
+        next_cursor: { type: string, description: "Opaque position after the last returned event. Pass it back as after." }
+        more: { type: boolean }
+    OwnerInboxTaskEvent:
+      type: object
+      description: "Version 1 task event, identical in Control and Cloud. Carries lineage and the outcome, never the question, actions, answer or approval id. Types are <item_kind>.<outcome>: approval.decided|expired|cancelled|resolved|dismissed, question.answered|expired|cancelled|resolved|dismissed, escalation.answered|expired|cancelled|resolved|dismissed."
+      required: [event_id, type, version, occurred_at, workspace_id, owner_user_id, request_id, item_kind, task, outcome, decision]
+      properties:
+        event_id: { type: string, pattern: "^hie_[a-f0-9]{48}$", description: Idempotency key; deterministic per request and type. }
+        type: { type: string }
+        version: { type: integer, enum: [1] }
+        occurred_at: { type: string, format: date-time }
+        workspace_id: { type: string, format: uuid }
+        owner_user_id: { type: string, format: uuid }
+        request_id: { type: string }
+        item_kind: { type: string, enum: [approval, question, escalation] }
+        task:
+          type: object
+          required: [task_id, task_group_id, work_group_id, orchestrator_id, ledger_origin_source, ledger_origin_session_id, origin_agent_id, origin_registration_ref, dedupe_key, escalation_kind]
+          properties:
+            task_id: { type: string, format: uuid }
+            task_group_id: { type: [string, "null"] }
+            work_group_id: { type: [string, "null"] }
+            orchestrator_id: { type: [string, "null"] }
+            ledger_origin_source: { type: [string, "null"] }
+            ledger_origin_session_id: { type: [string, "null"] }
+            origin_agent_id: { type: [string, "null"] }
+            origin_registration_ref: { type: [string, "null"] }
+            dedupe_key: { type: [string, "null"] }
+            escalation_kind: { type: [string, "null"], enum: [stalled_task, unconfirmed_delivery, null] }
+            orchestrator_principal_id: { type: [string, "null"], description: "T2273; null while unresolved" }
+            origin_principal_id: { type: [string, "null"] }
+            filer_principal_id: { type: [string, "null"] }
+        outcome:
+          type: object
+          required: [status, resolution]
+          properties:
+            status: { type: string, enum: [approved, denied, answered, expired, cancelled] }
+            resolution:
+              type: [object, "null"]
+              properties:
+                resolution: { type: string, enum: [auto_resolved, dismissed] }
+                reason: { type: string }
+                evidence_ref: { type: [string, "null"] }
+                actor_kind: { type: string }
+        decision:
+          type: object
+          required: [id, owner, action, status, resolution, evidence]
+          properties:
+            id: { type: string }
+            evidence: { type: array, minItems: 1, items: { type: object } }
+            owner: { type: string, format: uuid }
+            action: { type: string, enum: [approval, question, escalation] }
+            status: { type: string, enum: [resolved] }
+            resolution: { type: string }
     OwnerInboxPrepare:
       type: object
       additionalProperties: false
