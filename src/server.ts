@@ -65,6 +65,7 @@ import { createDelegationRetention } from "./delegation/retention.js";
 import { relaycastQuoteRedactor } from "./delegation/service.js";
 import { DIRECTORY_RENEW_INTERVAL_MS, DIRECTORY_RENEW_WORKSPACE_MS, renewWorkspaceDirectories } from "./sessions/directory-renewal.js";
 import { publishWorkspaceDirectory, workspaceDirectory } from "./sessions/group-share.js";
+import { syncTeamDirectory } from "./teams/directory-sync.js";
 
 const config = loadConfig();
 // An unknown SELFHOST_FEATURES name stops startup.
@@ -425,9 +426,14 @@ function startDirectoryRenewal(): ReturnType<typeof setInterval> | null {
           const result = await renewWorkspaceDirectories({
             workspaceIds: [workspaceId],
             timeoutMs: DIRECTORY_RENEW_WORKSPACE_MS,
-            snapshot: (id) => workspaceDirectory(database, id).snapshot({
-              queryTimeoutMs: DIRECTORY_RENEW_WORKSPACE_MS - 2_000,
-            }),
+            // Team sync first (a no-op when the workspace has it off), so a team change reaches the gate
+            // within one renewal interval. A failed sync fails this workspace's renewal; its lease stays.
+            snapshot: async (id) => {
+              await syncTeamDirectory(database, id, { queryTimeoutMs: (DIRECTORY_RENEW_WORKSPACE_MS - 2_000) / 2 });
+              return workspaceDirectory(database, id).snapshot({
+                queryTimeoutMs: (DIRECTORY_RENEW_WORKSPACE_MS - 2_000) / 2,
+              });
+            },
             publish: (snapshot) => publishWorkspaceDirectory(config, snapshot, { leaseOnly: true }),
           });
           if (result.failed.length > 0) console.error("[directory] lease renewal failed", { workspaceId });

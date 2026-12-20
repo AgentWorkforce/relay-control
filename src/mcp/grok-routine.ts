@@ -18,7 +18,7 @@ export function parseGrokRoutineCredentials(rawUrl: unknown, rawKey: unknown): {
     throw new GrokRoutineError("Use https://api2.cursor.sh/automations/webhook/<routine-id>.");
   }
   const key = typeof rawKey === "string" ? rawKey.trim().replace(/^Authorization\s*:\s*/i, "").replace(/^Bearer\s+/i, "") : "";
-  if (!/^crsr_[A-Za-z0-9_-]{16,512}$/.test(key)) throw new GrokRoutineError("Enter the routine's Authorization: Bearer crsr_… header.");
+  if (!ROUTINE_KEY.test(key)) throw new GrokRoutineError("Enter the routine's whsec_ or crsr_ key or Authorization header.");
   return { url: url.toString(), key };
 }
 
@@ -41,7 +41,9 @@ export function grokInboxPrompt(agent: string): string {
 
 export const GROK_ROUTINE_HOST = "api2.cursor.sh";
 const ROUTINE_PATH = /^\/automations\/webhook\/[A-Za-z0-9_-]{1,128}$/;
-const ROUTINE_KEY = /^crsr_[A-Za-z0-9_-]{16,512}$/;
+// Inbound routine credentials are Bearer values. Only generic MCP Events
+// subscriptions use Standard Webhooks signing, regardless of the prefix.
+const ROUTINE_KEY = /^(?:crsr_[A-Za-z0-9_-]{16,512}|whsec_[A-Za-z0-9_+/-]{16,512}={0,2})$/;
 const AGENT_NAME = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
 
 export class RoutineConfigError extends GrokRoutineError {}
@@ -65,19 +67,19 @@ export function parseGrokRoutineUrl(raw: unknown): string {
   return url.toString();
 }
 
-/** The routine's `crsr_` API key. Never echoed back in errors. */
+/** The routine's Bearer key. Never echoed back in errors. */
 export function parseGrokRoutineKey(raw: unknown): string {
   const key = typeof raw === "string"
     ? raw.trim().replace(/^Authorization\s*:\s*/i, "").replace(/^Bearer\s+/i, "")
     : "";
-  if (!ROUTINE_KEY.test(key)) throw new RoutineConfigError("api_key must be the routine's crsr_ key.");
+  if (!ROUTINE_KEY.test(key)) throw new RoutineConfigError("api_key must be the routine's whsec_ or crsr_ key.");
   return key;
 }
 
 /**
  * One-paste dashboard input. Accepts labels, a curl command, or any other
  * small text block containing exactly one valid routine webhook URL and one
- * crsr_ key. Other links in the copied helper text are ignored. The
+ * routine key. Other links in the copied helper text are ignored. The
  * returned error messages describe only the missing field, never the input.
  */
 export function parseGrokRoutineDetails(raw: unknown): { webhookUrl: string; apiKey: string } {
@@ -95,10 +97,16 @@ export function parseGrokRoutineDetails(raw: unknown): { webhookUrl: string; api
   if (urls.length !== 1) {
     throw new RoutineConfigError("routine_details must include one routine webhook URL.");
   }
-  const keys = [...text.matchAll(/(?:^|[^A-Za-z0-9_-])(crsr_[A-Za-z0-9_-]{16,512})(?=$|[^A-Za-z0-9_-])/gmu)]
-    .map((match) => match[1]!);
+  // Each prefix uses its own key alphabet as the boundary, so punctuation
+  // after a key (a sentence's period) ends it and an overlong key is refused.
+  const keys = [
+    ...text.matchAll(/(?:^|[^A-Za-z0-9_-])(crsr_[A-Za-z0-9_-]{16,512})(?=$|[^A-Za-z0-9_-])/gmu),
+    // `=` and `/` can continue a base64 run, so they start a whsec_ key only
+    // after a field name (`secret=whsec_…`), never mid-value.
+    ...text.matchAll(/(?:(?<![A-Za-z0-9_+/=-])|(?<=[A-Za-z_]=))(whsec_[A-Za-z0-9_+/-]{16,512}={0,2})(?=$|[^A-Za-z0-9_+/=-])/gmu),
+  ].map((match) => match[1]!);
   if (keys.length !== 1) {
-    throw new RoutineConfigError("routine_details must include one Authorization: Bearer crsr_… header.");
+    throw new RoutineConfigError("routine_details must include one routine key (whsec_ or crsr_).");
   }
   return { webhookUrl: urls[0]!, apiKey: parseGrokRoutineKey(keys[0]!) };
 }

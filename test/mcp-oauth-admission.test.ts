@@ -402,8 +402,10 @@ test("owner inbox review is read-only and needs live, explicitly granted scope",
   assert.equal(capability(Boolean(admitted.connection.access.ownerInboxRead))?.status, "available");
   const inbox = await ownerInboxReview(context, 100);
   assert.deepEqual(inbox.items.map(item => item.request_id), [question.request_id]);
+  // Membership is checked before the reviewer callback; a foreign workspace
+  // stays a private not_found rather than exposing OAuth consent state.
   await assert.rejects(ownerInboxReview({ ...context, workspace: { ...context.workspace, id: randomUUID() } }, 100),
-    /read-only inbox consent/);
+    { code: "not_found", status: 404 });
   await f.database.query("UPDATE mcp_oauth_grants SET owner_inbox_read = false WHERE id = $1", [f.owner.grantId]);
   await assert.rejects(ownerInboxReview(context, 100), /read-only inbox consent/);
 });

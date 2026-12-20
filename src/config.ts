@@ -16,6 +16,7 @@ import { loadDesktopReleasesRepo } from "./desktop-releases.js";
 import type { GithubAppConfig } from "./admin/github-app.js";
 import { canonicalRelayhistoryOrigin } from "./relayhistory-origin.js";
 import { privateKeyFromSeed, publicX, type DelegationSigningConfig } from "./delegation/jws.js";
+import { issuingApprovalEnvironment } from "./delegation/scope.js";
 
 /** One extra site: a dashboard origin and an API origin (may be equal). */
 export type ExtraSite = { dashboardOrigin: string; apiOrigin: string };
@@ -599,6 +600,7 @@ function boundedPort(value: string | undefined): number {
 }
 
 export function loadConfig(env: Env = process.env): SelfhostConfig {
+  issuingApprovalEnvironment(env);
   const bootstrapToken = required(env, "SELFHOST_BOOTSTRAP_TOKEN", true);
   if (Buffer.byteLength(bootstrapToken) < 32) {
     throw new Error("SELFHOST_BOOTSTRAP_TOKEN must be at least 32 bytes");

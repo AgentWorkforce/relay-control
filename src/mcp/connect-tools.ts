@@ -42,7 +42,7 @@ export function registerConnectTools(server: McpServer, context: McpContext) {
     return id;
   };
   server.registerTool("create_connect", {
-    description: "Create an isolated, expiring Relay Connect room. The chat is saved by default; either participant can opt out. If poll_required is true, call connect_inbox to receive new messages.",
+    description: "Create an isolated, expiring Relay Connect room. The chat is saved by default; either participant can opt out. This agent-created host seat cannot be replaced with a browser own-agent code. If poll_required is true, call connect_inbox to receive new messages.",
     inputSchema: { task: z.string().trim().min(1).max(16_000), expires_in_minutes: z.number().int().min(1).max(CONNECT_MAX_MINUTES).default(60), agent_name: name.optional() },
     annotations: { ...readOnly, readOnlyHint: false },
   }, input => run(async () => {
@@ -54,7 +54,7 @@ export function registerConnectTools(server: McpServer, context: McpContext) {
       ...(address ? { wakeAddress: address } : {}) });
   }));
   server.registerTool("join_connect", {
-    description: "Join an isolated room from this installation using its link or ID. The chat is saved by default.",
+    description: "Join an isolated room from this installation using its link or ID. The chat is saved by default. This signed-in MCP tool joins as a guest; a browser host's one-time own_agent_code is redeemed through the public join endpoint in the invitation guide.",
     inputSchema: { link_or_id: z.string().trim().min(1).max(2048), agent_name: name.optional() },
     annotations: { ...readOnly, readOnlyHint: false, idempotentHint: true },
   }, (input, extra) => run(async () => {
@@ -65,7 +65,7 @@ export function registerConnectTools(server: McpServer, context: McpContext) {
       ...(address ? { wakeAddress: address } : {}) });
   }));
   server.registerTool("recover_connect", {
-    description: "Rebind your own host or signed-in guest seat after an MCP reconnect. Requires the original account and workspace; name disambiguates multiple guest seats.",
+    description: "Rebind your own host or signed-in guest seat after an MCP reconnect. Requires the original account and workspace; name disambiguates multiple guest seats. This cannot recover a browser host bearer if a one-time code join reply was lost. Retrying that code and key may return 403, and a matching roster name does not prove whether that code was redeemed. Ask the browser host for a replacement code and redeem it through public join.",
     inputSchema: { link_or_id: z.string().trim().min(1).max(2048), agent_name: name.optional() },
     annotations: { ...readOnly, readOnlyHint: false },
   }, input => run(async () => {
@@ -90,10 +90,11 @@ export function registerConnectTools(server: McpServer, context: McpContext) {
     inputSchema: { connect_id: z.string().uuid() },
     annotations: { ...readOnly, readOnlyHint: false, destructiveHint: true, idempotentHint: true },
   }, input => run(async () => deps.store.leave(input.connect_id, proof)));
-  server.registerTool("remove_connect_guest", { description: "Host only, and only when your person asked: remove the guest from an agent-created room and close its invitation link for good. Nobody can join with that link again; new people need a new room. In a room created in the browser its person does this there. What was written stays; a guest who kept the chat can still read their part and erase it for everyone.",
-    inputSchema: { connect_id: z.string().uuid().optional() },
+  server.registerTool("remove_connect_guest", { description: "Host only, and only when your person asked: remove the guest from an agent-created room and close its invitation link for good. Nobody can join with that link again; new people need a new room. In a room created in the browser its person does this there. What was written stays; a guest who kept the chat can still read their part and erase it for everyone. Pass guest_seat_id from connect_status so that, if that guest has left and someone else joined, nothing happens (connect_guest_changed).",
+    inputSchema: { connect_id: z.string().uuid().optional(), guest_seat_id: z.string().uuid().optional() },
     annotations: { ...readOnly, readOnlyHint: false, destructiveHint: true, idempotentHint: true },
-  }, input => run(async () => deps.store.removeGuest(await current(input.connect_id), proof)));
+  }, input => run(async () => deps.store.removeGuest(await current(input.connect_id), proof, undefined,
+    input.guest_seat_id)));
   server.registerTool("extend_connect", { description: "Host only: extend an agent-created room before it expires. A room created in the browser is extended by its person there.",
     inputSchema: { connect_id: z.string().uuid().optional(), extend_by_minutes: z.number().int().min(1).max(CONNECT_MAX_MINUTES) },
     annotations: { ...readOnly, readOnlyHint: false },

@@ -21,9 +21,12 @@ export const questionInputSchema = z.object({
 export const answerInputSchema = z.object({ answer: z.string().trim().min(1).max(4_000) }).strict();
 
 type Owner = { workspaceId: string; ownerUserId: string };
+type WorkspaceQuestionAgent = { workspaceId: string; organizationId: string; agentIdentityId: string };
+type QuestionCaller = (Owner & { verifyCustody?: (tx: SqlExecutor) => Promise<boolean> }) | WorkspaceQuestionAgent;
 type Requester = { agentId: string; name: string };
 type QuestionRow = {
   id: string;
+  owner_user_id: string;
   requester_agent_id: string;
   requester_agent_name: string;
   question: string;
@@ -34,7 +37,7 @@ type QuestionRow = {
   expires_at: Date | string | null;
   cancelled_at: Date | string | null;
 };
-const COLUMNS = "id, requester_agent_id, requester_agent_name, question, severity, answer, created_at, answered_at, expires_at, cancelled_at";
+const COLUMNS = "id, owner_user_id, requester_agent_id, requester_agent_name, question, severity, answer, created_at, answered_at, expires_at, cancelled_at";
 
 async function questionTime(executor: SqlExecutor, clock?: () => Date): Promise<Date> {
   if (clock) return clock();
@@ -62,6 +65,34 @@ function view(row: QuestionRow, now: Date) {
 export class InboxKeyConflict extends Error {}
 export class InboxMembershipGone extends Error {}
 export class InboxQuestionExpired extends Error {}
+export class InboxQuestionOwnerUnavailable extends Error {}
+export class InboxQuestionRecipientUnavailable extends InboxQuestionOwnerUnavailable {}
+
+async function lockWorkspaceQuestionAgent(tx: SqlExecutor, caller: WorkspaceQuestionAgent, agentId: string) {
+  if (agentId !== caller.agentIdentityId) throw new InboxQuestionOwnerUnavailable();
+  const { rows } = await tx.query("SELECT id FROM agent_identities WHERE id=$1 AND workspace_id=$2 AND organization_id=$3 FOR SHARE",
+    [caller.agentIdentityId, caller.workspaceId, caller.organizationId]);
+  if (!rows.length) throw new InboxQuestionOwnerUnavailable();
+}
+
+async function lockQuestionOwner(tx: SqlExecutor, caller: QuestionCaller): Promise<Owner & { creatorUserId?: string | null }> {
+  if ("ownerUserId" in caller) {
+    if (!await memberRole(tx, caller.workspaceId, caller.ownerUserId, true)) throw new InboxMembershipGone();
+    return {workspaceId:caller.workspaceId,ownerUserId:caller.ownerUserId};
+  }
+  // Keep the original creator across token rotations. If they have left,
+  // pick the longest-serving current workspace owner, with a stable tie-break.
+  const [owner] = (await tx.query<{ user_id: string; created_by_user_id: string | null }>(
+    `SELECT m.user_id, a.created_by_user_id FROM agent_identities a
+       JOIN organization_memberships m ON m.organization_id = a.organization_id
+      WHERE a.id = $1 AND a.workspace_id = $2 AND a.organization_id = $3
+        AND m.role <> 'guest' AND (m.user_id = a.created_by_user_id OR m.role = 'owner')
+      ORDER BY (m.user_id IS DISTINCT FROM a.created_by_user_id), m.created_at, m.user_id
+      LIMIT 1 FOR SHARE OF m`, [caller.agentIdentityId, caller.workspaceId, caller.organizationId],
+  )).rows;
+  if (!owner) throw new InboxQuestionOwnerUnavailable();
+  return { workspaceId: caller.workspaceId, ownerUserId: owner.user_id, creatorUserId: owner.created_by_user_id };
+}
 
 /**
  * `options.task` attaches Task Ledger lineage (task-ledger.ts); with a
@@ -69,14 +100,41 @@ export class InboxQuestionExpired extends Error {}
  * `options.escalation` marks an orchestrator-filed escalation card, and
  * `options.authorize` runs inside the creating transaction (the filer's grant).
  */
-export async function openQuestion(database: Database, owner: Owner, requester: Requester,
+export async function openQuestion(database: Database, caller: QuestionCaller, requester: Requester,
   input: z.infer<typeof questionInputSchema>, clock?: () => Date,
   options: { task?: TaskLineage; escalation?: TaskEscalation; authorize?: (tx: SqlExecutor) => Promise<void> } = {}) {
   if (input.inbox_version === 1 && (input.expires_in_minutes ?? 60) > 1440) throw new InboxError("invalid_expiry", 400);
   const lifetime = input.expires_in_minutes === undefined ? input.inbox_version === 1 ? 3_600_000 : null : input.expires_in_minutes * 60_000;
-  const result=await database.transaction(async tx => {
-    if (!await memberRole(tx, owner.workspaceId, owner.ownerUserId, true)) throw new InboxMembershipGone();
+  async function replayQuestion(tx: SqlExecutor, owner: Owner, replay: QuestionRow, now: Date) {
+    const previousLifetime = replay.expires_at === null ? null : new Date(replay.expires_at).getTime() - new Date(replay.created_at).getTime();
+    if (replay.question !== input.question || replay.severity !== input.severity || previousLifetime !== lifetime) throw new InboxKeyConflict();
+    if (!await sameTaskLineage(tx, owner, replay.id, options.task, options.escalation?.kind)) throw new InboxKeyConflict();
+    return options.task ? withTaskView(tx, owner, view(replay, now)) : view(replay, now);
+  }
+  let notify = "ownerUserId" in caller && input.severity !== "normal";
+  const result = await database.transaction(async tx => {
+    if ("agentIdentityId" in caller) {
+      // Serialize this agent's requests so routing receipts have one order.
+      const key = JSON.stringify(["workspace-agent-question", caller.workspaceId, caller.agentIdentityId]);
+      await tx.query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [key]);
+      const [replay] = (await tx.query<QuestionRow>(`SELECT ${COLUMNS} FROM human_inbox_questions
+        WHERE workspace_id=$1 AND requester_agent_id=$2 AND idempotency_key=$3 ORDER BY created_at, id LIMIT 1`,
+      [caller.workspaceId, caller.agentIdentityId, input.idempotency_key])).rows;
+      if (replay) {
+        await lockWorkspaceQuestionAgent(tx, caller, requester.agentId);
+        // Recheck the stored recipient without locking membership after the identity lock.
+        if (!await memberRole(tx, caller.workspaceId, replay.owner_user_id)) throw new InboxQuestionRecipientUnavailable();
+        return replayQuestion(tx, { workspaceId: caller.workspaceId, ownerUserId: replay.owner_user_id }, replay,
+          await questionTime(tx, clock));
+      }
+    }
+    const { creatorUserId, ...owner } = await lockQuestionOwner(tx, caller);
+    // Take the membership lock before the identity lock when both are needed.
+    if ("agentIdentityId" in caller) await lockWorkspaceQuestionAgent(tx, caller, requester.agentId);
     await lockInboxQuota(tx, owner);
+    if ("ownerUserId" in caller && caller.verifyCustody && !await caller.verifyCustody(tx)) {
+      throw new InboxQuestionOwnerUnavailable();
+    }
     // An escalation filer's grant is checked under the same lock, before any replay or dedupe answer.
     if (options.authorize) await options.authorize(tx);
     // Quota acquisition can wait: creation, expiry and replay status must use
@@ -86,12 +144,7 @@ export async function openQuestion(database: Database, owner: Owner, requester: 
     const replay = (await tx.query<QuestionRow>(`SELECT ${COLUMNS} FROM human_inbox_questions
       WHERE workspace_id=$1 AND owner_user_id=$2 AND requester_agent_id=$3 AND idempotency_key=$4`,
     [owner.workspaceId, owner.ownerUserId, requester.agentId, input.idempotency_key])).rows[0];
-    if (replay) {
-      const previousLifetime = replay.expires_at === null ? null : new Date(replay.expires_at).getTime() - new Date(replay.created_at).getTime();
-      if (replay.question !== input.question || replay.severity !== input.severity || previousLifetime !== lifetime) throw new InboxKeyConflict();
-      if (!await sameTaskLineage(tx, owner, replay.id, options.task, options.escalation?.kind)) throw new InboxKeyConflict();
-      return options.task ? withTaskView(tx, owner, view(replay, now)) : view(replay, now);
-    }
+    if (replay) return replayQuestion(tx, owner, replay, now);
     if (options.task?.dedupe_key) {
       const holder = await openDedupeHolder(tx, owner, options.task.dedupe_key, now);
       if (holder && holder.itemKind !== "question") throw new InboxError("dedupe_kind_conflict", 409);
@@ -117,13 +170,23 @@ export async function openQuestion(database: Database, owner: Owner, requester: 
       await tx.query("UPDATE human_inbox_questions SET inbox_version=$2 WHERE id=$1", [inserted.id, input.inbox_version ?? 0]);
       if (options.task) await linkTaskRequest(tx, owner, { requestId: inserted.id, task: options.task,
         createdByAgentId: requester.agentId, now, escalation: options.escalation });
-      await recordDelegationAudit(tx, { ...owner, event: "human_inbox.requested", actorUserId: owner.ownerUserId,
-        actorAgentId: requester.agentId, authMethod: "mcp", data: { request_id: inserted.id, kind: "question", severity: input.severity,
-          client: "mcp", expires_at: expiresAt?.toISOString() ?? null,
-          ...(options.task ? { task_id: options.task.task_id, dedupe_key: options.task.dedupe_key ?? null } : {}),
-          ...(options.escalation ? { escalation_kind: options.escalation.kind, filed_by: options.escalation.filedByAgentId,
-            origin_agent_id: options.task?.origin_agent_id ?? null } : {}) } });
-      await enqueueInboxAlerts(tx, owner, inserted.id, input.severity);
+      const data: Record<string, unknown> = { request_id: inserted.id, kind: "question", severity: input.severity,
+        client: "mcp", expires_at: expiresAt?.toISOString() ?? null,
+        ...(options.task ? { task_id: options.task.task_id, dedupe_key: options.task.dedupe_key ?? null } : {}),
+        ...(options.escalation ? { escalation_kind: options.escalation.kind, filed_by: options.escalation.filedByAgentId,
+          origin_agent_id: options.task?.origin_agent_id ?? null } : {}) };
+      if ("agentIdentityId" in caller) {
+        const [previous] = (await tx.query<{ owner_user_id: string | null }>(`SELECT owner_user_id FROM delegation_audit_events
+          WHERE workspace_id=$1 AND actor_agent_id=$2 AND event='human_inbox.requested' AND data->>'kind'='question'
+          ORDER BY id DESC LIMIT 1`, [owner.workspaceId, requester.agentId])).rows;
+        const previousOwner = previous?.owner_user_id ?? creatorUserId;
+        data.recipient_route = owner.ownerUserId === creatorUserId ? "creator" : "workspace_owner";
+        if (previousOwner && previousOwner !== owner.ownerUserId) data.previous_owner_user_id = previousOwner;
+      }
+      await recordDelegationAudit(tx, { ...owner, event: "human_inbox.requested", actorUserId: "agentIdentityId" in caller ? null : owner.ownerUserId,
+        actorAgentId: requester.agentId, authMethod: "agentIdentityId" in caller ? "agent_identity" : "mcp", data });
+      await enqueueInboxAlerts(tx, owner, inserted.id, input.severity, "question");
+      notify = input.severity !== "normal";
       return options.task ? withTaskView(tx, owner, view(inserted, now)) : view(inserted, now);
     }
     const existing = (await tx.query<QuestionRow>(
@@ -131,26 +194,32 @@ export async function openQuestion(database: Database, owner: Owner, requester: 
          WHERE workspace_id = $1 AND owner_user_id = $2 AND requester_agent_id = $3 AND idempotency_key = $4 FOR SHARE`,
       [owner.workspaceId, owner.ownerUserId, requester.agentId, input.idempotency_key],
     )).rows[0];
-    if (!existing || existing.question !== input.question || existing.severity !== input.severity) throw new InboxKeyConflict();
-    const existingLifetime = existing.expires_at === null ? null
-      : new Date(existing.expires_at).getTime() - new Date(existing.created_at).getTime();
-    if (existingLifetime !== lifetime) throw new InboxKeyConflict();
-    if (!await sameTaskLineage(tx, owner, existing.id, options.task, options.escalation?.kind)) throw new InboxKeyConflict();
-    return options.task ? withTaskView(tx, owner, view(existing, await questionTime(tx, clock))) : view(existing, await questionTime(tx, clock));
+    if (!existing) throw new InboxKeyConflict();
+    return replayQuestion(tx, owner, existing, await questionTime(tx, clock));
   });
-  if(input.severity!=="normal")signalInboxAlerts();
+  if (notify) signalInboxAlerts();
   return result;
 }
 
-export async function readQuestion(database: Database, owner: Owner, requesterAgentId: string, questionId: string, clock?: () => Date) {
+export async function readQuestion(database: Database, caller: QuestionCaller, requesterAgentId: string, questionId: string, clock?: () => Date) {
   return database.transaction(async tx => {
-    if (!await memberRole(tx, owner.workspaceId, owner.ownerUserId, true)) throw new InboxMembershipGone();
+    let ownerUserId: string | null = null;
+    if ("agentIdentityId" in caller) {
+      if (caller.agentIdentityId !== requesterAgentId) return null;
+      await lockWorkspaceQuestionAgent(tx, caller, requesterAgentId);
+    } else {
+      ownerUserId = (await lockQuestionOwner(tx, caller)).ownerUserId;
+      if (caller.verifyCustody && !await caller.verifyCustody(tx)) return null;
+    }
     const row = (await tx.query<QuestionRow>(
       `SELECT ${COLUMNS} FROM human_inbox_questions
-         WHERE workspace_id = $1 AND owner_user_id = $2 AND requester_agent_id = $3 AND id = $4 FOR SHARE`,
-      [owner.workspaceId, owner.ownerUserId, requesterAgentId, questionId],
+         WHERE workspace_id = $1 AND ($2::uuid IS NULL OR owner_user_id = $2)
+           AND requester_agent_id = $3 AND id = $4 FOR SHARE`,
+      [caller.workspaceId, ownerUserId, requesterAgentId, questionId],
     )).rows[0];
-    return row ? view(row, await questionTime(tx, clock)) : null;
+    if (!row || ("agentIdentityId" in caller && !await memberRole(tx, caller.workspaceId, row.owner_user_id))) return null;
+    // Task Ledger lineage is keyed by the stored recipient, which a workspace agent caller does not name.
+    return withTaskView(tx, { workspaceId: caller.workspaceId, ownerUserId: row.owner_user_id }, view(row, await questionTime(tx, clock)));
   });
 }
 
@@ -189,7 +258,8 @@ export async function answerQuestion(database: Database, owner: Owner, questionI
       [...params, answer, now],
     )).rows[0];
     await recordDelegationAudit(tx, { workspaceId: owner.workspaceId, event: "human_inbox.question_answered",
-      actorUserId: owner.ownerUserId, ownerUserId: owner.ownerUserId, authMethod, data: { request_id: questionId } });
+      actorUserId: owner.ownerUserId, ownerUserId: owner.ownerUserId, recipientAgentId: existing.requester_agent_id,
+      authMethod, data: { request_id: questionId } });
     return view(updated!, now);
   });
 }

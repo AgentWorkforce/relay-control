@@ -400,6 +400,10 @@ async function routeSessions(ctx: SessionRouteContext): Promise<boolean> {
     const since = instant(ctx, input.since, "since");
     const until = instant(ctx, input.until, "until");
     const access = await ctx.workspaceAccess(ctx.request, workspaceId);
+    // The directory has a bounded substring filter, not the dashboard's
+    // exact project-id filter. Narrow there first, then retain only exact
+    // ids below, preserving the directory cursor even on an empty page.
+    if (input.project && input.project.length > 200) throw new UnsupportedView("param_project");
     if (input.includeAgentName && !ctx.config.sessionReadApi) {
       throw new UnsupportedView("param_includeAgentName");
     }
@@ -419,9 +423,12 @@ async function routeSessions(ctx: SessionRouteContext): Promise<boolean> {
       agent,
       cursor: input.cursor,
       source: input.source,
-      project: input.project,
-      since,
-      until,
+      projectContains: input.project,
+      // The directory filters last activity, unlike event reads, and uses
+      // different parameter names. `until` is inclusive on the dashboard;
+      // lastTsBefore is exclusive on the reader (timestamps here are ms).
+      lastTsAfter: since,
+      lastTsBefore: until ? new Date(Date.parse(until) + 1).toISOString() : undefined,
       includeAgentName: input.includeAgentName,
       ...(input.ranking ? { search: "hybrid" } : {}),
     }), { agentFilter: Boolean(agent) });
@@ -432,7 +439,9 @@ async function routeSessions(ctx: SessionRouteContext): Promise<boolean> {
     if (read.status !== "ok" || !Array.isArray(read.body.sessions)) {
       throw upstreamShape("RelayHistory returned an invalid session page");
     }
-    const items = read.body.sessions.map(sessionItem).map((item) =>
+    const items = read.body.sessions.map(sessionItem)
+      .filter(item => !input.project || item.projectId === input.project)
+      .map((item) =>
       input.ranking ? { ...item, sessionURL: citationPath(String(item.sessionId), String(item.source)) } : item);
     const incomplete = read.body.incomplete as { reason: string } | undefined;
     const members = await workspaceMembers(ctx, access.workspace.organizationId);

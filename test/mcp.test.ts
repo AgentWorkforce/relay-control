@@ -371,6 +371,7 @@ test("initialize advertises the self-host server and its tools on both paths", a
       "post_relay_channel",
       "read_relay_channel",
       "read_relay_conversation",
+      "redeem_owner_approval",
       "relay_status",
       "relayfacts_get",
       "relayfacts_list",
@@ -586,7 +587,10 @@ test("describe_capabilities reports the served groups and the bound workspace", 
   assert.deepEqual(available.sort(), ["agent_rules", "capability_discovery", "relay_messaging", "relayfacts", "shared_session_reads", "team_activity"]);
   const messaging = data.groups.find((group: any) => group.id === "relay_messaging");
   assert.equal(messaging.status, "available");
-  assert.equal(messaging.tools.length, 22);
+  assert.equal(messaging.tools.length, 23);
+  assert.ok(messaging.tools.includes("redeem_owner_approval"));
+  assert.ok(messaging.tools.includes("resolve_owner_request"));
+  assert.ok(messaging.tools.includes("file_task_escalation"));
   assert.ok(!messaging.tools.includes("become_workspace_leader"));
   assert.ok(!messaging.tools.includes("leave_workspace_leader"));
   assert.ok(messaging.tools.includes("ask_owner_question"));
