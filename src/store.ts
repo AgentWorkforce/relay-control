@@ -2617,8 +2617,8 @@ export class ControlPlaneStore {
       }
       await tx.query(
         `INSERT INTO fleet_node_owners
-          (id, workspace_id, organization_id, relaycast_workspace_id, node_id, node_name, user_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7)`,
+          (id, workspace_id, organization_id, relaycast_workspace_id, node_id, node_name, user_id, created_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, clock_timestamp())`,
         [randomUUID(), input.workspaceId, input.organizationId, input.relaycastWorkspaceId,
           input.nodeId, input.nodeName, input.userId],
       );

@@ -2,6 +2,8 @@
 -- signed Claude session with the same UUID. Keep separate binding tables.
 ALTER TABLE spawned_desktop_actors ADD COLUMN spawn_id uuid REFERENCES relay_spawns(id) ON DELETE CASCADE;
 CREATE TABLE spawned_claude_actors (
+  -- A replacement snapshot must not inherit a prior credential's rekey backup.
+  id uuid NOT NULL UNIQUE DEFAULT gen_random_uuid(),
   node_claim_id uuid NOT NULL REFERENCES fleet_node_owners(id) ON DELETE CASCADE,
   spawn_id uuid NOT NULL REFERENCES relay_spawns(id) ON DELETE CASCADE,
   workspace_id uuid NOT NULL,

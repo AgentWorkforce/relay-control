@@ -267,7 +267,7 @@ async function verify(
       addresses.add(item.address);
       agents.add(item.agent_id);
       if (native?.kind === "codex") count(registrations, native.id);
-      if (native?.kind === "codex" || native?.kind === "claude") count(workerSessions, native.id);
+      if (native?.kind === "codex" || native?.kind === "claude") count(workerSessions, `${native.kind}:${native.id}`);
     }
   }
   const skip = (item: Identity, cause: SkipCause) => {
@@ -281,7 +281,8 @@ async function verify(
   for (const item of items) {
     const native = item.native_session;
     if (item.spawn_node_id) {
-      if (gate || (native?.kind !== "codex" && native?.kind !== "claude") || workerSessions.get(native.id) !== 1 || senders.has(native.id)) {
+      if (gate || (native?.kind !== "codex" && native?.kind !== "claude") ||
+          workerSessions.get(`${native.kind}:${native.id}`) !== 1 || (native.kind === "codex" && senders.has(native.id))) {
         skip(item, { reason: "unverified", check: "spawn_scope" });
         continue;
       }

@@ -1118,3 +1118,36 @@ test("a Codex launch needs its original claim and cannot inherit a replacement",
   assert.equal((await sync()).body.synced, 0);
   assert.match(error(await f.call("relay_status", {}, thread)), /not synced/);
 });
+
+test("the same native UUID in a different provider does not suppress a scoped Codex worker", async t => {
+  const f = await spawnedFixture(t);
+  const other = { ...f.ordinary, native_session: { kind: "claude", id: f.thread } };
+  const result = await request(f.env.origin, identitiesPath(f.env.workspaceId), { method: "PUT",
+    token: f.parent.accessToken, body: { source_id: f.sourceId, identities: [other, f.scoped] } });
+  assert.equal(result.body.synced, 2, result.raw);
+  assert.equal(value(await f.call("relay_status", {}, f.thread)).address, f.scoped.address);
+});
+
+test("a replacement claim cannot inherit a launch recorded while its transaction was waiting", async t => {
+  const f = await spawnedFixture(t);
+  const { env, scoped } = f;
+  const db = env.database, transaction = db.transaction.bind(db);
+  const invocation = randomUUID();
+  await db.query("DELETE FROM fleet_node_owners WHERE id=$1", [f.claimId]);
+  // Put the journal timestamp between transaction start and claim insertion.
+  // The previous now() default would make this claim look as old as the launch.
+  db.transaction = run => transaction(async tx => {
+    await recordWorkerLaunch(tx, f, "codex", invocation);
+    await tx.query("SELECT pg_sleep(0.01)");
+    return run(tx);
+  });
+  try {
+    await env.store.claimNode({ workspaceId: env.workspaceId, organizationId: env.orgId,
+      relaycastWorkspaceId: "rw_primary", userId: env.ownerId, nodeId: scoped.spawn_node_id, nodeName: "replacement" });
+  } finally {
+    db.transaction = transaction;
+  }
+  const result = await request(env.origin, identitiesPath(env.workspaceId), { method: "PUT",
+    token: f.parent.accessToken, body: { source_id: f.sourceId, identities: [{ ...scoped, spawn_invocation_id: invocation }] } });
+  assert.equal(result.body.synced, 0, result.raw);
+});

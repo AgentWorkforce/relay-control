@@ -12,10 +12,10 @@ Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 179 tables and 3,260 logical catalogue objects.
+The mandatory inventory has 179 tables and 3,263 logical catalogue objects.
 
-0138 adds 21 catalogue objects for scoped worker identity. The Claude
-binding adds one table, eleven columns, four constraints and three indexes.
+0138 adds 24 catalogue objects for scoped worker identity. The Claude
+binding adds one table, twelve columns, five constraints and four indexes.
 The Codex binding gains a nullable launch ID and its foreign key. The
 disposable PostgreSQL 15 candidate preserves all 3,239 prior definitions
 and 134 migration hashes.
