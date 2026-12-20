@@ -254,3 +254,14 @@ inboxes with a working wake link and a pending post older than 30 seconds
 The same sweep then releases the relay identities of deleted inboxes' agent
 links (`releaseOrphanedAgentLinks`).
 A permanent refusal (the hook was revoked) marks the link broken instead.
+
+### Claude Code HTTP push
+
+With the events shim enabled, use the inbox's private MCP URL. Treat that URL
+as a credential. A 2026-07-28 client can call `server/discover`, `tools/list`
+and `events/list`, then open `events/stream` for `webhook.received` with
+empty arguments and a null cursor. Keep the last processed cursor for that
+inbox and pass it with `maxAgeMs` on reconnect. Check the active frame for
+truncation and close the HTTP stream to cancel. No callback is required.
+This observes only posts to that inbox. The ChatGPT Relay DM endpoint has
+separate authorization and does not provide this stream.
