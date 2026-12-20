@@ -629,11 +629,20 @@ function createRelayService(context: McpContext) {
     return linked;
   }
 
-  async function spawnedDesktop(query: SqlExecutor = executor) {
+  function scopedNative() {
     const native = desktopCall.nativeSession;
-    if (!managed || gate || desktopCall.provider !== "codex" || native?.kind !== "codex") return null;
+    if (!managed || gate || !native || desktopCall.provider !== native.kind) return null;
+    if (native.kind === "codex" || (native.kind === "claude" && desktopCall.nativeSourceId)) {
+      return { kind: native.kind, threadId: native.id, sourceId: desktopCall.nativeSourceId };
+    }
+    return null;
+  }
+
+  async function spawnedDesktop(query: SqlExecutor = executor) {
+    const native = scopedNative();
+    if (!native) return null;
     const actor = await resolveSpawnedDesktopActor({ database: query, keyring, client, workspaceId, userId,
-      relayWorkspaceId, threadId: native.id, sourceId: desktopCall.nativeSourceId, workspaceKey: key });
+      relayWorkspaceId, ...native, workspaceKey: key });
     return actor && { ...actor, desktop: true as const, spawned: true as const };
   }
 
@@ -1783,11 +1792,11 @@ function createRelayService(context: McpContext) {
   type CardIdentity = OwnerRequester & { linked: "desktop" | "hosted"; kind: string; gated?: { token: string } };
 
   async function verifyRequesterCustody(tx: SqlExecutor, requester: OwnerRequester): Promise<boolean> {
-    const native = desktopCall.nativeSession;
-    if (!requester.spawned || !managed || gate || desktopCall.provider !== "codex" || native?.kind !== "codex") return false;
+    const native = scopedNative();
+    if (!requester.spawned || !native) return false;
     if (!context.verifyRequesterCredential || !await context.verifyRequesterCredential(tx)) return false;
     return verifySpawnedDesktopActorInTransaction({ workspaceId,userId,relayWorkspaceId,
-      threadId:native.id,sourceId:desktopCall.nativeSourceId },requester,tx);
+      ...native },requester,tx);
   }
 
   /** Cards stay on the original native registration, even when status reports a distinct Codex DM sender. */
