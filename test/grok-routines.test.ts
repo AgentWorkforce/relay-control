@@ -198,6 +198,11 @@ test("accepts webhook secrets in either form and sends only Bearer authenticatio
   const key = "whsec_fake_routine_key_+/AA==";
   assert.deepEqual(parseGrokRoutineDetails(`${URL} Secret: ${key}`), { webhookUrl: URL, apiKey: key });
   assert.throws(() => parseGrokRoutineDetails(`${URL} ${key} ${KEY}`));
+  // A key ending a sentence keeps working; an overlong or over-padded key is refused, not truncated.
+  assert.deepEqual(parseGrokRoutineDetails(`${URL}\nAuthorization: Bearer ${KEY}.`), { webhookUrl: URL, apiKey: KEY });
+  assert.deepEqual(parseGrokRoutineDetails(`${URL}\nSecret: ${key}.`), { webhookUrl: URL, apiKey: key });
+  assert.throws(() => parseGrokRoutineDetails(`${URL} ${key}=`));
+  assert.throws(() => parseGrokRoutineDetails(`${URL} crsr_${"a".repeat(513)}`));
   assert.throws(() => parseGrokRoutineCredentials(URL, "whsec_short"), error =>
     error instanceof Error && !error.message.includes("whsec_short"));
   const f = await fixture(t, "/mcp");

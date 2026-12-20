@@ -180,3 +180,12 @@ test("redacts entire routine webhook secrets", () => {
   assert.ok(!scrubFreeText(key).includes("suffix"));
   assert.ok(!JSON.stringify(scrubPayload({ nested: [key] })).includes("suffix"));
 });
+
+test("sibling keys holding distinct webhook secrets keep every value", () => {
+  const first = "whsec_0123456789abcdef+/first==";
+  const second = "whsec_fedcba9876543210+/second=";
+  const { value } = scrubPayload({ diagnostics: { [first]: 503, [second]: 200 } });
+  const text = JSON.stringify(value);
+  assert.ok(!text.includes("first") && !text.includes("second"), "neither credential survives");
+  assert.deepEqual(Object.values((value as { diagnostics: Record<string, number> }).diagnostics).sort(), [200, 503]);
+});

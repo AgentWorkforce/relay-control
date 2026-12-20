@@ -37,11 +37,26 @@ function maskWebhookKey(text: string): string {
   return text.replace(/\bwhsec_[A-Za-z0-9_+/-]{8,}={0,2}/g, REDACTED);
 }
 
+// Sibling keys that mask to the same name are all kept, with scrubJson's
+// " (2)", " (3)"… suffixes, so no entry is silently overwritten.
 function maskWebhookKeys(value: unknown): unknown {
   if (typeof value === "string") return maskWebhookKey(value);
   if (Array.isArray(value)) return value.map(maskWebhookKeys);
   if (!value || typeof value !== "object") return value;
-  return Object.fromEntries(Object.entries(value).map(([key, item]) => [maskWebhookKey(key), maskWebhookKeys(item)]));
+  const output: Record<string, unknown> = {};
+  const nextSuffix = new Map<string, number>();
+  for (const [key, item] of Object.entries(value)) {
+    const base = maskWebhookKey(key);
+    let name = base;
+    if (Object.hasOwn(output, name)) {
+      let n = nextSuffix.get(base) ?? 2;
+      while (Object.hasOwn(output, `${base} (${n})`)) n++;
+      name = `${base} (${n})`;
+      nextSuffix.set(base, n + 1);
+    }
+    output[name] = maskWebhookKeys(item);
+  }
+  return output;
 }
 
 function bounded(value: string): string {

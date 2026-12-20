@@ -97,8 +97,12 @@ export function parseGrokRoutineDetails(raw: unknown): { webhookUrl: string; api
   if (urls.length !== 1) {
     throw new RoutineConfigError("routine_details must include one routine webhook URL.");
   }
-  const keys = [...text.matchAll(/(?:^|[\s:=`"'])((?:crsr|whsec)_[^\s`"',;]+)(?=$|[\s`"',;])/gmu)]
-    .map((match) => match[1]!);
+  // Each prefix uses its own key alphabet as the boundary, so punctuation
+  // after a key (a sentence's period) ends it and an overlong key is refused.
+  const keys = [
+    ...text.matchAll(/(?:^|[^A-Za-z0-9_-])(crsr_[A-Za-z0-9_-]{16,512})(?=$|[^A-Za-z0-9_-])/gmu),
+    ...text.matchAll(/(?:^|[^A-Za-z0-9_+/=-])(whsec_[A-Za-z0-9_+/-]{16,512}={0,2})(?=$|[^A-Za-z0-9_+/=-])/gmu),
+  ].map((match) => match[1]!);
   if (keys.length !== 1) {
     throw new RoutineConfigError("routine_details must include one routine key (whsec_ or crsr_).");
   }
