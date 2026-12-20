@@ -42,149 +42,170 @@ Fields Control reads (names and types are defined by the pipeline RFC):
 
 There is no generation in v1. The pipeline cannot currently prove one from a
 directory insert, upload nonce or origin. Any key that has ever had a fence is
-permanently ineligible for a default (see Fences).
+permanently ineligible for a default (see "Ledger, fences and obligations").
 
 ## Where the audience lives
 
-Control does not store a session's audience. Relaygate does: the session's
-mode, ACL and per-person grants as a runtime policy with a monotonically
-increasing version. Version 0 means no runtime policy has ever been written.
-Every change appends an immutable history row with its actor, version and an
-optional content-free `reason`. Because relaygate's `sessionDefaults` are
-already private (600), a manual "Private" on an untouched session can be a
-no-op at relaygate and leave the version at 0. Relaygate alone therefore
-cannot show that someone chose Private. Control keeps a durable per-key
-ledger, and every writer checks it before calling relaygate.
+Control does not store a session's audience. Relaygate does. These facts about
+relaygate main (3e5037f) shape the design:
+
+- `putSessionAccess` runs in one `BEGIN IMMEDIATE` transaction. It compares
+  `expectedVersion` with the stored version (0 when no runtime policy
+  exists), writes version + 1, and appends a history row with `actor_id`,
+  `version`, before/after and `reason`. A successful write at
+  `expectedVersion: 0` therefore closes the window for good: no later
+  version-0 write can succeed.
+- Control forwards manual changes with the acting person's own read token.
+  That reaches relaygate's owner or narrower path, which **refuses a write
+  that changes nothing** (403). On an untouched session, whose
+  `sessionDefaults` are already private (600), a manual "Private" is exactly
+  such a write. Today it leaves the version at 0, and a delayed default could
+  still land.
+- An empty history at version 0 proves only that no write has committed
+  *yet*. A request can still be in flight, and relaygate offers no
+  cancellation.
+
+So the design has to (a) advance the remote version for every manual or
+erase intent, even when the policy does not change, and (b) never treat
+local state or an empty history as proof that remote access matches.
+
+## Relaygate changes this needs
+
+These are prerequisites. Wiring waits for them.
+
+1. **Remote deny fence.** An owner or narrower PATCH that changes nothing
+   is accepted when it names `expectedVersion` and `fence: true`. It writes a
+   new version with the same effective policy and a history row attributed
+   to that person. This is the only new capability, and it grants nothing.
+2. **Defaults writer.** A dedicated relaygate principal for Control's
+   default writes. It may PATCH only at `expectedVersion: 0`, only to the
+   audiences `defaultAudienceFor` can return, on sessions bound to the event's
+   workspace. It may read access history. Attribution then rests on a trusted
+   actor, not on a caller-supplied `reason`.
+3. **Erase keeps the version.** After an erase, relaygate must keep the
+   session's access row, or a tombstone with its version, so that a delayed
+   version-0 write fails.
+
+## Ledger, fences and obligations
+
+Two tables with separate jobs: terminal *intent*, and outstanding remote
+*work*.
 
 ```
-session_audience_init
-  org_id, workspace_id, harness, canonical_session_id   -- unique: the creation key
+session_audience_init            -- intent; one row per creation key
+  org_id, workspace_id, harness, canonical_session_id   -- unique
   event_id                                              -- unique, nullable
-  state   'pending' | 'applying' | 'applied' | 'private'
-        | 'manual' | 'suppressed' | 'unresolved'
-  decision          -- the resolved audience, immutable once written
-  decision_inputs   -- default setting and team snapshot as of accepted_at
-  reason            -- why private, manual, suppressed or unresolved; no content
-  fence_at, decided_at, attempts
+  state     'pending' | 'applying' | 'applied' | 'private'
+          | 'manual' | 'suppressed' | 'unresolved'
+  decision, decision_inputs, reason, decided_at
+
+session_audience_obligations     -- remote work not yet proven done
+  key (as above), kind  'default_write' | 'fence' | 'revoke'
+  target_policy           -- for fence/revoke: the latest terminal intent
+  last_seen_version, attempts, created_at, proven_at
 ```
 
-`org_id` is part of the key. Control does not rely on workspace ids being
-unique across orgs.
-
-## Fences
-
-A **fence** is a ledger row in `manual` or `suppressed`. It is committed in
-its own transaction **before** any relaygate call. It is keyed by the
-creation key, so it exists even when no event has arrived and the event id
-is unknown. Aliases resolve to the canonical key before the fence is written.
-A late alias merge propagates the fence to the merged key before access is
-granted. A fence is terminal: no state leaves `manual` or `suppressed` for a
-default.
-
-All writers for one key are serialized on the ledger row: a row lock taken
-for the state transition, never held across external I/O.
+- **Key:** `org_id` is part of it. There is no generation in v1. Once a key
+  has had any fence, it never gets a default.
+- **Fence:** a `manual` or `suppressed` intent. It is committed, together with
+  a `fence` (or `revoke`) obligation, in its own transaction **before** any
+  relaygate call. It exists even when no event has arrived. Aliases resolve
+  to the canonical key, and a late merge copies the fence and obligation
+  before access is granted. A fence is terminal.
+- **Obligation:** recovery scans obligations, not intent states. An
+  obligation is cleared (`proven_at`) only when relaygate's history proves the
+  remote state. A later manual change updates `target_policy` on the open
+  obligation; it never opens a second one.
+- **Serialization:** all writers for one key take the intent row's lock for
+  each state transition. The lock is never held across external I/O.
 
 ## Consuming the event
 
-1. **Claim (transaction 1).** Look up the row by `event_id` or creation key,
-   whichever exists.
-   - A row with the same `event_id`: stop. Redelivery is a no-op.
-   - A different `event_id` for the same key, or a fence: stop, and record
-     the reason.
-   - Otherwise insert `pending`.
-2. **Decide (transaction 1, continued).** Check eligibility as above. Then
-   resolve the default as of `accepted_at` from the history of the workspace
-   setting and team membership:
-   - `single_team` applies only with exactly one team; teams are never
-     unioned;
-   - a guest never gets `workspace`;
-   - missing history means private.
+1. **Claim and decide (transaction 1).**
+   - A row with the same `event_id`: stop, since redelivery is a no-op.
+   - A different `event_id` for the key, or a fence: stop and record why.
+   - Otherwise check eligibility, then resolve the default as of
+     `accepted_at` from the history of the workspace setting and team
+     membership. `single_team` applies only with exactly one team, teams are
+     never unioned, a guest never gets `workspace`, and missing history means
+     private.
+   - Store `decision` and `decision_inputs`. A private decision ends here
+     with state `private` and no remote write, because `sessionDefaults` are
+     already private and nothing was armed.
+2. **Arm (transaction 2).** Under the row lock, re-check the fence. Set
+   `applying` and open a `default_write` obligation, then commit.
+3. **Write, once.** The defaults writer PATCHes with `expectedVersion: 0`,
+   the workspace and directory version, and
+   `reason: "session.created.v1:<event_id>"`. This PATCH is **never
+   retried**.
+   - 200: go to step 4.
+   - 409 version conflict: someone wrote first. The intent becomes
+     `manual`, and the obligation is proven by the conflicting version.
+   - 409 `directory_stale`, before relaygate wrote anything: re-check the
+     fence, re-read the directory, and make one new attempt with the same
+     body. Relaygate refuses this case without writing, so the first attempt
+     cannot land later.
+   - Anything else (timeout, 5xx, lost response): leave the obligation open
+     and go to recovery.
+4. **Confirm (transaction 3).** Under the row lock, if there is no fence,
+   set `applied` and prove the obligation from the returned version. If a
+   fence exists, the fence's own obligation now has work to do (see below).
 
-   Store `decision` and `decision_inputs`, then commit. If the decision is
-   private, the state is `private` and relaygate is not called. Private needs
-   no remote write because `sessionDefaults` are private.
-3. **Arm (transaction 2).** Re-check the fence under the row lock, set
-   `applying` and commit. From here a manual writer that commits a fence
-   knows a default PATCH may be in flight (see Reconciliation).
-4. **Write.** PATCH relaygate with:
-   - `expectedVersion: 0`, so it applies only if no runtime policy was ever
-     written;
-   - the workspace and the directory version;
-   - `reason: "session.created.v1:<event_id>"`, which makes the write
-     attributable in relaygate's history.
+## Recovery
 
-   The outcomes:
+Recovery reads relaygate's access history for each open obligation.
+Attribution requires all three: the defaults writer as `actor_id`, the exact
+`reason`, and the session id of the key.
 
-   | Relaygate answer | Next |
-   | --- | --- |
-   | 200 | Step 5 |
-   | 409 version conflict | `manual`: someone else wrote first |
-   | 409 `directory_stale` | Re-read the directory, re-check the fence, retry once |
-   | Timeout, 5xx or lost response | Leave `applying` for recovery |
+- **`default_write` open, history has our write:** prove it. If there is no
+  fence, set `applied`.
+- **`default_write` open, version still 0:** the PATCH may still be in
+  flight, and it is not retried. If there is no fence, the intent is
+  `unresolved`, which only means the intended default may or may not apply
+  later. If there is a fence, its `fence` obligation closes the window (below).
+- **`fence` or `revoke` open:** write `target_policy` through the person's
+  fence (relaygate change 1) at `expectedVersion` = the version last seen.
+  - Success at version ≥ 1 proves the obligation, and no version-0 default
+    can land after it.
+  - A 409 means something landed in between, possibly the delayed default.
+    Re-read history and repeat at the new version.
+  - Only a confirmed write of the terminal intent proves a fence or revoke
+    obligation.
 
-5. **Confirm (transaction 3).** Under the row lock: if the row is still
-   `applying`, set it `applied`. If a fence was committed meanwhile, run
-   Reconciliation.
+An `unresolved` label never stands in for remote denial. Where denial
+matters (a fence), the open obligation keeps writing until history proves
+it. Where there is no fence, the worst case is that the intended default
+applies late.
 
-## Recovery and lost responses
-
-A row in `pending` or `applying` past a bound is recovered. Recovery reuses
-the stored `decision` and never re-resolves it against current policy.
-
-- **`pending`:** the decision is committed with the claim, so recovery
-  continues at step 3. A crash before transaction 1 commits leaves no row; the
-  pipeline's redelivery of the same event starts again at step 1.
-- **`applying`:** read relaygate's access history for the session (Control's
-  service principal must be in `sessionAccessAdmins`):
-  - A row whose `reason` is `session.created.v1:<event_id>`: our write
-    landed. Go to step 5.
-  - Version still 0 and no such row: our write did not land. Re-check the
-    fence and retry step 4.
-  - Any other combination, or history that cannot be read: `unresolved`.
-
-`unresolved` is a fail-closed state, never relabelled `private` on retry
-exhaustion. The default is never attempted again. The row is reported to
-operators until history proves which write landed. If that write was ours
-and a fence exists, Reconciliation narrows it.
-
-## Reconciliation (a fence that loses a race)
+## Manual choices win
 
 Every audience write through Control (the PATCH route, MCP, an admin
-narrowing) commits a `manual` fence before its own relaygate call. If the
-row was `applying`, a default PATCH may already be in flight, and
-`expectedVersion` cannot stop one that relaygate has already accepted. After
-the manual write, and again in step 5 or recovery, Control checks history.
-If the default write landed after the manual one, Control re-issues the
-manual choice with `expectedVersion` set to the default's version. A manual
-Private therefore always ends private, whichever PATCH relaygate took first.
+narrowing):
 
-**Relaygate dependency, to verify before wiring:** that `expectedVersion: 0`
-is checked in the same transaction as the write; that history rows carry
-`reason` exactly; and that Control's principal can read history. If any of
-these fails, wiring waits for a relaygate change. Control does not rely on
-`expectedVersion` alone.
+1. commits `manual` and a `fence` obligation whose target is the requested
+   policy;
+2. PATCHes with `expectedVersion` = the version it read. If that version is
+   0 and the policy is unchanged, it uses `fence: true`;
+3. proves the obligation from a 200. On a 409 or an uncertain answer,
+   recovery carries it on.
+
+A manual Private on an untouched session therefore always advances the
+remote version. Whichever of it and a delayed default commits first, the
+other conflicts. If the default committed first, the obligation overwrites
+it.
 
 ## Erasure
 
-The two orders behave differently.
+- **Erase before the event, or before `applying`:** commit `suppressed` and
+  a `revoke` obligation on the key and every alias before erasure starts.
+  The revoke writes a private policy through the fence, at
+  `expectedVersion: 0`. From then on no default can land.
+- **Erase after `applying` or `applied`:** the same `revoke` obligation,
+  written at the current version. The erase is reported complete only after
+  history proves the private policy, which needs relaygate change 3. A delayed
+  version-0 default then fails.
 
-- **Erase before the event, or before `applying`:** Control commits a
-  `suppressed` fence on the key, and on every alias, before erasure starts.
-  Step 1 or step 3 then stops, so no grant is ever written. An event that
-  arrives later for the same key stays suppressed.
-- **Erase after `applying` or `applied`:** Control cannot promise that no
-  write happened. It commits `suppressed`, then removes access: it PATCHes
-  the session to private with no ACL or per-person grants, as part of the
-  erase, and confirms the result through relaygate's history. Only then is
-  the erase reported complete. A delayed default PATCH carries
-  `expectedVersion: 0`, so it fails against the erase write's version and
-  cannot bring access back. That holds only if relaygate keeps the session's
-  version through erasure.
-
-**Relaygate dependency:** after an erase, relaygate must not accept a PATCH
-that recreates a runtime policy for that session at version 0. If relaygate
-cannot fence an older in-flight write, reusing a key stays disabled, as it
-is in v1. The ledger keeps ids and state only, as session-erasure.md allows.
+The ledger keeps ids and state only, as session-erasure.md allows.
 
 ## History Control has to add
 
@@ -204,13 +225,15 @@ sessions accepted before the history exists are private.
 | Redelivery of the original creation event | Same `event_id`, so it is a no-op; at most one relaygate write |
 | Replay or reconstruction of an existing session | Never `live`, so never applied; a different `event_id` for a claimed key stops |
 | Crash before the claim and decision commit | No row; redelivery of the same event decides it once, as of `accepted_at` |
-| Crash, or a lost response, after relaygate accepted the PATCH | History shows the `reason`, so the row becomes `applied`; it is never written twice or marked private |
+| Crash, or a lost response, after relaygate accepted the PATCH | History shows the defaults writer, `reason` and key, so the obligation is proven; never written twice or marked private |
 | Manual Private before the event | Fence, so no write |
-| Manual Private while a default PATCH is in flight | Reconciliation leaves the session private |
-| Manual Private that relaygate treats as a no-op (version stays 0) | The fence alone stops the default |
+| Manual Private while a default PATCH is in flight | The fence obligation leaves the session private |
+| Manual Private on an untouched session, which relaygate would treat as a no-op | The fence write advances the version, so no later default lands |
+| Default PATCH paused after arm; manual Private commits its fence; the default then lands and its response is lost | The fence obligation sees a 409 or our write in history, overwrites it to private and is proven only then |
+| Uncertain default PATCH with empty history | Not retried; with a fence the obligation closes the window, without one the intent stays `unresolved` |
 | Late alias merge | The fence propagates; no new event, no widening, no reapplied default |
 | Erase before the event | `suppressed`; no write, including a delayed PATCH |
-| Erase after apply | Access removed and confirmed; a delayed PATCH fails on version |
+| Erase after apply, or an erase whose revoke response is lost | Revoke obligation proven from history before the erase reports complete; a delayed PATCH fails on version |
 | A delayed old event for a session recreated under the same key at version 0 | The key is fenced; no default |
 | Default setting or team membership changes between `accepted_at` and consume | The decision uses the `accepted_at` snapshot |
 | Default setting or team history missing for `accepted_at` | Private |
@@ -218,5 +241,5 @@ sessions accepted before the history exists are private.
 ## Out of scope
 
 Reclassifying historical sessions, reusing a key after erasure, and any
-deploy. Changes to relaygate's contract are out of scope unless the
-relaygate dependencies above fail.
+deploy. The three relaygate changes above are prerequisites with their own
+review in relaygate.
