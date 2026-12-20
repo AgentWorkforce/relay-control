@@ -116,8 +116,9 @@ export async function enforceInboxCreationRate(tx: InboxSql, owner: InboxOwner, 
     throw new InboxError("inbox_request_rate_limit",429);
   }
 }
-export async function enqueueInboxAlerts(tx: InboxSql, owner: InboxOwner, id: string, severity: string): Promise<void> {
-  if (severity !== "urgent" && severity !== "blocking") return;
+export async function enqueueInboxAlerts(tx: InboxSql, owner: InboxOwner, id: string, severity: string, kind: "approval" | "question"): Promise<void> {
+  // Every approval needs owner attention; questions retain their severity gate.
+  if (kind === "question" && severity !== "urgent" && severity !== "blocking") return;
   for (const destination of ["desktop", "mobile"]) await tx.query(
     `INSERT INTO human_inbox_outbox (id,workspace_id,owner_user_id,request_id,destination)
       VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`,
@@ -133,7 +134,7 @@ export class OwnerInbox {
   }
   private async authorize(tx: InboxSql, owner: InboxOwner, actor: InboxActor, human = false) {
     if (human && actor.kind !== "owner") throw new InboxError("human_confirmation_required", 403);
-    if (!await actor.authorize(tx) || !await this.deps.member(tx, owner)) throw new InboxError("not_found", 404);
+    if (!await this.deps.member(tx, owner) || !await actor.authorize(tx)) throw new InboxError("not_found", 404);
   }
   private async refusal(tx: InboxSql, owner: InboxOwner, id: string, actor: InboxActor, code: string, status: number) {
     // Call only after an authorized owner-scoped lookup; outsiders never

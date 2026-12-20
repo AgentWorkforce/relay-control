@@ -14,7 +14,7 @@ import { JSONRPCRequestSchema } from "@modelcontextprotocol/sdk/types.js";
 import { AGENT_IDENTITY_SCOPE, ApiTokenStore } from "../admin/api-tokens.js";
 import { STAFF_READ_GRANT_PREFIX, StaffReadGrants } from "../admin/staff-read-grants.js";
 import { cookieRequestAllowed } from "../auth/device-approval.js";
-import { DesktopMcpCredentials } from "../auth/desktop-mcp-credentials.js";
+import { DesktopMcpCredentials, lockDesktopMcpCredential } from "../auth/desktop-mcp-credentials.js";
 import { delegationQuoteSecret, type SelfhostConfig } from "../config.js";
 import { mcpOAuthActive } from "./oauth/config.js";
 import { hashSecret, secureEqual } from "../crypto.js";
@@ -28,6 +28,7 @@ import { createRelaycastClient } from "../messaging/relaycast.js";
 import { relayLaunchCheck } from "./relay-launch-check.js";
 import { providerStatuses, type ProviderProbes } from "../providers/registry.js";
 import type { ControlPlaneStore, Principal } from "../store.js";
+import { workspaceAudienceSettings } from "../teams/directory-sync.js";
 import { AGENT_IDENTITY_TOOLS, MCP_FACADE, STAFF_READ_GRANT_TOOLS, type McpAuthMode } from "./catalog.js";
 import { hasProviderManagementProfile, PROVIDER_MANAGEMENT_PROFILE } from "./provider-management-profile.js";
 import { historyReadable, historyReader, sessionAccessDeps, type McpContext, type McpMember, type McpWorkspace } from "./context.js";
@@ -273,7 +274,7 @@ export function createMcpHandler(input: {
   const oauthSessions = mcpOAuthActive(config) ? input.oauthSessions : undefined;
   const oauthProtocol = oauthSessions?.options.protocol;
   const chatEvents = oauthProtocol?.mcpOAuthResourceAvailable(CHATGPT_EVENTS_PATH)
-    ? new ChatEvents(store.database, config.encryptionKeyring, input.now, Boolean(config.mcpOAuth?.providerEventsToken)) : null;
+    ? new ChatEvents(store.database, config.encryptionKeyring, input.now, Boolean(config.mcpOAuth?.providerEventsToken), input.fetchImpl) : null;
   const matches = (path: string) => path === MCP_FACADE.path
     || Boolean(oauthSessions && (path === "/mcp" || path === "/cloud/mcp"))
     || Boolean(chatEvents && (path === CHATGPT_EVENTS_PATH || path === "/cloud" + CHATGPT_EVENTS_PATH));
@@ -591,7 +592,8 @@ export function createMcpHandler(input: {
     // identity), on a relaygate read path.
     const sessionAccess = !oauth && personOnly && provider === undefined && sessionAccessConfigured(config) &&
       token.startsWith("sh_at_") && principal.scopes.includes("rth:read") && !principal.pendingHandoff
-      ? sessionAccessDeps(config, principal, workspace, token, members) : undefined;
+      ? sessionAccessDeps(config, principal, workspace, token, members,
+        async () => (await workspaceAudienceSettings(store.database, workspace.id)).teamSync) : undefined;
     // A Claude Code on the web session names itself; anything that is not a
     // session id is ignored, never an error (as Cloud's shared-sessions route).
     const rawWebSession = request.headers["x-agent-relay-web-session"];
@@ -612,6 +614,8 @@ export function createMcpHandler(input: {
       now: input.now,
       ...(chatEvents ? { chatEventsEndpoint: new URL(`/cloud${CHATGPT_EVENTS_PATH}`, config.publicBaseUrl).href } : {}),
       desktopCall,
+      verifyRequesterCredential: tx => provider === "codex" || provider === "claude"
+        ? lockDesktopMcpCredential(tx,token,principal,provider) : Promise.resolve(false),
       ...((body as { method?: unknown } | null)?.method === "tools/list" ? { listingTools: true } : {}),
       ...(oauth ? { oauth } : {}),
       ...(agentIdentity ? { agentIdentity } : {}),

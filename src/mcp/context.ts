@@ -61,6 +61,9 @@ export type McpContext = {
   now?: () => Date;
   chatEventsEndpoint?: string;
   desktopCall: DesktopCallContext;
+  /** Server-bound exact bearer recheck. Scoped worker inbox transactions fail
+   * closed if the runtime did not supply this credential adapter. */
+  verifyRequesterCredential?: (tx: SqlExecutor) => Promise<boolean>;
   /** This request is tools/list. A desktop-managed chat is not offered a choice of actor there. */
   listingTools?: boolean;
   /** Present only after the MCP-only OAuth resolver admits its exact resource. */
@@ -328,6 +331,7 @@ export function sessionAccessDeps(
   workspace: McpWorkspace,
   callerToken: string,
   members: () => Promise<McpMember[]>,
+  scopedWorkspace?: () => Promise<boolean>,
 ): AccessDeps {
   const identity = {
     userId: principal.userId,
@@ -338,7 +342,7 @@ export function sessionAccessDeps(
     readerKind: "mcp" as const,
   };
   const marker = mcpReaderMarker(config.sessionReadApi.secret);
-  return { send: request => accessViaSessionRead(config, identity, request, marker), members };
+  return { send: request => accessViaSessionRead(config, identity, request, marker), members, ...(scopedWorkspace ? { scopedWorkspace } : {}) };
 }
 
 export function toolError(error: unknown, options: { correlationId?: string } = {}) {

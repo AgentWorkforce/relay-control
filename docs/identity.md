@@ -1219,6 +1219,13 @@ It can:
   `subscribe_relay_channel`, `unsubscribe_relay_channel`,
   `post_relay_channel`, `read_relay_channel`) and `describe_capabilities`,
   which reports `auth_mode: "agent_identity"`;
+- use `ask_owner_question` and `get_owner_question` when the owner inbox is
+  enabled, before or after joining Relay. New questions go to the identity's
+  original creator while they are a workspace member, or to the longest-serving
+  organization owner with current access to the workspace. Polling and replay
+  require the original recipient to retain workspace access. If they have left,
+  use a new idempotency key to submit a new question. Use `blocking` when work has
+  stopped and `urgent` when the decision is time-sensitive;
 - act only as its own agent. `join_relay` with no arguments joins as that
   agent. A `join_relay` `name`, or an `as` on any other tool, must equal the
   token's name, ignoring letter case (`name` accepts only lowercase letters,

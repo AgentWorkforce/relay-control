@@ -187,14 +187,15 @@ test("bounded routine work waits for every active worker before rethrowing a fai
 test("Cloud copy: one-paste setup, one Cloud-shaped wake per message, acknowledgement after commit, get_event app block", async t => {
   const f = await fixture(t);
   await f.tool("connect_grok_bot_routine");
-  const saved = await f.setup("POST", { routine_details: `curl -X POST ${URL} -H "Authorization: Bearer ${KEY}"`, reply_mode: "notes-only" });
+  const webhookKey = KEY.replace("crsr_", "whsec_");
+  const saved = await f.setup("POST", { routine_details: `curl -X POST ${URL} -H "Authorization: Bearer ${webhookKey}"`, reply_mode: "notes-only" });
   assert.equal(saved.status, 200);
   await f.message();
   await f.routines.tick();
   assert.equal(f.calls.length, 1);
   const wake = f.calls[0]!;
   assert.equal(wake.url, URL);
-  assert.equal(wake.headers.get("authorization"), `Bearer ${KEY}`);
+  assert.equal(wake.headers.get("authorization"), `Bearer ${webhookKey}`);
   assert.equal(wake.headers.get("x-mcp-subscription-id"), f.owner.grantId);
   assert.match(wake.body.eventId, /^evt_[a-f0-9]{32}$/);
   assert.equal(wake.headers.get("webhook-id"), wake.body.eventId);

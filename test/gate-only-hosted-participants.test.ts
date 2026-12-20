@@ -80,6 +80,7 @@ function relaygate(control: { origin: () => string }) {
     url: GATE,
     fetch: (relaycast, world) => (async (input: string | URL | Request, init?: RequestInit) => {
       const url = new URL(String(input instanceof Request ? input.url : input));
+      if (url.hostname === "connectors.api.openai.com") return Response.json({ challenge: JSON.parse(String(init?.body)).challenge });
       const method = init?.method ?? "GET";
       const headers = new Headers(init?.headers);
       const bearer = (headers.get("authorization") ?? "").replace(/^Bearer /, "");

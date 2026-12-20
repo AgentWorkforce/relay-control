@@ -200,7 +200,7 @@ async function fixture(t: TestContext) {
   };
   return {
     database, keyring, enc, dec, relaycast, deps, logs, secrets, tokens, ids, read, workspaceKey, snapshot,
-    org, otherOrg, workspace, sharedWorkspace, otherWorkspace, legacyKey, otherKey,
+    user, org, otherOrg, workspace, sharedWorkspace, otherWorkspace, legacyKey, otherKey,
   };
 }
 
@@ -222,6 +222,7 @@ test("covers every Relaycast credential column", () => {
       "person_identities.token_ciphertext",
       "hosted_relay_participants.token_ciphertext",
       "desktop_relay_identities.token_ciphertext",
+      "spawned_claude_actors.token_ciphertext",
       "amp_bindings.token_ciphertext",
       "factory_bindings.hosted_token_envelope",
       "capy_bindings.token_ciphertext",
@@ -722,4 +723,29 @@ test("purge counts rows restored by undo", async (t) => {
   const report = await purgeRelaycastRekey(f.deps, run.runId!, { confirm: true });
   assert.equal(report.restored, 11);
   assert.equal(report.purged, 11);
+});
+
+test("a scoped Claude token upgrades and restores by binding ID", async t => {
+  const f = await fixture(t);
+  const claim = randomUUID(), launch = randomUUID();
+  await f.database.query(`INSERT INTO fleet_node_owners
+    (id,workspace_id,organization_id,relaycast_workspace_id,node_id,node_name,user_id)
+    VALUES ($1,$2,$3,$4,'node','desktop',$5)`, [claim,f.workspace,f.org,RC_WS,f.user]);
+  await f.database.query(`INSERT INTO relay_spawns
+    (id,workspace_id,user_id,authority_hash,relaycast_workspace_id,actor_id,idempotency_hash,
+     request_hash,agent_name,cli,node_id,state,invocation_id,worker_id,worker_address,audit)
+    VALUES ($1,$2,$3,'private',$4,'launcher','once','request','worker','claude','node','ready','inv','agent','worker@node','[]')`,
+    [launch,f.workspace,f.user,RC_WS]);
+  const token = `at_live_worker_${"x".repeat(24)}`;
+  const stored = f.enc(token);
+  const { rows: [binding] } = await f.database.query<{ id: string }>(`INSERT INTO spawned_claude_actors
+    (node_claim_id,spawn_id,workspace_id,user_id,relaycast_workspace_id,source_id,thread_id,agent_id,name,address,token_ciphertext)
+    VALUES ($1,$2,$3,$4,$5,'source',$6,'agent','worker','worker@node',$7) RETURNING id`,
+    [claim,launch,f.workspace,f.user,RC_WS,randomUUID(),stored]);
+  const read = () => f.read("spawned_claude_actors", "token_ciphertext", binding!.id);
+  const run = await rekeyRelaycastCredentials(f.deps);
+  assert.equal(run.failed, 0);
+  assert.equal(f.dec(await read()), f.relaycast.upgrades.get(token));
+  assert.equal((await undoRelaycastRekey(f.deps, run.runId!)).failed, 0);
+  assert.equal(await read(), stored);
 });
