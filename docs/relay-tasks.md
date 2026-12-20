@@ -1,6 +1,6 @@
 # Relay task API
 
-Control exposes both /api/v1 and /cloud/api/v1 under SELFHOST_FEATURES launch. Migration 0139 reuses the 0041 journal. Contract mirrors AgentWorkforce/cloud#7091 at 8d847c6365a7dd26dfa27dcc1a0e30f5a9b83a6c, including the work-groups/2 M3-M5 task-tree fields and `GET /tasks/tree`.
+Control exposes both /api/v1 and /cloud/api/v1 under SELFHOST_FEATURES launch. Migration 0139 reuses the 0041 journal. Contract mirrors AgentWorkforce/cloud#7091 (tree and visibility at be9f30820c65e5456e5659778b4ada816a7fdfcc), including the work-groups/2 M3-M5 task-tree fields and `GET /tasks/tree`.
 
 Workspace paths accept the same Cloud workspace ID or Desktop Relay workspace
 alias as the shared-session APIs. Login and current membership are required;
@@ -31,6 +31,7 @@ their unassigned/default value:
   "owned": false,
   "owner": null,
   "orchestrator": null,
+  "spawn_orchestrator": null,
   "spawn_id": null,
   "session_id": null,
   "session_source": null,
@@ -82,11 +83,13 @@ A person owner is `{"kind":"person","user_id","principal_id","agentRef":null}`.
 The owner's session is the task's `session_id`/`session_source`; its
 `relayAddress` falls back to the launched worker's address while that launch
 still owns the task. `orchestrator.source` is `task` when the task names one
-(claimed provenance, `verified: false`) and `spawn` when it comes from the
-launch's relay#2499 spawn answer (`output.owner`, `verified` as the node
-checked it). A spawn answer whose `output.task_id` names another task is
-ignored. The orchestrator is provenance only: it grants no owner input,
-approval or release.
+(claimed provenance, always `verified: false`; any member can set it) and
+`spawn` when it comes from the launch's relay#2499 spawn answer
+(`output.owner`, `verified` as the node checked it). `spawn_orchestrator`
+always carries the spawn answer's value, so a claimed orchestrator never hides
+a verified one. A spawn answer whose `output.task_id` names another task is
+ignored. Neither is authority: they grant no owner input, approval or
+release, and consumers must not treat them as such.
 
 ### Pull request, CI and reconcile state
 
@@ -138,37 +141,70 @@ Under `/api/v1/workspaces/{ws}`:
   leaves its children as roots.
 - `GET /tasks` excludes archived tasks; pass `archived=true` to list only
   archived ones.
-- `GET /tasks/tree?include=active,settled,archived&timezone=UTC&task_group_id=UUID&limit=500&cursor=...`
-  nests tasks by `parent_task_id`. `include` is a comma list (default
-  `active,settled`): `active` is unarchived unfinished tasks, `settled` is
-  unarchived completed tasks, `archived` is `archived_at != null`. It returns
-  `{"contract":"relay-tasks-tree/1","workspace_id","as_of","include":[...],"count","counts":{"active","settled","archived"},"truncated","next_cursor","roots":[Node]}`.
-  A Node is a Task whose `status` is the tree lifecycle `active | settled`
-  (completed tasks are `settled`), with the task's own status in
-  `task_status` and its children in `children`. A task whose parent is not in
-  the page is a root (its `parent_task_id` is kept). Pages are keyset pages in
-  the order due date (nulls last), creation time, ID: `limit` defaults to 500
-  (maximum 1000); pass `next_cursor` as `cursor` until it is null (`truncated`
-  is true while it is not); a malformed cursor is 400 `invalid_cursor`.
-  `count` is the nodes on this page; `counts` is every task matching
-  `task_group_id`, by bucket, independent of `include` and paging. Reads are
-  SQL plus the visibility check below: no GitHub, Relaycast or revision change.
+- `GET /tasks/tree?include=active,settled,archived&timezone=UTC&task_group_id=UUID&limit=100&cursor=...`
+  answers `relay-tasks-tree/1` (the work-groups/2 contract):
 
-  **Visibility (owner-approved 2026-12-20).** An agent reference is hidden
-  when the caller cannot read its session through the sessions Reader: the
-  same caller-scoped boundary as `GET /session-intel/work-groups` (the
-  person-bound read token for this user, organization and workspace, which
-  needs `rth:read`). It fails closed: no Reader, no `rth:read`, an outage or
-  an error for a session all mean hidden. Each page makes one batched check of
-  its distinct referenced sessions (the owner's `session_id`, and the
-  orchestrator's `agentRef.session`), at most 200, read 4 at a time. A hidden
-  agent owner loses `owner`, `owner_agent_id`, `owner_agent_name`,
-  `session_id` and `session_source` (`owner_kind` and `owned` stay); a hidden
-  orchestrator (reports_to) becomes `null`. The task itself is always kept,
-  with no placeholder node. A reference with no session has nothing
-  caller-scoped to check and stays. The check runs after the SQL page is
-  chosen and before nesting; `counts` and cursors are task-based, so hidden
-  agents never change or leak through them.
+  ```json
+  { "contract": "relay-tasks-tree/1", "workspace_id": "…", "as_of": "…", "visibility": "checked",
+    "managers": [{ "agent_id": "…", "agent_name": "layered-cloud", "kind": "claude", "online": false, "tasks": [TaskNode] },
+                 { "agent_id": null, "agent_name": null, "kind": null, "online": false, "tasks": [TaskNode] }],
+    "settled": [TaskNode], "archived": [TaskNode],
+    "counts": { "managers": 3, "settled": 1, "archived": 1 }, "next_cursor": null }
+  ```
+
+  TaskNode is exactly `{id, title, owner_agent_id, owner_agent_name,
+  reports_to: {agent_id, agent_name} | null, parent_task_id, status, spawn_state,
+  session_id, session_source, agentRef, pr_url, pr_state, ci_state,
+  reconcile_state, started_at, updated_at, elapsed_ms, children: [TaskNode]}`.
+  `status` is `todo | in_progress | settled` (completed reads `settled`).
+  `reports_to` is the task's orchestrator (its own claim, else the spawn's
+  relay#2499 report). `agentRef` is the owner's. `started_at` is the launch's
+  reservation time, else the task's creation; `elapsed_ms` is computed by the
+  server to `completed_at` or the answer's `as_of`.
+
+  A root is an included task whose parent is not included. `include` (default
+  `active,settled`) picks which arrays are filled: `active` fills `managers`
+  with unarchived unfinished root trees, grouped under their `reports_to`
+  agent (one entry per visible manager, in page order, then one trailing
+  entry with `agent_id: null` for roots with none); `settled` and `archived`
+  list completed and archived root trees. Every included descendant stays
+  under its root whatever its own lifecycle. Arrays left out are empty.
+  `counts` (tasks per lifecycle: active, settled, archived) are returned for
+  all three whatever `include` says. `kind` comes from the manager's session
+  source, else its name (`grok`, `claude`, `codex`), else null. `online` is
+  false unless a presence source reports the agent: reads never resolve a
+  Relay actor, so live presence is a follow-up. Pages are keyset on the roots'
+  `(created_at, id)` and always hold whole trees; `limit` (default 100,
+  maximum 200) counts roots, `next_cursor` (null on the last page) continues
+  all three arrays, and a page whose trees exceed 5,000 tasks is refused with
+  413 `tree_page_too_large`.
+  **Visibility** (approved 2026-12-20): an agent reference is hidden when its
+  session is not visible to the caller through the sessions Reader, the same
+  person-bound boundary `GET /session-intel/work-groups` uses. Control makes one
+  batched Reader check per page (`POST /v1/sessions/visibility`
+  `{"workspace","sessions":[{"source","sessionId"}]}` answering
+  `{"visible":[{"source","sessionId"}]}`) with a person-bound read-only
+  assertion (Control: the person-bound read token minted for this user,
+  organization and workspace, which needs `rth:read`), never the caller's bearer. A hidden owner, orchestrator or
+  spawn-reported orchestrator is nulled (`owner`, `owner_agent_id`,
+  `owner_agent_name`, `session_id`/`session_source`, `orchestrator`,
+  `spawn_orchestrator`; in the tree `reports_to` and `agentRef`); the task,
+  its `owner_kind`/`owned`, its nesting, every page, LIMIT, `next_cursor` and
+  `counts` stay exactly the same for every caller, so nothing reveals a hidden
+  agent. No placeholder nodes. A reference
+  that names no session is not session-scoped and is kept; one whose session
+  has no source cannot be checked and is hidden. Fail closed: if the Reader is
+  not configured, the caller has no `rth:read`, the read token mint fails,
+  the call times out (4 s) or answers anything but a valid 200, every
+  session-bearing reference on the page is nulled and the answer says
+  `"visibility":"unavailable"` (otherwise `"checked"`). Reads are side-effect
+  free. A hidden `reports_to` is nulled before grouping, so its trees join the
+  trailing unmanaged entry and no manager entry is ever made for a hidden
+  agent. The same redaction (one batched check per answer, fail closed)
+  applies to every other task answer: `GET /tasks` (with a top-level
+  `visibility`), `GET /tasks/{id}`, create, patch, spawn, status and release
+  receipts, and the MCP task tools. Stored rows are never changed: a caller who
+  can see the session gets the reference back.
 - `GET /tasks/{id}?timezone=Europe/Oslo` returns the last durable task and spawn state without network refresh or writes. Every authorized workspace client can read it.
 - `GET /tasks/{id}/spawn` explicitly refreshes the launch through the existing hosted status service. It returns `{"task": Task, "spawn": SpawnReceipt}`.
 - `POST /tasks/{id}/release` explicitly stops the verified launched agent through the existing hosted release service, with the same envelope. No body is required. Both lifecycle operations require current owner/admin role and the original requester's user and connection authority; other users or connections receive 403 `spawn_not_owned` before actor resolution. A task without a launch returns 409 `spawn_not_started`. REST launches use stable task authority across that requester's app sessions with the same authentication source. MCP launches retain their original MCP session or OAuth grant and use the existing MCP status/release tools.

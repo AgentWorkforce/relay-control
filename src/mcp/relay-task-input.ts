@@ -152,7 +152,7 @@ export const treeTaskInput = z
     include: treeInclude,
     timezone: taskTimezone,
     task_group_id: z.string().uuid().optional(),
-    limit: z.coerce.number().int().min(1).max(1000).default(500),
+    limit: z.coerce.number().int().min(1).max(200).default(100),
     cursor: z.string().max(1024).optional(),
   })
   .strict();

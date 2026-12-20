@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ciState, pullRequestState, readTaskPullRequest } from "../src/mcp/relay-task-github.js";
 import { derivedReconcileState, parsePullRequestUrl, TASK_DUE_SOON_MS } from "../src/mcp/relay-task-input.js";
-import { taskForest } from "../src/mcp/relay-tasks.js";
+import { managerKind } from "../src/mcp/relay-tasks.js";
 import { agentRefFrom, spawnOrchestratorFrom, spawnTaskIdFrom } from "../src/messaging/relaycast.js";
 
 test("CI state as Cloud: Check Runs primary, commit statuses (latest per context) as fallback and hold", () => {
@@ -45,13 +45,11 @@ test("reconcile_state as Cloud: completed, then a stored state, then the due dat
   assert.equal(derive({}), "unknown");
 });
 
-test("task forest as Cloud: missing parents are roots and a cycle is placed once", () => {
-  const task = (id: string, parent: string | null, status = "todo") => ({ id, parent_task_id: parent, status }) as any;
-  const forest = taskForest([task("a", null), task("b", "a"), task("c", "missing"), task("x", "y"), task("y", "x"), task("d", "a", "done")]);
-  assert.deepEqual(forest.map(node => node.id), ["a", "c", "x"]);
-  assert.deepEqual(forest[0]!.children.map(node => [node.id, node.status, node.task_status]), [["b", "active", "todo"], ["d", "settled", "done"]]);
-  assert.deepEqual(forest[2]!.children.map(node => node.id), ["y"]);
-  assert.deepEqual(forest[2]!.children[0]!.children, []);
+test("manager kind as Cloud: session source first, then name; unknown is null", () => {
+  assert.equal(managerKind("layered-cloud", "claude"), "claude");
+  assert.equal(managerKind("kjgrok", null), "grok");
+  assert.equal(managerKind("control-497-codex-writer", "unknown"), "codex");
+  assert.equal(managerKind("lead", null), null);
 });
 
 test("relay#2499 spawn owner and task_id as Cloud: aliases, other shapes ignored", () => {
