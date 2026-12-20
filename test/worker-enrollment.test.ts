@@ -199,6 +199,22 @@ test("create --output json mirrors the HTTP response and honours the expiry", as
   assert.equal(viaRoute.body.startCommand, body.startCommand);
 });
 
+test("create --output json shell-quotes a worker name so the commands paste as written", async (t) => {
+  const { tenant, run } = await setup(t);
+  const name = "Build Worker's $HOME";
+  const minted = await run(["create", "--workspace", tenant.workspaceId, "--name", name, "--output", "json"]);
+  assert.equal(minted.error, undefined);
+  const body = JSON.parse(minted.stdout);
+  for (const command of [body.registerCommand, body.startCommand] as string[]) {
+    // Let sh split the command exactly as a pasted line would be split.
+    const split = spawnSync("sh", ["-c", `set -- ${command}; printf '%s\\0' "$@"`], { encoding: "utf8" });
+    assert.equal(split.status, 0, split.stderr);
+    const argv = split.stdout.split("\0").slice(0, -1);
+    assert.equal(argv[argv.indexOf("--name") + 1], name);
+    assert.equal(argv[argv.indexOf("--base-url") + 1], PUBLIC_URL);
+  }
+});
+
 test("create --output json without SELFHOST_PUBLIC_URL is a config error and mints nothing", async (t) => {
   const { cp, run } = await setup(t);
   const result = await run(["create", "--workspace", "primary", "--output", "json"], {

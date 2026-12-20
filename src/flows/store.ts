@@ -343,7 +343,10 @@ export function enrollmentTokenResponse(
   publicBaseUrl: string,
   name: string | undefined,
 ): EnrollmentTokenResponse {
-  const workerName = name ?? "<worker-name>";
+  // A real name is one shell argument even with spaces or quotes; the
+  // placeholder stays bare so it reads as something to replace.
+  const workerName = name === undefined ? "<worker-name>" : shellArg(name);
+  const baseUrl = shellArg(publicBaseUrl);
   return {
     id: created.id,
     token: created.token,
@@ -351,9 +354,14 @@ export function enrollmentTokenResponse(
     createdAt: created.createdAt,
     cloudUrl: publicBaseUrl,
     registerCommand:
-      `agent-relay cloud worker register --token ${created.token} --name ${workerName} --base-url ${publicBaseUrl}`,
-    startCommand: `agent-relay cloud worker start --name ${workerName} --base-url ${publicBaseUrl}`,
+      `agent-relay cloud worker register --token ${created.token} --name ${workerName} --base-url ${baseUrl}`,
+    startCommand: `agent-relay cloud worker start --name ${workerName} --base-url ${baseUrl}`,
   };
+}
+
+/** Quotes a value for POSIX sh unless it only holds characters that need none. */
+function shellArg(value: string): string {
+  return /^[A-Za-z0-9._@%+=:,/-]+$/.test(value) ? value : `'${value.replace(/'/g, `'"'"'`)}'`;
 }
 
 /** Revokes an unused, unrevoked token; false when there is none to revoke. */
