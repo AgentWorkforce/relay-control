@@ -161,7 +161,7 @@ export async function openQuestion(database: Database, caller: QuestionCaller, r
       }
       await recordDelegationAudit(tx, { ...owner, event: "human_inbox.requested", actorUserId: "agentIdentityId" in caller ? null : owner.ownerUserId,
         actorAgentId: requester.agentId, authMethod: "agentIdentityId" in caller ? "agent_identity" : "mcp", data });
-      await enqueueInboxAlerts(tx, owner, inserted.id, input.severity);
+      await enqueueInboxAlerts(tx, owner, inserted.id, input.severity, "question");
       notify = input.severity !== "normal";
       return view(inserted, now);
     }

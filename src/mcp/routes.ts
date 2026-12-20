@@ -28,6 +28,7 @@ import { createRelaycastClient } from "../messaging/relaycast.js";
 import { relayLaunchCheck } from "./relay-launch-check.js";
 import { providerStatuses, type ProviderProbes } from "../providers/registry.js";
 import type { ControlPlaneStore, Principal } from "../store.js";
+import { workspaceAudienceSettings } from "../teams/directory-sync.js";
 import { AGENT_IDENTITY_TOOLS, MCP_FACADE, STAFF_READ_GRANT_TOOLS, type McpAuthMode } from "./catalog.js";
 import { hasProviderManagementProfile, PROVIDER_MANAGEMENT_PROFILE } from "./provider-management-profile.js";
 import { readerSessionVisibility } from "./relay-task-visibility.js";
@@ -594,7 +595,8 @@ export function createMcpHandler(input: {
     // identity), on a relaygate read path.
     const sessionAccess = !oauth && personOnly && provider === undefined && sessionAccessConfigured(config) &&
       token.startsWith("sh_at_") && principal.scopes.includes("rth:read") && !principal.pendingHandoff
-      ? sessionAccessDeps(config, principal, workspace, token, members) : undefined;
+      ? sessionAccessDeps(config, principal, workspace, token, members,
+        async () => (await workspaceAudienceSettings(store.database, workspace.id)).teamSync) : undefined;
     // A Claude Code on the web session names itself; anything that is not a
     // session id is ignored, never an error (as Cloud's shared-sessions route).
     const rawWebSession = request.headers["x-agent-relay-web-session"];

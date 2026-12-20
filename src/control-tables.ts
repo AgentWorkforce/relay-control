@@ -108,6 +108,7 @@ export const CONTROL_TABLES: readonly string[] = [
   "organization_domains",
   "organization_invitations",
   "organization_memberships",
+  "organization_team_access_members",
   "organization_team_assignments",
   "organization_teams",
   "organizations",
@@ -180,6 +181,9 @@ export const CONTROL_TABLES: readonly string[] = [
   "workspace_directory_groups",
   "workspace_directory_heads",
   "workspace_directory_members",
+  "workspace_member_directory_groups",
+  "workspace_session_audience",
+  "workspace_team_directory_groups",
   "workspaces",
 ];
 

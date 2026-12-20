@@ -30,6 +30,8 @@ import { CredentialBlobStore, credentialBackendFromEnv, type CredentialObjectBac
 import { SubscriptionLoginStore } from "./subscription-logins.js";
 import { EnvVarValidationError } from "./env-policy.js";
 import { DirectoryError, WorkspaceGroupDirectory } from "../group-directory/store.js";
+import { syncedGroupIds } from "../teams/directory-sync.js";
+const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 import { publishWorkspaceDirectory } from "../sessions/group-share.js";
 import {
   catalogEntry,
@@ -574,6 +576,10 @@ export function createAdminModule(input: {
           return true;
         }
         if (!groupId) return false;
+        // Groups the team sync manages change only through teams (docs/team-scoped-sessions.md).
+        if (method !== "GET" && UUID_PATTERN.test(groupId) && (await syncedGroupIds(database, access.workspace.id)).has(groupId.toLowerCase())) {
+          throw new AdminHttpError(409, "group_managed_by_team", "This group follows a team; change the team's members instead");
+        }
         if (members && memberId && method === "DELETE") {
           if (!await directory.removeGroupMember(groupId, memberId)) throw new AdminHttpError(404, "group_not_found", "Group not found");
           await publish();

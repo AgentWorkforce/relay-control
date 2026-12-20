@@ -116,6 +116,7 @@ import {
 import { createFlowsHandler } from "./flows/routes.js";
 import { isUuid, type FlowsStore } from "./flows/store.js";
 import { OrganizationTeams, TeamsError, teamName } from "./teams/store.js";
+import { setWorkspaceAudienceSettings, syncTeamDirectory, workspaceAudienceSettings, type DefaultAudience } from "./teams/directory-sync.js";
 import {
   grantJson,
   parseMintRequest,
@@ -3894,9 +3895,14 @@ finally {button.disabled=false}
     const teamCollection = routeMatch(path, /^\/api\/v1\/organizations\/([^/]+)\/teams$/);
     const teamItem = routeMatch(path, /^\/api\/v1\/organizations\/([^/]+)\/teams\/([^/]+)$/);
     const teamMember = routeMatch(path, /^\/api\/v1\/organizations\/([^/]+)\/teams\/([^/]+)\/members\/([^/]+)$/);
+    // Extra team membership for session access only (docs/team-scoped-sessions.md).
+    const teamAccessMember = routeMatch(path, /^\/api\/v1\/organizations\/([^/]+)\/teams\/([^/]+)\/access-members\/([^/]+)$/);
+    const teamAccessMembers = routeMatch(path, /^\/api\/v1\/organizations\/([^/]+)\/teams\/([^/]+)\/access-members$/);
     const teamRoute = teamCollection && (method === "GET" || method === "POST") ? teamCollection
       : teamItem && (method === "PATCH" || method === "DELETE") ? teamItem
       : teamMember && (method === "PUT" || method === "DELETE") ? teamMember
+      : teamAccessMember && (method === "PUT" || method === "DELETE") ? teamAccessMember
+      : teamAccessMembers && method === "GET" ? teamAccessMembers
       : undefined;
     if (teamRoute) {
       const organizationId = teamRoute[0]!;
@@ -3913,6 +3919,13 @@ finally {button.disabled=false}
       const actor = auth.kind === "user"
         ? { kind: "user" as const, userId: auth.principal.userId }
         : { kind: "bootstrap" as const };
+      // Joining a team reads its sessions, and an administrator never reads by
+      // role (docs/team-scoped-sessions.md): another owner or admin adds them.
+      const joinTarget = method === "PUT" ? (teamMember?.[2] ?? teamAccessMember?.[2]) : undefined;
+      if (joinTarget !== undefined && actor.kind === "user" && joinTarget.toLowerCase() === actor.userId.toLowerCase() &&
+          await store.memberRole(organizationId, actor.userId) === "admin") {
+        throw new HttpError(403, "self_team_join", "An administrator cannot add themselves to a team; ask another owner or admin");
+      }
       if (teamCollection && method === "GET") {
         const archived = url.searchParams.getAll("archived");
         if (archived.length > 1 || (archived.length === 1 && archived[0] !== "true")) {
@@ -3937,12 +3950,59 @@ finally {button.disabled=false}
         json(response, 200, await organizationTeams.archive({ organizationId, teamId: teamItem[1]!, actor }), true);
         return;
       }
+      if (teamAccessMembers) {
+        json(response, 200, { userIds: await organizationTeams.accessMembers(organizationId, teamAccessMembers[1]!) }, true);
+        return;
+      }
+      if (teamAccessMember) {
+        const [, accessTeamId, accessUserId] = teamAccessMember as [string, string, string];
+        if (method === "PUT") {
+          json(response, 200, await organizationTeams.addAccessMember({ organizationId, teamId: accessTeamId, userId: accessUserId, actor }), true);
+          return;
+        }
+        json(response, 200, { removed: await organizationTeams.removeAccessMember({ organizationId, teamId: accessTeamId, userId: accessUserId, actor }) }, true);
+        return;
+      }
       const [, teamId, userId] = teamMember as [string, string, string];
       if (method === "PUT") {
         json(response, 200, await organizationTeams.assign({ organizationId, teamId, userId, actor }), true);
         return;
       }
       json(response, 200, { unassigned: await organizationTeams.unassign({ organizationId, teamId, userId, actor }) }, true);
+      return;
+    }
+
+    // Session audience settings (docs/team-scoped-sessions.md): any member reads, owner/admin writes.
+    const sessionAudience = routeMatch(path, /^\/api\/v1\/workspaces\/([^/]+)\/session-audience$/);
+    if (sessionAudience && (method === "GET" || method === "PATCH")) {
+      const { principal, workspace } = await workspaceAccess(request, sessionAudience[0]!, method === "PATCH");
+      if (principal.pendingHandoff) {
+        throw new HttpError(403, "handoff_not_exchanged", "Exchange the sign-in handoff first");
+      }
+      if (method === "GET") {
+        json(response, 200, await workspaceAudienceSettings(store.database, workspace.id), true);
+        return;
+      }
+      if (!bearer(request) && !cookieRequestAllowed(request, browserOrigins)) {
+        throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
+      }
+      const body = await requestObject(request);
+      const unknown = Object.keys(body).find((key) => key !== "teamSync" && key !== "defaultAudience");
+      if (unknown) throw new HttpError(400, "invalid_request", `Unknown field: ${unknown}`);
+      if (body.teamSync !== undefined && typeof body.teamSync !== "boolean") {
+        throw new HttpError(400, "invalid_request", "teamSync must be a boolean");
+      }
+      if (body.defaultAudience !== undefined && !["single_team", "private", "workspace"].includes(body.defaultAudience as string)) {
+        throw new HttpError(400, "invalid_request", "defaultAudience must be single_team, private or workspace");
+      }
+      const settings = await setWorkspaceAudienceSettings(store.database, workspace.id, {
+        ...(body.teamSync === undefined ? {} : { teamSync: body.teamSync as boolean }),
+        ...(body.defaultAudience === undefined ? {} : { defaultAudience: body.defaultAudience as DefaultAudience }),
+      });
+      // Sync now: on creates the directory and its groups, off retires them. The
+      // renewal publishes the result to the gate within one interval.
+      if (body.teamSync !== undefined) await syncTeamDirectory(store.database, workspace.id);
+      json(response, 200, settings, true);
       return;
     }
 
@@ -4402,7 +4462,7 @@ finally {button.disabled=false}
           const read = await readWorkGroups(config, {
             userId: principal.userId, organizationId: workspace.organizationId, workspaceId: workspace.id,
             role: workspace.role, callerToken: access.token, readerKind: readerKindOf(request),
-          }, cursor);
+          }, cursor, { teamScoped: async () => (await workspaceAudienceSettings(store.database, workspace.id)).teamSync });
           if (read.status !== 200) return read;
           // The Reader cannot see a member removed (or a sign-in revoked)
           // while the read was in flight, so authorize again at the response
