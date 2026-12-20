@@ -990,6 +990,52 @@ agent-relay cloud worker register --token "$ENROLLMENT_TOKEN" \
 agent-relay cloud worker start --name relayflows-worker --base-url "$SELFHOST_PUBLIC_URL"
 ```
 
+### Worker enrollment tokens from the command line
+
+An operator without a workspace owner or admin session (for example someone
+running a customer's install) mints, lists and revokes enrollment tokens with
+`agent-relay-selfhost-worker-enrollment` inside the API pod. The image puts it
+on `PATH` (`node node_modules/relay-control/dist/worker-enrollment-cli.js` is
+the same thing; from a source checkout, `npm run worker-enrollment --`). It
+reads `DATABASE_URL` (or `DATABASE_URL_FILE`) and, for `create --output json`,
+`SELFHOST_PUBLIC_URL`; the API pod already has both.
+
+```sh
+# Find the workspace id:
+kubectl exec deploy/relay-control -- agent-relay-selfhost-worker-enrollment workspaces
+# Mint a token straight into a Secret (no -t: stdout must stay clean):
+kubectl exec deploy/relay-control -- agent-relay-selfhost-worker-enrollment \
+    create --workspace <workspace> --name relayflows-worker \
+  | kubectl create secret generic relayflows-enrollment \
+      --from-file=AGENT_RELAY_WORKER_ENROLLMENT_TOKEN=/dev/stdin
+# Inspect and revoke:
+kubectl exec deploy/relay-control -- agent-relay-selfhost-worker-enrollment list --workspace <workspace>
+kubectl exec deploy/relay-control -- agent-relay-selfhost-worker-enrollment revoke --workspace <workspace> --id <token id>
+```
+
+Use the API Deployment's name in your install (for the agent-relay suite,
+`<release>-relay-control`) and `-n <namespace>`.
+
+| Command | Prints on stdout |
+| --- | --- |
+| `workspaces` | `{"workspaces":[{id, name, slug, organizationId, organizationName}]}` |
+| `create --workspace <ws> [--name <worker>] [--tag <tag>]... [--expires-in-minutes <1..10080>] [--output token\|json]` | `token` (default): the raw token only, with no trailing newline unless stdout is a terminal. `json`: the `POST /api/v1/workers/enrollment-tokens` body (`id`, `token`, `expiresAt`, `createdAt`, `cloudUrl`, `registerCommand`, `startCommand`) |
+| `list --workspace <ws>` | `{"tokens":[...]}` as `GET /api/v1/workers/enrollment-tokens`, with no token material |
+| `revoke --workspace <ws> --id <token id>` | `{"id", "status":"revoked"}`; only an unused, unrevoked token of that workspace |
+
+`<ws>` is a workspace id, or a slug or name that matches exactly one workspace
+(case-insensitive); an ambiguous one lists the matching ids and mints nothing.
+Tokens are minted by the same code as the dashboard route (prefix, hash,
+last-4 hint, single use, and the `SELFHOST_FLOWS_ENROLLMENT_TTL_MS` default
+lifetime clamped to one minute to seven days) and record no creating user
+(`createdBy` is null in listings, and the worker it registers has no
+`registeredBy`). Logs go to stderr as JSON lines with ids and names, never a
+token; no secret is accepted on the command line. `create` warns on stderr when
+`SELFHOST_FEATURES` leaves out `flows`, since registration then answers
+`feature_not_enabled`. Exit 0 on success, 1 when the workspace or token is not
+found, 2 for a usage, configuration or unexpected error (database errors report
+their code only).
+
 `--base-url` may be the bare origin or `<origin>/cloud`; both route to the same
 handlers. Protocol summary:
 

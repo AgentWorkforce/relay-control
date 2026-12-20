@@ -216,6 +216,162 @@ function snapshotStatus(state: string, completionReason?: string | null): string
   }
 }
 
+// ------------------------------------------------------ enrollment tokens
+//
+// Shared by FlowsStore (the dashboard routes) and the operator CLI
+// (src/worker-enrollment.ts), so both mint, list and revoke identically:
+// the same prefix, hash, last-4 hint and TTL clamp.
+
+export type CreatedEnrollmentToken = { id: string; token: string; expiresAt: string; createdAt: string };
+
+export type EnrollmentTokenSummary = {
+  id: string;
+  name: string | null;
+  tags: string[];
+  tokenHint: string;
+  status: "active" | "used" | "expired" | "revoked";
+  expiresAt: string;
+  usedAt: string | null;
+  usedByWorkerId: string | null;
+  revokedAt: string | null;
+  createdAt: string;
+  /** The minting user's email; null for an operator (CLI) mint. */
+  createdBy: string | null;
+};
+
+/** Enrollment token lifetime bounds: one minute to seven days. */
+export const MIN_ENROLLMENT_TOKEN_TTL_MS = 60_000;
+export const MAX_ENROLLMENT_TOKEN_TTL_MS = 7 * 86_400_000;
+
+/**
+ * Mints a single-use worker enrollment token. Only its hash and last four
+ * characters are stored; the raw token is returned once. `createdBy` is the
+ * minting user, or null for an operator mint without a user session.
+ */
+export async function createEnrollmentToken(
+  database: SqlExecutor,
+  input: {
+    workspaceId: string;
+    createdBy: string | null;
+    name?: string;
+    tags?: string[];
+    ttlMs?: number;
+  },
+  defaultTtlMs: number,
+): Promise<CreatedEnrollmentToken> {
+  const id = randomUUID();
+  const token = opaqueToken(ENROLLMENT_TOKEN_PREFIX);
+  const ttl = Math.min(
+    Math.max(input.ttlMs ?? defaultTtlMs, MIN_ENROLLMENT_TOKEN_TTL_MS),
+    MAX_ENROLLMENT_TOKEN_TTL_MS,
+  );
+  const expiresAt = new Date(Date.now() + ttl);
+  const result = await database.query<{ created_at: Date | string }>(
+    `INSERT INTO worker_enrollment_tokens
+       (id, workspace_id, token_hash, token_last4, name, tags, created_by, expires_at)
+     VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8)
+     RETURNING created_at`,
+    [
+      id,
+      input.workspaceId,
+      hashSecret(token),
+      token.slice(-4),
+      input.name ? cleanName(input.name, "name") : null,
+      JSON.stringify(input.tags ?? []),
+      input.createdBy,
+      expiresAt,
+    ],
+  );
+  return {
+    id,
+    token,
+    expiresAt: expiresAt.toISOString(),
+    createdAt: isoRequired(result.rows[0]!.created_at),
+  };
+}
+
+export async function listEnrollmentTokens(
+  database: SqlExecutor,
+  workspaceId: string,
+): Promise<EnrollmentTokenSummary[]> {
+  const result = await database.query(
+    `SELECT t.id, t.name, t.tags, t.token_last4, t.expires_at, t.used_at, t.revoked_at,
+            t.created_at, t.used_by_worker_id, u.email AS created_by_email
+       FROM worker_enrollment_tokens t
+       LEFT JOIN users u ON u.id = t.created_by
+      WHERE t.workspace_id = $1
+      ORDER BY t.created_at DESC LIMIT 100`,
+    [workspaceId],
+  );
+  return result.rows.map((row) => {
+    const expiresAt = isoRequired(row.expires_at);
+    const status: EnrollmentTokenSummary["status"] = row.revoked_at
+      ? "revoked"
+      : row.used_at
+        ? "used"
+        : Date.parse(expiresAt) <= Date.now()
+          ? "expired"
+          : "active";
+    return {
+      id: String(row.id),
+      name: (row.name as string | null) ?? null,
+      tags: jsonValue<string[]>(row.tags, []),
+      tokenHint: `${ENROLLMENT_TOKEN_PREFIX}…${row.token_last4}`,
+      status,
+      expiresAt,
+      usedAt: iso(row.used_at),
+      usedByWorkerId: (row.used_by_worker_id as string | null) ?? null,
+      revokedAt: iso(row.revoked_at),
+      createdAt: isoRequired(row.created_at),
+      createdBy: (row.created_by_email as string | null) ?? null,
+    };
+  });
+}
+
+export type EnrollmentTokenResponse = CreatedEnrollmentToken & {
+  cloudUrl: string;
+  registerCommand: string;
+  startCommand: string;
+};
+
+/**
+ * The POST /api/v1/workers/enrollment-tokens response body: the token plus the
+ * `agent-relay cloud worker` commands that register and start a worker.
+ */
+export function enrollmentTokenResponse(
+  created: CreatedEnrollmentToken,
+  publicBaseUrl: string,
+  name: string | undefined,
+): EnrollmentTokenResponse {
+  const workerName = name ?? "<worker-name>";
+  return {
+    id: created.id,
+    token: created.token,
+    expiresAt: created.expiresAt,
+    createdAt: created.createdAt,
+    cloudUrl: publicBaseUrl,
+    registerCommand:
+      `agent-relay cloud worker register --token ${created.token} --name ${workerName} --base-url ${publicBaseUrl}`,
+    startCommand: `agent-relay cloud worker start --name ${workerName} --base-url ${publicBaseUrl}`,
+  };
+}
+
+/** Revokes an unused, unrevoked token; false when there is none to revoke. */
+export async function revokeEnrollmentToken(
+  database: SqlExecutor,
+  workspaceId: string,
+  tokenId: string,
+): Promise<boolean> {
+  if (!isUuid(tokenId)) return false;
+  const result = await database.query(
+    `UPDATE worker_enrollment_tokens SET revoked_at = now()
+      WHERE workspace_id = $1 AND id = $2 AND revoked_at IS NULL AND used_at IS NULL
+      RETURNING id`,
+    [workspaceId, tokenId],
+  );
+  return result.rows.length === 1;
+}
+
 export class FlowsStore {
   readonly objects: RunObjectStore;
   /** Set by server.ts once the admin module exists (subscription logins). */
@@ -391,86 +547,26 @@ export class FlowsStore {
 
   async createEnrollmentToken(input: {
     workspaceId: string;
-    userId: string;
+    userId: string | null;
     name?: string;
     tags?: string[];
     ttlMs?: number;
-  }): Promise<{ id: string; token: string; expiresAt: string; createdAt: string }> {
-    const id = randomUUID();
-    const token = opaqueToken(ENROLLMENT_TOKEN_PREFIX);
-    const ttl = Math.min(
-      Math.max(input.ttlMs ?? this.config.enrollmentTokenTtlMs, 60_000),
-      7 * 86_400_000,
-    );
-    const expiresAt = new Date(Date.now() + ttl);
-    const result = await this.database.query<{ created_at: Date | string }>(
-      `INSERT INTO worker_enrollment_tokens
-         (id, workspace_id, token_hash, token_last4, name, tags, created_by, expires_at)
-       VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7, $8)
-       RETURNING created_at`,
-      [
-        id,
-        input.workspaceId,
-        hashSecret(token),
-        token.slice(-4),
-        input.name ? cleanName(input.name, "name") : null,
-        JSON.stringify(input.tags ?? []),
-        input.userId,
-        expiresAt,
-      ],
-    );
-    return {
-      id,
-      token,
-      expiresAt: expiresAt.toISOString(),
-      createdAt: isoRequired(result.rows[0]!.created_at),
-    };
+  }): Promise<CreatedEnrollmentToken> {
+    return createEnrollmentToken(this.database, {
+      workspaceId: input.workspaceId,
+      createdBy: input.userId,
+      name: input.name,
+      tags: input.tags,
+      ttlMs: input.ttlMs,
+    }, this.config.enrollmentTokenTtlMs);
   }
 
-  async listEnrollmentTokens(workspaceId: string): Promise<Array<Record<string, unknown>>> {
-    const result = await this.database.query(
-      `SELECT t.id, t.name, t.tags, t.token_last4, t.expires_at, t.used_at, t.revoked_at,
-              t.created_at, t.used_by_worker_id, u.email AS created_by_email
-         FROM worker_enrollment_tokens t
-         LEFT JOIN users u ON u.id = t.created_by
-        WHERE t.workspace_id = $1
-        ORDER BY t.created_at DESC LIMIT 100`,
-      [workspaceId],
-    );
-    return result.rows.map((row) => {
-      const expiresAt = isoRequired(row.expires_at);
-      const status = row.revoked_at
-        ? "revoked"
-        : row.used_at
-          ? "used"
-          : Date.parse(expiresAt) <= Date.now()
-            ? "expired"
-            : "active";
-      return {
-        id: row.id,
-        name: row.name ?? null,
-        tags: jsonValue<string[]>(row.tags, []),
-        tokenHint: `${ENROLLMENT_TOKEN_PREFIX}…${row.token_last4}`,
-        status,
-        expiresAt,
-        usedAt: iso(row.used_at),
-        usedByWorkerId: row.used_by_worker_id ?? null,
-        revokedAt: iso(row.revoked_at),
-        createdAt: isoRequired(row.created_at),
-        createdBy: row.created_by_email ?? null,
-      };
-    });
+  async listEnrollmentTokens(workspaceId: string): Promise<EnrollmentTokenSummary[]> {
+    return listEnrollmentTokens(this.database, workspaceId);
   }
 
   async revokeEnrollmentToken(workspaceId: string, tokenId: string): Promise<boolean> {
-    if (!isUuid(tokenId)) return false;
-    const result = await this.database.query(
-      `UPDATE worker_enrollment_tokens SET revoked_at = now()
-        WHERE workspace_id = $1 AND id = $2 AND revoked_at IS NULL AND used_at IS NULL
-        RETURNING id`,
-      [workspaceId, tokenId],
-    );
-    return result.rows.length === 1;
+    return revokeEnrollmentToken(this.database, workspaceId, tokenId);
   }
 
   // -------------------------------------------------------------- workers

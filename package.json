@@ -9,7 +9,8 @@
     "agent-relay-selfhost-api": "./dist/server.js",
     "agent-relay-selfhost-migrate": "./dist/migrate-cli.js",
     "agent-relay-analytics-collector": "./dist/collector-cli.js",
-    "agent-relay-selfhost-relaycast-rekey": "./dist/relaycast-rekey-cli.js"
+    "agent-relay-selfhost-relaycast-rekey": "./dist/relaycast-rekey-cli.js",
+    "agent-relay-selfhost-worker-enrollment": "./dist/worker-enrollment-cli.js"
   },
   "files": [
     "dist",
@@ -29,7 +30,8 @@
     "test:postgres": "bash scripts/test-postgres-suites.sh",
     "start": "node dist/server.js",
     "migrate": "node dist/migrate-cli.js",
-    "relaycast-rekey": "node dist/relaycast-rekey-cli.js"
+    "relaycast-rekey": "node dist/relaycast-rekey-cli.js",
+    "worker-enrollment": "node dist/worker-enrollment-cli.js"
   },
   "dependencies": {
     "@agent-relay/events-shim": "18.15.0",
