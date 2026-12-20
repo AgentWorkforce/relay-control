@@ -306,10 +306,17 @@ export class TaskAwareOwnerInbox extends OwnerInbox {
   override async cancel(owner: InboxOwner, id: string, actor: InboxActor) {
     return withTaskView(this.deps.database, owner, await super.cancel(owner, id, actor));
   }
-  /** The engine's bounded expiry maintenance, then dedupe replay retention (each engine's own sweep arguments). */
+  /**
+   * The engine's bounded expiry maintenance, then dedupe replay retention (each engine's own sweep arguments).
+   * Expiry has already committed, so a retention failure (a lock or statement timeout) is logged and reported as
+   * null rather than failing the sweep and whatever its caller does next.
+   */
   override async sweep(...args: Parameters<OwnerInbox["sweep"]>) {
     const swept = await super.sweep(...args);
-    return { ...swept, dedupe_replays_pruned: await pruneDedupeReplays(this.deps, args[0] ?? 100) };
+    let pruned: number | null = null;
+    try { pruned = await pruneDedupeReplays(this.deps, args[0] ?? 100); }
+    catch { console.error("[owner-inbox] dedupe replay retention unavailable"); }
+    return { ...swept, dedupe_replays_pruned: pruned };
   }
 }
 

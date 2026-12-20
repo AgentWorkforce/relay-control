@@ -795,7 +795,7 @@ export async function runOwnerInboxTaskLedgerContract(f) {
     assert.equal(JSON.stringify(types).includes("restart it on another node"),false);
   });
   // Last: it moves the clock 31 days.
-  await check("a dedupe replay is kept 30 days after its holder settles, then pruned by the sweep",async()=>{
+  await check("a dedupe replay is kept 30 days after it is recorded and while its request is pending, then pruned by the sweep",async()=>{
     const lineage=task({dedupe_key:key()}),replayKey=key();
     const first=await f.ask("ledger-agent",{idempotency_key:key(),task:lineage});
     assert.equal((await f.ask("other-agent",{idempotency_key:replayKey,task:lineage})).request_id,first.request_id);
@@ -803,7 +803,7 @@ export async function runOwnerInboxTaskLedgerContract(f) {
     f.advance(29*86_400_000);await f.sweep();
     assert.equal((await f.ask("other-agent",{idempotency_key:replayKey,task:lineage})).request_id,first.request_id);
     f.advance(2*86_400_000);
-    const swept=await f.sweep();assert.ok(swept.dedupe_replays_pruned>=1);
+    const swept=await f.sweep();assert.ok(typeof swept.dedupe_replays_pruned==="number"&&swept.dedupe_replays_pruned>=1);
     const after=await f.ask("other-agent",{idempotency_key:replayKey,task:lineage});
     assert.notEqual(after.request_id,first.request_id);assert.notEqual(after.deduplicated,true);
   });

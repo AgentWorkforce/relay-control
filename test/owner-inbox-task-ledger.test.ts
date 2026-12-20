@@ -30,3 +30,23 @@ test("the open-dedupe index refuses a second open holder even without the quota 
   [f.owner.workspaceId, f.owner.ownerUserId, lineage.task_id]), /duplicate key/u);
   assert.equal((await f.ask("agent", { idempotency_key: "b", task: lineage })).request_id, first.request_id);
 });
+
+test("a dedupe replay retention failure is logged and never fails the expiry sweep", async t => {
+  const { PGliteDatabase } = await import("./support/harness.js");
+  const { migrate } = await import("../src/migrations.js");
+  const { ownerInbox } = await import("../src/human-inbox/requests.js");
+  const db = new PGliteDatabase(); t.after(() => db.close()); await migrate(db);
+  // Only the retention statement fails, as a lock or statement timeout would.
+  const failing = Object.assign(Object.create(db) as typeof db, {
+    transaction: <T>(run: (tx: typeof db) => Promise<T>) => db.transaction(tx => {
+      const query = tx.query.bind(tx) as (sql: string, params?: unknown[]) => Promise<unknown>;
+      return run({ query: (sql: string, params?: unknown[]) => /DELETE FROM human_inbox_dedupe_replays/u.test(sql)
+        ? Promise.reject(new Error("canceling statement due to lock timeout")) : query(sql, params) } as unknown as typeof db);
+    }),
+  });
+  const logged: unknown[] = [];
+  t.mock.method(console, "error", (...args: unknown[]) => { logged.push(args); });
+  const swept = await ownerInbox(failing, "https://inbox.example.test").sweep();
+  assert.deepEqual(swept, { expired: 0, dedupe_replays_pruned: null });
+  assert.deepEqual(logged, [["[owner-inbox] dedupe replay retention unavailable"]]);
+});
