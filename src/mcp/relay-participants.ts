@@ -3,6 +3,7 @@ import * as humanInbox from "../human-inbox/questions.js";
 import { DAY_MS } from "./chatgpt-events/protocol.js";
 import { MAX_CHAT_NAMES, pruneChatSessions } from "./chatgpt-events/identities.js";
 import { isBindingOwnedIdentity } from "../messaging/binding-identities.js";
+import { resolveSpawnedDesktopActor, verifySpawnedDesktopActorInTransaction, type SpawnedActorProof } from "../messaging/spawned-desktop-actors.js";
 import { createHash, randomUUID } from "node:crypto";
 import { agentIdentityOwnerRef } from "../admin/api-tokens.js";
 import { recordAudit } from "../admin/audit.js";
@@ -35,7 +36,11 @@ import { enrolHostedAtGate, freshAtGate, HostedGateRefused, type GateEnrolment }
 import { underOwnerLock } from "./owner-lock-deadline.js";
 import type { RelayHostedClient } from "./relay-hosted-credentials.js";
 import { markRoutineMessageAnswered, routineWakeStatus } from "./grok-receipts.js";
-import { issueSlashyTrustToken, slashyTrustKey, verifySlashyTrustToken, type SlashyTrustBinding, type SlashyTrustVerdict } from "./slashy-trust.js";
+import { slashyTrustKey, verifySlashyTrustTokenWithKeys, type SlashyTrustBinding, type SlashyTrustVerdict } from "./slashy-trust.js";
+import {
+  clearedSlashyTrust, isSlashyTrustApproval, newStoredSlashyTrust, readPendingSlashyTrust, readSlashyTrust, slashyTrustQuestion,
+  slashyTrustRenewal, type ActiveSlashyTrust, type PendingSlashyTrust, type SlashyTrustedAgent, type StoredSlashyTrust,
+} from "./slashy-trust-store.js";
 
 /**
  * Hosted relay participants and the Relaycast operations behind the
@@ -152,7 +157,7 @@ const CODEX_SENDER_GUIDANCE = {
   codex_sender_unverified: "The current Codex DM sender could not be verified right now. Retry shortly. You can still reply to messages in your original DM conversations.",
   codex_sender_marker_mismatch: "The Codex DM sender and original registration disagree about the rename. Let Agent Relay Desktop finish syncing the rename and retry. You can still reply to messages in your original DM conversations.",
 };
-export const MANAGED_AS_REFUSED = "This managed chat can only act as its verified desktop identity.";
+export const MANAGED_AS_REFUSED = "Nothing was sent or changed. This managed chat can only act as its verified desktop identity. Call again without as, as_person or hosted.";
 export const MANAGED_JOIN_REFUSED = "This chat can only use its verified desktop identity.";
 /** A managed join never changes the desktop identity's card, so its description is not applied. */
 export const MANAGED_JOIN_DESCRIPTION_IGNORED = "The description was not applied: joining does not change this desktop identity's card. Use set_relay_agent_card to change it.";
@@ -460,7 +465,8 @@ function leaderFailureDetails(error: unknown): {
  * installs): its token is an rg_ token, and every call it makes, reads
  * included, goes through relaygate.
  */
-type Identity = { name: string; token: string; released?: boolean; desktop?: boolean; gated?: boolean; factory?: boolean; capy?: boolean; capyGrant?: boolean };
+type Identity = { name: string; token: string; released?: boolean; desktop?: boolean; gated?: boolean; factory?: boolean; capy?: boolean; capyGrant?: boolean;
+  spawned?: true };
 type DesktopActor = LinkedDesktopIdentity & { desktop: true };
 /**
  * `remotePresent` and the ownership checks come from the token or, when
@@ -623,6 +629,31 @@ function createRelayService(context: McpContext) {
     return linked;
   }
 
+  function scopedNative() {
+    const native = desktopCall.nativeSession;
+    if (!managed || gate || !native || desktopCall.provider !== native.kind) return null;
+    if (native.kind === "codex" || (native.kind === "claude" && desktopCall.nativeSourceId)) {
+      return { kind: native.kind, threadId: native.id, sourceId: desktopCall.nativeSourceId };
+    }
+    return null;
+  }
+
+  async function spawnedDesktop(query: SqlExecutor = executor) {
+    const native = scopedNative();
+    if (!native) return null;
+    const actor = await resolveSpawnedDesktopActor({ database: query, keyring, client, workspaceId, userId,
+      relayWorkspaceId, ...native, workspaceKey: key });
+    return actor && { ...actor, desktop: true as const, spawned: true as const };
+  }
+
+  async function spawnedDesktopAfterMissing(error: unknown, query: SqlExecutor = executor) {
+    if (error instanceof RelayToolError && error.message === DESKTOP_IDENTITY_MESSAGES.notSynced) {
+      const actor = await spawnedDesktop(query);
+      if (actor) return actor;
+    }
+    throw error;
+  }
+
   type CodexSenderReason = keyof typeof CODEX_SENDER_GUIDANCE;
   const codexSenderGuidance = (reason?: CodexSenderReason) => CODEX_SENDER_GUIDANCE[reason ?? "codex_sender_not_synced"];
   let directLinked: Promise<{ sender: DesktopActor | null; original: DesktopActor | null; reason?: CodexSenderReason; identityFailure?: RelayRefusalError }> | undefined;
@@ -675,6 +706,14 @@ function createRelayService(context: McpContext) {
     return directLinked;
   }
 
+  async function messagingDesktop() {
+    try {
+      return await directDesktop();
+    } catch (error) {
+      return { sender: await spawnedDesktopAfterMissing(error), original: null, reason: undefined, identityFailure: undefined };
+    }
+  }
+
   /** Re-checks a stored identity with Relaycast; failures become tool errors. */
   async function verifiedDesktop(row: DesktopIdentityRow): Promise<DesktopActor> {
     try {
@@ -702,12 +741,22 @@ function createRelayService(context: McpContext) {
     return row ? verifiedDesktop(row) : null;
   }
 
-  /** Managed calls cannot choose another actor. */
+  /** Whether `as` names this call's own verified chat: its name or address, or a renamed Codex chat's synced sender. */
+  async function ownManagedName(as: string): Promise<boolean> {
+    const { sender, original } = await directDesktop();
+    const wanted = as.trim().toLowerCase();
+    return [sender, original].some(own => own !== null && [own.name, own.address].some(value => value?.toLowerCase() === wanted));
+  }
+
+  /**
+   * Managed calls cannot choose another actor. Models do fill in `as` with the
+   * chat's own name; that selects nobody else, so it is accepted (as join_relay
+   * accepts it) and the call acts as the verified identity, as without it.
+   */
   async function managedActorOnly(as?: string, alternate = false) {
-    if (managed && (as || alternate)) {
-      await desktop();
-      throw new RelayToolError(MANAGED_AS_REFUSED);
-    }
+    if (!managed || (!as && !alternate)) return;
+    await desktop();
+    if (alternate || !await ownManagedName(as!)) throw new RelayToolError(MANAGED_AS_REFUSED);
   }
 
   /**
@@ -1345,7 +1394,9 @@ function createRelayService(context: McpContext) {
       return joinCursorRun(input.cursor_identity_token, input.description);
     }
     if (managed) {
-      const { sender, original, reason } = await directDesktop();
+      const { sender, original, reason } = await directDesktop().catch(async error => ({
+        sender: await spawnedDesktopAfterMissing(error), original: null, reason: undefined,
+      }));
       const identity = (sender ?? original)!;
       // Desktop no longer strips name/description (a hook that rewrites input
       // breaks Claude Code's auto mode): the verified identity's own name is
@@ -1629,13 +1680,13 @@ function createRelayService(context: McpContext) {
 
   /** Native provider identities never become participant rows. Only send opts into Capy. */
   async function hostedActor<T>(as: string | undefined, fn: (identity: Identity, original?: DesktopActor) => Promise<T>,
-    options: { factory?: boolean; capy?: boolean; direct?: boolean; reply?: boolean; create?: boolean; leadership?: boolean } = {}): Promise<T> {
+    options: { factory?: boolean; capy?: boolean; direct?: boolean; reply?: boolean; create?: boolean; leadership?: boolean; spawnedDm?: boolean } = {}): Promise<T> {
     const viaCapy = options.capy === true && capyFallback(as);
     const viaFactory = !viaCapy && options.factory === true && factoryFallback(as);
     if (managed) {
       await managedActorOnly(as);
       if (options.direct) {
-        const { sender, original, reason, identityFailure } = await directDesktop();
+        const { sender, original, reason, identityFailure } = await (options.spawnedDm ? messagingDesktop() : directDesktop());
         if (options.leadership && identityFailure) throw identityFailure;
         const identity = sender ?? (options.reply || reason === "legacy_original" ? original : null);
         if (!identity) throw options.create === false
@@ -1737,7 +1788,16 @@ function createRelayService(context: McpContext) {
 
   const cardOptions = { organization: context.workspace.name, relaycastUrl: context.relay.relaycastPublicUrl };
 
-  type CardIdentity = { name: string; agentId: string; linked: "desktop" | "hosted"; kind: string; gated?: { token: string } };
+  type OwnerRequester = { name: string; agentId: string; spawned?: true; proof?: SpawnedActorProof };
+  type CardIdentity = OwnerRequester & { linked: "desktop" | "hosted"; kind: string; gated?: { token: string } };
+
+  async function verifyRequesterCustody(tx: SqlExecutor, requester: OwnerRequester): Promise<boolean> {
+    const native = scopedNative();
+    if (!requester.spawned || !native) return false;
+    if (!context.verifyRequesterCredential || !await context.verifyRequesterCredential(tx)) return false;
+    return verifySpawnedDesktopActorInTransaction({ workspaceId,userId,relayWorkspaceId,
+      ...native },requester,tx);
+  }
 
   /** Cards stay on the original native registration, even when status reports a distinct Codex DM sender. */
   /**
@@ -1745,12 +1805,15 @@ function createRelayService(context: McpContext) {
    * set_relay_agent_card writes, `as` selecting the caller's own participant
    * (e.g. a joined Cursor cloud agent run), never someone else's.
    */
-  async function requesterIdentity(as?: string): Promise<CardIdentity> {
+  async function requesterIdentity(as?: string, allowSpawnedRequest = false): Promise<CardIdentity> {
     return ownCardIdentity(as).catch((error: unknown) => {
       if (error instanceof RelayToolError && error.message === CARD_NEEDS_IDENTITY) {
         throw new RelayToolError("An owner request is made as your own Agent Relay identity, and this MCP session has none yet. Call join_relay with desktop_address (from GET /whoami on the relay socket), or join_relay to create a hosted participant, then retry.");
       }
-      throw error;
+      if (!allowSpawnedRequest || as !== undefined) throw error;
+      return spawnedDesktopAfterMissing(error).then(actor => ({
+        agentId: actor.agentId, name: actor.name, linked: "desktop" as const, kind: DESKTOP_KIND, spawned: true as const, proof: actor.proof,
+      }));
     });
   }
 
@@ -1765,15 +1828,18 @@ function createRelayService(context: McpContext) {
    * old one) finds the identity its request was made as. Null when there is
    * none, so every not-found case answers the same.
    */
-  async function existingRequesterIdentity(as?: string, query: SqlExecutor = executor): Promise<{ agentId: string; name: string } | null> {
+  async function existingRequesterIdentity(as?: string, query: SqlExecutor = executor, allowSpawnedRequest = false): Promise<OwnerRequester | null> {
     const none = (error: unknown) => {
       if (error instanceof RelayToolError) return null;
       throw error;
     };
     if (managed) {
-      if (as) return null;
-      const identity = await desktop().catch(none);
-      return identity ? { agentId: identity.agentId, name: identity.name } : null;
+      const identity = await desktop().catch(error => as === undefined && allowSpawnedRequest
+        ? spawnedDesktopAfterMissing(error, query).catch(none) : none(error));
+      if (!identity || (as && !await ownManagedName(as))) return null;
+      const requester:OwnerRequester=identity;
+      return {agentId:requester.agentId,name:requester.name,
+        ...(requester.spawned ? {spawned:true as const,proof:requester.proof} : {})};
     }
     if (!as) {
       const linkedIdentity = await linkedDesktop().catch(none);
@@ -1807,6 +1873,17 @@ function createRelayService(context: McpContext) {
       throw new RelayToolError("A workspace agent identity token has no owner to ask. Request owner approval from a session signed in as the delegate's owner.");
     }
     return context.principal.userId;
+  }
+
+  function questionCaller() {
+    if (agentMissing) throw new RelayToolError(AGENT_IDENTITY_UNAVAILABLE);
+    return agent ? { workspaceId, organizationId, agentIdentityId: agent.id }
+      : { workspaceId, ownerUserId: context.principal.userId };
+  }
+
+  function workspaceQuestionRequester(as?: string) {
+    if (!agent || (as !== undefined && as.toLowerCase() !== agent.name.toLowerCase())) return null;
+    return { agentId: agent.id, name: agent.name };
   }
 
   async function ownCardIdentity(as?: string): Promise<CardIdentity> {
@@ -1900,10 +1977,144 @@ function createRelayService(context: McpContext) {
     const binding = trustBinding();
     if (!token || !binding) return null;
     try {
-      return verifySlashyTrustToken(slashyTrustKey(keyring.active.key), token, binding);
+      // The active key, then the one it replaced: a key rotation must not void every reminder's token at once.
+      const keys = [keyring.active.key, ...(keyring.previous ? [keyring.previous.key] : [])].map(slashyTrustKey);
+      return verifySlashyTrustTokenWithKeys(keys, token, binding);
     } catch {
       return { status: "invalid" };
     }
+  }
+  /** The subset of these Relaycast ids that are the owner's own agents by Control's journals (never agent metadata). */
+  async function ownedAgentIds(ids: string[]): Promise<Set<string>> {
+    const unique = [...new Set(ids)];
+    if (agent || agentMissing || !unique.length) return new Set();
+    const rows = (await context.relay.database.query<{ id: string }>(
+      `SELECT agent_remote_id AS id FROM person_identities
+        WHERE workspace_id = $1 AND user_id = $2 AND relaycast_workspace_id = $3 AND agent_remote_id = ANY($4::text[])
+       UNION SELECT agent_remote_id FROM hosted_relay_participants
+        WHERE workspace_id = $1 AND user_id = $2 AND relaycast_workspace_id = $3 AND agent_remote_id = ANY($4::text[])
+       UNION SELECT agent_remote_id FROM desktop_relay_identities
+        WHERE workspace_id = $1 AND user_id = $2 AND relaycast_workspace_id = $3 AND agent_remote_id = ANY($4::text[])
+       UNION SELECT worker_id FROM relay_spawns
+        WHERE workspace_id = $1 AND user_id = $2 AND relaycast_workspace_id = $3 AND state = 'ready' AND worker_id = ANY($4::text[])`,
+      [context.workspace.id, context.principal.userId, relayWorkspaceId, unique])).rows;
+    return new Set(rows.map(row => row.id));
+  }
+  /**
+   * The agents the owner trusted on this Slashy grant (mcp_oauth_grants.slashy_trust): "none" only when nothing
+   * was ever stored, "unavailable" when it can't be read or holds a malformed value. A lapsed list is "active"
+   * with no agents: the owner decided once, so a lapse never revives a legacy token or an old reminder's list.
+   * Unavailable is never "none": a value may be there, so callers fail closed instead of letting a legacy
+   * token apply in its place.
+   */
+  async function storedSlashyTrustState(): Promise<{ status: "none" } | { status: "unavailable" } | { status: "active"; trust: ActiveSlashyTrust }> {
+    const binding = trustBinding();
+    if (!binding) return { status: "none" };
+    let reading: ReturnType<typeof readSlashyTrust>;
+    try {
+      const row = (await database.query<{ slashy_trust: unknown; revoked: boolean; missing: boolean }>(
+        `SELECT slashy_trust, revoked_at IS NOT NULL AS revoked, slashy_trust IS NULL AS missing
+          FROM mcp_oauth_grants WHERE id=$1 AND user_id=$2 AND workspace_id=$3`,
+        [binding.grantId, binding.userId, binding.workspaceId])).rows[0];
+      // This call authenticated as this grant, so a missing or revoked row means it went away mid-call (a disconnect):
+      // that is never "nothing stored", or a legacy token could apply in place of a list the owner changed.
+      if (!row || row.revoked) return { status: "unavailable" };
+      // Only SQL NULL is "nothing stored": a JSON null decodes to the same value but is a malformed store.
+      reading = row.missing ? { status: "none" } : row.slashy_trust === null || row.slashy_trust === undefined
+        ? { status: "malformed" } : readSlashyTrust(row.slashy_trust);
+    } catch {
+      console.warn("[mcp] slashy stored trust unreadable");
+      return { status: "unavailable" };
+    }
+    if (reading.status === "malformed") {
+      console.warn("[mcp] slashy stored trust malformed", JSON.stringify({ grantId: binding.grantId }));
+      return { status: "unavailable" };
+    }
+    if (reading.status === "lapsed") return { status: "active", trust: { ...reading.trust, agents: [], agentIds: new Set() } };
+    return reading.status === "active" ? reading : { status: "none" };
+  }
+  /**
+   * Replaces the stored trust on this grant and drops any pending request (a reduction or a decision supersedes
+   * it, so an older approval can never undo it). `guard` keeps the write from overwriting a newer decision:
+   * the approval it read, or the pending request it settles. False when that changed, or the grant is revoked.
+   */
+  async function writeSlashyTrust(trust: StoredSlashyTrust, guard?: { approvedAt?: string; questionId?: string }): Promise<boolean> {
+    const binding = trustBinding();
+    if (!binding) return false;
+    const rows = (await database.query<{ id: string }>(
+      `UPDATE mcp_oauth_grants SET slashy_trust=$4::jsonb, slashy_trust_pending=NULL
+        WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND revoked_at IS NULL
+          AND ($5::text IS NULL OR slashy_trust->>'approvedAt'=$5)
+          AND ($6::text IS NULL OR slashy_trust_pending->>'questionId'=$6) RETURNING id`,
+      [binding.grantId, binding.userId, binding.workspaceId, JSON.stringify(trust), guard?.approvedAt ?? null, guard?.questionId ?? null])).rows;
+    return rows.length === 1;
+  }
+  /**
+   * The trust request waiting for the owner on this grant, or null. An unreadable value is dropped (it can
+   * approve nothing), so it never blocks a new request.
+   */
+  async function pendingSlashyTrust(): Promise<PendingSlashyTrust | null> {
+    const binding = trustBinding();
+    if (!binding) return null;
+    const row = (await database.query<{ pending: unknown }>(
+      "SELECT slashy_trust_pending AS pending FROM mcp_oauth_grants WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND revoked_at IS NULL",
+      [binding.grantId, binding.userId, binding.workspaceId])).rows[0];
+    const raw = row?.pending ?? null;
+    const pending = readPendingSlashyTrust(raw);
+    if (raw !== null && !pending) {
+      await database.query(`UPDATE mcp_oauth_grants SET slashy_trust_pending=NULL
+        WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND revoked_at IS NULL AND slashy_trust_pending=$4::jsonb`,
+      [binding.grantId, binding.userId, binding.workspaceId, JSON.stringify(raw)]);
+    }
+    return pending;
+  }
+  async function dropPendingSlashyTrust(questionId: string): Promise<void> {
+    const binding = trustBinding();
+    if (!binding) return;
+    await database.query(`UPDATE mcp_oauth_grants SET slashy_trust_pending=NULL
+      WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND revoked_at IS NULL AND slashy_trust_pending->>'questionId'=$4`,
+    [binding.grantId, binding.userId, binding.workspaceId, questionId]);
+  }
+  /** Withdraws an owner question this connection opened and no longer needs (best effort; it can approve nothing). */
+  async function withdrawSlashyTrustQuestion(questionId: string, requesterAgentId: string): Promise<void> {
+    try {
+      const { ownerInbox } = await import("../human-inbox/requests.js");
+      await ownerInbox(database, context.origin, context.now).cancel({ workspaceId, ownerUserId: context.principal.userId }, questionId, {
+        kind: "requester", authMethod: "mcp", client: ownerHash(context.relay.sessionId ?? "mcp"), agentId: requesterAgentId,
+        authorize: async () => true,
+      });
+    } catch {
+      console.warn("[slashy-trust] could not withdraw a superseded owner question");
+    }
+  }
+  /**
+   * Applies the owner's answer to this grant's pending trust request: APPROVE stores exactly the agents it named
+   * (each re-checked as still the owner's own); any other answer, an expiry or a cancellation drops it. Only a
+   * signed-in person can answer an owner question (never an agent or this connection), so nothing a Slashy run
+   * does can approve its own request. "pending" while the owner has not answered.
+   */
+  async function settleSlashyTrustRequest(): Promise<{ status: "none" } | { status: "pending"; pending: PendingSlashyTrust }
+    | { status: "approved"; trust: StoredSlashyTrust } | { status: "declined" }> {
+    const pending = await pendingSlashyTrust();
+    if (!pending || agent || agentMissing) return { status: "none" };
+    const question = await humanInbox.readQuestion(database, { workspaceId, ownerUserId: context.principal.userId },
+      pending.requesterAgentId, pending.questionId, context.now);
+    if (question?.status === "pending") return { status: "pending", pending };
+    if (question?.status === "answered" && isSlashyTrustApproval(question.answer)) {
+      const owned = await ownedAgentIds(pending.agents.map(trusted => trusted.id));
+      const agents = pending.agents.filter(trusted => owned.has(trusted.id));
+      const trust = agents.length ? newStoredSlashyTrust(agents) : clearedSlashyTrust();
+      if (await writeSlashyTrust(trust, { questionId: pending.questionId })) {
+        console.info("[slashy-trust] approved", JSON.stringify({ grantId: trustBinding()?.grantId, questionId: pending.questionId,
+          agentIds: agents.map(trusted => trusted.id) }));
+        return { status: "approved", trust };
+      }
+      return { status: "none" };
+    }
+    await dropPendingSlashyTrust(pending.questionId);
+    console.info("[slashy-trust] request closed", JSON.stringify({ grantId: trustBinding()?.grantId, questionId: pending.questionId,
+      status: question?.status ?? "missing" }));
+    return { status: "declined" };
   }
   async function callerDirectory(as?: string): Promise<Directory> {
     if (managed) await managedActorOnly(as);
@@ -2130,15 +2341,22 @@ function createRelayService(context: McpContext) {
           + "dashboard has no approvals page for your owner to decide in. Nothing was requested. Ask your owner directly, "
           + "and have them give you an owner_approval.");
       }
+      if (gate) {
+        throw new RelayToolError("approvals_unavailable: This install routes hosted relay identities through relaygate, "
+          + "and cannot verify a requester token for owner approval redemption. Nothing was requested. "
+          + "Ask your owner to use another supported authority path until requester redemption is supported here.");
+      }
       const requests = approvalRequests;
       const owner = approvalRequestOwner();
       const { as, ...request } = input;
       const parsed = requests.approvalRequestInputSchema.safeParse(request);
       if (!parsed.success) throw new RelayToolError(`invalid_request: ${requests.approvalRequestIssue(parsed.error)}. Nothing was requested.`);
-      const identity = await requesterIdentity(as);
+      const identity = await requesterIdentity(as, true);
       try {
         return await requests.openApprovalRequest(database, { workspaceId, ownerUserId: owner, authMethod: "hosted_mcp",
-          requester: { agentId: identity.agentId, name: identity.name }, request: parsed.data, origin: context.origin });
+          requester: { agentId: identity.agentId, name: identity.name },
+          verifyCustody: identity.spawned ? tx => verifyRequesterCustody(tx,identity) : undefined,
+          request: parsed.data, origin: context.origin });
       } catch (error) {
         if (error instanceof InboxError) throw new RelayToolError(`${error.code}: Too many new requests; retry after one minute. Nothing was requested.`);
         if (error instanceof requests.ApprovalRequestRefused) throw new RelayToolError(`${error.code}: ${error.message}. Nothing was requested.`);
@@ -2155,12 +2373,33 @@ function createRelayService(context: McpContext) {
      */
     async ownerApprovalRequest(requestId: string, as?: string) {
       const ownerUserId = approvalRequestOwner();
-      const identity = await existingRequesterIdentity(as);
+      const identity = await existingRequesterIdentity(as, executor, true);
       // One answer for a missing id, another identity's request, or no identity yet (no existence oracle).
       const found = identity ? await approvalRequests.readApprovalRequest(database, { workspaceId, ownerUserId, requestId,
-        requesterAgentId: identity.agentId }) : null;
+        requesterAgentId: identity.agentId,
+        verifyCustody: identity.spawned ? tx => verifyRequesterCustody(tx,identity) : undefined }) : null;
       if (!found) throw new RelayToolError(APPROVAL_REQUEST_NOT_FOUND);
       return found;
+    },
+
+    /** The same caller-owned Relay identity and server-held token used for an approval request. */
+    async redeemOwnerApproval(input: { request_id: string; action: { class: import("../delegation/scope.js").ActionClass;
+      target: string }; target_environment?: import("../delegation/scope.js").ApprovalEnvironment; as?: string }) {
+      const ownerUserId = approvalRequestOwner();
+      const selected = await existingRequesterIdentity(input.as);
+      if (!selected) throw new RelayToolError(APPROVAL_REQUEST_NOT_FOUND);
+      const desktopIdentity = managed ? await desktop() : input.as ? null : await linkedDesktop();
+      const hosted = desktopIdentity ? null : await participant(input.as);
+      const agentId = desktopIdentity?.agentId ?? hosted?.row.agentRemoteId;
+      const token = desktopIdentity?.token ?? hosted?.token;
+      if (!agentId || !token || agentId !== selected.agentId) throw new RelayToolError(APPROVAL_REQUEST_NOT_FOUND);
+      const request = await approvalRequests.readApprovalRequest(database, { workspaceId, ownerUserId,
+        requestId: input.request_id, requesterAgentId: agentId });
+      if (!request) throw new RelayToolError(APPROVAL_REQUEST_NOT_FOUND);
+      if (request.status !== "approved" || !request.approval_id) return { ok: false as const, reason: "no_approval" as const };
+      if (!context.redeemOwnerApproval) return { ok: false as const, reason: "unavailable" as const };
+      return context.redeemOwnerApproval({ recipientAgentId: agentId, recipientToken: token,
+        approvalId: request.approval_id, action: input.action, targetEnvironment: input.target_environment });
     },
 
     async askOwnerQuestion(input: Parameters<typeof humanInbox.openQuestion>[3] & { as?: string }) {
@@ -2168,22 +2407,28 @@ function createRelayService(context: McpContext) {
         throw new RelayToolError("owner_inbox_unavailable: The owner decision inbox is disabled on this install. "
           + "Report the blocker and continue any independent work.");
       }
-      const ownerUserId = approvalRequestOwner();
+      const caller = questionCaller();
       const { as, ...question } = input;
-      const requester = await requesterIdentity(as);
+      const requester:OwnerRequester|null = agent ? workspaceQuestionRequester(as) : await requesterIdentity(as, true);
+      if (!requester) throw new RelayToolError(agentIdentityOnly(agent!.name));
       try {
-        return await humanInbox.openQuestion(database, { workspaceId, ownerUserId }, requester, question, context.now);
+        const scopedCaller = "ownerUserId" in caller && requester.spawned
+          ? {...caller,verifyCustody:(tx:SqlExecutor)=>verifyRequesterCustody(tx,requester)} : caller;
+        return await humanInbox.openQuestion(database, scopedCaller, requester, question, context.now);
       } catch (error) {
         if (error instanceof InboxError) throw new RelayToolError(`${error.code}: ${error.code === "inbox_request_rate_limit" ? "Too many new requests; retry after one minute." : error.status === 429 ? "Too many pending questions; wait for a decision or cancel an existing question." : "Invalid question lifetime."}`);
         if (error instanceof humanInbox.InboxKeyConflict) throw new RelayToolError("idempotency_conflict: This request key was used for a different question, severity or lifetime.");
         if (error instanceof humanInbox.InboxMembershipGone) throw new RelayToolError("You are not a current member of this workspace.");
+        if (error instanceof humanInbox.InboxQuestionRecipientUnavailable) throw new RelayToolError("recipient_unavailable: The original recipient no longer has access to this workspace. Use a new key if you still need a decision.");
+        if (error instanceof humanInbox.InboxQuestionOwnerUnavailable) throw new RelayToolError("No current workspace owner is available to receive this question.");
         throw error;
       }
     },
 
     async cancelOwnerRequest(requestId: string, as?: string) {
       const ownerUserId = approvalRequestOwner();
-      const requester = await existingRequesterIdentity(as);
+      const allowSpawnedRequest = true;
+      const requester = await existingRequesterIdentity(as, executor, allowSpawnedRequest);
       if (!requester) throw new RelayToolError("Request not found");
       const { ownerInbox } = await import("../human-inbox/requests.js");
       const { InboxError } = await import("../human-inbox/engine.js");
@@ -2191,13 +2436,13 @@ function createRelayService(context: McpContext) {
         return await ownerInbox(database, context.origin, context.now).cancel({ workspaceId, ownerUserId }, requestId, {
           kind: "requester", authMethod: "mcp", client: ownerHash(context.relay.sessionId ?? "mcp"), agentId: requester.agentId,
           authorize: async tx => {
-            if (!oauth) return true;
+            if (!oauth && !(managed && allowSpawnedRequest)) return true;
             const query = tx as SqlExecutor;
-            await oauth.lock(query);
-            // The fence refreshes the live grant pin. Re-resolve through this
-            // transaction so an earlier actor cannot survive a changed pin or
-            // run binding. Never start a global DB read while holding it.
-            const live = await existingRequesterIdentity(as, query);
+            if (requester.spawned) return verifyRequesterCustody(query,requester);
+            if (oauth) await oauth.lock(query);
+            // Re-resolve through this transaction so a changed OAuth pin or a
+            // released spawned node claim cannot authorize cancellation.
+            const live = await existingRequesterIdentity(as, query, allowSpawnedRequest);
             return live?.agentId === requester.agentId;
           },
         });
@@ -2207,14 +2452,16 @@ function createRelayService(context: McpContext) {
     },
 
     async ownerQuestion(requestId: string, as?: string) {
-      const ownerUserId = approvalRequestOwner();
-      const requester = await existingRequesterIdentity(as);
+      const caller = questionCaller();
+      const requester:OwnerRequester|null = agent ? workspaceQuestionRequester(as) : await existingRequesterIdentity(as, executor, true);
       let question;
       try {
-        question = requester ? await humanInbox.readQuestion(database, { workspaceId, ownerUserId }, requester.agentId, requestId, context.now) : null;
+        const scopedCaller = "ownerUserId" in caller && requester?.spawned
+          ? {...caller,verifyCustody:(tx:SqlExecutor)=>verifyRequesterCustody(tx,requester)} : caller;
+        question = requester ? await humanInbox.readQuestion(database, scopedCaller, requester.agentId, requestId, context.now) : null;
       } catch (error) {
         if (error instanceof humanInbox.InboxMembershipGone) throw new RelayToolError("You are not a current member of this workspace.");
-        throw error;
+        if (!(error instanceof humanInbox.InboxQuestionOwnerUnavailable)) throw error;
       }
       if (!question) throw new RelayToolError("No question with that id was made by you to your owner in this workspace.");
       return question;
@@ -2351,7 +2598,9 @@ function createRelayService(context: McpContext) {
     async status(as?: string) {
       if (managed) {
         await managedActorOnly(as);
-        const { sender, original, reason } = await directDesktop();
+        const { sender, original, reason } = await directDesktop().catch(async error => ({
+          sender: await spawnedDesktopAfterMissing(error), original: null, reason: undefined,
+        }));
         const identity = (sender ?? original)!;
         return { joined: true, linked: "desktop" as const, name: identity.name, address: identity.address,
           unread_count: null, guidance: sender ? DESKTOP_REPLY_GUIDANCE : codexSenderGuidance(reason),
@@ -2410,26 +2659,94 @@ function createRelayService(context: McpContext) {
     },
     /** The subset of these Relaycast ids that are the owner's own agents by Control's journals (never agent metadata). */
     async ownedAgentIds(ids: string[]): Promise<Set<string>> {
-      const unique = [...new Set(ids)];
-      if (agent || agentMissing || !unique.length) return new Set();
-      const rows = (await context.relay.database.query<{ id: string }>(
-        `SELECT agent_remote_id AS id FROM person_identities
-          WHERE workspace_id = $1 AND user_id = $2 AND relaycast_workspace_id = $3 AND agent_remote_id = ANY($4::text[])
-         UNION SELECT agent_remote_id FROM hosted_relay_participants
-          WHERE workspace_id = $1 AND user_id = $2 AND relaycast_workspace_id = $3 AND agent_remote_id = ANY($4::text[])
-         UNION SELECT agent_remote_id FROM desktop_relay_identities
-          WHERE workspace_id = $1 AND user_id = $2 AND relaycast_workspace_id = $3 AND agent_remote_id = ANY($4::text[])
-         UNION SELECT worker_id FROM relay_spawns
-          WHERE workspace_id = $1 AND user_id = $2 AND relaycast_workspace_id = $3 AND state = 'ready' AND worker_id = ANY($4::text[])`,
-        [context.workspace.id, context.principal.userId, relayWorkspaceId, unique])).rows;
-      return new Set(rows.map(row => row.id));
+      return ownedAgentIds(ids);
     },
-    /** A trust token for these Relaycast agent ids, bound to this OAuth grant; null when this is not an OAuth connection. */
+    /**
+     * Asks the owner, in their Agent Relay owner inbox, to trust exactly these agents on this Slashy grant, and
+     * records the request on the grant. Nothing is trusted until the owner answers APPROVE: a Slashy run (which
+     * reads untrusted relay messages) can ask, but never approve. Repeating the same list while it waits reuses
+     * the open request. Null when the owner inbox is off on this install or this is not an OAuth connection.
+     */
     // Async like every service method: relayService fences each one for OAuth connections.
-    async issueSlashyTrustToken(agentIds: string[]): Promise<{ token: string; expiresAt: string } | null> {
+    async requestSlashyTrust(agents: readonly SlashyTrustedAgent[], removes: readonly string[], current: ActiveSlashyTrust | null):
+      Promise<{ questionId: string; expiresAt: string | null } | null> {
       const binding = trustBinding();
-      if (!binding || !agentIds.length) return null;
-      return issueSlashyTrustToken(slashyTrustKey(keyring.active.key), binding, agentIds);
+      if (!binding || !agents.length || !context.approvalsPageEnabled) return null;
+      const ids = [...new Set(agents.map(trusted => trusted.id))].sort();
+      const sameList = (pending: PendingSlashyTrust) => pending.agents.map(trusted => trusted.id).sort().join(",") === ids.join(",");
+      const open = await settleSlashyTrustRequest();
+      if (open.status === "pending" && sameList(open.pending)) {
+        return { questionId: open.pending.questionId, expiresAt: open.pending.expiresAt };
+      }
+      const previous = open.status === "pending" ? open.pending : null;
+      const requester = await requesterIdentity();
+      const question = await humanInbox.openQuestion(database, { workspaceId, ownerUserId: context.principal.userId }, requester, {
+        question: slashyTrustQuestion(requester.name, agents, removes), severity: "urgent", inbox_version: 1, expires_in_minutes: 1440,
+        idempotency_key: `slashy-trust-${randomUUID()}`,
+      }, context.now);
+      const pending: PendingSlashyTrust = { v: 1, questionId: question.request_id, requesterAgentId: requester.agentId,
+        agents: agents.map(trusted => ({ id: trusted.id, name: trusted.name })), requestedAt: question.created_at, expiresAt: question.expires_at };
+      // Recorded only over the request and the trust this call read. Two calls racing each other never leave an owner
+      // question that approves nothing (the loser withdraws its own question and reports the winner's), and a clear or
+      // narrowing that lands while the question is opened supersedes it, so its later approval can never undo that.
+      let rows: Array<{ id: string }>;
+      try {
+        rows = (await database.query<{ id: string }>(`UPDATE mcp_oauth_grants SET slashy_trust_pending=$4::jsonb
+          WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND revoked_at IS NULL
+            AND (($5::text IS NULL AND slashy_trust_pending IS NULL) OR slashy_trust_pending->>'questionId'=$5)
+            AND (($6::text IS NULL AND slashy_trust IS NULL) OR (slashy_trust - 'expiresAt') = ($6::jsonb - 'expiresAt')) RETURNING id`,
+        [binding.grantId, binding.userId, binding.workspaceId, JSON.stringify(pending), previous?.questionId ?? null,
+          current ? current.snapshot ?? "{}" : null])).rows;
+      } catch (error) {
+        await withdrawSlashyTrustQuestion(question.request_id, requester.agentId);
+        throw error;
+      }
+      // The request this one replaced can apply nothing any more: its question is withdrawn, so the owner sees one.
+      if (rows.length === 1 && previous) await withdrawSlashyTrustQuestion(previous.questionId, previous.requesterAgentId);
+      if (rows.length !== 1) {
+        await withdrawSlashyTrustQuestion(question.request_id, requester.agentId);
+        const winner = await pendingSlashyTrust();
+        if (winner && sameList(winner)) return { questionId: winner.questionId, expiresAt: winner.expiresAt };
+        throw new RelayToolError("The trusted agents changed while this ran (another request was just made). Nothing was changed: call connect_slashy_inbox again.");
+      }
+      console.info("[slashy-trust] approval requested", JSON.stringify({ grantId: binding.grantId, questionId: question.request_id, agentIds: ids }));
+      return { questionId: question.request_id, expiresAt: question.expires_at };
+    },
+    /** Applies the owner's answer to a pending trust request, if there is one (see settleSlashyTrustRequest). */
+    async settleSlashyTrust() {
+      return settleSlashyTrustRequest();
+    },
+    /**
+     * Keeps only these of the agents trusted now (it can only remove), over the approval that was read: one the
+     * owner approved meanwhile is never overwritten. Drops any pending request. False when trust changed meanwhile.
+     */
+    async narrowSlashyTrust(current: ActiveSlashyTrust, ids: readonly string[]): Promise<StoredSlashyTrust | false> {
+      const binding = trustBinding();
+      if (!binding) return false;
+      // Intersected in SQL with whatever is stored now, not written from what this call read, so two narrowings
+      // racing each other (or one racing the owner's) can only ever remove agents, never put one back.
+      const rows = (await database.query<{ trust: StoredSlashyTrust }>(`UPDATE mcp_oauth_grants
+        SET slashy_trust=jsonb_set(jsonb_set(slashy_trust, '{agents}', (SELECT coalesce(jsonb_agg(agent), '[]'::jsonb)
+              FROM jsonb_array_elements(slashy_trust->'agents') AS agent WHERE agent->>'id' = ANY($5::text[]))),
+            '{changedAt}', to_jsonb($6::text)) || jsonb_build_object('rev', $7::text),
+          slashy_trust_pending=NULL
+        WHERE id=$1 AND user_id=$2 AND workspace_id=$3 AND revoked_at IS NULL AND slashy_trust->>'approvedAt'=$4
+        RETURNING slashy_trust AS trust`,
+      [binding.grantId, binding.userId, binding.workspaceId, current.approvedAt, [...new Set(ids)], new Date().toISOString(), randomUUID()])).rows;
+      return rows.length === 1 ? rows[0]!.trust : false;
+    },
+    /** The owner asked to trust no agents: stored as an explicit empty list, so no legacy token or pending request applies. */
+    async clearSlashyTrust(): Promise<boolean> {
+      return writeSlashyTrust(clearedSlashyTrust());
+    },
+    /**
+     * The trust stored on this grant now (an explicit empty list, or a lapsed one, included: the owner decided),
+     * or null when nothing was ever stored. A store that can't be read refuses rather than guessing.
+     */
+    async storedSlashyTrust(): Promise<ActiveSlashyTrust | null> {
+      const state = await storedSlashyTrustState();
+      if (state.status === "unavailable") throw new RelayToolError("Agent Relay could not read this connection's trusted agents right now. Nothing was changed: try again in a moment.");
+      return state.status === "active" ? state.trust : null;
     },
     async hostedPresence(): Promise<{ name: string; address: string | null; last_seen: string | null; pending_count: number } | null> {
       if (managed) return null;
@@ -2495,14 +2812,49 @@ function createRelayService(context: McpContext) {
       // its name or text) is the owner's own person identity. An unreadable
       // proof is false.
       const ownerSenders = context.slashy ? await ownedSenders(messages.flatMap(message => message.sender_id ? [message.sender_id] : [])) : null;
-      // Agents the owner named at connect_slashy_inbox, from a token this server
-      // signed for this grant (slashy-trust.ts). Only a valid token widens trust.
+      // Agents the owner named at connect_slashy_inbox: stored on this grant
+      // (slashy-trust-store.ts), or, for reminders set up before that, in a
+      // token this server signed for it (slashy-trust.ts). Only those widen trust.
       const trust = ownerSenders ? slashyTrust(trustToken) : null;
+      // An approval the owner gave since the last run applies now, with nothing for Slashy to carry back.
+      if (ownerSenders) await settleSlashyTrustRequest().catch(() => { console.warn("[mcp] slashy trust request check failed"); });
+      // A stored list (even an explicit "no agents") replaces whatever a legacy token carried. An unreadable
+      // or malformed store trusts the owner alone: never the legacy token in its place.
+      const state = ownerSenders ? await storedSlashyTrustState() : { status: "none" as const };
+      let stored: ActiveSlashyTrust | null = state.status === "active" ? state.trust
+        : state.status === "unavailable" ? { agents: [], agentIds: new Set(), approvedAt: "", expiresAt: "" } : null;
+      // Stored agents are re-checked as the owner's own (Control's journals) when they are used, since stored
+      // trust can outlive the check at connect by months. An unreadable check trusts none of them.
+      const storedSenders = stored ? [...new Set(messages.flatMap(message =>
+        message.sender_id && stored!.agentIds.has(message.sender_id) ? [message.sender_id] : []))] : [];
+      if (stored && storedSenders.length) {
+        let owned = new Set<string>();
+        try {
+          owned = await ownedAgentIds(storedSenders);
+        } catch {
+          console.warn("[mcp] slashy stored trust ownership check failed");
+        }
+        const ids = new Set([...stored.agentIds].filter(id => !storedSenders.includes(id) || owned.has(id)));
+        stored = { ...stored, agentIds: ids, agents: stored.agents.filter(agent => ids.has(agent.id)) };
+      }
+      // A legacy token's agents get the same re-check at use: a token outlives the check at issue by up to 30 days.
+      let tokenIds = !stored && trust?.status === "ok" ? trust.agentIds : new Set<string>();
+      const tokenSenders = [...new Set(messages.flatMap(message => message.sender_id && tokenIds.has(message.sender_id) ? [message.sender_id] : []))];
+      if (tokenSenders.length) {
+        let owned = new Set<string>();
+        try {
+          owned = await ownedAgentIds(tokenSenders);
+        } catch {
+          console.warn("[mcp] slashy token trust ownership check failed");
+        }
+        tokenIds = new Set([...tokenIds].filter(id => !tokenSenders.includes(id) || owned.has(id)));
+      }
+      const isTrusted = (id: string) => stored ? stored.agentIds.has(id) : tokenIds.has(id);
       const enriched = messages.map(message => {
         const base = { ...message, sender_address: context.slashy ? pinnedAddress(message) : message.sender ? addresses.get(message.sender) ?? null : null,
           ...(ownerSenders ? (() => {
             const owner = Boolean(message.sender_id && ownerSenders.has(message.sender_id));
-            const trusted = Boolean(message.sender_id && trust?.status === "ok" && trust.agentIds.has(message.sender_id));
+            const trusted = Boolean(message.sender_id && isTrusted(message.sender_id));
             return { sender_is_owner: owner, sender_may_use_private_data: owner || trusted };
           })() : {}) };
         if (isChannelDelivery(message)) {
@@ -2521,15 +2873,37 @@ function createRelayService(context: McpContext) {
       // returns changed:false for an already-acked delivery at ac38905); 404 means
       // absent or not owned by this participant and stays an error. A retry of a
       // partly failed batch therefore resumes cleanly.
+      // Stored trust is in use when a trusted agent's message is read (the owner's own messages don't count):
+      // move its lapse 30 days out, at most daily, only while the same list is stored. A failed renewal changes nothing now.
+      const used = stored && state.status === "active" ? storedSenders.filter(id => stored!.agentIds.has(id) && !ownerSenders?.has(id)) : [];
+      const renewal = stored && used.length ? slashyTrustRenewal(stored) : null;
+      const binding = trustBinding();
+      if (stored && renewal && binding) {
+        await database.query(`UPDATE mcp_oauth_grants SET slashy_trust=jsonb_set(slashy_trust,'{expiresAt}',to_jsonb($3::text))
+          WHERE id=$1 AND user_id=$4 AND workspace_id=$5 AND revoked_at IS NULL AND slashy_trust->>'approvedAt'=$2`,
+        [binding.grantId, stored.approvedAt, renewal, binding.userId, binding.workspaceId])
+          .catch(() => { console.warn("[mcp] slashy trust renewal failed"); });
+      }
       const requested = [...new Set(acknowledge)];
       for (const id of requested) await via.acknowledgeDelivery(hosted.token, id);
       const acknowledged = new Set(requested);
       return { name: hosted.name, messages: enriched.filter(message => !acknowledged.has(message.delivery_id)),
-        trust_token_status: trust?.status, acknowledged: requested, has_more: messages.length === 100 };
+        trust_token_status: trust?.status,
+        // Where this read's trusted agents came from: the list stored on the connection, a legacy reminder token, or neither.
+        ...(ownerSenders ? { trust_source: state.status === "none" ? (trust?.status === "ok" ? "token" : "none") : "stored" } : {}),
+        acknowledged: requested, has_more: messages.length === 100 };
     },
 
     async send(input: { to: string; text: string; reply_to?: string; as?: string; as_person?: boolean; idempotency_key?: string;
+      expected_sender_mode?: "verified_native";
       owner_approval?: Record<string, unknown> }, serverIdempotencyKey: string = randomUUID()) {
+      if (input.expected_sender_mode === "verified_native") {
+        // A Desktop header alone is a routing hint, not native authority.
+        if (!managed || !desktopCall.nativeSession || !(desktopCall.provider || desktopCall.nativeSourceId)) {
+          throw new RelayToolError("This connection has no verified native Desktop chat authority. No message was sent. Use the Desktop-managed Agent Relay MCP connection. For Codex on macOS, check Desktop > Providers > Codex, choose More options > Reinstall if available, then restart the chat. If this persists, check Account health and provider access.");
+        }
+        await desktop();
+      }
       const ownerApproval = prepareOwnerApproval(input.owner_approval, input.reply_to ? "reply_to" : null, approvalOwner);
       if (input.as_person && input.as) throw new RelayToolError("Choose either as_person or as, not both.");
       await managedActorOnly(input.as, Boolean(input.as_person));
@@ -2541,6 +2915,7 @@ function createRelayService(context: McpContext) {
       const people = await context.members();
       const early = gate ? null : await recipient(input.to, people);
       return hostedActor(input.as, async (identity, original) => {
+        if (identity.spawned && input.owner_approval) throw new RelayToolError("A spawned Desktop identity cannot relay owner approvals.");
         const peer = early ?? await recipient(input.to, people, directory(identity));
         const findParent = async (actor: Identity) => {
           const found = await conversation(actor.token, actor.name, peer.name, clientFor(actor));
@@ -2574,6 +2949,12 @@ function createRelayService(context: McpContext) {
           const current = await capyActor(identity.name,identity.capyGrant);
           if (!current || current.token !== identity.token) throw new RelayToolError(NO_PARTICIPANT_MESSAGE);
         }
+        if (identity.spawned) {
+          const current = await spawnedDesktop();
+          if (!current || current.token !== identity.token || current.name !== identity.name) {
+            throw new RelayToolError(DESKTOP_IDENTITY_MESSAGES.notSynced);
+          }
+        }
         let sent;
         if (input.reply_to) {
           sent = await clientFor(identity).replyToMessage({ token: identity.token, parentId: input.reply_to, text: input.text, idempotencyKey });
@@ -2600,7 +2981,7 @@ function createRelayService(context: McpContext) {
             : identity.capy ? { reply_guidance: CAPY_REPLY_GUIDANCE }
             : identity.factory ? { reply_guidance: FACTORY_REPLY_GUIDANCE }
             : { reply_guidance: HOSTED_REPLY_GUIDANCE, desktop_relay_guidance: DESKTOP_RELAY_GUIDANCE }) };
-      }, { factory: true, capy: true, direct: true, reply: Boolean(input.reply_to) });
+      }, { factory: true, capy: true, direct: true, reply: Boolean(input.reply_to), spawnedDm: true });
     },
 
     async messageStatus(input: { message_id: string; as?: string; as_person?: boolean }) {
@@ -2613,7 +2994,7 @@ function createRelayService(context: McpContext) {
       }
       const viaCapy = capyFallback(input.as);
       const viaFactory = !viaCapy && factoryFallback(input.as);
-      const direct = managed ? await directDesktop() : null;
+      const direct = managed ? await messagingDesktop() : null;
       let identity = permitted ?? (direct ? direct.sender ?? direct.original
         : (input.as ? null : await linkedDesktop())
           ?? await participant(input.as, { allowMissing: viaCapy || viaFactory })
@@ -2642,7 +3023,7 @@ function createRelayService(context: McpContext) {
       const peerName = input.agent.includes("@") && !gate ? (await explicitAgent(input.agent))?.name : input.agent;
       if (!peerName) throw new RelayToolError("Unknown or stale machine address in this workspace.");
       await managedActorOnly(input.as);
-      const direct = managed ? await directDesktop() : null;
+      const direct = managed ? await messagingDesktop() : null;
       let hosted: Identity | null = direct ? direct.sender ?? direct.original
         : (input.as ? null : await linkedDesktop())
           ?? await participant(input.as, { allowMissing: factoryFallback(input.as) })

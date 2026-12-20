@@ -78,7 +78,9 @@ When `SELFHOST_RELAYGATE_PUBLIC_URL` is set, or `SESSION_READ_MINT_INCLUDE_READE
 the body also carries `reader_kind`, taken from how the caller authenticated and never from
 the request body: `browser` for a cookie session with no bearer, `device` for
 an `sh_at_` bearer (a request with both a cookie and a bearer is `device`),
-and `mcp` for every MCP read made on the person's behalf. Relaygate records it
+and `mcp` for every MCP read made on the person's behalf. Owner-scoped Relay Share
+checks use the fixed server-side kind `share`; no request body, header or MCP
+marker can select it. Relaygate records the kind
 and strips it before proxying, because the read API's internal schema is
 strict; otherwise the body is exactly as above. MCP reads that hop
 over Control's public session-read route prove themselves with the
@@ -98,8 +100,16 @@ without a relaygate public URL) such rules match nothing. Set it to `true` only
 when the service receiving the mint accepts or strips the field, as relaygate
 does; a read API that receives it directly refuses the body.
 
+For Relay Share behind relaygate, configure the gate to accept the `share`
+reader kind on the owner-scoped proof route, publish its read policy, and then
+enable Share in Control. A gate policy refusal (`relaygate_denied`) or an
+unproxied proof route (`relaygate_route_not_proxied`) reports
+`share_unsupported`. A policy refusal affects only that request; a missing
+route holds support checks for about 60 seconds. Temporary gate or read-service failures report temporary
+unavailability. Share's read credential is used only within Control.
+
 `SESSION_READ_MINT_INCLUDE_ROLE=true` (default false) adds `role` to both
-bodies: `"owner"`, `"admin"` or `"member"`, the caller's organization role
+bodies: `"owner"`, `"admin"`, `"member"` or `"guest"`, the caller's organization role
 from the same live membership row Control authorizes the request with, read
 on every mint and refresh. A gateway in front of the read API can record it
 with the minted token's owner, so a later read token maps to a role. Every
@@ -339,12 +349,15 @@ sessions-only install without a public relaygate URL qualifies. Otherwise the
 MCP tools are not listed and the routes answer
 `404 session_access_not_configured`.
 
-relaygate checks that the caller is a session access administrator before it
-looks the session up. An administrator can manage a session they cannot
-themselves read, and a non-administrator gets the 403 answer
+relaygate lets a session access administrator manage the whole card. It also
+lets the Control user who owns the session list it and add or remove
+directory-group read grants, and nothing else: not the mode, the per-person
+grants, policy groups, the owning group, the label, reset, or history. An
+administrator can manage a session they cannot themselves read. Anyone who is
+neither an administrator nor that owner gets the 403 answer
 (`not_access_admin`) whether or not the session exists. An administrator gets
 404 (`not_found`, "Session not found.") only for a session id relaygate does
-not know.
+not know. The owner of a session relaygate does not know is in that same 403.
 
 Surfaces:
 
@@ -366,9 +379,11 @@ that one `{gid, perm: "r"}`, and sends relaygate the full replacement at the
 current version. It does not change the mode or the per-person list. The
 session stays closed to everyone else only when its mode already says so.
 
-Control asks relaygate whether the caller is a session access administrator
-before it reads the workspace directory or publishes it. That check does not
-say whether the session or the group exists. A denial does not publish.
+Control asks relaygate whether the caller may administer this session before
+it reads the workspace directory or publishes it. Relaygate allows a session
+access administrator, or the Control user who owns the session in this
+workspace. That check does not say whether the session or the group exists. A
+denial does not publish.
 Before the write, Control publishes the workspace directory
 (`PUT /internal/v1/directory` on the session read API, with the issuer secret)
 and reads the gid relaygate allocated. Relaygate owns that gid. The ACL write
@@ -410,9 +425,14 @@ currently on the ACL: `{ groupId, group_id, display_name, gid, perm, state }`.
 Desktop labels. A legacy unnamed group uses its ID as the display name, and a
 tombstoned group retains its saved name on GET. A desktop label reads
 `shared with` plus `display_name`, and removing that label is the DELETE.
-relaygate still requires a session access
-administrator, and checks that before it looks the session up. This route
-does not widen who can administer access. People who later join the group
+relaygate allows this route for a session access administrator or the
+Control user who owns the session in this workspace. The owner can list, add,
+and remove directory read grants here. The same access PATCH also sets mode,
+per-person grants, policy groups, the owning group, and the label; this route
+does not let the owner change those, and it does not let the owner reset the
+policy or read its history. A person who can read the session only through a
+group share cannot share it further. Anyone else receives 403 whether or not
+the session exists. People who later join the group
 inherit the read once a snapshot that includes them is published and its
 lease is open. Removing a person changes Control's directory rows and
 advances Control's directory version. The admin API immediately publishes a

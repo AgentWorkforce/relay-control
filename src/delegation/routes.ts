@@ -20,6 +20,8 @@ import { gateAuditData, gateRedeemStatus, gateView, gateWorkflowFile, MAX_GATES_
 import type { WorkflowOidcVerifier } from "./oidc.js";
 import {
   ACTION_CLASSES,
+  LEGACY_RULE_CLASSES,
+  validPushPattern,
   actionClass,
   APPROVAL_DEFAULT_MS,
   APPROVAL_MAX_MS,
@@ -31,6 +33,7 @@ import {
   GRANT_DEFAULT_DAYS,
   GRANT_MAX_DAYS,
   highRisk,
+  approvalEnvironmentSchema,
   mintActionsSchema,
   sha256Hex,
   validConfigPattern,
@@ -207,8 +210,10 @@ const scopeSchema = z.object({
 }).strict().refine(scope => scope.targets.every(target =>
   scope.class === "prompt_approval" ? validPromptPattern(target)
     : scope.class === "config_change" ? validConfigPattern(target)
+    : scope.class === "push" ? validPushPattern(target)
     : scope.class === "release" ? validReleasePattern(target) : validTargetPattern(target)),
 "`*` may only stand for a whole segment; prompt_approval and config_change targets are `<agent id>:*` or `*`; " +
+  "push targets are `owner/repo` or `owner/*`; " +
   "release targets name release fields, such as `owner/repo:stable:*:*:*` or `owner/*:land:*:*`");
 const scopesSchema = z.array(scopeSchema).min(1).max(ACTION_CLASSES.length)
   .refine(scopes => new Set(scopes.map(scope => scope.class)).size === scopes.length, "one scope per class");
@@ -340,6 +345,7 @@ const redeemBody = z.object({
   ...recipientFields,
   approval_id: z.string().regex(/^apv_[A-Za-z0-9]{8,64}$/u),
   action: z.object({ class: actionClass, target: z.string().min(1).max(256) }).strict(),
+  target_environment: approvalEnvironmentSchema.optional(),
 }).strict();
 const withdrawBody = z.object({
   delegate_agent_id: z.string().min(1).max(200),
@@ -441,6 +447,7 @@ const gateBody = z.object({
 const gateRedeemBody = z.object({
   approval_id: z.string().regex(/^apv_[A-Za-z0-9]{8,64}$/u),
   action: z.object({ class: actionClass, target: z.string().min(1).max(256) }).strict(),
+  target_environment: approvalEnvironmentSchema.optional(),
   dry_run: z.boolean().optional(),
 }).strict();
 const GATE_ID = /^gate_[A-Za-z0-9]{8,64}$/u;
@@ -860,6 +867,7 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
         const body = parse(redeemBody, await readJson(request), "Invalid request");
         json(200, await redeemApproval(deps, { ...common, recipientAgentId: body.recipient_agent_id,
           recipientToken: body.recipient_token, approvalId: body.approval_id, action: body.action,
+          targetEnvironment: body.target_environment,
           authMethod: "desktop_bearer", stillAuthorized: caller.stillAuthorized }));
         return true;
       }
@@ -909,7 +917,7 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       // Status codes fail closed for a plain `curl -f` step (gateRedeemStatus); the body is unchanged.
       const result = await redeemThroughGate({ ...deps, gateOnly: deps.gateOnly || !binding }, {
         workspace, verifyOidc: async () => verified, oidcToken: token, approvalId: body.approval_id, action: body.action,
-        dryRun,
+        targetEnvironment: body.target_environment, dryRun,
         liveDefaultBranch: liveDefaultBranchFor(row.id),
       });
       json(gateRedeemStatus(result), result);
@@ -2357,7 +2365,7 @@ function principalName(binding: ReturnType<typeof bindingViewOf>, groupNames: Ma
  */
 function bindingView(row: BindingRow, input: { covered: number; policy: DelegationPolicy; groupNames: Map<string, string> }) {
   const binding = bindingViewOf(row);
-  const classes: ActionClass[] = binding.role === null ? [...ACTION_CLASSES] : binding.classes ?? [];
+  const classes: ActionClass[] = binding.role === null ? [...LEGACY_RULE_CLASSES] : binding.classes ?? [];
   return {
     binding_id: binding.id, owner_id: row.owner_user_id,
     principal: { kind: binding.principalKind, ref: binding.principalRef, name: principalName(binding, input.groupNames) },

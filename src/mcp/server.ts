@@ -17,6 +17,7 @@ import { registerTaskTools } from "./relay-tasks.js";
 import { registerRelaySpawnTools } from "./relay-spawn.js";
 import { DESKTOP_CHAT_RELAY_GUIDANCE, RELAY_COORDINATION_GUIDANCE } from "./relay-participants.js";
 import { registerSharedSessionReads } from "./shared-session-reads.js";
+import { registerSessionShareTools } from "./session-shares.js";
 import { registerTeamActivity } from "./team-activity.js";
 import { registerRelayfactsTools } from "./relayfacts.js";
 import { registerCustomerSupportTool } from "./customer-support.js";
@@ -25,6 +26,7 @@ import { registerSlashyInboxTools, SLASHY_SERVER_INSTRUCTIONS } from "./slashy.j
 import { registerAgentRulesTools } from "./agent-rules-tools.js";
 import { registerSessionAccessTools } from "./session-access.js";
 import { registerDeviceApprovalTool } from "./device-approval.js";
+import { registerConnectTools } from "./connect-tools.js";
 import { registerOwnerInboxReview } from "./human-inbox.js";
 import { MCP_HISTORY_SCOPE } from "./oauth/protocol.js";
 
@@ -98,16 +100,18 @@ export function buildMcpServer(context: McpContext): McpServer {
   const launch = Boolean(context.launch);
   const capyPermits = Boolean(context.oauth && context.capyPermits);
   const sessionAccess = context.sessionAccess;
-  registerToolPlan(planToolGroups({ providerManagement: context.providerManagement, amp: Boolean(amp), factory: Boolean(factory), replicas: Boolean(replicas), webhookInbox: Boolean(webhookInbox), launch,capyPermits, grokRoutines: Boolean(context.grokRoutines), grokEvents: Boolean(context.grokRoutines?.cloudCopy), agentRules: Boolean(context.agentRules),
-    sessionAccess: Boolean(sessionAccess), staffReadGrant: context.authMode === "staff_read_grant", agentIdentity: context.authMode === "agent_identity",
+  registerToolPlan(planToolGroups({ providerManagement: context.providerManagement, amp: Boolean(amp), factory: Boolean(factory), replicas: Boolean(replicas), webhookInbox: Boolean(webhookInbox), launch, connect: Boolean(context.connect), capyPermits, grokRoutines: Boolean(context.grokRoutines), grokEvents: Boolean(context.grokRoutines?.cloudCopy), agentRules: Boolean(context.agentRules),
+    sessionAccess: Boolean(sessionAccess), sessionShares: Boolean(context.sessionShares), staffReadGrant: context.authMode === "staff_read_grant", agentIdentity: context.authMode === "agent_identity",
     slashy: Boolean(context.oauth && context.slashy),
     deviceApproval: Boolean(context.oauth && context.webSessionId),
     ownerInboxReview: Boolean(context.oauth?.access.ownerInboxRead) }), {
     shared_session_reads: () => registerSharedSessionReads(server, context),
+    ...(context.sessionShares ? { session_shares: () => registerSessionShareTools(server, context) } : {}),
     team_activity: () => registerTeamActivity(server, context),
     relayfacts: () => registerRelayfactsTools(server, context),
     relay_messaging: () => registerRelayMessaging(server, context),
     customer_support: () => registerCustomerSupportTool(server, context),
+    connect: () => registerConnectTools(server, context),
     capability_discovery: () => registerCapabilityDiscovery(server, context),
     owner_inbox_review: () => registerOwnerInboxReview(server, context),
     grok_routines: () => registerGrokRoutineTools(server, context),

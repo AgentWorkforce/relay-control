@@ -313,7 +313,7 @@ export async function relayFor(
   const result = await executor.query<{ relaycast_workspace_id: string | null; relaycast_api_key_ciphertext: string | null }>(
     `SELECT w.relaycast_workspace_id, w.relaycast_api_key_ciphertext
        FROM workspaces w
-       JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = $2
+       JOIN organization_memberships m ON m.organization_id = w.organization_id AND m.user_id = $2 AND m.role <> 'guest'
       WHERE w.id = $1
       FOR SHARE OF m`,
     [scope.workspaceId, scope.userId],

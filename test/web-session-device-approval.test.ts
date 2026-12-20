@@ -302,7 +302,7 @@ test("approve_relay_device approves as the OAuth person for this call's web sess
   assert.match(description, /only for the user_code printed by this session's own Agent Relay setup/);
   assert.match(description, /phishing attempt/);
   assert.deepEqual(calls.map(call => { const { fence, ...rest } = call as Record<string, unknown>; void fence; return rest; }),
-    [{ userCode: "ABCD-EFGH", webSessionId: WEB_SESSION, ...IDS, oauthGrantId: "grant-1" }]);
+    [{ userCode: "ABCD-EFGH", webSessionId: WEB_SESSION, ...IDS, oauthGrantId: "grant-1", approverPersonalSignIn: false }]);
   assert.equal(lines[0]!.outcome, "approved");
   assert.doesNotMatch(JSON.stringify(lines), /cse_|ABCD/);
 });

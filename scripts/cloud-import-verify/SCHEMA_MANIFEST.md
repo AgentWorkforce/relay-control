@@ -1,6 +1,6 @@
 # Reviewed target schema and verification scope
 
-`schema-manifest.json` is a committed reference built from all 121 checked-in
+`schema-manifest.json` is a committed reference built from all 136 checked-in
 Control migrations (including Codex sender adoption, Skip task grants, Grok
 routine receipts, the workspace group directory and the device web-session
 binding, operator-approved OP runtime authority, human inbox requests,
@@ -12,7 +12,50 @@ Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 166 tables and 3,030 logical catalogue objects.
+The mandatory inventory has 181 tables and 3,307 logical catalogue objects.
+
+0139 adds 44 catalogue objects for Relay Tasks: the `relay_tasks` and
+`relay_task_policies` tables with their columns, ownership/status checks,
+keys and indexes, and the `relay_task_sync_spawn` function and trigger on
+`relay_spawns`. The disposable PostgreSQL 15 candidate preserves all 3,263
+prior definitions and 135 migration hashes.
+
+0138 adds 24 catalogue objects for scoped worker identity. The Claude
+binding adds one table, twelve columns, five constraints and four indexes.
+The Codex binding gains a nullable launch ID and its foreign key. The
+disposable PostgreSQL 15 candidate preserves all 3,239 prior definitions
+and 134 migration hashes.
+
+0136 adds 18 catalogue objects for `spawned_desktop_actors`. The addition
+contains one table, ten columns, three constraints and four indexes. The
+prior 3,221 definitions and 133 migration hashes remain unchanged.
+
+0135_delegation_approval_environment.sql adds two nullable environment columns
+on approval requests and approvals. Existing rows resolve to the issuing
+control plane at read time. New requests and approvals store their configured
+environment. The candidate from the disposable PostgreSQL 15 harness adds only
+these two catalogue objects and the 0135 migration hash; all 3,219 prior
+objects and 132 migration hashes remain unchanged.
+
+0134 adds the `relay_spawn_retirements` table and 13 catalogue objects in total,
+including an index on live `relay_spawns` rows.
+
+0133 adds one audit index for self-minted relay-node tokens. The disposable
+PostgreSQL 15 fixture preserves all prior objects and migration hashes.
+
+0132 adds five nullable Relay Connect history columns and one participant-history
+index after 0131. The candidate from the disposable PostgreSQL 15 harness adds
+only these six catalogue objects and the 0132 migration hash; all 3,199 prior
+objects and 129 migration hashes remain unchanged.
+
+0123 precedes 0124 in the combined inventory. Relative to 0123, 0124 adds seven
+isolated Relay Connect tables and 122 catalogue objects. Its room
+host and workspace foreign keys retain a claimed guest copy when the host
+account or workspace is deleted, its binding index permits multiple
+room-scoped seats for one MCP connection, and guest access is bound to the
+workspace used at join or claim. The candidate was captured from the
+disposable PostgreSQL 15 harness; all prior
+required objects and migration hashes remain unchanged.
 
 0114 adds 2 catalogue objects for member own-session erase attribution: the
 `session_erasures.actor_pending` column and the `session_erasures_pending_not_completed`
@@ -67,6 +110,33 @@ PostgreSQL 15 binaries (`CLOUD_VERIFY_PG_BIN` pointing at a 15 `bin` directory,
 for example `/usr/lib/postgresql/15/bin`). A different major reports unexpected
 objects and is not a schema change; 18, for example, records NOT NULL constraints
 in `pg_constraint`. CI's harness job installs PostgreSQL 15 for this reason.
+
+0126 adds the nullable `mcp_oauth_grants.slashy_trust` and
+`mcp_oauth_grants.slashy_trust_pending` jsonb columns (Slashy trusted agents and
+a trust request awaiting the owner, stored on the grant). The candidate
+generated in a disposable PostgreSQL 15 cluster adds exactly those two column
+definitions and the migration hash; all 3,155 prior catalogue entries and 123
+prior migration hashes remain unchanged.
+
+0125 adds the `personal_sign_in` boolean to OAuth authorization codes and sessions,
+`non_personal_sign_in` to native token sessions, and the approval origin to device
+authorizations. The candidate generated in a disposable PostgreSQL 15 cluster adds
+exactly those four column definitions and the migration hash; all 3,151 prior catalogue entries
+and 122 prior migration hashes remain unchanged.
+
+0127 widens the `membership_role` and `invitation_role` CHECK constraints to allow
+`guest`. The candidate generated in a disposable PostgreSQL 15 cluster changes exactly
+those two definitions and adds the migration hash; it adds no catalogue objects, and all
+other entries and the 124 prior migration hashes remain unchanged.
+
+0129 adds the `session_shares.preview` boolean (not null, default false). The candidate
+generated in a disposable PostgreSQL 15 cluster adds exactly that column definition and
+the migration hash; all other entries and the 126 prior migration hashes remain unchanged.
+
+0131 adds the nullable `relay_connect_rooms.joins_closed_at` and
+`relay_connect_seats.removed_at` timestamps. The candidate generated in a disposable
+PostgreSQL 15 cluster adds exactly those two column definitions and the migration hash;
+all 3,197 prior catalogue entries and the 128 prior migration hashes remain unchanged.
 
 Every `verifyImport` report contains normalized `scope` (lowercase, sorted,
 deduplicated UUIDs, or `orgIds:null` for all) and `sourceOrganizationCensus`.

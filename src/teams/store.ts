@@ -276,7 +276,7 @@ export class OrganizationTeams {
       const member = UUID.test(userId)
         ? (await tx.query(
           `SELECT user_id FROM organization_memberships
-            WHERE organization_id = $1 AND user_id = $2 FOR UPDATE`,
+            WHERE organization_id = $1 AND user_id = $2 AND role <> 'guest' FOR UPDATE`,
           [organizationId, userId],
         )).rows.length > 0
         : false;
