@@ -186,6 +186,15 @@ export function createEventsShimRoutes(input: EventsShimRoutesInput) {
     const mcpBody = method === "POST" && parts.length === 3 && parts[0] === "t" && parts[2] === "mcp" && body !== null
       ? new TextDecoder().decode(body)
       : null;
+    // The shim SDK predates server/discover. Keep authentication, token expiry
+    // and the tool inventory in the same handler as ordinary MCP requests.
+    if (mcpBody !== null && body && body.byteLength <= 64 * 1024) {
+      const modern = await modernShimRequest(webRequest, relative, options, mcpBody);
+      if (modern) {
+        await send(response, modern);
+        return true;
+      }
+    }
     const streamKey = mcpBody !== null && isEventsStreamRequest(mcpBody) ? await sha256Hex(parts[1]!) : null;
     if (streamKey) {
       const open = openStreams.get(streamKey) ?? 0;
@@ -360,4 +369,37 @@ async function send(response: ServerResponse, answer: Response): Promise<void> {
   if (response.writableEnded || response.destroyed) return;
   response.writeHead(answer.status, headers);
   response.end(body);
+}
+
+async function modernShimRequest(request: Request, path: string, options: EventsShimHttpOptions, raw: string) {
+  let rpc;
+  try { rpc = JSON.parse(raw); } catch { return; }
+  const discover = rpc?.method === "server/discover";
+  const version = "2026-07-28";
+  if (!discover && !(rpc?.method === "tools/list" && request.headers.get("mcp-protocol-version") === version)) return;
+  if (rpc.jsonrpc !== "2.0" || !["string", "number"].includes(typeof rpc.id)) return;
+  const headers = new Headers(request.headers);
+  headers.delete("mcp-protocol-version");
+  headers.delete("content-length");
+  const body = discover ? JSON.stringify({
+    jsonrpc: "2.0", id: rpc.id, method: "initialize",
+    params: { protocolVersion: "2025-11-25", capabilities: {}, clientInfo: { name: "control-discovery", version: "1" } },
+  }) : raw;
+  const answer = await handleEventsShimRequest(new Request(request.url, {
+    method: "POST", headers, body, signal: request.signal,
+  }), path, options);
+  if (!answer?.ok || answer.status !== 200) return answer;
+  const envelope = await answer.json();
+  if (envelope.result) {
+    const { capabilities, serverInfo } = envelope.result;
+    envelope.result = {
+      ...(discover ? {
+        supportedVersions: [version],
+        capabilities: { ...capabilities, events: {} },
+        _meta: { "io.modelcontextprotocol/serverInfo": serverInfo },
+      } : envelope.result),
+      resultType: "complete", ttlMs: 0, cacheScope: "private",
+    };
+  }
+  return Response.json(envelope, { headers: NO_STORE });
 }

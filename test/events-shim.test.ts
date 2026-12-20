@@ -1139,3 +1139,51 @@ test("temporary workspaces: unknown inboxes, an old Relaycast, an unreachable on
   assert.equal(refused.status, 503);
   assert.equal(refused.body.error, "not_configured");
 });
+
+test("Claude discovery and push resume on the token-bound inbox without polling", async (t) => {
+  const p = await plane(t);
+  const shim = await p.create(await p.signIn());
+  const rpc = (method: string, params = {}, signal?: AbortSignal, url = shim.mcp_url) => fetch(url, {
+    method: "POST", headers: { "content-type": "application/json", "mcp-protocol-version": "2026-07-28",
+      accept: "application/json, text/event-stream" },
+    body: JSON.stringify({ jsonrpc: "2.0", id: method, method, params }), signal,
+  });
+  assert.equal((await rpc("server/discover", {}, undefined, shim.mcp_url.replace(/\/t\/[^/]+/, "/t/invalid"))).status, 404);
+  const discovery = await (await rpc("server/discover")).json();
+  assert.deepEqual(discovery.result.capabilities.extensions["io.modelcontextprotocol/events"], {});
+  assert.ok((await (await rpc("tools/list")).json()).result.tools.length);
+  assert.ok((await (await rpc("events/list")).json()).result.events[0].delivery.includes("push"));
+  const connect = async (cursor: string | null) => {
+    const abort = new AbortController();
+    t.after(() => abort.abort());
+    const response = await rpc("events/stream", { name: "webhook.received", arguments: {}, cursor,
+      ...(cursor ? { maxAgeMs: 3600000 } : {}) }, AbortSignal.any([abort.signal, AbortSignal.timeout(10000)]));
+    assert.equal(response.headers.get("content-type"), "text/event-stream");
+    const reader = response.body!.pipeThrough(new TextDecoderStream()).getReader();
+    let buffer = "";
+    const next = async (method: string) => {
+      while (!buffer.includes("\n\n")) {
+        const chunk = await reader.read();
+        assert.equal(chunk.done, false);
+        buffer += chunk.value;
+      }
+      const end = buffer.indexOf("\n\n");
+      const frame = JSON.parse(buffer.slice(0, end).split("data: ")[1]!);
+      buffer = buffer.slice(end + 2);
+      assert.equal(frame.method, "notifications/events/" + method);
+      assert.equal(frame.params._meta["io.modelcontextprotocol/subscriptionId"], "events/stream");
+      return frame.params;
+    };
+    await next("active");
+    return { next, abort };
+  };
+  const first = await connect(null);
+  assert.equal((await p.post(shim.webhook_url, { sequence: 1 })).status, 202);
+  const { cursor } = await first.next("event");
+  assert.equal(typeof cursor, "string");
+  first.abort.abort();
+  assert.equal((await p.post(shim.webhook_url, { sequence: 2 })).status, 202);
+  const resumed = await connect(cursor);
+  assert.deepEqual(JSON.parse((await resumed.next("event")).data.body), { sequence: 2 });
+  resumed.abort.abort();
+});

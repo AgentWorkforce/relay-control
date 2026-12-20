@@ -80,7 +80,7 @@ export const ATTESTATION_TTL_SECONDS = 300;
 export const CLAIM_TTL_MS = 10 * 60 * 1000;
 
 export const REASON_CODES = [
-  "not_enabled", "not_delegate", "no_approval", "out_of_scope", "expired", "revoked",
+  "not_enabled", "not_delegate", "no_approval", "out_of_scope", "wrong_environment", "expired", "revoked",
   "recipient_policy", "tier_o_required", "consumed", "not_pending", "unavailable",
   "condition_unmet", "condition_unavailable", "predates_grant",
   // Release-gate redeem (§11a.3).
@@ -89,6 +89,20 @@ export const REASON_CODES = [
   "identity_mismatch", "protected_path", "self_approval", "unattributed_commit", "unattributable_target",
 ] as const;
 export type ReasonCode = typeof REASON_CODES[number];
+
+export const approvalEnvironmentSchema = z.string().regex(/^[a-z][a-z0-9-]{0,63}$/u);
+export type ApprovalEnvironment = z.infer<typeof approvalEnvironmentSchema>;
+
+/** The issuing control plane's configured environment. */
+export function issuingApprovalEnvironment(env: Record<string, string | undefined> = process.env): ApprovalEnvironment {
+  const value = env.SELFHOST_ENVIRONMENT ?? "production";
+  return approvalEnvironmentSchema.parse(value);
+}
+
+/** An approval minted before environments were stored belongs to this plane. */
+export function approvalEnvironment(stored: string | null): ApprovalEnvironment {
+  return stored ?? issuingApprovalEnvironment();
+}
 
 export const MAX_CONDITIONS = 5;
 

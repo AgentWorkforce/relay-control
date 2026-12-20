@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, randomUUID, sign, type KeyObject } from "node:crypto";
-import { createServer, type Server } from "node:http";
+import { createServer, request as httpRequest, type Server } from "node:http";
 import test from "node:test";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
@@ -11,6 +11,7 @@ import { loadIdentityConfig, type IdentityConfig } from "../src/identity/config.
 import { OidcClient, type FetchLike, type OidcError } from "../src/identity/oidc.js";
 import { IdentityStore, roleAtLeast } from "../src/identity/store.js";
 import { createIdentityModule } from "../src/identity/routes.js";
+import { loginPage } from "../src/identity/pages.js";
 import { bootstrapOnce, relaycastProvisioner, startBootstrap, type RelaycastProvisioner } from "../src/identity/bootstrap.js";
 import type { Mailer, OutgoingEmail } from "../src/identity/mailer.js";
 import { close, listen, PGliteDatabase } from "./support/harness.js";
@@ -155,6 +156,30 @@ function fakeMailer(): Mailer & { sent: OutgoingEmail[]; fail: boolean } {
 
 type Res = { status: number; body: any; text: string; headers: Headers; cookies: Record<string, string> };
 
+/** Reach a loopback test server while preserving the public Host under test. */
+async function callAsHost(origin: string, host: string, path: string, cookie?: string) {
+  const local = new URL(origin);
+  return new Promise<{ status: number; location: string; cookies: string[]; text: string }>((resolve, reject) => {
+    const req = httpRequest({
+      hostname: local.hostname,
+      port: local.port,
+      path,
+      headers: { host, ...(cookie ? { cookie } : {}) },
+    }, (res) => {
+      const chunks: Buffer[] = [];
+      res.on("data", (chunk: Buffer) => chunks.push(chunk));
+      res.on("end", () => resolve({
+        status: res.statusCode ?? 0,
+        location: String(res.headers.location ?? ""),
+        cookies: res.headers["set-cookie"] ?? [],
+        text: Buffer.concat(chunks).toString("utf8"),
+      }));
+    });
+    req.on("error", reject);
+    req.end();
+  });
+}
+
 async function call(origin: string, path: string, init: {
   method?: string;
   cookie?: string;
@@ -195,6 +220,7 @@ async function call(origin: string, path: string, init: {
 
 async function setup(t: test.TestContext, options: {
   env?: Record<string, string>;
+  extraSites?: SelfhostConfig["extraSites"];
   mailer?: boolean;
   bootstrap?: boolean;
   /** SELFHOST_TENANCY=multi: the stores get the tenancy and the Relaycast provisioner. */
@@ -239,6 +265,7 @@ async function setup(t: test.TestContext, options: {
     internalServiceToken: null,
     oauthRedirectUrl: `${origin}/api/v1/integrations/oauth/callback`,
     dashboardUrl: `${origin}/`,
+    ...(options.extraSites ? { extraSites: options.extraSites } : {}),
     port: 0,
     host: "127.0.0.1",
   };
@@ -538,6 +565,142 @@ test("oidc: a start on another host of the install restarts on the redirect URI'
   assert.equal(location.searchParams.get("next"), next);
   assert.equal(location.searchParams.get("invite"), invite);
   assert.equal(start.cookies.agent_relay_oidc, undefined, "no attempt cookie on the wrong host");
+});
+
+test("oidc: both configured dashboard hosts derive their own callback and keep attempt and session cookies on that host", async (t) => {
+  const alias = "https://app.agentrelay.test";
+  const ctx = await setup(t, { extraSites: [{ dashboardOrigin: alias, apiOrigin: alias }] });
+  for (const site of [ctx.origin, alias]) {
+    const host = new URL(site).host;
+    const start = await callAsHost(ctx.origin, host, "/login/oidc/start");
+    assert.equal(start.status, 302, start.text);
+    assert.equal(new URL(start.location).searchParams.get("redirect_uri"), `${site}/login/oidc/callback`);
+    const attempt = start.cookies.find((value) => value.startsWith("agent_relay_oidc="))?.split(";")[0];
+    assert(attempt, "OIDC attempt cookie on the initiating host");
+    assert.doesNotMatch(start.cookies.join("\n"), /Domain=/i, "attempt cookie remains host-only");
+    const approved = ctx.idp.approve(start.location, { email: "admin@acme.test" });
+    const callback = await callAsHost(ctx.origin, host,
+      `/login/oidc/callback?code=${encodeURIComponent(approved.code)}&state=${encodeURIComponent(approved.state)}`,
+      attempt);
+    assert.equal(callback.status, 303, callback.text);
+    assert.match(callback.cookies.join("\n"), /agent_relay_session=.*Path=\/cloud.*HttpOnly/);
+    assert.doesNotMatch(callback.cookies.join("\n"), /Domain=/i, "session cookie remains host-only");
+
+  }
+});
+
+test("microsoft: both configured dashboard hosts derive their own callback and keep cookies on that host", async (t) => {
+  const alias = "https://app.agentrelay.test";
+  const ctx = await setup(t, { microsoft: {}, extraSites: [{ dashboardOrigin: alias, apiOrigin: alias }] });
+  for (const site of [ctx.origin, alias]) {
+    const host = new URL(site).host;
+    const login = await callAsHost(ctx.origin, host, "/login");
+    assert.equal(login.status, 200);
+    assert.match(login.text, /Continue with Acme SSO/);
+    assert.match(login.text, /Continue with Microsoft/);
+    const start = await callAsHost(ctx.origin, host, "/login/microsoft/start");
+    assert.equal(start.status, 302, start.text);
+    assert.equal(new URL(start.location).searchParams.get("redirect_uri"), `${site}/login/microsoft/callback`);
+    const attempt = start.cookies.find((value) => value.startsWith("agent_relay_microsoft="))?.split(";")[0];
+    assert(attempt, "Microsoft attempt cookie on the initiating host");
+    assert.doesNotMatch(start.cookies.join("\n"), /Domain=/i, "attempt cookie remains host-only");
+    const approved = ctx.msIdp!.approve(start.location, msAccount("admin@acme.test"));
+    const callback = await callAsHost(ctx.origin, host,
+      `/login/microsoft/callback?code=${encodeURIComponent(approved.code)}&state=${encodeURIComponent(approved.state)}`,
+      attempt);
+    assert.equal(callback.status, 303, callback.text);
+    assert.match(callback.cookies.join("\n"), /agent_relay_session=.*Path=\/cloud.*HttpOnly/);
+    assert.doesNotMatch(callback.cookies.join("\n"), /Domain=/i, "session cookie remains host-only");
+  }
+});
+
+test("microsoft: a new-host-only registration leaves the existing host's login unchanged", async (t) => {
+  const alias = "https://app.agentrelay.test";
+  const ctx = await setup(t, {
+    microsoft: {},
+    extraSites: [{ dashboardOrigin: alias, apiOrigin: alias }],
+    env: { SELFHOST_MICROSOFT_SITE_ORIGINS: alias },
+  });
+  const oldHost = new URL(ctx.origin).host;
+  const newHost = new URL(alias).host;
+  const oldLogin = await callAsHost(ctx.origin, oldHost, "/login");
+  assert.doesNotMatch(oldLogin.text, /Continue with Microsoft/);
+  const oldConfig = await callAsHost(ctx.origin, oldHost, "/cloud/api/v1/auth/login-config");
+  assert.equal(JSON.parse(oldConfig.text).microsoft, null);
+  assert.equal((await callAsHost(ctx.origin, oldHost, "/login/microsoft/start")).status, 404);
+  const oldDesktopStart = await callAsHost(ctx.origin, oldHost, "/cloud/api/auth/microsoft/start?next=%2Fapi%2Fv1%2Fcli%2Flogin");
+  assert.equal(oldDesktopStart.location, "/login?next=%2Fcloud%2Fapi%2Fv1%2Fcli%2Flogin");
+
+  const newLogin = await callAsHost(ctx.origin, newHost, "/login");
+  assert.match(newLogin.text, /Continue with Microsoft/);
+  const newConfig = await callAsHost(ctx.origin, newHost, "/cloud/api/v1/auth/login-config");
+  assert.deepEqual(JSON.parse(newConfig.text).microsoft, { displayName: "Microsoft" });
+  const start = await callAsHost(ctx.origin, newHost, "/login/microsoft/start");
+  assert.equal(start.status, 302, start.text);
+  assert.equal(new URL(start.location).searchParams.get("redirect_uri"), `${alias}/login/microsoft/callback`);
+  const attempt = start.cookies.find((value) => value.startsWith("agent_relay_microsoft="))?.split(";")[0];
+  assert(attempt);
+  const approved = ctx.msIdp!.approve(start.location, msAccount("admin@acme.test"));
+  const callback = await callAsHost(ctx.origin, newHost,
+    `/login/microsoft/callback?code=${encodeURIComponent(approved.code)}&state=${encodeURIComponent(approved.state)}`,
+    attempt);
+  assert.equal(callback.status, 303, callback.text);
+});
+
+test("microsoft: an invite from the old host can continue on the enabled dashboard", async (t) => {
+  const alias = "https://app.agentrelay.test";
+  const ctx = await setup(t, {
+    microsoft: {},
+    extraSites: [{ dashboardOrigin: alias, apiOrigin: alias }],
+    env: { SELFHOST_MICROSOFT_SITE_ORIGINS: alias },
+  });
+  const { organizationId, token, inviteUrl } = await ownerInvite(ctx, "x@outlook.com");
+  assert.equal(new URL(inviteUrl).origin, ctx.origin);
+
+  const oldLogin = await callAsHost(ctx.origin, new URL(ctx.origin).host, `/login?next=%2Fsettings&invite=${token}`);
+  assert.equal(oldLogin.status, 200);
+  assert.doesNotMatch(oldLogin.text, /<a class="btn[^>]*>.*Continue with Microsoft/);
+  assert(oldLogin.text.includes(`href="${alias}/login?next=%2Fsettings&amp;invite=${token}" rel="noreferrer"`), oldLogin.text);
+
+  const newHost = new URL(alias).host;
+  const newLogin = await callAsHost(ctx.origin, newHost, `/login?next=%2Fsettings&invite=${token}`);
+  assert.match(newLogin.text, /Continue with Microsoft/);
+  const start = await callAsHost(ctx.origin, newHost, `/login/microsoft/start?next=%2Fsettings&invite=${token}`);
+  assert.equal(start.status, 302, start.text);
+  assert.equal(new URL(start.location).searchParams.get("redirect_uri"), `${alias}/login/microsoft/callback`);
+  const attempt = start.cookies.find((value) => value.startsWith("agent_relay_microsoft="))?.split(";")[0];
+  assert(attempt);
+  const approved = ctx.msIdp!.approve(start.location, msAccount("x@outlook.com"));
+  const callback = await callAsHost(ctx.origin, newHost,
+    `/login/microsoft/callback?code=${encodeURIComponent(approved.code)}&state=${encodeURIComponent(approved.state)}`,
+    attempt);
+  assert.equal(callback.status, 303, callback.text);
+  assert.equal(callback.location, "/settings");
+  const session = callback.cookies.find((value) => value.startsWith("agent_relay_session="))?.split(";")[0];
+  assert(session);
+  const me = await callAsHost(ctx.origin, newHost, "/cloud/api/v1/auth/whoami", session);
+  assert.equal(me.status, 200, me.text);
+  assert.equal(JSON.parse(me.text).currentOrganization.id, organizationId);
+});
+
+test("microsoft invite handoff counts as an available sign-in path", () => {
+  const input: Parameters<typeof loginPage>[0] = {
+    next: "/", invite: "sh_inv_test", banner: {
+      kind: "valid", organizationName: "Acme", inviterName: null, role: "member", email: "x@outlook.com",
+    },
+    oidc: null, microsoft: null, emailLogin: false, password: false,
+    userCode: "ABCD-1234", pollIntervalMs: 5_000,
+  };
+  const handoff = loginPage({ ...input, microsoftHandoff: {
+    url: "https://app.agentrelay.test/login?next=%2F&invite=sh_inv_test", host: "app.agentrelay.test",
+  } });
+  assert.match(handoff, /Continue on app\.agentrelay\.test/);
+  assert.doesNotMatch(handoff, /No sign-in method is configured/);
+  assert.match(handoff, /<details><summary>Operator sign-in<\/summary>/);
+
+  const unavailable = loginPage(input);
+  assert.match(unavailable, /No sign-in method is configured/);
+  assert.match(unavailable, /<details open><summary>Operator sign-in<\/summary>/);
 });
 
 test("oidc: refuses strangers, other domains, unverified email, forged state and bad tokens", async (t) => {
@@ -888,7 +1051,7 @@ async function ownerInvite(ctx: Awaited<ReturnType<typeof setup>>, email: string
     method: "POST", cookie: owner, json: { email, role },
   });
   assert.equal(created.status, 201, created.text);
-  return { organizationId, owner, token: new URL(created.body.inviteUrl).searchParams.get("invite")! };
+  return { organizationId, owner, token: new URL(created.body.inviteUrl).searchParams.get("invite")!, inviteUrl: created.body.inviteUrl as string };
 }
 
 test("microsoft config: pairs, tenant, redirect URL, coexists with SELFHOST_OIDC_*", () => {
@@ -897,6 +1060,23 @@ test("microsoft config: pairs, tenant, redirect URL, coexists with SELFHOST_OIDC
   assert.throws(() => loadIdentityConfig({ SELFHOST_MICROSOFT_CLIENT_ID: "a" }), /must be set together/);
   assert.throws(() => loadIdentityConfig({ SELFHOST_MICROSOFT_CLIENT_SECRET: "b" }), /must be set together/);
   const microsoft = loadIdentityConfig(base).microsoft!;
+  assert.deepEqual(loadIdentityConfig(base).microsoftSiteOrigins, []);
+  assert.deepEqual(loadIdentityConfig({ ...base, SELFHOST_MICROSOFT_SITE_ORIGINS: "https://app.agentrelay.test" }).microsoftSiteOrigins,
+    ["https://app.agentrelay.test"]);
+  assert.throws(() => loadIdentityConfig({ SELFHOST_MICROSOFT_SITE_ORIGINS: "https://app.agentrelay.test" }), /requires Microsoft sign-in/);
+  for (const site of ["http://app.agentrelay.test", "https://app.agentrelay.test/login", "https://user@app.agentrelay.test"]) {
+    assert.throws(() => loadIdentityConfig({ ...base, SELFHOST_MICROSOFT_SITE_ORIGINS: site }), /must list HTTPS origins/);
+  }
+  assert.throws(() => loadIdentityConfig({
+    ...base,
+    SELFHOST_MICROSOFT_SITE_ORIGINS: "https://app.agentrelay.test",
+    SELFHOST_MICROSOFT_REDIRECT_URL: "https://old.agentrelay.test/login/microsoft/callback",
+  }), /SELFHOST_MICROSOFT_REDIRECT_URL origin must be listed in SELFHOST_MICROSOFT_SITE_ORIGINS/);
+  assert.deepEqual(loadIdentityConfig({
+    ...base,
+    SELFHOST_MICROSOFT_SITE_ORIGINS: "https://app.agentrelay.test",
+    SELFHOST_MICROSOFT_REDIRECT_URL: "https://app.agentrelay.test/login/microsoft/callback",
+  }).microsoftSiteOrigins, ["https://app.agentrelay.test"]);
   assert.deepEqual(microsoft, {
     kind: "microsoft",
     issuer: "https://login.microsoftonline.com/common/v2.0",
@@ -938,7 +1118,8 @@ test("microsoft: an invite to a personal account redeems through Continue with M
   assert.match(page.text, /Ada Admin invited you to join as a member/);
   assert.match(page.text, /Sign in with your invited email to continue\./);
   const href = `/login/microsoft/start?next=%2Fsettings&amp;invite=${token}`;
-  assert(page.text.includes(`<a class="btn secondary" href="${href}">Continue with Microsoft</a>`), page.text);
+  assert(page.text.includes(`<a class="btn secondary" href="${href}">`), page.text);
+  assert.match(page.text, /Continue with Microsoft<\/a>/);
 
   // Wrong account first: refused, the way back keeps next + invite, no membership.
   const wrong = await microsoftSignIn(ctx, msAccount("other@outlook.com"), `?next=%2Fsettings&invite=${token}`);
@@ -1064,8 +1245,15 @@ test("microsoft: a single-tenant authority refuses tokens from another tenant", 
 test("microsoft beside generic OIDC: both buttons, both public configs, Desktop start", async (t) => {
   const ctx = await setup(t, { microsoft: {} });
   const login = await call(ctx.origin, "/login");
+  assert.match(login.text, /<body class="login-layout">/);
+  assert.match(login.text, /<aside class="login-showcase" aria-hidden="true"><\/aside>/);
+  assert.match(login.text, /<div class="login-providers">/);
+  assert.match(login.text, /Works with all your agents/);
+  assert.match(login.text, /href="https:\/\/agentrelay\.com\/terms" rel="noreferrer"/);
+  assert.match(login.text, /href="https:\/\/agentrelay\.com\/privacy" rel="noreferrer"/);
+  assert.match(login.text, /<meta name="robots" content="noindex,nofollow">/);
   const sso = login.text.indexOf(`<a class="btn" href="/login/oidc/start?next=%2F">Continue with Acme SSO</a>`);
-  const ms = login.text.indexOf(`<a class="btn secondary" href="/login/microsoft/start?next=%2F">Continue with Microsoft</a>`);
+  const ms = login.text.indexOf(`<a class="btn secondary" href="/login/microsoft/start?next=%2F">`);
   assert(sso >= 0 && ms > sso, login.text);
 
   // The generic flow is unchanged.
