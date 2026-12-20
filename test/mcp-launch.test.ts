@@ -94,13 +94,15 @@ async function sessionReader(t: TestContext, visible: Set<string>) {
 async function setup(t: TestContext, options: { launch?: boolean; env?: Record<string, string>; githubFetch?: typeof fetch;
   readerUrl?: string } = {}) {
   const agents: unknown[] = [];
+  /** Live presence rows Relaycast answers at /v1/agents/presence. */
+  const presence: Array<Record<string, unknown>> = [];
   const world = createRelaycastWorld(agents);
   const fetchImpl = (async (input: string | URL | Request, init?: RequestInit) => {
     const url = new URL(String(input instanceof Request ? input.url : input));
     const headers = new Headers(init?.headers);
     const json = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
     if (url.pathname === "/v1/agents" && (init?.method ?? "GET") === "GET") return json(200, { ok: true, data: agents });
-    if (url.pathname === "/v1/agents/presence") return json(200, { ok: true, data: [] });
+    if (url.pathname === "/v1/agents/presence") return json(200, { ok: true, data: presence });
     const body = typeof init?.body === "string" && init.body ? JSON.parse(init.body) as Record<string, any> : null;
     const handled = await world.handle(init?.method ?? "GET", url.pathname, url.searchParams,
       (headers.get("authorization") ?? "").replace(/^Bearer /, ""), body, headers.get("idempotency-key"));
@@ -185,7 +187,7 @@ async function setup(t: TestContext, options: { launch?: boolean; env?: Record<s
     return client;
   };
   const del = (path: string) => fetch(`${origin}${path}`, { method: "DELETE", headers: { authorization: `Bearer ${config.bootstrapToken}` } });
-  return { origin, ownerToken, post, del, fetchImpl, world, database, workspaceId, otherWorkspaceId: other.body.id as string, orgId, ownerId, claim, setRole, connect, deviceToken };
+  return { presence, origin, ownerToken, post, del, fetchImpl, world, database, workspaceId, otherWorkspaceId: other.body.id as string, orgId, ownerId, claim, setRole, connect, deviceToken };
 }
 
 type Env = Awaited<ReturnType<typeof setup>>;
@@ -1386,15 +1388,20 @@ test("Relay task tree mirrors cloud#7091 work-groups/2 M3-M5: parents, agentRefs
   calls = githubCalls.length;
   const tree = (await call("/tasks/tree")).body;
   assert.equal(githubCalls.length, calls, "tree reads never call GitHub");
-  assert.deepEqual(Object.keys(tree), ["contract", "workspace_id", "as_of", "visibility", "managers", "settled", "archived", "counts", "next_cursor"]);
-  assert.deepEqual([tree.contract, tree.workspace_id, tree.visibility, tree.next_cursor], ["relay-tasks-tree/1", env.workspaceId, "checked", null]);
-  const totals = (await env.database.query<{ managers: number; settled: number; archived: number }>(
-    `SELECT count(*) FILTER (WHERE archived_at IS NULL AND status<>'done')::int AS managers, count(*) FILTER (WHERE archived_at IS NULL AND status='done')::int AS settled,
-      count(*) FILTER (WHERE archived_at IS NOT NULL)::int AS archived FROM relay_tasks WHERE workspace_id=$1`, [env.workspaceId])).rows[0]!;
-  assert.deepEqual(tree.counts, totals);
+  assert.deepEqual(Object.keys(tree), ["contract", "workspace_id", "as_of", "include", "visibility", "counts", "next_cursor", "truncated",
+    "managers", "unmanaged", "settled", "archived"]);
+  assert.deepEqual([tree.contract, tree.workspace_id, tree.include, tree.visibility, tree.next_cursor, tree.truncated],
+    ["relay-tasks-tree/1", env.workspaceId, ["active", "settled"], "checked", null, false]);
+  // Task nodes by root lifecycle: the settled grandchild of an active root counts as active.
+  const totals = (await env.database.query<{ active: number; archived: number }>(
+    `SELECT count(*) FILTER (WHERE archived_at IS NULL)::int AS active, count(*) FILTER (WHERE archived_at IS NOT NULL)::int AS archived
+      FROM relay_tasks WHERE workspace_id=$1`, [env.workspaceId])).rows[0]!;
+  assert.deepEqual(tree.counts, { managers: 1, active: totals.active, settled: 0, archived: totals.archived });
   // Active roots group under their visible reports_to agent; the relay#2499 report names "lead".
   const leadGroup = tree.managers.find((item: any) => item.agent_name === "lead");
-  assert.deepEqual([leadGroup.agent_id, leadGroup.kind, leadGroup.online], ["ag_lead", "claude", false]);
+  // "lead" is not in this workspace's roster: kind and online are unknown (null), never guessed.
+  assert.deepEqual(Object.keys(leadGroup), ["agent_id", "agent_name", "kind", "online", "tasks"]);
+  assert.deepEqual([leadGroup.agent_id, leadGroup.kind, leadGroup.online], ["ag_lead", null, null]);
   const lead = leadGroup.tasks[0];
   assert.deepEqual(Object.keys(lead), ["id", "title", "owner_agent_id", "owner_agent_name", "reports_to", "parent_task_id", "status", "spawn_state",
     "session_id", "session_source", "agentRef", "pr_url", "pr_state", "ci_state", "reconcile_state", "started_at", "updated_at", "elapsed_ms", "children"]);
@@ -1402,29 +1409,34 @@ test("Relay task tree mirrors cloud#7091 work-groups/2 M3-M5: parents, agentRefs
   assert.ok(lead.elapsed_ms >= 0 && Date.parse(lead.started_at) <= Date.parse(tree.as_of));
   assert.deepEqual(lead.children.map((item: any) => [item.id, item.reports_to]), [[child.id, { agent_id: null, agent_name: "planner" }]]);
   assert.deepEqual(lead.children[0].children.map((item: any) => [item.id, item.status]), [[grand.id, "settled"]]);
-  const trailing = tree.managers.at(-1);
-  assert.deepEqual([trailing.agent_id, trailing.agent_name, trailing.kind, trailing.online], [null, null, null, false]);
+  assert.equal(tree.managers.length, 1, "no synthetic manager row: roots without a visible manager are unmanaged");
+  assert.ok(tree.unmanaged.length > 0 && tree.unmanaged.every((node: any) => node.reports_to === null || node.reports_to.agent_id === null));
   assert.ok(!tree.settled.some((item: any) => item.id === grand.id), "a settled descendant stays under its root");
   assert.deepEqual(tree.archived, [], "arrays left out of include are empty");
   const active = (await call("/tasks/tree?include=active")).body;
   assert.deepEqual(active.managers.find((item: any) => item.agent_name === "lead").tasks[0].children[0].children, []);
-  assert.deepEqual(active.counts, totals, "counts are returned for all three whatever include says");
+  assert.deepEqual(active.counts, tree.counts, "counts are returned for every lifecycle whatever include says");
   const onlyArchived = (await call("/tasks/tree?include=archived")).body;
-  assert.deepEqual([onlyArchived.archived.map((item: any) => item.id), onlyArchived.managers, onlyArchived.settled], [[archived.id], [], []]);
+  assert.deepEqual([onlyArchived.archived.map((item: any) => item.id), onlyArchived.managers, onlyArchived.unmanaged, onlyArchived.settled],
+    [[archived.id], [], [], []]);
   const grouped = (await call(`/tasks/tree?include=active&task_group_id=${group}`)).body.managers;
   assert.deepEqual(grouped.map((item: any) => [item.agent_name, item.tasks.map((task: any) => [task.id, task.children.map((c: any) => c.id)])]),
     [["lead", [[root.id, [child.id]]]]]);
-  assert.ok((await call("/tasks/tree?limit=1&include=archived,settled")).body.next_cursor);
+  const limited = (await call("/tasks/tree?limit=1")).body;
+  assert.ok(limited.next_cursor && limited.truncated);
   assert.deepEqual(await call("/tasks/tree?include=everything"), { status: 400, body: { error: { code: "invalid_input" } } });
   assert.deepEqual(await call("/tasks/tree?limit=201"), { status: 400, body: { error: { code: "invalid_input" } } });
 });
 
-test("Relay task tree nulls hidden agent references before grouping, LIMIT and counts; whole trees never split across pages", async t => {
+test("Relay task tree redacts hidden managers before grouping, counting and paging; units never split across pages", async t => {
   const visibleSessions = new Set(["claude:s-owner-visible", "codex:s-lead-visible"]);
   const reader = await sessionReader(t, visibleSessions);
   const env = await setup(t, { readerUrl: reader.url });
   env.world.addAgent("hidden-worker");
   env.world.addAgent("visible-worker");
+  const leadAgent = env.world.addAgent("lead");
+  const secretAgent = env.world.addAgent("secret-manager");
+  env.presence.push({ agent_id: leadAgent.id, agent_name: "lead", status: "online" });
   const base = env.origin + "/api/v1/workspaces/" + env.workspaceId;
   const headers = { authorization: "Bearer " + env.ownerToken, "content-type": "application/json" };
   const call = async (path: string, method = "GET", body?: unknown) => {
@@ -1432,19 +1444,21 @@ test("Relay task tree nulls hidden agent references before grouping, LIMIT and c
     return { status: res.status, body: await res.json() as Record<string, any> };
   };
   const create = async (body: Record<string, unknown>) => (await call("/tasks", "POST", body)).body.task;
-  const hiddenManager = { agent_name: "secret-manager", registration_ref: "ag_secret", relay_address: "secret-manager@host",
+  const hiddenManager = { agent_id: secretAgent.id, agent_name: "secret-manager", registration_ref: "ag_secret", relay_address: "secret-manager@host",
     session_id: "s-manager-hidden", session_source: "claude" };
-  // Created in this order, so the roots' (created_at, id) keyset pages them in this order.
+  const lead = { agent_id: leadAgent.id, agent_name: "lead", session_id: "s-lead-visible", session_source: "codex" };
   const managed = await create({ title: "Managed by a hidden agent", due_at: "2030-01-01", orchestrator: hiddenManager });
   const otherRoot = await create({ title: "Hidden owner", session_id: "s-owner-hidden", session_source: "claude",
     owner: { kind: "agent", agent_name: "hidden-worker", relay_address: "hidden-worker@host" } });
-  // The parent's children are created after another root: they must still page with their parent.
-  const child = await create({ title: "Child (visible lead)", parent_task_id: managed.id,
-    orchestrator: { agent_name: "lead", session_id: "s-lead-visible", session_source: "codex" } });
+  // The parent's children are created after another root: they still travel with their parent.
+  const child = await create({ title: "Child (visible lead)", parent_task_id: managed.id, orchestrator: lead });
   const settledChild = await create({ title: "Settled child", parent_task_id: managed.id, status: "done", orchestrator: hiddenManager });
   const visibleOwner = await create({ title: "Visible owner", session_id: "s-owner-visible", session_source: "claude",
     owner: { kind: "agent", agent_name: "visible-worker" } });
-  const leadRoot = await create({ title: "Managed by visible lead", orchestrator: { agent_name: "lead", session_id: "s-lead-visible", session_source: "codex" } });
+  const leadRoot = await create({ title: "Managed by visible lead", orchestrator: lead });
+  // A manager known by name alone forms no group (as Cloud): its root is unmanaged.
+  const nameOnly = await create({ title: "Name-only manager", orchestrator: { agent_name: "lead" } });
+  const settledRoot = await create({ title: "Done", status: "done", orchestrator: hiddenManager });
   const archived = await create({ title: "Archived", archived: true, orchestrator: hiddenManager });
   // Every task answer is redacted, not only the tree; the stored row is unchanged.
   assert.equal(managed.orchestrator, null);
@@ -1453,7 +1467,7 @@ test("Relay task tree nulls hidden agent references before grouping, LIMIT and c
   assert.equal((await call(`/tasks/${otherRoot.id}`)).body.task.owner, null);
   const listed = (await call("/tasks?limit=200")).body;
   assert.equal(listed.visibility, "checked");
-  const secrets = ["secret-manager", "ag_secret", "s-manager-hidden", "hidden-worker", "s-owner-hidden"];
+  const secrets = ["secret-manager", secretAgent.id, "ag_secret", "s-manager-hidden", "hidden-worker", "s-owner-hidden"];
   const leaks = (value: unknown) => secrets.filter(secret => JSON.stringify(value).includes(secret));
   assert.deepEqual(leaks(listed), []);
 
@@ -1461,61 +1475,83 @@ test("Relay task tree nulls hidden agent references before grouping, LIMIT and c
   const tree = (await call(all)).body;
   assert.deepEqual(leaks(tree), []);
   assert.equal(tree.visibility, "checked");
-  // No manager entry for the hidden agent: its root joins the trailing entry. The visible lead gets one.
-  assert.deepEqual(tree.managers.map((item: any) => [item.agent_name, item.kind, item.tasks.map((task: any) => task.id)]),
-    [["lead", "codex", [leadRoot.id]], [null, null, [managed.id, otherRoot.id, visibleOwner.id]]]);
-  const managedNode = tree.managers[1].tasks[0];
+  // Groups come from the redacted set: only the visible lead (by agent_id) has one, with roster kind and
+  // live presence. The hidden manager's root, a root with no manager and a name-only manager's root are
+  // all unmanaged, identically: no synthetic manager row and no reason field.
+  assert.deepEqual(tree.managers.map((item: any) => [item.agent_id, item.agent_name, item.kind, item.online, item.tasks.map((task: any) => task.id)]),
+    [[leadAgent.id, "lead", "agent", true, [leadRoot.id]]]);
+  assert.deepEqual(Object.keys(tree.managers[0]), ["agent_id", "agent_name", "kind", "online", "tasks"]);
+  const unmanagedIds = [managed.id, otherRoot.id, visibleOwner.id, nameOnly.id].sort();
+  assert.deepEqual(tree.unmanaged.map((node: any) => node.id), unmanagedIds);
+  const nodeOf = (id: string) => tree.unmanaged.find((node: any) => node.id === id);
+  for (const id of unmanagedIds) assert.deepEqual(Object.keys(nodeOf(id)), Object.keys(tree.managers[0].tasks[0]));
+  const managedNode = nodeOf(managed.id);
   assert.equal(managedNode.reports_to, null);
-  // The task is kept, nesting still follows parent_task_id, lifecycles stay intact, no placeholder nodes.
+  assert.deepEqual(nodeOf(nameOnly.id).reports_to, { agent_id: null, agent_name: "lead" });
   assert.deepEqual(managedNode.children.map((node: any) => [node.id, node.status, node.reports_to]),
-    [[child.id, "todo", { agent_id: null, agent_name: "lead" }], [settledChild.id, "settled", null]]);
-  const hidden = tree.managers[1].tasks[1];
+    [[child.id, "todo", { agent_id: leadAgent.id, agent_name: "lead" }], [settledChild.id, "settled", null]]);
+  const hidden = nodeOf(otherRoot.id);
   assert.deepEqual([hidden.owner_agent_id, hidden.owner_agent_name, hidden.agentRef, hidden.session_id, hidden.session_source], [null, null, null, null, null]);
-  assert.deepEqual(tree.managers[1].tasks[2].agentRef.session, { source: "claude", sessionId: "s-owner-visible" });
-  assert.deepEqual(tree.archived.map((node: any) => [node.id, node.reports_to]), [[archived.id, null]]);
-  assert.deepEqual(tree.counts, { managers: 5, settled: 1, archived: 1 });
-  // One batched Reader check for the page (roots and descendants), each distinct session once.
+  assert.deepEqual(nodeOf(visibleOwner.id).agentRef.session, { source: "claude", sessionId: "s-owner-visible" });
+  assert.deepEqual([tree.settled.map((node: any) => node.id), tree.archived.map((node: any) => [node.id, node.reports_to])],
+    [[settledRoot.id], [[archived.id, null]]]);
+  // Task nodes by root lifecycle (the settled child of an active root is active); one visible manager group.
+  assert.deepEqual(tree.counts, { managers: 1, active: 7, settled: 1, archived: 1 });
+  // One batched Reader check per answer, naming each distinct session once.
   const checks = reader.visibilityChecks.length;
   await call(all);
   assert.equal(reader.visibilityChecks.length, checks + 1);
   assert.deepEqual(reader.visibilityChecks.at(-1)!.map(ref => ref.source + ":" + ref.sessionId).sort(),
     ["claude:s-manager-hidden", "claude:s-owner-hidden", "claude:s-owner-visible", "codex:s-lead-visible"]);
 
-  // Keyset pages over roots (limit=1): each page holds whole trees. The parent and its later-created
-  // children are never split, and lifecycle and grouping hold on every page.
+  // Pages of whole units (limit=1): manager groups, then unmanaged, settled and archived root trees, by bucket
+  // and stable key. The parent and its later-created children never split; lifecycles and grouping hold.
   const walk = async () => {
     const pages: Array<Record<string, any>> = [];
     let cursor: string | null = null;
     do {
       const page: Record<string, any> = (await call(all + "&limit=1" + (cursor ? "&cursor=" + cursor : ""))).body;
       pages.push(page);
+      assert.equal(page.truncated, page.next_cursor !== null);
       cursor = page.next_cursor;
     } while (cursor);
     return pages;
   };
-  const roots = (page: Record<string, any>) => [...page.managers.flatMap((item: any) => item.tasks), ...page.settled, ...page.archived];
+  const units = (page: Record<string, any>) => [
+    ...page.managers.map((item: any) => [item.agent_name, item.tasks.map((task: any) => task.id)]),
+    ...page.unmanaged.map((node: any) => ["unmanaged", [node.id]]),
+    ...page.settled.map((node: any) => ["settled", [node.id]]),
+    ...page.archived.map((node: any) => ["archived", [node.id]])];
   const ids = (nodes: any[]): string[] => nodes.flatMap((node: any) => [node.id, ...ids(node.children)]);
+  const everyId = (page: Record<string, any>) =>
+    ids([...page.managers.flatMap((item: any) => item.tasks), ...page.unmanaged, ...page.settled, ...page.archived]);
   const pages = await walk();
-  assert.deepEqual(pages.map(page => roots(page).map((node: any) => node.id)),
-    [[managed.id], [otherRoot.id], [visibleOwner.id], [leadRoot.id], [archived.id]]);
-  assert.deepEqual(ids(roots(pages[0]!)), [managed.id, child.id, settledChild.id]);
-  assert.deepEqual(roots(pages[0]!)[0].children.map((node: any) => node.status), ["todo", "settled"]);
-  assert.deepEqual(pages.flatMap(page => ids(roots(page))).sort(),
-    [managed.id, otherRoot.id, child.id, settledChild.id, visibleOwner.id, leadRoot.id, archived.id].sort());
+  assert.deepEqual(pages.map(units), [
+    [["lead", [leadRoot.id]]], ...unmanagedIds.map(id => [["unmanaged", [id]]]),
+    [["settled", [settledRoot.id]]], [["archived", [archived.id]]]]);
+  const parentPage = pages.find(page => page.unmanaged[0]?.id === managed.id)!;
+  assert.deepEqual(everyId(parentPage), [managed.id, child.id, settledChild.id]);
+  assert.deepEqual(parentPage.unmanaged[0].children.map((node: any) => node.status), ["todo", "settled"]);
+  assert.deepEqual(pages.flatMap(everyId).sort(),
+    [managed.id, otherRoot.id, child.id, settledChild.id, visibleOwner.id, leadRoot.id, nameOnly.id, settledRoot.id, archived.id].sort());
   for (const page of pages) {
-    assert.deepEqual(page.counts, { managers: 5, settled: 1, archived: 1 });
+    assert.deepEqual(page.counts, tree.counts);
     assert.deepEqual(leaks(page), []);
   }
-  assert.deepEqual(pages[3]!.managers.map((item: any) => item.agent_name), ["lead"]);
   assert.deepEqual(await call("/tasks/tree?cursor=not-a-cursor"), { status: 400, body: { error: { code: "invalid_cursor" } } });
 
-  // Visibility before limiting: a caller who can see every session gets exactly the same pages,
-  // roots, cursors and counts; only the redacted references differ.
+  // Redaction comes before grouping, counting and paging: a caller who can see the manager's session
+  // gets its group, one more manager in counts and a different unit layout, while the hidden caller's
+  // pages and counts show no trace of it.
   for (const key of ["claude:s-manager-hidden", "claude:s-owner-hidden"]) visibleSessions.add(key);
   const seeing = await walk();
-  assert.deepEqual(seeing.map(page => [roots(page).map((node: any) => node.id), page.next_cursor, page.counts]),
-    pages.map(page => [roots(page).map((node: any) => node.id), page.next_cursor, page.counts]));
-  assert.deepEqual(seeing[0]!.managers.map((item: any) => item.agent_name), ["secret-manager"]);
+  const groupOrder = [[leadAgent.id, "lead", leadRoot.id], [secretAgent.id, "secret-manager", managed.id]]
+    .sort((a, b) => (a[0]! < b[0]! ? -1 : 1)).map(([, name, id]) => [[name, [id]]]);
+  assert.deepEqual(seeing.map(units), [...groupOrder,
+    ...[otherRoot.id, visibleOwner.id, nameOnly.id].sort().map(id => [["unmanaged", [id]]]),
+    [["settled", [settledRoot.id]]], [["archived", [archived.id]]]]);
+  assert.deepEqual(seeing[0]!.counts, { managers: 2, active: 7, settled: 1, archived: 1 });
+  for (const key of ["claude:s-manager-hidden", "claude:s-owner-hidden"]) visibleSessions.delete(key);
 
   // Fail closed: with the sessions Reader unavailable, every session-scoped reference is hidden.
   const closed = await setup(t);
@@ -1527,8 +1563,9 @@ test("Relay task tree nulls hidden agent references before grouping, LIMIT and c
     orchestrator: { agent_name: "lead", session_id: "s-lead-visible", session_source: "codex" } }) })).json() as Record<string, any>).task;
   const closedTree = await (await fetch(closedBase + "/tasks/tree", { headers: closedHeaders })).json() as Record<string, any>;
   assert.equal(closedTree.visibility, "unavailable");
-  assert.deepEqual(closedTree.managers.map((item: any) => item.agent_id), [null]);
-  const node = closedTree.managers[0].tasks.find((item: any) => item.id === made.id);
+  assert.deepEqual(closedTree.managers, []);
+  assert.equal(closedTree.counts.managers, 0);
+  const node = closedTree.unmanaged.find((item: any) => item.id === made.id);
   assert.deepEqual([node.owner_agent_name, node.agentRef, node.session_id, node.reports_to], [null, null, null, null]);
 });
 

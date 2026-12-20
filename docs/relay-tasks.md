@@ -142,14 +142,16 @@ Under `/api/v1/workspaces/{ws}`:
 - `GET /tasks` excludes archived tasks; pass `archived=true` to list only
   archived ones.
 - `GET /tasks/tree?include=active,settled,archived&timezone=UTC&task_group_id=UUID&limit=100&cursor=...`
-  answers `relay-tasks-tree/1` (the work-groups/2 contract):
+  answers `relay-tasks-tree/1` (the work-groups/2 contract, with Skip's T2447
+  mapping of 2026-12-20, as cloud#7091 053db81; shared design pending client
+  validation):
 
   ```json
-  { "contract": "relay-tasks-tree/1", "workspace_id": "…", "as_of": "…", "visibility": "checked",
-    "managers": [{ "agent_id": "…", "agent_name": "layered-cloud", "kind": "claude", "online": false, "tasks": [TaskNode] },
-                 { "agent_id": null, "agent_name": null, "kind": null, "online": false, "tasks": [TaskNode] }],
-    "settled": [TaskNode], "archived": [TaskNode],
-    "counts": { "managers": 3, "settled": 1, "archived": 1 }, "next_cursor": null }
+  { "contract": "relay-tasks-tree/1", "workspace_id": "…", "as_of": "…", "include": ["active", "settled"],
+    "visibility": "checked", "counts": { "managers": 1, "active": 4, "settled": 1, "archived": 1 },
+    "next_cursor": null, "truncated": false,
+    "managers": [{ "agent_id": "…", "agent_name": "layered-cloud", "kind": "agent", "online": true, "tasks": [TaskNode] }],
+    "unmanaged": [TaskNode], "settled": [TaskNode], "archived": [TaskNode] }
   ```
 
   TaskNode is exactly `{id, title, owner_agent_id, owner_agent_name,
@@ -162,22 +164,33 @@ Under `/api/v1/workspaces/{ws}`:
   reservation time, else the task's creation; `elapsed_ms` is computed by the
   server to `completed_at` or the answer's `as_of`.
 
-  A root is an included task whose parent is not included. `include` (default
-  `active,settled`) picks which arrays are filled: `active` fills `managers`
-  with unarchived unfinished root trees, grouped under their `reports_to`
-  agent (one entry per visible manager, in page order, then one trailing
-  entry with `agent_id: null` for roots with none); `settled` and `archived`
-  list completed and archived root trees. Every included descendant stays
-  under its root whatever its own lifecycle. Arrays left out are empty.
-  `counts` (tasks per lifecycle: active, settled, archived) are returned for
-  all three whatever `include` says. `kind` comes from the manager's session
-  source, else its name (`grok`, `claude`, `codex`), else null. `online` is
-  false unless a presence source reports the agent: reads never resolve a
-  Relay actor, so live presence is a follow-up. Pages are keyset on the roots'
-  `(created_at, id)` and always hold whole trees; `limit` (default 100,
-  maximum 200) counts roots, `next_cursor` (null on the last page) continues
-  all three arrays, and a page whose trees exceed 5,000 tasks is refused with
-  413 `tree_page_too_large`.
+  Order of work: every task of the workspace (or `task_group_id`), every
+  lifecycle, is loaded, at most 5,000 (more is 413 `tree_too_large`, never a
+  silent cut); visibility redaction (below) runs over all of them first;
+  nesting, grouping, counting and paging then use the redacted set. A root is
+  an included task whose parent is not included; every included descendant
+  stays under its root whatever its own lifecycle. Active roots with a
+  visible `reports_to` `agent_id` form one `managers` entry per agent. An
+  active root whose manager is hidden, absent or known by name alone goes to
+  the top-level `unmanaged` array, identically: no synthetic manager row and
+  no reason. `settled` and `archived` are root-tree arrays. `include`
+  (default `active,settled`) picks which buckets are paged (`active` pages
+  `managers` and `unmanaged`); arrays left out are empty. `kind` is the
+  caller-visible Relaycast roster kind of the agent and `online` its live
+  presence, each null when the agent is not in the roster or the read is
+  unavailable. `counts` covers every bucket whatever `include` says: the
+  number of visible manager groups, and task nodes by their root's lifecycle
+  (`active` includes unmanaged trees).
+
+  Pages hold whole units in a deterministic order: manager groups, then
+  unmanaged, settled and archived root trees, by bucket and then stable key
+  (the manager's `agent_id`, else the root's ID). `limit` (default 100,
+  maximum 200) counts units, and a unit is never split. `next_cursor` (null
+  on the last page; `truncated` is `next_cursor != null`) is passed back as
+  `cursor`; a malformed cursor is 400 `invalid_cursor`. Repeating
+  `POST /tasks/{id}/spawn` for a task that already has a launch answers only
+  launch state (`spawn_id`, `status`, `ready`) and no agent identities, since
+  any workspace admin can make that request.
   **Visibility** (approved 2026-12-20): an agent reference is hidden when its
   session is not visible to the caller through the sessions Reader, the same
   person-bound boundary `GET /session-intel/work-groups` uses. Control makes one
@@ -189,9 +202,9 @@ Under `/api/v1/workspaces/{ws}`:
   spawn-reported orchestrator is nulled (`owner`, `owner_agent_id`,
   `owner_agent_name`, `session_id`/`session_source`, `orchestrator`,
   `spawn_orchestrator`; in the tree `reports_to` and `agentRef`); the task,
-  its `owner_kind`/`owned`, its nesting, every page, LIMIT, `next_cursor` and
-  `counts` stay exactly the same for every caller, so nothing reveals a hidden
-  agent. No placeholder nodes. A reference
+  its `owner_kind`/`owned` and its nesting stay; grouping, `counts` and pages
+  are computed after redaction, so nothing reveals a hidden
+  agent through a node, a group, a page or a count. No placeholder nodes. A reference
   that names no session is not session-scoped and is kept; one whose session
   has no source cannot be checked and is hidden. Fail closed: if the Reader is
   not configured, the caller has no `rth:read`, the read token mint fails,
@@ -199,8 +212,8 @@ Under `/api/v1/workspaces/{ws}`:
   session-bearing reference on the page is nulled and the answer says
   `"visibility":"unavailable"` (otherwise `"checked"`). Reads are side-effect
   free. A hidden `reports_to` is nulled before grouping, so its trees join the
-  trailing unmanaged entry and no manager entry is ever made for a hidden
-  agent. The same redaction (one batched check per answer, fail closed)
+  top-level `unmanaged` array and no manager entry, count or page unit is ever
+  made for a hidden agent. The same redaction (one batched check per answer, fail closed)
   applies to every other task answer: `GET /tasks` (with a top-level
   `visibility`), `GET /tasks/{id}`, create, patch, spawn, status and release
   receipts, and the MCP task tools. Stored rows are never changed: a caller who

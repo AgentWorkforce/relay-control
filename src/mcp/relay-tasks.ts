@@ -3,7 +3,7 @@ import { z } from "zod";
 import { RelaycastCallError } from "../messaging/relaycast.js";
 import type { SqlExecutor } from "../database.js";
 import type { McpContext } from "./context.js";
-import { relaySpawnDeps, relaySpawnService, RelaySpawnAdmissionError, taskReceipt } from "./relay-spawn.js";
+import { relaySpawnDeps, relaySpawnService, RelaySpawnAdmissionError } from "./relay-spawn.js";
 import { ownerHash, RelayToolError } from "./relay-participants.js";
 import { readTaskPullRequest } from "./relay-task-github.js";
 import { pageSessions, redactHiddenAgents, UNAVAILABLE_VISIBILITY } from "./relay-task-visibility.js";
@@ -185,27 +185,20 @@ export type TaskNode = {
   elapsed_ms: number;
   children: TaskNode[];
 };
-/** One manager entry: a visible reports_to agent with its active root trees, or the trailing entry with none. */
+/** One manager entry: a visible reports_to agent (by agent_id) with its active root trees. Roots without one are `unmanaged`. */
 export type TreeManager = {
   agent_id: string | null;
   agent_name: string | null;
-  kind: "grok" | "claude" | "codex" | "person" | null;
-  online: boolean;
+  /** The caller-visible roster kind of the agent; null when it is not in the roster or the roster is unavailable. */
+  kind: string | null;
+  /** Live presence; null when presence is unavailable or the agent is unknown. */
+  online: boolean | null;
   tasks: TaskNode[];
 };
-/** Most tasks one tree page may hold across its root trees; a larger page is refused, never cut. */
-export const TREE_PAGE_MAX_TASKS = 5_000;
-/** A manager's kind from its session source, else its name; unknown kinds are null (as Cloud). */
-export function managerKind(name: string | null, source: string | null): "grok" | "claude" | "codex" | null {
-  for (const value of [source, name]) {
-    const lower = (value ?? "").toLowerCase();
-    if (/grok/.test(lower)) return "grok";
-    if (/claude/.test(lower)) return "claude";
-    if (/codex/.test(lower)) return "codex";
-  }
-  return null;
-}
-const treeCursor = z.object({ created_at: z.string().min(1).max(64), id: taskId }).strict();
+/** Most tasks one tree read loads; a larger workspace (or group) is refused, never cut. */
+export const TREE_CANDIDATES_MAX = 5_000;
+/** A tree page position: the last unit's bucket (0 managers, 1 unmanaged, 2 settled, 3 archived) and stable key. */
+const treeCursor = z.object({ bucket: z.number().int().min(0).max(3), key: z.string().min(1).max(300) }).strict();
 type NodeInfo = { target_node: string; name: string; machine: string };
 export function taskService(context: McpContext, source?: "bearer" | "cookie") {
   const db = context.relay.database;
@@ -489,22 +482,23 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
       });
     },
     /**
-     * GET /tasks/tree (relay-tasks-tree/1, as Cloud's cloud#7091 be9f3082):
-     * { contract, workspace_id, as_of, visibility, managers, settled, archived, counts, next_cursor }.
+     * GET /tasks/tree (relay-tasks-tree/1; Skip's T2447 mapping, as cloud#7091 053db81):
+     * { contract, workspace_id, as_of, include, visibility, counts, next_cursor, truncated, managers, unmanaged, settled, archived }.
      *
-     * A root is an included task whose parent is not included. Pages are keyset
-     * on the roots' (created_at, id) and always hold whole trees: every included
-     * descendant of a page's roots comes with it. Active roots are grouped under
-     * their reports_to (orchestrator) agent, one entry per visible manager plus
-     * one trailing entry for roots with none; settled and archived roots are
-     * listed by themselves. include picks which arrays are filled; counts (tasks
-     * per lifecycle) are returned for all three.
-     *
-     * Visibility: hidden owner, reports_to and agentRef references are nulled
-     * (one batched sessions-Reader check per page, fail closed) before grouping
-     * and nesting. Tasks are never dropped, so roots, pages, LIMIT, next_cursor
-     * and counts are the same for every caller, and no node or manager entry is
-     * ever made for a hidden agent.
+     * Order of work, so nothing about a hidden agent can leak:
+     * 1. Read every task in scope (workspace and task_group, every lifecycle),
+     *    bounded: more than TREE_CANDIDATES_MAX is refused with 413, never cut.
+     * 2. One batched sessions-Reader check for all of them; hidden owner,
+     *    reports_to and agentRef references are nulled (fail closed).
+     * 3. Nest by parent_task_id. A root is an included task whose parent is not
+     *    included. Active roots with a visible reports_to agent_id form one
+     *    manager group per agent; active roots whose manager is hidden, absent
+     *    or known by name alone go to the top-level unmanaged array,
+     *    identically, with no synthetic manager row or reason.
+     * 4. Count, then page. Units are whole manager groups, then unmanaged,
+     *    settled and archived roots, ordered by bucket and stable key. include
+     *    picks which buckets are paged; counts (visible manager groups, and task
+     *    nodes by root lifecycle with unmanaged in active) cover every bucket.
      */
     async tree(raw: unknown) {
       const input = treeTaskInput.parse(raw);
@@ -515,85 +509,31 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
         } catch {
           throw new RelayTaskError(400, "invalid_cursor");
         }
-        if (!Number.isFinite(Date.parse(cursor.created_at))) throw new RelayTaskError(400, "invalid_cursor");
       }
       const asOf = new Date();
-      const { roots, rootRows, rows, counts } = await db.transaction(async (tx) => {
+      const rows = await db.transaction(async (tx) => {
         await authorize(tx);
         const args: unknown[] = [ws];
-        const bind = (value: unknown) => "$" + args.push(value);
-        const group = input.task_group_id ? bind(input.task_group_id) : null;
-        const included = (alias: string) => {
-          const groups: string[] = [];
-          if (input.include.includes("active")) groups.push(`(${alias}.archived_at IS NULL AND ${alias}.status<>'done')`);
-          if (input.include.includes("settled")) groups.push(`(${alias}.archived_at IS NULL AND ${alias}.status='done')`);
-          if (input.include.includes("archived")) groups.push(`${alias}.archived_at IS NOT NULL`);
-          return `(${alias}.workspace_id=$1 AND (${groups.join(" OR ")})${group ? ` AND ${alias}.task_group_id=${group}` : ""})`;
-        };
-        const totals = (
-          await tx.query<{ managers: number; settled: number; archived: number }>(
-            `SELECT count(*) FILTER (WHERE archived_at IS NULL AND status<>'done')::int AS managers,
-              count(*) FILTER (WHERE archived_at IS NULL AND status='done')::int AS settled,
-              count(*) FILTER (WHERE archived_at IS NOT NULL)::int AS archived
-            FROM relay_tasks WHERE workspace_id=$1${group ? ` AND task_group_id=${group}` : ""}`,
-            args.slice(),
-          )
-        ).rows[0]!;
-        const where = [
-          included("t"),
-          `NOT EXISTS (SELECT 1 FROM relay_tasks parent_task WHERE parent_task.id=t.parent_task_id AND ${included("parent_task")})`,
-        ];
-        if (cursor)
-          where.push(`(t.created_at,t.id)>(${bind(cursor.created_at)}::timestamptz,${bind(cursor.id)}::uuid)`);
-        const extra = "SELECT t.*, t.created_at::text AS created_key, s.created_at AS spawn_created_at,";
+        const group = input.task_group_id ? " AND t.task_group_id=$" + args.push(input.task_group_id) : "";
         const found = await tx.query<Row>(
-          select.replace("SELECT t.*,", extra) +
-            where.map((v) => " AND " + v).join("") +
+          select.replace("SELECT t.*,", "SELECT t.*, t.created_at::text AS created_key, s.created_at AS spawn_created_at,") +
+            group +
             " ORDER BY t.created_at,t.id LIMIT " +
-            bind(input.limit + 1),
+            (TREE_CANDIDATES_MAX + 1),
           args,
         );
-        const page = found.rows.slice(0, input.limit);
-        let all = page;
-        if (page.length > 0) {
-          // Every included descendant of this page's roots, depth-bounded; a cycle stops at the bound.
-          const rootArgs: unknown[] = [ws, page.map((row) => row.id)];
-          const childArgs = group ? [...rootArgs, input.task_group_id] : rootArgs;
-          const childGroup = group ? "$3" : null;
-          const childIncluded = (() => {
-            const groups: string[] = [];
-            if (input.include.includes("active")) groups.push("(child.archived_at IS NULL AND child.status<>'done')");
-            if (input.include.includes("settled")) groups.push("(child.archived_at IS NULL AND child.status='done')");
-            if (input.include.includes("archived")) groups.push("child.archived_at IS NOT NULL");
-            return `(child.workspace_id=$1 AND (${groups.join(" OR ")})${childGroup ? ` AND child.task_group_id=${childGroup}` : ""})`;
-          })();
-          const descendants = await tx.query<{ id: string }>(
-            `WITH RECURSIVE tree(id, depth) AS (
-              SELECT id, 0 FROM relay_tasks WHERE workspace_id=$1 AND id=ANY($2::uuid[])
-              UNION ALL
-              SELECT child.id, tree.depth+1 FROM relay_tasks child JOIN tree ON child.parent_task_id=tree.id
-              WHERE ${childIncluded} AND tree.depth<${TASK_TREE_MAX_DEPTH}
-            ) SELECT DISTINCT id::text AS id FROM tree LIMIT ${TREE_PAGE_MAX_TASKS + 1}`,
-            childArgs,
-          );
-          if (descendants.rows.length > TREE_PAGE_MAX_TASKS) throw new RelayTaskError(413, "tree_page_too_large");
-          const rootIds = new Set(page.map((row) => row.id));
-          const ids = descendants.rows.map((row) => row.id).filter((id) => !rootIds.has(id));
-          if (ids.length > 0)
-            all = [
-              ...page,
-              ...(
-                await tx.query<Row>(select.replace("SELECT t.*,", extra) + " AND t.id=ANY($2::uuid[])", [ws, ids])
-              ).rows,
-            ];
-        }
-        return { roots: page, rootRows: found.rows, rows: all, counts: totals };
+        if (found.rows.length > TREE_CANDIDATES_MAX) throw new RelayTaskError(413, "tree_too_large");
+        return found.rows;
       });
-      // One batched visibility check for the page (roots and descendants), before grouping and nesting.
+      // Redaction before anything else: nesting, grouping, counting and paging all see the redacted set.
       const { tasks: visible, visibility } = await redact(rows.map((row) => view(row, input.timezone)));
-      const managerSource = new Map<string, string | null>();
-      const treeNode = (task: TaskView, row: Row): TaskNode => {
-        managerSource.set(task.id, task.orchestrator?.agentRef?.session?.source ?? null);
+      const byId = new Map(rows.map((row, index) => [row.id, { row, task: visible[index]! }]));
+      const lifecycleOf = (row: Row) => (row.archived_at ? "archived" : row.status === "done" ? "settled" : "active");
+      const due = (row: Row) => (row.due_at ? new Date(row.due_at).getTime() : Number.POSITIVE_INFINITY);
+      const created = (row: Row) => new Date(row.created_at as string | Date).getTime();
+      const siblings = (a: Row, b: Row) => due(a) - due(b) || created(a) - created(b) || a.id.localeCompare(b.id);
+      const node = (row: Row): TaskNode => {
+        const task = byId.get(row.id)!.task;
         const started = new Date((row.spawn_created_at ?? row.created_at) as string | Date);
         const ended = row.completed_at ? new Date(row.completed_at as string | Date) : asOf;
         return {
@@ -620,74 +560,120 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
           children: [],
         };
       };
-      const nodes = new Map(rows.map((row, index) => [row.id, { node: treeNode(visible[index]!, row), row }]));
-      const rootIds = new Set(roots.map((row) => row.id));
-      const childrenOf = new Map<string, TaskNode[]>();
-      for (const { node } of nodes.values())
-        if (node.parent_task_id && nodes.has(node.parent_task_id) && !rootIds.has(node.id)) {
-          const list = childrenOf.get(node.parent_task_id) ?? [];
-          list.push(node);
-          childrenOf.set(node.parent_task_id, list);
+      type Unit = {
+        bucket: 0 | 1 | 2 | 3;
+        key: string;
+        manager?: { agent_id: string; agent_name: string | null };
+        roots: Array<{ row: Row; tree: TaskNode }>;
+        size: number;
+      };
+      /** Units for one inclusion set: whole manager groups, then unmanaged, settled and archived roots (as Cloud). */
+      const unitsFor = (include: ReadonlySet<string>) => {
+        const included = rows.filter((row) => include.has(lifecycleOf(row)));
+        const inSet = new Set(included.map((row) => row.id));
+        const childrenOf = new Map<string, Row[]>();
+        const roots: Row[] = [];
+        for (const row of included) {
+          const parent = text(row.parent_task_id);
+          if (parent && inSet.has(parent) && parent !== row.id) childrenOf.set(parent, [...(childrenOf.get(parent) ?? []), row]);
+          else roots.push(row);
         }
-      const due = (id: string) => {
-        const value = nodes.get(id)?.row.due_at;
-        return value ? new Date(value).getTime() : Number.POSITIVE_INFINITY;
-      };
-      const created = (id: string) => new Date(nodes.get(id)!.row.created_at as string | Date).getTime();
-      const order = (a: TaskNode, b: TaskNode) => due(a.id) - due(b.id) || created(a.id) - created(b.id) || a.id.localeCompare(b.id);
-      const placed = new Set<string>();
-      const place = (node: TaskNode): TaskNode => {
-        placed.add(node.id);
-        node.children = (childrenOf.get(node.id) ?? []).filter((child) => !placed.has(child.id)).sort(order).map(place);
-        return node;
-      };
-      const placedRoots = roots.map((root) => place(nodes.get(root.id)!.node));
-      const lifecycle = (id: string) => {
-        const row = nodes.get(id)!.row;
-        return row.archived_at ? "archived" : row.status === "done" ? "settled" : "active";
-      };
-      const settled = placedRoots.filter((node) => lifecycle(node.id) === "settled");
-      const archived = placedRoots.filter((node) => lifecycle(node.id) === "archived");
-      // Active roots grouped by their visible reports_to agent, in page order; roots with none trail.
-      const groups = new Map<string, TreeManager>();
-      const unmanaged: TaskNode[] = [];
-      for (const node of placedRoots.filter((entry) => lifecycle(entry.id) === "active")) {
-        const manager = node.reports_to;
-        if (!manager || (!manager.agent_id && !manager.agent_name)) {
-          unmanaged.push(node);
-          continue;
-        }
-        const key = manager.agent_id ?? "name:" + manager.agent_name;
-        const entry = groups.get(key) ?? {
-          agent_id: manager.agent_id,
-          agent_name: manager.agent_name,
-          kind: managerKind(manager.agent_name, managerSource.get(node.id) ?? null),
-          // Reads never resolve a Relay actor, so presence is not known here (as Cloud: offline).
-          online: false,
-          tasks: [],
+        // A cycle has no root: its first member (by creation) becomes one, so no included task is lost.
+        const placed = new Set<string>();
+        const build = (row: Row): { tree: TaskNode; size: number } => {
+          placed.add(row.id);
+          const tree = node(row);
+          let size = 1;
+          for (const child of (childrenOf.get(row.id) ?? []).filter((entry) => !placed.has(entry.id)).sort(siblings)) {
+            const built = build(child);
+            tree.children.push(built.tree);
+            size += built.size;
+          }
+          return { tree, size };
         };
-        entry.tasks.push(node);
-        groups.set(key, entry);
-      }
-      const managers = [
-        ...groups.values(),
-        ...(unmanaged.length > 0 ? [{ agent_id: null, agent_name: null, kind: null, online: false, tasks: unmanaged }] : []),
-      ];
-      const last = roots.at(-1);
+        const trees = roots.map((row) => ({ row, ...build(row) }));
+        for (const row of included) if (!placed.has(row.id)) trees.push({ row, ...build(row) });
+        const groups = new Map<string, Unit>();
+        const units: Unit[] = [];
+        for (const { row, tree, size } of trees) {
+          const life = lifecycleOf(row);
+          if (life !== "active") {
+            units.push({ bucket: life === "settled" ? 2 : 3, key: row.id, roots: [{ row, tree }], size });
+            continue;
+          }
+          // Grouped by visible agent_id only: a manager known by name alone is unmanaged.
+          const key = tree.reports_to?.agent_id ?? null;
+          if (!key) {
+            units.push({ bucket: 1, key: row.id, roots: [{ row, tree }], size });
+            continue;
+          }
+          const unit = groups.get(key) ?? {
+            bucket: 0 as const,
+            key,
+            manager: { agent_id: key, agent_name: tree.reports_to!.agent_name },
+            roots: [],
+            size: 0,
+          };
+          unit.roots.push({ row, tree });
+          unit.size += size;
+          groups.set(key, unit);
+        }
+        for (const unit of groups.values()) unit.roots.sort((a, b) => siblings(a.row, b.row));
+        return [...groups.values(), ...units].sort((a, b) => a.bucket - b.bucket || (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
+      };
+      // Counts cover every lifecycle whatever include says: task nodes by root lifecycle, unmanaged in active.
+      const everything = unitsFor(new Set(["active", "settled", "archived"]));
+      const sum = (units: Unit[]) => units.reduce((total, unit) => total + unit.size, 0);
+      const counts = {
+        managers: everything.filter((unit) => unit.bucket === 0).length,
+        active: sum(everything.filter((unit) => unit.bucket <= 1)),
+        settled: sum(everything.filter((unit) => unit.bucket === 2)),
+        archived: sum(everything.filter((unit) => unit.bucket === 3)),
+      };
+      const ordered = unitsFor(new Set(input.include)).filter(
+        (unit) => !cursor || unit.bucket > cursor.bucket || (unit.bucket === cursor.bucket && unit.key > cursor.key),
+      );
+      const page = ordered.slice(0, input.limit);
+      const last = page.at(-1);
       const next_cursor =
-        rootRows.length > input.limit && last
-          ? Buffer.from(JSON.stringify({ created_at: last.created_key, id: last.id })).toString("base64url")
+        ordered.length > input.limit && last
+          ? Buffer.from(JSON.stringify({ bucket: last.bucket, key: last.key })).toString("base64url")
           : null;
+      // kind and online for this page's managers: the caller-visible roster kind and live presence; null when unknown.
+      const managed = page.filter((unit) => unit.bucket === 0);
+      let roster: Awaited<ReturnType<McpContext["relaycast"]["listAgents"]>> | null = null;
+      let presence: Awaited<ReturnType<McpContext["relaycast"]["listPresence"]>> | null = null;
+      if (managed.length > 0)
+        [roster, presence] = await Promise.all([
+          context.relaycast.listAgents("all").catch(() => null),
+          context.relaycast.listPresence().catch(() => null),
+        ]);
+      const managers: TreeManager[] = managed.map((unit) => {
+        const agent = roster?.find((entry) => entry.id === unit.manager!.agent_id) ?? null;
+        const live = agent && presence ? presence.find((entry) => entry.agentId === agent.id || (!entry.agentId && entry.agentName === agent.name)) : undefined;
+        const status = live?.status?.trim().toLowerCase();
+        return {
+          agent_id: unit.manager!.agent_id,
+          agent_name: unit.manager!.agent_name,
+          kind: text(agent?.kind),
+          online: agent && presence ? status === "online" || status === "active" : null,
+          tasks: unit.roots.map((root) => root.tree),
+        };
+      });
+      const treesIn = (bucket: number) => page.filter((unit) => unit.bucket === bucket).flatMap((unit) => unit.roots.map((root) => root.tree));
       return {
         contract: "relay-tasks-tree/1",
         workspace_id: ws,
         as_of: asOf.toISOString(),
+        include: input.include,
         visibility,
-        managers,
-        settled,
-        archived,
-        counts: { managers: counted(counts.managers), settled: counted(counts.settled), archived: counted(counts.archived) },
+        counts,
         next_cursor,
+        truncated: next_cursor !== null,
+        managers,
+        unmanaged: treesIn(1),
+        settled: treesIn(2),
+        archived: treesIn(3),
       };
     },
     async targets(raw: unknown) {
@@ -709,7 +695,13 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
           await db.query("SELECT * FROM relay_spawns WHERE workspace_id=$1 AND id=$2", [ws, row.spawn_id])
         ).rows[0];
         if (!receipt) throw new RelayTaskError(409, "task_changed");
-        return { task: await redactOne(view(row)), spawn: taskReceipt(receipt) };
+        // A repeated request can come from any workspace admin. The stored receipt may hold a worker
+        // address or an orchestrator session this caller cannot read, so only launch state is shown (as Cloud).
+        const current = await redactOne(view(row));
+        return {
+          task: { ...current, owner: null, owner_agent_id: null, owner_agent_name: null, orchestrator: null, spawn_orchestrator: null },
+          spawn: { spawn_id: String(receipt.id), status: String(receipt.state), ready: receipt.state === "ready" },
+        };
       }
       if (row.owner_kind || row.status === "done") throw new RelayTaskError(409, "task_not_unassigned");
       let selected: NodeInfo | undefined;

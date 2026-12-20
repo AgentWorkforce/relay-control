@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { ciState, pullRequestState, readTaskPullRequest } from "../src/mcp/relay-task-github.js";
 import { derivedReconcileState, parsePullRequestUrl, TASK_DUE_SOON_MS } from "../src/mcp/relay-task-input.js";
-import { managerKind } from "../src/mcp/relay-tasks.js";
 import { agentRefFrom, spawnOrchestratorFrom, spawnTaskIdFrom } from "../src/messaging/relaycast.js";
 
 test("CI state as Cloud: Check Runs primary, commit statuses (latest per context) as fallback and hold", () => {
@@ -43,13 +42,6 @@ test("reconcile_state as Cloud: completed, then a stored state, then the due dat
   assert.equal(derive({ dueAt: new Date(now.getTime() + TASK_DUE_SOON_MS) }), "due_soon");
   assert.equal(derive({ dueAt: new Date(now.getTime() + TASK_DUE_SOON_MS + 1) }), "on_track");
   assert.equal(derive({}), "unknown");
-});
-
-test("manager kind as Cloud: session source first, then name; unknown is null", () => {
-  assert.equal(managerKind("layered-cloud", "claude"), "claude");
-  assert.equal(managerKind("kjgrok", null), "grok");
-  assert.equal(managerKind("control-497-codex-writer", "unknown"), "codex");
-  assert.equal(managerKind("lead", null), null);
 });
 
 test("relay#2499 spawn owner and task_id as Cloud: aliases, other shapes ignored", () => {
