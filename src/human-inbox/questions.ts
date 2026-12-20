@@ -3,8 +3,8 @@ import type { Database, SqlExecutor } from "../database.js";
 import { memberRole, mintId, recordDelegationAudit } from "../delegation/service.js";
 import { enforceInboxCreationRate, enqueueInboxAlerts, InboxError, lockInboxQuota } from "./engine.js";
 import { signalInboxAlerts } from "./alert-wake.js";
-import { dedupedView, dedupeKeyRefusal, escalationLineage, linkTaskRequest, openDedupeHolder, requireTaskController, sameDedupeKind,
-  sameTaskLineage, withTaskView,
+import { dedupedView, dedupeKeyRefusal, dedupeReplay, dedupeReplayFingerprint, escalationLineage, linkTaskRequest, openDedupeHolder,
+  recordDedupeReplay, requireTaskController, sameDedupeKind, sameTaskLineage, taskLineageFingerprint, withTaskView,
   type EscalationInput, type TaskEscalation, type TaskLineage } from "./task-ledger.js";
 
 export const severitySchema = z.enum(["blocking", "urgent", "normal"]);
@@ -148,12 +148,27 @@ export async function openQuestion(database: Database, caller: QuestionCaller, r
       WHERE workspace_id=$1 AND owner_user_id=$2 AND requester_agent_id=$3 AND idempotency_key=$4`,
     [owner.workspaceId, owner.ownerUserId, requester.agentId, input.idempotency_key])).rows[0];
     if (replay) return replayQuestion(tx, owner, replay, now);
+    // A key that was answered by a dedupe holder replays that holder, whatever its status now.
+    const terms = dedupeReplayFingerprint([input.question, input.severity, lifetime, input.inbox_version ?? 0,
+      options.task ? taskLineageFingerprint(options.task, options.escalation?.kind) : null]);
+    const aliased = await dedupeReplay(tx, owner, { requesterAgentIds: [requester.agentId], itemKind: "question",
+      idempotencyRef: input.idempotency_key, fingerprint: terms });
+    if (aliased) {
+      if (!aliased.sameTerms) throw new InboxKeyConflict();
+      const held = (await tx.query<QuestionRow>(`SELECT ${COLUMNS} FROM human_inbox_questions WHERE workspace_id=$1 AND owner_user_id=$2 AND id=$3`,
+        [owner.workspaceId, owner.ownerUserId, aliased.requestId])).rows[0]!;
+      return dedupedView(await withTaskView(tx, owner, view(held, now)), held.requester_agent_id === requester.agentId);
+    }
     if (options.task?.dedupe_key) {
       const holder = await openDedupeHolder(tx, owner, options.task.dedupe_key, now);
       // Only the same kind of item answers: a plain question never stands in for an escalation, nor one escalation kind for another.
       if (holder && !sameDedupeKind(holder, "question", options.escalation?.kind)) throw new InboxError("dedupe_kind_conflict", 409);
-      if (holder) return dedupedView(await withTaskView(tx, owner, view(holder.row as unknown as QuestionRow, now)),
-        holder.row.requester_agent_id === requester.agentId);
+      if (holder) {
+        await recordDedupeReplay(tx, owner, { requesterAgentId: requester.agentId, itemKind: "question",
+          idempotencyRef: input.idempotency_key, fingerprint: terms, requestId: holder.requestId, now });
+        return dedupedView(await withTaskView(tx, owner, view(holder.row as unknown as QuestionRow, now)),
+          holder.row.requester_agent_id === requester.agentId);
+      }
     }
     await enforceInboxCreationRate(tx,owner,requester.agentId);
     const quota = (await tx.query<{ total: string; per_agent: string }>(`SELECT count(*)::text AS total,

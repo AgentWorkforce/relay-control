@@ -84,6 +84,7 @@ export const CONTROL_TABLES: readonly string[] = [
   "human_inbox_task_controllers",
   "human_inbox_resolutions",
   "human_inbox_events",
+  "human_inbox_dedupe_replays",
   "human_inbox_event_deliveries",
   "grok_bot_answered_messages",
   "grok_bot_events",

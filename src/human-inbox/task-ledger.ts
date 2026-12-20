@@ -1,4 +1,4 @@
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { z } from "zod";
 import { INBOX_REQUEST_ID, InboxError, inboxRequestStatus, OwnerInbox, type InboxActor, type InboxDatabase, type InboxDeps,
   type InboxOwner, type InboxRow, type InboxSql } from "./engine.js";
@@ -132,6 +132,42 @@ export async function openDedupeHolder(tx: InboxSql, owner: InboxOwner, dedupeKe
     WHERE workspace_id=$1 AND owner_user_id=$2 AND request_id=$3 AND dedupe_released_at IS NULL`,
   [owner.workspaceId, owner.ownerUserId, link.request_id, now]);
   return null;
+}
+
+/**
+ * Dedupe replays. A submission answered by an open dedupe holder records its
+ * own idempotency key against that holder, so a retry with the same key
+ * returns the same request after the holder settles, when the open-item slot
+ * would otherwise accept it as a new filing or hand it another holder. A
+ * replay is bound to the submission's terms: a retry with other terms
+ * conflicts. Call under the owner's inbox quota lock, after resolving the
+ * caller's own idempotent replay and before checking the current holder.
+ * `idempotencyRef` is the key the kind replays by (an approval's
+ * deterministic request id, a question's idempotency key).
+ */
+export function dedupeReplayFingerprint(terms: unknown): string {
+  return createHash("sha256").update(JSON.stringify(["dedupe-replay-v1", terms])).digest("hex");
+}
+
+export async function dedupeReplay(tx: InboxSql, owner: InboxOwner, input: { requesterAgentIds: string[];
+  itemKind: "approval" | "question"; idempotencyRef: string; fingerprint: string }):
+  Promise<{ requestId: string; requesterAgentId: string; sameTerms: boolean } | null> {
+  const rows = (await tx.query<{ request_id: string; requester_agent_id: string; terms_fingerprint: string }>(`SELECT request_id,
+      requester_agent_id, terms_fingerprint FROM human_inbox_dedupe_replays
+    WHERE workspace_id=$1 AND owner_user_id=$2 AND item_kind=$3 AND idempotency_ref=$4
+      AND requester_agent_id IN (SELECT jsonb_array_elements_text($5::jsonb))`,
+  [owner.workspaceId, owner.ownerUserId, input.itemKind, input.idempotencyRef, JSON.stringify(input.requesterAgentIds)])).rows;
+  // The caller's identities in its own order, as its idempotent replay resolves them.
+  const row = input.requesterAgentIds.map(id => rows.find(candidate => candidate.requester_agent_id === id)).find(Boolean);
+  return row ? { requestId: row.request_id, requesterAgentId: row.requester_agent_id, sameTerms: row.terms_fingerprint === input.fingerprint } : null;
+}
+
+export async function recordDedupeReplay(tx: InboxSql, owner: InboxOwner, input: { requesterAgentId: string;
+  itemKind: "approval" | "question"; idempotencyRef: string; fingerprint: string; requestId: string; now: Date }) {
+  await tx.query(`INSERT INTO human_inbox_dedupe_replays (workspace_id, owner_user_id, requester_agent_id, item_kind, idempotency_ref,
+      request_id, terms_fingerprint, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8) ON CONFLICT DO NOTHING`,
+  [owner.workspaceId, owner.ownerUserId, input.requesterAgentId, input.itemKind, input.idempotencyRef, input.requestId,
+    input.fingerprint, input.now]);
 }
 
 /** Records lineage for a request inserted in this same transaction. */

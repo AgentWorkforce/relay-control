@@ -421,6 +421,38 @@ export async function runOwnerInboxTaskLedgerContract(f) {
     assert.equal(await pendingQuestions(),before+1);
     await assert.rejects(f.requestApproval("ledger-agent",{idempotency_key:key(),task:lineage}),error("dedupe_kind_conflict",409));
   });
+  await check("a dedupe hit is replayed by the caller's own key after the holder settles",async()=>{
+    // Questions: another identity's submission answered by the holder keeps answering with it once it is answered.
+    const lineage=task({dedupe_key:key()}),firstKey=key(),secondKey=key();
+    const first=await f.ask("ledger-agent",{idempotency_key:firstKey,task:lineage});
+    const second=await f.ask("other-agent",{idempotency_key:secondKey,task:lineage});
+    assert.equal(second.request_id,first.request_id);assert.equal(second.deduplicated,true);
+    await f.decide(first.request_id,"answer","main");
+    const retried=await f.ask("other-agent",{idempotency_key:secondKey,task:lineage});
+    assert.equal(retried.request_id,first.request_id);assert.equal(retried.deduplicated,true);assert.equal(retried.status,"answered");
+    assert.equal(Object.hasOwn(retried,"question"),false);assert.equal(Object.hasOwn(retried,"answer"),false);
+    await assert.rejects(f.ask("other-agent",{idempotency_key:secondKey,question:"Which tag?",task:lineage}),error("idempotency_conflict",409));
+    const fresh=await f.ask("other-agent",{idempotency_key:key(),task:lineage});
+    assert.notEqual(fresh.request_id,first.request_id);assert.notEqual(fresh.deduplicated,true);
+    // The holder's own identity under a second key gets its full item back, answer included.
+    const own=task({dedupe_key:key()}),ownFirst=await f.ask("ledger-agent",{idempotency_key:key(),task:own}),ownKey=key();
+    assert.equal((await f.ask("ledger-agent",{idempotency_key:ownKey,task:own})).request_id,ownFirst.request_id);
+    await f.decide(ownFirst.request_id,"answer","release");
+    const ownRetry=await f.ask("ledger-agent",{idempotency_key:ownKey,task:own});
+    assert.equal(ownRetry.request_id,ownFirst.request_id);assert.equal(ownRetry.answer,"release");assert.equal(ownRetry.deduplicated,true);
+    // Approvals: the same, keyed by the caller's idempotency key.
+    const approvalLineage=task({dedupe_key:key()}),approvalKey=key();
+    const held=await f.requestApproval("ledger-agent",{idempotency_key:key(),task:approvalLineage});
+    const hit=await f.requestApproval("other-agent",{idempotency_key:approvalKey,task:approvalLineage});
+    assert.equal(hit.request_id,held.request_id);assert.equal(hit.deduplicated,true);
+    await f.decide(held.request_id,"deny");
+    const again=await f.requestApproval("other-agent",{idempotency_key:approvalKey,task:approvalLineage});
+    assert.equal(again.request_id,held.request_id);assert.equal(again.deduplicated,true);assert.equal(again.status,"denied");
+    await assert.rejects(f.requestApproval("other-agent",{idempotency_key:approvalKey,expires_in_minutes:30,task:approvalLineage}),
+      error("idempotency_conflict",409));
+    const next=await f.requestApproval("other-agent",{idempotency_key:key(),task:approvalLineage});
+    assert.notEqual(next.request_id,held.request_id);
+  });
   await check("idempotent replay resolves before dedupe and compares lineage",async()=>{
     const dedupe_key=key(),idempotency_key=key(),lineage=task({dedupe_key});
     const first=await f.ask("ledger-agent",{idempotency_key,task:lineage});

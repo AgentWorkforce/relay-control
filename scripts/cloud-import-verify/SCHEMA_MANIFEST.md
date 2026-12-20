@@ -1,6 +1,6 @@
 # Reviewed target schema and verification scope
 
-`schema-manifest.json` is a committed reference built from all 140 checked-in
+`schema-manifest.json` is a committed reference built from all 141 checked-in
 Control migrations (including Codex sender adoption, Skip task grants, Grok
 routine receipts, the workspace group directory and the device web-session
 binding, operator-approved OP runtime authority, human inbox requests,
@@ -12,7 +12,12 @@ Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 190 tables and 3,521 logical catalogue objects.
+The mandatory inventory has 191 tables and 3,537 logical catalogue objects.
+
+0145 adds the `human_inbox_dedupe_replays` table (a dedupe hit's own
+idempotency key bound to its holder and terms, so a retry replays that holder
+after it settles) and 16 catalogue objects: its columns, named checks and
+primary key. All 3,521 prior objects and 140 migration hashes remain unchanged.
 
 0144 adds the `human_inbox_events` and `human_inbox_event_deliveries` tables (the
 Task Ledger transactional outbox), the `human_inbox_task_event()` trigger function
