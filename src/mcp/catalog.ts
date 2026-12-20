@@ -60,7 +60,7 @@ const PERSON_ONLY_RELAY_TOOLS = [...APPROVAL_REQUEST_TOOLS, "cancel_owner_reques
 const AGENT_IDENTITY_RELAY_TOOLS: readonly string[] = RELAY_TOOLS.filter(tool => !PERSON_ONLY_RELAY_TOOLS.includes(tool));
 /** Directory reads do not act as the managed chat, so they survive a missing synced Desktop identity. */
 const RELAY_DIRECTORY_TOOLS = ["list_relay_agents", "get_relay_agent_card"] as const;
-const RELAY_SPAWN_TOOLS = ["list_relay_spawn_targets", "spawn_relay_agent", "get_relay_spawn_status", "release_relay_agent"] as const;
+const RELAY_SPAWN_TOOLS = ["list_relay_spawn_targets", "spawn_relay_agent", "get_relay_spawn_status", "release_relay_agent", "create_relay_task", "list_relay_tasks", "update_relay_task", "spawn_relay_task_agent"] as const;
 const AMP_TOOLS = ["list_amp_threads", "bind_amp_thread", "unbind_amp_thread"] as const;
 const WEBHOOK_INBOX_TOOLS = ["link_webhook_inbox", "unlink_webhook_inbox"] as const;
 const FACTORY_TOOLS = ["list_factory_sessions", "bind_factory_session", "unbind_factory_session"] as const;
@@ -342,7 +342,7 @@ export function describeCapabilities(input: {
     }
     if (item && id === "hosted_launch" && !launchRole) {
       return { ...base, status: "restricted", tools: [...item.tools],
-        reason: LAUNCH_ROLE_REFUSAL,
+        reason: LAUNCH_ROLE_REFUSAL + " Members can still create, list and update tasks.",
         how_to_enable: "Ask a workspace owner to make you an owner or admin." };
     }
     if (item && (id === "amp" || id === "factory" || id === "replicas") && !launchRole) {

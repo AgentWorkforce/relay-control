@@ -31,6 +31,7 @@ import type { ControlPlaneStore, Principal } from "../store.js";
 import { workspaceAudienceSettings } from "../teams/directory-sync.js";
 import { AGENT_IDENTITY_TOOLS, MCP_FACADE, STAFF_READ_GRANT_TOOLS, type McpAuthMode } from "./catalog.js";
 import { hasProviderManagementProfile, PROVIDER_MANAGEMENT_PROFILE } from "./provider-management-profile.js";
+import { readerSessionVisibility } from "./relay-task-visibility.js";
 import { historyReadable, historyReader, sessionAccessDeps, type McpContext, type McpMember, type McpWorkspace } from "./context.js";
 import { sessionAccessConfigured } from "../sessions/access.js";
 import { ClaudeAttestationError, claudeAttestationFor, postgresClaudeHandoffStore, type ClaudeAttestation } from "./claude-attestation.js";
@@ -225,6 +226,8 @@ export function createMcpHandler(input: {
   providerProbes?: ProviderProbes;
   /** SELFHOST_FEATURES launch: register the agent launch tools. */
   launch?: boolean;
+  /** Relay Tasks PR/CI state reads; only used with launch. */
+  taskGithub?: McpContext["taskGithub"];
   sessionShares?: SessionShareService;
   /** SELFHOST_FEATURES connect: isolated room store. */
   connect?: ConnectStore;
@@ -691,6 +694,11 @@ export function createMcpHandler(input: {
       ...(!oauth && personOnly && !desktopCall.required && desktopCall.provider === undefined && input.capy ? { capy: input.capy } : {}),
       ...(oauth && input.capyPermits ? { capyPermits: input.capyPermits } : {}),
       ...(input.launch && personOnly ? { launch: true } : {}),
+      ...(input.launch && personOnly && input.taskGithub ? { taskGithub: input.taskGithub } : {}),
+      // Task answers hide agent references whose session this person cannot read (fail closed without rth:read).
+      ...(input.launch && personOnly ? { taskVisibility: readerSessionVisibility(config, historyReadable(principal, token) ? {
+        userId: principal.userId, organizationId: workspace.organizationId, workspaceId: workspace.id, role: workspace.role,
+        callerToken: token, readerKind: "mcp" as const } : null) } : {}),
       ...(input.connect && personOnly ? { connect: { store: input.connect, publicOrigin: connectSite } } : {}),
       ...(sessionAccess ? { sessionAccess } : {}),
       ...(personOnly && input.sessionShares && historyReadable(principal, token)
@@ -777,7 +785,7 @@ export function createMcpHandler(input: {
     return true;
   }
 
-  return async function handle(request: IncomingMessage, response: ServerResponse, path: string, method: string): Promise<boolean> {
+  return Object.assign(async function handle(request: IncomingMessage, response: ServerResponse, path: string, method: string): Promise<boolean> {
     if (!matches(path)) return false;
     response.setHeader("x-correlation-id", randomUUID());
     try {
@@ -791,5 +799,23 @@ export function createMcpHandler(input: {
       else response.end();
       return true;
     }
-  };
+  }, {
+    taskContext(principal: Principal, workspace: McpWorkspace, taskVisibility?: McpContext["taskVisibility"]): McpContext {
+      return {
+        ...(taskVisibility ? { taskVisibility } : {}),
+        principal, workspace, role: workspace.role, authMode: "cli_login", origin: citationOrigin,
+        approvalsPageEnabled: false, endpointUrl: config.publicBaseUrl, desktopCall: { required: false },
+        launch: input.launch, members: async () => [], providers: async () => [],
+        ...(input.taskGithub ? { taskGithub: input.taskGithub } : {}),
+        readHistory: async () => { throw new Error("History unavailable"); },
+        relaycast: {
+          listAgents: status => relaycast.listAgents(workspace.relaycastApiKey, status),
+          listPresence: () => relaycast.listPresence(workspace.relaycastApiKey),
+        },
+        relay: { database: store.database, keyring: config.encryptionKeyring, client: relaycast,
+          sessionId: principal.sessionId, relaycastPublicUrl: config.relaycastPublicUrl,
+          relaygatePublicUrl: config.relaygatePublicUrl ?? undefined, gateClient, launchCheck, spawnMemoryPolicy: config.spawnMemoryPolicy },
+      };
+    },
+  });
 }

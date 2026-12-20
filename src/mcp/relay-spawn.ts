@@ -6,7 +6,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { SqlExecutor } from "../database.js";
 import {
-  RELAY_HARNESS_ID_PATTERN, RELAY_APPROVAL_PROFILES, RELAY_NODE_PAGE_LIMIT, RelaycastCallError, type RelayApprovalProfile, type RelaycastClient, type RelaySpawnInvocation, type RelaySpawnTarget,
+  RELAY_HARNESS_ID_PATTERN, RELAY_APPROVAL_PROFILES, RELAY_NODE_PAGE_LIMIT, RelaycastCallError, type RelayApprovalProfile, type RelaycastClient, type RelaySpawnInvocation, type RelaySpawnTarget, spawnOrchestratorFrom, type SpawnOrchestrator,
 } from "../messaging/relaycast.js";
 import { LAUNCH_ROLE_REFUSAL } from "./catalog.js";
 import type { McpContext } from "./context.js";
@@ -15,7 +15,7 @@ import { lockOrganization, lockUser } from "../tenancy.js";
 import { relayLaunchCredentials, type RelayLaunchCredentials } from "./relay-launch-credentials.js";
 import { ownerHash, relayFailure, relayService, RelayToolError, type SpawnActor } from "./relay-participants.js";
 import {
-  alternativesFor, notAllowedMessage, rankTargets, type PlacedTarget, type PlacementRanking, type SpawnNodeOwner,
+  alternativesFor, notAllowedMessage, rankTargets, spawnPlacement, type PlacedTarget, type PlacementRanking, type SpawnNodeOwner,
 } from "./spawn-placement/index.js";
 
 /**
@@ -108,13 +108,16 @@ export type SpawnRow = SpawnOwner & {
   id: string; idempotencyHash: string; requestHash: string; agentName: string; cli: string; nodeId: string; state: SpawnState;
   invocationId: string | null; workerId: string | null; workerAddress: string | null; releaseInvocationId: string | null;
   taskUnconfirmed: boolean; revision: number; audit: SpawnAudit[]; updatedAt: Date;
+  /** relay#2499 spawn answer provenance (`output.owner`, `output.task_id`); null until a ready answer carries them. */
+  orchestrator?: SpawnOrchestrator | null; taskId?: string | null;
 };
-type SpawnPatch = Partial<Pick<SpawnRow, "state" | "invocationId" | "workerId" | "workerAddress" | "releaseInvocationId" | "taskUnconfirmed">> &
+type SpawnPatch = Partial<Pick<SpawnRow, "state" | "invocationId" | "workerId" | "workerAddress" | "releaseInvocationId" | "taskUnconfirmed"
+  | "orchestrator" | "taskId">> &
   { failure?: SpawnFailure; event?: string; clearReleaseInvocation?: boolean };
 
 const COLUMNS = `id, workspace_id, user_id, authority_hash, relaycast_workspace_id, actor_id, idempotency_hash, request_hash,
   agent_name, cli, node_id, state, invocation_id, worker_id, worker_address, release_invocation_id, task_unconfirmed,
-  revision, audit, updated_at`;
+  revision, audit, updated_at, orchestrator, task_id`;
 const OWNED = `workspace_id = $1 AND user_id = $2 AND authority_hash = $3 AND relaycast_workspace_id = $4 AND actor_id = $5`;
 const ownedParams = (owner: SpawnOwner) =>
   [owner.workspaceId, owner.userId, owner.authorityHash, owner.relaycastWorkspaceId, owner.actorId];
@@ -135,6 +138,18 @@ function ownedClause(owner: SpawnOwner, lookup: SpawnLookup): { clause: string; 
     : { clause: NATIVE_OWNED, params: [owner.workspaceId, owner.userId, owner.relaycastWorkspaceId, owner.actorId] };
 }
 
+/** The journal keeps `output.owner` as Cloud stores it: `{ name, agentId, agentRef, verified }`. */
+function storedOrchestrator(value: unknown): SpawnOrchestrator | null {
+  const data = typeof value === "string" ? JSON.parse(value) as unknown : value;
+  if (!data || typeof data !== "object" || Array.isArray(data)) return null;
+  const owner = data as Record<string, unknown>;
+  return spawnOrchestratorFrom({ name: owner.name, agent_id: owner.agentId, agent_ref: owner.agentRef, verified: owner.verified });
+}
+/** relay#2499 `output.owner` in the spawn answer's snake_case, with `agent_ref` in the work-groups shape. */
+export function spawnOwnerJson(owner: SpawnOrchestrator) {
+  return { name: owner.name, agent_id: owner.agentId, agent_ref: owner.agentRef, verified: owner.verified };
+}
+
 function rowFrom(row: Record<string, unknown>): SpawnRow {
   const nullable = (value: unknown) => typeof value === "string" ? value : null;
   return {
@@ -146,6 +161,8 @@ function rowFrom(row: Record<string, unknown>): SpawnRow {
     releaseInvocationId: nullable(row.release_invocation_id), taskUnconfirmed: row.task_unconfirmed === true,
     revision: Number(row.revision), audit: (typeof row.audit === "string" ? JSON.parse(row.audit) : row.audit) as SpawnAudit[],
     updatedAt: new Date(row.updated_at as string | Date),
+    orchestrator: storedOrchestrator(row.orchestrator),
+    taskId: nullable(row.task_id),
   };
 }
 
@@ -163,10 +180,13 @@ function assertSpawnPatch(row: SpawnRow, patch: SpawnPatch): void {
   if (recordsIdentity && patch.state !== "ready" && !releaseBinding) {
     throw new RelayToolError("Worker identity may be recorded only at readiness or when releasing an unbound launch.");
   }
+  // relay#2499 spawn provenance comes from the completed spawn answer, read once at readiness.
+  if ((patch.orchestrator !== undefined || patch.taskId !== undefined) && patch.state !== "ready")
+    throw new RelayToolError("Spawn owner and task provenance are recorded only at readiness.");
 }
 
 export function spawnStore(database: { query: SqlExecutor["query"]; transaction<T>(run: (tx: SqlExecutor) => Promise<T>): Promise<T> },
-  options: { beforeReserve?: (tx: SqlExecutor) => Promise<void> } = {}) {
+  options: { afterReserve?: (tx: SqlExecutor, id: string) => Promise<void>; beforeReserve?: (tx: SqlExecutor) => Promise<void> } = {}) {
   async function find(owner: SpawnOwner, id: string, lookup: SpawnLookup = COMPARE_AUTHORITY): Promise<SpawnRow | null> {
     const { clause, params } = ownedClause(owner, lookup);
     const result = await database.query(`SELECT ${COLUMNS} FROM relay_spawns WHERE ${clause} AND id = $${params.length + 1}`,
@@ -202,6 +222,7 @@ export function spawnStore(database: { query: SqlExecutor["query"]; transaction<
           [row.id, row.workspaceId, row.userId, row.authorityHash, row.relaycastWorkspaceId, row.actorId, row.idempotencyHash,
             row.requestHash, row.agentName, row.cli, row.nodeId, row.state, JSON.stringify(row.audit)],
         );
+        await options.afterReserve?.(tx, row.id);
         return { row: rowFrom(inserted.rows[0]!), created: true };
       });
     },
@@ -214,11 +235,12 @@ export function spawnStore(database: { query: SqlExecutor["query"]; transaction<
         `UPDATE relay_spawns SET state = COALESCE($8, state), invocation_id = COALESCE($9, invocation_id),
            worker_id = COALESCE($10, worker_id), worker_address = COALESCE($11, worker_address),
            release_invocation_id = CASE WHEN $15 THEN NULL ELSE COALESCE($12, release_invocation_id) END, task_unconfirmed = COALESCE($13, task_unconfirmed),
-           audit = $14::jsonb, revision = revision + 1, updated_at = now()
+           audit = $14::jsonb, orchestrator = COALESCE($16::jsonb, orchestrator), task_id = COALESCE($17, task_id),
+           revision = revision + 1, updated_at = now()
          WHERE ${OWNED} AND id = $6 AND revision = $7 RETURNING ${COLUMNS}`,
         [...ownedParams(row), row.id, row.revision, columns.state ?? null, columns.invocationId ?? null, columns.workerId ?? null,
           columns.workerAddress ?? null, columns.releaseInvocationId ?? null, columns.taskUnconfirmed ?? null, JSON.stringify(audit),
-          clearReleaseInvocation === true],
+          clearReleaseInvocation === true, columns.orchestrator ? JSON.stringify(columns.orchestrator) : null, columns.taskId ?? null],
       );
       if (changed.rows[0]) return rowFrom(changed.rows[0]);
       const current = await find(row, row.id);
@@ -317,6 +339,7 @@ function result(row: SpawnRow) {
   return {
     approval_profile: row.audit.find(entry => entry.event === "reserved")?.approval_profile ?? "node_default",
     spawn_id: row.id, name: row.agentName, cli: row.cli, target_node: row.nodeId, status: row.state,
+    ...(row.orchestrator ? { owner: spawnOwnerJson(row.orchestrator) } : {}), ...(row.taskId ? { task_id: row.taskId } : {}),
     ready: row.state === "ready", address: row.state === "ready" ? row.workerAddress : null,
     ...(row.taskUnconfirmed ? { warning: "spawn_task_unconfirmed" } : {}),
     ...(row.state === "releasing" && row.audit.at(-1)?.event === "release_failed"
@@ -327,7 +350,13 @@ function result(row: SpawnRow) {
   };
 }
 
+export const taskReceipt = (row: Record<string, unknown>) => result(rowFrom(row));
+
 export type RelaySpawnDeps = {
+  taskKey?: string;
+  taskAuthority?: string;
+  taskDenied?: (target: Pick<PlacedTarget, "target_node" | "name" | "machine">) => boolean;
+  checkTaskTarget?: (target: PlacedTarget) => Promise<void>;
   client: RelaycastClient;
   workspaceKey: string;
   store: SpawnStore;
@@ -355,6 +384,10 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
   deps: RelaySpawnDeps) {
   const userId = context.principal.userId;
   const sessionId = context.relay.sessionId;
+  // Keep the full roster for identity resolution. Restrict only recommendations and the resolved launch.
+  const recommendable = (node: RelaySpawnTarget) => !deps.taskDenied || !deps.taskDenied({
+    target_node: node.id, name: node.name, machine: spawnPlacement(node.raw).machine ?? node.name,
+  });
 
   function authorize(): void {
     const role = context.oauth ? context.oauth.access.principal.role : context.role;
@@ -365,13 +398,13 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
     if (!context.oauth && !sessionId) throw new RelayToolError("Initialize MCP and retain Mcp-Session-Id before starting agents.");
     // Property order is part of the idempotency hash: keep it.
     return { workspaceId: context.workspace.id, userId, relaycastWorkspaceId: actor.relaycastWorkspaceId, actorId: actor.id,
-      authorityHash: ownerHash(JSON.stringify(context.oauth
+      authorityHash: deps.taskAuthority ?? ownerHash(JSON.stringify(context.oauth
         ? [context.authMode, context.oauth.access.grantId]
         // Native: no session id and no auth mode, so a later session of the same person derives the same owner.
         : NATIVE_AUTHORITY)) };
   }
   /** OAuth compares the grant authority; a native connection is matched by its launcher actor instead. */
-  const ownership: SpawnLookup = { compareAuthority: Boolean(context.oauth) };
+  const ownership: SpawnLookup = { compareAuthority: Boolean(context.oauth || deps.taskAuthority) };
   const run = <T>(fn: (actor: SpawnActor, owned: SpawnOwner) => Promise<T>): Promise<T> => {
     if (!context.oauth) authorize();
     return deps.withActor(actor => { authorize(); return fn(actor, owner(actor)); });
@@ -379,6 +412,12 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
   async function lookup(owned: SpawnOwner, id: string): Promise<SpawnRow> {
     if (!z.string().uuid().safeParse(id).success) throw new RelayToolError("Use a spawn_id returned by spawn_relay_agent.");
     const row = await deps.store.find(owned, id, ownership);
+    // Task launches retain their originating authority even on native sessions.
+    if (row && !ownership.compareAuthority && row.authorityHash !== owned.authorityHash) {
+      const bound = await context.relay.database.query("SELECT 1 FROM relay_tasks WHERE workspace_id=$1 AND spawn_id=$2",[owned.workspaceId,id]);
+      if (bound.rows.length && row.authorityHash !== ownerHash(JSON.stringify(["task-mcp",context.authMode,sessionId])))
+        throw new RelayToolError("Task launch belongs to another connection.");
+    }
     if (!row) {
       throw new RelayToolError(context.oauth ? "This launch is not owned by this connection in the current workspace."
         : "This launch was not started by you in the current workspace.");
@@ -416,7 +455,8 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
       throw new RelayToolError("The launched agent identity is not yet verified. Check status again; do not launch a replacement.");
     }
     return deps.store.update(row, { state: "ready", workerId: agent.id, workerAddress: agent.address!,
-      taskUnconfirmed: invocation.taskUnconfirmed });
+      // relay#2499: kept as reported (provenance, never authority); older nodes send neither.
+      taskUnconfirmed: invocation.taskUnconfirmed, orchestrator: invocation.orchestrator ?? null, taskId: invocation.taskId ?? null });
   }
 
   const memoryPolicy = deps.memoryPolicy ?? DEFAULT_MEMORY_POLICY;
@@ -433,7 +473,7 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
       if (!parsed.success) throw new RelayToolError("Invalid input. harness is a harness id: lowercase letters, digits and hyphens, at most 32 characters.");
       if (context.oauth) await context.relay.database.transaction(tx => context.oauth!.lock(tx));
       authorize();
-      const targets = (await deps.client.listSpawnTargets(deps.workspaceKey)).filter(eligible);
+      const targets = (await deps.client.listSpawnTargets(deps.workspaceKey)).filter(eligible).filter(recommendable);
       const ranking = rankTargets(targets, await deps.owners(targets.map(target => target.id)), userId,
         await placementOptions(parsed.data.harness ?? null));
       return {
@@ -454,7 +494,7 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
       }
       const input: SpawnInput = parsed.data;
       return run(async (actor, owned) => {
-        const key = input.idempotency_key ?? (sessionId ? ownerHash(JSON.stringify([sessionId, requestId])) : randomUUID());
+        const key = deps.taskKey ?? input.idempotency_key ?? (sessionId ? ownerHash(JSON.stringify([sessionId, requestId])) : randomUUID());
         const launch = { name: input.name, cli: input.cli, task: input.task, target_node: input.target_node,
           ...(input.worker_cwd ? { worker_cwd: input.worker_cwd } : {}),
           ...(input.approval_profile ? { approval_profile: input.approval_profile } : {}) };
@@ -468,7 +508,7 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
           // advice, so an unreachable roster must not block receipt recovery. The receipt already names its node:
           // that id is excluded, however target_node was spelled.
           const alternatives = await (async () => {
-            const live = (await deps.client.listSpawnTargets(deps.workspaceKey)).filter(eligible);
+            const live = (await deps.client.listSpawnTargets(deps.workspaceKey)).filter(eligible).filter(recommendable);
             const ranking = rankTargets(live, await deps.owners(live.map(item => item.id)), userId, await placementOptions(input.cli));
             const recorded = ranking.targets.find(item => item.target_node === previous.nodeId);
             return alternativesFor({ ...ranking, ranked: ranking.ranked.filter(entry => !padded(entry.candidate.placed) &&
@@ -520,7 +560,7 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
         const owners = await deps.owners([...online.filter(eligible), ...(target ? [target] : []), ...(offline ? [offline] : [])]
           .map(item => item.id));
         const options = await placementOptions(input.cli);
-        const ranking: PlacementRanking = rankTargets(online.filter(eligible), owners, userId, options);
+        const ranking: PlacementRanking = rankTargets(online.filter(eligible).filter(recommendable), owners, userId, options);
         // A padded name is never offered: it would be refused the same way.
         const offered: PlacementRanking = { ...ranking, ranked: ranking.ranked.filter(entry => !padded(entry.candidate.placed) &&
           (!input.approval_profile || online.find(node => node.id === entry.candidate.id)?.approvalProfilesSupported)) };
@@ -554,9 +594,9 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
         if (ambiguous) {
           // Several nodes share the normalized key (for example case variants), live or offline. Relaycast keeps stored names
           // unique and selects by the exact trimmed name, so each of their ids reaches exactly one machine.
-          throw refuse("spawn_target_unavailable", undefined, undefined, undefined, { retryable: false, valid_targets: validTargets(online),
+          throw refuse("spawn_target_unavailable", undefined, undefined, undefined, { retryable: false, valid_targets: validTargets(online.filter(recommendable)),
             message: `target_node "${requested}" matches no node id and the names of ${named.length} nodes; ` +
-              `pass one of their ids as target_node: ${listTargets(named)}` });
+              `pass one of their ids as target_node: ${listTargets(named.filter(recommendable))}` });
         }
         if (unconfirmed) {
           throw refuse("spawn_target_unavailable", undefined, undefined, undefined, { retryable: unread === "failed",
@@ -571,9 +611,9 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
         if (!known) {
           // Neither an id nor a live name: say what the caller could pass instead. Retrying the same value will not
           // help, unless offline nodes could not be read: then it may be an offline node's id, and a retry can tell.
-          const valid = listTargets(listable(online));
+          const valid = listTargets(listable(online.filter(recommendable)));
           throw refuse("spawn_target_unavailable", undefined, undefined, undefined, { retryable: unread === "failed",
-            valid_targets: validTargets(online), message: unread === "failed"
+            valid_targets: validTargets(online.filter(recommendable)), message: unread === "failed"
               ? `target_node "${requested}" matches no live node id or name, and offline nodes could not be read to check whether ` +
                 `it is an offline node's id. Try again, or pass one of these live ids and names: ${valid}`
               : unread === "partial"
@@ -582,6 +622,7 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
                 : `target_node "${requested}" matches no live node id or name; valid ids and names: ${valid}` });
         }
         const placed = ranking.targets.find(item => item.target_node === known.id) ?? rankTargets([known], owners, userId, options).targets[0]!;
+        await deps.checkTaskTarget?.(placed);
         if (!placed.allowed) throw refuse("spawn_target_not_allowed", known, placed);
         // The launch goes out by name and Relaycast trims it, so a padded name cannot select its own node.
         // Offline too, by id or by name: renaming, not waiting, is what helps.
@@ -712,14 +753,14 @@ function correlated(row: SpawnRow, agent: { id: string; name: string; address: s
 // ---------------------------------------------------------------------------
 // Dependencies and tools.
 
-export function relaySpawnDeps(context: McpContext): RelaySpawnDeps {
+export function relaySpawnDeps(context: McpContext, afterReserve?: (tx: SqlExecutor, id: string) => Promise<void>): RelaySpawnDeps {
   const { database, client } = context.relay;
   const workspaceId = context.workspace.id;
   const relaycastWorkspaceId = context.workspace.relaycastWorkspaceId;
   return {
     client,
     workspaceKey: context.workspace.relaycastApiKey,
-    store: spawnStore(database, { beforeReserve: async tx => {
+    store: spawnStore(database, { afterReserve, beforeReserve: async tx => {
       let role: string | undefined;
       if (context.oauth) {
         await context.oauth.lock(tx);
