@@ -155,9 +155,16 @@ A failed share never counts as remote proof.
 An obligation is proven only when, under the row lock:
 
 1. its `revision` still equals the intent's current `revision`;
-2. a write by the expected actor (the person, or the deny-only writer)
-   carries this obligation's `reason` for the current revision, and its
-   version is at least 1;
+2. a write by the actor this obligation kind allows carries this
+   obligation's `reason` for the current revision, and its version is at
+   least 1. The allowed actors are:
+
+   | Obligation | Allowed actor |
+   | --- | --- |
+   | `default_write` | The dedicated defaults writer only |
+   | `fence` | The person who made the manual change, or the deny-only writer |
+   | `revoke` | The deny-only writer only |
+
 3. relaygate's current policy, read back after that write, equals the
    obligation's `proof_policy` exactly (mode, ACL, per-person grants, gid and
    label), and its version is the one that write produced or later, with no
