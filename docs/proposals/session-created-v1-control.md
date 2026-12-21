@@ -44,6 +44,42 @@ There is no generation in v1. The pipeline cannot currently prove one from a
 directory insert, upload nonce or origin. Any key that has ever had a fence is
 permanently ineligible for a default (see "Ledger, fences and obligations").
 
+### The intake, as Control serves it
+
+The pipeline RFC (relayhistory-pipeline `docs/design/session-created-v1.md`,
+7eb0f3e) defines the wire contract. Control serves it like this:
+
+- `POST /internal/v1/events/session-created`, one JSON object per request.
+- `Idempotency-Key` must equal `event_id`. A request where they differ gets
+  a 400.
+- **Authentication.** On staging, a dedicated shared bearer secret,
+  `SESSION_CREATED_INTAKE_SECRET`, compared in constant time. It's separate
+  from every other Control secret. The RFC's mutual TLS with an allowlisted
+  Pipeline publisher identity belongs at ingress. Once ingress enforces it,
+  the bearer stays as a second check.
+- **Body.**
+  - `type` is the literal `session.created.v1`.
+  - `event_id` is a UUID.
+  - `org_id`, `workspace_id`, `harness` and `canonical_session_id` are
+    nonempty strings.
+  - `creator_user_id` is a string or null.
+  - `attribution` is `verified` or `unknown`.
+  - `source` is `live`, `replay`, `reconstruction`, `legacy_replay` or
+    `unknown`.
+  - `accepted_at` is an RFC 3339 UTC string.
+  - An unknown field, or a malformed one, gets a 400. That's a permanent
+    rejection, and the pipeline quarantines the event.
+- **Answers.**
+  - **2xx:** only after the claim and decision transaction has committed,
+    or for an identical duplicate of an `event_id` already committed. The
+    write to relaygate happens after the 2xx, from the durable armed state.
+    A redelivery never causes a second write.
+  - **409:** the same `event_id` with a different body, or a different
+    `event_id` for a key that's already claimed or fenced. The ledger
+    records why. The pipeline quarantines the event.
+  - **503:** the intake is off (`SESSION_CREATED_INTAKE_ENABLED` isn't
+    true), or the database is unavailable. The pipeline retries.
+
 ## Where the audience lives
 
 Control does not store a session's audience. Relaygate does. These facts about
@@ -71,7 +107,15 @@ local state or an empty history as proof that remote access matches.
 
 ## Relaygate changes this needs
 
-These are prerequisites. Wiring waits for them.
+These are prerequisites. Wiring waits for them. All four are designed and
+built in relaygate:
+
+- 1: `docs/design/session-access-fence.md`, relaygate #74;
+- 2 and 3: `session-access-defaults-writer.md` and
+  `session-access-deny-only-writer.md`, relaygate #75;
+- 4: `session-access-erase.md`, relaygate #75.
+
+The routes and answers Control depends on are listed after the list.
 
 1. **Person fence.** An owner or narrower PATCH that changes nothing is
    accepted when it names `expectedVersion` and `fence: true`. It writes a
@@ -99,6 +143,64 @@ These are prerequisites. Wiring waits for them.
 Attribution in history always needs all three: the actor (the person or one
 of the two Control principals), the exact `reason`, and the session id of the
 key.
+
+### The relaygate interface as built
+
+**The person fence.** Send `PATCH /sessions/v1/sessions/<id>/access` with
+`{"fence": true, "expectedVersion": n, "workspaceId": w, "reason": r}`, using
+the person's own browser or device read token. It is allowed at any version,
+not only 0. Control sends a fence only when `GET .../access` lists
+`"features": ["fence"]`. On a gate without that, wiring stays off.
+
+- The fence writes version + 1. A live row is copied. A session that is
+  already private gets a **private marker**: `reset` and `private` are true,
+  and it reads as the policy in force with group and other cleared and no
+  grants. Anything else gets a reset marker.
+- A private marker reads back as private even if a later operator lock
+  narrows the owner digit. That includes the 400 case: a session at mode
+  400 with no grants stays private after the defaults widen.
+
+**The recovery principal** (`svc:session-recovery`). It runs on relaygate's
+internal listener (`SESSIONS_PORT`), with Bearer
+`RELAYGATE_SESSION_RECOVERY_SECRET`.
+
+- `GET /internal/v1/session-access/<id>?workspace=w`, and `.../history`.
+- `POST /internal/v1/session-access/<id>/narrow` with
+  `{workspaceId, expectedVersion, reason, mode?, acl?, users?}`, or with
+  `fence: true` and no access fields. It writes a subset of the current
+  effective policy, or a same-policy fence.
+- `POST /internal/v1/session-access/<id>/tombstone` with
+  `{workspaceId, expectedVersion, reason}`, for an id relaygate hasn't seen.
+
+**The defaults principal** (`svc:session-defaults`). Same listener, Bearer
+`RELAYGATE_SESSION_DEFAULTS_SECRET`.
+
+- `POST /internal/v1/session-defaults/<id>` with
+  `{workspaceId, userId, expectedVersion: 0, expectedDirectoryVersion, directoryGid, reason}`.
+- The `GET` and `/history` routes under `/internal/v1/session-defaults/` work
+  as above.
+
+**Refusals Control maps:**
+
+| Answer | Control's reading |
+| --- | --- |
+| 404 `missing` from the defaults writer | Terminal. The intent becomes `private` with reason `not_in_gate`, and nothing is retried |
+| 409 `tombstoned` | Terminal: `suppressed` |
+| 409 `override`, `not_uploader`, `not_member`, 404 `other_workspace`, 409 `unscoped` | Terminal: `private`, with the detail as reason |
+| 409 `directory_stale`, `directory_expired` | Refused before writing. One new attempt, as in step 3 |
+| 409 `currentVersion` | Someone wrote first: `manual` |
+| 404 `missing` from `narrow` | Switch to `tombstone` |
+| 409 `exists` from `tombstone`, `scope: in_workspace` | Switch to `narrow` |
+| 409 `exists` from `tombstone`, `scope: other_workspace` or `unscoped` | The revoke obligation is **proven**: no default can land for this workspace |
+
+**Reasons.** Relaygate allows at most 200 characters. Each write is tagged
+`"<kind>:<digest>:<revision>"`, where `<digest>` is the first 32 hex
+characters of SHA-256 over the canonical key `org|workspace|harness|session`.
+The history row names the session, so the digest is enough.
+
+**Actors.** `ctl:<userId>` on a **fence** row proves the person acted,
+because a fence needs their own sign-in. On any other row it proves only
+"this user or one of their agents".
 
 ## Ledger, fences and obligations
 
@@ -223,8 +325,8 @@ narrowing):
    `target_policy`, open a `fence` obligation for that revision, supersede
    older ones, and commit.
 2. **Write as the person.** PATCH with the person's own credential, at
-   `expectedVersion` = the version it read. If that version is 0 and the
-   policy is unchanged, use `fence: true`.
+   `expectedVersion` = the version it read. If the policy is unchanged,
+   at any version, use `fence: true`.
 3. **Prove or hand over.** Prove the obligation on a 200. On a 409, re-read
    once. If the revision is still current, retry as the person while their
    credential is valid in this request. Otherwise leave the obligation to
@@ -263,9 +365,12 @@ never acts as the person.
       at version 0 in between.
 
     Recovery never grants.
-- **`revoke` open.** The deny-only writer writes private: mode 600, no ACL,
-  no per-person grants. It does this at the current version, re-reading on
-  every 409, until the obligation is proven.
+- **`revoke` open.** The deny-only writer clears the group and other digits
+  and removes every ACL entry and per-person grant, keeping the owner digit.
+  That's 600 when the owner digit is 6. On an untouched session it leaves a
+  private marker. It writes at the current version, re-reading on every
+  409, until the obligation is proven. If relaygate answers `missing`, it
+  writes a tombstone instead.
 - **Superseded obligations** are dropped without any I/O.
 
 An `unresolved` label never stands in for remote denial. Where denial
@@ -278,8 +383,9 @@ Suppression takes precedence over every manual intent, in either order.
 
 - **Erase before the event, or before `applying`:** commit `suppressed`, a
   new revision and a `revoke` obligation on the key and every alias before
-  erasure starts. The revoke writes private at `expectedVersion: 0` through
-  the deny-only writer. From then on no default can land.
+  erasure starts. The revoke clears the group and other digits at the
+  current version through the deny-only writer. If relaygate hasn't seen
+  the session, it writes a tombstone. From then on no default can land.
 - **Erase after `applying`, `applied` or a manual share:** the same, written
   at the current version. A manual write still in flight either lands first
   and is overwritten (the revoke's 409 forces a re-read), or lands after and
