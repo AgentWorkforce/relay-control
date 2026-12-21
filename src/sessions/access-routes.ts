@@ -5,7 +5,10 @@ import type { SelfhostConfig } from "../config.js";
 import { readerKindOf } from "../session-read.js";
 import type { ControlPlaneStore, Principal } from "../store.js";
 import {
+  ACCESS_MESSAGES,
+  accessAdministratorProbe,
   accessHistory,
+  confirmsAccessAdministrator,
   getAccess,
   resetAccess,
   sessionAccessConfigured,
@@ -16,6 +19,7 @@ import {
 } from "./access.js";
 import {
   listSessionGroups,
+  publishedDirectoryVersion,
   publishWorkspaceDirectory,
   shareSessionWithGroup,
   unshareSessionFromGroup,
@@ -299,9 +303,35 @@ export async function handleSessionAccessRoutes(ctx: AccessRouteContext): Promis
     const unknown = Object.keys(body).find((key) => !known.has(key));
     if (unknown !== undefined) throw ctx.httpError(400, "invalid_request", `Unknown field: ${unknown.slice(0, 64)}`);
     // The raw change may only narrow group reads in a team-scoped workspace.
+    // For anyone but a confirmed session access administrator it names the
+    // caller's authenticated workspace and the directory version just
+    // published, never values from the client: relaygate lets the session
+    // owner and a workspace owner or admin (a narrower) write only with both.
+    // An administrator's change names neither, so it binds the session to no
+    // workspace. Like the Private audience, a workspace without a directory
+    // gets an empty one.
+    const directory = workspaceDirectory(store.database, access.workspace.id);
     reply(ctx, await setAccess({
       ...deps,
       scopedWorkspace: async () => (await workspaceAudienceSettings(store.database, access.workspace.id)).teamSync,
+      directory: async (id) => {
+        // An answer that is not a confirmation is not an administrator, so the
+        // change names the workspace. No answer (lost, not sent, 401 or 5xx)
+        // is unavailable: naming it then could bind an administrator's session
+        // during an outage, and that binding does not come undone.
+        const probe = await deps.send(accessAdministratorProbe(id)).catch(() => ({ kind: "lost" as const }));
+        if (probe.kind !== "response" || probe.status === 401 || probe.status >= 500) {
+          return { outcome: "unavailable", message: ACCESS_MESSAGES.unavailable };
+        }
+        if (confirmsAccessAdministrator(probe.status, probe.body, id)) return null;
+        return publishedDirectoryVersion({
+          snapshot: async () => {
+            await directory.enable();
+            return directory.snapshot();
+          },
+          publish: (snapshot) => publishWorkspaceDirectory(config, snapshot),
+        }, access.workspace.id);
+      },
     }, sessionId, body), (policy) => ({ access: policy }));
     return true;
   }

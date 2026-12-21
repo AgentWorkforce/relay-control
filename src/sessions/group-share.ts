@@ -3,6 +3,7 @@ import { WorkspaceGroupDirectory, type WorkspaceDirectory } from "../group-direc
 import type { Database } from "../database.js";
 import { isRecord } from "./history.js";
 import {
+  DIRECTORY_UNAVAILABLE,
   getAccess,
   MAX_ACCESS_ENTRIES,
   setAccess,
@@ -126,7 +127,7 @@ function groupIdOf(body: Record<string, unknown>): string | AccessFailure {
   return body.groupId;
 }
 
-async function loadDirectory(deps: GroupShareDeps): Promise<
+async function loadDirectory(deps: Pick<GroupShareDeps, "snapshot">): Promise<
   { outcome: "ok"; snapshot: WorkspaceDirectory } | GroupShareFailure
 > {
   try {
@@ -144,7 +145,7 @@ function knownGroup(snapshot: WorkspaceDirectory, groupId: string) {
   return snapshot.groups.find((group) => group.groupId.toLowerCase() === id);
 }
 
-async function publishedGroups(deps: GroupShareDeps, snapshot: WorkspaceDirectory): Promise<
+async function publishedGroups(deps: Pick<GroupShareDeps, "publish">, snapshot: WorkspaceDirectory): Promise<
   { outcome: "ok"; groups: DirectoryGroupView[]; directoryVersion: number } | GroupShareFailure
 > {
   let published: DirectoryPublish;
@@ -204,6 +205,24 @@ async function replaceOne(
   });
   if (written.outcome !== "ok") return written;
   return { outcome: "ok", value: { access: written.value, groups: await namedLabels(deps, written.value, view.groups) } };
+}
+
+/**
+ * The directory version a raw access change names (AccessDeps.directory): the
+ * snapshot just published, in the caller's authenticated workspace, as a group
+ * share does. A stale or unpublished directory changes nothing.
+ */
+export async function publishedDirectoryVersion(
+  deps: Pick<GroupShareDeps, "snapshot" | "publish">,
+  workspaceId: string,
+): Promise<{ workspaceId: string; directoryVersion: number } | AccessFailure> {
+  const loaded = await loadDirectory(deps);
+  if (loaded.outcome !== "ok") return { outcome: "unavailable", message: DIRECTORY_UNAVAILABLE };
+  if (loaded.snapshot.workspaceId !== workspaceId) return { outcome: "unavailable", message: DIRECTORY_UNAVAILABLE };
+  const view = await publishedGroups(deps, loaded.snapshot);
+  if (view.outcome === "directory_stale") return view;
+  if (view.outcome !== "ok") return { outcome: "unavailable", message: DIRECTORY_UNAVAILABLE };
+  return { workspaceId, directoryVersion: view.directoryVersion };
 }
 
 export async function listSessionGroups(deps: GroupShareDeps, sessionId: string): Promise<GroupShareResult> {
