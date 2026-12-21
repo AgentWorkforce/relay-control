@@ -1432,6 +1432,9 @@ test("Relay tasks deny excluded targets before binding and replay one receipt ac
   const launchTask=(target_node:string)=>client.callTool({name:"spawn_relay_task_agent",arguments:{task_id:task.id,target_node,cli:"codex"}});
   assert.equal((await launchTask("node-2")).isError,true);
   assert.equal((await env.database.query("SELECT id FROM relay_spawns")).rows.length,0);
+  const invalid = await client.callTool({ name: "spawn_relay_task_agent",
+    arguments: { task_id: task.id, target_node: "node-1", cli: "claude", reasoning_effort: "ultra" } });
+  assert.equal((invalid.structuredContent as Record<string, any>).error.code, "invalid_input");
   const first=data(await launchTask("node-1"));
   assert.equal(first.task.spawn_id,first.spawn.spawn_id);
   assert.equal(first.task.status,"in_progress");
@@ -1439,6 +1442,10 @@ test("Relay tasks deny excluded targets before binding and replay one receipt ac
   const headers={authorization:"Bearer "+env.ownerToken,"content-type":"application/json"};
   const replay=await fetch(base+"/tasks/"+task.id+"/spawn",{method:"POST",headers,body:JSON.stringify({target_node:"node-1",cli:"codex"})});
   assert.equal(replay.status,200);
+  const guess = await fetch(base+"/tasks/"+task.id+"/spawn", { method: "POST", headers,
+    body: JSON.stringify({ target_node: "node-1", cli: "codex", model: "gpt-6.3-astra" }) });
+  assert.equal(guess.status, 200);
+  assert.deepEqual((await guess.json() as Record<string, any>).spawn, (await replay.clone().json() as Record<string, any>).spawn);
   assert.equal((await fetch(base+"/tasks/"+task.id+"/spawn",{headers})).status,403);
   assert.equal((await fetch(base+"/tasks/"+task.id+"/release",{method:"POST",headers})).status,403);
   assert.equal((await replay.json() as Record<string,any>).spawn.spawn_id,first.spawn.spawn_id);

@@ -45,8 +45,10 @@ requests are accounted for. An older endpoint cannot recover a lost
 receipt by replaying a request with fields it does not recognize.
 
 For `spawn_relay_task_agent`, the task supplies the key. A bound task
-returns its existing launch state. A conflicting explicit override returns
-`spawn_model_options_conflict` without starting another agent. Create a
+returns its existing launch state. Only the original launch authority gets
+`spawn_model_options_conflict` for conflicting explicit overrides. Other
+authorized callers always receive the same limited state for a valid retry,
+regardless of whether the requested options match. No retry starts another agent. Create a
 new task or use a separate direct launch to change settings.
 
 ## Who can launch

@@ -411,6 +411,16 @@ function releaseDispatched(row: SpawnRow): boolean {
   return events.slice(events.lastIndexOf("release_failed") + 1).includes("release_dispatch");
 }
 
+export function modelOptionsError(input: { cli: string; model?: string; reasoning_effort?: string }): string | undefined {
+  if ((input.model || input.reasoning_effort) && input.cli !== "claude" && input.cli !== "codex")
+    return "model and reasoning_effort require claude or codex.";
+  if (input.cli === "codex" && input.model && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(input.model))
+    return "Invalid Codex model ID. Use letters, digits, dots, underscores or hyphens.";
+  if (input.cli === "claude" && (input.reasoning_effort === "ultra" || input.reasoning_effort === "persistent"))
+    return "Claude reasoning_effort must be low, medium, high, xhigh or max.";
+  return undefined;
+}
+
 function result(row: SpawnRow) {
   const requested = row.audit.find(entry => entry.event === "reserved");
   const recorded = [...row.audit].reverse().find(entry => entry.failure)?.failure ?? failure(null, row.nodeId, row.cli);
@@ -577,12 +587,8 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
       }
       const input: SpawnInput = parsed.data;
       const hasOptions = input.model !== undefined || input.reasoning_effort !== undefined;
-      if (hasOptions && input.cli !== "claude" && input.cli !== "codex")
-        throw new RelayToolError("model and reasoning_effort require claude or codex.");
-      if (input.cli === "codex" && input.model && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(input.model))
-        throw new RelayToolError("Invalid Codex model ID. Use letters, digits, dots, underscores or hyphens.");
-      if (input.cli === "claude" && (input.reasoning_effort === "ultra" || input.reasoning_effort === "persistent"))
-        throw new RelayToolError("Claude reasoning_effort must be low, medium, high, xhigh or max.");
+      const invalidOptions = modelOptionsError(input);
+      if (invalidOptions) throw new RelayToolError(invalidOptions);
       const requestedOptions = {
         ...(input.model ? { model: input.model } : {}),
         ...(input.reasoning_effort ? { reasoning_effort: input.reasoning_effort } : {}),
