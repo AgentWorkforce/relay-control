@@ -703,6 +703,84 @@ test("microsoft invite handoff counts as an available sign-in path", () => {
   assert.match(unavailable, /<details open><summary>Operator sign-in<\/summary>/);
 });
 
+const LOGIN_BASE: Parameters<typeof loginPage>[0] = {
+  next: "/", invite: null, banner: null, oidc: null, microsoft: null, emailLogin: false,
+  userCode: "ABCD-1234", pollIntervalMs: 5_000,
+};
+const SSO_AND_PASSWORD: Parameters<typeof loginPage>[0] = {
+  ...LOGIN_BASE,
+  oidc: { displayName: "Google" },
+  microsoft: { displayName: "Microsoft" },
+  password: true,
+  passwordLinks: { forgot: "/forgot", register: "/register" },
+};
+
+test("login page: works-with row draws each agent logo with its name for screen readers", () => {
+  const html = loginPage(SSO_AND_PASSWORD);
+  const row = /<div class="login-works-with"><p>Works with all your agents<\/p><ul>(.*?)<\/ul><\/div>/s.exec(html)?.[1];
+  assert(row, html);
+  const names = [...row.matchAll(/<li title="([^"]+)"><svg class="agent-logo" viewBox="[^"]+" role="img" aria-label="([^"]+)"><title>([^<]+)<\/title>/g)]
+    .map((m) => { assert.equal(m[1], m[2]); assert.equal(m[2], m[3]); return m[1]; });
+  assert.deepEqual(names, ["Claude", "Codex", "OpenCode", "Gemini", "GitHub Copilot", "Cursor", "Grok", "Muse"]);
+  assert.equal(row.match(/<li /g)?.length, 8);
+  assert.doesNotMatch(row, /<li[^>]*>[A-Za-z]/, "no plain-text names left in the row");
+  // Self-contained: no image or external fetch (the login CSP has no img-src).
+  assert.doesNotMatch(row, /<img|href=|src=|url\((?!#ar-login-)/);
+});
+
+test("login page: with an SSO button, password and operator sign-in sit behind one closed disclosure", () => {
+  const html = loginPage(SSO_AND_PASSWORD);
+  const providers = html.indexOf(`<div class="login-providers">`);
+  const icons = html.indexOf(`<div class="login-works-with">`);
+  const more = html.indexOf(`<details class="login-more"><summary>Other sign-in options</summary>`);
+  assert(providers >= 0 && icons > providers && more > icons, html);
+  const disclosure = html.slice(more);
+  for (const piece of [`action="/login/password"`, `href="/forgot">Forgot password?`, `href="/register">Create an account`, `<summary>Operator sign-in</summary>`]) {
+    assert(html.indexOf(piece) > more, piece);
+    assert(disclosure.includes(piece), piece);
+  }
+  assert.doesNotMatch(html, /<div class="or">or<\/div>/, "no inline 'or' divider beside the SSO buttons");
+  assert.equal(html.match(/<details class="login-more"/g)?.length, 1);
+
+  // Email links and the setup key also move behind it; a live setup key opens it.
+  const setup = loginPage({ ...SSO_AND_PASSWORD, emailLogin: true, setupKey: true });
+  assert.match(setup, /<details class="login-more" open><summary>Other sign-in options<\/summary>/);
+  assert(setup.indexOf(`action="/login/email"`) > setup.indexOf(`class="login-more"`));
+  assert(setup.indexOf(`action="/login/setup"`) > setup.indexOf(`class="login-more"`));
+
+  // Microsoft alone counts as a provider too.
+  const microsoftOnly = loginPage({ ...SSO_AND_PASSWORD, oidc: null });
+  assert.match(microsoftOnly, /<details class="login-more"><summary>Other sign-in options<\/summary>/);
+});
+
+test("login page: a failed password re-renders with the disclosure open and the error shown", () => {
+  const html = loginPage({ ...SSO_AND_PASSWORD, notice: { kind: "error", text: "Incorrect email or password." } });
+  assert.match(html, /<div class="notice error">Incorrect email or password\.<\/div>/);
+  assert.match(html, /<details class="login-more" open><summary>Other sign-in options<\/summary>/);
+  assert(html.indexOf(`action="/login/password"`) > html.indexOf(`class="login-more"`));
+
+  const invite = loginPage({
+    ...SSO_AND_PASSWORD, invite: "sh_inv_test", inviteSetPassword: { minLength: 12 },
+    banner: { kind: "valid", organizationName: "Acme", inviterName: null, role: "member", email: "x@acme.test" },
+  });
+  assert.match(invite, /<details class="login-more" open>/, "an invite choosing its first password stays visible");
+  assert.match(invite, /action="\/login\/password\/invite"/);
+});
+
+test("login page: password-only installs keep the inline password form, with no disclosure", () => {
+  const html = loginPage({ ...LOGIN_BASE, password: true, passwordLinks: { forgot: "/forgot", register: "/register" } });
+  const body = html.slice(html.indexOf("<body"));
+  assert.doesNotMatch(body, /class="login-more"|Other sign-in options|class="login-works-with"|class="login-providers"/);
+  assert.match(html, /<form method="post" action="\/login\/password">/);
+  assert.match(html, /<button class="btn" type="submit">Sign in with password<\/button>/);
+  assert.match(html, /<a href="\/forgot">Forgot password\?<\/a> · <a href="\/register">Create an account<\/a>/);
+  assert.match(html, /<details><summary>Operator sign-in<\/summary>/);
+  const failed = loginPage({ ...LOGIN_BASE, password: true, notice: { kind: "error", text: "Incorrect email or password." } });
+  assert.match(failed, /<div class="notice error">Incorrect email or password\.<\/div>/);
+  assert.match(failed, /action="\/login\/password"/);
+  assert.doesNotMatch(failed.slice(failed.indexOf("<body")), /class="login-more"/);
+});
+
 test("oidc: refuses strangers, other domains, unverified email, forged state and bad tokens", async (t) => {
   const ctx = await setup(t, { env: { SELFHOST_OIDC_ALLOWED_DOMAINS: "acme.test" } });
   let result = await oidcSignIn(ctx, { email: "stranger@acme.test" });

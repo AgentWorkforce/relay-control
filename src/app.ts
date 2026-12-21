@@ -48,6 +48,7 @@ import { createRelayNodeSocketBridge, refuseUpgrade } from "./relay-node/socket.
 import { handleFlowsBroker } from "./flows-broker.js";
 import { FlowRunRelayfileCredentials } from "./flows/relayfile-credentials.js";
 import { handleMembership, MEMBERSHIP_PATH } from "./auth/membership.js";
+import { CAPTURE_POLICY_LOOKUP_PATH, handleCapturePolicyLookup } from "./auth/capture-policy-lookup.js";
 import { LaunchRetirement, queueMemberLaunchRetirementsIn } from "./mcp/launch-retirement.js";
 import { relayLaunchCredentials } from "./mcp/relay-launch-credentials.js";
 import { handleSessionRoutes } from "./sessions/routes.js";
@@ -2408,6 +2409,15 @@ export function createApp(input: {
     // Internal only, like introspection: never reachable through the /cloud alias.
     if (method === "POST" && publicPath === MEMBERSHIP_PATH) {
       const outcome = await handleMembership(config, store.database, request);
+      if (outcome.status === 200) json(response, 200, outcome.body, true);
+      else json(response, outcome.status, { error: outcome.error, message: outcome.message }, true);
+      return;
+    }
+
+    // The sessions pipeline judges a direct upload by its uploader's capture policy here.
+    // Internal only, like introspection: never reachable through the /cloud alias.
+    if (method === "POST" && publicPath === CAPTURE_POLICY_LOOKUP_PATH) {
+      const outcome = await handleCapturePolicyLookup(config, store.database, request);
       if (outcome.status === 200) json(response, 200, outcome.body, true);
       else json(response, outcome.status, { error: outcome.error, message: outcome.message }, true);
       return;
