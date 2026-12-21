@@ -1,6 +1,6 @@
 {
   "version": 1,
   "source_repository": "AgentWorkforce/relay-control",
-  "source_commit": "a4d785d50f81a9211a7f583724fba38b5559c94e",
-  "suite_sha256": "0b11947f9ed8f8a4fc4205316cfb7d8acfff6f23862e4aa8db34ddb69420b2c9"
+  "source_commit": "c0b8af2d4db82542e72a29bb000b092866ab3779",
+  "suite_sha256": "6b6b645dd4a1fc065668988fdbf07f568c3ddafcc63505e5798b329f406350d3"
 }
