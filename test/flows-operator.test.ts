@@ -270,8 +270,12 @@ test("an operator run is queued and dispatched to a registered worker like a rou
   assert.equal(created.json.workspaceId, tenant.workspaceId);
   assert.match(created.json.assignmentId, /^[0-9a-f-]{36}$/);
   assert.equal(created.json.dispatchedTo, null, "queued: no worker has claimed it yet");
-  assert.deepEqual(created.logs.map((entry) => entry.event), ["flows_operator.run_created", "flows_operator.eligible_workers"]);
-  assert.equal(created.logs[1]!.fields.names, "w1");
+  assert.deepEqual(created.logs.map((entry) => entry.event), [
+    "flows_operator.run_created",
+    "flows_operator.inputs_recorded_only",
+    "flows_operator.eligible_workers",
+  ]);
+  assert.equal(created.logs[2]!.fields.names, "w1");
 
   // The API process's queue stream claims it, exactly as a dashboard run.
   const assignment = await queue.next("assignment");
@@ -507,6 +511,10 @@ test("run --flow takes a saved flow by id or name; --worker pins the run", async
   const worker = await registerWorker(cp.api, tenant.ownerToken, "pinned");
   const pinned = await run(["run", "--workspace", "primary", "--flow", flowId, "--worker", "pinned"]);
   assert.equal(pinned.exitCode, 0);
+  // Pinned but not claimed: no worker has it yet.
+  assert.equal(pinned.json.dispatchedTo, null);
+  assert.equal(pinned.json.workerId, null);
+  assert.equal(pinned.json.requestedWorkerId, worker.workerId);
   const pinnedStatus = await run(["status", "--workspace", "primary", "--run", pinned.json.runId]);
   assert.equal(pinnedStatus.json.run.requestedWorkerId, worker.workerId);
   const byId = await run(["run", "--workspace", "primary", "--flow", flowId, "--worker", worker.workerId]);
@@ -514,6 +522,15 @@ test("run --flow takes a saved flow by id or name; --worker pins the run", async
   const noWorker = await run(["run", "--workspace", "primary", "--flow", flowId, "--worker", "ghost"]);
   assert.equal(noWorker.exitCode, 1);
   assert.equal(describeOperatorError(noWorker.error).fields.code, "worker_not_found");
+  // A worker whose name looks like a UUID resolves by name.
+  const uuidName = randomUUID();
+  const uuidNamed = await registerWorker(cp.api, tenant.ownerToken, uuidName);
+  const byUuidName = await run(["run", "--workspace", "primary", "--flow", flowId, "--worker", uuidName]);
+  assert.equal(byUuidName.exitCode, 0);
+  assert.equal(byUuidName.json.requestedWorkerId, uuidNamed.workerId);
+  // A worker of another workspace is not found.
+  const elsewhere = await run(["run", "--workspace", "other", "--flow", flowId, "--worker", worker.workerId]);
+  assert.equal(elsewhere.exitCode, 1);
 });
 
 test("files and stdin: refuses a terminal, empty or oversized input, and reads a real file", async (t) => {
@@ -594,9 +611,22 @@ test("status --logs prints the run's log; Flows not selected refuses run", async
   });
   assert.equal(refused.exitCode, 2);
   assert.equal((refused.error as OperatorCliError).code, "feature_not_enabled");
-  const read = await run(["runs", "--workspace", "primary"], { flowsSelected: false });
-  assert.equal(read.exitCode, 0);
-  assert.equal(read.logs[0]!.event, "flows_operator.flows_not_selected");
+  // With Flows left out the listings stay read-only: no queue maintenance.
+  const queued = await run(["run", "--workspace", "primary", "--file", "-", "--tag", "gpu", "--input", "task=x"], {
+    readStdin: async () => Buffer.from(FLOW),
+  });
+  assert.ok(queued.logs.some((entry) => entry.event === "flows_operator.inputs_recorded_only"));
+  await cp.database.query("UPDATE work_assignments SET queue_deadline = now() - interval '1 second' WHERE run_id = $1", [queued.json.runId]);
+  for (const argv of [["runs", "--workspace", "primary"], ["workers", "--workspace", "primary"], ["status", "--workspace", "primary", "--run", queued.json.runId]]) {
+    const read = await run(argv, { flowsSelected: false });
+    assert.equal(read.exitCode, 0);
+    assert.equal(read.logs[0]!.event, "flows_operator.flows_not_selected");
+  }
+  assert.equal((await run(["status", "--workspace", "primary", "--run", queued.json.runId], { flowsSelected: false })).json.run.status, "pending");
+  // With Flows selected, status alone records the queue timeout.
+  const expired = await run(["status", "--workspace", "primary", "--run", queued.json.runId]);
+  assert.equal(expired.json.run.status, "failed");
+  assert.equal(expired.json.run.error, "queue-timeout");
 });
 
 test("the CLI binary prints usage on stderr, and config and database errors exit 2 with no secret", () => {

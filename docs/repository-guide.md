@@ -1072,7 +1072,7 @@ Deployment's name in your install (for the agent-relay suite,
 | Command | Prints on stdout |
 | --- | --- |
 | `workspaces` | `{"workspaces":[{id, name, slug, organizationId, organizationName}]}` |
-| `run --workspace <ws> (--file <path>\|- [--file-type yaml\|ts] [--name <name>] \| --flow <flow id or name>) [--input <key>=<value>]... [--worker <id or name>] [--tag <tag>]... [--wait [--timeout-seconds <1..86400>]]` | `{runId, workspaceId, status, assignmentId, assignmentStatus, dispatchedTo, workerId}`. Without `--wait` the run is just queued (`dispatchedTo` is null until a worker claims it). With `--wait`, the final state plus `exitCode`, `durationMs`, `summary`, `error` and `completedAt`, or `timedOut: true` |
+| `run --workspace <ws> (--file <path>\|- [--file-type yaml\|ts] [--name <name>] \| --flow <flow id or name>) [--input <key>=<value>]... [--worker <id or name>] [--tag <tag>]... [--wait [--timeout-seconds <1..86400>]]` | `{runId, workspaceId, status, assignmentId, assignmentStatus, dispatchedTo, workerId, requestedWorkerId}`. Without `--wait` the run is just queued: `dispatchedTo` and `workerId` stay null until a worker claims it, even for a run pinned with `--worker` (that is `requestedWorkerId`). With `--wait`, the final state plus `exitCode`, `durationMs`, `summary`, `error` and `completedAt`, or `timedOut: true` |
 | `runs --workspace <ws> [--limit <1..100>] [--status <status>]` | `{"runs":[...], totalRuns, activeRuns, failedRuns}`, newest first (default 20) |
 | `status --workspace <ws> --run <run id> [--logs [--log-file <key>]]` | `{run, worker, steps, events}`: the run (status, assignment status, worker, inputs, result, error), its worker's status and last heartbeat, a step summary, and the last 20 run events. `--logs` adds `logs` with the tail (256 KiB) of `runner.log`, or of `--log-file` such as `<step>/agent.log`, and the run's other log keys |
 | `cancel --workspace <ws> --run <run id>` | `{runId, status: "cancelled"}`, as the dashboard's cancel |
@@ -1087,14 +1087,20 @@ builds the assignment payload when a worker claims it, so workspace env vars,
 integration tokens (through `SELFHOST_INTERNAL_TOKEN`, which only the API
 needs), subscription logins and the run's Relayfile credential are delivered
 exactly as for a dashboard run. A file's extension picks the file type (stdin
-defaults to yaml). `--input` values are strings, stored and shown in plain text
-like dashboard inputs: never pass a secret, and the command accepts no env
+defaults to yaml). `--worker` takes an active worker's id, else its exact name.
+`--input` values are strings recorded on the run as the API records `inputs`;
+the assignment payload does not carry run inputs today (for dashboard runs
+either), so a workflow cannot read them yet, and the command logs
+`flows_operator.inputs_recorded_only` when they are given. They are stored and
+shown in plain text: never pass a secret, and the command accepts no env
 secrets. `run` warns on stderr when no online worker can claim the run (it then
 waits in the queue until `SELFHOST_FLOWS_QUEUE_WAIT_MS` passes) and refuses
 when `SELFHOST_FEATURES` leaves out `flows`. `run --wait` polls every two
 seconds and, like the dashboard's run list, expires queue entries past their
 deadline and fails work whose worker disappeared; a timeout leaves the run
-going. `runs` and `workers` do the same before listing. Every command is scoped
+going. `runs`, `workers` and `status` do the same before reading. That upkeep
+is installation-wide, as the API's is; while `flows` is not selected the
+commands skip it and only read. Every command is scoped
 to the resolved workspace: another workspace's run is not found.
 
 Logs go to stderr as JSON lines with ids, names and statuses, never a secret,

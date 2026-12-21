@@ -52,8 +52,10 @@ Commands:
         [--file-type yaml|ts]     Default: from the extension; stdin is yaml.
         [--name <run name>]       Default: the workflow's own name.
       --flow <flow id or name>    A saved flow (see the flows command).
-      [--input <key>=<value>]...  Run inputs, as strings. Stored and shown in
-                                  plain text: never pass a secret.
+      [--input <key>=<value>]...  Run inputs, as strings, recorded on the run as
+                                  the API records them. The worker payload does
+                                  not carry them yet. Stored and shown in plain
+                                  text: never pass a secret.
       [--worker <id or name>]     Only this registered worker may claim it.
       [--tag <tag>]...            Only workers carrying every tag may claim it.
       [--wait]                    Wait for the run to finish.
@@ -401,12 +403,41 @@ function runSummary(run: RunRecord) {
   };
 }
 
-function eligibleWorkers(workers: WorkerRecord[], requested: { id?: string; name?: string }, tags: string[]) {
+function eligibleWorkers(workers: WorkerRecord[], requestedId: string | undefined, tags: string[]) {
   return workers.filter((worker) =>
     worker.status === "online" &&
-    (!requested.id || worker.id === requested.id) &&
-    (!requested.name || worker.name === requested.name) &&
+    (!requestedId || worker.id === requestedId) &&
     tags.every((tag) => worker.tags.includes(tag)));
+}
+
+/**
+ * An active worker of the workspace by exact id, else by exact name (a name
+ * may itself look like a UUID).
+ */
+function resolveWorker(workers: WorkerRecord[], reference: string): WorkerRecord {
+  const active = workers.filter((worker) => worker.status !== "revoked");
+  const worker = active.find((entry) => entry.id.toLowerCase() === reference.toLowerCase()) ??
+    active.find((entry) => entry.name === reference);
+  if (!worker) {
+    throw new OperatorCliError("worker_not_found", 1, "no active worker in that workspace has that id or name (run the workers command to list them)");
+  }
+  return worker;
+}
+
+/**
+ * The worker that claimed the run's assignment, or nulls while none has. A
+ * pinned run carries its requested worker on the queued assignment before any
+ * claim, so the assignment's assigned_at decides.
+ */
+async function claimedBy(database: SqlExecutor, run: RunRecord): Promise<{ workerId: string | null; workerName: string | null }> {
+  if (!run.workerId) return { workerId: null, workerName: null };
+  const assignment = await database.query<{ assigned_at: unknown }>(
+    "SELECT assigned_at FROM work_assignments WHERE run_id = $1",
+    [run.runId],
+  );
+  return assignment.rows[0]?.assigned_at
+    ? { workerId: run.workerId, workerName: run.workerName }
+    : { workerId: null, workerName: null };
 }
 
 /**
@@ -438,10 +469,16 @@ export async function runFlowsOperator(
   }
 
   const workspace = await resolveWorkspace(deps.database, args.workspace);
+  // As the Flows routes: expire queue entries past their deadline and fail work
+  // whose worker vanished, before reading. Like the API's (which skips it while
+  // Flows is not selected), this is installation-wide; with Flows left out the
+  // command stays read-only.
+  const maintain = async () => {
+    if (deps.flowsSelected !== false) await store.maintenance();
+  };
 
   if (args.command === "workers") {
-    // As GET /api/v1/workers: expire stale queue entries and orphaned work first.
-    await store.maintenance();
+    await maintain();
     const workers = await store.listWorkers(workspace.id);
     deps.stdout(json({ workers }));
     log("flows_operator.workers", {
@@ -471,8 +508,7 @@ export async function runFlowsOperator(
   }
 
   if (args.command === "runs") {
-    // As GET /api/v1/workflows/runs.
-    await store.maintenance();
+    await maintain();
     const listed = await store.listRuns(workspace.id, { limit: args.limit, status: args.status });
     deps.stdout(json({
       runs: listed.runs.map(runSummary),
@@ -485,6 +521,7 @@ export async function runFlowsOperator(
   }
 
   if (args.command === "status") {
+    await maintain();
     const run = await store.getRun(workspace.id, args.run);
     if (!run) throw new OperatorCliError("run_not_found", 1, "run not found in that workspace");
     const worker = run.workerId ? await store.getWorker(workspace.id, run.workerId) : null;
@@ -547,14 +584,13 @@ export async function runFlowsOperator(
 
   // run
   let created: Awaited<ReturnType<FlowsStore["createRun"]>>;
-  const requested = args.worker === undefined ? {} : isUuid(args.worker) ? { id: args.worker } : { name: args.worker };
+  const requestedId = args.worker === undefined ? undefined : resolveWorker(await store.listWorkers(workspace.id), args.worker).id;
   const common = {
     workspaceId: workspace.id,
     userId: null,
     trigger: "operator",
     ...(Object.keys(args.inputs).length ? { inputs: args.inputs } : {}),
-    ...(requested.id ? { workerId: requested.id } : {}),
-    ...(requested.name ? { workerName: requested.name } : {}),
+    ...(requestedId ? { workerId: requestedId } : {}),
     tags: args.tags,
   };
   if (args.source.kind === "flow") {
@@ -593,8 +629,14 @@ export async function runFlowsOperator(
     requested_tags: runRecord.requestedTags.join(","),
     queue_deadline: runRecord.queueDeadline,
   });
+  if (Object.keys(args.inputs).length) {
+    log("flows_operator.inputs_recorded_only", {
+      run_id: runRecord.runId,
+      hint: "inputs are recorded on the run, as the API records them; the worker assignment payload does not carry them",
+    });
+  }
   const workers = await store.listWorkers(workspace.id);
-  const eligible = eligibleWorkers(workers, requested, args.tags);
+  const eligible = eligibleWorkers(workers, requestedId, args.tags);
   if (!eligible.length) {
     log("flows_operator.no_online_worker", {
       workspace_id: workspace.id,
@@ -610,18 +652,22 @@ export async function runFlowsOperator(
       names: eligible.map((worker) => worker.name).slice(0, 10).join(","),
     });
   }
-  const result = (run: RunRecord, extra: Record<string, unknown> = {}) => ({
-    runId: run.runId,
-    workspaceId: run.workspaceId,
-    status: run.status,
-    assignmentId: created.assignmentId ?? null,
-    assignmentStatus: run.assignmentStatus,
-    dispatchedTo: run.workerName,
-    workerId: run.workerId,
-    ...extra,
-  });
+  const result = async (run: RunRecord, extra: Record<string, unknown> = {}) => {
+    const claimed = await claimedBy(deps.database, run);
+    return {
+      runId: run.runId,
+      workspaceId: run.workspaceId,
+      status: run.status,
+      assignmentId: created.assignmentId ?? null,
+      assignmentStatus: run.assignmentStatus,
+      dispatchedTo: claimed.workerName,
+      workerId: claimed.workerId,
+      requestedWorkerId: run.requestedWorkerId,
+      ...extra,
+    };
+  };
   if (!args.wait) {
-    deps.stdout(json(result(runRecord)));
+    deps.stdout(json(await result(runRecord)));
     return 0;
   }
 
@@ -631,24 +677,24 @@ export async function runFlowsOperator(
   const deadline = now() + args.timeoutSeconds * 1_000;
   let last = "";
   for (;;) {
-    // As the dashboard's run list: expire a queue entry past its deadline and
-    // fail work whose worker vanished, so the wait sees those outcomes.
-    await store.maintenance();
+    // So the wait sees a queue timeout or a vanished worker.
+    await maintain();
     const run = await store.getRun(workspace.id, runRecord.runId);
     if (!run) throw new OperatorCliError("run_not_found", 1, "the run disappeared (its workspace was deleted?)");
-    const key = `${run.status}|${run.assignmentStatus}|${run.workerId}`;
+    const claimed = await claimedBy(deps.database, run);
+    const key = `${run.status}|${run.assignmentStatus}|${claimed.workerId}`;
     if (key !== last) {
       last = key;
       log("flows_operator.run_status", {
         run_id: run.runId,
         status: run.status,
         assignment_status: run.assignmentStatus,
-        worker_id: run.workerId,
-        worker_name: run.workerName,
+        worker_id: claimed.workerId,
+        worker_name: claimed.workerName,
       });
     }
     if (TERMINAL_RUN_STATUSES.includes(run.status)) {
-      deps.stdout(json(result(run, {
+      deps.stdout(json(await result(run, {
         exitCode: run.exitCode,
         durationMs: run.durationMs,
         summary: run.summary,
@@ -660,7 +706,7 @@ export async function runFlowsOperator(
     }
     const remaining = deadline - now();
     if (remaining <= 0) {
-      deps.stdout(json(result(run, { timedOut: true })));
+      deps.stdout(json(await result(run, { timedOut: true })));
       log("flows_operator.wait_timeout", {
         run_id: run.runId,
         status: run.status,
