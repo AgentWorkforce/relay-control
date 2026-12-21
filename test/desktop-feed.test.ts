@@ -120,6 +120,7 @@ type CallOptions = {
   raw?: string | Buffer;
   stream?: Readable;
   headers?: Record<string, string>;
+  redirect?: RequestRedirect;
 };
 type Reply = { status: number; text: string; json: Json; headers: Headers };
 
@@ -131,6 +132,8 @@ async function setup(
     signer?: DesktopFeedSigner;
     storage?: DesktopFeedStorage;
     publisherTokenHashes?: Record<string, string[]>;
+    siteProfiles?: string[];
+    tenancy?: "single" | "multi";
   } = {},
 ) {
   const database = new PGliteDatabase();
@@ -152,12 +155,13 @@ async function setup(
     host: "127.0.0.1",
     desktopFeed: options.feed === false ? null : {
       signer: { kind: "memory", label: "dev" }, storage: { kind: "memory" }, publisherTokenHashes: options.publisherTokenHashes,
+      siteProfiles: options.siteProfiles,
     },
   };
   const signer = new SwitchSigner();
   const storage = new SwitchStorage();
   let clock = new Date("2026-11-07T10:00:00.000Z");
-  const store = new ControlPlaneStore(database, config.encryptionKeyring, 0);
+  const store = new ControlPlaneStore(database, config.encryptionKeyring, 0, { tenancy: options.tenancy ?? "single" });
   const logs: Array<{ message: string; fields: Record<string, unknown> }> = [];
   const server = createServer(createApp({
     config, store, now: () => clock, desktopFeed: {
@@ -186,6 +190,7 @@ async function setup(
       method: opts.method ?? (body === undefined ? "GET" : "POST"),
       headers,
       body,
+      redirect: opts.redirect ?? "follow",
       ...(opts.stream ? { duplex: "half" } : {}),
     } as RequestInit);
     const text = Buffer.from(await response.arrayBuffer()).toString("utf8");
@@ -1261,6 +1266,205 @@ test("desktop profiles: names the workspace's profiles for the downloads page", 
   assert.deepEqual((await world.call(path, { token: unbound })).json, { profiles: [] });
   assert.equal((await world.call(path)).status, 401);
   assert.equal((await world.call(path, { token: publisher })).status, 403);
+});
+
+test("site-wide profile: every workspace on the site reads it; publishing and admin stay with the owning org", async (t) => {
+  const world = await setup(t, { siteProfiles: ["site"], tenancy: "multi" });
+  // "site" is registered by the operator's org but bound to no workspace; "acme" is an ordinary bound profile.
+  const base = `/api/v1/organizations/${world.orgId}/desktop-feed/profiles`;
+  const siteCreated = await world.post(base, { id: "site", asset_prefix: "Site" });
+  assert.equal(siteCreated.status, 201, siteCreated.text);
+  const siteMinted = await world.post(`${base}/site/publisher-tokens`, { label: "ci" });
+  assert.equal(siteMinted.status, 201, siteMinted.text);
+  const sitePublisher = siteMinted.json.token as string;
+  const { publisher: acmePublisher } = await provision(world, "acme", "Acme", world.w1);
+  await release(world, "site", sitePublisher, "Site", "2026.12.0");
+  await release(world, "acme", acmePublisher, "Acme", "2026.12.0");
+
+  // An unrelated org with its own personal workspace, as a multi-tenant sign-in creates.
+  const other = await world.post("/api/v1/organizations", { name: "Personal", ownerEmail: "solo@example.test", ownerName: "Solo" });
+  assert.equal(other.status, 201, other.text);
+  const otherOrg = other.json.id as string;
+  const otherOwner = other.json.owner.id as string;
+  const otherWs = await world.post(`/api/v1/organizations/${otherOrg}/workspaces`, {
+    name: "Solo", relaycastWorkspaceId: "rc-solo", relaycastApiKey: "rk_live_solo",
+  });
+  assert.equal(otherWs.status, 201, otherWs.text);
+  const outsider = await world.session(otherOwner, otherWs.json.id as string);
+
+  // Downloads page: the site profile only; the other org's bound profile stays hidden.
+  const listed = await world.call("/api/v1/desktop/profiles", { token: outsider });
+  assert.equal(listed.status, 200, listed.text);
+  assert.deepEqual(listed.json, { profiles: [{ id: "site", asset_prefix: "Site" }] });
+  // The bound workspace sees both; an unbound workspace of the owning org sees the site profile.
+  const insider = await world.session(world.ownerId, world.w1);
+  assert.deepEqual((await world.call("/api/v1/desktop/profiles", { token: insider })).json.profiles.map((row: Json) => row.id), ["acme", "site"]);
+  const sibling = await world.session(world.ownerId, world.w2);
+  assert.deepEqual((await world.call("/api/v1/desktop/profiles", { token: sibling })).json.profiles.map((row: Json) => row.id), ["site"]);
+
+  // Update checks, release reads and asset downloads on the site profile.
+  const read = { token: outsider, profile: "site" };
+  const manifest = await world.call(`${FEED}/manifest?channel=stable`, read);
+  assert.equal(manifest.status, 200, manifest.text);
+  assert.equal(manifest.json.manifest.profile, "site");
+  assert.equal((await world.call(`${FEED}/releases?channel=stable`, read)).status, 200);
+  const asset = manifest.json.manifest.assets[0];
+  const streamed = await world.call(`${FEED}/assets/${asset.id}`, read);
+  assert.equal(streamed.status, 200, streamed.text);
+  assert.equal(streamed.text, BYTES.dmg.toString());
+  // Entitled: past the 403 check to the no-object-storage branch.
+  assert.equal((await world.call(`${FEED}/assets/${asset.id}/download-url`, { ...read, method: "POST" })).json.error, "no_object_storage");
+
+  // Install tokens: minted from the outsider's own workspace, valid only for the site profile.
+  const minted = await world.call(`/cloud${FEED}/install-tokens`, {
+    cookie: outsider, profile: "site", body: { label: "laptop" }, headers: { origin: PUBLIC_ORIGIN },
+  });
+  assert.equal(minted.status, 201, minted.text);
+  const install = minted.json.token as string;
+  assert.equal((await world.call(`${FEED}/manifest?channel=stable`, { token: install, profile: "site" })).status, 200);
+  assert.equal((await world.call(`${FEED}/manifest?channel=stable`, { token: install, profile: "acme" })).json.error, "not_entitled");
+
+  // The non-site-wide profile stays hidden from the outsider, including its asset ids.
+  const acmeManifest = await world.call(`${FEED}/manifest?channel=stable`, { token: insider, profile: "acme" });
+  const acmeAsset = acmeManifest.json.manifest.assets[0].id as string;
+  for (const path of [`${FEED}/manifest?channel=stable`, `${FEED}/releases?channel=stable`, `${FEED}/assets/${acmeAsset}`]) {
+    const refused = await world.call(path, { token: outsider, profile: "acme" });
+    assert.equal(refused.status, 403, path);
+    assert.equal(refused.json.error, "not_entitled", path);
+  }
+  // Another profile's asset id is not readable through the site profile.
+  assert.equal((await world.call(`${FEED}/assets/${acmeAsset}`, read)).json.error, "not_entitled");
+  assert.equal((await world.call(`/cloud${FEED}/install-tokens`, {
+    cookie: outsider, profile: "acme", body: {}, headers: { origin: PUBLIC_ORIGIN },
+  })).json.error, "not_entitled");
+
+  // Publishing stays with the profile's publisher token; a reader cannot publish or list drafts.
+  const draft = draftBody("Site", "2026.12.1");
+  assert.equal((await world.call(`${FEED}/releases`, { token: outsider, profile: "site", body: draft })).json.error, "wrong_credential");
+  assert.equal((await world.call(`${FEED}/releases?include_drafts=true`, read)).json.error, "wrong_credential");
+  assert.equal((await world.call(`${FEED}/releases`, { token: acmePublisher, profile: "site", body: draft })).json.error, "not_entitled");
+
+  // Admin routes stay org-scoped: the outsider's org cannot see, bind or mint for the site profile.
+  const outsiderAdmin = `/api/v1/organizations/${otherOrg}/desktop-feed/profiles`;
+  const otherList = await world.call(outsiderAdmin, { token: world.config.bootstrapToken });
+  assert.equal(otherList.status, 200, otherList.text);
+  assert.deepEqual(otherList.json.profiles ?? otherList.json, []);
+  assert.equal((await world.call(`${outsiderAdmin}/site`, { token: world.config.bootstrapToken })).status, 404);
+  assert.equal((await world.call(`${outsiderAdmin}/site/workspaces/${otherWs.json.id}`, {
+    method: "PUT", token: world.config.bootstrapToken,
+  })).status, 404);
+  assert.equal((await world.post(`${outsiderAdmin}/site/publisher-tokens`, { label: "x" })).status, 404);
+  // The owning org's binding route still refuses a workspace from another org.
+  assert.notEqual((await world.call(`${base}/site/workspaces/${otherWs.json.id}`, {
+    method: "PUT", token: world.config.bootstrapToken,
+  })).status, 200);
+  // The owning org sees the flag; site-wide adds no binding rows.
+  const ownerView = await world.call(`${base}/site`, { token: world.config.bootstrapToken });
+  assert.equal(ownerView.json.site_wide, true);
+  assert.deepEqual(ownerView.json.workspaces, []);
+  assert.equal((await world.call(`${base}/acme`, { token: world.config.bootstrapToken })).json.site_wide, false);
+});
+
+test("site-wide profile: an unregistered site id grants nothing", async (t) => {
+  const world = await setup(t, { siteProfiles: ["ghost"] });
+  const reader = await world.session(world.ownerId, world.w1);
+  assert.deepEqual((await world.call("/api/v1/desktop/profiles", { token: reader })).json, { profiles: [] });
+  assert.equal((await world.call(`${FEED}/manifest?channel=stable`, { token: reader, profile: "ghost" })).json.error, "not_entitled");
+});
+
+test("site downloads: anonymous read of site-wide profiles only, with streamed or presigned asset downloads", async (t) => {
+  const world = await setup(t, { siteProfiles: ["site", "ghost"] });
+  const base = `/api/v1/organizations/${world.orgId}/desktop-feed/profiles`;
+  assert.equal((await world.post(base, { id: "site", asset_prefix: "Site" })).status, 201);
+  const sitePublisher = (await world.post(`${base}/site/publisher-tokens`, { label: "ci" })).json.token as string;
+  const { publisher: acmePublisher } = await provision(world, "acme", "Acme", world.w1);
+  const SITE = "/api/v1/desktop/site-downloads";
+
+  // Registered but unpublished: listed with no releases; the unregistered "ghost" is skipped.
+  const empty = await world.call(SITE);
+  assert.equal(empty.status, 200, empty.text);
+  conforms("DesktopFeedSiteDownloads", empty.json);
+  assert.deepEqual(empty.json, { profiles: [{ id: "site", asset_prefix: "Site", channels: { stable: null, beta: null } }] });
+
+  const published = await release(world, "site", sitePublisher, "Site", "2026.12.0");
+  await release(world, "site", sitePublisher, "Site", "2026.12.1-beta.0", "beta");
+  const acme = await release(world, "acme", acmePublisher, "Acme", "2026.12.0");
+
+  const listed = await world.call(SITE);
+  assert.equal(listed.status, 200, listed.text);
+  conforms("DesktopFeedSiteDownloads", listed.json);
+  assert.equal(listed.headers.get("cache-control"), "no-store");
+  assert.deepEqual(listed.json.profiles.map((row: Json) => row.id), ["site"]);
+  const stable = listed.json.profiles[0].channels.stable;
+  assert.equal(stable.version, "2026.12.0");
+  assert.equal(stable.key_id, "fk_site_dev");
+  assert.deepEqual(stable.envelope, published.json);
+  assert.ok(verifyEnvelope(stable.envelope, await world.signer.publicKey("site")));
+  assert.deepEqual(
+    stable.assets.map((entry: Json) => [entry.name, entry.platform, entry.size, entry.sha256]),
+    published.json.manifest.assets.map((entry: Json) => [entry.name, entry.platform, entry.size, entry.sha256]),
+  );
+  assert.equal(listed.json.profiles[0].channels.beta.version, "2026.12.1-beta.0");
+  assert.ok(!listed.text.includes("acme") && !listed.text.includes("Acme"), "no other profile leaks");
+  assert.deepEqual((await world.call(`/cloud${SITE}`)).json, listed.json);
+  // Credentials are ignored, not resolved: a junk bearer still reads.
+  assert.equal((await world.call(SITE, { token: "not-a-token" })).status, 200);
+
+  // Anonymous streaming download, with ranges.
+  const dmg = stable.assets.find((entry: Json) => entry.platform === "macOS");
+  assert.equal(dmg.download_path, `${SITE}/site/assets/${dmg.id}`);
+  const whole = await world.call(dmg.download_path);
+  assert.equal(whole.status, 200, whole.text);
+  assert.equal(whole.text, BYTES.dmg.toString());
+  assert.equal(whole.headers.get("etag"), `"${dmg.sha256}"`);
+  const part = await world.call(dmg.download_path, { headers: { range: "bytes=0-4" } });
+  assert.equal(part.status, 206);
+  assert.equal(part.text, BYTES.dmg.subarray(0, 5).toString());
+
+  // A release that signed a download host redirects to a short-lived presigned URL.
+  world.storage.host = "feed-bucket.s3.eu-west-2.amazonaws.com";
+  const hosted = await release(world, "site", sitePublisher, "Site", "2026.12.2");
+  const hostedAsset = hosted.json.manifest.assets[0];
+  const redirected = await world.call(`${SITE}/site/assets/${hostedAsset.id}`, { redirect: "manual" });
+  assert.equal(redirected.status, 302);
+  const location = new URL(redirected.headers.get("location")!);
+  assert.equal(location.host, "feed-bucket.s3.eu-west-2.amazonaws.com");
+  assert.equal(location.searchParams.get("X-Amz-Expires"), "300");
+  world.storage.host = null;
+
+  // Refusals: a normal profile, an unknown or unregistered profile, another profile's asset id, writes.
+  const acmeAsset = acme.json.manifest.assets[0].id as string;
+  for (const path of [`${SITE}/acme/assets/${acmeAsset}`, `${SITE}/ghost/assets/${acmeAsset}`, `${SITE}/nope/assets/${acmeAsset}`, `${SITE}/site/assets/${acmeAsset}`]) {
+    const refused = await world.call(path);
+    assert.equal(refused.status, 403, path);
+    assert.equal(refused.json.error, "not_entitled", path);
+  }
+  assert.equal((await world.call(`${SITE}/site/assets/not-an-id`)).json.error, "invalid_request");
+  assert.equal((await world.call(SITE, { method: "POST", body: {} })).status, 404);
+  assert.equal((await world.call(`${SITE}/site`)).status, 404);
+  // The credentialed feed still needs a credential, for the site profile too.
+  assert.equal((await world.call(`${FEED}/manifest?channel=stable`, { profile: "site" })).status, 401);
+  assert.equal((await world.call(`${FEED}/manifest?channel=stable`, { profile: "acme" })).status, 401);
+  assert.equal((await world.call("/api/v1/desktop/profiles")).status, 401);
+
+  // Downloads are audited as anonymous.
+  const audited = await world.database.query<{ action: string; actor_kind: string; status: number }>(
+    `SELECT action, actor_kind, status FROM desktop_feed_audit_events WHERE detail->>'operation' = 'site_download' ORDER BY occurred_at, action`,
+  );
+  assert.ok(audited.rows.some((row) => row.action === "desktop_feed.stream" && row.actor_kind === "anonymous"));
+  assert.ok(audited.rows.some((row) => row.action === "desktop_feed.download_url_issue" && Number(row.status) === 302));
+  assert.ok(audited.rows.some((row) => row.action === "desktop_feed.denied" && Number(row.status) === 403));
+});
+
+test("site downloads: off without site profiles, and rate limited per IP", async (t) => {
+  const none = await setup(t, { limits: { unauthenticated: { limit: 2, windowMs: 60_000 } } });
+  assert.deepEqual((await none.call("/api/v1/desktop/site-downloads")).json, { profiles: [] });
+  assert.equal((await none.call("/api/v1/desktop/site-downloads")).status, 200);
+  const limited = await none.call("/api/v1/desktop/site-downloads");
+  assert.equal(limited.status, 429);
+  assert.ok(limited.headers.get("retry-after"));
+  const off = await setup(t, { feed: false });
+  assert.equal((await off.call("/api/v1/desktop/site-downloads")).status, 404);
 });
 
 /* ------------------------------------------------- Desktop fixture replay */

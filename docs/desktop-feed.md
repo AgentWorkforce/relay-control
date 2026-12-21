@@ -37,6 +37,7 @@ into:
 | `SELFHOST_DESKTOP_FEED_KMS_KEY_ALIASES` | `awskms`: JSON object of profile id to KMS alias, one key per profile, for example `{"x7k2q":"alias/desktop-feed-x7k2q"}`. Each key has spec `ECC_NIST_EDWARDS25519`, usage `SIGN_VERIFY`. Calls are `Sign` with `MessageType=RAW`, `SigningAlgorithm=ED25519_SHA_512`, and `GetPublicKey` (cached) |
 | `SELFHOST_DESKTOP_FEED_KEY_LABEL` | The `<label>` in `key_id` `fk_<profile>_<label>`. Defaults: `k1` for `awskms`, `f1` for `file`, `dev` for `memory`. A changed key must use a new label |
 | `SELFHOST_DESKTOP_FEED_PUBLISHER_TOKEN_HASHES` | Optional JSON object of profile id to an array of token sha256 hex digests, for CI tokens (`sh_dfp_...`) provisioned outside the admin routes. Only the hash is configured; removing an entry and restarting revokes the token |
+| `SELFHOST_DESKTOP_FEED_SITE_PROFILES` | Optional comma list of profile ids that every workspace on the deployment may read, and that anyone may download without signing in (see "Site-wide profiles"). Unset or blank: none. An empty entry or an id that is not `^[a-z0-9]{1,32}$` is a startup error; duplicates collapse. An id not yet registered grants nothing until its owning organization registers it |
 | `SELFHOST_DESKTOP_FEED_S3_BUCKET` | `s3`: private bucket name, without dots (TLS on the virtual-hosted host). Its virtual-hosted host `<bucket>.s3.<region>.amazonaws.com` is signed into `download_hosts` |
 | `SELFHOST_DESKTOP_FEED_S3_REGION` | `s3`: bucket region; default `AWS_REGION`, then `SELFHOST_DESKTOP_FEED_KMS_REGION` |
 | `SELFHOST_DESKTOP_FEED_S3_PREFIX` | `s3`: key prefix, default `desktop-feed` (also when set empty or to `/`). Segments of `[A-Za-z0-9._-]` separated by `/`; `.` and `..` segments and any other character are a startup error |
@@ -158,6 +159,56 @@ token must pass the existing browser-origin check or it answers 403
 | `PUT` / `DELETE .../profiles/{id}/workspaces/{workspaceId}` | Bind or unbind a workspace of the organization |
 | `POST .../profiles/{id}/publisher-tokens` | Mint `{label?}`; the `sh_dfp_` value is returned once (201) and stored as a SHA-256 hash. Two tokens stay active; minting a third revokes the oldest |
 | `DELETE .../profiles/{id}/publisher-tokens/{tokenId}` | Revoke (idempotent) |
+
+### Site-wide profiles
+
+On a multi-tenant site (`SELFHOST_TENANCY=multi`) every sign-in can create a
+personal organization, and a binding needs a workspace of the profile's own
+organization, so a new workspace would never see the site's Desktop build.
+`SELFHOST_DESKTOP_FEED_SITE_PROFILES` names profiles offered to the whole
+deployment instead. It is configuration, not data: no migration, no binding
+rows, and removing an id and restarting withdraws it.
+
+For a site-wide profile:
+
+- **Every workspace on the site is entitled to read it**, as if bound:
+  `GET /api/v1/desktop/profiles` lists it, and the feed's read operations
+  (manifest, releases, asset stream and download URL) and install-token
+  list, mint and revoke accept it for any signed-in workspace. An install
+  token minted this way keeps the usual rules (minted in the caller's own
+  workspace, dies with the user's membership there) and reads only that
+  profile.
+- **Anyone may download it without signing in**, through two read-only
+  routes that ignore any credential sent:
+  - `GET /api/v1/desktop/site-downloads` answers
+    `{"profiles":[{"id","asset_prefix","channels":{"stable":R|null,"beta":R|null}}]}`
+    where `R` is `{"version","published_at","notes","key_id","assets":[...],"envelope"}`:
+    the current release of that channel, its signed envelope byte-for-byte
+    as stored (so a client can verify it), and each manifest asset
+    (`id`, `name`, `platform`, `arch`, `os_floor`?, `kind`, `size`,
+    `sha256`) plus `download_path`. Only registered site-wide profiles are
+    listed. Rate limited per client IP with the `unauthenticated` budget.
+  - `GET /api/v1/desktop/site-downloads/{profile}/assets/{assetId}` serves
+    one published asset of a site-wide profile: a 302 to a presigned URL
+    valid 5 minutes when the release signed the storage host into
+    `download_hosts`, otherwise streamed from the site with the usual range
+    rules. Rate limited per client IP with the stream-start and stream
+    concurrency budgets, and audited with actor kind `anonymous`
+    (`detail.operation = "site_download"`). Any other profile, and an asset
+    id that is unknown, a draft's or another profile's, is 403
+    `not_entitled`.
+  - Both routes are also served under `/cloud`. The credentialed
+    `/api/v1/desktop/feed/*` routes still answer 401 without a credential,
+    site-wide profile or not.
+- **Publishing and administration stay with the owning organization.** Only
+  the profile's publisher tokens can create, upload, import or publish, and
+  only the owning organization's admins (or the bootstrap token) see,
+  bind or mint for it under `/api/v1/organizations/{org}/desktop-feed/...`;
+  another organization's admin routes answer 404 for it. The owning
+  organization's profile detail reports `site_wide: true`.
+- Nothing else is shared: a site-wide profile grants no read of any other
+  profile, its asset ids are looked up only within itself, and profiles not
+  listed stay bound-workspace-only and credential-only.
 
 ### Deviations from the contract
 
@@ -384,7 +435,8 @@ Reasoning:
 - Audit records name the workspace that was actually used.
 
 Cost: a user in several workspaces must sign the app in to a bound one. The
-downloads page shows the profile of the current workspace only.
+downloads page shows the profile of the current workspace only. A site-wide
+profile ("Site-wide profiles" above) counts as bound for every workspace.
 
 ## Open question 4: freeze protection
 

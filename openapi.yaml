@@ -10494,6 +10494,92 @@ paths:
             application/json:
               schema: { $ref: "#/components/schemas/DesktopFeedError" }
         "429": { $ref: "#/components/responses/DesktopFeedRateLimited" }
+  /api/v1/desktop/site-downloads:
+    get:
+      tags: [Desktop feed]
+      operationId: listDesktopFeedSiteDownloads
+      summary: Anonymous downloads of the site-wide Desktop profiles
+      description: |
+        No credential; any credential sent is ignored. Lists each profile in
+        SELFHOST_DESKTOP_FEED_SITE_PROFILES that is registered, with its
+        current stable and beta release (null when none): version, notes,
+        the signed envelope and every asset with an anonymous
+        `download_path`. No other profile is read. Rate limited per client
+        IP with the unauthenticated budget. With no site-wide profile the
+        list is empty; with the feed off the route is 404.
+      security: []
+      responses:
+        "200":
+          description: The site-wide profiles
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DesktopFeedSiteDownloads" }
+        "429": { $ref: "#/components/responses/DesktopFeedRateLimited" }
+  /api/v1/desktop/site-downloads/{profile}/assets/{assetId}:
+    get:
+      tags: [Desktop feed]
+      operationId: downloadDesktopFeedSiteAsset
+      summary: Anonymously download one published asset of a site-wide profile
+      description: |
+        No credential; any credential sent is ignored. When the asset's
+        release signed the storage host into `download_hosts`, 302 to a
+        presigned GET URL valid 5 minutes; otherwise streamed from the site
+        with the Range, If-Range and ETag rules of
+        GET /api/v1/desktop/feed/assets/{assetId}. A profile that is not
+        site-wide, unknown or unregistered, and an asset id that is unknown,
+        a draft's or another profile's, are 403 `not_entitled`. Rate limited
+        per client IP (stream starts and stream concurrency budgets).
+        Audited with actor kind `anonymous`.
+      security: []
+      parameters:
+        - name: profile
+          in: path
+          required: true
+          schema: { type: string, pattern: "^[a-z0-9]{1,32}$" }
+        - $ref: "#/components/parameters/DesktopFeedAssetId"
+        - name: Range
+          in: header
+          required: false
+          schema: { type: string, pattern: "^bytes=[0-9]*-[0-9]*$" }
+        - name: If-Range
+          in: header
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: The whole asset
+          headers:
+            Content-Length: { schema: { type: integer } }
+            Accept-Ranges: { schema: { const: bytes } }
+            ETag: { schema: { type: string, pattern: "^\"[0-9a-f]{64}\"$" } }
+          content:
+            application/octet-stream:
+              schema: { type: string, contentMediaType: application/octet-stream }
+        "206":
+          description: One byte range
+          headers:
+            Content-Range: { schema: { type: string, pattern: "^bytes [0-9]+-[0-9]+/[0-9]+$" } }
+            Content-Length: { schema: { type: integer } }
+            ETag: { schema: { type: string, pattern: "^\"[0-9a-f]{64}\"$" } }
+          content:
+            application/octet-stream:
+              schema: { type: string, contentMediaType: application/octet-stream }
+        "302":
+          description: Redirect to a presigned object-storage URL valid 5 minutes
+          headers:
+            Location: { schema: { type: string, format: uri } }
+        "400": { $ref: "#/components/responses/DesktopFeedBadRequest" }
+        "403":
+          description: not_entitled
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DesktopFeedError" }
+        "416":
+          description: range_not_satisfiable
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DesktopFeedError" }
+        "429": { $ref: "#/components/responses/DesktopFeedRateLimited" }
   /api/v1/desktop/feed/manifest:
     get:
       tags: [Desktop feed]
@@ -17807,6 +17893,55 @@ components:
                 type: string
                 pattern: -beta\.
       description: The signed document; mirrors docs/specs/desktop-feed-manifest.schema.json (kept identical by test/desktop-feed-contract.test.ts).
+    DesktopFeedSiteDownloads:
+      type: object
+      additionalProperties: false
+      required: [profiles]
+      properties:
+        profiles:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, asset_prefix, channels]
+            properties:
+              id: { type: string, pattern: "^[a-z0-9]{1,32}$" }
+              asset_prefix: { type: string }
+              channels:
+                type: object
+                additionalProperties: false
+                required: [stable, beta]
+                properties:
+                  stable: { oneOf: [{ type: "null" }, { $ref: "#/components/schemas/DesktopFeedSiteRelease" }] }
+                  beta: { oneOf: [{ type: "null" }, { $ref: "#/components/schemas/DesktopFeedSiteRelease" }] }
+    DesktopFeedSiteRelease:
+      type: object
+      additionalProperties: false
+      required: [version, published_at, notes, key_id, assets, envelope]
+      properties:
+        version: { type: string }
+        published_at: { type: string }
+        notes: { type: string }
+        key_id: { type: string }
+        assets:
+          type: array
+          items: { $ref: "#/components/schemas/DesktopFeedSiteAsset" }
+        envelope: { $ref: "#/components/schemas/DesktopFeedEnvelope" }
+    DesktopFeedSiteAsset:
+      description: A manifest asset plus the anonymous download path for it.
+      type: object
+      additionalProperties: false
+      required: [id, name, platform, arch, kind, size, sha256, download_path]
+      properties:
+        id: { type: string, pattern: "^a_[0-9A-Za-z]{1,64}$" }
+        name: { type: string }
+        platform: { type: string }
+        arch: { type: string }
+        os_floor: { type: integer }
+        kind: { type: string }
+        size: { type: integer, minimum: 0 }
+        sha256: { type: string, pattern: "^[0-9a-f]{64}$" }
+        download_path: { type: string, pattern: "^/api/v1/desktop/site-downloads/[a-z0-9]{1,32}/assets/a_[0-9A-Za-z]{1,64}$" }
     DesktopFeedAsset:
       x-status: proposed
       type: object

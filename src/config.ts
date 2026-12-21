@@ -294,6 +294,12 @@ export type DesktopFeedConfig = {
   storage: DesktopFeedStorageConfig;
   /** sha256 hex of each env-configured publisher token, by profile id. */
   publisherTokenHashes?: Record<string, string[]>;
+  /**
+   * SELFHOST_DESKTOP_FEED_SITE_PROFILES: profile ids every workspace on the
+   * deployment may read, as if bound. Publishing and administration stay with
+   * the owning organization.
+   */
+  siteProfiles?: string[];
 };
 
 export type Env = Record<string, string | undefined>;
@@ -1472,7 +1478,23 @@ export function loadDesktopFeedConfig(env: Env = process.env): DesktopFeedConfig
       publisherTokenHashes[profile] = hashes as string[];
     }
   }
-  return { signer, storage, publisherTokenHashes };
+  return { signer, storage, publisherTokenHashes, siteProfiles: feedSiteProfiles(env) };
+}
+
+/**
+ * SELFHOST_DESKTOP_FEED_SITE_PROFILES: comma list of profile ids offered to
+ * every workspace on the deployment (docs/desktop-feed.md, Site-wide
+ * profiles). Unset or blank: none. An empty entry or an id that is not
+ * ^[a-z0-9]{1,32}$ is a startup error; duplicates collapse.
+ */
+function feedSiteProfiles(env: Env): string[] {
+  const raw = env.SELFHOST_DESKTOP_FEED_SITE_PROFILES?.trim();
+  if (!raw) return [];
+  const ids = raw.split(",").map((id) => id.trim());
+  if (ids.some((id) => !FEED_PROFILE_ID.test(id))) {
+    throw new Error("SELFHOST_DESKTOP_FEED_SITE_PROFILES must be a comma list of profile ids matching ^[a-z0-9]{1,32}$");
+  }
+  return [...new Set(ids)];
 }
 const UPLOAD_ROLE_ARN = /^arn:aws(-[a-z]+)*:iam::\d{12}:role\/[\w+=,.@/-]{1,512}$/;
 const UPLOAD_KMS_KEY_ARN = /^arn:aws(-[a-z]+)*:kms:[a-z0-9-]+:\d{12}:key\/[0-9a-f-]{36}$/;

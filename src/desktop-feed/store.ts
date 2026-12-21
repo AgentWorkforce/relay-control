@@ -182,7 +182,12 @@ const RELEASE_COLUMNS = `id, profile_id, version, channel, state, origin, notes,
   declared_bytes, published_at, publish_seq, created_at`;
 
 export class DesktopFeedStore {
-  constructor(readonly database: Database) {}
+  /** Profiles every workspace on the deployment may read (SELFHOST_DESKTOP_FEED_SITE_PROFILES). */
+  readonly siteProfiles: ReadonlySet<string>;
+
+  constructor(readonly database: Database, options: { siteProfiles?: readonly string[] } = {}) {
+    this.siteProfiles = new Set(options.siteProfiles ?? []);
+  }
 
   /* ------------------------------------------------------------ profiles */
 
@@ -232,13 +237,15 @@ export class DesktopFeedStore {
     return new Map(result.rows.map((row) => [row.key_id, row.public_key]));
   }
 
-  /** The profiles a workspace may read, for the downloads page. */
+  /** The profiles a workspace may read, for the downloads page: its bindings plus the site-wide profiles. */
   async profilesForWorkspace(workspaceId: string): Promise<ProfileRow[]> {
     const result = await this.database.query(
       `SELECT p.* FROM desktop_feed_profiles p
-         JOIN desktop_feed_workspace_bindings b ON b.profile_id = p.id
-        WHERE b.workspace_id = $1 ORDER BY p.id`,
-      [workspaceId],
+        WHERE p.id = ANY($2::text[])
+           OR EXISTS (SELECT 1 FROM desktop_feed_workspace_bindings b
+                       WHERE b.profile_id = p.id AND b.workspace_id = $1)
+        ORDER BY p.id`,
+      [workspaceId, [...this.siteProfiles]],
     );
     return result.rows.map(profile);
   }
@@ -251,7 +258,9 @@ export class DesktopFeedStore {
     return result.rows.map((row) => row.workspace_id);
   }
 
+  /** Read entitlement: the workspace is bound to the profile, or the profile is site-wide. */
   async isBound(profileId: string, workspaceId: string): Promise<boolean> {
+    if (this.siteProfiles.has(profileId)) return true;
     const result = await this.database.query(
       `SELECT 1 FROM desktop_feed_workspace_bindings WHERE profile_id = $1 AND workspace_id = $2`,
       [profileId, workspaceId],
