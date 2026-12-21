@@ -46,6 +46,7 @@ const CLOUD_BRIDGE_CONSUME_PATH = "/cloud/api/v1/auth/cloud-bridge/consume";
 const CLOUD_BRIDGE_ATTEMPT_TTL_MS = 5 * 60 * 1_000;
 /** The form holds one assertion field; the assertion itself is capped lower. */
 const CLOUD_BRIDGE_FORM_MAX_BYTES = 8 * 1_024;
+const PASSWORDS_DO_NOT_MATCH = "The new passwords do not match.";
 /** The account-level refusals, each with its own browser code. */
 const CLOUD_BRIDGE_ACCOUNT_REASONS = ["user_unknown", "org_not_moved", "not_member", "auth_too_old", "signed_out"] as const;
 const CLOUD_BRIDGE_REFUSAL_TEXT: Record<string, { title: string; message: string }> = {
@@ -960,6 +961,12 @@ export function createIdentityModule(input: {
       const back = `/login?next=${encodeURIComponent(next)}`;
       const email = (form.get("email") ?? "").slice(0, 320);
       const current = (form.get("current") ?? "").slice(0, 1_024);
+      // Checked before the temporary password is spent: a mistyped new
+      // password must not lock the user out.
+      if (form.get("confirm") !== form.get("password")) {
+        sendHtml(response, 400, choosePasswordPage({ kind: "temporary", email, secret: current, next, minLength: PASSWORD_MIN_LENGTH, notice: { kind: "error", text: PASSWORDS_DO_NOT_MATCH } }));
+        return true;
+      }
       try {
         const result = await passwordRoutes.formChangeTemporary(request, { email, current, password: form.get("password") ?? "" }, helpers.siteBaseUrl(request));
         if (!result) {
@@ -1004,6 +1011,19 @@ export function createIdentityModule(input: {
             return true;
           }
           sendHtml(response, 200, choosePasswordPage({ kind: "setup_key", email: checked.email, secret: key, next, minLength: PASSWORD_MIN_LENGTH }));
+          return true;
+        }
+        // Checked before the setup key is spent: a mistyped new password
+        // must not lock the administrator out.
+        if (form.get("confirm") !== password) {
+          sendHtml(response, 400, choosePasswordPage({
+            kind: "setup_key",
+            email: config.bootstrap?.adminEmail ?? config.bootstrap?.adminEmails[0] ?? "",
+            secret: key,
+            next,
+            minLength: PASSWORD_MIN_LENGTH,
+            notice: { kind: "error", text: PASSWORDS_DO_NOT_MATCH },
+          }));
           return true;
         }
         const result = await passwordRoutes.formCompleteSetupKey(request, { key, password });

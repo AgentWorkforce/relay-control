@@ -179,11 +179,21 @@ test("setup key: the /login form checks the key, then forces a password before a
   const step = await call(ctx.origin, "/login/setup", { form: { setup_key: SETUP_KEY, next: "/" } });
   assert.equal(step.status, 200);
   assert.match(step.text, /Set the administrator password/);
+  assert.match(step.text, /<input type="password" name="confirm"[^>]*aria-label="Confirm new password"/);
   assert.equal(step.cookies.agent_relay_session, undefined);
-  const weak = await call(ctx.origin, "/login/setup", { form: { setup_key: SETUP_KEY, password: "short", next: "/" } });
+  // A mistyped confirmation (or none) is refused before the key is spent.
+  for (const confirm of [`${PASSWORD}x`, undefined]) {
+    const mismatch = await call(ctx.origin, "/login/setup", { form: { setup_key: SETUP_KEY, password: PASSWORD, ...(confirm === undefined ? {} : { confirm }), next: "/" } });
+    assert.equal(mismatch.status, 400);
+    assert.match(mismatch.text, /The new passwords do not match\./);
+    assert.match(mismatch.text, /Set the administrator password/);
+    assert.equal(mismatch.cookies.agent_relay_session, undefined);
+  }
+  assert.equal((await call(ctx.origin, "/login/setup", { form: { setup_key: SETUP_KEY, next: "/" } })).status, 200, "the key still checks out");
+  const weak = await call(ctx.origin, "/login/setup", { form: { setup_key: SETUP_KEY, password: "short", confirm: "short", next: "/" } });
   assert.equal(weak.status, 400);
   assert.match(weak.text, /at least 12 characters/);
-  const done = await call(ctx.origin, "/login/setup", { form: { setup_key: SETUP_KEY, password: PASSWORD, next: "/" } });
+  const done = await call(ctx.origin, "/login/setup", { form: { setup_key: SETUP_KEY, password: PASSWORD, confirm: PASSWORD, next: "/" } });
   assert.equal(done.status, 303, done.text);
   assert.equal(done.location, "/");
   assert.equal((await session(ctx, sessionCookie(done))).status, 200);
@@ -333,9 +343,23 @@ test("temporary password: for an open invite later; canceling the invite cancels
   const page = await call(ctx.origin, "/login/password", { form: { email: "later@acme.test", password: set.body.temporaryPassword, next: "/" } });
   assert.equal(page.status, 200, page.text);
   assert.match(page.text, /Choose a new password/);
+  assert.match(page.text, /<input type="password" name="confirm"[^>]*aria-label="Confirm new password"/);
   assert.equal(page.cookies.agent_relay_session, undefined);
+  // A mistyped confirmation (or none) is refused before the temporary password is spent.
+  for (const confirm of [`${NEW_PASSWORD}x`, undefined]) {
+    const mismatch = await call(ctx.origin, "/login/password/change", {
+      form: { email: "later@acme.test", current: set.body.temporaryPassword, password: NEW_PASSWORD, ...(confirm === undefined ? {} : { confirm }), next: "/" },
+    });
+    assert.equal(mismatch.status, 400);
+    assert.match(mismatch.text, /The new passwords do not match\./);
+    assert.match(mismatch.text, /Choose a new password/);
+    assert.equal(mismatch.cookies.agent_relay_session, undefined);
+  }
+  const still = await call(ctx.origin, "/login/password", { form: { email: "later@acme.test", password: set.body.temporaryPassword, next: "/" } });
+  assert.equal(still.status, 200, "the temporary password still works");
+  assert.match(still.text, /Choose a new password/);
   const done = await call(ctx.origin, "/login/password/change", {
-    form: { email: "later@acme.test", current: set.body.temporaryPassword, password: NEW_PASSWORD, next: "/" },
+    form: { email: "later@acme.test", current: set.body.temporaryPassword, password: NEW_PASSWORD, confirm: NEW_PASSWORD, next: "/" },
   });
   assert.equal(done.status, 303, done.text);
   assert.equal((await session(ctx, sessionCookie(done))).status, 200);
