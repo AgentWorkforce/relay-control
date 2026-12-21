@@ -375,6 +375,34 @@ test("temporary password: for an open invite later; canceling the invite cancels
   assert.equal((await login(ctx, "canceled@acme.test", canceled.body.temporaryPassword)).status, 401);
 });
 
+test("choose password: two long multibyte passwords reach the password policy, not a 413; an oversized form still 413s", async (t) => {
+  // 910 three-byte characters URL-encode to 8,190 bytes; both fields together exceed the general 16 KiB form limit.
+  const long = "\u20ac".repeat(910);
+  const check = async (ctx: Ctx, path: string, form: Record<string, string>) => {
+    assert.ok(new URLSearchParams(form).toString().length > 16 * 1024, "past the general form limit");
+    const refused = await call(ctx.origin, path, { form });
+    assert.equal(refused.status, 400, `${path}: ${refused.location ?? ""} ${refused.text.slice(0, 200)}`);
+    assert.match(refused.text, /Use at most 128 characters/);
+    assert.equal(refused.cookies.agent_relay_session, undefined);
+    const oversized = await call(ctx.origin, path, { form: { ...form, password: "a".repeat(41 * 1024), confirm: "a" } });
+    assert.equal(oversized.status, 413, path);
+  };
+
+  // The setup key, before the administrator has signed in any other way.
+  const first = await noSmtp(t);
+  await check(first, "/login/setup", { setup_key: SETUP_KEY, password: long, confirm: long, next: "/" });
+  assert.equal((await call(first.origin, "/login/setup", { form: { setup_key: SETUP_KEY, next: "/" } })).status, 200, "the key was not spent");
+
+  const ctx = await noSmtp(t);
+  const owner = await ownerCookie(ctx);
+  const invited = await invite(ctx, owner, "multibyte@acme.test");
+  assert.equal(invited.status, 201, invited.text);
+  await check(ctx, "/login/password/change", { email: "multibyte@acme.test", current: invited.body.temporaryPassword, password: long, confirm: long, next: "/" });
+  const still = await call(ctx.origin, "/login/password", { form: { email: "multibyte@acme.test", password: invited.body.temporaryPassword, next: "/" } });
+  assert.equal(still.status, 200, "the temporary password was not spent");
+  assert.match(still.text, /Choose a new password/);
+});
+
 test("temporary password: with SMTP configured, emailed verification and invites are unchanged", async (t) => {
   const ctx = await setup(t);
   assert.equal((await call(ctx.origin, "/api/v1/auth/login-config")).body.password_self_service, true);
