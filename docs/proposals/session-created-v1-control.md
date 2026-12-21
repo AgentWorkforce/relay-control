@@ -86,8 +86,9 @@ The pipeline RFC (relayhistory-pipeline `docs/design/session-created-v1.md`,
     gets a 2xx. An identical duplicate (same `event_id`, same body) gets
     the same 2xx. The relaygate write follows from the durable armed
     state, and a redelivery never causes a second write.
-  - **401:** a missing or wrong bearer. The pipeline treats it as a
-    configuration fault, not as a rejection of the event.
+  - **401:** a missing or wrong bearer. Control expects the pipeline to
+    treat it as a configuration fault, not as a rejection of the event.
+    The pipeline side has to confirm this.
   - **409 `key_claimed`:** a different `event_id` for a key that already
     has one. The pipeline quarantines the event.
   - **409 `event_mismatch`:** the same `event_id` with a different body.
@@ -212,7 +213,8 @@ alone. Two answers are configuration faults, not refusals:
 - 401 `relaygate_unauthenticated`: a wrong bearer.
 
 Control treats both as `lost`. The obligation stays open, and nothing is
-read as `missing`. A 400 `relaygate_bad_request` is a Control bug. The
+read as `missing`. A 400 `relaygate_bad_request` with any detail other
+than `not_a_directory_group` is a Control bug. The
 obligation stays open and is reported.
 
 From the defaults writer:
@@ -232,7 +234,8 @@ From `narrow` (a fence or revoke obligation):
 | 409 `relaygate_conflict` with `currentVersion` | Re-read and write again at the new version |
 | 403 `relaygate_denied`, `not_a_subset` | The operator policy changed between read and write. Re-read and recompute the target |
 | 404 `relaygate_not_found`, `missing` | Switch to `tombstone` |
-| 404 `relaygate_not_found`, `other_workspace`; 409 `relaygate_conflict`, `unscoped` | Not retried. The obligation is marked for an administrator, as relaygate's deny-only design says |
+| 404 `relaygate_not_found`, `other_workspace`; 409 `relaygate_conflict`, `unscoped`, for a `revoke` | Proven, like `tombstone`'s `exists` below: no default can land for this workspace |
+| 404 `relaygate_not_found`, `other_workspace`; 409 `relaygate_conflict`, `unscoped`, for a `fence` | Not retried. The obligation is marked for an administrator, as relaygate's deny-only design says |
 
 From `tombstone`:
 
@@ -336,14 +339,18 @@ recompute the intersection against it, and write again.
 
 Two `revoke` proofs don't read back a policy:
 
-- **Tombstone.** The tombstone's `200`, or a `GET` that answers
-  `{tombstone: true, version}` at a version at least the one written,
-  proves it. A tombstone can't be removed, and a session created later
-  under that id refuses a default with `tombstoned`.
-- **`exists` with `scope: other_workspace` or `unscoped`.** No write
-  happens. It's proven because the session can never be scoped to this
-  workspace: an existing session with no claim for it never gains one, so
-  the defaults writer refuses it for this workspace.
+- **Tombstone.** History is served for a tombstoned id, so the proof is the
+  same as rule 2: a tombstone row by the deny-only writer carrying this
+  revision's reason. The `GET` must also answer `{tombstone: true, version}`
+  at that row's version or later. A tombstone can't be removed, and a
+  session created later under that id refuses a default with `tombstoned`.
+- **`exists` with `scope: other_workspace` or `unscoped`** (and `narrow`'s
+  matching answers). No write happens. It's proven by relaygate's own rule.
+  The defaults writer needs the session bound to this workspace, or unbound
+  and claimed in exactly this workspace. Claims only grow, so an unscoped
+  session never comes to be claimed in exactly this one. Binding needs a
+  write, which moves the version past 0, so the version-0 default can't
+  land afterwards either.
 
 A superseded obligation is never proven and never retried. A late 200 for
 an older revision A proves nothing about a newer revision B. B's obligation
@@ -466,6 +473,10 @@ The ledger keeps ids and state only, as session-erasure.md allows.
 
 - **Workspace default:** an append-only history of `workspace_session_audience`
   changes (`team_sync`, `default_audience`, effective from).
+- **Organization role:** an append-only history of each person's
+  `organization_memberships` role, with joins, role changes and removals,
+  so that a guest or a non-member is known as of an instant.
+- **Team archival:** an append-only history of each team's `archived_at`.
 - **Team membership:** an append-only history of `organization_team_assignments`
   and `organization_team_access_members` joins and leaves, or a versioned snapshot keyed to the directory version
   published to relaygate.
