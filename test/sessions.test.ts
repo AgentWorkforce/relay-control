@@ -74,6 +74,8 @@ async function startHistory(t: TestContext) {
     body?: unknown;
     /** A null value removes the header (for example, the workspace attestation). */
     headers?: Record<string, string | null>;
+    /** Answers with this stream, kept open until it ends or the caller leaves. */
+    stream?: (write: (frame: string) => void, closed: Promise<void>) => Promise<void>;
   } | undefined>();
   /** Handoff request bodies, in order. */
   const handoffs: Array<Record<string, any>> = [];
@@ -150,6 +152,13 @@ async function startHistory(t: TestContext) {
       for (const [name, value] of Object.entries(override.headers ?? {})) {
         if (value === null) response.removeHeader(name);
         else response.setHeader(name, value);
+      }
+      if (override.stream) {
+        response.flushHeaders();
+        const closed = new Promise<void>((resolve) => response.on("close", () => resolve()));
+        await override.stream((frame) => void response.write(frame), closed);
+        response.end();
+        return;
       }
       send(override.status ?? 200, override.body ?? {});
       return;
@@ -954,6 +963,90 @@ test("reflex session events: other workspaces stay isolated and unattested pages
     }));
     const refused = await call(env.origin, reflexEvents(env.alpha, "alpha-1/events"), { token });
     assert.equal(refused.status, 502, `attestation=${attestation}`);
+    assert(!JSON.stringify(refused.body).includes("Beta secret"));
+  }
+});
+
+test("live session stream: frames reach the caller as they are sent, for the authorized workspace only", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const sse = { "content-type": "text/event-stream; charset=utf-8" };
+  for (const path of [
+    `/cloud/api/v1/workspaces/${env.alpha}/sessions/alpha-1/live`,
+    reflexEvents(env.alpha, "alpha-1/live"),
+  ]) {
+    let send = (_frame: string) => {};
+    let upstreamClosed = false;
+    const opened = new Promise<void>((resolve) => {
+      env.history.overrides.set("/v1/sessions/alpha-1/live", () => ({
+        headers: sse,
+        stream: async (write, closed) => {
+          send = write;
+          resolve();
+          await closed;
+          upstreamClosed = true;
+        },
+      }));
+    });
+    const leave = new AbortController();
+    const response = await fetch(`${env.origin}${path}?source=codex&cursor=b96l1%3Aabc&workspace=spoof`, {
+      headers: { authorization: `Bearer ${token}` }, signal: leave.signal,
+    });
+    await opened;
+    assert.equal(response.status, 200);
+    assert.equal(response.headers.get("content-type"), "text/event-stream; charset=utf-8");
+    assert.equal(response.headers.get("x-accel-buffering"), "no");
+    assert.deepEqual(lastRequest(env.history.requests, (entry) => entry.path.endsWith("/live"))?.query,
+      { workspace: env.alpha, source: "codex", cursor: "b96l1:abc", maxContent: "100000" });
+    const reader = response.body!.getReader();
+    for (const frame of ["event: ready\ndata: {}\n\n", "event: events\ndata: {\"events\":[]}\n\n"]) {
+      // Read before the next is sent: nothing may wait for the stream to end.
+      send(frame);
+      assert.equal(new TextDecoder().decode((await reader.read()).value), frame);
+    }
+    // The caller leaving ends the upstream read too.
+    leave.abort();
+    await reader.read().catch(() => {});
+    for (let i = 0; i < 200 && !upstreamClosed; i += 1) await new Promise((resolve) => setTimeout(resolve, 10));
+    assert.equal(upstreamClosed, true);
+  }
+});
+
+test("live session stream: refusals keep their status and code, and an unattested stream is never relayed", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const live = `/cloud/api/v1/workspaces/${env.alpha}/sessions/alpha-1/live`;
+  const before = env.history.requests.length;
+  assert.equal((await call(env.origin, live, { token })).status, 400);
+  assert.equal((await call(env.origin, `${live}?source=codex&limit=1`, { token })).status, 400);
+  assert.equal((await call(env.origin, `${live}?source=codex`)).status, 401);
+  assert.equal((await call(env.origin, `/cloud/api/v1/workspaces/${env.beta}/sessions/beta-1/live?source=claude`, { token })).status, 404);
+  assert.equal(env.history.requests.length, before);
+
+  for (const [status, code, expected] of [
+    [404, "not_found", "not_found"], [409, "cursor_superseded", "cursor_superseded"], [503, "live_busy", "live_busy"],
+    [501, "live_not_configured", "live_not_configured"], [503, "Beta secret text", "unavailable"],
+  ] as const) {
+    env.history.overrides.set("/v1/sessions/alpha-1/live", () => ({
+      status, headers: { "retry-after": "5" }, body: { error: { code, message: "Beta secret" } },
+    }));
+    const refused = await call(env.origin, `${live}?source=codex`, { token });
+    assert.equal(refused.status, status);
+    assert.equal(refused.body.reason, expected);
+    assert.equal(refused.headers.get("retry-after"), "5");
+    assert(!JSON.stringify(refused.body).includes("Beta secret"));
+  }
+
+  for (const headers of [
+    { "content-type": "text/event-stream", "x-relayhistory-workspace-id": env.beta },
+    { "content-type": "text/event-stream", "x-relayhistory-workspace-id": null },
+    { "content-type": "text/html" },
+  ] as Array<Record<string, string | null>>) {
+    env.history.overrides.set("/v1/sessions/alpha-1/live", () => ({
+      headers, stream: async (write) => write("event: events\ndata: Beta secret\n\n"),
+    }));
+    const refused = await call(env.origin, `${live}?source=codex`, { token });
+    assert.equal(refused.status, 502);
     assert(!JSON.stringify(refused.body).includes("Beta secret"));
   }
 });

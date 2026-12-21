@@ -10,6 +10,7 @@ import { AGENT_VALUE, agentPrefixTooShort, MAX_AGENT_LENGTH, selectAgent } from 
 import {
   isRecord,
   nonEmptyString,
+  openWorkspaceStream,
   readWorkspaceHistory as readHistory,
   UNSUPPORTED_BY_BACKEND,
   type HistoryIdentity,
@@ -62,6 +63,8 @@ const PREFIX = /^\/api\/v1\/workspaces\/([^/]+)\/sessions(?:\/(.*))?$/;
  * self-hosted desktop reads transcripts the same way.
  */
 const REFLEX_EVENTS = /^\/api\/v1\/workspaces\/([^/]+)\/reflex\/sessions\/([^/]+)\/events$/;
+/** The same session's live stream, for Desktop and iPad. */
+const REFLEX_LIVE = /^\/api\/v1\/workspaces\/([^/]+)\/reflex\/sessions\/([^/]+)\/live$/;
 const CONTROL = /[\u0000-\u001f\u007f]/u;
 const DAY_MS = 86_400_000;
 /** Most UTC days RelayHistory serves in one activity or output read. */
@@ -285,6 +288,107 @@ const EVENTS_RULES: Record<string, Rule> = {
   limit: { pattern: /^\d{1,4}$/ },
 };
 
+const LIVE_RULES: Record<string, Rule> = {
+  source: { max: 512 },
+  cursor: { max: 8_192 },
+};
+/** A client that stops reading but stays connected is cut off, so it cannot hold a stream open. */
+const LIVE_STALL_MS = 10_000;
+
+/** Resolves true once the socket drained, false when it closed or stalled. */
+function drained(response: ServerResponse): Promise<boolean> {
+  return new Promise((resolve) => {
+    const settle = (ok: boolean) => {
+      clearTimeout(timer);
+      response.off("drain", onDrain).off("close", onClose);
+      resolve(ok);
+    };
+    const onDrain = () => settle(true);
+    const onClose = () => settle(false);
+    const timer = setTimeout(() => settle(false), LIVE_STALL_MS);
+    response.on("drain", onDrain).on("close", onClose);
+  });
+}
+
+/**
+ * `GET .../sessions/:sessionId/live?source=`: the session's newest events as the
+ * read API stores them, as server-sent events. Each connection lasts about 30
+ * seconds and every reconnect comes back through `workspaceAccess`, so a removed
+ * member stops receiving when the current one ends. A refusal keeps its status
+ * and reason: the client then reads pages, as before this route.
+ */
+async function sessionLive(ctx: SessionRouteContext, workspaceId: string, sessionId: string): Promise<boolean> {
+  const url = new URL(ctx.url);
+  url.searchParams.delete("workspace");
+  const input = query({ ...ctx, url }, LIVE_RULES, ["source"]);
+  const access = await ctx.workspaceAccess(ctx.request, workspaceId);
+  const { response } = ctx;
+  const left = new AbortController();
+  const onClose = () => left.abort();
+  response.on("close", onClose);
+  try {
+    const opened = await openWorkspaceStream(
+      ctx.config,
+      identityOf(access, ctx.request),
+      `/v1/sessions/${encodeURIComponent(sessionId)}/live`,
+      params({ source: input.source, cursor: input.cursor, maxContent: "100000" }),
+      left.signal,
+    );
+    if (!("body" in opened)) {
+      if (opened.retryAfter) response.setHeader("Retry-After", opened.retryAfter);
+      ctx.json(response, opened.status, {
+        error: opened.status === 501 ? UNSUPPORTED_BY_BACKEND : opened.reason,
+        reason: opened.reason,
+        message: "The live stream is not available for this session.",
+      }, true);
+      return true;
+    }
+    const reader = opened.body.getReader();
+    if (response.destroyed) {
+      await reader.cancel().catch(() => {});
+      return true;
+    }
+    response.writeHead(200, {
+      "content-type": "text/event-stream; charset=utf-8",
+      "cache-control": "private, no-store",
+      "x-accel-buffering": "no",
+      "x-content-type-options": "nosniff",
+    });
+    response.flushHeaders();
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done || response.destroyed) break;
+        if (!response.write(value) && !(await drained(response))) {
+          response.destroy();
+          break;
+        }
+      }
+    } catch {
+      // The upstream broke off mid-stream. The client resumes from its last cursor.
+    } finally {
+      await reader.cancel().catch(() => {});
+      if (!response.writableEnded && !response.destroyed) response.end();
+    }
+    return true;
+  } catch (error) {
+    if (left.signal.aborted) return true;
+    throw error;
+  } finally {
+    response.off("close", onClose);
+  }
+}
+
+async function reflexSessionLive(ctx: SessionRouteContext, match: RegExpExecArray): Promise<boolean> {
+  let workspaceId: string;
+  try {
+    workspaceId = decodeURIComponent(match[1]!);
+  } catch {
+    return false;
+  }
+  return sessionLive(ctx, workspaceId, sessionPathId(ctx, match[2]!));
+}
+
 function eventsLimit(ctx: SessionRouteContext, raw: string | undefined): number | undefined {
   if (raw === undefined) return undefined;
   const limit = Number(raw);
@@ -372,6 +476,8 @@ export async function handleSessionRoutes(ctx: SessionRouteContext): Promise<boo
 async function routeSessions(ctx: SessionRouteContext): Promise<boolean> {
   const reflex = REFLEX_EVENTS.exec(ctx.path);
   if (reflex && ctx.method === "GET") return reflexSessionEvents(ctx, reflex);
+  const reflexLive = REFLEX_LIVE.exec(ctx.path);
+  if (reflexLive && ctx.method === "GET") return reflexSessionLive(ctx, reflexLive);
   const match = PREFIX.exec(ctx.path);
   if (!match || ctx.method !== "GET") return false;
   let workspaceId: string;
@@ -593,10 +699,11 @@ async function routeSessions(ctx: SessionRouteContext): Promise<boolean> {
     return true;
   }
 
-  // GET .../sessions/:sessionId/{events|turns|summary|timing|catalog}?source=
+  // GET .../sessions/:sessionId/{events|live|turns|summary|timing|catalog}?source=
   if (segments.length === 2) {
     const sessionId = sessionPathId(ctx, segments[0]!);
     const resource = segments[1];
+    if (resource === "live") return sessionLive(ctx, workspaceId, sessionId);
     if (resource === "summary") {
       const input = query(ctx, { source: { max: 512 }, kind: { values: ["short"] } }, ["source"]);
       const access = await ctx.workspaceAccess(ctx.request, workspaceId);
