@@ -34,7 +34,7 @@ Fields Control reads (names and types are defined by the pipeline RFC):
 | Field | Control's use |
 | --- | --- |
 | `event_id` | Idempotency key; unique in Control |
-| org, workspace, harness, canonical session id | The creation key; unique in Control; aliases resolved before the pipeline claims it |
+| org, workspace, harness, canonical session id | The pipeline's creation key, aliases resolved before it claims it. Control keys on org, workspace and session id, and keeps the harness as data |
 | `accepted_at` | The authoritative commit time; Control evaluates policy as of this instant |
 | `creator_user_id` | Verified uploader of that admission, or null |
 | `attribution` | Only `verified` is eligible; a verified batch uploader alone does not establish sole ownership |
