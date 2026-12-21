@@ -80,4 +80,5 @@ Migration 0148 is expand-only: nullable or defaulted columns and no
 constraint. During a rolling upgrade an older server sees a structured question
 as free text and can record a free-text answer without `choice_ids`. The new
 server reads that as an answer with no choice picked and accepts an exact
-replay of it.
+replay of it. A card an older server prepared on a structured question (free
+text, no `choice_ids`) still confirms on a new server, as that free text.

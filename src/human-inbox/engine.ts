@@ -289,10 +289,13 @@ export class OwnerInbox {
       const decision = confirmation.decision;
       // A structured answer re-resolves its bound selection against the current
       // question; the digest covers the choices, so any edit is a stale action.
-      const bound = decision === "answer" && row.choices != null ? resolveSelection(row, {
+      // This server records choice_ids on every structured card. A card an older server prepared on a structured
+      // question (choice_ids NULL) carries free text: it settles as that text, bound to the request digest it was issued for.
+      const structuredCard = decision === "answer" && row.choices != null && confirmation.choice_ids != null;
+      const bound = structuredCard ? resolveSelection(row, {
         choice_ids: Array.isArray(confirmation.choice_ids) ? confirmation.choice_ids as string[] : [],
         ...(typeof confirmation.answer_other === "string" ? { answer: confirmation.answer_other } : {}) }) : null;
-      if (confirmation.action_digest !== input.action_digest || (decision === "answer" && row.choices != null && !bound) ||
+      if (confirmation.action_digest !== input.action_digest || (structuredCard && !bound) ||
           selectionDigest(inboxActionDigest(row), bound) !== input.action_digest) return this.refusal(tx,owner,id,actor,"stale_action",409);
       if (decision === "approve") {
         try {await this.deps.validateApproval(tx,owner,row,actor);}

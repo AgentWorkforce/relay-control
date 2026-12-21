@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import test from "node:test";
 import { runOwnerInboxContract } from "../contracts/owner-inbox/v1/suite.mjs";
 import { migrate } from "../src/migrations.js";
@@ -58,6 +58,20 @@ test("owner-inbox v1 shared contract, Control adapter and production stores", as
   assert.equal(replayed.answer, "Legacy text"); assert.deepEqual(replayed.choice_ids, []);
   await assert.rejects(f.legacyAnswer(legacySettled.request_id, { answer: "Other text" }), InboxKeyConflict);
   await assert.rejects(f.legacyAnswer(legacySettled.request_id, { choice_ids: ["a"] }), InboxKeyConflict);
+  // Rolling upgrade: a card an older server prepared on a structured question (free text, no choice_ids) still confirms.
+  const legacyCardQuestion = await f.question({ inbox_version: 1, choices: [{ id: "a", label: "A" }, { id: "b", label: "B" }] });
+  const legacyCardItem = await f.get(legacyCardQuestion.request_id, "owner");
+  const legacyToken = "c".repeat(64), legacyCardId = `icf_${"d".repeat(32)}`;
+  await db.query(`INSERT INTO human_inbox_confirmations
+    (id,workspace_id,owner_user_id,request_id,client_binding,action_digest,decision,answer,token_hash,expires_at,created_at)
+    VALUES ($1,$2,$3,$4,'owner-client',$5,'answer','typed on the old card',$6,$7,$8)`,
+  [legacyCardId, owner.workspaceId, owner.ownerUserId, legacyCardQuestion.request_id, legacyCardItem.action_digest,
+    createHash("sha256").update(JSON.stringify(legacyToken)).digest("hex"), new Date(time + 300_000), new Date(time)]);
+  const legacyConfirmed = (await f.confirm(legacyCardQuestion.request_id, "owner",
+    { confirmation_id: legacyCardId, confirmation_token: legacyToken, action_digest: legacyCardItem.action_digest })) as Record<string, unknown>;
+  assert.equal(legacyConfirmed.status, "answered");
+  assert.equal(legacyConfirmed.answer, "typed on the old card");
+  assert.deepEqual(legacyConfirmed.choice_ids, []);
   const checked = await runOwnerInboxContract(f); assert.ok(checked.length >= 12);
   t.diagnostic(checked.join("; "));
   assert.ok((await f.audit()).some(e=>e.event === "human_inbox.confirmation_refused"));
