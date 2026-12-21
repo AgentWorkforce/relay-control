@@ -95,6 +95,11 @@ export type SelfhostConfig = {
   sessionErasureApi?: { url: string; secret: string } | null;
   /** SESSION_READ_API_MCP_READS: MCP session reads use the read API. Default off. */
   sessionReadMcpReads?: boolean;
+  /**
+   * Default audience at session creation (docs/proposals/session-created-v1-control.md).
+   * Null unless SESSION_AUDIENCE_FENCES_ENABLED=true. Off by default.
+   */
+  sessionAudience?: SessionAudienceConfig | null;
   /** Opt in to viewer-bound work groups on a direct Reader without reader_kind. */
   directReaderWorkGroups?: boolean;
   /**
@@ -644,6 +649,7 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     customerSupport: loadCustomerSupportConfig(env),
     sessionErasureApi: loadSessionErasureApiConfig(env),
     sessionReadMcpReads: loadSessionReadMcpReads(env),
+    sessionAudience: loadSessionAudienceConfig(env),
     directReaderWorkGroups: env.SESSION_READ_DIRECT_WORK_GROUPS?.trim() === "true",
     sessionSearchAgentTokens: loadSessionSearchAgentTokens(env),
     sessionReadMintIncludeRole: loadSessionReadMintIncludeRole(env),
@@ -724,6 +730,53 @@ function loadSessionReadMcpReads(env: Env): boolean {
     throw new Error("SESSION_READ_API_MCP_READS requires the session read API to be configured");
   }
   return true;
+}
+
+export type SessionAudienceConfig = {
+  /** RELAYGATE_SESSION_RECOVERY_SECRET: relaygate's deny-only recovery writer (current only). */
+  recoverySecret: string;
+  /**
+   * SESSION_CREATED_INTAKE_ENABLED=true: POST /internal/v1/events/session-created is served, with
+   * SESSION_CREATED_INTAKE_SECRET and RELAYGATE_SESSION_DEFAULTS_SECRET. Null: the route answers 503.
+   */
+  intake: { secret: string; defaultsSecret: string } | null;
+};
+
+const SESSION_AUDIENCE_SECRETS = [
+  "SESSION_CREATED_INTAKE_SECRET",
+  "RELAYGATE_SESSION_RECOVERY_SECRET",
+  "RELAYGATE_SESSION_DEFAULTS_SECRET",
+] as const;
+
+/**
+ * Fences (manual changes and erasure) come first; the intake needs them on. Each secret is its own:
+ * at least 32 bytes and different from the other two and from SESSION_READ_API_SECRET.
+ */
+export function loadSessionAudienceConfig(env: Env): SessionAudienceConfig | null {
+  const fences = env.SESSION_AUDIENCE_FENCES_ENABLED?.trim();
+  const intake = env.SESSION_CREATED_INTAKE_ENABLED?.trim();
+  if (intake === "true" && fences !== "true") {
+    throw new Error("SESSION_CREATED_INTAKE_ENABLED=true needs SESSION_AUDIENCE_FENCES_ENABLED=true");
+  }
+  if (fences !== "true") return null;
+  const secrets = new Map<string, string>();
+  const needed = intake === "true" ? SESSION_AUDIENCE_SECRETS : (["RELAYGATE_SESSION_RECOVERY_SECRET"] as const);
+  for (const name of needed) {
+    const value = readSecret(env, name);
+    if (!value || Buffer.byteLength(value) < 32) throw new Error(`${name} (or _FILE) must be at least 32 bytes`);
+    secrets.set(name, value);
+  }
+  const others = [readSecret(env, "SESSION_READ_API_SECRET")].filter(Boolean);
+  const values = [...secrets.values()];
+  if (new Set(values).size !== values.length || values.some((value) => others.includes(value))) {
+    throw new Error("The session audience secrets must differ from each other and from SESSION_READ_API_SECRET");
+  }
+  return {
+    recoverySecret: secrets.get("RELAYGATE_SESSION_RECOVERY_SECRET")!,
+    intake: intake === "true"
+      ? { secret: secrets.get("SESSION_CREATED_INTAKE_SECRET")!, defaultsSecret: secrets.get("RELAYGATE_SESSION_DEFAULTS_SECRET")! }
+      : null,
+  };
 }
 
 function loadSessionErasureApiConfig(env: Env): SelfhostConfig["sessionErasureApi"] {

@@ -1,18 +1,29 @@
 # Reviewed target schema and verification scope
 
-`schema-manifest.json` is a committed reference built from all 140 checked-in
+`schema-manifest.json` is a committed reference built from all 141 checked-in
 Control migrations (including Codex sender adoption, Skip task grants, Grok
 routine receipts, the workspace group directory and the device web-session
 binding, operator-approved OP runtime authority, human inbox requests,
 ChatGPT Relay Events, owner question expiry, Skip voice calls and agent wake
-webhooks), in a
+webhooks, and the session audience ledger), in a
 fresh disposable
 local PostgreSQL cluster. It is never generated from the target being qualified.
 Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 190 tables and 3,521 logical catalogue objects.
+The mandatory inventory has 198 tables and 3,649 logical catalogue objects.
+
+0145 adds the session audience ledger (docs/proposals/session-created-v1-control.md):
+the `session_audience_init`, `session_audience_obligations` and
+`session_audience_refusals` tables, the history epoch, and the append-only
+`workspace_session_audience_history`, `session_audience_team_history`,
+`session_audience_role_history` and `session_audience_team_archive_history`
+tables. It also adds their trigger functions and AFTER triggers on
+`workspace_session_audience`, `organization_team_assignments`,
+`organization_team_access_members`, `organization_memberships` and
+`organization_teams`: 128 catalogue objects. All 3,521 prior objects and 140
+migration hashes remain unchanged.
 
 0144 adds the `human_inbox_events` and `human_inbox_event_deliveries` tables (the
 Task Ledger transactional outbox), the `human_inbox_task_event()` trigger function

@@ -60,6 +60,7 @@ import {
 } from "./analytics/lifecycle.js";
 import { createDelegationRetention } from "./delegation/retention.js";
 import { relaycastQuoteRedactor } from "./delegation/service.js";
+import { sessionAudienceEngine } from "./sessions/audience-runtime.js";
 import { DIRECTORY_RENEW_INTERVAL_MS, DIRECTORY_RENEW_WORKSPACE_MS, renewWorkspaceDirectories } from "./sessions/directory-renewal.js";
 import { publishWorkspaceDirectory, workspaceDirectory } from "./sessions/group-share.js";
 import { syncTeamDirectory } from "./teams/directory-sync.js";
@@ -262,7 +263,13 @@ if (skip.close) {
     finally { sweeping = false; }
   }, 60_000).unref();
 }
+// Default audience at session creation: off unless SESSION_AUDIENCE_FENCES_ENABLED=true.
+const audienceEngine = sessionAudienceEngine(config, database, {
+  log: (event, fields) => console.error(`[session-audience] ${event}`, fields),
+});
+let audienceRecoveryTimer: ReturnType<typeof setInterval> | null = null;
 const app = createApp({
+  sessionAudienceEngine: audienceEngine,
   skipProvider: skip,
   opAuthority: composeOpAuthority(process.env, config.publicBaseUrl, database),
   config,
@@ -315,6 +322,18 @@ async function start(): Promise<void> {
   await once(server, "listening");
   if (bootstrapAbort.signal.aborted) return;
   directoryRenewalTimer = startDirectoryRenewal();
+  if (audienceEngine) {
+    // Recovery of open fence, revoke and default obligations (deny-only; never as the person).
+    let recovering = false;
+    audienceRecoveryTimer = setInterval(() => {
+      if (recovering) return;
+      recovering = true;
+      void audienceEngine.runDue()
+        .catch(() => console.error("[session-audience] recovery pass failed"))
+        .finally(() => { recovering = false; });
+    }, 15_000);
+    audienceRecoveryTimer.unref();
+  }
   if (connectStore) {
     const sweeps = connectMaintenanceTasks(connectStore, kind =>
       console.error(`[connect] ${kind} sweep failed`));
@@ -441,6 +460,7 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   const inboxStopped = inboxMaintenance.stop();
   if (providerCleanupTimer) clearInterval(providerCleanupTimer);
   if (directoryRenewalTimer) clearInterval(directoryRenewalTimer);
+  if (audienceRecoveryTimer) clearInterval(audienceRecoveryTimer);
   if (connectExpiryTimer) clearInterval(connectExpiryTimer);
   if (connectWakeTimer) clearInterval(connectWakeTimer);
   providerCleanupAbort.abort();

@@ -23,6 +23,7 @@ import {
   type GroupShareResult,
 } from "./group-share.js";
 import { accessViaDashboardReader, type HistoryIdentity } from "./history.js";
+import { fencedTransport } from "./audience-fence.js";
 
 /**
  * Dashboard session access routes (docs/sessions-read-api.md, "Session
@@ -218,7 +219,11 @@ export async function handleSessionAccessRoutes(ctx: AccessRouteContext): Promis
   const config = ctx.config;
   const store = ctx.store;
   const deps: AccessDeps = {
-    send: (request) => accessViaDashboardReader(config, identity, request),
+    // With the default-audience ledger on, every write commits its fence first (audience-fence.ts).
+    send: config.sessionAudience
+      ? fencedTransport({ db: store.database, orgId: access.workspace.organizationId, workspaceId: access.workspace.id, userId: access.principal.userId },
+        (request) => accessViaDashboardReader(config, identity, request))
+      : (request) => accessViaDashboardReader(config, identity, request),
     members: async () => (await store.listMemberships(access.workspace.organizationId)).flatMap((row) =>
       typeof row.userId === "string" && typeof row.email === "string"
         ? [{
