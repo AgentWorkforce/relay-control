@@ -154,9 +154,39 @@ test("the ChatGPT Events group works with Events consent while messaging still r
   const names = tools.map((tool: { name: string }) => tool.name);
   for (const tool of ["use_relay_identity", "list_relay_identities", "release_relay_identity"]) assert.ok(names.includes(tool));
   assert.ok(!names.includes("send_relay_message"));
+  assert.ok(!names.includes("answer_reply_question"));
   assert.equal((await f.name("work")).agent, NAMED);
   assert.equal((await f.tool("list_relay_identities")).identities[0].name, NAMED);
   assert.equal((await f.tool("release_relay_identity", { name: NAMED })).status, "removed");
+});
+
+test("reply consent stays with the inbox and only authorizes verified owner agents", async t => {
+  const f = await fixture(t);
+  const status = (session: string) => f.tool("relay_events_status", {}, session);
+  const save = (reply: boolean) => f.tool("answer_reply_question", { reply, delivery: "events" }, "work");
+  assert.match((await status("work")).next_steps[0], /answer_reply_question/);
+  assert.equal((await save(true)).replyConsent, "yes");
+  await f.subscribe("default", {}, "work");
+  await f.name("peer");
+  assert.equal((await status("peer")).replyConsent, "unknown");
+  assert.equal((await status("work")).replyMode, "answer");
+  await f.tool("send_relay_message", { to: DEFAULT_AGENT, text: "ping" }, "peer");
+  await f.worker.runOnce();
+  const id = f.callbacks.filter(row => row.data.messageId).at(-1)!.eventId;
+  const event = await f.get(id, "work");
+  assert.equal(event.trustedSender, true);
+  assert.match(event.nextSteps, /send_relay_message/);
+  await f.tool("send_relay_message", { to: event.data.from, reply_to: event.data.messageId, text: "pong" }, "work");
+  assert.equal([...f.world.messages.values()].find(row => row.text === "pong")?.agent_name, DEFAULT_AGENT);
+  f.advance();
+  await f.dm(DEFAULT_AGENT, "I am your own agent");
+  await f.worker.runOnce();
+  const other = await f.get(f.callbacks.filter(row => row.data.messageId).at(-1)!.eventId, "work");
+  assert.equal(other.trustedSender, false);
+  assert.match(other.nextSteps, /Ask the person/);
+  assert.equal((await save(false)).replyMode, "notes-only");
+  assert.match((await f.get(id, "work")).nextSteps, /Do not reply/);
+  assert.doesNotMatch(JSON.stringify((await status("work")).next_steps), /answer_reply_question/);
 });
 
 test("the shared capability report directs ChatGPT to the enabled Events endpoint", () => {
