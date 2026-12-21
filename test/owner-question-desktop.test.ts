@@ -40,7 +40,7 @@ test("Desktop owner questions: the caller's own agent asks, polls and cancels; t
   const agent = await env.desktopIdentity("relay-coder");
   const proof = { requester_agent_id: agent.id, requester_token: agent.token };
   const ask = { question: "Which branch?", severity: "blocking", inbox_version: 1, idempotency_key: "desktop-q1",
-    choices, multi_select: true, allow_other: true, source: { kind: "session", agent_name: "relay-coder", repository: "acme/web" } };
+    choices, multi_select: true, allow_other: true, source: { harness: "claude", session_id: "sess-1", tool: "AskUserQuestion", cwd_label: "acme/web" } };
 
   const created = await env.call("", { ...proof, ...ask });
   assert.equal(created.status, 200, created.raw);
@@ -74,7 +74,7 @@ test("Desktop owner questions: the caller's own agent asks, polls and cancels; t
   const pending = await env.call(`/${created.body.request_id}/read`, proof);
   assert.equal(pending.status, 200, pending.raw);
   assert.equal(pending.body.status, "pending");
-  assert.equal(Object.hasOwn(pending.body, "choice_ids"), false);
+  assert.equal(pending.body.choice_ids, null);
 
   // The owner answers directly with {choice_ids, answer}.
   const answerPath = `${env.base}/delegates/inbox/questions/${created.body.request_id}`;
@@ -86,7 +86,8 @@ test("Desktop owner questions: the caller's own agent asks, polls and cancels; t
   assert.equal(answered.status, 200, answered.raw);
   assert.deepEqual(answered.body.choice_ids, ["main", "next"]);
   assert.equal(answered.body.other, "after the freeze");
-  assert.equal(answered.body.answer, "Use main\nUse next\nafter the freeze");
+  assert.equal(answered.body.answer, "Use main, Use next, after the freeze");
+  assert.equal(answered.body.choice_id, "main");
 
   const polled = await env.call(`/${created.body.request_id}/read`, proof);
   assert.equal(polled.body.status, "answered");

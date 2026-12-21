@@ -5997,8 +5997,9 @@ paths:
       description: |
         relay-node route (Cloud serves the same path): the signed-in Desktop
         puts a question in its owner's inbox for one of the caller's own
-        agents. The bearer is the Desktop sign-in session (Desktop-verified, as
-        for attestation); a CLI login, an enrollment-key session, a workspace
+        agents. The bearer is the Desktop sign-in session, Desktop-verified as
+        for attestation (a headless Desktop signed in with a consented
+        enrollment key is accepted, as there); a plain CLI login, a workspace
         API token or an agent token is 403. The body proves the agent, and
         anything that fails the proof is 403: on a Relaycast install its binding
         must be the caller's and `requester_token` must authenticate as that
@@ -6058,6 +6059,8 @@ paths:
         "401": { description: Missing or invalid bearer }
         "403": { description: "Not a Desktop-verified session, or the requester agent is not the caller's" }
         "404": { description: Not this agent's question }
+        "429": { description: Rate limited }
+        "503": { description: Agent verification (Relaycast or relaygate) is unavailable }
   /api/v1/workspaces/{workspaceId}/owner-inbox/questions/{requestId}/cancel:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -6078,6 +6081,8 @@ paths:
         "401": { description: Missing or invalid bearer }
         "403": { description: "Not a Desktop-verified session, or the requester agent is not the caller's" }
         "404": { description: Not this agent's question }
+        "429": { description: Rate limited }
+        "503": { description: Agent verification (Relaycast or relaygate) is unavailable }
         "409": { description: "already_decided or expired" }
   /api/v1/workspaces/{workspaceId}/messaging/delegation/prompt-delegates:
     parameters:
@@ -13998,9 +14003,9 @@ components:
         multi_select: { type: boolean, description: The owner may pick more than one choice. }
         allow_other: { type: boolean, description: The owner may type a free-text answer. }
         source: { oneOf: [{ $ref: "#/components/schemas/OwnerQuestionSource" }, { type: "null" }] }
-        answer: { type: [string, "null"], description: "Human-owner projection only; review consent never grants answer sharing. For a structured answer, the chosen labels then any typed text, one per line." }
-        choice_ids: { type: array, items: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }, description: "Settled structured answer only: the chosen IDs in the question's order (empty when the owner only typed text). Human-owner and requester projections only." }
-        choice_id: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$", description: Present when exactly one choice was picked. }
+        answer: { type: [string, "null"], description: "Human-owner projection only; review consent never grants answer sharing. For a structured answer, the chosen labels then any typed text, joined with a comma and a space." }
+        choice_ids: { type: [array, "null"], items: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }, description: "The chosen IDs of an answered structured question, in the question's order (empty when the owner only typed text); null otherwise. Human-owner and requester projections only." }
+        choice_id: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$", description: "The first of choice_ids, when any (#466 compatibility)." }
         other: { type: string, description: Free text the owner typed on an allow_other question. }
         actions: { type: array, items: { $ref: "#/components/schemas/DelegationActionRef" } }
         environment: { type: string, pattern: "^[a-z][a-z0-9-]{0,63}$", description: Effective environment for an approval request; included in its confirmation digest. }
@@ -14212,8 +14217,8 @@ components:
         expires_at: { type: string, format: date-time }
         decision: { type: string, enum: [approve, deny, answer] }
         action_digest: { type: string, pattern: "^[a-f0-9]{64}$", description: "Confirm with this digest. A structured answer binds the selection: SHA-256 of the compact JSON [\"owner-inbox-v1-choice\", item_digest, id] for one choice, [\"owner-inbox-v1-other\", item_digest, text] for typed text alone, else [\"owner-inbox-v1-choices\", item_digest, ids, text|null]." }
-        choice_ids: { type: array, items: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }, description: "The selection this card binds: the chosen IDs in the question's order (empty when the owner only typed text). Human-owner and requester projections only." }
-        choice_id: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$", description: Present when exactly one choice was picked. }
+        choice_ids: { type: array, items: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }, description: "The selection this card binds: the chosen IDs in the question's order (empty when the owner only typed text)." }
+        choice_id: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$", description: "The first of choice_ids, when any." }
         other: { type: string, description: Free text the owner typed on an allow_other question. }
         request: { $ref: "#/components/schemas/OwnerInboxItem" }
     DelegationActionClass:
@@ -14366,21 +14371,17 @@ components:
       properties:
         id: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }
         label: { type: string, minLength: 1, maxLength: 200 }
-        description: { type: string, minLength: 1, maxLength: 1000 }
+        description: { type: string, minLength: 1, maxLength: 500 }
     OwnerQuestionSource:
       type: object
       additionalProperties: false
-      minProperties: 1
-      description: Display-only context the asking agent supplied. It is never authority and is not verified.
+      required: [harness]
+      description: Display-only context about the asking harness session. It grants nothing and is not verified.
       properties:
-        kind: { type: string, enum: [agent, session, workflow, task] }
-        label: { type: string, minLength: 1, maxLength: 200 }
-        agent_name: { type: string, minLength: 1, maxLength: 200 }
-        harness: { type: string, minLength: 1, maxLength: 64 }
-        repository: { type: string, minLength: 1, maxLength: 200 }
-        branch: { type: string, minLength: 1, maxLength: 200 }
-        session_id: { type: string, minLength: 1, maxLength: 200 }
-        url: { type: string, format: uri, maxLength: 2000, description: https only }
+        harness: { type: string, minLength: 1, maxLength: 32 }
+        session_id: { type: string, minLength: 1, maxLength: 128 }
+        tool: { type: string, minLength: 1, maxLength: 64 }
+        cwd_label: { type: string, minLength: 1, maxLength: 200 }
     HumanInboxQuestion:
       type: object
       required: [kind, request_id, requester, question, severity, status, answer, created_at, answered_at]
@@ -14400,9 +14401,9 @@ components:
         source: { oneOf: [{ $ref: "#/components/schemas/OwnerQuestionSource" }, { type: "null" }] }
         severity: { type: string, enum: [blocking, urgent, normal] }
         status: { type: string, enum: [pending, answered, expired, cancelled] }
-        answer: { type: [string, "null"], description: "For a structured answer, the chosen labels then any typed text, one per line." }
-        choice_ids: { type: array, items: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }, description: "Settled structured answer only: the chosen IDs in the question's order (empty when the owner only typed text). Human-owner and requester projections only." }
-        choice_id: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$", description: Present when exactly one choice was picked. }
+        answer: { type: [string, "null"], description: "For a structured answer, the chosen labels then any typed text, joined with a comma and a space." }
+        choice_ids: { type: [array, "null"], items: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }, description: "The chosen IDs of an answered structured question, in the question's order (empty when the owner only typed text); null otherwise. Human-owner and requester projections only." }
+        choice_id: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$", description: "The first of choice_ids, when any (#466 compatibility)." }
         other: { type: string, description: Free text the owner typed on an allow_other question. }
         created_at: { type: string, format: date-time }
         answered_at: { type: [string, "null"], format: date-time }

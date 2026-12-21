@@ -189,23 +189,25 @@ export async function runOwnerInboxContract(f) {
   });
   await check("structured choices bind the selected IDs and preserve owner privacy", async () => {
     const choices = [{ id: "main", label: "Use main", description: "The default branch" }, { id: "next", label: "Use next" }];
-    const source = { kind: "session", agent_name: "builder", repository: "acme/web", branch: "feat/x" };
+    const source = { harness: "claude", session_id: "sess-1", tool: "AskUserQuestion", cwd_label: "acme/web" };
     const input = { inbox_version: 1, choices, source, idempotency_key: "choice-replay" };
     await assert.rejects(f.question({ choices }), error("invalid_choices", 400));
     await assert.rejects(f.question({ inbox_version: 1, choices: [choices[0], choices[0]] }), error("invalid_choices", 400));
     await assert.rejects(f.question({ inbox_version: 1, choices: [choices[0]] }), error("invalid_choices", 400));
     await assert.rejects(f.question({ inbox_version: 1, multi_select: true }), error("invalid_choices", 400));
     await assert.rejects(f.question({ inbox_version: 1, allow_other: true }), error("invalid_choices", 400));
+    await assert.rejects(f.question({ inbox_version: 1, choices: [{ ...choices[0], description: "d".repeat(501) }, choices[1]] }), error("invalid_choices", 400));
+    await assert.rejects(f.question({ inbox_version: 1, choices, source: { session_id: "sess-1" } }), error("invalid_choices", 400));
     const q = await f.question(input);
     assert.equal((await f.question(input)).request_id, q.request_id);
-    for (const changed of [{ choices: choices.toReversed() }, { multi_select: true }, { allow_other: true }, { source: { ...source, branch: "main" } }]) {
+    for (const changed of [{ choices: choices.toReversed() }, { multi_select: true }, { allow_other: true }, { source: { ...source, cwd_label: "acme/api" } }]) {
       await assert.rejects(f.question({ ...input, ...changed }), f.isQuestionConflict);
     }
     const item = await f.get(q.request_id, "owner");
     assert.deepEqual(item.choices, choices); assert.deepEqual(item.source, source);
     assert.equal(item.multi_select, false); assert.equal(item.allow_other, false);
     const pending = await f.pollQuestion(q.request_id);
-    assert.deepEqual(pending.choices, choices); assert.equal(Object.hasOwn(pending, "choice_ids"), false);
+    assert.deepEqual(pending.choices, choices); assert.equal(pending.choice_ids, null); assert.equal(Object.hasOwn(pending, "choice_id"), false);
     await assert.rejects(f.prepare(q.request_id, "owner", "answer", item.action_digest, "Use main"), error("invalid_choice", 400));
     await assert.rejects(f.prepare(q.request_id, "owner", "answer", item.action_digest, undefined, "absent"), error("invalid_choice", 400));
     await assert.rejects(f.prepare(q.request_id, "owner", "answer", item.action_digest, "Use main", "main"), error("invalid_choice", 400));
@@ -242,10 +244,10 @@ export async function runOwnerInboxContract(f) {
     await assert.rejects(f.prepare(multi.request_id, "owner", "answer", item.action_digest), error("invalid_choice", 400));
     // IDs settle in the question's order, whatever order the client sent.
     const card = await f.prepare(multi.request_id, "owner", "answer", item.action_digest, "ship both", undefined, ["c", "a"]);
-    assert.deepEqual(card.choice_ids, ["a", "c"]); assert.equal(Object.hasOwn(card, "choice_id"), false); assert.equal(card.other, "ship both");
+    assert.deepEqual(card.choice_ids, ["a", "c"]); assert.equal(card.choice_id, "a"); assert.equal(card.other, "ship both");
     const settled = await f.confirm(multi.request_id, "owner", card);
     assert.deepEqual(settled.choice_ids, ["a", "c"]); assert.equal(settled.other, "ship both");
-    assert.equal(settled.answer, "Alpha\nGamma\nship both");
+    assert.equal(settled.answer, "Alpha, Gamma, ship both"); assert.equal(settled.choice_id, "a");
     const polled = await f.pollQuestion(multi.request_id);
     assert.deepEqual(polled.choice_ids, ["a", "c"]); assert.equal(polled.other, "ship both");
 
@@ -263,13 +265,13 @@ export async function runOwnerInboxContract(f) {
     await assert.rejects(f.legacyAnswer(direct.request_id, { answer: "free text" }), error("invalid_choice", 400));
     await assert.rejects(f.legacyAnswer(direct.request_id, { choice_ids: ["nope"] }), error("invalid_choice", 400));
     const answered = await f.legacyAnswer(direct.request_id, { choice_ids: ["b", "a"] });
-    assert.deepEqual(answered.choice_ids, ["a", "b"]); assert.equal(answered.answer, "Alpha\nBeta");
+    assert.deepEqual(answered.choice_ids, ["a", "b"]); assert.equal(answered.answer, "Alpha, Beta");
     assert.deepEqual((await f.legacyAnswer(direct.request_id, { choice_ids: ["a", "b"] })).choice_ids, ["a", "b"]);
     await assert.rejects(f.legacyAnswer(direct.request_id, { choice_ids: ["a"] }), f.isQuestionConflict);
     const plain = await f.question({ inbox_version: 1 });
     await assert.rejects(f.legacyAnswer(plain.request_id, { choice_ids: ["a"] }), error("invalid_choice", 400));
     assert.equal((await f.legacyAnswer(plain.request_id, { answer: "plain" })).answer, "plain");
-    assert.equal(Object.hasOwn(await f.pollQuestion(plain.request_id), "choice_ids"), false);
+    assert.equal((await f.pollQuestion(plain.request_id)).choice_ids, null);
   });
   await check("question lifetime migration",async()=>{
     const legacy=await f.question({});assert.equal(legacy.expires_at,null);

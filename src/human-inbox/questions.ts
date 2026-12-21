@@ -277,6 +277,13 @@ export async function answerQuestion(database: Database, owner: Owner, questionI
     const question = view(existing, now);
     if (question.status === "cancelled") throw new InboxKeyConflict();
     if (question.status === "expired") throw new InboxQuestionExpired();
+    // An older server may have settled a structured question as free text (no
+    // choice_ids) during a rolling upgrade: an exact replay of that answer is
+    // the same answer, not a new selection.
+    if (question.status === "answered" && existing.choices !== null && existing.choice_ids === null) {
+      if (body.choice_ids !== undefined || body.answer?.trim() !== existing.answer) throw new InboxKeyConflict();
+      return question;
+    }
     const selection = resolveSelection(existing, body);
     if (!selection) throw new InboxError(existing.choices !== null || body.choice_ids !== undefined ? "invalid_choice" : "invalid_answer", 400);
     const structured = existing.choices !== null;

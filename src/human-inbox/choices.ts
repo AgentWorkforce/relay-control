@@ -19,22 +19,19 @@ export const choiceIdSchema = z.string().regex(CHOICE_ID);
 export const choiceSchema = z.object({
   id: choiceIdSchema,
   label: text(200),
-  description: text(1_000).optional(),
+  description: text(500).optional(),
 }).strict();
 export type InboxChoice = z.infer<typeof choiceSchema>;
 export const questionChoicesSchema = z.array(choiceSchema).min(2).max(10)
   .refine(choices => new Set(choices.map(choice => choice.id)).size === choices.length, "Choice IDs must be unique");
 
+/** Which harness session asked, for display only: it grants nothing. */
 export const questionSourceSchema = z.object({
-  kind: z.enum(["agent", "session", "workflow", "task"]).optional(),
-  label: text(200).optional(),
-  agent_name: text(200).optional(),
-  harness: text(64).optional(),
-  repository: text(200).optional(),
-  branch: text(200).optional(),
-  session_id: text(200).optional(),
-  url: z.string().url().max(2_000).refine(value => /^https:\/\//u.test(value), "Use an https URL").optional(),
-}).strict().refine(source => Object.keys(source).length > 0, "Source needs at least one field");
+  harness: text(32),
+  session_id: text(128).optional(),
+  tool: text(64).optional(),
+  cwd_label: text(200).optional(),
+}).strict();
 export type InboxQuestionSource = z.infer<typeof questionSourceSchema>;
 
 /** The structured fields a question is created with. All are optional and absent means free text. */
@@ -43,7 +40,7 @@ export const questionShapeInput = {
     .describe("Ordered options (2-10) for the owner to pick from: {id, label, description?}. Requires inbox_version 1."),
   multi_select: z.boolean().optional().describe("Let the owner pick more than one choice. Requires choices."),
   allow_other: z.boolean().optional().describe("Also let the owner type a free-text answer. Requires choices."),
-  source: questionSourceSchema.optional().describe("Display-only metadata about where this question comes from, such as the repository, branch or session."),
+  source: questionSourceSchema.optional().describe("Display-only context: {harness, session_id?, tool?, cwd_label?}. It grants nothing."),
 };
 export type QuestionShape = {
   choices: InboxChoice[] | null; multi_select: boolean; allow_other: boolean; source: InboxQuestionSource | null;
@@ -104,7 +101,7 @@ export function resolveSelection(row: Record<string, unknown>,
   if (row.multi_select !== true && requested.length + (other === null ? 0 : 1) > 1) return null;
   const selected = choices.filter(choice => requested.includes(choice.id));
   return { choiceIds: selected.map(choice => choice.id), other,
-    answer: [...selected.map(choice => choice.label), ...(other === null ? [] : [other])].join("\n") };
+    answer: [...selected.map(choice => choice.label), ...(other === null ? [] : [other])].join(", ") };
 }
 
 const sha256 = (value: unknown): string => createHash("sha256").update(JSON.stringify(value)).digest("hex");
@@ -121,12 +118,16 @@ export function selectionDigest(requestDigest: string, selection: Pick<ChoiceSel
   return sha256(["owner-inbox-v1-choices", requestDigest, selection.choiceIds, selection.other]);
 }
 
-/** Owner and requester projection of a settled structured answer. */
+/**
+ * Owner and requester projection of the answer's selection: `choice_ids` is
+ * null until a structured question is answered (and always for free text);
+ * `choice_id` is its first ID (#466 compatibility); `other` is typed text.
+ */
 export function selectionView(row: Record<string, unknown>): Record<string, unknown> {
-  if (row.choices == null || row.answer == null) return {};
-  const ids = Array.isArray(row.choice_ids) ? row.choice_ids as string[] : typeof row.choice_id === "string" ? [row.choice_id] : [];
-  return { choice_ids: ids, ...(ids.length === 1 ? { choice_id: ids[0] } : {}),
-    ...(typeof row.answer_other === "string" ? { other: row.answer_other } : {}) };
+  const ids = row.choices == null || row.answer == null ? null
+    : Array.isArray(row.choice_ids) ? row.choice_ids as string[] : [];
+  return { choice_ids: ids, ...(ids?.length ? { choice_id: ids[0] } : {}),
+    ...(ids && typeof row.answer_other === "string" ? { other: row.answer_other } : {}) };
 }
 
 /** Question-shape fields every projection shows (reviewers included: these are the question, not the answer). */

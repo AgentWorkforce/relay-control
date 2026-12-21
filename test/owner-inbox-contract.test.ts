@@ -51,6 +51,13 @@ test("owner-inbox v1 shared contract, Control adapter and production stores", as
     audit: async () => (await db.query("SELECT event,data FROM delegation_audit_events ORDER BY id")).rows,
     outboxCount: async (id:string) => Number((await db.query<{n:string}>("SELECT count(*)::text n FROM human_inbox_outbox WHERE request_id=$1",[id])).rows[0]!.n),
   };
+  // Rolling upgrade: an older server settled a structured question as free text; an exact replay is accepted, anything else conflicts.
+  const legacySettled = await f.question({ inbox_version: 1, choices: [{ id: "a", label: "A" }, { id: "b", label: "B" }] });
+  await db.query("UPDATE human_inbox_questions SET answer=$2, answered_at=$3 WHERE id=$1", [legacySettled.request_id, "Legacy text", new Date(time)]);
+  const replayed = (await f.legacyAnswer(legacySettled.request_id, { answer: " Legacy text " })) as Record<string, unknown>;
+  assert.equal(replayed.answer, "Legacy text"); assert.deepEqual(replayed.choice_ids, []);
+  await assert.rejects(f.legacyAnswer(legacySettled.request_id, { answer: "Other text" }), InboxKeyConflict);
+  await assert.rejects(f.legacyAnswer(legacySettled.request_id, { choice_ids: ["a"] }), InboxKeyConflict);
   const checked = await runOwnerInboxContract(f); assert.ok(checked.length >= 12);
   t.diagnostic(checked.join("; "));
   assert.ok((await f.audit()).some(e=>e.event === "human_inbox.confirmation_refused"));

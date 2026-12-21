@@ -260,7 +260,7 @@ export class OwnerInbox {
       await this.deps.audit(tx, owner, "human_inbox.confirmation_prepared", actor, { request_id: id, confirmation_id: confirmationId, action_digest: actionDigest, decision: input.decision });
       return { confirmation_id: confirmationId, confirmation_token: token, expires_at: expires.toISOString(),
         decision: input.decision, action_digest: actionDigest,
-        ...(structured ? { choice_ids: selection!.choiceIds, ...(selection!.choiceIds.length === 1 ? { choice_id: selection!.choiceIds[0] } : {}),
+        ...(structured ? { choice_ids: selection!.choiceIds, ...(selection!.choiceIds.length ? { choice_id: selection!.choiceIds[0] } : {}),
           ...(selection!.other === null ? {} : { other: selection!.other }) } : {}),
         request: this.view(row, owner, actor, now) };
     });
