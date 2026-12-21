@@ -145,6 +145,8 @@ export type DelegationRoutesInput = {
   /** Server-held key for keyed quote digests (§8). */
   quoteKey: Buffer;
   relaycast: RelaycastClient;
+  /** Gate-only installs: a client bound to relaygate, whose whoami proves an rg_ agent token. */
+  relaygate?: RelaycastClient;
   signer: DelegationSigner | null;
   gateOnly: boolean;
   browserOrigins: readonly string[];
@@ -502,11 +504,12 @@ export function isDelegationPath(path: string): boolean {
 }
 
 /**
- * Desktop owner questions (relay-node): the signed-in Desktop asks its owner,
- * reads the answer and cancels, for one of the caller's own agents. The
- * caller's Desktop-verified bearer is the owner; the body proves the agent.
+ * Desktop owner questions (relay-node, Cloud's twin at the same paths): the
+ * signed-in Desktop asks its owner, reads the answer and cancels, for one of
+ * the caller's own agents. The caller's Desktop-verified bearer is the owner;
+ * the body proves the agent with its own token (never logged or stored).
  */
-const DESKTOP_OWNER_QUESTION_PATH = /^\/api\/v1\/workspaces\/([^/]+)\/messaging\/owner-questions(?:\/([^/]+)\/(read|cancel))?$/;
+const DESKTOP_OWNER_QUESTION_PATH = /^\/api\/v1\/workspaces\/([^/]+)\/owner-inbox\/questions(?:\/([^/]+)\/(read|cancel))?$/;
 const desktopRequesterShape = {
   requester_agent_id: z.string().min(1).max(128),
   requester_token: z.string().min(1).max(4096),
@@ -647,6 +650,55 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
     const workspace = await memberWorkspace(principal, workspaceId);
     return { principal, workspace,
       stillAuthorized: async (executor?: SqlExecutor) => desktopVerified(await sessionFacts(token, executor, Boolean(executor)), true) };
+  }
+
+  /**
+   * The owner-inbox Desktop routes: the same Desktop-verified bearer as
+   * desktopCaller, with membership read without provisioning a Relaycast
+   * binding, so a gate-only install answers too.
+   */
+  async function desktopInboxCaller(request: IncomingMessage, workspaceId: string) {
+    const token = bearer(request);
+    if (!token) return fail("unauthorized", "Unauthorized", 401);
+    const principal = await input.authenticateAccessToken(token);
+    if (!principal) return fail("unauthorized", "Unauthorized", 401);
+    if (!desktopVerified(await sessionFacts(token), true)) fail("forbidden", "Forbidden", 403);
+    await memberWorkspaceId(principal, workspaceId);
+    return { principal,
+      stillAuthorized: async (executor?: SqlExecutor) => desktopVerified(await sessionFacts(token, executor, Boolean(executor)), true) };
+  }
+
+  /**
+   * The requester is the caller's own agent, proven by its token. A Relaycast
+   * install uses the attestation proof (proveCallerAgent: the caller's binding
+   * and a token that authenticates as exactly that agent). A gate-only install
+   * holds rg_ tokens Relaycast does not accept: the agent must be one of the
+   * caller's synced Desktop identities, and relaygate's whoami must name that
+   * agent id and name (and the caller, when relaygate reports a user). Null is
+   * any refusal, so a foreign agent and a missing one look the same; an
+   * upstream outage throws.
+   */
+  async function proveInboxRequester(principal: Principal, workspaceId: string, agentId: string, token: string):
+    Promise<{ agentId: string; name: string } | null> {
+    if (!input.gateOnly) {
+      const workspace = await memberWorkspace(principal, workspaceId);
+      const bound = await proveCallerAgent(deps, { workspace, callerUserId: principal.userId, recipientAgentId: agentId, recipientToken: token });
+      return bound && { agentId: bound.agentId, name: bound.name };
+    }
+    if (!input.relaygate) throw new Error("relaygate client is not configured");
+    const rows = (await input.database.query<{ agent_name: string }>(
+      `SELECT agent_name FROM desktop_relay_identities WHERE workspace_id = $1 AND user_id = $2 AND agent_remote_id = $3`,
+      [workspaceId, principal.userId, agentId])).rows;
+    if (rows.length !== 1) return null;
+    let who: Awaited<ReturnType<RelaycastClient["whoami"]>>;
+    try {
+      who = await input.relaygate.whoami(token);
+    } catch (error) {
+      if (error instanceof RelaycastCallError && [401, 403, 404].includes(error.status)) return null;
+      throw error;
+    }
+    if (who.agentId !== agentId || who.name !== rows[0]!.agent_name || (who.userId !== null && who.userId !== principal.userId)) return null;
+    return { agentId, name: who.name };
   }
 
   /**
@@ -857,22 +909,21 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       }
       const requestId = desktopQuestion[2], verb = desktopQuestion[3];
       if (requestId !== undefined && !questionIdSchema.safeParse(requestId).success) fail("not_found", "Question not found", 404);
-      const caller = await desktopCaller(request, workspaceId);
+      const caller = await desktopInboxCaller(request, workspaceId);
       input.rateLimit(response, `owner-question-desktop:${caller.principal.userId}`, AGENT_ROUTE_RATE);
       const raw = await readJson(request);
       const body = requestId === undefined ? parse(desktopQuestionBody, raw, "Invalid question") : parse(desktopRequesterBody, raw, "Invalid request");
       const { requester_agent_id: requesterAgentId, requester_token: requesterToken, ...question } = body as z.infer<typeof desktopQuestionBody>;
-      let agent: Awaited<ReturnType<typeof proveCallerAgent>>;
+      let agent: { agentId: string; name: string } | null;
       try {
-        agent = await proveCallerAgent(deps, { workspace: caller.workspace, callerUserId: caller.principal.userId,
-          recipientAgentId: requesterAgentId, recipientToken: requesterToken });
+        agent = await proveInboxRequester(caller.principal, workspaceId, requesterAgentId, requesterToken);
       } catch (error) {
         logUnavailable("owner_question", error, { workspaceId });
-        return UNAVAILABLE();
+        return fail("unavailable", "Agent verification is unavailable; retry shortly", 503);
       }
       if (!agent) return fail("forbidden", "The requester agent is not yours", 403);
       // Re-prove the Desktop session under the owner's membership lock before anything is written or read.
-      const owner = { workspaceId: caller.workspace.id, ownerUserId: caller.principal.userId,
+      const owner = { workspaceId, ownerUserId: caller.principal.userId,
         verifyCustody: (tx: SqlExecutor) => caller.stillAuthorized(tx) };
       const json = (status: number, result: unknown) => input.json(response, status, result, true);
       try {

@@ -5988,19 +5988,24 @@ paths:
         "401": { description: "`unauthorized`" }
         "403": { description: "`forbidden` or `csrf_rejected`" }
         "404": { description: "`not_found`: no quote of the caller's for that message" }
-  /api/v1/workspaces/{workspaceId}/messaging/owner-questions:
+  /api/v1/workspaces/{workspaceId}/owner-inbox/questions:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
     post:
       operationId: askOwnerQuestionFromDesktop
       tags: [Owner delegates]
       description: |
-        relay-node route: the signed-in Desktop puts a question in its owner's
-        inbox for one of the caller's own agents. The bearer is the Desktop
-        sign-in session (Desktop-verified, as for attestation); a CLI login,
-        an enrollment-key session, a workspace API token or an agent token is
-        403. The body proves the agent: its binding must be the caller's and
-        `requester_token` must authenticate as that exact agent, otherwise 403.
+        relay-node route (Cloud serves the same path): the signed-in Desktop
+        puts a question in its owner's inbox for one of the caller's own
+        agents. The bearer is the Desktop sign-in session (Desktop-verified, as
+        for attestation); a CLI login, an enrollment-key session, a workspace
+        API token or an agent token is 403. The body proves the agent, and
+        anything that fails the proof is 403: on a Relaycast install its binding
+        must be the caller's and `requester_token` must authenticate as that
+        exact agent; on a gate-only install it must be one of the caller's
+        synced Desktop identities and relaygate's whoami for the `rg_` token
+        must name that agent (and the caller, when relaygate reports a user).
+        A verification outage is 503. The token is never logged or stored.
         The question goes to the caller. Fields and replay rules are those of
         the `ask_owner_question` MCP tool; a replay returns the stored question.
       security:
@@ -6032,7 +6037,8 @@ paths:
         "403": { description: "Not a Desktop-verified session, or the requester agent is not the caller's" }
         "409": { description: "idempotency_conflict: the key was used for a different question, severity, choices, source or lifetime" }
         "429": { description: Pending-question or creation-rate limit }
-  /api/v1/workspaces/{workspaceId}/messaging/owner-questions/{requestId}/read:
+        "503": { description: Agent verification (Relaycast or relaygate) is unavailable }
+  /api/v1/workspaces/{workspaceId}/owner-inbox/questions/{requestId}/read:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
       - { name: requestId, in: path, required: true, schema: { type: string, pattern: "^huq_[A-Za-z0-9]{8,64}$" } }
@@ -6052,7 +6058,7 @@ paths:
         "401": { description: Missing or invalid bearer }
         "403": { description: "Not a Desktop-verified session, or the requester agent is not the caller's" }
         "404": { description: Not this agent's question }
-  /api/v1/workspaces/{workspaceId}/messaging/owner-questions/{requestId}/cancel:
+  /api/v1/workspaces/{workspaceId}/owner-inbox/questions/{requestId}/cancel:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
       - { name: requestId, in: path, required: true, schema: { type: string, pattern: "^huq_[A-Za-z0-9]{8,64}$" } }
