@@ -5,6 +5,10 @@ import { encryptSecret } from "../src/crypto.js";
 import { copilotDesktopSetup, type DesktopGate } from "./support/copilot-desktop.js";
 import { request } from "./support/harness.js";
 
+// The owner-question socket relay-node calls (Cloud's twin: cloud#7058):
+// POST /cloud/api/v1/workspaces/{id}/messaging/owner-questions with the
+// Desktop bearer and {agent_id, agent_token}; create, read or cancel by body.
+
 const KEYRING = { active: { id: "test-key", key: Buffer.alloc(32, 7) } };
 
 async function setup(t: TestContext, gate?: DesktopGate) {
@@ -24,8 +28,8 @@ async function setup(t: TestContext, gate?: DesktopGate) {
     );
     return agent;
   }
-  const call = (path: string, body: unknown, token = desktop.accessToken) =>
-    request(env.origin, `/cloud${base}/owner-inbox/questions${path}`, { method: "POST", token, body });
+  const call = (body: unknown, token: string | undefined = desktop.accessToken, method = "POST") =>
+    request(env.origin, `/cloud${base}/messaging/owner-questions`, { method, ...(token ? { token } : {}), ...(method === "POST" ? { body } : {}) });
   return { ...env, desktop, base, desktopIdentity, call };
 }
 
@@ -35,49 +39,48 @@ const choices = [
   { id: "both", label: "Both" },
 ];
 
-test("Desktop owner questions: the caller's own agent asks, polls and cancels; the owner answers with choice_ids", async t => {
+test("owner-question socket: the caller's own agent asks, reads and cancels; the owner answers with choice_ids", async t => {
   const env = await setup(t);
   const agent = await env.desktopIdentity("relay-coder");
-  const proof = { requester_agent_id: agent.id, requester_token: agent.token };
-  const ask = { question: "Which branch?", severity: "blocking", inbox_version: 1, idempotency_key: "desktop-q1",
+  const creds = { agent_id: agent.id, agent_token: agent.token };
+  const ask = { question: "Which branch?", severity: "blocking", idempotency_key: "desktop-q1",
     choices, multi_select: true, allow_other: true, source: { harness: "claude", session_id: "sess-1", tool: "AskUserQuestion", cwd_label: "acme/web" } };
 
-  const created = await env.call("", { ...proof, ...ask });
+  const created = await env.call({ ...creds, ...ask });
   assert.equal(created.status, 200, created.raw);
-  assert.match(created.body.request_id, /^huq_/u);
-  assert.equal(created.body.status, "pending");
-  assert.deepEqual(created.body.requester, { agent_id: agent.id, name: "relay-coder" });
-  assert.deepEqual(created.body.choices, choices);
-  assert.equal(created.body.multi_select, true);
-  assert.equal(created.body.allow_other, true);
-  assert.deepEqual(created.body.source, ask.source);
-  const replay = await env.call("", { ...proof, ...ask });
-  assert.equal(replay.body.request_id, created.body.request_id);
-  const conflict = await env.call("", { ...proof, ...ask, multi_select: false });
+  const view = created.body.data;
+  assert.match(view.request_id, /^huq_/u);
+  assert.equal(view.status, "pending");
+  assert.equal(view.choice_ids, null);
+  assert.deepEqual(view.requester, { agent_id: agent.id, name: "relay-coder" });
+  assert.deepEqual(view.choices, choices);
+  assert.equal(view.multi_select, true);
+  assert.equal(view.allow_other, true);
+  assert.deepEqual(view.source, ask.source);
+  // inbox_version defaults to 1 on the socket: a 60-minute deadline.
+  assert.equal(Date.parse(view.expires_at) - Date.parse(view.created_at), 3_600_000);
+  assert.equal((await env.call({ ...creds, ...ask })).body.data.request_id, view.request_id);
+  const conflict = await env.call({ ...creds, ...ask, multi_select: false });
   assert.equal(conflict.status, 409, conflict.raw);
-  assert.equal(conflict.body.code, "idempotency_conflict");
-  const invalid = await env.call("", { ...proof, ...ask, idempotency_key: "desktop-q2", inbox_version: undefined });
+  assert.deepEqual(conflict.body.error.code, "idempotency_conflict");
+  const invalid = await env.call({ ...creds, ...ask, idempotency_key: "desktop-q2", choices: [choices[0]] });
   assert.equal(invalid.status, 400, invalid.raw);
-  assert.equal(invalid.body.code, "invalid_choices");
+  assert.equal(invalid.body.error.code, "invalid_owner_question");
 
   // The owner's inbox (same Desktop bearer) shows the structured question.
   const inbox = await request(env.origin, `${env.base}/delegates/inbox?inbox_version=1`, { token: env.desktop.accessToken });
   assert.equal(inbox.status, 200, inbox.raw);
-  const item = inbox.body.items.find((row: { request_id: string }) => row.request_id === created.body.request_id);
+  const item = inbox.body.items.find((row: { request_id: string }) => row.request_id === view.request_id);
   assert.deepEqual(item.choices, choices);
   assert.equal(item.multi_select, true);
   assert.deepEqual(item.source, ask.source);
-  const legacyInbox = await request(env.origin, `${env.base}/delegates/inbox`, { token: env.desktop.accessToken });
-  assert.deepEqual(legacyInbox.body.items.find((row: { request_id: string }) => row.request_id === created.body.request_id).choices, choices);
 
-  // Pending poll.
-  const pending = await env.call(`/${created.body.request_id}/read`, proof);
+  const pending = await env.call({ ...creds, request_id: view.request_id });
   assert.equal(pending.status, 200, pending.raw);
-  assert.equal(pending.body.status, "pending");
-  assert.equal(pending.body.choice_ids, null);
+  assert.equal(pending.body.data.status, "pending");
 
   // The owner answers directly with {choice_ids, answer}.
-  const answerPath = `${env.base}/delegates/inbox/questions/${created.body.request_id}`;
+  const answerPath = `${env.base}/delegates/inbox/questions/${view.request_id}`;
   const badChoice = await request(env.origin, answerPath, { method: "POST", token: env.desktop.accessToken, body: { choice_ids: ["nope"] } });
   assert.equal(badChoice.status, 400, badChoice.raw);
   assert.equal(badChoice.body.code, "invalid_choice");
@@ -85,71 +88,55 @@ test("Desktop owner questions: the caller's own agent asks, polls and cancels; t
     body: { choice_ids: ["next", "main"], answer: "after the freeze" } });
   assert.equal(answered.status, 200, answered.raw);
   assert.deepEqual(answered.body.choice_ids, ["main", "next"]);
-  assert.equal(answered.body.other, "after the freeze");
   assert.equal(answered.body.answer, "Use main, Use next, after the freeze");
-  assert.equal(answered.body.choice_id, "main");
 
-  // The owner's own poll: GET with the Desktop bearer alone, no agent proof.
-  const poll = (id: string, token = env.desktop.accessToken) =>
-    request(env.origin, `/cloud${env.base}/owner-inbox/questions/${id}`, { token });
-  const ownerPoll = await poll(created.body.request_id);
-  assert.equal(ownerPoll.status, 200, ownerPoll.raw);
-  assert.equal(ownerPoll.body.status, "answered");
-  assert.deepEqual(ownerPoll.body.choice_ids, ["main", "next"]);
-  assert.equal(ownerPoll.body.choice_id, "main");
-  assert.equal(ownerPoll.body.answer, "Use main, Use next, after the freeze");
-  assert.equal((await poll(created.body.request_id, await env.deviceLogin())).status, 403);
-  assert.equal((await poll("huq_doesnotexist1")).status, 404);
-  assert.equal((await env.call(`/${created.body.request_id}`, proof)).status, 405);
-  const polled = await env.call(`/${created.body.request_id}/read`, proof);
-  assert.equal(polled.body.status, "answered");
-  assert.deepEqual(polled.body.choice_ids, ["main", "next"]);
-  assert.equal(polled.body.other, "after the freeze");
+  const polled = await env.call({ ...creds, request_id: view.request_id });
+  assert.equal(polled.body.data.status, "answered");
+  assert.deepEqual(polled.body.data.choice_ids, ["main", "next"]);
+  assert.equal(polled.body.data.choice_id, "main");
+  assert.equal(polled.body.data.other, "after the freeze");
+  assert.equal(polled.body.data.answer, "Use main, Use next, after the freeze");
 
-  // Cancel is the requester's own.
-  const second = await env.call("", { ...proof, question: "Ship it?", severity: "normal", inbox_version: 1, idempotency_key: "desktop-q3",
+  // Cancel is the requester's own; a later read is 410.
+  const second = await env.call({ ...creds, question: "Ship it?", severity: "normal", idempotency_key: "desktop-q3",
     choices: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] });
-  const cancelled = await env.call(`/${second.body.request_id}/cancel`, proof);
+  const cancelled = await env.call({ ...creds, request_id: second.body.data.request_id, cancel: true });
   assert.equal(cancelled.status, 200, cancelled.raw);
-  assert.equal(cancelled.body.status, "cancelled");
-  assert.equal((await env.call(`/${second.body.request_id}/cancel`, proof)).status, 409);
+  assert.equal(cancelled.body.data.status, "cancelled");
+  assert.equal((await env.call({ ...creds, request_id: second.body.data.request_id, cancel: true })).status, 409);
+  const gone = await env.call({ ...creds, request_id: second.body.data.request_id });
+  assert.equal(gone.status, 410, gone.raw);
+  assert.equal(gone.body.error.code, "question_cancelled");
 });
 
-test("Desktop owner questions refuse another person's agent, a wrong token and a non-Desktop credential", async t => {
+test("owner-question socket refuses another person's agent, a wrong token and a non-Desktop credential", async t => {
   const env = await setup(t);
   const agent = await env.desktopIdentity("relay-coder");
   const bobId = await env.addMember("bob@acme.test");
   const bobsAgent = await env.desktopIdentity("bob-session", bobId);
-  const ask = { question: "Which branch?", severity: "normal", idempotency_key: "k1" };
+  const ask = { question: "Which branch?", severity: "urgent", idempotency_key: "k1" };
 
-  const notMine = await env.call("", { requester_agent_id: bobsAgent.id, requester_token: bobsAgent.token, ...ask });
+  const notMine = await env.call({ agent_id: bobsAgent.id, agent_token: bobsAgent.token, ...ask });
   assert.equal(notMine.status, 403, notMine.raw);
-  assert.deepEqual(notMine.body, { error: "The requester agent is not yours", code: "forbidden" });
-  const wrongToken = await env.call("", { requester_agent_id: agent.id, requester_token: "at_wrong_token_value", ...ask });
-  assert.equal(wrongToken.status, 403, wrongToken.raw);
-  const cli = await env.call("", { requester_agent_id: agent.id, requester_token: agent.token, ...ask }, await env.deviceLogin());
-  assert.equal(cli.status, 403, cli.raw);
-  const anonymous = await request(env.origin, `${env.base}/owner-inbox/questions`, { method: "POST",
-    body: { requester_agent_id: agent.id, requester_token: agent.token, ...ask } });
-  assert.equal(anonymous.status, 401, anonymous.raw);
-  const unknownField = await env.call("", { requester_agent_id: agent.id, requester_token: agent.token, ...ask, owner_user_id: bobId });
+  assert.deepEqual(notMine.body, { error: { code: "invalid_agent", message: "The agent credential does not match this workspace and agent." } });
+  assert.equal((await env.call({ agent_id: agent.id, agent_token: "at_wrong_token_value", ...ask })).status, 403);
+  assert.equal((await env.call({ agent_id: agent.id, agent_token: agent.token, ...ask }, await env.deviceLogin())).status, 403);
+  assert.equal((await env.call({ agent_id: agent.id, agent_token: agent.token, ...ask }, "")).status, 401);
+  const unknownField = await env.call({ agent_id: agent.id, agent_token: agent.token, ...ask, owner_user_id: bobId });
   assert.equal(unknownField.status, 400, unknownField.raw);
-  assert.equal((await request(env.origin, `${env.base}/owner-inbox/questions`, { token: env.desktop.accessToken })).status, 405);
+  assert.equal((await env.call(undefined, env.desktop.accessToken, "GET")).status, 405);
 
-  // Bob's own question is invisible to the owner's agent, and vice versa.
+  // Bob's question is invisible to the owner's agent.
   const bobDesktop = await env.desktopSignIn({ hostName: "bob-box", userId: bobId });
-  const bobs = await env.call("", { requester_agent_id: bobsAgent.id, requester_token: bobsAgent.token, ...ask }, bobDesktop.accessToken);
+  const bobs = await env.call({ agent_id: bobsAgent.id, agent_token: bobsAgent.token, ...ask }, bobDesktop.accessToken);
   assert.equal(bobs.status, 200, bobs.raw);
-  const read = await env.call(`/${bobs.body.request_id}/read`, { requester_agent_id: agent.id, requester_token: agent.token });
+  const read = await env.call({ agent_id: agent.id, agent_token: agent.token, request_id: bobs.body.data.request_id });
   assert.equal(read.status, 404, read.raw);
-  // The owner's poll of another person's question looks missing; Bob reads his own.
-  const ownerPoll = await request(env.origin, `/cloud${env.base}/owner-inbox/questions/${bobs.body.request_id}`, { token: env.desktop.accessToken });
-  assert.equal(ownerPoll.status, 404, ownerPoll.raw);
-  const bobPoll = await request(env.origin, `/cloud${env.base}/owner-inbox/questions/${bobs.body.request_id}`, { token: bobDesktop.accessToken });
-  assert.equal(bobPoll.status, 200, bobPoll.raw);
-  assert.equal(bobPoll.body.choice_ids, null);
-  const malformed = await env.call("/huq_bad!/read", { requester_agent_id: agent.id, requester_token: agent.token });
-  assert.equal(malformed.status, 404, malformed.raw);
+  const cancel = await env.call({ agent_id: agent.id, agent_token: agent.token, request_id: bobs.body.data.request_id, cancel: true });
+  assert.equal(cancel.status, 404, cancel.raw);
+  // The old owner-inbox/questions paths are not served.
+  assert.equal((await request(env.origin, `/cloud${env.base}/owner-inbox/questions`, { method: "POST", token: env.desktop.accessToken,
+    body: { agent_id: agent.id, agent_token: agent.token, ...ask } })).status, 404);
 });
 
 const GATE = "https://gate.selfhosted.test";
@@ -173,7 +160,7 @@ function relaygate() {
   return { gate, tokens, state };
 }
 
-test("Desktop owner questions work on a gate-only install, proven by relaygate whoami", async t => {
+test("owner-question socket works on a gate-only install, proven by relaygate whoami", async t => {
   const { gate, tokens, state } = relaygate();
   const env = await setup(t, gate);
   const bobId = await env.addMember("bob@acme.test");
@@ -186,36 +173,34 @@ test("Desktop owner questions work on a gate-only install, proven by relaygate w
       [randomUUID(), env.workspaceId, env.orgId, userId, randomUUID(), name, agentId, `${name}@gate`,
         encryptSecret(`rg_${name}`, KEYRING.active)]);
     tokens.set(`rg_${name}`, { agent_id: agentId, name, user_id: userId });
-    return { requester_agent_id: agentId, requester_token: `rg_${name}` };
+    return { agent_id: agentId, agent_token: `rg_${name}` };
   };
   const mine = await identity("gate-coder", "rga_coder", env.ownerId);
   const bobs = await identity("bob-coder", "rga_bob", bobId);
-  const ask = { question: "Ship it?", severity: "urgent", inbox_version: 1, idempotency_key: "gate-1",
+  const ask = { question: "Ship it?", severity: "urgent", idempotency_key: "gate-1",
     choices: [{ id: "yes", label: "Yes" }, { id: "no", label: "No" }] };
 
-  const created = await env.call("", { ...mine, ...ask });
+  const created = await env.call({ ...mine, ...ask });
   assert.equal(created.status, 200, created.raw);
-  assert.deepEqual(created.body.requester, { agent_id: "rga_coder", name: "gate-coder" });
-  const read = await env.call(`/${created.body.request_id}/read`, mine);
+  assert.deepEqual(created.body.data.requester, { agent_id: "rga_coder", name: "gate-coder" });
+  const read = await env.call({ ...mine, request_id: created.body.data.request_id });
   assert.equal(read.status, 200, read.raw);
-  const gatePoll = await request(env.origin, `/cloud${env.base}/owner-inbox/questions/${created.body.request_id}`, { token: env.desktop.accessToken });
-  assert.equal(gatePoll.status, 200, gatePoll.raw);
-  assert.equal(gatePoll.body.status, "pending");
-  assert.deepEqual(read.body.choices, ask.choices);
+  assert.deepEqual(read.body.data.choices, ask.choices);
 
   // Another person's identity, a token for another agent, an unknown token, and a whoami naming another user are refused alike.
-  assert.equal((await env.call("", { ...bobs, ...ask })).status, 403);
-  assert.equal((await env.call("", { ...mine, requester_token: bobs.requester_token, ...ask })).status, 403);
-  assert.equal((await env.call("", { ...mine, requester_token: "rg_unknown", ...ask })).status, 403);
-  tokens.set(mine.requester_token, { agent_id: "rga_coder", name: "gate-coder", user_id: bobId });
-  assert.equal((await env.call("", { ...mine, ...ask })).status, 403);
-  tokens.set(mine.requester_token, { agent_id: "rga_coder", name: "gate-coder" });
+  assert.equal((await env.call({ ...bobs, ...ask })).status, 403);
+  assert.equal((await env.call({ ...mine, agent_token: bobs.agent_token, ...ask })).status, 403);
+  assert.equal((await env.call({ ...mine, agent_token: "rg_unknown", ...ask })).status, 403);
+  tokens.set(mine.agent_token, { agent_id: "rga_coder", name: "gate-coder", user_id: bobId });
+  assert.equal((await env.call({ ...mine, ...ask })).status, 403);
+  tokens.set(mine.agent_token, { agent_id: "rga_coder", name: "gate-coder" });
   // An outage is 503, not a refusal.
   state.mode = "unavailable";
-  const down = await env.call("", { ...mine, ...ask });
+  const down = await env.call({ ...mine, ...ask });
   assert.equal(down.status, 503, down.raw);
+  assert.equal(down.body.error.code, "unavailable");
   state.mode = "ok";
-  const cancelled = await env.call(`/${created.body.request_id}/cancel`, mine);
+  const cancelled = await env.call({ ...mine, request_id: created.body.data.request_id, cancel: true });
   assert.equal(cancelled.status, 200, cancelled.raw);
-  assert.equal(cancelled.body.status, "cancelled");
+  assert.equal(cancelled.body.data.status, "cancelled");
 });

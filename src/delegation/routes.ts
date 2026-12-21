@@ -7,7 +7,7 @@ import { ackInputSchema, claimInputSchema, claimTaskEvents, ackTaskEvents, dismi
   resolveOwnerRequest, revokeTaskController, taskControllerInputSchema, type TaskActor } from "../human-inbox/task-ledger.js";
 import { InboxError, INBOX_REQUEST_ID, INBOX_CONFIRMATION_ID, type InboxActor } from "../human-inbox/engine.js";
 import { answerInputSchema, answerQuestion, fileTaskEscalation, InboxKeyConflict, InboxMembershipGone, InboxQuestionExpired,
-  InboxQuestionOwnerUnavailable, openQuestion, ownerReadQuestion, questionIdSchema, questionInputSchema, readQuestion } from "../human-inbox/questions.js";
+  InboxQuestionOwnerUnavailable, openQuestion, questionIdSchema, questionInputSchema, readQuestion } from "../human-inbox/questions.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
 import { cookieRequestAllowed } from "../auth/device-approval.js";
@@ -500,24 +500,29 @@ export function isDelegationPath(path: string): boolean {
     || /^\/api\/v1\/workspaces\/[^/]+\/messaging\/owner-input\/attest$/.test(path)
     || path === TRUST_BACKFILL_PATH || path === ROLE_SEED_PATH || path === ROLE_QUIESCE_PATH
     || /^\/api\/v1\/workspaces\/[^/]+\/(delegates(\/.*)?|messaging\/delegation(\/redeem|\/prompt-delegates|\/withdraw)?)$/.test(path)
-    || DESKTOP_OWNER_QUESTION_PATH.test(path);
+    || OWNER_QUESTION_SOCKET_PATH.test(path);
 }
 
 /**
- * Desktop owner questions (relay-node, Cloud's twin at the same paths): the
- * signed-in Desktop asks its owner, reads the answer and cancels, for one of
- * the caller's own agents. The caller's Desktop-verified bearer is the owner;
- * the body proves the agent with its own token (never logged or stored).
+ * The owner-question socket (relay-node; Cloud's twin, cloud#7058, at the same
+ * path and shape). The signed-in Desktop's verified bearer is the owner; the
+ * body names the calling registration with {agent_id, agent_token}, which must
+ * be the caller's own agent (the token is never logged or stored). One POST:
+ * create with question fields, read with request_id, or cancel with
+ * request_id and cancel: true.
  */
-const DESKTOP_OWNER_QUESTION_PATH = /^\/api\/v1\/workspaces\/([^/]+)\/owner-inbox\/questions(?:\/([^/]+)(?:\/(read|cancel))?)?$/;
-/** relay-node polls an open question every few seconds; several can be open at once. */
-const OWNER_QUESTION_POLL_RATE = { limit: 600, windowMs: 60_000 };
-const desktopRequesterShape = {
-  requester_agent_id: z.string().min(1).max(128),
-  requester_token: z.string().min(1).max(4096),
+const OWNER_QUESTION_SOCKET_PATH = /^\/api\/v1\/workspaces\/([^/]+)\/messaging\/owner-questions$/;
+/** relay-node polls each open question every few seconds; several can be open at once. */
+const OWNER_QUESTION_SOCKET_RATE = { limit: 600, windowMs: 60_000 };
+const socketAgent = {
+  agent_id: z.string().min(1).max(200),
+  agent_token: z.string().min(1).max(4096).regex(/^[^\s\p{Cc}]+$/u),
 };
-const desktopQuestionBody = questionInputSchema.extend(desktopRequesterShape).strict();
-const desktopRequesterBody = z.object(desktopRequesterShape).strict();
+const ownerQuestionSocketBody = z.union([
+  questionInputSchema.extend({ inbox_version: z.literal(1).default(1), ...socketAgent }).strict(),
+  z.object({ request_id: questionIdSchema, cancel: z.literal(true), ...socketAgent }).strict(),
+  z.object({ request_id: questionIdSchema, ...socketAgent }).strict(),
+]);
 
 export function createDelegationHandler(input: DelegationRoutesInput) {
   const now = input.now ?? (() => new Date());
@@ -900,69 +905,64 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       input.json(response, 200, policy, true);
       return true;
     }
-    const desktopQuestion = DESKTOP_OWNER_QUESTION_PATH.exec(path);
-    if (desktopQuestion) {
-      const requestId = desktopQuestion[2], verb = desktopQuestion[3];
-      // GET one question is the owner's own poll; everything else is an agent POST.
-      const ownerPoll = requestId !== undefined && verb === undefined;
-      if (method !== (ownerPoll ? "GET" : "POST")) fail("method_not_allowed", "Method not allowed", 405);
+    const socketQuestion = OWNER_QUESTION_SOCKET_PATH.exec(path);
+    if (socketQuestion) {
+      // Cloud's owner-question socket route (cloud#7058), byte-for-byte in shape: {data: view} or {error: {code, message}}.
+      const reply = (status: number, body: unknown) => { input.json(response, status, body, true); return true; };
+      const refuse = (code: string, message: string, status: number) => reply(status, { error: { code, message } });
+      if (method !== "POST") return refuse("method_not_allowed", "Method not allowed", 405);
       let workspaceId: string;
       try {
-        workspaceId = decodeURIComponent(desktopQuestion[1]!);
+        workspaceId = decodeURIComponent(socketQuestion[1]!);
       } catch {
-        return fail("invalid_request", "Malformed path", 400);
+        return refuse("invalid_request", "Malformed path", 400);
       }
-      if (requestId !== undefined && !questionIdSchema.safeParse(requestId).success) fail("not_found", "Question not found", 404);
       const caller = await desktopInboxCaller(request, workspaceId);
-      if (ownerPoll) {
-        input.rateLimit(response, `owner-question-poll:${caller.principal.userId}`, OWNER_QUESTION_POLL_RATE);
-        const found = await ownerReadQuestion(input.database, { workspaceId, ownerUserId: caller.principal.userId,
-          verifyCustody: (tx: SqlExecutor) => caller.stillAuthorized(tx) }, requestId!, input.now);
-        if (!found) fail("not_found", "Question not found", 404);
-        input.json(response, 200, found, true);
-        return true;
+      input.rateLimit(response, `owner-question-socket:${caller.principal.userId}`, OWNER_QUESTION_SOCKET_RATE);
+      const parsed = ownerQuestionSocketBody.safeParse(await readJson(request));
+      if (!parsed.success) {
+        return refuse("invalid_owner_question", "Supply a question, severity and key; or a request_id to read; or a request_id with cancel: true.", 400);
       }
-      input.rateLimit(response, `owner-question-desktop:${caller.principal.userId}`, AGENT_ROUTE_RATE);
-      const raw = await readJson(request);
-      const body = requestId === undefined ? parse(desktopQuestionBody, raw, "Invalid question") : parse(desktopRequesterBody, raw, "Invalid request");
-      const { requester_agent_id: requesterAgentId, requester_token: requesterToken, ...question } = body as z.infer<typeof desktopQuestionBody>;
+      const { agent_id: agentId, agent_token: agentToken, ...body } = parsed.data;
       let agent: { agentId: string; name: string } | null;
       try {
-        agent = await proveInboxRequester(caller.principal, workspaceId, requesterAgentId, requesterToken);
+        agent = await proveInboxRequester(caller.principal, workspaceId, agentId, agentToken);
       } catch (error) {
         logUnavailable("owner_question", error, { workspaceId });
-        return fail("unavailable", "Agent verification is unavailable; retry shortly", 503);
+        return refuse("unavailable", "Workspace messaging is unavailable.", 503);
       }
-      if (!agent) return fail("forbidden", "The requester agent is not yours", 403);
-      // Re-prove the Desktop session under the owner's membership lock before anything is written or read.
+      if (!agent) return refuse("invalid_agent", "The agent credential does not match this workspace and agent.", 403);
+      // The Desktop session is re-proven under the owner's membership lock before anything is written or read.
       const owner = { workspaceId, ownerUserId: caller.principal.userId,
         verifyCustody: (tx: SqlExecutor) => caller.stillAuthorized(tx) };
-      const json = (status: number, result: unknown) => input.json(response, status, result, true);
       try {
-        if (requestId === undefined) {
-          json(200, await openQuestion(input.database, owner, { agentId: agent.agentId, name: agent.name }, question, input.now));
-        } else if (verb === "read") {
-          const found = await readQuestion(input.database, owner, agent.agentId, requestId, input.now);
-          if (!found) fail("not_found", "Question not found", 404);
-          json(200, found);
-        } else {
-          const configuredOrigin = input.browserOrigins[0];
-          if (!configuredOrigin) fail("unavailable", "Owner inbox origin is not configured", 503);
-          const actor: InboxActor = { kind: "requester", authMethod: "desktop_bearer", client: inboxClientBinding(bearer(request) ?? ""),
-            agentId: agent.agentId, authorize: async tx => caller.stillAuthorized(tx as SqlExecutor) };
-          json(200, await ownerInbox(input.database, configuredOrigin!, input.now).cancel(owner, requestId, actor));
+        if ("question" in body) {
+          return reply(200, { data: await openQuestion(input.database, owner, { agentId: agent.agentId, name: agent.name }, body, input.now) });
         }
+        if ("cancel" in body) {
+          const configuredOrigin = input.browserOrigins[0];
+          if (!configuredOrigin) return refuse("unavailable", "The owner inbox is unavailable.", 503);
+          const actor: InboxActor = { kind: "requester", authMethod: "desktop_agent", client: inboxClientBinding(bearer(request) ?? ""),
+            agentId: agent.agentId, authorize: async tx => caller.stillAuthorized(tx as SqlExecutor) };
+          await ownerInbox(input.database, configuredOrigin, input.now).cancel(owner, body.request_id, actor);
+        }
+        const found = await readQuestion(input.database, owner, agent.agentId, body.request_id, input.now);
+        if (!found) return refuse("not_found", "Owner question not found.", 404);
+        if (found.status === "cancelled" && !("cancel" in body)) return refuse("question_cancelled", "The owner question was cancelled.", 410);
+        return reply(200, { data: found });
       } catch (error) {
         if (error instanceof InboxError) {
           if (error.status === 429) response.setHeader("retry-after", "60");
-          return fail(error.code, error.code === "invalid_choices" ? "Invalid choices: send 2-10 choices with unique ids and inbox_version 1; multi_select and allow_other need choices"
-            : error.message, error.status);
+          return refuse(error.code, error.code === "invalid_choices"
+            ? "Invalid choices: send 2-10 choices with unique ids and inbox_version 1; multi_select and allow_other need choices."
+            : error.code === "not_found" ? "Owner question not found." : "The owner inbox refused the question.", error.status);
         }
-        if (error instanceof InboxKeyConflict) return fail("idempotency_conflict", "This request key was used for a different question, severity, choices, source or lifetime", 409);
-        if (error instanceof InboxMembershipGone || error instanceof InboxQuestionOwnerUnavailable) return fail("forbidden", "Forbidden", 403);
+        if (error instanceof InboxKeyConflict) return refuse("idempotency_conflict", "This key was used for a different question, severity, choices, source or lifetime.", 409);
+        if (error instanceof InboxMembershipGone || error instanceof InboxQuestionOwnerUnavailable) {
+          return refuse("owner_unavailable", "An eligible owner is unavailable for this question.", 403);
+        }
         throw error;
       }
-      return true;
     }
     const match = /^\/api\/v1\/workspaces\/([^/]+)\/(delegates(?:\/(.*))?|messaging\/delegation(\/redeem|\/prompt-delegates|\/withdraw)?)$/.exec(path);
     if (!match) return false;

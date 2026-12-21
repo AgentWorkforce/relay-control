@@ -250,26 +250,6 @@ export async function readQuestion(database: Database, caller: QuestionCaller, r
   });
 }
 
-/**
- * The owner's own read of one question they were asked (relay-node polls it
- * with the owner's Desktop session): no agent proof, since the caller is the
- * recipient. Null when it is not this owner's question or the caller's
- * membership or session is gone, so another owner's ID looks missing.
- */
-export async function ownerReadQuestion(database: Database, owner: Owner & { verifyCustody?: (tx: SqlExecutor) => Promise<boolean> },
-  questionId: string, clock?: () => Date) {
-  return database.transaction(async tx => {
-    if (!await memberRole(tx, owner.workspaceId, owner.ownerUserId, true)) return null;
-    if (owner.verifyCustody && !await owner.verifyCustody(tx)) return null;
-    const row = (await tx.query<QuestionRow>(
-      `SELECT ${COLUMNS} FROM human_inbox_questions WHERE workspace_id = $1 AND owner_user_id = $2 AND id = $3 FOR SHARE`,
-      [owner.workspaceId, owner.ownerUserId, questionId],
-    )).rows[0];
-    if (!row) return null;
-    return withTaskView(tx, { workspaceId: owner.workspaceId, ownerUserId: owner.ownerUserId }, view(row, await questionTime(tx, clock)));
-  });
-}
-
 export async function pendingQuestions(executor: SqlExecutor, owner: Owner, limit: number, clock?: () => Date) {
   const now = await questionTime(executor, clock);
   return (await executor.query<QuestionRow>(
