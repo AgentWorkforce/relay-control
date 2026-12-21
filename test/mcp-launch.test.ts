@@ -1432,6 +1432,9 @@ test("Relay tasks deny excluded targets before binding and replay one receipt ac
   const launchTask=(target_node:string)=>client.callTool({name:"spawn_relay_task_agent",arguments:{task_id:task.id,target_node,cli:"codex"}});
   assert.equal((await launchTask("node-2")).isError,true);
   assert.equal((await env.database.query("SELECT id FROM relay_spawns")).rows.length,0);
+  const invalid = await client.callTool({ name: "spawn_relay_task_agent",
+    arguments: { task_id: task.id, target_node: "node-1", cli: "claude", reasoning_effort: "ultra" } });
+  assert.equal((invalid.structuredContent as Record<string, any>).error.code, "invalid_input");
   const first=data(await launchTask("node-1"));
   assert.equal(first.task.spawn_id,first.spawn.spawn_id);
   assert.equal(first.task.status,"in_progress");
@@ -1439,9 +1442,16 @@ test("Relay tasks deny excluded targets before binding and replay one receipt ac
   const headers={authorization:"Bearer "+env.ownerToken,"content-type":"application/json"};
   const replay=await fetch(base+"/tasks/"+task.id+"/spawn",{method:"POST",headers,body:JSON.stringify({target_node:"node-1",cli:"codex"})});
   assert.equal(replay.status,200);
+  const guess = await fetch(base+"/tasks/"+task.id+"/spawn", { method: "POST", headers,
+    body: JSON.stringify({ target_node: "node-1", cli: "codex", model: "gpt-6.3-astra" }) });
+  assert.equal(guess.status, 200);
+  assert.deepEqual((await guess.json() as Record<string, any>).spawn, (await replay.clone().json() as Record<string, any>).spawn);
   assert.equal((await fetch(base+"/tasks/"+task.id+"/spawn",{headers})).status,403);
   assert.equal((await fetch(base+"/tasks/"+task.id+"/release",{method:"POST",headers})).status,403);
   assert.equal((await replay.json() as Record<string,any>).spawn.spawn_id,first.spawn.spawn_id);
+  const conflict = await client.callTool({ name: "spawn_relay_task_agent",
+    arguments: { task_id: task.id, target_node: "node-1", cli: "codex", model: "gpt-6.3-astra" } });
+  assert.equal((conflict.structuredContent as Record<string, any>).error.code, "spawn_model_options_conflict");
   assert.equal(env.world.bodies.filter(b=>b.path==="/v1/actions/spawn/invoke").length,1);
   data(await client.callTool({name:"update_relay_task",arguments:{task_id:task.id,revision:first.task.revision,status:"done",owner:{kind:"person",user_id:env.ownerId}}}));
   await env.database.query("UPDATE relay_spawns SET state='released' WHERE id=$1",[first.spawn.spawn_id]);
@@ -2215,4 +2225,32 @@ test("owner left: a launch already past its role check is not reserved once the 
   assert.equal((await store.reserve(row)).created, true);
   await env.remove();
   await assert.rejects(store.reserve({ ...row, id: randomUUID(), idempotencyHash: randomUUID() }), /owner|admin/i);
+});
+
+test("per-agent model selection requires a capable target and reaches the launch unchanged", async (t) => {
+  const env = await setup(t);
+  const target = node("node-1", "studio-desktop");
+  env.world.nodes.set(FIRST_KEY, [target]);
+  await env.claim("node-1");
+  const client = await env.connect();
+  const spawn = (extra: Record<string, unknown>) => client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1", extra) });
+  const options = { cli: "claude", model: "fable", reasoning_effort: "high" };
+  const refused = await spawn(options);
+  assert.equal((refused.structuredContent as Record<string, any>).error.code, "spawn_model_options_unsupported");
+  target.capabilities.push({ name: "relay:spawn-model-options:v1" });
+  const targets = data(await client.callTool({ name: "list_relay_spawn_targets", arguments: {} })).targets;
+  assert.equal(targets[0].model_options_supported, true);
+  for (const change of [{ model: "--help" }, { model: "x y" }, { reasoning_effort: "ultra" }, { cli: "grok" }])
+    assert.equal((await spawn({ ...options, ...change })).isError, true);
+  env.world.spawnOutcome.mode = "pending";
+  const receipt = data(await spawn(options));
+  assert.equal(receipt.status, "accepted");
+  assert.equal(receipt.requested_model, "fable");
+  assert.equal(receipt.requested_reasoning_effort, "high");
+  assert.equal(data(await spawn(options)).spawn_id, receipt.spawn_id);
+  assert.equal((await spawn({ ...options, reasoning_effort: "max" })).isError, true);
+  const calls = env.world.bodies.filter(body => body.path === "/v1/actions/spawn/invoke");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.body!.input.model, "fable");
+  assert.equal(calls[0]!.body!.input.reasoning_effort, "high");
 });

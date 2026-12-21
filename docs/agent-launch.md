@@ -9,6 +9,48 @@ unchanged. The feature is off by default; with it off the tools are not
 registered and `describe_capabilities` reports `can_launch: false` with the
 setting that enables it.
 
+## Model and reasoning effort
+
+On a target with `model_options_supported: true` in `list_relay_spawn_targets`,
+both `spawn_relay_agent` and `spawn_relay_task_agent` accept optional `model`
+and `reasoning_effort` fields for Claude and Codex. Omit either field to
+keep its harness default. For example, add one of these sets of fields to
+the launch request.
+
+```json
+{ "cli": "claude", "model": "fable", "reasoning_effort": "high" }
+```
+
+```json
+{ "cli": "codex", "model": "gpt-6.3-astra", "reasoning_effort": "ultra" }
+```
+
+Use a model ID or alias of up to 128 ASCII letters, digits, dots, underscores
+or hyphens, starting with a letter or digit. Claude also accepts colons,
+slashes, @ and a final `[1m]` suffix. Both harnesses accept `low`,
+`medium`, `high`, `xhigh` and `max`. Codex also accepts `ultra` and
+`persistent`. Actual availability depends on the model and account.
+A target without `relay:spawn-model-options:v1` refuses explicit overrides
+with `spawn_model_options_unsupported`. Invalid selectors and unsupported
+harness or effort combinations are input errors. Relay forwards the selector
+without checking the provider catalog. Launch receipts and status show
+`requested_model` and `requested_reasoning_effort` when set. Readiness
+confirms the launch only. Check the provider for the actual settings.
+Relay does not retry with a different model on a launch error.
+
+For `spawn_relay_agent`, retry a lost response with the same key and
+identical options. Use a fresh key only for a separate launch. During
+rollback keep a compatible MCP endpoint serving retries until all override
+requests are accounted for. An older endpoint cannot recover a lost
+receipt by replaying a request with fields it does not recognize.
+
+For `spawn_relay_task_agent`, the task supplies the key. A bound task
+returns its existing launch state. Only the original launch authority gets
+`spawn_model_options_conflict` for conflicting explicit overrides. Other
+authorized callers always receive the same limited state for a valid retry,
+regardless of whether the requested options match. No retry starts another agent. Create a
+new task or use a separate direct launch to change settings.
+
 ## Who can launch
 
 - A **current workspace owner or admin**. The role is read again on every MCP

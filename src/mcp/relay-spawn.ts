@@ -88,6 +88,10 @@ export const spawnInput = z.object({
       "switching between a node's name and its id is a different launch."),
   task: z.string().min(1).max(8192).refine(value => value.trim().length > 0 && Buffer.byteLength(value, "utf8") <= 8192 && !value.includes("\0"),
     "Task must be nonempty and at most 8192 UTF-8 bytes."),
+  model: z.string().max(128).regex(/^[A-Za-z0-9][A-Za-z0-9._:@\/-]*(?:\[1m\])?$/).optional()
+    .describe("Claude or Codex model ID or alias, e.g. fable or gpt-6.3-astra. Requires model_options_supported on the target."),
+  reasoning_effort: z.enum(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]).optional()
+    .describe("Reasoning level for this agent. Claude supports low through max. ultra and persistent require Codex. Availability depends on the model."),
   worker_cwd: z.string().max(1024).refine(value => /^(\/|[A-Za-z]:[\\/])/.test(value) && !/[\x00-\x1f\x7f$`]/.test(value)
     && !value.split(/[\\/]/).includes(".."), "Use a literal absolute directory on the selected machine.").optional()
     .describe("worker_cwd (strongly recommended): absolute working directory for the agent on the target machine. If omitted, the node applies the machine default."),
@@ -103,7 +107,7 @@ type SpawnInput = z.infer<typeof spawnInput>;
 export type SpawnState = "reserved" | "accepted" | "unknown" | "ready" | "failed" | "releasing" | "released";
 export type SpawnOwner = { workspaceId: string; userId: string; authorityHash: string; relaycastWorkspaceId: string; actorId: string };
 export type SpawnFailure = { code: string; message: string; node: string; harness: string; retryable: boolean; observed_at: string };
-export type SpawnAudit = { event: string; at: string; failure?: SpawnFailure; approval_profile?: RelayApprovalProfile | "node_default";
+export type SpawnAudit = { model?: string; reasoning_effort?: string; event: string; at: string; failure?: SpawnFailure; approval_profile?: RelayApprovalProfile | "node_default";
   /** With `node_default`: the target's advertised full-access setting for the harness when reserved, if it said. */
   full_access?: boolean;
   /** With `node_default`: true when the target advertised `relay:spawn-approval-default:v1`, so its default may be described. */
@@ -407,10 +411,23 @@ function releaseDispatched(row: SpawnRow): boolean {
   return events.slice(events.lastIndexOf("release_failed") + 1).includes("release_dispatch");
 }
 
+export function modelOptionsError(input: { cli: string; model?: string; reasoning_effort?: string }): string | undefined {
+  if ((input.model || input.reasoning_effort) && input.cli !== "claude" && input.cli !== "codex")
+    return "model and reasoning_effort require claude or codex.";
+  if (input.cli === "codex" && input.model && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(input.model))
+    return "Invalid Codex model ID. Use letters, digits, dots, underscores or hyphens.";
+  if (input.cli === "claude" && (input.reasoning_effort === "ultra" || input.reasoning_effort === "persistent"))
+    return "Claude reasoning_effort must be low, medium, high, xhigh or max.";
+  return undefined;
+}
+
 function result(row: SpawnRow) {
+  const requested = row.audit.find(entry => entry.event === "reserved");
   const recorded = [...row.audit].reverse().find(entry => entry.failure)?.failure ?? failure(null, row.nodeId, row.cli);
   return {
     ...approvalFields(row),
+    ...(requested?.model ? { requested_model: requested.model } : {}),
+    ...(requested?.reasoning_effort ? { requested_reasoning_effort: requested.reasoning_effort } : {}),
     spawn_id: row.id, name: row.agentName, cli: row.cli, target_node: row.nodeId, status: row.state,
     ...(row.orchestrator ? { owner: spawnOwnerJson(row.orchestrator) } : {}), ...(row.taskId ? { task_id: row.taskId } : {}),
     ready: row.state === "ready", address: row.state === "ready" ? row.workerAddress : null,
@@ -564,12 +581,24 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
     async spawn(raw: unknown, requestId: string | number) {
       const parsed = spawnInput.safeParse(raw);
       if (!parsed.success) {
+        const field = parsed.error.issues.find(issue => ["model", "reasoning_effort"].includes(String(issue.path[0])))?.path[0];
+        if (field) throw new RelayToolError("Invalid launch input. Check " + String(field) + " against the tool schema.");
         throw new RelayToolError("Invalid launch input. Use a harness id the target advertises, an explicit target, a literal absolute directory and a task of at most 8192 UTF-8 bytes.");
       }
       const input: SpawnInput = parsed.data;
+      const hasOptions = input.model !== undefined || input.reasoning_effort !== undefined;
+      const invalidOptions = modelOptionsError(input);
+      if (invalidOptions) throw new RelayToolError(invalidOptions);
+      const requestedOptions = {
+        ...(input.model ? { model: input.model } : {}),
+        ...(input.reasoning_effort ? { reasoning_effort: input.reasoning_effort } : {}),
+      };
+      const supportsOptions = (node?: RelaySpawnTarget) =>
+        (!hasOptions || node?.modelOptionsSupported) && (!input.approval_profile || node?.approvalProfilesSupported);
       return run(async (actor, owned) => {
         const key = deps.taskKey ?? input.idempotency_key ?? (sessionId ? ownerHash(JSON.stringify([sessionId, requestId])) : randomUUID());
         const launch = { name: input.name, cli: input.cli, task: input.task, target_node: input.target_node,
+          ...requestedOptions,
           ...(input.worker_cwd ? { worker_cwd: input.worker_cwd } : {}),
           ...(input.approval_profile ? { approval_profile: input.approval_profile } : {}) };
         const idempotencyHash = ownerHash(JSON.stringify(["selfhost-spawn:v1", owned, key]));
@@ -586,7 +615,7 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
             const ranking = rankTargets(live, await deps.owners(live.map(item => item.id)), userId, await placementOptions(input.cli));
             const recorded = ranking.targets.find(item => item.target_node === previous.nodeId);
             return alternativesFor({ ...ranking, ranked: ranking.ranked.filter(entry => !padded(entry.candidate.placed) &&
-              (!input.approval_profile || live.find(node => node.id === entry.candidate.id)?.approvalProfilesSupported)) }, input.cli,
+              supportsOptions(live.find(node => node.id === entry.candidate.id))) }, input.cli,
               { id: previous.nodeId, repositories: recorded?.repositories }).map(displayPlaced);
           })().catch(() => null);
           return alternatives ? { ...result(previous), alternatives } : result(previous);
@@ -637,7 +666,7 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
         const ranking: PlacementRanking = rankTargets(online.filter(eligible).filter(recommendable), owners, userId, options);
         // A padded name is never offered: it would be refused the same way.
         const offered: PlacementRanking = { ...ranking, ranked: ranking.ranked.filter(entry => !padded(entry.candidate.placed) &&
-          (!input.approval_profile || online.find(node => node.id === entry.candidate.id)?.approvalProfilesSupported)) };
+          supportsOptions(online.find(node => node.id === entry.candidate.id))) };
         const alternativesTo = (id: string, repositories?: readonly string[]) =>
           alternativesFor(offered, input.cli, { id, repositories }).map(displayPlaced);
         const refuse = (code: string, refused: RelaySpawnTarget | undefined, placed?: PlacedTarget, memory?: MemoryAssessment,
@@ -716,6 +745,10 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
         if (!target || !target.live) throw refuse("spawn_target_offline", known, placed);
         if (!target.handlersLive || target.stale || target.name === "self") throw refuse("spawn_target_unavailable", target, placed);
         if (!target.capabilities.includes(`spawn:${input.cli}`)) throw refuse("spawn_harness_unavailable", target, placed);
+        if (hasOptions && !target.modelOptionsSupported) {
+          throw refuse("spawn_model_options_unsupported", target, placed, undefined, { retryable: false,
+            message: `Node "${displayName(target.name)}" does not advertise model options. Update the node before specifying model or reasoning_effort.` });
+        }
         if (input.approval_profile && !target.approvalProfilesSupported) {
           throw refuse("spawn_approval_profile_unsupported", target, placed, undefined, { retryable: false,
             message: `Node "${displayName(target.name)}" does not advertise approval-profile support. Update the node before requesting an explicit profile; omit approval_profile only to intentionally use its existing default.` });
@@ -738,7 +771,7 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
         const reserved = await deps.store.reserve({ ...owned, id: randomUUID(), idempotencyHash, requestHash,
           agentName: input.name, cli: input.cli, nodeId: target.id, state: "reserved", invocationId: null, workerId: null,
           workerAddress: null, releaseInvocationId: null, taskUnconfirmed: false, revision: 0,
-          audit: [{ event: "reserved", at: now, approval_profile: input.approval_profile ?? "node_default",
+          audit: [{ event: "reserved", ...requestedOptions, at: now, approval_profile: input.approval_profile ?? "node_default",
             ...(input.approval_profile ? {} : advertisedFullAccess(target, input.cli)) }] });
         if (!reserved.created) return result(reserved.row);
         let row = reserved.row;

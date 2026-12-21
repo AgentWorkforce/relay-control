@@ -159,7 +159,7 @@ export const treeTaskInput = z
 export const spawnTaskInput = spawnInput.pick({
   target_node: true,
   cli: true,
-  worker_cwd: true,
+  model: true, reasoning_effort: true, worker_cwd: true,
   approval_profile: true,
 });
 export function ownerColumns(owner: z.infer<typeof taskOwner>) {
