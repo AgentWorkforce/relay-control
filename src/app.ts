@@ -3021,7 +3021,7 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
 <input id="user_code" value="${html(url.searchParams.get("user_code")?.slice(0, 32) ?? "")}" required maxlength="16" autocomplete="off">
 <label for="workspace">Workspace</label>
 <select id="workspace" required>${workspaceOptions}</select>
-<button type="submit">Approve Owner Inbox access</button>
+<button class="btn" type="submit">Approve Owner Inbox access</button>
 </form>
 <p id="status" role="status"></p>`, `const form=document.getElementById("consent");
 const status=document.getElementById("status");
