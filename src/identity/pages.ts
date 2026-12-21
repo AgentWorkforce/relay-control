@@ -363,5 +363,6 @@ ${notice}
 <input type="hidden" name="next" value="${escapeHtml(input.next)}">${hidden}
 <input type="email" name="username" value="${escapeHtml(input.email)}" autocomplete="username" aria-label="Email address" readonly hidden>
 <input type="password" name="password" required autocomplete="new-password" placeholder="New password" aria-label="New password" minlength="${input.minLength}" maxlength="1024">
+<input type="password" name="confirm" required autocomplete="new-password" placeholder="Confirm new password" aria-label="Confirm new password" minlength="${input.minLength}" maxlength="1024">
 <button class="btn" type="submit">Set password and sign in</button></form>`);
 }
