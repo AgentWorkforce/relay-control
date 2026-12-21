@@ -344,3 +344,423 @@ export async function runOwnerInboxJobLifetimeContract(f) {
   }
   return ["bounded stalled read without overlapping work","bounded shutdown and fenced late transaction work","send timeout retains stalled sink and fences its SQL"];
 }
+
+/**
+ * Task Ledger hooks (docs/owner-inbox-task-ledger-hooks.md). Adapters supply
+ * their own migrations, stores and authority seams; errors surface as {code,status}.
+ */
+export async function runOwnerInboxTaskLedgerContract(f) {
+  const checked=[];
+  async function check(name,run){await run();checked.push(name);}
+  const error=(code,status)=>e=>e?.code===code&&e?.status===status;
+  const uuid=n=>`00000000-0000-4000-8000-${String(n).padStart(12,"0")}`;
+  let serial=0;const key=()=>`task-ledger-${++serial}`;
+  const task=(extra={})=>({task_id:uuid(1000+serial),...extra});
+  const pendingQuestions=async()=>Number((await f.query(`SELECT count(*)::text n FROM human_inbox_questions
+    WHERE workspace_id=$1 AND owner_user_id=$2`,[f.owner.workspaceId,f.owner.ownerUserId])).rows[0].n);
+
+  await check("lineage is validated before anything is written",async()=>{
+    for(const bad of [{task_id:"not-a-uuid"},{task_id:uuid(1),unknown:true},{task_id:uuid(1),orchestrator_id:"bad\u0000id"},
+      {task_id:uuid(1),prs:[{repository:"acme/web",number:7,relation:"owner"},{repository:"ACME/web",number:7,relation:"mention"}]},
+      {task_id:uuid(1),prs:Array.from({length:21},(_,i)=>({repository:"acme/web",number:i+1,relation:"mention"}))},
+      {task_id:uuid(1),prs:[{repository:"acme",number:1,relation:"owner"}]},{task_id:uuid(1),dedupe_key:""},
+      {task_id:uuid(1),ledger_origin_session_id:"session-without-source"},{task_id:uuid(1),ledger_origin_source:"claude-code"},
+      {task_id:uuid(1),ledger_origin_source:"claude-code",ledger_origin_session_id:"s".repeat(256)},{task_id:uuid(1),work_group_id:"w".repeat(513)}])
+      assert.equal(f.parseTask(bad).success,false,JSON.stringify(bad));
+    const parsed=f.parseTask({task_id:uuid(1).toUpperCase(),task_group_id:uuid(2)});
+    assert.equal(parsed.success,true);assert.equal(parsed.data.task_id,uuid(1));
+  });
+  await check("claimed ids never become principals and principals cannot be supplied",async()=>{
+    for(const key of ["orchestrator_principal_id","origin_principal_id","filer_principal_id","principals"])
+      assert.equal(f.parseTask({task_id:uuid(1),[key]:"principal-claim"}).success,false,key);
+    const claimed={task_id:uuid(21),orchestrator_id:"claimed-orchestrator",origin_agent_id:"claimed-origin",
+      origin_registration_ref:"reg_claimed",ledger_origin_source:"claude-code",ledger_origin_session_id:"session-claimed-22"};
+    for(const item of [await f.ask("ledger-agent",{idempotency_key:key(),task:f.parseTask(claimed).data}),
+      await f.requestApproval("ledger-agent",{idempotency_key:key(),task:f.parseTask({...claimed,task_id:uuid(23)}).data})]){
+      for(const view of [item,await f.get(item.request_id)])
+        assert.deepEqual(view.task.principals,{orchestrator_principal_id:null,origin_principal_id:null,filer_principal_id:null});
+      const [row]=(await f.query(`SELECT orchestrator_principal_id,origin_principal_id,filer_principal_id FROM human_inbox_task_links
+        WHERE request_id=$1`,[item.request_id])).rows;
+      assert.deepEqual({...row},{orchestrator_principal_id:null,origin_principal_id:null,filer_principal_id:null});
+    }
+  });
+  await check("legacy items carry no lineage in any projection",async()=>{
+    const q=await f.ask("ledger-agent",{idempotency_key:key()});
+    assert.equal(Object.hasOwn(q,"task"),false);assert.equal(Object.hasOwn(await f.get(q.request_id),"task"),false);
+    assert.equal(Object.hasOwn((await f.list()).items.find(i=>i.request_id===q.request_id),"task"),false);
+  });
+  await check("lineage round-trips on questions and approvals with work-groups join keys",async()=>{
+    const lineage={task_id:uuid(11).toUpperCase(),task_group_id:uuid(12),work_group_id:"wg_explicit_task_"+"c".repeat(32),orchestrator_id:"orchestrator-agent",
+      ledger_origin_source:"claude-code",ledger_origin_session_id:"session-contract-13",origin_agent_id:"origin-agent",origin_registration_ref:"reg_contract",
+      prs:[{repository:"acme/web",number:7,relation:"owner"},{repository:"acme/api",number:9,relation:"mention"}]};
+    const q=await f.ask("ledger-agent",{idempotency_key:key(),task:f.parseTask(lineage).data});
+    const a=await f.requestApproval("ledger-agent",{idempotency_key:key(),task:f.parseTask({...lineage,task_id:uuid(14)}).data});
+    for(const [item,kind,id] of [[q,"question",uuid(11)],[a,"approval",uuid(14)]]){
+      for(const view of [item,await f.get(item.request_id),(await f.list()).items.find(i=>i.request_id===item.request_id),
+        (await f.legacyList()).items.find(i=>i.request_id===item.request_id)]){
+        assert.equal(view.task.task_id,id);assert.equal(view.task.task_group_id,uuid(12));assert.equal(view.task.work_group_id,"wg_explicit_task_"+"c".repeat(32));
+        assert.equal(view.task.orchestrator_id,"orchestrator-agent");assert.equal(view.task.ledger_origin_session_id,"session-contract-13");assert.equal(view.task.ledger_origin_source,"claude-code");
+        assert.equal(view.task.origin_agent_id,"origin-agent");assert.equal(view.task.origin_registration_ref,"reg_contract");
+        assert.deepEqual(view.task.prs,lineage.prs);assert.equal(view.task.dedupe_key,null);assert.equal(view.task.escalation,null);
+        assert.deepEqual(view.task.decisions,[{id:item.request_id,owner:f.owner.ownerUserId,action:kind,status:"pending",resolution:null,evidence:[{kind:"owner_inbox_request",request_id:item.request_id}]}]);
+      }
+    }
+    // The ledger's claim never becomes the verified top-level origin attestation.
+    assert.equal((await f.get(q.request_id)).origin_session_id ?? null,null);
+    await f.decide(a.request_id,"deny");
+    assert.deepEqual((await f.get(a.request_id)).task.decisions,[{id:a.request_id,owner:f.owner.ownerUserId,action:"approval",status:"resolved",resolution:"denied",evidence:[{kind:"owner_inbox_request",request_id:a.request_id}]}]);
+  });
+  await check("an open dedupe key returns its holder and redacts another identity's item",async()=>{
+    const dedupe_key=key(),lineage=task({dedupe_key}),before=await pendingQuestions();
+    const first=await f.ask("ledger-agent",{idempotency_key:key(),question:"Holder question?",task:lineage});
+    const again=await f.ask("ledger-agent",{idempotency_key:key(),question:"Different text",task:lineage});
+    assert.equal(again.request_id,first.request_id);assert.equal(again.deduplicated,true);assert.equal(again.question,"Holder question?");
+    const foreign=await f.ask("other-ledger-agent",{idempotency_key:key(),question:"Foreign",task:lineage});
+    assert.equal(foreign.request_id,first.request_id);assert.equal(foreign.deduplicated,true);assert.equal(foreign.task.dedupe_key,dedupe_key);
+    for(const hidden of ["question","requester","answer"])assert.equal(Object.hasOwn(foreign,hidden),false,hidden);
+    assert.equal(await pendingQuestions(),before+1);
+    await assert.rejects(f.requestApproval("ledger-agent",{idempotency_key:key(),task:lineage}),error("dedupe_kind_conflict",409));
+  });
+  await check("idempotent replay resolves before dedupe and compares lineage",async()=>{
+    const dedupe_key=key(),idempotency_key=key(),lineage=task({dedupe_key});
+    const first=await f.ask("ledger-agent",{idempotency_key,task:lineage});
+    const replay=await f.ask("ledger-agent",{idempotency_key,task:lineage});
+    assert.equal(replay.request_id,first.request_id);assert.equal(replay.deduplicated,undefined);
+    await assert.rejects(f.ask("ledger-agent",{idempotency_key,task:{...lineage,orchestrator_id:"someone-else"}}),error("idempotency_conflict",409));
+    await assert.rejects(f.ask("ledger-agent",{idempotency_key}),error("idempotency_conflict",409));
+    const approvalKey=key(),approvalLineage=task({dedupe_key:key()});
+    const approval=await f.requestApproval("ledger-agent",{idempotency_key:approvalKey,task:approvalLineage});
+    const approvalReplay=await f.requestApproval("ledger-agent",{idempotency_key:approvalKey,task:approvalLineage});
+    assert.equal(approvalReplay.request_id,approval.request_id);assert.equal(approvalReplay.deduplicated,undefined);
+    await assert.rejects(f.requestApproval("ledger-agent",{idempotency_key:approvalKey}),error("idempotency_conflict",409));
+  });
+  await check("every terminal transition releases the key once",async()=>{
+    for(const end of ["answer","approve","deny","cancel","expire"]){
+      const dedupe_key=key(),lineage=task({dedupe_key}),approval=end==="approve"||end==="deny";
+      const open=lineage=>approval?f.requestApproval("ledger-agent",{idempotency_key:key(),task:lineage,expires_in_minutes:1})
+        :f.ask("ledger-agent",{idempotency_key:key(),task:lineage,expires_in_minutes:1});
+      const first=await open(lineage);
+      if(end==="cancel")await f.cancel(first.request_id,"ledger-agent");
+      else if(end==="expire")f.advance(60_001);
+      else await f.decide(first.request_id,end,end==="answer"?"private ledger answer":undefined);
+      const next=await open(lineage);
+      assert.notEqual(next.request_id,first.request_id,end);assert.equal(next.deduplicated,undefined,end);
+      const links=(await f.query(`SELECT request_id,dedupe_released_at FROM human_inbox_task_links
+        WHERE workspace_id=$1 AND owner_user_id=$2 AND dedupe_key=$3 ORDER BY created_at,request_id`,
+      [f.owner.workspaceId,f.owner.ownerUserId,dedupe_key])).rows;
+      assert.equal(links.length,2,end);
+      assert.ok(links.find(l=>l.request_id===first.request_id).dedupe_released_at,end);
+      assert.equal(links.find(l=>l.request_id===next.request_id).dedupe_released_at,null,end);
+    }
+  });
+
+  // Hook 2: controllers, auto-resolve and dismiss.
+  const group=uuid(9001),otherGroup=uuid(9002);
+  const resolution=(extra={})=>({resolution:"auto_resolved",reason:"agent_recovered",evidence_ref:"ledger:heartbeat/1",idempotency_key:key(),...extra});
+  const linked=(agent="task-agent",extra={})=>f.ask(agent,{idempotency_key:key(),task:task({task_group_id:group,orchestrator_id:"orchestrator",...extra})});
+  await check("resolution input requires a reason and evidence",async()=>{
+    for(const bad of [{...resolution(),evidence_ref:undefined},{...resolution(),reason:"other"},{...resolution(),reason:"owner_dismissed"},
+      {...resolution(),resolution:"approved"},{...resolution(),extra:true}])assert.equal(f.parseResolve(bad).success,false,JSON.stringify(bad));
+    assert.equal(f.parseResolve(resolution({reason:"other",reason_detail:"ledger says done"})).success,true);
+  });
+  await check("controllers are owner-managed, repeat-safe and revocable",async()=>{
+    const first=await f.grant("controller-probe","orchestrator",group),again=await f.grant("controller-probe","orchestrator",group);
+    assert.equal(again.controller_id,first.controller_id);assert.match(first.controller_id,/^itc_[a-f0-9]{32}$/u);
+    assert.ok((await f.controllers()).controllers.some(c=>c.controller_id===first.controller_id));
+    assert.ok((await f.revokeController(first.controller_id)).revoked_at);
+    assert.equal((await f.controllers()).controllers.some(c=>c.controller_id===first.controller_id),false);
+    assert.notEqual((await f.grant("controller-probe","orchestrator",group)).controller_id,first.controller_id);
+  });
+  await check("only the requester and the owner's scoped controllers may resolve, without an existence oracle",async()=>{
+    const q=await linked(),unlinked=await f.ask("task-agent",{idempotency_key:key()});
+    for(const agent of ["stranger","orchestrator","reconciler"])await assert.rejects(f.resolve(agent,q.request_id,resolution()),error("not_found",404),agent);
+    await assert.rejects(f.resolve("stranger","huq_missingrequest01",resolution()),error("not_found",404));
+    await f.grant("orchestrator","orchestrator",otherGroup);
+    await assert.rejects(f.resolve("orchestrator",q.request_id,resolution()),error("not_found",404));
+    await f.grant("named-elsewhere","orchestrator",group);
+    await assert.rejects(f.resolve("named-elsewhere",q.request_id,resolution()),error("not_found",404));
+    // Fail-closed (T2273): the card's claimed orchestrator_id confers nothing, even to a registered orchestrator.
+    const scoped=await f.grant("orchestrator","orchestrator",group);
+    await assert.rejects(f.resolve("orchestrator",q.request_id,resolution()),error("not_found",404));
+    const own=await f.ask("orchestrator",{idempotency_key:key(),task:task({task_group_id:group,orchestrator_id:"orchestrator"})});
+    assert.equal((await f.resolve("orchestrator",own.request_id,resolution())).resolution.actor_kind,"requester");
+    assert.equal((await f.resolve("task-agent",q.request_id,resolution())).resolution.actor_kind,"requester");
+    const reconciler=await f.grant("reconciler","reconciler",null),r=await linked();
+    await assert.rejects(f.resolve("reconciler",unlinked.request_id,resolution()),error("not_found",404));
+    assert.equal((await f.resolve("reconciler",r.request_id,resolution())).resolution.actor_kind,"reconciler");
+    assert.equal((await f.resolve("task-agent",unlinked.request_id,resolution())).resolution.actor_kind,"requester");
+    await f.revokeController(reconciler.controller_id);await f.revokeController(scoped.controller_id);
+    const after=await linked();
+    await assert.rejects(f.resolve("reconciler",after.request_id,resolution()),error("not_found",404));
+    await assert.rejects(f.resolve("orchestrator",after.request_id,resolution()),error("not_found",404));
+    await f.grant("reconciler","reconciler",null);
+  });
+  await check("a replay returns the recorded outcome and any other replay conflicts",async()=>{
+    const q=await linked(),body=resolution();
+    const first=await f.resolve("reconciler",q.request_id,body),again=await f.resolve("reconciler",q.request_id,body);
+    assert.equal(first.replayed,false);assert.equal(again.replayed,true);assert.deepEqual(again.resolution,first.resolution);
+    for(const change of [{evidence_ref:"ledger:other"},{idempotency_key:key()},{resolution:"dismissed"},{reason:"pr_unblocked"}])
+      await assert.rejects(f.resolve("reconciler",q.request_id,{...body,...change}),error("resolution_conflict",409));
+    await assert.rejects(f.resolve("task-agent",q.request_id,body),error("resolution_conflict",409));
+  });
+  await check("a human decision, an origin cancel or an expiry is never overwritten",async()=>{
+    const answered=await linked();await f.decide(answered.request_id,"answer","private resolution answer");
+    await assert.rejects(f.resolve("reconciler",answered.request_id,resolution()),error("already_decided",409));
+    assert.equal((await f.get(answered.request_id)).answer,"private resolution answer");
+    const approved=await f.requestApproval("task-agent",{idempotency_key:key(),task:task({task_group_id:group})});
+    await f.decide(approved.request_id,"approve");
+    await assert.rejects(f.resolve("reconciler",approved.request_id,resolution()),error("already_decided",409));
+    assert.equal((await f.get(approved.request_id)).status,"approved");
+    const cancelled=await linked();await f.cancel(cancelled.request_id,"task-agent");
+    await assert.rejects(f.resolve("reconciler",cancelled.request_id,resolution()),error("already_decided",409));
+    assert.equal((await f.get(cancelled.request_id)).task.resolution,null);
+    assert.equal((await f.get(cancelled.request_id)).task.decisions[0].resolution,"cancelled");
+    const expiring=await f.ask("task-agent",{idempotency_key:key(),expires_in_minutes:1,task:task({task_group_id:group})});f.advance(60_001);
+    await assert.rejects(f.resolve("reconciler",expiring.request_id,resolution()),error("expired",409));
+    assert.equal((await f.get(expiring.request_id)).status,"expired");
+  });
+  await check("resolution cancels with its reason, mints nothing and spends outstanding cards",async()=>{
+    const a=await f.requestApproval("task-agent",{idempotency_key:key(),task:task({task_group_id:group})}),before=await f.approvalCount();
+    const card=await f.prepare(a.request_id,"approve");
+    const resolved=await f.resolve("reconciler",a.request_id,resolution({reason:"pr_unblocked",evidence_ref:"https://github.example.test/acme/web/pull/7"}));
+    assert.equal(resolved.status,"cancelled");assert.equal(resolved.task.resolution.reason,"pr_unblocked");
+    await assert.rejects(f.confirm(a.request_id,card),error("already_decided",409));
+    assert.equal(await f.approvalCount(),before);
+    const view=await f.get(a.request_id);
+    assert.equal(view.status,"cancelled");assert.equal(view.approval_id,null);assert.equal(view.task.resolution.resolution,"auto_resolved");
+    assert.deepEqual(view.task.decisions,[{id:a.request_id,owner:f.owner.ownerUserId,action:"approval",status:"resolved",resolution:"auto_resolved",evidence:[{kind:"owner_inbox_request",request_id:a.request_id}]}]);
+    assert.equal((await f.list()).items.some(i=>i.request_id===a.request_id),false);
+  });
+  await check("racing human confirmation and resolution have exactly one winner",async()=>{
+    for(let i=0;i<4;i++){
+      const a=await f.requestApproval("task-agent",{idempotency_key:key(),task:task({task_group_id:group})}),before=await f.approvalCount();
+      const card=await f.prepare(a.request_id,"approve");
+      const results=await Promise.allSettled([f.confirm(a.request_id,card),f.resolve("reconciler",a.request_id,resolution())]);
+      assert.equal(results.filter(r=>r.status==="fulfilled").length,1);
+      assert.equal(results.find(r=>r.status==="rejected").reason.status,409);
+      const status=(await f.get(a.request_id)).status;
+      assert.equal(await f.approvalCount(),before+(status==="approved"?1:0));
+      assert.ok(status==="approved"||status==="cancelled");
+    }
+  });
+  await check("origin-only cancel is unchanged and owner dismissal needs no evidence",async()=>{
+    const q=await linked();
+    await assert.rejects(f.cancel(q.request_id,"reconciler"),error("not_found",404));
+    const dismissed=await f.dismiss(q.request_id,{idempotency_key:key(),reason_detail:"not needed"});
+    assert.equal(dismissed.resolution.resolution,"dismissed");assert.equal(dismissed.resolution.reason,"owner_dismissed");
+    assert.equal(dismissed.resolution.actor_kind,"owner");assert.equal(dismissed.resolution.evidence_ref,null);
+  });
+  await check("resolutions and controller changes are audited without answers",async()=>{
+    const events=await f.audit();
+    for(const event of ["human_inbox.auto_resolved","human_inbox.dismissed","human_inbox.task_controller_granted","human_inbox.task_controller_revoked"])
+      assert.ok(events.some(e=>e.event===event),event);
+    const resolved=events.find(e=>e.event==="human_inbox.auto_resolved");
+    assert.equal(resolved.data.before_status,"pending");assert.equal(resolved.data.after_status,"cancelled");
+    assert.ok(resolved.data.evidence_ref);assert.ok(resolved.data.reason);assert.ok(resolved.data.actor_kind);
+    assert.equal(JSON.stringify(events).includes("private resolution answer"),false);
+  });
+
+  // Hook 3: the transactional outbox, leased delivery, dead letter, replay and feed.
+  const eventsFor=async id=>(await f.feed("owner",{limit:500})).events.map(e=>e.event).filter(e=>e.request_id===id);
+  const busGroup=uuid(9101);
+  const busTask=(extra={})=>task({task_group_id:busGroup,orchestrator_id:"bus-orchestrator",...extra});
+  await check("every terminal transition emits exactly one keyed event",async()=>{
+    const answered=await f.ask("bus-agent",{idempotency_key:key(),question:"private event question",task:busTask()});
+    await f.decide(answered.request_id,"answer","private event answer");
+    const approved=await f.requestApproval("bus-agent",{idempotency_key:key(),task:busTask()});await f.decide(approved.request_id,"approve");
+    const denied=await f.requestApproval("bus-agent",{idempotency_key:key(),task:busTask()});await f.decide(denied.request_id,"deny");
+    const cancelled=await f.ask("bus-agent",{idempotency_key:key(),task:busTask()});await f.cancel(cancelled.request_id,"bus-agent");
+    const resolved=await f.requestApproval("bus-agent",{idempotency_key:key(),task:busTask()});
+    await f.resolve("bus-agent",resolved.request_id,resolution({reason:"delivery_acked",evidence_ref:"ledger:ack/1"}));
+    const dismissed=await f.ask("bus-agent",{idempotency_key:key(),task:busTask()});await f.dismiss(dismissed.request_id,{idempotency_key:key()});
+    const expired=await f.ask("bus-agent",{idempotency_key:key(),expires_in_minutes:1,task:busTask()});
+    const legacyExpired=await f.requestApproval("bus-agent",{idempotency_key:key(),expires_in_minutes:1,task:busTask()});
+    const unlinked=await f.ask("bus-agent",{idempotency_key:key()});await f.decide(unlinked.request_id,"answer","unlinked");
+    f.advance(60_001);await f.expireLegacy(legacyExpired.request_id);await f.sweep();await f.sweep();
+    for(const [item,type,status] of [[answered,"question.answered","answered"],[approved,"approval.decided","approved"],
+      [denied,"approval.decided","denied"],[cancelled,"question.cancelled","cancelled"],[resolved,"approval.resolved","cancelled"],
+      [dismissed,"question.dismissed","cancelled"],[expired,"question.expired","expired"],[legacyExpired,"approval.expired","expired"]]){
+      const events=await eventsFor(item.request_id);
+      assert.equal(events.length,1,type);const [event]=events;
+      assert.equal(event.type,type);assert.match(event.event_id,/^hie_[a-f0-9]{48}$/u);assert.equal(event.version,1);
+      assert.deepEqual(Object.keys(event).sort(),["decision","event_id","item_kind","occurred_at","outcome","owner_user_id","request_id","task","type","version","workspace_id"]);
+      assert.equal(event.workspace_id,f.owner.workspaceId);assert.equal(event.owner_user_id,f.owner.ownerUserId);
+      assert.equal(new Date(event.occurred_at).toISOString(),event.occurred_at);
+      assert.equal(event.outcome.status,status);assert.equal(event.task.task_id,item.task.task_id);assert.equal(event.task.task_group_id,busGroup);
+      assert.equal(event.task.orchestrator_id,"bus-orchestrator");assert.equal(event.item_kind,type.split(".")[0]);
+      for(const role of ["orchestrator_principal_id","origin_principal_id","filer_principal_id"])assert.equal(event.task[role],null,role);
+      assert.deepEqual(event.decision,{id:event.request_id,owner:f.owner.ownerUserId,action:event.item_kind,status:"resolved",
+        resolution:event.outcome.resolution?.resolution??status,evidence:[{kind:"owner_inbox_request",request_id:event.request_id}]});
+    }
+    assert.deepEqual((await eventsFor(resolved.request_id))[0].outcome.resolution,
+      {resolution:"auto_resolved",reason:"delivery_acked",evidence_ref:"ledger:ack/1",actor_kind:"requester"});
+    assert.equal((await eventsFor(unlinked.request_id)).length,0);
+    const all=JSON.stringify((await f.feed("owner",{limit:500})).events);
+    for(const secret of ["private event question","private event answer","acme/web#7",(await f.get(approved.request_id)).approval_id])
+      assert.equal(all.includes(secret),false,secret);
+  });
+  await check("an event commits or rolls back with its state change",async()=>{
+    const q=await f.ask("bus-agent",{idempotency_key:key(),task:busTask({dedupe_key:key()})});
+    await assert.rejects(f.inRollback(tx=>tx.query("UPDATE human_inbox_questions SET answer='rolled back',answered_at=clock_timestamp() WHERE id=$1",[q.request_id])));
+    assert.equal((await eventsFor(q.request_id)).length,0);assert.equal((await f.get(q.request_id)).status,"pending");
+    assert.equal((await f.query("SELECT dedupe_released_at FROM human_inbox_task_links WHERE request_id=$1",[q.request_id])).rows[0].dedupe_released_at,null);
+  });
+  const receiver="bus-receiver";
+  await f.grant(receiver,"reconciler",null);await f.grant("bus-muted","reconciler",null,false);await f.grant("bus-elsewhere","orchestrator",uuid(9199));
+  const emit=async()=>{const q=await f.ask("bus-agent",{idempotency_key:key(),task:busTask()});await f.cancel(q.request_id,"bus-agent");return q;};
+  const drain=async agent=>{for(;;){const c=await f.claim(agent,{limit:100});if(!c.deliveries.length)return;await f.ack(agent,{lease_id:c.lease_id,delivery_ids:c.deliveries.map(d=>d.delivery_id),outcome:"delivered"});}};
+  await check("deliveries reach only live, scoped, event-receiving controllers",async()=>{
+    await drain(receiver);const q=await emit();
+    const claimed=await f.claim(receiver,{limit:100});
+    assert.deepEqual(claimed.deliveries.map(d=>d.event.request_id),[q.request_id]);
+    assert.match(claimed.lease_id,/^ile_[a-f0-9]{32}$/u);assert.match(claimed.deliveries[0].delivery_id,/^hid_[a-f0-9]{48}$/u);
+    assert.equal(claimed.deliveries[0].attempt,1);assert.equal(claimed.deliveries[0].event.type,"question.cancelled");
+    for(const agent of ["bus-muted","bus-elsewhere","stranger"])assert.equal((await f.claim(agent)).deliveries.length,0,agent);
+    await f.ack(receiver,{lease_id:claimed.lease_id,delivery_ids:[claimed.deliveries[0].delivery_id],outcome:"delivered"});
+  });
+  await check("leases are exclusive, acknowledgements are fenced and retries back off",async()=>{
+    await drain(receiver);await emit();
+    const first=await f.claim(receiver,{lease_seconds:30});const id=first.deliveries[0].delivery_id;
+    assert.equal((await f.claim(receiver)).deliveries.length,0);
+    assert.deepEqual((await f.ack(receiver,{lease_id:first.lease_id,delivery_ids:[id],outcome:"retry"})).acknowledged,[id]);
+    assert.equal((await f.claim(receiver)).deliveries.length,0);
+    f.advance(2_001);const second=await f.claim(receiver,{lease_seconds:30});
+    assert.equal(second.deliveries[0].delivery_id,id);assert.equal(second.deliveries[0].attempt,2);
+    f.advance(30_000+4_001);const third=await f.claim(receiver,{lease_seconds:30});
+    assert.equal(third.deliveries[0].attempt,3);assert.notEqual(third.lease_id,second.lease_id);
+    assert.deepEqual((await f.ack(receiver,{lease_id:second.lease_id,delivery_ids:[id],outcome:"delivered"})).ignored,[id]);
+    assert.deepEqual((await f.ack(receiver,{lease_id:second.lease_id,delivery_ids:[id],outcome:"retry"})).ignored,[id]);
+    assert.deepEqual((await f.ack("stranger",{lease_id:third.lease_id,delivery_ids:[id],outcome:"delivered"})).ignored,[id]);
+    assert.deepEqual((await f.ack(receiver,{lease_id:third.lease_id,delivery_ids:[id],outcome:"delivered"})).acknowledged,[id]);
+    assert.deepEqual((await f.ack(receiver,{lease_id:third.lease_id,delivery_ids:[id],outcome:"delivered"})).ignored,[id]);
+    f.advance(3_600_000);assert.equal((await f.claim(receiver)).deliveries.length,0);
+  });
+  await check("a delivery is dead-lettered after ten attempts and replay makes it due again",async()=>{
+    await drain(receiver);const q=await emit();let id;
+    for(let attempt=1;attempt<=10;attempt++){
+      const claimed=await f.claim(receiver,{lease_seconds:30});
+      assert.equal(claimed.deliveries.length,1,`attempt ${attempt}`);assert.equal(claimed.deliveries[0].attempt,attempt);
+      id=claimed.deliveries[0].delivery_id;f.advance(30_000+900_001);
+    }
+    const dead=await f.claim(receiver);
+    assert.deepEqual(dead.dead_lettered,[id]);assert.equal(dead.deliveries.length,0);
+    f.advance(3_600_000);assert.equal((await f.claim(receiver)).deliveries.length,0);
+    assert.equal((await f.replay("stranger",{})).replayed,0);
+    assert.equal((await f.replay(receiver,{delivery_ids:[id]})).replayed,1);
+    const again=await f.claim(receiver);assert.equal(again.deliveries[0].event.request_id,q.request_id);assert.equal(again.deliveries[0].attempt,1);
+    await f.ack(receiver,{lease_id:again.lease_id,delivery_ids:[id],outcome:"delivered"});
+    assert.equal((await f.replay("owner",{delivery_ids:[id]})).replayed,0);
+    assert.equal((await f.replay("owner",{delivery_ids:[id],include_delivered:true})).replayed,1);
+    assert.equal((await f.claim(receiver)).deliveries[0].delivery_id,id);
+    assert.ok((await f.audit()).some(e=>e.event==="human_inbox.task_event_dead_lettered"));
+    assert.ok((await f.audit()).some(e=>e.event==="human_inbox.task_events_replayed"));
+  });
+  await check("a revoked controller receives nothing more",async()=>{
+    f.advance(3_600_000);await drain(receiver);await emit();
+    const grant=(await f.controllers()).controllers.find(c=>c.agent_id===receiver);
+    await f.revokeController(grant.controller_id);
+    assert.equal((await f.claim(receiver)).deliveries.length,0);
+    assert.equal((await f.feed(receiver)).events.length,0);
+    await f.grant(receiver,"reconciler",null);
+  });
+  await check("the feed is ordered, scoped and resumable",async()=>{
+    const page=await f.feed("owner",{limit:500});
+    assert.equal(new Set(page.events.map(e=>e.event.event_id)).size,page.events.length);
+    assert.equal(typeof page.next_cursor,"string");
+    const tail=await f.feed("owner",{after:page.next_cursor});assert.equal(tail.events.length,0);
+    assert.equal(tail.next_cursor,page.next_cursor);
+    const q=await emit();const next=await f.feed("owner",{after:page.next_cursor});
+    assert.deepEqual(next.events.map(e=>e.event.request_id),[q.request_id]);
+    assert.equal((await f.feed("bus-elsewhere",{limit:500})).events.some(e=>e.event.task.task_group_id===busGroup),false);
+    assert.ok((await f.feed(receiver,{limit:500})).events.some(e=>e.event.request_id===q.request_id));
+    const limited=await f.feed("owner",{limit:1});assert.equal(limited.events.length,1);assert.equal(limited.more,true);
+    const rest=await f.feed("owner",{after:limited.next_cursor,limit:500}),whole=await f.feed("owner",{limit:500});
+    assert.deepEqual([...limited.events,...rest.events].map(e=>e.event.event_id),whole.events.map(e=>e.event.event_id));
+  });
+
+  // Hook 4: orchestrator-filed escalations.
+  const escGroup=uuid(9201);
+  const escalation=(extra={},taskExtra={})=>({escalation_kind:"stalled_task",question:"Task stalled: no heartbeat for 30 minutes",severity:"urgent",
+    idempotency_key:key(),task:{task_id:uuid(9300+serial),task_group_id:escGroup,ledger_origin_source:"codex",ledger_origin_session_id:"wedged-session-9401",
+      origin_agent_id:"wedged-agent",origin_registration_ref:"reg_wedged_foreign_workspace",...taskExtra},...extra});
+  await check("only the owner's live controllers for the task's group file escalations",async()=>{
+    await assert.rejects(f.file("esc-stranger",escalation()),error("not_a_task_controller",403));
+    await f.grant("esc-orchestrator","orchestrator",uuid(9202));
+    await assert.rejects(f.file("esc-orchestrator",escalation()),error("not_a_task_controller",403));
+    await f.grant("esc-orchestrator","orchestrator",escGroup);
+    assert.equal((await f.file("esc-orchestrator",escalation())).kind,"question");
+    const revoked=await f.grant("esc-revoked","reconciler",null);await f.revokeController(revoked.controller_id);
+    await assert.rejects(f.file("esc-revoked",escalation()),error("not_a_task_controller",403));
+    for(const bad of [{...escalation(),escalation_kind:"other"},{...escalation(),task:undefined},{...escalation(),question:""},
+      {...escalation(),expires_in_minutes:1441}])assert.equal(f.parseEscalation(bad).success,false);
+  });
+  await check("the filer is the requester and the unreachable task agent stays lineage only",async()=>{
+    const card=await f.file("esc-orchestrator",escalation());
+    assert.equal(card.requester.agent_id,"esc-orchestrator");assert.equal(card.status,"pending");
+    for(const view of [card,await f.get(card.request_id),(await f.list()).items.find(i=>i.request_id===card.request_id)]){
+      assert.equal(view.kind,"question");
+      assert.deepEqual(view.task.escalation,{kind:"stalled_task",filed_by:{agent_id:"esc-orchestrator",name:card.requester.name}});
+      assert.equal(view.task.origin_agent_id,"wedged-agent");assert.equal(view.task.origin_registration_ref,"reg_wedged_foreign_workspace");
+      assert.equal(view.task.ledger_origin_session_id,"wedged-session-9401");assert.equal(view.task.orchestrator_id,"esc-orchestrator");
+      assert.equal(view.task.dedupe_key,`stalled_task:${view.task.task_id}`);
+      assert.equal(view.task.decisions[0].action,"escalation");
+      // The filer is authenticated, but its agent id is not yet a proven principal (T2273).
+      assert.deepEqual(view.task.principals,{orchestrator_principal_id:null,origin_principal_id:null,filer_principal_id:null});
+    }
+    assert.ok(Date.parse(card.expires_at)-Date.parse(card.created_at)===3_600_000);
+    await assert.rejects(f.cancel(card.request_id,"wedged-agent"),error("not_found",404));
+    await assert.rejects(f.resolve("wedged-agent",card.request_id,resolution()),error("not_found",404));
+    const filed=(await f.audit()).filter(e=>e.event==="human_inbox.requested"&&e.data.request_id===card.request_id);
+    assert.equal(filed.length,1);assert.equal(filed[0].data.escalation_kind,"stalled_task");
+    assert.equal(filed[0].data.filed_by,"esc-orchestrator");assert.equal(filed[0].data.origin_agent_id,"wedged-agent");
+    assert.equal(filed[0].data.task_id,card.task.task_id);
+  });
+  await check("one open card per task and kind, shared with the reconciler",async()=>{
+    const first=await f.file("esc-orchestrator",escalation({},{task_id:uuid(9501)}));
+    const again=await f.file("esc-orchestrator",escalation({question:"Still stalled"},{task_id:uuid(9501)}));
+    assert.equal(again.request_id,first.request_id);assert.equal(again.deduplicated,true);
+    const delivery=await f.file("esc-orchestrator",escalation({escalation_kind:"unconfirmed_delivery"},{task_id:uuid(9501)}));
+    assert.notEqual(delivery.request_id,first.request_id);
+    await f.grant("esc-reconciler","reconciler",null);
+    const foreign=await f.file("esc-reconciler",escalation({},{task_id:uuid(9501)}));
+    assert.equal(foreign.request_id,first.request_id);assert.equal(foreign.deduplicated,true);assert.equal(Object.hasOwn(foreign,"question"),false);
+  });
+  await check("a plain question or approval cannot squat or answer an escalation's dedupe key",async()=>{
+    const taskId=uuid(9601),stalled=`stalled_task:${taskId}`;
+    // The default escalation keys are reserved: a plain item cannot hold one and block or answer the controller's filing.
+    for(const dedupe_key of [stalled,`unconfirmed_delivery:${taskId}`]){
+      await assert.rejects(f.ask("wedged-agent",{idempotency_key:key(),task:task({task_id:taskId,dedupe_key})}),error("reserved_dedupe_key",409));
+      await assert.rejects(f.requestApproval("wedged-agent",{idempotency_key:key(),task:task({task_id:taskId,dedupe_key})}),error("reserved_dedupe_key",409));
+    }
+    await assert.rejects(f.file("esc-orchestrator",escalation({escalation_kind:"unconfirmed_delivery"},{task_id:taskId,dedupe_key:stalled})),
+      error("reserved_dedupe_key",409));
+    const card=await f.file("esc-orchestrator",escalation({},{task_id:taskId}));
+    assert.notEqual(card.deduplicated,true);assert.equal(card.task.escalation.kind,"stalled_task");assert.equal(card.task.dedupe_key,stalled);
+    // A shared custom key answers only the same kind of item, in either order.
+    const plainKey=key(),plain=await f.ask("wedged-agent",{idempotency_key:key(),task:task({task_id:uuid(9602),dedupe_key:plainKey})});
+    await assert.rejects(f.file("esc-orchestrator",escalation({},{task_id:uuid(9602),dedupe_key:plainKey})),error("dedupe_kind_conflict",409));
+    const escKey=key(),esc=await f.file("esc-orchestrator",escalation({},{task_id:uuid(9603),dedupe_key:escKey}));
+    await assert.rejects(f.ask("wedged-agent",{idempotency_key:key(),task:task({task_id:uuid(9603),dedupe_key:escKey})}),error("dedupe_kind_conflict",409));
+    await assert.rejects(f.file("esc-orchestrator",escalation({escalation_kind:"unconfirmed_delivery"},{task_id:uuid(9603),dedupe_key:escKey})),
+      error("dedupe_kind_conflict",409));
+    assert.equal((await f.get(plain.request_id)).status,"pending");assert.equal((await f.get(esc.request_id)).status,"pending");
+    assert.equal((await f.get(esc.request_id)).task.escalation.kind,"stalled_task");
+  });
+  await check("escalations follow the question lifecycle and emit escalation events",async()=>{
+    await f.grant("esc-listener","reconciler",escGroup);
+    const answered=await f.file("esc-orchestrator",escalation());
+    await f.decide(answered.request_id,"answer","restart it on another node");
+    assert.equal((await f.readQuestion("esc-orchestrator",answered.request_id)).answer,"restart it on another node");
+    const recovered=await f.file("esc-orchestrator",escalation({escalation_kind:"unconfirmed_delivery"}));
+    await f.resolve("esc-reconciler",recovered.request_id,resolution({reason:"delivery_acked",evidence_ref:"ledger:delivery/9"}));
+    const withdrawn=await f.file("esc-orchestrator",escalation());await f.cancel(withdrawn.request_id,"esc-orchestrator");
+    const types=Object.fromEntries((await f.claim("esc-listener",{limit:100})).deliveries.map(d=>[d.event.request_id,d.event]));
+    assert.equal(types[answered.request_id].type,"escalation.answered");
+    assert.equal(types[recovered.request_id].type,"escalation.resolved");
+    assert.equal(types[recovered.request_id].task.escalation_kind,"unconfirmed_delivery");
+    assert.equal(types[withdrawn.request_id].type,"escalation.cancelled");
+    assert.equal(types[answered.request_id].task.origin_agent_id,"wedged-agent");
+    assert.equal(JSON.stringify(types).includes("restart it on another node"),false);
+  });
+  return checked;
+}

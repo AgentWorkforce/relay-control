@@ -1,4 +1,5 @@
 import { inboxKeySchema, questionIdSchema, questionInputSchema, severitySchema } from "../human-inbox/questions.js";
+import { escalationInputSchema, RESOLUTION_REASONS, taskLineageSchema } from "../human-inbox/task-ledger.js";
 import { randomUUID } from "node:crypto";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -240,6 +241,14 @@ export function registerRelayMessaging(base: McpServer, context: McpContext): vo
     }, () => run(service => service.workspaceLeader(action), "leadership"));
   }
 
+  /**
+   * One-tap Tier O approval requests (Cloud's twin, cloud#6704), after the
+   * channel tools in catalog order. Not offered to a workspace agent identity
+   * token, which has no person to ask (catalog.ts APPROVAL_REQUEST_TOOLS).
+   */
+  const taskLineage = taskLineageSchema.optional().describe("Optional Task Ledger lineage: the task_id this request belongs to, "
+    + "with its group, orchestrator, origin and pull requests. With dedupe_key, an open request holding that key is returned "
+    + "(deduplicated: true) instead of a new one. Lineage is shown to your owner and never grants anything.");
   // Workspace agent credentials may ask questions. Approval and cancellation require a person-bound identity.
   if (context.authMode !== "agent_identity") {
     server.registerTool("cancel_owner_request", {
@@ -247,6 +256,28 @@ export function registerRelayMessaging(base: McpServer, context: McpContext): vo
       inputSchema: { request_id: z.string().regex(/^(apq|huq)_[A-Za-z0-9]{8,64}$/u), as },
       annotations: { ...annotations, readOnlyHint: false, idempotentHint: false },
     }, input => run(service => service.cancelOwnerRequest(input.request_id, input.as)));
+    server.registerTool("resolve_owner_request", {
+      description: [
+        "Clear a still-pending owner question or approval that no longer needs your owner, with a required reason and evidence: the agent recovered, the PR unblocked, delivery was acknowledged.",
+        "This never approves, denies or answers anything; the request becomes cancelled with your recorded reason. A request your owner already decided is left as it is.",
+        "Allowed for your own requests, and for Task Ledger requests when your owner registered you as their reconciler. Being named as a request's orchestrator grants nothing. Retrying with the same idempotency_key returns the recorded outcome.",
+      ].join(" "),
+      inputSchema: { request_id: z.string().regex(/^(apq|huq)_[A-Za-z0-9]{8,64}$/u),
+        resolution: z.enum(["auto_resolved", "dismissed"]).describe("auto_resolved when the underlying condition cleared; dismissed when the card is moot."),
+        reason: z.enum(RESOLUTION_REASONS), reason_detail: z.string().optional().describe("At most 500 characters; required when reason is other."),
+        evidence_ref: z.string().describe("What shows the card is stale: a URL or ledger reference, at most 512 characters."),
+        idempotency_key: inboxKeySchema, as },
+      annotations: { ...annotations, readOnlyHint: false, destructiveHint: true, idempotentHint: true },
+    }, input => run(service => service.resolveOwnerRequest(input)));
+    server.registerTool("file_task_escalation", {
+      description: [
+        "As your owner's registered task orchestrator or reconciler, put a stalled-task or unconfirmed-delivery card in your owner's inbox for a task whose own agent is wedged, unreachable or not linked to this workspace.",
+        "You are the requester: you can read the answer with get_owner_question and cancel it. The task's agent is recorded only as task lineage (origin_agent_id, origin_registration_ref, ledger_origin_session_id).",
+        "One open card per task and kind by default (dedupe_key), returned with deduplicated: true. Clear it with resolve_owner_request once the agent recovers or delivery is acknowledged.",
+      ].join(" "),
+      inputSchema: { ...escalationInputSchema.omit({ owner_user_id: true }).shape, as },
+      annotations: { ...annotations, readOnlyHint: false },
+    }, input => run(service => service.fileTaskEscalation(input)));
     server.registerTool("request_owner_approval", {
       description: [
         "Ask your owner to approve exact actions (a Tier O approval request). This grants nothing: it returns a request_id and an approve_url to give your owner, who approves or denies in their own signed-in Agent Relay session. Nothing is approved until they do.",
@@ -264,6 +295,7 @@ export function registerRelayMessaging(base: McpServer, context: McpContext): vo
         expires_in_minutes: z.number().int().optional().describe("How long your owner has to decide: 1 to 1440 minutes, default 60. An issued approval lasts at most one hour and never beyond this original deadline."),
         environment: z.string().regex(/^[a-z][a-z0-9-]{0,63}$/u).optional()
           .describe("Target environment for this approval. Defaults to this control plane's SELFHOST_ENVIRONMENT."),
+        task: taskLineage,
         as: as.describe("Request as your own hosted participant by name (e.g. a Cursor cloud agent run); omitted, your session's own identity."),
       },
       annotations: { ...annotations, readOnlyHint: false, destructiveHint: false, idempotentHint: false, openWorldHint: false },
@@ -287,7 +319,7 @@ export function registerRelayMessaging(base: McpServer, context: McpContext): vo
   }
   server.registerTool("ask_owner_question", {
     description: "Put a question in your owner's private Agent Relay inbox. Blocking means dependent work is stopped. Urgent means an answer is time-sensitive. Normal is for other requests. Returns request_id and status. Set expires_in_minutes for a deadline returned as expires_at. A retry with the same key and lifetime preserves the deadline. A different lifetime conflicts, including adding or removing one. Use a new key to ask again after expiry.",
-    inputSchema: { ...questionInputSchema.shape, as },
+    inputSchema: { ...questionInputSchema.shape, task: taskLineage, as },
     annotations: { ...annotations, readOnlyHint: false },
   }, input => run(service => service.askOwnerQuestion(input)));
 

@@ -1,8 +1,11 @@
 import { IOS_NATIVE_CLIENT, IOS_NATIVE_INBOX_SCOPE } from "../auth/ios-native-proof.js";
 import { listPendingOwnerRequests } from "../human-inbox/inbox.js";
 import { ownerInbox, inboxClientBinding } from "../human-inbox/requests.js";
+import { ackInputSchema, claimInputSchema, claimTaskEvents, ackTaskEvents, dismissInputSchema, feedInputSchema, feedTaskEvents,
+  controllerOwners, escalationInputSchema, grantTaskController, listTaskControllers, replayInputSchema, replayTaskEvents, resolveInputSchema,
+  resolveOwnerRequest, revokeTaskController, taskControllerInputSchema, type TaskActor } from "../human-inbox/task-ledger.js";
 import { InboxError, INBOX_REQUEST_ID, INBOX_CONFIRMATION_ID, type InboxActor } from "../human-inbox/engine.js";
-import { answerInputSchema, answerQuestion, InboxKeyConflict, InboxMembershipGone, InboxQuestionExpired, questionIdSchema } from "../human-inbox/questions.js";
+import { answerInputSchema, answerQuestion, fileTaskEscalation, InboxKeyConflict, InboxMembershipGone, InboxQuestionExpired, questionIdSchema } from "../human-inbox/questions.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
 import { cookieRequestAllowed } from "../auth/device-approval.js";
@@ -992,6 +995,27 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       const configuredOrigin = input.browserOrigins[0];
       if (!configuredOrigin) fail("unavailable", "Owner inbox origin is not configured", 503);
       const service = ownerInbox(input.database, configuredOrigin!, input.now);
+      // Task Ledger hook 2: a requester, or the owner's registered orchestrator or reconciler, clears a
+      // still-pending request with a recorded reason. Anyone else is answered as if it did not exist.
+      if (parts.length === 2 && parts[1] === "resolve" && method === "POST") {
+        const token = bearer(request);
+        if (!token) fail("unauthorized", "Unauthorized", 401);
+        input.rateLimit(response, `owner-inbox-resolve:${input.clientKey(request)}`, AGENT_ROUTE_RATE);
+        const identity = await input.relaycast.authenticatedAgent(token!);
+        const binding = await input.relaycastBinding(workspaceId);
+        if (!binding || identity.workspaceId !== binding.relaycastWorkspaceId) fail("not_found", "Not found", 404);
+        const body = parse(resolveInputSchema, await readJson(request), "Invalid resolution");
+        const source = requestId.startsWith("apq_") ? "delegation_approval_requests" : "human_inbox_questions";
+        const row = (await input.database.query<{ owner_user_id: string }>(`SELECT owner_user_id::text FROM ${source}
+          WHERE workspace_id=$1 AND id=$2`, [workspaceId, requestId])).rows[0];
+        if (!row) fail("not_found", "Not found", 404);
+        const actor: TaskActor = { kind: "agent", authMethod: "agent_token", client: inboxClientBinding(token!), agentId: identity.id,
+          authorize: async () => { const live = await input.relaycast.authenticatedAgent(token!);
+            return live.id === identity.id && live.workspaceId === binding!.relaycastWorkspaceId; } };
+        try { json(200, await resolveOwnerRequest(service.deps, { workspaceId, ownerUserId: row!.owner_user_id }, requestId, actor, body)); }
+        catch (error) { if (error instanceof InboxError) fail(error.code, error.message, error.status); throw error; }
+        return true;
+      }
       if (parts.length === 2 && parts[1] === "cancel" && method === "POST") {
         const token = bearer(request);
         if (!token) fail("unauthorized", "Unauthorized", 401);
@@ -1028,6 +1052,12 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
           const body = parse(z.object({ decision: z.enum(["approve", "deny", "answer"]), action_digest: z.string().regex(/^[a-f0-9]{64}$/u),
             answer: z.string().trim().min(1).max(4000).optional() }).strict(), await readJson(request), "Invalid confirmation");
           json(201, await service.prepare(owner, requestId, actor, body));
+        } else if (parts.length === 2 && parts[1] === "dismiss" && method === "POST") {
+          // The owner clears a card without deciding it. Nothing is approved or answered.
+          const body = parse(dismissInputSchema, await readJson(request), "Invalid dismissal");
+          json(200, await resolveOwnerRequest(service.deps, owner, requestId, { kind: "owner", authMethod, client: actor.client,
+            authorize: actor.authorize }, { resolution: "dismissed", reason: "owner_dismissed", reason_detail: body.reason_detail,
+            idempotency_key: body.idempotency_key }));
         } else if (parts.length === 3 && parts[1] === "confirmations" && method === "POST" && INBOX_CONFIRMATION_ID.test(parts[2]!)) {
           const body = parse(z.object({ confirmation_token: z.string().regex(/^[a-f0-9]{64}$/u),
             action_digest: z.string().regex(/^[a-f0-9]{64}$/u) }).strict(), await readJson(request), "Invalid confirmation");
@@ -1062,6 +1092,117 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       });
       if (!changed) fail("not_found", "Connection not found", 404);
       json(200, { grant_id: grantId, enabled });
+      return true;
+    }
+    // Task Ledger hook 4: an owner's registered orchestrator or reconciler files a stalled-task or
+    // unconfirmed-delivery card for a task's agent. The owner is one who granted this agent.
+    if (sub === "inbox/escalations") {
+      if (method !== "POST") fail("method_not_allowed", "Method not allowed", 405);
+      const token = bearer(request);
+      if (!token) fail("unauthorized", "Unauthorized", 401);
+      input.rateLimit(response, `owner-inbox-escalations:${input.clientKey(request)}`, AGENT_ROUTE_RATE);
+      const identity = await input.relaycast.authenticatedAgent(token!);
+      const binding = await input.relaycastBinding(workspaceId);
+      if (!binding || identity.workspaceId !== binding.relaycastWorkspaceId) fail("not_found", "Not found", 404);
+      const body = parse(escalationInputSchema, await readJson(request), "Invalid escalation");
+      const owners = await controllerOwners(input.database, workspaceId, identity.id);
+      const ownerUserId = body.owner_user_id ?? (owners.length === 1 ? owners[0] : undefined);
+      if (!owners.length || (body.owner_user_id && !owners.includes(body.owner_user_id))) fail("not_a_task_controller", "This agent is not a task controller for that owner", 403);
+      if (!ownerUserId) fail("owner_required", "This agent is a task controller for more than one owner; set owner_user_id", 400);
+      try {
+        json(200, await fileTaskEscalation(input.database, { workspaceId, ownerUserId: ownerUserId! }, { agentId: identity.id, name: identity.name },
+          body, input.now));
+      } catch (error) {
+        if (error instanceof InboxError) { if (error.status === 429) response.setHeader("retry-after", "60"); fail(error.code, error.message, error.status); }
+        if (error instanceof InboxKeyConflict) fail("idempotency_conflict", "This request key was used for a different escalation", 409);
+        if (error instanceof InboxMembershipGone) fail("not_found", "Not found", 404);
+        throw error;
+      }
+      return true;
+    }
+    // Task Ledger hook 3: a controller agent leases, acknowledges, replays and reads its task events.
+    if (sub?.startsWith("inbox/events/")) {
+      const action = sub.slice("inbox/events/".length);
+      if (!["claim", "ack", "replay", "feed"].includes(action)) fail("not_found", "Not found", 404);
+      if (method !== (action === "feed" ? "GET" : "POST")) fail("method_not_allowed", "Method not allowed", 405);
+      const token = bearer(request);
+      if (!token) fail("unauthorized", "Unauthorized", 401);
+      input.rateLimit(response, `owner-inbox-events:${input.clientKey(request)}`, AGENT_ROUTE_RATE);
+      const identity = await input.relaycast.authenticatedAgent(token!);
+      const binding = await input.relaycastBinding(workspaceId);
+      if (!binding || identity.workspaceId !== binding.relaycastWorkspaceId) fail("not_found", "Not found", 404);
+      const configuredOrigin = input.browserOrigins[0];
+      if (!configuredOrigin) fail("unavailable", "Owner inbox origin is not configured", 503);
+      const deps = ownerInbox(input.database, configuredOrigin!, input.now).deps;
+      const actor: TaskActor & { kind: "agent" } = { kind: "agent", authMethod: "agent_token", client: inboxClientBinding(token!),
+        agentId: identity.id, authorize: async () => { const live = await input.relaycast.authenticatedAgent(token!);
+          return live.id === identity.id && live.workspaceId === binding!.relaycastWorkspaceId; } };
+      try {
+        if (action === "feed") {
+          const query = new URL(request.url ?? "/", "http://localhost").searchParams;
+          const feed = parse(feedInputSchema, { ...(query.has("after") ? { after: query.get("after") } : {}),
+            ...(query.has("limit") ? { limit: Number(query.get("limit")) } : {}) }, "Invalid event feed query");
+          json(200, await feedTaskEvents(deps, { workspaceId, actor }, feed));
+        } else if (action === "claim") json(200, await claimTaskEvents(deps, workspaceId, actor, parse(claimInputSchema, await readJson(request), "Invalid claim")));
+        else if (action === "ack") json(200, await ackTaskEvents(deps, workspaceId, actor, parse(ackInputSchema, await readJson(request), "Invalid acknowledgement")));
+        else json(200, await replayTaskEvents(deps, { workspaceId, actor }, parse(replayInputSchema, await readJson(request), "Invalid replay")));
+      } catch (error) { if (error instanceof InboxError) fail(error.code, error.message, error.status); throw error; }
+      return true;
+    }
+    // The owner's own task event feed and replay.
+    if (sub === "inbox/owner-events" || sub === "inbox/owner-events/replay") {
+      const replay = sub.endsWith("/replay");
+      if (method !== (replay ? "POST" : "GET")) fail("method_not_allowed", "Method not allowed", 405);
+      const { principal, authMethod } = await humanPrincipal(request, publicPath, { write: replay });
+      if (principal.workspaceId !== workspaceId) fail("not_found", "Not found", 404);
+      const credential = bearer(request) ?? controlSessionToken(request.headers.cookie) ?? "";
+      const actor: TaskActor & { kind: "owner" } = { kind: "owner", authMethod, client: inboxClientBinding(credential),
+        authorize: async tx => {
+          const facts = await sessionFacts(credential, tx as SqlExecutor, true);
+          return authMethod === "desktop_bearer" ? desktopVerified(facts, false) : Boolean(facts?.scopes.includes(ACCOUNT_SCOPE));
+        } };
+      const configuredOrigin = input.browserOrigins[0];
+      if (!configuredOrigin) fail("unavailable", "Owner inbox origin is not configured", 503);
+      const deps = ownerInbox(input.database, configuredOrigin!, input.now).deps;
+      const owner = { workspaceId, ownerUserId: principal.userId };
+      try {
+        if (replay) json(200, await replayTaskEvents(deps, { owner, actor }, parse(replayInputSchema, await readJson(request), "Invalid replay")));
+        else {
+          const query = new URL(request.url ?? "/", "http://localhost").searchParams;
+          const feed = parse(feedInputSchema, { ...(query.has("after") ? { after: query.get("after") } : {}),
+            ...(query.has("limit") ? { limit: Number(query.get("limit")) } : {}) }, "Invalid event feed query");
+          json(200, await feedTaskEvents(deps, { owner, actor }, feed));
+        }
+      } catch (error) { if (error instanceof InboxError) fail(error.code, error.message, error.status); throw error; }
+      return true;
+    }
+    // Task Ledger hook 2: the owner's registry of agents allowed to act as orchestrator or reconciler.
+    if (sub === "inbox/task-controllers" || sub?.startsWith("inbox/task-controllers/")) {
+      const controllerId = sub === "inbox/task-controllers" ? null : sub.slice("inbox/task-controllers/".length);
+      if (controllerId === null ? method !== "GET" && method !== "POST" : method !== "DELETE") fail("method_not_allowed", "Method not allowed", 405);
+      if (controllerId !== null && !/^itc_[a-f0-9]{32}$/u.test(controllerId)) fail("not_found", "Not found", 404);
+      const { principal, authMethod } = await humanPrincipal(request, publicPath, { write: method !== "GET" });
+      if (principal.workspaceId !== workspaceId) fail("not_found", "Not found", 404);
+      const credential = bearer(request) ?? controlSessionToken(request.headers.cookie) ?? "";
+      const actor: TaskActor & { kind: "owner" } = { kind: "owner", authMethod, client: inboxClientBinding(credential),
+        authorize: async tx => {
+          const facts = await sessionFacts(credential, tx as SqlExecutor, true);
+          return authMethod === "desktop_bearer" ? desktopVerified(facts, false) : Boolean(facts?.scopes.includes(ACCOUNT_SCOPE));
+        } };
+      const configuredOrigin = input.browserOrigins[0];
+      if (!configuredOrigin) fail("unavailable", "Owner inbox origin is not configured", 503);
+      const deps = ownerInbox(input.database, configuredOrigin!, input.now).deps;
+      const owner = { workspaceId, ownerUserId: principal.userId };
+      try {
+        if (method === "GET") {
+          json(200, await listTaskControllers(deps, owner, actor,
+            new URL(request.url ?? "/", "http://localhost").searchParams.get("include_revoked") === "1"));
+        } else if (method === "POST") {
+          const body = parse(taskControllerInputSchema, await readJson(request), "Invalid task controller");
+          const granted = await grantTaskController(deps, owner, actor, body);
+          json(granted.created ? 201 : 200, granted.controller);
+        } else json(200, await revokeTaskController(deps, owner, actor, controllerId!));
+      } catch (error) { if (error instanceof InboxError) fail(error.code, error.message, error.status); throw error; }
       return true;
     }
     if (sub === "inbox" || sub?.startsWith("inbox/questions/")) {

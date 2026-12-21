@@ -3,6 +3,9 @@ import { enforceInboxCreationRate, lockInboxQuota, enqueueInboxAlerts } from "..
 import { inboxKeySchema, severitySchema, type Severity } from "../human-inbox/questions.js";
 import { z } from "zod";
 import { signalInboxAlerts } from "../human-inbox/alert-wake.js";
+import { InboxError, type InboxSql } from "../human-inbox/engine.js";
+import { dedupedView, dedupeKeyRefusal, linkTaskRequest, openDedupeHolder, sameDedupeKind, taskLineageFingerprint, withTaskView,
+  type TaskLineage } from "../human-inbox/task-ledger.js";
 import type { Database, SqlExecutor } from "../database.js";
 import { loadPolicy, memberRole, mintId, recordDelegationAudit, type DelegationPolicy } from "./service.js";
 import { logRefused } from "./observe.js";
@@ -170,7 +173,8 @@ export async function insertOwnerApproval(tx: SqlExecutor, input: { workspaceId:
  * lock, and grants nothing.
  */
 export async function openApprovalRequest(database: Database, input: { workspaceId: string; ownerUserId: string; authMethod: string;
-  requester: { agentId: string; name: string }; verifyCustody?: VerifyRequesterCustody; request: ApprovalRequestInput; origin: string }, at?: Date) {
+  requester: { agentId: string; name: string }; verifyCustody?: VerifyRequesterCustody; request: ApprovalRequestInput; origin: string;
+  task?: TaskLineage }, at?: Date) {
   const actions = input.request.actions.map(action => canonicalAction(action));
   const refused = approvalRequestRefusal(actions, await loadPolicy(database, input.workspaceId));
   if (refused) throw new ApprovalRequestRefused(refused.code, refused.error);
@@ -182,9 +186,15 @@ export async function openApprovalRequest(database: Database, input: { workspace
   const digest = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
   const key = input.request.idempotency_key;
   const id = key ? `apq_${digest(["approval-inbox-v1", input.workspaceId, input.ownerUserId, input.requester.agentId, key]).slice(0, 48)}` : mintId("apq");
-  const fingerprint = key ? digest([actions, note, singleUse, minutes, severity, environment]) : null;
+  // Lineage joins the fingerprint only when present, so earlier keys replay unchanged.
+  const task = input.task;
+  const reserved = dedupeKeyRefusal(task);
+  if (reserved) throw reserved;
+  const lineage = task ? [taskLineageFingerprint(task)] : [];
+  const fingerprint = key ? digest([actions, note, singleUse, minutes, severity, environment, ...lineage]) : null;
+  const owner = { workspaceId: input.workspaceId, ownerUserId: input.ownerUserId };
   let created = false;
-  const request = await database.transaction(async (tx) => {
+  const opened = await database.transaction(async (tx): Promise<{ request: ApprovalRequestRecord; deduplicatedFrom?: string }> => {
     if (!await memberRole(tx, input.workspaceId, input.ownerUserId, true)) throw new ApprovalRequestMembershipGone();
     await lockInboxQuota(tx,{workspaceId:input.workspaceId,ownerUserId:input.ownerUserId});
     if (input.verifyCustody && !await input.verifyCustody(tx)) {
@@ -192,6 +202,12 @@ export async function openApprovalRequest(database: Database, input: { workspace
     }
     const now = at ?? new Date((await tx.query<{at:Date|string}>("SELECT clock_timestamp() at")).rows[0]!.at);
     const expiresAt = new Date(now.getTime()+minutes*60_000);
+    // An idempotent retry resolves before dedupe, exactly as without lineage.
+    if (task?.dedupe_key && !(key && (await tx.query("SELECT 1 FROM delegation_approval_requests WHERE id=$1", [id])).rows.length)) {
+      const holder = await openDedupeHolder(tx as InboxSql, owner, task.dedupe_key, now);
+      if (holder && !sameDedupeKind(holder, "approval")) throw new InboxError("dedupe_kind_conflict", 409);
+      if (holder) return { request: recordFrom(holder.row as unknown as ApprovalRequestRow), deduplicatedFrom: holder.row.requester_agent_id };
+    }
     const row = (await tx.query<ApprovalRequestRow>(
       `INSERT INTO delegation_approval_requests
          (id, workspace_id, owner_user_id, requester_agent_id, requester_agent_name, actions, note, single_use, expires_at, severity, request_fingerprint, created_at, environment)
@@ -211,30 +227,38 @@ export async function openApprovalRequest(database: Database, input: { workspace
       // as false. Return that row with its original terms on the same input.
       const legacyMatch = existing?.single_use === false && input.request.single_use === undefined &&
         input.request.environment === undefined &&
-        existing.request_fingerprint === digest([actions, note, false, minutes, severity]);
+        existing.request_fingerprint === digest([actions, note, false, minutes, severity, ...lineage]);
       const previousMatch = existing?.environment === null && input.request.environment === undefined &&
-        existing.request_fingerprint === digest([actions, note, singleUse, minutes, severity]);
+        existing.request_fingerprint === digest([actions, note, singleUse, minutes, severity, ...lineage]);
       if (!key || !existing || (existing.request_fingerprint !== fingerprint && !legacyMatch && !previousMatch)) {
         throw new ApprovalRequestRefused("idempotency_conflict", "This request key was used for a different approval request");
       }
       if (existing.status === "pending" && new Date(existing.expires_at) <= now) {
-        return recordFrom(await expireRequestRow(tx, existing, now) ?? existing);
+        return { request: recordFrom(await expireRequestRow(tx, existing, now) ?? existing) };
       }
-      return recordFrom(existing);
+      return { request: recordFrom(existing) };
     }
+    if (task) await linkTaskRequest(tx as InboxSql, owner, { requestId: row.id, task, createdByAgentId: input.requester.agentId, now });
     await enforceInboxCreationRate(tx,{workspaceId:input.workspaceId,ownerUserId:input.ownerUserId},input.requester.agentId,true);
     await recordDelegationAudit(tx, {
       workspaceId: input.workspaceId, event: "approval_request.requested", actorUserId: input.ownerUserId,
       actorAgentId: input.requester.agentId, authMethod: input.authMethod, ownerUserId: input.ownerUserId,
       data: { request_id: row.id, requester_agent_name: input.requester.name, actions, single_use: singleUse, environment,
-        expires_at: expiresAt.toISOString(), severity, client: "mcp", actor_kind: "requester" },
+        expires_at: expiresAt.toISOString(), severity, client: "mcp", actor_kind: "requester",
+        ...(task ? { task_id: task.task_id, dedupe_key: task.dedupe_key ?? null } : {}) },
     });
     await enqueueInboxAlerts(tx, { workspaceId: input.workspaceId, ownerUserId: input.ownerUserId }, row.id, severity, "approval");
     created = true;
-    return recordFrom(row);
+    return { request: recordFrom(row) };
   });
+  const { request } = opened;
   if (created) signalInboxAlerts();
-  return { ...approvalRequestView(request), approve_url: approveUrl(input.origin, input.workspaceId, request.id) };
+  const base = { ...approvalRequestView(request), approve_url: approveUrl(input.origin, input.workspaceId, request.id) };
+  if (!task) return base;
+  const withTask = await withTaskView(database, owner, { ...base, kind: "approval" as const });
+  if (opened.deduplicatedFrom === undefined) return withTask;
+  const { kind: _kind, ...deduped } = dedupedView(withTask, opened.deduplicatedFrom === input.requester.agentId);
+  return deduped;
 }
 
 /** Marks a pending request past its expiry as expired, once, with its audit event. */
