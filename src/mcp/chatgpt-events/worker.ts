@@ -313,7 +313,7 @@ export class ChatEventsWorker {
         for (const sub of subscriptions) {
           const id = `evt_${hashSecret(JSON.stringify([sub.grant_id, row.id, delivery.message_id])).slice(0, 32)}`;
           const full = relayEvent(id, now, {
-            messageId: delivery.message_id, from: delivery.sender, agent: remote.name, text: delivery.text,
+            messageId: delivery.message_id, from: delivery.sender, senderAgentId: delivery.sender_id, agent: remote.name, text: delivery.text,
             summary: truncateEventText(delivery.text, 200), conversationId: delivery.conversation_id, threadId: delivery.thread_id,
             ...channel,
           }, channel ? RELAY_CHANNEL_MESSAGE_EVENT : undefined);
