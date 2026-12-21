@@ -3,6 +3,8 @@ import type { Database, SqlExecutor } from "../database.js";
 import { memberRole, mintId, recordDelegationAudit } from "../delegation/service.js";
 import { enforceInboxCreationRate, enqueueInboxAlerts, InboxError, lockInboxQuota } from "./engine.js";
 import { signalInboxAlerts } from "./alert-wake.js";
+import { choiceIdSchema, InvalidQuestionShape, questionShape, questionShapeInput, questionShapeView, resolveSelection, sameQuestionShape,
+  selectionView, type InboxChoice, type InboxQuestionSource } from "./choices.js";
 import { dedupedView, dedupeKeyRefusal, escalationLineage, linkTaskRequest, openDedupeHolder, requireTaskController, sameDedupeKind,
   sameTaskLineage, withTaskView,
   type EscalationInput, type TaskEscalation, type TaskLineage } from "./task-ledger.js";
@@ -14,12 +16,17 @@ export const questionIdSchema = z.string().regex(/^huq_[A-Za-z0-9]{8,64}$/u);
 export const questionInputSchema = z.object({
   question: z.string().trim().min(1).max(4_000),
   severity: severitySchema,
+  ...questionShapeInput,
   idempotency_key: inboxKeySchema,
   inbox_version: z.literal(1).optional().describe("Opt into the version 1 lifetime: default 60 minutes, maximum 1440. Legacy callers retain their original deadline contract."),
   expires_in_minutes: z.number().int().min(1).max(10_080).optional()
     .describe("Question lifetime: v1 defaults to 60 and caps at 1440 minutes. Without inbox_version, omission preserves no expiry and the legacy cap is 10080 minutes."),
 });
-export const answerInputSchema = z.object({ answer: z.string().trim().min(1).max(4_000) }).strict();
+/** A free-text answer, or for a structured question the chosen IDs and, where allowed, typed text. */
+export const answerInputSchema = z.object({
+  answer: z.string().trim().min(1).max(4_000).optional(),
+  choice_ids: z.array(choiceIdSchema).min(1).max(10).optional(),
+}).strict().refine(body => body.answer !== undefined || body.choice_ids !== undefined, "Send answer or choice_ids");
 
 type Owner = { workspaceId: string; ownerUserId: string };
 type WorkspaceQuestionAgent = { workspaceId: string; organizationId: string; agentIdentityId: string };
@@ -33,12 +40,18 @@ type QuestionRow = {
   question: string;
   severity: Severity;
   answer: string | null;
+  choices: InboxChoice[] | null;
+  multi_select: boolean;
+  allow_other: boolean;
+  source: InboxQuestionSource | null;
+  choice_ids: string[] | null;
+  answer_other: string | null;
   created_at: Date | string;
   answered_at: Date | string | null;
   expires_at: Date | string | null;
   cancelled_at: Date | string | null;
 };
-const COLUMNS = "id, owner_user_id, requester_agent_id, requester_agent_name, question, severity, answer, created_at, answered_at, expires_at, cancelled_at";
+const COLUMNS = "id, owner_user_id, requester_agent_id, requester_agent_name, question, severity, answer, choices, multi_select, allow_other, source, choice_ids, answer_other, created_at, answered_at, expires_at, cancelled_at";
 
 async function questionTime(executor: SqlExecutor, clock?: () => Date): Promise<Date> {
   if (clock) return clock();
@@ -54,9 +67,11 @@ function view(row: QuestionRow, now: Date) {
     request_id: row.id,
     requester: { agent_id: row.requester_agent_id, name: row.requester_agent_name },
     question: row.question,
+    ...questionShapeView(row),
     severity: row.severity,
     status,
     answer: row.answer,
+    ...selectionView(row),
     created_at: new Date(row.created_at).toISOString(),
     answered_at: row.answered_at && new Date(row.answered_at).toISOString(),
     expires_at: expiresAt?.toISOString() ?? null,
@@ -104,13 +119,19 @@ async function lockQuestionOwner(tx: SqlExecutor, caller: QuestionCaller): Promi
 export async function openQuestion(database: Database, caller: QuestionCaller, requester: Requester,
   input: z.infer<typeof questionInputSchema>, clock?: () => Date,
   options: { task?: TaskLineage; escalation?: TaskEscalation; authorize?: (tx: SqlExecutor) => Promise<void> } = {}) {
+  let shape: ReturnType<typeof questionShape>;
+  try { shape = questionShape(input); } catch (error) {
+    if (error instanceof InvalidQuestionShape) throw new InboxError("invalid_choices", 400);
+    throw error;
+  }
   if (input.inbox_version === 1 && (input.expires_in_minutes ?? 60) > 1440) throw new InboxError("invalid_expiry", 400);
   const reserved = dedupeKeyRefusal(options.task, options.escalation?.kind);
   if (reserved) throw reserved;
   const lifetime = input.expires_in_minutes === undefined ? input.inbox_version === 1 ? 3_600_000 : null : input.expires_in_minutes * 60_000;
   async function replayQuestion(tx: SqlExecutor, owner: Owner, replay: QuestionRow, now: Date) {
     const previousLifetime = replay.expires_at === null ? null : new Date(replay.expires_at).getTime() - new Date(replay.created_at).getTime();
-    if (replay.question !== input.question || replay.severity !== input.severity || previousLifetime !== lifetime) throw new InboxKeyConflict();
+    if (replay.question !== input.question || replay.severity !== input.severity || previousLifetime !== lifetime ||
+        !sameQuestionShape(replay, shape)) throw new InboxKeyConflict();
     if (!await sameTaskLineage(tx, owner, replay.id, options.task, options.escalation?.kind)) throw new InboxKeyConflict();
     return options.task ? withTaskView(tx, owner, view(replay, now)) : view(replay, now);
   }
@@ -163,12 +184,14 @@ export async function openQuestion(database: Database, caller: QuestionCaller, r
     if (Number(quota.total) >= 200 || Number(quota.per_agent) >= 20) throw new InboxError("pending_question_limit", 429);
     const inserted = (await tx.query<QuestionRow>(
       `INSERT INTO human_inbox_questions
-        (id, workspace_id, owner_user_id, requester_agent_id, requester_agent_name, question, severity, idempotency_key, created_at, expires_at)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+        (id, workspace_id, owner_user_id, requester_agent_id, requester_agent_name, question, severity, idempotency_key, created_at, expires_at,
+         choices, multi_select, allow_other, source)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11::jsonb, $12, $13, $14::jsonb)
        ON CONFLICT (workspace_id, owner_user_id, requester_agent_id, idempotency_key) DO NOTHING
        RETURNING ${COLUMNS}`,
       [mintId("huq"), owner.workspaceId, owner.ownerUserId, requester.agentId, requester.name,
-        input.question, input.severity, input.idempotency_key, now, expiresAt],
+        input.question, input.severity, input.idempotency_key, now, expiresAt,
+        shape.choices && JSON.stringify(shape.choices), shape.multi_select, shape.allow_other, shape.source && JSON.stringify(shape.source)],
     )).rows[0];
     if (inserted) {
       await tx.query("UPDATE human_inbox_questions SET inbox_version=$2 WHERE id=$1", [inserted.id, input.inbox_version ?? 0]);
@@ -238,7 +261,9 @@ export async function pendingQuestions(executor: SqlExecutor, owner: Owner, limi
   )).rows.map(row => view(row, now));
 }
 
-export async function answerQuestion(database: Database, owner: Owner, questionId: string, answer: string, authMethod: string, clock?: () => Date) {
+export async function answerQuestion(database: Database, owner: Owner, questionId: string,
+  input: string | { answer?: string; choice_ids?: string[] }, authMethod: string, clock?: () => Date) {
+  const body = typeof input === "string" ? { answer: input } : input;
   return database.transaction(async tx => {
     if (!await memberRole(tx, owner.workspaceId, owner.ownerUserId, true)) throw new InboxMembershipGone();
     const params = [owner.workspaceId, owner.ownerUserId, questionId];
@@ -252,14 +277,18 @@ export async function answerQuestion(database: Database, owner: Owner, questionI
     const question = view(existing, now);
     if (question.status === "cancelled") throw new InboxKeyConflict();
     if (question.status === "expired") throw new InboxQuestionExpired();
+    const selection = resolveSelection(existing, body);
+    if (!selection) throw new InboxError(existing.choices !== null || body.choice_ids !== undefined ? "invalid_choice" : "invalid_answer", 400);
+    const structured = existing.choices !== null;
     if (question.status === "answered") {
-      if (existing.answer !== answer) throw new InboxKeyConflict();
+      if (existing.answer !== selection.answer || structured && (JSON.stringify(existing.choice_ids ?? []) !== JSON.stringify(selection.choiceIds) ||
+          (existing.answer_other ?? null) !== selection.other)) throw new InboxKeyConflict();
       return question;
     }
     const updated = (await tx.query<QuestionRow>(
-      `UPDATE human_inbox_questions SET answer = $4, answered_at = $5
+      `UPDATE human_inbox_questions SET answer = $4, answered_at = $5, choice_ids = $6::jsonb, answer_other = $7
          WHERE workspace_id = $1 AND owner_user_id = $2 AND id = $3 RETURNING ${COLUMNS}`,
-      [...params, answer, now],
+      [...params, selection.answer, now, structured ? JSON.stringify(selection.choiceIds) : null, structured ? selection.other : null],
     )).rows[0];
     await recordDelegationAudit(tx, { workspaceId: owner.workspaceId, event: "human_inbox.question_answered",
       actorUserId: owner.ownerUserId, ownerUserId: owner.ownerUserId, recipientAgentId: existing.requester_agent_id,

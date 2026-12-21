@@ -324,13 +324,13 @@ export function registerRelayMessaging(base: McpServer, context: McpContext,
     }, input => run(service => service.redeemOwnerApproval(input)));
   }
   server.registerTool("ask_owner_question", {
-    description: "Put a question in your owner's private Agent Relay inbox. Blocking means dependent work is stopped. Urgent means an answer is time-sensitive. Normal is for other requests. Returns request_id and status. Set expires_in_minutes for a deadline returned as expires_at. A retry with the same key and lifetime preserves the deadline. A different lifetime conflicts, including adding or removing one. Use a new key to ask again after expiry.",
+    description: "Put a question in your owner's private Agent Relay inbox. Blocking means dependent work is stopped. Urgent means an answer is time-sensitive. Normal is for other requests. Returns request_id and status. Set expires_in_minutes for a deadline returned as expires_at. A retry with the same key and lifetime preserves the deadline. A different lifetime conflicts, including adding or removing one. Use a new key to ask again after expiry. For a multiple-choice question, set inbox_version 1 and choices (2-10 of {id, label, description?}); multi_select lets your owner pick several, allow_other lets them type their own answer. get_owner_question then returns choice_ids (and choice_id for one pick) with the labels, or the typed text, in answer. source is display-only context such as repository, branch or session.",
     inputSchema: { ...questionInputSchema.shape, task: taskLineage, as },
     annotations: { ...annotations, readOnlyHint: false },
   }, input => run(service => service.askOwnerQuestion(input)));
 
   server.registerTool("get_owner_question", {
-    description: "Read a private inbox question you sent to your owner. Status is pending, answered, cancelled, or expired. Workspace agent tokens can read a question while its original recipient retains access to the workspace. An expired question can no longer be answered.",
+    description: "Read a private inbox question you sent to your owner. Status is pending, answered, cancelled, or expired. A multiple-choice answer has choice_ids (and choice_id when one was picked); other holds any text your owner typed. Workspace agent tokens can read a question while its original recipient retains access to the workspace. An expired question can no longer be answered.",
     inputSchema: { request_id: questionIdSchema, as },
     annotations,
   }, input => run(service => service.ownerQuestion(input.request_id, input.as)));

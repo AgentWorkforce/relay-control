@@ -14,6 +14,13 @@ migration files in the verifier checkout still match those hashes.
 
 The mandatory inventory has 198 tables and 3,649 logical catalogue objects.
 
+0148 adds the structured owner question columns: nullable `choices`, `source`
+and `choice_ids` jsonb, nullable `answer_other` text, and `multi_select` and
+`allow_other` booleans (NOT NULL DEFAULT false) on `human_inbox_questions`, plus
+nullable `choice_ids` jsonb and `answer_other` text on
+`human_inbox_confirmations`: 8 column objects. The PostgreSQL 15 candidate
+changes nothing else; every prior object and migration hash is unchanged.
+
 0145 adds the session audience ledger (docs/proposals/session-created-v1-control.md):
 the `session_audience_init`, `session_audience_obligations` and
 `session_audience_refusals` tables, the history epoch, and the append-only

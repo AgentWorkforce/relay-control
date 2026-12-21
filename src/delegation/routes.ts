@@ -1,4 +1,5 @@
 import { IOS_NATIVE_CLIENT, IOS_NATIVE_INBOX_SCOPE } from "../auth/ios-native-proof.js";
+import { choiceIdSchema } from "../human-inbox/choices.js";
 import { listPendingOwnerRequests } from "../human-inbox/inbox.js";
 import { ownerInbox, inboxClientBinding } from "../human-inbox/requests.js";
 import { ackInputSchema, claimInputSchema, claimTaskEvents, ackTaskEvents, dismissInputSchema, feedInputSchema, feedTaskEvents,
@@ -1050,7 +1051,8 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
         if (parts.length === 1 && method === "GET") json(200, await service.get(owner, requestId, actor));
         else if (parts.length === 2 && parts[1] === "confirmations" && method === "POST") {
           const body = parse(z.object({ decision: z.enum(["approve", "deny", "answer"]), action_digest: z.string().regex(/^[a-f0-9]{64}$/u),
-            answer: z.string().trim().min(1).max(4000).optional() }).strict(), await readJson(request), "Invalid confirmation");
+            answer: z.string().trim().min(1).max(4000).optional(), choice_id: choiceIdSchema.optional(),
+            choice_ids: z.array(choiceIdSchema).min(1).max(10).optional() }).strict(), await readJson(request), "Invalid confirmation");
           json(201, await service.prepare(owner, requestId, actor, body));
         } else if (parts.length === 2 && parts[1] === "dismiss" && method === "POST") {
           // The owner clears a card without deciding it. Nothing is approved or answered.
@@ -1240,9 +1242,11 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
 
       const questionId = sub.slice("inbox/questions/".length);
       if (!questionIdSchema.safeParse(questionId).success) fail("not_found", "Question not found", 404);
-      const { answer } = parse(answerInputSchema, await readJson(request), "Invalid answer");
-      const result = await answerQuestion(input.database, owner, questionId, answer, authMethod, input.now).catch((error: unknown) => {
+      const body = parse(answerInputSchema, await readJson(request), "Invalid answer");
+      const result = await answerQuestion(input.database, owner, questionId, body, authMethod, input.now).catch((error: unknown) => {
         if (error instanceof InboxKeyConflict) return fail("already_answered", "This question was already answered", 409);
+        if (error instanceof InboxError) return fail(error.code, error.code === "invalid_choice"
+          ? "Pick one of this question's choice_ids (several only when multi_select; free text only when allow_other)" : "Invalid answer", error.status);
         if (error instanceof InboxQuestionExpired) {
           logRefused("owner_question", { reason: "expired", requestId: questionId });
           return fail("expired", "This question has expired", 409);
