@@ -67,7 +67,7 @@ import {
   listReadAudit, parseReadAuditQuery, readAuditCsv, ReadAuditQueryError, restrictReadAudit, type ReadAuditAccessProbe,
 } from "./mcp/read-audit.js";
 import { accessViaDashboardReader, readWorkspaceHistory, type HistoryIdentity } from "./sessions/history.js";
-import { confirmsAccessAdministrator, sessionAccessConfigured } from "./sessions/access.js";
+import { accessAdministratorProbe, confirmsAccessAdministrator, sessionAccessConfigured } from "./sessions/access.js";
 import {
   PeopleInputError, PersonNotFoundError, peopleAudit, peopleReport, personSessions, recordPeopleView, UsagePeopleStore,
 } from "./usage/people.js";
@@ -1437,15 +1437,14 @@ export function createApp(input: {
       readerKind: readerKindOf(request),
     };
     return {
-      // Fails closed (confirmsAccessAdministrator): a 200 naming the asked
-      // session, or relaygate's session-not-found 404 (it checks administration
-      // before existence). Any other answer, including another 404 body, is not
-      // an administrator, so a backend without the access routes cannot make
-      // every exporter one.
+      // Only relaygate's admin-only read counts (accessAdministratorProbe):
+      // the access card also answers 200 to the session owner and to a
+      // workspace owner or admin who may only narrow access. Fails closed
+      // (confirmsAccessAdministrator): a 403, a backend without the access
+      // routes, or any answer not shaped like relaygate's is not an
+      // administrator.
       administrator: async (sessionId) => {
-        const reply = await accessViaDashboardReader(config, identity, {
-          method: "GET", path: `/v1/sessions/${encodeURIComponent(sessionId)}/access`,
-        });
+        const reply = await accessViaDashboardReader(config, identity, accessAdministratorProbe(sessionId));
         return reply.kind === "response" && confirmsAccessAdministrator(reply.status, reply.body, sessionId);
       },
       readable: async (sessionId) => {

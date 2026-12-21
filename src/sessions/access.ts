@@ -75,6 +75,16 @@ export type AccessDeps = {
    * groups themselves, leave it out. Every raw route must pass it.
    */
   scopedWorkspace?: () => Promise<boolean>;
+  /**
+   * The caller's authenticated workspace and its current published directory
+   * version, for a raw change that names neither. relaygate lets the session
+   * owner and a `sessionAccessNarrowers` member (a workspace owner or admin)
+   * write only with both, and checks the version in the same transaction as
+   * the write. Asked only after relaygate showed the caller the card, so a
+   * denial never publishes the directory. The workspace is never taken from
+   * the client. Absent: the change is sent as given.
+   */
+  directory?: () => Promise<{ workspaceId: string; directoryVersion: number } | AccessFailure>;
 };
 
 export type Perm = "r" | "w" | "rw";
@@ -154,6 +164,8 @@ export const ACCESS_MESSAGES = {
   not_configured: "Session access management is not available on this installation.",
 } as const;
 
+export const DIRECTORY_UNAVAILABLE = "The workspace directory could not be published. Nothing was changed.";
+
 /** relaygate's limits (SessionAccessPatch). */
 export const MAX_ACCESS_ENTRIES = 64;
 export const MAX_REASON_LENGTH = 200;
@@ -198,11 +210,24 @@ function sessionPath(sessionId: string, suffix = ""): string {
 }
 
 /**
- * Whether a `GET /v1/sessions/{id}/access` answer proves the caller is a
- * session access administrator. Fails closed: a backend without the access
- * routes (relaygate's own `relaygate_route_not_proxied`, or any other server's
- * plain 404 for an unknown path) must not make everyone an administrator.
- * - 200 counts only with `{ access: { sessionId: <the asked id> } }`;
+ * The read relaygate allows only a session access administrator
+ * (`sessionAccessAdmins`): one row of the session's access history. The card
+ * (`GET .../access`) is not that check: relaygate also shows it to the session
+ * owner and to a `sessionAccessNarrowers` member (a workspace owner or admin),
+ * neither of whom may read the session or its history.
+ */
+export function accessAdministratorProbe(sessionId: string): AccessRequest {
+  return { method: "GET", path: sessionPath(sessionId, "/history"), query: new URLSearchParams({ after: "0", limit: "1" }) };
+}
+
+/**
+ * Whether the answer to accessAdministratorProbe proves the caller is a
+ * session access administrator. Fails closed: a narrower or owner (403), a
+ * backend without the access routes (relaygate's own
+ * `relaygate_route_not_proxied`, or any other server's plain 404 for an
+ * unknown path), or any answer not shaped like relaygate's must not make
+ * anyone an administrator.
+ * - 200 counts only with `{ rows: [...] }`, every row naming the asked session;
  * - 404 counts only with relaygate's session-not-found code
  *   `relaygate_not_found` (`{ error: { code } }` or `{ error: "<code>" }`),
  *   because relaygate checks administration before existence;
@@ -210,7 +235,9 @@ function sessionPath(sessionId: string, suffix = ""): string {
  */
 export function confirmsAccessAdministrator(status: number, body: unknown, sessionId: string): boolean {
   if (!isRecord(body)) return false;
-  if (status === 200) return isRecord(body.access) && body.access.sessionId === sessionId;
+  if (status === 200) {
+    return Array.isArray(body.rows) && body.rows.every((row) => isRecord(row) && row.session_id === sessionId);
+  }
   if (status === 404) {
     const code = isRecord(body.error) ? body.error.code : body.error;
     return code === "relaygate_not_found";
@@ -611,7 +638,8 @@ export async function setAccess(deps: AccessDeps, sessionId: unknown, change: Ac
   let expectedVersion = valid.expectedVersion;
   const scoped = (valid.groups !== undefined || valid.mode !== undefined) && deps.scopedWorkspace
     ? await deps.scopedWorkspace().catch(() => true) : false;
-  if (expectedVersion === undefined || scoped) {
+  const named = valid.workspaceId === undefined && deps.directory ? deps.directory : undefined;
+  if (expectedVersion === undefined || scoped || named) {
     const current = await readPolicy(deps, sessionId, index);
     if (current.outcome !== "ok") return current;
     if (scoped) {
@@ -619,6 +647,17 @@ export async function setAccess(deps: AccessDeps, sessionId: unknown, change: Ac
       if (widened) return invalid(widened);
     }
     expectedVersion ??= current.value.version;
+  }
+  if (named) {
+    let directory: Awaited<ReturnType<typeof named>>;
+    try {
+      directory = await named();
+    } catch {
+      return { outcome: "unavailable", message: DIRECTORY_UNAVAILABLE };
+    }
+    if (isFailure(directory)) return directory;
+    valid.workspaceId = directory.workspaceId;
+    valid.expectedDirectoryVersion = directory.directoryVersion;
   }
   // Only opaque user ids go upstream: never an email or a name.
   const body: Record<string, unknown> = {

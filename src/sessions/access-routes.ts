@@ -16,6 +16,7 @@ import {
 } from "./access.js";
 import {
   listSessionGroups,
+  publishedDirectoryVersion,
   publishWorkspaceDirectory,
   shareSessionWithGroup,
   unshareSessionFromGroup,
@@ -299,9 +300,21 @@ export async function handleSessionAccessRoutes(ctx: AccessRouteContext): Promis
     const unknown = Object.keys(body).find((key) => !known.has(key));
     if (unknown !== undefined) throw ctx.httpError(400, "invalid_request", `Unknown field: ${unknown.slice(0, 64)}`);
     // The raw change may only narrow group reads in a team-scoped workspace.
+    // It names the caller's authenticated workspace and the directory version
+    // just published, never values from the client: relaygate lets the session
+    // owner and a workspace owner or admin (a narrower) write only with both.
+    // Like the Private audience, a workspace without a directory gets an empty one.
+    const directory = workspaceDirectory(store.database, access.workspace.id);
     reply(ctx, await setAccess({
       ...deps,
       scopedWorkspace: async () => (await workspaceAudienceSettings(store.database, access.workspace.id)).teamSync,
+      directory: () => publishedDirectoryVersion({
+        snapshot: async () => {
+          await directory.enable();
+          return directory.snapshot();
+        },
+        publish: (snapshot) => publishWorkspaceDirectory(config, snapshot),
+      }, access.workspace.id),
     }, sessionId, body), (policy) => ({ access: policy }));
     return true;
   }

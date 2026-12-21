@@ -462,6 +462,19 @@ agent identity token. A cookie-carried PATCH or POST needs an allowed Origin
 
 Changing access:
 
+- A dashboard PATCH names the caller's authenticated workspace (`workspaceId`)
+  and the workspace directory version Control has just published
+  (`expectedDirectoryVersion`), the same way a group share does. Relaygate
+  lets the session owner and a `sessionAccessNarrowers` member (with the usual
+  policy, a workspace owner or admin) change access only with both, and a
+  narrower may only narrow: remove or reduce per-person and group grants and
+  clear mode bits. Neither is taken from the client: a body naming either is
+  400 `invalid_request`. Control asks relaygate for the card first, so a
+  denial publishes nothing. A workspace without a directory gets an empty one,
+  as for the Private audience. A newer directory is 409 `directory_stale`; a
+  directory that cannot be published is 503 `session_access_unavailable`; in
+  both the session is not changed. A narrower's reset and history read are
+  403 `not_access_admin`.
 - `mode` is three digits (owner, group, other), each 0, 2, 4 or 6. `"000"`
   with `r` entries restricts reading to those entries.
 - `members` (emails) and `groups` (`{gid, perm}`), when given, **replace** the
