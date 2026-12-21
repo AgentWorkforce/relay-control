@@ -5988,6 +5988,91 @@ paths:
         "401": { description: "`unauthorized`" }
         "403": { description: "`forbidden` or `csrf_rejected`" }
         "404": { description: "`not_found`: no quote of the caller's for that message" }
+  /api/v1/workspaces/{workspaceId}/messaging/owner-questions:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    post:
+      operationId: askOwnerQuestionFromDesktop
+      tags: [Owner delegates]
+      description: |
+        relay-node route: the signed-in Desktop puts a question in its owner's
+        inbox for one of the caller's own agents. The bearer is the Desktop
+        sign-in session (Desktop-verified, as for attestation); a CLI login,
+        an enrollment-key session, a workspace API token or an agent token is
+        403. The body proves the agent: its binding must be the caller's and
+        `requester_token` must authenticate as that exact agent, otherwise 403.
+        The question goes to the caller. Fields and replay rules are those of
+        the `ask_owner_question` MCP tool; a replay returns the stored question.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [requester_agent_id, requester_token, question, severity, idempotency_key]
+              properties:
+                requester_agent_id: { type: string, minLength: 1, maxLength: 128 }
+                requester_token: { type: string, minLength: 1, maxLength: 4096, description: The agent's own Relaycast token. Never logged or stored. }
+                question: { type: string, minLength: 1, maxLength: 4000 }
+                severity: { type: string, enum: [blocking, urgent, normal] }
+                idempotency_key: { type: string, minLength: 1, maxLength: 128 }
+                inbox_version: { type: integer, enum: [1] }
+                expires_in_minutes: { type: integer, minimum: 1, maximum: 10080 }
+                choices: { type: array, minItems: 2, maxItems: 10, items: { $ref: "#/components/schemas/OwnerQuestionChoice" }, description: Requires inbox_version 1. }
+                multi_select: { type: boolean }
+                allow_other: { type: boolean }
+                source: { $ref: "#/components/schemas/OwnerQuestionSource" }
+      responses:
+        "200": { description: The question (new or replayed), content: { application/json: { schema: { $ref: "#/components/schemas/HumanInboxQuestion" } } } }
+        "400": { description: "Invalid request, invalid_choices or invalid_expiry" }
+        "401": { description: Missing or invalid bearer }
+        "403": { description: "Not a Desktop-verified session, or the requester agent is not the caller's" }
+        "409": { description: "idempotency_conflict: the key was used for a different question, severity, choices, source or lifetime" }
+        "429": { description: Pending-question or creation-rate limit }
+  /api/v1/workspaces/{workspaceId}/messaging/owner-questions/{requestId}/read:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - { name: requestId, in: path, required: true, schema: { type: string, pattern: "^huq_[A-Za-z0-9]{8,64}$" } }
+    post:
+      operationId: readOwnerQuestionFromDesktop
+      tags: [Owner delegates]
+      description: The requester's poll (`get_owner_question`), with the same credentials and agent proof as asking. Another agent's question is 404.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DesktopOwnerQuestionRequester" }
+      responses:
+        "200": { description: The question, content: { application/json: { schema: { $ref: "#/components/schemas/HumanInboxQuestion" } } } }
+        "401": { description: Missing or invalid bearer }
+        "403": { description: "Not a Desktop-verified session, or the requester agent is not the caller's" }
+        "404": { description: Not this agent's question }
+  /api/v1/workspaces/{workspaceId}/messaging/owner-questions/{requestId}/cancel:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - { name: requestId, in: path, required: true, schema: { type: string, pattern: "^huq_[A-Za-z0-9]{8,64}$" } }
+    post:
+      operationId: cancelOwnerQuestionFromDesktop
+      tags: [Owner delegates]
+      description: The requester withdraws its own pending question, with the same credentials and agent proof as asking.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema: { $ref: "#/components/schemas/DesktopOwnerQuestionRequester" }
+      responses:
+        "200": { description: The cancelled request, content: { application/json: { schema: { $ref: "#/components/schemas/OwnerInboxItem" } } } }
+        "401": { description: Missing or invalid bearer }
+        "403": { description: "Not a Desktop-verified session, or the requester agent is not the caller's" }
+        "404": { description: Not this agent's question }
+        "409": { description: "already_decided or expired" }
   /api/v1/workspaces/{workspaceId}/messaging/delegation/prompt-delegates:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -14261,6 +14346,13 @@ components:
         scopes: { type: array, minItems: 1, items: { $ref: "#/components/schemas/DelegationScope" } }
         expires_at: { type: string, format: date-time }
         require_tier_o: { type: array, items: { $ref: "#/components/schemas/DelegationActionClass" } }
+    DesktopOwnerQuestionRequester:
+      type: object
+      additionalProperties: false
+      required: [requester_agent_id, requester_token]
+      properties:
+        requester_agent_id: { type: string, minLength: 1, maxLength: 128 }
+        requester_token: { type: string, minLength: 1, maxLength: 4096 }
     OwnerQuestionChoice:
       type: object
       additionalProperties: false

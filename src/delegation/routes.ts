@@ -6,7 +6,8 @@ import { ackInputSchema, claimInputSchema, claimTaskEvents, ackTaskEvents, dismi
   controllerOwners, escalationInputSchema, grantTaskController, listTaskControllers, replayInputSchema, replayTaskEvents, resolveInputSchema,
   resolveOwnerRequest, revokeTaskController, taskControllerInputSchema, type TaskActor } from "../human-inbox/task-ledger.js";
 import { InboxError, INBOX_REQUEST_ID, INBOX_CONFIRMATION_ID, type InboxActor } from "../human-inbox/engine.js";
-import { answerInputSchema, answerQuestion, fileTaskEscalation, InboxKeyConflict, InboxMembershipGone, InboxQuestionExpired, questionIdSchema } from "../human-inbox/questions.js";
+import { answerInputSchema, answerQuestion, fileTaskEscalation, InboxKeyConflict, InboxMembershipGone, InboxQuestionExpired,
+  InboxQuestionOwnerUnavailable, openQuestion, questionIdSchema, questionInputSchema, readQuestion } from "../human-inbox/questions.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
 import { cookieRequestAllowed } from "../auth/device-approval.js";
@@ -77,6 +78,7 @@ import {
   mintId,
   newClaimCode,
   promptDelegates,
+  proveCallerAgent,
   QUOTE_RETENTION_DAYS,
   QUOTE_RETENTION_MAX_DAYS,
   recordDelegationAudit,
@@ -495,8 +497,22 @@ export function isDelegationPath(path: string): boolean {
   return path === DELEGATION_JWKS_PATH || path === `/cloud${DELEGATION_JWKS_PATH}` || ORG_POLICY_PATH.test(path)
     || /^\/api\/v1\/workspaces\/[^/]+\/messaging\/owner-input\/attest$/.test(path)
     || path === TRUST_BACKFILL_PATH || path === ROLE_SEED_PATH || path === ROLE_QUIESCE_PATH
-    || /^\/api\/v1\/workspaces\/[^/]+\/(delegates(\/.*)?|messaging\/delegation(\/redeem|\/prompt-delegates|\/withdraw)?)$/.test(path);
+    || /^\/api\/v1\/workspaces\/[^/]+\/(delegates(\/.*)?|messaging\/delegation(\/redeem|\/prompt-delegates|\/withdraw)?)$/.test(path)
+    || DESKTOP_OWNER_QUESTION_PATH.test(path);
 }
+
+/**
+ * Desktop owner questions (relay-node): the signed-in Desktop asks its owner,
+ * reads the answer and cancels, for one of the caller's own agents. The
+ * caller's Desktop-verified bearer is the owner; the body proves the agent.
+ */
+const DESKTOP_OWNER_QUESTION_PATH = /^\/api\/v1\/workspaces\/([^/]+)\/messaging\/owner-questions(?:\/([^/]+)\/(read|cancel))?$/;
+const desktopRequesterShape = {
+  requester_agent_id: z.string().min(1).max(128),
+  requester_token: z.string().min(1).max(4096),
+};
+const desktopQuestionBody = questionInputSchema.extend(desktopRequesterShape).strict();
+const desktopRequesterBody = z.object(desktopRequesterShape).strict();
 
 export function createDelegationHandler(input: DelegationRoutesInput) {
   const now = input.now ?? (() => new Date());
@@ -828,6 +844,61 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
         }
       });
       input.json(response, 200, policy, true);
+      return true;
+    }
+    const desktopQuestion = DESKTOP_OWNER_QUESTION_PATH.exec(path);
+    if (desktopQuestion) {
+      if (method !== "POST") fail("method_not_allowed", "Method not allowed", 405);
+      let workspaceId: string;
+      try {
+        workspaceId = decodeURIComponent(desktopQuestion[1]!);
+      } catch {
+        return fail("invalid_request", "Malformed path", 400);
+      }
+      const requestId = desktopQuestion[2], verb = desktopQuestion[3];
+      if (requestId !== undefined && !questionIdSchema.safeParse(requestId).success) fail("not_found", "Question not found", 404);
+      const caller = await desktopCaller(request, workspaceId);
+      input.rateLimit(response, `owner-question-desktop:${caller.principal.userId}`, AGENT_ROUTE_RATE);
+      const raw = await readJson(request);
+      const body = requestId === undefined ? parse(desktopQuestionBody, raw, "Invalid question") : parse(desktopRequesterBody, raw, "Invalid request");
+      const { requester_agent_id: requesterAgentId, requester_token: requesterToken, ...question } = body as z.infer<typeof desktopQuestionBody>;
+      let agent: Awaited<ReturnType<typeof proveCallerAgent>>;
+      try {
+        agent = await proveCallerAgent(deps, { workspace: caller.workspace, callerUserId: caller.principal.userId,
+          recipientAgentId: requesterAgentId, recipientToken: requesterToken });
+      } catch (error) {
+        logUnavailable("owner_question", error, { workspaceId });
+        return UNAVAILABLE();
+      }
+      if (!agent) return fail("forbidden", "The requester agent is not yours", 403);
+      // Re-prove the Desktop session under the owner's membership lock before anything is written or read.
+      const owner = { workspaceId: caller.workspace.id, ownerUserId: caller.principal.userId,
+        verifyCustody: (tx: SqlExecutor) => caller.stillAuthorized(tx) };
+      const json = (status: number, result: unknown) => input.json(response, status, result, true);
+      try {
+        if (requestId === undefined) {
+          json(200, await openQuestion(input.database, owner, { agentId: agent.agentId, name: agent.name }, question, input.now));
+        } else if (verb === "read") {
+          const found = await readQuestion(input.database, owner, agent.agentId, requestId, input.now);
+          if (!found) fail("not_found", "Question not found", 404);
+          json(200, found);
+        } else {
+          const configuredOrigin = input.browserOrigins[0];
+          if (!configuredOrigin) fail("unavailable", "Owner inbox origin is not configured", 503);
+          const actor: InboxActor = { kind: "requester", authMethod: "desktop_bearer", client: inboxClientBinding(bearer(request) ?? ""),
+            agentId: agent.agentId, authorize: async tx => caller.stillAuthorized(tx as SqlExecutor) };
+          json(200, await ownerInbox(input.database, configuredOrigin!, input.now).cancel(owner, requestId, actor));
+        }
+      } catch (error) {
+        if (error instanceof InboxError) {
+          if (error.status === 429) response.setHeader("retry-after", "60");
+          return fail(error.code, error.code === "invalid_choices" ? "Invalid choices: send 2-10 choices with unique ids and inbox_version 1; multi_select and allow_other need choices"
+            : error.message, error.status);
+        }
+        if (error instanceof InboxKeyConflict) return fail("idempotency_conflict", "This request key was used for a different question, severity, choices, source or lifetime", 409);
+        if (error instanceof InboxMembershipGone || error instanceof InboxQuestionOwnerUnavailable) return fail("forbidden", "Forbidden", 403);
+        throw error;
+      }
       return true;
     }
     const match = /^\/api\/v1\/workspaces\/([^/]+)\/(delegates(?:\/(.*))?|messaging\/delegation(\/redeem|\/prompt-delegates|\/withdraw)?)$/.exec(path);
