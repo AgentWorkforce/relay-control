@@ -8,7 +8,7 @@ import { ChatEventsError, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_MES
 import { GITHUB_PULL_REQUEST_EVENT, GITHUB_PULL_REQUEST_NEXT_STEPS } from "./github-pull-request.js";
 import { SLACK_MESSAGE_CREATED_EVENT, SLACK_MESSAGE_CREATED_NEXT_STEPS } from "./slack-message.js";
 import { MCP_RELAY_SCOPE } from "../oauth/protocol.js";
-import { messageSteps, replyPreference } from "./replies.js";
+import { messageSteps, replyPreference, type ReplyChoice } from "./replies.js";
 import { jsonbEventFields } from "./event-text.js";
 import { retireChatCallbacks } from "./retire.js";
 
@@ -202,15 +202,17 @@ export class ChatEvents {
     return {};
   }
 
-  async chatReplyPreference(oauth: McpOAuthConnection, session: string | null, relay: string, inbox: ChatInbox, reply?: boolean) {
+  async chatReplyPreference(oauth: McpOAuthConnection, session: string | null, relay: string, inbox: ChatInbox, reply?: ReplyChoice) {
     return this.withGrant(oauth, async (tx, grant, now) => {
       const identity = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
       if (identity ? identity.participant_id !== inbox.id : !await this.isDefaultEvent(tx, grant, inbox.id)) {
         throw new ChatEventsError("The chat identity changed. Check relay_events_status again.");
       }
+      if (!oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE)) throw new ChatEventsError("Messaging permission is required.");
       if (reply === undefined) return replyPreference(tx, grant, inbox.id);
-      await tx.query(`INSERT INTO mcp_chat_reply_preferences (grant_id, participant_id, reply) VALUES ($1,$2,$3)
-        ON CONFLICT (grant_id, participant_id) DO UPDATE SET reply = EXCLUDED.reply`, [grant, inbox.id, reply]);
+      await tx.query(`INSERT INTO mcp_chat_reply_preferences (grant_id, participant_id, reply, workspace_senders) VALUES ($1,$2,$3,$4)
+        ON CONFLICT (grant_id, participant_id) DO UPDATE SET reply = EXCLUDED.reply, workspace_senders = EXCLUDED.workspace_senders`,
+      [grant, inbox.id, Boolean(reply), reply === "workspace"]);
       return reply;
     });
   }

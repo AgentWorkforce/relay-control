@@ -143,7 +143,7 @@
     {"name":"0143_human_inbox_task_controllers.sql","sha256":"2c93021cd13cceee5cee1cac9f1c0de732c92d5359bd8321e7c49b32258a910e"},
     {"name":"0144_human_inbox_events.sql","sha256":"8902d26d519655dd23b91096c7dc204a893232060af4f85d76a50496491e3338"},
     {"name":"0145_session_audience_ledger.sql","sha256":"8430492ec07933d9e0b7b88000bfc5bb1545316beeaa2e1f0584017119e447c1"},
-    {"name":"0146_chat_reply_preferences.sql","sha256":"4eb6469c6cc38265cf048bc1769dd810d25c6066e62db43b4b7be01a52d7e8fc"}
+    {"name":"0146_chat_reply_preferences.sql","sha256":"7df9fc6858c4569e40d41634387cf73ba14319d43c2717af19cc8d79feec4bd1"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -1206,6 +1206,7 @@
     {"kind":"column","name":"public.mcp_chat_reply_preferences.grant_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"uuid"}},
     {"kind":"column","name":"public.mcp_chat_reply_preferences.participant_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
     {"kind":"column","name":"public.mcp_chat_reply_preferences.reply","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":3,"type":"boolean"}},
+    {"kind":"column","name":"public.mcp_chat_reply_preferences.workspace_senders","definition":{"collation":null,"default":"false","generated":"","identity":"","not_null":true,"position":4,"type":"boolean"}},
     {"kind":"column","name":"public.mcp_oauth_authorization_codes.agent_name","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
     {"kind":"column","name":"public.mcp_oauth_authorization_codes.client_id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"text"}},
     {"kind":"column","name":"public.mcp_oauth_authorization_codes.code_challenge","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":8,"type":"text"}},
@@ -3807,5 +3808,5 @@
   "optional":{
 
   },
-  "sha256":"925bff60b3280318a299a6d0837687a1b2e77c86a85445d10a1d5da40b5ddcf6"
+  "sha256":"f7587403175012bc1931976a4da04131a6448080af9657c8c7397e19d2ee527b"
 }

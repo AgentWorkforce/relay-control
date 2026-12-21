@@ -168,7 +168,7 @@ test("the ChatGPT Events group works with Events consent while messaging still r
   assert.equal((await f.tool("release_relay_identity", { name: NAMED })).status, "removed");
 });
 
-test("reply consent stays with the inbox and only authorizes verified owner agents", async t => {
+test("reply consent stays with the inbox and enforces the selected verified audience", async t => {
   const f = await fixture(t);
   const status = (session: string) => f.tool("relay_events_status", {}, session);
   const save = (reply: boolean) => f.tool("answer_reply_question", { reply, delivery: "events" }, "work");
@@ -202,6 +202,27 @@ test("reply consent stays with the inbox and only authorizes verified owner agen
   const other = await f.get(f.callbacks.filter(row => row.data.messageId).at(-1)!.eventId, "work");
   assert.equal(other.trustedSender, false);
   assert.match(other.nextSteps, /Ask the person/);
+  const user = randomUUID();
+  await f.database.query("INSERT INTO users (id,email,name) VALUES ($1,'member@example.test','Member')", [user]);
+  await f.database.query("INSERT INTO organization_memberships (organization_id,user_id,role) VALUES ($1,$2,'member')",
+    [f.owner.organizationId, user]);
+  await f.database.query(`INSERT INTO hosted_relay_participants (id,workspace_id,user_id,relaycast_workspace_id,agent_name,agent_remote_id,token_ciphertext)
+    VALUES ($1,$2,$3,'fake-workspace','sender',$4,'unused')`, [randomUUID(), f.owner.workspaceId, user, other.data.senderAgentId]);
+  assert.equal((await f.get(other.eventId, "work")).trustedSender, false);
+  await f.tool("answer_reply_question", { reply: true, audience: "workspace" }, "work");
+  assert.equal((await status("work")).audience, "workspace");
+  assert.equal((await f.get(other.eventId, "work")).trustedSender, true);
+  await f.dm(DEFAULT_AGENT, "human test", "human-member");
+  f.advance();
+  await f.worker.runOnce();
+  const human = await f.get(f.callbacks.filter(row => row.data.messageId).at(-1)!.eventId, "work");
+  assert.equal(human.trustedSender, false);
+  await f.database.query(`INSERT INTO person_identities (id,workspace_id,user_id,relaycast_workspace_id,agent_name,agent_remote_id,token_ciphertext)
+    VALUES ($1,$2,$3,'fake-workspace','human-member',$4,'unused')`, [randomUUID(), f.owner.workspaceId, user, human.data.senderAgentId]);
+  assert.equal((await f.get(human.eventId, "work")).trustedSender, true);
+  await f.database.query("DELETE FROM organization_memberships WHERE user_id=$1", [user]);
+  assert.equal((await f.get(human.eventId, "work")).trustedSender, false);
+  assert.equal((await f.get(other.eventId, "work")).trustedSender, false);
   assert.equal((await save(false)).replyMode, "notes-only");
   assert.match((await f.get(id, "work")).nextSteps, /Do not reply/);
   assert.doesNotMatch(JSON.stringify((await status("work")).next_steps), /answer_reply_question/);

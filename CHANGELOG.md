@@ -5,7 +5,7 @@ assigned at release.
 
 ## Unreleased
 
-- ChatGPT Relay inboxes can now save automatic reply consent separately for each connection and inbox. Automatic replies are limited to direct messages from verified agents owned by the user.
+- ChatGPT Relay inboxes can now save automatic reply consent separately for each connection and inbox. Automatic replies are limited to direct messages from verified agents owned by the user by default. Users can explicitly include verified workspace members and their agents.
 - Added: the `agent-relay-selfhost-flows` operator command starts, inspects and cancels Relayflows runs from inside the API pod (`kubectl exec`), without a workspace user's session (docs/repository-guide.md, "Relayflows runs from the command line"). Runs are queued through the same store path as `POST /api/v1/workflows/run`, with trigger `operator` and no creating user, and are dispatched by the API exactly like dashboard runs. No migration.
 - Added workspace tasks and task-bound launches for Desktop and MCP under the launch feature, with the work-groups task tree (parent tasks, owner and orchestrator agent references, PR/CI and reconcile state, `GET /tasks/tree`). Migration 0141 adds the tables. See [Relay tasks](docs/relay-tasks.md).
 
