@@ -155,6 +155,34 @@ export type HistoryRead =
 
 export const UNSUPPORTED_BY_BACKEND = "unsupported_by_backend";
 
+const FAILURE_CODE = /^[a-z][a-z0-9_]{0,63}$/u;
+const RETRY_SECONDS = /^\d{1,6}$/u;
+
+/**
+ * The error for a read API answer that is not ok (and not 401/404/410/501,
+ * which callers handle first). A 503 keeps its code and Retry-After, so a
+ * session that is still indexing (`session_partial`) reaches clients as a
+ * bounded retry rather than a plain outage. Only a code token and whole
+ * seconds are kept; nothing else from the body leaves here. Any other status
+ * releases the body and carries only its status.
+ */
+export async function upstreamReadFailure(response: Response): Promise<UpstreamError> {
+  if (response.status !== 503) {
+    await response.body?.cancel().catch(() => {});
+    return new UpstreamError("read", response.status);
+  }
+  const code = await unsupportedReason(response);
+  const retryAfter = response.headers.get("retry-after")?.trim() ?? "";
+  return new UpstreamError(
+    "read",
+    503,
+    undefined,
+    true,
+    code !== UNSUPPORTED_BY_BACKEND && FAILURE_CODE.test(code) ? code : null,
+    RETRY_SECONDS.test(retryAfter) ? retryAfter : null,
+  );
+}
+
 export async function unsupportedReason(response: Response): Promise<string> {
   const body: unknown = await response.json().catch(() => null);
   if (isRecord(body)) {
@@ -228,11 +256,14 @@ export async function readWorkspaceHistory(
       throw new UpstreamError("read", response.status);
     }
     if (!response.ok) {
-      // Includes a dormant read-API container (503 not_configured). The
-      // cached read token is kept: only a 401 evicts it.
-      await response.body?.cancel().catch(() => {});
-      if (response.status === 410) throw new ReadCursorExpiredError();
-      throw new UpstreamError("read", response.status, undefined, response.status === 503);
+      // Includes a dormant read-API container (503 not_configured) and a
+      // session still indexing (503 session_partial). The cached read token
+      // is kept: only a 401 evicts it.
+      if (response.status === 410) {
+        await response.body?.cancel().catch(() => {});
+        throw new ReadCursorExpiredError();
+      }
+      throw await upstreamReadFailure(response);
     }
     if (response.headers.get(WORKSPACE_ATTESTATION_HEADER) !== identity.workspaceId) {
       await response.body?.cancel().catch(() => {});

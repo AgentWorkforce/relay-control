@@ -226,6 +226,7 @@ export class BackendUnsupportedError extends SharedSessionsToolError {
 }
 
 export const UNAVAILABLE_MESSAGE = "Shared session history is temporarily unavailable. Please try again.";
+export const INDEXING_MESSAGE = "This session is still being indexed. Try again in a minute.";
 const ATTESTATION_MESSAGE =
   "Workspace-scoped shared session history is not available yet. Please try again later.";
 
@@ -324,6 +325,7 @@ export function historyReader(
           throw new SharedSessionsToolError(ATTESTATION_MESSAGE);
         }
         if (options.timeoutMessage && error.status === 504) throw new SharedSessionsToolError(options.timeoutMessage);
+        if (error.reason === "session_partial") throw new SharedSessionsToolError(INDEXING_MESSAGE);
         console.error("[selfhost-mcp] History read failed", { stage: error.stage, upstreamStatus: error.status ?? null });
       }
       throw new SharedSessionsToolError(UNAVAILABLE_MESSAGE);
