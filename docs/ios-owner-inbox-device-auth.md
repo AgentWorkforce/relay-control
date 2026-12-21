@@ -25,9 +25,12 @@ approve. The start response is HTTP 201 with `device_code`, `user_code`,
 Open the server's verification URL for the person to sign in and approve the
 code in the browser. **Approve workspace and Owner Inbox access** discloses
 that the app signs in to that workspace with ordinary device access (workspace
-resolve, messaging, sessions, work groups, tasks and push registration, acting
-with the person's organization role like any device sign-in) and may answer
-questions and approve or deny Owner Inbox requests there. The page sends
+resolve, messaging, sessions, work groups, tasks and push registration) and may
+answer questions and approve or deny Owner Inbox requests there, and that it
+cannot use organization-wide routes, enroll or approve other devices, or read
+other workspaces. Approval records that consent by renaming the grant's
+server-written client from `Agent Relay for iOS (Owner Inbox)` to
+`Agent Relay for iOS`. The page sends
 `action: "approve_ios_native"` with the user code and selected workspace to the
 existing device-approval endpoint. It binds the grant to that person and
 workspace. This action requires a signed-in account browser. A client name
@@ -114,7 +117,18 @@ Native exchanges issue the ordinary device scopes (`cli:auth`, `rth:read`,
 `rth:sync`, `rth:acquire`) plus `owner-inbox:access`, including after refresh,
 so a native session reaches the same workspace, messaging, session, work-group,
 task and push routes as any device sign-in. They carry no `account` or
-`desktop:workspaces` scope.
+`desktop:workspaces` scope. A native session (any session carrying
+`owner-inbox:access`) is still refused on organization-wide routes
+(memberships and other administration, fleet), enrollment-key minting, device
+approval, and staff read grants, whatever the person's organization role.
+
+Only a grant approved on the current consent page (client `Agent Relay for
+iOS`) is issued the device scopes. A grant approved under the earlier
+Inbox-only page (which left `Agent Relay for iOS (Owner Inbox)`), and every session issued or
+refreshed from one, stays `owner-inbox:access` only: generic person
+authentication refuses it, and HTTP routes other than the identity endpoint
+answer `403 insufficient_scope`. The person regains device access by
+completing a fresh native consent.
 Consent links use the configured dashboard origin; legacy routed consent links
 redirect there before checking the account cookie. Collection takes the same
 identity and user locks as password reset before locking the grant. Inbox

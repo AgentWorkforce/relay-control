@@ -1,4 +1,4 @@
-import { IOS_NATIVE_CLIENT, parseIosDeviceStart } from "./auth/ios-native-proof.js";
+import { IOS_NATIVE_CLIENT, iosInboxOnlySession, iosNativeSession, parseIosDeviceStart } from "./auth/ios-native-proof.js";
 import { authenticatedCaller, decideOpRequest, enrollmentPath, verifierPath, unavailable as opUnavailable, type OpAuthority } from "./op-intake.js";
 import { page } from "./identity/pages.js";
 import { revokeOrganizationMcpOAuthGrants } from "./mcp/oauth/revocations.js";
@@ -726,7 +726,7 @@ export function createApp(input: {
     signer: config.delegationSigning ? new DelegationSigner(config.delegationSigning) : null,
     gateOnly: Boolean(config.relaygatePublicUrl),
     browserOrigins,
-    authenticateAccessToken: (token) => store.authenticateAccessToken(token),
+    authenticateAccessToken: (token, options) => store.authenticateAccessToken(token, options),
     workspaceForUser: (workspaceId, userId) => store.workspaceForUser(workspaceId, userId),
     json,
     workflowOidc: workflowOidcVerifier({
@@ -1052,8 +1052,16 @@ export function createApp(input: {
     if (bootstrap && headerToken && secureEqual(token, config.bootstrapToken)) {
       return { kind: "bootstrap" };
     }
-    const principal = await store.authenticateAccessToken(token, { allowGuest: true });
+    const principal = await store.authenticateAccessToken(token, { allowIosNative: true, allowGuest: true });
     if (!principal) throw new HttpError(401, "unauthorized", "Invalid or expired token");
+    // A native session issued under the older Inbox-only consent keeps that
+    // confinement until the person consents again; one issued under the
+    // device consent carries the device scopes and is checked like any device.
+    const ownIdentity = request.method === "GET" &&
+      ["/api/v1/auth/whoami", "/cloud/api/v1/auth/whoami"].includes(requestPath);
+    if (iosInboxOnlySession(principal.scopes) && !ownIdentity) {
+      throw new HttpError(403, "insufficient_scope", "This credential permits only Owner Inbox access");
+    }
     if (principal.role === "guest" &&
         !guestRouteAllowed(request.method ?? "GET", normalizeRoutePath(requestPath.replace(/\/+$/, "")))) {
       throw new HttpError(403, "guest_forbidden", GUEST_REFUSAL);
@@ -1077,6 +1085,10 @@ export function createApp(input: {
       throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
     }
     if (!principal.scopes.includes("cli:auth") && !principal.scopes.includes(ACCOUNT_SCOPE)) {
+      throw new HttpError(403, "insufficient_scope", "Requires a cli:auth or account session");
+    }
+    // The iOS app's consent covers its own workspace, not enrolling other devices.
+    if (iosNativeSession(principal.scopes)) {
       throw new HttpError(403, "insufficient_scope", "Requires a cli:auth or account session");
     }
     return principal;
@@ -1116,8 +1128,11 @@ export function createApp(input: {
     if (auth.kind !== "user") throw notFound();
     const { principal } = auth;
     const interactive = principal.scopes.includes(ACCOUNT_SCOPE) || principal.scopes.includes("cli:auth");
+    // An iOS sign-in is consented for one workspace: never a staff credential
+    // that reads other (customer) workspaces.
     if (
-      !interactive || principal.scopes.includes(DESKTOP_WORKSPACES_SCOPE) || principal.scopes.includes("mcp:desktop") ||
+      !interactive || iosNativeSession(principal.scopes) ||
+      principal.scopes.includes(DESKTOP_WORKSPACES_SCOPE) || principal.scopes.includes("mcp:desktop") ||
       principal.provisionedByTokenId || principal.pendingHandoff || principal.handoff || principal.desktopHostName
     ) {
       throw notFound();
@@ -1241,6 +1256,11 @@ export function createApp(input: {
         });
       }
       return auth;
+    }
+    // An iOS sign-in is consented for its one workspace, not organization-wide
+    // routes (membership and other administration, fleet).
+    if (iosNativeSession(auth.principal.scopes)) {
+      throw new HttpError(403, "insufficient_scope", "Organization routes require a CLI, Desktop or browser sign-in");
     }
     // DG-001: a token acts only in the organization it was issued for, as a
     // bearer or as the cookie alike; the role is the live one there.
@@ -3072,8 +3092,8 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
 <li>read the workspace's details, including its Relaycast connection, and send and receive messages as you;</li>
 <li>view and manage your sessions, work groups and tasks, and register this device for push notifications;</li>
 <li>answer questions and approve or deny Owner Inbox requests;</li>
-<li>act with your organization role, as any signed-in device can (for example, an owner or admin can manage members and enrollment keys).</li>
 </ul>
+<p>It is limited to the selected workspace: it cannot use organization-wide routes such as member administration, enroll other devices, or read other workspaces.</p>
 <p>The device must present the verifier from this sign-in. Only approve if you started the sign-in and the code matches your device.</p>
 <form id="consent">
 <label for="user_code">Device code</label>
@@ -3113,6 +3133,10 @@ finally {button.disabled=false}
 
     if (method === "POST" && path === "/api/v1/auth/device/approve") {
       const auth = await authenticate(request, true);
+      // An iOS sign-in never approves (enrolls) another device.
+      if (auth.kind === "user" && iosNativeSession(auth.principal.scopes)) {
+        throw new HttpError(403, "insufficient_scope", "Approve device sign-ins from a CLI, Desktop or browser sign-in");
+      }
       if (!bearer(request) && !cookieRequestAllowed(request, browserOrigins)) {
         throw new HttpError(403, "csrf_rejected", "Cross-origin approval refused");
       }

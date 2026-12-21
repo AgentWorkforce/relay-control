@@ -1,4 +1,4 @@
-import { IOS_NATIVE_CLIENT, IOS_NATIVE_CLIENT_NAME, IOS_NATIVE_INBOX_SCOPE, matchesIosDeviceVerifier, validIosDeviceChallenge } from "./auth/ios-native-proof.js";
+import { IOS_NATIVE_CLIENT, IOS_NATIVE_CLIENT_NAME, IOS_NATIVE_DEVICE_CLIENT_NAME, IOS_NATIVE_INBOX_SCOPE, iosInboxOnlySession, matchesIosDeviceVerifier, validIosDeviceChallenge } from "./auth/ios-native-proof.js";
 import { randomBytes, randomUUID } from "node:crypto";
 import { recordAudit, type AuditActor } from "./admin/audit.js";
 import { ProvisionError, type RelaycastProvisioner } from "./identity/bootstrap.js";
@@ -1782,7 +1782,10 @@ export class ControlPlaneStore {
                 organization_id = $4, workspace_id = $5, updated_at = now(),
                 desktop_host_name = CASE WHEN desktop_proof_required THEN $6 ELSE desktop_host_name END,
                 desktop_consent_checked_at = CASE WHEN desktop_proof_required THEN clock_timestamp() END,
-                ios_consented_at = CASE WHEN client_kind = 'ios_native' AND $2 = 'approved' THEN clock_timestamp() END
+                ios_consented_at = CASE WHEN client_kind = 'ios_native' AND $2 = 'approved' THEN clock_timestamp() END,
+                -- Records that the person approved the device-access consent.
+                client_name = CASE WHEN client_kind = 'ios_native' AND $2 = 'approved'
+                  THEN '${IOS_NATIVE_DEVICE_CLIENT_NAME}' ELSE client_name END
                 ${personalColumns ? ", approved_by_personal_sign_in = $8" : ""}
           WHERE user_code = $1 AND status = 'pending' AND expires_at > clock_timestamp()
             AND (client_kind IS DISTINCT FROM 'ios_native' OR $2 = 'denied' OR
@@ -1946,7 +1949,11 @@ export class ControlPlaneStore {
       }, {
         scopes: client === "browser"
           ? (row.client_name === DASHBOARD_DEVICE_CLIENT ? ACCOUNT_SCOPES : BROWSER_SESSION_SCOPES)
-          : iosNative ? IOS_NATIVE_SCOPES : DEVICE_SCOPES,
+          : iosNative
+            // Only a grant approved on the page that disclosed device access
+            // gets it; one approved under the Inbox-only page stays Inbox-only.
+            ? (row.client_name === IOS_NATIVE_DEVICE_CLIENT_NAME ? IOS_NATIVE_SCOPES : [IOS_NATIVE_INBOX_SCOPE])
+            : DEVICE_SCOPES,
         ...(row.desktop_proof_required && row.desktop_host_name
           ? { desktopHostName: row.desktop_host_name, desktopVerified: true } : {}),
         nonPersonalSignIn: row.approved_by_personal_sign_in !== true,
@@ -1979,15 +1986,19 @@ export class ControlPlaneStore {
 
   async authenticateAccessToken(
     token: string,
-    options: { allowGuest?: boolean } = {},
+    options: { allowIosNative?: boolean; allowGuest?: boolean } = {},
   ): Promise<Principal | null> {
     const principal = await this.lookupAccessToken(token);
     // Guests are denied by default: a caller that passes allowGuest must
     // confine them itself (src/auth/guest-access.ts).
     if (principal?.role === "guest" && !options.allowGuest) return null;
-    // ios_native sessions carry the ordinary device scopes and authenticate
-    // like any device session; Owner Inbox admission is decided separately by
-    // the native Inbox adapter's exact live-proof check.
+    // Inbox-only credentials (issued under the Inbox-only consent) must opt
+    // into a matching authority adapter. Legacy person routes otherwise treat
+    // every authenticated owner/admin as an account-capable session, even
+    // when no CLI scope was issued. A native session issued under the device
+    // consent carries the device scopes and authenticates like one; Owner
+    // Inbox admission stays with the native adapter's exact live proof.
+    if (principal && iosInboxOnlySession(principal.scopes) && !options.allowIosNative) return null;
     if (principal) this.notifyAuthenticated(principal);
     return principal;
   }
