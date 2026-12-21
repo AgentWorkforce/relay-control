@@ -7,6 +7,7 @@ import { chatIdentityForSession, chatIdentityStillBound, chatListenKey, MAX_CHAT
 import { ChatEventsError, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_MESSAGE_EVENT, parseSubscription, senderFilterKey, withoutSelfSenderFilter, type ChatEventName } from "./protocol.js";
 import { GITHUB_PULL_REQUEST_EVENT, GITHUB_PULL_REQUEST_NEXT_STEPS } from "./github-pull-request.js";
 import { SLACK_MESSAGE_CREATED_EVENT, SLACK_MESSAGE_CREATED_NEXT_STEPS } from "./slack-message.js";
+import { MCP_RELAY_SCOPE } from "../oauth/protocol.js";
 import { messageSteps, replyPreference } from "./replies.js";
 import { jsonbEventFields } from "./event-text.js";
 import { retireChatCallbacks } from "./retire.js";
@@ -218,7 +219,7 @@ export class ChatEvents {
     return this.withGrant(oauth, async (tx, grant, now) => (await tx.query<Subscription>(`SELECT * FROM mcp_chat_event_subscriptions
       WHERE grant_id = $1 AND participant_id = $2 AND status <> 'cancelled' AND refresh_before > $3 ORDER BY created_at DESC, id DESC`,
       [grant, inbox.id, now])).rows.map(row => ({
-        id: row.id, agent: row.agent_name, active: row.status === "active",
+        id: row.id, name: row.event_name, agent: row.agent_name, active: row.status === "active",
         arguments: withoutSelfSenderFilter(row.sender_filter, row.agent_name) ? { from: row.sender_filter } : {},
         refreshBefore: row.refresh_before,
       })));
@@ -429,7 +430,7 @@ export class ChatEvents {
         if (event.payload.name === RELAY_MESSAGE_EVENT) {
           const steps = await messageSteps(tx, grant, event.participant_id, {
             userId: oauth.access.principal.userId, workspaceId: oauth.access.principal.workspaceId, relaycastWorkspaceId: relay,
-          }, event.payload.data.senderAgentId);
+          }, event.payload.data, oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE));
           return { ...event.payload, ...steps };
         }
         const nextSteps = event.payload.name === GITHUB_PULL_REQUEST_EVENT ? GITHUB_PULL_REQUEST_NEXT_STEPS

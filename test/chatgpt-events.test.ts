@@ -157,6 +157,14 @@ test("the ChatGPT Events group works with Events consent while messaging still r
   assert.ok(!names.includes("answer_reply_question"));
   assert.equal((await f.name("work")).agent, NAMED);
   assert.equal((await f.tool("list_relay_identities")).identities[0].name, NAMED);
+  await f.subscribe("work", {}, "work");
+  await f.database.query(`INSERT INTO mcp_chat_reply_preferences (grant_id, participant_id, reply)
+    SELECT grant_id, participant_id, true FROM mcp_chat_event_subscriptions`);
+  await f.dm(NAMED, "events only");
+  await f.worker.runOnce();
+  const event = await f.get(f.callbacks.filter(row => row.data.messageId).at(-1)!.eventId, "work");
+  assert.equal(event.replyMode, "notes-only");
+  assert.match(event.nextSteps, /Do not reply/);
   assert.equal((await f.tool("release_relay_identity", { name: NAMED })).status, "removed");
 });
 
@@ -176,8 +184,18 @@ test("reply consent stays with the inbox and only authorizes verified owner agen
   const event = await f.get(id, "work");
   assert.equal(event.trustedSender, true);
   assert.match(event.nextSteps, /send_relay_message/);
+  await f.tool("answer_reply_question", { reply: true }, "peer");
+  await f.subscribe("peer", { from: DEFAULT_AGENT }, "peer");
+  const saved = await f.tool("answer_reply_question", { reply: true }, "peer");
+  assert.equal(saved.subscriptions[0].arguments.from, DEFAULT_AGENT);
+  assert.doesNotMatch(JSON.stringify(saved.next_steps), /subscribe_to_events/);
   await f.tool("send_relay_message", { to: event.data.from, reply_to: event.data.messageId, text: "pong" }, "work");
   assert.equal([...f.world.messages.values()].find(row => row.text === "pong")?.agent_name, DEFAULT_AGENT);
+  f.advance();
+  await f.worker.runOnce();
+  const response = await f.get(f.callbacks.filter(row => row.path === "/peer" && row.data.messageId).at(-1)!.eventId, "peer");
+  assert.equal(response.data.text, "pong");
+  assert.match(response.nextSteps, /Do not reply/);
   f.advance();
   await f.dm(DEFAULT_AGENT, "I am your own agent");
   await f.worker.runOnce();

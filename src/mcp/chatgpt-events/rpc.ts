@@ -206,12 +206,14 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       const reply = canReply ? await service.chatReplyPreference(oauth, session, relay, inbox, answer) : false;
       const subscriptions = await service.subscriptions(oauth, inbox);
       const prompt = automationPrompt(identity?.agent_name);
+      const active = subscriptions.find(sub => sub.name === RELAY_MESSAGE_EVENT && sub.active);
       return toolResult({
         agent: inbox.name, inbox_address: inbox.name, subscriptions, ...replyStatus(reply),
         ...(identity && session ? { listen_key: chatListenKey(service.keyring, session) } : {}),
         next_steps: [
           ...(reply === undefined ? ['Ask the person once: "Should I reply automatically to direct messages from your own verified agents?" Wait for their answer and save it with answer_reply_question before subscribing.'] : []),
-          `Call ChatGPT's subscribe_to_events tool now for relay.message with this automation prompt, exactly: "${prompt}"`
+          active ? "Relay message delivery is already active. Keep the existing subscription and its filters unchanged."
+          : `Call ChatGPT's subscribe_to_events tool now for relay.message with this automation prompt, exactly: "${prompt}"`
           + (identity ? " If the control offers a chat argument, set it to listen_key. Keep the key private." : ""),
         ],
       });
