@@ -129,12 +129,14 @@ export type RelaySpawnTarget = {
   stale: boolean;
   /** The raw node record, for the allowlisted placement reader. */
   raw: Record<string, unknown>;
-  modelOptionsSupported?: boolean;
   approvalProfilesSupported?: boolean;
+  /** True only when the node advertises RELAY_SPAWN_MODEL_OPTIONS_CAPABILITY. */
+  modelOptionsSupported?: boolean;
   /** The node resolves an omitted profile as `RELAY_APPROVAL_DEFAULT_CAPABILITY` says. */
   approvalDefaultSupported?: boolean;
 };
 
+export const RELAY_SPAWN_MODEL_OPTIONS_CAPABILITY = "relay:spawn-model-options:v1";
 export const RELAY_APPROVAL_PROFILE_CAPABILITY = "relay:spawn-approval-profile:v1";
 /**
  * The node resolves an omitted approval_profile itself: full access where its
@@ -330,7 +332,7 @@ function spawnTargetFrom(value: unknown): RelaySpawnTarget[] {
     maxAgents: node.max_agents as number,
     stale: node.live !== true || node.active_agents_stale === true || !reservedValid,
     raw: node,
-    ...(node.capabilities.some(item => (typeof item === "string" ? item : text(record(item)?.name)) === "relay:spawn-model-options:v1")
+    ...(node.capabilities.some(item => (typeof item === "string" ? item : text(record(item)?.name)) === RELAY_SPAWN_MODEL_OPTIONS_CAPABILITY)
       ? { modelOptionsSupported: true } : {}),
     ...(node.capabilities.some(item => (typeof item === "string" ? item : text(record(item)?.name)) === RELAY_APPROVAL_PROFILE_CAPABILITY)
       ? { approvalProfilesSupported: true } : {}),

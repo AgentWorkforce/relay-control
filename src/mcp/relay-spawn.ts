@@ -88,7 +88,7 @@ export const spawnInput = z.object({
       "switching between a node's name and its id is a different launch."),
   task: z.string().min(1).max(8192).refine(value => value.trim().length > 0 && Buffer.byteLength(value, "utf8") <= 8192 && !value.includes("\0"),
     "Task must be nonempty and at most 8192 UTF-8 bytes."),
-  model: z.string().max(128).regex(/^[A-Za-z0-9][A-Za-z0-9._-]*$/).optional()
+  model: z.string().max(128).regex(/^[A-Za-z0-9][A-Za-z0-9._:@\/-]*(?:\[1m\])?$/).optional()
     .describe("Claude or Codex model ID or alias, e.g. fable or gpt-6.3-astra. Requires model_options_supported on the target."),
   reasoning_effort: z.enum(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]).optional()
     .describe("Reasoning level for this agent. Claude supports low through max. ultra and persistent require Codex. Availability depends on the model."),
@@ -107,7 +107,7 @@ type SpawnInput = z.infer<typeof spawnInput>;
 export type SpawnState = "reserved" | "accepted" | "unknown" | "ready" | "failed" | "releasing" | "released";
 export type SpawnOwner = { workspaceId: string; userId: string; authorityHash: string; relaycastWorkspaceId: string; actorId: string };
 export type SpawnFailure = { code: string; message: string; node: string; harness: string; retryable: boolean; observed_at: string };
-export type SpawnAudit = { event: string; at: string; failure?: SpawnFailure; approval_profile?: RelayApprovalProfile | "node_default";
+export type SpawnAudit = { model?: string; reasoning_effort?: string; event: string; at: string; failure?: SpawnFailure; approval_profile?: RelayApprovalProfile | "node_default";
   /** With `node_default`: the target's advertised full-access setting for the harness when reserved, if it said. */
   full_access?: boolean;
   /** With `node_default`: true when the target advertised `relay:spawn-approval-default:v1`, so its default may be described. */
@@ -412,9 +412,12 @@ function releaseDispatched(row: SpawnRow): boolean {
 }
 
 function result(row: SpawnRow) {
+  const requested = row.audit.find(entry => entry.event === "reserved");
   const recorded = [...row.audit].reverse().find(entry => entry.failure)?.failure ?? failure(null, row.nodeId, row.cli);
   return {
     ...approvalFields(row),
+    ...(requested?.model ? { requested_model: requested.model } : {}),
+    ...(requested?.reasoning_effort ? { requested_reasoning_effort: requested.reasoning_effort } : {}),
     spawn_id: row.id, name: row.agentName, cli: row.cli, target_node: row.nodeId, status: row.state,
     ...(row.orchestrator ? { owner: spawnOwnerJson(row.orchestrator) } : {}), ...(row.taskId ? { task_id: row.taskId } : {}),
     ready: row.state === "ready", address: row.state === "ready" ? row.workerAddress : null,
@@ -568,21 +571,28 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
     async spawn(raw: unknown, requestId: string | number) {
       const parsed = spawnInput.safeParse(raw);
       if (!parsed.success) {
+        const field = parsed.error.issues.find(issue => ["model", "reasoning_effort"].includes(String(issue.path[0])))?.path[0];
+        if (field) throw new RelayToolError("Invalid launch input. Check " + String(field) + " against the tool schema.");
         throw new RelayToolError("Invalid launch input. Use a harness id the target advertises, an explicit target, a literal absolute directory and a task of at most 8192 UTF-8 bytes.");
       }
       const input: SpawnInput = parsed.data;
       const hasOptions = input.model !== undefined || input.reasoning_effort !== undefined;
       if (hasOptions && input.cli !== "claude" && input.cli !== "codex")
         throw new RelayToolError("model and reasoning_effort require claude or codex.");
+      if (input.cli === "codex" && input.model && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(input.model))
+        throw new RelayToolError("Invalid Codex model ID. Use letters, digits, dots, underscores or hyphens.");
       if (input.cli === "claude" && (input.reasoning_effort === "ultra" || input.reasoning_effort === "persistent"))
         throw new RelayToolError("Claude reasoning_effort must be low, medium, high, xhigh or max.");
+      const requestedOptions = {
+        ...(input.model ? { model: input.model } : {}),
+        ...(input.reasoning_effort ? { reasoning_effort: input.reasoning_effort } : {}),
+      };
       const supportsOptions = (node?: RelaySpawnTarget) =>
         (!hasOptions || node?.modelOptionsSupported) && (!input.approval_profile || node?.approvalProfilesSupported);
       return run(async (actor, owned) => {
         const key = deps.taskKey ?? input.idempotency_key ?? (sessionId ? ownerHash(JSON.stringify([sessionId, requestId])) : randomUUID());
         const launch = { name: input.name, cli: input.cli, task: input.task, target_node: input.target_node,
-          ...(input.model ? { model: input.model } : {}),
-          ...(input.reasoning_effort ? { reasoning_effort: input.reasoning_effort } : {}),
+          ...requestedOptions,
           ...(input.worker_cwd ? { worker_cwd: input.worker_cwd } : {}),
           ...(input.approval_profile ? { approval_profile: input.approval_profile } : {}) };
         const idempotencyHash = ownerHash(JSON.stringify(["selfhost-spawn:v1", owned, key]));
@@ -755,7 +765,7 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
         const reserved = await deps.store.reserve({ ...owned, id: randomUUID(), idempotencyHash, requestHash,
           agentName: input.name, cli: input.cli, nodeId: target.id, state: "reserved", invocationId: null, workerId: null,
           workerAddress: null, releaseInvocationId: null, taskUnconfirmed: false, revision: 0,
-          audit: [{ event: "reserved", at: now, approval_profile: input.approval_profile ?? "node_default",
+          audit: [{ event: "reserved", ...requestedOptions, at: now, approval_profile: input.approval_profile ?? "node_default",
             ...(input.approval_profile ? {} : advertisedFullAccess(target, input.cli)) }] });
         if (!reserved.created) return result(reserved.row);
         let row = reserved.row;

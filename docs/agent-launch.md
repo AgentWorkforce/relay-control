@@ -26,12 +26,28 @@ the launch request.
 ```
 
 Use a model ID or alias of up to 128 ASCII letters, digits, dots, underscores
-or hyphens, starting with a letter or digit. Both harnesses accept `low`,
+or hyphens, starting with a letter or digit. Claude also accepts colons,
+slashes, @ and a final `[1m]` suffix. Both harnesses accept `low`,
 `medium`, `high`, `xhigh` and `max`. Codex also accepts `ultra` and
 `persistent`. Actual availability depends on the model and account.
 A target without `relay:spawn-model-options:v1` refuses explicit overrides
-with `spawn_model_options_unsupported`. Changing either field changes the
-launch request, so use a fresh idempotency key for a different agent.
+with `spawn_model_options_unsupported`. Invalid selectors and unsupported
+harness or effort combinations are input errors. Relay forwards the selector
+without checking the provider catalog. Launch receipts and status show
+`requested_model` and `requested_reasoning_effort` when set. Readiness
+confirms the launch only. Check the provider for the actual settings.
+Relay does not retry with a different model on a launch error.
+
+For `spawn_relay_agent`, retry a lost response with the same key and
+identical options. Use a fresh key only for a separate launch. During
+rollback keep a compatible MCP endpoint serving retries until all override
+requests are accounted for. An older endpoint cannot recover a lost
+receipt by replaying a request with fields it does not recognize.
+
+For `spawn_relay_task_agent`, the task supplies the key. A bound task
+returns its existing launch state. A conflicting explicit override returns
+`spawn_model_options_conflict` without starting another agent. Create a
+new task or use a separate direct launch to change settings.
 
 ## Who can launch
 

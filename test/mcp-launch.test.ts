@@ -1442,6 +1442,9 @@ test("Relay tasks deny excluded targets before binding and replay one receipt ac
   assert.equal((await fetch(base+"/tasks/"+task.id+"/spawn",{headers})).status,403);
   assert.equal((await fetch(base+"/tasks/"+task.id+"/release",{method:"POST",headers})).status,403);
   assert.equal((await replay.json() as Record<string,any>).spawn.spawn_id,first.spawn.spawn_id);
+  const conflict = await client.callTool({ name: "spawn_relay_task_agent",
+    arguments: { task_id: task.id, target_node: "node-1", cli: "codex", model: "gpt-6.3-astra" } });
+  assert.equal((conflict.structuredContent as Record<string, any>).error.code, "spawn_model_options_conflict");
   assert.equal(env.world.bodies.filter(b=>b.path==="/v1/actions/spawn/invoke").length,1);
   data(await client.callTool({name:"update_relay_task",arguments:{task_id:task.id,revision:first.task.revision,status:"done",owner:{kind:"person",user_id:env.ownerId}}}));
   await env.database.query("UPDATE relay_spawns SET state='released' WHERE id=$1",[first.spawn.spawn_id]);
@@ -2233,7 +2236,11 @@ test("per-agent model selection requires a capable target and reaches the launch
   for (const change of [{ model: "--help" }, { model: "x y" }, { reasoning_effort: "ultra" }, { cli: "grok" }])
     assert.equal((await spawn({ ...options, ...change })).isError, true);
   env.world.spawnOutcome.mode = "pending";
-  assert.equal(data(await spawn(options)).status, "accepted");
+  const receipt = data(await spawn(options));
+  assert.equal(receipt.status, "accepted");
+  assert.equal(receipt.requested_model, "fable");
+  assert.equal(receipt.requested_reasoning_effort, "high");
+  assert.equal(data(await spawn(options)).spawn_id, receipt.spawn_id);
   assert.equal((await spawn({ ...options, reasoning_effort: "max" })).isError, true);
   const calls = env.world.bodies.filter(body => body.path === "/v1/actions/spawn/invoke");
   assert.equal(calls.length, 1);

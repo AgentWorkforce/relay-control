@@ -3,7 +3,7 @@ import { z } from "zod";
 import { RelaycastCallError } from "../messaging/relaycast.js";
 import type { SqlExecutor } from "../database.js";
 import type { McpContext } from "./context.js";
-import { relaySpawnDeps, relaySpawnService, RelaySpawnAdmissionError } from "./relay-spawn.js";
+import { relaySpawnDeps, relaySpawnService, RelaySpawnAdmissionError, taskReceipt } from "./relay-spawn.js";
 import { ownerHash, RelayToolError } from "./relay-participants.js";
 import { readTaskPullRequest } from "./relay-task-github.js";
 import { pageSessions, redactHiddenAgents, sessionKey, UNAVAILABLE_VISIBILITY } from "./relay-task-visibility.js";
@@ -806,6 +806,13 @@ export function taskService(context: McpContext, source?: "bearer" | "cookie") {
         ).rows[0];
         // A receipt from another workspace (or one already pruned) is never shown or relaunched.
         if (!receipt) throw new RelayTaskError(409, "spawn_not_found");
+        // Compare only explicit overrides. Never reveal another caller's settings.
+        if (input.model || input.reasoning_effort) {
+          const bound = taskReceipt(receipt);
+          if (bound.cli !== input.cli || (input.model && bound.requested_model !== input.model) ||
+              (input.reasoning_effort && bound.requested_reasoning_effort !== input.reasoning_effort))
+            throw new RelayTaskError(409, "spawn_model_options_conflict");
+        }
         // A repeated request can come from any workspace admin. The stored receipt may hold a worker
         // address or an orchestrator session this caller cannot read, so only launch state is shown (as Cloud).
         const current = await redactOne(view(row));
