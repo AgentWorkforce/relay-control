@@ -295,8 +295,13 @@ export class OwnerInbox {
       const bound = structuredCard ? resolveSelection(row, {
         choice_ids: Array.isArray(confirmation.choice_ids) ? confirmation.choice_ids as string[] : [],
         ...(typeof confirmation.answer_other === "string" ? { answer: confirmation.answer_other } : {}) }) : null;
+      // An older server's digest covered only {question, choices}; accept it for its own (legacy) cards.
+      const legacyDigest = decision === "answer" && row.choices != null && !structuredCard
+        ? inboxActionDigest({ ...row, multi_select: false, allow_other: false, source: null }) : null;
       if (confirmation.action_digest !== input.action_digest || (structuredCard && !bound) ||
-          selectionDigest(inboxActionDigest(row), bound) !== input.action_digest) return this.refusal(tx,owner,id,actor,"stale_action",409);
+          (selectionDigest(inboxActionDigest(row), bound) !== input.action_digest && legacyDigest !== input.action_digest)) {
+        return this.refusal(tx,owner,id,actor,"stale_action",409);
+      }
       if (decision === "approve") {
         try {await this.deps.validateApproval(tx,owner,row,actor);}
         catch(error) {if (error instanceof InboxError) return this.refusal(tx,owner,id,actor,error.code,error.status);throw error;}

@@ -72,6 +72,21 @@ test("owner-inbox v1 shared contract, Control adapter and production stores", as
   assert.equal(legacyConfirmed.status, "answered");
   assert.equal(legacyConfirmed.answer, "typed on the old card");
   assert.deepEqual(legacyConfirmed.choice_ids, []);
+  // An older server's card on a question using multi_select, allow_other or source carries the old {question, choices} digest.
+  for (const extra of [{ multi_select: true }, { allow_other: true }, { source: { harness: "codex" } }]) {
+    const flagged = await f.question({ inbox_version: 1, choices: [{ id: "a", label: "A" }, { id: "b", label: "B" }], ...extra });
+    const oldDigest = inboxActionDigest({ id: flagged.request_id, workspace_id: owner.workspaceId, owner_user_id: owner.ownerUserId,
+      question: "Which branch?", choices: [{ id: "a", label: "A" }, { id: "b", label: "B" }] } as never);
+    assert.notEqual(oldDigest, (await f.get(flagged.request_id, "owner")).action_digest);
+    const cardId = `icf_${randomUUID().replaceAll("-", "")}`, token = randomUUID().replaceAll("-", "").repeat(2);
+    await db.query(`INSERT INTO human_inbox_confirmations
+      (id,workspace_id,owner_user_id,request_id,client_binding,action_digest,decision,answer,token_hash,expires_at,created_at)
+      VALUES ($1,$2,$3,$4,'owner-client',$5,'answer','old card text',$6,$7,$8)`,
+    [cardId, owner.workspaceId, owner.ownerUserId, flagged.request_id, oldDigest,
+      createHash("sha256").update(JSON.stringify(token)).digest("hex"), new Date(time + 300_000), new Date(time)]);
+    const settled = (await f.confirm(flagged.request_id, "owner", { confirmation_id: cardId, confirmation_token: token, action_digest: oldDigest })) as Record<string, unknown>;
+    assert.equal(settled.answer, "old card text", JSON.stringify(extra));
+  }
   const checked = await runOwnerInboxContract(f); assert.ok(checked.length >= 12);
   t.diagnostic(checked.join("; "));
   assert.ok((await f.audit()).some(e=>e.event === "human_inbox.confirmation_refused"));

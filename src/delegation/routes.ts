@@ -2568,11 +2568,15 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
       if (response.headersSent) throw error;
       // DelegationHttpError, and the app's rate limiter (429 rate_limited).
       const known = error as { status?: unknown; code?: unknown; message?: unknown };
+      // The owner-question socket keeps Cloud's envelope ({error: {code, message}}) for every failure, auth and limits included.
+      const socket = OWNER_QUESTION_SOCKET_PATH.test(path);
       if (error instanceof DelegationHttpError || (typeof known?.status === "number" && typeof known.code === "string")) {
-        input.json(response, known.status as number, { error: String(known.message), code: known.code }, true);
+        input.json(response, known.status as number, socket ? { error: { code: known.code, message: String(known.message) } }
+          : { error: String(known.message), code: known.code }, true);
         return true;
       }
-      input.json(response, 503, { error: "Delegation is unavailable", code: "unavailable" }, true);
+      input.json(response, 503, socket ? { error: { code: "unavailable", message: "The owner inbox is unavailable." } }
+        : { error: "Delegation is unavailable", code: "unavailable" }, true);
       return true;
     }
   };

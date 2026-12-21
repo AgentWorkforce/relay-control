@@ -121,7 +121,11 @@ test("owner-question socket refuses another person's agent, a wrong token and a 
   assert.deepEqual(notMine.body, { error: { code: "invalid_agent", message: "The agent credential does not match this workspace and agent." } });
   assert.equal((await env.call({ agent_id: agent.id, agent_token: "at_wrong_token_value", ...ask })).status, 403);
   assert.equal((await env.call({ agent_id: agent.id, agent_token: agent.token, ...ask }, await env.deviceLogin())).status, 403);
-  assert.equal((await env.call({ agent_id: agent.id, agent_token: agent.token, ...ask }, "")).status, 401);
+  const anonymous = await env.call({ agent_id: agent.id, agent_token: agent.token, ...ask }, "");
+  assert.equal(anonymous.status, 401);
+  assert.equal(anonymous.body.error.code, "unauthorized");
+  const cliRefusal = await env.call({ agent_id: agent.id, agent_token: agent.token, ...ask }, await env.deviceLogin());
+  assert.equal(cliRefusal.body.error.code, "forbidden");
   const unknownField = await env.call({ agent_id: agent.id, agent_token: agent.token, ...ask, owner_user_id: bobId });
   assert.equal(unknownField.status, 400, unknownField.raw);
   assert.equal((await env.call(undefined, env.desktop.accessToken, "GET")).status, 405);
