@@ -12,6 +12,13 @@ export const IOS_NATIVE_CLIENT_NAME = "Agent Relay for iOS (Owner Inbox)";
  * issued session.
  */
 export const IOS_NATIVE_DEVICE_CLIENT_NAME = "Agent Relay for iOS";
+/**
+ * The consent version the current approve_ios_native page posts (`consent`).
+ * Only a submission carrying it records device-access consent; a form loaded
+ * from the earlier Inbox-only page (no `consent`) stays Inbox-only, whichever
+ * server version receives it.
+ */
+export const IOS_NATIVE_DEVICE_CONSENT = "workspace_and_owner_inbox";
 
 /** Any ios_native session, whichever consent it was issued under. */
 export function iosNativeSession(scopes: readonly string[]): boolean {

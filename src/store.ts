@@ -1697,6 +1697,8 @@ export class ControlPlaneStore {
     desktopBrowserCredentialHash?: string;
     desktopConsentHost?: string | null;
     iosBrowserAccessToken?: string;
+    /** The submission came from the page that disclosed device access (IOS_NATIVE_DEVICE_CONSENT). */
+    iosDeviceConsent?: boolean;
   }): Promise<"native_consent_required" | "wrong_client_kind" | "workspace_mismatch" | "approved" | "denied" | "not_found" | "expired" | "already_decided" | "not_member" | "session_revoked"> {
     const userCode = normalizeUserCode(input.userCode);
     if (!userCode) return "not_found";
@@ -1783,16 +1785,18 @@ export class ControlPlaneStore {
                 desktop_host_name = CASE WHEN desktop_proof_required THEN $6 ELSE desktop_host_name END,
                 desktop_consent_checked_at = CASE WHEN desktop_proof_required THEN clock_timestamp() END,
                 ios_consented_at = CASE WHEN client_kind = 'ios_native' AND $2 = 'approved' THEN clock_timestamp() END,
-                -- Records that the person approved the device-access consent.
-                client_name = CASE WHEN client_kind = 'ios_native' AND $2 = 'approved'
-                  THEN '${IOS_NATIVE_DEVICE_CLIENT_NAME}' ELSE client_name END
-                ${personalColumns ? ", approved_by_personal_sign_in = $8" : ""}
+                -- Records that the person approved the device-access consent
+                -- page (NULL for an Inbox-only submission: the start name stays).
+                client_name = CASE WHEN client_kind = 'ios_native' AND $2 = 'approved' AND $8::text IS NOT NULL
+                  THEN $8::text ELSE client_name END
+                ${personalColumns ? ", approved_by_personal_sign_in = $9" : ""}
           WHERE user_code = $1 AND status = 'pending' AND expires_at > clock_timestamp()
             AND (client_kind IS DISTINCT FROM 'ios_native' OR $2 = 'denied' OR
               ($7::boolean AND (requested_workspace_id IS NULL OR requested_workspace_id = $5)))
           RETURNING id`,
         [userCode, input.approve ? "approved" : "denied", input.userId, workspace.organization_id, workspace.id,
-          desktopHost, nativeApproval, ...(personalColumns ? [approverPersonal] : [])],
+          desktopHost, nativeApproval, nativeApproval && input.iosDeviceConsent ? IOS_NATIVE_DEVICE_CLIENT_NAME : null,
+          ...(personalColumns ? [approverPersonal] : [])],
       );
       if (!result.rows[0]) return "already_decided";
       if (nativeApproval) {

@@ -28,9 +28,11 @@ that the app signs in to that workspace with ordinary device access (workspace
 resolve, messaging, sessions, work groups, tasks and push registration) and may
 answer questions and approve or deny Owner Inbox requests there, and that it
 cannot use organization-wide routes, enroll or approve other devices, or read
-other workspaces. Approval records that consent by renaming the grant's
+other workspaces. The page posts `consent: "workspace_and_owner_inbox"`; only
+a submission carrying it records that consent, by renaming the grant's
 server-written client from `Agent Relay for iOS (Owner Inbox)` to
-`Agent Relay for iOS`. The page sends
+`Agent Relay for iOS`. A form loaded from the earlier Inbox-only page posts no
+`consent` and stays Inbox-only, whichever server receives it. The page sends
 `action: "approve_ios_native"` with the user code and selected workspace to the
 existing device-approval endpoint. It binds the grant to that person and
 workspace. This action requires a signed-in account browser. A client name
@@ -119,8 +121,11 @@ so a native session reaches the same workspace, messaging, session, work-group,
 task and push routes as any device sign-in. They carry no `account` or
 `desktop:workspaces` scope. A native session (any session carrying
 `owner-inbox:access`) is still refused on organization-wide routes
-(memberships and other administration, fleet), enrollment-key minting, device
-approval, and staff read grants, whatever the person's organization role.
+(the organization list, memberships and other administration, fleet),
+enrollment keys, device approval, and staff read grants, whatever the
+person's organization role. Native credentials are bearer-only: sent as the
+`agent_relay_session` cookie they are not a session, so they cannot mint a
+Desktop handoff, consent to MCP OAuth, or create desktop-feed install tokens.
 
 Only a grant approved on the current consent page (client `Agent Relay for
 iOS`) is issued the device scopes. A grant approved under the earlier

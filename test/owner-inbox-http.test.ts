@@ -12,6 +12,7 @@ import { openApprovalRequest } from "../src/delegation/approval-requests.js";
 import type { McpContext } from "../src/mcp/context.js";
 import { registerOwnerInboxReview } from "../src/mcp/human-inbox.js";
 import { copilotDesktopSetup } from "./support/copilot-desktop.js";
+import { NO_FEATURES } from "../src/features.js";
 import { close, listen, request } from "./support/harness.js";
 
 /** A consented ios_native session: the ordinary device scopes plus the Owner Inbox marker. */
@@ -88,7 +89,7 @@ test("iOS device grant requires browser approval and its S256 verifier before ow
     client_kind: "ios_native", code_challenge: challenge, code_challenge_method: "S256", workspace_id: env.workspaceId,
   } });
   assert.equal(started.status, 201, started.raw);
-  const approveBody = { action: "approve_ios_native", user_code: started.body.user_code };
+  const approveBody = { action: "approve_ios_native", consent: "workspace_and_owner_inbox", user_code: started.body.user_code };
   await assert.rejects(env.database.query(
     "UPDATE device_authorizations SET status='approved' WHERE user_code=$1", [started.body.user_code],
   ), { code: "23514" }); // An older approver cannot mark a native grant consented.
@@ -100,6 +101,7 @@ test("iOS device grant requires browser approval and its S256 verifier before ow
   assert.match(page.raw, /same workspace access as a CLI sign-in/);
   assert.match(page.raw, /send and receive messages as you/);
   assert.match(page.raw, /answer questions and approve or deny Owner Inbox requests/);
+  assert.match(page.raw, /consent:"workspace_and_owner_inbox"/);
   const ordinaryApproval = await request(env.origin, approvePath, { method: "POST", cookie: browser,
     body: { ...approveBody, action: "approve" }, headers: { origin: env.origin } });
   assert.equal(ordinaryApproval.status, 403, ordinaryApproval.raw);
@@ -260,7 +262,7 @@ async function fakeWorkGroupsReader(t: TestContext) {
 
 /** Starts, browser-consents and S256-redeems an ios_native device grant; returns the issued token body. */
 async function mintIosNative(env: Awaited<ReturnType<typeof copilotDesktopSetup>>, browser: string, label: string,
-  options: { legacyInboxConsent?: boolean } = {}) {
+  options: { legacyPodApproval?: boolean; legacyPageSubmission?: boolean } = {}) {
   const codeVerifier = label.padEnd(43, "v");
   const challenge = createHash("sha256").update(codeVerifier).digest("base64url");
   const started = await request(env.origin, "/api/v1/auth/device/start", { method: "POST", body: {
@@ -268,12 +270,15 @@ async function mintIosNative(env: Awaited<ReturnType<typeof copilotDesktopSetup>
   } });
   assert.equal(started.status, 201, started.raw);
   const approved = await request(env.origin, "/cloud/api/v1/auth/device/approve", { method: "POST", cookie: browser,
-    headers: { origin: env.origin }, body: { action: "approve_ios_native", user_code: started.body.user_code } });
+    headers: { origin: env.origin }, body: { action: "approve_ios_native", user_code: started.body.user_code,
+      // A form loaded from the earlier Inbox-only page posts no consent version.
+      ...(options.legacyPageSubmission ? {} : { consent: "workspace_and_owner_inbox" }) } });
   assert.equal(approved.status, 200, approved.raw);
   const consent = await env.database.query("SELECT client_name FROM device_authorizations WHERE user_code=$1",
     [started.body.user_code]);
-  assert.equal(consent.rows[0]!.client_name, "Agent Relay for iOS");
-  if (options.legacyInboxConsent) {
+  assert.equal(consent.rows[0]!.client_name,
+    options.legacyPageSubmission ? "Agent Relay for iOS (Owner Inbox)" : "Agent Relay for iOS");
+  if (options.legacyPodApproval) {
     // An approval recorded by the Inbox-only consent page (which left the start
     // name in place), still uncollected at upgrade.
     await env.database.query("UPDATE device_authorizations SET client_name='Agent Relay for iOS (Owner Inbox)' WHERE user_code=$1",
@@ -290,7 +295,8 @@ async function mintIosNative(env: Awaited<ReturnType<typeof copilotDesktopSetup>
 // Alpha iOS app's workspace, messaging and work-groups routes), while the
 // Owner Inbox still demands the exact native proof for its own workspace.
 test("a consented ios_native token reaches device routes and the strictly checked Owner Inbox", async t => {
-  const env = await copilotDesktopSetup(t, {}, undefined, { approvalsPageEnabled: true, ...await fakeWorkGroupsReader(t) });
+  const env = await copilotDesktopSetup(t, { features: { ...NO_FEATURES, launch: true } }, undefined,
+    { approvalsPageEnabled: true, ...await fakeWorkGroupsReader(t) });
   const browser = await env.browserSession();
   const issued = await mintIosNative(env, browser, "contract");
   const bearer = String(issued.access_token);
@@ -311,6 +317,12 @@ test("a consented ios_native token reaches device routes and the strictly checke
   assert.equal(credential.status, 200, credential.raw);
   assert.equal(typeof credential.body.identity.token, "string");
 
+  // Workspace tasks share the person-session gate with enrollment keys, not its native refusal.
+  const tasks = await request(env.origin, `/api/v1/workspaces/${env.workspaceId}/tasks/tree`, { token: bearer });
+  assert.equal(tasks.status, 200, tasks.raw);
+  assert.equal(tasks.body.workspace_id, env.workspaceId);
+  assert.equal((await request(env.origin, `/api/v1/workspaces/${env.workspaceId}/spawn-targets`, { token: bearer })).status, 200);
+
   const workGroups = await request(env.origin, `/api/v1/workspaces/${env.workspaceId}/session-intel/work-groups`, { token: bearer });
   assert.equal(workGroups.status, 200, workGroups.raw);
   assert.equal(workGroups.body.contract, "session-intel-work-groups/1");
@@ -324,6 +336,26 @@ test("a consented ios_native token reaches device routes and the strictly checke
   assert.equal(memberWrite.status, 403, memberWrite.raw);
   assert.equal((await request(env.origin, `/api/v1/organizations/${env.orgId}/memberships`, { token: bearer })).status, 403);
   assert.equal((await request(env.origin, `/api/v1/organizations/${env.orgId}/fleet`, { token: bearer })).status, 403);
+  const orgList = await request(env.origin, "/api/v1/organizations", { token: bearer });
+  assert.equal(orgList.status, 403, orgList.raw);
+  assert.equal((await request(env.origin, "/api/v1/organizations", { token: await env.deviceLogin() })).status, 200,
+    "an ordinary CLI sign-in still lists its organizations");
+  // Native credentials are bearer-only: as the browser session cookie they are
+  // no session at all, so they cannot mint a Desktop handoff or reach any route.
+  const nativeCookie = `agent_relay_session=${bearer}`;
+  assert.equal((await request(env.origin, "/cloud/api/v1/auth/whoami", { cookie: nativeCookie })).status, 401);
+  const desktopLogin = await fetch(`${env.origin}/cloud/api/v1/cli/login?${new URLSearchParams({
+    redirect_uri: "http://127.0.0.1:5123/callback/STATE1", state: "STATE1", client: "desktop",
+    code_challenge: createHash("sha256").update("x".repeat(43)).digest("base64url"), code_challenge_method: "S256",
+  })}`, { redirect: "manual", headers: { cookie: nativeCookie } });
+  assert.equal(desktopLogin.status, 302, "a native cookie is sent to sign in, never issued a Desktop handoff");
+  assert.match(desktopLogin.headers.get("location") ?? "", /^\/login\?next=/);
+  // The same request with a real browser session does issue the handoff.
+  const browserLogin = await fetch(`${env.origin}/cloud/api/v1/cli/login?${new URLSearchParams({
+    redirect_uri: "http://127.0.0.1:5123/callback/STATE1", state: "STATE1", client: "desktop", workspace: env.workspaceId,
+    code_challenge: createHash("sha256").update("x".repeat(43)).digest("base64url"), code_challenge_method: "S256",
+  })}`, { redirect: "manual", headers: { cookie: browser } });
+  assert.equal(browserLogin.status, 307);
   assert.equal((await request(env.origin, "/api/v1/me/enrollment-keys", { method: "POST", token: bearer,
     body: { label: "refused" } })).status, 403);
   const otherDevice = await request(env.origin, "/api/v1/auth/device/start", { method: "POST", body: { client_name: "other" } });
@@ -358,10 +390,13 @@ test("a consented ios_native token reaches device routes and the strictly checke
   assert.equal(refused.body.access_token, undefined);
 });
 
-test("an ios_native approval from the Inbox-only consent stays Inbox-only, through refresh", async t => {
+for (const [kind, legacy] of [
+  ["approved by an old server", { legacyPodApproval: true }],
+  ["submitted from the old Inbox-only page to a new server", { legacyPageSubmission: true }],
+] as const) test(`an ios_native approval ${kind} stays Inbox-only, through refresh`, async t => {
   const env = await copilotDesktopSetup(t, {}, undefined, { approvalsPageEnabled: true });
   const browser = await env.browserSession();
-  const issued = await mintIosNative(env, browser, "legacy", { legacyInboxConsent: true });
+  const issued = await mintIosNative(env, browser, "legacy", legacy);
   // The issued bearer, then (refresh retires it) the one its refresh returns.
   const bearers = [String(issued.access_token), async () => {
     const refreshed = await request(env.origin, "/api/v1/auth/token/refresh",

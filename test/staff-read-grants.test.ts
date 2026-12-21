@@ -154,7 +154,8 @@ async function setup(t: TestContext, env?: Record<string, string>) {
       userId, organizationId: row.organization_id, workspaceId, label: "Fixture browser" }));
     const approved = await request(origin, "/cloud/api/v1/auth/device/approve", {
       method: "POST", cookie: `agent_relay_session=${browser.accessToken}`, headers: { origin },
-      body: { action: "approve_ios_native", user_code: started.body.user_code, workspace_id: workspaceId },
+      body: { action: "approve_ios_native", consent: "workspace_and_owner_inbox", user_code: started.body.user_code,
+        workspace_id: workspaceId },
     });
     assert.equal(approved.status, 200, approved.raw);
     const issued = await request(origin, "/api/v1/auth/device/token", {
