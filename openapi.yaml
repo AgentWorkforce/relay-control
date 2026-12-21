@@ -10501,11 +10501,14 @@ paths:
       summary: Anonymous downloads of the site-wide Desktop profiles
       description: |
         No credential; any credential sent is ignored. Lists each profile in
-        SELFHOST_DESKTOP_FEED_SITE_PROFILES that is registered, with its
+        SELFHOST_DESKTOP_FEED_SITE_PROFILES that is registered by its
+        configured owning organization, with its
         current stable and beta release (null when none): version, notes,
         the signed envelope and every asset with an anonymous
-        `download_path`. No other profile is read. Rate limited per client
-        IP with the unauthenticated budget. With no site-wide profile the
+        `download_path` on the same mount as the request (`/cloud/api/...`
+        when requested under `/cloud`, else `/api/...`). No other profile is
+        read. Rate limited per client IP with the unauthenticated budget,
+        separate from the download budget. With no site-wide profile the
         list is empty; with the feed off the route is 404.
       security: []
       responses:
@@ -10523,12 +10526,13 @@ paths:
       description: |
         No credential; any credential sent is ignored. When the asset's
         release signed the storage host into `download_hosts`, 302 to a
-        presigned GET URL valid 5 minutes; otherwise streamed from the site
-        with the Range, If-Range and ETag rules of
+        presigned GET URL valid 5 minutes; otherwise, or when presigning
+        fails, streamed from the site with the Range, If-Range and ETag rules of
         GET /api/v1/desktop/feed/assets/{assetId}. A profile that is not
         site-wide, unknown or unregistered, and an asset id that is unknown,
         a draft's or another profile's, are 403 `not_entitled`. Rate limited
-        per client IP (stream starts and stream concurrency budgets).
+        per client IP (stream starts and stream concurrency budgets, separate
+        from the catalog budget).
         Audited with actor kind `anonymous`.
       security: []
       parameters:
@@ -17941,7 +17945,10 @@ components:
         kind: { type: string }
         size: { type: integer, minimum: 0 }
         sha256: { type: string, pattern: "^[0-9a-f]{64}$" }
-        download_path: { type: string, pattern: "^/api/v1/desktop/site-downloads/[a-z0-9]{1,32}/assets/a_[0-9A-Za-z]{1,64}$" }
+        download_path:
+          description: Root-relative, on the mount the catalog was requested on (`/cloud/api/...` via `/cloud`, else `/api/...`).
+          type: string
+          pattern: "^(/cloud)?/api/v1/desktop/site-downloads/[a-z0-9]{1,32}/assets/a_[0-9A-Za-z]{1,64}$"
     DesktopFeedAsset:
       x-status: proposed
       type: object

@@ -37,7 +37,7 @@ into:
 | `SELFHOST_DESKTOP_FEED_KMS_KEY_ALIASES` | `awskms`: JSON object of profile id to KMS alias, one key per profile, for example `{"x7k2q":"alias/desktop-feed-x7k2q"}`. Each key has spec `ECC_NIST_EDWARDS25519`, usage `SIGN_VERIFY`. Calls are `Sign` with `MessageType=RAW`, `SigningAlgorithm=ED25519_SHA_512`, and `GetPublicKey` (cached) |
 | `SELFHOST_DESKTOP_FEED_KEY_LABEL` | The `<label>` in `key_id` `fk_<profile>_<label>`. Defaults: `k1` for `awskms`, `f1` for `file`, `dev` for `memory`. A changed key must use a new label |
 | `SELFHOST_DESKTOP_FEED_PUBLISHER_TOKEN_HASHES` | Optional JSON object of profile id to an array of token sha256 hex digests, for CI tokens (`sh_dfp_...`) provisioned outside the admin routes. Only the hash is configured; removing an entry and restarting revokes the token |
-| `SELFHOST_DESKTOP_FEED_SITE_PROFILES` | Optional comma list of profile ids that every workspace on the deployment may read, and that anyone may download without signing in (see "Site-wide profiles"). Unset or blank: none. An empty entry or an id that is not `^[a-z0-9]{1,32}$` is a startup error; duplicates collapse. An id not yet registered grants nothing until its owning organization registers it |
+| `SELFHOST_DESKTOP_FEED_SITE_PROFILES` | Optional comma list of `<profileId>:<ownerOrgId>` entries: profiles that every workspace on the deployment may read, and that anyone may download without signing in (see "Site-wide profiles"). Unset or blank: none. An empty or malformed entry, an id that is not `^[a-z0-9]{1,32}$`, an owner that is not a UUID, or one id pinned to two owners is a startup error (the error never echoes the value); exact duplicates collapse. Only the pinned organization may register the id; until it does, the id grants nothing |
 | `SELFHOST_DESKTOP_FEED_S3_BUCKET` | `s3`: private bucket name, without dots (TLS on the virtual-hosted host). Its virtual-hosted host `<bucket>.s3.<region>.amazonaws.com` is signed into `download_hosts` |
 | `SELFHOST_DESKTOP_FEED_S3_REGION` | `s3`: bucket region; default `AWS_REGION`, then `SELFHOST_DESKTOP_FEED_KMS_REGION` |
 | `SELFHOST_DESKTOP_FEED_S3_PREFIX` | `s3`: key prefix, default `desktop-feed` (also when set empty or to `/`). Segments of `[A-Za-z0-9._-]` separated by `/`; `.` and `..` segments and any other character are a startup error |
@@ -154,7 +154,7 @@ token must pass the existing browser-origin check or it answers 403
 | Route | Effect |
 |---|---|
 | `GET /api/v1/organizations/{org}/desktop-feed/profiles` | List profiles with bindings, keys and publisher-token summaries |
-| `POST /api/v1/organizations/{org}/desktop-feed/profiles` | Register `{id, asset_prefix, quota_bytes?, beta_keep?, public_keys?}`; `public_keys` are extra keys accepted on import. 201 with `signing_key {key_id, public_key}` (base64 of the raw 32-byte Ed25519 key) |
+| `POST /api/v1/organizations/{org}/desktop-feed/profiles` | Register `{id, asset_prefix, quota_bytes?, beta_keep?, public_keys?}`; `public_keys` are extra keys accepted on import. 201 with `signing_key {key_id, public_key}` (base64 of the raw 32-byte Ed25519 key). An id pinned to another organization in `SELFHOST_DESKTOP_FEED_SITE_PROFILES` is 403 `site_profile_reserved` |
 | `GET .../profiles/{id}` | One profile |
 | `PUT` / `DELETE .../profiles/{id}/workspaces/{workspaceId}` | Bind or unbind a workspace of the organization |
 | `POST .../profiles/{id}/publisher-tokens` | Mint `{label?}`; the `sh_dfp_` value is returned once (201) and stored as a SHA-256 hash. Two tokens stay active; minting a third revokes the oldest |
@@ -166,12 +166,22 @@ On a multi-tenant site (`SELFHOST_TENANCY=multi`) every sign-in can create a
 personal organization, and a binding needs a workspace of the profile's own
 organization, so a new workspace would never see the site's Desktop build.
 `SELFHOST_DESKTOP_FEED_SITE_PROFILES` names profiles offered to the whole
-deployment instead. It is configuration, not data: no migration, no binding
-rows, and removing an id and restarting withdraws it.
+deployment instead, each pinned to the organization that must own it:
+`<profileId>:<ownerOrgId>[,...]`. It is configuration, not data: no
+migration, no binding rows, and removing an entry and restarting withdraws
+it.
+
+Ownership is pinned so that no other organization can take the public
+catalog. Registering a configured id from any other organization answers
+403 `site_profile_reserved` (without naming the owner). A profile with a
+configured id that some other organization registered anyway (for example
+before the setting) is not site-wide: it keeps only its own bindings and is
+absent from the anonymous catalog.
 
 For a site-wide profile:
 
-- **Every workspace on the site is entitled to read it**, as if bound:
+- **Every workspace on the site is entitled to read it**, as if bound, once
+  the pinned organization has registered it:
   `GET /api/v1/desktop/profiles` lists it, and the feed's read operations
   (manifest, releases, asset stream and download URL) and install-token
   list, mint and revoke accept it for any signed-in workspace. An install
@@ -183,17 +193,25 @@ For a site-wide profile:
   - `GET /api/v1/desktop/site-downloads` answers
     `{"profiles":[{"id","asset_prefix","channels":{"stable":R|null,"beta":R|null}}]}`
     where `R` is `{"version","published_at","notes","key_id","assets":[...],"envelope"}`:
-    the current release of that channel, its signed envelope byte-for-byte
-    as stored (so a client can verify it), and each manifest asset
-    (`id`, `name`, `platform`, `arch`, `os_floor`?, `kind`, `size`,
-    `sha256`) plus `download_path`. Only registered site-wide profiles are
-    listed. Rate limited per client IP with the `unauthenticated` budget.
+    the current release of that channel, its signed envelope (so a client
+    can verify it), and each manifest asset (`id`, `name`, `platform`,
+    `arch`, `os_floor`?, `kind`, `size`, `sha256`) plus `download_path`.
+    `download_path` is root-relative on the mount the catalog was requested
+    on: `/cloud/api/v1/desktop/site-downloads/{profile}/assets/{assetId}`
+    when the catalog came through `/cloud`, else
+    `/api/v1/desktop/site-downloads/{profile}/assets/{assetId}`, so it works
+    behind an edge router that forwards only `/cloud`. Only site-wide
+    profiles registered by their pinned owner are listed. Rate limited per
+    client IP with the `unauthenticated` budget (key `df:site:list:<ip>`).
   - `GET /api/v1/desktop/site-downloads/{profile}/assets/{assetId}` serves
     one published asset of a site-wide profile: a 302 to a presigned URL
     valid 5 minutes when the release signed the storage host into
     `download_hosts`, otherwise streamed from the site with the usual range
-    rules. Rate limited per client IP with the stream-start and stream
-    concurrency budgets, and audited with actor kind `anonymous`
+    rules. A presign that fails (for example GCS without `signBlob`
+    permission) is logged and the asset is streamed instead. Rate limited
+    per client IP with the stream-start budget (key `df:site:stream:<ip>`,
+    separate from the catalog) and the stream concurrency budget; a client
+    that disconnects before the first byte frees its slot. Audited with actor kind `anonymous`
     (`detail.operation = "site_download"`). Any other profile, and an asset
     id that is unknown, a draft's or another profile's, is 403
     `not_entitled`.
