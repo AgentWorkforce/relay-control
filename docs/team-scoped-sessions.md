@@ -107,10 +107,21 @@ exists:
   private).
 - Team sync off: private.
 
-`defaultAudienceFor` resolves it. The upload path that applies it at
-creation belongs to the sessions pipeline and is not wired yet; until it is,
-relaygate's `sessionDefaults` (600 for an unlisted owner gid) keep new
-sessions private.
+`defaultAudienceFor` resolves it for a person today. Applying it at creation
+is designed in [proposals/session-created-v1-control.md](proposals/session-created-v1-control.md).
+Control's half is built, and stays **off** unless both flags are set:
+
+| Env | Default | What it turns on |
+| --- | --- | --- |
+| `SESSION_AUDIENCE_FENCES_ENABLED` | off | The ledger. Every access write a person makes through Control commits a fence first (dashboard, MCP, audience, group share). An erase commits a revoke and reports `accessRevoke`. Recovery runs every 15 seconds. Needs `RELAYGATE_SESSION_RECOVERY_SECRET` |
+| `SESSION_CREATED_INTAKE_ENABLED` | off | `POST /internal/v1/events/session-created`. Needs the fences on, `SESSION_CREATED_INTAKE_SECRET` and `RELAYGATE_SESSION_DEFAULTS_SECRET` |
+
+Each secret (or its `_FILE`) is at least 32 bytes, and it must differ from
+the others and from `SESSION_READ_API_SECRET`. The two `RELAYGATE_SESSION_*`
+values must equal relaygate's secrets of the same names. Control calls
+relaygate's internal listener at `SESSION_READ_API_URL`. Until the pipeline
+publishes `session.created.v1`, relaygate's `sessionDefaults` (600 for an
+unlisted owner gid) keep new sessions private.
 
 Wiring it needs an authoritative first-creation transaction with an
 immutable creation marker, and an idempotent audience initialization. The

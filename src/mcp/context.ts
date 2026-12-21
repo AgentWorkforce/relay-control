@@ -9,9 +9,10 @@ import type { SelfhostConfig } from "../config.js";
 import { ReadCursorExpiredError, UpstreamError } from "../relayhistory.js";
 import { readWorkspaceHistory } from "../sessions/history.js";
 import { accessViaSessionRead, readViaSessionRead } from "./session-read-reader.js";
-import type { AccessDeps } from "../sessions/access.js";
+import type { AccessDeps, AccessTransport } from "../sessions/access.js";
 import { DESKTOP_MCP_SCOPE, DESKTOP_MCP_TOKEN } from "../auth/desktop-mcp-credentials.js";
 import { mcpReaderMarker } from "../session-read.js";
+import { fencedTransport } from "../sessions/audience-fence.js";
 import { MCP_HISTORY_SCOPE } from "./oauth/protocol.js";
 import type { EncryptionKeyring } from "../crypto.js";
 import type { Database, SqlExecutor } from "../database.js";
@@ -346,6 +347,7 @@ export function sessionAccessDeps(
   callerToken: string,
   members: () => Promise<McpMember[]>,
   scopedWorkspace?: () => Promise<boolean>,
+  database?: Database,
 ): AccessDeps {
   const identity = {
     userId: principal.userId,
@@ -356,7 +358,12 @@ export function sessionAccessDeps(
     readerKind: "mcp" as const,
   };
   const marker = mcpReaderMarker(config.sessionReadApi.secret);
-  return { send: request => accessViaSessionRead(config, identity, request, marker), members, ...(scopedWorkspace ? { scopedWorkspace } : {}) };
+  const direct: AccessTransport = request => accessViaSessionRead(config, identity, request, marker);
+  // With the default-audience ledger on, every write commits its fence first (audience-fence.ts).
+  const send = config.sessionAudience && database
+    ? fencedTransport({ db: database, orgId: workspace.organizationId, workspaceId: workspace.id, userId: principal.userId }, direct)
+    : direct;
+  return { send, members, ...(scopedWorkspace ? { scopedWorkspace } : {}) };
 }
 
 export function toolError(error: unknown, options: { correlationId?: string } = {}) {

@@ -596,7 +596,7 @@ export function createMcpHandler(input: {
     const sessionAccess = !oauth && personOnly && provider === undefined && sessionAccessConfigured(config) &&
       token.startsWith("sh_at_") && principal.scopes.includes("rth:read") && !principal.pendingHandoff
       ? sessionAccessDeps(config, principal, workspace, token, members,
-        async () => (await workspaceAudienceSettings(store.database, workspace.id)).teamSync) : undefined;
+        async () => (await workspaceAudienceSettings(store.database, workspace.id)).teamSync, store.database) : undefined;
     // A Claude Code on the web session names itself; anything that is not a
     // session id is ignored, never an error (as Cloud's shared-sessions route).
     const rawWebSession = request.headers["x-agent-relay-web-session"];
