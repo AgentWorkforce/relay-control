@@ -553,13 +553,11 @@ test("dashboard: the four routes for a device, with the person's own read token"
     { userId: env.teammate.userId, email: "teammate@example.test", name: "Fake Teammate", perm: "r", member: true },
   ]);
   const patch = upstreamPatches(env)[0]!;
-  // The caller's authenticated workspace and the directory version Control just published.
-  assert.equal(typeof env.gate.directoryVersion(env.workspace.id), "number");
-  assert.deepEqual(patch.body, {
-    mode: "000", users: [{ userId: env.teammate.userId, perm: "r" }],
-    workspaceId: env.workspace.id, expectedDirectoryVersion: env.gate.directoryVersion(env.workspace.id),
-    expectedVersion: 1, reason: "restrict",
-  });
+  // A confirmed session access administrator's change names no workspace, so it binds nothing.
+  assert.deepEqual(patch.body, { mode: "000", users: [{ userId: env.teammate.userId, perm: "r" }], expectedVersion: 1, reason: "restrict" });
+  assert.deepEqual(env.gate.directoryTrace, [], "an administrator's change publishes no directory");
+  assert.ok(env.gate.access.some((call) => call.path.endsWith("/access/history") && call.query.get("limit") === "1"),
+    "the administrator check ran before the write");
   assert.ok(!JSON.stringify(patch.body).includes("@"), "no email upstream");
 
   const history = await env.http("GET", `${env.route("/history")}?after=0&limit=10`);
@@ -568,7 +566,7 @@ test("dashboard: the four routes for a device, with the person's own read token"
   assert.equal(history.body.nextAfter, null);
   assert.deepEqual(history.body.rows[0].actor, { userId: env.ownerId, email: "owner@example.test", name: "Fake Owner", member: true });
   assert.equal(history.body.rows[0].before, null);
-  const historyCall = env.gate.access.find((call) => call.path.endsWith("/history"))!;
+  const historyCall = env.gate.access.filter((call) => call.path.endsWith("/history")).at(-1)!;
   assert.equal(historyCall.query.get("after"), "0");
   assert.equal(historyCall.query.get("limit"), "10");
 
@@ -898,6 +896,8 @@ test("dashboard: a workspace owner or admin who may only narrow removes one pers
     body: { members: [{ email: "owner@example.test", perm: "r" }, { email: "teammate@example.test", perm: "r" }], reason: "add back" },
   });
   assert.deepEqual([widened.status, widened.body.error], [403, "not_access_admin"]);
+  // The card does not say what relaygate will allow, so the directory was published before its refusal.
+  assert.ok(env.gate.directoryTrace.includes("PUT /internal/v1/directory"));
   const history = await env.http("GET", env.route("/history"));
   assert.deepEqual([history.status, history.body.error], [403, "not_access_admin"]);
   const reset = await env.http("POST", env.route("/reset"), { body: { reason: "defaults" } });
@@ -918,6 +918,8 @@ test("dashboard: the raw change never takes its workspace or directory version f
 
 test("dashboard: a refused raw change publishes no directory, and a stale or unpublished directory changes nothing", async (t) => {
   const env = await setup(t);
+  // Not a session access administrator, so the change names the workspace directory.
+  env.gate.forced.set(`GET ${SESSION}/history`, 403);
   const patches = () => env.gate.access.filter((call) => call.method === "PATCH");
   env.gate.forced.set(`GET ${SESSION}`, 403);
   const denied = await env.http("PATCH", env.route(""), { body: { mode: "600", reason: "x", expectedVersion: 1 } });
@@ -940,6 +942,49 @@ test("dashboard: a refused raw change publishes no directory, and a stale or unp
   const raced = await env.http("PATCH", env.route(""), { body: { mode: "600", reason: "x" } });
   assert.deepEqual([raced.status, raced.body.error], [409, "directory_stale"]);
   assert.equal(patches().length, 1);
+});
+
+test("dashboard: only a confirmed session access administrator's raw change goes without the workspace directory", async (t) => {
+  const json = "application/json";
+  // Any answer to the administrator check but relaygate's own names the workspace (fail closed).
+  for (const [label, history, named] of [
+    ["admin, rows", undefined, false],
+    ["admin, unknown session", { status: 404, body: JSON.stringify({ error: "relaygate_not_found" }), contentType: json }, false],
+    ["403", { status: 403, body: JSON.stringify({ error: "relaygate_denied" }), contentType: json }, true],
+    ["404 route not proxied", { status: 404, body: JSON.stringify({ error: { code: "relaygate_route_not_proxied" } }), contentType: json }, true],
+    ["200 card", { status: 200, body: JSON.stringify({ runtime: true, access: { sessionId: SESSION, version: 1 } }), contentType: json }, true],
+    ["502", { status: 502, body: "" }, true],
+  ] as const) {
+    const env = await setup(t);
+    if (history) env.gate.replies.set(`GET ${SESSION}/history`, history);
+    const changed = await env.http("PATCH", env.route(""), { body: { mode: "600", reason: "x" } });
+    assert.equal(changed.status, 200, `${label}: ${JSON.stringify(changed.body)}`);
+    const patch = env.gate.access.filter((call) => call.method === "PATCH").at(-1)!;
+    if (named) {
+      assert.equal(patch.body.workspaceId, env.workspace.id, label);
+      assert.equal(patch.body.expectedDirectoryVersion, env.gate.directoryVersion(env.workspace.id), label);
+    } else {
+      assert.equal("workspaceId" in patch.body || "expectedDirectoryVersion" in patch.body, false, label);
+      assert.deepEqual(env.gate.directoryTrace, [], label);
+    }
+  }
+});
+
+test("dashboard: relaygate's workspace refusals of a raw change say what happened", async (t) => {
+  const env = await setup(t);
+  env.gate.role.value = "narrower";
+  for (const [detail, message] of [
+    ["session workspace is not attested", /could not confirm this session belongs to this workspace/],
+    ["directory group is not in this session workspace", /belongs to another workspace/],
+    ["something else", /^relaygate refused the change as invalid$/],
+  ] as const) {
+    env.gate.replies.set(`PATCH ${SESSION}`, {
+      status: 400, body: JSON.stringify({ error: "relaygate_bad_request", detail }), contentType: "application/json",
+    });
+    const refused = await env.http("PATCH", env.route(""), { body: { mode: "600", reason: "x" } });
+    assert.deepEqual([refused.status, refused.body.error], [400, "invalid_request"], detail);
+    assert.match(refused.body.message, message, detail);
+  }
 });
 
 test("dashboard: a workspace owner or admin who may only narrow removes a workspace group but cannot add one", async (t) => {

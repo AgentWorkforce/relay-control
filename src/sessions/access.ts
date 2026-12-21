@@ -81,10 +81,12 @@ export type AccessDeps = {
    * owner and a `sessionAccessNarrowers` member (a workspace owner or admin)
    * write only with both, and checks the version in the same transaction as
    * the write. Asked only after relaygate showed the caller the card, so a
-   * denial never publishes the directory. The workspace is never taken from
-   * the client. Absent: the change is sent as given.
+   * caller denied the card never publishes the directory. The workspace is
+   * never taken from the client. null (a confirmed session access
+   * administrator) or absent: the change is sent as given, so an
+   * administrator's change does not bind the session to this workspace.
    */
-  directory?: () => Promise<{ workspaceId: string; directoryVersion: number } | AccessFailure>;
+  directory?: (sessionId: string) => Promise<{ workspaceId: string; directoryVersion: number } | AccessFailure | null>;
 };
 
 export type Perm = "r" | "w" | "rw";
@@ -166,6 +168,21 @@ export const ACCESS_MESSAGES = {
 
 export const DIRECTORY_UNAVAILABLE = "The workspace directory could not be published. Nothing was changed.";
 
+/**
+ * relaygate's own 400 details for a change that names this workspace (fixed
+ * strings, never caller data), as messages a person can act on.
+ */
+const REFUSED_DETAIL: Record<string, string> = {
+  "session workspace is not attested":
+    "relaygate could not confirm this session belongs to this workspace. Nothing was changed.",
+  "directory group is not in this session workspace":
+    "This session, or one of its workspace groups, belongs to another workspace, so it cannot be changed from here. Nothing was changed.",
+  "directory workspace and version are required":
+    "This change needs the workspace directory. Nothing was changed.",
+  "a retired directory group cannot be added or changed":
+    "A retired workspace group cannot be added or changed. Nothing was changed.",
+};
+
 /** relaygate's limits (SessionAccessPatch). */
 export const MAX_ACCESS_ENTRIES = 64;
 export const MAX_REASON_LENGTH = 200;
@@ -235,6 +252,9 @@ export function accessAdministratorProbe(sessionId: string): AccessRequest {
  */
 export function confirmsAccessAdministrator(status: number, body: unknown, sessionId: string): boolean {
   if (!isRecord(body)) return false;
+  // An empty page names no session. That still counts: only relaygate's
+  // admin-only history route answers this path with `{ rows }`, and a session
+  // with no change yet has no rows.
   if (status === 200) {
     return Array.isArray(body.rows) && body.rows.every((row) => isRecord(row) && row.session_id === sessionId);
   }
@@ -556,7 +576,10 @@ function mapFailure(reply: AccessReply, write: boolean): AccessFailure | null {
   if (status === 409) {
     return { outcome: "conflict", currentVersion: currentVersionOf(body), message: ACCESS_MESSAGES.conflict };
   }
-  if (status === 400) return invalid("relaygate refused the change as invalid");
+  if (status === 400) {
+    const detail = isRecord(body) && typeof body.detail === "string" ? body.detail : "";
+    return invalid(REFUSED_DETAIL[detail] ?? "relaygate refused the change as invalid");
+  }
   // 401 (the read token was refused), 5xx and anything else. A retried write
   // still carries its expectedVersion, so a change that did apply conflicts
   // instead of applying twice.
@@ -651,13 +674,15 @@ export async function setAccess(deps: AccessDeps, sessionId: unknown, change: Ac
   if (named) {
     let directory: Awaited<ReturnType<typeof named>>;
     try {
-      directory = await named();
+      directory = await named(sessionId);
     } catch {
       return { outcome: "unavailable", message: DIRECTORY_UNAVAILABLE };
     }
     if (isFailure(directory)) return directory;
-    valid.workspaceId = directory.workspaceId;
-    valid.expectedDirectoryVersion = directory.directoryVersion;
+    if (directory) {
+      valid.workspaceId = directory.workspaceId;
+      valid.expectedDirectoryVersion = directory.directoryVersion;
+    }
   }
   // Only opaque user ids go upstream: never an email or a name.
   const body: Record<string, unknown> = {
