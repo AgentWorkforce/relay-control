@@ -1,9 +1,29 @@
 # Applying a workspace's default audience at session creation: Control side (proposal)
 
-**Status:** design only. Nothing here is implemented, mounted or enabled.
-Until both halves and every race test below pass, `defaultAudienceFor` is
-not called by any upload path, and relaygate's `sessionDefaults` keep every
-new session private (see [team-scoped-sessions.md](../team-scoped-sessions.md#defaults-for-new-sessions)).
+**Status:** Control's half is built and **off by default**, behind
+`SESSION_AUDIENCE_FENCES_ENABLED` and `SESSION_CREATED_INTAKE_ENABLED` (see
+[team-scoped-sessions.md](../team-scoped-sessions.md#defaults-for-new-sessions)).
+The race tests below are in `test/session-audience.test.ts`. Until the
+pipeline publishes the event and both flags are on, relaygate's
+`sessionDefaults` keep every new session private.
+
+Choices the implementation made within this design:
+
+- **The label isn't compared in proofs.** It grants nothing, and a PATCH
+  that leaves it out may clear it. A label-only change is still written,
+  not fenced.
+- **A refused person write is never enforced.** Its fence obligation
+  closes. The one exception is a session at version 0 with a default
+  already sent. There the obligation stays open with the policy read
+  before the write as its target, so recovery removes only the late
+  default.
+- **A member's erase suppresses after ownership is proven.** The pipeline's
+  owner route proves it. An operator's erase suppresses before the erase.
+  `GET .../erasure` commits a missing suppression and drives an open
+  revoke again.
+- **Aliases.** The pipeline resolves them to the canonical id before it
+  claims. Control keys only on the relaygate session id, so a fence or
+  suppression covers that id. There is no alias table in v1.
 
 **Companion:** the pipeline RFC, relayhistory-pipeline
 `docs/design/session-created-v1.md`, owned by `layered-sessions-pipeline`. That
