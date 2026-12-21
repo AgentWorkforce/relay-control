@@ -27,7 +27,11 @@ export async function runOwnerInboxDeliveryContract(f) {
   await check("only configured mobile work is sent, with fixed strict hints",async()=>{
     const request=await pending();let calls=0;
     const sink=f.sink(f.decrypt,async(url,init)=>{
-      calls++;assert.equal(url,origin+"/v1/notifications/owner-inbox");assert.equal(init.redirect,"error");
+      calls++;assert.equal(url,origin+"/v1/notifications/owner-inbox");
+      // Never follow a redirect. Control (Node) refuses one with redirect "error"; Cloud's Worker cannot, since workerd
+      // rejects "error", so it fetches with "manual" and refuses any 3xx itself. Either way a redirect is never accepted
+      // (checked below).
+      assert.ok(init.redirect==="error"||init.redirect==="manual",`redirect mode ${init.redirect}`);
       assert.equal(init.headers.Authorization,`Bearer ${token}`);
       const body=JSON.parse(init.body);
       assert.deepEqual(Object.keys(body).sort(),["expires_at","idempotency_key","request_id"]);
