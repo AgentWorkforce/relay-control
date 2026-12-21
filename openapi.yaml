@@ -9988,6 +9988,64 @@ paths:
           description: Missing or wrong introspection secret
         "404":
           description: Introspection is not enabled
+  /internal/v1/auth/capture-policy:
+    post:
+      tags: [internal]
+      operationId: lookupCapturePolicy
+      security:
+        - introspectAuth: []
+      description: |
+        For the sessions pipeline only: each person's current organization role
+        and capture policy exactly as introspection serves it to that role, or
+        null for someone who is not a member (docs/capture-policy.md, "Capture
+        policy lookup"). Used for presigned direct-to-S3 uploads, which carry no
+        bearer. Never cached. Not served under /cloud.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [members]
+              properties:
+                members:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  items:
+                    type: object
+                    required: [user, org]
+                    properties:
+                      user: { type: string, format: uuid }
+                      org: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The same entries in order, each with the role and the served policy
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [members]
+                properties:
+                  members:
+                    type: array
+                    items:
+                      type: object
+                      required: [user, org, role, capture_policy]
+                      properties:
+                        user: { type: string, format: uuid }
+                        org: { type: string, format: uuid }
+                        role: { type: [string, "null"], enum: [owner, admin, member, guest, null] }
+                        capture_policy:
+                          oneOf:
+                            - $ref: "#/components/schemas/CapturePolicy"
+                            - type: "null"
+        "400":
+          description: Malformed body
+        "401":
+          description: Missing or wrong introspection secret
+        "404":
+          description: Introspection is not enabled
   /internal/v1/auth/introspect:
     post:
       tags: [internal]
