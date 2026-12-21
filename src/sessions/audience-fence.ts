@@ -94,12 +94,20 @@ export function fencedTransport(context: FenceContext, send: AccessTransport): A
       return reply;
     }
     if (reply.kind === "response" && reply.status !== 409 && reply.status < 500) {
-      // Refused, so nothing was written. The person's request is not theirs to enforce, so recovery
-      // never acts on it: the obligation closes and the session stays as it was.
+      // Refused, so nothing was written, and the person's change is never enforced. But when a
+      // default Control sent may still land at version 0, the obligation stays open to deny that
+      // default only: its target becomes the policy read before the write.
       const status = reply.status;
       await whileCurrent(context.db, obligation.id, async (tx) => {
-        await supersede(tx, obligation.id, `refused_${status}`);
         await tx.query("UPDATE session_audience_obligations SET share_outcome = 'failed' WHERE id = $1", [obligation.id]);
+        if (current.version === 0 && await defaultEverSent(tx, key)) {
+          await tx.query(
+            "UPDATE session_audience_obligations SET target_policy = $2::jsonb, proof_policy = NULL, last_error = $3 WHERE id = $1",
+            [obligation.id, JSON.stringify({ policy: current.policy }), `refused_${status}`],
+          );
+          return;
+        }
+        await supersede(tx, obligation.id, `refused_${status}`);
       });
     }
     // Lost, 5xx, or a 409 we could not settle: the obligation stays open for recovery.

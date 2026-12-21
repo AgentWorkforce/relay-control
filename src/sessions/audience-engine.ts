@@ -244,6 +244,8 @@ export class AudienceEngine {
         return supersede(tx, id, "not_in_gate");
       }
       if (!card) return deferObligation(tx, id, { error: `read_${read.status}` });
+      // A default that landed between the card read and the history read: look again later.
+      if (row && row.version > card.version) return deferObligation(tx, id, { error: "read_race" });
       if (row && card.version === row.version && defaultLanded(card, null)) {
         await tx.query("UPDATE session_audience_obligations SET proof_policy = $2::jsonb WHERE id = $1", [id, JSON.stringify(card.policy)]);
         await markProven(tx, obligation, card.version);

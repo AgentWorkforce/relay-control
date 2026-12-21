@@ -896,3 +896,45 @@ test("a label-only change is written, not fenced; a long reason fits relaygate's
   const last = reason.charCodeAt(reason.length - 1);
   assert.ok(!(last >= 0xd800 && last <= 0xdbff));
 });
+
+test("a refused person write at version 0 with a default in flight still denies the late default", async (t) => {
+  const w = await world(t);
+  const e = w.event();
+  w.gate.create(e.canonical_session_id, w.ws);
+  w.gate.holdDefaults();
+  const answer = await acceptSessionCreated(w.db, e);
+  const inFlight = w.engine.driveDefault(answer.armed!);
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  // MCP: relaygate refuses the fence (not a personal credential).
+  const personal = w.gate.person(w.people.dana!, w.ws);
+  const mcp: AccessTransport = async (request) =>
+    request.method === "GET" ? personal(request) : { kind: "response", status: 403, body: { ok: false, error: { code: "relaygate_denied" } } };
+  const reply = await w.patch(fencedTransport({ db: w.db, orgId: w.org, workspaceId: w.ws, userId: w.people.dana! }, mcp),
+    e.canonical_session_id, { expectedVersion: 0, mode: "600", acl: [], users: [] });
+  assert.equal(reply.kind === "response" && reply.status, 403);
+  w.gate.hold!.release();
+  await inFlight;
+  assert.equal(policyOf(w.gate, e.canonical_session_id).acl.length, 1); // the late default landed
+  await w.recoverAll();
+  assert.deepEqual(policyOf(w.gate, e.canonical_session_id), PRIVATE);
+  const fence = (await w.obligations(w.keyOf(e))).find((r) => r.kind === "fence")!;
+  assert.ok(fence.proven_at);
+  assert.equal(fence.share_outcome, "failed");
+});
+
+test("a refused person write with no default sent closes without any relaygate write", async (t) => {
+  const w = await world(t);
+  const e = w.event();
+  w.gate.create(e.canonical_session_id, w.ws);
+  const personal = w.gate.person(w.people.dana!, w.ws);
+  const refusing: AccessTransport = async (request) =>
+    request.method === "GET" ? personal(request) : { kind: "response", status: 403, body: { ok: false, error: { code: "relaygate_denied" } } };
+  await w.patch(fencedTransport({ db: w.db, orgId: w.org, workspaceId: w.ws, userId: w.people.dana! }, refusing),
+    e.canonical_session_id, { expectedVersion: 0, users: [{ userId: w.people.solo!, perm: "r" }] });
+  await w.recoverAll();
+  assert.equal(w.gate.writes.length, 0);
+  const [fence] = await w.obligations(w.keyOf(e));
+  assert.ok(fence!.superseded_at);
+  // The ledger fence still blocks any later default for the key.
+  assert.equal((await w.deliver(e)).body.outcome, "fenced");
+});

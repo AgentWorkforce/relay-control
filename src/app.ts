@@ -587,7 +587,7 @@ export function createApp(input: {
   const suppressionStatus = async (orgId: string, workspaceId: string, sessionId: string) => {
     const key = { orgId, workspaceId, sessionId };
     const status = await revokeStatus(store.database, key);
-    if (status !== "pending" || !audienceEngine) return status === "none" ? undefined : status;
+    if (status === "proven" || status === "needs_admin" || !audienceEngine) return status === "none" ? undefined : status;
     const run = await suppressForErase(orgId, workspaceId, sessionId);
     return run ? run() : status;
   };
@@ -4339,13 +4339,22 @@ finally {button.disabled=false}
       // overwritten, and none can land after.
       const operator = scope.kind !== "owner";
       let revoke = operator ? await suppressForErase(organizationId, target.workspaceId, sessionId) : null;
-      const result = await eraseSession(
-        store.database,
-        api,
-        target,
-        auth.kind === "user" ? { kind: "user", userId: auth.principal.userId } : { kind: "bootstrap" },
-        scope,
-      );
+      let result;
+      try {
+        result = await eraseSession(
+          store.database,
+          api,
+          target,
+          auth.kind === "user" ? { kind: "user", userId: auth.principal.userId } : { kind: "bootstrap" },
+          scope,
+        );
+      } catch (error) {
+        // The pipeline accepted the member's erase and it failed later: suppress all the same.
+        if (!operator && error instanceof SessionErasureError && error.erasure) {
+          await suppressForErase(organizationId, target.workspaceId, sessionId).catch(() => null);
+        }
+        throw error;
+      }
       if (!operator) revoke = await suppressForErase(organizationId, target.workspaceId, sessionId);
       const accessRevoke = revoke ? await revoke() : undefined;
       const complete = result.status !== "in_progress" && (accessRevoke === undefined || accessRevoke === "proven");
@@ -4366,7 +4375,8 @@ finally {button.disabled=false}
         if (!await ownerErasureProbe?.live()) throw ownerEraseUnavailable();
       }
       const read = await readSessionErasure(store.database, api, target, scope);
-      // Only an erase that already committed its suppression is re-driven here; a read never starts one.
+      // The pipeline holds a receipt, so this erase was accepted (and, for a member, proven theirs):
+      // suppression is committed if a crash left it out, and an open revoke is driven again.
       const revoke = audienceEngine && RELAYGATE_SESSION_ID.test(sessionId)
         ? await suppressionStatus(organizationId, target.workspaceId, sessionId) : undefined;
       json(response, 200, revoke === undefined ? read : { ...read, accessRevoke: revoke }, true);
