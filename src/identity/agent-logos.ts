@@ -3,7 +3,8 @@
  * loads no image (its CSP has no img-src). Same marks, colours and order as the
  * agentrelay.com sign-in page (web/app/login/page.tsx, web/components/
  * AgentToolLogos.tsx, CodexColor.tsx and brand-icons.tsx), whose path data
- * comes from @lobehub/icons 5.10.0 (MIT). Brand names and marks belong to their
+ * comes from @lobehub/icons 5.10.0 (MIT; Copyright (c) 2023 LobeHub, full notice
+ * in NOTICE). Brand names and marks belong to their
  * respective owners. Each logo is role="img" with its name as aria-label and
  * <title>, so screen readers still hear the names; gradient ids are prefixed
  * because the page renders each logo once.
