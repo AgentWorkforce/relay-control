@@ -50,8 +50,7 @@ The pipeline RFC (relayhistory-pipeline `docs/design/session-created-v1.md`,
 7eb0f3e) defines the wire contract. Control serves it like this:
 
 - `POST /internal/v1/events/session-created`, one JSON object per request.
-- `Idempotency-Key` must equal `event_id`. A request where they differ gets
-  a 400.
+- `Idempotency-Key` must equal `event_id`.
 - **Authentication.** On staging, a dedicated shared bearer secret,
   `SESSION_CREATED_INTAKE_SECRET`, compared in constant time. It's separate
   from every other Control secret. The RFC's mutual TLS with an allowlisted
@@ -69,28 +68,37 @@ The pipeline RFC (relayhistory-pipeline `docs/design/session-created-v1.md`,
   - `accepted_at` is an RFC 3339 UTC string.
   - An unknown field, or a malformed one, gets a **422**. That's a
     permanent rejection, and the pipeline quarantines the event. A missing
-    or mismatched `Idempotency-Key` also gets a 422.
+    or mismatched `Idempotency-Key` also gets a 422, and so does
+    `attribution: verified` with a null creator.
+  - `attribution: unknown` with a creator is accepted but ineligible.
 - **Id spaces.** `creator_user_id` is the Control user id,
   `workspace_id` is the Control workspace id, and `canonical_session_id`
   is the relaygate session id. Control checks `creator_user_id` against
-  the org's members and records the result in `decision_inputs`. A
-  creator who isn't a member makes the session ineligible, so it stays
-  private.
+  the org's members, both now and as of `accepted_at` from the role
+  history, and records both results in `decision_inputs`. A creator who
+  isn't a member at either instant makes the session ineligible, so it
+  stays private.
 - **Answers.**
-  - **2xx:** once transactions 1 and 2 (claim and decide, then arm) have
-    committed, or for an identical duplicate (same `event_id`, same body).
-    The relaygate write follows from the durable armed state, and a
-    redelivery never causes a second write.
-  - **409 `key_claimed`:** a different `event_id` for a key that's already
-    claimed or fenced.
+  - **2xx:** once the decision is durable. For a default, that's after
+    transactions 1 and 2 (claim and decide, then arm). For a private or
+    ineligible decision, it's after transaction 1. A key that already has
+    a fence and no event records this `event_id` with no default, and also
+    gets a 2xx. An identical duplicate (same `event_id`, same body) gets
+    the same 2xx. The relaygate write follows from the durable armed
+    state, and a redelivery never causes a second write.
+  - **401:** a missing or wrong bearer. The pipeline treats it as a
+    configuration fault, not as a rejection of the event.
+  - **409 `key_claimed`:** a different `event_id` for a key that already
+    has one. The pipeline quarantines the event.
   - **409 `event_mismatch`:** the same `event_id` with a different body.
+    The pipeline quarantines the event.
   - **503:** the intake is off (`SESSION_CREATED_INTAKE_ENABLED` isn't
     true), or the database is unavailable. The pipeline retries.
 
 ## Where the audience lives
 
 Control does not store a session's audience. Relaygate does. These facts about
-relaygate main (3e5037f) shape the design:
+relaygate main (c8f1dfb) shape the design:
 
 - `putSessionAccess` runs in one `BEGIN IMMEDIATE` transaction. It compares
   `expectedVersion` with the stored version (0 when no runtime policy
@@ -114,10 +122,10 @@ local state or an empty history as proof that remote access matches.
 
 ## Relaygate changes this needs
 
-These are prerequisites. Wiring waits for them. All four are designed and
-built in relaygate:
+These are prerequisites. Wiring waits for them. All four are designed in
+relaygate. Change 1 is merged, and changes 2 to 4 are in review:
 
-- 1: `docs/design/session-access-fence.md`, relaygate #74;
+- 1: `docs/design/session-access-fence.md`, merged in relaygate #74;
 - 2 and 3: `session-access-defaults-writer.md` and
   `session-access-deny-only-writer.md`, relaygate #75;
 - 4: `session-access-erase.md`, relaygate #75.
@@ -129,9 +137,12 @@ The routes and answers Control depends on are listed after the list.
    new version with the same effective policy and a history row attributed
    to that person. It grants nothing.
 2. **Defaults writer.** A dedicated relaygate principal for Control's
-   default writes. It may PATCH only at `expectedVersion: 0`, only to the
-   audiences `defaultAudienceFor` can return, on sessions bound to the event's
-   workspace. It may read access history.
+   default writes. It may write only at `expectedVersion: 0`, and only one
+   directory-group `r` grant at mode `<owner>00`. The session must be bound
+   to the event's workspace, or unbound and claimed in exactly that
+   workspace. It may read access history. A `teams` default names the
+   team's synced directory group. A `workspace` default names the
+   workspace's members directory group.
 3. **Deny-only recovery writer.** A second dedicated principal that recovery
    uses when the person's credential is no longer available. Recovery never
    persists or replays a user token. At any `expectedVersion`, it may write
@@ -169,7 +180,10 @@ not only 0. Control sends a fence only when `GET .../access` lists
 
 **The recovery principal** (`svc:session-recovery`). It runs on relaygate's
 internal listener (`SESSIONS_PORT`), with Bearer
-`RELAYGATE_SESSION_RECOVERY_SECRET`.
+`RELAYGATE_SESSION_RECOVERY_SECRET`. The paths below are relative to that
+listener, which serves them under `/sessions` internally. The person fence
+above goes through Control's read-token transport, like every other person
+call.
 
 - `GET /internal/v1/session-access/<id>?workspace=w`, and `.../history`.
 - `POST /internal/v1/session-access/<id>/narrow` with
@@ -185,25 +199,54 @@ internal listener (`SESSIONS_PORT`), with Bearer
 - `POST /internal/v1/session-defaults/<id>` with
   `{workspaceId, userId, expectedVersion: 0, expectedDirectoryVersion, directoryGid, reason}`.
 - The `GET` and `/history` routes under `/internal/v1/session-defaults/` work
-  as above.
+  as above. `/history` takes `?workspace=w&after=<seq>&limit=<n>`, with a
+  limit of at most 1000.
 
-**Refusals Control maps:**
+**Refusals Control maps.** A refusal is
+`{ok: false, error: {code, message}, detail?, currentVersion?, scope?}`.
+Control keys on `error.code` together with `detail`, never on the status
+alone. Two answers are configuration faults, not refusals:
 
-| Answer | Control's reading |
+- 404 `relaygate_route_not_proxied`: the writer's secret is unset, or the
+  request reached the wrong listener;
+- 401 `relaygate_unauthenticated`: a wrong bearer.
+
+Control treats both as `lost`. The obligation stays open, and nothing is
+read as `missing`. A 400 `relaygate_bad_request` is a Control bug. The
+obligation stays open and is reported.
+
+From the defaults writer:
+
+| `error.code` and `detail` | Control's reading |
 | --- | --- |
-| 404 `missing` from the defaults writer | Terminal. The intent becomes `private` with reason `not_in_gate`, and nothing is retried |
-| 409 `tombstoned` | Terminal: `suppressed` |
-| 409 `override`, `not_uploader`, `not_member`, 404 `other_workspace`, 409 `unscoped` | Terminal: `private`, with the detail as reason |
-| 409 `directory_stale`, `directory_expired` | Refused before writing. One new attempt, as in step 3 |
-| 409 `currentVersion` | Someone wrote first: `manual` |
-| 404 `missing` from `narrow` | Switch to `tombstone` |
-| 409 `exists` from `tombstone`, `scope: in_workspace` | Switch to `narrow` |
-| 409 `exists` from `tombstone`, `scope: other_workspace` or `unscoped` | The revoke obligation is **proven**: no default can land for this workspace |
+| 404 `relaygate_not_found`, `missing` | Terminal: `private`, reason `not_in_gate`. Nothing is retried |
+| 409 `relaygate_conflict`, `tombstoned` | Terminal: `suppressed` |
+| 409 `relaygate_conflict`, `override`, `not_uploader`, `not_member`, `unscoped`, `not_untouched`; 404 `relaygate_not_found`, `other_workspace`; 400 `relaygate_bad_request`, `not_a_directory_group` | Terminal: `private`, with the detail as reason |
+| 409 `relaygate_conflict`, `directory_stale` or `directory_expired` | Refused before writing. One new attempt, as in step 3 |
+| 409 `relaygate_conflict` with `currentVersion` | Someone wrote first: `manual` |
+
+From `narrow` (a fence or revoke obligation):
+
+| `error.code` and `detail` | Control's reading |
+| --- | --- |
+| 409 `relaygate_conflict` with `currentVersion` | Re-read and write again at the new version |
+| 403 `relaygate_denied`, `not_a_subset` | The operator policy changed between read and write. Re-read and recompute the target |
+| 404 `relaygate_not_found`, `missing` | Switch to `tombstone` |
+| 404 `relaygate_not_found`, `other_workspace`; 409 `relaygate_conflict`, `unscoped` | Not retried. The obligation is marked for an administrator, as relaygate's deny-only design says |
+
+From `tombstone`:
+
+| `error.code` and `detail` | Control's reading |
+| --- | --- |
+| 409 `relaygate_conflict`, `exists`, `scope: in_workspace` | Switch to `narrow` |
+| 409 `relaygate_conflict`, `exists`, `scope: other_workspace` or `unscoped` | Proven, as below: no default can land for this workspace |
+| 409 `relaygate_conflict` with `currentVersion` | Re-read the tombstone version with `GET` (`{tombstone: true, version}`) and write again |
 
 **Reasons.** Relaygate allows at most 200 characters. Each write is tagged
 `"<kind>:<digest>:<revision>"`, where `<digest>` is the first 32 hex
-characters of SHA-256 over the canonical key `org|workspace|harness|session`.
-The history row names the session, so the digest is enough.
+characters of SHA-256 over the key `org|workspace|session`. The history row
+names the session, so the digest is enough. A person's own reason follows
+the tag after one space, cut to fit.
 
 **Actors.** `ctl:<userId>` on a **fence** row proves the person acted,
 because a fence needs their own sign-in. On any other row it proves only
@@ -216,7 +259,8 @@ Two tables with separate jobs: terminal *intent*, and outstanding remote
 
 ```
 session_audience_init            -- intent; one row per creation key
-  org_id, workspace_id, harness, canonical_session_id   -- unique
+  org_id, workspace_id, canonical_session_id   -- unique
+  harness                                      -- from the event, as data
   event_id                                              -- unique, nullable
   state     'pending' | 'applying' | 'applied' | 'private'
           | 'manual' | 'suppressed' | 'unresolved'
@@ -232,7 +276,10 @@ session_audience_obligations     -- remote work not yet proven done
   last_seen_version, attempts, created_at, proven_at, superseded_at
 ```
 
-- **Key:** `org_id` is part of it. There is no generation in v1. Once a key
+- **Key:** `org_id`, `workspace_id` and `canonical_session_id`. A relaygate
+  session id is unique per gate, and a manual change or an erase doesn't
+  know the harness, so the harness is kept as data and isn't part of the
+  key. `org_id` is part of it. There is no generation in v1. Once a key
   has had any fence, it never gets a default.
 - **Fence:** a `manual` or `suppressed` intent. It is committed, together with
   a `fence` (or `revoke`) obligation, in its own transaction **before** any
@@ -242,8 +289,8 @@ session_audience_obligations     -- remote work not yet proven done
 - **Revision:** every manual change or suppression increments the intent's
   `revision`. It opens a new obligation for that revision and marks older
   open ones `superseded_at`. Every write is tagged
-  `reason: "<kind>:<key>:<revision>"`. A response or a history row proves
-  only the revision it carries.
+  `reason: "<kind>:<digest>:<revision>"`, as above. A response or a history
+  row proves only the revision it carries.
 - **Suppression precedence:** once the intent is `suppressed`, no manual
   change is accepted for the key. A later manual request is refused, and
   older manual obligations are superseded by the revoke.
@@ -287,6 +334,17 @@ three conditions. Until then, a lost response, a 409, or a delayed default
 landing at version 0 all send recovery back to read the current policy,
 recompute the intersection against it, and write again.
 
+Two `revoke` proofs don't read back a policy:
+
+- **Tombstone.** The tombstone's `200`, or a `GET` that answers
+  `{tombstone: true, version}` at a version at least the one written,
+  proves it. A tombstone can't be removed, and a session created later
+  under that id refuses a default with `tombstoned`.
+- **`exists` with `scope: other_workspace` or `unscoped`.** No write
+  happens. It's proven because the session can never be scoped to this
+  workspace: an existing session with no claim for it never gains one, so
+  the defaults writer refuses it for this workspace.
+
 A superseded obligation is never proven and never retried. A late 200 for
 an older revision A proves nothing about a newer revision B. B's obligation
 reads the current policy and writes over A's result if they differ.
@@ -295,7 +353,9 @@ reads the current policy and writes over A's result if they differ.
 
 1. **Claim and decide (transaction 1).**
    - A row with the same `event_id`: stop, since redelivery is a no-op.
-   - A different `event_id` for the key, or a fence: stop and record why.
+   - A different `event_id` for the key: stop and record why (`key_claimed`).
+   - A fence with no event yet: record this `event_id` on it, with no
+     default.
    - Otherwise check eligibility, then resolve the default as of
      `accepted_at` from the history of the workspace setting and team
      membership. `single_team` applies only with exactly one team, teams are
@@ -307,15 +367,16 @@ reads the current policy and writes over A's result if they differ.
 2. **Arm (transaction 2).** Under the row lock, re-check the fence. Set
    `applying` and open a `default_write` obligation at the current
    revision, then commit.
-3. **Write, once.** The defaults writer PATCHes with `expectedVersion: 0`,
-   the workspace and directory version, and the obligation's `reason`. This
-   PATCH is **never retried**.
+3. **Write, once.** The defaults writer POSTs with `expectedVersion: 0`,
+   the workspace, the uploader, the directory gid and version, and the
+   obligation's `reason`. This write is **never retried**, except as the
+   next table says.
 
    | Answer | Next |
    | --- | --- |
    | 200 | Step 4 |
    | 409 version conflict | Someone wrote first. The intent becomes `manual` and the obligation is superseded |
-   | 409 `directory_stale` | Relaygate refused before writing, so the first attempt cannot land later. Re-check the fence and revision, re-read the directory, and make one new attempt with the same body |
+   | 409 `directory_stale` or `directory_expired` | Relaygate refused before writing, so the first attempt cannot land later. Re-check the fence and revision, publish and re-read the directory, and make one new attempt with the new `expectedDirectoryVersion` and gid. A second refusal ends `private` |
    | Timeout, 5xx or lost response | Leave the obligation open for recovery |
 
 4. **Confirm (transaction 3).** Prove the obligation as above. If a fence
