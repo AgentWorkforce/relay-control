@@ -289,8 +289,12 @@ async function ledgerNow(deps: TaskLedgerDeps, tx: InboxSql): Promise<Date> {
   if (deps.clock) return deps.clock();
   return new Date((await tx.query<{ at: Date | string }>("SELECT clock_timestamp() AS at")).rows[0]!.at);
 }
+/**
+ * Membership is locked before the caller's credential, as OwnerInbox.authorize does. Workspace departure
+ * takes the same two locks in that order (membership, then token revocation), so the reverse could deadlock.
+ */
 async function authorized(deps: TaskLedgerDeps, tx: InboxSql, owner: InboxOwner, actor: TaskActor): Promise<boolean> {
-  return await actor.authorize(tx) && await deps.member(tx, owner);
+  return await deps.member(tx, owner) && await actor.authorize(tx);
 }
 
 export type TaskControllerRow = { id: string; agent_id: string; role: TaskControllerRole; task_group_id: string | null;
@@ -516,8 +520,11 @@ const LIVE_SUBSCRIBER = `EXISTS (SELECT 1 FROM human_inbox_task_controllers c WH
  * Lease the caller's due deliveries in this workspace, oldest event first.
  * At-least-once: an unacknowledged lease becomes due again after the lease
  * plus an exponential backoff, and a delivery that has had its tenth attempt
- * is dead-lettered instead of leased again. SKIP LOCKED keeps concurrent
- * consumers of one identity from leasing the same delivery.
+ * is dead-lettered instead of leased again. A delivery for an owner who is no
+ * longer a workspace member is dead-lettered too (replay revives it), so such
+ * rows never hold the head of the queue and starve the caller's live owners;
+ * the claim then reads on until it fills its limit. SKIP LOCKED keeps
+ * concurrent consumers of one identity from leasing the same delivery.
  */
 export async function claimTaskEvents(deps: TaskLedgerDeps, workspaceId: string, actor: TaskActor & { kind: "agent" },
   input: z.infer<typeof claimInputSchema> = {}) {
@@ -525,31 +532,36 @@ export async function claimTaskEvents(deps: TaskLedgerDeps, workspaceId: string,
   return deps.database.transaction(async tx => {
     if (!await actor.authorize(tx)) throw new InboxError("not_found", 404);
     const now = await ledgerNow(deps, tx);
-    const rows = (await tx.query<DeliveryRow>(`SELECT d.id, d.event_id, d.workspace_id::text AS workspace_id,
-        d.owner_user_id::text AS owner_user_id, d.attempts, e.seq::text AS seq, e.task_group_id::text AS task_group_id, e.payload
-      FROM human_inbox_event_deliveries d JOIN human_inbox_events e ON e.id=d.event_id
-      WHERE d.workspace_id=$1 AND d.subscriber_kind='controller' AND d.subscriber_id=$2 AND d.delivered_at IS NULL
-        AND d.dead_lettered_at IS NULL AND d.next_attempt_at<=$3 AND ${LIVE_SUBSCRIBER}
-      ORDER BY e.seq LIMIT $4 FOR UPDATE OF d SKIP LOCKED`, [workspaceId, actor.agentId, now, limit])).rows;
     const members = new Map<string, boolean>();
     const leaseId = `ile_${randomBytes(16).toString("hex")}`, leaseExpires = new Date(now.getTime() + lease * 1000);
     const deliveries: Array<{ delivery_id: string; attempt: number; seq: number; event: Record<string, unknown> }> = [];
     const deadLettered: string[] = [];
-    for (const row of rows) {
-      const owner = { workspaceId: row.workspace_id, ownerUserId: row.owner_user_id };
-      if (!members.has(owner.ownerUserId)) members.set(owner.ownerUserId, await deps.member(tx, owner));
-      if (!members.get(owner.ownerUserId)) continue;
-      if (row.attempts >= TASK_EVENT_MAX_ATTEMPTS) {
-        await tx.query("UPDATE human_inbox_event_deliveries SET dead_lettered_at=$2, lease_id=NULL, lease_expires_at=NULL WHERE id=$1", [row.id, now]);
-        await deps.audit(tx, owner, "human_inbox.task_event_dead_lettered", null, { delivery_id: row.id, event_id: row.event_id,
-          subscriber_id: actor.agentId, attempts: row.attempts });
-        deadLettered.push(row.id);
-        continue;
+    const deadLetter = async (row: DeliveryRow, owner: InboxOwner, reason: "max_attempts" | "owner_not_member") => {
+      await tx.query("UPDATE human_inbox_event_deliveries SET dead_lettered_at=$2, lease_id=NULL, lease_expires_at=NULL WHERE id=$1", [row.id, now]);
+      await deps.audit(tx, owner, "human_inbox.task_event_dead_lettered", null, { delivery_id: row.id, event_id: row.event_id,
+        subscriber_id: actor.agentId, attempts: row.attempts, reason });
+      deadLettered.push(row.id);
+    };
+    // Every fetched row is leased (due again only later) or dead-lettered, so each round reads past the last; bounded anyway.
+    for (let round = 0; round < 10 && deliveries.length < limit; round++) {
+      const want = limit - deliveries.length;
+      const rows = (await tx.query<DeliveryRow>(`SELECT d.id, d.event_id, d.workspace_id::text AS workspace_id,
+          d.owner_user_id::text AS owner_user_id, d.attempts, e.seq::text AS seq, e.task_group_id::text AS task_group_id, e.payload
+        FROM human_inbox_event_deliveries d JOIN human_inbox_events e ON e.id=d.event_id
+        WHERE d.workspace_id=$1 AND d.subscriber_kind='controller' AND d.subscriber_id=$2 AND d.delivered_at IS NULL
+          AND d.dead_lettered_at IS NULL AND d.next_attempt_at<=$3 AND ${LIVE_SUBSCRIBER}
+        ORDER BY e.seq LIMIT $4 FOR UPDATE OF d SKIP LOCKED`, [workspaceId, actor.agentId, now, want])).rows;
+      for (const row of rows) {
+        const owner = { workspaceId: row.workspace_id, ownerUserId: row.owner_user_id };
+        if (!members.has(owner.ownerUserId)) members.set(owner.ownerUserId, await deps.member(tx, owner));
+        if (!members.get(owner.ownerUserId)) { await deadLetter(row, owner, "owner_not_member"); continue; }
+        if (row.attempts >= TASK_EVENT_MAX_ATTEMPTS) { await deadLetter(row, owner, "max_attempts"); continue; }
+        await tx.query(`UPDATE human_inbox_event_deliveries SET attempts=attempts+1, lease_id=$2, lease_expires_at=$3,
+          next_attempt_at=$4 WHERE id=$1`, [row.id, leaseId, leaseExpires,
+          new Date(leaseExpires.getTime() + backoffSeconds(row.attempts + 1) * 1000)]);
+        deliveries.push({ delivery_id: row.id, attempt: row.attempts + 1, seq: Number(row.seq), event: row.payload });
       }
-      await tx.query(`UPDATE human_inbox_event_deliveries SET attempts=attempts+1, lease_id=$2, lease_expires_at=$3,
-        next_attempt_at=$4 WHERE id=$1`, [row.id, leaseId, leaseExpires,
-        new Date(leaseExpires.getTime() + backoffSeconds(row.attempts + 1) * 1000)]);
-      deliveries.push({ delivery_id: row.id, attempt: row.attempts + 1, seq: Number(row.seq), event: row.payload });
+      if (rows.length < want) break;
     }
     return { lease_id: deliveries.length ? leaseId : null, lease_expires_at: deliveries.length ? leaseExpires.toISOString() : null,
       deliveries, dead_lettered: deadLettered };
@@ -624,7 +636,7 @@ export async function replayTaskEvents(deps: TaskLedgerDeps, scope: { owner: Inb
  * event can later appear behind the cursor. Resume with `after` set to the
  * previous page's `next_cursor`. The owner reads their own events; a
  * controller reads events of owners and groups it holds a live
- * event-receiving grant for.
+ * event-receiving grant for, while that owner is still a workspace member.
  */
 export async function feedTaskEvents(deps: TaskLedgerDeps, scope: { owner: InboxOwner; actor: TaskActor & { kind: "owner" } }
   | { workspaceId: string; actor: TaskActor & { kind: "agent" } }, input: z.infer<typeof feedInputSchema> = {}) {
@@ -637,8 +649,8 @@ export async function feedTaskEvents(deps: TaskLedgerDeps, scope: { owner: Inbox
   if (!authorizedNow) throw new InboxError("not_found", 404);
   const workspaceId = owner ? owner.workspaceId : (scope as { workspaceId: string }).workspaceId;
   // Not in a transaction: the horizon must be this statement's own snapshot.
-  const rows = (await deps.database.query<{ xact_id: string; seq: string; payload: Record<string, unknown> }>(`SELECT
-      e.xact_id::text AS xact_id, e.seq::text AS seq, e.payload
+  const rows = (await deps.database.query<{ xact_id: string; seq: string; owner_user_id: string; payload: Record<string, unknown> }>(`SELECT
+      e.xact_id::text AS xact_id, e.seq::text AS seq, e.owner_user_id::text AS owner_user_id, e.payload
     FROM human_inbox_events e
     WHERE e.workspace_id=$1 AND (e.xact_id, e.seq) > ($2::text::xid8, $3::bigint)
       AND e.xact_id < pg_snapshot_xmin(pg_current_snapshot())
@@ -649,7 +661,16 @@ export async function feedTaskEvents(deps: TaskLedgerDeps, scope: { owner: Inbox
     ORDER BY e.xact_id, e.seq LIMIT $6`,
   [workspaceId, afterXact, afterSeq, owner?.ownerUserId ?? null, scope.actor.kind === "agent" ? scope.actor.agentId : null, limit + 1])).rows;
   const page = rows.slice(0, limit), last = page[page.length - 1];
-  return { events: page.map(row => ({ seq: Number(row.seq), event: row.payload })),
+  // A controller reads only owners who are still workspace members, as claim delivers. The cursor still moves past a
+  // skipped owner's events, so a page can hold fewer than limit events while more is true.
+  const members = owner ? null : await deps.database.transaction(async tx => {
+    const live = new Set<string>();
+    for (const ownerUserId of new Set(page.map(row => row.owner_user_id))) {
+      if (await deps.member(tx, { workspaceId, ownerUserId })) live.add(ownerUserId);
+    }
+    return live;
+  });
+  return { events: page.filter(row => !members || members.has(row.owner_user_id)).map(row => ({ seq: Number(row.seq), event: row.payload })),
     next_cursor: last ? `tc1.${last.xact_id}.${last.seq}` : after, more: rows.length > limit };
 }
 
