@@ -103,6 +103,7 @@ export const CONTROL_TABLES: readonly string[] = [
   "mcp_chat_event_subscriptions",
   "mcp_chat_events",
   "mcp_chat_identities",
+  "mcp_chat_reply_preferences",
   "mcp_oauth_authorization_codes",
   "mcp_oauth_clients",
   "mcp_oauth_owner_input_senders",
@@ -152,6 +153,13 @@ export const CONTROL_TABLES: readonly string[] = [
   "run_events",
   "run_objects",
   "run_steps",
+  "session_audience_history_epoch",
+  "session_audience_init",
+  "session_audience_obligations",
+  "session_audience_refusals",
+  "session_audience_role_history",
+  "session_audience_team_archive_history",
+  "session_audience_team_history",
   "session_erasures",
   "session_share_receipts",
   "session_share_opens",
@@ -188,6 +196,7 @@ export const CONTROL_TABLES: readonly string[] = [
   "workspace_directory_members",
   "workspace_member_directory_groups",
   "workspace_session_audience",
+  "workspace_session_audience_history",
   "workspace_team_directory_groups",
   "workspaces",
 ];
@@ -197,6 +206,11 @@ export const CONTROL_SEQUENCES: readonly string[] = [
   "desktop_feed_publish_seq",
   "desktop_feed_publisher_tokens_seq_seq",
   "human_inbox_events_seq_seq",
+  "session_audience_obligations_id_seq",
+  "session_audience_role_history_id_seq",
+  "session_audience_team_archive_history_id_seq",
+  "session_audience_team_history_id_seq",
+  "workspace_session_audience_history_id_seq",
 ];
 
 // Tables a migration creates that the runtime role must NOT be granted:

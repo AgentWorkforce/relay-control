@@ -9988,6 +9988,64 @@ paths:
           description: Missing or wrong introspection secret
         "404":
           description: Introspection is not enabled
+  /internal/v1/auth/capture-policy:
+    post:
+      tags: [internal]
+      operationId: lookupCapturePolicy
+      security:
+        - introspectAuth: []
+      description: |
+        For the sessions pipeline only: each person's current organization role
+        and capture policy exactly as introspection serves it to that role, or
+        null for someone who is not a member (docs/capture-policy.md, "Capture
+        policy lookup"). Used for presigned direct-to-S3 uploads, which carry no
+        bearer. Never cached. Not served under /cloud.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [members]
+              properties:
+                members:
+                  type: array
+                  minItems: 1
+                  maxItems: 100
+                  items:
+                    type: object
+                    required: [user, org]
+                    properties:
+                      user: { type: string, format: uuid }
+                      org: { type: string, format: uuid }
+      responses:
+        "200":
+          description: The same entries in order, each with the role and the served policy
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [members]
+                properties:
+                  members:
+                    type: array
+                    items:
+                      type: object
+                      required: [user, org, role, capture_policy]
+                      properties:
+                        user: { type: string, format: uuid }
+                        org: { type: string, format: uuid }
+                        role: { type: [string, "null"], enum: [owner, admin, member, guest, null] }
+                        capture_policy:
+                          oneOf:
+                            - $ref: "#/components/schemas/CapturePolicy"
+                            - type: "null"
+        "400":
+          description: Malformed body
+        "401":
+          description: Missing or wrong introspection secret
+        "404":
+          description: Introspection is not enabled
   /internal/v1/auth/introspect:
     post:
       tags: [internal]
@@ -10490,6 +10548,96 @@ paths:
         "401": { $ref: "#/components/responses/DesktopFeedUnauthorized" }
         "403":
           description: wrong_credential (a publisher or install token)
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DesktopFeedError" }
+        "429": { $ref: "#/components/responses/DesktopFeedRateLimited" }
+  /api/v1/desktop/site-downloads:
+    get:
+      tags: [Desktop feed]
+      operationId: listDesktopFeedSiteDownloads
+      summary: Anonymous downloads of the site-wide Desktop profiles
+      description: |
+        No credential; any credential sent is ignored. Lists each profile in
+        SELFHOST_DESKTOP_FEED_SITE_PROFILES that is registered by its
+        configured owning organization, with its
+        current stable and beta release (null when none): version, notes,
+        the signed envelope and every asset with an anonymous
+        `download_path` on the same mount as the request (`/cloud/api/...`
+        when requested under `/cloud`, else `/api/...`). No other profile is
+        read. Rate limited per client IP with the unauthenticated budget,
+        separate from the download budget. With no site-wide profile the
+        list is empty; with the feed off the route is 404.
+      security: []
+      responses:
+        "200":
+          description: The site-wide profiles
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DesktopFeedSiteDownloads" }
+        "429": { $ref: "#/components/responses/DesktopFeedRateLimited" }
+  /api/v1/desktop/site-downloads/{profile}/assets/{assetId}:
+    get:
+      tags: [Desktop feed]
+      operationId: downloadDesktopFeedSiteAsset
+      summary: Anonymously download one published asset of a site-wide profile
+      description: |
+        No credential; any credential sent is ignored. When the asset's
+        release signed the storage host into `download_hosts`, 302 to a
+        presigned GET URL valid 5 minutes; otherwise, or when presigning
+        fails, streamed from the site with the Range, If-Range and ETag rules of
+        GET /api/v1/desktop/feed/assets/{assetId}. A profile that is not
+        site-wide, unknown or unregistered, and an asset id that is unknown,
+        a draft's or another profile's, are 403 `not_entitled`. Rate limited
+        per client IP (stream starts and stream concurrency budgets, separate
+        from the catalog budget).
+        Audited with actor kind `anonymous`.
+      security: []
+      parameters:
+        - name: profile
+          in: path
+          required: true
+          schema: { type: string, pattern: "^[a-z0-9]{1,32}$" }
+        - $ref: "#/components/parameters/DesktopFeedAssetId"
+        - name: Range
+          in: header
+          required: false
+          schema: { type: string, pattern: "^bytes=[0-9]*-[0-9]*$" }
+        - name: If-Range
+          in: header
+          required: false
+          schema: { type: string }
+      responses:
+        "200":
+          description: The whole asset
+          headers:
+            Content-Length: { schema: { type: integer } }
+            Accept-Ranges: { schema: { const: bytes } }
+            ETag: { schema: { type: string, pattern: "^\"[0-9a-f]{64}\"$" } }
+          content:
+            application/octet-stream:
+              schema: { type: string, contentMediaType: application/octet-stream }
+        "206":
+          description: One byte range
+          headers:
+            Content-Range: { schema: { type: string, pattern: "^bytes [0-9]+-[0-9]+/[0-9]+$" } }
+            Content-Length: { schema: { type: integer } }
+            ETag: { schema: { type: string, pattern: "^\"[0-9a-f]{64}\"$" } }
+          content:
+            application/octet-stream:
+              schema: { type: string, contentMediaType: application/octet-stream }
+        "302":
+          description: Redirect to a presigned object-storage URL valid 5 minutes
+          headers:
+            Location: { schema: { type: string, format: uri } }
+        "400": { $ref: "#/components/responses/DesktopFeedBadRequest" }
+        "403":
+          description: not_entitled
+          content:
+            application/json:
+              schema: { $ref: "#/components/schemas/DesktopFeedError" }
+        "416":
+          description: range_not_satisfiable
           content:
             application/json:
               schema: { $ref: "#/components/schemas/DesktopFeedError" }
@@ -17807,6 +17955,58 @@ components:
                 type: string
                 pattern: -beta\.
       description: The signed document; mirrors docs/specs/desktop-feed-manifest.schema.json (kept identical by test/desktop-feed-contract.test.ts).
+    DesktopFeedSiteDownloads:
+      type: object
+      additionalProperties: false
+      required: [profiles]
+      properties:
+        profiles:
+          type: array
+          items:
+            type: object
+            additionalProperties: false
+            required: [id, asset_prefix, channels]
+            properties:
+              id: { type: string, pattern: "^[a-z0-9]{1,32}$" }
+              asset_prefix: { type: string }
+              channels:
+                type: object
+                additionalProperties: false
+                required: [stable, beta]
+                properties:
+                  stable: { oneOf: [{ type: "null" }, { $ref: "#/components/schemas/DesktopFeedSiteRelease" }] }
+                  beta: { oneOf: [{ type: "null" }, { $ref: "#/components/schemas/DesktopFeedSiteRelease" }] }
+    DesktopFeedSiteRelease:
+      type: object
+      additionalProperties: false
+      required: [version, published_at, notes, key_id, assets, envelope]
+      properties:
+        version: { type: string }
+        published_at: { type: string }
+        notes: { type: string }
+        key_id: { type: string }
+        assets:
+          type: array
+          items: { $ref: "#/components/schemas/DesktopFeedSiteAsset" }
+        envelope: { $ref: "#/components/schemas/DesktopFeedEnvelope" }
+    DesktopFeedSiteAsset:
+      description: A manifest asset plus the anonymous download path for it.
+      type: object
+      additionalProperties: false
+      required: [id, name, platform, arch, kind, size, sha256, download_path]
+      properties:
+        id: { type: string, pattern: "^a_[0-9A-Za-z]{1,64}$" }
+        name: { type: string }
+        platform: { type: string }
+        arch: { type: string }
+        os_floor: { type: integer }
+        kind: { type: string }
+        size: { type: integer, minimum: 0 }
+        sha256: { type: string, pattern: "^[0-9a-f]{64}$" }
+        download_path:
+          description: Root-relative, on the mount the catalog was requested on (`/cloud/api/...` via `/cloud`, else `/api/...`).
+          type: string
+          pattern: "^(/cloud)?/api/v1/desktop/site-downloads/[a-z0-9]{1,32}/assets/a_[0-9A-Za-z]{1,64}$"
     DesktopFeedAsset:
       x-status: proposed
       type: object

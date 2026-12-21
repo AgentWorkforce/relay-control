@@ -30,3 +30,17 @@ test("the open-dedupe index refuses a second open holder even without the quota 
   [f.owner.workspaceId, f.owner.ownerUserId, lineage.task_id]), /duplicate key/u);
   assert.equal((await f.ask("agent", { idempotency_key: "b", task: lineage })).request_id, first.request_id);
 });
+
+test("Task Ledger owner calls lock membership before the caller's credential (cloud#7177 review)", async t => {
+  // Workspace departure locks membership, then revokes the credential; the reverse order here could deadlock.
+  const { PGliteDatabase } = await import("./support/harness.js");
+  const { migrate } = await import("../src/migrations.js");
+  const { ownerInbox } = await import("../src/human-inbox/requests.js");
+  const { listTaskControllers } = await import("../src/human-inbox/task-ledger.js");
+  const db = new PGliteDatabase(); t.after(() => db.close()); await migrate(db);
+  const order: string[] = [];
+  const deps = { ...ownerInbox(db, "https://inbox.example.test").deps, member: async () => { order.push("membership"); return true; } };
+  const actor = { kind: "owner" as const, authMethod: "test", client: "test", authorize: async () => { order.push("credential"); return true; } };
+  await listTaskControllers(deps, { workspaceId: randomUUID(), ownerUserId: randomUUID() }, actor);
+  assert.deepEqual(order, ["membership", "credential"]);
+});

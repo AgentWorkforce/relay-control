@@ -12,6 +12,11 @@ import { agentIdentityHoldsName, ownerHash, HOSTED_SOURCE } from "./mcp/relay-pa
 import { McpOAuthTeardown,mcpOAuthTeardownFetch } from "./mcp/oauth/teardown.js";
 import { mcpOAuthActive } from "./mcp/oauth/config.js";
 import { acceptProviderEnvelope, PROVIDER_EVENTS_PATH } from "./mcp/chatgpt-events/provider-ingest.js";
+import type { AudienceEngine } from "./sessions/audience-engine.js";
+import { commitSuppression, revokeStatus } from "./sessions/audience-ledger.js";
+import { sessionAudienceEngine } from "./sessions/audience-runtime.js";
+import { acceptSessionCreated, parseSessionCreated, SESSION_CREATED_PATH } from "./sessions/session-created.js";
+
 import { GrokRoutines, grokRoutinesOptions } from "./mcp/grok-routines.js";
 import { AgentRules, isAgentRulesAudience } from "./agent-rules/service.js";
 import { AgentRulesInputError } from "./agent-rules/overlays.js";
@@ -43,6 +48,7 @@ import { createRelayNodeSocketBridge, refuseUpgrade } from "./relay-node/socket.
 import { handleFlowsBroker } from "./flows-broker.js";
 import { FlowRunRelayfileCredentials } from "./flows/relayfile-credentials.js";
 import { handleMembership, MEMBERSHIP_PATH } from "./auth/membership.js";
+import { CAPTURE_POLICY_LOOKUP_PATH, handleCapturePolicyLookup } from "./auth/capture-policy-lookup.js";
 import { LaunchRetirement, queueMemberLaunchRetirementsIn } from "./mcp/launch-retirement.js";
 import { relayLaunchCredentials } from "./mcp/relay-launch-credentials.js";
 import { handleSessionRoutes } from "./sessions/routes.js";
@@ -464,8 +470,16 @@ export type AppHandler = ((request: IncomingMessage, response: ServerResponse) =
   closeUpgrades(): void;
 };
 
+/** relaygate's session id rule: only such an id can have access to revoke. */
+const RELAYGATE_SESSION_ID = /^[A-Za-z0-9._:@-]{1,256}$/;
+
 export function createApp(input: {
   opAuthority?: OpAuthority;
+  /**
+   * The default-audience engine (docs/proposals/session-created-v1-control.md). Unset: built from
+   * the config, and null while SESSION_AUDIENCE_FENCES_ENABLED is off.
+   */
+  sessionAudienceEngine?: AudienceEngine | null;
   config: SelfhostConfig;
   store: ControlPlaneStore;
   flows?: FlowsStore | (() => FlowsStore);
@@ -557,6 +571,27 @@ export function createApp(input: {
     | "deviceRequestTimeoutMs" | "signOutRevokeTimeoutMs" | "warn">;
 }): AppHandler {
   const { config, store, admin, telemetry, identity } = input;
+  const audienceEngine = input.sessionAudienceEngine !== undefined
+    ? input.sessionAudienceEngine
+    : sessionAudienceEngine(config, store.database, { log: (event, fields) => console.error(`[session-audience] ${event}`, fields) });
+  /** Erasure: commit suppression and its revoke; returns a check that attempts it once and reports. */
+  const suppressForErase = async (orgId: string, workspaceId: string, sessionId: string) => {
+    if (!audienceEngine || !RELAYGATE_SESSION_ID.test(sessionId)) return null;
+    const obligation = await commitSuppression(store.database, { orgId, workspaceId, sessionId });
+    return async () => {
+      await audienceEngine.recover(obligation.id).catch((error: unknown) =>
+        console.error("[session-audience] revoke failed", { obligation: obligation.id, error: error instanceof Error ? error.message : String(error) }));
+      return revokeStatus(store.database, { orgId, workspaceId, sessionId });
+    };
+  };
+  /** The erase's revoke, attempted once more when it is still open. */
+  const suppressionStatus = async (orgId: string, workspaceId: string, sessionId: string) => {
+    const key = { orgId, workspaceId, sessionId };
+    const status = await revokeStatus(store.database, key);
+    if (status === "proven" || status === "needs_admin" || !audienceEngine) return status === "none" ? undefined : status;
+    const run = await suppressForErase(orgId, workspaceId, sessionId);
+    return run ? run() : status;
+  };
   if (input.sessionSharesEnabled) store.enableSharePersonalOrigin();
   const desktopSkip = new DesktopSkip(store.database, input.skipProvider ?? {});
   const features = input.features ?? NO_FEATURES;
@@ -1432,7 +1467,7 @@ export function createApp(input: {
     ? createDesktopFeedHandler({
       config,
       controlStore: store,
-      store: new DesktopFeedStore(store.database),
+      store: new DesktopFeedStore(store.database, { siteProfiles: feedConfig.siteProfiles }),
       signer: input.desktopFeed?.signer ?? (feedConfig.signer.kind === "awskms"
         ? new AwsKmsDesktopFeedSigner({
           region: feedConfig.signer.region, label: feedConfig.signer.label, keyAliases: feedConfig.signer.keyAliases,
@@ -2251,6 +2286,30 @@ export function createApp(input: {
       }
     }
 
+    if (path === SESSION_CREATED_PATH) {
+      // session.created.v1 (docs/proposals/session-created-v1-control.md, "The intake").
+      const intake = config.sessionAudience?.intake;
+      if (method !== "POST") return json(response, 405, { error: "method_not_allowed" }, true);
+      if (!intake || !audienceEngine) return json(response, 503, { error: "intake_disabled" }, true);
+      if (!secureEqual(bearer(request) ?? "", intake.secret)) return json(response, 401, { error: "unauthorized" }, true);
+      const idempotency = request.headers["idempotency-key"];
+      const event = parseSessionCreated(await bodyText(request, 16_384), typeof idempotency === "string" ? idempotency : undefined);
+      if ("status" in event) return json(response, event.status, event.body, true);
+      let answer;
+      try {
+        answer = await acceptSessionCreated(store.database, event);
+      } catch {
+        return json(response, 503, { error: "intake_unavailable" }, true);
+      }
+      if (answer.armed !== undefined) {
+        const armed = answer.armed;
+        // After the 2xx is decided: the write follows from the durable armed state, and recovery owns any failure.
+        void audienceEngine.driveDefault(armed).catch((error: unknown) =>
+          console.error("[session-audience] default write failed", { obligation: armed, error: error instanceof Error ? error.message : String(error) }));
+      }
+      return json(response, answer.status, answer.body, true);
+    }
+
     if (path === PROVIDER_EVENTS_PATH) {
       const token = config.mcpOAuth?.providerEventsToken;
       if (!mcpOAuthActive(config) || !config.mcpOAuth?.eventsEnabled || !token) {
@@ -2350,6 +2409,15 @@ export function createApp(input: {
     // Internal only, like introspection: never reachable through the /cloud alias.
     if (method === "POST" && publicPath === MEMBERSHIP_PATH) {
       const outcome = await handleMembership(config, store.database, request);
+      if (outcome.status === 200) json(response, 200, outcome.body, true);
+      else json(response, outcome.status, { error: outcome.error, message: outcome.message }, true);
+      return;
+    }
+
+    // The sessions pipeline judges a direct upload by its uploader's capture policy here.
+    // Internal only, like introspection: never reachable through the /cloud alias.
+    if (method === "POST" && publicPath === CAPTURE_POLICY_LOOKUP_PATH) {
+      const outcome = await handleCapturePolicyLookup(config, store.database, request);
       if (outcome.status === 200) json(response, 200, outcome.body, true);
       else json(response, outcome.status, { error: outcome.error, message: outcome.message }, true);
       return;
@@ -3021,7 +3089,7 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
 <input id="user_code" value="${html(url.searchParams.get("user_code")?.slice(0, 32) ?? "")}" required maxlength="16" autocomplete="off">
 <label for="workspace">Workspace</label>
 <select id="workspace" required>${workspaceOptions}</select>
-<button type="submit">Approve Owner Inbox access</button>
+<button class="btn" type="submit">Approve Owner Inbox access</button>
 </form>
 <p id="status" role="status"></p>`, `const form=document.getElementById("consent");
 const status=document.getElementById("status");
@@ -4275,14 +4343,32 @@ finally {button.disabled=false}
         await memberWorkspaceBound(auth, target.workspaceId);
         if (!await ownerErasureProbe?.live()) throw ownerEraseUnavailable();
       }
-      const result = await eraseSession(
-        store.database,
-        api,
-        target,
-        auth.kind === "user" ? { kind: "user", userId: auth.principal.userId } : { kind: "bootstrap" },
-        scope,
-      );
-      json(response, result.status === "in_progress" ? 202 : 200, result, true);
+      // Suppression first: no default can land once the revoke is committed (the design's "Erasure").
+      // A member's erase is proven theirs only by the pipeline's owner route, so theirs suppresses
+      // after it: the revoke writes at the current version, so a default landing in between is
+      // overwritten, and none can land after.
+      const operator = scope.kind !== "owner";
+      let revoke = operator ? await suppressForErase(organizationId, target.workspaceId, sessionId) : null;
+      let result;
+      try {
+        result = await eraseSession(
+          store.database,
+          api,
+          target,
+          auth.kind === "user" ? { kind: "user", userId: auth.principal.userId } : { kind: "bootstrap" },
+          scope,
+        );
+      } catch (error) {
+        // The pipeline accepted the member's erase and it failed later: suppress all the same.
+        if (!operator && error instanceof SessionErasureError && error.erasure) {
+          await suppressForErase(organizationId, target.workspaceId, sessionId).catch(() => null);
+        }
+        throw error;
+      }
+      if (!operator) revoke = await suppressForErase(organizationId, target.workspaceId, sessionId);
+      const accessRevoke = revoke ? await revoke() : undefined;
+      const complete = result.status !== "in_progress" && (accessRevoke === undefined || accessRevoke === "proven");
+      json(response, complete ? 200 : 202, accessRevoke === undefined ? result : { ...result, accessRevoke }, true);
       return;
     }
 
@@ -4298,7 +4384,12 @@ finally {button.disabled=false}
         await memberWorkspaceBound(auth, target.workspaceId);
         if (!await ownerErasureProbe?.live()) throw ownerEraseUnavailable();
       }
-      json(response, 200, await readSessionErasure(store.database, api, target, scope), true);
+      const read = await readSessionErasure(store.database, api, target, scope);
+      // The pipeline holds a receipt, so this erase was accepted (and, for a member, proven theirs):
+      // suppression is committed if a crash left it out, and an open revoke is driven again.
+      const revoke = audienceEngine && RELAYGATE_SESSION_ID.test(sessionId)
+        ? await suppressionStatus(organizationId, target.workspaceId, sessionId) : undefined;
+      json(response, 200, revoke === undefined ? read : { ...read, accessRevoke: revoke }, true);
       return;
     }
 
@@ -4889,8 +4980,10 @@ finally {button.disabled=false}
           status: error.status ?? 502,
           component: "relayhistory",
         });
+        if (error.retryable && error.retryAfter) response.setHeader("retry-after", error.retryAfter);
         json(response, error.retryable ? 503 : 502, {
           error: "relayhistory_session_failed",
+          ...(error.retryable && error.reason ? { reason: error.reason } : {}),
           stage: error.stage,
           upstreamStatus: error.status ?? null,
         }, true);

@@ -1265,6 +1265,51 @@ test("read API: nested reader refusal reasons survive without forwarding upstrea
   assert.equal(env.history.mints, 1);
 });
 
+test("session events: a session still indexing (503 session_partial) keeps its code and Retry-After, nothing else", async (t) => {
+  const env = await setup(t);
+  const token = await env.login(env.ownerId, env.alpha);
+  const path = reflexEvents(env.alpha, "alpha-1/events?source=claude");
+  const upstream = "/v1/sessions/alpha-1/events";
+  env.history.overrides.set(upstream, () => ({
+    status: 503,
+    headers: { "retry-after": "60" },
+    body: { error: { code: "backend_unavailable", message: "Beta secret", reason: "session_partial" } },
+  }));
+  const indexing = await call(env.origin, path, { token });
+  assert.equal(indexing.status, 503);
+  assert.equal(indexing.headers.get("retry-after"), "60");
+  assert.deepEqual(indexing.body, {
+    error: "relayhistory_session_failed",
+    reason: "session_partial",
+    stage: "read",
+    upstreamStatus: 503,
+  });
+  assert(!JSON.stringify(indexing.body).includes("Beta secret"));
+
+  // A code that is not a plain token and a Retry-After that is not whole seconds are dropped.
+  env.history.overrides.set(upstream, () => ({
+    status: 503,
+    headers: { "retry-after": "Wed, 21 Oct 2026 07:28:00 GMT" },
+    body: { error: { code: "backend_unavailable", reason: "Beta secret <b>" } },
+  }));
+  const unsafe = await call(env.origin, path, { token });
+  assert.equal(unsafe.status, 503);
+  assert.equal(unsafe.headers.get("retry-after"), null);
+  assert.equal(unsafe.body.reason, undefined);
+  assert(!JSON.stringify(unsafe.body).includes("Beta secret"));
+
+  // Other failures still carry only their status.
+  env.history.overrides.set(upstream, () => ({
+    status: 500,
+    headers: { "retry-after": "5" },
+    body: { error: { code: "internal_error", reason: "session_partial" } },
+  }));
+  const failed = await call(env.origin, path, { token });
+  assert.equal(failed.status, 502);
+  assert.equal(failed.headers.get("retry-after"), null);
+  assert.deepEqual(failed.body, { error: "relayhistory_session_failed", stage: "read", upstreamStatus: 500 });
+});
+
 test("read API: a dormant read API (503) is a retryable upstream failure and keeps the cached token", async (t) => {
   const env = await setup(t);
   const token = await env.login(env.ownerId, env.alpha);
@@ -1278,9 +1323,11 @@ test("read API: a dormant read API (503) is a retryable upstream failure and kee
   assert.equal(dormant.status, 503);
   assert.deepEqual(dormant.body, {
     error: "relayhistory_session_failed",
+    reason: "not_configured",
     stage: "read",
     upstreamStatus: 503,
   });
+  assert.equal(dormant.headers.get("retry-after"), null);
   // Exactly one upstream read, no retry and no new handoff.
   assert.deepEqual(env.history.requests.slice(before).map((entry) => entry.path), ["/v1/sessions"]);
 

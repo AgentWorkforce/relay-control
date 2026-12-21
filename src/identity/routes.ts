@@ -46,6 +46,7 @@ const CLOUD_BRIDGE_CONSUME_PATH = "/cloud/api/v1/auth/cloud-bridge/consume";
 const CLOUD_BRIDGE_ATTEMPT_TTL_MS = 5 * 60 * 1_000;
 /** The form holds one assertion field; the assertion itself is capped lower. */
 const CLOUD_BRIDGE_FORM_MAX_BYTES = 8 * 1_024;
+const PASSWORDS_DO_NOT_MATCH = "The new passwords do not match.";
 /** The account-level refusals, each with its own browser code. */
 const CLOUD_BRIDGE_ACCOUNT_REASONS = ["user_unknown", "org_not_moved", "not_member", "auth_too_old", "signed_out"] as const;
 const CLOUD_BRIDGE_REFUSAL_TEXT: Record<string, { title: string; message: string }> = {
@@ -183,13 +184,23 @@ function redirect(response: ServerResponse, status: 302 | 303, location: string,
   response.end();
 }
 
-async function formBody(request: IncomingMessage): Promise<URLSearchParams> {
+const FORM_MAX_BYTES = 16 * 1_024;
+/**
+ * The choose-password forms carry up to three password-sized fields (the new
+ * password, its confirmation and the temporary password), each at most 1,024
+ * characters in the page; a 4-byte character URL-encodes to 12 bytes. The
+ * body must fit all three so an over-long password reaches the password
+ * policy (and its message) instead of a 413; 4 KiB covers the other fields.
+ */
+const CHOOSE_PASSWORD_FORM_MAX_BYTES = 3 * 1_024 * 12 + 4 * 1_024;
+
+async function formBody(request: IncomingMessage, maxBytes = FORM_MAX_BYTES): Promise<URLSearchParams> {
   const chunks: Buffer[] = [];
   let size = 0;
   for await (const chunk of request) {
     const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     size += buffer.length;
-    if (size > 16 * 1024) throw new IdentityHttpError(413, "payload_too_large", "Form too large");
+    if (size > maxBytes) throw new IdentityHttpError(413, "payload_too_large", "Form too large");
     chunks.push(buffer);
   }
   const type = request.headers["content-type"]?.split(";")[0]?.trim().toLowerCase();
@@ -955,11 +966,17 @@ export function createIdentityModule(input: {
         sendHtml(response, 403, messagePage({ title: "Unable to sign in", message: "Cross-origin request refused." }));
         return true;
       }
-      const form = await formBody(request);
+      const form = await formBody(request, CHOOSE_PASSWORD_FORM_MAX_BYTES);
       const next = safeNextPath(form.get("next"));
       const back = `/login?next=${encodeURIComponent(next)}`;
       const email = (form.get("email") ?? "").slice(0, 320);
       const current = (form.get("current") ?? "").slice(0, 1_024);
+      // Checked before the temporary password is spent: a mistyped new
+      // password must not lock the user out.
+      if (form.get("confirm") !== form.get("password")) {
+        sendHtml(response, 400, choosePasswordPage({ kind: "temporary", email, secret: current, next, minLength: PASSWORD_MIN_LENGTH, notice: { kind: "error", text: PASSWORDS_DO_NOT_MATCH } }));
+        return true;
+      }
       try {
         const result = await passwordRoutes.formChangeTemporary(request, { email, current, password: form.get("password") ?? "" }, helpers.siteBaseUrl(request));
         if (!result) {
@@ -991,7 +1008,7 @@ export function createIdentityModule(input: {
         sendHtml(response, 403, messagePage({ title: "Unable to sign in", message: "Cross-origin request refused." }));
         return true;
       }
-      const form = await formBody(request);
+      const form = await formBody(request, CHOOSE_PASSWORD_FORM_MAX_BYTES);
       const next = safeNextPath(form.get("next"));
       const back = `/login?next=${encodeURIComponent(next)}`;
       const key = (form.get("setup_key") ?? "").slice(0, 256);
@@ -1004,6 +1021,26 @@ export function createIdentityModule(input: {
             return true;
           }
           sendHtml(response, 200, choosePasswordPage({ kind: "setup_key", email: checked.email, secret: key, next, minLength: PASSWORD_MIN_LENGTH }));
+          return true;
+        }
+        // Checked before the setup key is spent: a mistyped new password
+        // must not lock the administrator out. The key is only checked (as in
+        // step one), never spent, and the page names the administrator only
+        // for a live key.
+        if (form.get("confirm") !== password) {
+          const checked = await passwordRoutes.formCheckSetupKey(request, key);
+          if (!checked) {
+            redirect(response, 303, `${back}&error=setup_key_invalid`);
+            return true;
+          }
+          sendHtml(response, 400, choosePasswordPage({
+            kind: "setup_key",
+            email: checked.email,
+            secret: key,
+            next,
+            minLength: PASSWORD_MIN_LENGTH,
+            notice: { kind: "error", text: PASSWORDS_DO_NOT_MATCH },
+          }));
           return true;
         }
         const result = await passwordRoutes.formCompleteSetupKey(request, { key, password });

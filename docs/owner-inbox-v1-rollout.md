@@ -42,4 +42,4 @@ The ten-second send timeout signals cancellation while retaining the actual sink
 
 ## Release evidence
 
-Keep the implementation PRs draft with `merge-train:hold` until both services' CI passes, notification integration is proven, and an independent reviewer signs off on each exact head. Send the full heads and CI results for owner approval. No merge, deployment, real-database migration or protect-main change is authorized by this implementation plan or by a passing test.
+Keep the implementation PRs draft with `merge-train:hold` until both services' CI passes on each exact head and notification integration is proven. Send the full heads and CI results for owner approval. No merge, deployment, real-database migration or protect-main change is authorized by this implementation plan or by a passing test.

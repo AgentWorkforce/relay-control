@@ -428,8 +428,9 @@ async function readSessionEvents(
  * (AgentWorkforce/cloud#6464): RelayHistory's `{sessionId, events, nextCursor}`,
  * events in the order requested, read for exactly the authorized workspace and
  * refused unless the page attests it. A caller's `workspace` selector is
- * discarded, never forwarded. `source` is optional here, as it is upstream:
- * the desktop does not send it.
+ * discarded, never forwarded. `source` is optional here, as it is upstream,
+ * but clients should send it: with it the read is exact for that source
+ * rather than resolved from the session's newest copy.
  */
 async function reflexSessionEvents(ctx: SessionRouteContext, match: RegExpExecArray): Promise<boolean> {
   let workspaceId: string;

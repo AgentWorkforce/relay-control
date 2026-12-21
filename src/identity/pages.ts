@@ -1,3 +1,4 @@
+import { AGENT_LOGOS } from "./agent-logos.js";
 import { AGENT_RELAY_MARK, AGENT_RELAY_WORDMARK } from "./brand-svg.js";
 
 /** Server-rendered sign-in pages (served at /login on the dashboard origin). */
@@ -65,19 +66,25 @@ body.login-layout{display:grid;grid-template-columns:minmax(0,1.3fr) minmax(440p
 .login-showcase{position:relative;overflow:hidden;background:radial-gradient(60% 40% at 100% 50%,rgba(74,144,194,.45),transparent 70%),radial-gradient(70% 50% at 20% 40%,rgba(4,209,246,.12),transparent 70%),#03070d}
 .login-showcase:before{content:"";position:absolute;inset:-25%;background:repeating-radial-gradient(circle at 75% 50%,transparent 0 32px,rgba(102,179,226,.08) 33px 34px,transparent 35px 68px);transform:rotate(-12deg)}
 .login-showcase:after{content:"";position:absolute;inset:0;background:radial-gradient(120% 90% at 100% 50%,transparent 55%,rgba(3,7,13,.55))}
-main.login-panel{display:grid;grid-template-rows:1fr auto;gap:32px;max-width:none;margin:0;padding:32px 40px;background:var(--bg)}
+main.login-panel{position:relative;isolation:isolate;display:grid;grid-template-rows:1fr auto;gap:32px;max-width:none;margin:0;padding:32px 40px;background:var(--bg)}
+@media (prefers-color-scheme:dark){main.login-panel{background:#08111a}}
+@media(min-width:960px){main.login-panel:before{content:"";position:absolute;inset:0;z-index:-1;pointer-events:none;background:radial-gradient(48% 34% at 0% 50%,rgba(74,144,194,.16),transparent 70%),linear-gradient(to bottom,transparent 20%,rgba(74,144,194,.55) 50%,transparent 80%) left/1px 100% no-repeat}}
 .login-form{align-self:center;justify-self:center;width:min(100%,360px)}
-.login-panel .brand{margin:0 0 32px}.login-panel .brand .mark{height:34px}.login-panel .brand .wordmark{height:28px}
+.login-panel .brand{margin:0 0 36px}.login-panel .brand .lockup{gap:12px}.login-panel .brand .mark{height:40px}.login-panel .brand .wordmark{height:33px}
 .login-content h1.login-title{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
 .login-providers{display:grid;gap:12px}
-.login-providers .btn{display:flex;align-items:center;justify-content:center;gap:12px;min-height:50px;border:1px solid rgba(13,26,39,.14);border-radius:12px 12px 12px 4px;background:#fff;color:#0d1a27;font-size:15px;font-weight:600;box-shadow:0 1px 2px rgba(13,26,39,.12),0 8px 24px -12px rgba(0,0,0,.45)}
+.login-providers .btn{display:flex;align-items:center;justify-content:center;gap:12px;min-height:52px;border:1px solid rgba(13,26,39,.14);border-radius:12px 12px 12px 4px;background:#fff;color:#0d1a27;font-size:15px;font-weight:600;box-shadow:0 1px 2px rgba(13,26,39,.12),0 8px 24px -12px rgba(0,0,0,.45)}
 .login-providers .btn:hover,.login-providers .btn.secondary:hover{background:#eef4f9;text-decoration:none}
 .login-providers .btn:visited,.login-providers .btn.secondary:visited{color:#0d1a27}
 .login-providers svg{width:20px;height:20px;flex:none}
 .login-works-with{margin-top:40px;padding-top:24px;border-top:1px dashed var(--border)}
-.login-works-with p{margin:0;color:var(--muted);font-size:11px;letter-spacing:.04em}
-.login-works-with ul{display:flex;flex-wrap:wrap;gap:8px;margin:14px 0 0;padding:0;list-style:none}
-.login-works-with li{color:var(--muted);font-size:12px}
+.login-works-with p{margin:0;color:var(--muted);font:11px/1.5 ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;letter-spacing:.04em}
+.login-works-with ul{display:flex;flex-wrap:wrap;align-items:center;gap:18px;margin:14px 0 0;padding:0;list-style:none;color:var(--fg)}
+.login-works-with li{display:grid;place-items:center;opacity:.72;transition:opacity .16s}
+@media (hover:hover) and (pointer:fine){.login-works-with li:hover{opacity:1}}
+.login-works-with .agent-logo{display:block;width:22px;height:22px}
+@media (prefers-color-scheme:dark){.login-works-with p{color:#7a8a9c}}
+.login-more{margin-top:28px}.login-more>summary{font-size:12px;width:max-content}.login-more[open]>summary{margin-bottom:16px}.login-more details{margin-top:14px}
 .login-legal{display:flex;flex-wrap:wrap;gap:8px 20px;font-size:12px}.login-legal a{color:var(--muted)}.login-legal a:hover{color:var(--fg)}.login-legal .learn-more{margin-left:auto}
 @media(max-width:959px){body.login-layout{display:block}.login-showcase{height:200px}main.login-panel{min-height:calc(100dvh - 200px);padding:24px}.login-form{padding:8px 0 16px}}
 @media(forced-colors:active){.login-providers .btn{border:1px solid CanvasText}}
@@ -204,10 +211,15 @@ ${hidden}
 <button class="btn${provider || input.password ? " secondary" : ""}" type="submit">Email me a sign-in link</button></form>`);
   }
   if (providers.length) parts.push(`<div class="login-providers">${providers.join("")}</div>`);
-  if (providers.length) parts.push(`<div class="login-works-with"><p>Works with all your agents</p><ul><li>Claude</li><li>Codex</li><li>OpenCode</li><li>Gemini</li><li>Copilot</li><li>Cursor</li><li>Grok</li><li>Muse</li></ul></div>`);
-  if (localMethods.length) parts.push(`${providers.length ? `<div class="or">or</div>` : ""}${localMethods.join(`<div class="or">or</div>`)}`);
+  if (providers.length) parts.push(`<div class="login-works-with"><p>Works with all your agents</p><ul>${AGENT_LOGOS.map((logo) => `<li title="${escapeHtml(logo.name)}">${logo.svg}</li>`).join("")}</ul></div>`);
+  // With a provider button the page leads with it: every other way in (password,
+  // email link, setup key, operator code) sits behind one closed disclosure. It
+  // opens itself when one of those needs attention: a failed password or setup
+  // key, a live setup key, or an invite choosing its first password here.
+  const rest: string[] = [];
+  if (localMethods.length) rest.push(localMethods.join(`<div class="or">or</div>`));
   if (input.setupKey) {
-    parts.push(`<div class="or">first-time setup</div><form method="post" action="/login/setup">
+    rest.push(`<div class="or">first-time setup</div><form method="post" action="/login/setup">
 <input type="hidden" name="next" value="${escapeHtml(input.next)}">
 <p class="muted">First-time setup: enter the setup key from your installation's secret to sign in as the administrator and choose a password.</p>
 <input type="password" name="setup_key" required autocomplete="off" placeholder="Setup key" aria-label="Setup key" maxlength="256">
@@ -217,9 +229,16 @@ ${hidden}
   if (!hasMethod) {
     parts.push(`<p class="muted">No sign-in method is configured for this installation yet. Ask your administrator to set up single sign-on (OIDC), email links or passwords.</p>`);
   }
-  parts.push(`<details${hasMethod ? "" : " open"}><summary>Operator sign-in</summary>
+  rest.push(`<details${hasMethod ? "" : " open"}><summary>Operator sign-in</summary>
 <p class="muted">An administrator or a signed-in Agent Relay client can approve this code:</p>
 <p><code>${escapeHtml(input.userCode)}</code></p><p class="muted" id="status">Waiting for approval…</p></details>`);
+  if (providers.length) {
+    const open = input.notice?.kind === "error" || Boolean(input.setupKey) ||
+      Boolean(input.password && input.inviteSetPassword && input.invite && input.banner?.kind === "valid");
+    parts.push(`<details class="login-more"${open ? " open" : ""}><summary>Other sign-in options</summary>\n${rest.join("\n")}</details>`);
+  } else {
+    parts.push(...rest);
+  }
   const script = `const status=document.getElementById("status");const next=${JSON.stringify(input.next).replaceAll("<", "\\u003c")};
 async function poll(){try{const r=await fetch("/login/poll",{method:"POST",credentials:"same-origin",headers:{accept:"application/json"}});
 if(r.status===202){const p=await r.json();setTimeout(poll,Math.max(1,Number(p.interval)||5)*1000);return}
@@ -344,5 +363,6 @@ ${notice}
 <input type="hidden" name="next" value="${escapeHtml(input.next)}">${hidden}
 <input type="email" name="username" value="${escapeHtml(input.email)}" autocomplete="username" aria-label="Email address" readonly hidden>
 <input type="password" name="password" required autocomplete="new-password" placeholder="New password" aria-label="New password" minlength="${input.minLength}" maxlength="1024">
+<input type="password" name="confirm" required autocomplete="new-password" placeholder="Confirm new password" aria-label="Confirm new password" minlength="${input.minLength}" maxlength="1024">
 <button class="btn" type="submit">Set password and sign in</button></form>`);
 }

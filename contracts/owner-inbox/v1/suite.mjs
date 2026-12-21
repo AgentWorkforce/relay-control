@@ -27,7 +27,11 @@ export async function runOwnerInboxDeliveryContract(f) {
   await check("only configured mobile work is sent, with fixed strict hints",async()=>{
     const request=await pending();let calls=0;
     const sink=f.sink(f.decrypt,async(url,init)=>{
-      calls++;assert.equal(url,origin+"/v1/notifications/owner-inbox");assert.equal(init.redirect,"error");
+      calls++;assert.equal(url,origin+"/v1/notifications/owner-inbox");
+      // Never follow a redirect. Control (Node) refuses one with redirect "error"; Cloud's Worker cannot, since workerd
+      // rejects "error", so it fetches with "manual" and refuses any 3xx itself. Either way a redirect is never accepted
+      // (checked below).
+      assert.ok(init.redirect==="error"||init.redirect==="manual",`redirect mode ${init.redirect}`);
       assert.equal(init.headers.Authorization,`Bearer ${token}`);
       const body=JSON.parse(init.body);
       assert.deepEqual(Object.keys(body).sort(),["expires_at","idempotency_key","request_id"]);
@@ -662,6 +666,39 @@ export async function runOwnerInboxTaskLedgerContract(f) {
     assert.equal((await f.claim(receiver)).deliveries.length,0);
     assert.equal((await f.feed(receiver)).events.length,0);
     await f.grant(receiver,"reconciler",null);
+  });
+  await check("a departed owner's deliveries never starve a controller and stay out of its feed",async()=>{
+    f.advance(3_600_000);await drain(receiver);
+    const before=(await f.feed(receiver,{limit:500})).next_cursor;
+    const gone=await f.departedOwner(),at=f.clock(),ws=f.owner.workspaceId,grant=`itc_departed_${serial}`;
+    // The departed owner's grant, events and due deliveries, all older than the live owner's next event.
+    await f.query(`INSERT INTO human_inbox_task_controllers(id,workspace_id,owner_user_id,agent_id,role,receive_events,granted_by_user_id,created_at)
+      VALUES($1,$2,$3,$4,'reconciler',true,$3,$5)`,[grant,ws,gone,receiver,at]);
+    const goneRequests=[],goneDeliveries=[];
+    for(let i=0;i<3;i++){
+      const n=serial*10+i,event=`hie_departed_${n}`,request=`huq_departed${String(n).padStart(8,"0")}`,delivery=`hid_${String(n).padStart(48,"0")}`;
+      await f.query(`INSERT INTO human_inbox_events(id,workspace_id,owner_user_id,request_id,type,payload,occurred_at)
+        VALUES($1,$2,$3,$4,'question.cancelled',$5::jsonb,$6)`,[event,ws,gone,request,JSON.stringify({event_id:event,request_id:request}),at]);
+      await f.query(`INSERT INTO human_inbox_event_deliveries(id,event_id,workspace_id,owner_user_id,subscriber_kind,subscriber_id,next_attempt_at,created_at)
+        VALUES($1,$2,$3,$4,'controller',$5,$6,$6)`,[delivery,event,ws,gone,receiver,at]);
+      goneRequests.push(request);goneDeliveries.push(delivery);
+    }
+    const q=await emit();
+    // A claim of one still reaches the live owner's event: the departed rows are dead-lettered, not left at the head.
+    const claimed=await f.claim(receiver,{limit:1});
+    assert.deepEqual(claimed.deliveries.map(d=>d.event.request_id),[q.request_id]);
+    assert.deepEqual([...claimed.dead_lettered].sort(),[...goneDeliveries].sort());
+    await f.ack(receiver,{lease_id:claimed.lease_id,delivery_ids:[claimed.deliveries[0].delivery_id],outcome:"delivered"});
+    assert.equal((await f.claim(receiver)).deliveries.length,0);
+    const reasons=(await f.audit()).filter(e=>e.event==="human_inbox.task_event_dead_lettered"&&goneDeliveries.includes(e.data.delivery_id));
+    assert.deepEqual(reasons.map(e=>e.data.reason),["owner_not_member","owner_not_member","owner_not_member"]);
+    // The controller feed skips the departed owner's events, and paging still moves past them.
+    const seen=[];
+    for(let cursor=before,more=true;more;){const page=await f.feed(receiver,{after:cursor,limit:1});
+      seen.push(...page.events.map(e=>e.event.request_id));cursor=page.next_cursor;more=page.more;}
+    assert.deepEqual(seen,[q.request_id]);
+    assert.ok((await f.feed("owner",{after:before,limit:500})).events.some(e=>e.event.request_id===q.request_id));
+    await f.query("UPDATE human_inbox_task_controllers SET revoked_at=$2,revoked_by_user_id=owner_user_id WHERE id=$1",[grant,at]);
   });
   await check("the feed is ordered, scoped and resumable",async()=>{
     const page=await f.feed("owner",{limit:500});

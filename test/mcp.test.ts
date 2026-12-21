@@ -749,6 +749,18 @@ test("transcript searches default to 90 days on first and cursor pages and prese
   assert.equal(new URL(listing, "http://fixture").searchParams.get("since"), null);
 });
 
+test("a session still being indexed says so instead of a generic outage", async (t) => {
+  const env = await setup(t);
+  env.history.failEvents(503, { error: { code: "backend_unavailable", reason: "session_partial", message: "SECRET upstream detail" } });
+  const client = await connect(t, `${env.origin}${MCP_PATH}`, { authorization: `Bearer ${env.accessToken}` });
+  await client.listTools();
+  const result = await client.callTool({ name: "search_shared_sessions", arguments: { query: "deploy" } });
+  assert.equal(result.isError, true);
+  const text = (result.content as Array<{ text?: string }>).map((part) => part.text ?? "").join("\n");
+  assert.match(text, /still being indexed/);
+  assert.equal(text.includes("SECRET"), false);
+});
+
 test("a failed transcript search is text, so clients do not check it against the success schema", async (t) => {
   const env = await setup(t);
   env.history.failEvents(500, { error: { code: "internal_error", message: "SECRET upstream failure" } });

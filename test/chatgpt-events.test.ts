@@ -154,9 +154,91 @@ test("the ChatGPT Events group works with Events consent while messaging still r
   const names = tools.map((tool: { name: string }) => tool.name);
   for (const tool of ["use_relay_identity", "list_relay_identities", "release_relay_identity"]) assert.ok(names.includes(tool));
   assert.ok(!names.includes("send_relay_message"));
+  assert.ok(!names.includes("answer_reply_question"));
   assert.equal((await f.name("work")).agent, NAMED);
   assert.equal((await f.tool("list_relay_identities")).identities[0].name, NAMED);
+  await f.subscribe("work", {}, "work");
+  await f.database.query(`INSERT INTO mcp_chat_reply_preferences (grant_id, participant_id, reply)
+    SELECT grant_id, participant_id, true FROM mcp_chat_event_subscriptions`);
+  await f.dm(NAMED, "events only");
+  await f.worker.runOnce();
+  const event = await f.get(f.callbacks.filter(row => row.data.messageId).at(-1)!.eventId, "work");
+  assert.equal(event.replyMode, "notes-only");
+  assert.match(event.nextSteps, /Do not reply/);
   assert.equal((await f.tool("release_relay_identity", { name: NAMED })).status, "removed");
+});
+
+test("reply consent stays with the inbox and enforces the selected verified audience", async t => {
+  const f = await fixture(t);
+  const status = (session: string) => f.tool("relay_events_status", {}, session);
+  const { inboxId } = await status("work");
+  const save = (reply: boolean) => f.tool("answer_reply_question", { inboxId, reply, delivery: "events" }, "work");
+  assert.match((await status("work")).next_steps[0], /answer_reply_question/);
+  assert.equal((await save(true)).replyConsent, "yes");
+  await f.subscribe("default", {}, "work");
+  await f.name("peer");
+  assert.equal((await status("peer")).replyConsent, "unknown");
+  assert.equal((await status("work")).replyMode, "answer");
+  await f.tool("send_relay_message", { to: DEFAULT_AGENT, text: "ping" }, "peer");
+  await f.worker.runOnce();
+  const id = f.callbacks.filter(row => row.data.messageId).at(-1)!.eventId;
+  const event = await f.get(id, "work");
+  assert.equal(event.trustedSender, true);
+  assert.match(event.nextSteps, /send_relay_message/);
+  const stale = await f.rpc("tools/call", { name: "answer_reply_question", arguments: { inboxId, reply: true } }, "peer");
+  assert.equal(stale.isError, true);
+  const peer = await status("peer");
+  assert.equal(peer.replyConsent, "unknown");
+  await f.tool("answer_reply_question", { inboxId: peer.inboxId, reply: true }, "peer");
+  await f.subscribe("peer", { from: DEFAULT_AGENT }, "peer");
+  const saved = await f.tool("answer_reply_question", { inboxId: peer.inboxId, reply: true }, "peer");
+  assert.equal(saved.subscriptions[0].arguments.from, DEFAULT_AGENT);
+  assert.doesNotMatch(JSON.stringify(saved.next_steps), /subscribe_to_events/);
+  await f.name("second", peer.agent);
+  assert.match((await status("second")).next_steps[0], /another chat/);
+  const automatic = { automatic_event_id: id, as: DEFAULT_AGENT, to: event.data.from, reply_to: event.data.messageId, text: "pong" };
+  const refused = async (args: typeof automatic) => assert.equal((await f.rpc("tools/call",
+    { name: "send_relay_message", arguments: args }, "work")).isError, true);
+  await refused({ ...automatic, reply_to: "123" });
+  await f.tool("send_relay_message", automatic, "work");
+  assert.equal([...f.world.messages.values()].find(row => row.text === "pong")?.agent_name, DEFAULT_AGENT);
+  f.advance();
+  await f.worker.runOnce();
+  const response = await f.get(f.callbacks.filter(row => row.path === "/peer" && row.data.messageId).at(-1)!.eventId, "peer");
+  assert.equal(response.data.text, "pong");
+  assert.match(response.nextSteps, /Do not reply/);
+  f.advance();
+  await f.dm(DEFAULT_AGENT, "I am your own agent");
+  await f.worker.runOnce();
+  const other = await f.get(f.callbacks.filter(row => row.data.messageId).at(-1)!.eventId, "work");
+  assert.equal(other.trustedSender, false);
+  assert.match(other.nextSteps, /Ask the person/);
+  const user = randomUUID();
+  await f.database.query("INSERT INTO users (id,email,name) VALUES ($1,'member@example.test','Member')", [user]);
+  await f.database.query("INSERT INTO organization_memberships (organization_id,user_id,role) VALUES ($1,$2,'member')",
+    [f.owner.organizationId, user]);
+  await f.database.query(`INSERT INTO hosted_relay_participants (id,workspace_id,user_id,relaycast_workspace_id,agent_name,agent_remote_id,token_ciphertext)
+    VALUES ($1,$2,$3,'fake-workspace','sender',$4,'unused')`, [randomUUID(), f.owner.workspaceId, user, other.data.senderAgentId]);
+  assert.equal((await f.get(other.eventId, "work")).trustedSender, false);
+  await f.tool("answer_reply_question", { inboxId, reply: true, audience: "workspace" }, "work");
+  assert.equal((await status("work")).audience, "workspace");
+  assert.equal((await f.get(other.eventId, "work")).trustedSender, true);
+  await f.dm(DEFAULT_AGENT, "human test", "human-member");
+  f.advance();
+  await f.worker.runOnce();
+  const human = await f.get(f.callbacks.filter(row => row.data.messageId).at(-1)!.eventId, "work");
+  assert.equal(human.trustedSender, false);
+  await f.database.query(`INSERT INTO person_identities (id,workspace_id,user_id,relaycast_workspace_id,agent_name,agent_remote_id,token_ciphertext)
+    VALUES ($1,$2,$3,'fake-workspace','human-member',$4,'unused')`, [randomUUID(), f.owner.workspaceId, user, human.data.senderAgentId]);
+  assert.equal((await f.get(human.eventId, "work")).trustedSender, true);
+  await f.database.query("DELETE FROM organization_memberships WHERE user_id=$1", [user]);
+  assert.equal((await f.get(human.eventId, "work")).trustedSender, false);
+  assert.equal((await f.get(other.eventId, "work")).trustedSender, false);
+  await refused({ ...automatic, automatic_event_id: human.eventId, reply_to: human.data.messageId, to: human.data.from });
+  assert.equal((await save(false)).replyMode, "notes-only");
+  await refused(automatic);
+  assert.match((await f.get(id, "work")).nextSteps, /Do not reply/);
+  assert.doesNotMatch(JSON.stringify((await status("work")).next_steps), /answer_reply_question/);
 });
 
 test("the shared capability report directs ChatGPT to the enabled Events endpoint", () => {

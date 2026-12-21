@@ -74,7 +74,7 @@ export const SESSION_SHARE_TOOLS = ["create_share", "list_shares", "revoke_share
 /** Read-only proxies for the read API's /v1/relayfacts routes (relayfacts.ts). */
 export const RELAYFACTS_TOOLS = ["relayfacts_list", "relayfacts_get"] as const;
 const SCREEN_TOOLS = ["show_ui", "show_ui_guide"] as const;
-const EVENT_TOOLS = ["get_event", "get_recent_events", "relay_events_status",
+const EVENT_TOOLS = ["get_event", "get_recent_events", "relay_events_status", "answer_reply_question",
   "use_relay_identity", "list_relay_identities", "release_relay_identity"] as const;
 const INBOX_APP_TOOLS = ["relay_inbox", "relay_inbox_tab", "relay_inbox_refresh", "relay_inbox_conversation"] as const;
 const EVENTS_SETTINGS_TOOLS = ["settings.read", "settings.update"] as const;
