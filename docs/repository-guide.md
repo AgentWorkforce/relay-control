@@ -1036,6 +1036,75 @@ token; no secret is accepted on the command line. `create` warns on stderr when
 found, 2 for a usage, configuration or unexpected error (database errors report
 their code only).
 
+### Relayflows runs from the command line
+
+The run routes (`POST /api/v1/workflows/run`, `/api/v1/flows*`,
+`GET /api/v1/workflows/runs`) need a signed-in workspace member. An operator
+without one starts and inspects runs with `agent-relay-selfhost-flows` inside
+the API pod, for example to run a first test flow on a worker that is already
+registered and online. The image puts it on `PATH`
+(`node node_modules/relay-control/dist/flows-operator-cli.js` is the same thing;
+from a source checkout, `npm run flows-operator --`). It loads the API's own
+configuration (`DATABASE_URL`, the encryption keyring and the other variables
+the API requires) and the `SELFHOST_FLOWS_*` variables, which the API pod
+already has, and refuses to start where the API would.
+
+```sh
+# Find the workspace and check its worker is online:
+kubectl exec deploy/relay-control -- agent-relay-selfhost-flows workspaces
+kubectl exec deploy/relay-control -- agent-relay-selfhost-flows workers --workspace <workspace>
+# Run a local workflow file and wait for it (-i streams stdin; never pass -t):
+kubectl exec -i deploy/relay-control -- agent-relay-selfhost-flows \
+  run --workspace <workspace> --file - --wait < hello.yaml
+# Inspect, with the run's log, and cancel:
+kubectl exec deploy/relay-control -- agent-relay-selfhost-flows status --workspace <workspace> --run <run id>
+kubectl exec deploy/relay-control -- agent-relay-selfhost-flows status --workspace <workspace> --run <run id> --logs
+kubectl exec deploy/relay-control -- agent-relay-selfhost-flows runs --workspace <workspace> --limit 10
+kubectl exec deploy/relay-control -- agent-relay-selfhost-flows cancel --workspace <workspace> --run <run id>
+```
+
+`--file -` reads the workflow from stdin, so `kubectl exec` needs `-i`. Do not
+add `-t`: a pseudo-terminal mixes carriage returns and prompts into stdin and
+stdout, and the command refuses to read a workflow from a terminal. Use the API
+Deployment's name in your install (for the agent-relay suite,
+`<release>-relay-control`) and `-n <namespace>`.
+
+| Command | Prints on stdout |
+| --- | --- |
+| `workspaces` | `{"workspaces":[{id, name, slug, organizationId, organizationName}]}` |
+| `run --workspace <ws> (--file <path>\|- [--file-type yaml\|ts] [--name <name>] \| --flow <flow id or name>) [--input <key>=<value>]... [--worker <id or name>] [--tag <tag>]... [--wait [--timeout-seconds <1..86400>]]` | `{runId, workspaceId, status, assignmentId, assignmentStatus, dispatchedTo, workerId}`. Without `--wait` the run is just queued (`dispatchedTo` is null until a worker claims it). With `--wait`, the final state plus `exitCode`, `durationMs`, `summary`, `error` and `completedAt`, or `timedOut: true` |
+| `runs --workspace <ws> [--limit <1..100>] [--status <status>]` | `{"runs":[...], totalRuns, activeRuns, failedRuns}`, newest first (default 20) |
+| `status --workspace <ws> --run <run id> [--logs [--log-file <key>]]` | `{run, worker, steps, events}`: the run (status, assignment status, worker, inputs, result, error), its worker's status and last heartbeat, a step summary, and the last 20 run events. `--logs` adds `logs` with the tail (256 KiB) of `runner.log`, or of `--log-file` such as `<step>/agent.log`, and the run's other log keys |
+| `cancel --workspace <ws> --run <run id>` | `{runId, status: "cancelled"}`, as the dashboard's cancel |
+| `workers --workspace <ws>` | `{"workers":[...]}` as `GET /api/v1/workers` (status `online`, `offline`, `pending` or `revoked`) |
+| `flows --workspace <ws>` | The workspace's saved flows, for `run --flow` |
+
+A run is created by the same `FlowsStore.createRun` as
+`POST /api/v1/workflows/run`, with trigger `operator` and no creating user
+(`createdBy` is null; `workflow_runs.created_by` is nullable, so no
+`--as-email` is needed). The command only queues the run; the API process
+builds the assignment payload when a worker claims it, so workspace env vars,
+integration tokens (through `SELFHOST_INTERNAL_TOKEN`, which only the API
+needs), subscription logins and the run's Relayfile credential are delivered
+exactly as for a dashboard run. A file's extension picks the file type (stdin
+defaults to yaml). `--input` values are strings, stored and shown in plain text
+like dashboard inputs: never pass a secret, and the command accepts no env
+secrets. `run` warns on stderr when no online worker can claim the run (it then
+waits in the queue until `SELFHOST_FLOWS_QUEUE_WAIT_MS` passes) and refuses
+when `SELFHOST_FEATURES` leaves out `flows`. `run --wait` polls every two
+seconds and, like the dashboard's run list, expires queue entries past their
+deadline and fails work whose worker disappeared; a timeout leaves the run
+going. `runs` and `workers` do the same before listing. Every command is scoped
+to the resolved workspace: another workspace's run is not found.
+
+Logs go to stderr as JSON lines with ids, names and statuses, never a secret,
+and stdout carries one JSON document. Run records show `hasEnvSecrets`, never
+env values; `status --logs` prints what the run itself logged, as the dashboard
+does. Exit 0 on success (for `run --wait`, the run completed), 1 when the
+workspace, run, flow or worker is not found or a waited run failed or was
+cancelled, 2 for a usage, configuration or unexpected error (database errors
+report their code only), 3 when `run --wait` timed out.
+
 `--base-url` may be the bare origin or `<origin>/cloud`; both route to the same
 handlers. Protocol summary:
 
