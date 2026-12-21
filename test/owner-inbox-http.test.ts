@@ -1,6 +1,8 @@
 import { createHash } from "node:crypto";
 import assert from "node:assert/strict";
-import test from "node:test";
+import { readFileSync } from "node:fs";
+import { createServer } from "node:http";
+import test, { type TestContext } from "node:test";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -10,7 +12,10 @@ import { openApprovalRequest } from "../src/delegation/approval-requests.js";
 import type { McpContext } from "../src/mcp/context.js";
 import { registerOwnerInboxReview } from "../src/mcp/human-inbox.js";
 import { copilotDesktopSetup } from "./support/copilot-desktop.js";
-import { request } from "./support/harness.js";
+import { close, listen, request } from "./support/harness.js";
+
+/** A consented ios_native session: the ordinary device scopes plus the Owner Inbox marker. */
+const IOS_NATIVE_SCOPES = ["cli:auth", "rth:read", "rth:sync", "rth:acquire", "owner-inbox:access"];
 
 test("owner confirmation HTTP admits only the owner's live browser or verified Desktop client", async t => {
   const env = await copilotDesktopSetup(t,{},undefined,{approvalsPageEnabled:true});
@@ -91,7 +96,9 @@ test("iOS device grant requires browser approval and its S256 verifier before ow
   const verification = new URL(started.body.verification_uri_complete);
   const page = await request(env.origin, verification.pathname + verification.search, { cookie: browser });
   assert.equal(page.status, 200, page.raw);
-  assert.match(page.raw, /Approve Owner Inbox access/);
+  assert.match(page.raw, /Approve workspace and Owner Inbox access/);
+  assert.match(page.raw, /same workspace access as a CLI sign-in/);
+  assert.match(page.raw, /send and receive messages as you/);
   assert.match(page.raw, /answer questions and approve or deny Owner Inbox requests/);
   const ordinaryApproval = await request(env.origin, approvePath, { method: "POST", cookie: browser,
     body: { ...approveBody, action: "approve" }, headers: { origin: env.origin } });
@@ -157,19 +164,10 @@ test("iOS device grant requires browser approval and its S256 verifier before ow
     { question: "Which branch?", severity: "normal", idempotency_key: "ios-fixture" });
   const path = `/cloud/api/v1/workspaces/${env.workspaceId}/delegates/inbox/requests/${question.request_id}`;
   const bearer = String(redeemed.body.access_token);
-  assert.deepEqual((await env.store.authenticateAccessToken(bearer, { allowIosNative: true }))!.scopes, ["owner-inbox:access"]);
-  const enrollment = await request(env.origin, "/api/v1/me/enrollment-keys", { method: "POST", token: bearer,
-    body: { label: "iOS cannot enroll another device" } });
-  assert.equal(enrollment.status, 403, enrollment.raw);
-  assert.equal(enrollment.body.error, "insufficient_scope");
-  const memberWrite = await request(env.origin, `/api/v1/organizations/${env.orgId}/memberships`, {
-    method: "POST", token: bearer, body: { email: "native-cannot-administer@fixture.test", name: "Refused", role: "member" },
-  });
-  assert.equal(memberWrite.status, 403, memberWrite.raw);
-  assert.equal(await env.store.authenticateAccessToken(bearer), null, "generic consumers reject native credentials");
+  assert.deepEqual((await env.store.authenticateAccessToken(bearer))!.scopes, IOS_NATIVE_SCOPES);
   const who = await request(env.origin, "/api/v1/auth/whoami", { token: bearer });
   assert.equal(who.status, 200, who.raw);
-  assert.deepEqual(who.body.scopes, ["owner-inbox:access"]);
+  assert.deepEqual(who.body.scopes, IOS_NATIVE_SCOPES);
   const item = await request(env.origin, path, { token: bearer });
   assert.equal(item.status, 200, item.raw);
   assert.equal((await request(env.origin, path.replace(env.workspaceId, env.otherWorkspaceId), { token: bearer })).status, 404);
@@ -187,15 +185,7 @@ test("iOS device grant requires browser approval and its S256 verifier before ow
   const refreshed = await request(env.origin, "/api/v1/auth/token/refresh", { method: "POST",
     body: { refreshToken: redeemed.body.refresh_token } });
   assert.equal(refreshed.status, 200, refreshed.raw);
-  assert.equal(await env.store.authenticateAccessToken(refreshed.body.accessToken), null);
-  assert.equal((await request(env.origin, `/api/v1/organizations/${env.orgId}/memberships`, {
-    method: "POST", token: refreshed.body.accessToken,
-    body: { email: "native-refreshed-cannot-administer@fixture.test", name: "Refused", role: "member" },
-  })).status, 403);
-  assert.deepEqual((await env.store.authenticateAccessToken(refreshed.body.accessToken, { allowIosNative: true }))!.scopes, ["owner-inbox:access"]);
-  assert.equal((await request(env.origin, "/api/v1/me/enrollment-keys", {
-    method: "POST", token: refreshed.body.accessToken, body: { label: "Still Inbox only" },
-  })).status, 403);
+  assert.deepEqual((await env.store.authenticateAccessToken(refreshed.body.accessToken))!.scopes, IOS_NATIVE_SCOPES);
   assert.equal((await request(env.origin, path, { token: bearer })).status, 401);
   assert.equal((await request(env.origin, path, { token: refreshed.body.accessToken })).status, 200);
   const retiredBearer = String(refreshed.body.accessToken);
@@ -215,6 +205,117 @@ test("iOS device grant requires browser approval and its S256 verifier before ow
     { token: retiredBearer })).status, 401);
   assert.equal((await request(env.origin, path + "/confirmations", { method: "POST", token: retiredBearer,
     body: { decision: "answer", action_digest: item.body.action_digest, answer: "main" } })).status, 401);
+});
+
+/**
+ * A fake sessions Reader for GET /session-intel/work-groups: the person-bound
+ * read-token mint and one attested page for the workspace asked for.
+ */
+async function fakeWorkGroupsReader(t: TestContext) {
+  const page = JSON.parse(readFileSync(
+    new URL("./fixtures/session-intel-work-groups/page-one.json", import.meta.url), "utf8")) as Record<string, unknown>;
+  const secret = "fake-reader-control-secret-".repeat(2);
+  const reader = createServer(async (incoming, response) => {
+    const chunks: Buffer[] = [];
+    for await (const chunk of incoming) chunks.push(Buffer.from(chunk));
+    const url = new URL(incoming.url!, "http://reader.test");
+    if (url.pathname === "/internal/v1/session-read/sessions") {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      response.writeHead(200, { "content-type": "application/json" });
+      response.end(JSON.stringify({
+        sessionId: "reader-session", userId: body.userId, orgId: body.orgId, workspaceId: body.workspaceId,
+        audience: body.audience, scopes: ["rth:read"], tokenType: "Bearer", accessToken: `rth_at_read_${"a".repeat(43)}`,
+        accessTokenExpiresAt: new Date(Date.now() + 30 * 60_000).toISOString(),
+        refreshToken: `rth_rt_read_${"n".repeat(43)}`,
+        refreshTokenExpiresAt: new Date(Date.now() + 86_400_000).toISOString(),
+      }));
+      return;
+    }
+    const workspace = url.searchParams.get("workspace")!;
+    response.writeHead(200, { "content-type": "application/json", "x-relayhistory-workspace-id": workspace });
+    response.end(JSON.stringify({ ...page, workspace }));
+  });
+  const url = await listen(reader);
+  t.after(() => close(reader));
+  return {
+    relayhistoryUrl: url, relayhistoryPublicUrl: url,
+    sessionReadApi: { url, publicUrl: url, secret, mintReaderKind: true }, sessionReadMcpReads: true,
+  };
+}
+
+/** Starts, browser-consents and S256-redeems an ios_native device grant; returns the issued token body. */
+async function mintIosNative(env: Awaited<ReturnType<typeof copilotDesktopSetup>>, browser: string, label: string) {
+  const codeVerifier = label.padEnd(43, "v");
+  const challenge = createHash("sha256").update(codeVerifier).digest("base64url");
+  const started = await request(env.origin, "/api/v1/auth/device/start", { method: "POST", body: {
+    client_kind: "ios_native", code_challenge: challenge, code_challenge_method: "S256", workspace_id: env.workspaceId,
+  } });
+  assert.equal(started.status, 201, started.raw);
+  const approved = await request(env.origin, "/cloud/api/v1/auth/device/approve", { method: "POST", cookie: browser,
+    headers: { origin: env.origin }, body: { action: "approve_ios_native", user_code: started.body.user_code } });
+  assert.equal(approved.status, 200, approved.raw);
+  const redeemed = await request(env.origin, "/api/v1/auth/device/token", { method: "POST",
+    body: { device_code: started.body.device_code, code_verifier: codeVerifier } });
+  assert.equal(redeemed.status, 200, redeemed.raw);
+  assert.equal(redeemed.body.client_kind, "ios_native");
+  return redeemed.body as Record<string, any>;
+}
+
+// Contract: a consented ios_native S256 session is a full device session (the
+// Alpha iOS app's workspace, messaging and work-groups routes), while the
+// Owner Inbox still demands the exact native proof for its own workspace.
+test("a consented ios_native token reaches device routes and the strictly checked Owner Inbox", async t => {
+  const env = await copilotDesktopSetup(t, {}, undefined, { approvalsPageEnabled: true, ...await fakeWorkGroupsReader(t) });
+  const browser = await env.browserSession();
+  const issued = await mintIosNative(env, browser, "contract");
+  const bearer = String(issued.access_token);
+  assert.deepEqual(String(issued.scope).split(" ").sort(), [...IOS_NATIVE_SCOPES].sort());
+
+  const who = await request(env.origin, "/api/v1/auth/whoami", { token: bearer });
+  assert.equal(who.status, 200, who.raw);
+  assert.deepEqual(who.body.scopes, IOS_NATIVE_SCOPES);
+
+  const resolved = await request(env.origin, `/api/v1/workspaces/${env.workspaceId}/resolve`, { token: bearer });
+  assert.equal(resolved.status, 200, resolved.raw);
+  assert.equal(resolved.body.workspaceId, env.workspaceId);
+  // Still bound to the approved workspace.
+  assert.notEqual((await request(env.origin, `/api/v1/workspaces/${env.otherWorkspaceId}/resolve`, { token: bearer })).status, 200);
+
+  const credential = await request(env.origin, `/api/v1/workspaces/${env.workspaceId}/messaging/identity/credential`,
+    { method: "POST", token: bearer });
+  assert.equal(credential.status, 200, credential.raw);
+  assert.equal(typeof credential.body.identity.token, "string");
+
+  const workGroups = await request(env.origin, `/api/v1/workspaces/${env.workspaceId}/session-intel/work-groups`, { token: bearer });
+  assert.equal(workGroups.status, 200, workGroups.raw);
+  assert.equal(workGroups.body.contract, "session-intel-work-groups/1");
+  assert.equal(workGroups.body.workspace, env.workspaceId);
+
+  const inboxPath = (workspaceId: string) => `/cloud/api/v1/workspaces/${workspaceId}/delegates/inbox?inbox_version=1`;
+  const inbox = await request(env.origin, inboxPath(env.workspaceId), { token: bearer });
+  assert.equal(inbox.status, 200, inbox.raw);
+  assert.ok(Array.isArray(inbox.body.items));
+  // Workspace binding: another workspace of the same person is refused.
+  assert.equal((await request(env.origin, inboxPath(env.otherWorkspaceId), { token: bearer })).status, 404);
+
+  // The scope alone grants nothing: an ordinary device session (no native
+  // consent, no S256 receipt) that somehow carries owner-inbox:access is refused.
+  const ordinary = await env.deviceLogin();
+  assert.equal((await request(env.origin, inboxPath(env.workspaceId), { token: ordinary })).status, 403);
+  await env.database.query(`UPDATE token_sessions SET scopes = array_append(scopes, 'owner-inbox:access')
+    WHERE access_token_hash = $1`, [createHash("sha256").update(ordinary).digest("hex")]);
+  assert.equal((await request(env.origin, inboxPath(env.workspaceId), { token: ordinary })).status, 403);
+  // An unconsented ios_native grant never yields a token at all.
+  const codeVerifier = "u".repeat(43);
+  const unconsented = await request(env.origin, "/api/v1/auth/device/start", { method: "POST", body: {
+    client_kind: "ios_native", code_challenge: createHash("sha256").update(codeVerifier).digest("base64url"),
+    code_challenge_method: "S256", workspace_id: env.workspaceId,
+  } });
+  assert.equal(unconsented.status, 201, unconsented.raw);
+  const refused = await request(env.origin, "/api/v1/auth/device/token", { method: "POST",
+    body: { device_code: unconsented.body.device_code, code_verifier: codeVerifier } });
+  assert.notEqual(refused.status, 200, refused.raw);
+  assert.equal(refused.body.access_token, undefined);
 });
 
 test("owner inbox MCP decision links reject the other request kind", async t => {

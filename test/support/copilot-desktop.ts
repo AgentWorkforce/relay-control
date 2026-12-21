@@ -36,6 +36,11 @@ function relaycastFetch(roster: unknown[], world: RelaycastWorld): typeof fetch 
         ? roster.filter(row => names.includes((row as { name?: string }).name ?? "")) : roster });
     }
     if (url.pathname === "/v1/agents/presence") return json(200, { ok: true, data: [] });
+    // A Relaycast without device tokens: its exact missing-route answer, so a
+    // person credential falls back to the shared agent token.
+    if (/^\/v1\/agents\/[^/]+\/device-tokens(?:\/|$)/.test(url.pathname)) {
+      return json(404, { ok: false, error: { code: "not_found", message: "Route not found" } });
+    }
     const body = typeof init?.body === "string" && init.body ? JSON.parse(init.body) as Record<string, any> : null;
     const handled = await world.handle(init?.method ?? "GET", url.pathname, url.searchParams,
       (headers.get("authorization") ?? "").replace(/^Bearer /, ""), body, headers.get("idempotency-key"));

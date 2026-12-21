@@ -432,7 +432,7 @@ test("routed iOS consent uses the dashboard origin and redirects older API links
   assert.deepEqual(Object.fromEntries(destination.searchParams), Object.fromEntries(verification.searchParams));
   const page = await raw(origin, path, { host, cookie: browser });
   assert.equal(page.status, 200, page.text);
-  assert.match(page.text, /Approve Owner Inbox access/);
+  assert.match(page.text, /Approve workspace and Owner Inbox access/);
   const approved = await raw(origin, verification.pathname, { host, method: "POST", cookie: browser,
     headers: { origin: DASHBOARD_SITE },
     body: { action: "approve_ios_native", user_code: started.body.user_code, workspace_id: workspaceId } });

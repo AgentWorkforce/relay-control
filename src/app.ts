@@ -1,4 +1,4 @@
-import { IOS_NATIVE_CLIENT, IOS_NATIVE_INBOX_SCOPE, parseIosDeviceStart } from "./auth/ios-native-proof.js";
+import { IOS_NATIVE_CLIENT, parseIosDeviceStart } from "./auth/ios-native-proof.js";
 import { authenticatedCaller, decideOpRequest, enrollmentPath, verifierPath, unavailable as opUnavailable, type OpAuthority } from "./op-intake.js";
 import { page } from "./identity/pages.js";
 import { revokeOrganizationMcpOAuthGrants } from "./mcp/oauth/revocations.js";
@@ -726,7 +726,7 @@ export function createApp(input: {
     signer: config.delegationSigning ? new DelegationSigner(config.delegationSigning) : null,
     gateOnly: Boolean(config.relaygatePublicUrl),
     browserOrigins,
-    authenticateAccessToken: (token, options) => store.authenticateAccessToken(token, options),
+    authenticateAccessToken: (token) => store.authenticateAccessToken(token),
     workspaceForUser: (workspaceId, userId) => store.workspaceForUser(workspaceId, userId),
     json,
     workflowOidc: workflowOidcVerifier({
@@ -1052,13 +1052,8 @@ export function createApp(input: {
     if (bootstrap && headerToken && secureEqual(token, config.bootstrapToken)) {
       return { kind: "bootstrap" };
     }
-    const principal = await store.authenticateAccessToken(token, { allowIosNative: true, allowGuest: true });
+    const principal = await store.authenticateAccessToken(token, { allowGuest: true });
     if (!principal) throw new HttpError(401, "unauthorized", "Invalid or expired token");
-    const ownIdentity = request.method === "GET" &&
-      ["/api/v1/auth/whoami", "/cloud/api/v1/auth/whoami"].includes(requestPath);
-    if (principal.scopes.includes(IOS_NATIVE_INBOX_SCOPE) && !ownIdentity) {
-      throw new HttpError(403, "insufficient_scope", "This credential permits only Owner Inbox access");
-    }
     if (principal.role === "guest" &&
         !guestRouteAllowed(request.method ?? "GET", normalizeRoutePath(requestPath.replace(/\/+$/, "")))) {
       throw new HttpError(403, "guest_forbidden", GUEST_REFUSAL);
@@ -3071,15 +3066,21 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
         response.setHeader("cache-control", "no-store");
         response.setHeader("referrer-policy", "no-referrer");
         response.setHeader("content-security-policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'");
-        text(response, 200, page("Approve Owner Inbox access", `<h1>Approve Owner Inbox access</h1>
-<p>Approving lets the iOS app answer questions and approve or deny Owner Inbox requests in the selected workspace.</p>
+        text(response, 200, page("Approve workspace and Owner Inbox access", `<h1>Approve workspace and Owner Inbox access</h1>
+<p>Approving signs the Agent Relay iOS app in to the selected workspace as you, with the same workspace access as a CLI sign-in. It can:</p>
+<ul>
+<li>read the workspace's details, including its Relaycast connection, and send and receive messages as you;</li>
+<li>view and manage your sessions, work groups and tasks, and register this device for push notifications;</li>
+<li>answer questions and approve or deny Owner Inbox requests;</li>
+<li>act with your organization role, as any signed-in device can (for example, an owner or admin can manage members and enrollment keys).</li>
+</ul>
 <p>The device must present the verifier from this sign-in. Only approve if you started the sign-in and the code matches your device.</p>
 <form id="consent">
 <label for="user_code">Device code</label>
 <input id="user_code" value="${html(url.searchParams.get("user_code")?.slice(0, 32) ?? "")}" required maxlength="16" autocomplete="off">
 <label for="workspace">Workspace</label>
 <select id="workspace" required>${workspaceOptions}</select>
-<button class="btn" type="submit">Approve Owner Inbox access</button>
+<button class="btn" type="submit">Approve workspace and Owner Inbox access</button>
 </form>
 <p id="status" role="status"></p>`, `const form=document.getElementById("consent");
 const status=document.getElementById("status");
@@ -3135,7 +3136,7 @@ finally {button.disabled=false}
       const iosBrowserAccessToken = iosConsent && auth.kind === "user" && !bearer(request) && auth.principal.scopes.includes(ACCOUNT_SCOPE)
         ? controlSessionToken(request.headers.cookie) : null;
       if (iosConsent && !iosBrowserAccessToken) {
-        throw new HttpError(403, "native_consent_required", "Approve Owner Inbox access from an account browser session");
+        throw new HttpError(403, "native_consent_required", "Approve iOS workspace and Owner Inbox access from an account browser session");
       }
       const userCode = stringField(body, "user_code")!;
       if (action === "lookup") {
@@ -3199,7 +3200,7 @@ finally {button.disabled=false}
       });
       const errors: Record<string, [number, string]> = {
         session_revoked: [401, "Sign in again"],
-        native_consent_required: [403, "Approve Owner Inbox access from an account browser session"],
+        native_consent_required: [403, "Approve iOS workspace and Owner Inbox access from an account browser session"],
         wrong_client_kind: [400, "This code is not an iOS Owner Inbox request"],
         workspace_mismatch: [403, "This device requested a different workspace"],
         not_found: [404, "Device authorization not found"],

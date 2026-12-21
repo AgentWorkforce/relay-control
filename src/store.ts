@@ -72,6 +72,13 @@ const ACCOUNT_SCOPES = [...BROWSER_SESSION_SCOPES, ACCOUNT_SCOPE];
 /** Desktop sessions: device scopes (with rth:acquire) plus "desktop:workspaces". */
 const DESKTOP_SCOPES = [...DEVICE_SCOPES, DESKTOP_WORKSPACES_SCOPE];
 /**
+ * Consented, S256-verified ios_native device grants: the ordinary device
+ * scopes (workspace, messaging, sessions, work groups, tasks, push), plus the
+ * Owner Inbox marker the native Inbox adapter requires alongside its exact
+ * live proof (src/delegation/routes.ts iosNativeVerified).
+ */
+const IOS_NATIVE_SCOPES = [...DEVICE_SCOPES, IOS_NATIVE_INBOX_SCOPE];
+/**
  * Control's own short-lived token for relaygate's POST /v1/check on a gate-only
  * launch: no scopes at all (relaygate's check needs none, so the token is
  * useless for /v1/register, uploads or reads even while a cached introspection
@@ -1939,7 +1946,7 @@ export class ControlPlaneStore {
       }, {
         scopes: client === "browser"
           ? (row.client_name === DASHBOARD_DEVICE_CLIENT ? ACCOUNT_SCOPES : BROWSER_SESSION_SCOPES)
-          : iosNative ? [IOS_NATIVE_INBOX_SCOPE] : DEVICE_SCOPES,
+          : iosNative ? IOS_NATIVE_SCOPES : DEVICE_SCOPES,
         ...(row.desktop_proof_required && row.desktop_host_name
           ? { desktopHostName: row.desktop_host_name, desktopVerified: true } : {}),
         nonPersonalSignIn: row.approved_by_personal_sign_in !== true,
@@ -1972,16 +1979,15 @@ export class ControlPlaneStore {
 
   async authenticateAccessToken(
     token: string,
-    options: { allowIosNative?: boolean; allowGuest?: boolean } = {},
+    options: { allowGuest?: boolean } = {},
   ): Promise<Principal | null> {
     const principal = await this.lookupAccessToken(token);
     // Guests are denied by default: a caller that passes allowGuest must
     // confine them itself (src/auth/guest-access.ts).
     if (principal?.role === "guest" && !options.allowGuest) return null;
-    // Inbox-only credentials must opt into a matching authority adapter.
-    // Legacy person routes otherwise treat every authenticated owner/admin
-    // as an account-capable session, even when no CLI scope was issued.
-    if (principal?.scopes.includes(IOS_NATIVE_INBOX_SCOPE) && !options.allowIosNative) return null;
+    // ios_native sessions carry the ordinary device scopes and authenticate
+    // like any device session; Owner Inbox admission is decided separately by
+    // the native Inbox adapter's exact live-proof check.
     if (principal) this.notifyAuthenticated(principal);
     return principal;
   }
