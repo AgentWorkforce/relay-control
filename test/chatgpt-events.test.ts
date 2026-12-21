@@ -171,7 +171,8 @@ test("the ChatGPT Events group works with Events consent while messaging still r
 test("reply consent stays with the inbox and enforces the selected verified audience", async t => {
   const f = await fixture(t);
   const status = (session: string) => f.tool("relay_events_status", {}, session);
-  const save = (reply: boolean) => f.tool("answer_reply_question", { reply, delivery: "events" }, "work");
+  const { inboxId } = await status("work");
+  const save = (reply: boolean) => f.tool("answer_reply_question", { inboxId, reply, delivery: "events" }, "work");
   assert.match((await status("work")).next_steps[0], /answer_reply_question/);
   assert.equal((await save(true)).replyConsent, "yes");
   await f.subscribe("default", {}, "work");
@@ -184,12 +185,22 @@ test("reply consent stays with the inbox and enforces the selected verified audi
   const event = await f.get(id, "work");
   assert.equal(event.trustedSender, true);
   assert.match(event.nextSteps, /send_relay_message/);
-  await f.tool("answer_reply_question", { reply: true }, "peer");
+  const stale = await f.rpc("tools/call", { name: "answer_reply_question", arguments: { inboxId, reply: true } }, "peer");
+  assert.equal(stale.isError, true);
+  const peer = await status("peer");
+  assert.equal(peer.replyConsent, "unknown");
+  await f.tool("answer_reply_question", { inboxId: peer.inboxId, reply: true }, "peer");
   await f.subscribe("peer", { from: DEFAULT_AGENT }, "peer");
-  const saved = await f.tool("answer_reply_question", { reply: true }, "peer");
+  const saved = await f.tool("answer_reply_question", { inboxId: peer.inboxId, reply: true }, "peer");
   assert.equal(saved.subscriptions[0].arguments.from, DEFAULT_AGENT);
   assert.doesNotMatch(JSON.stringify(saved.next_steps), /subscribe_to_events/);
-  await f.tool("send_relay_message", { to: event.data.from, reply_to: event.data.messageId, text: "pong" }, "work");
+  await f.name("second", peer.agent);
+  assert.match((await status("second")).next_steps[0], /another chat/);
+  const automatic = { automatic_event_id: id, as: DEFAULT_AGENT, to: event.data.from, reply_to: event.data.messageId, text: "pong" };
+  const refused = async (args: typeof automatic) => assert.equal((await f.rpc("tools/call",
+    { name: "send_relay_message", arguments: args }, "work")).isError, true);
+  await refused({ ...automatic, reply_to: "123" });
+  await f.tool("send_relay_message", automatic, "work");
   assert.equal([...f.world.messages.values()].find(row => row.text === "pong")?.agent_name, DEFAULT_AGENT);
   f.advance();
   await f.worker.runOnce();
@@ -209,7 +220,7 @@ test("reply consent stays with the inbox and enforces the selected verified audi
   await f.database.query(`INSERT INTO hosted_relay_participants (id,workspace_id,user_id,relaycast_workspace_id,agent_name,agent_remote_id,token_ciphertext)
     VALUES ($1,$2,$3,'fake-workspace','sender',$4,'unused')`, [randomUUID(), f.owner.workspaceId, user, other.data.senderAgentId]);
   assert.equal((await f.get(other.eventId, "work")).trustedSender, false);
-  await f.tool("answer_reply_question", { reply: true, audience: "workspace" }, "work");
+  await f.tool("answer_reply_question", { inboxId, reply: true, audience: "workspace" }, "work");
   assert.equal((await status("work")).audience, "workspace");
   assert.equal((await f.get(other.eventId, "work")).trustedSender, true);
   await f.dm(DEFAULT_AGENT, "human test", "human-member");
@@ -223,7 +234,9 @@ test("reply consent stays with the inbox and enforces the selected verified audi
   await f.database.query("DELETE FROM organization_memberships WHERE user_id=$1", [user]);
   assert.equal((await f.get(human.eventId, "work")).trustedSender, false);
   assert.equal((await f.get(other.eventId, "work")).trustedSender, false);
+  await refused({ ...automatic, automatic_event_id: human.eventId, reply_to: human.data.messageId, to: human.data.from });
   assert.equal((await save(false)).replyMode, "notes-only");
+  await refused(automatic);
   assert.match((await f.get(id, "work")).nextSteps, /Do not reply/);
   assert.doesNotMatch(JSON.stringify((await status("work")).next_steps), /answer_reply_question/);
 });

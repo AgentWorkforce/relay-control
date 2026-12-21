@@ -217,10 +217,11 @@ export class ChatEvents {
     });
   }
 
-  async subscriptions(oauth: McpOAuthConnection, inbox: ChatInbox) {
+  async subscriptions(oauth: McpOAuthConnection, inbox: ChatInbox, identityId?: string) {
     return this.withGrant(oauth, async (tx, grant, now) => (await tx.query<Subscription>(`SELECT * FROM mcp_chat_event_subscriptions
       WHERE grant_id = $1 AND participant_id = $2 AND status <> 'cancelled' AND refresh_before > $3 ORDER BY created_at DESC, id DESC`,
       [grant, inbox.id, now])).rows.map(row => ({
+        thisChat: Boolean(identityId && row.chat_identity_id === identityId),
         id: row.id, name: row.event_name, agent: row.agent_name, active: row.status === "active",
         arguments: withoutSelfSenderFilter(row.sender_filter, row.agent_name) ? { from: row.sender_filter } : {},
         refreshBefore: row.refresh_before,
@@ -411,12 +412,13 @@ export class ChatEvents {
     });
   }
 
-  async getEvent(oauth: McpOAuthConnection, session: string | null, relay: string, eventId: string) {
+  async getEvent(oauth: McpOAuthConnection, session: string | null, relay: string, eventId: string, forReply = false) {
     return this.withGrant(oauth, async (tx, grant, now) => {
       const identity = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
       const event = (await tx.query<EventRow>("SELECT * FROM mcp_chat_events WHERE id = $1 AND grant_id = $2", [eventId, grant])).rows[0];
       if (!event) return null;
       if (event.check_subscription_id) {
+        if (forReply) return null;
         const done = (outcome: string) => ({ eventId, identity_check: outcome, next_steps: ["Do nothing else for this identity check."] });
         if (!identity) return done("not_this_chat");
         if (!await this.identityCheckFor(tx, event, now)) return done("expired");

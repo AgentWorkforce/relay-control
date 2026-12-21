@@ -352,6 +352,23 @@ own callback. A refresh follows the same chat identity row, including after
 a rename. Within each grant and inbox, the newest live callback holds the
 wake-ups. A filter that names the inbox itself is ignored.
 
+An active callback for a shared inbox does not prove that the current chat
+receives wake-ups. Keep the active callback and its sender filters unless
+the person explicitly asks to transfer delivery. Default and unbound
+callbacks cannot prove chat ownership.
+
+For messaging connections, pass the original `inboxId` from
+`relay_events_status` to `answer_reply_question` with the person's explicit
+choice. A changed inbox requires a new answer. Consent is shared by chats
+using that inbox on that grant. The default affirmative audience is the
+person's verified agents. Only explicit `audience: "workspace"` includes
+verified non-guest members and their agents. False means notes only.
+Automatic responses use `send_relay_message` with `automatic_event_id`,
+`as`, `to` and `reply_to` from the original event. This rechecks consent,
+identity and sender eligibility before sending and uses the event ID for
+idempotency. Never retry a refused automation as a manual send. Manual
+messaging remains available independently under the Relay scope.
+
 Each connection holds up to 100 different named chat identities. Use
 `list_relay_identities` to see those names and pending releases.
 `release_relay_identity` detaches all chats sharing the exact name, retires
