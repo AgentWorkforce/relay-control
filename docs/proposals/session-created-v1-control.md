@@ -67,16 +67,23 @@ The pipeline RFC (relayhistory-pipeline `docs/design/session-created-v1.md`,
   - `source` is `live`, `replay`, `reconstruction`, `legacy_replay` or
     `unknown`.
   - `accepted_at` is an RFC 3339 UTC string.
-  - An unknown field, or a malformed one, gets a 400. That's a permanent
-    rejection, and the pipeline quarantines the event.
+  - An unknown field, or a malformed one, gets a **422**. That's a
+    permanent rejection, and the pipeline quarantines the event. A missing
+    or mismatched `Idempotency-Key` also gets a 422.
+- **Id spaces.** `creator_user_id` is the Control user id,
+  `workspace_id` is the Control workspace id, and `canonical_session_id`
+  is the relaygate session id. Control checks `creator_user_id` against
+  the org's members and records the result in `decision_inputs`. A
+  creator who isn't a member makes the session ineligible, so it stays
+  private.
 - **Answers.**
-  - **2xx:** only after the claim and decision transaction has committed,
-    or for an identical duplicate of an `event_id` already committed. The
-    write to relaygate happens after the 2xx, from the durable armed state.
-    A redelivery never causes a second write.
-  - **409:** the same `event_id` with a different body, or a different
-    `event_id` for a key that's already claimed or fenced. The ledger
-    records why. The pipeline quarantines the event.
+  - **2xx:** once transactions 1 and 2 (claim and decide, then arm) have
+    committed, or for an identical duplicate (same `event_id`, same body).
+    The relaygate write follows from the durable armed state, and a
+    redelivery never causes a second write.
+  - **409 `key_claimed`:** a different `event_id` for a key that's already
+    claimed or fenced.
+  - **409 `event_mismatch`:** the same `event_id` with a different body.
   - **503:** the intake is off (`SESSION_CREATED_INTAKE_ENABLED` isn't
     true), or the database is unavailable. The pipeline retries.
 
