@@ -4980,8 +4980,10 @@ finally {button.disabled=false}
           status: error.status ?? 502,
           component: "relayhistory",
         });
+        if (error.retryable && error.retryAfter) response.setHeader("retry-after", error.retryAfter);
         json(response, error.retryable ? 503 : 502, {
           error: "relayhistory_session_failed",
+          ...(error.retryable && error.reason ? { reason: error.reason } : {}),
           stage: error.stage,
           upstreamStatus: error.status ?? null,
         }, true);
