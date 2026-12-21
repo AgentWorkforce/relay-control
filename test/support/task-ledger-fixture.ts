@@ -43,6 +43,12 @@ export async function taskLedgerFixture(t: test.TestContext, db: Database = new 
   const f = {
     owner, db, clock, service,
     advance: (ms: number) => { time += ms; },
+    /** A user of this workspace's installation who is not (or no longer) a member of it. */
+    departedOwner: async () => {
+      const id = randomUUID();
+      await db.query("INSERT INTO users(id,email,name) VALUES ($1,$2,'Departed')", [id, `departed-${id}@example.test`]);
+      return id;
+    },
     query: (sql: string, params?: unknown[]) => db.query(sql, params),
     parseTask: (value: unknown) => taskLineageSchema.safeParse(value),
     ask: (agentId: string, input: { question?: string; severity?: "normal" | "urgent" | "blocking"; idempotency_key: string;
