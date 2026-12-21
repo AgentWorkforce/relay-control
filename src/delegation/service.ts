@@ -1399,6 +1399,22 @@ async function proveRecipient(deps: DelegationDeps, input: RecipientInput): Prom
 }
 
 /**
+ * A Desktop caller's own agent: the recipient proof attest, redeem and
+ * prompt-delegates use. The agent's binding must be the caller's and its
+ * Relaycast token must authenticate as that exact agent. Null on any refusal,
+ * so a foreign agent and a missing one look the same.
+ */
+export async function proveCallerAgent(deps: DelegationDeps, input: RecipientInput): Promise<AgentBinding | null> {
+  if (deps.gateOnly || !input.workspace.relaycastWorkspaceId) return null;
+  try {
+    return await proveRecipient(deps, input);
+  } catch (error) {
+    if (error instanceof Refusal) return null;
+    throw error;
+  }
+}
+
+/**
  * The ownership-chain reader of one attest, redeem or prompt-delegates call
  * (`cache`): an agent's chain is walked once per call, shared by the rule
  * fallback, the binding re-check and the relation; a failed read is not kept.

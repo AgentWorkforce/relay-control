@@ -40,7 +40,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: AgentWorkforce/cloud
-          ref: 3c80fd4a967bde47dc8d0b0706c34cb0b783a58d
+          ref: ef32181e8e8ede6b3545b8677d2d82f4db52c80f
           token: ${{ steps.peer.outputs.token || github.token }}
           path: peer
       - name: Compare the canonical executable contract
@@ -62,6 +62,8 @@ jobs:
           # Cloud's Next.js bundlers (Turbopack has no extensionAlias) need the extensionless "./engine".
           norm() { sed -E 's#(from "\.\.?/[^"]+)\.js"#\1"#g' "$1"; }
           cmp <(norm "$control/src/human-inbox/task-ledger.ts") <(norm "$cloud/packages/web/lib/human-inbox/task-ledger.ts")
+          # Structured question choices (validation, selection and its confirmation digest) are one portable module too.
+          cmp <(norm "$control/src/human-inbox/choices.ts") <(norm "$cloud/packages/web/lib/human-inbox/choices.ts")
           node -e 'const fs=require("fs"),cp=require("child_process"),crypto=require("crypto"); const head=p=>cp.execFileSync("git",["-C",p,"rev-parse","HEAD"],{encoding:"utf8"}).trim(); fs.writeFileSync("owner-inbox-parity.json",JSON.stringify({repository:process.env.GITHUB_REPOSITORY,current_head:head("current"),peer_head:head("peer"),suite_sha256:crypto.createHash("sha256").update(fs.readFileSync("current/contracts/owner-inbox/v1/suite.mjs")).digest("hex")},null,2))'
       - name: Control contract against actual storage
         shell: bash

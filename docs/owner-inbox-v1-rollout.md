@@ -43,3 +43,42 @@ The ten-second send timeout signals cancellation while retaining the actual sink
 ## Release evidence
 
 Keep the implementation PRs draft with `merge-train:hold` until both services' CI passes on each exact head and notification integration is proven. Send the full heads and CI results for owner approval. No merge, deployment, real-database migration or protect-main change is authorized by this implementation plan or by a passing test.
+
+## Structured questions
+
+An agent asks a structured question with `inbox_version: 1` and `choices`: two
+to ten ordered `{id, label, description?}` objects with unique IDs (label up to
+200 characters, description up to 500). A yes/no question uses
+`[{"id":"yes","label":"Yes"},{"id":"no","label":"No"}]`; clients render exactly
+two yes/no, approve/deny or allow/deny choices as swipe-or-tap.
+`multi_select: true` lets the owner pick several choices. `allow_other: true`
+lets the owner type a free-text answer: instead of a choice, or with a
+multi-select, alongside them. `source` is display-only context about the asking
+harness session (`harness`, and optional `session_id`, `tool`, `cwd_label`). It
+grants nothing. Replaying a creation key
+requires the same choices in the same order, the same flags and the same source.
+Every projection, the reviewer's included, shows `choices`, `multi_select`,
+`allow_other` and `source`. The request digest covers them (false flags and a
+null source are left out, so free-text digests are unchanged).
+
+The owner answers with `{choice_ids?, answer?}`. `choice_id` is still accepted
+as the single-choice alias on prepare. The owner can answer through the v1 card
+(`POST …/inbox/requests/{id}/confirmations` with `decision: "answer"`, then
+confirm with the card digest) or through the direct answer route
+(`POST …/delegates/inbox/questions/{id}`). The card digest binds the selection:
+SHA-256 of the compact JSON array `["owner-inbox-v1-choice", item_digest, id]`
+for one choice, `["owner-inbox-v1-other", item_digest, text]` for typed text
+alone, and `["owner-inbox-v1-choices", item_digest, ids, text_or_null]`
+otherwise. IDs settle in the question's order. The settled owner item and the
+requester's poll (`get_owner_question`) return `choice_ids` (null until a
+structured question is answered, and for free text), `choice_id` (the first of
+them, for #466 compatibility), `other` for typed text, and `answer`: the chosen
+labels then any typed text, joined with ", ". Reviewer reads reveal none of
+them.
+
+Migration 0148 is expand-only: nullable or defaulted columns and no
+constraint. During a rolling upgrade an older server sees a structured question
+as free text and can record a free-text answer without `choice_ids`. The new
+server reads that as an answer with no choice picked and accepts an exact
+replay of it. A card an older server prepared on a structured question (free
+text, no `choice_ids`) still confirms on a new server, as that free text.

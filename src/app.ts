@@ -724,6 +724,8 @@ export function createApp(input: {
     relaycastRedact: relaycastQuoteRedactor({ relaycastUrl: config.relaycastUrl,
       internalSecret: input.relaycastInternalSecret ?? null, fetchImpl: input.messagingFetch }),
     relaycast: createRelaycastClient({ internalOrigin: config.relaycastUrl, fetchImpl: input.messagingFetch }),
+    ...(config.relaygatePublicUrl
+      ? { relaygate: createRelaycastClient({ internalOrigin: config.relaygatePublicUrl, fetchImpl: input.messagingFetch }) } : {}),
     signer: config.delegationSigning ? new DelegationSigner(config.delegationSigning) : null,
     gateOnly: Boolean(config.relaygatePublicUrl),
     browserOrigins,

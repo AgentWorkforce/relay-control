@@ -231,8 +231,7 @@ export class TaskAwareOwnerInbox extends OwnerInbox {
     const listed = await super.list(owner, actor, limit);
     return { ...listed, items: await withTaskLineage(this.deps.database, owner, listed.items) };
   }
-  override async prepare(owner: InboxOwner, id: string, actor: InboxActor,
-    input: { decision: "approve" | "deny" | "answer"; action_digest: string; answer?: string }) {
+  override async prepare(owner: InboxOwner, id: string, actor: InboxActor, input: Parameters<OwnerInbox["prepare"]>[3]) {
     const prepared = await super.prepare(owner, id, actor, input);
     return { ...prepared, request: await withTaskView(this.deps.database, owner, prepared.request) };
   }

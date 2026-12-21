@@ -5180,16 +5180,18 @@ paths:
             schema:
               type: object
               additionalProperties: false
-              required: [answer]
+              minProperties: 1
+              description: "A free-text answer, or for a structured question choice_ids (several only with multi_select) and/or typed answer (allow_other only)."
               properties:
                 answer: { type: string, minLength: 1, maxLength: 4000 }
+                choice_ids: { type: array, minItems: 1, maxItems: 10, items: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" } }
       responses:
         "200":
           description: Answer saved
           content:
             application/json:
               schema: { $ref: "#/components/schemas/HumanInboxQuestion" }
-        "400": { description: Invalid answer }
+        "400": { description: "Invalid answer, or invalid_choice: the selection does not fit the question" }
         "401": { description: Missing or invalid credential }
         "403": { description: Human credential, workspace membership or browser origin check refused }
         "404": { description: Question unavailable to this owner }
@@ -5986,6 +5988,91 @@ paths:
         "401": { description: "`unauthorized`" }
         "403": { description: "`forbidden` or `csrf_rejected`" }
         "404": { description: "`not_found`: no quote of the caller's for that message" }
+  /api/v1/workspaces/{workspaceId}/messaging/owner-questions:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+    post:
+      operationId: ownerQuestionSocket
+      tags: [Owner delegates]
+      description: |
+        relay-node's owner-question socket (Cloud serves the same path and
+        shape). The bearer is the Desktop sign-in session, Desktop-verified as
+        for attestation (a headless Desktop signed in with a consented
+        enrollment key is accepted, as there); a plain CLI login, a workspace
+        API token or an agent token is 403. Every body names the calling
+        registration with `agent_id` and `agent_token`, which must be the
+        caller's own agent, else 403 `invalid_agent`: on a Relaycast install
+        its binding is the caller's and the token authenticates as exactly
+        that agent; on a gate-only install it is one of the caller's synced
+        Desktop identities and relaygate's whoami for the `rg_` token names it
+        (and the caller, when relaygate reports a user). A verification
+        outage is 503. The token is never logged or stored.
+
+        The body chooses the operation: question fields create (or replay,
+        with the same key and body) a question in the caller's inbox;
+        `request_id` reads it (requester-scoped; a cancelled question is 410);
+        `request_id` with `cancel: true` withdraws it. `inbox_version`
+        defaults to 1.
+      security:
+        - bearerAuth: []
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - type: object
+                  title: Create
+                  additionalProperties: false
+                  required: [agent_id, agent_token, question, severity, idempotency_key]
+                  properties:
+                    agent_id: { type: string, minLength: 1, maxLength: 200 }
+                    agent_token: { type: string, minLength: 1, maxLength: 4096 }
+                    question: { type: string, minLength: 1, maxLength: 4000 }
+                    severity: { type: string, enum: [blocking, urgent, normal] }
+                    idempotency_key: { type: string, minLength: 1, maxLength: 128 }
+                    inbox_version: { type: integer, enum: [1], default: 1 }
+                    expires_in_minutes: { type: integer, minimum: 1, maximum: 1440 }
+                    choices: { type: array, minItems: 2, maxItems: 10, items: { $ref: "#/components/schemas/OwnerQuestionChoice" } }
+                    multi_select: { type: boolean }
+                    allow_other: { type: boolean }
+                    source: { $ref: "#/components/schemas/OwnerQuestionSource" }
+                - type: object
+                  title: Read
+                  additionalProperties: false
+                  required: [agent_id, agent_token, request_id]
+                  properties:
+                    agent_id: { type: string, minLength: 1, maxLength: 200 }
+                    agent_token: { type: string, minLength: 1, maxLength: 4096 }
+                    request_id: { type: string, pattern: "^huq_[A-Za-z0-9]{8,64}$" }
+                - type: object
+                  title: Cancel
+                  additionalProperties: false
+                  required: [agent_id, agent_token, request_id, cancel]
+                  properties:
+                    agent_id: { type: string, minLength: 1, maxLength: 200 }
+                    agent_token: { type: string, minLength: 1, maxLength: 4096 }
+                    request_id: { type: string, pattern: "^huq_[A-Za-z0-9]{8,64}$" }
+                    cancel: { type: boolean, enum: [true] }
+      responses:
+        "200":
+          description: The question
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [data]
+                properties:
+                  data: { $ref: "#/components/schemas/HumanInboxQuestion" }
+        "400": { description: "invalid_owner_question, invalid_choices or invalid_expiry", content: { application/json: { schema: { $ref: "#/components/schemas/OwnerQuestionSocketError" } } } }
+        "401": { description: Missing or invalid bearer }
+        "403": { description: "Not a Desktop-verified session; invalid_agent; owner_unavailable", content: { application/json: { schema: { $ref: "#/components/schemas/OwnerQuestionSocketError" } } } }
+        "404": { description: Not this agent's question, content: { application/json: { schema: { $ref: "#/components/schemas/OwnerQuestionSocketError" } } } }
+        "405": { description: Not POST }
+        "409": { description: "idempotency_conflict; or already_decided / expired on cancel", content: { application/json: { schema: { $ref: "#/components/schemas/OwnerQuestionSocketError" } } } }
+        "410": { description: question_cancelled (read only), content: { application/json: { schema: { $ref: "#/components/schemas/OwnerQuestionSocketError" } } } }
+        "429": { description: Pending-question, creation-rate or request rate limit }
+        "503": { description: "unavailable: agent verification or the owner inbox is unavailable", content: { application/json: { schema: { $ref: "#/components/schemas/OwnerQuestionSocketError" } } } }
   /api/v1/workspaces/{workspaceId}/messaging/delegation/prompt-delegates:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -13901,7 +13988,14 @@ components:
         created_at: { type: string, format: date-time }
         expires_at: { type: [string, "null"], format: date-time }
         question: { type: string }
-        answer: { type: [string, "null"], description: Human-owner projection only; review consent never grants answer sharing. }
+        choices: { type: [array, "null"], minItems: 2, maxItems: 10, items: { $ref: "#/components/schemas/OwnerQuestionChoice" }, description: Ordered options for a structured question; null for free text. Shown in every projection. }
+        multi_select: { type: boolean, description: The owner may pick more than one choice. }
+        allow_other: { type: boolean, description: The owner may type a free-text answer. }
+        source: { oneOf: [{ $ref: "#/components/schemas/OwnerQuestionSource" }, { type: "null" }] }
+        answer: { type: [string, "null"], description: "Human-owner projection only; review consent never grants answer sharing. For a structured answer, the chosen labels then any typed text, joined with a comma and a space." }
+        choice_ids: { type: [array, "null"], items: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }, description: "The chosen IDs of an answered structured question, in the question's order (empty when the owner only typed text); null otherwise. Human-owner and requester projections only." }
+        choice_id: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$", description: "The first of choice_ids, when any (#466 compatibility)." }
+        other: { type: string, description: Free text the owner typed on an allow_other question. }
         actions: { type: array, items: { $ref: "#/components/schemas/DelegationActionRef" } }
         environment: { type: string, pattern: "^[a-z][a-z0-9-]{0,63}$", description: Effective environment for an approval request; included in its confirmation digest. }
         single_use: { type: boolean }
@@ -14092,8 +14186,10 @@ components:
       required: [decision, action_digest]
       properties:
         decision: { type: string, enum: [approve, deny, answer] }
-        action_digest: { type: string, pattern: "^[a-f0-9]{64}$" }
-        answer: { type: string, minLength: 1, maxLength: 4000 }
+        action_digest: { type: string, pattern: "^[a-f0-9]{64}$", description: The request item's digest. }
+        answer: { type: string, minLength: 1, maxLength: 4000, description: "Free text: the whole answer to a free-text question, or the typed answer on an allow_other question." }
+        choice_ids: { type: array, minItems: 1, maxItems: 10, items: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }, description: "Chosen IDs for a structured question; several only with multi_select. A structured answer needs choice_ids, answer (allow_other) or, with multi_select, both." }
+        choice_id: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$", description: Single-choice alias of choice_ids; send one or the other. }
     OwnerInboxConfirm:
       type: object
       additionalProperties: false
@@ -14109,7 +14205,10 @@ components:
         confirmation_token: { type: string, pattern: "^[a-f0-9]{64}$" }
         expires_at: { type: string, format: date-time }
         decision: { type: string, enum: [approve, deny, answer] }
-        action_digest: { type: string, pattern: "^[a-f0-9]{64}$" }
+        action_digest: { type: string, pattern: "^[a-f0-9]{64}$", description: "Confirm with this digest. A structured answer binds the selection: SHA-256 of the compact JSON [\"owner-inbox-v1-choice\", item_digest, id] for one choice, [\"owner-inbox-v1-other\", item_digest, text] for typed text alone, else [\"owner-inbox-v1-choices\", item_digest, ids, text|null]." }
+        choice_ids: { type: array, items: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }, description: "The selection this card binds: the chosen IDs in the question's order (empty when the owner only typed text)." }
+        choice_id: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$", description: "The first of choice_ids, when any." }
+        other: { type: string, description: Free text the owner typed on an allow_other question. }
         request: { $ref: "#/components/schemas/OwnerInboxItem" }
     DelegationActionClass:
       type: string
@@ -14247,6 +14346,34 @@ components:
         scopes: { type: array, minItems: 1, items: { $ref: "#/components/schemas/DelegationScope" } }
         expires_at: { type: string, format: date-time }
         require_tier_o: { type: array, items: { $ref: "#/components/schemas/DelegationActionClass" } }
+    OwnerQuestionSocketError:
+      type: object
+      required: [error]
+      properties:
+        error:
+          type: object
+          required: [code, message]
+          properties:
+            code: { type: string }
+            message: { type: string }
+    OwnerQuestionChoice:
+      type: object
+      additionalProperties: false
+      required: [id, label]
+      properties:
+        id: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }
+        label: { type: string, minLength: 1, maxLength: 200 }
+        description: { type: string, minLength: 1, maxLength: 500 }
+    OwnerQuestionSource:
+      type: object
+      additionalProperties: false
+      required: [harness]
+      description: Display-only context about the asking harness session. It grants nothing and is not verified.
+      properties:
+        harness: { type: string, minLength: 1, maxLength: 32 }
+        session_id: { type: string, minLength: 1, maxLength: 128 }
+        tool: { type: string, minLength: 1, maxLength: 64 }
+        cwd_label: { type: string, minLength: 1, maxLength: 200 }
     HumanInboxQuestion:
       type: object
       required: [kind, request_id, requester, question, severity, status, answer, created_at, answered_at]
@@ -14260,9 +14387,16 @@ components:
             agent_id: { type: string }
             name: { type: string }
         question: { type: string }
+        choices: { type: [array, "null"], minItems: 2, maxItems: 10, items: { $ref: "#/components/schemas/OwnerQuestionChoice" }, description: Ordered options for a structured question; null for free text. Shown in every projection. }
+        multi_select: { type: boolean, description: The owner may pick more than one choice. }
+        allow_other: { type: boolean, description: The owner may type a free-text answer. }
+        source: { oneOf: [{ $ref: "#/components/schemas/OwnerQuestionSource" }, { type: "null" }] }
         severity: { type: string, enum: [blocking, urgent, normal] }
         status: { type: string, enum: [pending, answered, expired, cancelled] }
-        answer: { type: [string, "null"] }
+        answer: { type: [string, "null"], description: "For a structured answer, the chosen labels then any typed text, joined with a comma and a space." }
+        choice_ids: { type: [array, "null"], items: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$" }, description: "The chosen IDs of an answered structured question, in the question's order (empty when the owner only typed text); null otherwise. Human-owner and requester projections only." }
+        choice_id: { type: string, pattern: "^[A-Za-z0-9_-]{1,64}$", description: "The first of choice_ids, when any (#466 compatibility)." }
+        other: { type: string, description: Free text the owner typed on an allow_other question. }
         created_at: { type: string, format: date-time }
         answered_at: { type: [string, "null"], format: date-time }
         task: { $ref: "#/components/schemas/OwnerInboxTask" }
