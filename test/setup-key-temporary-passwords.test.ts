@@ -190,6 +190,11 @@ test("setup key: the /login form checks the key, then forces a password before a
     assert.equal(mismatch.cookies.agent_relay_session, undefined);
   }
   assert.equal((await call(ctx.origin, "/login/setup", { form: { setup_key: SETUP_KEY, next: "/" } })).status, 200, "the key still checks out");
+  // A mismatch with a wrong key names no one: it is refused like step one.
+  const unknown = await call(ctx.origin, "/login/setup", { form: { setup_key: "nope".padEnd(64, "n"), password: PASSWORD, confirm: "other", next: "/" } });
+  assert.equal(unknown.status, 303);
+  assert.match(unknown.location!, /error=setup_key_invalid/);
+  assert.ok(!unknown.text.includes(ADMIN));
   const weak = await call(ctx.origin, "/login/setup", { form: { setup_key: SETUP_KEY, password: "short", confirm: "short", next: "/" } });
   assert.equal(weak.status, 400);
   assert.match(weak.text, /at least 12 characters/);

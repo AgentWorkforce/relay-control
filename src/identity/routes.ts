@@ -1014,11 +1014,18 @@ export function createIdentityModule(input: {
           return true;
         }
         // Checked before the setup key is spent: a mistyped new password
-        // must not lock the administrator out.
+        // must not lock the administrator out. The key is only checked (as in
+        // step one), never spent, and the page names the administrator only
+        // for a live key.
         if (form.get("confirm") !== password) {
+          const checked = await passwordRoutes.formCheckSetupKey(request, key);
+          if (!checked) {
+            redirect(response, 303, `${back}&error=setup_key_invalid`);
+            return true;
+          }
           sendHtml(response, 400, choosePasswordPage({
             kind: "setup_key",
-            email: config.bootstrap?.adminEmail ?? config.bootstrap?.adminEmails[0] ?? "",
+            email: checked.email,
             secret: key,
             next,
             minLength: PASSWORD_MIN_LENGTH,
