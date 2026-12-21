@@ -2216,3 +2216,27 @@ test("owner left: a launch already past its role check is not reserved once the 
   await env.remove();
   await assert.rejects(store.reserve({ ...row, id: randomUUID(), idempotencyHash: randomUUID() }), /owner|admin/i);
 });
+
+test("per-agent model selection requires a capable target and reaches the launch unchanged", async (t) => {
+  const env = await setup(t);
+  const target = node("node-1", "studio-desktop");
+  env.world.nodes.set(FIRST_KEY, [target]);
+  await env.claim("node-1");
+  const client = await env.connect();
+  const spawn = (extra: Record<string, unknown>) => client.callTool({ name: "spawn_relay_agent", arguments: launch("node-1", extra) });
+  const options = { cli: "claude", model: "fable", reasoning_effort: "high" };
+  const refused = await spawn(options);
+  assert.equal((refused.structuredContent as Record<string, any>).error.code, "spawn_model_options_unsupported");
+  target.capabilities.push({ name: "relay:spawn-model-options:v1" });
+  const targets = data(await client.callTool({ name: "list_relay_spawn_targets", arguments: {} })).targets;
+  assert.equal(targets[0].model_options_supported, true);
+  for (const change of [{ model: "--help" }, { model: "x y" }, { reasoning_effort: "ultra" }, { cli: "grok" }])
+    assert.equal((await spawn({ ...options, ...change })).isError, true);
+  env.world.spawnOutcome.mode = "pending";
+  assert.equal(data(await spawn(options)).status, "accepted");
+  assert.equal((await spawn({ ...options, reasoning_effort: "max" })).isError, true);
+  const calls = env.world.bodies.filter(body => body.path === "/v1/actions/spawn/invoke");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.body!.input.model, "fable");
+  assert.equal(calls[0]!.body!.input.reasoning_effort, "high");
+});

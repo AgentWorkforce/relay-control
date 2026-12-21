@@ -9,6 +9,30 @@ unchanged. The feature is off by default; with it off the tools are not
 registered and `describe_capabilities` reports `can_launch: false` with the
 setting that enables it.
 
+## Model and reasoning effort
+
+On a target with `model_options_supported: true` in `list_relay_spawn_targets`,
+both `spawn_relay_agent` and `spawn_relay_task_agent` accept optional `model`
+and `reasoning_effort` fields for Claude and Codex. Omit either field to
+keep its harness default. For example, add one of these sets of fields to
+the launch request.
+
+```json
+{ "cli": "claude", "model": "fable", "reasoning_effort": "high" }
+```
+
+```json
+{ "cli": "codex", "model": "gpt-6.3-astra", "reasoning_effort": "ultra" }
+```
+
+Use a model ID or alias of up to 128 ASCII letters, digits, dots, underscores
+or hyphens, starting with a letter or digit. Both harnesses accept `low`,
+`medium`, `high`, `xhigh` and `max`. Codex also accepts `ultra` and
+`persistent`. Actual availability depends on the model and account.
+A target without `relay:spawn-model-options:v1` refuses explicit overrides
+with `spawn_model_options_unsupported`. Changing either field changes the
+launch request, so use a fresh idempotency key for a different agent.
+
 ## Who can launch
 
 - A **current workspace owner or admin**. The role is read again on every MCP
