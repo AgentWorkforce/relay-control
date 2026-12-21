@@ -953,7 +953,6 @@ test("dashboard: only a confirmed session access administrator's raw change goes
     ["403", { status: 403, body: JSON.stringify({ error: "relaygate_denied" }), contentType: json }, true],
     ["404 route not proxied", { status: 404, body: JSON.stringify({ error: { code: "relaygate_route_not_proxied" } }), contentType: json }, true],
     ["200 card", { status: 200, body: JSON.stringify({ runtime: true, access: { sessionId: SESSION, version: 1 } }), contentType: json }, true],
-    ["502", { status: 502, body: "" }, true],
   ] as const) {
     const env = await setup(t);
     if (history) env.gate.replies.set(`GET ${SESSION}/history`, history);
@@ -967,6 +966,17 @@ test("dashboard: only a confirmed session access administrator's raw change goes
       assert.equal("workspaceId" in patch.body || "expectedDirectoryVersion" in patch.body, false, label);
       assert.deepEqual(env.gate.directoryTrace, [], label);
     }
+  }
+});
+
+test("dashboard: no answer to the administrator check is unavailable, and nothing is published or written", async (t) => {
+  for (const [label, answer] of [["502", 502], ["401", 401], ["lost", "drop"]] as const) {
+    const env = await setup(t);
+    env.gate.forced.set(`GET ${SESSION}/history`, answer);
+    const changed = await env.http("PATCH", env.route(""), { body: { mode: "600", reason: "x" } });
+    assert.deepEqual([changed.status, changed.body.error], [503, "session_access_unavailable"], label);
+    assert.deepEqual(env.gate.directoryTrace, [], label);
+    assert.equal(env.gate.access.filter((call) => call.method === "PATCH").length, 0, label);
   }
 });
 

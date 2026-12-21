@@ -5,6 +5,7 @@ import type { SelfhostConfig } from "../config.js";
 import { readerKindOf } from "../session-read.js";
 import type { ControlPlaneStore, Principal } from "../store.js";
 import {
+  ACCESS_MESSAGES,
   accessAdministratorProbe,
   accessHistory,
   confirmsAccessAdministrator,
@@ -314,9 +315,15 @@ export async function handleSessionAccessRoutes(ctx: AccessRouteContext): Promis
       ...deps,
       scopedWorkspace: async () => (await workspaceAudienceSettings(store.database, access.workspace.id)).teamSync,
       directory: async (id) => {
-        // Fails closed toward naming the workspace: an unconfirmed answer is not an administrator.
-        const probe = await deps.send(accessAdministratorProbe(id)).catch(() => null);
-        if (probe?.kind === "response" && confirmsAccessAdministrator(probe.status, probe.body, id)) return null;
+        // An answer that is not a confirmation is not an administrator, so the
+        // change names the workspace. No answer (lost, not sent, 401 or 5xx)
+        // is unavailable: naming it then could bind an administrator's session
+        // during an outage, and that binding does not come undone.
+        const probe = await deps.send(accessAdministratorProbe(id)).catch(() => ({ kind: "lost" as const }));
+        if (probe.kind !== "response" || probe.status === 401 || probe.status >= 500) {
+          return { outcome: "unavailable", message: ACCESS_MESSAGES.unavailable };
+        }
+        if (confirmsAccessAdministrator(probe.status, probe.body, id)) return null;
         return publishedDirectoryVersion({
           snapshot: async () => {
             await directory.enable();

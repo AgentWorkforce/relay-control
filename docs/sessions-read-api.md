@@ -474,7 +474,9 @@ Changing access:
   administrator check as the read audit export (the admin-only
   `GET /v1/sessions/{id}/access/history`, one row). A confirmed
   administrator's change is sent without either field, so it binds the
-  session to no workspace; any other answer names them. A caller refused the
+  session to no workspace. No answer to that check (lost, 401 or 5xx) is 503
+  `session_access_unavailable` and nothing is published or written; any other
+  answer names them. A caller refused the
   card publishes nothing. One who sees the card publishes the directory before
   relaygate decides the change, so a refused widening has still published it.
   A workspace without a directory gets an empty one, as for the Private
