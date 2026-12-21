@@ -21,11 +21,8 @@ import { recordAudit } from "./admin/audit.js";
 import { configFingerprint, loadConfig, SELFHOST_API_VERSION } from "./config.js";
 import { PostgresDatabase } from "./database.js";
 import { ControlPlaneStore } from "./store.js";
-import { loadFlowsConfig } from "./flows/config.js";
-import { FlowsStore } from "./flows/store.js";
+import { createFlowsStore } from "./flows/factory.js";
 import { lazyFlowsStore } from "./flows/lazy.js";
-import { FlowRunRelayfileCredentials } from "./flows/relayfile-credentials.js";
-import { acceptedAudiences } from "./auth/introspect.js";
 import { loadTelemetryConfig } from "./telemetry/config.js";
 import { createTelemetryModule } from "./telemetry/module.js";
 import { loadIdentityConfig } from "./identity/config.js";
@@ -105,19 +102,8 @@ const identity = createIdentityModule({
   enrollmentSelfMint: config.enrollmentSelfRenewal !== false,
 });
 const flows = lazyFlowsStore(() => {
-  const flowsConfig = loadFlowsConfig();
-  const instance = new FlowsStore(
-    database,
-    config.encryptionKeyring,
-    flowsConfig,
-    config.relaycastPublicUrl,
-  );
+  const instance = createFlowsStore(database, config);
   instance.cliCredentials = admin.logins;
-  instance.relayfileCredentials = new FlowRunRelayfileCredentials(database, () => new Date(), {
-    ttlMs: flowsConfig.relayfileCredentialTtlMs,
-    workerRelayfileUrl: flowsConfig.workerRelayfileUrl,
-    audiences: () => acceptedAudiences(config),
-  });
   return instance;
 });
 const admin = createAdminModule({

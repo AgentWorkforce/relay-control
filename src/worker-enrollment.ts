@@ -26,6 +26,15 @@ import {
 } from "./flows/store.js";
 import { loadDatabaseUrl, serviceUrl, type Env } from "./config.js";
 import { loadSelectedFeatures } from "./features.js";
+import {
+  listWorkspaces,
+  OperatorCliError,
+  resolveWorkspace,
+  usageError,
+  type OperatorLogger,
+} from "./operator-cli.js";
+
+export { listWorkspaces, resolveWorkspace, type WorkspaceRow } from "./operator-cli.js";
 
 export const ENROLLMENT_USAGE = `Usage: agent-relay-selfhost-worker-enrollment <command> [options]
 
@@ -70,13 +79,10 @@ export type EnrollmentArgs =
   | { command: "revoke"; workspace: string; id: string };
 
 /** A failure with a fixed code, an exit code, and a message holding no secret. */
-export class EnrollmentCliError extends Error {
-  constructor(readonly code: string, readonly exitCode: 1 | 2, message: string) {
-    super(message);
-  }
-}
+export const EnrollmentCliError = OperatorCliError;
+export type EnrollmentCliError = OperatorCliError;
 
-const usage = (message: string) => new EnrollmentCliError("usage_error", 2, message);
+const usage = usageError;
 
 const COMMANDS = ["workspaces", "create", "list", "revoke"] as const;
 
@@ -193,7 +199,7 @@ export function loadEnrollmentEnv(env: Env): EnrollmentEnv {
 }
 
 /** Only non-secret scalars ever reach the log. */
-export type EnrollmentLogger = (event: string, fields: Record<string, string | number | boolean | null>) => void;
+export type EnrollmentLogger = OperatorLogger;
 
 export type EnrollmentDeps = {
   database: SqlExecutor;
@@ -206,65 +212,6 @@ export type EnrollmentDeps = {
   stdoutIsTty?: boolean;
   log: EnrollmentLogger;
 };
-
-export type WorkspaceRow = {
-  id: string;
-  name: string;
-  slug: string | null;
-  organizationId: string;
-  organizationName: string;
-};
-
-export async function listWorkspaces(database: SqlExecutor): Promise<WorkspaceRow[]> {
-  const result = await database.query<{
-    id: string;
-    name: string;
-    slug: string | null;
-    organization_id: string;
-    organization_name: string;
-  }>(
-    `SELECT w.id, w.name, w.slug, w.organization_id, o.name AS organization_name
-       FROM workspaces w
-       JOIN organizations o ON o.id = w.organization_id
-      ORDER BY o.name, w.name, w.id`,
-  );
-  return result.rows.map((row) => ({
-    id: String(row.id),
-    name: row.name,
-    slug: row.slug ?? null,
-    organizationId: String(row.organization_id),
-    organizationName: row.organization_name,
-  }));
-}
-
-/**
- * Resolves a workspace id, or a slug or name (case-insensitive) that matches
- * exactly one workspace. An exact id match wins over any slug or name.
- */
-export async function resolveWorkspace(database: SqlExecutor, reference: string): Promise<WorkspaceRow> {
-  const value = reference.trim();
-  const all = await listWorkspaces(database);
-  if (isUuid(value)) {
-    const byId = all.find((workspace) => workspace.id.toLowerCase() === value.toLowerCase());
-    if (byId) return byId;
-  }
-  const needle = value.toLowerCase();
-  const matches = all.filter((workspace) =>
-    workspace.slug?.toLowerCase() === needle || workspace.name.toLowerCase() === needle);
-  if (matches.length === 1) return matches[0]!;
-  if (matches.length === 0) {
-    throw new EnrollmentCliError(
-      "workspace_not_found",
-      1,
-      "no workspace has that id, slug or name (run the workspaces command to list them)",
-    );
-  }
-  throw new EnrollmentCliError(
-    "workspace_ambiguous",
-    2,
-    `${matches.length} workspaces match that slug or name; pass --workspace <id>, one of: ${matches.map((workspace) => workspace.id).join(", ")}`,
-  );
-}
 
 const json = (value: unknown): string => `${JSON.stringify(value, null, 2)}\n`;
 

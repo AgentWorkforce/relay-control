@@ -7,7 +7,7 @@ else is core and always on.
 
 | Feature | When selected |
 |---|---|
-| `flows` (Relayflows) | Flows routes, worker enrolment and the worker protocol serve. Operators can also mint enrollment tokens with `agent-relay-selfhost-worker-enrollment` ([repository guide](repository-guide.md#worker-enrollment-tokens-from-the-command-line)) |
+| `flows` (Relayflows) | Flows routes, worker enrolment and the worker protocol serve. Operators can also mint enrollment tokens with `agent-relay-selfhost-worker-enrollment` ([repository guide](repository-guide.md#worker-enrollment-tokens-from-the-command-line)) and start and inspect runs with `agent-relay-selfhost-flows` ([repository guide](repository-guide.md#relayflows-runs-from-the-command-line)), which refuses `run` while `flows` is not selected |
 | `relayfile` | Reported as a capability; Control has no Relayfile routes |
 | `chief` | Chief routes serve; with no backend configured they answer 503 `chief_unavailable` |
 | `usage` | The owner-only usage API serves and Control records daily counts ([usage.md](usage.md)); nothing is recorded while it is off. Selected by default |

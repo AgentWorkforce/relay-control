@@ -13,6 +13,7 @@ The image puts each operator command on `PATH`, to run with `kubectl exec` or as
 - `agent-relay-selfhost-migrate`: apply database migrations.
 - `agent-relay-selfhost-relaycast-rekey`: re-key stored Relaycast credentials ([guide](docs/repository-guide.md#re-keying-relaycast-credentials)).
 - `agent-relay-selfhost-worker-enrollment`: mint, list and revoke Relayflows worker enrollment tokens without a workspace user's session ([guide](docs/repository-guide.md#worker-enrollment-tokens-from-the-command-line)), for example `kubectl exec deploy/relay-control -- agent-relay-selfhost-worker-enrollment create --workspace <workspace> --name <worker> | kubectl create secret generic relayflows-enrollment --from-file=AGENT_RELAY_WORKER_ENROLLMENT_TOKEN=/dev/stdin`.
+- `agent-relay-selfhost-flows`: start, inspect and cancel Relayflows runs without a workspace user's session ([guide](docs/repository-guide.md#relayflows-runs-from-the-command-line)), for example `kubectl exec -i deploy/relay-control -- agent-relay-selfhost-flows run --workspace <workspace> --file - --wait < hello.yaml` (`-i`, never `-t`).
 
 ### Desktop Skip chat and voice
 
