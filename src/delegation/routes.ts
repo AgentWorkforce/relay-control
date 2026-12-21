@@ -7,7 +7,7 @@ import { ackInputSchema, claimInputSchema, claimTaskEvents, ackTaskEvents, dismi
   resolveOwnerRequest, revokeTaskController, taskControllerInputSchema, type TaskActor } from "../human-inbox/task-ledger.js";
 import { InboxError, INBOX_REQUEST_ID, INBOX_CONFIRMATION_ID, type InboxActor } from "../human-inbox/engine.js";
 import { answerInputSchema, answerQuestion, fileTaskEscalation, InboxKeyConflict, InboxMembershipGone, InboxQuestionExpired,
-  InboxQuestionOwnerUnavailable, openQuestion, questionIdSchema, questionInputSchema, readQuestion } from "../human-inbox/questions.js";
+  InboxQuestionOwnerUnavailable, openQuestion, ownerReadQuestion, questionIdSchema, questionInputSchema, readQuestion } from "../human-inbox/questions.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { z } from "zod";
 import { cookieRequestAllowed } from "../auth/device-approval.js";
@@ -509,7 +509,9 @@ export function isDelegationPath(path: string): boolean {
  * the caller's own agents. The caller's Desktop-verified bearer is the owner;
  * the body proves the agent with its own token (never logged or stored).
  */
-const DESKTOP_OWNER_QUESTION_PATH = /^\/api\/v1\/workspaces\/([^/]+)\/owner-inbox\/questions(?:\/([^/]+)\/(read|cancel))?$/;
+const DESKTOP_OWNER_QUESTION_PATH = /^\/api\/v1\/workspaces\/([^/]+)\/owner-inbox\/questions(?:\/([^/]+)(?:\/(read|cancel))?)?$/;
+/** relay-node polls an open question every few seconds; several can be open at once. */
+const OWNER_QUESTION_POLL_RATE = { limit: 600, windowMs: 60_000 };
 const desktopRequesterShape = {
   requester_agent_id: z.string().min(1).max(128),
   requester_token: z.string().min(1).max(4096),
@@ -900,16 +902,26 @@ export function createDelegationHandler(input: DelegationRoutesInput) {
     }
     const desktopQuestion = DESKTOP_OWNER_QUESTION_PATH.exec(path);
     if (desktopQuestion) {
-      if (method !== "POST") fail("method_not_allowed", "Method not allowed", 405);
+      const requestId = desktopQuestion[2], verb = desktopQuestion[3];
+      // GET one question is the owner's own poll; everything else is an agent POST.
+      const ownerPoll = requestId !== undefined && verb === undefined;
+      if (method !== (ownerPoll ? "GET" : "POST")) fail("method_not_allowed", "Method not allowed", 405);
       let workspaceId: string;
       try {
         workspaceId = decodeURIComponent(desktopQuestion[1]!);
       } catch {
         return fail("invalid_request", "Malformed path", 400);
       }
-      const requestId = desktopQuestion[2], verb = desktopQuestion[3];
       if (requestId !== undefined && !questionIdSchema.safeParse(requestId).success) fail("not_found", "Question not found", 404);
       const caller = await desktopInboxCaller(request, workspaceId);
+      if (ownerPoll) {
+        input.rateLimit(response, `owner-question-poll:${caller.principal.userId}`, OWNER_QUESTION_POLL_RATE);
+        const found = await ownerReadQuestion(input.database, { workspaceId, ownerUserId: caller.principal.userId,
+          verifyCustody: (tx: SqlExecutor) => caller.stillAuthorized(tx) }, requestId!, input.now);
+        if (!found) fail("not_found", "Question not found", 404);
+        input.json(response, 200, found, true);
+        return true;
+      }
       input.rateLimit(response, `owner-question-desktop:${caller.principal.userId}`, AGENT_ROUTE_RATE);
       const raw = await readJson(request);
       const body = requestId === undefined ? parse(desktopQuestionBody, raw, "Invalid question") : parse(desktopRequesterBody, raw, "Invalid request");

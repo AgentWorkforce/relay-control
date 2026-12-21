@@ -6039,6 +6039,26 @@ paths:
         "409": { description: "idempotency_conflict: the key was used for a different question, severity, choices, source or lifetime" }
         "429": { description: Pending-question or creation-rate limit }
         "503": { description: Agent verification (Relaycast or relaygate) is unavailable }
+  /api/v1/workspaces/{workspaceId}/owner-inbox/questions/{requestId}:
+    parameters:
+      - $ref: "#/components/parameters/WorkspaceId"
+      - { name: requestId, in: path, required: true, schema: { type: string, pattern: "^huq_[A-Za-z0-9]{8,64}$" } }
+    get:
+      operationId: pollOwnerQuestionFromDesktop
+      tags: [Owner delegates]
+      description: |
+        relay-node's poll of a question in the signed-in owner's own inbox,
+        authorized by the Desktop-verified bearer alone (the caller is the
+        recipient, so no agent proof). Includes the answer, choice_ids and
+        choice_id once answered. Another person's question is 404.
+      security:
+        - bearerAuth: []
+      responses:
+        "200": { description: The question, content: { application/json: { schema: { $ref: "#/components/schemas/HumanInboxQuestion" } } } }
+        "401": { description: Missing or invalid bearer }
+        "403": { description: Not a Desktop-verified session }
+        "404": { description: Not this owner's question }
+        "429": { description: Rate limited }
   /api/v1/workspaces/{workspaceId}/owner-inbox/questions/{requestId}/read:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"

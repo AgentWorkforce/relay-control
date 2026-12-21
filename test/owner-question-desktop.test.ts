@@ -89,6 +89,18 @@ test("Desktop owner questions: the caller's own agent asks, polls and cancels; t
   assert.equal(answered.body.answer, "Use main, Use next, after the freeze");
   assert.equal(answered.body.choice_id, "main");
 
+  // The owner's own poll: GET with the Desktop bearer alone, no agent proof.
+  const poll = (id: string, token = env.desktop.accessToken) =>
+    request(env.origin, `/cloud${env.base}/owner-inbox/questions/${id}`, { token });
+  const ownerPoll = await poll(created.body.request_id);
+  assert.equal(ownerPoll.status, 200, ownerPoll.raw);
+  assert.equal(ownerPoll.body.status, "answered");
+  assert.deepEqual(ownerPoll.body.choice_ids, ["main", "next"]);
+  assert.equal(ownerPoll.body.choice_id, "main");
+  assert.equal(ownerPoll.body.answer, "Use main, Use next, after the freeze");
+  assert.equal((await poll(created.body.request_id, await env.deviceLogin())).status, 403);
+  assert.equal((await poll("huq_doesnotexist1")).status, 404);
+  assert.equal((await env.call(`/${created.body.request_id}`, proof)).status, 405);
   const polled = await env.call(`/${created.body.request_id}/read`, proof);
   assert.equal(polled.body.status, "answered");
   assert.deepEqual(polled.body.choice_ids, ["main", "next"]);
@@ -130,6 +142,12 @@ test("Desktop owner questions refuse another person's agent, a wrong token and a
   assert.equal(bobs.status, 200, bobs.raw);
   const read = await env.call(`/${bobs.body.request_id}/read`, { requester_agent_id: agent.id, requester_token: agent.token });
   assert.equal(read.status, 404, read.raw);
+  // The owner's poll of another person's question looks missing; Bob reads his own.
+  const ownerPoll = await request(env.origin, `/cloud${env.base}/owner-inbox/questions/${bobs.body.request_id}`, { token: env.desktop.accessToken });
+  assert.equal(ownerPoll.status, 404, ownerPoll.raw);
+  const bobPoll = await request(env.origin, `/cloud${env.base}/owner-inbox/questions/${bobs.body.request_id}`, { token: bobDesktop.accessToken });
+  assert.equal(bobPoll.status, 200, bobPoll.raw);
+  assert.equal(bobPoll.body.choice_ids, null);
   const malformed = await env.call("/huq_bad!/read", { requester_agent_id: agent.id, requester_token: agent.token });
   assert.equal(malformed.status, 404, malformed.raw);
 });
@@ -180,6 +198,9 @@ test("Desktop owner questions work on a gate-only install, proven by relaygate w
   assert.deepEqual(created.body.requester, { agent_id: "rga_coder", name: "gate-coder" });
   const read = await env.call(`/${created.body.request_id}/read`, mine);
   assert.equal(read.status, 200, read.raw);
+  const gatePoll = await request(env.origin, `/cloud${env.base}/owner-inbox/questions/${created.body.request_id}`, { token: env.desktop.accessToken });
+  assert.equal(gatePoll.status, 200, gatePoll.raw);
+  assert.equal(gatePoll.body.status, "pending");
   assert.deepEqual(read.body.choices, ask.choices);
 
   // Another person's identity, a token for another agent, an unknown token, and a whoami naming another user are refused alike.
