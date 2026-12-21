@@ -64,22 +64,27 @@ export async function handleCapturePolicyLookup(config: SelfhostConfig, database
   }
   const users = [...new Set(members.map((member) => member.user.toLowerCase()))];
   const orgs = [...new Set(members.map((member) => member.org.toLowerCase()))];
-  const roles = await database.query<{ organization_id: string; user_id: string; role: Principal["role"] }>(
-    "SELECT organization_id, user_id, role FROM organization_memberships WHERE user_id = ANY($1::uuid[]) AND organization_id = ANY($2::uuid[])",
+  // One statement, so the role and the policy come from the same committed state (as introspection's joined read):
+  // a role change and a policy save between two reads could otherwise pair a role with a policy it never had.
+  const rows = await database.query<{ organization_id: string; user_id: string; role: Principal["role"];
+    revision: number | string | null; settings: unknown; sharing_mode_since: Date | string | null }>(
+    `SELECT m.organization_id, m.user_id, m.role, p.revision, p.settings, p.sharing_mode_since
+       FROM organization_memberships m
+       LEFT JOIN capture_policies p ON p.organization_id = m.organization_id
+      WHERE m.user_id = ANY($1::uuid[]) AND m.organization_id = ANY($2::uuid[])`,
     [users, orgs]);
-  const policies = await database.query<{ organization_id: string; revision: number | string; settings: unknown; sharing_mode_since: Date | string | null }>(
-    "SELECT organization_id, revision, settings, sharing_mode_since FROM capture_policies WHERE organization_id = ANY($1::uuid[])", [orgs]);
   const deployment = sharingDeployment(config);
   return {
     status: 200,
     body: {
       members: members.map((member) => {
         const org = member.org.toLowerCase();
-        const role = roles.rows.find((row) => row.user_id === member.user.toLowerCase() && row.organization_id === org)?.role ?? null;
-        if (role === null) return { ...member, role: null, capture_policy: null };
+        const row = rows.rows.find((candidate) => candidate.user_id === member.user.toLowerCase() && candidate.organization_id === org);
+        if (!row) return { ...member, role: null, capture_policy: null };
         // An organization that never saved a policy has the unset one, as introspection serves it.
-        const stored = capturePolicyFromRow(policies.rows.find((row) => row.organization_id === org));
-        return { ...member, role, capture_policy: capturePolicyForCaller(stored, role, deployment) };
+        const stored = capturePolicyFromRow(row.revision === null ? undefined
+          : { revision: row.revision, settings: row.settings, sharing_mode_since: row.sharing_mode_since });
+        return { ...member, role: row.role, capture_policy: capturePolicyForCaller(stored, row.role, deployment) };
       }),
     },
   };
