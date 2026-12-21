@@ -34,6 +34,9 @@ const addFormats = addFormatsModule as unknown as typeof addFormatsModule.defaul
 
 export const FEED_PREFIX = "/api/v1/desktop/feed";
 export const FEED_PROFILES_PATH = "/api/v1/desktop/profiles";
+/** Anonymous, read-only downloads of the site-wide profiles (SELFHOST_DESKTOP_FEED_SITE_PROFILES). */
+export const SITE_DOWNLOADS_PATH = "/api/v1/desktop/site-downloads";
+const SITE_ASSET_PATTERN = /^\/api\/v1\/desktop\/site-downloads\/([^/]+)\/assets\/([^/]+)$/;
 export const SESSION_COOKIE = "agent_relay_session";
 const PROFILE_HEADER = "x-agent-relay-profile";
 const PROFILE_PATTERN = /^[a-z0-9]{1,32}$/;
@@ -129,7 +132,9 @@ type Credential =
   | { kind: "installToken"; token: InstallTokenRow; rateKey: string }
   | { kind: "publisherToken"; token: PublisherTokenRow; rateKey: string }
   /** A valid credential no feed operation accepts (sh_wk_, bootstrap, service, no cli:auth). */
-  | { kind: "other"; rateKey: string };
+  | { kind: "other"; rateKey: string }
+  /** No credential, on the site-downloads routes only (keyed by client IP). */
+  | { kind: "anonymous"; rateKey: string };
 
 type ErrorExtra = Record<string, unknown>;
 
@@ -1138,6 +1143,7 @@ export function createDesktopFeedHandler(input: DesktopFeedHandlerInput) {
   /* -------------------------------------------------------------- feed */
 
   async function feed(request: IncomingMessage, response: ServerResponse, operation: FeedOperation, method: string): Promise<void> {
+    const closed = trackClose(response);
     const url = new URL(request.url ?? "/", config.publicBaseUrl);
     const rawPath = url.pathname;
     const ip = clientIp(request);
@@ -1153,7 +1159,7 @@ export function createDesktopFeedHandler(input: DesktopFeedHandlerInput) {
       credential = await resolveCredential(request, rawPath, ip);
       const { bucket, rule } = rateRule(op, credential);
       rate(`df:${bucket}:${credential.rateKey}`, rule);
-      if (credential.kind === "other" || !ACCEPTS[op].includes(credential.kind)) {
+      if (credential.kind === "other" || credential.kind === "anonymous" || !ACCEPTS[op].includes(credential.kind)) {
         throw new FeedError(403, "wrong_credential", "This credential is not accepted here");
       }
       if (op === "releases" && (credential.kind === "publisherToken") !== (url.searchParams.get("include_drafts") === "true")) {
@@ -1232,9 +1238,26 @@ export function createDesktopFeedHandler(input: DesktopFeedHandlerInput) {
       else response.setHeader("connection", "close");
     }
 
+    send(response, reply, closed);
+  }
+
+  /** Call before any await: a `close` that fires earlier is otherwise never seen. */
+  function trackClose(response: ServerResponse): () => boolean {
+    let closed = false;
+    response.once("close", () => { closed = true; });
+    return () => closed || response.destroyed;
+  }
+
+  function send(response: ServerResponse, reply: Reply, closed: () => boolean): void {
     if ("stream" in reply) {
       const body = reply.stream;
       const { release } = reply;
+      if (closed()) {
+        // The client left while storage or the audit was pending: free the slot now.
+        release();
+        body.destroy();
+        return;
+      }
       response.once("close", () => {
         release();
         body.destroy();
@@ -1251,6 +1274,139 @@ export function createDesktopFeedHandler(input: DesktopFeedHandlerInput) {
     };
     response.writeHead(reply.status, headers);
     response.end("text" in reply ? reply.text : JSON.stringify(reply.json));
+  }
+
+  /* ---------------------------------------------------- site downloads */
+
+  /**
+   * The registered site-wide profiles: configured, and owned by the
+   * configured organization. An id that is unregistered, or registered by
+   * any other organization, is skipped.
+   */
+  async function siteProfileRows(): Promise<ProfileRow[]> {
+    const rows: ProfileRow[] = [];
+    for (const id of [...store.siteProfiles.keys()].sort()) {
+      const row = await store.profile(id);
+      if (row && store.isSiteWide(row)) rows.push(row);
+    }
+    return rows;
+  }
+
+  /**
+   * GET /api/v1/desktop/site-downloads: no credential. Each site-wide profile
+   * with its current stable and beta release (the signed envelope plus the
+   * asset list with an anonymous download path under the mount the catalog
+   * was requested on). Nothing about any other profile is read.
+   */
+  async function siteDownloads(mount: string): Promise<Reply> {
+    const profiles = [];
+    for (const row of await siteProfileRows()) {
+      const channels: Record<Channel, unknown> = { stable: null, beta: null };
+      for (const channel of ["stable", "beta"] as const) {
+        const current = await store.currentEnvelope(row.id, channel);
+        if (!current) continue;
+        const envelope = JSON.parse(current.envelope) as {
+          key_id: string;
+          manifest: { version: string; published_at: string; notes: string; assets: Array<Record<string, unknown> & { id: string }> };
+        };
+        const { manifest } = envelope;
+        channels[channel] = {
+          version: manifest.version,
+          published_at: manifest.published_at,
+          notes: manifest.notes,
+          key_id: envelope.key_id,
+          assets: manifest.assets.map((entry) => ({
+            ...entry,
+            download_path: `${mount}${SITE_DOWNLOADS_PATH}/${row.id}/assets/${encodeURIComponent(entry.id)}`,
+          })),
+          envelope,
+        };
+      }
+      profiles.push({ id: row.id, asset_prefix: row.assetPrefix, channels });
+    }
+    return { status: 200, json: { profiles } };
+  }
+
+  /**
+   * GET /api/v1/desktop/site-downloads/{profile}/assets/{assetId}: no
+   * credential. A published asset of a site-wide profile: 302 to a
+   * short-lived presigned URL when the storage signs one, else (including
+   * when presigning fails) streamed with the same range rules as
+   * GET /assets/{assetId}. Any other profile, and an asset id that is
+   * unknown, a draft's or another profile's, is 403 not_entitled.
+   */
+  async function siteAsset(
+    request: IncomingMessage, url: URL, credential: Credential, rawProfile: string, rawAsset: string, audit: SiteAudit,
+  ): Promise<Reply> {
+    const profileId = decodeSegment(rawProfile) ?? "";
+    const row = PROFILE_PATTERN.test(profileId) && store.siteOwner(profileId) ? await store.profile(profileId) : null;
+    if (!row || !store.isSiteWide(row)) throw new FeedError(403, "not_entitled", "Not entitled to this profile");
+    audit.organizationId = row.organizationId;
+    const ctx: Context = {
+      request, url, credential, profile: row, params: [rawAsset], audit: audit.feed, markBodyRead: () => {},
+    };
+    const found = await publishedAssetFor(ctx);
+    const host = storage.downloadHost();
+    const signedHosts = (JSON.parse(found.envelope) as { manifest: { download_hosts: string[] } }).manifest.download_hosts;
+    if (host && signedHosts.includes(host)) {
+      let presigned: URL | null = null;
+      try {
+        presigned = await storage.presignGet(found.storageKey!, DOWNLOAD_URL_SECONDS, now());
+      } catch (error) {
+        // For gcs, a missing signing permission: the object is still readable, so stream it.
+        storageFailed("presign", found.storageKey!, error);
+      }
+      if (presigned) return { status: 302, text: "", headers: { location: presigned.toString() } };
+    }
+    return stream(ctx);
+  }
+
+  type SiteAudit = { organizationId: string | null; feed: Context["audit"] };
+
+  async function site(request: IncomingMessage, response: ServerResponse, assetMatch: RegExpExecArray | null): Promise<void> {
+    // Before any await, so a client that leaves early still frees its stream slot.
+    const closed = trackClose(response);
+    const url = new URL(request.url ?? "/", config.publicBaseUrl);
+    const mount = url.pathname.startsWith("/cloud/") ? "/cloud" : "";
+    const ip = clientIp(request);
+    // Public: any credential sent is ignored, never resolved.
+    const credential: Credential = { kind: "anonymous", rateKey: `ip:${limiterKey(ip)}` };
+    const audit: SiteAudit = { organizationId: null, feed: {} };
+    let reply: Reply;
+    try {
+      if (assetMatch) rate(`df:site:stream:${credential.rateKey}`, limits.streamStarts);
+      else rate(`df:site:list:${credential.rateKey}`, limits.unauthenticated);
+      reply = assetMatch ? await siteAsset(request, url, credential, assetMatch[1]!, assetMatch[2]!, audit) : await siteDownloads(mount);
+    } catch (error) {
+      if (!(error instanceof FeedError)) throw error;
+      reply = { status: error.status, json: { error: error.code, message: error.message, ...error.extra }, headers: error.headers };
+    }
+    if (assetMatch) {
+      const profileId = decodeSegment(assetMatch[1]!) ?? "";
+      try {
+        await store.audit({
+          organizationId: audit.organizationId,
+          workspaceId: null,
+          actorKind: "anonymous",
+          actorId: null,
+          action: reply.status === 403 ? "desktop_feed.denied" : reply.status === 302 ? ACTIONS.download_url : ACTIONS.stream,
+          profile: PROFILE_PATTERN.test(profileId) ? profileId : null,
+          channel: audit.feed.channel ?? null,
+          version: audit.feed.version ?? null,
+          assetId: audit.feed.assetId ?? null,
+          clientIp: ip,
+          status: reply.status,
+          detail: { operation: "site_download" },
+        });
+      } catch (error) {
+        if ("release" in reply) {
+          reply.release();
+          reply.stream.destroy();
+        }
+        throw error;
+      }
+    }
+    send(response, reply, closed);
   }
 
   /* ------------------------------------------------------------- admin */
@@ -1284,6 +1440,7 @@ export function createDesktopFeedHandler(input: DesktopFeedHandlerInput) {
       public_keys: [...keys].map(([keyId, publicKey]) => ({ key_id: keyId, public_key: publicKey })),
       signing_key: signingKey,
       workspaces: await store.bindings(profile.id),
+      site_wide: store.isSiteWide(profile),
       publisher_tokens: (await store.publisherTokens(profile.id)).map(publisherTokenSummary),
     };
   }
@@ -1344,6 +1501,10 @@ export function createDesktopFeedHandler(input: DesktopFeedHandlerInput) {
       });
       if (new Set(publicKeys.map((entry) => entry.keyId)).size !== publicKeys.length) throw bad("key_id values repeat");
       if (publicKeys.some((entry) => entry.keyId === signer.keyId(id))) throw bad("key_id is this site's signing key");
+      const siteOwner = store.siteOwner(id);
+      if (siteOwner && siteOwner !== organizationId.toLowerCase()) {
+        throw input.httpError(403, "site_profile_reserved", "This profile id is reserved for another organization on this site");
+      }
       if (!signer.hasProfile(id)) {
         throw input.httpError(409, "signing_key_not_configured", "No KMS key alias is configured for this profile id");
       }
@@ -1439,6 +1600,12 @@ export function createDesktopFeedHandler(input: DesktopFeedHandlerInput) {
 
   /** Handles a desktop feed or feed-admin route; false when the path is not one. */
   return async function handle(request: IncomingMessage, response: ServerResponse, path: string, method: string): Promise<boolean> {
+    if (path === SITE_DOWNLOADS_PATH || path.startsWith(`${SITE_DOWNLOADS_PATH}/`)) {
+      const assetMatch = SITE_ASSET_PATTERN.exec(path);
+      if (method !== "GET" || (path !== SITE_DOWNLOADS_PATH && !assetMatch)) return false;
+      await site(request, response, assetMatch);
+      return true;
+    }
     if (path === FEED_PROFILES_PATH && method === "GET") {
       await feedProfiles(request, response);
       return true;

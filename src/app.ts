@@ -1467,7 +1467,7 @@ export function createApp(input: {
     ? createDesktopFeedHandler({
       config,
       controlStore: store,
-      store: new DesktopFeedStore(store.database),
+      store: new DesktopFeedStore(store.database, { siteProfiles: feedConfig.siteProfiles }),
       signer: input.desktopFeed?.signer ?? (feedConfig.signer.kind === "awskms"
         ? new AwsKmsDesktopFeedSigner({
           region: feedConfig.signer.region, label: feedConfig.signer.label, keyAliases: feedConfig.signer.keyAliases,

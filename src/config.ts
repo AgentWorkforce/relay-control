@@ -294,6 +294,13 @@ export type DesktopFeedConfig = {
   storage: DesktopFeedStorageConfig;
   /** sha256 hex of each env-configured publisher token, by profile id. */
   publisherTokenHashes?: Record<string, string[]>;
+  /**
+   * SELFHOST_DESKTOP_FEED_SITE_PROFILES: site-wide profile id to the
+   * organization that must own it. Every workspace on the deployment may read
+   * such a profile, as if bound, and anyone may download it; publishing and
+   * administration stay with that organization.
+   */
+  siteProfiles?: Record<string, string>;
 };
 
 export type Env = Record<string, string | undefined>;
@@ -1472,7 +1479,36 @@ export function loadDesktopFeedConfig(env: Env = process.env): DesktopFeedConfig
       publisherTokenHashes[profile] = hashes as string[];
     }
   }
-  return { signer, storage, publisherTokenHashes };
+  return { signer, storage, publisherTokenHashes, siteProfiles: feedSiteProfiles(env) };
+}
+
+/**
+ * SELFHOST_DESKTOP_FEED_SITE_PROFILES: comma list of `<profileId>:<ownerOrgId>`
+ * entries offered to every workspace on the deployment (docs/desktop-feed.md,
+ * Site-wide profiles). The owner pins who may register and publish the id.
+ * Unset or blank: none. An empty or malformed entry, an id that is not
+ * ^[a-z0-9]{1,32}$, an owner that is not a UUID, or one id pinned to two
+ * owners is a startup error; errors never echo the value.
+ */
+function feedSiteProfiles(env: Env): Record<string, string> {
+  const raw = env.SELFHOST_DESKTOP_FEED_SITE_PROFILES?.trim();
+  if (!raw) return {};
+  const sites: Record<string, string> = {};
+  for (const entry of raw.split(",")) {
+    const match = /^([a-z0-9]{1,32}):([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/.exec(entry.trim());
+    if (!match) {
+      throw new Error(
+        "SELFHOST_DESKTOP_FEED_SITE_PROFILES must be a comma list of <profileId>:<ownerOrgId> with ids matching ^[a-z0-9]{1,32}$ and UUID owners",
+      );
+    }
+    const [, id, owner] = match as unknown as [string, string, string];
+    const organizationId = owner.toLowerCase();
+    if (sites[id] !== undefined && sites[id] !== organizationId) {
+      throw new Error("SELFHOST_DESKTOP_FEED_SITE_PROFILES pins one profile id to two organizations");
+    }
+    sites[id] = organizationId;
+  }
+  return sites;
 }
 const UPLOAD_ROLE_ARN = /^arn:aws(-[a-z]+)*:iam::\d{12}:role\/[\w+=,.@/-]{1,512}$/;
 const UPLOAD_KMS_KEY_ARN = /^arn:aws(-[a-z]+)*:kms:[a-z0-9-]+:\d{12}:key\/[0-9a-f-]{36}$/;
