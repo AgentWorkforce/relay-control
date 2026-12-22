@@ -446,12 +446,13 @@ paths:
                     fields:
                       type: object
                       maxProperties: 32
-                      description: "Filterable and display fields, sent in the wake payload. At most 8 KiB in total, 1024 bytes per string, 64 items per list and 256 bytes per list item. The names agent, summary and text are reserved."
+                      description: "Filterable and display fields, sent in the wake payload. At most 8 KiB in total, 1024 bytes per string, 128 items per list and 256 bytes per list item. A longer string in a field no filter reads is left out and data.truncated is set to true; in a field a filter reads it is refused. The names agent, summary, text and truncated are reserved."
                       additionalProperties:
                         oneOf:
                           - { type: [string, number, boolean, "null"] }
-                          - { type: array, maxItems: 64, items: { type: string } }
-                    summary: { type: string, minLength: 1, description: "Cut to 200 characters." }
+                          - { type: array, maxItems: 128, items: { type: string } }
+                    summary: { type: string, minLength: 1, description: "Cut to 200 characters, which sets data.truncated." }
+                    truncated: { type: boolean, description: "True when the publisher left out or cut something in fields or summary. Sent to the chat as data.truncated, which Control also sets when it shortens the event itself, and left out otherwise. Does not count towards the limits." }
                     detail: { type: object, description: "Returned by get_event only. At most 64 KiB." }
                     recordRef:
                       type: object

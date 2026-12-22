@@ -316,3 +316,9 @@ The final0152 candidate additionally adds the defaulted boolean
 becoming a cursor-replay wake. Regeneration used the same isolated PostgreSQL15
 harness. Relative to the preceding candidate, exactly one new column entry and
 the unmerged0152 hash change; all earlier migration hashes/entries are unchanged.
+
+0156 adds first-known delivery failure age in `mcp_chat_event_failures`: six
+catalogue objects (one table, two columns, two constraints and one index).
+Its event foreign key cascades on journal retention or grant deletion. The
+isolated PostgreSQL15 candidate changes no prior object or migration hash.
+The separate table preserves migration ordering for the staged replay column.

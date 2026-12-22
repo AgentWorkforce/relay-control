@@ -11,7 +11,17 @@ export const RELAY_CHANNEL_MESSAGE_EVENT = "relay.channel_message";
 export const RETRY_BACKOFF_SECONDS = [5, 30, 120, 600, 1800, 3600, 7200, 14_400, 28_800, 43_200, 86_400] as const;
 export const MAX_DELIVERY_ATTEMPTS = RETRY_BACKOFF_SECONDS.length + 1;
 export const MAX_EVENT_BODY_BYTES = 256 * 1024;
-export function deliveryRetryDelay(attempts: number): number {
+export const SHEPHERD_MAX_DELIVERY_ATTEMPTS = 8;
+// Main's original eight sends take 508 seconds before their final failure.
+export const SHEPHERD_DELIVERY_ALERT_MS = 508_000;
+export function isShepherdWake(event: { name: string; data: Record<string, unknown> }): boolean {
+  return event.name === RELAY_MESSAGE_EVENT && event.data.shepherdWake === true;
+}
+export function deliveryAttemptLimit(event: { name: string; data: Record<string, unknown> }): number {
+  return isShepherdWake(event) ? SHEPHERD_MAX_DELIVERY_ATTEMPTS : MAX_DELIVERY_ATTEMPTS;
+}
+export function deliveryRetryDelay(attempts: number, event?: { name: string; data: Record<string, unknown> }): number {
+  if (event && isShepherdWake(event)) return 2_000 * 2 ** attempts;
   return (RETRY_BACKOFF_SECONDS[Math.max(0, Math.min(attempts - 1, RETRY_BACKOFF_SECONDS.length - 1))] ?? 86_400) * 1000;
 }
 export const CHECK_TTL_MS = 10 * 60_000;

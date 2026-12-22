@@ -53,8 +53,8 @@ provider credential is included. Never infer full coverage from a working DM.
 
 Enable repository discovery on a binding by setting workflow to pulls for a
 PR-based repository or branches for the Relay App review branch workflow.
-Omitting workflow keeps GitHub polling disabled. Grant the workspace GitHub
-connection read access to the selected repository before turning it on.
+Omitting workflow keeps GitHub polling disabled. Before enabling it, provide
+access with the dedicated read-only App below or the workspace GitHub connection.
 A public REST response alone cannot supply authenticated GraphQL results.
 
 The worker checks authorization and the primary subscription, releases its
@@ -75,3 +75,50 @@ review evidence before declaring work ready. Pagination across moving
 refs is not an atomic snapshot. Entries missing from later pages might
 have closed, moved, been deleted or changed visibility. Recheck the source
 directly. No watcher writes task state or authorizes a landing.
+
+## Dedicated GitHub App for shepherd reads
+
+An operator can configure a separate installation for `shepherd_github`
+and the reconciliation worker. It does not change Relay Tasks, launch,
+the workspace GitHub connection or the credential broker. Leave all five
+settings absent to retain the existing workspace reader.
+
+| Operator setting | Value |
+| --- | --- |
+| `SELFHOST_SHEPHERD_GITHUB_APP_ID` | Numeric App ID |
+| `SELFHOST_SHEPHERD_GITHUB_APP_INSTALLATION_ID` | Numeric ID of the installation covering the selected repositories |
+| `SELFHOST_SHEPHERD_GITHUB_APP_PRIVATE_KEY_FILE` | Path to the mounted RSA private key, at least 2048 bits |
+| `SELFHOST_SHEPHERD_GITHUB_APP_ALLOWLIST` | JSON array of exact workspace ID, repository ID and slug triples |
+| `SELFHOST_SHEPHERD_GITHUB_APP_OPTIONAL_READS` | Optional comma-separated subset of `actions,deployments`. Both default off. |
+
+Example allowlist with synthetic identifiers
+
+```json
+[{"workspaceId":"12345678-1234-4234-8234-123456789abc","repoId":"12","repo":"example/repo"}]
+```
+
+Disabling OAuth or Events leaves these settings dormant, including the
+signing key file. With both enabled, each entry must match a configured
+`SELFHOST_REPO_SHEPHERDS` binding.
+Missing inputs, malformed keys, duplicate rows and unmatched allowlist
+entries stop startup. In App mode a binding omitted from the allowlist
+cannot read GitHub. A denied or failed mint never retries with the
+workspace credential or public API. An excluded repository returns
+`shepherd_repo_denied` in the tool and the watch checkpoint. Check the
+allowlist and pinned identity. After access is restored, a complete
+successful sweep clears the fault. Historical observations remain visible.
+
+Install the App with read access to contents, issues, pull requests,
+checks and commit statuses. Metadata read is implicit. Enable optional
+reads only where the installation grants them. With Actions disabled,
+`runs`, `run` and `jobs` return `github_actions_unavailable`. With deployments
+disabled, `deployments` and `deployment_statuses` return
+`github_deployments_unavailable`.
+
+Each token requests one numeric repository ID and the selected read
+permissions. The server checks the returned permissions, independently
+lists accessible repositories, and rejects unexpected access. It attempts
+to revoke any token that fails scope validation. Tokens are never written
+to the ledger. After rollout, verify `shepherd_github` with action `repo`
+from each pinned chat and verify the watch checkpoint after one sweep.
+An incomplete read cannot establish readiness.
