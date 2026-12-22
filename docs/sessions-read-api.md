@@ -377,7 +377,10 @@ with workspace groups and people) or `narrower` (a workspace owner or admin:
 only remove or reduce grants). It is null when relaygate does not say, or
 names anything else; a client then keeps its earlier behaviour. Write answers
 do not carry it. It is not a history row's `actor`, the person who made a
-change.
+change. Over MCP only `admin` can change access: `set_session_access` names no
+workspace directory, so relaygate refuses an owner's change, and relaygate
+grants the narrower power only to a desktop or browser sign-in, never to
+reader kind `mcp`. An owner shares from the dashboard or desktop.
 
 ### Share a session with a workspace group
 
