@@ -1,0 +1,165 @@
+{
+  "package": "@relayfile/mcp-events",
+  "version": "0.3.0",
+  "catalogVersion": "705d51c5e1e3ebf7a101ca84efcf8a4946702ea26668a801d8d3a0374ed84109",
+  "cases": {
+    "github.pull_request": {
+      "sourceId": "github:published-output-1",
+      "match": {
+        "repo": "acme/api",
+        "pullNumber": 1,
+        "event": "pull_request",
+        "action": "opened"
+      },
+      "arguments": {
+        "repo": "acme/api"
+      }
+    },
+    "github.issue": {
+      "sourceId": "github:published-output-1",
+      "match": {
+        "repo": "acme/api",
+        "issueNumber": 1,
+        "event": "issues",
+        "action": "opened",
+        "actor": null,
+        "title": "Issue",
+        "url": "https://github.com/acme/api/issues/1",
+        "labels": [],
+        "label": null,
+        "summary": "someone opened issue acme/api#1 \"Issue\""
+      },
+      "arguments": {
+        "repo": "acme/api"
+      }
+    },
+    "github.branch": {
+      "sourceId": "github:published-output-1",
+      "match": {
+        "repo": "acme/api",
+        "branch": "topic",
+        "action": "created",
+        "actor": null,
+        "headSha": "abc",
+        "previousSha": null,
+        "url": "https://github.com/acme/api/tree/topic",
+        "summary": "someone created branch topic in acme/api"
+      },
+      "arguments": {
+        "repo": "acme/api"
+      }
+    },
+    "slack.message.created": {
+      "sourceId": "slack:c6852c80e120f6a580d954054d1512e235289b32",
+      "match": {
+        "channel": "C12345678",
+        "channelName": null,
+        "mention": false,
+        "connectionId": "11111111-1111-4111-8111-111111111111"
+      },
+      "arguments": {
+        "channel": "c12345678"
+      }
+    },
+    "notion.page.updated": {
+      "sourceId": "notion:8854ae01355f2111ac8e16537278ca04801e22d0",
+      "match": {
+        "pageId": "0123456789abcdef0123456789abcdef",
+        "databaseId": null,
+        "connectionId": "11111111-1111-4111-8111-111111111111",
+        "url": "https://notion.so/page",
+        "eventType": "page.content_updated",
+        "summary": "Updated: Plan"
+      },
+      "arguments": {
+        "page": "0123456789abcdef0123456789abcdef"
+      }
+    },
+    "linear.issue": {
+      "sourceId": "linear:4e63769611cd591d9b9732fac11b68125e5740d0",
+      "match": {
+        "id": "i",
+        "issueId": "i",
+        "identifier": "ENG-1",
+        "projectId": "p",
+        "connectionId": "11111111-1111-4111-8111-111111111111",
+        "action": "update",
+        "title": "Issue",
+        "url": null,
+        "summary": "ENG-1 issue updated: Issue"
+      },
+      "arguments": {
+        "issue": "i"
+      }
+    },
+    "linear.comment": {
+      "sourceId": "linear:5c9b4de479ecce9fff1f0184fba7ce953ef90ac6",
+      "match": {
+        "id": "c",
+        "issueId": "i",
+        "identifier": null,
+        "projectId": "p",
+        "connectionId": "11111111-1111-4111-8111-111111111111",
+        "action": "create",
+        "title": null,
+        "url": null,
+        "summary": "i comment created: Body"
+      },
+      "arguments": {
+        "issue": "i"
+      }
+    },
+    "jira.issue": {
+      "sourceId": "jira:83b1d890bda92a8c6c80aa57d77e092f8b2fb7c0",
+      "match": {
+        "id": "i",
+        "issueId": "i",
+        "issueKey": "ENG-1",
+        "projectId": "p",
+        "projectKey": null,
+        "connectionId": "11111111-1111-4111-8111-111111111111",
+        "action": "updated",
+        "title": "Issue",
+        "url": null,
+        "summary": "ENG-1 issue updated: Issue"
+      },
+      "arguments": {
+        "issue": "i"
+      }
+    },
+    "jira.comment": {
+      "sourceId": "jira:4af5807cb55f6a1258ebcc9c23fcdee93e10361f",
+      "match": {
+        "id": "c",
+        "issueId": "i",
+        "issueKey": null,
+        "projectId": "p",
+        "projectKey": null,
+        "connectionId": "11111111-1111-4111-8111-111111111111",
+        "action": "created",
+        "title": null,
+        "url": null,
+        "summary": "i comment created: Body"
+      },
+      "arguments": {
+        "issue": "i"
+      }
+    },
+    "gitlab.merge_request": {
+      "sourceId": "gitlab:7d5eec9c26e99efc4b1b77b72ed711a59088e614",
+      "match": {
+        "project": "acme/api",
+        "mergeRequest": 1,
+        "action": "open",
+        "title": "Change",
+        "url": "https://gitlab.com/acme/api/-/merge_requests/1",
+        "actor": null,
+        "connectionId": "11111111-1111-4111-8111-111111111111",
+        "summary": "someone opened acme/api!1: Change"
+      },
+      "arguments": {
+        "project": "acme/api"
+      }
+    }
+  }
+}
