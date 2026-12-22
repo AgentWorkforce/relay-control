@@ -13,9 +13,9 @@ Before issuance, replace the compiled development public key with the
 issuer's Ed25519 public key. Keep signing keys outside the product.
 
 Pass a configured token, expected organization ID, canonical IDs of active
-human members across the deployment (`activeHumanIds`), and optionally
-canonical IDs of active production agents (`activeAgentIds`). Exclude bots,
-pending invites and service accounts from `activeHumanIds`, and exclude
+human members in production (`activeHumanIds`), and optionally canonical IDs of
+active production agents (`activeAgentIds`). Exclude bots, pending invites,
+service accounts and non-production users from `activeHumanIds`, and exclude
 non-production agents from `activeAgentIds` before calling. Duplicate IDs
 count once. The checker cannot reconcile separate offline deployments.
 Organizations must account for affiliated deployments when applying the shared
