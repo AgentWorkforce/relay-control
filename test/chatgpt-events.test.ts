@@ -7,8 +7,9 @@ import test from "node:test";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { encryptSecret, hashSecret } from "../src/crypto.js";
-import { deliveryRetryDelay, MAX_DELIVERY_ATTEMPTS } from "../src/mcp/chatgpt-events/protocol.js";
+import { deliveryAttemptLimit, deliveryRetryDelay, MAX_DELIVERY_ATTEMPTS, SHEPHERD_DELIVERY_ALERT_MS } from "../src/mcp/chatgpt-events/protocol.js";
 import { ChatEventsWorker } from "../src/mcp/chatgpt-events/worker.js";
+import { ShepherdReconciler } from "../src/shepherd/reconcile.js";
 import { acceptProviderEnvelope, PROVIDER_EVENTS_PATH } from "../src/mcp/chatgpt-events/provider-ingest.js";
 import { githubPullRequestEventFrom } from "../src/mcp/chatgpt-events/github-pull-request.js";
 import { slackMessageCreatedEventFrom } from "../src/mcp/chatgpt-events/slack-message.js";
@@ -1486,4 +1487,135 @@ test("a receiver stop restores an older live callback and preserves other in-fli
   await f.dm(DEFAULT_AGENT, "fallback works");
   await f.worker.runOnce();
   assert.equal(f.callbacks.at(-1)?.path, "/older");
+});
+
+
+async function shepherdFixture(t: test.TestContext) {
+  const f = await providerFixture(t);
+  const agent = "gpt-repo-example";
+  await f.name("work", agent);
+  const { enrollment } = await f.tool("relay_events_status", {}, "work");
+  const [binding] = parseShepherds(JSON.stringify([{ ...enrollment, repo: "acme/repo", repoId: "42" }]));
+  f.shepherds.push(binding!);
+  const subscription = await f.subscribe("shepherd", {}, "work");
+  return { ...f, agent, binding: binding!, subscription, reconciler: new ShepherdReconciler(f.database, f.shepherds) };
+}
+
+test("a twelve-hour outage leaves no old shepherd wakes to send after recovery", async t => {
+  const f = await shepherdFixture(t);
+  for (let task = 0; task < 3; task++) await f.tool("shepherd_ledger", { action: "create", workKey: `overdue-${task}`,
+    source: "fixture", title: "Overdue", doneWhen: "Verified", nextStep: "Check", dueAt: f.clock().toISOString() }, "work");
+  f.callback.status = 503;
+  const start = f.clock().getTime();
+  for (let hour = 0; hour < 12; hour++) {
+    await f.reconciler.runOnce(f.clock());
+    for (let attempt = 1; attempt <= 8; attempt++) {
+      await f.worker.deliver();
+      if (attempt < 8) f.advance(2_000 * 2 ** attempt);
+    }
+    f.advance(start + (hour + 1) * 3_600_000 - f.clock().getTime());
+  }
+  const rows = (await f.database.query<{ status: string; attempts: number }>("SELECT status, attempts FROM mcp_chat_event_deliveries")).rows;
+  assert.ok(rows.length > 3, "the real reconciler queued repeated overdue-task wakes during the outage");
+  assert.ok(rows.every(row => row.status === "failed" && row.attempts === 8));
+  const sent = f.callbacks.length;
+  f.callback.status = 202;
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, sent, "recovery sends zero stale shepherd wakes, as main does");
+  assert.equal(deliveryAttemptLimit({ name: "relay.message", data: {} }), 12);
+  assert.equal(deliveryAttemptLimit({ name: "github.pull_request", data: { shepherdWake: true } }), 12);
+});
+
+test("provider failures alert once after the old failure window while delivery still retries", async t => {
+  const f = await shepherdFixture(t);
+  await f.sub("github.pull_request", { repo: "acme/repo" }, "provider-health", "work");
+  assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId, { sourceId: "late-provider",
+    fields: { repo: "acme/repo", pullNumber: 7, event: "pull_request", action: "opened", messageId: "late-provider" } })), [202, { queued: 1 }]);
+  await f.database.query("UPDATE mcp_chat_events SET created_at = $1", [new Date(f.clock().getTime() - 3_600_000)]);
+  f.callback.status = 503;
+  await f.worker.deliver();
+  const provider = f.callbacks[0]!.eventId;
+  const first = (await f.database.query<{ first_failed_at: Date }>("SELECT first_failed_at FROM mcp_chat_event_failures WHERE event_id = $1", [provider])).rows[0]!;
+  assert.equal(+new Date(first.first_failed_at), +f.clock());
+  assert.deepEqual(await f.reconciler.runOnce(f.clock()), [{ health: "ok", queued: 0 }], "old creation time is not first failure age");
+  f.advance(SHEPHERD_DELIVERY_ALERT_MS - 1);
+  assert.deepEqual(await f.reconciler.runOnce(f.clock()), [{ health: "ok", queued: 0 }]);
+  f.advance(1);
+  assert.deepEqual(await f.reconciler.runOnce(f.clock()), [{ health: "delivery_failed", queued: 1 }]);
+  assert.equal((await f.database.query("SELECT status FROM mcp_chat_event_deliveries WHERE event_id = $1", [provider])).rows[0]?.status, "pending");
+  assert.deepEqual(await f.reconciler.runOnce(f.clock()), [{ health: "delivery_failed", queued: 0 }]);
+  await f.worker.deliver(); // Both the provider and the alert fail again.
+  f.advance(SHEPHERD_DELIVERY_ALERT_MS);
+  assert.deepEqual(await f.reconciler.runOnce(f.clock()), [{ health: "delivery_failed", queued: 0 }]);
+  const alerts = (await f.database.query<{ payload: { detail: { failedProviderEventIds?: string[] } } }>(
+    "SELECT payload FROM mcp_chat_events WHERE payload->'data'->'shepherdWake' = 'true'::jsonb")).rows;
+  assert.equal(alerts.length, 1, "neither a retry nor a failing wake creates another alert");
+  assert.deepEqual(alerts[0]!.payload.detail.failedProviderEventIds, [provider]);
+  await f.database.query("DELETE FROM mcp_chat_events WHERE grant_id = $1", [f.owner.grantId]);
+  assert.equal((await f.database.query("SELECT count(*)::int AS count FROM mcp_chat_event_failures")).rows[0]?.count, 0, "retention removes failure-age metadata");
+});
+
+test("handover does not restart an exhausted shepherd wake but keeps ordinary retry work", async t => {
+  const f = await shepherdFixture(t);
+  await f.tool("shepherd_ledger", { action: "create", workKey: "handover", source: "fixture", title: "Overdue",
+    doneWhen: "Verified", nextStep: "Check", dueAt: f.clock().toISOString() }, "work");
+  f.advance(20 * 60_000);
+  await f.reconciler.runOnce(f.clock());
+  await f.dm(f.agent, "ordinary queued work");
+  f.callback.status = 503;
+  await f.worker.runOnce();
+  const events = (await f.database.query<{ id: string; payload: { data: { shepherdWake?: boolean } } }>("SELECT id, payload FROM mcp_chat_events")).rows;
+  const wake = events.find(e => e.payload.data.shepherdWake)!;
+  const ordinary = events.find(e => !e.payload.data.shepherdWake)!;
+  await f.database.query("UPDATE mcp_chat_event_deliveries SET status = 'pending', attempts = 8, next_attempt_at = $1", [f.clock()]);
+  f.advance();
+  const next = await f.subscribe("successor", {}, "work");
+  const copied = (await f.database.query<{ event_id: string; attempts: number }>(
+    "SELECT event_id, attempts FROM mcp_chat_event_deliveries WHERE subscription_id = $1", [next.id])).rows;
+  assert.deepEqual(copied, [{ event_id: ordinary.id, attempts: 8 }]);
+  assert.ok(!copied.some(e => e.event_id === wake.id));
+  f.callback.status = 202;
+  const sent = f.callbacks.length;
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.slice(sent).map(e => e.eventId), [ordinary.id]);
+});
+
+test("a claimed callback cannot send after only its chat identity changes", async t => {
+  const f = await fixture(t);
+  await f.name("first");
+  await f.name("second");
+  const sub = await f.subscribe("same-inbox-binding", {}, "first");
+  const second = (await f.database.query<{ id: string }>(`SELECT i.id FROM mcp_chat_identities i
+    JOIN mcp_chat_event_subscriptions s ON s.grant_id = i.grant_id AND s.participant_id = i.participant_id
+    WHERE s.id = $1 AND i.id <> s.chat_identity_id`, [sub.id])).rows[0]!;
+  await f.dm(NAMED, "queued for first chat binding");
+  const query = f.database.query.bind(f.database);
+  let changed = false;
+  t.mock.method(f.database, "query", async (sql: string, params: unknown[] = []) => {
+    if (!changed && sql.includes("SELECT s.grant_id") && sql.includes("AND d.attempts = $4")) {
+      changed = true;
+      await query("UPDATE mcp_chat_event_subscriptions SET chat_identity_id = $2 WHERE id = $1", [sub.id, second.id]);
+    }
+    return query(sql, params);
+  });
+  await f.worker.runOnce();
+  assert.equal(changed, true);
+  assert.deepEqual(f.callbacks, [], "same participant and destination do not authorize the old chat claim");
+});
+
+
+for (const code of [410, 413]) test(`a shepherd wake retains main's retry policy for HTTP ${code}`, async t => {
+  const f = await shepherdFixture(t);
+  await f.tool("shepherd_ledger", { action: "create", workKey: "refused-wake", source: "fixture", title: "Overdue",
+    doneWhen: "Verified", nextStep: "Check", dueAt: f.clock().toISOString() }, "work");
+  f.advance(20 * 60_000);
+  await f.reconciler.runOnce(f.clock());
+  f.callback.status = code;
+  for (let attempt = 1; attempt <= 8; attempt++) {
+    await f.worker.deliver();
+    assert.equal((await f.status(f.subscription.id)).status, "active", "a synthetic wake cannot stop ordinary inbox deliveries");
+    if (attempt < 8) f.advance(2_000 * 2 ** attempt);
+  }
+  assert.equal(f.callbacks.length, 8);
+  assert.equal((await f.database.query("SELECT status FROM mcp_chat_event_deliveries")).rows[0]?.status, "failed");
 });

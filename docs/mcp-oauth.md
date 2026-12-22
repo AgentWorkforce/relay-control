@@ -564,8 +564,13 @@ switch is read on every request and is on when unset.
 
 #### Event delivery retries and rollback
 
-The Events pump makes at most twelve attempts, waiting after each completed
-attempt. A DM callback's HTTP 410 stops that subscription and restores an
+Ordinary MCP event deliveries make at most twelve attempts, waiting after each
+completed attempt. Repository reconciliation wakes retain the original eight
+attempts and exponential delays (4, 8, 16, 32, 64, 128 and 256 seconds). Their
+failed-delivery monitor also reports a provider event still retrying 508 seconds
+after its first known failure. Failure-age metadata is deleted with its event;
+a retry or a failing reconciliation wake does not create another missed-event
+alert. A DM callback's HTTP 410 stops that subscription and restores an
 eligible older callback; reconnect explicitly to resume the stopped callback.
 HTTP 413 and bodies above 256 KiB fail only that delivery. Refused channel
 posts never stop the chat's DMs; channel 4xx responses except 408 and 429 are

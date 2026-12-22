@@ -5,7 +5,7 @@ import { encryptSecret, hashSecret, secureEqual, type EncryptionKeyring } from "
 import type { Database, SqlExecutor } from "../../database.js";
 import type { McpOAuthConnection } from "../oauth/admission.js";
 import { chatIdentityForSession, chatIdentityStillBound, chatListenKey, MAX_CHAT_NAMES, resolveStickyChatIdentity, type ChatIdentity } from "./identities.js";
-import { ChatEventsError, MCP_EVENTS_ERRORS, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_MESSAGE_EVENT, parseSubscription, senderFilterKey, withoutSelfSenderFilter } from "./protocol.js";
+import { ChatEventsError, MCP_EVENTS_ERRORS, CHECK_TTL_MS, DAY_MS, deliveryAttemptLimit, RELAY_MESSAGE_EVENT, parseSubscription, senderFilterKey, withoutSelfSenderFilter } from "./protocol.js";
 import { GITHUB_PULL_REQUEST_EVENT, GITHUB_PULL_REQUEST_NEXT_STEPS } from "./github-pull-request.js";
 import { SLACK_CHANNEL_NAME_REASON, SLACK_MESSAGE_CREATED_EVENT, SLACK_MESSAGE_CREATED_NEXT_STEPS, storedBySlackChannelName } from "./slack-message.js";
 import { MCP_RELAY_SCOPE } from "../oauth/protocol.js";
@@ -299,26 +299,31 @@ export class ChatEvents {
   private async handover(tx: SqlExecutor, from: string[], target: Subscription | null, now: Date, participant = target?.participant_id) {
     // Transition the source rows first. A sender can claim before this
     // statement or after it, but it cannot claim a row we also copy.
-    const moved = await tx.query<{ event_id: string; attempts: number; check_subscription_id: string | null; sender: string | null }>(
+    const moved = await tx.query<{ event_id: string; attempts: number; check_subscription_id: string | null; sender: string | null; payload: RelayEvent }>(
       `UPDATE mcp_chat_event_deliveries d SET status = 'failed' FROM mcp_chat_events e
         WHERE e.id = d.event_id AND d.subscription_id = ANY($1::text[]) AND d.status = 'pending'
           AND ($2::uuid IS NULL OR e.participant_id = $2)
-        RETURNING d.event_id, d.attempts, e.check_subscription_id, e.payload->'data'->>'from' AS sender`,
+        RETURNING d.event_id, d.attempts, e.check_subscription_id, e.payload, e.payload->'data'->>'from' AS sender`,
       [from, participant ?? null]);
     if (!target) return;
     const filter = withoutSelfSenderFilter(target.sender_filter, target.agent_name);
     const matching = moved.rows.filter(row => !row.check_subscription_id
       && (!filter || (row.sender && senderFilterKey(row.sender) === senderFilterKey(filter))));
     if (!matching.length) return;
-    const byEvent = new Map<string, number>();
-    for (const row of matching) byEvent.set(row.event_id, Math.max(byEvent.get(row.event_id) ?? 0, row.attempts));
-    await tx.query(`INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at, attempts)
-      SELECT id, $2::text, $3::timestamptz, attempts FROM unnest($1::text[], $4::int[]) AS delivery(id, attempts)
-      ON CONFLICT (event_id, subscription_id) DO UPDATE SET status = 'pending',
-        next_attempt_at = EXCLUDED.next_attempt_at,
-        attempts = GREATEST(mcp_chat_event_deliveries.attempts, EXCLUDED.attempts)
-      WHERE mcp_chat_event_deliveries.status = 'failed' AND mcp_chat_event_deliveries.attempts < $5`,
-    [[...byEvent.keys()], target.id, now, [...byEvent.values()], MAX_DELIVERY_ATTEMPTS]);
+    for (const limit of new Set(matching.map(row => deliveryAttemptLimit(row.payload)))) {
+      const byEvent = new Map<string, number>();
+      for (const row of matching) if (deliveryAttemptLimit(row.payload) === limit && row.attempts < limit) {
+        byEvent.set(row.event_id, Math.max(byEvent.get(row.event_id) ?? 0, row.attempts));
+      }
+      if (!byEvent.size) continue;
+      await tx.query(`INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at, attempts)
+        SELECT id, $2::text, $3::timestamptz, attempts FROM unnest($1::text[], $4::int[]) AS delivery(id, attempts)
+        ON CONFLICT (event_id, subscription_id) DO UPDATE SET status = 'pending',
+          next_attempt_at = EXCLUDED.next_attempt_at,
+          attempts = GREATEST(mcp_chat_event_deliveries.attempts, EXCLUDED.attempts)
+        WHERE mcp_chat_event_deliveries.status = 'failed' AND mcp_chat_event_deliveries.attempts < $5`,
+      [[...byEvent.keys()], target.id, now, [...byEvent.values()], limit]);
+    }
   }
 
   async retryReplaced(tx: SqlExecutor, grant: string, subId: string, participant: string, now: Date) {
