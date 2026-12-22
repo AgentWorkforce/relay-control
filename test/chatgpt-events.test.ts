@@ -796,7 +796,7 @@ test("a signed challenge must succeed before subscription and only verified call
     name: "relay.message", arguments: {},
     delivery: { url: "https://connectors.api.openai.com/probe", secret: WEBHOOK_SECRET },
   });
-  assert.deepEqual(refused.error, { code: -32015, message: "CallbackEndpointError", data: { reason: "challenge_failed" } });
+  assert.deepEqual(refused.error, { code: -32015, message: "The callback answered the verification request without echoing its challenge, so no subscription was created.", data: { reason: "challenge_failed", stage: "callback_verification", retryable: false } });
   assert.equal((await f.database.query("SELECT id FROM mcp_chat_event_subscriptions")).rows.length, 0);
   f.verification.fail = false;
   const sub = await f.subscribe("probe");
@@ -816,6 +816,8 @@ test("MCP Events subscription errors match the Cloud protocol fixtures", async t
     const response = await f.requestRpc("events/subscribe", item.params);
     assert.equal(response.error?.code, item.error.code, item.label);
     assert.equal(response.error?.message, item.error.message, item.label);
+    assert.equal(response.error?.data?.stage, item.label.includes("delivery") ? "delivery" : "arguments", item.label);
+    assert.equal(response.error?.data?.retryable, false, item.label);
     for (const [key, value] of Object.entries(item.error.data)) {
       assert.deepEqual(response.error?.data?.[key], value, `${item.label}: ${key}`);
     }

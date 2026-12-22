@@ -4,7 +4,7 @@ import { decryptSecret, encryptSecret, hashSecret, secureEqual, type EncryptionK
 import type { Database, SqlExecutor } from "../../database.js";
 import type { McpOAuthConnection } from "../oauth/admission.js";
 import { chatIdentityForSession, chatIdentityStillBound, chatListenKey, MAX_CHAT_NAMES, resolveStickyChatIdentity, type ChatIdentity } from "./identities.js";
-import { ChatEventsError, MCP_EVENTS_ERRORS, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_MESSAGE_EVENT, parseSubscription, senderFilterKey, withoutSelfSenderFilter, type ChatEventName } from "./protocol.js";
+import { ChatEventsError, MCP_EVENTS_ERRORS, throwAtSubscribeStage, type SubscribeStage, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_MESSAGE_EVENT, parseSubscription, senderFilterKey, withoutSelfSenderFilter, type ChatEventName } from "./protocol.js";
 import { GITHUB_PULL_REQUEST_EVENT, GITHUB_PULL_REQUEST_NEXT_STEPS } from "./github-pull-request.js";
 import { SLACK_MESSAGE_CREATED_EVENT, SLACK_MESSAGE_CREATED_NEXT_STEPS } from "./slack-message.js";
 import { MCP_RELAY_SCOPE } from "../oauth/protocol.js";
@@ -122,11 +122,14 @@ export class ChatEvents {
 
   async subscribe(oauth: McpOAuthConnection, params: Record<string, unknown>, relay: string, session: string | null,
     openDefault: () => Promise<ChatInbox>) {
+    let stage: SubscribeStage = "arguments";
+    try {
     const args = parseSubscription(params, true);
     if (args.name !== RELAY_MESSAGE_EVENT && !this.providerEventsEnabled) {
       throw new ChatEventsError("No event by that name. events/list returns the events this server offers.", MCP_EVENTS_ERRORS.notFound, { kind: "event", name: args.name });
     }
     const { id, callbackHash } = subscriptionKey(oauth.access.grantId, args);
+    stage = "callback_verification";
     await this.verifier.verify(oauth.access.grantId, id, args.url, args.secret);
     const relayWake = args.name === RELAY_MESSAGE_EVENT;
     // The callback identifies a ChatGPT automation across refreshes, even
@@ -135,6 +138,7 @@ export class ChatEvents {
     // Only enroll when the in-transaction resolution actually needs it.
     let defaultInbox: ChatInbox | undefined;
     for (;;) {
+      stage = "identity";
       const result = await this.withGrant(oauth, async (tx, grant, now) => {
         const prior = (await tx.query<Subscription>("SELECT * FROM mcp_chat_event_subscriptions WHERE id = $1 AND grant_id = $2",
           [id, grant])).rows[0];
@@ -153,6 +157,7 @@ export class ChatEvents {
         const legacy = prior && !prior.chat_identity_id && !requestIdentity && identity
           && prior.agent_name === inbox.name && (!args.chat || !secureEqual(args.chat, chatListenKey(this.keyring, identity.session_hash)));
         const binding = identity && !legacy ? identity.id : null;
+        stage = "quota";
         // Expired callbacks can re-subscribe. Keep a bounded set of live and
         // superseded callbacks and their history on one grant.
         await tx.query("DELETE FROM mcp_chat_event_subscriptions WHERE grant_id = $1 AND refresh_before < $2 AND NOT retired",
@@ -170,6 +175,7 @@ export class ChatEvents {
             AND status <> 'cancelled' AND NOT retired AND id <> $2`, [grant, id])).rows[0]!.count;
           if (count >= MAX_CALLBACKS_PER_GRANT) return { full: true, limit: MAX_CALLBACKS_PER_GRANT } as const;
         }
+        stage = "create";
         const refreshBefore = new Date(now.getTime() + args.ttlMs);
         const moved = prior && prior.participant_id !== inbox.id;
         const wasExpired = prior && new Date(prior.refresh_before) <= now;
@@ -194,8 +200,10 @@ export class ChatEvents {
         return { id, refreshBefore: refreshBefore.toISOString(), truncated: false, cursor: null };
       });
       if (result) return result;
+      stage = "inbox";
       defaultInbox = await openDefault();
     }
+    } catch (error) { throwAtSubscribeStage(error, stage); }
   }
 
   async unsubscribe(oauth: McpOAuthConnection, params: Record<string, unknown>) {

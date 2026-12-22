@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { CallbackError, CallbackVerifier } from "../src/mcp/chatgpt-events/callback.js";
 import type { LookupOptions } from "node:dns";
 import { chatGptCallbackHost, isPublicIpAddress, validatingCallbackLookup } from "../src/mcp/chatgpt-events/callback-policy.js";
 
@@ -35,4 +36,39 @@ test("socket lookup rejects mixed DNS answers and pins public IPv6 answers", asy
 test("ChatGPT callback host restriction remains independent of public DNS policy", () => {
   for (const host of ["chatgpt.com", "connectors.api.openai.com", "sub.chatgpt.com"]) assert.equal(chatGptCallbackHost(host), true);
   for (const host of ["example.com", "openai.com.evil.example", "evilopenai.com"]) assert.equal(chatGptCallbackHost(host), false);
+});
+
+test("verification refusals use Cloud retryability categories without leaking transport errors", async () => {
+  const secret = "whsec_" + Buffer.alloc(32, 7).toString("base64");
+  for (const [status, reason, retryable] of [[408, "http_4xx", true], [429, "http_4xx", true], [403, "http_4xx", false], [503, "http_5xx", true], [302, "challenge_failed", false]] as const) {
+    const verifier = new CallbackVerifier(async () => new Response(null, { status }));
+    await assert.rejects(verifier.verify("grant", "sub", "https://openai.com/hook", secret), error => {
+      assert.ok(error instanceof CallbackError);
+      assert.deepEqual(error.data, { reason, retryable, stage: "callback_verification" });
+      return true;
+    });
+  }
+  const dns = new CallbackVerifier(async () => { throw Object.assign(new Error("secret-in-error"), { code: "ENOTFOUND" }); });
+  await assert.rejects(dns.verify("grant", "sub", "https://openai.com/hook", secret), error => {
+    assert.ok(error instanceof CallbackError);
+    assert.equal(error.data?.retryable, true);
+    assert.equal(error.data?.reason, "connection_refused");
+    assert.doesNotMatch(error.message, /secret-in-error/);
+    return true;
+  });
+});
+
+test("callback verification cache shares principal/url/key but rechecks changed keys", async () => {
+  let challenges = 0;
+  const verifier = new CallbackVerifier(async (_url, init) => {
+    challenges++;
+    return Response.json({ challenge: JSON.parse(String(init?.body)).challenge });
+  });
+  const secret = "whsec_" + Buffer.alloc(32, 7).toString("base64");
+  await verifier.verify("grant-A", "sub-A", "https://openai.com/hook", secret);
+  await verifier.verify("grant-A", "sub-B", "https://openai.com/hook", secret);
+  assert.equal(challenges, 1);
+  await verifier.verify("grant-B", "sub-A", "https://openai.com/hook", secret);
+  await verifier.verify("grant-A", "sub-A", "https://openai.com/hook", "whsec_" + Buffer.alloc(32, 8).toString("base64"));
+  assert.equal(challenges, 3);
 });
