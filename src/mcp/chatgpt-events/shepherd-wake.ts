@@ -8,6 +8,7 @@ import { enqueueHistory } from "../../shepherd/history.js";
 import { toolRecords } from "../../shepherd/history-records.js";
 import type { McpContext } from "../context.js";
 import { relayService } from "../relay-participants.js";
+import { wakeDiagnostic } from "./wake-diagnostic.js";
 import { messageSteps } from "./replies.js";
 import type { ChatIdentity } from "./identities.js";
 import { eventAllowed, type ChatEvents, type StoredRelayEvent } from "./service.js";
@@ -204,16 +205,20 @@ export async function wakeTool(
   session: string,
   tool: string,
   args: Record<string, unknown>,
+  diagnose: boolean,
 ) {
   const oauth = context.oauth!;
   oauth.requireRelayScope = true;
+  let failure: Parameters<typeof wakeDiagnostic>[0] = tool === "get_event" ? "read_invalid" : "reply_invalid";
   try {
     if (tool === "get_event") {
       const input = z.strictObject({ eventId: z.string().regex(/^evt_w[a-f0-9]{32}$/) }).parse(args);
+      failure = "read_error";
       const read = await service.withGrant(oauth, (tx) =>
         lookup(tx, service, context, session, { token: input.eventId }),
       );
-      if (!read)
+      if (!read) {
+        if (diagnose) wakeDiagnostic("read_unavailable");
         return {
           isError: true,
           content: [
@@ -223,10 +228,13 @@ export async function wakeTool(
             },
           ],
         };
+      }
       const { event } = read;
+      if (diagnose) wakeDiagnostic("read_success");
       return { structuredContent: event, content: [{ type: "text", text: JSON.stringify(event) }] };
     }
     const input = reply.parse(args);
+    failure = "reply_error";
     const op = { eventId: input.automatic_event_id };
     const check = async (tx: SqlExecutor) => {
       const found = await lookup(tx, service, context, session, op);
@@ -237,8 +245,10 @@ export async function wakeTool(
         data?.agent !== input.as ||
         data.from !== input.to ||
         data.messageId !== input.reply_to
-      )
+      ) {
+        failure = found ? "reply_refused" : "reply_unavailable";
         throw Error();
+      }
       return found;
     };
     const { row, binding } = await service.withGrant(oauth, check);
@@ -283,8 +293,10 @@ export async function wakeTool(
         console.warn("[shepherd-history] wake reply capture unavailable");
       }
     }
+    if (diagnose) wakeDiagnostic("reply_success");
     return { structuredContent: receipt, content: [{ type: "text", text: JSON.stringify(receipt) }] };
   } catch {
+    if (diagnose) wakeDiagnostic(failure);
     return unavailable();
   }
 }

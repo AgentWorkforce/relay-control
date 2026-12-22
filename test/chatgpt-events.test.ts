@@ -202,6 +202,38 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
     clock: () => now, advance: (ms = 1_000) => { now = new Date(now.getTime() + ms); } };
 }
 
+test("sessionless tools/list exports portable pilot schemas and keeps Unicode key checks on the server", async t => {
+  const { Ajv } = await import("ajv");
+  const { ledgerInput } = await import("../src/shepherd/ledger.js");
+  const f = await fixture(t, undefined, async () => { throw new Error("Unexpected GitHub request"); });
+  await f.name("lead", "gpt-repo-example");
+  const { enrollment } = await f.tool("relay_events_status", {}, "lead");
+  type Tool = {name:string; inputSchema:Record<string,unknown>};
+  const list = async (session?:string):Promise<Tool[]> => (await f.rpc("tools/list", {}, session)).tools;
+  const plain = await list();
+  assert.ok(!plain.some(tool => tool.name.startsWith("shepherd_")));
+  f.shepherds.push(...parseShepherds(JSON.stringify([{...enrollment, repo:"example/repo", repoId:"12",
+    workflow:"pulls", wakeSubscriptionIds:["sub_"+"1".repeat(32)]}])));
+  const pilot = await list();
+  assert.deepEqual(pilot, await list("lead"));
+  assert.deepEqual(pilot.filter(tool => !tool.name.startsWith("shepherd_")), plain);
+  assert.equal(new Set(pilot.map(tool => tool.name)).size, pilot.length);
+  const validator = new Ajv({strict:false, unicodeRegExp:false, validateFormats:false});
+  for (const tool of pilot) {
+    assert.doesNotMatch(JSON.stringify(tool.inputSchema), /\\[pP]\{/, tool.name);
+    validator.compile(tool.inputSchema);
+  }
+  const schema = pilot.find(tool => tool.name === "shepherd_ledger")!.inputSchema;
+  const valid = {action:"create", workKey:"repo-control", title:"Café", nextStep:"Review", doneWhen:"Merged", source:"PR"};
+  assert.equal(validator.validate(schema, valid), true);
+  assert.ok(ledgerInput.safeParse(valid).success);
+  for (const char of ["\u0001", "\u0085", "\u200b", "\u202e"]) {
+    assert.equal(ledgerInput.safeParse({...valid, workKey:"repo"+char+"control"}).success, false);
+  }
+  const denied = await f.rpc("tools/call", {name:"shepherd_ledger", arguments:{action:"list"}});
+  assert.equal(denied.isError, true);
+});
+
 test("observation chats read scoped GitHub evidence with launch disabled", async t => {
   const calls: string[] = [];
   const f = await fixture(t, undefined, async (url, init) => {
@@ -228,6 +260,8 @@ test("observation chats read scoped GitHub evidence with launch disabled", async
 test("a configured observation chat uses only its pinned installation token, including on failure", async t => {
   const allowlist: { workspaceId: string; repoId: string; repo: string }[] = [];
   const calls: string[] = [];
+  const finalHead = "c".repeat(40);
+  const branch = "feature";
   const credentials = "test-installation-credential";
   const f = await fixture(t, undefined, async (url, init) => {
     const path = new URL(String(url)).pathname;
@@ -242,6 +276,10 @@ test("a configured observation chat uses only its pinned installation token, inc
     }
     assert.equal(authorization, "Bearer " + credentials);
     if (path === "/installation/repositories") return Response.json({ total_count: 1, repositories: [{ id: 12 }] });
+    if (path === "/repositories/12/pulls/4") return Response.json({
+      number:4, state:"closed", merged:true, draft:false, head:{sha:finalHead,ref:branch},
+      base:{repo:{id:12,full_name:"example/repo"}},
+    });
     assert.equal(path, "/repositories/12");
     return Response.json({ id: 12, full_name: "example/repo" });
   }, { appId: "24", installationId: "42", allowlist, optionalReads: [],
@@ -249,7 +287,7 @@ test("a configured observation chat uses only its pinned installation token, inc
   await f.name("lead", "gpt-repo-example");
   const { enrollment } = await f.tool("relay_events_status", {}, "lead");
   const repo = { repo: "example/repo", repoId: "12", workspaceId: f.owner.workspaceId };
-  f.shepherds.push(...parseShepherds(JSON.stringify([{ ...enrollment, ...repo }])));
+  f.shepherds.push(...parseShepherds(JSON.stringify([{ ...enrollment, ...repo, workflow:"pulls" }])));
   const request = { name: "shepherd_github", arguments: { action: "repo" } };
   const denied = await f.rpc("tools/call", request, "lead");
   assert.equal(denied.isError, true);
@@ -259,6 +297,24 @@ test("a configured observation chat uses only its pinned installation token, inc
   assert.deepEqual(calls, []);
   assert.equal((await f.tool(request.name, request.arguments, "lead")).evidence.id, 12);
   assert.deepEqual(calls, ["/app/installations/42/access_tokens", "/installation/repositories", "/repositories/12"]);
+
+  // A final push and immediate merge leave the open-only watcher behind.
+  const head = "b".repeat(40);
+  const { task } = await f.tool("shepherd_ledger",{action:"create",workKey:"merged",title:"Patch",
+    source:"issue",doneWhen:"verified",nextStep:"check",head,branch,pullNumber:4},"lead");
+  await f.database.query("UPDATE shepherd_tasks SET details=details || $2::jsonb WHERE task_id=$1",
+    [task.id,JSON.stringify({watchRefresh:"pulls",reviewRequired:true})]);
+  const check = (sha:string) => f.rpc("tools/call",{name:"shepherd_ledger",arguments:{
+    action:"check",note:"reviewed",nextStep:"verify",taskId:task.id,revision:task.revision,
+    review:{head:sha,pullNumber:4,prState:"merged",ciState:"passing",unresolvedFeedback:0,source:"checks"},
+  }},"lead");
+  assert.equal((await check(head)).structuredContent.error,"head_mismatch");
+  const verified = (await check(finalHead)).structuredContent.task;
+  assert.equal(verified.details.head,finalHead);
+  assert.equal(verified.details.watchRefresh,undefined);
+  assert.equal(verified.pr_state,"merged");
+  assert.equal(calls.filter(c => c === "/repositories/12/pulls/4").length,2);
+  assert.equal((await check(finalHead)).structuredContent.error,"revision_conflict");
 });
 
 test("shepherd access requires an operator-pinned chat even when two chats have the same grant and Relay name",async t=>{
@@ -2316,6 +2372,66 @@ async function rotatingWakeFixture(t: test.TestContext) {
   const noNewIdentity = async () => assert.deepEqual(await identities(), before);
   return { ...f, consent, deliver, deny, noNewIdentity };
 }
+
+test("rotating shepherd wake diagnostics contain only static outcomes, even for errors and session reuse", async t => {
+  const f = await rotatingWakeFixture(t);
+  const logs: unknown[][] = [];
+  t.mock.method(console, "info", (...values:unknown[]) => logs.push(values));
+  const expect = (...reasons:string[]) => {
+    assert.deepEqual(logs.splice(0), reasons.map(reason => ["[shepherd-wake] " + reason]));
+  };
+  const session = "private-session";
+  const { alias, canonical, reply } = await f.deliver("private prompt");
+  expect("callback_attempt", "callback_accepted");
+  await f.requestRpc("tools/call", {name:"get_event", arguments:{eventId:alias}});
+  expect("read_request", "read_no_session");
+  await f.deny("work", "get_event", {eventId:alias});
+  expect("read_request", "read_named_session");
+  await f.deny(session, "get_event", {eventId:"evt_w-private"});
+  expect("read_request", "read_fresh_session", "read_invalid");
+  await f.deny(session, "send_relay_message", reply);
+  expect("reply_unclaimed_session");
+  await f.database.query("ALTER TABLE shepherd_wake_sessions ADD CONSTRAINT test_private_failure CHECK(false)");
+  await f.deny(session, "get_event", {eventId:alias});
+  expect("read_request", "read_fresh_session", "read_error");
+  await f.database.query("ALTER TABLE shepherd_wake_sessions DROP CONSTRAINT test_private_failure");
+  assert.equal((await f.get(alias, session)).eventId, canonical);
+  expect("read_request", "read_fresh_session", "read_success");
+  const other = await f.deliver("private second prompt");
+  expect("callback_attempt", "callback_accepted");
+  await f.deny(session, "get_event", {eventId:other.alias});
+  expect("read_request", "read_claimed_session", "read_unavailable");
+  await f.deny(session, "send_relay_message", {...reply, owner_approval:{secret:"private"}});
+  expect("reply_claimed_session", "reply_invalid");
+  await f.deny(session, "send_relay_message", {...reply, to:"other-private-recipient"});
+  expect("reply_claimed_session", "reply_refused");
+  f.messaging.fail = true;
+  await f.deny(session, "send_relay_message", reply);
+  expect("reply_claimed_session", "reply_error");
+  f.messaging.fail = false;
+  await f.tool("send_relay_message", {...reply,text:"private response"}, session);
+  expect("reply_claimed_session", "reply_success");
+  await f.deny(session, "send_relay_message", reply);
+  expect("reply_claimed_session", "reply_unavailable");
+  delete f.binding.wakeSubscriptionIds;
+  await f.deny("other", "get_event", {eventId:alias});
+  expect();
+});
+
+test("rotating shepherd wake diagnostics distinguish lost and refused callbacks without logging a response", async t => {
+  const f = await rotatingWakeFixture(t);
+  const logs: unknown[][] = [];
+  t.mock.method(console, "info", (...values:unknown[]) => logs.push(values));
+  f.callback.onSend = async event => { throw new Error("private-error-" + event.eventId); };
+  await f.deliver("private payload");
+  f.callback.onSend = async () => {};
+  f.callback.status = 503;
+  await f.deliver("private second payload");
+  assert.deepEqual(logs, [
+    ["[shepherd-wake] callback_attempt"], ["[shepherd-wake] callback_error"],
+    ["[shepherd-wake] callback_attempt"], ["[shepherd-wake] callback_refused"],
+  ]);
+});
 
 test("rotating shepherd wake claims a single DM for one session without granting an identity", async t => {
   const f = await rotatingWakeFixture(t);

@@ -18,6 +18,7 @@ import { catalogEvent, exceededFieldLimit, matchesEvent, type EventCatalog } fro
 import { jsonbEventFields, truncateEventText } from "./event-text.js";
 import { SLACK_MESSAGE_CREATED_EVENT, storedBySlackChannelName } from "./slack-message.js";
 
+import { wakeDiagnostic } from "./wake-diagnostic.js";
 import { withinChannelLimit } from "./channel-policy.js";
 
 import { retireChatCallbacks } from "./retire.js";
@@ -703,6 +704,7 @@ export class ChatEventsWorker {
       let definitelyUnsent = false;
       let dispatchAt: Date | undefined;
       let stampedOwnReceipt = false;
+      let postingWake = false;
       const clearUnsentReceipt = async () => {
         if (!stampedOwnReceipt) return;
         await database.query(`UPDATE mcp_chat_event_deliveries SET send_started_at = NULL
@@ -776,10 +778,18 @@ export class ChatEventsWorker {
           }
         }
         attempted = true;
+        if (scoped) {
+          postingWake = true;
+          wakeDiagnostic("callback_attempt");
+        }
         const response = await postCallback(destination.url,
           { ...destinationHeaders(destination, row.event_id, now, body),
             "X-MCP-Subscription-Id": row.subscription_id },
           body, this.requestSignal(), false, this.options.fetchImpl);
+        if (postingWake) {
+          postingWake = false;
+          wakeDiagnostic(response.ok ? "callback_accepted" : "callback_refused");
+        }
         lastError = response.ok ? null : `http_${response.status}`;
         deliveryFailed = !response.ok;
         if (response.ok) status = "delivered";
@@ -797,6 +807,7 @@ export class ChatEventsWorker {
         if (callbackWasNotSent(error)) { definitelyUnsent = true; await clearUnsentReceipt(); }
         lastError = "connection_refused";
         deliveryFailed = true;
+        if (postingWake) wakeDiagnostic("callback_error");
         throw error;
       } finally {
         await database.transaction(async tx => {

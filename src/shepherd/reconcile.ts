@@ -61,9 +61,6 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
         WHERE other.event_id=e.id AND other.status='delivered')
     ORDER BY e.created_at DESC,e.id LIMIT 50`, [b.grantId, b.participantId, b.identityId, now, new Date(+now-SHEPHERD_DELIVERY_ALERT_MS)])).rows;
   const health = failed.length ? "delivery_failed" : "ok";
-  const canContact = targets && b.mode === "lead" && b.wakeSubscriptionIds?.includes(subscriptionId)
-    && await replyPreference(tx, b.grantId, b.participantId) === "workspace";
-  const sweep = await sweepLedger(tx, b, now, canContact ? targets : undefined);
   let queued = 0;
   const wakeId = (key: unknown) => "evt_" + hashSecret(JSON.stringify(["shepherd", b.grantId, b.participantId, b.identityId, b.repoId, key])).slice(0,32);
   async function enqueue(key: unknown, count: number, detail: Record<string, unknown>) {
@@ -81,6 +78,9 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
     const change=await saveBatch(tx,b,now,batch);
     if(change) await enqueue(["github",b.workflow,batch.prior?.generation??"0"],Math.max(1,change.count),{github:change});
   }
+  const canContact = targets && b.mode === "lead" && b.wakeSubscriptionIds?.includes(subscriptionId)
+    && await replyPreference(tx, b.grantId, b.participantId) === "workspace";
+  const sweep = await sweepLedger(tx, b, now, canContact ? targets : undefined);
   if (sweep.items.length) {
     await enqueue([Math.floor(now.getTime()/PERIOD),sweep.items], sweep.items.length, sweep);
   }
@@ -110,11 +110,19 @@ export class ShepherdReconciler {
   constructor(private readonly database: Database, private readonly bindings: readonly ShepherdBinding[],
     private readonly github?:TaskGithub | ShepherdGithub, private readonly transport?:FollowUpTransport) {}
 
-  private async poll(b:ShepherdBinding, at:Date): Promise<Result | undefined> {
+  private async poll(b:ShepherdBinding, at:Date, cycleStartedAt:Date): Promise<Result | undefined> {
     const github=typeof this.github === "function" ? this.github(b) : this.github;
     if(!github || !b.workflow) return;
     const prior=await checkpoint(this.database,b);
-    if(prior?.checked_at && +new Date(prior.checked_at)>+at-PERIOD) return;
+    // One cadence for every repository. Completion and per-binding start
+    // times vary with provider latency, including reads of earlier repos.
+    if (prior?.checked_at) {
+      const finished = +new Date(prior.checked_at);
+      const saved = prior.cycleStartedAt;
+      const previous = typeof saved === "number" && Number.isSafeInteger(saved) && saved >= 0 && saved <= finished
+        ? saved : finished; // Older checkpoints only recorded completion.
+      if (previous > +cycleStartedAt - PERIOD) return;
+    }
     const scan:WatchScan={items:[],errors:[],wrapped:false,next:prior?.cursor??{}};
     const start=Date.now();
     let token:Promise<string|null>|undefined;
@@ -135,10 +143,14 @@ export class ShepherdReconciler {
     scan.items=Array.from(new Map(scan.items.map(i=>[i.key,i])).values());
     const signal=AbortSignal.any([this.controller.signal,AbortSignal.timeout(10000)]);
     // Recheck expiry at commit time. The provider scan may span many pages.
-    return this.database.transaction(tx=>reconcile(tx,b,new Date(Math.max(+at,Date.now())),{prior,scan}),signal);
+    return this.database.transaction(tx=>reconcile(tx,b,new Date(Math.max(+at,Date.now())),{prior,scan,startedAt:at,cycleStartedAt}),signal);
   }
 
   async runOnce(now?: Date) {
+    return this.runCycle(now ?? new Date(), now);
+  }
+
+  private async runCycle(cycleStartedAt: Date, now?: Date) {
     const results: Result[] = [];
     for (const binding of this.bindings) {
       if (this.controller.signal.aborted) break;
@@ -158,7 +170,7 @@ export class ShepherdReconciler {
         }
         if(result.health!=="subscription_unavailable") {
           try {
-            const polled=await this.poll(binding,at);
+            const polled=await this.poll(binding,at,cycleStartedAt);
             if(polled) {
               result.queued+=polled.queued;
               if(polled.health!=="ok") result.health=polled.health;
@@ -178,16 +190,23 @@ export class ShepherdReconciler {
 
   start() {
     if (this.active || this.timer || this.controller.signal.aborted || !this.bindings.length) return;
-    const cycle = () => {
+    const cycle = (due=0) => {
       this.timer = undefined;
       const started=Date.now();
-      this.active = this.runOnce().then(results => {
+      // If the timer fires early, wait out the remainder instead of
+      // skipping the full interval on the persisted due check.
+      if (started < due) {
+        this.timer = setTimeout(cycle, due-started, due).unref();
+        return;
+      }
+      this.active = this.runCycle(new Date(started)).then(results => {
         results.forEach(({health},index) => {
           if (health !== "ok") console.warn("[shepherd] reconciliation degraded", {binding:index,health});
         });
       }).catch(()=>{console.warn("[shepherd] cycle failed");}).finally(() => {
         this.active = undefined;
-        if (!this.controller.signal.aborted) this.timer = setTimeout(cycle,Math.max(1000,PERIOD-(Date.now()-started))).unref();
+        const next=started+PERIOD;
+        if (!this.controller.signal.aborted) this.timer = setTimeout(cycle,Math.max(1000,next-Date.now()),next).unref();
       });
     };
     cycle();
