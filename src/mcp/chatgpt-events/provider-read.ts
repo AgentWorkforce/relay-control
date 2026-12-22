@@ -14,8 +14,12 @@ export async function providerEventDeliveredToGrant(tx: SqlExecutor, eventId: st
     JOIN hosted_relay_participants p ON p.id = e.participant_id
     WHERE e.id = $1 AND g.id = $2 AND g.user_id = $3 AND g.workspace_id = $4
       AND p.user_id = g.user_id AND p.workspace_id = g.workspace_id AND p.relaycast_workspace_id = $5
+      AND s.participant_id = e.participant_id AND s.event_name = e.payload->>'name'
+      AND d.attempts > 0 AND d.disposition IS DISTINCT FROM 'handed_over'
       AND g.revoked_at IS NULL AND g.chatgpt_events
       AND e.payload->>'name' NOT IN ('relay.message', 'relay.channel_message') LIMIT 1`,
   [eventId, scope.grantId, scope.userId, scope.workspaceId, scope.relayWorkspaceId]);
-  return rows.rows.length > 0;
+  const selected = rows.rows.length > 0;
+  if (selected) console.info("[chatgpt-events] provider read", { via: "grant_delivery", eventId, grantId: scope.grantId });
+  return selected;
 }
