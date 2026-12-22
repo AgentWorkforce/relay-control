@@ -1,3 +1,4 @@
+import type { ShepherdBinding } from "../../shepherd/bindings.js";
 import { z } from "zod";
 import type { Database } from "../../database.js";
 import { GITHUB_PULL_REQUEST_EVENT, githubPullRequestEventFrom } from "./github-pull-request.js";
@@ -21,7 +22,7 @@ const envelope = z.discriminatedUnion("name", [
 ]);
 
 /** Provider signature verification and workspace routing belong to the publisher. */
-export async function acceptProviderEnvelope(database: Database, raw: string, now: Date) {
+export async function acceptProviderEnvelope(database: Database, raw: string, now: Date, shepherds?: readonly ShepherdBinding[]) {
   let body: unknown;
   try { body = JSON.parse(raw); } catch { return null; }
   const parsed = envelope.safeParse(body);
@@ -29,8 +30,8 @@ export async function acceptProviderEnvelope(database: Database, raw: string, no
   const input = parsed.data;
   if (input.name === GITHUB_PULL_REQUEST_EVENT) {
     const event = githubPullRequestEventFrom(input);
-    return { queued: event ? await ingestProviderEvent(database, input.workspaceId, now, { name: input.name, event }) : 0 };
+    return { queued: event ? await ingestProviderEvent(database, input.workspaceId, now, { name: input.name, event }, shepherds) : 0 };
   }
   const event = slackMessageCreatedEventFrom(input);
-  return { queued: event ? await ingestProviderEvent(database, input.workspaceId, now, { name: input.name, event }) : 0 };
+  return { queued: event ? await ingestProviderEvent(database, input.workspaceId, now, { name: input.name, event }, shepherds) : 0 };
 }

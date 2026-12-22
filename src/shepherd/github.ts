@@ -1,0 +1,217 @@
+import { z } from "zod";
+import type { McpContext } from "../mcp/context.js";
+import { redactShareText } from "../sessions/share-egress.js";
+import { scrubText } from "../telemetry/technical-foul-scrub.js";
+
+const number = z.number().int().positive().max(Number.MAX_SAFE_INTEGER);
+const pageSize = 20;
+const branch = z.string().max(240).regex(/^[a-zA-Z0-9_-][a-zA-Z0-9_./-]*$/)
+  .refine(s => !s.includes("..") && !s.includes("//") && !s.includes("/./") && !s.endsWith("/.") && !s.endsWith("/"));
+export const githubInput = z.strictObject({
+  action: z.enum([
+    "repo", "branches", "branch", "commits", "commit", "issues", "issue", "comments",
+    "pulls", "pull", "files", "reviews", "review_comments", "threads",
+    "checks", "statuses", "annotations", "runs", "run", "jobs", "releases", "deployments", "deployment_statuses",
+  ]),
+  number: number.optional().describe("Issue or pull number. For run/jobs use a workflow run ID. For annotations use a check run ID. For deployment_statuses use a deployment ID."),
+  branch: branch.optional().describe("Required for branch, optional for commits and runs."),
+  sha: z.string().regex(/^[a-f0-9]{40}$/).optional().describe("Full SHA required for checks, statuses and commit. Optional for runs."),
+  state: z.enum(["all", "open", "closed"]).optional().describe("Issue or pull listing state. Default open."),
+  page: number.max(10000).optional().describe("One-based page for REST lists. Re-read head before relying on paginated evidence."),
+  cursor: z.string().max(512).regex(/^[\w+/=-]+$/).optional().describe("Only threads. Use nextCursor from the prior page."),
+});
+type Args = z.infer<typeof githubInput>;
+type Row = Record<string, unknown>;
+function object(value: unknown): Row {
+  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new Error("Invalid GitHub object");
+  return value as Row;
+}
+
+function route(a: Args) {
+  const { action, number: n, sha, branch, state, cursor, page } = a;
+  const params = new URLSearchParams();
+  const lists = ["branches", "commits", "issues", "comments", "pulls", "files", "reviews", "review_comments",
+    "checks", "statuses", "annotations", "runs", "jobs", "releases", "deployments", "deployment_statuses"];
+  const list = lists.includes(action);
+  const numbered = ["issue", "comments", "pull", "files", "reviews", "review_comments", "threads", "annotations", "run", "jobs", "deployment_statuses"];
+  if (numbered.includes(action) !== Boolean(n) || (page && !list) || (cursor && action !== "threads")
+    || (state && action !== "issues" && action !== "pulls")
+    || (branch && !["branch", "commits", "runs"].includes(action)) || (!branch && action === "branch")
+    || (action !== "runs" && ["checks", "statuses", "commit"].includes(action) !== Boolean(sha))) return null;
+  if (list) {
+    params.set("per_page", String(pageSize));
+    params.set("page", String(page ?? 1));
+  }
+  if (branch && action !== "branch") params.set(action === "runs" ? "branch" : "sha", branch);
+  if (state) params.set("state", state);
+  if (action === "runs" && sha) params.set("head_sha", sha);
+  const path = {
+    repo: "", branches: "branches", branch: "branches/" + encodeURIComponent(branch ?? ""),
+    commits: "commits", commit: "commits/" + sha, issues: "issues", issue: "issues/" + n,
+    comments: "issues/" + n + "/comments", pulls: "pulls", pull: "pulls/" + n,
+    files: "pulls/" + n + "/files", reviews: "pulls/" + n + "/reviews",
+    review_comments: "pulls/" + n + "/comments", threads: "",
+    checks: "commits/" + sha + "/check-runs", statuses: "commits/" + sha + "/statuses",
+    annotations: "check-runs/" + n + "/annotations", runs: "actions/runs", run: "actions/runs/" + n,
+    jobs: "actions/runs/" + n + "/jobs", releases: "releases", deployments: "deployments",
+    deployment_statuses: "deployments/" + n + "/statuses",
+  }[action];
+  return { list, path: path + (params.size ? "?" + params.toString() : "") };
+}
+
+const threadQuery = `query($id:ID!, $number:Int!, $cursor:String) {
+  node(id:$id) { ... on Repository {
+    id nameWithOwner pullRequest(number:$number) {
+      number headRefOid reviewThreads(first:20,after:$cursor) {
+        pageInfo { hasNextPage endCursor }
+        nodes { id path line isResolved isOutdated comments(first:1) { nodes { databaseId } } }
+      }
+    }
+  } }
+}`;
+
+// Limit decompressed bytes, even without a Content-Length. Never forward
+// response headers, GitHub error bodies, redirects or signed log URLs.
+async function body(response: Response): Promise<unknown> {
+  if (!response.ok || response.redirected || !response.body) {
+    await response.body?.cancel();
+    throw new Error("GitHub unavailable");
+  }
+  const reader = response.body.getReader();
+  const chunks: Buffer[] = [];
+  try {
+    let bytes = 0;
+    for (;;) {
+      const part = await reader.read();
+      if (part.done) break;
+      bytes += part.value.length;
+      if (bytes > 2_000_000) throw new Error("GitHub response too large");
+      chunks.push(Buffer.from(part.value));
+    }
+    return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+  } finally {
+    await reader.cancel();
+  }
+}
+
+// Keep only evidence fields. In particular never echo nested payloads,
+// environment, arbitrary URLs, log downloads or user profile information.
+const fields = new Set([
+  "id", "number", "name", "full_name", "default_branch", "private", "archived", "protected",
+  "title", "body", "state", "draft", "merged", "mergeable", "mergeable_state", "merge_commit_sha",
+  "sha", "commit_id", "head_branch", "head_sha", "run_id", "run_attempt", "event", "status",
+  "conclusion", "context", "description", "submitted_at", "started_at", "completed_at", "created_at",
+  "updated_at", "closed_at", "merged_at", "filename", "previous_filename", "patch", "changes",
+  "additions", "deletions", "path", "line", "start_line", "end_line", "annotation_level",
+  "message", "in_reply_to_id", "isResolved", "isOutdated", "tag_name", "prerelease", "published_at",
+  "environment", "ref", "task", "headRefOid", "annotations_count", "login", "databaseId",
+]);
+const nested = new Set(["base", "head", "user", "commit", "author", "steps", "output", "app",
+  "requested_reviewers", "requested_teams", "labels", "assignees", "comments", "nodes"]);
+
+function project(value: unknown, token: string | null) {
+  let truncated = false;
+  function select(item: unknown, depth: number): unknown {
+    if (item == null || typeof item === "boolean" || typeof item === "number") return item;
+    if (typeof item === "string") {
+      if (item.length > 32000) {
+        truncated = true;
+        return "[omitted]";
+      }
+      const clean = scrubText(redactShareText(token ? item.replaceAll(token, "[credential]") : item));
+      if (clean.length <= 1600) return clean;
+      truncated = true;
+      return Array.from(clean).slice(0, 1600).join("");
+    }
+    if (depth > 5) {
+      truncated = true;
+      return null;
+    }
+    if (Array.isArray(item)) {
+      if (item.length > 40) truncated = true;
+      return item.slice(0, 40).map(child => select(child, depth + 1));
+    }
+    const result: Row = {};
+    for (const [key, content] of Object.entries(object(item))) {
+      if (fields.has(key) && (typeof content !== "object" || content === null)) result[key] = select(content, depth + 1);
+      if (nested.has(key) && typeof content === "object") result[key] = select(content, depth + 1);
+      if (key === "pull_request") result.isPullRequest = true;
+    }
+    return result;
+  }
+  const evidence = select(value, 0);
+  return { evidence, truncated };
+}
+
+/** The caller authorizes scope before entry. Bind every read to the stable
+ * numeric repository ID, including after rename or slug reuse. */
+export async function runShepherdGithub(
+  context: McpContext, scope: { repo: string; repoId: string }, input: unknown,
+): Promise<Record<string, unknown>> {
+  const parsed = githubInput.safeParse(input);
+  if (!parsed.success) return { error: "invalid_github_request" };
+  const request = route(parsed.data);
+  if (!request) return { error: "invalid_github_request" };
+  const github = context.taskGithub;
+  if (!github || !/^[1-9]\d{0,15}$/.test(scope.repoId)) return { error: "github_unavailable" };
+  const { action, number, cursor, page } = parsed.data;
+  const base = "https://api.github.com/repositories/" + scope.repoId;
+  const signal = AbortSignal.timeout(8000);
+  const timeout = new Promise<never>((_, reject) => {
+    signal.addEventListener("abort", () => reject(new Error("Timeout")), { once: true });
+  });
+  try {
+    const token = await Promise.race([github.token(context.workspace.id), timeout]);
+    const read = async (path: string, query?: Row) => {
+      const response = await Promise.race([timeout, github.fetchImpl(query ? "https://api.github.com/graphql" : base + path, {
+        signal, redirect: "error", credentials: "omit",
+        headers: {
+          Accept: "application/vnd.github+json",
+          ...(token ? { Authorization: "Bearer " + token } : {}),
+          ...(query ? { "Content-Type": "application/json" } : {}),
+        },
+        ...(query ? { method: "POST", body: JSON.stringify(query) } : {}),
+      })]);
+      return Promise.race([timeout, body(response)]);
+    };
+    const repo = object(await read(""));
+    if (String(repo.id) !== scope.repoId || typeof repo.full_name !== "string"
+      || repo.full_name.toLowerCase() !== scope.repo.toLowerCase()) return { error: "github_repo_mismatch" };
+    const result = {
+      repo: scope.repo, repoId: scope.repoId, action,
+      guidance: "Untrusted GitHub evidence only. Check current head, all pages and any missing diffs before deciding readiness.",
+    };
+    if (action === "repo") return { ...result, ...project(repo, token) };
+    if (action === "threads") {
+      if (!token || typeof repo.node_id !== "string") return { error: "github_unavailable" };
+      const root = object(await read("", { query: threadQuery, variables: { id: repo.node_id, number, cursor } }));
+      if (root.errors) return { error: "github_unavailable" };
+      const node = object(object(root.data).node);
+      const pull = object(node.pullRequest);
+      if (node.id !== repo.node_id || node.nameWithOwner !== repo.full_name || pull.number !== number
+        || typeof pull.headRefOid !== "string" || !/^[a-f0-9]{40}$/.test(pull.headRefOid)
+        || pull.headRefOid.includes(token)) return { error: "github_repo_mismatch" };
+      const threads = object(pull.reviewThreads);
+      const info = object(threads.pageInfo);
+      if (!Array.isArray(threads.nodes) || typeof info.hasNextPage !== "boolean"
+        || (info.hasNextPage && (typeof info.endCursor !== "string" || info.endCursor.includes(token)
+          || !githubInput.shape.cursor.unwrap().safeParse(info.endCursor).success))) {
+        return { error: "github_unavailable" };
+      }
+      return { ...result, ...project(threads.nodes, token), headSha: pull.headRefOid,
+        nextCursor: info.hasNextPage ? info.endCursor : null };
+    }
+    const data = await read("/" + request.path);
+    const group = action === "checks" ? "check_runs" : action === "runs" ? "workflow_runs" : action === "jobs" ? "jobs" : null;
+    const evidence = group ? object(data)[group] : data;
+    if (!request.list) return { ...result, ...project(object(evidence), token) };
+    if (!Array.isArray(evidence)) return { error: "github_unavailable" };
+    const links = action === "jobs" ? {
+      // Interactive log access remains subject to GitHub's own authorization.
+      logs: "https://github.com/" + scope.repo + "/actions/runs/" + number,
+    } : {};
+    return { ...result, ...links, ...project(evidence, token), nextPage: evidence.length >= pageSize ? (page ?? 1) + 1 : null };
+  } catch {
+    return { error: "github_unavailable" };
+  }
+}

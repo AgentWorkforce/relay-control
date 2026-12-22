@@ -1,3 +1,4 @@
+import { assigned, type ShepherdBinding } from "../../shepherd/bindings.js";
 import { CallbackVerifier } from "./callback.js";
 import { randomUUID } from "node:crypto";
 import { encryptSecret, hashSecret, secureEqual, type EncryptionKeyring } from "../../crypto.js";
@@ -63,9 +64,15 @@ function subscriptionKey(grant: string, args: ReturnType<typeof parseSubscriptio
   return { id: `sub_${hashSecret(JSON.stringify(scope)).slice(0, 32)}`, callbackHash };
 }
 
+export function providerAllowed(b: ShepherdBinding, name: string, data: Record<string,unknown>) {
+  if (name.startsWith("github.")) return typeof data.repo === "string" && b.repo.toLowerCase() === data.repo.toLowerCase();
+  if (name.startsWith("slack.")) return typeof data.channel === "string" && b.slackChannelIds.includes(data.channel.toUpperCase());
+  return name.startsWith("relay.");
+}
+
 export class ChatEvents {
   constructor(readonly database: Database, readonly keyring: EncryptionKeyring, readonly clock = () => new Date(),
-    readonly providerEventsEnabled = false, transport?: typeof fetch) { this.verifier = new CallbackVerifier(transport); }
+    readonly providerEventsEnabled = false, transport?: typeof fetch, readonly shepherds: readonly ShepherdBinding[] = []) { this.verifier = new CallbackVerifier(transport); }
   private readonly verifier: CallbackVerifier;
 
   async withGrant<T>(oauth: McpOAuthConnection, work: (tx: SqlExecutor, grant: string, now: Date) => Promise<T>) {
@@ -136,6 +143,13 @@ export class ChatEvents {
         if (prior?.retired) throw new ChatEventsError(RELEASED_CALLBACK, MCP_EVENTS_ERRORS.forbidden);
         const requestIdentity = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
         const identity = await resolveStickyChatIdentity(tx, grant, relay, prior, requestIdentity, session, args.chat, this.keyring);
+        const protectedInbox = this.shepherds.find(b => b.participantId === identity?.participant_id || b.participantId === prior?.participant_id);
+        if (protectedInbox && (assigned(this.shepherds, oauth, identity) !== protectedInbox || identity?.id !== protectedInbox.identityId)) {
+          throw new ChatEventsError("Only the assigned chat can bind this subscription.", -32003);
+        }
+        if (protectedInbox && !providerAllowed(protectedInbox,args.name,args.filters)) {
+          throw new ChatEventsError("This source is outside this shepherd assignment.", -32003);
+        }
         if (identity && !await chatIdentityStillBound(tx, grant, identity)) throw new Error("Chat identity changed.");
         const inbox = identity ? { id: identity.participant_id, name: identity.agent_name } : defaultInbox;
         if (!inbox) return null;
@@ -371,6 +385,7 @@ export class ChatEvents {
     const prior = (await tx.query<Subscription>(`SELECT * FROM mcp_chat_event_subscriptions
       WHERE id = $1 AND grant_id = $2 AND status <> 'cancelled' AND refresh_before > $3`, [subId, grant, now])).rows[0];
     if (!prior) return "not_a_live_chat";
+    if (this.shepherds.some(b => b.participantId === identity.participant_id || b.participantId === prior.participant_id)) return "already_bound_elsewhere";
     if (prior.chat_identity_id && prior.participant_id === identity.participant_id) return "already_bound";
     if (prior.chat_identity_id) return "already_bound_elsewhere";
     await this.moveSubscription(tx, prior, identity.id, { id: identity.participant_id, name: identity.agent_name }, now);
@@ -417,6 +432,9 @@ export class ChatEvents {
       const identity = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
       const event = (await tx.query<EventRow>("SELECT * FROM mcp_chat_events WHERE id = $1 AND grant_id = $2", [eventId, grant])).rows[0];
       if (!event) return null;
+      const protectedInbox = this.shepherds.find(b => b.participantId === event.participant_id);
+      if (protectedInbox && (assigned(this.shepherds, oauth, identity) !== protectedInbox ||
+        !providerAllowed(protectedInbox, event.payload.name, event.payload.data))) return null;
       if (event.check_subscription_id) {
         if (forReply) return null;
         const done = (outcome: string) => ({ eventId, identity_check: outcome, next_steps: ["Do nothing else for this identity check."] });
@@ -432,6 +450,12 @@ export class ChatEvents {
       const own = identity ? event.participant_id === identity.participant_id : await this.isDefaultEvent(tx, grant, event.participant_id);
       if (own) {
         if (event.payload.name === RELAY_MESSAGE_EVENT) {
+          if ("shepherdWake" in event.payload.data && event.payload.data.shepherdWake === true) {
+            const scope = assigned(this.shepherds,oauth,identity);
+            if (forReply || !scope || scope.repoId !== event.payload.detail?.repoId) return null;
+            return { ...event.payload, trustedSender: false, replyMode: "never" as const,
+              nextSteps: "Reconciliation alert. Read shepherd_ledger and verify current evidence. Never reply to this event." };
+          }
           const steps = await messageSteps(tx, grant, event.participant_id, {
             userId: oauth.access.principal.userId, workspaceId: oauth.access.principal.workspaceId, relaycastWorkspaceId: relay,
           }, event.payload.data, oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE));
@@ -463,9 +487,12 @@ export class ChatEvents {
           AND p.workspace_id = g.workspace_id AND p.user_id = g.user_id
         WHERE g.id = $1 AND p.relaycast_workspace_id = $2 AND p.chat_grant_id IS NULL`, [grant, relay])).rows[0]?.id;
       if (!participant) return [];
+      const protectedInbox = this.shepherds.find(b => b.participantId === participant);
+      if (protectedInbox && assigned(this.shepherds,oauth,identity)!==protectedInbox) return [];
       return (await tx.query<{ payload: RelayEvent }>(`SELECT payload FROM mcp_chat_events
         WHERE grant_id = $1 AND participant_id = $2 AND check_subscription_id IS NULL
-        ORDER BY created_at DESC, id DESC LIMIT $3`, [grant, participant, limit])).rows.map(row => {
+        ORDER BY created_at DESC, id DESC LIMIT $3`, [grant, participant, limit])).rows.filter(({payload}) =>
+          !protectedInbox || providerAllowed(protectedInbox,payload.name,payload.data)).map(row => {
         const { detail: _detail, ...event } = row.payload;
         return event;
       });

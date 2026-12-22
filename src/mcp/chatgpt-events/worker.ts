@@ -1,3 +1,4 @@
+import type { ShepherdBinding } from "../../shepherd/bindings.js";
 import { postCallback } from "./callback.js";
 import { decryptSecret, encryptSecret, hashSecret, type EncryptionKeyring } from "../../crypto.js";
 import type { Database, SqlExecutor } from "../../database.js";
@@ -6,7 +7,7 @@ import { RelaycastCallError, type RelaycastClient } from "../../messaging/relayc
 import { enrolHostedAtGate, freshAtGate } from "../hosted-gate.js";
 import { underOwnerLock } from "../owner-lock-deadline.js";
 import { eventHeaders, hasOtherSenderFilter, senderFilterKey, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_CHANNEL_MESSAGE_EVENT } from "./protocol.js";
-import { ChatEvents, relayEvent, type RelayEvent } from "./service.js";
+import { ChatEvents, providerAllowed, relayEvent, type RelayEvent } from "./service.js";
 import { GITHUB_PULL_REQUEST_EVENT, matchesGitHubPullRequestFilter, type GitHubPullRequestEvent } from "./github-pull-request.js";
 import { SLACK_MESSAGE_CREATED_EVENT, matchesSlackMessageCreatedFilter, type SlackMessageCreatedEvent } from "./slack-message.js";
 import { truncateEventText } from "./event-text.js";
@@ -49,12 +50,41 @@ const AVAILABLE_INBOX = `
       SELECT 1 FROM mcp_chat_identities i WHERE i.id = s.chat_identity_id AND i.grant_id = g.id AND i.participant_id = p.id))
 `;
 
+type CallbackScope = {
+  grant_id: string; participant_id: string; agent_name: string; chat_identity_id: string | null;
+  user_id: string; workspace_id: string; agent_remote_id: string; chat_grant_id: string | null;
+  arguments: Record<string, unknown>; event_name: string;
+};
+
+const CALLBACK_SCOPE = `s.grant_id, s.participant_id, s.agent_name, s.chat_identity_id, g.user_id, g.workspace_id,
+  p.agent_remote_id, p.chat_grant_id, s.arguments, s.event_name`;
+
+// Saved subscriptions can predate enrollment or a narrowed source policy.
+// Only the primary chat can own a callback. Automation identities may read
+// authenticated events, but they cannot host this inbox's destination.
+function callbackAllowed(bindings: readonly ShepherdBinding[], sub: CallbackScope,
+  event?: Pick<RelayEvent, "name" | "data" | "detail">) {
+  const binding = bindings.find(b => b.participantId === sub.participant_id ||
+    (b.workspaceId === sub.workspace_id && (b.agentId === sub.agent_remote_id ||
+      b.agentName.toLowerCase() === sub.agent_name.toLowerCase())));
+  const wake = event?.name === "relay.message" && event.data.shepherdWake === true;
+  if (!binding) return !wake;
+  return binding.grantId === sub.grant_id && binding.grantId === sub.chat_grant_id &&
+    binding.participantId === sub.participant_id && binding.identityId === sub.chat_identity_id &&
+    binding.agentId === sub.agent_remote_id && binding.agentName === sub.agent_name &&
+    binding.workspaceId === sub.workspace_id && binding.userId === sub.user_id &&
+    providerAllowed(binding, sub.event_name, sub.arguments) &&
+    (!event || providerAllowed(binding, event.name, event.data)) &&
+    (!wake || event.detail?.repoId === binding.repoId);
+}
+
 const PAGE = 30;
 const REQUEST_TIMEOUT_MS = 5_000;
 
 export async function ingestProviderEvent(database: Database, workspaceId: string, now: Date,
   input: { name: typeof GITHUB_PULL_REQUEST_EVENT; event: GitHubPullRequestEvent }
-    | { name: typeof SLACK_MESSAGE_CREATED_EVENT; event: SlackMessageCreatedEvent }) {
+    | { name: typeof SLACK_MESSAGE_CREATED_EVENT; event: SlackMessageCreatedEvent },
+  shepherds: readonly ShepherdBinding[] = []) {
   const { name, event } = input;
   const matches = name === GITHUB_PULL_REQUEST_EVENT ? matchesGitHubPullRequestFilter : matchesSlackMessageCreatedFilter;
   return database.transaction(async tx => {
@@ -62,14 +92,13 @@ export async function ingestProviderEvent(database: Database, workspaceId: strin
       SELECT g.id FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND g.workspace_id = $2 AND s.event_name = $3)
       ORDER BY id FOR UPDATE`, [now, workspaceId, name])).rows.map(row => row.id);
     if (!grants.length) return 0;
-    const subscriptions = (await tx.query<{ id: string; grant_id: string; participant_id: string; agent_name: string;
-      arguments: Record<string, unknown> }>(`SELECT s.id, s.grant_id, s.participant_id, s.agent_name, s.arguments
+    const subscriptions = (await tx.query<CallbackScope & { id: string }>(`SELECT s.id, ${CALLBACK_SCOPE}
       FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND g.workspace_id = $2 AND s.event_name = $3
       AND g.id = ANY($4::uuid[]) AND s.created_at <= $5 ORDER BY s.id`,
     [now, workspaceId, name, grants, event.occurredAt ?? now])).rows;
     let queued = 0;
     for (const sub of subscriptions) {
-      if (!matches(sub.arguments, event.data)) continue;
+      if (!callbackAllowed(shepherds, sub, { name, data: event.data }) || !matches(sub.arguments, event.data)) continue;
       const id = `evt_${hashSecret(JSON.stringify([sub.grant_id, sub.participant_id, name, event.sourceId])).slice(0, 32)}`;
       const payload = relayEvent(id, event.occurredAt ?? now, { ...event.data, agent: sub.agent_name }, name, event.detail);
       await tx.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload)
@@ -93,8 +122,8 @@ export class ChatEventsWorker {
   private readonly events: ChatEvents;
 
   constructor(readonly options: { database: Database; keyring: EncryptionKeyring; client: RelaycastClient;
-    gate?: RelaycastClient; fetchImpl?: typeof fetch; now?: () => Date; pumpEnabled?: boolean }) {
-    this.events = new ChatEvents(options.database, options.keyring, options.now);
+    shepherds?: readonly ShepherdBinding[]; gate?: RelaycastClient; fetchImpl?: typeof fetch; now?: () => Date; pumpEnabled?: boolean }) {
+    this.events = new ChatEvents(options.database, options.keyring, options.now, false, undefined, options.shepherds);
   }
 
   private now(): Date { return this.options.now?.() ?? new Date(); }
@@ -298,11 +327,11 @@ export class ChatEventsWorker {
         SELECT g.id FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND p.id = $2 AND p.agent_remote_id = $3 AND s.event_name = 'relay.message')
         ORDER BY id FOR UPDATE`, [now, row.id, row.agent_remote_id])).rows.map(grant => grant.id);
       if (!grants.length) return null;
-      const subscriptions = (await tx.query<{ id: string; grant_id: string; sender_filter: string | null }>(`SELECT DISTINCT ON (g.id)
-        s.id, g.id AS grant_id, s.sender_filter FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND p.id = $2
+      const subscriptions = (await tx.query<CallbackScope & { id: string; sender_filter: string | null }>(`SELECT DISTINCT ON (g.id)
+        s.id, ${CALLBACK_SCOPE}, s.sender_filter FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND p.id = $2
         AND p.agent_remote_id = $3 AND g.id = ANY($4::uuid[]) AND s.event_name = 'relay.message'
         ORDER BY g.id, s.created_at DESC, s.id DESC`,
-      [now, row.id, row.agent_remote_id, grants])).rows;
+      [now, row.id, row.agent_remote_id, grants])).rows.filter(sub => callbackAllowed(this.events.shepherds, sub));
       if (!subscriptions.length) return null;
       const acknowledged: string[] = [];
       for (const delivery of messages) {
@@ -428,12 +457,17 @@ export class ChatEventsWorker {
       const now = this.now();
       try {
         // Release can retire a claimed callback before any network write.
-        const current = await database.query(`SELECT 1 FROM mcp_chat_event_deliveries d
+        const current = await database.query<CallbackScope>(`SELECT ${CALLBACK_SCOPE} FROM mcp_chat_event_deliveries d
           JOIN mcp_chat_event_subscriptions s ON s.id = d.subscription_id ${AVAILABLE_INBOX}
           AND d.event_id = $2 AND d.subscription_id = $3 AND d.attempts = $4
           AND d.status = 'sending' AND NOT s.retired AND s.destination_ciphertext = $5 AND p.id = $6`,
         [now, row.event_id, row.subscription_id, row.attempts, row.destination_ciphertext, row.participant_id]);
-        if (!current.rows.length) return;
+        const sub = current.rows[0];
+        if (!sub) return;
+        if (!callbackAllowed(this.events.shepherds, sub, row.payload)) {
+          status = "failed";
+          return;
+        }
         const destination = JSON.parse(decryptSecret(row.destination_ciphertext, keyring)) as { url: string; secret: string };
         const { text: _text, ...data } = row.payload.data;
         const { detail: _detail, ...event } = row.payload;
