@@ -88,6 +88,12 @@ export function withoutSelfSenderFilter(from: string | null, ownAgentName: strin
   return hasOtherSenderFilter(from, ownAgentName) ? from : null;
 }
 
+export function parseEventCursor(raw: unknown): number | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string" || !/^\d{1,15}$/.test(raw)) throw new ChatEventsError("cursor is not a cursor issued by this server.");
+  return Number(raw);
+}
+
 export function parseSubscription(params: Record<string, unknown>, requireSecret: boolean) {
   let stage: SubscribeStage = "arguments";
   try {
@@ -145,9 +151,11 @@ export function parseSubscription(params: Record<string, unknown>, requireSecret
       throw new ChatEventsError("delivery.secret must be whsec_ followed by base64 of 24 to 64 bytes.");
     }
   }
+  stage = "arguments";
+  const cursor = requireSecret ? parseEventCursor(params.cursor) : null;
   const requested = typeof params.ttlMs === "number" && Number.isFinite(params.ttlMs) ? params.ttlMs
     : params.ttlMs === null ? 30 * DAY_MS : 7 * DAY_MS;
-  return { name, filters, url: url.href, secret, from, chat, ttlMs: Math.min(30 * DAY_MS, Math.max(DAY_MS / 24, requested)) };
+  return { name, filters, url: url.href, secret, from, chat, cursor, ttlMs: Math.min(30 * DAY_MS, Math.max(DAY_MS / 24, requested)) };
   } catch (error) {
     if (requireSecret) throwAtSubscribeStage(error, stage);
     throw error;

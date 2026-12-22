@@ -12,6 +12,8 @@ import { catalogEvent, exceededFieldLimit, matchesEvent, type EventCatalog } fro
 import { jsonbEventFields, truncateEventText } from "./event-text.js";
 import { SLACK_MESSAGE_CREATED_EVENT, storedBySlackChannelName } from "./slack-message.js";
 
+import { withinChannelLimit } from "./channel-policy.js";
+
 import { retireChatCallbacks } from "./retire.js";
 
 import { destinationHeaders, type CallbackDestination } from "./destination.js";
@@ -253,7 +255,7 @@ export class ChatEventsWorker {
     const { database } = this.options;
     await database.query(`DELETE FROM mcp_chat_events WHERE id IN (
       SELECT id FROM mcp_chat_events WHERE created_at < $1 ORDER BY created_at LIMIT 1000)`,
-    [new Date(now.getTime() - 7 * DAY_MS)]);
+    [new Date(now.getTime() - 30 * DAY_MS)]);
     await database.query(`DELETE FROM mcp_chat_event_subscriptions WHERE id IN (
       SELECT id FROM mcp_chat_event_subscriptions WHERE refresh_before < $1 AND NOT retired ORDER BY refresh_before LIMIT 500)`,
     [new Date(now.getTime() - DAY_MS)]);
@@ -419,7 +421,7 @@ export class ChatEventsWorker {
           }, channel ? RELAY_CHANNEL_MESSAGE_EVENT : undefined);
           const inserted = await tx.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload)
             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING RETURNING id`, [id, sub.grant_id, row.id, remote.name, now, full]);
-          if (inserted.rows.length && (!channel || await this.withinChannelLimit(tx, row.id, channel, now, delivery.message_id))
+          if (inserted.rows.length && (!channel || await withinChannelLimit(tx, row.id, channel, now, delivery.message_id))
             && (!hasOtherSenderFilter(sub.sender_filter, remote.name)
             || (delivery.sender && sub.sender_filter && senderFilterKey(delivery.sender) === senderFilterKey(sub.sender_filter)))) {
             await tx.query("INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at) VALUES ($1, $2, $3)", [id, sub.id, now]);
@@ -435,21 +437,6 @@ export class ChatEventsWorker {
     const ackSignal = this.requestSignal();
     for (const id of stored) await via.acknowledgeDelivery(token, id, ackSignal);
     await this.advanceCursor(database, row, position);
-  }
-
-  private async withinChannelLimit(tx: SqlExecutor, participant: string,
-    channel: { channelId: string; replyThreadId: string; senderKind: string | null }, now: Date, messageId: string) {
-    const counts = (await tx.query<{ channel: number; thread: number; agents: number }>(`SELECT
-      count(DISTINCT e.payload->'data'->>'messageId')::int AS channel,
-      count(DISTINCT e.payload->'data'->>'messageId') FILTER (WHERE e.payload->'data'->>'replyThreadId' = $4)::int AS thread,
-      count(DISTINCT e.payload->'data'->>'messageId') FILTER (WHERE e.payload->'data'->>'replyThreadId' = $4
-        AND e.payload->'data'->>'senderKind' IS DISTINCT FROM 'human')::int AS agents
-      FROM mcp_chat_events e WHERE e.participant_id = $1 AND e.created_at > $2
-        AND e.payload->>'name' = 'relay.channel_message' AND e.payload->'data'->>'channelId' = $3
-        AND e.payload->'data'->>'messageId' <> $5
-        AND EXISTS (SELECT 1 FROM mcp_chat_event_deliveries d WHERE d.event_id = e.id)`,
-    [participant, new Date(now.getTime() - 10 * 60_000), channel.channelId, channel.replyThreadId, messageId])).rows[0]!;
-    return counts.channel < 20 && counts.thread < 6 && (channel.senderKind === "human" || counts.agents < 2);
   }
 
   private async advanceCursor(tx: SqlExecutor, row: InboxRow, position: number) {

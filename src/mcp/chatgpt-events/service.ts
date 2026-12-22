@@ -5,13 +5,14 @@ import { decryptSecret, encryptSecret, hashSecret, secureEqual, type EncryptionK
 import type { Database, SqlExecutor } from "../../database.js";
 import type { McpOAuthConnection } from "../oauth/admission.js";
 import { chatIdentityForSession, chatIdentityStillBound, chatListenKey, MAX_CHAT_NAMES, resolveStickyChatIdentity, type ChatIdentity } from "./identities.js";
-import { ChatEventsError, MCP_EVENTS_ERRORS, throwAtSubscribeStage, type SubscribeStage, CHECK_TTL_MS, DAY_MS, deliveryAttemptLimit, RELAY_MESSAGE_EVENT, parseSubscription, senderFilterKey, withoutSelfSenderFilter } from "./protocol.js";
+import { ChatEventsError, MCP_EVENTS_ERRORS, throwAtSubscribeStage, type SubscribeStage, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, deliveryAttemptLimit, isShepherdWake, RELAY_CHANNEL_MESSAGE_EVENT, RELAY_MESSAGE_EVENT, parseSubscription, hasOtherSenderFilter, senderFilterKey, withoutSelfSenderFilter } from "./protocol.js";
 import { GITHUB_PULL_REQUEST_EVENT, GITHUB_PULL_REQUEST_NEXT_STEPS } from "./github-pull-request.js";
 import { SLACK_CHANNEL_NAME_REASON, SLACK_MESSAGE_CREATED_EVENT, SLACK_MESSAGE_CREATED_NEXT_STEPS, storedBySlackChannelName } from "./slack-message.js";
 import { MCP_RELAY_SCOPE } from "../oauth/protocol.js";
 import { messageSteps, replyPreference, type ReplyChoice } from "./replies.js";
-import { catalogEvent } from "./event-catalog.js";
 import { jsonbEventFields } from "./event-text.js";
+import { catalogEvent, matchesEvent } from "./event-catalog.js";
+import { withinChannelLimit } from "./channel-policy.js";
 import { retireChatCallbacks } from "./retire.js";
 
 import { rotateDestination, type CallbackDestination } from "./destination.js";
@@ -246,7 +247,14 @@ export class ChatEvents {
         if (relayWake && !identity && await this.hasUnboundChatIdentity(tx, grant, relay, now)) {
           await this.sendIdentityCheck(tx, grant, id, "subscribe", now);
         }
-        return { id, refreshBefore: refreshBefore.toISOString(), truncated: false, cursor: null };
+        const active = (await tx.query<{ status: string }>("SELECT status FROM mcp_chat_event_subscriptions WHERE id = $1", [id])).rows[0]?.status === "active";
+        const replay = args.cursor !== null && active ? await this.replay(tx, grant, id, inbox.id, args, now) : { truncated: false, ceiling: null };
+        const watermark = await this.watermark(tx, grant, id, inbox.id, args.name);
+        const lastDelivery = prior?.last_delivery_at;
+        return { id, refreshBefore: refreshBefore.toISOString(), truncated: replay.truncated,
+          cursor: replay.ceiling === null ? watermark : String(Math.min(Number(watermark), replay.ceiling)),
+          deliveryStatus: { active, lastDeliveryAt: lastDelivery ? new Date(lastDelivery).toISOString() : null, lastError: active ? null : "replaced by a newer chat on this connector" },
+          _meta: { "io.agentrelay/inbox": { name: inbox.name, address: inbox.name } } };
       });
       if (result && "verify" in result) {
         stage = "callback_verification";
@@ -261,6 +269,84 @@ export class ChatEvents {
       defaultInbox = await openDefault();
     }
     } catch (error) { throwAtSubscribeStage(error, stage); }
+  }
+
+  private async watermark(tx: SqlExecutor, grant: string, id: string, participant: string, name: string) {
+    const owed = (await tx.query<{ seq: string | null }>(`SELECT min(p.seq)::text AS seq
+      FROM mcp_chat_event_deliveries d JOIN mcp_chat_event_positions p ON p.event_id = d.event_id
+      WHERE d.subscription_id = $1 AND d.status IN ('pending', 'sending')`, [id])).rows[0]?.seq;
+    if (owed !== null && owed !== undefined) return String(Number(owed) - 1);
+    const head = (await tx.query<{ seq: string }>(`SELECT coalesce(max(seq), 0)::text AS seq FROM (
+      SELECT p.seq FROM mcp_chat_events e JOIN mcp_chat_event_positions p ON p.event_id = e.id
+        WHERE e.grant_id = $1 AND e.participant_id = $2
+          AND (e.payload->>'name' = $3 OR ($3 = 'relay.message' AND e.payload->>'name' = 'relay.channel_message'))
+      UNION ALL SELECT last_deleted_seq FROM mcp_chat_event_retention WHERE grant_id = $1 AND participant_id = $2
+        AND (event_name = $3 OR ($3 = 'relay.message' AND event_name = 'relay.channel_message'))
+      ) known`, [grant, participant, name])).rows[0];
+    return head?.seq ?? "0";
+  }
+
+  private async replay(tx: SqlExecutor, grant: string, id: string, participant: string,
+    args: ReturnType<typeof parseSubscription>, now: Date) {
+    const window = new Date(now.getTime() - 7 * DAY_MS);
+    const scan = async function* () {
+      let after = args.cursor;
+      for (;;) {
+        const rows = (await tx.query<{ id: string; seq: string | number; created_at: string | Date; payload: StoredRelayEvent }>(`SELECT e.id, p.seq, e.created_at, e.payload
+      FROM mcp_chat_events e JOIN mcp_chat_event_positions p ON p.event_id = e.id
+      WHERE e.grant_id = $1 AND e.participant_id = $2 AND p.seq > $3 AND e.check_subscription_id IS NULL
+        AND e.created_at >= $7
+        AND NOT coalesce(e.payload->>'name' = 'relay.message' AND e.payload->'data'->'shepherdWake' = 'true'::jsonb, false)
+      AND (e.payload->>'name' = $4 OR ($4 = 'relay.message' AND e.payload->>'name' = 'relay.channel_message'))
+      AND NOT EXISTS (SELECT 1 FROM mcp_chat_event_deliveries d WHERE d.event_id = e.id AND d.subscription_id = $5
+        AND (d.status <> 'failed' OR d.disposition IS DISTINCT FROM 'handed_over' OR d.attempts >= $6
+          OR EXISTS (SELECT 1 FROM mcp_chat_event_deliveries receipt WHERE receipt.event_id = e.id AND receipt.status = 'delivered')))
+      ORDER BY p.seq LIMIT 500`, [grant, participant, after, args.name, id, MAX_DELIVERY_ATTEMPTS, window])).rows;
+        for (const row of rows) { after = Number(row.seq); yield row; }
+        if (rows.length < 500) return;
+      }
+    };
+    const deleted = (await tx.query(`SELECT 1 FROM mcp_chat_event_retention
+      WHERE grant_id = $1 AND participant_id = $2 AND last_deleted_seq > $3
+        AND (event_name = $4 OR ($4 = 'relay.message' AND event_name = 'relay.channel_message')) LIMIT 1`,
+    [grant, participant, args.cursor, args.name])).rows.length > 0;
+    const expired = (await tx.query(`SELECT 1 FROM mcp_chat_events e
+      JOIN mcp_chat_event_positions p ON p.event_id = e.id
+      WHERE e.grant_id = $1 AND e.participant_id = $2 AND p.seq > $3
+        AND e.check_subscription_id IS NULL AND e.created_at < $5
+        AND NOT coalesce(e.payload->>'name' = 'relay.message' AND e.payload->'data'->'shepherdWake' = 'true'::jsonb, false)
+        AND (e.payload->>'name' = $4 OR ($4 = 'relay.message' AND e.payload->>'name' = 'relay.channel_message')) LIMIT 1`,
+    [grant, participant, args.cursor, args.name, window])).rows.length > 0;
+    let truncated = deleted || expired;
+    let count = 0;
+    let ceiling: number | null = null;
+    const entry = catalogEvent(args.name);
+    const protectedInbox = this.shepherds.find(b => b.participantId === participant);
+    for await (const row of scan()) {
+      // Synthetic wakes describe current reconciliation work, not replayable facts.
+      if (isShepherdWake(row.payload)) continue;
+      if (protectedInbox && !providerAllowed(protectedInbox, row.payload.name, row.payload.data)) continue;
+      if (args.name !== RELAY_MESSAGE_EVENT
+        ? !entry || !matchesEvent(entry, args.filters, { ...row.payload.data, connectionId: row.payload.providerConnectionId ?? null })
+        : hasOtherSenderFilter(args.from, String(row.payload.data.agent))
+          && senderFilterKey(String(row.payload.data.from ?? "")) !== args.from) continue;
+      // A channel wake's short live window and loop cap still apply on replay.
+      if (row.payload.name === RELAY_CHANNEL_MESSAGE_EVENT) {
+        if (new Date(row.created_at).getTime() < now.getTime() - 10 * 60_000) continue;
+        const channel = row.payload.data;
+        if (!await withinChannelLimit(tx, participant, { channelId: String(channel.channelId),
+          replyThreadId: String(channel.replyThreadId), senderKind: typeof channel.senderKind === "string" ? channel.senderKind : null }, now, String(channel.messageId))) continue;
+      }
+      if (count >= 500) { truncated = true; break; }
+      await tx.query(`INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at)
+        VALUES ($1, $2, $3) ON CONFLICT (event_id, subscription_id) DO UPDATE SET status = 'pending', disposition = NULL,
+          next_attempt_at = GREATEST(mcp_chat_event_deliveries.next_attempt_at, EXCLUDED.next_attempt_at)
+        WHERE mcp_chat_event_deliveries.status = 'failed' AND mcp_chat_event_deliveries.disposition = 'handed_over'
+          AND mcp_chat_event_deliveries.attempts < $4`, [row.id, id, now, MAX_DELIVERY_ATTEMPTS]);
+      count++;
+      ceiling = Number(row.seq);
+    }
+    return { truncated, ceiling: count >= 500 && truncated ? ceiling : null };
   }
 
   async unsubscribe(oauth: McpOAuthConnection, params: Record<string, unknown>) {
@@ -337,7 +423,10 @@ export class ChatEvents {
   }
 
   private async restorePrevious(tx: SqlExecutor, prior: Subscription, now: Date) {
-    if (prior.event_name !== RELAY_MESSAGE_EVENT) return;
+    if (prior.event_name !== RELAY_MESSAGE_EVENT) {
+      await this.handover(tx, [prior.id], null, now, prior.participant_id);
+      return;
+    }
     const restored = await this.selectNewest(tx, prior.grant_id, prior.participant_id, now);
     await this.handover(tx, [prior.id], restored, now, prior.participant_id);
   }
@@ -346,7 +435,7 @@ export class ChatEvents {
     // Transition the source rows first. A sender can claim before this
     // statement or after it, but it cannot claim a row we also copy.
     const moved = await tx.query<{ event_id: string; attempts: number; check_subscription_id: string | null; sender: string | null; payload: RelayEvent }>(
-      `UPDATE mcp_chat_event_deliveries d SET status = 'failed' FROM mcp_chat_events e
+      `UPDATE mcp_chat_event_deliveries d SET status = 'failed', disposition = 'handed_over' FROM mcp_chat_events e
         WHERE e.id = d.event_id AND d.subscription_id = ANY($1::text[]) AND d.status = 'pending'
           AND ($2::uuid IS NULL OR e.participant_id = $2)
         RETURNING d.event_id, d.attempts, e.check_subscription_id, e.payload, e.payload->'data'->>'from' AS sender`,
@@ -364,7 +453,7 @@ export class ChatEvents {
       if (!byEvent.size) continue;
       await tx.query(`INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at, attempts)
         SELECT id, $2::text, $3::timestamptz, attempts FROM unnest($1::text[], $4::int[]) AS delivery(id, attempts)
-        ON CONFLICT (event_id, subscription_id) DO UPDATE SET status = 'pending',
+        ON CONFLICT (event_id, subscription_id) DO UPDATE SET status = 'pending', disposition = NULL,
           next_attempt_at = EXCLUDED.next_attempt_at,
           attempts = GREATEST(mcp_chat_event_deliveries.attempts, EXCLUDED.attempts)
         WHERE mcp_chat_event_deliveries.status = 'failed' AND mcp_chat_event_deliveries.attempts < $5`,
@@ -599,6 +688,7 @@ export class ChatEvents {
         const { detail, recordRef: _recordRef, providerConnectionId: _connection, ...event } = row.payload;
         return { ...event, cursor: String(row.seq), text: detail?.text ?? event.data.text ?? null };
       }), cursor: rows.length ? String(rows.at(-1)!.seq) : input.since ?? null };
+
 
     });
   }

@@ -1784,6 +1784,106 @@ test("webhook cursors never pass an older delivery that is still retrying", asyn
   assert.equal(f.callbacks.at(-1)!.eventId, first.eventId);
 });
 
+test("subscription replay is idempotent and its cursor waits for unsettled deliveries", async t => {
+  const f = await fixture(t);
+  await f.subscribe("original");
+  for (const text of ["replay one", "replay two"]) {
+    await f.dm(DEFAULT_AGENT, text);
+    await f.worker.runOnce();
+  }
+  f.advance();
+  const params = { name: "relay.message", cursor: "0", delivery: { url: "https://connectors.api.openai.com/replay", secret: WEBHOOK_SECRET } };
+  const replay = await f.rpc("events/subscribe", params);
+  assert.equal(replay.cursor, "0");
+  assert.equal(replay.truncated, false);
+  assert.equal(replay.deliveryStatus.active, true);
+  assert.equal(replay.deliveryStatus.lastDeliveryAt, null);
+  const count = async () => (await f.database.query("SELECT count(*)::int AS count FROM mcp_chat_event_deliveries WHERE subscription_id = $1", [replay.id])).rows[0]?.count;
+  assert.equal(await count(), 2);
+  assert.equal((await f.rpc("events/subscribe", params)).id, replay.id);
+  assert.equal(await count(), 2);
+  await f.worker.deliver();
+  const settled = await f.rpc("events/subscribe", params);
+  assert.ok(Number(settled.cursor) > 0);
+  assert.equal(settled.deliveryStatus.lastDeliveryAt, f.clock().toISOString());
+  assert.equal(await count(), 2);
+  const refused = await f.requestRpc("events/subscribe", { ...params, cursor: "evt_invalid" });
+  assert.equal(refused.error.code, -32602);
+  assert.equal(refused.error.data.stage, "arguments");
+});
+
+test("subscription replay pages 500 events and reports history outside its seven-day window", async t => {
+  const f = await fixture(t);
+  const original = await f.subscribe("seed-replay");
+  const participant = (await f.database.query("SELECT participant_id FROM mcp_chat_event_subscriptions WHERE id = $1", [original.id])).rows[0]!.participant_id;
+  await f.database.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload)
+    SELECT 'evt_' || lpad(n::text, 32, '0'), $1, $2, $3,
+      CASE WHEN n = 1 THEN $4::timestamptz - interval '8 days' ELSE $4::timestamptz END,
+      jsonb_build_object('eventId', 'evt_' || lpad(n::text, 32, '0'), 'name', 'relay.message', 'timestamp', $4::text,
+        'cursor', 'legacy', 'data', jsonb_build_object('agent', $3::text, 'from', 'sender', 'messageId', n::text, 'summary', 'seed'))
+    FROM generate_series(1, 506) AS n`, [f.owner.grantId, participant, DEFAULT_AGENT, f.clock().toISOString()]);
+  f.advance();
+  const params = { name: "relay.message", cursor: "0", delivery: { url: "https://connectors.api.openai.com/page-replay", secret: WEBHOOK_SECRET } };
+  const first = await f.rpc("events/subscribe", params);
+  assert.equal(first.truncated, true);
+  const count = async () => (await f.database.query("SELECT count(*)::int AS count FROM mcp_chat_event_deliveries WHERE subscription_id = $1", [first.id])).rows[0]?.count;
+  assert.equal(await count(), 500);
+  const next = await f.rpc("events/subscribe", params);
+  assert.equal(next.truncated, true, "expired retained history remains a gap");
+  assert.equal(await count(), 505);
+  assert.equal(Number(next.cursor), 1, "the first in-window event remains unsettled");
+});
+
+
+test("resubscribe replays work owed at unsubscribe, while terminal refusals and delivered events stay settled", async t => {
+  const f = await fixture(t);
+  const sub = await f.subscribe("resume-owed");
+  const resume = () => f.rpc("events/subscribe", { name: "relay.message", cursor: "0", delivery: {
+    url: "https://connectors.api.openai.com/resume-owed", secret: WEBHOOK_SECRET } });
+  await f.dm(DEFAULT_AGENT, "already delivered");
+  await f.worker.runOnce();
+  const delivered = f.callbacks.at(-1)!.eventId;
+  f.callback.status = 413;
+  await f.dm(DEFAULT_AGENT, "terminal refusal");
+  await f.worker.runOnce();
+  const terminal = f.callbacks.at(-1)!.eventId;
+  f.callback.status = 503;
+  await f.dm(DEFAULT_AGENT, "still owed");
+  await f.worker.runOnce();
+  const owed = f.callbacks.at(-1)!.eventId;
+  await f.unsubscribe("resume-owed");
+  const out = await resume();
+  const states = (await f.database.query<{ event_id: string; status: string }>(
+    "SELECT event_id, status FROM mcp_chat_event_deliveries WHERE subscription_id = $1", [sub.id])).rows;
+  assert.equal(states.find(row => row.event_id === owed)?.status, "pending");
+  assert.equal(states.find(row => row.event_id === terminal)?.status, "failed");
+  assert.equal(states.find(row => row.event_id === delivered)?.status, "delivered");
+  const owedRead = await f.get(owed);
+  assert.ok(Number(out.cursor) < Number(owedRead.cursor));
+  f.advance(5_000);
+  f.callback.status = 202;
+  const sent = f.callbacks.length;
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.slice(sent).map(row => row.eventId), [owed]);
+});
+
+test("replay reports retention gaps even after every event has been deleted", async t => {
+  const f = await fixture(t);
+  const sub = await f.subscribe("retention-gap");
+  await f.dm(DEFAULT_AGENT, "deleted history");
+  await f.worker.runOnce();
+  const event = await f.get(f.callbacks.at(-1)!.eventId);
+  await f.database.query("DELETE FROM mcp_chat_events WHERE grant_id = $1", [f.owner.grantId]);
+  const out = await f.rpc("events/subscribe", { name: "relay.message", cursor: "0", delivery: {
+    url: "https://connectors.api.openai.com/retention-gap", secret: WEBHOOK_SECRET } });
+  assert.equal(out.truncated, true);
+  assert.equal(out.cursor, event.cursor, "the cursor never retreats after retention");
+  assert.equal(out.deliveryStatus.lastDeliveryAt, f.clock().toISOString(), "health outlives the journal");
+  assert.equal((await f.status(sub.id)).status, "active");
+  await f.database.query("DELETE FROM mcp_oauth_grants WHERE id = $1", [f.owner.grantId]);
+  assert.deepEqual((await f.database.query("SELECT * FROM mcp_chat_event_retention")).rows, [], "grant revocation/deletion removes retained metadata");
+});
+
 
 test("callback verification holds no SQL transaction and refuses an in-flight subscription change", async t => {
   const f = await fixture(t);
@@ -1810,6 +1910,44 @@ test("callback verification holds no SQL transaction and refuses an in-flight su
   assert.equal((await f.status(sub.id)).status, "active");
 });
 
+
+for (const stop of ["receiver", "unsubscribe"] as const) test(`provider replay preserves owed work after ${stop} without implicit old wakes`, async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  const params = { name: "github.pull_request", arguments: { repo: "acme/repo" }, delivery: {
+    url: `https://connectors.api.openai.com/provider-${stop}`, secret: WEBHOOK_SECRET } };
+  const sub = await f.rpc("events/subscribe", params, "work");
+  const publish = async (id: string) => {
+    const response = await fetch(f.base + PROVIDER_EVENTS_PATH, { method: "POST", headers: {
+      "content-type": "application/json", authorization: `Bearer ${PROVIDER_TOKEN}` }, body: JSON.stringify({
+      name: "github.pull_request", workspaceId: f.owner.workspaceId, eventType: "pull_request", deliveryId: id,
+      payload: { action: "opened", repository: { full_name: "acme/repo" }, number: 10,
+        pull_request: { number: 10, title: id } } }) });
+    assert.equal(response.status, 202);
+  };
+  f.callback.status = 503;
+  await publish("still-owed");
+  await f.worker.deliver();
+  const owed = f.callbacks.at(-1)!.eventId;
+  if (stop === "receiver") {
+    f.callback.status = 410;
+    await publish("receiver-gone");
+    await f.worker.deliver();
+  } else await f.rpc("events/unsubscribe", params);
+  assert.equal((await f.status(sub.id)).status, "cancelled");
+  const row = (await f.database.query<{ status: string; disposition: string }>(
+    "SELECT status, disposition FROM mcp_chat_event_deliveries WHERE event_id = $1", [owed])).rows[0]!;
+  assert.deepEqual(row, { status: "failed", disposition: "handed_over" });
+  const sent = f.callbacks.length;
+  f.callback.status = 202;
+  f.advance(5 * 24 * 60 * 60_000);
+  await f.rpc("events/subscribe", params, "work");
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, sent, "no cursor means no implicit old provider wake");
+  await f.rpc("events/subscribe", { ...params, cursor: "0" }, "work");
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.slice(sent).map(event => event.eventId), [owed]);
+});
 
 test("a successful in-flight delivery does not refuse callback renewal", async t => {
   const f = await fixture(t);
@@ -2094,6 +2232,93 @@ test("provider connection routing is stored without adding a public payload fiel
   const recent = await f.tool("get_recent_events", {}, "work");
   assert.equal(recent.events.length, 2);
   for (const event of recent.events) assert.ok(!("providerConnectionId" in event) && !("connectionId" in event.data));
+
+});
+
+
+test("provider replay matches private authoritative connection metadata without a publisher connection field", async t => {
+  const f = await providerFixture(t);
+  await f.name("work");
+  const [connection, other] = [randomUUID(), randomUUID()];
+  await f.database.query(`INSERT INTO integration_connections
+    (id, workspace_id, provider, auth_mode, status, credentials_ciphertext, account_id)
+    VALUES ($1, $2, 'slack', 'oauth2', 'ready', 'v2.unused', 'T0123456')`, [connection, f.owner.workspaceId]);
+  const args = { channelId: "C0123456789" };
+  await f.sub("slack.message.created", args, "seed-account", "work");
+  assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId, { name: "slack.message.created", provider: "slack",
+    sourceId: "without-connection-field", providerAccountId: "T0123456", fields: { channel: args.channelId, messageId: "account-A" } })), [202, { queued: 1 }]);
+  const replay = (path: string, connectionId: string) => f.rpc("events/subscribe", { name: "slack.message.created",
+    arguments: { ...args, connectionId }, cursor: "0", delivery: { url: `https://connectors.api.openai.com/${path}`, secret: WEBHOOK_SECRET } }, "work");
+  // The one default connection was replaced. Its old facts do not belong to the replacement account.
+  await f.database.query("UPDATE integration_connections SET id = $2, account_id = 'T9999999' WHERE id = $1", [connection, other]);
+  const wrong = await replay("wrong-account", other);
+  const count = async (id: string) => (await f.database.query<{ count: number }>(
+    "SELECT count(*)::int AS count FROM mcp_chat_event_deliveries WHERE subscription_id = $1", [id])).rows[0]!.count;
+  assert.equal(await count(wrong.id), 0);
+  await f.database.query("UPDATE integration_connections SET id = $2, account_id = 'T0123456' WHERE id = $1", [other, connection]);
+  const right = await replay("right-account", connection);
+  assert.equal(await count(right.id), 1);
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(e => e.path).sort(), ["/right-account", "/seed-account"]);
+  for (const wake of f.callbacks) assert.ok(!("providerConnectionId" in wake) && !("connectionId" in wake.data));
+});
+
+test("replay fences retained provider facts and reconciliation wakes to the assigned repository", async t => {
+  const f = await providerFixture(t);
+  await f.name("work", "gpt-repo-example");
+  for (const repo of ["acme/repo", "acme/other"]) {
+    await f.sub("github.pull_request", { repo }, `seed-${repo.slice(5)}`, "work");
+    assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId, { sourceId: repo,
+      fields: { repo, pullNumber: 7, event: "pull_request", action: "opened", messageId: repo } })), [202, { queued: 1 }]);
+  }
+  const { enrollment } = await f.tool("relay_events_status", {}, "work");
+  for (const repoId of ["42", "99"]) {
+    const id = `evt_replay_repo_${repoId}`;
+    await f.database.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload)
+      VALUES ($1, $2, $3, $4, $5, $6)`, [id, f.owner.grantId, enrollment.participantId, enrollment.agentName, f.clock(), {
+      eventId: id, name: "relay.message", timestamp: f.clock().toISOString(), cursor: id,
+      data: { agent: enrollment.agentName, from: "reconciler", messageId: id, shepherdWake: true, summary: "Reconcile" }, detail: { repoId },
+    }]);
+  }
+  f.shepherds.push(...parseShepherds(JSON.stringify([{ ...enrollment, repo: "acme/repo", repoId: "42" }])));
+  const subscribe = (name: string, args: Record<string, unknown>, path: string) => f.requestRpc("events/subscribe", {
+    name, arguments: args, cursor: "0", delivery: { url: `https://connectors.api.openai.com/${path}`, secret: WEBHOOK_SECRET } }, "work");
+  const outside = await subscribe("github.pull_request", { repo: "acme/other" }, "outside-replay");
+  assert.equal(outside.error?.code, -32003);
+  const allowed = (await subscribe("github.pull_request", { repo: "acme/repo" }, "inside-replay")).result;
+  const wake = (await subscribe("relay.message", {}, "wake-replay")).result;
+  const queued = (await f.database.query<{ event_id: string; subscription_id: string }>(
+    "SELECT event_id, subscription_id FROM mcp_chat_event_deliveries WHERE subscription_id = ANY($1::text[])", [[allowed.id, wake.id]])).rows;
+  assert.deepEqual(queued.filter(d => d.subscription_id === wake.id).map(d => d.event_id), [], "synthetic wakes never replay, even for the assigned repository");
+  assert.equal(queued.filter(d => d.subscription_id === allowed.id).length, 1);
+  await f.worker.deliver();
+  assert.ok(f.callbacks.every(e => e.path !== "/seed-other" && e.data.messageId !== "evt_replay_repo_99"));
+});
+
+test("cursor replay skips delivered and formerly pending shepherd wakes but keeps ordinary history", async t => {
+  const f = await shepherdFixture(t);
+  const ordinary = "evt_ordinary_replay_after_wakes";
+  for (let i = 0; i <= 40; i++) {
+    const synthetic = i < 40;
+    const id = synthetic ? `evt_shepherd_replay_${i}` : ordinary;
+    const payload = { eventId: id, name: "relay.message", timestamp: f.clock().toISOString(), cursor: id,
+      data: { agent: f.agent, from: "reconciler", messageId: id, summary: synthetic ? "Reconcile" : "Ordinary message",
+        ...(synthetic ? { shepherdWake: true } : {}) }, ...(synthetic ? { detail: { repoId: f.binding.repoId } } : {}) };
+    await f.database.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload)
+      VALUES ($1, $2, $3, $4, $5, $6)`, [id, f.owner.grantId, f.binding.participantId, f.agent, f.clock(), payload]);
+    await f.database.query(`INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, status, attempts, next_attempt_at)
+      VALUES ($1, $2, $3, 1, $4)`, [id, f.subscription.id, i >= 20 && synthetic ? "pending" : "delivered", f.clock()]);
+  }
+  // Cancelling retires owed work; an explicit history cursor must not resurrect it as new synthetic turns.
+  await f.unsubscribe("shepherd");
+  const replacement = await f.rpc("events/subscribe", { name: "relay.message", cursor: "0", delivery: {
+    url: "https://connectors.api.openai.com/replay-without-wakes", secret: WEBHOOK_SECRET } }, "work");
+  const queued = (await f.database.query<{ event_id: string }>(
+    "SELECT event_id FROM mcp_chat_event_deliveries WHERE subscription_id = $1", [replacement.id])).rows;
+  assert.deepEqual(queued.map(row => row.event_id), [ordinary]);
+  assert.equal(replacement.truncated, false);
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(event => event.data.messageId), [ordinary]);
 });
 
 test("direct recent reads refuse a changed shepherd assignment without advancing the cursor", async t => {
