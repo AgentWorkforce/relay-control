@@ -34,6 +34,23 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
   before clearing with null. References grant no authority. Never send
   repeated requests to the human. After two unanswered worker follow-ups
   investigate, unblock, reassign or escalate.
+- The lead backend handles due `follow_up` reminders for confirmed manual
+  assignments with an active pinned wake subscription and workspace reply
+  consent. It only replies on the original two-party DM between this named
+  shepherd and the same verified workspace agent. It sends a fixed progress
+  request with task ID, generation and sequence. It cannot contact people,
+  use a channel or start a conversation. Observe mode and launch receipts
+  alone never authorize a DM. A review, blocker, pending owner decision,
+  overdue task or provider check takes precedence.
+- On `check_follow_up`, inspect ledger history before acting. The wake can
+  arrive before delivery. Do not send another request. `reserve_follow_up`
+  commits before the send and `follow_up_sent` records the message ID.
+  On `reconcile_follow_up`, delivery is uncertain. Inspect the original
+  thread and record a confirmed message ID with `check.followedUp`. Never
+  retry an ambiguous send. A verified progress report clears uncertainty
+  and resets the unanswered count. If no receipt can be confirmed,
+  investigate or escalate. The backend waits at least the configured
+  interval after contact, with at most two unanswered requests.
 - During PR reconciliation read current provider evidence. Include
   `review:{pullNumber,head,prState,ciState,unresolvedFeedback,source}`
   in `check` to bind or refresh the PR. A changed head invalidates prior CI

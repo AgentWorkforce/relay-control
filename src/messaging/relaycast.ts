@@ -673,14 +673,23 @@ export function createRelaycastClient(input: {
       };
     },
 
-    async listConversations(token: string): Promise<Conversation[]> {
-      const data = await labeled("list_conversations", () => call("GET", "/v1/dm/conversations", token));
+    async listConversations(token: string, exactPair?: readonly [{id:string; name:string}, {id:string; name:string}],
+      signal?: AbortSignal): Promise<Conversation[]> {
+      const data = await labeled("list_conversations", () => call("GET", "/v1/dm/conversations", token, undefined, undefined, false, signal));
       if (!Array.isArray(data)) throw new RelaycastCallError(200, "", true);
       return data.flatMap((item) => {
         const conversation = record(item);
         const id = text(conversation?.id);
         const type = text(conversation?.type) ?? text(conversation?.dm_type);
         if (!conversation || !id || (type && type !== "1:1")) return [];
+        // Automated replies require the original, immutable 1:1 participants.
+        // Never infer those from names or a filtered view of a group.
+        if (exactPair) {
+          const pair = conversation.participants;
+          if (type !== "1:1" || !Array.isArray(pair) || pair.length !== 2 ||
+              !exactPair.every(agent => pair.some(p => record(p)?.agent_id === agent.id &&
+                record(p)?.agent_name === agent.name))) return [];
+        }
         const participants = (Array.isArray(conversation.participants) ? conversation.participants : [])
           .map((participant) => text(record(participant)?.agent_name) ?? text(participant))
           .filter((name): name is string => Boolean(name));
@@ -691,12 +700,12 @@ export function createRelaycastClient(input: {
     async listMessages(
       token: string,
       conversationId: string,
-      options: { limit?: number; before?: string } = {},
+      options: { limit?: number; before?: string; signal?: AbortSignal } = {},
     ): Promise<{ messages: DirectMessage[]; hasEarlier: boolean }> {
       const limit = options.limit ?? 50;
       const query = new URLSearchParams({ limit: String(limit) });
       if (options.before) query.set("before", options.before);
-      const data = await labeled("list_messages", () => call("GET", `/v1/dm/${encodeURIComponent(conversationId)}/messages?${query}`, token));
+      const data = await labeled("list_messages", () => call("GET", `/v1/dm/${encodeURIComponent(conversationId)}/messages?${query}`, token, undefined, undefined, false, options.signal));
       if (!Array.isArray(data)) throw new RelaycastCallError(200, "", true);
       const messages = data.flatMap((item) => {
         const message = record(item);
@@ -1022,10 +1031,10 @@ export function createRelaycastClient(input: {
     },
 
     /** Only call after verifying the parent belongs to the caller's DM. */
-    async replyToMessage(input: { token: string; parentId: string; text: string; idempotencyKey: string }):
+    async replyToMessage(input: { token: string; parentId: string; text: string; idempotencyKey: string; signal?: AbortSignal }):
       Promise<{ conversationId: string; message: DirectMessage }> {
       const data = record(await labeled("reply_dm", () => call(
-        "POST", `/v1/messages/${encodeURIComponent(input.parentId)}/replies`, input.token, { text: input.text }, input.idempotencyKey,
+        "POST", `/v1/messages/${encodeURIComponent(input.parentId)}/replies`, input.token, { text: input.text }, input.idempotencyKey, false, input.signal,
       )));
       const id = text(data?.id);
       const conversationId = text(data?.conversation_id);

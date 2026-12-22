@@ -3449,3 +3449,95 @@ test("worker report ingestion binds a native worker to its ready, confirmed laun
   await f.database.query("UPDATE relay_spawns SET state='released' WHERE id=$1", [launch]);
   assert.equal(await report(3), 2);
 });
+
+async function followUpFixture(t: test.TestContext) {
+  const f = await reportFixture(t);
+  await f.reserve();
+  const sent = await f.sent();
+  const parent = sent.details.dispatch.receipt;
+  const reconciler = new ShepherdReconciler(f.database, f.shepherds, undefined, f.worker.options);
+  const run = () => reconciler.runOnce(f.clock());
+  const replies = () => [...f.world.messages.values()].filter(m => m.thread_id === parent);
+  return { ...f, run, replies, parent };
+}
+
+test("lead follow-up uses only the verified assignment thread, honors cadence and escalates after two", async t => {
+  const f = await followUpFixture(t);
+  f.advance(14*60_000);
+  await f.run();
+  assert.equal(f.replies().length, 0);
+  f.advance(60_000);
+  await Promise.all([f.run(), f.run()]);
+  assert.equal(f.replies().length, 1);
+  const [reply] = f.replies();
+  assert.equal(reply!.agent_id, f.binding.agentId);
+  assert.ok(reply!.text.includes(f.taskId));
+  assert.ok(!reply!.text.includes("Check independent evidence"));
+  assert.equal((await f.read()).details.followUps, 1);
+  f.advance(15*60_000);
+  await f.run();
+  assert.equal(f.replies().length, 2);
+  assert.equal((await f.read()).details.followUps, 2);
+  f.advance(15*60_000);
+  await f.run();
+  assert.equal(f.replies().length, 2);
+  const wakes = await f.database.query("SELECT details->>'reason' AS reason FROM shepherd_history WHERE task_id=$1 AND action='wake' ORDER BY recorded_at", [f.taskId]);
+  assert.deepEqual(wakes.rows.map(row => row.reason), ["check_follow_up","check_follow_up","escalate"]);
+  await f.dm(f.agent, f.progress(1), "test-peer");
+  await f.worker.runOnce();
+  assert.equal((await f.read()).details.followUps, 0);
+});
+
+test("lead follow-up never replays an ambiguous send", async t => {
+  const f = await followUpFixture(t);
+  f.world.failNext("POST", "/v1/messages/"+f.parent+"/replies", 503, {after:true});
+  f.advance(15*60_000);
+  await f.run();
+  assert.equal(f.replies().length, 1);
+  assert.ok((await f.read()).details.pendingFollowUp);
+  f.advance(15*60_000);
+  await f.run();
+  assert.equal(f.replies().length, 1);
+  assert.equal((await f.read()).details.followUps, 0);
+  await f.dm(f.agent, f.progress(1), "test-peer");
+  await f.worker.runOnce();
+  assert.equal((await f.read()).details.pendingFollowUp, undefined);
+});
+
+test("lead follow-up refuses observation, missing consent, human or stale assignment and rechecks before commit", async t => {
+  const f = await followUpFixture(t);
+  f.advance(15*60_000);
+  const retry = async () => {
+    await f.database.query("UPDATE shepherd_tasks SET next_wake_at=$1 WHERE task_id=$2", [f.clock(), f.taskId]);
+    await f.run();
+    assert.equal(f.replies().length, 0);
+    assert.equal((await f.read()).details.pendingFollowUp, undefined);
+  };
+  f.binding.mode = "observe";
+  await retry();
+  f.binding.mode = "lead";
+  await f.consent(false);
+  await retry();
+  await f.consent(true);
+  const id = f.peer.id;
+  f.peer.id = "replacement";
+  await retry();
+  f.peer.id = id;
+  const author = f.world.messages.get(f.parent)!;
+  author.agent_id = id;
+  await retry();
+  author.agent_id = f.binding.agentId;
+  f.messaging.onRequest = async path => {
+    if (path.endsWith("/messages")) {
+      await f.database.query("UPDATE mcp_chat_reply_preferences SET reply=false WHERE participant_id=$1", [f.binding.participantId]);
+    }
+  };
+  await retry();
+  await f.consent(true);
+  f.messaging.onRequest = async () => {};
+  await f.database.query("DELETE FROM hosted_relay_participants WHERE agent_remote_id=$1", [id]);
+  await retry();
+  await f.database.query(`INSERT INTO person_identities (id,workspace_id,user_id,relaycast_workspace_id,agent_name,agent_remote_id,token_ciphertext)
+    VALUES ($1,$2,$3,'fake-workspace','test-peer',$4,'unused')`, [randomUUID(), f.owner.workspaceId, f.owner.userId, id]);
+  await retry();
+});
