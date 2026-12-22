@@ -1,12 +1,19 @@
+import { timingSafeEqual } from "node:crypto";
 import { eventHeaders } from "./protocol.js";
 
 export type CallbackDestination = { url: string; secret: string; previous?: { secret: string; expiresAt: string } };
 const ROTATION_GRACE_MS = 24 * 60 * 60_000;
 
+function sameKey(left: string, right: string): boolean {
+  const a = Buffer.from(left.slice(6), "base64");
+  const b = Buffer.from(right.slice(6), "base64");
+  return a.length === b.length && timingSafeEqual(a, b);
+}
+
 /** Cloud keeps exactly the immediately preceding key for a day. */
 export function rotateDestination(url: string, secret: string, prior: CallbackDestination | undefined, now: Date): CallbackDestination {
   const previous = prior?.url === url
-    ? prior.secret !== secret ? { secret: prior.secret, expiresAt: new Date(now.getTime() + ROTATION_GRACE_MS).toISOString() }
+    ? !sameKey(prior.secret, secret) ? { secret: prior.secret, expiresAt: new Date(now.getTime() + ROTATION_GRACE_MS).toISOString() }
       : prior.previous && Date.parse(prior.previous.expiresAt) > now.getTime() ? prior.previous : undefined
     : undefined;
   return { url, secret, ...(previous ? { previous } : {}) };
