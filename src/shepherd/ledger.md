@@ -31,7 +31,18 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
   `everyMinutes`, `dueAt`, `priority`, `blocker`, `staleBranch`, `followedUp`
   (worker message ID), `ownerRequestId` and `approvalRef`. Link one existing
   owner inbox request, use its stable dedupe key and check for a decision
-  before clearing with null. References grant no authority. Never send
+  before clearing with null. The request and task link must belong to this
+  workspace, owner, requester agent and exact task. On `get` or `list`,
+  `ownerInbox.status` is read live for the linked request. A missing or
+  unverifiable link stays on hold. `ownerInbox.pendingCount` and
+  `pendingRequestId` also flag pending requests from this identity before
+  their ID has been recorded. These pause dispatch, follow-ups, worker
+  reports, reassignment and closure. Recheck each pending item.
+  Clearing a terminal request records the observed status and leaves a
+  blocked task. Reassignment and reopening preserve this hold. Review the
+  decision independently before a separate `check` with an explicit
+  unblocked state. Record what changed in the note.
+  Even an approved status grants no authority. Never send
   repeated requests to the human. After two unanswered worker follow-ups
   investigate, unblock, reassign or escalate.
 - The lead backend handles due `follow_up` reminders for confirmed manual
@@ -56,8 +67,33 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
 - During PR reconciliation read current provider evidence. Include
   `review:{pullNumber,head,prState,ciState,unresolvedFeedback,source}`
   in `check` to bind or refresh the PR. A changed head invalidates prior CI
-  and approval references. Recheck on every relevant wake. The service
-  persists the shepherd's observations and does not certify GitHub evidence.
+  and approval references. Recheck on every relevant wake. For a pull
+  watch, Control reads the exact PR from the pinned GitHub repository
+  before committing each review. The PR number, head SHA, state and any
+  linked branch must match. CI and unresolved feedback remain independently
+  sourced observations from the shepherd.
+- When GitHub watch observes a different head (including a first known
+  head), it records `github_head_changed`, increments the task revision
+  and schedules a check. The change clears prior CI, PR status, feedback,
+  branch freshness and approval references. Holds and pending dispatches
+  survive. Watch never accepts work or reopens settled tasks.
+  Pulls match a claimed PR in the assigned repository and any explicitly
+  linked branch must match exactly. A branch-only claim cannot match a
+  pull from a fork by name. Branch watch matches exact `review/` refs.
+  A task edited during a scan waits for the next verified read.
+- On `details.watchRefresh`, reload before editing. For `pulls` submit
+  a fresh `check.review` with the current GitHub `head.sha`. If a final
+  push and merge occurred between scans, use `prState:"merged"` and
+  the PR head SHA, excluding the merge commit SHA. A failed read or
+  mismatched review leaves the task unchanged. For `branches` include
+  the observed `head` and an explicit `staleBranch` in `check`. If the
+  branch advanced, wait for the next scan. Neither `ready` nor `landed` on an
+  observation substitutes for independent verification.
+- A task tracks one head. In a `branches` workflow use separate branch
+  and PR tasks with a dependency or link. Combining these claims returns
+  `separate_branch_and_pull` even when both SHAs currently match. In a
+  `pulls` workflow the branch on a PR task constrains the PR head ref name.
+  Only the PR watch supplies that task's head.
 - To delegate to an existing verified worker, `reserve_dispatch` first.
   Send once, including task ID, generation and reporting instructions.
   Record `receipt` with `dispatchId` from `task.details.dispatch.id`,
@@ -103,6 +139,38 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
   nonempty array of references. Include the exact current `head` when
   tracked. Close children first. `reopen` takes a `note`, reacquires
   claims and increments generation. Reopen ancestors first.
+
+## Upgrade and rollback
+
+1. Drain ledger writers and background shepherd jobs across all replicas
+   before switching versions or changing workflows. Keep the chat and
+   grant access controls in place. Observation mode still permits ledger
+   edits. Run [the read-only preflight](../../scripts/preflight-shepherd-ledger.sql)
+   against Control. Expect zero rows on a fresh pilot. For an existing
+   ledger review each affected workspace and repository privately.
+2. Require zero `stored_reference` rows before upgrading from the bare
+   reference format. Resolve real requests with the owner first. If a
+   reference has no verifiable decision, stop and arrange an authorized
+   review. With automation still paused, the assigned shepherd on the old
+   version can record an owner-authorized quarantine in one revision-checked
+   `check` with `ownerRequestId:null`, `state:"blocked"`, a blocker, an
+   audit reference in `note` and the next verification step in `nextStep`.
+   Keep private material out of those fields. Confirm the history entry
+   and held state. Retain the hold through cutover. Missing evidence
+   never authorizes work. If review or quarantine is unavailable, defer
+   the upgrade. Do not manufacture Inbox links or edit task rows directly.
+3. For a `branches` workflow require zero open `branch_and_pull` rows.
+   Settle incompatible claims under their original workflow after review
+   and track independent refs on separate tasks. Finish outstanding refreshes
+   before changing workflows. Drain again and repeat the preflight after
+   repairs. Enable writes only once all replicas use the new version.
+4. Before rollback drain again and repeat the preflight. A branch refresh
+   also sets `reviewRequired`, which blocks direct completion on older
+   versions. Those versions cannot enforce every new hold or refresh
+   rule. Keep old ledger writers and jobs offline for any affected scope
+   with open tasks or stored references. Resume on a compatible version,
+   or finish reconciliation under that version and verify zero preflight
+   rows for the scope before restoring old writers.
 
 ## Hosting
 

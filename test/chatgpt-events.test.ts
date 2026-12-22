@@ -221,6 +221,8 @@ test("observation chats read scoped GitHub evidence with launch disabled", async
 test("a configured observation chat uses only its pinned installation token, including on failure", async t => {
   const allowlist: { workspaceId: string; repoId: string; repo: string }[] = [];
   const calls: string[] = [];
+  const finalHead = "c".repeat(40);
+  const branch = "feature";
   const credentials = "test-installation-credential";
   const f = await fixture(t, undefined, async (url, init) => {
     const path = new URL(String(url)).pathname;
@@ -235,6 +237,10 @@ test("a configured observation chat uses only its pinned installation token, inc
     }
     assert.equal(authorization, "Bearer " + credentials);
     if (path === "/installation/repositories") return Response.json({ total_count: 1, repositories: [{ id: 12 }] });
+    if (path === "/repositories/12/pulls/4") return Response.json({
+      number:4, state:"closed", merged:true, draft:false, head:{sha:finalHead,ref:branch},
+      base:{repo:{id:12,full_name:"example/repo"}},
+    });
     assert.equal(path, "/repositories/12");
     return Response.json({ id: 12, full_name: "example/repo" });
   }, { appId: "24", installationId: "42", allowlist, optionalReads: [],
@@ -242,7 +248,7 @@ test("a configured observation chat uses only its pinned installation token, inc
   await f.name("lead", "gpt-repo-example");
   const { enrollment } = await f.tool("relay_events_status", {}, "lead");
   const repo = { repo: "example/repo", repoId: "12", workspaceId: f.owner.workspaceId };
-  f.shepherds.push(...parseShepherds(JSON.stringify([{ ...enrollment, ...repo }])));
+  f.shepherds.push(...parseShepherds(JSON.stringify([{ ...enrollment, ...repo, workflow:"pulls" }])));
   const request = { name: "shepherd_github", arguments: { action: "repo" } };
   const denied = await f.rpc("tools/call", request, "lead");
   assert.equal(denied.isError, true);
@@ -252,6 +258,24 @@ test("a configured observation chat uses only its pinned installation token, inc
   assert.deepEqual(calls, []);
   assert.equal((await f.tool(request.name, request.arguments, "lead")).evidence.id, 12);
   assert.deepEqual(calls, ["/app/installations/42/access_tokens", "/installation/repositories", "/repositories/12"]);
+
+  // A final push and immediate merge leave the open-only watcher behind.
+  const head = "b".repeat(40);
+  const { task } = await f.tool("shepherd_ledger",{action:"create",workKey:"merged",title:"Patch",
+    source:"issue",doneWhen:"verified",nextStep:"check",head,branch,pullNumber:4},"lead");
+  await f.database.query("UPDATE shepherd_tasks SET details=details || $2::jsonb WHERE task_id=$1",
+    [task.id,JSON.stringify({watchRefresh:"pulls",reviewRequired:true})]);
+  const check = (sha:string) => f.rpc("tools/call",{name:"shepherd_ledger",arguments:{
+    action:"check",note:"reviewed",nextStep:"verify",taskId:task.id,revision:task.revision,
+    review:{head:sha,pullNumber:4,prState:"merged",ciState:"passing",unresolvedFeedback:0,source:"checks"},
+  }},"lead");
+  assert.equal((await check(head)).structuredContent.error,"head_mismatch");
+  const verified = (await check(finalHead)).structuredContent.task;
+  assert.equal(verified.details.head,finalHead);
+  assert.equal(verified.details.watchRefresh,undefined);
+  assert.equal(verified.pr_state,"merged");
+  assert.equal(calls.filter(c => c === "/repositories/12/pulls/4").length,2);
+  assert.equal((await check(finalHead)).structuredContent.error,"revision_conflict");
 });
 
 test("shepherd access requires an operator-pinned chat even when two chats have the same grant and Relay name",async t=>{
