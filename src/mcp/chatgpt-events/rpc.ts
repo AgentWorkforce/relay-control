@@ -154,6 +154,10 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
           : ok(result);
       }
       case "events/unsubscribe":
+        if (params.name !== RELAY_MESSAGE_EVENT && !session &&
+            (Object.hasOwn(record(params._meta), "openai/session") || headers.has("x-openai-session"))) {
+          throw new ChatEventsError("Invalid provider callback session.");
+        }
         return ok(await service.unsubscribe(oauth, params, relay, session));
       case "tools/list":
       case "tools/call":

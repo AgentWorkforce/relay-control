@@ -2533,6 +2533,42 @@ test("provider chat routing keys bind a sessionless shepherd callback without ch
   assert.equal(read.name, name);
 });
 
+test("provider chat routing starts a new delivery window on repair and keeps the old inbox history separate", async t => {
+  const f = await shepherdFixture(t);
+  const { listen_key: chat } = await f.tool("relay_events_status", {}, "work");
+  const name = "github.pull_request";
+  const args = {repo:"acme/repo"};
+  const path = "provider-event-fence";
+  const old = await f.sub(name, args, path);
+  f.advance();
+  const before = eventEnvelope(f.owner.workspaceId,{sourceId:"old-inbox",occurredAt:f.clock().toISOString()});
+  assert.deepEqual(await f.post(before), [202,{queued:1}]);
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length,1);
+  const sent = f.callbacks[0]!.eventId;
+  const stored = async () => (await f.database.query(
+    "SELECT created_at,last_delivery_at FROM mcp_chat_event_subscriptions WHERE id=$1",[old.id])).rows[0]!;
+  assert.ok((await stored()).last_delivery_at);
+  f.advance();
+  const params = {name,arguments:{...args,chat},cursor:"0",
+    delivery:{url:"https://connectors.api.openai.com/"+path,secret:WEBHOOK_SECRET}};
+  const repaired = await f.rpc("events/subscribe",params);
+  assert.equal(repaired.id,old.id);
+  assert.equal(repaired.deliveryStatus.lastDeliveryAt,null);
+  assert.deepEqual(await stored(),{created_at:f.clock(),last_delivery_at:null});
+  assert.deepEqual(await f.post(before), [202,{queued:0}]);
+  f.advance();
+  await f.rpc("events/subscribe",params);
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length,1);
+  assert.deepEqual((await f.database.query("SELECT event_id,status FROM mcp_chat_event_deliveries WHERE subscription_id=$1",
+    [old.id])).rows,[{event_id:sent,status:"delivered"}]);
+  assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId,{sourceId:"new-inbox",occurredAt:f.clock().toISOString()})),[202,{queued:1}]);
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length,2);
+  assert.ok("agent" in f.callbacks[1]!.data && f.callbacks[1]!.data.agent===f.agent);
+});
+
 test("provider chat routing rejects invalid, mismatched, off-scope and sibling keys before writing", async t => {
   const f = await shepherdFixture(t);
   const { listen_key: chat } = await f.tool("relay_events_status", {}, "work");
@@ -2563,11 +2599,20 @@ test("provider chat routing rejects invalid, mismatched, off-scope and sibling k
   await refuse("rck1_" + "f".repeat(32));
   await refuse(sibling.listen_key);
   await refuse(undefined,"sibling");
+  await refuse(undefined,"sibling",args.repo,"events/unsubscribe");
+  await refuse(undefined,"same-name",args.repo,"events/unsubscribe");
+  await refuse(undefined,"unbound-transport",args.repo,"events/unsubscribe");
+  await refuse(undefined,"x".repeat(513),args.repo,"events/unsubscribe");
   await refuse(sibling.listen_key,undefined,args.repo,"events/unsubscribe");
   await refuse(chat,"sibling",args.repo,"events/unsubscribe");
   assert.deepEqual(await f.status(sub.id),snapshot);
   await f.rpc("events/unsubscribe", {name, arguments:{...args, chat}, delivery});
   assert.equal((await f.status(sub.id)).status,"cancelled");
+  for (const caller of ["work",undefined]) {
+    await f.sub(name, {...args,chat}, path);
+    await f.rpc("events/unsubscribe", {name,arguments:args,delivery}, caller);
+    assert.equal((await f.status(sub.id)).status,"cancelled");
+  }
 });
 
 test("provider chat routing checks the grant and resolves the key again after the challenge", async t => {

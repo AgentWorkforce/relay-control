@@ -447,8 +447,10 @@ saved named binding. An explicit invalid, stale or conflicting key fails
 closed. To repair a default callback for a shepherd, subscribe with the same
 URL and canonical filters plus its current key. Control verifies the callback
 again and keeps the subscription ID. It does not transfer the old inbox's
-queued events or previous signing key. An explicit key on unsubscribe must
-match the saved binding. Verify `thisChat`, active state, filters and expiry
+queued events, last delivery timestamp or previous signing key. The new
+inbox's live delivery window starts at repair. Provider unsubscribe checks
+the calling chat even if it omits the key. A genuinely sessionless host
+can still unsubscribe by callback and filters alone. Verify `thisChat`, active state, filters and expiry
 before an operator pins a callback.
 
 Signed callbacks carry a summary for the chosen agent. Retrieve the record
