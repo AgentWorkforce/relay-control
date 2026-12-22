@@ -9,9 +9,9 @@ import type { McpContext } from "../mcp/context.js";
 import { RelayTaskError } from "../mcp/relay-task-input.js";
 import type { ChatEvents, RelayEvent } from "../mcp/chatgpt-events/service.js";
 import { chatIdentityForSession } from "../mcp/chatgpt-events/identities.js";
-import { verifiedMember } from "../mcp/chatgpt-events/replies.js";
+import { applyWorkerReport } from "./reports.js";
 import { assigned, type ShepherdBinding } from "./bindings.js";
-import { ledgerInput, runLedger, recordLedgerReport } from "./ledger.js";
+import { ledgerInput, runLedger } from "./ledger.js";
 import { memoryInput, runMemory } from "./memory.js";
 
 type Result = Record<string,unknown>;
@@ -100,26 +100,7 @@ export function registerShepherdTools(server:McpServer, context:McpContext, serv
   },async ({eventId})=>result(()=>bound(async(tx,b,now)=>{
     const event = (await tx.query<{payload:RelayEvent}>(`SELECT payload FROM mcp_chat_events WHERE id=$1 AND grant_id=$2
       AND participant_id=$3 AND agent_name=$4 AND check_subscription_id IS NULL`,[eventId,b.grantId,b.participantId,b.agentName])).rows[0]?.payload;
-    const data=event?.data;
-    if (event?.name!=="relay.message" || !data || data.agent!==b.agentName || typeof data.senderAgentId!=="string"
-      || typeof data.text!=="string" || data.text.length>4096 || typeof data.messageId!=="string"
-      ) return {error:"unverified_report"};
-    const report=z.record(z.string(),z.unknown()).parse(JSON.parse(data.text));
-    // A launched worker need not have a desktop identity. Its ready journal
-    // is evidence only for this task, never general workspace reply consent.
-    if (!await verifiedMember(tx,b.workspaceId,relay,data.senderAgentId)) {
-      const taskId=z.string().uuid().parse(report.taskId);
-      const ready=await tx.query(`SELECT 1 FROM relay_tasks t
-        JOIN shepherd_tasks st ON st.task_id=t.id
-        JOIN relay_spawns sp ON sp.id=t.spawn_id AND sp.workspace_id=t.workspace_id AND sp.user_id=t.created_by_user_id
-        WHERE t.id=$1 AND t.workspace_id=$2 AND t.created_by_user_id=$3 AND t.orchestrator_agent_id=$4
-          AND st.repo_id=$5 AND sp.relaycast_workspace_id=$6 AND sp.worker_id=$7
-          AND t.owner_agent_id=sp.worker_id AND t.owner_spawn_id=sp.id AND sp.state='ready'
-          AND st.details->'dispatch'->>'kind'='spawn'`,
-        [taskId,b.workspaceId,b.userId,b.agentId,b.repoId,relay,data.senderAgentId]);
-      if(!ready.rows.length) return {error:"unverified_report"};
-    }
-    return recordLedgerReport(tx,b,{...report,senderId:data.senderAgentId,messageId:data.messageId},now);
+    return applyWorkerReport(tx,b,relay,event,now);
   })));
 }
 

@@ -45,6 +45,9 @@ automation has been verified independently.
    alert details can be investigated with get_event.
 6. Follow the [handoff checks](shepherd-handoff.md) before changing writers.
    Only after separate authorization can lead mode enable dispatch.
+   Lead also enables [bounded follow-ups](../src/shepherd/ledger.md)
+   for confirmed manual assignments with a pinned wake subscription and
+   workspace reply consent. Review uncertain receipts before handoff.
    Native launches additionally require launch support, an allowed role,
    a non-gate-only installation and exact targets (node, cwd, harness).
    Return to observe and reconcile outstanding reservations before restoring

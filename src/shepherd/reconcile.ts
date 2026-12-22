@@ -1,3 +1,4 @@
+import { replyPreference } from "../mcp/chatgpt-events/replies.js";
 import type { ShepherdGithub } from "./read-app.js";
 import { checkpoint, saveBatch, type WatchBatch } from "./watch-state.js";
 import { scanGithub, type WatchScan } from "./watch.js";
@@ -7,20 +8,20 @@ import type { Database, SqlExecutor } from "../database.js";
 import { hasOtherSenderFilter, SHEPHERD_DELIVERY_ALERT_MS, shepherdWakeData } from "../mcp/chatgpt-events/protocol.js";
 import { providerAllowed, relayEvent } from "../mcp/chatgpt-events/service.js";
 import type { ShepherdBinding } from "./bindings.js";
-import { sweepLedger } from "./ledger.js";
+import { deliverFollowUp, type FollowUpTransport } from "./follow-up.js";
+import { sweepLedger, type FollowUp } from "./ledger.js";
 
 const PERIOD = 10 * 60_000;
 type Health = "ok" | "subscription_unavailable" | "delivery_failed" | "sweep_failed";
 type Result = { health: Health; queued: number };
 
-async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:WatchBatch): Promise<Result> {
+async function pinnedSubscription(tx: SqlExecutor, b: ShepherdBinding, now: Date) {
   // Serialize with subscription handover and grant revocation before taking
   // the ledger's workspace lock. Never fall back to the default participant.
   const grant = await tx.query(`SELECT id FROM mcp_oauth_grants WHERE id=$1 AND workspace_id=$2 AND user_id=$3
     AND revoked_at IS NULL AND chatgpt_events AND scopes @> ARRAY['relay:events','relay:mcp']::text[] FOR UPDATE`,
   [b.grantId, b.workspaceId, b.userId]);
-  const unavailable = { health: "subscription_unavailable", queued: 0 } as const;
-  if (!grant.rows.length) return unavailable;
+  if (!grant.rows.length) return;
   const subscriptions = await tx.query<{id: string; sender_filter: string | null}>(`
     SELECT s.id,s.sender_filter FROM mcp_chat_event_subscriptions s
     JOIN mcp_oauth_grants g ON g.id=s.grant_id
@@ -33,12 +34,17 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
       AND s.event_name='relay.message' AND s.status='active' AND NOT s.retired AND s.refresh_before>$6
     FOR SHARE OF s,p,i,m,w`, [b.grantId, b.participantId, b.identityId, b.agentName, b.agentId, now]);
   const sub = subscriptions.rows[0];
-  if (!sub || subscriptions.rows.length !== 1 || hasOtherSenderFilter(sub.sender_filter, b.agentName)) return unavailable;
+  if (!sub || subscriptions.rows.length !== 1 || hasOtherSenderFilter(sub.sender_filter, b.agentName)) return;
 
   // A replacement callback needs explicit enrollment before advancing
   // checkpoints or recording that a missed delivery has been reported.
-  if (b.wakeSubscriptionIds && !b.wakeSubscriptionIds.includes(sub.id)) return unavailable;
-  const subscriptionId = sub.id;
+  if (b.wakeSubscriptionIds && !b.wakeSubscriptionIds.includes(sub.id)) return;
+  return sub.id;
+}
+
+async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:WatchBatch, targets?:FollowUp[]): Promise<Result> {
+  const subscriptionId = await pinnedSubscription(tx,b,now);
+  if (!subscriptionId) return { health: "subscription_unavailable", queued: 0 };
   const failed = (await tx.query<{id:string; name:string; data:Record<string,unknown>; arguments:Record<string,unknown>}>(`
     SELECT e.id,s.event_name AS name,s.arguments,e.payload->'data' AS data FROM mcp_chat_events e
     JOIN mcp_chat_event_deliveries d ON d.event_id=e.id
@@ -52,7 +58,9 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
         WHERE other.event_id=e.id AND other.status='delivered')
     ORDER BY e.created_at DESC,e.id LIMIT 50`, [b.grantId, b.participantId, b.identityId, now, new Date(+now-SHEPHERD_DELIVERY_ALERT_MS)])).rows;
   const health = failed.length ? "delivery_failed" : "ok";
-  const sweep = await sweepLedger(tx, b, now);
+  const canContact = targets && b.mode === "lead" && b.wakeSubscriptionIds?.includes(subscriptionId)
+    && await replyPreference(tx, b.grantId, b.participantId) === "workspace";
+  const sweep = await sweepLedger(tx, b, now, canContact ? targets : undefined);
   let queued = 0;
   const wakeId = (key: unknown) => "evt_" + hashSecret(JSON.stringify(["shepherd", b.grantId, b.participantId, b.identityId, b.repoId, key])).slice(0,32);
   async function enqueue(key: unknown, count: number, detail: Record<string, unknown>) {
@@ -97,7 +105,7 @@ export class ShepherdReconciler {
   private readonly controller = new AbortController();
 
   constructor(private readonly database: Database, private readonly bindings: readonly ShepherdBinding[],
-    private readonly github?:TaskGithub | ShepherdGithub) {}
+    private readonly github?:TaskGithub | ShepherdGithub, private readonly transport?:FollowUpTransport) {}
 
   private async poll(b:ShepherdBinding, at:Date): Promise<Result | undefined> {
     const github=typeof this.github === "function" ? this.github(b) : this.github;
@@ -134,7 +142,17 @@ export class ShepherdReconciler {
       try {
         const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(10_000)]);
         const at=now??new Date();
-        const result=await this.database.transaction(tx => reconcile(tx, binding, at), signal);
+        const targets: FollowUp[] | undefined = this.transport && binding.mode === "lead" &&
+          binding.wakeSubscriptionIds?.length ? [] : undefined;
+        const result=await this.database.transaction(tx => reconcile(tx, binding, at, undefined, targets), signal);
+        if (this.transport && targets) for (const item of targets) {
+          if (signal.aborted) { result.health = "sweep_failed"; break; }
+          try {
+            await deliverFollowUp(this.database, this.transport, binding, item, pinnedSubscription, signal, now);
+          } catch {
+            result.health = "sweep_failed";
+          }
+        }
         if(result.health!=="subscription_unavailable") {
           try {
             const polled=await this.poll(binding,at);

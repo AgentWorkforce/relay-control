@@ -167,6 +167,7 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
           { ...principal, relaycastWorkspaceId: relay },
           payload.data,
           true,
+          binding.mode === "lead",
         )
       : { trustedSender: false, replyMode: "never", nextSteps: "Observation only. Do not reply or take actions." };
   const event = { ...payload, cursor: String(row.seq), ...steps };
