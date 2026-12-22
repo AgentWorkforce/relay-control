@@ -42,6 +42,7 @@ export type RelayEvent = {
 };
 
 type EventRow = {
+  seq: string | number;
   id: string;
   participant_id: string;
   agent_name: string;
@@ -430,8 +431,9 @@ export class ChatEvents {
   async getEvent(oauth: McpOAuthConnection, session: string | null, relay: string, eventId: string, forReply = false) {
     return this.withGrant(oauth, async (tx, grant, now) => {
       const identity = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
-      const event = (await tx.query<EventRow>("SELECT * FROM mcp_chat_events WHERE id = $1 AND grant_id = $2", [eventId, grant])).rows[0];
+      const event = (await tx.query<EventRow>("SELECT e.*, p.seq FROM mcp_chat_events e JOIN mcp_chat_event_positions p ON p.event_id = e.id WHERE e.id = $1 AND e.grant_id = $2", [eventId, grant])).rows[0];
       if (!event) return null;
+      event.payload = { ...event.payload, cursor: String(event.seq) };
       if (event.check_subscription_id) {
         if (forReply) return null;
         const done = (outcome: string) => ({ eventId, identity_check: outcome, next_steps: ["Do nothing else for this identity check."] });
@@ -471,20 +473,40 @@ export class ChatEvents {
       WHERE p.id = $1 AND g.id = $2 AND p.chat_grant_id IS NULL`, [participant, grant])).rows.length > 0;
   }
 
-  async recent(oauth: McpOAuthConnection, session: string | null, relay: string, limit: number) {
+  async recent(oauth: McpOAuthConnection, session: string | null, relay: string,
+    input: { limit: number; since?: string; scheduled?: boolean; agent?: string }) {
     return this.withGrant(oauth, async (tx, grant, now) => {
       const identity = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
+      const name = identity?.agent_name ?? oauth.access.agentName;
+      if (input.agent !== undefined && input.agent !== name) {
+        throw new ChatEventsError("This connection can read only its own Relay identity.", MCP_EVENTS_ERRORS.forbidden);
+      }
+      if (input.scheduled) return { events: [], cursor: input.since ?? null, polling_active: false, delivery_paused: false,
+        note: "No scheduled polling routine is registered for this connection, so scheduled=true returns nothing. "
+          + "If you are a scheduled routine set up with connect_grok_bot_routine (polling) or connect_muse_polling, it was disconnected or replaced: "
+          + "stop and do not keep reading. Otherwise scheduled=true is not for you: to read this inbox, call get_recent_events without scheduled." };
       const participant = identity?.participant_id ?? (await tx.query<{ id: string }>(`SELECT p.id
         FROM hosted_relay_participants p JOIN mcp_oauth_grants g ON p.agent_remote_id = g.agent_remote_id
           AND p.workspace_id = g.workspace_id AND p.user_id = g.user_id
         WHERE g.id = $1 AND p.relaycast_workspace_id = $2 AND p.chat_grant_id IS NULL`, [grant, relay])).rows[0]?.id;
-      if (!participant) return [];
-      return (await tx.query<{ payload: RelayEvent }>(`SELECT payload FROM mcp_chat_events
-        WHERE grant_id = $1 AND participant_id = $2 AND check_subscription_id IS NULL
-        ORDER BY created_at DESC, id DESC LIMIT $3`, [grant, participant, limit])).rows.map(row => {
-        const { detail: _detail, ...event } = row.payload;
-        return event;
-      });
+      let after: string | Date | null = null;
+      const sequence = input.since !== undefined && /^\d{1,15}$/.test(input.since);
+      if (input.since !== undefined) {
+        after = sequence ? input.since : new Date(input.since);
+        if (after instanceof Date && Number.isNaN(after.getTime())) throw new ChatEventsError("since must be a cursor or an ISO timestamp.");
+      }
+      if (!participant) return { events: [], cursor: input.since ?? null };
+      const rows = (await tx.query<{ payload: RelayEvent; seq: string | number }>(`SELECT e.payload, p.seq FROM mcp_chat_events e
+        JOIN mcp_chat_event_positions p ON p.event_id = e.id
+        WHERE e.grant_id = $1 AND e.participant_id = $2 AND e.check_subscription_id IS NULL
+        ${after === null ? "" : sequence ? "AND p.seq > $4::bigint" : "AND (e.payload->>'timestamp')::timestamptz > $4::timestamptz"}
+        ORDER BY p.seq ${after === null ? "DESC" : "ASC"} LIMIT $3`,
+      after === null ? [grant, participant, input.limit] : [grant, participant, input.limit, after])).rows;
+      if (after === null) rows.reverse();
+      return { events: rows.map(row => {
+        const { detail, ...event } = row.payload;
+        return { ...event, cursor: String(row.seq), text: detail?.text ?? event.data.text ?? null };
+      }), cursor: rows.length ? String(rows.at(-1)!.seq) : input.since ?? null };
     });
   }
 }

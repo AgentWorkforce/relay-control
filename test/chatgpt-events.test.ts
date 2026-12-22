@@ -30,7 +30,7 @@ const BOOTSTRAP_TOKEN = "fake-bootstrap-token-at-least-thirty-two-bytes";
 
 type Subscription = { id: string; agent_name: string; status: string; chat_identity_id: string | null };
 type Check = { id: string; subscription_id: string; check_trigger: string };
-type Callback = { signature?: string; subscriptionHeader: string | null; path: string; eventId: string; name: string; data: { identityCheck?: boolean; messageId: string } };
+type Callback = { cursor?: string; signature?: string; subscriptionHeader: string | null; path: string; eventId: string; name: string; data: { identityCheck?: boolean; messageId: string } };
 
 async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp"]) {
   const database = new PGliteDatabase();
@@ -919,4 +919,33 @@ test("callback rotation dual-signs for 24 hours without extending the grace on r
   await f.dm(DEFAULT_AGENT, "after overlap");
   await f.worker.runOnce();
   assert.equal(f.callbacks.at(-1)!.signature!.split(" ").length, 1);
+});
+
+test("event reads expose stable sequence cursors, oldest-first pages and full text", async t => {
+  const f = await fixture(t);
+  await f.subscribe("read-cursors");
+  for (const text of ["first", "second", "third"]) {
+    await f.dm(DEFAULT_AGENT, text);
+    await f.worker.runOnce();
+    f.advance();
+  }
+  const latest = await f.tool("get_recent_events", { limit: 2 });
+  assert.deepEqual(latest.events.map((event: { text: string }) => event.text), ["second", "third"]);
+  assert.match(latest.cursor, /^\d+$/);
+  const first = f.callbacks[0]!;
+  assert.match(first.cursor!, /^\d+$/);
+  assert.equal((await f.get(first.eventId)).cursor, first.cursor);
+  const after = await f.tool("get_recent_events", { since: first.cursor });
+  assert.deepEqual(after.events.map((event: { text: string }) => event.text), ["second", "third"]);
+  assert.equal(after.cursor, latest.cursor);
+  const empty = await f.tool("get_recent_events", { since: latest.cursor });
+  assert.deepEqual(empty, { events: [], cursor: latest.cursor });
+  const scheduled = await f.tool("get_recent_events", { scheduled: true, since: latest.cursor });
+  assert.equal(scheduled.polling_active, false);
+  assert.deepEqual(scheduled.events, []);
+  assert.equal(scheduled.cursor, latest.cursor);
+  for (const args of [{ since: "not-a-cursor" }, { agent: "someone-else" }]) {
+    const refused = await f.rpc("tools/call", { name: "get_recent_events", arguments: args });
+    assert.equal(refused.isError, true);
+  }
 });
