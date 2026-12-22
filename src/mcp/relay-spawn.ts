@@ -595,6 +595,7 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
       };
       const supportsModel = (node?: RelaySpawnTarget) => {
         if (!hasOptions) return true;
+        if (node?.invalidModelOptions?.includes(input.cli)) return false;
         const options = node?.modelOptionsByHarness;
         if (options && Object.hasOwn(options, input.cli)) {
           return !input.reasoning_effort || options[input.cli]!.reasoning_efforts.includes(input.reasoning_effort);

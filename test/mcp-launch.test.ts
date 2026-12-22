@@ -2269,6 +2269,14 @@ test("per-harness declarations gate each model and effort before dispatch", asyn
       model: cli === "opencode" ? "router/org/m" : "m", reasoning_effort: effort }) });
   assert.equal((await spawn("grok", "high")).isError, true);
   assert.equal((await spawn("claude", "ultra")).isError, true);
+  target.capabilities.push({ name: "spawn:claude" });
+  assert.equal((await spawn("claude", "high")).isError, true);
+  target.capabilities.pop();
+  for (const cap of target.capabilities) {
+    if ("metadata" in cap && cap.name === "spawn:claude")
+      Object.assign(cap.metadata.configured, { model_options: { version: 1, reasoning_efforts: ["high", "turbo"] } });
+  }
+  assert.equal((await spawn("claude", "high")).isError, true);
   for (const cap of target.capabilities) {
     if ("metadata" in cap) Object.assign(cap.metadata.configured, { model_options: { version: 1, reasoning_efforts: [cap.name === "spawn:claude" ? "ultra" : "high"] } });
   }

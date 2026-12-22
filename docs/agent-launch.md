@@ -39,9 +39,10 @@ the requested effort. The native node blocks managed Factory Droid launches
 until it can isolate MCP startup. The service follows the target's declarations
 so a node that resolves the isolation issue can offer Droid without a server change.
 
-An empty effort list allows model-only overrides. Duplicate capabilities for
-the same CLI suppress its per-harness declaration. Check for duplicate entries
-in the node's registration if the expected declaration is missing.
+An empty effort list allows model-only overrides. Malformed or duplicate
+declarations put the CLI in `invalid_model_options`. Overrides for that CLI
+are refused even when the legacy flag is present. Check node registration
+for duplicate capabilities or unknown effort values.
 
 Unsupported target selections return `spawn_model_options_unsupported`.
 Actual availability depends on the model and account.

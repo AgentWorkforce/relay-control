@@ -132,6 +132,7 @@ export type RelaySpawnTarget = {
   approvalProfilesSupported?: boolean;
   /** True only when the node advertises RELAY_SPAWN_MODEL_OPTIONS_CAPABILITY. */
   modelOptionsSupported?: boolean;
+  invalidModelOptions?: string[];
   modelOptionsByHarness?: Record<string, { reasoning_efforts: string[] }>;
   /** The node resolves an omitted profile as `RELAY_APPROVAL_DEFAULT_CAPABILITY` says. */
   approvalDefaultSupported?: boolean;
@@ -144,6 +145,7 @@ export const RELAY_EFFORTS = ["none", "off", "dynamic", "minimal", "low", "mediu
 function modelDeclarations(capabilities: unknown[]) {
   const declarations = new Map<string, { reasoning_efforts: string[] }>();
   const seen = new Set<string>();
+  const invalid = new Set<string>();
   for (const entry of capabilities) {
     const capability = record(entry);
     const name = typeof entry === "string" ? entry : capability?.name;
@@ -151,17 +153,25 @@ function modelDeclarations(capabilities: unknown[]) {
     const cli = name.slice("spawn:".length);
     if (seen.has(cli)) {
       declarations.delete(cli);
+      invalid.add(cli);
       continue;
     }
     seen.add(cli);
     const configured = record(record(capability?.metadata)?.configured);
-    const options = record(configured?.model_options);
+    if (!configured || !Object.hasOwn(configured, "model_options")) continue;
+    const options = record(configured.model_options);
     const efforts = options?.reasoning_efforts;
     if (options?.version !== 1 || !Array.isArray(efforts) || efforts.length > RELAY_EFFORTS.length ||
-        !efforts.every(value => RELAY_EFFORTS.includes(value))) continue;
+        !efforts.every(value => RELAY_EFFORTS.includes(value))) {
+      invalid.add(cli);
+      continue;
+    }
     declarations.set(cli, { reasoning_efforts: [...new Set<string>(efforts)] });
   }
-  return declarations.size ? { modelOptionsByHarness: Object.fromEntries(declarations) } : {};
+  return {
+    ...(declarations.size ? { modelOptionsByHarness: Object.fromEntries(declarations) } : {}),
+    ...(invalid.size ? { invalidModelOptions: [...invalid] } : {}),
+  };
 }
 export const RELAY_APPROVAL_PROFILE_CAPABILITY = "relay:spawn-approval-profile:v1";
 /**

@@ -40,6 +40,7 @@ export type PlacedTarget = {
    */
   full_access?: Record<string, boolean>;
   model_options_supported?: boolean;
+  invalid_model_options?: string[];
   model_options_by_harness?: RelaySpawnTarget["modelOptionsByHarness"];
   load: PlacementLoad | null;
   /** Per harness, the subscription usage the node reports; absent when it reports none. */
@@ -78,6 +79,7 @@ function candidate(target: RelaySpawnTarget, owner: SpawnNodeOwner | undefined, 
   const placed: PlacedTarget = {
     target_node: target.id,
     ...(target.modelOptionsSupported ? { model_options_supported: true } : {}),
+    ...(target.invalidModelOptions ? { invalid_model_options: target.invalidModelOptions } : {}),
     ...(target.modelOptionsByHarness ? { model_options_by_harness: target.modelOptionsByHarness } : {}),
     name: target.name,
     harnesses: target.capabilities.map(capability => capability.slice("spawn:".length)),
