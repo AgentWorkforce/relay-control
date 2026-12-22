@@ -465,6 +465,15 @@ can only subscribe to the events that `events/list` offers. To move the pin:
    `openapi.yaml` only after checking that the publisher can keep to them.
 3. Compare the filter rules of the events chats can already subscribe to. A
    changed rule changes which stored subscriptions match.
+4. Check that Control still loads without peer dependencies, as in the image,
+   because CI does not build the image on a pull request. Run `npm run build`,
+   copy `package.json`, `package-lock.json` and `dist` to an empty directory,
+   and there run `npm ci --omit=dev --omit=peer --ignore-scripts` and
+   `node -e 'import("./dist/app.js")'`. It must exit without an error.
+5. Run `npm audit --omit=dev --omit=peer`. `overrides` in `package.json` holds
+   patched versions of two `cheerio` dependencies that the package brings in
+   and Control never loads. Remove them once the package no longer needs
+   `cheerio`.
 
 Deploy Control before the publisher whenever the catalogue gains an event. A
 change to a filter rule or its normalization needs a compatibility note,
