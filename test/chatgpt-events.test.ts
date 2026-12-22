@@ -10,6 +10,7 @@ import { encryptSecret, hashSecret } from "../src/crypto.js";
 import { deliveryRetryDelay, MAX_DELIVERY_ATTEMPTS } from "../src/mcp/chatgpt-events/protocol.js";
 import { CHATGPT_CALLBACK_REFUSED } from "../src/mcp/chatgpt-events/callback.js";
 import { ChatEventsWorker } from "../src/mcp/chatgpt-events/worker.js";
+import type { StoredRelayEvent } from "../src/mcp/chatgpt-events/service.js";
 import { acceptProviderEnvelope, PROVIDER_EVENTS_PATH } from "../src/mcp/chatgpt-events/provider-ingest.js";
 import { githubPullRequestEventFrom } from "../src/mcp/chatgpt-events/github-pull-request.js";
 import { slackMessageCreatedEventFrom } from "../src/mcp/chatgpt-events/slack-message.js";
@@ -1886,4 +1887,99 @@ test("cursor event reads retain the assigned repository fence after source narro
     assert.deepEqual(after.events.map((e: { data: { repo: string } }) => e.data.repo), ["acme/repo"]);
   }
   assert.equal((await f.rpc("tools/call", { name: "get_event", arguments: { eventId: other.eventId } }, "work")).isError, true);
+});
+
+test("provider connection routing is stored without adding a public payload field", async t => {
+  const f = await providerFixture(t);
+  await f.name("work");
+  const [connection, other] = [randomUUID(), randomUUID()];
+  await f.database.query(`INSERT INTO integration_connections
+    (id, workspace_id, provider, auth_mode, status, credentials_ciphertext, account_id)
+    VALUES ($1, $2, 'slack', 'oauth2', 'ready', 'v2.unused', 'T0123456')`, [connection, f.owner.workspaceId]);
+  await f.sub("slack.message.created", { channelId: "C0123456789" }, "stored", "work");
+  const post = (sourceId: string, providerAccountId?: string) => f.post(eventEnvelope(f.owner.workspaceId,
+    { name: "slack.message.created", provider: "slack", sourceId, providerAccountId,
+      fields: { channel: "C0123456789", messageId: sourceId } }));
+  assert.deepEqual(await post("known", "T0123456"), [202, { queued: 1 }]);
+  assert.deepEqual(await post("late"), [202, { queued: 1 }]);
+  const stored = async (source: string) => (await f.database.query<{ id: string; payload: StoredRelayEvent }>(
+    "SELECT id, payload FROM mcp_chat_events WHERE payload->'data'->>'messageId' = $1", [source])).rows[0]!;
+  const known = await stored("known");
+  assert.equal(known.payload.providerConnectionId, connection);
+  assert.ok(!("connectionId" in known.payload.data));
+  assert.equal((await stored("late")).payload.providerConnectionId, undefined);
+  assert.deepEqual(await post("late", "T0123456"), [202, { queued: 0 }]);
+  assert.equal((await stored("late")).payload.providerConnectionId, connection, "a repeat fills unresolved metadata");
+  await f.database.query("UPDATE integration_connections SET id = $2, account_id = 'T9999999' WHERE id = $1", [connection, other]);
+  assert.deepEqual(await post("known", "T9999999"), [202, { queued: 0 }]);
+  assert.equal((await stored("known")).payload.providerConnectionId, connection, "a resolved fact never changes accounts");
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, 2);
+  for (const wake of f.callbacks) assert.ok(!("providerConnectionId" in wake) && !("connectionId" in wake.data));
+  const full = await f.get(known.id, "work");
+  assert.ok(!("providerConnectionId" in full) && !("connectionId" in full.data));
+  const recent = await f.tool("get_recent_events", {}, "work");
+  assert.equal(recent.events.length, 2);
+  for (const event of recent.events) assert.ok(!("providerConnectionId" in event) && !("connectionId" in event.data));
+
+});
+
+
+test("provider replay matches private authoritative connection metadata without a publisher connection field", async t => {
+  const f = await providerFixture(t);
+  await f.name("work");
+  const [connection, other] = [randomUUID(), randomUUID()];
+  await f.database.query(`INSERT INTO integration_connections
+    (id, workspace_id, provider, auth_mode, status, credentials_ciphertext, account_id)
+    VALUES ($1, $2, 'slack', 'oauth2', 'ready', 'v2.unused', 'T0123456')`, [connection, f.owner.workspaceId]);
+  const args = { channelId: "C0123456789" };
+  await f.sub("slack.message.created", args, "seed-account", "work");
+  assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId, { name: "slack.message.created", provider: "slack",
+    sourceId: "without-connection-field", providerAccountId: "T0123456", fields: { channel: args.channelId, messageId: "account-A" } })), [202, { queued: 1 }]);
+  const replay = (path: string, connectionId: string) => f.rpc("events/subscribe", { name: "slack.message.created",
+    arguments: { ...args, connectionId }, cursor: "0", delivery: { url: `https://connectors.api.openai.com/${path}`, secret: WEBHOOK_SECRET } }, "work");
+  // The one default connection was replaced. Its old facts do not belong to the replacement account.
+  await f.database.query("UPDATE integration_connections SET id = $2, account_id = 'T9999999' WHERE id = $1", [connection, other]);
+  const wrong = await replay("wrong-account", other);
+  const count = async (id: string) => (await f.database.query<{ count: number }>(
+    "SELECT count(*)::int AS count FROM mcp_chat_event_deliveries WHERE subscription_id = $1", [id])).rows[0]!.count;
+  assert.equal(await count(wrong.id), 0);
+  await f.database.query("UPDATE integration_connections SET id = $2, account_id = 'T0123456' WHERE id = $1", [other, connection]);
+  const right = await replay("right-account", connection);
+  assert.equal(await count(right.id), 1);
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(e => e.path).sort(), ["/right-account", "/seed-account"]);
+  for (const wake of f.callbacks) assert.ok(!("providerConnectionId" in wake) && !("connectionId" in wake.data));
+});
+
+test("replay fences retained provider facts and reconciliation wakes to the assigned repository", async t => {
+  const f = await providerFixture(t);
+  await f.name("work", "gpt-repo-example");
+  for (const repo of ["acme/repo", "acme/other"]) {
+    await f.sub("github.pull_request", { repo }, `seed-${repo.slice(5)}`, "work");
+    assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId, { sourceId: repo,
+      fields: { repo, pullNumber: 7, event: "pull_request", action: "opened", messageId: repo } })), [202, { queued: 1 }]);
+  }
+  const { enrollment } = await f.tool("relay_events_status", {}, "work");
+  for (const repoId of ["42", "99"]) {
+    const id = `evt_replay_repo_${repoId}`;
+    await f.database.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload)
+      VALUES ($1, $2, $3, $4, $5, $6)`, [id, f.owner.grantId, enrollment.participantId, enrollment.agentName, f.clock(), {
+      eventId: id, name: "relay.message", timestamp: f.clock().toISOString(), cursor: id,
+      data: { agent: enrollment.agentName, from: "reconciler", messageId: id, shepherdWake: true, summary: "Reconcile" }, detail: { repoId },
+    }]);
+  }
+  f.shepherds.push(...parseShepherds(JSON.stringify([{ ...enrollment, repo: "acme/repo", repoId: "42" }])));
+  const subscribe = (name: string, args: Record<string, unknown>, path: string) => f.requestRpc("events/subscribe", {
+    name, arguments: args, cursor: "0", delivery: { url: `https://connectors.api.openai.com/${path}`, secret: WEBHOOK_SECRET } }, "work");
+  const outside = await subscribe("github.pull_request", { repo: "acme/other" }, "outside-replay");
+  assert.equal(outside.error?.code, -32003);
+  const allowed = (await subscribe("github.pull_request", { repo: "acme/repo" }, "inside-replay")).result;
+  const wake = (await subscribe("relay.message", {}, "wake-replay")).result;
+  const queued = (await f.database.query<{ event_id: string; subscription_id: string }>(
+    "SELECT event_id, subscription_id FROM mcp_chat_event_deliveries WHERE subscription_id = ANY($1::text[])", [[allowed.id, wake.id]])).rows;
+  assert.deepEqual(queued.filter(d => d.subscription_id === wake.id).map(d => d.event_id), ["evt_replay_repo_42"]);
+  assert.equal(queued.filter(d => d.subscription_id === allowed.id).length, 1);
+  await f.worker.deliver();
+  assert.ok(f.callbacks.every(e => e.path !== "/seed-other" && e.data.messageId !== "evt_replay_repo_99"));
 });

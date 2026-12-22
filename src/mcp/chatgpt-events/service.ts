@@ -50,13 +50,16 @@ export type RelayEvent = {
   recordRef?: { id?: string; url?: string; path?: string };
 };
 
+/** Storage-only routing metadata. Never included in an MCP result or callback. */
+export type StoredRelayEvent = RelayEvent & { providerConnectionId?: string };
+
 type EventRow = {
   seq: string | number;
   id: string;
   participant_id: string;
   agent_name: string;
   created_at: string | Date;
-  payload: RelayEvent;
+  payload: StoredRelayEvent;
   check_subscription_id: string | null;
   check_identity_id: string | null;
 };
@@ -290,7 +293,7 @@ export class ChatEvents {
     const scan = async function* () {
       let after = args.cursor;
       for (;;) {
-        const rows = (await tx.query<{ id: string; seq: string | number; created_at: string | Date; payload: RelayEvent }>(`SELECT e.id, p.seq, e.created_at, e.payload
+        const rows = (await tx.query<{ id: string; seq: string | number; created_at: string | Date; payload: StoredRelayEvent }>(`SELECT e.id, p.seq, e.created_at, e.payload
       FROM mcp_chat_events e JOIN mcp_chat_event_positions p ON p.event_id = e.id
       WHERE e.grant_id = $1 AND e.participant_id = $2 AND p.seq > $3 AND e.check_subscription_id IS NULL
         AND e.created_at >= $7
@@ -317,9 +320,13 @@ export class ChatEvents {
     let count = 0;
     let ceiling: number | null = null;
     const entry = catalogEvent(args.name);
+    const protectedInbox = this.shepherds.find(b => b.participantId === participant);
     for await (const row of scan()) {
+      if (protectedInbox && !providerAllowed(protectedInbox, row.payload.name, row.payload.data)) continue;
+      if (row.payload.name === RELAY_MESSAGE_EVENT && row.payload.data.shepherdWake === true
+        && (!protectedInbox || row.payload.detail?.repoId !== protectedInbox.repoId)) continue;
       if (args.name !== RELAY_MESSAGE_EVENT
-        ? !entry || !matchesEvent(entry, args.filters, row.payload.data)
+        ? !entry || !matchesEvent(entry, args.filters, { ...row.payload.data, connectionId: row.payload.providerConnectionId ?? null })
         : hasOtherSenderFilter(args.from, String(row.payload.data.agent))
           && senderFilterKey(String(row.payload.data.from ?? "")) !== args.from) continue;
       // A channel wake's short live window and loop cap still apply on replay.
@@ -589,7 +596,8 @@ export class ChatEvents {
       const identity = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
       const event = (await tx.query<EventRow>("SELECT e.*, p.seq FROM mcp_chat_events e JOIN mcp_chat_event_positions p ON p.event_id = e.id WHERE e.id = $1 AND e.grant_id = $2", [eventId, grant])).rows[0];
       if (!event) return null;
-      event.payload = { ...event.payload, cursor: String(event.seq) };
+      const { providerConnectionId: _connection, ...publicPayload } = event.payload;
+      event.payload = { ...publicPayload, cursor: String(event.seq) };
       const protectedInbox = this.shepherds.find(b => b.participantId === event.participant_id);
       if (protectedInbox && (assigned(this.shepherds, oauth, identity) !== protectedInbox ||
         !providerAllowed(protectedInbox, event.payload.name, event.payload.data))) return null;
@@ -663,7 +671,7 @@ export class ChatEvents {
       if (!participant) return { events: [], cursor: input.since ?? null };
       const protectedInbox = this.shepherds.find(b => b.participantId === participant);
       if (protectedInbox && assigned(this.shepherds, oauth, identity) !== protectedInbox) return { events: [], cursor: input.since ?? null };
-      const rows = (await tx.query<{ payload: RelayEvent; seq: string | number }>(`SELECT e.payload, p.seq FROM mcp_chat_events e
+      const rows = (await tx.query<{ payload: StoredRelayEvent; seq: string | number }>(`SELECT e.payload, p.seq FROM mcp_chat_events e
         JOIN mcp_chat_event_positions p ON p.event_id = e.id
         WHERE e.grant_id = $1 AND e.participant_id = $2 AND e.check_subscription_id IS NULL
         ${after === null ? "" : sequence ? "AND p.seq > $4::bigint" : "AND (e.payload->>'timestamp')::timestamptz > $4::timestamptz"}
@@ -671,9 +679,10 @@ export class ChatEvents {
       after === null ? [grant, participant, input.limit] : [grant, participant, input.limit, after])).rows;
       if (after === null) rows.reverse();
       return { events: rows.filter(({ payload }) => !protectedInbox || providerAllowed(protectedInbox, payload.name, payload.data)).map(row => {
-        const { detail, recordRef: _recordRef, ...event } = row.payload;
+        const { detail, recordRef: _recordRef, providerConnectionId: _connection, ...event } = row.payload;
         return { ...event, cursor: String(row.seq), text: detail?.text ?? event.data.text ?? null };
       }), cursor: rows.length ? String(rows.at(-1)!.seq) : input.since ?? null };
+
 
     });
   }
