@@ -591,3 +591,24 @@ No new OAuth scope is added. This is a product decision (Khaliq, 2026-11-30):
 It refuses every call. The tool stays registered, so a client that cached it
 gets that refusal, and `describe_capabilities` reports it as restricted. The
 switch is read on every request and is on when unset.
+
+#### Event delivery retries and rollback
+
+Ordinary MCP event deliveries make at most twelve attempts, waiting after each
+completed attempt. Repository reconciliation wakes retain the original eight
+attempts and exponential delays (4, 8, 16, 32, 64, 128 and 256 seconds). Their
+failed-delivery monitor also reports a provider event still retrying 508 seconds
+after its first known failure. Failure-age metadata is deleted with its event;
+a retry, partial recovery or a failing reconciliation wake does not create
+another alert for facts already announced to that chat. A newly assigned chat
+can still receive its own alert for those facts. A DM callback's HTTP 410 stops that subscription and restores an
+eligible older callback; reconnect explicitly to resume the stopped callback.
+HTTP 413 and bodies above 256 KiB fail only that delivery. Refused channel
+posts never stop the chat's DMs; channel 4xx responses except 408 and 429 are
+terminal for that post.
+
+Before downgrading to an eight-attempt pump, inspect pending deliveries with
+`attempts >= 8` in `mcp_chat_event_deliveries`. Let the upgraded pump finish
+these deliveries or keep an upgraded pump available to resume them. The old
+pump cannot claim them. Downgrade does not undo receiver cancellations or
+terminal failures; do not reset attempt counts to bypass the delivery limit.
