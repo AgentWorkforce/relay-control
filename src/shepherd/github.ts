@@ -235,12 +235,12 @@ const pullsQuery = `query($id:ID!,$after:String) {
     changes:pullRequests(states:[OPEN],first:25,after:$after,orderBy:{field:UPDATED_AT,direction:DESC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number state headRefName headRefOid baseRefOid isDraft mergeStateStatus mergeable reviewDecision
+        number state updatedAt headRefName headRefOid baseRefOid isDraft mergeStateStatus mergeable reviewDecision
         reviewRequests(first:20){pageInfo{hasNextPage} nodes{requestedReviewer {
           ... on User {login} ... on Team {slug} ... on Bot {login} ... on Mannequin {login}
         }}}
-        latestOpinionatedReviews(first:20){pageInfo{hasNextPage} nodes{state commit{oid}}}
-        reviewThreads(first:50){pageInfo{hasNextPage} nodes{isResolved}}
+        latestOpinionatedReviews(first:20){pageInfo{hasNextPage endCursor} nodes{state commit{oid}}}
+        reviewThreads(first:50){pageInfo{hasNextPage endCursor} nodes{isResolved}}
         commits(last:1){nodes{commit{oid statusCheckRollup {
           state contexts(first:50) { pageInfo {hasNextPage} nodes {
             ... on CheckRun { name status conclusion }
@@ -251,6 +251,91 @@ const pullsQuery = `query($id:ID!,$after:String) {
     }
   } }
 }`;
+
+const moreReviewsQuery = `query($id:ID!, $number:Int!, $reviews:Boolean!, $threads:Boolean!,
+  $reviewCursor:String, $threadCursor:String) {
+  node(id:$id) { ... on Repository {
+    id nameWithOwner
+    pullRequest(number:$number) {
+      number state updatedAt headRefOid baseRefOid
+      latestOpinionatedReviews(first:100,after:$reviewCursor) @include(if:$reviews) {
+        pageInfo { hasNextPage endCursor }
+        nodes { state commit { oid } }
+      }
+      reviewThreads(first:100,after:$threadCursor) @include(if:$threads) {
+        pageInfo { hasNextPage endCursor }
+        nodes { isResolved }
+      }
+    }
+  } }
+}`;
+
+const reviewPage = z.object({
+  nodes: z.array(z.unknown()).max(100),
+  pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: githubInput.shape.cursor.nullable() }),
+});
+type ReviewPage = z.infer<typeof reviewPage>;
+export const REVIEW_FOLLOWUPS = 4;
+
+function appendPage(previous: ReviewPage, raw: unknown) {
+  const next = reviewPage.parse(raw);
+  if (!next.nodes.length) throw new Error("Empty review continuation");
+  return { nodes: [...previous.nodes, ...next.nodes], pageInfo: next.pageInfo };
+}
+
+// Keep the original hasNextPage markers unless the entire continuation
+// succeeds. A failure must not invalidate unrelated pulls or clear a blocker.
+async function completeReviews(pinned: NonNullable<Awaited<ReturnType<typeof pinnedReader>>>,
+  node: Row, affected: Set<number>) {
+  const changes = object(node.changes);
+  if (!Array.isArray(changes.nodes) || changes.nodes.length > 25) return;
+  const { read, repo, token } = pinned;
+  let remaining = 12; // Shared across pulls, under the same deadline as discovery.
+  for (const [index, raw] of changes.nodes.entries()) {
+    if (!remaining) break;
+    if (affected.has(index)) continue;
+    try {
+      const pull = object(raw);
+      let reviews = reviewPage.parse(pull.latestOpinionatedReviews);
+      let threads = reviewPage.parse(pull.reviewThreads);
+      if (!reviews.pageInfo.hasNextPage && !threads.pageInfo.hasNextPage) continue;
+      if (!githubInput.shape.number.unwrap().safeParse(pull.number).success || pull.state !== "OPEN"
+        || typeof pull.updatedAt !== "string" || !pull.updatedAt
+        || !githubInput.shape.sha.unwrap().safeParse(pull.headRefOid).success
+        || !githubInput.shape.sha.unwrap().safeParse(pull.baseRefOid).success) continue;
+      const seen = new Set<string>();
+      for (let round = 0; round < REVIEW_FOLLOWUPS && remaining; round++) {
+        const moreReviews = reviews.pageInfo.hasNextPage, moreThreads = threads.pageInfo.hasNextPage;
+        const reviewCursor = moreReviews ? reviews.pageInfo.endCursor : null;
+        const threadCursor = moreThreads ? threads.pageInfo.endCursor : null;
+        if ((moreReviews && !reviewCursor) || (moreThreads && !threadCursor)
+          || (reviewCursor && seen.has("r:" + reviewCursor)) || (threadCursor && seen.has("t:" + threadCursor))) break;
+        if (reviewCursor) seen.add("r:" + reviewCursor);
+        if (threadCursor) seen.add("t:" + threadCursor);
+        remaining--;
+        const result = object(await read("", { query: moreReviewsQuery, variables: {
+          id: repo.node_id, number: pull.number, reviews: moreReviews, threads: moreThreads, reviewCursor, threadCursor,
+        } }));
+        if (result.errors) break;
+        const repository = object(object(result.data).node);
+        if (repository.id !== repo.node_id || repository.nameWithOwner !== repo.full_name) break;
+        const next = object(repository.pullRequest);
+        if (next.number !== pull.number || next.state !== "OPEN" || next.headRefOid !== pull.headRefOid
+          || next.baseRefOid !== pull.baseRefOid || next.updatedAt !== pull.updatedAt
+          || !token || JSON.stringify(next).includes(token)) break;
+        if (moreReviews) reviews = appendPage(reviews, next.latestOpinionatedReviews);
+        if (moreThreads) threads = appendPage(threads, next.reviewThreads);
+        if (!reviews.pageInfo.hasNextPage && !threads.pageInfo.hasNextPage) {
+          pull.latestOpinionatedReviews = reviews;
+          pull.reviewThreads = threads;
+          break;
+        }
+      }
+    } catch {
+      // Original incomplete or malformed connections remain visible to the scanner.
+    }
+  }
+}
 
 const branchesQuery = `query($id:ID!,$after:String) {
   node(id:$id) { ... on Repository {
@@ -299,6 +384,7 @@ export async function readWatchPage(github: TaskGithub, scope: Repo & { workflow
         affected.add(path[3]);
       }
     } else if (result.errors) return { node, affected: null };
+    if (scope.workflow === "pulls") await completeReviews(pinned, node, affected);
     return { node, affected };
   } catch {
     return { error: "github_unavailable" };

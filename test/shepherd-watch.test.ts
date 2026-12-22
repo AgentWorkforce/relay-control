@@ -131,3 +131,85 @@ test("observed provider refs allow plus and Unicode independently of request pat
   assert.equal(ref.items[0]?.branch,"review/fix+test-α");
   assert.deepEqual([...pr.errors,...ref.errors],[]);
 });
+
+const approval = { state: "APPROVED", commit: { oid: head } };
+const resolved = { isResolved: true };
+const largePull = {
+  ...pull, updatedAt: "2026-12-22T00:00:00Z",
+  latestOpinionatedReviews: page(Array(20).fill(approval), true, "R1"),
+  reviewThreads: page(Array(50).fill(resolved), true, "T1"),
+};
+function continuation(patch = {}, nodePatch = {}) {
+  return { data: { node: { id: repo.node_id, nameWithOwner: repo.full_name, pullRequest: {
+    number: pull.number, state: "OPEN", updatedAt: largePull.updatedAt, headRefOid: head, baseRefOid: base,
+    latestOpinionatedReviews: page([approval]), reviewThreads: page([resolved]), ...patch,
+  }, ...nodePatch } } };
+}
+
+test("nested verdict and thread cursors advance independently before evaluating the exact head", async () => {
+  const f = fixture([repo, response(page([largePull], true, "outer")),
+    continuation({
+      latestOpinionatedReviews: page([{ ...approval, state: "CHANGES_REQUESTED" }]),
+      reviewThreads: page(Array(100).fill(resolved), true, "T2"),
+    }),
+    continuation({ latestOpinionatedReviews: undefined, reviewThreads: page([{ isResolved: false }]) }),
+  ]);
+  const scan = await scanGithub(f.github, scope);
+  assert.deepEqual(scan.errors, []);
+  assert.deepEqual(scan.next, { after: "outer" });
+  const item = scan.items[0]!;
+  assert.deepEqual(item.errors, []);
+  assert.equal(item.ready, false);
+  assert.equal(item.unresolved, 1);
+  assert.equal(item.verdicts?.length, 21);
+  assert.ok(item.verdicts?.includes("CHANGES_REQUESTED@" + head));
+  assert.deepEqual(f.queries[1]?.variables, { id: repo.node_id, number: 11, reviews: true, threads: true,
+    reviewCursor: "R1", threadCursor: "T1" });
+  assert.deepEqual(f.queries[2]?.variables, { id: repo.node_id, number: 11, reviews: false, threads: true,
+    reviewCursor: null, threadCursor: "T2" });
+  const completed = fixture([repo, response(page([largePull])), continuation({
+    latestOpinionatedReviews: page(Array(100).fill(approval)), reviewThreads: page([resolved]),
+  })]);
+  const goodScan = await scanGithub(completed.github, scope);
+  assert.equal(goodScan.items[0]?.verdicts?.length, 120);
+  assert.equal(goodScan.items[0]?.ready, true);
+});
+
+test("reject stale, mixed, errored or looping review pages and preserve other pull observations", async () => {
+  for (const reply of [
+    continuation({}, { id: "different" }), continuation({}, { nameWithOwner: "acme/other" }),
+    continuation({ headRefOid: base }), continuation({ baseRefOid: head }), continuation({ number: 12 }),
+    continuation({ state: "CLOSED" }), continuation({ updatedAt: "2026-12-22T00:00:10Z" }),
+    continuation({ reviewThreads: page([], false) }), continuation({ reviewThreads: page([resolved], true, "T1") }),
+    { ...continuation(), errors: [{ message: "secret" }] }, new Response("secret", { status: 503 }),
+  ]) {
+    const f = fixture([repo, response(page([largePull, { ...pull, number: 12 }])), reply]);
+    const scan = await scanGithub(f.github, scope);
+    assert.deepEqual(scan.items[0]?.errors, ["reviews_truncated", "threads_truncated"]);
+    assert.equal(scan.items[0]?.unresolved, null);
+    assert.equal(scan.items[0]?.ready, false);
+    assert.equal(scan.items[1]?.ready, true);
+    assert.doesNotMatch(JSON.stringify(scan), /secret/);
+    assert.equal(f.calls.length, 3);
+  }
+});
+
+test("bounded review continuations retain truncation instead of accepting partial approval", async () => {
+  const replies = Array.from({ length: 5 }, (_, n) => continuation({
+    latestOpinionatedReviews: page([approval], true, "R" + (n + 2)),
+  }));
+  const f = fixture([repo, response(page([largePull])), ...replies]);
+  const scan = await scanGithub(f.github, scope);
+  assert.equal(f.calls.length, 6);
+  assert.ok(scan.items[0]?.errors.includes("reviews_truncated"));
+  assert.equal(scan.items[0]?.ready, false);
+});
+
+test("a discovery page has a shared continuation budget", async () => {
+  const pulls = Array.from({ length: 15 }, (_, n) => ({ ...largePull, number: n + 1 }));
+  const f = fixture([repo, response(page(pulls)), ...pulls.map(p => continuation({ number: p.number }))]);
+  const scan = await scanGithub(f.github, scope);
+  assert.equal(f.calls.length, 14);
+  assert.equal(scan.items.filter(i => i.ready).length, 12);
+  assert.ok(scan.items.slice(12).every(i => i.errors.includes("reviews_truncated") && i.unresolved === null));
+});
