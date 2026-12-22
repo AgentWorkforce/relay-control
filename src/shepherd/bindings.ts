@@ -7,6 +7,7 @@ const label = z.string().trim().min(1).max(128);
 const binding = z.strictObject({
   workspaceId: id, userId: id, grantId: id, participantId: id, identityId: id,
   // Pinned by the operator after verifying an automation probe in the intended thread.
+  wakeSubscriptionIds: z.array(z.string().regex(/^sub_[a-f0-9]{32}$/)).min(1).max(50).optional(),
   automationIdentityIds: z.array(id).max(8).default([]),
   agentName: z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/),
   agentId: label, repoId: z.string().regex(/^[1-9]\d{0,19}$/),
@@ -27,7 +28,8 @@ export function parseShepherds(raw?: string): ShepherdBinding[] {
     const used = new Set<string>();
     for (const row of rows) {
       if (row.mode === "observe" && row.targets.length) throw Error();
-      for (const key of [row.identityId,...row.automationIdentityIds,row.participantId,
+      if (row.wakeSubscriptionIds && row.automationIdentityIds.length) throw Error();
+      for (const key of [...(row.wakeSubscriptionIds ?? []),row.identityId,...row.automationIdentityIds,row.participantId,
         row.workspaceId+":name:"+row.agentName.toLowerCase(), row.workspaceId+":agent:"+row.agentId,
         row.workspaceId+":repo:"+row.repoId,row.workspaceId+":slug:"+row.repo.toLowerCase()]) {
         if (used.has(key)) throw Error();

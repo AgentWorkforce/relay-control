@@ -14,15 +14,23 @@ automation has been verified independently.
    conversation. Compare the identityId seen by the interactive chat with
    the one returned from relay_events_status during two real wakes. If
    the latter is distinct and stable, explicitly pin it in automationIdentityIds.
-   Changing session IDs require a different binding mechanism. Leave the
-   pilot off in that case. Never approve a name alone.
+   For rotating wake sessions, verify the interactive enrollment twice
+   and pin only the exact active thisChat subscription IDs in wakeSubscriptionIds.
+   Never approve a name alone. Treat evt_w callback values as credentials.
+   In the fresh wake, call get_event first with that value. Never log,
+   quote or save it. The first session to redeem it can read that single
+   delivered event for ten minutes from dispatch. Only a verified DM with
+   replyMode answer allows one threaded send_relay_message attempt. Use
+   the returned canonical eventId for automatic_event_id. Never fall back
+   to a manual send. A failed send may already have reached the recipient.
+   Reconcile delivery in the interactive chat. Recheck pins after renewal.
 3. Set SELFHOST_REPO_SHEPHERDS through the operator deployment configuration
    to a JSON array. Each entry combines the seven enrollment fields with
    repo (owner/name), repoId (numeric GitHub ID as a string), and mode
    (observe by default). The server rejects overlapping assignments.
    slackChannelIds defaults to empty. Use approved public channel IDs only.
    Audit existing subscriptions for scope before enabling a pilot.
-4. Verify shepherd_status from each chat and from actual wakes. Test the
+4. Verify shepherd_status from each interactive chat. Verify rotating wakes deny it. Test the
    other chat, a renamed chat and a session without the binding for denial.
    Use shepherd_github for cited, bounded reads. Check pagination and
    freshness. Treat failed reads as unknown. Use shepherd_memory for
