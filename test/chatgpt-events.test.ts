@@ -309,6 +309,15 @@ test("shepherd verifies a stored worker DM, rejects duplicate progress and hides
   await f.tool("send_relay_message",{to:name,text:JSON.stringify(report)},"worker");
   await f.worker.runOnce();
   const eventId=f.callbacks.find(c=>c.path==="/assigned" && !c.data.identityCheck)!.eventId;
+  // A known event id plus the same participant and agent name cannot
+  // authorize importing a worker DM with an unknown or different origin.
+  for (const origin of [null, "another-relay-workspace"]) {
+    await f.database.query("UPDATE mcp_chat_events SET relay_workspace_id=$2 WHERE id=$1",[eventId,origin]);
+    const denied = await f.rpc("tools/call",{name:"shepherd_report",arguments:{eventId}},"lead");
+    assert.equal(denied.structuredContent.error,"unverified_report");
+    assert.equal((await f.tool("shepherd_ledger",{action:"get",taskId:task.id},"lead")).task.revision,task.revision);
+  }
+  await f.database.query("UPDATE mcp_chat_events SET relay_workspace_id='fake-workspace' WHERE id=$1",[eventId]);
   const receipt=await f.tool("shepherd_report",{eventId},"lead");
   assert.equal(receipt.state,"review");
   assert.equal((await f.rpc("tools/call",{name:"shepherd_report",arguments:{eventId}},"lead")).isError,true);
