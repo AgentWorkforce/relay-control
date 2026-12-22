@@ -5,12 +5,14 @@ import { isChannelDelivery, ownerHash, HOSTED_SOURCE } from "../relay-participan
 import { RelaycastCallError, type RelaycastClient } from "../../messaging/relaycast.js";
 import { enrolHostedAtGate, freshAtGate } from "../hosted-gate.js";
 import { underOwnerLock } from "../owner-lock-deadline.js";
-import { deliveryRetryDelay, MAX_EVENT_BODY_BYTES, eventHeaders, hasOtherSenderFilter, senderFilterKey, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_CHANNEL_MESSAGE_EVENT } from "./protocol.js";
+import { deliveryRetryDelay, MAX_EVENT_BODY_BYTES, hasOtherSenderFilter, senderFilterKey, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_CHANNEL_MESSAGE_EVENT } from "./protocol.js";
 import { ChatEvents, relayEvent, type RelayEvent } from "./service.js";
 import { GITHUB_PULL_REQUEST_EVENT, matchesGitHubPullRequestFilter, type GitHubPullRequestEvent } from "./github-pull-request.js";
 import { SLACK_MESSAGE_CREATED_EVENT, matchesSlackMessageCreatedFilter, type SlackMessageCreatedEvent } from "./slack-message.js";
 import { truncateEventText } from "./event-text.js";
 import { retireChatCallbacks } from "./retire.js";
+
+import { destinationHeaders, type CallbackDestination } from "./destination.js";
 
 type InboxRow = {
   id: string;
@@ -437,7 +439,7 @@ export class ChatEventsWorker {
           AND s.chat_identity_id IS NOT DISTINCT FROM $7::uuid`,
         [now, row.event_id, row.subscription_id, row.attempts, row.destination_ciphertext, row.participant_id, row.chat_identity_id]);
         if (!current.rows.length) return;
-        const destination = JSON.parse(decryptSecret(row.destination_ciphertext, keyring)) as { url: string; secret: string };
+        const destination = JSON.parse(decryptSecret(row.destination_ciphertext, keyring)) as CallbackDestination;
         const { text: _text, ...data } = row.payload.data;
         const { detail: _detail, ...event } = row.payload;
         const body = JSON.stringify({ ...event, data });
@@ -446,7 +448,7 @@ export class ChatEventsWorker {
           return;
         }
         const response = await postCallback(destination.url,
-          { ...eventHeaders(destination.secret, row.event_id, Math.floor(now.getTime() / 1000), body),
+          { ...destinationHeaders(destination, row.event_id, now, body),
             "X-MCP-Subscription-Id": row.subscription_id },
           body, this.requestSignal(), false, this.options.fetchImpl);
         if (response.ok) status = "delivered";
