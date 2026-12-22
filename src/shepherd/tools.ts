@@ -1,3 +1,4 @@
+import { readinessBrief } from "./brief.js";
 import { pilotKeys, pilotOpen } from "./worker-pilot.js";
 import { verifiedPilotReceipt } from "./follow-up.js";
 import {observations,watchInput} from "./watch-state.js";
@@ -64,9 +65,10 @@ export function registerShepherdTools(server:McpServer, context:McpContext, serv
     return bound(async tx => projectTasks(tx,b,output));
   })));
   server.registerTool("shepherd_status",{
-    description:"Check this chat's pinned repo, operating mode and approved execution targets. No targets means no launch.",
+    description:"Check this chat's pinned repo, mode, execution targets, open ledger counts and stored GitHub scan coverage. No targets means no launch. Verify live evidence separately.",
     inputSchema:{},annotations:{readOnlyHint:true},
-  },async()=>result(()=>bound(async (_tx,b,now)=>({
+  },async()=>result(()=>bound(async (tx,b,now)=>({
+    ...(await readinessBrief(tx,b,now)),
     ...(pilotOpen(b,now)?{workerPilot:{...b.workerPilot,workKeys:pilotKeys(b)}}:{}),
     repo:b.repo,repoId:b.repoId,mode:b.mode,agent:b.agentName,targets:context.launch && !context.relay.gateClient?b.targets:[],
     guidance:pilotOpen(b,now)

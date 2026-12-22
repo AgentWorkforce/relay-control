@@ -19,9 +19,19 @@ automation has been verified independently.
    Never approve a name alone. Treat evt_w callback values as credentials.
    In each wake, call get_event first with that value. Never log,
    quote or save it. The first session to redeem it can read that single
-   delivered event for ten minutes from dispatch. Only a verified DM with
+   delivered event for ten minutes from dispatch. The session can be unbound
+   or the exact primary chat pinned to that subscription. Other named chats
+   cannot redeem it. Only unbound sessions become permanently wake-only.
+   The primary retains interactive tools and manual messaging. Its automatic
+   replies always require a redeemed wake. Only a verified DM with
    replyMode answer allows one threaded send_relay_message attempt. Use
    the returned eventId for automatic_event_id and keep both values private.
+   Include only automatic_event_id, as, to, reply_to and text in the call.
+   On eligible DM wakes, wakeReply.hasPriorAutomaticAttempt=false means
+   no retained wake claim for this event has reserved a send. Control
+   checks again under the grant lock and records the reservation before
+   the external write. This is single-use even if the send outcome is
+   uncertain. Manual replies and attempts outside retention are unknown.
    The wake eventId is specific to this delivery. It differs from the journal
    ID in the interactive chat, which remains the deduplication key. A reused
    host session still needs a fresh callback proof for each new event.
@@ -42,7 +52,7 @@ automation has been verified independently.
    (observe by default). The server rejects overlapping assignments.
    slackChannelIds defaults to empty. Use approved public channel IDs only.
    Audit existing subscriptions for scope before enabling a pilot.
-4. Verify shepherd_status from each interactive chat. Verify rotating wakes deny it. Test the
+4. Verify shepherd_status from each interactive chat. Verify unbound wake sessions deny it. Test the
    other chat, a renamed chat and a session without the binding for denial.
    Use shepherd_github for cited, bounded reads. Check pagination and
    freshness. Treat failed reads as unknown. Use shepherd_memory for
@@ -73,6 +83,32 @@ automation has been verified independently.
 The relay-control worker does not ingest provider webhooks. Provision
 the authenticated publisher in relayfile-control separately. No staging
 provider credential is included. Never infer full coverage from a working DM.
+
+## Reading the compact status
+
+Call `shepherd_status` once for the bound chat. Its existing mode and target
+fields are unchanged. The read-only summary uses stored evidence and does
+not poll GitHub, contact agents or update tasks.
+
+- `ledger.open` counts tasks with a checkpoint in this workspace, user,
+  repository and orchestrator's ledger. The subsets overlap. `blocked`
+  counts explicit blocked states and `checkpointsDue` includes checkpoints
+  due now. `withoutVisibleAssignee` includes hidden assignments, so verify
+  ownership before assigning work. A due checkpoint says nothing about
+  whether a worker has replied.
+- `github.lastAttempt` and `lastComplete` distinguish a recent attempt
+  from a completed rotation. `ageSeconds` measures time since completion.
+  Only `coverage=complete` supplies `verified` counts. Disabled, denied,
+  partial and unknown coverage return null counts. After an upgrade,
+  checkpoints without a trustworthy rotation boundary need a fresh pass.
+- `verified.refs` covers distinct refs seen during that complete rotation,
+  including unchanged refs. `historicalRefs` counts retained observations
+  from earlier rotations. Absence cannot establish closure. CI buckets
+  include unknowns. `unresolvedPRs` counts PRs with unresolved threads.
+  Stale and landed branch counts can overlap. Missing comparison and
+  resolution evidence has separate unknown counts. `readyCandidates`
+  reflects the watcher's recorded signal only. Check live heads, CI,
+  reviews and authorization independently before acting.
 
 ## Recovering missed GitHub changes
 
@@ -179,6 +215,8 @@ callbacks and requests cannot be correlated from these logs.
   If absent, check callback handling, tool choice and upstream authentication.
   Invalid envelopes and requests rejected before RPC routing are invisible.
   `read_no_session` and `read_named_session` cannot claim the callback.
+  `read_primary_session` and `reply_primary_session` indicate routing via
+  the pinned primary. The claim and delivery checks still have to succeed.
   `read_fresh_session` and `read_claimed_session` distinguish initial routing
   from a session already restricted to a wake. A repeat read of the same
   alias can succeed. Each additional alias needs its own valid delivery proof.

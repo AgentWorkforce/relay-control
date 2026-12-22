@@ -99,11 +99,17 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       }
       // Another callback can redeem the same transport between grant locks.
       // Exclusively route proofs before installing the ordinary-chat fence.
-      // lookup rechecks named identity exclusion under the grant lock.
+      // lookup rechecks the exact identity or absence of one under the grant lock.
       if (aliasRead) {
-        if (await service.resolveSession(oauth, session, relay)) {
-          wakeDiagnostic("read_named_session");
-          return error(-32003, "Use only the original unbound wake session.");
+        const current = await service.resolveSession(oauth, session, relay);
+        if (current) {
+          const pinned = assigned(service.shepherds, oauth, current);
+          if (!pinned?.wakeSubscriptionIds?.length || current.id !== pinned.identityId || current.session_hash !== session) {
+            wakeDiagnostic("read_named_session");
+            return error(-32003, "Use only the original wake session.");
+          }
+          wakeDiagnostic("read_primary_session");
+          return ok(await wakeTool(service,context,session,"get_event",args,true,current.id));
         }
         wakeDiagnostic("read_fresh_session");
         return ok(await wakeTool(service,context,session,"get_event",args,true));
@@ -190,6 +196,16 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       (method === "tools/call" || service.shepherds.some(b => b.historySync))
       ? await service.resolveSession(oauth, session, relay) : null;
     const pinned = assigned(service.shepherds, oauth, current);
+    // A rotating primary retains normal interactive access, but automatic
+    // replies always require a delivery proof, even with missing or wrong as.
+    if (method === "tools/call" && session && tool === "send_relay_message" &&
+        Object.hasOwn(args, "automatic_event_id") && pinned?.wakeSubscriptionIds?.length) {
+      if (current?.id !== pinned.identityId || current.session_hash !== session) {
+        return error(-32003, "Use only the original wake session.");
+      }
+      wakeDiagnostic("reply_primary_session");
+      return ok(await wakeTool(service,context,session,tool,args,true,current.id));
+    }
     if (autoReply && session && !current) wakeDiagnostic("reply_unclaimed_session");
     if (method === "tools/call" && session && !current && service.shepherds.some(b => b.wakeSubscriptionIds)) {
       // Only redemption may route an unclaimed session into the wake path.
@@ -354,6 +370,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
           }
             : { mode: "disabled" } } : {}),
         inboxId: inbox.id, agent: inbox.name, inbox_address: inbox.name, subscriptions, ...replyStatus(reply),
+        wake_progress: await service.wakeProgress(oauth, inbox),
         ...(identity && session ? { listen_key: chatListenKey(service.keyring, session) } : {}),
         next_steps: [
           ...(reply === undefined ? ['Ask the person once: "Should I reply automatically to direct messages from your own verified agents?" Wait for their answer and save it with answer_reply_question using this inboxId before subscribing.'] : []),
@@ -366,13 +383,13 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       });
     }
     sdk.registerTool("get_event", {
-      description: "Fetch an Agent Relay event by eventId. Follow its next steps before replying.",
+      description: "Fetch an Agent Relay event by callback eventId. Follow its next steps. For automatic replies use the eventId returned by this tool, which can differ from the callback.",
       inputSchema: { eventId: z.string().regex(/^evt_w?[a-f0-9]{32}$/) },
       annotations: { readOnlyHint: true },
     }, async ({ eventId }) => {
       let event: Awaited<ReturnType<ChatEvents["getEvent"]>>;
       try {
-        if (eventId.startsWith("evt_w")) return identityError("Use only the original unbound wake session.");
+        if (eventId.startsWith("evt_w")) return identityError("Use only the original wake session.");
         event = await service.getEvent(oauth, session, relay, eventId);
       } catch (error) {
         if (error instanceof ChatEventsError || error instanceof McpOAuthAccessRefused || error instanceof McpOAuthActorRefused) {

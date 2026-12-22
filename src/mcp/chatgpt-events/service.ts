@@ -491,6 +491,20 @@ export class ChatEvents {
       })));
   }
 
+  /** Journal observations, never wake authority or proof of completed work. */
+  async wakeProgress(oauth: McpOAuthConnection, inbox: ChatInbox) {
+    return this.withGrant(oauth, async (tx, grant) => (await tx.query<{
+      unread: number; read: number; replyAccepted: number; replyUnknown: number; stalled: number;
+    }>(`SELECT count(*) FILTER (WHERE wake_read_at IS NULL)::int AS unread,
+      count(*) FILTER (WHERE wake_read_at IS NOT NULL)::int AS read,
+      count(*) FILTER (WHERE wake_reply_message_id IS NOT NULL)::int AS "replyAccepted",
+      count(*) FILTER (WHERE wake_reply_reserved_at IS NOT NULL AND wake_reply_message_id IS NULL)::int AS "replyUnknown",
+      count(*) FILTER (WHERE wake_stalled_at IS NOT NULL AND (wake_read_at IS NULL
+        OR (wake_reply_reserved_at IS NOT NULL AND wake_reply_message_id IS NULL)))::int AS stalled
+      FROM mcp_chat_events e WHERE e.grant_id=$1 AND e.participant_id=$2
+        AND wake_started_at IS NOT NULL AND ${READABLE_EVENT_WORKSPACE}`, [grant, inbox.id])).rows[0]!);
+  }
+
   private async selectNewest(tx: SqlExecutor, grant: string, participant: string, now: Date) {
     const rows = (await tx.query<Subscription>(`SELECT * FROM mcp_chat_event_subscriptions
       WHERE grant_id = $1 AND participant_id = $2 AND status IN ('active', 'superseded') AND refresh_before > $3
@@ -693,6 +707,9 @@ export class ChatEvents {
       const { providerConnectionId: _connection, ...publicPayload } = event.payload;
       event.payload = { ...publicPayload, cursor: String(event.seq) };
       const protectedInbox = this.shepherds.find(b => b.participantId === event.participant_id);
+      // A rotating primary can still inspect its journal, but journal IDs
+      // never authorize an automatic reply, even across a session rebind.
+      if (forReply && protectedInbox?.wakeSubscriptionIds?.length) return null;
       if (protectedInbox && (assigned(this.shepherds, oauth, identity) !== protectedInbox ||
         !eventAllowed(protectedInbox, event.payload))) return null;
 
@@ -727,6 +744,10 @@ export class ChatEvents {
             userId: oauth.access.principal.userId, workspaceId: oauth.access.principal.workspaceId, relaycastWorkspaceId: relay,
           }, event.payload.data, oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE), protectedInbox?.mode === "lead" ||
               !!protectedInbox?.workerPilot?.workers.some(w=>w.id===event.payload.data.senderAgentId));
+          if (protectedInbox?.wakeSubscriptionIds?.length && steps.replyMode === "answer") {
+            return { ...event.payload, ...steps, replyMode: "never" as const,
+              nextSteps: "Journal entry only. Do not send a reply from this entry. Automatic replies require the original wake callback." };
+          }
           return { ...event.payload, ...steps };
         }
         const nextSteps = event.payload.name === GITHUB_PULL_REQUEST_EVENT ? GITHUB_PULL_REQUEST_NEXT_STEPS
