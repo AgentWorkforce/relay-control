@@ -1,4 +1,5 @@
 import { ChatEvents } from "./chatgpt-events/service.js";
+import { iosNativeSession } from "../auth/ios-native-proof.js";
 import { CHATGPT_EVENTS_PATH } from "./chatgpt-events/protocol.js";
 import { handleChatEventsRpc } from "./chatgpt-events/rpc.js";
 import type { CursorCloudDeps } from "./cursor-cloud.js";
@@ -400,6 +401,11 @@ export function createMcpHandler(input: {
     }
     const principal = await store.authenticateAccessToken(token, { allowGuest: true });
     if (principal?.role === "guest") {
+      forbidden();
+      return null;
+    }
+    // Native credentials are bearer-only, never the browser session cookie.
+    if (principal && !headerToken && iosNativeSession(principal.scopes)) {
       forbidden();
       return null;
     }

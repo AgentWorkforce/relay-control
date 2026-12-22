@@ -1,6 +1,7 @@
 // Desktop feed routes (docs/desktop-feed.md, openapi /api/v1/desktop/feed/*)
 // plus the organization-admin endpoints that register profiles, bind
 // workspaces and mint publisher tokens.
+import { iosNativeSession } from "../auth/ios-native-proof.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { createHash, randomInt } from "node:crypto";
 import { Readable, Transform } from "node:stream";
@@ -419,6 +420,8 @@ export function createDesktopFeedHandler(input: DesktopFeedHandlerInput) {
     }
     const principal = await controlStore.authenticateAccessToken(token);
     if (!principal) throw unauthorized("unauthenticated", "Unknown or expired session");
+    // Native credentials are bearer-only, never a browser session (install tokens).
+    if (!headerToken && iosNativeSession(principal.scopes)) throw unauthorized("unauthenticated", "Unknown or expired session");
     if (!principal.scopes.includes("cli:auth") || principal.pendingHandoff) {
       return { kind: "other", rateKey: `s:${principal.sessionId}` };
     }

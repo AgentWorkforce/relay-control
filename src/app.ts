@@ -1,4 +1,4 @@
-import { IOS_NATIVE_CLIENT, IOS_NATIVE_INBOX_SCOPE, parseIosDeviceStart } from "./auth/ios-native-proof.js";
+import { IOS_NATIVE_CLIENT, IOS_NATIVE_DEVICE_CONSENT, iosInboxOnlySession, iosNativeSession, parseIosDeviceStart } from "./auth/ios-native-proof.js";
 import { authenticatedCaller, decideOpRequest, enrollmentPath, verifierPath, unavailable as opUnavailable, type OpAuthority } from "./op-intake.js";
 import { page } from "./identity/pages.js";
 import { revokeOrganizationMcpOAuthGrants } from "./mcp/oauth/revocations.js";
@@ -925,7 +925,8 @@ export function createApp(input: {
       if(!token) return null;
       // Recognized so consent answers instead of looping through sign-in; workspaceAccess below refuses a guest.
       const principal=await store.authenticateAccessToken(token,{allowGuest:true});
-      return principal?{transport:"cookie" as const,principal}:null;
+      // Native credentials are bearer-only, never a browser session for OAuth consent.
+      return principal&&!iosNativeSession(principal.scopes)?{transport:"cookie" as const,principal}:null;
     },
     workspaceAccess:async principal=>{
       if(!(await store.readiness()).ready) return false;
@@ -1057,9 +1058,17 @@ export function createApp(input: {
     }
     const principal = await store.authenticateAccessToken(token, { allowIosNative: true, allowGuest: true });
     if (!principal) throw new HttpError(401, "unauthorized", "Invalid or expired token");
+    // Native credentials are bearer-only: never the browser session cookie,
+    // which several routes treat as a signed-in browser.
+    if (!headerToken && iosNativeSession(principal.scopes)) {
+      throw new HttpError(401, "unauthorized", "Invalid or expired token");
+    }
+    // A native session issued under the older Inbox-only consent keeps that
+    // confinement until the person consents again; one issued under the
+    // device consent carries the device scopes and is checked like any device.
     const ownIdentity = request.method === "GET" &&
       ["/api/v1/auth/whoami", "/cloud/api/v1/auth/whoami"].includes(requestPath);
-    if (principal.scopes.includes(IOS_NATIVE_INBOX_SCOPE) && !ownIdentity) {
+    if (iosInboxOnlySession(principal.scopes) && !ownIdentity) {
       throw new HttpError(403, "insufficient_scope", "This credential permits only Owner Inbox access");
     }
     if (principal.role === "guest" &&
@@ -1075,6 +1084,16 @@ export function createApp(input: {
    * must pass the same-origin check, like every other cookie-capable write.
    */
   async function enrollmentKeyOwner(request: IncomingMessage): Promise<Principal> {
+    const principal = await personSession(request);
+    // The iOS app's consent covers its own workspace, not enrolling other devices.
+    if (iosNativeSession(principal.scopes)) {
+      throw new HttpError(403, "insufficient_scope", "Requires a cli:auth or account session");
+    }
+    return principal;
+  }
+
+  /** A person's own session with cli:auth or account (enrollmentKeyOwner's gate, and the task routes'). */
+  async function personSession(request: IncomingMessage): Promise<Principal> {
     const auth = await authenticate(request);
     if (auth.kind !== "user") throw new HttpError(401, "unauthorized", "User token required");
     const { principal } = auth;
@@ -1124,8 +1143,11 @@ export function createApp(input: {
     if (auth.kind !== "user") throw notFound();
     const { principal } = auth;
     const interactive = principal.scopes.includes(ACCOUNT_SCOPE) || principal.scopes.includes("cli:auth");
+    // An iOS sign-in is consented for one workspace: never a staff credential
+    // that reads other (customer) workspaces.
     if (
-      !interactive || principal.scopes.includes(DESKTOP_WORKSPACES_SCOPE) || principal.scopes.includes("mcp:desktop") ||
+      !interactive || iosNativeSession(principal.scopes) ||
+      principal.scopes.includes(DESKTOP_WORKSPACES_SCOPE) || principal.scopes.includes("mcp:desktop") ||
       principal.provisionedByTokenId || principal.pendingHandoff || principal.handoff || principal.desktopHostName
     ) {
       throw notFound();
@@ -1249,6 +1271,11 @@ export function createApp(input: {
         });
       }
       return auth;
+    }
+    // An iOS sign-in is consented for its one workspace, not organization-wide
+    // routes (membership and other administration, fleet).
+    if (iosNativeSession(auth.principal.scopes)) {
+      throw new HttpError(403, "insufficient_scope", "Organization routes require a CLI, Desktop or browser sign-in");
     }
     // DG-001: a token acts only in the organization it was issued for, as a
     // bearer or as the cookie alike; the role is the live one there.
@@ -1721,7 +1748,7 @@ export function createApp(input: {
     const taskRoute = /^\/api\/v1\/workspaces\/([^/]+)\/(spawn-targets|tasks(?:\/([^/]+)(\/(?:spawn|release))?)?)$/.exec(path);
     if (features.launch && taskRoute) {
       try {
-        const principal = await enrollmentKeyOwner(request);
+        const principal = await personSession(request);
         const workspace = await store.workspaceForUser(principal.workspaceId, principal.userId);
         if (!workspace || principal.handoff || ![workspace.id, workspace.cloudRelayWorkspaceId, workspace.relaycastWorkspaceId].includes(taskRoute[1]!))
           return json(response, 403, { error: { code: "forbidden" } }, true);
@@ -2632,7 +2659,9 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       if ("error" in login) throw new HttpError(400, "invalid_request", login.error);
 
       const sessionToken = publicPath.startsWith("/cloud/") ? controlSessionToken(request.headers.cookie) : null;
-      const principal = sessionToken ? await store.authenticateAccessToken(sessionToken, { allowGuest: true }) : null;
+      const cookiePrincipal = sessionToken ? await store.authenticateAccessToken(sessionToken, { allowGuest: true }) : null;
+      // Native credentials are bearer-only: an iOS sign-in never mints a Desktop session.
+      const principal = cookiePrincipal && !iosNativeSession(cookiePrincipal.scopes) ? cookiePrincipal : null;
       if (!principal) {
         if (method === "POST") throw new HttpError(401, "unauthorized", "Sign in first");
         response.writeHead(302, {
@@ -3082,15 +3111,21 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
         response.setHeader("cache-control", "no-store");
         response.setHeader("referrer-policy", "no-referrer");
         response.setHeader("content-security-policy", "default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; base-uri 'none'; frame-ancestors 'none'");
-        text(response, 200, page("Approve Owner Inbox access", `<h1>Approve Owner Inbox access</h1>
-<p>Approving lets the iOS app answer questions and approve or deny Owner Inbox requests in the selected workspace.</p>
+        text(response, 200, page("Approve workspace and Owner Inbox access", `<h1>Approve workspace and Owner Inbox access</h1>
+<p>Approving signs the Agent Relay iOS app in to the selected workspace as you, with the same workspace access as a CLI sign-in. It can:</p>
+<ul>
+<li>read the workspace's details, including its Relaycast connection, and send and receive messages as you;</li>
+<li>view and manage your sessions, work groups and tasks, and register this device for push notifications;</li>
+<li>answer questions and approve or deny Owner Inbox requests;</li>
+</ul>
+<p>It is limited to the selected workspace: it cannot use organization-wide routes such as member administration, enroll other devices, or read other workspaces.</p>
 <p>The device must present the verifier from this sign-in. Only approve if you started the sign-in and the code matches your device.</p>
 <form id="consent">
 <label for="user_code">Device code</label>
 <input id="user_code" value="${html(url.searchParams.get("user_code")?.slice(0, 32) ?? "")}" required maxlength="16" autocomplete="off">
 <label for="workspace">Workspace</label>
 <select id="workspace" required>${workspaceOptions}</select>
-<button class="btn" type="submit">Approve Owner Inbox access</button>
+<button class="btn" type="submit">Approve workspace and Owner Inbox access</button>
 </form>
 <p id="status" role="status"></p>`, `const form=document.getElementById("consent");
 const status=document.getElementById("status");
@@ -3100,7 +3135,7 @@ const button=form.querySelector("button");
 button.disabled=true;
 try {
 const r=await fetch(location.pathname,{method:"POST",credentials:"same-origin",headers:{"content-type":"application/json"},
-body:JSON.stringify({action:"approve_ios_native",user_code:document.getElementById("user_code").value,
+body:JSON.stringify({action:"approve_ios_native",consent:${JSON.stringify(IOS_NATIVE_DEVICE_CONSENT)},user_code:document.getElementById("user_code").value,
 workspace_id:document.getElementById("workspace").value})});
 if(r.ok){form.hidden=true;status.textContent="Approved. Return to the iOS app.";return}
 const result=await r.json();
@@ -3123,6 +3158,10 @@ finally {button.disabled=false}
 
     if (method === "POST" && path === "/api/v1/auth/device/approve") {
       const auth = await authenticate(request, true);
+      // An iOS sign-in never approves (enrolls) another device.
+      if (auth.kind === "user" && iosNativeSession(auth.principal.scopes)) {
+        throw new HttpError(403, "insufficient_scope", "Approve device sign-ins from a CLI, Desktop or browser sign-in");
+      }
       if (!bearer(request) && !cookieRequestAllowed(request, browserOrigins)) {
         throw new HttpError(403, "csrf_rejected", "Cross-origin approval refused");
       }
@@ -3146,7 +3185,7 @@ finally {button.disabled=false}
       const iosBrowserAccessToken = iosConsent && auth.kind === "user" && !bearer(request) && auth.principal.scopes.includes(ACCOUNT_SCOPE)
         ? controlSessionToken(request.headers.cookie) : null;
       if (iosConsent && !iosBrowserAccessToken) {
-        throw new HttpError(403, "native_consent_required", "Approve Owner Inbox access from an account browser session");
+        throw new HttpError(403, "native_consent_required", "Approve iOS workspace and Owner Inbox access from an account browser session");
       }
       const userCode = stringField(body, "user_code")!;
       if (action === "lookup") {
@@ -3206,11 +3245,11 @@ finally {button.disabled=false}
         ...(desktopBrowser && auth.kind === "user" ? { desktopBrowserCredentialHash: hashSecret(auth.token) } : {}),
         desktopConsentHost: action === "approve" && body.desktop_consent === true && typeof body.desktop_host_name === "string"
           ? body.desktop_host_name : null,
-        ...(iosBrowserAccessToken ? { iosBrowserAccessToken } : {}),
+        ...(iosBrowserAccessToken ? { iosBrowserAccessToken, iosDeviceConsent: body.consent === IOS_NATIVE_DEVICE_CONSENT } : {}),
       });
       const errors: Record<string, [number, string]> = {
         session_revoked: [401, "Sign in again"],
-        native_consent_required: [403, "Approve Owner Inbox access from an account browser session"],
+        native_consent_required: [403, "Approve iOS workspace and Owner Inbox access from an account browser session"],
         wrong_client_kind: [400, "This code is not an iOS Owner Inbox request"],
         workspace_mismatch: [403, "This device requested a different workspace"],
         not_found: [404, "Device authorization not found"],
@@ -3732,6 +3771,10 @@ finally {button.disabled=false}
 
     if (path === "/api/v1/organizations" && method === "GET") {
       const auth = await authenticate(request, true);
+      // An iOS sign-in is consented for one workspace, not the person's organizations.
+      if (auth.kind === "user" && iosNativeSession(auth.principal.scopes)) {
+        throw new HttpError(403, "insufficient_scope", "Organization routes require a CLI, Desktop or browser sign-in");
+      }
       json(response, 200, {
         organizations: await store.listOrganizations(
           auth.kind === "user" ? auth.principal.userId : undefined,
