@@ -84,6 +84,32 @@ The relay-control worker does not ingest provider webhooks. Provision
 the authenticated publisher in relayfile-control separately. No staging
 provider credential is included. Never infer full coverage from a working DM.
 
+## Reading the compact status
+
+Call `shepherd_status` once for the bound chat. Its existing mode and target
+fields are unchanged. The read-only summary uses stored evidence and does
+not poll GitHub, contact agents or update tasks.
+
+- `ledger.open` counts tasks with a checkpoint in this workspace, user,
+  repository and orchestrator's ledger. The subsets overlap. `blocked`
+  counts explicit blocked states and `checkpointsDue` includes checkpoints
+  due now. `withoutVisibleAssignee` includes hidden assignments, so verify
+  ownership before assigning work. A due checkpoint says nothing about
+  whether a worker has replied.
+- `github.lastAttempt` and `lastComplete` distinguish a recent attempt
+  from a completed rotation. `ageSeconds` measures time since completion.
+  Only `coverage=complete` supplies `verified` counts. Disabled, denied,
+  partial and unknown coverage return null counts. After an upgrade,
+  checkpoints without a trustworthy rotation boundary need a fresh pass.
+- `verified.refs` covers distinct refs seen during that complete rotation,
+  including unchanged refs. `historicalRefs` counts retained observations
+  from earlier rotations. Absence cannot establish closure. CI buckets
+  include unknowns. `unresolvedPRs` counts PRs with unresolved threads.
+  Stale and landed branch counts can overlap. Missing comparison and
+  resolution evidence has separate unknown counts. `readyCandidates`
+  reflects the watcher's recorded signal only. Check live heads, CI,
+  reviews and authorization independently before acting.
+
 ## Recovering missed GitHub changes
 
 Enable repository discovery on a binding by setting workflow to pulls for a

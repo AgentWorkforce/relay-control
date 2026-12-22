@@ -10,11 +10,12 @@ export const watchInput = z.strictObject({
   since: z.string().datetime({offset:true}).optional(),
 });
 const scope = (b:ShepherdBinding) => [b.workspaceId,b.userId,b.repoId,b.workflow];
-export type Checkpoint = { generation:string;cycleStartedAt?:number|null;cursor:WatchCursor & {partial?:boolean};fault:string|null;checked_at:Date|null;completed_at:Date|null };
+export type Checkpoint = { generation:string;cycleStartedAt?:number|null;firstVerifiedAt?:number|null;cursor:WatchCursor & {partial?:boolean};fault:string|null;checked_at:Date|null;completed_at:Date|null };
 
 export async function checkpoint(tx:SqlExecutor,b:ShepherdBinding) {
   // Keep local scheduling metadata out of pagination and the GitHub cursor.
-  return (await tx.query<Checkpoint>(`SELECT generation::text,cursor - 'cycleStartedAt' AS cursor,
+  return (await tx.query<Checkpoint>(`SELECT generation::text,cursor - 'cycleStartedAt' - 'firstVerifiedAt' AS cursor,
+    cursor->'firstVerifiedAt' AS "firstVerifiedAt",
     cursor->'cycleStartedAt' AS "cycleStartedAt",checked_at,completed_at,fault
     FROM shepherd_watch WHERE workspace_id=$1 AND user_id=$2 AND repo_id=$3 AND workflow=$4`,scope(b))).rows[0];
 }
@@ -49,10 +50,14 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
   // Discard any pre-denial cursor. Restoring access starts a fresh pass
   // and retains the policy fault through the last successful page.
   const cursor=!denied && scan.next.after ? {after:scan.next.after,partial:incomplete} : {};
+  // One rotation can span multiple scheduler cycles. Preserve its first
+  // verified_at, never backfill a guessed boundary for legacy partial scans.
+  const firstVerifiedAt = prior?.checked_at && +now <= +prior.checked_at ? null
+    : prior?.cursor.after ? prior.firstVerifiedAt ?? null : +now;
   const advance=await tx.query(`UPDATE shepherd_watch SET generation=generation+1, checked_at=$5,
     cursor=$6, fault=$7, completed_at=CASE WHEN $8 THEN $5 ELSE completed_at END
     WHERE workspace_id=$1 AND user_id=$2 AND repo_id=$3 AND workflow=$4 AND generation=$9 RETURNING generation`,
-    [...keys,now,JSON.stringify({...cursor,cycleStartedAt:+cycleStartedAt}),fault,!incomplete&&scan.wrapped,prior?.generation??"0"]);
+    [...keys,now,JSON.stringify({...cursor,cycleStartedAt:+cycleStartedAt,firstVerifiedAt}),fault,!incomplete&&scan.wrapped,prior?.generation??"0"]);
   if(!advance.rows.length) return;
   const changed:string[]=[];
   const valid=denied?[]:scan.items.filter(i=>!i.errors.length);

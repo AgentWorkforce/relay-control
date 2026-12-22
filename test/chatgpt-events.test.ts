@@ -333,6 +333,8 @@ test("shepherd access requires an operator-pinned chat even when two chats have 
   const status=await f.tool("shepherd_status",{},"control");
   assert.equal(status.repo,row.repo);
   assert.equal(status.mode,"observe");
+  assert.deepEqual(status.ledger,{open:0,blocked:0,withoutVisibleAssignee:0,checkpointsDue:0});
+  assert.equal(status.github.coverage,"disabled");
   const input={action:"create",workKey:"test-1",source:"test",title:"Verify persistence",doneWhen:"Read by id",nextStep:"Get"};
   const created=await f.tool("shepherd_ledger",input,"control");
   assert.equal(created.created,true);
