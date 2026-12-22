@@ -2442,6 +2442,13 @@ test("rotating shepherd wake isolates simultaneous events on one reused transpor
   const a = (await f.get(first.alias, session)).eventId;
   const b = (await f.get(second.alias, session)).eventId;
   assert.notEqual(a, b);
+  // The legacy reply predicate matches neither new claim on rollback.
+  const rows = await f.database.query(`SELECT c.session_hash=w.session_hash AS legacy,
+    c.session_hash='v2:' || w.session_hash AS pooled FROM shepherd_wake_claims c
+    JOIN mcp_chat_event_subscriptions s ON s.id=c.subscription_id
+    JOIN shepherd_wake_sessions w ON w.grant_id=s.grant_id WHERE c.event_id IN ($1,$2)`,
+    [first.canonical, second.canonical]);
+  assert.deepEqual(rows.rows, Array(2).fill({ legacy: false, pooled: true }));
   assert.equal((await f.get(first.alias, session)).eventId, a);
   for (const id of [first.canonical, second.canonical, a, b]) {
     await f.deny(session, "get_event", { eventId: id });

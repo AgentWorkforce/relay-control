@@ -107,6 +107,10 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
   const { grantId, principal } = context.oauth!.access;
   const relay = context.workspace.relaycastWorkspaceId;
   const claim = "token" in op;
+  // Old binaries match unprefixed session hashes and accept journal IDs.
+  // Keep the permanent restriction unversioned, but never let an old
+  // binary authorize a reply against a pooled claim (or vice versa).
+  const pooledSession = "v2:" + session;
   const rows = await tx.query<Row>(
     `SELECT ${wakeEventId} AS wake_event_id,c.token_hash,c.event_id,c.subscription_id,c.audience_hash,
       s.destination_ciphertext,e.payload,pos.seq,i.id,i.session_hash,i.participant_id,
@@ -130,8 +134,8 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
       AND ${READABLE_EVENT_WORKSPACE} AND ${EVENT_WORKSPACE}=nullif(btrim(s.relay_workspace_id),'')
       AND c.replied_at IS NULL AND ${
         claim
-          ? "c.token_hash=$6 AND (c.session_hash IS NULL OR c.session_hash=$7)"
-          : `${wakeEventId}=$6 AND c.session_hash=$7`
+          ? "c.token_hash=$6 AND (c.session_hash IS NULL OR c.session_hash=$8)"
+          : `${wakeEventId}=$6 AND c.session_hash=$8`
       }
       AND NOT EXISTS(SELECT 1 FROM mcp_chat_identities other WHERE other.grant_id=g.id AND other.session_hash=$7)
     FOR UPDATE OF c`,
@@ -143,6 +147,7 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
       service.clock(),
       claim ? hashSecret(op.token) : op.eventId,
       session,
+      pooledSession,
     ],
   );
   const row = rows.rows[0];
@@ -185,7 +190,7 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
       session,
     ]);
   if (claim)
-    await tx.query("UPDATE shepherd_wake_claims SET session_hash=$2 WHERE token_hash=$1", [row.token_hash, session]);
+    await tx.query("UPDATE shepherd_wake_claims SET session_hash=$2 WHERE token_hash=$1", [row.token_hash, pooledSession]);
   return { binding, row, event };
 }
 

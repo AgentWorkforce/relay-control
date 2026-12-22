@@ -172,7 +172,7 @@ callbacks and requests cannot be correlated from these logs.
   `read_no_session` and `read_named_session` cannot claim the callback.
   `read_fresh_session` and `read_claimed_session` distinguish initial routing
   from a session already restricted to a wake. A repeat read of the same
-  alias can succeed. A different alias cannot reuse the claimed session.
+  alias can succeed. Each additional alias needs its own valid delivery proof.
 - `read_unavailable` covers pending delivery, expired or mismatched claims
   and other lookup denials. `read_invalid` indicates invalid arguments.
   `read_error` records an exception. `read_success` means the event was
