@@ -2248,7 +2248,8 @@ function createRelayService(context: McpContext) {
   }
 
   async function nameChat(sessionHash: string, name: string, now: Date,
-    moveSubscriptions: (tx: SqlExecutor, grant: string, identity: string, inbox: { id: string; name: string }, now: Date, useDefault?: boolean) => Promise<void>) {
+    moveSubscriptions: (tx: SqlExecutor, grant: string, identity: string, inbox: { id: string; name: string }, now: Date, useDefault?: boolean) => Promise<void>,
+    wakeOnlyIds: readonly string[] = []) {
     if (!oauth || oauth.chatIdentity) throw new RelayToolError("This connection cannot name a chat.");
     const grant = oauth.access.grantId;
     const objective = "Hosted ChatGPT inbox";
@@ -2313,7 +2314,7 @@ function createRelayService(context: McpContext) {
             participant_id = EXCLUDED.participant_id, last_seen_at = EXCLUDED.last_seen_at RETURNING id`,
           [randomUUID(), grant, sessionHash, participantId, now])).rows[0]!;
         if (previous && previous.agent_name !== name) await moveSubscriptions(tx, grant, identity.id, { id: participantId, name }, now);
-        await pruneChatSessions(tx, grant, participantId, sessionHash, now);
+        await pruneChatSessions(tx, grant, participantId, sessionHash, now, wakeOnlyIds);
         return { name, previous: previous?.agent_name, own: true };
       });
       if (named === needsDefaultInbox) {

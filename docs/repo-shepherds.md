@@ -107,13 +107,17 @@ Verify a fresh probe and the primary's progress counters. The static
 `read_secondary_session` and `reply_secondary_session` diagnostics indicate
 routing only. Recheck the enrollment after identity changes or pruning.
 
+Upgrade every API and worker with the field absent first. Older configuration
+parsers reject this field. Remove it before rolling back binaries.
 Drain in-flight requests and allow outstanding proofs to expire before
 adding, changing or removing this pin on all workers and API replicas.
 Changing the pin invalidates the previous proof audience. For rollback
 remove only the secondary pin and verify a fresh primary wake. A secondary
 claim cannot be used without its pin or transferred to the primary.
-No permanent session restriction or identity change is written for
-a named chat. Removing the pin restores only its prior standing.
+While pinned, the secondary is excluded from idle and count pruning.
+A successful secondary read refreshes ordinary last-seen time. It never
+renames the chat or writes a permanent session restriction. Removing
+the pin restores only its prior standing.
 
 ## Reading the compact status
 

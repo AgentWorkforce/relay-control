@@ -3252,7 +3252,14 @@ test("rotating shepherd wake accepts only one pinned secondary proof with no int
   const { alias, canonical, reply } = await f.deliver("one verified DM");
   await f.deny("secondary", "get_event", { eventId: canonical });
   await f.deny("secondary", "send_relay_message", reply);
+  // The secondary has no subscription of its own. Redeeming the callback
+  // must keep it active when the primary next runs ordinary session pruning.
+  await f.database.query("UPDATE mcp_chat_identities SET last_seen_at=now()-interval '31 days' WHERE id=$1", [f.pin]);
   const event = await f.get(alias, "secondary");
+  const [active] = (await f.database.query("SELECT last_seen_at FROM mcp_chat_identities WHERE id=$1", [f.pin])).rows;
+  assert.deepEqual(active!.last_seen_at, f.clock());
+  await f.name("work", f.agent);
+  assert.deepEqual(await identities(), before);
   assert.equal(event.data.text, "one verified DM");
   assert.equal(event.wakeReply.singleUse, true);
   assert.equal((await f.get(alias, "secondary")).eventId, event.eventId);
@@ -3273,6 +3280,24 @@ test("rotating shepherd wake accepts only one pinned secondary proof with no int
   assert.deepEqual([...f.world.messages.values()].filter(row => row.agent_name === f.agent).map(row => row.text), ["ack"]);
   assert.deepEqual(await identities(), before);
   assert.equal((await f.database.query("SELECT 1 FROM shepherd_wake_sessions")).rows.length, 0);
+});
+
+test("rotating shepherd wake protects a configured secondary from idle and count pruning only while pinned", async t => {
+  const f = await secondaryFixture(t);
+  const present = async () => (await f.database.query("SELECT 1 FROM mcp_chat_identities WHERE id=$1", [f.pin])).rows.length;
+  await f.database.query("UPDATE mcp_chat_identities SET last_seen_at=now()-interval '31 days' WHERE id=$1", [f.pin]);
+  await f.name("work", f.agent);
+  assert.equal(await present(), 1);
+  await f.database.query("UPDATE mcp_chat_identities SET last_seen_at=now()-interval '4 hours' WHERE id=$1", [f.pin]);
+  await f.database.query(`INSERT INTO mcp_chat_identities (id, grant_id, session_hash, participant_id, created_at, last_seen_at)
+    SELECT gen_random_uuid(), $1, 'churn-'||n, $2, now(), now()-interval '2 hours' FROM generate_series(1,21) n`,
+    [f.binding.grantId, f.binding.participantId]);
+  await f.name("work", f.agent);
+  assert.equal(await present(), 1);
+  assert.equal((await f.database.query("SELECT id FROM mcp_chat_identities WHERE session_hash LIKE 'churn-%'")).rows.length, 19);
+  delete f.binding.wakeOnlyIdentityId;
+  await f.name("work", f.agent);
+  assert.equal(await present(), 0);
 });
 
 test("rotating shepherd wake rejects a different participant, pre-pin proofs, changed pins and expired claims", async t => {

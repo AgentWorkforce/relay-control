@@ -300,7 +300,10 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       if (!session) {
         return identityError("This chat can't have its own Relay identity: only ChatGPT chats can, and this request did not say which chat it came from. Connect a separate Agent Relay app for it instead.");
       }
-      const named = await relayService(context).nameChat(session, name, service.clock(), (...args) => service.moveNamedChat(...args))
+      const wakeOnlyIds = service.shepherds.flatMap(b =>
+        b.grantId === oauth.access.grantId && b.wakeOnlyIdentityId ? [b.wakeOnlyIdentityId] : []);
+      const named = await relayService(context).nameChat(session, name, service.clock(),
+        (...args) => service.moveNamedChat(...args), wakeOnlyIds)
         .catch((error: unknown) => error instanceof RelayToolError ? error : new Error("Couldn't set this chat's Relay identity. Try again."));
       if (named instanceof Error) return identityError(named.message);
       if (named.own && !named.previous) {

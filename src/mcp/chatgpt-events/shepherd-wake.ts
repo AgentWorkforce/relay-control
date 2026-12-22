@@ -10,7 +10,7 @@ import type { McpContext } from "../context.js";
 import { relayService } from "../relay-participants.js";
 import { wakeDiagnostic } from "./wake-diagnostic.js";
 import { messageSteps } from "./replies.js";
-import type { ChatIdentity } from "./identities.js";
+import { chatIdentityForSession, type ChatIdentity } from "./identities.js";
 import { eventAllowed, type ChatEvents, type StoredRelayEvent } from "./service.js";
 
 const lifetime = 10 * 60_000;
@@ -207,6 +207,12 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
     !eventAllowed(binding, row.payload)
   )
     return;
+  // Secondary routing bypasses ordinary session resolution. Preserve its
+  // normal last_seen_at heartbeat so pruning cannot retire an active chat.
+  if (claim && secondary) {
+    const live = await chatIdentityForSession(tx, grantId, session, relay, service.clock());
+    if (live?.id !== named.id || live.participant_id !== row.participant_id) return;
+  }
   const { providerConnectionId: _internal, ...payload } = row.payload;
   const steps =
     payload.name === "relay.message" && payload.data.shepherdWake !== true && payload.data.agent === binding.agentName
