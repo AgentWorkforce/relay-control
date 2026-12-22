@@ -93,6 +93,13 @@ Selected webhook events: `installation_target`, `meta`, `deployment_status`,
 `pull_request_review_comment`, `pull_request_review_thread`, and `push`.
 Webhook delivery is active. The app is public (installable on other accounts).
 
+During the first staging recreation, the operator reported that GitHub's
+conversion response listed eight events, omitting `installation_target` and
+`meta` even though the manifest requested them. Delivery of those two events
+has not been verified. After creation, check **Permissions & events** and
+select them if needed to match the source app; do not assume the conversion
+response preserved every selected event.
+
 ## Using just the manifest
 
 `agent-relay-code.manifest.json` is valid JSON using documented manifest
@@ -111,10 +118,11 @@ References:
 - [GitHub App manifest parameters and flow](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest)
 - [Manifest conversion endpoint](https://docs.github.com/en/rest/apps/apps#create-a-github-app-from-a-manifest)
 
-Validation: the captured manifest and helper were checked locally, including a
-mocked conversion and local callback flow. No replacement app was created and
-no live manifest conversion was performed. GitHub acceptance and the new Nango
-integration remain to be verified when actually recreating the app.
+Automated validation covers the captured manifest, a mocked conversion and the
+local callback flow. A separate staging operator reported successful app
+registration using the manifest flow, with the event-list limitation above.
+The target environment's installation, credentials and webhook delivery still
+need their own runtime verification.
 
 Run the local checks from this directory:
 
