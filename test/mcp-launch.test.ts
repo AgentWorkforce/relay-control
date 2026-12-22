@@ -7,7 +7,6 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { createApp } from "../src/app.js";
 import { loadSpawnMemoryPolicy, type SelfhostConfig } from "../src/config.js";
 import { NO_FEATURES } from "../src/features.js";
-import { migrate } from "../src/migrations.js";
 import type { McpContext } from "../src/mcp/context.js";
 import { LaunchRetirement } from "../src/mcp/launch-retirement.js";
 import { launcherName, ownerHash } from "../src/mcp/relay-participants.js";
@@ -18,7 +17,8 @@ import { taskService } from "../src/mcp/relay-tasks.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { copilotDesktopSetup, identitiesPath } from "./support/copilot-desktop.js";
 import { createRelaycastWorld } from "./support/relaycast-world.js";
-import { PGliteDatabase, request } from "./support/harness.js";
+import { request } from "./support/harness.js";
+import { freshMigratedDatabase } from "./support/migrated-database.js";
 
 /** SELFHOST_FEATURES=launch: the agent launch MCP tools (docs/agent-launch.md). */
 
@@ -123,8 +123,7 @@ async function setup(t: TestContext, options: { launch?: boolean; env?: Record<s
       (headers.get("authorization") ?? "").replace(/^Bearer /, ""), body, headers.get("idempotency-key"));
     return handled ? json(handled.status, handled.body) : json(404, { ok: false, error: { code: "not_found" } });
   }) as typeof fetch;
-  const database = new PGliteDatabase();
-  await migrate(database);
+  const database = await freshMigratedDatabase();
   const config: SelfhostConfig = {
     databaseUrl: "unused-in-test",
     publicBaseUrl: PUBLIC_ORIGIN,

@@ -29,7 +29,8 @@ import { migrate } from "../src/migrations.js";
 import { beforeWorkspaceIsolation } from "./support/workspace-isolation.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { waitingQuestion } from "./support/draft-request.js";
-import { close, listen, PGliteDatabase } from "./support/harness.js";
+import { close, listen } from "./support/harness.js";
+import { freshMigratedDatabase } from "./support/migrated-database.js";
 import { createRelaycastWorld } from "./support/relaycast-world.js";
 
 const ORIGIN = "https://relay.example.test";
@@ -55,9 +56,8 @@ function assertCallbackSignatures(event: Callback, request: CallbackRequest, key
 
 async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp"], taskGithubFetch?: typeof fetch,
   shepherdReadApp?: SelfhostConfig["shepherdReadApp"], providerEventsEnabled = true) {
-  const database = new PGliteDatabase();
+  const database = await freshMigratedDatabase();
   t.after(() => database.close());
-  await migrate(database);
   const owner = { userId: randomUUID(), organizationId: randomUUID(), workspaceId: randomUUID(), grantId: randomUUID(), tokenFamilyId: randomUUID() };
   const clientId = "mcpc_" + randomUUID();
   const protocol = createMcpOAuthProtocol({ publicOrigin: ORIGIN, enabledResources: [PATH] });
