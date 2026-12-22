@@ -42,7 +42,7 @@ this feature. The task ledger and memory remain authoritative.
 ## Delivery contract
 
 A session ID is derived from the organization, workspace, user, grant,
-participant, pinned primary chat identity and repository ID. Verified
+participant, pinned primary chat identity and repository ID, plus the UTC date of the record. Sessions rotate daily to limit manifest growth. Idempotency keys span days. Verified
 automation aliases use that primary identity. Each event stores one encrypted
 outbox record. A duplicate native message or explicit key retains the first
 capture. Only the live configured identity can authorize an attempt. Grant

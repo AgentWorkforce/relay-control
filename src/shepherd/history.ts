@@ -19,13 +19,27 @@ export async function enqueueHistory(
   records: RelayHistoryRecord[],
   now: Date,
   keys: EncryptionKeyring,
+  historyOrigin: string | undefined,
 ) {
   if (!b.historySync) return;
+  const configured = canonicalRelayhistoryOrigin(historyOrigin ?? "");
+  const workspace = (
+    await tx.query<{ origin: string | null }>(
+      "SELECT relayhistory_origin AS origin FROM workspaces WHERE id=$1 FOR SHARE",
+      [b.workspaceId],
+    )
+  ).rows[0];
+  if (
+    !workspace ||
+    !configured?.startsWith("https://") ||
+    canonicalRelayhistoryOrigin(workspace.origin ?? configured) !== configured
+  )
+    return;
   for (const record of records) {
     await tx.query(
       `INSERT INTO shepherd_history_outbox
-      (workspace_id,user_id,grant_id,participant_id,identity_id,repo_id,event_id,capture_mode,payload_ciphertext,created_at,due_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10) ON CONFLICT (identity_id,event_id) DO NOTHING`,
+      (workspace_id,user_id,grant_id,participant_id,identity_id,repo_id,event_id,capture_mode,payload_ciphertext,created_at,due_at,audience)
+      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$10,$11) ON CONFLICT (identity_id,event_id) DO NOTHING`,
       [
         b.workspaceId,
         b.userId,
@@ -37,6 +51,7 @@ export async function enqueueHistory(
         b.historySync,
         encryptSecret(JSON.stringify(record), keys.active),
         now,
+        configured,
       ],
     );
   }
@@ -74,7 +89,7 @@ type Row = {
 
 // Require the same primary identity and live family even for an automation alias.
 // No general access token, Desktop machine or caller-supplied origin is involved.
-async function authorize(db: Database, config: SelfhostConfig, row: Row) {
+async function authorize(db: SqlExecutor, config: SelfhostConfig, row: Row) {
   const b = config.mcpOAuth?.shepherds?.find((pin) => pin.identityId === row.identity_id);
   if (
     !b?.historySync ||
@@ -91,9 +106,11 @@ async function authorize(db: Database, config: SelfhostConfig, row: Row) {
   )
     return;
   const current = (
-    await db.query<{ org: string; role: string; origin: string | null; started: Date }>(
+    await db.query<{ org: string; email: string; role: string; origin: string | null; started: Date }>(
       `SELECT g.organization_id AS org,
-    m.role,i.created_at AS started,w.relayhistory_origin AS origin FROM mcp_oauth_grants g
+    u.email,m.role,i.created_at AS started,w.relayhistory_origin AS origin FROM mcp_oauth_grants g
+    JOIN organizations o ON o.id=g.organization_id
+    JOIN users u ON u.id=g.user_id
     JOIN workspaces w ON w.id=g.workspace_id AND w.organization_id=g.organization_id
     JOIN organization_memberships m ON m.organization_id=g.organization_id AND m.user_id=g.user_id
     JOIN hosted_relay_participants p ON p.chat_grant_id=g.id AND p.user_id=g.user_id AND p.workspace_id=w.id
@@ -103,7 +120,7 @@ async function authorize(db: Database, config: SelfhostConfig, row: Row) {
       AND p.agent_name=$7 AND m.role IN ('member','admin','owner') AND g.revoked_at IS NULL AND g.chatgpt_events
       AND g.scopes @> ARRAY['relay:events','relay:mcp']::text[]
       AND EXISTS (SELECT 1 FROM mcp_oauth_sessions s WHERE s.grant_id=g.id AND s.token_family_id=g.token_family_id
-        AND s.scopes @> ARRAY['relay:events','relay:mcp']::text[] AND s.revoked_at IS NULL AND s.refresh_token_expires_at>now())`,
+        AND s.scopes @> ARRAY['relay:events','relay:mcp']::text[] AND s.revoked_at IS NULL AND s.refresh_token_expires_at>clock_timestamp() FOR SHARE) FOR SHARE OF o,g,u,w,m,p,i`,
       [b.grantId, b.workspaceId, b.userId, b.participantId, b.identityId, b.agentId, b.agentName],
     )
   ).rows[0];
@@ -113,7 +130,7 @@ async function authorize(db: Database, config: SelfhostConfig, row: Row) {
     !origin?.startsWith("https://") ||
     origin !== canonicalRelayhistoryOrigin(config.relayhistoryPublicUrl) ||
     !config.relayhistoryAudiences?.includes(origin) ||
-    (row.audience && origin !== row.audience)
+    origin !== row.audience
   )
     return;
   const policy = capturePolicyForCaller(
@@ -130,7 +147,13 @@ async function authorize(db: Database, config: SelfhostConfig, row: Row) {
     !(policy.sharing_mode_since && +new Date(current.started) >= Date.parse(policy.sharing_mode_since))
   )
     return;
-  return { owner: { ...b, organizationId: current.org }, origin, role: current.role, policy };
+  return {
+    owner: { ...b, organizationId: current.org },
+    origin,
+    email: current.email,
+    role: current.role,
+    policy,
+  };
 }
 
 const checkRequest = z.strictObject({
@@ -157,48 +180,53 @@ export async function checkHistoryToken(db: Database, config: SelfhostConfig, re
   } catch {
     return inactive;
   }
-  const hash = hashSecret(input.token);
-  const row = (
-    await db.query<Row>(
-      `SELECT * FROM shepherd_history_outbox WHERE token_hash=$1 AND status='pending'
+  // Hold grant, live session, role and policy writer locks through redemption.
+  return db.transaction(async (tx) => {
+    const hash = hashSecret(input.token);
+    const row = (
+      await tx.query<Row>(
+        `SELECT * FROM shepherd_history_outbox WHERE token_hash=$1 AND status='pending'
     AND consumed_at IS NULL AND expires_at>now() AND audience=$2`,
-      [hash, input.aud],
-    )
-  ).rows[0];
-  if (!row) return inactive;
-  const auth = await authorize(db, config, row);
-  if (!auth || auth.origin !== input.aud) return inactive;
-  // The gateway checks before admitting a body. Only the ingest service redeems.
-  const change =
-    input.stage === "gate"
-      ? "SET gate_checked_at=now() WHERE gate_checked_at IS NULL"
-      : "SET consumed_at=now() WHERE gate_checked_at IS NOT NULL";
-  if (
-    !(
-      await db.query(
-        `UPDATE shepherd_history_outbox ${change}
-    AND token_hash=$1 AND status='pending' AND consumed_at IS NULL AND expires_at>now() RETURNING identity_id`,
-        [hash],
+        [hash, input.aud],
       )
-    ).rows.length
-  )
-    return inactive;
-  return {
-    status: 200,
-    body: {
-      active: true,
-      scope: "shepherd:batch",
-      sub: row.user_id,
-      org: auth.owner.organizationId,
-      workspace: row.workspace_id,
-      role: auth.role,
-      capture_policy: auth.policy,
-      exp: Math.floor(+new Date(row.expires_at) / 1000),
-      sha256: row.body_digest,
-      bytes: row.body_bytes,
-      aud: auth.origin,
-    },
-  };
+    ).rows[0];
+    if (!row) return inactive;
+    const auth = await authorize(tx, config, row);
+    if (!auth || auth.origin !== input.aud) return inactive;
+    // The gateway checks before admitting a body. Only the ingest service redeems.
+    const change =
+      input.stage === "gate"
+        ? "SET gate_checked_at=now() WHERE gate_checked_at IS NULL"
+        : "SET consumed_at=now() WHERE gate_checked_at IS NOT NULL";
+    if (
+      !(
+        await tx.query(
+          `UPDATE shepherd_history_outbox ${change}
+    AND token_hash=$1 AND status='pending' AND consumed_at IS NULL AND expires_at>clock_timestamp() RETURNING identity_id`,
+          [hash],
+        )
+      ).rows.length
+    )
+      return inactive;
+    return {
+      status: 200,
+      body: {
+        active: true,
+        scope: "shepherd:batch",
+        sub: row.user_id,
+        org: auth.owner.organizationId,
+        workspace: row.workspace_id,
+        role: auth.role,
+        // Only Gate uses email for person policy rules. Never include it in a batch.
+        ...(input.stage === "gate" ? { email: auth.email } : {}),
+        capture_policy: auth.policy,
+        exp: Math.floor(+new Date(row.expires_at) / 1000),
+        sha256: row.body_digest,
+        bytes: row.body_bytes,
+        aud: auth.origin,
+      },
+    };
+  });
 }
 
 type Status = "pending" | "delivered" | "refused" | "failed";

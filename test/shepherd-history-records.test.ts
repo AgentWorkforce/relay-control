@@ -25,14 +25,17 @@ const result = { result: { structuredContent: sent, content: [{ text: "private-r
 const received = eventRecord(owner, event)!;
 
 test("session and event identities bind the primary chat, repository and authority across retries", () => {
-  const session = historySessionId(owner);
+  const session = historySessionId(owner, now);
   assert.equal(received.sessionId, session);
+  assert.equal(historySessionId(owner,new Date("2026-12-22T23:59:59Z")),session);
+  assert.notEqual(historySessionId(owner,later),session);
+  assert.throws(() => deliveryRequest(owner,[{...received,ts:later.toISOString()}]), /binding/);
   assert.equal(received.eventId, eventRecord(owner, { ...event, timestamp: later.toISOString() })?.eventId);
   const alias = { ...owner, automationIdentityIds: ["second-chat"], hostSession: "private-host" };
-  assert.equal(historySessionId(alias), session);
+  assert.equal(historySessionId(alias, now), session);
   for (const key of ["workspaceId", "organizationId", "userId", "repoId", "participantId", "grantId", "identityId"]) {
     const other = { ...owner, [key]: "other" };
-    assert.notEqual(historySessionId(other), session);
+    assert.notEqual(historySessionId(other, now), session);
     assert.notEqual(eventRecord(other, event)?.eventId, received.eventId);
     assert.throws(() => deliveryRequest(other, [received]), /binding/);
   }
@@ -70,6 +73,7 @@ test("native send receipts are stable and only server-verified automatic replies
   const send = (patch = {}, reply: unknown = result, verified = true, at = now) =>
     toolRecords(owner, "send_relay_message", { ...args, ...patch }, reply, now, at, verified);
   const [automatic] = send();
+  assert.deepEqual(send({to: " other-agent "}), [automatic]);
   assert.equal(automatic?.type, "relay_message");
   assert.match(automatic!.content, /Done/);
   assert.doesNotMatch(JSON.stringify(automatic), /private-|other-agent/);

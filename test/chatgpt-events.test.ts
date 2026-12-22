@@ -86,7 +86,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
   const callbacks: Callback[] = [];
   const callback = { onSend: async (_event: Callback) => {} };
   const shepherds: ShepherdBinding[] = [];
-  const worker = new ChatEventsWorker({ database, shepherds, keyring: KEYRING, client: cast, now: () => now, fetchImpl: async (input, init) => {
+  const worker = new ChatEventsWorker({ database, shepherds, historyOrigin: "https://history.example.test", keyring: KEYRING, client: cast, now: () => now, fetchImpl: async (input, init) => {
     const path = new URL(String(input)).pathname;
     const headers = new Headers(init?.headers);
     const body = String(init?.body);
@@ -1459,14 +1459,14 @@ test("history requires gate and one body-bound ingest check, rechecks authorizat
     const replay=await check(token);
     outcomes.push([url,wrong.active,early.active,gate.active,used.active,replay.active,
       gate.sha256===createHash("sha256").update(body).digest("hex"),used.bytes===Buffer.byteLength(body),
-      used.sub===pin!.userId,used.workspace===pin!.workspaceId,used.scope]);
+      used.sub===pin!.userId,used.workspace===pin!.workspaceId,typeof gate.email,used.email,used.scope]);
     return Response.json({protocolVersion:1,receiptId:"rhr_"+"1".repeat(64),batchId:batch.batch_id,
       acceptedRevisionIds:[batch.records[0].revision_id],unsupportedRevisionIds:[],acceptanceLevel:"durable"},
       {status:attempts.length===1?202:200,headers:{"x-relay-admission":JSON.stringify({version:1,state:attempts.length===1?"queued":"admitted"})}});
   });
   const stored=async()=> (await f.database.query("SELECT status,payload_ciphertext,token_hash FROM shepherd_history_outbox ORDER BY created_at")).rows;
   await pump.runOnce();
-  const expected=[aud+"/v1/delivery/batches",false,false,true,true,false,true,true,true,true,"shepherd:batch"];
+  const expected=[aud+"/v1/delivery/batches",false,false,true,true,false,true,true,true,true,"string",undefined,"shepherd:batch"];
   assert.deepEqual(outcomes,[expected]);
   assert.equal((await stored())[0]?.status,"pending");
   await f.database.query("UPDATE shepherd_history_outbox SET due_at=now()");
@@ -1482,6 +1482,16 @@ test("history requires gate and one body-bound ingest check, rechecks authorizat
     assert.equal(attempts.length,2);
   }
   delete f.config.defaultSharingMode;
+  const refused = await f.rpc("tools/call", {name:"save_shepherd_history",arguments:{
+    kind:"decision",key:"restricted-selected",summary:"Use exact receipts",source:"test"}}, "lead");
+  assert.equal(refused.isError,true);
+  await save("changed-site");
+  f.config.relayhistoryPublicUrl="https://new.example.test";
+  f.config.relayhistoryAudiences=[f.config.relayhistoryPublicUrl];
+  await pump.runOnce();
+  assert.equal(attempts.length,2);
+  f.config.relayhistoryPublicUrl=aud;
+  f.config.relayhistoryAudiences=[aud];
   await save("decision-456");
   await pump.runOnce();
   assert.equal((await stored()).filter(r=>r.status==="pending" && !r.token_hash).length,1);
@@ -1489,6 +1499,6 @@ test("history requires gate and one body-bound ingest check, rechecks authorizat
   await f.database.query("UPDATE mcp_oauth_grants SET revoked_at=now()");
   await pump.runOnce();
   assert.equal(attempts.length,3);
-  assert.equal((await stored()).filter(r=>r.status==="refused").length,3);
+  assert.equal((await stored()).filter(r=>r.status==="refused").length,4);
   await pump.stop();
 });

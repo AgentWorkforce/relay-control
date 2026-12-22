@@ -27,14 +27,20 @@ const object = (v: unknown): Record<string, unknown> =>
 const present = (v: unknown): v is string => typeof v === "string" && !!v.trim() && v.length <= 512;
 const origin = "relay-events:chatgpt";
 
-export function historySessionId(owner: HistoryOwner): string {
+function bindingKey(owner: HistoryOwner): string {
   return "chatgpt-" + hash([origin, owner.organizationId, owner.workspaceId, owner.userId,
     owner.grantId, owner.participantId, owner.identityId, owner.repoId]);
 }
 
+// Rotate at UTC midnight to bound the canonical manifest of long-lived chats.
+// Message and note deduplication keys deliberately span those windows.
+export function historySessionId(owner: HistoryOwner, at: Date): string {
+  return "chatgpt-" + hash([bindingKey(owner), at.toISOString().slice(0, 10)]);
+}
+
 function identity(owner: HistoryOwner, kind: string, key: string, at: Date) {
-  const sessionId = historySessionId(owner);
-  return { sessionId, eventId: "relay-" + kind + ":" + hash([sessionId, kind, key]), ts: at.toISOString() };
+  const sessionId = historySessionId(owner, at);
+  return { sessionId, eventId: "relay-" + kind + ":" + hash([bindingKey(owner), kind, key]), ts: at.toISOString() };
 }
 
 /** URLs can be bearer capabilities. Do not truncate in the middle of a
@@ -77,7 +83,7 @@ export function toolRecords(owner: HistoryOwner, tool: string, args: Record<stri
       || !present(data.message_id) || !present(data.to)
       || (data.delivery !== "queued_unconfirmed" && data.delivery !== "queued_offline")) return [];
     key = data.message_id;
-    if (includeDm === true && args.as === owner.agentName && args.to === data.to
+    if (includeDm === true && args.as === owner.agentName && typeof args.to === "string" && args.to.trim() === data.to
       && typeof args.automatic_event_id === "string" && /^evt_[a-f0-9]{32}$/.test(args.automatic_event_id)
       && typeof args.reply_to === "string" && /^\d{1,30}$/.test(args.reply_to)
       && typeof args.text === "string" && args.text.trim()) {
@@ -105,15 +111,16 @@ export function noteRecord(owner: HistoryOwner, kind: "handoff" | "decision", te
 /** Map only the fixed History delivery fields, never spread persisted JSON.
  * First capture wins on retries of the same native message or note key. */
 export function deliveryRequest(owner: HistoryOwner, records: readonly RelayHistoryRecord[]) {
-  const sessionId = historySessionId(owner);
+  const sessionId = records[0]?.sessionId;
   const seen = new Set<string>();
   const projected = [];
   for (const record of records) {
-    if (record.sessionId !== sessionId || !/^relay-(?:received|sent|tool|note):[a-f0-9]{64}$/.test(record.eventId)
-      || !Number.isFinite(Date.parse(record.ts))) throw new Error("Invalid history record binding");
+    if (!/^relay-(?:received|sent|tool|note):[a-f0-9]{64}$/.test(record.eventId)
+      || !Number.isFinite(Date.parse(record.ts)) || record.sessionId !== historySessionId(owner, new Date(record.ts))) throw new Error("Invalid history record binding");
     if (seen.has(record.eventId)) continue;
     if (seen.size) throw new Error("Invalid history batch size");
     seen.add(record.eventId);
+    if (!sessionId) throw new Error("Invalid history record binding");
     const id = "chatgpt:" + sessionId + ":" + record.eventId;
     const user = record.actorRole === "user";
     const meta = record.type === "tool_result";

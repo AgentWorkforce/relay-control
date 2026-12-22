@@ -139,8 +139,17 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         const live = await chatIdentityForSession(tx, grant, session, relay, now);
         if (live?.id !== current.id || assigned(service.shepherds, oauth, live) !== pinned ||
           pinned.historySync !== history.historySync) return false;
-        await enqueueHistory(tx, pinned, records, now, service.keyring);
-        return true;
+        const note = records.find(r => r.type === "shepherd_decision" || r.type === "shepherd_handoff");
+        await enqueueHistory(tx, pinned, records, note ? new Date(note.ts) : now, service.keyring, service.historyOrigin);
+        if (!note) return true;
+        // Return the original day even if a note is retried after midnight.
+        const row = (await tx.query<{created_at: Date; status: string}>(
+          `SELECT created_at,status FROM shepherd_history_outbox WHERE identity_id=$1 AND event_id=$2
+            AND workspace_id=$3 AND user_id=$4 AND grant_id=$5 AND participant_id=$6 AND repo_id=$7`,
+          [pinned.identityId,note.eventId,pinned.workspaceId,pinned.userId,pinned.grantId,pinned.participantId,pinned.repoId]
+        )).rows[0];
+        if (!row || !["pending","delivered"].includes(row.status)) return false;
+        return historySessionId(history,new Date(row.created_at));
       });
     }
     if (service.shepherds.length && method === "tools/call") {
@@ -260,7 +269,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         } } : {}),
         ...(pinned && identity?.id === current?.id && assigned(service.shepherds, oauth, identity) === pinned
           ? { session_history: history ? {
-            mode: history.historySync, delivery: await historyProgress(service.database,history), session_id: historySessionId(history), save_tool: "save_shepherd_history",
+            mode: history.historySync, delivery: await historyProgress(service.database,history), session_id: historySessionId(history,service.clock()), rotation: "daily_utc", save_tool: "save_shepherd_history",
             captures: history.historySync === "messages"
               ? ["tool_status", "explicit_notes", "verified_direct_messages", "verified_automatic_replies"]
               : ["tool_status", "explicit_notes"],
@@ -319,8 +328,9 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
     }, async ({ kind, key, summary, source }) => {
       try {
         const note = noteRecord(history, kind, summary + "\nSource: " + source, key, service.clock());
-        if (!await capture([note])) return identityError("History is unavailable for this chat.");
-        return toolResult({ queued: true, session_id: note.sessionId, event_id: note.eventId });
+        const original = await capture([note]);
+        if (typeof original !== "string") return identityError("History is unavailable for this chat.");
+        return toolResult({ queued: true, session_id: original, event_id: note.eventId });
       } catch {
         return identityError("History note could not be queued. Check the note and your chat binding.");
       }

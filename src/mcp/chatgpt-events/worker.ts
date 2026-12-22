@@ -176,7 +176,7 @@ export class ChatEventsWorker {
   private readonly events: ChatEvents;
 
   constructor(readonly options: { database: Database; keyring: EncryptionKeyring; client: RelaycastClient;
-    shepherds?: readonly ShepherdBinding[]; gate?: RelaycastClient; fetchImpl?: typeof fetch; now?: () => Date; pumpEnabled?: boolean }) {
+    historyOrigin?: string; shepherds?: readonly ShepherdBinding[]; gate?: RelaycastClient; fetchImpl?: typeof fetch; now?: () => Date; pumpEnabled?: boolean }) {
     this.events = new ChatEvents(options.database, options.keyring, options.now, false, undefined, options.shepherds);
   }
 
@@ -427,8 +427,8 @@ export class ChatEventsWorker {
                 userId: binding.userId, workspaceId: binding.workspaceId, relaycastWorkspaceId: row.relaycast_workspace_id,
               }, full.data, true);
               if (steps.trustedSender) {
-                const record = eventRecord({ ...binding, organizationId: row.organization_id }, { ...full, trustedSender: true });
-                if (record) await enqueueHistory(tx, binding, [record], now, this.options.keyring);
+                const record = eventRecord({ ...binding, organizationId: row.organization_id }, { ...full, trustedSender: true, timestamp: delivery.created_at ?? full.timestamp });
+                if (record) await enqueueHistory(tx, binding, [record], now, this.options.keyring, this.options.historyOrigin);
               }
             }
             await tx.query("INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at) VALUES ($1, $2, $3)", [id, sub.id, now]);
