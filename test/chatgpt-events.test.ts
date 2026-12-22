@@ -6,7 +6,7 @@ import { createServer } from "node:http";
 import test from "node:test";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
-import { encryptSecret, hashSecret } from "../src/crypto.js";
+import { decryptSecret, encryptSecret, hashSecret } from "../src/crypto.js";
 import { ChatEventsWorker } from "../src/mcp/chatgpt-events/worker.js";
 import { acceptProviderEnvelope, PROVIDER_EVENTS_PATH } from "../src/mcp/chatgpt-events/provider-ingest.js";
 import { githubPullRequestEventFrom } from "../src/mcp/chatgpt-events/github-pull-request.js";
@@ -1352,4 +1352,71 @@ test("MCP Events subscription errors match the Cloud protocol fixtures", async t
     }
   }
   assert.equal(f.verification.count, 0, "invalid subscriptions never contact a callback");
+});
+
+test("pinned history captures explicit notes and opted-in trusted DMs before callback", async t => {
+  const f = await fixture(t);
+  const agent = "gpt-repo-history";
+  await f.name("lead", agent);
+  await f.name("peer", "test-peer");
+  const status = () => f.tool("relay_events_status", {}, "lead");
+  const { enrollment, inboxId } = await status();
+  const [binding] = parseShepherds(JSON.stringify([{ ...enrollment, repo: "example/repo", repoId: "12" }]));
+  assert.ok(binding);
+  f.shepherds.push(binding);
+  const tool = "save_shepherd_history";
+  const available = async (session: string) => (await f.rpc("tools/list", {}, session)).tools.some(
+    (entry: { name: string }) => entry.name === tool,
+  );
+  assert.deepEqual((await status()).session_history, { mode: "disabled" });
+  assert.equal(await available("lead"), false);
+  const rows = async () => (await f.database.query<{ payload_ciphertext: string }>(
+    "SELECT payload_ciphertext FROM shepherd_history_outbox WHERE workspace_id=$1 AND identity_id=$2",
+    [binding.workspaceId, binding.identityId],
+  )).rows.map(row => decryptSecret(row.payload_ciphertext, KEYRING));
+  assert.deepEqual(await rows(), []);
+  binding.historySync = "activity";
+  assert.equal(await available("lead"), true);
+  assert.equal(await available("peer"), false);
+  assert.equal((await f.tool("relay_events_status", {}, "peer")).session_history, undefined);
+  const activity = (await status()).session_history;
+  assert.equal(activity.mode, "activity");
+  assert.ok(activity.session_id);
+  const note = { kind: "decision", key: "repo-decision-1", summary: "Preserve branch order", source: "review 17" };
+  assert.ok((await f.rpc("tools/call", { name: tool, arguments: note }, "peer")).isError);
+  const first = await f.tool(tool, note, "lead");
+  assert.equal(first.queued, true);
+  assert.equal(first.session_id, activity.session_id);
+  assert.deepEqual(await f.tool(tool, note, "lead"), first);
+  assert.equal((await rows()).filter(row => row.includes(note.summary)).length, 1);
+  await f.tool("answer_reply_question", { inboxId, reply: true, audience: "workspace" }, "lead");
+  await f.subscribe("history", {}, "lead");
+  const send = (text: string) => f.tool("send_relay_message", { to: agent, text }, "peer");
+  await send("activity mode excluded");
+  await f.worker.runOnce();
+  binding.historySync = "messages";
+  assert.equal((await status()).session_history.mode, "messages");
+  await f.dm(agent, "unverified excluded");
+  f.advance();
+  await f.worker.runOnce();
+  const incoming = "Verified test update";
+  let queuedAtCallback = false;
+  f.callback.onSend = async event => {
+    if (event.data.messageId) queuedAtCallback = (await rows()).some(row => row.includes(incoming));
+  };
+  await send(incoming);
+  f.advance();
+  await f.worker.runOnce();
+  assert.equal(queuedAtCallback, true);
+  const id = f.callbacks.filter(row => row.data.messageId).at(-1)!.eventId;
+  const verified = await f.get(id, "lead");
+  assert.equal(verified.trustedSender, true);
+  await f.tool("send_relay_message", {
+    as: agent, automatic_event_id: id, to: verified.data.from, reply_to: verified.data.messageId, text: "Verified response",
+  }, "lead");
+  await f.tool("send_relay_message", { to: "test-peer", text: "manual send excluded" }, "lead");
+  const stored = await rows();
+  assert.equal(stored.filter(row => row.includes(incoming)).length, 1);
+  assert.equal(stored.filter(row => row.includes("Verified response")).length, 1);
+  assert.doesNotMatch(stored.join(" "), /activity mode excluded|unverified excluded|manual send excluded/);
 });

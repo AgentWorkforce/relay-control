@@ -1,4 +1,6 @@
 import { registerShepherdTools } from "../../shepherd/tools.js";
+import { enqueueHistory } from "../../shepherd/history.js";
+import { historySessionId, noteRecord, toolRecords, type RelayHistoryRecord } from "../../shepherd/history-records.js";
 import { assigned } from "../../shepherd/bindings.js";
 import { replyStatus, type ReplyChoice } from "./replies.js";
 import { CallbackError } from "./callback.js";
@@ -11,7 +13,7 @@ import { McpOAuthAccessRefused, McpOAuthActorRefused } from "../oauth/admission.
 import { MCP_RELAY_SCOPE } from "../oauth/protocol.js";
 import { registerRelayMessaging } from "../relay-messaging.js";
 import { RelayToolError, relayService } from "../relay-participants.js";
-import { chatListenKey } from "./identities.js";
+import { chatListenKey, chatIdentityForSession } from "./identities.js";
 import { automationPrompt, ChatEventsError, MCP_EVENTS_ERRORS, chatSessionHash, modernProtocol, MODERN_PROTOCOL, record, RELAY_MESSAGE_EVENT } from "./protocol.js";
 import type { ChatEvents } from "./service.js";
 import { ChatEventsWorker } from "./worker.js";
@@ -121,13 +123,31 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
   async function tools(): Promise<Response> {
     const sdk = new McpServer(SERVER, { instructions: INSTRUCTIONS });
     const tool = String(params.name);
+    const current = service.shepherds.length && session &&
+      (method === "tools/call" || service.shepherds.some(b => b.historySync))
+      ? await service.resolveSession(oauth, session, relay) : null;
+    const pinned = assigned(service.shepherds, oauth, current);
+    const history = pinned && pinned.historySync && oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE)
+      ? { ...pinned, organizationId: context.workspace.organizationId } : null;
+    let verifiedReply = false;
+    // Authenticate again at enqueue time. The original host session and its
+    // exact named identity must still map to this same configured binding.
+    async function capture(records: RelayHistoryRecord[]) {
+      if (!session || !history || !pinned || !current || !records.length) return false;
+      return service.withGrant(oauth, async (tx, grant, now) => {
+        if (!oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE)) return false;
+        const live = await chatIdentityForSession(tx, grant, session, relay, now);
+        if (live?.id !== current.id || assigned(service.shepherds, oauth, live) !== pinned ||
+          pinned.historySync !== history.historySync) return false;
+        await enqueueHistory(tx, pinned, records, now, service.keyring);
+        return true;
+      });
+    }
     if (service.shepherds.length && method === "tools/call") {
-      const current = session ? await service.resolveSession(oauth,session,relay) : null;
       const args = record(params.arguments);
       const requested = ["use_relay_identity","release_relay_identity"].includes(tool) ? args.name : args.as;
       const target = service.shepherds.find(b=>b.workspaceId===context.workspace.id &&
         typeof requested==="string" && b.agentName.toLowerCase()===requested.trim().toLowerCase());
-      const pinned = assigned(service.shepherds,oauth,current);
       if ((target && (target!==pinned || tool==="release_relay_identity")) ||
           (current && service.shepherds.some(b=>b.participantId===current.participant_id) && !pinned) ||
           (pinned && requested!==undefined && requested!==pinned.agentName)) {
@@ -153,6 +173,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
           || event.data.messageId !== input.reply_to || event.data.from !== input.to || event.data.agent !== input.as) {
           throw new RelayToolError("Automatic reply refused. Recheck the original event and ask the person before replying.");
         }
+        verifiedReply = true;
       });
     }
     const identityName = z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/);
@@ -237,6 +258,14 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
           workspaceId:context.workspace.id,userId:oauth.access.principal.userId,grantId:oauth.access.grantId,
           participantId:identity.participant_id,identityId:identity.id,agentId:identity.agent_remote_id,agentName:identity.agent_name,
         } } : {}),
+        ...(pinned && identity?.id === current?.id && assigned(service.shepherds, oauth, identity) === pinned
+          ? { session_history: history ? {
+            mode: history.historySync, session_id: historySessionId(history), save_tool: "save_shepherd_history",
+            captures: history.historySync === "messages"
+              ? ["tool_status", "explicit_notes", "verified_direct_messages", "verified_automatic_replies"]
+              : ["tool_status", "explicit_notes"],
+          }
+            : { mode: "disabled" } } : {}),
         inboxId: inbox.id, agent: inbox.name, inbox_address: inbox.name, subscriptions, ...replyStatus(reply),
         ...(identity && session ? { listen_key: chatListenKey(service.keyring, session) } : {}),
         next_steps: [
@@ -280,14 +309,42 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
     });
 
     if (oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE)) registerShepherdTools(sdk,context,service,session);
+    if (history) sdk.registerTool("save_shepherd_history", {
+      description: "Queue one explicit non-sensitive repo decision or handoff for this shepherd's history. Use a stable key per note. Never include conversation transcripts, private approvals, credentials or unrelated messages.",
+      inputSchema: {
+        kind: z.enum(["decision", "handoff"]), key: z.string().trim().min(1).max(128),
+        summary: z.string().trim().min(1).max(1600), source: z.string().trim().min(1).max(256),
+      },
+      annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: true, openWorldHint: false },
+    }, async ({ kind, key, summary, source }) => {
+      try {
+        const note = noteRecord(history, kind, summary + "\nSource: " + source, key, service.clock());
+        if (!await capture([note])) return identityError("History is unavailable for this chat.");
+        return toolResult({ queued: true, session_id: note.sessionId, event_id: note.eventId });
+      } catch {
+        return identityError("History note could not be queued. Check the note and your chat binding.");
+      }
+    });
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     try {
       await sdk.connect(transport);
       const request = new Request("http://mcp.internal", { method: "POST", headers: {
         "content-type": "application/json", accept: "application/json, text/event-stream", "mcp-protocol-version": LATEST_PROTOCOL_VERSION,
       }, body: JSON.stringify(message) });
+      const startedAt = service.clock();
       const response = await transport.handleRequest(request, { parsedBody: message });
       const result = record(await response.json());
+      if (history && method === "tools/call" && tool !== "save_shepherd_history") {
+        // Capture only the mapper's allowlisted metadata and verified sends.
+        // Never report an already completed side effect as failed on an
+        // unavailable history sink or induce the caller to resend a message.
+        try {
+          const args = record(params.arguments);
+          if (!Object.hasOwn(args, "owner_approval")) await capture(toolRecords(
+            history, tool, args, result, startedAt, service.clock(), verifiedReply && history.historySync === "messages",
+          ));
+        } catch { console.warn("[shepherd-history] tool capture unavailable"); }
+      }
       return result.result ? ok(record(result.result)) : envelope({ error: result.error }, response.status);
     } finally {
       await sdk.close();

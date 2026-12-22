@@ -1,4 +1,7 @@
 import type { ShepherdBinding } from "../../shepherd/bindings.js";
+import { enqueueHistory } from "../../shepherd/history.js";
+import { eventRecord } from "../../shepherd/history-records.js";
+import { messageSteps } from "./replies.js";
 import { postCallback } from "./callback.js";
 import { decryptSecret, encryptSecret, hashSecret, type EncryptionKeyring } from "../../crypto.js";
 import type { Database, SqlExecutor } from "../../database.js";
@@ -389,8 +392,9 @@ export class ChatEventsWorker {
         SELECT g.id FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND p.id = $2 AND p.agent_remote_id = $3 AND s.event_name = 'relay.message')
         ORDER BY id FOR UPDATE`, [now, row.id, row.agent_remote_id])).rows.map(grant => grant.id);
       if (!grants.length) return null;
-      const subscriptions = (await tx.query<CallbackScope & { id: string; sender_filter: string | null }>(`SELECT DISTINCT ON (g.id)
-        s.id, ${CALLBACK_SCOPE}, s.sender_filter FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND p.id = $2
+      const subscriptions = (await tx.query<CallbackScope & { id: string; sender_filter: string | null; can_capture: boolean }>(`SELECT DISTINCT ON (g.id)
+        s.id, ${CALLBACK_SCOPE}, s.sender_filter,
+        (g.scopes @> ARRAY['relay:events','relay:mcp']::text[] AND NOT s.retired) AS can_capture FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND p.id = $2
         AND p.agent_remote_id = $3 AND g.id = ANY($4::uuid[]) AND s.event_name = 'relay.message'
         ORDER BY g.id, s.created_at DESC, s.id DESC`,
       [now, row.id, row.agent_remote_id, grants])).rows.filter(sub => callbackAllowed(this.events.shepherds, sub));
@@ -413,6 +417,20 @@ export class ChatEventsWorker {
           if (inserted.rows.length && (!channel || await this.withinChannelLimit(tx, row.id, channel, now, delivery.message_id))
             && (!hasOtherSenderFilter(sub.sender_filter, remote.name)
             || (delivery.sender && sub.sender_filter && senderFilterKey(delivery.sender) === senderFilterKey(sub.sender_filter)))) {
+            // The callback and durable capture become visible together. On
+            // failure roll back before either callback or Relay acknowledgement.
+            const binding = !channel && sub.can_capture && this.events.shepherds.find(
+              b => b.historySync === "messages" && b.participantId === sub.participant_id,
+            );
+            if (binding) {
+              const steps = await messageSteps(tx, sub.grant_id, sub.participant_id, {
+                userId: binding.userId, workspaceId: binding.workspaceId, relaycastWorkspaceId: row.relaycast_workspace_id,
+              }, full.data, true);
+              if (steps.trustedSender) {
+                const record = eventRecord({ ...binding, organizationId: row.organization_id }, { ...full, trustedSender: true });
+                if (record) await enqueueHistory(tx, binding, [record], now, this.options.keyring);
+              }
+            }
             await tx.query("INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at) VALUES ($1, $2, $3)", [id, sub.id, now]);
           }
         }
