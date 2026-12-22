@@ -1,9 +1,11 @@
 import type { SqlExecutor } from "../../database.js";
 
 /**
- * Cloud PR7197's provider-only fallback. A webhook subscription's ended state
- * does not erase a provider fact it selected. Relay messages always retain
- * their per-agent boundary. This table is exclusively webhook subscriptions.
+ * Only a provider fact originally addressed to this connection's approved
+ * default agent can open to its named chat. Moving a subscription cannot change
+ * an old fact's addressee, and inherited attempt counts are not a send receipt.
+ * Ended subscriptions retain their own attempted facts; Relay messages never
+ * use this fallback.
  */
 export async function providerEventDeliveredToGrant(tx: SqlExecutor, eventId: string,
   scope: { grantId: string; userId: string; workspaceId: string; relayWorkspaceId: string }): Promise<boolean> {
@@ -14,8 +16,9 @@ export async function providerEventDeliveredToGrant(tx: SqlExecutor, eventId: st
     JOIN hosted_relay_participants p ON p.id = e.participant_id
     WHERE e.id = $1 AND g.id = $2 AND g.user_id = $3 AND g.workspace_id = $4
       AND p.user_id = g.user_id AND p.workspace_id = g.workspace_id AND p.relaycast_workspace_id = $5
+      AND p.chat_grant_id IS NULL AND g.agent_remote_id IS NOT NULL AND p.agent_remote_id = g.agent_remote_id
       AND s.participant_id = e.participant_id AND s.event_name = e.payload->>'name'
-      AND d.attempts > 0 AND d.disposition IS DISTINCT FROM 'handed_over'
+      AND d.attempts > 0 AND d.send_started_at IS NOT NULL AND d.disposition IS DISTINCT FROM 'handed_over'
       AND g.revoked_at IS NULL AND g.chatgpt_events
       AND e.payload->>'name' NOT IN ('relay.message', 'relay.channel_message') LIMIT 1`,
   [eventId, scope.grantId, scope.userId, scope.workspaceId, scope.relayWorkspaceId]);

@@ -7,13 +7,13 @@ test("provider read fallback pins event and subscription to the same grant, user
   const database = new PGliteDatabase();
   t.after(() => database.close());
   await database.exec(`
-    CREATE TABLE mcp_oauth_grants (id text, user_id text, workspace_id text, revoked_at timestamptz, chatgpt_events boolean);
-    CREATE TABLE hosted_relay_participants (id text, user_id text, workspace_id text, relaycast_workspace_id text);
+    CREATE TABLE mcp_oauth_grants (id text, user_id text, workspace_id text, revoked_at timestamptz, chatgpt_events boolean, agent_remote_id text);
+    CREATE TABLE hosted_relay_participants (id text, user_id text, workspace_id text, relaycast_workspace_id text, agent_remote_id text, chat_grant_id text);
     CREATE TABLE mcp_chat_events (id text, grant_id text, participant_id text, payload jsonb);
     CREATE TABLE mcp_chat_event_subscriptions (id text, grant_id text, participant_id text, event_name text);
-    CREATE TABLE mcp_chat_event_deliveries (event_id text, subscription_id text, attempts int DEFAULT 1, disposition text);
-    INSERT INTO mcp_oauth_grants VALUES ('grant-A','user','workspace',NULL,true), ('grant-B','user','workspace',NULL,true);
-    INSERT INTO hosted_relay_participants VALUES ('actor','user','workspace','relay');
+    CREATE TABLE mcp_chat_event_deliveries (event_id text, subscription_id text, attempts int DEFAULT 1, disposition text, send_started_at timestamptz DEFAULT now());
+    INSERT INTO mcp_oauth_grants VALUES ('grant-A','user','workspace',NULL,true,'remote'), ('grant-B','user','workspace',NULL,true,'remote');
+    INSERT INTO hosted_relay_participants VALUES ('actor','user','workspace','relay','remote',NULL);
     INSERT INTO mcp_chat_event_subscriptions VALUES ('sub-A','grant-A','actor','github.issue'), ('sub-B','grant-B','actor','github.issue');
     INSERT INTO mcp_chat_events VALUES ('provider','grant-A','actor','{"name":"github.issue"}'),
       ('dm','grant-A','actor','{"name":"relay.message"}'), ('channel','grant-A','actor','{"name":"relay.channel_message"}'),
@@ -22,6 +22,17 @@ test("provider read fallback pins event and subscription to the same grant, user
   `);
   const scope = { grantId: "grant-A", userId: "user", workspaceId: "workspace", relayWorkspaceId: "relay" };
   assert.equal(await providerEventDeliveredToGrant(database, "provider", scope), true);
+  await database.query("UPDATE mcp_chat_event_deliveries SET send_started_at = NULL WHERE event_id = 'provider'");
+  assert.equal(await providerEventDeliveredToGrant(database, "provider", scope), false, "inherited attempts without this row's dispatch open nothing");
+  await database.query("UPDATE mcp_chat_event_deliveries SET send_started_at = now() WHERE event_id = 'provider'");
+  for (const patch of ["chat_grant_id = 'grant-A'", "agent_remote_id = 'sibling'"]) {
+    await database.query(`UPDATE hosted_relay_participants SET ${patch}`);
+    assert.equal(await providerEventDeliveredToGrant(database, "provider", scope), false, "only the event's approved default addressee qualifies");
+    await database.query("UPDATE hosted_relay_participants SET chat_grant_id = NULL, agent_remote_id = 'remote'");
+  }
+  await database.query("UPDATE mcp_oauth_grants SET agent_remote_id = NULL WHERE id = 'grant-A'");
+  assert.equal(await providerEventDeliveredToGrant(database, "provider", scope), false, "an unknown approved agent opens nothing");
+  await database.query("UPDATE mcp_oauth_grants SET agent_remote_id = 'remote' WHERE id = 'grant-A'");
   await database.query("UPDATE mcp_chat_event_deliveries SET attempts = 0 WHERE event_id = 'provider'");
   assert.equal(await providerEventDeliveredToGrant(database, "provider", scope), false, "an unattempted queue row never opens an event");
   await database.query("UPDATE mcp_chat_event_deliveries SET attempts = 1, disposition = 'handed_over' WHERE event_id = 'provider'");
