@@ -1,0 +1,77 @@
+import { z } from "zod";
+import { hashSecret } from "../crypto.js";
+import type { SqlExecutor } from "../database.js";
+import type { ShepherdBinding } from "./bindings.js";
+import { invalidateWatchedHeads } from "./ledger.js";
+import type { WatchCursor, WatchScan } from "./watch.js";
+
+export const watchInput = z.strictObject({
+  offset: z.number().int().min(0).max(1000000).optional(),
+  since: z.string().datetime({offset:true}).optional(),
+});
+const scope = (b:ShepherdBinding) => [b.workspaceId,b.userId,b.repoId,b.workflow];
+export type Checkpoint = { generation:string;cycleStartedAt?:number|null;cursor:WatchCursor & {partial?:boolean};fault:string|null;checked_at:Date|null;completed_at:Date|null };
+
+export async function checkpoint(tx:SqlExecutor,b:ShepherdBinding) {
+  // Keep local scheduling metadata out of pagination and the GitHub cursor.
+  return (await tx.query<Checkpoint>(`SELECT generation::text,cursor - 'cycleStartedAt' AS cursor,
+    cursor->'cycleStartedAt' AS "cycleStartedAt",checked_at,completed_at,fault
+    FROM shepherd_watch WHERE workspace_id=$1 AND user_id=$2 AND repo_id=$3 AND workflow=$4`,scope(b))).rows[0];
+}
+
+export async function observations(tx:SqlExecutor,b:ShepherdBinding,input:unknown) {
+  if (!b.workflow) return {error:"watch_disabled"};
+  const {since,offset=0}=watchInput.parse(input);
+  const state=await checkpoint(tx,b);
+  const rows=(await tx.query(`SELECT ref_key,verified_at,changed_at,evidence
+    FROM shepherd_observations WHERE workspace_id=$1 AND user_id=$2 AND repo_id=$3 AND workflow=$4
+      AND ($5::timestamptz IS NULL OR changed_at >= $5)
+    ORDER BY changed_at DESC,ref_key LIMIT 21 OFFSET $6`,[...scope(b),since??null,offset])).rows;
+  return { workflow:b.workflow,lastAttempt:state?.checked_at??null,lastComplete:state?.completed_at??null,
+    fault:state?.fault??null,items:rows.slice(0,20),nextOffset:rows.length>20?offset+20:null,
+    guidance:"Historical observations only. An absent ref is not a closure. Recheck head and live evidence before acting. A candidate never grants approval." };
+}
+
+export type WatchBatch = { prior?:Checkpoint;scan:WatchScan;startedAt?:Date;cycleStartedAt?:Date };
+// Must be called under the current grant and subscription lock. Compare the
+// persisted generation to discard late results from competing replicas.
+export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior,scan,startedAt=now,cycleStartedAt=startedAt}:WatchBatch) {
+  const keys=scope(b);
+  await tx.query(`INSERT INTO shepherd_watch(workspace_id,user_id,repo_id,workflow)
+    VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,keys);
+  const denied=scan.errors.includes("shepherd_repo_denied");
+  const failed=scan.errors.length>0 || scan.items.some(i=>i.errors.length);
+  // Item errors must not starve subsequent pages. Carry partial coverage
+  // through the end of that rotation, and clear only on a clean full pass.
+  const incomplete=failed || Boolean(prior?.cursor.after && prior.cursor.partial);
+  const retainDenial=prior?.fault==="shepherd_repo_denied" && (incomplete || !scan.wrapped);
+  const fault=denied || retainDenial?"shepherd_repo_denied":incomplete?"incomplete_github_read":(!scan.wrapped?prior?.fault??null:null);
+  // Discard any pre-denial cursor. Restoring access starts a fresh pass
+  // and retains the policy fault through the last successful page.
+  const cursor=!denied && scan.next.after ? {after:scan.next.after,partial:incomplete} : {};
+  const advance=await tx.query(`UPDATE shepherd_watch SET generation=generation+1, checked_at=$5,
+    cursor=$6, fault=$7, completed_at=CASE WHEN $8 THEN $5 ELSE completed_at END
+    WHERE workspace_id=$1 AND user_id=$2 AND repo_id=$3 AND workflow=$4 AND generation=$9 RETURNING generation`,
+    [...keys,now,JSON.stringify({...cursor,cycleStartedAt:+cycleStartedAt}),fault,!incomplete&&scan.wrapped,prior?.generation??"0"]);
+  if(!advance.rows.length) return;
+  const changed:string[]=[];
+  const valid=denied?[]:scan.items.filter(i=>!i.errors.length);
+  if(valid.length){
+    const records=valid.map(({base,...facts})=>({ref_key:facts.key, fingerprint:hashSecret(JSON.stringify(facts)),evidence:{...facts,base}}));
+    const rows=await tx.query<{ref_key:string;changed:boolean}>(`INSERT INTO shepherd_observations AS o
+      (workspace_id,user_id,repo_id,workflow,ref_key,verified_at,changed_at,fingerprint,evidence)
+      SELECT $1,$2,$3,$4,r.ref_key,$5,$5,r.fingerprint,r.evidence
+      FROM jsonb_to_recordset($6::jsonb) AS r(ref_key text,fingerprint text,evidence jsonb)
+      ON CONFLICT(workspace_id,user_id,repo_id,workflow,ref_key) DO UPDATE SET
+        verified_at=EXCLUDED.verified_at, changed_at=CASE WHEN o.fingerprint<>EXCLUDED.fingerprint
+        THEN EXCLUDED.verified_at ELSE o.changed_at END, fingerprint=EXCLUDED.fingerprint,evidence=EXCLUDED.evidence
+      RETURNING ref_key,changed_at=$5 AS changed`,[...keys,now,JSON.stringify(records)]);
+    for(const row of rows.rows) if(row.changed) changed.push(row.ref_key);
+    if (b.workflow && fault !== "shepherd_repo_denied")
+      await invalidateWatchedHeads(tx,b,b.workflow,valid,startedAt,now);
+  }
+  // Do not page the user for each old review branch during initial inventory.
+  if(!prior?.completed_at && !fault && !scan.wrapped) return;
+  if((prior?.fault??null)===fault && (!changed.length || (!prior?.completed_at && fault))) return;
+  return {fault,changed:changed.slice(0,20),count:changed.length,wrapped:scan.wrapped};
+}

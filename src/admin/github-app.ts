@@ -12,15 +12,34 @@ export class GithubAppTokenError extends Error {
   }
 }
 
+const readPermissions = {
+  contents: "read", issues: "read", pull_requests: "read", checks: "read", statuses: "read",
+};
+
+type InstallationScope = {
+  repositoryId: number;
+  onRevocationFailed?: (token: string, expiresAt: Date) => Promise<void>;
+} & ({ readOnly: true; workflows?: never; optionalReads?: readonly ("actions" | "deployments")[] }
+  | { readOnly?: false; workflows?: boolean; optionalReads?: never });
+
 export async function mintGithubInstallationToken(
   app: GithubAppConfig,
   installationId: string,
   fetchImpl: FetchLike,
-  scope?: { repositoryId: number; workflows?: boolean; onRevocationFailed?: (token: string, expiresAt: Date) => Promise<void> },
+  scope?: InstallationScope,
 ): Promise<{ accessToken: string; expiresAt: Date }> {
   if (!/^[1-9][0-9]{0,19}$/.test(installationId)) {
     throw new GithubAppTokenError("invalid_installation_id", 409);
   }
+  if (scope && (!Number.isSafeInteger(scope.repositoryId) || scope.repositoryId <= 0 || (scope.readOnly && scope.workflows))) {
+    throw new GithubAppTokenError("invalid_repository_scope", 409);
+  }
+  const requested = scope?.readOnly ? {
+    ...readPermissions,
+    ...(scope.optionalReads?.includes("actions") ? { actions: "read" } : {}),
+    ...(scope.optionalReads?.includes("deployments") ? { deployments: "read" } : {}),
+  } :
+    { contents: "write", pull_requests: "write", ...(scope?.workflows ? { workflows: "write" } : {}) };
   const now = Math.floor(Date.now() / 1_000);
   let jwt: string;
   try {
@@ -47,7 +66,7 @@ export async function mintGithubInstallationToken(
       // Preserve the installation's granted repositories and permissions.
       body: scope ? JSON.stringify({
         repository_ids: [scope.repositoryId],
-        permissions: { contents: "write", pull_requests: "write", ...(scope.workflows ? { workflows: "write" } : {}) },
+        permissions: requested,
       }) : "{}",
     });
   } catch {
@@ -72,9 +91,13 @@ export async function mintGithubInstallationToken(
   }
   if (scope) {
     const permissions = data.permissions && typeof data.permissions === "object" ? data.permissions as Record<string, unknown> : {};
-    const allowed: Record<string, string> = { contents: "write", pull_requests: "write", metadata: "read", ...(scope.workflows ? { workflows: "write" } : {}) };
-    let valid = permissions.contents === "write" && permissions.pull_requests === "write" &&
-      (!scope.workflows || permissions.workflows === "write") && Object.entries(permissions).every(([key, value]) => allowed[key] === value);
+    const allowed: Record<string, string> = { ...requested, metadata: "read" };
+    let valid = Object.entries(requested).every(([key, value]) => permissions[key] === value)
+      && Object.entries(permissions).every(([key, value]) => Object.hasOwn(allowed, key) && allowed[key] === value);
+    if (scope.readOnly && data.repositories !== undefined) {
+      valid = valid && Array.isArray(data.repositories) && data.repositories.length === 1
+        && data.repositories[0]?.id === scope.repositoryId;
+    }
     try {
       const selected = await fetchImpl("https://api.github.com/installation/repositories?per_page=2", {
         method: "GET", redirect: "error", signal: AbortSignal.timeout(15_000), headers: { authorization: `Bearer ${data.token}`, accept: "application/vnd.github+json" },

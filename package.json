@@ -2,7 +2,7 @@
   "name": "relay-control",
   "version": "0.5.20",
   "private": true,
-  "license": "FSL-1.1-ALv2",
+  "license": "BUSL-1.1",
   "type": "module",
   "description": "Minimal self-hosted Agent Relay sessions control plane",
   "bin": {
@@ -41,6 +41,7 @@
     "@modelcontextprotocol/sdk": "^1.29.0",
     "@node-rs/argon2": "^2.2.2",
     "@relayfile/connection-health": "0.1.2",
+    "@relayfile/mcp-events": "0.3.1",
     "nodemailer": "^8.0.11",
     "pg": "^8.16.3",
     "ws": "^8.23.0",
@@ -60,5 +61,11 @@
   },
   "engines": {
     "node": ">=22"
+  },
+  "overrides": {
+    "cheerio": {
+      "parse5": "8.1.1",
+      "css-what": "8.1.0"
+    }
   }
 }

@@ -10,6 +10,52 @@ export class DirectoryError extends Error {
   }
 }
 
+/**
+ * Guests are never directory members: a guest sees only their own sessions and
+ * ones shared with them explicitly, never a session shared with a group.
+ *
+ * Removes the person from the directory of every workspace of the organization,
+ * in the caller's membership transaction. Run it whenever someone's role becomes
+ * or stops being `guest`: becoming one ends their group reads, and a guest made a
+ * member again starts with no groups (an administrator or team sync re-adds them).
+ * It locks every directory head of the organization first, in workspace order, so
+ * a directory write already past its own guest check (it holds its head) finishes
+ * before this runs and is removed with the rest, and one that starts later sees
+ * the new role. Deleting member rows cascades to assignments, and the directory
+ * triggers advance each changed workspace's version.
+ */
+export async function removeFromOrganizationDirectoriesInTx(
+  tx: SqlExecutor,
+  member: { organizationId: string; userId: string },
+): Promise<void> {
+  await tx.query(
+    `SELECT h.workspace_id FROM workspace_directory_heads h JOIN workspaces w ON w.id = h.workspace_id
+      WHERE w.organization_id = $1 ORDER BY h.workspace_id FOR UPDATE OF h`,
+    [member.organizationId],
+  );
+  await tx.query(
+    "DELETE FROM workspace_directory_members WHERE organization_id = $1 AND user_id = $2",
+    [member.organizationId, member.userId],
+  );
+}
+
+/**
+ * Removes guests from one workspace's directory, under its head lock. Their rows
+ * should not exist (see removeFromOrganizationDirectoriesInTx); this repairs any
+ * that do through the ordinary delete, so the version advances and the published
+ * bytes always match the stored rows.
+ */
+export async function removeGuestsFromDirectoryInTx(tx: SqlExecutor, workspaceId: string): Promise<number> {
+  const { rows } = await tx.query(
+    `DELETE FROM workspace_directory_members d USING organization_memberships m
+      WHERE d.workspace_id = $1 AND m.organization_id = d.organization_id AND m.user_id = d.user_id
+        AND m.role = 'guest'
+      RETURNING d.user_id`,
+    [workspaceId],
+  );
+  return rows.length;
+}
+
 export function displayName(value: unknown): string {
   if (typeof value !== "string" || value !== value.trim() || [...value].length < 1 || [...value].length > 80 || /[\u0000-\u001f\u007f]/u.test(value)) {
     throw new DirectoryError("invalid_request", "display_name must be trimmed, 1 to 80 characters, without control characters");
@@ -229,6 +275,11 @@ export class WorkspaceGroupDirectory {
     if (new Set(groupRefs).size !== groupRefs.length) throw new Error("duplicate_group_ref");
     await this.db.transaction(async tx => {
       await this.lock(tx);
+      const { rows: guest } = await tx.query(
+        `SELECT 1 FROM organization_memberships m JOIN workspaces w ON w.organization_id = m.organization_id
+          WHERE w.id = $1 AND m.user_id = $2 AND m.role = 'guest'`, [this.workspaceId, userId],
+      );
+      if (guest.length) throw new DirectoryError("member_not_found", "A guest cannot be a directory member");
       const args = [this.workspaceId, userId, groupRefs];
       await tx.query(
         `INSERT INTO workspace_directory_members(workspace_id, organization_id, user_id)
@@ -254,7 +305,11 @@ export class WorkspaceGroupDirectory {
     });
   }
 
-  /** A refresh advances version so the same version always has identical bytes. */
+  /**
+   * A refresh advances version so the same version always has identical bytes.
+   * Members whose organization role is `guest` are removed first (advancing the
+   * version) and excluded from the published list.
+   */
   async snapshot(options: { queryTimeoutMs?: number } = {}): Promise<WorkspaceDirectory> {
     return this.db.transaction(async tx => {
       if (options.queryTimeoutMs !== undefined) {
@@ -263,6 +318,9 @@ export class WorkspaceGroupDirectory {
           [deadline]);
       }
       await this.lock(tx);
+      // A guest is never published. Removing a stray row (rather than only
+      // filtering it out) advances the version, so one version keeps one content.
+      await removeGuestsFromDirectoryInTx(tx, this.workspaceId);
       await tx.query(
         `UPDATE workspace_directory_heads SET version = version + 1, issued_at = clock_timestamp()
           WHERE workspace_id = $1 AND
@@ -278,7 +336,9 @@ export class WorkspaceGroupDirectory {
       const members = await tx.query<{ user_id: string; refs: string[] }>(
         `SELECT m.user_id, ARRAY(SELECT a.group_id FROM workspace_directory_assignments a
             WHERE a.workspace_id = m.workspace_id AND a.user_id = m.user_id ORDER BY a.group_id) AS refs
-           FROM workspace_directory_members m WHERE m.workspace_id = $1 ORDER BY m.user_id`, [this.workspaceId],
+           FROM workspace_directory_members m
+           JOIN organization_memberships om ON om.organization_id = m.organization_id AND om.user_id = m.user_id
+          WHERE m.workspace_id = $1 AND om.role <> 'guest' ORDER BY m.user_id`, [this.workspaceId],
       );
       const issued = new Date(head!.issued_at);
       return {

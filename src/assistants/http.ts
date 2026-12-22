@@ -1,11 +1,14 @@
 import { z } from "zod";
 import type { AssistantRelay, Binding } from "./client.js";
+import { AssistantHostError } from "./errors.js";
 
 // One service per application/environment. The host authenticates on every call.
 // Owner grants must be independently authenticated and bound to the partner user.
 export type Access =
   | { role: "partner"; organizationId: string }
-  | { role: "owner"; organizationId: string; userId: string; choices: Binding[] };
+  | { role: "owner"; organizationId: string; userId: string; choices: Binding[];
+    /** Accounts the host found but cannot link right now. */
+    unavailable?: Array<{ provider: Binding["provider"]; bindingId: string; error: string }> };
 
 const question = z.object({
   text: z.string().trim().min(1).max(8000),
@@ -51,7 +54,7 @@ export function assistantApi(relay: AssistantRelay, authenticate: (token: string
         const owner = relay.owner(actor);
         const app = relay.user(actor);
         if (get && path === "/v1/me") return reply({
-          userId: access.userId, choices: access.choices, connections: await app.connections.list(), requests: await app.history(),
+          userId: access.userId, choices: access.choices, unavailable: access.unavailable ?? [], connections: await app.connections.list(), requests: await app.history(),
         });
         if (post && path === "/v1/me/connections") {
           const choice = z.object({ bindingId: z.string(), provider: z.enum(["dot","grok-bot"]), address: z.string() }).strict().parse(await body(request));
@@ -94,6 +97,7 @@ export function assistantApi(relay: AssistantRelay, authenticate: (token: string
       }
       return missing();
     } catch (error) {
+      if (error instanceof AssistantHostError) return fail(error.status, error.code);
       if (error instanceof SyntaxError) return fail(400, "invalid_request");
       if (error instanceof Error) {
         switch (error.message) {

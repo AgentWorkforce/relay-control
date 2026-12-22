@@ -1,8 +1,10 @@
 #!/usr/bin/env node
+import { shepherdGithub } from "./shepherd/read-app.js";
 import { ownerInbox } from "./human-inbox/requests.js";
 import { ConnectStore } from "./connect/store.js";
 import { connectMaintenanceTasks } from "./connect/maintenance.js";
 import { createConnectWake } from "./connect/wake.js";
+import { assistantMaintenance, createHostedAssistants } from "./assistants/setup.js";
 import { createInboxAlertJob } from "./human-inbox/alert-job.js";
 import { createInboxMaintenance } from "./human-inbox/maintenance.js";
 import { decryptSecret } from "./crypto.js";
@@ -14,6 +16,7 @@ import { composeOpAuthority } from "./op-authority.js";
 import { setTimeout as delay } from "node:timers/promises";
 import { once } from "node:events";
 import { createServer } from "node:http";
+import { createIntrospectionTlsServer, INTROSPECTION_TLS_PORT } from "./auth/introspection-tls.js";
 import { browserOriginsFor, createApp } from "./app.js";
 import { createFactoryModule } from "./factory/routes.js";
 import { createAdminModule } from "./admin/routes.js";
@@ -47,6 +50,8 @@ import { createCapyRuntime } from "./capy/runtime.js";
 import { buildProviderProbes } from "./providers/probes.js";
 import { McpOAuthTeardown,mcpOAuthTeardownFetch } from "./mcp/oauth/teardown.js";
 import { LaunchRetirement } from "./mcp/launch-retirement.js";
+import { HistoryPump } from "./shepherd/history.js";
+import { ShepherdReconciler } from "./shepherd/reconcile.js";
 import { mcpOAuthActive } from "./mcp/oauth/config.js";
 import { mcpOAuthActiveNotice } from "./mcp/oauth/routes.js";
 import { GrokRoutines, grokRoutinesOptions } from "./mcp/grok-routines.js";
@@ -196,12 +201,28 @@ const launchRetirement = new LaunchRetirement({
 const grokRoutines = new GrokRoutines(grokRoutinesOptions(config, {
   database, tenancyMode: store.tenancy, client: createRelaycastClient({ internalOrigin: config.relaycastUrl }),
 }));
+const historyPump = mcpOAuthActive(config) && config.mcpOAuth?.eventsEnabled &&
+  config.mcpOAuth.pumpEnabled && config.mcpOAuth.shepherds?.some(b => b.historySync)
+  ? new HistoryPump(database, config) : null;
 const chatEventsWorker = mcpOAuthActive(config) ? new ChatEventsWorker({
   pumpEnabled: config.mcpOAuth?.pumpEnabled === true,
+  shepherds: config.mcpOAuth?.shepherds, historyOrigin: config.relayhistoryPublicUrl,
   database, keyring: config.encryptionKeyring,
   client: createRelaycastClient({ internalOrigin: config.relaycastUrl, fetchImpl: ownerLockFetch(mcpOAuthTeardownFetch()) }),
   ...(config.relaygatePublicUrl ? { gate: createRelaycastClient({ internalOrigin: config.relaygatePublicUrl, fetchImpl: ownerLockFetch(mcpOAuthTeardownFetch()) }) } : {}),
 }) : null;
+const shepherdReconciler = mcpOAuthActive(config) && config.mcpOAuth?.eventsEnabled &&
+  config.mcpOAuth.pumpEnabled && config.mcpOAuth.shepherds?.length
+  ? new ShepherdReconciler(database, config.mcpOAuth.shepherds, config.shepherdReadApp ? shepherdGithub(config.shepherdReadApp, globalThis.fetch) : {
+    fetchImpl: globalThis.fetch,
+    token: async workspaceId => {
+      if (!admin) return null;
+      try {
+        return (await admin.connections.runtimeToken({workspaceId,provider:"github",
+          actor:{kind:"service",subject:"relay-task-pr-state"}})).accessToken;
+      } catch { return null; }
+    },
+  }, chatEventsWorker?.options) : null;
 // Factory sessions: routes 404 and the worker stays off unless SELFHOST_FACTORY_ENABLED.
 const factory = createFactoryModule({
   config,
@@ -234,6 +255,7 @@ const providerCleanupAbort=new AbortController();
 let directoryRenewalTimer: ReturnType<typeof setInterval> | null = null;
 let connectExpiryTimer: ReturnType<typeof setInterval> | null = null;
 let connectWakeTimer: ReturnType<typeof setInterval> | null = null;
+let assistantTimer: ReturnType<typeof setInterval> | null = null;
 const connectStore = features.connect ? new ConnectStore(database, () => new Date(), createConnectWake(store, {
   database, keyring: config.encryptionKeyring, relaycastUrl: config.relaycastUrl,
   relaygatePublicUrl: config.relaygatePublicUrl,
@@ -300,7 +322,19 @@ const bootstrapAbort = new AbortController();
 server.requestTimeout = 0;
 server.headersTimeout = 65_000;
 
+let introspectionTls: ReturnType<typeof createIntrospectionTlsServer>;
+
 async function start(): Promise<void> {
+  introspectionTls = createIntrospectionTlsServer(app);
+  // Bind before starting delivery workers or serving public readiness.
+  if (introspectionTls) {
+    introspectionTls.listen(INTROSPECTION_TLS_PORT, config.host);
+    await once(introspectionTls, "listening");
+    if (bootstrapAbort.signal.aborted) {
+      await introspectionTls.drain();
+      return;
+    }
+  }
   telemetry.start();
   identity.start();
   amp.start();
@@ -315,6 +349,8 @@ async function start(): Promise<void> {
     mcpOAuthTeardown.start();
     grokRoutines.start();
     chatEventsWorker?.start();
+    historyPump?.start();
+    shepherdReconciler?.start();
   }
   else if(config.mcpOAuth?.unavailable) console.warn("[selfhost-api] hosted MCP OAuth unavailable", { reason: config.mcpOAuth.unavailable.reason, detail: config.mcpOAuth.unavailable.detail });
   factory.start();
@@ -341,6 +377,12 @@ async function start(): Promise<void> {
     connectExpiryTimer.unref();
     connectWakeTimer = setInterval(sweeps.wake, 60_000);
     connectWakeTimer.unref();
+  }
+  if (features.assistants) {
+    const sweep = assistantMaintenance(createHostedAssistants(store, config), () =>
+      console.error("[assistants] webhook sweep failed"));
+    assistantTimer = setInterval(() => void sweep(), 5_000);
+    assistantTimer.unref();
   }
   inboxMaintenance.start();
   console.log("[selfhost-api] listening", {
@@ -387,11 +429,16 @@ void start().catch(async (error: unknown) => {
   console.error("[selfhost-api] startup failed", {
     error: error instanceof Error ? error.message : String(error),
   });
+  if (introspectionTls?.listening) setTimeout(() => process.exit(1), 10_000).unref();
   if (server.listening) server.close();
+  const tlsStopped = introspectionTls?.drain();
   // The flush deadline timer holds the process open, so this completes or
   // times out (SHUTDOWN_DEADLINE_MS) before exit.
   await Promise.all([
+    tlsStopped,
     inboxMaintenance.stop(),
+    historyPump?.stop(),
+    shepherdReconciler?.stop(),
     emitStopping(analytics, "startup_failed", analyticsConfig.shutdownDeadlineMs),
   ]);
   await inboxMaintenance.close();
@@ -453,9 +500,16 @@ function startDirectoryRenewal(): ReturnType<typeof setInterval> | null {
 }
 
 async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
+  if (bootstrapAbort.signal.aborted) return;
   // One 10 s budget for the whole sequence: telemetry stop, analytics flush
   // (SHUTDOWN_DEADLINE_MS, at most 8 s), server.close and database.close.
   setTimeout(() => process.exit(1), 10_000).unref();
+  bootstrapAbort.abort();
+  // Stop admission on both listeners immediately and drain concurrently
+  // with worker shutdown. Keep the database open for in-flight requests.
+  const httpStopped = new Promise<void>(resolve => server.close(() => resolve()));
+  const tlsStopped = introspectionTls?.drain();
+  app.closeUpgrades();
   console.log("[selfhost-api] shutting down", { signal });
   const inboxStopped = inboxMaintenance.stop();
   if (providerCleanupTimer) clearInterval(providerCleanupTimer);
@@ -463,10 +517,10 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   if (audienceRecoveryTimer) clearInterval(audienceRecoveryTimer);
   if (connectExpiryTimer) clearInterval(connectExpiryTimer);
   if (connectWakeTimer) clearInterval(connectWakeTimer);
+  if (assistantTimer) clearInterval(assistantTimer);
   providerCleanupAbort.abort();
   // SQL is bounded too; never spend the entire shutdown budget waiting for pool acquisition.
   if (providerCleanup) await Promise.race([providerCleanup, delay(600,undefined,{ref:false})]);
-  bootstrapAbort.abort();
   await telemetry.stop();
   await amp.stop();
   await capyCleanup.stop();
@@ -477,15 +531,14 @@ async function shutdown(signal: "SIGINT" | "SIGTERM"): Promise<void> {
   await mcpOAuthTeardown.stop();
   await launchRetirement.stop();
   await grokRoutines.stop();
+  await historyPump?.stop();
+  await shepherdReconciler?.stop();
   await chatEventsWorker?.stop();
   await factory.stop();
   identity.stop();
-  await Promise.all([inboxStopped, emitStopping(analytics, signal, analyticsConfig.shutdownDeadlineMs)]);
-  app.closeUpgrades();
-  server.close(async () => {
-    await inboxMaintenance.close();
-    process.exit(0);
-  });
+  await Promise.all([httpStopped, tlsStopped, inboxStopped, emitStopping(analytics, signal, analyticsConfig.shutdownDeadlineMs)]);
+  await inboxMaintenance.close();
+  process.exit(0);
 }
 
 process.on("SIGINT", () => void shutdown("SIGINT"));

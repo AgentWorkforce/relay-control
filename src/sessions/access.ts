@@ -111,6 +111,28 @@ export type AccessPolicy = {
 };
 
 /**
+ * The caller's own powers on a session's access card, as relaygate's GET card
+ * reports them (`actor`):
+ * - `admin`: a session access administrator (`sessionAccessAdmins`, an
+ *   installation operator), who may replace, reset and read the history;
+ * - `owner`: the Control user who owns the session, who may narrow it and
+ *   share it by read (groups and people), but not reset or read history;
+ * - `narrower`: a `sessionAccessNarrowers` member (a workspace owner or
+ *   admin), who may only remove or reduce grants and clear group or other bits.
+ * Not the history row's `AccessActor`.
+ */
+export type AccessViewer = "admin" | "owner" | "narrower";
+
+const VIEWERS: readonly string[] = ["admin", "owner", "narrower"];
+
+/**
+ * The GET card: the policy and the caller's powers on it. `viewer` is null
+ * when relaygate did not say (one older than the `actor` field) or said
+ * something unknown; a client then keeps its earlier behaviour.
+ */
+export type AccessCard = { access: AccessPolicy; viewer: AccessViewer | null };
+
+/**
  * The Control person behind a history row: relaygate records a Control person
  * as actor_name `ctl:<userId>`, resolved like a grant without its perm.
  */
@@ -473,6 +495,12 @@ function policyOf(body: unknown, sessionId: string, members: Map<string, AccessM
   };
 }
 
+function viewerOf(body: unknown): AccessViewer | null {
+  return isRecord(body) && typeof body.actor === "string" && VIEWERS.includes(body.actor)
+    ? body.actor as AccessViewer
+    : null;
+}
+
 function snapshotOf(value: unknown, members: Map<string, AccessMember>): AccessSnapshot | null | undefined {
   if (value === null || value === undefined) return null;
   if (!isRecord(value)) return undefined;
@@ -586,11 +614,11 @@ function mapFailure(reply: AccessReply, write: boolean): AccessFailure | null {
   return failure("unavailable");
 }
 
-async function readPolicy(
+async function readCard(
   deps: AccessDeps,
   sessionId: string,
   members: Map<string, AccessMember>,
-): Promise<AccessResult<AccessPolicy>> {
+): Promise<AccessResult<AccessCard>> {
   let reply: AccessReply;
   try {
     reply = await deps.send({ method: "GET", path: sessionPath(sessionId) });
@@ -599,8 +627,18 @@ async function readPolicy(
   }
   const failed = mapFailure(reply, false);
   if (failed) return failed;
-  const policy = policyOf((reply as { body: unknown }).body, sessionId, members);
-  return policy ? { outcome: "ok", value: policy } : failure("unavailable");
+  const body = (reply as { body: unknown }).body;
+  const policy = policyOf(body, sessionId, members);
+  return policy ? { outcome: "ok", value: { access: policy, viewer: viewerOf(body) } } : failure("unavailable");
+}
+
+async function readPolicy(
+  deps: AccessDeps,
+  sessionId: string,
+  members: Map<string, AccessMember>,
+): Promise<AccessResult<AccessPolicy>> {
+  const card = await readCard(deps, sessionId, members);
+  return card.outcome === "ok" ? { outcome: "ok", value: card.value.access } : card;
 }
 
 async function writePolicy(
@@ -635,6 +673,18 @@ export async function getAccess(deps: AccessDeps, sessionId: unknown): Promise<A
   const members = await loadMembers(deps);
   if (!members) return failure("unavailable");
   return readPolicy(deps, sessionId, memberIndex(members));
+}
+
+/**
+ * The card a person opens: the policy and what the caller may do with it
+ * (`viewer`). Writes answer with the policy alone; relaygate reports the
+ * caller's powers only on the GET card.
+ */
+export async function getAccessCard(deps: AccessDeps, sessionId: unknown): Promise<AccessResult<AccessCard>> {
+  if (!validSessionId(sessionId)) return invalid("Invalid session id");
+  const members = await loadMembers(deps);
+  if (!members) return failure("unavailable");
+  return readCard(deps, sessionId, memberIndex(members));
 }
 
 /**

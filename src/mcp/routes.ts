@@ -1,3 +1,4 @@
+import { shepherdGithub } from "../shepherd/read-app.js";
 import { ChatEvents } from "./chatgpt-events/service.js";
 import { iosNativeSession } from "../auth/ios-native-proof.js";
 import { CHATGPT_EVENTS_PATH } from "./chatgpt-events/protocol.js";
@@ -227,7 +228,9 @@ export function createMcpHandler(input: {
   providerProbes?: ProviderProbes;
   /** SELFHOST_FEATURES launch: register the agent launch tools. */
   launch?: boolean;
-  /** Relay Tasks PR/CI state reads; only used with launch. */
+  /** PR conditions of redeem_owner_approval; absent, they answer condition_unavailable. */
+  delegationGithub?: DelegationDeps["github"];
+  /** Relay Tasks PR/CI reads with launch, or scoped evidence for assigned Events chats. */
   taskGithub?: McpContext["taskGithub"];
   sessionShares?: SessionShareService;
   /** SELFHOST_FEATURES connect: isolated room store. */
@@ -255,6 +258,7 @@ export function createMcpHandler(input: {
   const delegationDeps: DelegationDeps = {
     database: store.database, relaycast, signer: config.delegationSigning ? new DelegationSigner(config.delegationSigning) : null,
     gateOnly: Boolean(config.relaygatePublicUrl), quoteKey: delegationQuoteSecret(config), now: input.now ?? (() => new Date()),
+    ...(input.delegationGithub ? { github: input.delegationGithub } : {}),
   };
   function reportUnexpected(error: unknown, request: IncomingMessage, response: ServerResponse, path: string): void {
     let errorPath = path;
@@ -278,7 +282,7 @@ export function createMcpHandler(input: {
   const oauthSessions = mcpOAuthActive(config) ? input.oauthSessions : undefined;
   const oauthProtocol = oauthSessions?.options.protocol;
   const chatEvents = oauthProtocol?.mcpOAuthResourceAvailable(CHATGPT_EVENTS_PATH)
-    ? new ChatEvents(store.database, config.encryptionKeyring, input.now, Boolean(config.mcpOAuth?.providerEventsToken), input.fetchImpl) : null;
+    ? new ChatEvents(store.database, config.encryptionKeyring, input.now, Boolean(config.mcpOAuth?.providerEventsToken), input.fetchImpl, config.mcpOAuth?.shepherds, config.relayhistoryPublicUrl) : null;
   const matches = (path: string) => path === MCP_FACADE.path
     || Boolean(oauthSessions && (path === "/mcp" || path === "/cloud/mcp"))
     || Boolean(chatEvents && (path === CHATGPT_EVENTS_PATH || path === "/cloud" + CHATGPT_EVENTS_PATH));
@@ -720,6 +724,13 @@ export function createMcpHandler(input: {
         rpcError(response, 403, -32003, "This endpoint is for ChatGPT connections.");
         return true;
       }
+      // Observation does not require launch. The tool resolves the pinned
+      // identity under the live grant lock before touching GitHub.
+      if (personOnly && chatEvents.shepherds.some(binding =>
+        binding.workspaceId === workspace.id && binding.userId === principal.userId && binding.grantId === oauth.access.grantId)) {
+        if (config.shepherdReadApp) context.shepherdGithub = shepherdGithub(config.shepherdReadApp, input.taskGithub?.fetchImpl ?? globalThis.fetch);
+        else context.taskGithub = input.taskGithub;
+      }
       const result = await handleChatEventsRpc(headers, body, context, chatEvents);
       const out: Record<string, string> = {};
       result.headers.forEach((value, name) => { out[name] = value; });
@@ -812,7 +823,7 @@ export function createMcpHandler(input: {
         principal, workspace, role: workspace.role, authMode: "cli_login", origin: citationOrigin,
         approvalsPageEnabled: false, endpointUrl: config.publicBaseUrl, desktopCall: { required: false },
         launch: input.launch, members: async () => [], providers: async () => [],
-        ...(input.taskGithub ? { taskGithub: input.taskGithub } : {}),
+        ...(input.launch && input.taskGithub ? { taskGithub: input.taskGithub } : {}),
         readHistory: async () => { throw new Error("History unavailable"); },
         relaycast: {
           listAgents: status => relaycast.listAgents(workspace.relaycastApiKey, status),

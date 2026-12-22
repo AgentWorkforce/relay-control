@@ -6,8 +6,9 @@ import type { SqlExecutor } from "../database.js";
  * append-only history. Missing history for the instant means private; nothing is backfilled.
  *
  * - team sync off, or default `private`: private;
- * - `single_team`: the uploader's team when they were in exactly one, else private (never a union);
- * - `workspace`: every internal member; a guest never gets it.
+ * - `single_team`: the uploader's team when they were in exactly one; the whole workspace when they
+ *   were in none (as `workspace`, recorded with reason `no_team`); private when in several (never a union);
+ * - `workspace`: every internal member; a guest never gets it, under either setting.
  */
 
 export type Decision =
@@ -73,6 +74,9 @@ export async function decideAsOf(
   );
   const teamIds = teams.rows.map((r) => r.team_id);
   inputs.teamsAt = teamIds;
-  if (teamIds.length !== 1) return privately(teamIds.length === 0 ? "no_team" : "several_teams");
+  // In no team: the whole workspace, as `workspace` gives (the guest check above still applies), so
+  // sessions are shared without anyone making a team. The reason says why for audits.
+  if (teamIds.length === 0) return { decision: "workspace", inputs: { ...inputs, reason: "no_team" } };
+  if (teamIds.length > 1) return privately("several_teams");
   return { decision: "teams", teamId: teamIds[0]!, inputs };
 }

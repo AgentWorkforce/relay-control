@@ -421,8 +421,8 @@ paths:
           description: Method not allowed
   /internal/v1/mcp/events/provider:
     post:
-      summary: Enqueue a verified GitHub or Slack event for hosted MCP
-      description: The trusted publisher verifies the provider delivery and resolves the Control workspace. Requires the dedicated SELFHOST_MCP_PROVIDER_EVENTS_TOKEN bearer, separate from OAuth credentials.
+      summary: Enqueue a verified provider event for hosted MCP
+      description: The trusted publisher verifies the provider delivery and names the workspace. Version 2 carries any event in the provider event catalogue, already normalized. The two shapes without a version are kept until the publisher sends version 2. The complete JSON envelope is limited to depth 64 from root depth zero; deeper values receive 400 invalid_request. Requires the dedicated SELFHOST_MCP_PROVIDER_EVENTS_TOKEN bearer, separate from OAuth credentials.
       requestBody:
         required: true
         content:
@@ -430,9 +430,41 @@ paths:
             schema:
               oneOf:
                 - type: object
+                  required: [version, catalogVersion, name, provider, workspaceId, sourceId, occurredAt, fields, summary]
+                  properties:
+                    version: { type: integer, enum: [2] }
+                    catalogVersion: { type: string, minLength: 1, maxLength: 128, description: "The publisher's event catalogue version. A difference is logged, never refused." }
+                    name: { type: string, minLength: 1, maxLength: 128, description: "Catalogue event name, for example github.pull_request." }
+                    provider: { type: string, minLength: 1, maxLength: 64 }
+                    eventType: { type: string }
+                    workspaceId: { type: string, minLength: 1, maxLength: 140, description: "Control workspace id, the same id prefixed with rw_, imported Cloud id (rw_...) or Relaycast workspace id. It must match exactly one workspace." }
+                    connectionId: { type: string, description: "Informational. Never compared with a subscription." }
+                    providerAccountId: { type: string, minLength: 1, maxLength: 256, description: "The provider's own id for the installation (GitHub installation id, Slack team id). Finds the connection that connectionId filters name." }
+                    sourceId: { type: string, minLength: 1, maxLength: 512, description: "Dedupe identity, the same for retries and for every ingress route." }
+                    deliveryId: { type: string }
+                    occurredAt: { type: [string, "null"], format: date-time }
+                    fields:
+                      type: object
+                      maxProperties: 32
+                      description: "Filterable and display fields, sent in the wake payload. At most 8 KiB in total, 1024 bytes per string, 128 items per list and 256 bytes per list item. A longer string in a field no filter reads is left out and data.truncated is set to true; in a field a filter reads it is refused. The names agent, summary, text and truncated are reserved."
+                      additionalProperties:
+                        oneOf:
+                          - { type: [string, number, boolean, "null"] }
+                          - { type: array, maxItems: 128, items: { type: string } }
+                    summary: { type: string, minLength: 1, description: "Cut to 200 characters, which sets data.truncated." }
+                    truncated: { type: boolean, description: "True when the publisher left out or cut something in fields or summary. Sent to the chat as data.truncated, which Control also sets when it shortens the event itself, and left out otherwise. Does not count towards the limits." }
+                    detail: { type: object, description: "Returned by get_event only. At most 64 KiB." }
+                    recordRef:
+                      type: object
+                      description: "Where the full provider record is. Returned by get_event only."
+                      properties:
+                        id: { type: string, maxLength: 512 }
+                        url: { type: string, maxLength: 4096, description: "At most 4096 UTF-16 code units." }
+                        path: { type: string, maxLength: 4096 }
+                - type: object
                   required: [workspaceId, name, eventType, payload]
                   properties:
-                    workspaceId: { type: string, format: uuid }
+                    workspaceId: { type: string, minLength: 1, maxLength: 140, description: "Control workspace id, the same id prefixed with rw_, imported Cloud id (rw_...) or Relaycast workspace id. It must match exactly one workspace." }
                     name: { type: string, enum: [github.pull_request] }
                     eventType: { type: string }
                     payload: { type: object }
@@ -440,7 +472,7 @@ paths:
                 - type: object
                   required: [workspaceId, name, connectionId, record]
                   properties:
-                    workspaceId: { type: string, format: uuid }
+                    workspaceId: { type: string, minLength: 1, maxLength: 140, description: "Control workspace id, the same id prefixed with rw_, imported Cloud id (rw_...) or Relaycast workspace id. It must match exactly one workspace." }
                     name: { type: string, enum: [slack.message.created] }
                     connectionId: { type: string }
                     record:
@@ -463,8 +495,9 @@ paths:
                   queued: { type: integer, minimum: 0 }
         "400": { description: Invalid envelope }
         "401": { description: Publisher authentication failed }
-        "404": { description: Provider events are disabled }
-        "413": { description: Envelope too large }
+        "404": { description: "Provider events are disabled (not_found), or workspaceId does not match exactly one workspace (workspace_not_found)" }
+        "409": { description: "This server's catalogue does not have the event yet (unknown_event). Retry with backoff." }
+        "413": { description: "Envelope too large, or a version 2 event over a limit (event_too_large, with the limit)" }
   /.well-known/oauth-protected-resource/cloud/api/v1/mcp/relay-events:
     get:
       operationId: mcpChatGptRelayEventsMetadata
@@ -1545,6 +1578,40 @@ paths:
           description: Not a workspace the person belongs to
         "429":
           description: Rate limited
+  /cloud/api/auth/logout:
+    post:
+      security:
+        - cookieAuth: []
+        - {}
+      operationId: signOutBrowser
+      description: >-
+        Signs this browser out. Requires a same-origin request with
+        Content-Type application/json (the body is ignored). Revokes the
+        browser session the /cloud cookie carries (its access and refresh
+        token, revoked_reason signed_out, audited as session.signed_out) and
+        clears the cookie. A CLI, Desktop, handoff or enrollment token sent as
+        the cookie is not revoked. The person's other browsers, CLI, Desktop
+        and MCP sessions are untouched. Idempotent: no cookie, or one already
+        signed out, also answers 204 with the cleared cookie. The answer never
+        waits on the upstream Relaycast revoke.
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+      responses:
+        "204":
+          description: >-
+            Signed out. Set-Cookie clears agent_relay_session on Path=/cloud
+            (Max-Age=0; Secure; HttpOnly; SameSite=Lax); Cache-Control no-store.
+          headers:
+            Set-Cookie:
+              schema: { type: string }
+        "401":
+          description: A bearer token was sent; this route takes only the browser cookie
+        "403":
+          description: csrf_rejected (cross-origin, no same-origin proof, or not application/json)
   /api/v1/auth/device/start:
     post:
       security: []
@@ -5436,7 +5503,7 @@ paths:
           description: >-
             A redeem (`ok: true`), or any dry run (report-only), with its verdict. Status codes fail closed for a
             plain `curl -f` step, as Cloud: a refusal is 401 (`oidc_invalid`), 503 (`unavailable`,
-            `condition_unavailable`: retry) or 403 (every other reason: final), with the same body.
+            `condition_unavailable`, `github_unavailable`: retry) or 403 (every other reason: final), with the same body.
           content:
             application/json:
               schema:
@@ -5464,7 +5531,7 @@ paths:
         "401": { description: "`unauthorized`: no bearer; or a refusal `{ok:false, reason:\"oidc_invalid\"}`" }
         "403": { description: "A final refusal `{ok:false, reason}` (not a dry run)" }
         "429": { description: "`rate_limited`" }
-        "503": { description: "`unavailable`, or a retryable refusal `{ok:false, reason}` (`unavailable`, `condition_unavailable`)" }
+        "503": { description: "`unavailable`, or a retryable refusal `{ok:false, reason}` (`unavailable`, `condition_unavailable`, `github_unavailable`)" }
   /api/v1/workspaces/{workspaceId}/delegates/audit:
     parameters:
       - $ref: "#/components/parameters/WorkspaceId"
@@ -5816,14 +5883,15 @@ paths:
         `target_environment` receives `wrong_environment`; omitting it means
         the issuing control plane's environment.
         Re-checks revocation, binding, scope and expiry, then evaluates the
-        action's conditions: `not_before` here; GitHub conditions (`ci_green`,
-        `head_sha`, `reviews_approved`, `mergeable`) are
-        `condition_unavailable` on relay-control. An unmet condition answers
+        action's conditions. GitHub conditions (`ci_green`, `head_sha`,
+        `reviews_approved`, `mergeable`) are read live through the workspace's
+        GitHub connection, else the public API. One that could not be read
+        does not consume: `github_no_access` (GitHub refused; fix the
+        connection), `github_unavailable` (retry) or `condition_unavailable`
+        (the PR moved meanwhile; retry). An unmet condition answers
         `condition_unmet` with `unmet` and does not consume. A single-use
         action is consumed atomically; a second redeem of it is `consumed`.
-        `checked.head_sha` (the PR head Cloud checked) is never returned by
-        relay-control: it does not read GitHub, so a PR-condition redeem is
-        `condition_unavailable` instead.
+        `checked.head_sha` is the PR head the GitHub conditions were judged on.
       security:
         - bearerAuth: []
       requestBody:
@@ -5861,7 +5929,7 @@ paths:
                       environment: { type: string, pattern: "^[a-z][a-z0-9-]{0,63}$" }
                       checked:
                         type: object
-                        description: Cloud only, for PR targets. relay-control never returns it.
+                        description: Present when a GitHub condition was checked.
                         properties:
                           head_sha: { type: string, pattern: "^[0-9a-f]{40}$" }
                   - type: object
@@ -7177,14 +7245,16 @@ paths:
         user who owns the session, to read this card. An administrator may
         manage a session they cannot read. Anyone else gets 403 whether or not
         the session exists. Per-person entries name current members by email and name; a user
-        who is no longer a member is `member: false`.
+        who is no longer a member is `member: false`. `viewer` is the caller's
+        own powers on this card, from relaygate's `actor`, so a client offers
+        only what relaygate will accept; null when relaygate does not say.
       responses:
         "200":
           description: OK
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/SessionAccessAnswer"
+                $ref: "#/components/schemas/SessionAccessCard"
         "400": { $ref: "#/components/responses/SessionAccessFailure" }
         "403": { $ref: "#/components/responses/SessionAccessFailure" }
         "404": { $ref: "#/components/responses/SessionAccessFailure" }
@@ -13745,6 +13815,39 @@ paths:
         "403": { description: Invalid, used or ineligible claim }
         "429": { description: Claim rate limited }
         "503": { description: connect_busy; retry after a room lock timeout }
+  /cloud/api/v1/connect/desktop-seats:
+    post:
+      operationId: claimConnectSeatForDesktop
+      summary: Agent Relay Desktop takes over the MCP seat that wakes one of its chats.
+      description: >-
+        A Connect wake notice names only the room. Desktop answers it by claiming the seat whose wake address is
+        the chat the notice was addressed to, then polls the room with the returned control-room-v1 bearer and
+        injects each message into that chat. Each claim issues a new bearer and revokes the previous one; the
+        chat's MCP binding keeps working. The address must be the caller's synced Desktop identity from this
+        source in the bearer's workspace. A missing or foreign identity or seat reads as 404.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [connect_id, address, source_id]
+              properties:
+                connect_id: { type: string, format: uuid }
+                address: { type: string, maxLength: 512 }
+                source_id: { type: string, minLength: 1, maxLength: 200 }
+      responses:
+        "200": { description: "The seat: connect_id, role, agent_name, seat_token (rc_seat_), expires_at, protocol control-room-v1, link, and notice_sender_id: the Relaycast agent id that this workspaces Connect notices come from (null before the first notice). Desktop acts only on a notice from that exact sender." }
+        "400": { description: connect_invalid_request }
+        "401": { description: A bearer is required }
+        "403": { description: Not the exchanged Agent Relay Desktop (cli:auth) sign-in }
+        "404": { description: connect_not_found; no such seat for this chat }
+        "409": { description: connect_seat_required; the chat holds more than one seat in the room }
+        "410": { description: connect_ended or connect_expired }
+        "429": { description: Claim rate limited }
+        "503": { description: connect_unavailable or connect_busy; retry }
 components:
   securitySchemes:
     flowBrokerAuth:
@@ -14216,7 +14319,7 @@ components:
     DelegationReason:
       type: string
       enum: [not_enabled, not_delegate, no_approval, out_of_scope, wrong_environment, expired, revoked, recipient_policy, tier_o_required,
-        consumed, not_pending, unavailable, condition_unmet, condition_unavailable, predates_grant, gate_unknown, oidc_invalid,
+        consumed, not_pending, unavailable, condition_unmet, condition_unavailable, predates_grant, github_no_access, github_unavailable, gate_unknown, oidc_invalid,
         gate_mismatch, target_prefix, sha_mismatch, repository_mismatch, gate_owner_unqualified, identity_mismatch,
         protected_path, self_approval, unattributed_commit, unattributable_target]
     DelegationCondition:
@@ -17192,6 +17295,27 @@ components:
       properties:
         access:
           $ref: "#/components/schemas/SessionAccessPolicy"
+    SessionAccessCard:
+      type: object
+      required: [access, viewer]
+      properties:
+        access:
+          $ref: "#/components/schemas/SessionAccessPolicy"
+        viewer:
+          type: [string, "null"]
+          enum: [admin, owner, narrower, null]
+          description: |
+            The caller's own powers on this session's access, as relaygate
+            reports them (its card's `actor`; not a history row's `actor`).
+            `admin` is a session access administrator (an installation
+            operator, `sessionAccessAdmins`): change, reset and read the
+            history. `owner` is the session's owner: narrow it and share it by
+            read with workspace groups and people, but not reset it or read
+            the history. `narrower` is a workspace owner or admin: only remove
+            or reduce grants and clear group or other bits. null when
+            relaygate did not say (an older relaygate) or named anything
+            else; a client treats it as unknown and keeps its earlier
+            behaviour. Only the card carries it: write answers do not.
     SessionGroupShareChange:
       type: object
       additionalProperties: false

@@ -391,10 +391,9 @@ agent's own thread can wake it, subject to channel and thread caps.
 An installation with a verified provider publisher can also deliver
 `github.pull_request` and `slack.message.created`. Keep provider signature
 verification and connected-workspace routing at the producer. The Control
-endpoint consumes envelopes after those checks, using the Control workspace
-UUID resolved by the producer. It accepts GitHub PR activity and new Slack
-message or app-mention records, applies each active subscription's filter,
-and deduplicates retries before sending signed callbacks.
+endpoint consumes envelopes after those checks, applies each active
+subscription's filter, and deduplicates retries before sending signed
+callbacks.
 
 Set a dedicated `SELFHOST_MCP_PROVIDER_EVENTS_TOKEN` (or its `_FILE`) on
 Control and the authorized publisher. Use at least 32 bytes. This requires
@@ -405,12 +404,125 @@ The endpoint remains absent without the credential. This contract requires
 an upstream publisher. Enabling the credential does not create or configure
 GitHub or Slack webhook subscriptions.
 
+##### Version 2: one envelope for every provider
+
+The publisher normalizes the event, and Control matches it against
+subscriptions using the filter rules in its event catalogue
+(`src/mcp/chatgpt-events/event-catalog.ts`). Control has no code for a
+particular provider on this path. A chat assigned as a repo shepherd still
+receives only its assigned sources (docs/repo-shepherds.md). The agreed schema is in
+AgentWorkforce/relay-control#581.
+
+```json
+{
+  "version": 2, "catalogVersion": "…", "name": "github.pull_request", "provider": "github",
+  "workspaceId": "rw_0a1b2c3d", "sourceId": "github:<delivery id>", "occurredAt": "2026-12-22T10:00:00Z",
+  "fields": { "repo": "acme/api", "pullNumber": 12, "event": "pull_request", "action": "opened" },
+  "summary": "octocat opened pull request acme/api#12", "detail": {}, "recordRef": { "path": "/github/…" }
+}
+```
+
+- `workspaceId` follows the rule at the end of this section.
+- `sourceId` is the event's identity. It must be the same for a retry and for
+  every ingress route, or a chat is woken twice. Control uses it as received.
+- A repeat of a `sourceId` adds any new `fields` to the stored event, and can
+  raise a field the catalogue marks as upgradable from `false` to `true`.
+  Subscriptions are then matched again. Each one is woken at most once.
+- `providerAccountId` (optional) is the provider's own id for the
+  installation, such as a GitHub installation id or a Slack team id. Control
+  uses it to find its own connection, which is what a `connectionId` filter
+  names. The envelope's `connectionId` is informational.
+- `fields` is what filters read, and is sent in the wake. `detail` and
+  `recordRef` are returned only by `get_event`.
+- `fields` holds at most 32 keys and 8 KiB. Each value is a string of up to
+  1,024 bytes, a number, a boolean, `null`, or a list of up to 128 strings of
+  256 bytes each. `agent`, `summary`, `text` and `truncated` are reserved. `detail` holds
+  at most 64 KiB. An event over a limit gets `413 event_too_large` naming the
+  limit, and is never cut.
+- One exception: a string over 1,024 bytes in a field that no filter reads,
+  such as a long `url`, is left out. Put the full value in `detail` or
+  `recordRef` (whose `url` holds up to 4,096 UTF-16 code units), because Control does
+  not keep it otherwise.
+- `truncated: true` (optional, beside `fields`) says the publisher left out or
+  cut something in `fields` or `summary`. The chat gets `data.truncated: true`
+  when the publisher sends it, or when Control leaves a field out or cuts the
+  summary to 200 characters, and no such key otherwise. It does not count towards the limits. A `truncated` inside
+  `detail` is separate and is about `detail` only.
+- The complete JSON envelope has at most 64 levels from its root (depth zero).
+  A deeper value or a reserved `fields.truncated` is a permanent `400 invalid_request`,
+  even if the event name is unknown.
+- `occurredAt` may be `null` when the provider gives no time.
+- `catalogVersion` is logged when it differs from Control's. It is never a
+  reason to refuse an event. A retry may carry a newer version.
+- An event Control's catalogue does not have gets `409 unknown_event`. The
+  publisher must retry it.
+
+The catalogue and the limits come from `@relayfile/mcp-events`, pinned to one
+exact version in `package.json` (currently 0.3.1). Published reference projection
+leaves out an oversized URL and marks the root; the full URL can remain in
+`detail`. Detail-only truncation does not mark the root. The URL and depth
+guards use the package constants, with independent numerical boundary tests.
+Control accepts every event in it, but a chat
+can only subscribe to the events that `events/list` offers. To move the pin:
+
+1. Run `npm install --save-exact --ignore-scripts @relayfile/mcp-events@<version>`
+   and commit `package.json` and `package-lock.json` together.
+2. Run `node --import tsx --test test/mcp-event-catalog.test.ts test/mcp-published-output.test.ts`,
+   then the `published 0.3.1` cases in `test/chatgpt-events.test.ts`. These use the
+   installed package, never skip a missing export, and cover normalized output,
+   delivery, deduplication and full reads. The catalogue comparison fails when
+   a limit or the list of events changed. Update the numbers there, here and in
+   `openapi.yaml` only after checking that the publisher can keep to them.
+3. Compare the filter rules of the events chats can already subscribe to. A
+   changed rule changes which stored subscriptions match.
+4. Check that Control still loads without peer dependencies, as in the image,
+   because CI does not build the image on a pull request. Run `npm run build`,
+   copy `package.json`, `package-lock.json` and `dist` to an empty directory,
+   and there run `npm ci --omit=dev --omit=peer --ignore-scripts` and
+   `node -e 'import("./dist/app.js")'`. It must exit without an error.
+5. Run `npm audit --omit=dev --omit=peer`. `overrides` in `package.json` holds
+   patched versions of two `cheerio` dependencies that the package brings in
+   and Control never loads. Remove them once the package no longer needs
+   `cheerio`.
+
+Deploy Control before the publisher whenever the catalogue gains an event. A
+change to a filter rule or its normalization needs a compatibility note,
+because subscription ids are derived from the normalized filters.
+
+##### Slack channels
+
+A Slack subscription takes the channel ID in capitals, as Slack shows it, in
+`channelId`, or in `channel` for existing subscriptions. A channel name is refused, because Slack events carry
+only the ID and Control cannot look names up yet (#592). A subscription made
+by name before this change no longer matches. `relay_events_status` lists it
+as `needs_renewal` with the reason, and Control logs one line for each at
+startup. Subscribe again by ID, then cancel the old one. A stored name that
+looks like an ID, such as `general1`, is not reported: subscriptions were
+stored in lower case, so the two cannot be told apart.
+
+A `connectionId` filter must name a Slack connection of this workspace. It
+matches only version 2 events that carry `providerAccountId`.
+
+##### Without a version
+
+These shapes are accepted until the publisher sends version 2.
+
 - GitHub sends `{ workspaceId, name: "github.pull_request", eventType, payload, deliveryId? }`.
 - Slack sends `{ workspaceId, name: "slack.message.created", connectionId, record, deliveryId? }`.
   Supply the verified Slack connection ID and a normalized record with
   `channel` (the Slack conversation ID), `ts` (the message timestamp), and
-  `_webhook.eventType` set to `message.created` or `app_mention`. The
-  publisher must also supply `channelName` for subscriptions by name.
+  `_webhook.eventType` set to `message.created` or `app_mention`.
+
+##### Workspace ids
+
+In every version, `workspaceId` is Control's workspace id, `rw_` followed by that id, the
+imported Cloud id (`rw_…`, `workspaces.cloud_relay_workspace_id`) or the
+Relaycast workspace id. relayfile-control bindings accept only `rw_…` ids, so
+on a self-hosted installation bind a workspace created here as
+`rw_<Control workspace id>`, and one imported from Cloud by its Cloud id. An id
+that matches no workspace, or more than one, is answered
+`404 {"error":"workspace_not_found"}` and nothing is queued. Without the
+credential the endpoint answers `404 {"error":"not_found"}`.
 
 Existing hosted grants are not carried over. Clients must reconnect unless
 the operator has a separately reviewed import procedure. Legacy hosted tokens
@@ -489,3 +601,90 @@ No new OAuth scope is added. This is a product decision (Khaliq, 2026-11-30):
 It refuses every call. The tool stays registered, so a client that cached it
 gets that refusal, and `describe_capabilities` reports it as restricted. The
 switch is read on every request and is on when unset.
+
+#### Callback signing-key rotation
+
+A verified callback-secret change signs deliveries with the current key and the
+immediately previous key for 24 hours. Renewing with an equivalent base64 encoding
+of the current key preserves that previous key and its original expiry. When an
+old destination cannot be decrypted with the configured encryption keyring, a
+freshly verified renewal replaces it using the current encryption key, without
+retaining an unreadable overlap key. Other destination errors still surface.
+
+Avoid rotating callback secrets while old and new instances run together during
+a rollout or rollback. An older instance can overwrite the stored destination
+with only its current key, erasing the remaining previous-key overlap. If rotation
+overlaps that period, the receiver must accept the new key immediately.
+
+#### Event delivery retries and rollback
+
+Ordinary MCP event deliveries make at most twelve attempts, waiting after each
+completed attempt. Repository reconciliation wakes retain the original eight
+attempts and exponential delays (4, 8, 16, 32, 64, 128 and 256 seconds). Their
+failed-delivery monitor also reports a provider event still retrying 508 seconds
+after its first known failure. Failure-age metadata is deleted with its event;
+a retry, partial recovery or a failing reconciliation wake does not create
+another alert for facts already announced to that chat. A newly assigned chat
+can still receive its own alert for those facts. A DM callback's HTTP 410 stops that subscription and restores an
+eligible older callback; reconnect explicitly to resume the stopped callback.
+HTTP 413 and bodies above 256 KiB fail only that delivery. Refused channel
+posts never stop the chat's DMs; channel 4xx responses except 408 and 429 are
+terminal for that post.
+
+Before downgrading to an eight-attempt pump, inspect pending deliveries with
+`attempts >= 8` in `mcp_chat_event_deliveries`. Let the upgraded pump finish
+these deliveries or keep an upgraded pump available to resume them. The old
+pump cannot claim them. Downgrade does not undo receiver cancellations or
+terminal failures; do not reset attempt counts to bypass the delivery limit.
+
+Explicit cursor replay excludes repository reconciliation wakes, including
+wakes that were delivered or were pending before a callback was cancelled.
+They describe current work for the reconciler, rather than historical messages.
+Ordinary message and provider-event history remains eligible for replay.
+
+Subscription health records the latest safe delivery error and last successful
+delivery time, independently of journal retention. A failed callback forces a
+fresh signed verification on reconnect, including after process restart or on
+another endpoint replica. A receiver-stopped subscription stays visible with
+`lastError: "http_410"`; explicit unsubscribe hides it. Unexpected MCP failures
+log only the known method, stage and static error class, never callback paths,
+secrets, request bodies or database error messages.
+
+
+#### Named-chat provider reads
+
+A named chat may fetch a provider fact sent on the same connection only when
+that fact originally addressed the connection's approved default agent. A
+private sibling bot's fact stays private after its subscription moves to the
+default agent. The reader's repository/channel assignment still applies.
+Relay messages and recent-event listings retain their per-agent boundary.
+
+The stored provider fact pins its original Relay workspace. Refreshing a
+same-name subscription in another Relay workspace cannot open its older facts
+to a named chat, even if the participant row was rebound in place. The origin
+is a private event-row column, outside callback payloads, and a repeat cannot change it.
+Known-origin queued facts cannot dispatch after the participant moves to a different Relay workspace.
+Every read now compares the immutable event origin with the connection's live Relay workspace, including the original agent's own reads and recent listings. An unknown or empty live binding opens nothing. Moving back reopens messages and successfully delivered provider facts; a provider fact withheld by a move remains closed unless another subscription successfully delivered it.
+
+Migration0161 adds thirteen nullable routing metadata columns and seeds existing subscription/routine snapshots only where their authorized participant and the current workspace agree on a nonempty Relay workspace. Ordinary upgrades keep delivering the next message without a refresh. A missing, blank or disagreeing binding remains unset and sends nothing until a verified refresh; the first refresh from an unset snapshot does not discard intervening source messages. A later refresh that changes a known workspace starts a new wake window. No subscription or event IDs or callback pins change.
+
+The migration never infers event/message origins. Existing #596 provider origins remain usable. Historical facts with no trustworthy origin stay closed for reads and delivery; their delivery rows settle as `event_origin_unknown` without spending an attempt or pinning the cursor. A stale subscription alone withholds only its own delivery; it cannot close the shared fact for another current subscription. Only a known move of the connection away from the event origin marks an undelivered provider fact withheld.
+
+The seed is idempotent and changes routing metadata only. In populated upgrade fixtures it fills one matching callback and one matching routine; repeating it rewrites zero rows. Each unknown/blank/disagreeing fixture fills zero rows. Rolling back the image leaves these columns, snapshots and binding-change trigger in place. The database still records connection wake cutoffs when an old image changes the binding, but the old image ignores the guards and does not enforce isolation. Updating every sender/reader instance is required before relying on the new boundary; refresh snapshots after any workspace move while an old instance was serving. No historical payload, origin, credential, ID or callback pin is rewritten.
+
+The Relay connection also retains a wake cutoff on its durable workspace row. A database trigger records each actual change between known Relay workspaces, including a departure and return between worker polls. It remembers the last known binding through unknown/empty intervals, without treating a transient unknown as a move. This cutoff survives callback replacement, unsubscribe/resubscribe, and routine disconnect/reconnect. A pre-move message that was never queued remains readable by its original agent on return, but cannot wake a newly created instruction; a missing or invalid source timestamp after a move is not positive wake evidence. Reads use the origin boundary, while replay and delivery additionally use the wake cutoff and durable withholding mark.
+
+**Deliberate Cloud difference:** Control follows the stricter terminal-wake rule recorded in626 comment7958509545. Cloud7230 can still replay a message that was never withheld from an older cursor after returning; Control suppresses that wake using the connection cutoff. Historical own-agent reads stay open in the original Relay workspace. This difference is intentional and is not an exact-parity claim for that case.
+
+The move decision, delivery settlement and durable event mark use one SQL-statement snapshot. An out-of-date subscription alone never marks a shared provider fact; a connection that returns during settlement cannot erase the move already observed. Relay messages are marked for wake suppression too, while the mark does not close their historical reads.
+
+Known workspace mismatches terminally settle pending wakes so they cannot pin a cursor. An unknown/empty binding defers for a minute without spending an attempt, until subscription expiry. An observed departure is recorded without erasing the setup realm. Returning to that realm resumes fresh messages, with a new history cutoff so older inbox messages do not become new wakes. A stale subscription cannot send old or new events in a new workspace before a refresh; messages that arrived before that refresh are stored as history without a later wake. The same isolation applies to Grok/Cursor routine event reads and delivery. No routine or image rollout is enabled by this change. A mixed-version rollout cannot enforce this rule in older processes; isolation is complete only once every sender/read instance runs the new guards.
+
+The fallback requires this delivery row's own dispatch receipt or a legacy
+`delivered` status; a queued row or an unsent handover copy does not qualify.
+A refusal before the HTTPS connection clears only this attempt's newly written
+receipt; an earlier actual send remains evidence even if a later retry cannot connect.
+An ended subscription retains its own attempted facts only if the delivery has
+not been handed over. Older rows without
+either proof remain readable by their original agent; no receipt is inferred
+from an inherited attempt count.

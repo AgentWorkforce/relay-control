@@ -101,10 +101,14 @@ reads, an owner or admin writes.
 `defaultAudience` applies only when a session is created, never to one that
 exists:
 
-- `single_team` (the default): the uploader's team when they are in exactly
-  one at creation, otherwise private. Teams are never unioned.
-- `private`, or `workspace` (internal members; a guest's sessions stay
-  private).
+- `single_team` (the default), by the uploader's teams at creation:
+  - exactly one: that team;
+  - several: private (teams are never unioned);
+  - none: the whole workspace, the same as `workspace`, so sessions are
+    shared without anyone making a team. The decision records reason
+    `no_team`.
+- `private`, or `workspace` (internal members).
+- A guest's sessions stay private under every setting.
 - Team sync off: private.
 
 `defaultAudienceFor` resolves it for a person today. Applying it at creation

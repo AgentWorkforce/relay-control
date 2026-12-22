@@ -6,7 +6,7 @@ import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import type { SqlExecutor } from "../database.js";
 import {
-  RELAY_HARNESS_ID_PATTERN, RELAY_APPROVAL_PROFILES, RELAY_NODE_PAGE_LIMIT, RelaycastCallError, type RelayApprovalProfile, type RelaycastClient, type RelaySpawnApplied, type RelaySpawnInvocation, type RelaySpawnPromptsTo, type RelaySpawnTarget, spawnOrchestratorFrom, type SpawnOrchestrator,
+  RELAY_HARNESS_ID_PATTERN, RELAY_EFFORTS, RELAY_APPROVAL_PROFILES, RELAY_NODE_PAGE_LIMIT, RelaycastCallError, type RelayApprovalProfile, type RelaycastClient, type RelaySpawnApplied, type RelaySpawnInvocation, type RelaySpawnPromptsTo, type RelaySpawnTarget, spawnOrchestratorFrom, type SpawnOrchestrator,
 } from "../messaging/relaycast.js";
 import { LAUNCH_ROLE_REFUSAL } from "./catalog.js";
 import type { McpContext } from "./context.js";
@@ -89,9 +89,9 @@ export const spawnInput = z.object({
   task: z.string().min(1).max(8192).refine(value => value.trim().length > 0 && Buffer.byteLength(value, "utf8") <= 8192 && !value.includes("\0"),
     "Task must be nonempty and at most 8192 UTF-8 bytes."),
   model: z.string().max(128).regex(/^[A-Za-z0-9][A-Za-z0-9._:@\/-]*(?:\[1m\])?$/).optional()
-    .describe("Claude or Codex model ID or alias, e.g. fable or gpt-6.3-astra. Requires model_options_supported on the target."),
-  reasoning_effort: z.enum(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"]).optional()
-    .describe("Reasoning level for this agent. Claude supports low through max. ultra and persistent require Codex. Availability depends on the model."),
+    .describe("Model ID or alias. Use provider/model for OpenCode. Check model_options_by_harness on the target. Legacy model_options_supported covers Claude and Codex only."),
+  reasoning_effort: z.enum(RELAY_EFFORTS).optional()
+    .describe("Use a reasoning_efforts value advertised for this CLI in model_options_by_harness. Availability depends on the model and account."),
   worker_cwd: z.string().max(1024).refine(value => /^(\/|[A-Za-z]:[\\/])/.test(value) && !/[\x00-\x1f\x7f$`]/.test(value)
     && !value.split(/[\\/]/).includes(".."), "Use a literal absolute directory on the selected machine.").optional()
     .describe("worker_cwd (strongly recommended): absolute working directory for the agent on the target machine. If omitted, the node applies the machine default."),
@@ -412,12 +412,12 @@ function releaseDispatched(row: SpawnRow): boolean {
 }
 
 export function modelOptionsError(input: { cli: string; model?: string; reasoning_effort?: string }): string | undefined {
-  if ((input.model || input.reasoning_effort) && input.cli !== "claude" && input.cli !== "codex")
-    return "model and reasoning_effort require claude or codex.";
+  if (input.cli === "opencode" && input.model && (!input.model.includes("/") ||
+      input.model.split("/").some(part => !part || part === "." || part === "..")))
+    return "OpenCode requires provider/model.";
   if (input.cli === "codex" && input.model && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(input.model))
     return "Invalid Codex model ID. Use letters, digits, dots, underscores or hyphens.";
-  if (input.cli === "claude" && (input.reasoning_effort === "ultra" || input.reasoning_effort === "persistent"))
-    return "Claude reasoning_effort must be low, medium, high, xhigh or max.";
+  if (input.cli !== "claude" && input.model?.includes("[")) return "Only Claude accepts the [1m] suffix.";
   return undefined;
 }
 
@@ -593,8 +593,21 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
         ...(input.model ? { model: input.model } : {}),
         ...(input.reasoning_effort ? { reasoning_effort: input.reasoning_effort } : {}),
       };
+      const supportsModel = (node?: RelaySpawnTarget) => {
+        if (!hasOptions) return true;
+        if (node?.invalidModelOptions?.includes(input.cli)) return false;
+        const options = node?.modelOptionsByHarness;
+        if (options && Object.hasOwn(options, input.cli)) {
+          return !input.reasoning_effort || options[input.cli]!.reasoning_efforts.includes(input.reasoning_effort);
+        }
+        // The original node-wide v1 flag only covered Claude and Codex.
+        if (!node?.modelOptionsSupported || (input.cli !== "claude" && input.cli !== "codex")) return false;
+        const legacy = input.cli === "claude" ? ["low", "medium", "high", "xhigh", "max"]
+          : ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+        return !input.reasoning_effort || legacy.includes(input.reasoning_effort);
+      };
       const supportsOptions = (node?: RelaySpawnTarget) =>
-        (!hasOptions || node?.modelOptionsSupported) && (!input.approval_profile || node?.approvalProfilesSupported);
+        supportsModel(node) && (!input.approval_profile || node?.approvalProfilesSupported);
       return run(async (actor, owned) => {
         const key = deps.taskKey ?? input.idempotency_key ?? (sessionId ? ownerHash(JSON.stringify([sessionId, requestId])) : randomUUID());
         const launch = { name: input.name, cli: input.cli, task: input.task, target_node: input.target_node,
@@ -745,9 +758,9 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
         if (!target || !target.live) throw refuse("spawn_target_offline", known, placed);
         if (!target.handlersLive || target.stale || target.name === "self") throw refuse("spawn_target_unavailable", target, placed);
         if (!target.capabilities.includes(`spawn:${input.cli}`)) throw refuse("spawn_harness_unavailable", target, placed);
-        if (hasOptions && !target.modelOptionsSupported) {
+        if (!supportsModel(target)) {
           throw refuse("spawn_model_options_unsupported", target, placed, undefined, { retryable: false,
-            message: `Node "${displayName(target.name)}" does not advertise model options. Update the node before specifying model or reasoning_effort.` });
+            message: `Node "${displayName(target.name)}" does not advertise the requested model options for ${input.cli}. Check model_options_by_harness in list_relay_spawn_targets.` });
         }
         if (input.approval_profile && !target.approvalProfilesSupported) {
           throw refuse("spawn_approval_profile_unsupported", target, placed, undefined, { retryable: false,

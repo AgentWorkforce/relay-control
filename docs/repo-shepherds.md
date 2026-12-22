@@ -1,0 +1,186 @@
+# Repo shepherd staging pilot
+
+Use one private ChatGPT Work thread per repository with the Events connector.
+The connector needs both relay:events and relay:mcp. Leave existing leads in
+charge. Keep SELFHOST_REPO_SHEPHERDS unset until each interactive chat and
+automation has been verified independently.
+
+1. Name the chat with use_relay_identity and check relay_events_status.
+   For gpt-repo-* names the enrollment object contains non-secret references.
+   Verify the owner and workspace against the live roster. Check thisChat
+   on the active relay.message subscription. Do not copy listen keys,
+   session headers, tokens, or callback destinations into configuration.
+2. Use a unique test DM and verify a threaded reply in the original
+   conversation. Compare the identityId seen by the interactive chat with
+   the one returned from relay_events_status during two real wakes. If
+   the latter is distinct and stable, explicitly pin it in automationIdentityIds.
+   For rotating wake sessions, verify the interactive enrollment twice
+   and pin only the exact active thisChat subscription IDs in wakeSubscriptionIds.
+   Never approve a name alone. Treat evt_w callback values as credentials.
+   In each wake, call get_event first with that value. Never log,
+   quote or save it. The first session to redeem it can read that single
+   delivered event for ten minutes from dispatch. Only a verified DM with
+   replyMode answer allows one threaded send_relay_message attempt. Use
+   the returned eventId for automatic_event_id and keep both values private.
+   The wake eventId is specific to this delivery. It differs from the journal
+   ID in the interactive chat, which remains the deduplication key. A reused
+   host session still needs a fresh callback proof for each new event.
+   During upgrade, drain outstanding wakes before changing versions since
+   the previous reply identifier will be rejected. Never fall back
+   to a manual send. A failed send may already have reached the recipient.
+   Reconcile delivery in the interactive chat. Recheck pins after renewal.
+3. Set SELFHOST_REPO_SHEPHERDS through the operator deployment configuration
+   to a JSON array. Each entry combines the seven enrollment fields with
+   repo (owner/name), repoId (numeric GitHub ID as a string), and mode
+   (observe by default). The server rejects overlapping assignments.
+   slackChannelIds defaults to empty. Use approved public channel IDs only.
+   Audit existing subscriptions for scope before enabling a pilot.
+4. Verify shepherd_status from each interactive chat. Verify rotating wakes deny it. Test the
+   other chat, a renamed chat and a session without the binding for denial.
+   Use shepherd_github for cited, bounded reads. Check pagination and
+   freshness. Treat failed reads as unknown. Use shepherd_memory for
+   repo-local recall, briefings and cited records. Use [the ledger](../src/shepherd/ledger.md)
+   to track tasks and shepherd_report for verified progress. Holds, approval
+   gates and independent review still apply. Verification evidence is
+   recorded by the shepherd and requires a separate check against source.
+5. With the Events pump enabled the backend checks due ledgers every ten
+   minutes. Watch reconciliation degraded logs by binding index. Check
+   active subscriptions and investigate failed deliveries before replay.
+   A shepherdWake is never a message to answer. Missed provider IDs in
+   alert details can be investigated with get_event.
+6. Follow the [handoff checks](shepherd-handoff.md) before changing writers.
+   Only after separate authorization can lead mode enable dispatch.
+   Lead also enables [bounded follow-ups](../src/shepherd/ledger.md)
+   for confirmed manual assignments with a pinned wake subscription and
+   workspace reply consent. Review uncertain receipts before handoff.
+   Native launches additionally require launch support, an allowed role,
+   a non-gate-only installation and exact targets (node, cwd, harness).
+   Return to observe and reconcile outstanding reservations before restoring
+   the old writer. Retain the additive tables and identity protections.
+   Disable automations before removing pins. Rotate the chat pin only after
+   verifying the replacement against the same participant. Changing remote
+   agent ID requires a separate ledger ownership migration.
+
+The relay-control worker does not ingest provider webhooks. Provision
+the authenticated publisher in relayfile-control separately. No staging
+provider credential is included. Never infer full coverage from a working DM.
+
+## Recovering missed GitHub changes
+
+Enable repository discovery on a binding by setting workflow to pulls for a
+PR-based repository or branches for the Relay App review branch workflow.
+Omitting workflow keeps GitHub polling disabled. Before enabling it, provide
+access with the dedicated read-only App below or the workspace GitHub connection.
+A public REST response alone cannot supply authenticated GraphQL results.
+
+The worker checks authorization and the primary subscription, releases its
+transaction, then reads at most 48 pages of 25 entries per cycle with a
+90-second scheduling budget per repository. An unfinished scan resumes at
+the saved cursor. It rechecks the grant and subscription before committing
+a page batch and its alert together. A version check rejects stale results.
+One watch alert lists up to 20 changed keys. Use shepherd_changes with
+since and offset to inspect the rest. A changed base alone does not wake
+the model if the head and review signals stayed unchanged.
+
+The ten-minute interval is measured from a shared cycle start. Each committed
+checkpoint stores it in cursor metadata, separate from the GitHub page token.
+Earlier checkpoints use their last attempt time until the next scan commits.
+Each repository still checks authorization at read and commit time.
+
+lastAttempt tracks read attempts. lastComplete records the last finished
+rotation with no coverage errors. Check both before answering. Partial
+results leave earlier verified facts intact for affected entries. Incomplete
+reads and recoveries produce a single notification per transition. Inspect
+the exact ref, current head, checks, unresolved threads and independent
+review evidence before declaring work ready. Pagination across moving
+refs is not an atomic snapshot. Entries missing from later pages might
+have closed, moved, been deleted or changed visibility. Recheck the source
+directly. No watcher writes task state or authorizes a landing.
+
+## Dedicated GitHub App for shepherd reads
+
+An operator can configure a separate installation for `shepherd_github`
+and the reconciliation worker. It does not change Relay Tasks, launch,
+the workspace GitHub connection or the credential broker. Leave all five
+settings absent to retain the existing workspace reader.
+
+| Operator setting | Value |
+| --- | --- |
+| `SELFHOST_SHEPHERD_GITHUB_APP_ID` | Numeric App ID |
+| `SELFHOST_SHEPHERD_GITHUB_APP_INSTALLATION_ID` | Numeric ID of the installation covering the selected repositories |
+| `SELFHOST_SHEPHERD_GITHUB_APP_PRIVATE_KEY_FILE` | Path to the mounted RSA private key, at least 2048 bits |
+| `SELFHOST_SHEPHERD_GITHUB_APP_ALLOWLIST` | JSON array of exact workspace ID, repository ID and slug triples |
+| `SELFHOST_SHEPHERD_GITHUB_APP_OPTIONAL_READS` | Optional comma-separated subset of `actions,deployments`. Both default off. |
+
+Example allowlist with synthetic identifiers
+
+```json
+[{"workspaceId":"12345678-1234-4234-8234-123456789abc","repoId":"12","repo":"example/repo"}]
+```
+
+Disabling OAuth or Events leaves these settings dormant, including the
+signing key file. With both enabled, each entry must match a configured
+`SELFHOST_REPO_SHEPHERDS` binding.
+Missing inputs, malformed keys, duplicate rows and unmatched allowlist
+entries stop startup. In App mode a binding omitted from the allowlist
+cannot read GitHub. A denied or failed mint never retries with the
+workspace credential or public API. An excluded repository returns
+`shepherd_repo_denied` in the tool and the watch checkpoint. Check the
+allowlist and pinned identity. After access is restored, a complete
+successful sweep clears the fault. Historical observations remain visible.
+
+Install the App with read access to contents, issues, pull requests,
+checks and commit statuses. Metadata read is implicit. Enable optional
+reads only where the installation grants them. With Actions disabled,
+`runs`, `run` and `jobs` return `github_actions_unavailable`. With deployments
+disabled, `deployments` and `deployment_statuses` return
+`github_deployments_unavailable`.
+
+Each token requests one numeric repository ID and the selected read
+permissions. The server checks the returned permissions, independently
+lists accessible repositories, and rejects unexpected access. It attempts
+to revoke any token that fails scope validation. Tokens are never written
+to the ledger. After rollout, verify `shepherd_github` with action `repo`
+from each pinned chat and verify the watch checkpoint after one sweep.
+An incomplete read cannot establish readiness.
+
+## Optional private client authentication
+
+Set RELAYCONTROL_INTROSPECTION_CLIENT_CA_FILE on the Control API alongside
+the server certificate and key to require mutual TLS on port 8443. Use a
+dedicated, short-lived client issuer with exactly two clientAuth leaves.
+The subjects must be CN=relaygate and CN=ingest-edge. Install only the
+matching certificate and key in each workload. Never put the issuer key
+on a workload. Control keeps existing service authorization, and additionally
+requires the matching client on the History verifier, even when the caller
+knows a valid service secret. The public HTTP listener cannot verify these
+uploads in this mode. Rotate the issuer and both clients before expiry.
+
+## Rotating wake diagnostics
+
+Filter Control logs for `[shepherd-wake]`. Each line contains a fixed reason
+code only. Use a quiet test window across all serving replicas. Concurrent
+callbacks and requests cannot be correlated from these logs.
+
+- `callback_attempt` followed by `callback_accepted` means the remote HTTP
+  endpoint accepted the request. A refusal or network error produces
+  `callback_refused` or `callback_error`. Acceptance alone cannot establish
+  that a chat ran or the delivery transaction committed.
+- `read_request` means an alias read reached the enrolled grant's Events RPC.
+  If absent, check callback handling, tool choice and upstream authentication.
+  Invalid envelopes and requests rejected before RPC routing are invisible.
+  `read_no_session` and `read_named_session` cannot claim the callback.
+  `read_fresh_session` and `read_claimed_session` distinguish initial routing
+  from a session already restricted to a wake. A repeat read of the same
+  alias can succeed. Each additional alias needs its own valid delivery proof.
+- `read_unavailable` covers pending delivery, expired or mismatched claims
+  and other lookup denials. `read_invalid` indicates invalid arguments.
+  `read_error` records an exception. `read_success` means the event was
+  retrieved. Protocol and RPC routing failures use `route_protocol_error`
+  and `route_error`.
+- Pilot automatic sends with no matching claim can produce
+  `reply_no_session` or `reply_unclaimed_session`. A claimed session emits
+  `reply_claimed_session` followed by `reply_invalid`, `reply_unavailable`,
+  `reply_refused`, `reply_error` or `reply_success`. A successful send
+  confirms a Relay receipt only. An error may follow an accepted write.
+  Reconcile the original message before taking any further action.

@@ -1,3 +1,4 @@
+import { checkHistoryToken, HISTORY_CHECK } from "./shepherd/history.js";
 import { IOS_NATIVE_CLIENT, IOS_NATIVE_DEVICE_CONSENT, iosInboxOnlySession, iosNativeSession, parseIosDeviceStart } from "./auth/ios-native-proof.js";
 import { authenticatedCaller, decideOpRequest, enrollmentPath, verifierPath, unavailable as opUnavailable, type OpAuthority } from "./op-intake.js";
 import { page } from "./identity/pages.js";
@@ -140,6 +141,7 @@ import { createMessagingHandler, credentialJsonWriter, MessagingHttpError } from
 import { createDelegationHandler } from "./delegation/routes.js";
 import { ConnectionError } from "./admin/connections.js";
 import { GithubUnavailable } from "./delegation/gates.js";
+import { createGithubReader } from "./delegation/github.js";
 import { relaycastQuoteRedactor } from "./delegation/service.js";
 import { DelegationSigner } from "./delegation/jws.js";
 import { GITHUB_ACTIONS_OIDC_ISSUER, workflowOidcVerifier } from "./delegation/oidc.js";
@@ -158,6 +160,9 @@ import { disconnectReplicas, purgeMemberReplicas, releaseMemberReplicas, Replica
 import { isAmpPath } from "./amp/routes.js";
 import { createEventsShimRoutes, isEventsShimPath } from "./events-shim/routes.js";
 import { createAgentWakeHandler, isAgentWakePath } from "./agent-wake/routes.js";
+import { createAssistantRoutes, isAssistantPath } from "./assistants/routes.js";
+import { isAssistantPage, serveAssistantPage } from "./assistants/pages.js";
+import { createHostedAssistants } from "./assistants/setup.js";
 import type { AgentLinkDeps } from "./events-shim/agent-link.js";
 import { PostgresEventsShimStore } from "./events-shim/store.js";
 import { purgeMemberAmp, releaseMemberAmp } from "./amp/service.js";
@@ -169,6 +174,7 @@ import {
   UUID,
 } from "./auth/desktop-mcp-credentials.js";
 import { handleDesktopIdentityRoutes } from "./messaging/desktop-identities.js";
+import { DesktopSeatClaim, verifyDesktopSeatOwner } from "./connect/desktop-seat.js";
 import { handleChiefRoutes, type ChiefBackend } from "./chief/routes.js";
 import { handleProviderRoutes } from "./providers/routes.js";
 import { RemoteAgentConnections, RemoteAgentError } from "./remote-agents/connections.js";
@@ -538,7 +544,7 @@ export function createApp(input: {
   delegationOidcFetch?: typeof fetch;
   /** GitHub's REST API, for resolving a gate's repository ids at registration (tests inject it). */
   delegationGithubFetch?: typeof fetch;
-  /** Relay Tasks PR/CI reads (tests inject a simulated GitHub). */
+  /** Relay Tasks PR/CI and shepherd evidence reads (tests inject a simulated GitHub). */
   taskGithubFetch?: typeof fetch;
   /** RELAYCAST_INTERNAL_SECRET: lets webhook inboxes issue temporary Agent Relay workspaces. */
   relaycastInternalSecret?: string | null;
@@ -715,6 +721,21 @@ export function createApp(input: {
     browserOrigins,
   });
   const customerSupportNotice = createCustomerSupportNoticeHandler(config, store, messagingDeps);
+  // The workspace's GitHub connection (App installation or OAuth), when it has one, as Cloud's installation reader.
+  // No connection (404 connection_not_found) is "not installed": registration may fall back to the public API.
+  // Any other failure is an outage: no fallback (registration answers 503).
+  const delegationGithubToken = async (workspaceId: string, userId: string | null) => {
+    if (!admin) return null;
+    try {
+      return (await admin.connections.runtimeToken({ workspaceId, provider: "github",
+        actor: userId ? { kind: "user", userId } : { kind: "service", subject: "delegation-gate-redeem" } })).accessToken;
+    } catch (error) {
+      if (error instanceof ConnectionError && error.status === 404) return null;
+      throw new GithubUnavailable();
+    }
+  };
+  const delegationGithub = (workspaceId: string) => createGithubReader({
+    fetchImpl: input.delegationGithubFetch ?? globalThis.fetch, token: () => delegationGithubToken(workspaceId, null) });
   // Owner-named trusted delegates (docs/owner-delegates.md). Off per
   // workspace until an admin turns delegation_enabled on.
   const delegation = createDelegationHandler({
@@ -740,19 +761,8 @@ export function createApp(input: {
     }),
     oidcIssuers: [GITHUB_ACTIONS_OIDC_ISSUER, ...(config.delegationOidcIssuers ?? [])],
     githubFetch: input.delegationGithubFetch ?? globalThis.fetch,
-    // The workspace's GitHub connection (App installation or OAuth), when it has one, as Cloud's installation reader.
-    // No connection (404 connection_not_found) is "not installed": registration may fall back to the public API.
-    // Any other failure is an outage: no fallback (registration answers 503).
-    githubToken: async (workspaceId, userId) => {
-      if (!admin) return null;
-      try {
-        return (await admin.connections.runtimeToken({ workspaceId, provider: "github",
-          actor: userId ? { kind: "user", userId } : { kind: "service", subject: "delegation-gate-redeem" } })).accessToken;
-      } catch (error) {
-        if (error instanceof ConnectionError && error.status === 404) return null;
-        throw new GithubUnavailable();
-      }
-    },
+    githubToken: delegationGithubToken,
+    github: delegationGithub,
     // Never provisions: these lookups can run before any caller is proven.
     relaycastBinding: (workspaceId) => store.existingRelaycastBinding(workspaceId),
     rateLimit: (res, key, rule) => rateLimit(res, key, rule, "rate_limited", "Too many delegation requests; retry later"),
@@ -959,13 +969,15 @@ export function createApp(input: {
   } : null;
   const mcp = createMcpHandler({
     config, store, browserOrigins, siteBaseUrl, fetchImpl: input.messagingFetch, providerProbes,
+    delegationGithub,
     onError: (error, context) => telemetry?.observeError(error, context),
     ...(agentLinks ? { webhookInbox: agentLinks } : {}),
     ...(amp ? { amp: amp.deps } : {}),
     ...(replicas ? { replicas: replicas.deps } : {}),
     ...(factory.enabled ? { factory: factory.mcp } : {}),
     ...(input.capy ? { capy: input.capy } : {}),
-    ...(features.launch ? { launch: true, taskGithub: {
+    ...(features.launch ? { launch: true } : {}),
+    ...(features.launch || config.mcpOAuth?.eventsEnabled ? { taskGithub: {
       fetchImpl: input.taskGithubFetch ?? globalThis.fetch,
       // The workspace's GitHub connection when it has one; otherwise the public API (public repositories only).
       token: async (workspaceId: string) => {
@@ -998,6 +1010,9 @@ export function createApp(input: {
       now: input.now ?? (() => new Date()),
     } : null,
   });
+  // Personal assistant partner API (docs/assistant-partner-api.md): off unless the assistants feature is selected.
+  const assistants = features.assistants ? createAssistantRoutes({ browserOrigins,
+    hosted: createHostedAssistants(store, config, { relaycast: input.messagingFetch }) }) : null;
   const desktopMcpCredentials = new DesktopMcpCredentials(store.database, tx => store.sharePersonalOriginAvailable(tx), store.tenancy);
   // Events shim (docs/events-shim.md): webhook inboxes that wake an agent.
   // Off unless the events_shim feature is selected; then every route but
@@ -1978,8 +1993,30 @@ export function createApp(input: {
     const live = /^\/cloud\/connect\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/(join|send|inbox|status|messages|acknowledge|leave|remove-guest|extend|end|opt-out)$/.exec(publicPath);
     const saved = /^\/cloud\/api\/v1\/connect\/saved(?:\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/(claim|opt-out))?)?$/.exec(publicPath);
     const browserRooms = /^\/cloud\/api\/v1\/connect\/rooms(?:\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/(own-agent-code|remove-guest|end))?$/.exec(publicPath);
-    if (connect && (createConnect || invite || live || saved || browserRooms)) {
+    const desktopSeats = publicPath === "/cloud/api/v1/connect/desktop-seats";
+    if (connect && (createConnect || invite || live || saved || browserRooms || desktopSeats)) {
       try {
+        if (desktopSeats) {
+          // Agent Relay Desktop only: its exchanged cli:auth bearer, never a cookie.
+          if (method !== "POST") return json(response, 405, { error: "method_not_allowed" }, true);
+          response.setHeader("cache-control", "no-store");
+          if (!bearer(request)) return json(response, 401, { error: "unauthorized" }, true);
+          const auth = await authenticate(request);
+          if (auth.kind !== "user") throw new HttpError(401, "unauthorized", "User token required");
+          const principal = auth.principal;
+          if (principal.pendingHandoff || principal.handoff || principal.provisionedByTokenId ||
+            !principal.scopes.includes("cli:auth"))
+            throw new HttpError(403, "insufficient_scope", "The Agent Relay Desktop sign-in is required");
+          const parsed = DesktopSeatClaim.safeParse(await requestObject(request, 2048));
+          if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
+          await connect.admitPublic("claim", parsed.data.connect_id, limiterKey(clientIp(request)));
+          const { noticeSenderId } = await verifyDesktopSeatOwner(store, messagingDeps, { workspaceId: principal.workspaceId,
+            userId: principal.userId, address: parsed.data.address, sourceId: parsed.data.source_id });
+          const seat = await connect.claimForDesktop(parsed.data.connect_id, { userId: principal.userId,
+            workspaceId: principal.workspaceId, address: parsed.data.address });
+          return json(response, 200, { ...seat, protocol: "control-room-v1", notice_sender_id: noticeSenderId,
+            link: `${new URL(dashboardUrlFor(request)).origin}/connect/${seat.connect_id}` }, true);
+        }
         if (browserRooms) {
           if (method !== "POST") return json(response, 405, { error: "method_not_allowed" }, true);
           if (bearer(request) || !controlSessionToken(request.headers.cookie))
@@ -2347,10 +2384,8 @@ export function createApp(input: {
       if (!secureEqual(bearer(request) ?? "", token)) {
         return json(response, 401, { error: "unauthorized" }, true);
       }
-      const result = await acceptProviderEnvelope(store.database, await bodyText(request), input.now?.() ?? new Date());
-      return result === null
-        ? json(response, 400, { error: "invalid_request" }, true)
-        : json(response, 202, result, true);
+      const result = await acceptProviderEnvelope(store.database, await bodyText(request), input.now?.() ?? new Date(), config.mcpOAuth.shepherds);
+      return json(response, result.status, result.body, true);
     }
 
     if (request.url === enrollmentPath || request.url === verifierPath) {
@@ -2423,6 +2458,11 @@ export function createApp(input: {
 
     // The sessions pipeline and relayfile verify relaycontrol access tokens here.
     // Internal only: never reachable through the /cloud alias.
+    if (method === "POST" && publicPath === HISTORY_CHECK) {
+      const outcome = await checkHistoryToken(store.database, config, request);
+      json(response, outcome.status, outcome.body, true);
+      return;
+    }
     if (method === "POST" && publicPath === INTROSPECT_PATH) {
       const outcome = await handleIntrospection(
         config, store, request, undefined, admin?.apiTokens, flowRelayfileCredentials, relayLaunchCredentialStore, introspectionHold,
@@ -2522,6 +2562,21 @@ export function createApp(input: {
     // Agent wake webhooks: 404 before any authentication while off.
     if (isAgentWakePath(path)) {
       if (await agentWake(request, response, path, method, { workspaceAccess, bearer, json })) return;
+    }
+    // The customer's own assistant pages: static shells that read the owner routes below.
+    if (isAssistantPage(publicPath)) {
+      if (!assistants || method !== "GET" || !serveAssistantPage(response, publicPath)) throw new HttpError(404, "not_found", "Route not found");
+      return;
+    }
+    // Personal assistant API: 404 before any authentication while the feature is off.
+    if (isAssistantPath(path)) {
+      if (!assistants) return json(response, 404, { error: "Not found" }, true);
+      return assistants(request, response, path, method, { bearer, json, clientKey: incoming => limiterKey(clientIp(incoming)),
+        limit: (answer, key, perMinute) => rateLimit(answer, key, { limit: perMinute, windowMs: 60_000 }, "rate_limited", "Too many requests"),
+        person: async incoming => {
+          const auth = await authenticate(incoming);
+          return auth.kind === "user" ? auth.principal : null;
+        } });
     }
     // Events shim: 404 before any authentication while the feature is off.
     if (isEventsShimPath(path)) {
@@ -2956,6 +3011,37 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       const maxAge = Math.max(1, Math.floor((Date.parse(issued.accessTokenExpiresAt) - Date.now()) / 1_000));
       response.setHeader("set-cookie", secureCookie(SESSION_COOKIE, issued.accessToken, "/cloud", maxAge));
       json(response, 200, await accountView(next), true);
+      return;
+    }
+
+    // Browser sign-out: ends only the session the /cloud cookie carries (its
+    // access and refresh token), clears the cookie and answers 204. Other
+    // browsers, the CLI and Desktop stay signed in. Idempotent: no cookie, or
+    // a dead one, still answers 204 and clears it.
+    if (method === "POST" && publicPath === "/cloud/api/auth/logout") {
+      if (bearer(request)) {
+        throw new HttpError(401, "unauthorized", "This route takes the browser session cookie, not a bearer token");
+      }
+      if (!cookieRequestAllowed(request, browserOrigins)) {
+        throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
+      }
+      const token = controlSessionToken(request.headers.cookie);
+      // Only a browser session is revoked; a CLI or Desktop token presented
+      // as the cookie is left alone, and its cookie is still cleared.
+      const revoked = token ? await store.revokeBrowserSession(token) : null;
+      response.writeHead(204, {
+        "set-cookie": clearCookie(SESSION_COOKIE, "/cloud"),
+        "cache-control": "no-store",
+      });
+      response.end();
+      if (revoked) {
+        // After the answer, never before it: the sweep's database work has no
+        // deadline of its own. The signal bounds its Relaycast calls; a row
+        // it does not finish stays pending for a later sweep (the next
+        // sign-out, or the organization's next messaging credential request).
+        const signal = AbortSignal.timeout(messagingDeps.signOutRevokeTimeoutMs ?? SIGN_OUT_REVOKE_TIMEOUT_MS);
+        void sweepDeviceRevocations(messagingDeps, undefined, { signal }).catch(() => undefined);
+      }
       return;
     }
 

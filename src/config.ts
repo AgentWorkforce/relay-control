@@ -1,3 +1,4 @@
+import { loadShepherdReadApp, type ShepherdReadApp } from "./shepherd/read-app.js";
 import { MemoryPolicyError, parseMemoryPolicy, type MemoryPolicy } from "@agent-relay/spawn-placement";
 import { loadMcpOAuthConfig, type McpOAuthConfig } from "./mcp/oauth/config.js";
 import { loadCursorCloudConfig, type CursorCloudConfig } from "./mcp/cursor-cloud.js";
@@ -22,6 +23,7 @@ import { issuingApprovalEnvironment } from "./delegation/scope.js";
 export type ExtraSite = { dashboardOrigin: string; apiOrigin: string };
 
 export type SelfhostConfig = {
+  shepherdReadApp?: ShepherdReadApp | null;
   githubApp?: GithubAppConfig | null;
   databaseUrl: string;
   publicBaseUrl: string;
@@ -136,6 +138,8 @@ export type SelfhostConfig = {
    * relayfile pods only). loadConfig requires it. Unset or null turns the endpoint off (404).
    */
   introspectSecret?: string | null;
+  shepherdHistoryRequiresMTLS?: boolean;
+  shepherdHistorySecrets?: { gate: string; ingest: string };
   /**
    * General service origins accepted as the introspection `aud`, from
    * SELFHOST_INTROSPECT_AUDIENCES. Defaults to []; History is separate.
@@ -208,6 +212,12 @@ export type SelfhostConfig = {
    * feature is off and its routes answer 404.
    */
   agentWakeCallbackOrigins?: string[] | null;
+  /**
+   * SELFHOST_ASSISTANT_WEBHOOK_ORIGINS (docs/assistant-partner-api.md): the
+   * https origins a partner application may receive webhooks on. Null or
+   * absent: webhooks cannot be configured, and partners poll.
+   */
+  assistantWebhookOrigins?: string[] | null;
   /**
    * SELFHOST_RELAYGATE_PUBLIC_URL: the public https origin of relaygate, the
    * governance gateway that is the only public way into Relaycast on a
@@ -638,6 +648,7 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
   }
   const introspection = { ...loadedIntrospection, introspectAudiences };
   assertHistoryIntrospection(introspection, relayhistoryAudiences, sessionReadApi.publicUrl);
+  const mcpOAuth = loadMcpOAuthConfig(env, name => readSecret(env, name), serviceUrl(env, "SELFHOST_PUBLIC_URL"));
   return {
     databaseUrl: loadDatabaseUrl(env),
     publicBaseUrl: serviceUrl(env, "SELFHOST_PUBLIC_URL"),
@@ -661,13 +672,17 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     sessionSearchAgentTokens: loadSessionSearchAgentTokens(env),
     sessionReadMintIncludeRole: loadSessionReadMintIncludeRole(env),
     ...introspection,
+    shepherdHistoryRequiresMTLS: env.RELAYCONTROL_INTROSPECTION_CLIENT_CA_FILE !== undefined,
+    shepherdHistorySecrets: mcpOAuth?.shepherds?.some(binding => binding.historySync)
+      ? loadShepherdHistorySecrets(env, introspection.introspectSecret) : undefined,
     relayhistoryAudiences,
     acquisitionIssuer: loadAcquisitionIssuerConfig(env, introspection),
     bootstrapToken,
     encryptionKeyring: loadEncryptionKeyring(env),
     ...loadAdminConfig(env, serviceUrl(env, "SELFHOST_PUBLIC_URL")),
     factory: loadFactoryConfig(env, introspection),
-    mcpOAuth: loadMcpOAuthConfig(env, name => readSecret(env, name), serviceUrl(env, "SELFHOST_PUBLIC_URL")),
+    mcpOAuth,
+    shepherdReadApp: mcpOAuth.enabled && mcpOAuth.eventsEnabled ? loadShepherdReadApp(env, mcpOAuth.shepherds) : null,
     cursorCloud: loadCursorCloudConfig(env),
     historyUpload: loadHistoryUploadConfig(env),
     capturePolicyUploads: loadCapturePolicyUploads(env),
@@ -675,6 +690,7 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     ...optionalField("sharingModeOverrideRoles", loadSharingModeOverrideRoles(env)),
     eventsShimRelayOrigins: loadEventsShimRelayOrigins(env),
     agentWakeCallbackOrigins: loadHttpsOrigins(env, "SELFHOST_AGENT_WAKE_CALLBACK_ORIGINS"),
+    assistantWebhookOrigins: loadHttpsOrigins(env, "SELFHOST_ASSISTANT_WEBHOOK_ORIGINS"),
     relaygatePublicUrl,
     relayNodeSelfMint: loadRelayNodeSelfMint(env),
     spawnMemoryPolicy: loadSpawnMemoryPolicy(env),
@@ -1801,4 +1817,14 @@ export function configFingerprint(config: SelfhostConfig): string {
     ].join("\n"))
     .digest("hex")
     .slice(0, 12);
+}
+
+export function loadShepherdHistorySecrets(env: Env, general: string | null) {
+  const gate = readSecret(env, "RELAYGATE_SHEPHERD_HISTORY_SECRET");
+  const ingest = readSecret(env, "RELAYHISTORY_SELFHOST_SHEPHERD_SECRET");
+  if (!gate || !ingest || !/^[!-~]{32,}$/.test(gate) || !/^[!-~]{32,}$/.test(ingest) ||
+      gate === ingest || gate === general || ingest === general) {
+    throw new Error("Shepherd History requires separate gate and ingest credentials distinct from general introspection");
+  }
+  return { gate, ingest };
 }

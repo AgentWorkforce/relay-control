@@ -1,3 +1,4 @@
+import type { ShepherdGithub } from "../shepherd/read-app.js";
 import type { CursorCloudDeps } from "./cursor-cloud.js";
 import type { MemoryPolicy } from "@agent-relay/spawn-placement";
 import type { CapyBindings } from "../capy/bindings.js";
@@ -94,6 +95,8 @@ export type McpContext = {
    * workspace's GitHub connection when it has one, else the public API.
    */
   taskGithub?: TaskGithub;
+  /** Only assigned Events chats. Never a Relay Tasks or launch credential. */
+  shepherdGithub?: ShepherdGithub;
   /**
    * Relay task answers' caller-scoped session visibility (the sessions Reader
    * as this person). Absent means unavailable: every session-bearing agent

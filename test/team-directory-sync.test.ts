@@ -170,20 +170,24 @@ test("settings default to the single-team audience and accept only known values"
   await assert.rejects(setWorkspaceAudienceSettings(w.db, w.ws, { defaultAudience: "everyone" as never }), /check/i);
 });
 
-test("a new session's default audience: one team, otherwise private; never a union; guests private", async (t) => {
+test("a new session's default audience: one team; no team, the workspace; several, private; never a union; guests private", async (t) => {
   const w = await world(t);
   const { defaultAudienceFor } = await import("../src/sessions/audience.js");
   assert.deepEqual(await defaultAudienceFor(w.db, w.ws, w.people.dana!), { audience: "private" }, "sync off");
   await setWorkspaceAudienceSettings(w.db, w.ws, { teamSync: true });
   assert.deepEqual(await defaultAudienceFor(w.db, w.ws, w.people.dana!), { audience: "teams", teamIds: [w.design.id] });
   assert.deepEqual(await defaultAudienceFor(w.db, w.ws, w.people.dual!), { audience: "private" }, "two teams");
-  assert.deepEqual(await defaultAudienceFor(w.db, w.ws, w.people.nora!), { audience: "private" }, "no team");
-  assert.deepEqual(await defaultAudienceFor(w.db, w.ws, w.people.guest!), { audience: "private" });
+  assert.deepEqual(await defaultAudienceFor(w.db, w.ws, w.people.nora!), { audience: "workspace" }, "no team");
+  assert.deepEqual(await defaultAudienceFor(w.db, w.ws, w.people.guest!), { audience: "private" }, "a guest in no team");
+  assert.deepEqual(await defaultAudienceFor(w.db, w.ws, randomUUID()), { audience: "private" }, "not a member");
   await setWorkspaceAudienceSettings(w.db, w.ws, { defaultAudience: "workspace" });
   assert.deepEqual(await defaultAudienceFor(w.db, w.ws, w.people.nora!), { audience: "workspace" });
   assert.deepEqual(await defaultAudienceFor(w.db, w.ws, w.people.guest!), { audience: "private" });
   await setWorkspaceAudienceSettings(w.db, w.ws, { defaultAudience: "private" });
   assert.deepEqual(await defaultAudienceFor(w.db, w.ws, w.people.dana!), { audience: "private" });
+  assert.deepEqual(await defaultAudienceFor(w.db, w.ws, w.people.nora!), { audience: "private" }, "no team, default private");
+  await setWorkspaceAudienceSettings(w.db, w.ws, { teamSync: false, defaultAudience: "single_team" });
+  assert.deepEqual(await defaultAudienceFor(w.db, w.ws, w.people.nora!), { audience: "private" }, "no team, sync off");
 });
 
 test("turning team sync off retires its groups, and turning it back on makes new ones", async (t) => {
@@ -226,4 +230,21 @@ test("a live team whose group was retired gets a new group, never the old one ba
   assert.ok(replacement && replacement !== designGroup);
   assert.ok(second.memberGroupId && second.memberGroupId !== first.memberGroupId);
   assert.deepEqual(await w.membersOf(replacement), [w.people.dana, w.people.dev, w.people.dual].sort());
+});
+
+test("team sync removes a guest from every group, manual ones too, and advances the version", async (t) => {
+  const w = await world(t);
+  await w.directory.enable();
+  const manual = await w.directory.createNamedGroup("Founders", [w.people.nora!, w.people.dana!]);
+  await setWorkspaceAudienceSettings(w.db, w.ws, { teamSync: true });
+  await syncTeamDirectory(w.db, w.ws);
+  // A role change that reached no directory write (a stray row).
+  await w.db.query("UPDATE organization_memberships SET role = 'guest' WHERE organization_id = $1 AND user_id = $2", [w.org, w.people.dana]);
+  const before = await w.version();
+  await syncTeamDirectory(w.db, w.ws);
+  assert.ok((await w.version()) > before);
+  assert.deepEqual(await w.membersOf(manual.id), [w.people.nora]);
+  assert.equal((await w.db.query("SELECT 1 FROM workspace_directory_members WHERE user_id = $1", [w.people.dana])).rows.length, 0);
+  const snapshot = await w.directory.snapshot();
+  assert.equal(snapshot.members.some((m) => m.userId === w.people.dana), false);
 });
