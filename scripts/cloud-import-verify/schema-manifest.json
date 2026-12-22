@@ -146,7 +146,7 @@
     {"name":"0146_chat_reply_preferences.sql","sha256":"7df9fc6858c4569e40d41634387cf73ba14319d43c2717af19cc8d79feec4bd1"},
     {"name":"0148_owner_inbox_choices.sql","sha256":"f7402205e3cdfb397c4418f0202f57ff25ce869f4543f8cbd3de0900489569e1"},
     {"name":"0149_assistant_partner_api.sql","sha256":"e89115e646ac8d021c11de7726b511b4e66e2dea866ff44f3219537157ae8872"},
-    {"name":"0150_shepherds.sql","sha256":"98f9b0a4511b6d4b8a66be4f76403815de3783ecaa502304f4dbe5d838b5892f"}
+    {"name":"0151_shepherds.sql","sha256":"98f9b0a4511b6d4b8a66be4f76403815de3783ecaa502304f4dbe5d838b5892f"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
