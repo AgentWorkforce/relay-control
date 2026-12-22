@@ -68,7 +68,7 @@ import { relaycastQuoteRedactor } from "./delegation/service.js";
 import { sessionAudienceEngine } from "./sessions/audience-runtime.js";
 import { DIRECTORY_RENEW_INTERVAL_MS, DIRECTORY_RENEW_WORKSPACE_MS, renewWorkspaceDirectories } from "./sessions/directory-renewal.js";
 import { publishWorkspaceDirectory, workspaceDirectory } from "./sessions/group-share.js";
-import { syncTeamDirectory } from "./teams/directory-sync.js";
+import { directoryRenewalWorkspaceIds, syncTeamDirectory } from "./teams/directory-sync.js";
 
 const config = loadConfig();
 // An unknown SELFHOST_FEATURES name stops startup.
@@ -459,10 +459,8 @@ function startDirectoryRenewal(): ReturnType<typeof setInterval> | null {
     void (async () => {
       let rows: Array<{ workspace_id: string }>;
       try {
-        const selected = await database.query<{ workspace_id: string }>(
-          "SELECT workspace_id FROM workspace_directory_heads ORDER BY workspace_id",
-        );
-        rows = selected.rows;
+        // Enabled directories, plus team-synced workspaces whose first sync has not run yet.
+        rows = (await directoryRenewalWorkspaceIds(database)).map((workspace_id) => ({ workspace_id }));
       } catch {
         console.error("[directory] lease renewal failed");
         return;

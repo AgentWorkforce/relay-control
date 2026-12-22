@@ -283,6 +283,8 @@ test("direct Reader opt-in keeps the caller binding without reader_kind and requ
   const env = await setup(t);
   env.config.sessionReadApi.mintReaderKind = false;
   env.config.directReaderWorkGroups = true;
+  // A new workspace has team sync on, which a direct Reader never serves; turned off explicitly.
+  await setWorkspaceAudienceSettings(env.database, env.alpha.id, { teamSync: false });
   env.config.relaygatePublicUrl = "https://gate.example.test";
   assertError(await env.get(), 501, "unsupported_by_backend", "work_groups_not_configured");
   env.config.relaygatePublicUrl = null;
@@ -307,7 +309,7 @@ test("a team-scoped workspace never reads work groups from a direct Reader", asy
   env.config.sessionReadApi.mintReaderKind = false;
   env.config.directReaderWorkGroups = true;
   env.config.relaygatePublicUrl = null;
-  await setWorkspaceAudienceSettings(env.database, env.alpha.id, { teamSync: true });
+  // A new workspace is team-scoped from creation, with nothing turned on.
   env.reply(page("page-one"));
   assertError(await env.get(), 501, "unsupported_by_backend", "team_scoped_sessions");
   assert.equal(env.calls.length, 0);

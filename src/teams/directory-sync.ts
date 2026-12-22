@@ -41,6 +41,21 @@ export type TeamSyncResult = {
 
 const NAME_MAX = 80;
 
+/**
+ * What a workspace created from now on gets, written as an explicit row at
+ * creation (src/workspace-create.ts): "things should just work without making
+ * a team".
+ */
+export const NEW_WORKSPACE_AUDIENCE: WorkspaceAudienceSettings = { teamSync: true, defaultAudience: "single_team" };
+
+/**
+ * A workspace without a row was made before team sync was on by default. It
+ * reads as off, and the as-of decision gives its sessions private
+ * (`no_setting_history`), so nothing accepted before an operator turns it on
+ * is ever widened. Turning it on is an explicit PATCH that writes the row.
+ */
+const NO_ROW: WorkspaceAudienceSettings = { teamSync: false, defaultAudience: "single_team" };
+
 export async function workspaceAudienceSettings(db: SqlExecutor, workspaceId: string): Promise<WorkspaceAudienceSettings> {
   const { rows } = await db.query<{ team_sync: boolean; default_audience: DefaultAudience }>(
     "SELECT team_sync, default_audience FROM workspace_session_audience WHERE workspace_id = $1",
@@ -48,7 +63,7 @@ export async function workspaceAudienceSettings(db: SqlExecutor, workspaceId: st
   );
   return rows[0]
     ? { teamSync: rows[0].team_sync, defaultAudience: rows[0].default_audience }
-    : { teamSync: false, defaultAudience: "single_team" };
+    : { ...NO_ROW };
 }
 
 export async function setWorkspaceAudienceSettings(
@@ -56,16 +71,34 @@ export async function setWorkspaceAudienceSettings(
   workspaceId: string,
   settings: Partial<WorkspaceAudienceSettings>,
 ): Promise<WorkspaceAudienceSettings> {
+  // The first row for a workspace that had none starts from what no row reads
+  // as (off), so changing only the default audience never turns sync on.
   await db.query(
     `INSERT INTO workspace_session_audience (workspace_id, team_sync, default_audience)
-     VALUES ($1, coalesce($2::boolean, false), coalesce($3::text, 'single_team'))
+     VALUES ($1, coalesce($2::boolean, $4::boolean), coalesce($3::text, $5::text))
      ON CONFLICT (workspace_id) DO UPDATE SET
        team_sync = coalesce($2::boolean, workspace_session_audience.team_sync),
        default_audience = coalesce($3::text, workspace_session_audience.default_audience),
        updated_at = now()`,
-    [workspaceId, settings.teamSync ?? null, settings.defaultAudience ?? null],
+    [workspaceId, settings.teamSync ?? null, settings.defaultAudience ?? null, NO_ROW.teamSync, NO_ROW.defaultAudience],
   );
   return workspaceAudienceSettings(db, workspaceId);
+}
+
+/**
+ * The workspaces each directory renewal visits: every enabled directory, and
+ * every workspace with team sync on. A new workspace has sync on but no
+ * directory until its first sync, which creates the directory head and the
+ * internal-members group; without the second half it would never be synced.
+ */
+export async function directoryRenewalWorkspaceIds(db: SqlExecutor): Promise<string[]> {
+  const { rows } = await db.query<{ workspace_id: string }>(
+    `SELECT workspace_id FROM workspace_directory_heads
+     UNION
+     SELECT workspace_id FROM workspace_session_audience WHERE team_sync
+     ORDER BY workspace_id`,
+  );
+  return rows.map((row) => row.workspace_id);
 }
 
 /** A display name that fits the directory's 80-character, unique-among-active rule. */
