@@ -2,7 +2,7 @@ import { z } from "zod";
 import type { TaskGithub } from "../mcp/relay-task-github.js";
 import { redactShareText } from "../sessions/share-egress.js";
 import { scrubText } from "../telemetry/technical-foul-scrub.js";
-import { githubInput, readWatchPage } from "./github.js";
+import { githubInput, readWatchPage, REVIEW_FOLLOWUPS } from "./github.js";
 
 type WatchScope = { workspaceId: string; repo: string; repoId: string; workflow: "pulls" | "branches" };
 export type WatchCursor = { after?: string };
@@ -37,6 +37,7 @@ const ref = z.string().min(1).max(1024).refine(value =>
 const cursorValue = githubInput.shape.cursor.unwrap();
 const oid = z.object({ oid: sha });
 const page = z.object({ nodes: z.array(z.unknown()).max(50), pageInfo: z.object({ hasNextPage: z.boolean() }) });
+const expandedPage = page.extend({ nodes: z.array(z.unknown()).max(50 + REVIEW_FOLLOWUPS * 100) });
 const discovery = z.object({
   nodes: z.array(z.unknown()).max(25),
   pageInfo: z.object({ hasNextPage: z.boolean(), endCursor: cursorValue.nullable() }),
@@ -69,7 +70,7 @@ const unique = (values: string[]) => [...new Set(values)].sort();
 // Never infer "none" from partial or missing connections. Keep known blockers
 // even when a different part of an item's evidence is unavailable.
 function rows<T>(raw: unknown, schema: z.ZodType<T>, errors: string[], field: string): T[] {
-  const parsed = page.safeParse(raw);
+  const parsed = (field === "reviews" || field === "threads" ? expandedPage : page).safeParse(raw);
   if (!parsed.success) {
     errors.push(field + "_unavailable");
     return [];
@@ -155,7 +156,7 @@ function branchItem(raw: unknown, base: string, errors: string[]): WatchItem | n
   };
 }
 
-/** One immutable-ID metadata probe and one bounded GraphQL page. Save the
+/** One immutable-ID probe, one discovery page and bounded review continuations. Save the
  * returned cursor separately from the last good observation. A missing item
  * is never a deletion signal. Never replace good facts with an errored row. */
 export async function scanGithub(github: TaskGithub, scope: WatchScope, cursor: WatchCursor = {}): Promise<WatchScan> {
