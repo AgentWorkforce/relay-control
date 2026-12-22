@@ -138,7 +138,7 @@ export class ChatEvents {
     // Default enrollment uses the existing owner lock and may call relaygate.
     // Only enroll when the in-transaction resolution actually needs it.
     let defaultInbox: ChatInbox | undefined;
-    let verifiedState: string | undefined;
+    let verifiedState: { binding: string; status: string; error: string | null; revision: string } | undefined;
     for (;;) {
       stage = "identity";
       const result = await this.withGrant(oauth, async (tx, grant, now) => {
@@ -177,11 +177,19 @@ export class ChatEvents {
             AND status <> 'cancelled' AND NOT retired AND id <> $2`, [grant, id])).rows[0]!.count;
           if (count >= MAX_CALLBACKS_PER_GRANT) return { full: true, limit: MAX_CALLBACKS_PER_GRANT } as const;
         }
-        const state = JSON.stringify([prior?.destination_ciphertext ?? null, prior?.status ?? null,
-          prior?.last_error ?? null, String(prior?.delivery_revision ?? 0), prior?.participant_id ?? null,
-          prior?.chat_identity_id ?? null, binding, inbox.id, inbox.name]);
+        const state = {
+          // A concurrent identical first subscribe has the same owner tuple.
+          // Requested URL/key were just challenged; fresh encryption or a
+          // successful delivery cannot make that proof stale.
+          binding: JSON.stringify([prior ? prior.participant_id : inbox.id,
+            prior ? prior.chat_identity_id : binding, binding, inbox.id, inbox.name]),
+          status: prior?.status ?? "active", error: prior?.last_error ?? null,
+          revision: String(prior?.delivery_revision ?? 0),
+        };
         if (verifiedState === undefined) return { verify: true, state, invalidate: Boolean(prior?.last_error || prior?.status === "cancelled") } as const;
-        if (verifiedState !== state) {
+        const healthWorsened = (state.status === "cancelled" && verifiedState.status !== "cancelled")
+          || (state.error !== null && (state.error !== verifiedState.error || state.revision !== verifiedState.revision));
+        if (verifiedState.binding !== state.binding || healthWorsened) {
           this.verifier.forget(grant, args.url, args.secret);
           throw new ChatEventsError("Subscription changed during verification. Try again.", MCP_EVENTS_ERRORS.forbidden,
             { stage: "identity", retryable: true });
