@@ -4321,3 +4321,28 @@ for (const name of ["jira.issue", "jira.comment", "notion.page.updated"]) {
     }
   });
 }
+
+for (const suffix of ["x", "😀"]) {
+  test(`reference URL enforces UTF-16 units for ${suffix === "x" ? "ASCII" : "emoji"} at 4096/4097`, async t => {
+    const row = PUBLISHED_EVENT_FIXTURES.find(row => row.name === "github.pull_request")!;
+    const { entry, event, wire } = await publishedEnvelope(row.name, row.make("Body"));
+    const f = await publishedProviderFixture(t, row.name, row.args);
+    const url = (length: number) => "https://example.com/" + "x".repeat(length - "https://example.com/".length - suffix.length) + suffix;
+    const over = url(4_097), fits = url(4_096);
+    assert.equal(over.length, 4_097);
+    assert.equal(fits.length, 4_096);
+    const recordRef = { id: event.sourceId, path: "/unchanged/path", url: over };
+    // Consumer and published producer must agree on JavaScript UTF-16 length.
+    const omitted = entry.projectFields(event.data, { ...event, recordRef });
+    assert.equal(omitted.recordRef?.url, undefined);
+    assert.equal(omitted.truncated, true);
+    assert.deepEqual(await f.post({ ...wire, recordRef }), [400, { error: "invalid_request" }]);
+    const kept = { ...recordRef, url: fits };
+    const projected = entry.projectFields(event.data, { ...event, recordRef: kept });
+    assert.deepEqual(projected.recordRef, kept);
+    assert.deepEqual(await f.post({ ...wire, recordRef: kept }), [202, { queued: 1 }]);
+    await f.worker.deliver();
+    assert.equal(f.callbacks.length, 1);
+    assert.deepEqual((await f.get(f.callbacks[0]!.eventId, "work")).recordRef, kept);
+  });
+}
