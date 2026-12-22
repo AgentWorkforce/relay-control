@@ -1,6 +1,7 @@
 import { ownerEvidence } from "./owner-inbox.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import type { WatchItem } from "./watch.js";
 import type { SqlExecutor } from "../database.js";
 import { RelayTaskError, TASK_TREE_MAX_DEPTH } from "../mcp/relay-task-input.js";
 
@@ -185,6 +186,7 @@ type Details = {
   approvalRef?: string;
   unresolvedFeedback?: number;
   reviewRequired?: boolean;
+  watchRefresh?: "pulls" | "branches";
   hold?: boolean;
 };
 type Row = {
@@ -318,6 +320,66 @@ async function save(tx: SqlExecutor, s: LedgerScope, r: Row, now: Date) {
   );
   r.revision++;
 }
+async function resetHead(tx: SqlExecutor, r: Row, head: string) {
+  const d = r.details;
+  if (r.pr_url && d.head) d.reviewRequired = true;
+  d.head = head;
+  delete d.approvalRef;
+  delete d.verifiedAt;
+  delete d.evidence;
+  delete d.unresolvedFeedback;
+  r.ci_state = r.pr_state = r.pr_checked_at = null;
+  await tx.query("UPDATE relay_tasks SET ci_state=NULL,pr_state=NULL,pr_checked_at=NULL WHERE id=$1", [r.id]);
+}
+
+// Only call after the verified batch has won the checkpoint CAS. Match live
+// claims, never arbitrary links, text, or a PR's possibly fork-owned ref alone.
+export async function invalidateWatchedHeads(
+  tx: SqlExecutor,
+  s: LedgerScope,
+  workflow: "pulls" | "branches",
+  items: readonly WatchItem[],
+  startedAt: Date,
+  now: Date,
+) {
+  const refs = new Map<string, WatchItem>();
+  for (const item of items) {
+    if (item.errors.length || !sha.safeParse(item.head).success) continue;
+    if (workflow === "pulls") {
+      if (item.number && item.key === "pull:" + item.number) refs.set("pr:" + item.number, item);
+    } else if (!item.number && item.branch.startsWith("review/") && item.key === "branch:" + item.branch) {
+      refs.set(item.key, item);
+    }
+  }
+  if (!refs.size) return;
+  await lock(tx, s);
+  // A manual update can land while the multi-page read is in flight.
+  // Reconsider it on the next verified read, even if the fingerprint repeats.
+  const rows = (await tx.query<Row>(select + `
+    AND t.status<>'done' AND t.completed_at IS NULL AND t.archived_at IS NULL AND s.state NOT IN ('done','failed','dropped')
+    AND s.next_check_at IS NOT NULL AND t.updated_at <= $5
+    AND EXISTS (SELECT 1 FROM shepherd_claims c WHERE c.workspace_id=t.workspace_id
+      AND c.repo_id=s.repo_id AND c.task_id=t.id AND c.resource=ANY($6::text[]))
+    ORDER BY t.id FOR UPDATE OF t,s`, [...params(s), startedAt, [...refs.keys()]])).rows;
+  for (const r of rows) {
+    const d = r.details;
+    const resource = d.resources.find(key => refs.has(key));
+    const item = resource && refs.get(resource);
+    if (!item || d.head === item.head || (d.branch !== undefined && d.branch !== item.branch)) continue;
+    if (workflow === "pulls" && r.pr_url !== `https://github.com/${s.repo}/pull/${item.number}`) continue;
+    if (workflow === "branches" && d.branch !== item.branch) continue;
+    const previous = d.head ?? null;
+    await resetHead(tx, r, item.head);
+    d.watchRefresh = workflow;
+    if (r.pr_url) d.reviewRequired = true;
+    delete d.staleBranch;
+    if (r.state === "review") r.state = "active";
+    r.next_check_at = now;
+    await save(tx, s, r, now);
+    await audit(tx, s, r, now, "github_head_changed", {ref: item.key, previous, head: item.head});
+  }
+}
+
 async function createTask(tx: SqlExecutor, s: LedgerScope, input: z.infer<typeof create>, now: Date) {
   const existing = (await tx.query<Row>(select + " AND s.work_key=$5", [...params(s), input.workKey])).rows[0];
   if (existing) return { task: existing, created: false };
@@ -505,6 +567,7 @@ export async function runLedger(
         d.blocker ||
         d.unresolvedFeedback ||
         d.reviewRequired ||
+        d.watchRefresh ||
         d.hold ||
         d.staleBranch ||
         r.ci_state === "failing" ||
@@ -555,14 +618,12 @@ export async function runLedger(
     }
     if (input.head && input.review && input.head !== input.review.head) fail("head_mismatch");
     const head = input.review?.head ?? input.head;
+    if (d.watchRefresh && head && head !== d.head) fail("head_mismatch");
     if (head && head !== d.head) {
-      if (r.pr_url && d.head) d.reviewRequired = true;
-      d.head = head;
-      delete d.approvalRef;
+      await resetHead(tx, r, head);
       if (r.state !== "blocked") r.state = "active";
-      r.ci_state = null;
-      await tx.query("UPDATE relay_tasks SET ci_state=NULL,pr_state=NULL,pr_checked_at=NULL WHERE id=$1", [r.id]);
     }
+    if (d.watchRefresh === "branches" && head && input.staleBranch !== undefined) delete d.watchRefresh;
     if (input.state) {
       r.state = input.state;
       d.hold = input.state === "blocked";
@@ -576,6 +637,7 @@ export async function runLedger(
         await claim(tx, s, r, [resource]);
         d.resources.push(resource);
       }
+      if (d.watchRefresh === "pulls") delete d.watchRefresh;
       delete d.reviewRequired;
       d.unresolvedFeedback = review.unresolvedFeedback;
       await tx.query("UPDATE relay_tasks SET pr_url=$2,pr_state=$3,ci_state=$4,pr_checked_at=$5 WHERE id=$1", [
@@ -693,6 +755,7 @@ function reason(r: Row, now: Date): string {
   if (r.spawn_state === "failed" && d.dispatch?.kind === "spawn") return "worker_failed";
   if (d.dispatch?.state === "failed") return "dispatch_failed";
   if (r.task_unconfirmed && r.spawn_state === "ready") return "confirm_task";
+  if (d.watchRefresh === "branches") return "check_branch";
   if (d.reviewRequired) return "refresh_pull";
   if (r.ci_state === "failing") return "ci_failed";
   if (d.unresolvedFeedback) return "address_feedback";

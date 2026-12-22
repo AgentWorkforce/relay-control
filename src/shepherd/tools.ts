@@ -80,7 +80,7 @@ export function registerShepherdTools(server:McpServer, context:McpContext, serv
     inputSchema:memoryInput.shape,annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:false},
   },async input=>result(()=>bound((tx,b,now)=>runMemory(tx,b,input,now))));
   server.registerTool("shepherd_ledger",{
-    description:"Manage durable repo tasks. List or get before editing. Create with stable workKey, source, title, doneWhen and nextStep. Use revision for changes. Check independently before close. Never retry uncertain dispatch.",
+    description:"Manage durable repo tasks. List or get before editing. Create with stable workKey, source, title, doneWhen and nextStep. Use revision for changes. After watchRefresh, check the exact head with fresh review for pulls or staleBranch for branches. Check independently before close. Never retry uncertain dispatch.",
     inputSchema:ledgerInput.shape,annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:false},
   },async input=>result(async()=>{
     if (input.owner) {

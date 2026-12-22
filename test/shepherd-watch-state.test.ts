@@ -1,4 +1,6 @@
-import test from "node:test";
+import { runLedger, sweepLedger } from "../src/shepherd/ledger.js";
+import type { WatchScan } from "../src/shepherd/watch.js";
+import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { PGliteDatabase } from "./support/harness.js";
@@ -6,7 +8,7 @@ import { migrate } from "../src/migrations.js";
 import { parseShepherds } from "../src/shepherd/bindings.js";
 import { checkpoint, observations,saveBatch } from "../src/shepherd/watch-state.js";
 
-test("GitHub watch preserves checkpoints, isolates repositories and rejects stale or repeated results",async t=>{
+async function setup(t: TestContext) {
   const db=new PGliteDatabase();
   t.after(()=>db.close());
   await migrate(db);
@@ -17,6 +19,11 @@ test("GitHub watch preserves checkpoints, isolates repositories and rejects stal
   await db.query("INSERT INTO organizations (id,name) VALUES ($1,'Org')",[org]);
   await db.query(`INSERT INTO workspaces(id,organization_id,name,relaycast_workspace_id,relaycast_api_key_ciphertext)
     VALUES($1,$2,'Workspace','rw','unused')`,[b.workspaceId,org]);
+  return {db,b};
+}
+
+test("GitHub watch preserves checkpoints, isolates repositories and rejects stale or repeated results",async t=>{
+  const {db,b} = await setup(t);
   const item={key:"pull:4",number:4,branch:"feature",head:"1".repeat(40),base:"2".repeat(40),ci:"passing" as const,
     failedChecks:[],requested:[],unresolved:0,stale:false,ready:true,errors:[]};
   const scan={items:[item],next:{},wrapped:true,errors:[]};
@@ -75,4 +82,97 @@ test("GitHub watch preserves checkpoints, isolates repositories and rejects stal
   assert.equal((await batch(21,{},true))?.fault,null);
   assert.equal((await observations(db,b,{})).fault,null);
   assert.equal(+(await checkpoint(db,b))!.completed_at!,now+21);
+});
+
+test("verified watch invalidates only the live exact ledger claim and requires new evidence", async t => {
+  const {db,b} = await setup(t);
+  let clock = Date.now();
+  const now = () => new Date(++clock);
+  const run = (input: unknown) => db.transaction(tx => runLedger(tx,b,input,now()));
+  const create = {action:"create",title:"Investigate",source:"issue",doneWhen:"verified",nextStep:"check"};
+  const branch = "review/Pilot";
+  const old = "a".repeat(40);
+  const head = "b".repeat(40);
+  const item = { key:"pull:4",number:4,branch,head,base:"2".repeat(40),ci:"passing" as const,
+    failedChecks:[],requested:[],unresolved:0,stale:false,ready:true,errors:[] };
+  const scan = {items:[item],next:{},wrapped:true,errors:[]};
+  const apply = (scope = b, page: WatchScan = scan, startedAt = now()) => db.transaction(async tx =>
+    saveBatch(tx,scope,now(),{scan:page,prior:await checkpoint(tx,scope),startedAt}));
+  const id = async (workKey: string, extra: object) =>
+    ((await run({...create,workKey,...extra})).task as {id:string}).id;
+  const taskId = await id("pull",{pullNumber:4,branch,head:old});
+  const get = async (id = taskId) => (await run({action:"get",taskId:id})).task as {
+    revision:number;state:string;ci_state:string|null;pr_state:string|null;pr_checked_at:Date|null;
+    details:Record<string,unknown>;
+  };
+  const review = {head:old,pullNumber:4,ciState:"passing",prState:"open",unresolvedFeedback:2,source:"provider"};
+  const check = {action:"check",taskId,note:"fresh",nextStep:"verify"};
+  const started = now();
+  await run({...check,revision:0,review,state:"review",approvalRef:"prior",staleBranch:true});
+  await apply({...b,repoId:"13"});
+  await apply({...b,agentId:"other"});
+  await apply({...b,repo:"org/other"});
+  await apply(b,{...scan,items:[{...item,number:5,key:"pull:5"}]});
+  await apply(b,{...scan,items:[{...item,branch:branch.toLowerCase()}]});
+  await apply(b,{...scan,items:[{...item,errors:["threads_truncated"]}]});
+  await apply(b,{...scan,errors:["shepherd_repo_denied"]});
+  await apply(b,scan,started);
+  assert.equal((await get()).revision,1);
+  const stale = await checkpoint(db,b);
+  await assert.rejects(db.transaction(async tx => {
+    await saveBatch(tx,b,now(),{scan,prior:stale});
+    throw Error("rollback");
+  }),/rollback/);
+  assert.equal((await get()).revision,1);
+  await apply();
+  const changed = await get();
+  assert.equal(changed.state,"active");
+  assert.equal(changed.revision,2);
+  assert.equal(changed.details.head,head);
+  assert.equal(changed.details.reviewRequired,true);
+  for (const field of ["approvalRef","unresolvedFeedback","staleBranch"]) assert.equal(changed.details[field],undefined);
+  for (const field of ["ci_state","pr_state","pr_checked_at"] as const) assert.equal(changed[field],null);
+  const sweep = () => db.transaction(tx => sweepLedger(tx,b,now()));
+  assert.deepEqual((await sweep()).items,[{taskId,revision:2,reason:"refresh_pull"}]);
+  await saveBatch(db,b,now(),{scan:{...scan,items:[{...item,head:old}]},prior:stale});
+  await apply();
+  assert.deepEqual(await get(),changed);
+  const history = (await run({action:"history",taskId})).items as {action:string;details:Record<string,unknown>}[];
+  assert.deepEqual(history.filter(h => h.action === "github_head_changed").map(h => h.details),
+    [{ref:item.key,previous:old,head,revision:2,generation:1}]);
+  const close = {action:"close",outcome:"done",taskId,revision:2,note:"verified",head,evidence:["run"]};
+  await assert.rejects(run({...close,revision:1,head:old}),/revision_conflict/);
+  await assert.rejects(run(close),/verification_blocked/);
+  await assert.rejects(run({...check,revision:2,review}),/head_mismatch/);
+  await run({...check,revision:2,review:{...review,head,unresolvedFeedback:0}});
+  await run({...close,revision:3});
+  const closed = await get();
+  await apply(b,{...scan,items:[{...item,head:old}]});
+  assert.deepEqual(await get(),closed);
+
+  const branches = {...b,workflow:"branches" as const};
+  const second = await id("branch",{branch,head:old});
+  const update = {...check,taskId:second};
+  await run({...update,revision:0,state:"blocked",approvalRef:"prior"});
+  const ref = (name:string) => ({...item,key:"branch:"+name,branch:name,number:undefined,landed:true});
+  await apply();
+  await apply(branches,{...scan,items:[ref(branch.toLowerCase())]});
+  assert.equal((await get(second)).revision,1);
+  await apply(branches,{...scan,items:[ref(branch)]});
+  const held = await get(second);
+  assert.equal(held.state,"blocked");
+  assert.equal(held.details.hold,true);
+  assert.equal(held.details.approvalRef,undefined);
+  assert.equal(held.details.head,head);
+  assert.deepEqual((await sweep()).items,[{taskId:second,revision:2,reason:"check_branch"}]);
+  await run({...update,revision:2,state:"active",staleBranch:false});
+  await assert.rejects(run({...close,taskId:second,revision:3}),/verification_blocked/);
+  await run({...update,revision:3,head,staleBranch:false});
+  await run({...close,taskId:second,revision:4});
+  const third = await id("reused",{pullNumber:4});
+  await apply();
+  assert.equal((await get(third)).details.head,head);
+  assert.equal((await get(third)).details.reviewRequired,true);
+  await assert.rejects(run({...close,taskId:third,revision:1}),/verification_blocked/);
+  assert.deepEqual(await get(),closed);
 });

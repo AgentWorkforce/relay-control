@@ -2,6 +2,7 @@ import { z } from "zod";
 import { hashSecret } from "../crypto.js";
 import type { SqlExecutor } from "../database.js";
 import type { ShepherdBinding } from "./bindings.js";
+import { invalidateWatchedHeads } from "./ledger.js";
 import type { WatchCursor, WatchScan } from "./watch.js";
 
 export const watchInput = z.strictObject({
@@ -29,10 +30,10 @@ export async function observations(tx:SqlExecutor,b:ShepherdBinding,input:unknow
     guidance:"Historical observations only. An absent ref is not a closure. Recheck head and live evidence before acting. A candidate never grants approval." };
 }
 
-export type WatchBatch = { prior?:Checkpoint;scan:WatchScan };
+export type WatchBatch = { prior?:Checkpoint;scan:WatchScan;startedAt?:Date };
 // Must be called under the current grant and subscription lock. Compare the
 // persisted generation to discard late results from competing replicas.
-export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior,scan}:WatchBatch) {
+export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior,scan,startedAt=now}:WatchBatch) {
   const keys=scope(b);
   await tx.query(`INSERT INTO shepherd_watch(workspace_id,user_id,repo_id,workflow)
     VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING`,keys);
@@ -64,6 +65,8 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
         THEN EXCLUDED.verified_at ELSE o.changed_at END, fingerprint=EXCLUDED.fingerprint,evidence=EXCLUDED.evidence
       RETURNING ref_key,changed_at=$5 AS changed`,[...keys,now,JSON.stringify(records)]);
     for(const row of rows.rows) if(row.changed) changed.push(row.ref_key);
+    if (b.workflow && fault !== "shepherd_repo_denied")
+      await invalidateWatchedHeads(tx,b,b.workflow,valid,startedAt,now);
   }
   // Do not page the user for each old review branch during initial inventory.
   if(!prior?.completed_at && !fault && !scan.wrapped) return;

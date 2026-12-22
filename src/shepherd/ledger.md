@@ -67,6 +67,21 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
   in `check` to bind or refresh the PR. A changed head invalidates prior CI
   and approval references. Recheck on every relevant wake. The service
   persists the shepherd's observations and does not certify GitHub evidence.
+- When GitHub watch observes a different head (including a first known
+  head), it records `github_head_changed`, increments the task revision
+  and schedules a check. The change clears prior CI, PR status, feedback,
+  branch freshness and approval references. Holds and pending dispatches
+  survive. Watch never accepts work or reopens settled tasks.
+  Pulls match a claimed PR in the assigned repository and any explicitly
+  linked branch must match exactly. A branch-only claim cannot match a
+  pull from a fork by name. Branch watch matches exact `review/` refs.
+  A task edited during a scan waits for the next verified read.
+- On `details.watchRefresh`, reload before editing. For `pulls` submit
+  a fresh `check.review` at the observed SHA. For `branches` include
+  that `head` and an explicit `staleBranch` in `check`. A branch task
+  with a PR also requires a fresh PR review. If the provider has advanced
+  again, wait for the next scan. Neither `ready` nor `landed` on an
+  observation substitutes for independent verification.
 - To delegate to an existing verified worker, `reserve_dispatch` first.
   Send once, including task ID, generation and reporting instructions.
   Record `receipt` with `dispatchId` from `task.details.dispatch.id`,
