@@ -1,0 +1,727 @@
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import type { SqlExecutor } from "../database.js";
+import { RelayTaskError, TASK_TREE_MAX_DEPTH } from "../mcp/relay-task-input.js";
+
+/** Server-derived binding. Only the trusted caller may construct this, after
+ * checking membership, configured assignment, named inbox and OAuth grant. */
+export type LedgerScope = {
+  workspaceId: string;
+  userId: string;
+  repo: string;
+  repoId: string;
+  agentId: string;
+  agentName: string;
+  targets?: readonly { node: string; cwd: string; harness: string }[];
+  grantId: string;
+  participantId: string;
+};
+
+const uuid = z.string().uuid();
+const key = z
+  .string()
+  .trim()
+  .min(1)
+  .max(256)
+  .regex(/^[^\p{Cc}\p{Cf}]+$/u);
+const note = z
+  .string()
+  .trim()
+  .min(1)
+  .max(2000)
+  .regex(/^[^\x00]+$/);
+const sha = z.string().regex(/^[a-f0-9]{40}$/);
+const timestamp = z.string().datetime({ offset: true });
+const page = z.number().int().min(0).max(1000000);
+const cadence = z.number().int().min(10).max(10080);
+const owner = z.object({ id: key, name: key }).strict();
+const version = z.number().int().min(0);
+const task = { taskId: uuid };
+const edit = { ...task, revision: version };
+const progress = z.enum(["active", "waiting", "blocked", "review"]);
+const priority = z.enum(["low", "normal", "high", "urgent"]);
+const create = z.object({
+  action: z.literal("create"),
+  workKey: key,
+  title: key,
+  doneWhen: note,
+  nextStep: note,
+  source: note,
+  owner: owner.optional(),
+  parentId: uuid.optional(),
+  branch: key.optional(),
+  pullNumber: z.number().int().positive().optional(),
+  head: sha.optional(),
+  claims: z.array(key).max(32).default([]),
+  dependencies: z.array(uuid).max(32).default([]),
+  links: z.array(key).max(32).default([]),
+  project: key.optional(),
+  priority: priority.default("normal"),
+  dueAt: timestamp.optional(),
+  everyMinutes: cadence.default(15),
+  slow: z.boolean().default(false),
+});
+const review = z
+  .object({
+    pullNumber: z.number().int().positive(),
+    head: sha,
+    prState: z.enum(["open", "draft", "closed", "merged"]),
+    ciState: z.enum(["unknown", "pending", "failing", "passing"]),
+    unresolvedFeedback: z.number().int().min(0),
+    source: note,
+  })
+  .strict();
+const update = z.object({
+  action: z.literal("check"),
+  ...edit,
+  note,
+  nextStep: note,
+  state: progress.optional(),
+  head: sha.optional(),
+  dueAt: timestamp.nullable().optional(),
+  everyMinutes: cadence.optional(),
+  priority: priority.optional(),
+  followedUp: key.optional(),
+  ownerRequestId: key.nullable().optional(),
+  review: review.optional(),
+  staleBranch: z.boolean().optional(),
+  approvalRef: key.optional(),
+  blocker: note.nullable().optional(),
+  nextCheckAt: timestamp.optional(),
+});
+const changes = z.discriminatedUnion("action", [
+  create.strict(),
+  update.strict(),
+  z.object({ action: z.literal("reserve_dispatch"), ...edit }).strict(),
+  z
+    .object({
+      action: z.literal("receipt"),
+      ...edit,
+      dispatchId: uuid,
+      delivery: z.enum(["sent", "failed", "uncertain"]),
+      messageId: key.optional(),
+      note,
+    })
+    .strict(),
+  z.object({ action: z.literal("get"), ...task }).strict(),
+  z.object({ action: z.literal("list"), offset: page.optional(), includeClosed: z.boolean().optional() }).strict(),
+  z.object({ action: z.literal("history"), ...task, offset: page.optional() }).strict(),
+  z.object({ action: z.literal("reassign"), ...edit, owner, note }).strict(),
+  z.object({ action: z.literal("reopen"), ...edit, note }).strict(),
+  z
+    .object({
+      action: z.literal("close"),
+      ...edit,
+      outcome: z.enum(["done", "failed", "dropped"]),
+      note,
+      evidence: z.array(note).min(1).max(16).optional(),
+      head: sha.optional(),
+    })
+    .strict(),
+]);
+/** Flat schema for MCP discovery. The discriminated union also checks that the
+ * caller supplied only fields applicable to the selected operation. */
+export const ledgerInput = z
+  .object({
+    ...create.partial().shape,
+    ...update.partial().shape,
+    claims: z.array(key).max(32).optional(),
+    dependencies: z.array(uuid).max(32).optional(),
+    links: z.array(key).max(32).optional(),
+    slow: z.boolean().optional(),
+    dispatchId: uuid.optional(),
+    delivery: z.enum(["sent", "failed", "uncertain"]).optional(),
+    messageId: key.optional(),
+    action: z.enum([
+      "reserve_dispatch",
+      "receipt",
+      "create",
+      "get",
+      "list",
+      "history",
+      "check",
+      "reassign",
+      "close",
+      "reopen",
+    ]),
+    offset: page.optional(),
+    includeClosed: z.boolean().optional(),
+    evidence: z.array(note).min(1).max(16).optional(),
+    outcome: z.enum(["done", "failed", "dropped"]).optional(),
+  })
+  .strict();
+
+type Dispatch = {
+  id: string;
+  kind: "manual" | "spawn";
+  state: "sending" | "sent" | "uncertain" | "failed";
+  startedAt: string;
+  receipt?: string;
+};
+type Details = {
+  resources: string[];
+  dependencies: string[];
+  links: string[];
+  source: string;
+  branch?: string;
+  head?: string;
+  project?: string;
+  priority: z.infer<typeof priority>;
+  everyMinutes: number;
+  generation: number;
+  sequence: number;
+  followUps: number;
+  blocker?: string | null;
+  ownerRequestId?: string | null;
+  lastCheckedAt?: string;
+  lastHeardAt?: string;
+  verifiedAt?: string;
+  dispatch?: Dispatch;
+  evidence?: string[];
+  staleBranch?: boolean;
+  approvalRef?: string;
+  unresolvedFeedback?: number;
+};
+type Row = {
+  id: string;
+  title: string;
+  revision: number;
+  parent_task_id: string | null;
+  task_group_id: string;
+  status: string;
+  due_at: Date | null;
+  owner_agent_id: string | null;
+  owner_agent_name: string | null;
+  expected_state: string;
+  next_step: string;
+  pr_url: string | null;
+  ci_state: string | null;
+  spawn_id: string | null;
+  spawn_state: string | null;
+  task_unconfirmed: boolean | null;
+  pr_state: string | null;
+  pr_checked_at: Date | null;
+  result_summary: string | null;
+  work_key: string;
+  state: string;
+  next_check_at: Date | null;
+  details: Details;
+};
+const columns = `t.id,t.title,t.revision,t.parent_task_id,t.task_group_id,t.status,t.due_at,
+  t.owner_agent_id,t.owner_agent_name,t.expected_state,t.next_step,t.pr_url,t.ci_state,t.spawn_id,
+  sp.state AS spawn_state,sp.task_unconfirmed,t.pr_state,t.pr_checked_at,t.result_summary,s.work_key,s.state,s.next_check_at,s.details
+  `;
+const from = `FROM relay_tasks t JOIN shepherd_tasks s ON s.task_id=t.id
+  LEFT JOIN relay_spawns sp ON sp.id=t.spawn_id AND sp.workspace_id=t.workspace_id
+  WHERE t.workspace_id=$1 AND t.created_by_user_id=$2 AND t.orchestrator_agent_id=$3 AND s.repo_id=$4`;
+const select = `SELECT ${columns} ${from}`;
+const params = (s: LedgerScope) => [s.workspaceId, s.userId, s.agentId, s.repoId];
+const fail = (code: string): never => {
+  throw new RelayTaskError(409, code);
+};
+const after = (now: Date, minutes: number) => new Date(+now + minutes * 60000);
+const closed = (r: Row) => r.next_check_at === null;
+const pending = (r: Row) => ["sending", "uncertain"].includes(r.details.dispatch?.state ?? "");
+const offsetPage = (rows: unknown[], offset: number) => ({
+  items: rows.slice(0, 50),
+  nextOffset: rows.length > 50 ? offset + 50 : null,
+});
+
+// All mutations lock in this order, including claim acquisition and parent changes.
+// Callers must let failures propagate out of the transaction.
+async function lock(tx: SqlExecutor, s: LedgerScope) {
+  await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", ["relay-task-tree:" + s.workspaceId]);
+}
+async function load(tx: SqlExecutor, s: LedgerScope, id: string, write = false): Promise<Row> {
+  const r = (await tx.query<Row>(select + " AND t.id=$5" + (write ? " FOR UPDATE OF t,s" : ""), [...params(s), id]))
+    .rows[0];
+  if (!r) throw new RelayTaskError(404, "task_not_found");
+  return r;
+}
+async function audit(
+  tx: SqlExecutor,
+  s: LedgerScope,
+  r: Row,
+  now: Date,
+  action: string,
+  data: object,
+  receipt?: string,
+  actor = s.agentId,
+) {
+  const recorded = await tx.query(
+    `INSERT INTO shepherd_history(task_id,actor_id,action,recorded_at,receipt_id,details)
+    VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT DO NOTHING RETURNING id`,
+    [
+      r.id,
+      actor,
+      action,
+      now,
+      receipt ?? null,
+      JSON.stringify({ ...data, revision: r.revision, generation: r.details.generation }),
+    ],
+  );
+  if (!recorded.rows.length) fail("duplicate_receipt");
+}
+async function claim(tx: SqlExecutor, s: LedgerScope, r: Row, resources = r.details.resources) {
+  const result = await tx.query(
+    `INSERT INTO shepherd_claims(workspace_id,repo_id,resource,task_id)
+    SELECT $1::uuid,$2,u,$3::uuid FROM unnest($4::text[]) AS u ON CONFLICT DO NOTHING RETURNING resource`,
+    [s.workspaceId, s.repoId, r.id, resources],
+  );
+  if (result.rows.length !== resources.length) fail("resource_claimed");
+}
+function wakeAt(check: Date | null, due: Date | null, now: Date) {
+  return check && due && due > now && due < check ? due : check;
+}
+async function save(tx: SqlExecutor, s: LedgerScope, r: Row, now: Date) {
+  const settled = closed(r);
+  const state =
+    r.state === "done"
+      ? "completed"
+      : settled
+        ? "dropped"
+        : r.details.ownerRequestId
+          ? "blocked_on_decision"
+          : r.state === "blocked" || pending(r)
+            ? "stalled"
+            : "on_track";
+  await tx.query(`UPDATE shepherd_tasks SET state=$2,next_check_at=$3,next_wake_at=$5,details=$4 WHERE task_id=$1`, [
+    r.id,
+    r.state,
+    r.next_check_at,
+    JSON.stringify(r.details),
+    wakeAt(r.next_check_at, r.due_at, now),
+  ]);
+  await tx.query(
+    `UPDATE relay_tasks SET owner_kind=CASE WHEN $3::text IS NULL THEN NULL ELSE 'agent' END,
+    owner_agent_id=$2, owner_agent_name=$3, next_step=$4, due_at=$5, status=$6, completed_at=$7,
+    result_summary=$8,reconcile_state=$9,revision=revision+1,last_update_at=$10,updated_at=$10
+    WHERE id=$1 AND workspace_id=$11`,
+    [
+      r.id,
+      r.owner_agent_id,
+      r.owner_agent_name,
+      r.next_step,
+      r.due_at,
+      settled ? "done" : r.state === "open" ? "todo" : "in_progress",
+      settled ? now : null,
+      r.result_summary,
+      state,
+      now,
+      s.workspaceId,
+    ],
+  );
+  r.revision++;
+}
+async function createTask(tx: SqlExecutor, s: LedgerScope, input: z.infer<typeof create>, now: Date) {
+  const existing = (
+    await tx.query<Row>(select + " AND s.work_key=$5 AND s.next_check_at IS NOT NULL", [...params(s), input.workKey])
+  ).rows[0];
+  if (existing) return { task: existing, created: false };
+  const id: string = randomUUID();
+  let parent = input.parentId,
+    group = id,
+    depth = 1;
+  while (parent) {
+    const ancestor = await load(tx, s, parent);
+    if (closed(ancestor) || ++depth > TASK_TREE_MAX_DEPTH) fail("invalid_parent");
+    group = ancestor.task_group_id;
+    parent = ancestor.parent_task_id ?? undefined;
+  }
+  for (const dep of input.dependencies) await load(tx, s, dep);
+  const resources = [
+    ...new Set([
+      "work:" + input.workKey,
+      ...input.claims.map((c) => "claim:" + c),
+      ...(input.pullNumber ? ["pr:" + input.pullNumber] : []),
+      ...(input.branch ? ["branch:" + input.branch] : []),
+    ]),
+  ];
+  const details: Details = {
+    resources,
+    dependencies: input.dependencies,
+    links: input.links,
+    source: input.source,
+    project: input.project,
+    priority: input.priority,
+    head: input.head,
+    branch: input.branch,
+    generation: 1,
+    sequence: 0,
+    followUps: 0,
+    everyMinutes: input.slow ? 60 : input.everyMinutes,
+  };
+  await tx.query(
+    `INSERT INTO relay_tasks(id,workspace_id,created_by_user_id,title,parent_task_id,task_group_id,
+    owner_kind,owner_agent_id,owner_agent_name,orchestrator_agent_id,orchestrator_agent_name,expected_state,next_step,
+    due_at,pr_url,created_at,updated_at,last_update_at)
+    VALUES($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$16,$16)`,
+    [
+      id,
+      s.workspaceId,
+      s.userId,
+      input.title,
+      input.parentId ?? null,
+      group,
+      input.owner ? "agent" : null,
+      input.owner?.id ?? null,
+      input.owner?.name ?? null,
+      s.agentId,
+      s.agentName,
+      input.doneWhen,
+      input.nextStep,
+      input.dueAt ?? null,
+      input.pullNumber ? `https://github.com/${s.repo}/pull/${input.pullNumber}` : null,
+      now,
+    ],
+  );
+  await tx.query(
+    `INSERT INTO shepherd_tasks(task_id,repo_id,work_key,state,next_check_at,next_wake_at,details)
+    VALUES($1,$2,$3,'open',$4,$6,$5)`,
+    [
+      id,
+      s.repoId,
+      input.workKey,
+      after(now, details.everyMinutes),
+      JSON.stringify(details),
+      wakeAt(after(now, details.everyMinutes), input.dueAt ? new Date(input.dueAt) : null, now),
+    ],
+  );
+  const r = await load(tx, s, id);
+  await claim(tx, s, r);
+  await audit(tx, s, r, now, "create", input);
+  return { task: r, created: true };
+}
+
+async function requireDependencies(tx: SqlExecutor, s: LedgerScope, r: Row) {
+  for (const id of r.details.dependencies) {
+    if ((await load(tx, s, id)).state !== "done") fail("unresolved_dependency");
+  }
+}
+async function requireOpenParent(tx: SqlExecutor, s: LedgerScope, r: Row) {
+  if (r.parent_task_id && closed(await load(tx, s, r.parent_task_id))) fail("parent_closed");
+}
+async function requireNoChildren(tx: SqlExecutor, r: Row) {
+  if (
+    (await tx.query(`SELECT 1 FROM relay_tasks WHERE parent_task_id=$1 AND status<>'done' LIMIT 1`, [r.id])).rows.length
+  )
+    fail("unresolved_children");
+}
+function freshAssignment(r: Row) {
+  const d = r.details;
+  d.generation++;
+  d.sequence = 0;
+  d.followUps = 0;
+  delete d.dispatch;
+  delete d.lastHeardAt;
+  delete d.blocker;
+  delete d.verifiedAt;
+  delete d.approvalRef;
+  delete d.evidence;
+  r.state = "open";
+  r.result_summary = null;
+}
+export async function runLedger(
+  tx: SqlExecutor,
+  s: LedgerScope,
+  raw: unknown,
+  now: Date,
+): Promise<Record<string, unknown>> {
+  const input = changes.parse(raw);
+  if (input.action === "list") {
+    const offset = input.offset ?? 0;
+    const rows = await tx.query<Row>(
+      select +
+        ` AND ($5::boolean OR s.next_check_at IS NOT NULL)
+      ORDER BY t.created_at,t.id LIMIT 51 OFFSET $6`,
+      [...params(s), input.includeClosed ?? false, offset],
+    );
+    return offsetPage(rows.rows, offset);
+  }
+  if (input.action === "get") return { task: await load(tx, s, input.taskId) };
+  if (input.action === "history") {
+    const r = await load(tx, s, input.taskId);
+    const offset = input.offset ?? 0;
+    const result = await tx.query(
+      `SELECT actor_id,action,recorded_at,receipt_id,details FROM shepherd_history
+      WHERE task_id=$1 ORDER BY recorded_at DESC,id LIMIT 51 OFFSET $2`,
+      [r.id, offset],
+    );
+    return offsetPage(result.rows, offset);
+  }
+  await lock(tx, s);
+  if (input.action === "create") return createTask(tx, s, input, now);
+  const r = await load(tx, s, input.taskId, true);
+  if (r.revision !== input.revision) fail("revision_conflict");
+  const d = r.details;
+  const wasClosed = closed(r);
+  if (wasClosed !== (input.action === "reopen")) fail("invalid_task_state");
+  let receipt: string | undefined;
+  if (input.action === "reopen") {
+    await requireOpenParent(tx, s, r);
+    await claim(tx, s, r);
+    freshAssignment(r);
+  } else if (input.action === "close") {
+    if (pending(r) || d.ownerRequestId || (r.spawn_id && !["failed", "released"].includes(r.spawn_state ?? "")))
+      fail("unresolved_dispatch");
+    await requireNoChildren(tx, r);
+    if (input.outcome === "done") {
+      await requireDependencies(tx, s, r);
+      if (!input.evidence?.length || ((r.pr_url || d.branch) && !d.head) || input.head !== d.head)
+        fail("verification_required");
+      if (
+        r.state === "blocked" ||
+        d.blocker ||
+        d.unresolvedFeedback ||
+        d.staleBranch ||
+        r.ci_state === "failing" ||
+        r.ci_state === "pending"
+      )
+        fail("verification_blocked");
+      d.evidence = input.evidence;
+      d.verifiedAt = now.toISOString();
+    }
+    r.state = input.outcome;
+    r.result_summary = input.note;
+    r.next_check_at = null;
+    await tx.query("DELETE FROM shepherd_claims WHERE task_id=$1", [r.id]);
+  } else if (input.action === "reassign") {
+    if (pending(r) || d.ownerRequestId || (r.spawn_id && !["released", "failed"].includes(r.spawn_state ?? "")))
+      fail("unresolved_dispatch");
+    freshAssignment(r);
+    r.owner_agent_id = input.owner.id;
+    r.owner_agent_name = input.owner.name;
+  } else if (input.action === "reserve_dispatch") {
+    if (!r.owner_agent_id || (r.spawn_id && !["failed", "released"].includes(r.spawn_state ?? "")))
+      fail("manual_owner_required");
+    await reserve(tx, s, r, now, "manual");
+  } else if (input.action === "receipt") {
+    if (d.dispatch?.kind !== "manual" || d.dispatch.id !== input.dispatchId || !pending(r)) fail("dispatch_changed");
+    if (input.delivery === "sent" && !input.messageId) fail("missing_message_id");
+    receipt = input.messageId;
+    d.dispatch = { ...d.dispatch!, state: input.delivery, receipt };
+    if (!d.sequence) r.state = input.delivery === "sent" ? "waiting" : "blocked";
+  } else {
+    if (input.followedUp) {
+      if (d.ownerRequestId || input.ownerRequestId || pending(r) || d.followUps >= 2 || !r.owner_agent_id)
+        fail("follow_up_refused");
+      d.followUps++;
+      receipt = input.followedUp;
+    }
+    if (input.head && input.review && input.head !== input.review.head) fail("head_mismatch");
+    const head = input.review?.head ?? input.head;
+    if (head && head !== d.head) {
+      d.head = head;
+      delete d.approvalRef;
+      r.state = "active";
+      r.ci_state = null;
+      await tx.query("UPDATE relay_tasks SET ci_state=NULL,pr_state=NULL,pr_checked_at=NULL WHERE id=$1", [r.id]);
+    } else if (input.state) r.state = input.state;
+    if (input.review) {
+      const review = input.review;
+      const url = `https://github.com/${s.repo}/pull/${review.pullNumber}`;
+      if (r.pr_url && !d.resources.includes("pr:" + review.pullNumber)) fail("pull_mismatch");
+      if (!r.pr_url) {
+        const resource = "pr:" + review.pullNumber;
+        await claim(tx, s, r, [resource]);
+        d.resources.push(resource);
+      }
+      d.unresolvedFeedback = review.unresolvedFeedback;
+      await tx.query("UPDATE relay_tasks SET pr_url=$2,pr_state=$3,ci_state=$4,pr_checked_at=$5 WHERE id=$1", [
+        r.id,
+        url,
+        review.prState,
+        review.ciState,
+        now,
+      ]);
+    }
+    if (input.staleBranch !== undefined) d.staleBranch = input.staleBranch;
+    if (input.approvalRef) d.approvalRef = input.approvalRef;
+    if (input.ownerRequestId !== undefined) {
+      if (d.ownerRequestId && input.ownerRequestId && d.ownerRequestId !== input.ownerRequestId)
+        fail("owner_request_pending");
+      d.ownerRequestId = input.ownerRequestId;
+    }
+    if (input.blocker !== undefined) d.blocker = input.blocker;
+    if (input.everyMinutes) d.everyMinutes = input.everyMinutes;
+    if (input.priority) d.priority = input.priority;
+    if (input.dueAt !== undefined) r.due_at = input.dueAt ? new Date(input.dueAt) : null;
+    d.lastCheckedAt = now.toISOString();
+    r.next_step = input.nextStep;
+  }
+  if (input.action !== "close") {
+    r.next_check_at =
+      input.action === "check" && input.nextCheckAt ? new Date(input.nextCheckAt) : after(now, d.everyMinutes);
+    if (+r.next_check_at <= +now) fail("future_checkpoint_required");
+    if (r.state === "review" && input.action === "receipt") r.next_check_at = now;
+  }
+  await save(tx, s, r, now);
+  await audit(tx, s, r, now, input.action, input, receipt);
+  return { task: await load(tx, s, r.id) };
+}
+
+async function reserve(tx: SqlExecutor, s: LedgerScope, r: Row, now: Date, kind: Dispatch["kind"]) {
+  if (
+    closed(r) ||
+    r.state === "review" ||
+    r.state === "blocked" ||
+    r.details.ownerRequestId ||
+    r.details.blocker ||
+    (r.details.dispatch && r.details.dispatch.state !== "failed")
+  )
+    fail("dispatch_refused");
+  await requireOpenParent(tx, s, r);
+  await requireDependencies(tx, s, r);
+  r.details.dispatch = { kind, id: randomUUID(), state: "sending", startedAt: now.toISOString() };
+  r.state = "waiting";
+}
+const report = z
+  .object({
+    taskId: uuid,
+    senderId: key,
+    messageId: key,
+    generation: z.number().int().positive(),
+    sequence: z.number().int().positive(),
+    status: z.enum(["active", "blocked", "done", "failed"]),
+    note,
+  })
+  .strict();
+/** Private ingestion only. The router supplies the original message and
+ * immutable sender IDs from a verified event, never from report text. */
+export async function recordLedgerReport(tx: SqlExecutor, s: LedgerScope, raw: unknown, now: Date) {
+  const input = report.parse(raw);
+  await lock(tx, s);
+  const r = await load(tx, s, input.taskId, true);
+  const d = r.details;
+  if (
+    closed(r) ||
+    r.owner_agent_id !== input.senderId ||
+    d.generation !== input.generation ||
+    input.sequence <= d.sequence
+  )
+    fail("invalid_report");
+  d.sequence = input.sequence;
+  d.followUps = 0;
+  d.lastHeardAt = now.toISOString();
+  r.state = input.status === "done" ? "review" : input.status === "active" ? "active" : "blocked";
+  r.next_check_at = r.state === "active" ? after(now, d.everyMinutes) : now;
+  await save(tx, s, r, now);
+  await audit(tx, s, r, now, "report", input, input.messageId, input.senderId);
+  return { taskId: r.id, state: r.state, revision: r.revision };
+}
+
+type Reminder = { taskId: string; reason: string; revision: number };
+function reason(r: Row, now: Date): string {
+  const d = r.details;
+  if (pending(r)) return "reconcile_dispatch";
+  if (d.ownerRequestId) return "check_owner_inbox";
+  if (r.spawn_state === "failed" && d.dispatch?.kind === "spawn") return "worker_failed";
+  if (d.dispatch?.state === "failed") return "dispatch_failed";
+  if (r.task_unconfirmed && r.spawn_state === "ready") return "confirm_task";
+  if (r.ci_state === "failing") return "ci_failed";
+  if (d.unresolvedFeedback) return "address_feedback";
+  if (d.staleBranch) return "stale_branch";
+  if (r.state === "review") return "verify_completion";
+  if (d.followUps >= 2) return "escalate";
+  if (r.state === "blocked" || d.blocker) return "unblock";
+  if (r.due_at && +r.due_at <= +now) return "overdue";
+  if (r.pr_url) return "refresh_pull";
+  if (d.branch) return "check_branch";
+  return r.owner_agent_id ? "follow_up" : "check";
+}
+/** Schedule insertion of the wake in the same transaction. Roll back when
+ * enqueue fails. A bounded retry makes missed callbacks recoverable. */
+export async function sweepLedger(
+  tx: SqlExecutor,
+  s: LedgerScope,
+  now: Date,
+): Promise<{ items: Reminder[]; more: boolean }> {
+  await lock(tx, s);
+  const broken = `(t.status='done' OR s.next_wake_at IS NULL OR EXISTS (
+    SELECT 1 FROM jsonb_array_elements_text(s.details->'resources') u WHERE NOT EXISTS(
+      SELECT 1 FROM shepherd_claims c WHERE c.task_id=t.id AND c.resource=u AND c.repo_id=s.repo_id AND c.workspace_id=t.workspace_id))
+    OR EXISTS(SELECT 1 FROM relay_tasks p WHERE p.id=t.parent_task_id AND p.status='done'))`;
+  const rows = (
+    await tx.query<Row & { broken: boolean }>(
+      `SELECT ${columns},${broken} AS broken ${from} AND s.next_check_at IS NOT NULL
+    AND (s.next_wake_at<=$5 OR (${broken} AND NOT EXISTS(
+      SELECT 1 FROM shepherd_history h WHERE h.task_id=t.id AND h.action='integrity' AND h.recorded_at>$6)))
+    ORDER BY s.next_wake_at,t.id LIMIT 51 FOR UPDATE OF t,s`,
+      [...params(s), now, after(now, -60)],
+    )
+  ).rows;
+  const items: Reminder[] = [];
+  for (const r of rows.slice(0, 50)) {
+    const action = r.broken ? "integrity" : reason(r, now);
+    const item = { taskId: r.id, reason: action, revision: r.revision };
+    items.push(item);
+    await tx.query("UPDATE shepherd_tasks SET next_wake_at=$2 WHERE task_id=$1", [r.id, after(now, 60)]);
+    await audit(tx, s, r, now, action === "integrity" ? "integrity" : "wake", item);
+  }
+  return { items, more: rows.length > 50 };
+}
+
+type Operation = "spawn" | "status" | "release";
+export async function prepareLaunch(
+  tx: SqlExecutor,
+  s: LedgerScope,
+  input: { action: Operation; taskId: string; revision: number },
+  now: Date,
+) {
+  await lock(tx, s);
+  const r = await load(tx, s, input.taskId, true);
+  if (r.revision !== input.revision) fail("revision_conflict");
+  if (input.action === "spawn") {
+    if (r.owner_agent_name || r.spawn_id) fail("task_not_unassigned");
+    await reserve(tx, s, r, now, "spawn");
+    await save(tx, s, r, now);
+    await audit(tx, s, r, now, "reserve_spawn", { dispatchId: r.details.dispatch!.id });
+  }
+  const dispatch = r.details.dispatch;
+  if (!dispatch || dispatch.kind !== "spawn") throw new RelayTaskError(409, "spawn_not_started");
+  if (!r.spawn_id && input.action !== "spawn") {
+    if (input.action !== "status" || !pending(r) || +now - Date.parse(dispatch.startedAt) < 600000)
+      fail("spawn_not_started");
+    // Binding a journal entry requires the exact task revision and dispatch.
+    // Changing revision here fences a launcher delayed before the journal.
+    dispatch.state = "failed";
+    r.state = "open";
+    await save(tx, s, r, now);
+    await audit(tx, s, r, now, "expired_reservation", { dispatchId: dispatch.id });
+    return { task: await load(tx, s, r.id) };
+  }
+  return { binding: { scope: s, dispatchId: dispatch.id, generation: r.details.generation, revision: r.revision } };
+}
+
+/** A launch can commit before the network response is lost. Inspect the
+ * durable journal, never classify an exception alone as a failed delivery. */
+export async function settleLaunch(
+  tx: SqlExecutor,
+  s: LedgerScope,
+  id: string,
+  dispatchId: string,
+  action: Operation,
+  now: Date,
+) {
+  await lock(tx, s);
+  const r = await load(tx, s, id, true);
+  const d = r.details.dispatch;
+  if (!d || d.id !== dispatchId) throw new RelayTaskError(409, "dispatch_changed");
+  const state =
+    !r.spawn_id || r.spawn_state === "failed"
+      ? "failed"
+      : ["ready", "released"].includes(r.spawn_state ?? "")
+        ? "sent"
+        : "uncertain";
+  if (d.state !== state || action === "spawn") {
+    d.state = state;
+    d.receipt = r.spawn_id ?? undefined;
+    if (!closed(r) && !r.details.sequence && r.state === "waiting") {
+      r.state = !r.spawn_id ? "open" : state === "failed" ? "blocked" : "waiting";
+      r.next_check_at = after(now, r.details.everyMinutes);
+    }
+    await save(tx, s, r, now);
+  }
+  await audit(tx, s, r, now, action, { dispatchId, state, spawnId: r.spawn_id, spawnState: r.spawn_state });
+  return { task: await load(tx, s, r.id) };
+}

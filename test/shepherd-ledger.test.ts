@@ -1,0 +1,195 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { migrate } from "../src/migrations.js";
+import { PGliteDatabase } from "./support/harness.js";
+import type { McpContext } from "../src/mcp/context.js";
+import { taskService } from "../src/mcp/relay-tasks.js";
+import { runShepherdDispatch } from "../src/shepherd/dispatch.js";
+import {
+  runLedger,
+  ledgerInput,
+  sweepLedger,
+  recordLedgerReport,
+  prepareLaunch,
+  type LedgerScope,
+} from "../src/shepherd/ledger.js";
+
+test("ledger transactions, dispatch, review and recovery", async (t) => {
+  const db = new PGliteDatabase();
+  t.after(() => db.close());
+  await migrate(db);
+  const s: LedgerScope = {
+    workspaceId: randomUUID(),
+    userId: randomUUID(),
+    agentId: "leader",
+    repo: "acme/app",
+    repoId: "11",
+    agentName: "lead",
+    grantId: randomUUID(),
+    participantId: randomUUID(),
+  };
+  const org = randomUUID();
+  await db.query("INSERT INTO users (id,email,name) VALUES ($1,'user@example.test','User')", [s.userId]);
+  await db.query("INSERT INTO organizations(id,name) VALUES($1,'test')", [org]);
+  await db.query("INSERT INTO organization_memberships(organization_id,user_id,role) VALUES ($1,$2,'owner')", [
+    org,
+    s.userId,
+  ]);
+  await db.query(
+    "INSERT INTO workspaces(id,organization_id,name,relaycast_workspace_id,relaycast_api_key_ciphertext) VALUES($1,$2,'test','rw','dummy')",
+    [s.workspaceId, org],
+  );
+  const now = new Date();
+  const later = (minutes: number) => new Date(+now + minutes * 60000);
+  const run = (raw: unknown, scope = s) => db.transaction((tx) => runLedger(tx, scope, ledgerInput.parse(raw), now));
+  const task = async (raw: unknown) =>
+    (await run(raw)).task as {
+      id: string;
+      revision: number;
+      state: string;
+      details: { dispatch: { id: string }; generation: number };
+    };
+  const sweep = (minutes: number) => db.transaction((tx) => sweepLedger(tx, s, later(minutes)));
+  const create = {
+    action: "create",
+    workKey: "parent",
+    source: "issue 42",
+    title: "track",
+    nextStep: "review",
+    doneWhen: "tests pass",
+  };
+  const parent = await task(create);
+  assert.equal((await run(create)).created, false);
+  assert.equal((await run({ action: "list" })).nextOffset, null);
+  const taskId = parent.id;
+  const get = { action: "get", taskId };
+  for (const field of ["repoId", "agentId", "userId", "workspaceId"])
+    await assert.rejects(run(get, { ...s, [field]: randomUUID() }), /task_not_found/);
+  const finish = { action: "close", outcome: "done", note: "verified", evidence: ["run 442"], revision: 0, taskId };
+  const owner = { name: "worker", id: "a1" };
+  const head = "a".repeat(40);
+  const child = await task({
+    ...create,
+    workKey: "child",
+    parentId: taskId,
+    owner,
+    branch: "dev",
+    claims: ["db"],
+    pullNumber: 12,
+    head,
+  });
+  await assert.rejects(run(finish), /unresolved_children/);
+  for (const fields of [{ branch: "dev" }, { claims: ["db"] }, { pullNumber: 12 }])
+    await assert.rejects(run({ ...create, workKey: "other", ...fields }), /resource_claimed/);
+  const reserve = { action: "reserve_dispatch", taskId: child.id, revision: 0 };
+  const held = await task(reserve);
+  await assert.rejects(run(reserve), /revision_conflict/);
+  const receipt = {
+    action: "receipt",
+    taskId: child.id,
+    revision: 1,
+    dispatchId: held.details.dispatch.id,
+    delivery: "uncertain",
+    note: "timeout",
+  };
+  await run(receipt);
+  await assert.rejects(run({ ...reserve, revision: 2 }), /dispatch_refused/);
+  await assert.rejects(run({ ...finish, taskId: child.id, revision: 2 }), /unresolved_dispatch/);
+  await run({ ...receipt, revision: 2, delivery: "sent", messageId: "ack" });
+  const message = {
+    taskId: child.id,
+    generation: 1,
+    senderId: owner.id,
+    messageId: "report",
+    sequence: 2,
+    status: "done",
+    note: "ready",
+  };
+  const report = (fields: object) => db.transaction((tx) => recordLedgerReport(tx, s, { ...message, ...fields }, now));
+  for (const fields of [{ senderId: "unknown" }, { generation: 2 }])
+    await assert.rejects(report(fields), /invalid_report/);
+  assert.equal((await report({})).state, "review");
+  await assert.rejects(report({ sequence: 1 }), /invalid_report/);
+  await assert.rejects(report({ sequence: 3 }), /duplicate_receipt/);
+  assert.deepEqual((await sweep(0)).items, [{ taskId: child.id, reason: "verify_completion", revision: 4 }]);
+  assert.deepEqual((await sweep(1)).items, []);
+  const accept = { ...finish, taskId: child.id, revision: 4, head };
+  await assert.rejects(run({ ...accept, evidence: undefined }), /verification_required/);
+  await assert.rejects(run({ ...accept, head: "b".repeat(40) }), /verification_required/);
+  await run(accept);
+  await run(finish);
+  const reopen = { action: "reopen", note: "regression", taskId: child.id, revision: 5 };
+  await assert.rejects(run(reopen), /parent_closed/);
+  await run({ ...reopen, taskId, revision: 1 });
+  assert.equal((await task(reopen)).details.generation, 2);
+  await assert.rejects(report({ sequence: 3 }), /invalid_report/);
+  const check = { action: "check", note: "silent", nextStep: "follow up", taskId: child.id };
+  await run({ ...check, revision: 6, followedUp: "ping1" });
+  await run({ ...check, revision: 7, followedUp: "ping2" });
+  await assert.rejects(run({ ...check, revision: 8, followedUp: "ping3" }), /follow_up_refused/);
+  assert.ok((await sweep(16)).items.some((item) => item.reason === "escalate"));
+  await run({ ...check, revision: 8, ownerRequestId: "decision" });
+  await assert.rejects(run({ ...check, revision: 9, ownerRequestId: "another" }), /owner_request_pending/);
+  await assert.rejects(run({ ...check, revision: 9, followedUp: "ping3" }), /follow_up_refused/);
+  const ctx = {
+    workspace: { id: s.workspaceId, relaycastWorkspaceId: "rw" },
+    principal: { userId: s.userId, scopes: ["relay:mcp"] },
+    launch: {},
+    relay: { database: db },
+    oauth: {
+      access: { grantId: s.grantId },
+      lock: async () => {},
+      chatIdentity: {
+        agent_name: s.agentName,
+        agent_remote_id: s.agentId,
+        participant_id: s.participantId,
+        relaycast_workspace_id: "rw",
+      },
+    },
+  } as unknown as McpContext;
+  await assert.rejects(taskService(ctx).update(taskId, { revision: 2, status: "done" }), /managed_task/);
+  const spawn = {
+    action: "spawn" as const,
+    taskId,
+    revision: 2,
+    target_node: "node",
+    cli: "codex",
+    worker_cwd: "/workspace",
+  };
+  await assert.rejects(runShepherdDispatch(ctx, s, spawn, now), /spawn_target_denied/);
+  await assert.rejects(
+    runShepherdDispatch(ctx, { ...s, grantId: "wrong" }, { action: "status", taskId, revision: 2 }, now),
+    /forbidden/,
+  );
+  await db.transaction((tx) => prepareLaunch(tx, s, spawn, now));
+  const status = { action: "status", taskId, revision: 3 };
+  await assert.rejects(runShepherdDispatch(ctx, s, status, now), /spawn_not_started/);
+  assert.equal((await runShepherdDispatch(ctx, s, status, later(11))).task.details.dispatch?.state, "failed");
+  await assert.rejects(run({ ...finish, taskId: child.id, revision: 9, outcome: "failed" }), /unresolved_dispatch/);
+  await run({ ...check, revision: 9, ownerRequestId: null, approvalRef: "decision-result" });
+  await run({ ...finish, taskId: child.id, revision: 10, outcome: "failed" });
+  const patch = await task({
+    ...create,
+    workKey: "patch",
+    dependencies: [child.id],
+    slow: true,
+    dueAt: later(10).toISOString(),
+  });
+  const checked = { action: "check", taskId: patch.id, note: "checked", nextStep: "fix" };
+  const review = { source: "checks", head, pullNumber: 12, ciState: "failing", prState: "open", unresolvedFeedback: 1 };
+  await run({ ...checked, revision: 0, review });
+  assert.ok((await sweep(11)).items.some((x) => x.taskId === patch.id && x.reason === "ci_failed"));
+  await assert.rejects(run({ ...finish, taskId: patch.id, revision: 1, head }), /unresolved_dependency/);
+  await assert.rejects(run({ ...reopen, revision: 11 }), /resource_claimed/);
+  await run({ ...finish, taskId: patch.id, revision: 1, outcome: "dropped" });
+  await run({ ...reopen, revision: 11 });
+  await run({ ...check, revision: 12, review });
+  await assert.rejects(run({ ...accept, revision: 13 }), /verification_blocked/);
+  await run({ ...check, revision: 13, review: { ...review, ciState: "passing", unresolvedFeedback: 0 } });
+  await run({ ...accept, revision: 14 });
+  await run({ ...reopen, taskId: patch.id, revision: 2 });
+  await db.query("DELETE FROM shepherd_claims WHERE task_id=$1 AND resource='pr:12'", [patch.id]);
+  assert.ok((await sweep(2)).items.some((x) => x.taskId === patch.id && x.reason === "integrity"));
+  assert.equal((await sweep(2)).items.length, 0);
+});
