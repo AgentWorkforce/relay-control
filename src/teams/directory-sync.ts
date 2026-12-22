@@ -1,4 +1,5 @@
 import type { Database, SqlExecutor } from "../database.js";
+import { removeGuestsFromDirectoryInTx } from "../group-directory/store.js";
 
 /**
  * Team → workspace directory synchronization (docs/team-scoped-sessions.md).
@@ -12,7 +13,8 @@ import type { Database, SqlExecutor } from "../database.js";
  *   in organization_team_assignments) plus its extra access members;
  * - the internal-members group: every non-guest member of the organization.
  *
- * Guests are never enrolled. A team's group is created once and never reused:
+ * Guests are never enrolled, and a guest found in the directory is removed from
+ * it (every group, manual ones too). A team's group is created once and never reused:
  * archiving the team retires its group (Relaygate keeps the gid tombstoned) and
  * the mapping row stays, so a later team never inherits it. Groups that no team
  * maps to (named groups an administrator made) are left alone.
@@ -139,6 +141,9 @@ export async function syncTeamDirectory(
 
     await tx.query("INSERT INTO workspace_directory_heads (workspace_id) VALUES ($1) ON CONFLICT DO NOTHING", [workspaceId]);
     await tx.query("SELECT version FROM workspace_directory_heads WHERE workspace_id = $1 FOR UPDATE", [workspaceId]);
+    // Guests leave the directory entirely, manual groups included, not only the
+    // synced groups below (a demotion already does this; this repairs a stray row).
+    await removeGuestsFromDirectoryInTx(tx, workspaceId);
 
     // The internal-members group, created once, and again if it was retired.
     const member = (await tx.query<{ group_id: string; active: boolean | null }>(
