@@ -236,6 +236,7 @@ async function world(t: test.TestContext) {
     directory: async () => ({ gidOf, directoryVersion: gate.directoryVersion }),
   });
   const designGid = gidOf.get(groups.get(design.id)!.toLowerCase())!;
+  const memberGid = member.rows[0] ? gidOf.get(member.rows[0].group_id.toLowerCase())! : null;
   // History time moves on: an event accepted "now" is after every change above.
   await new Promise((resolve) => setTimeout(resolve, 5));
   const event = (overrides: Partial<SessionCreatedEvent> = {}): SessionCreatedEvent => ({
@@ -280,7 +281,7 @@ async function world(t: test.TestContext) {
       if (!(await engine.runDue())) return;
     }
   };
-  return { db, org, ws, people, design, finance, designGid, gate, engine, event, keyOf, intent, obligations, deliver, manual, patch, recoverAll, teams };
+  return { db, org, ws, people, design, finance, designGid, memberGid, gate, engine, event, keyOf, intent, obligations, deliver, manual, patch, recoverAll, teams };
 }
 
 const policyOf = (gate: FakeGate, id: string) => gate.sessions.get(id)!.policy;
@@ -386,13 +387,9 @@ test("single_team: an uploader in no team gets the workspace default, recorded w
   assert.equal(intent.decision_inputs!.reason, "no_team");
   assert.deepEqual(intent.decision_inputs!.teamsAt, []);
   assert.deepEqual(intent.decision_inputs!.setting, { teamSync: true, defaultAudience: "single_team" });
-  // The same members group a `workspace` setting writes, and only that.
-  const member = await w.db.query<{ group_id: string }>("SELECT group_id FROM workspace_member_directory_groups WHERE workspace_id = $1", [w.ws]);
-  assert.ok(member.rows[0]);
-  const acl = policyOf(w.gate, e.canonical_session_id).acl;
-  assert.equal(acl.length, 1);
-  assert.equal(acl[0]!.perm, "r");
-  assert.notEqual(acl[0]!.gid, w.designGid);
+  // The internal-members group a `workspace` setting writes, and only that.
+  assert.ok(w.memberGid !== null && w.memberGid !== w.designGid);
+  assert.deepEqual(policyOf(w.gate, e.canonical_session_id).acl, [{ gid: w.memberGid, perm: "r" }]);
   assert.equal(w.gate.writes.filter((x) => x.kind === "default").length, 1);
 
   // Same result as default_audience `workspace` for the same uploader.
@@ -420,6 +417,48 @@ test("single_team: one team gives that team, two give private, a guest in no tea
     if (decision === "teams") assert.deepEqual(policyOf(w.gate, e.canonical_session_id).acl, [{ gid: w.designGid, perm: "r" }]);
     else assert.deepEqual(policyOf(w.gate, e.canonical_session_id), PRIVATE);
   }
+});
+
+test("single_team, in no team: membership as of accepted_at still keeps these private, never the workspace", async (t) => {
+  const w = await world(t);
+  const later = () => new Promise((resolve) => setTimeout(resolve, 5));
+  const join = async (role: string) => {
+    const id = randomUUID();
+    await w.db.query("INSERT INTO users(id,email,name) VALUES ($1,$2,$3)", [id, `${id}@example.test`, "late"]);
+    await w.db.query("INSERT INTO organization_memberships(organization_id,user_id,role) VALUES ($1,$2,$3)", [w.org, id, role]);
+    return id;
+  };
+  const expectPrivate = async (creator: string, acceptedAt: string, reason: string) => {
+    const e = w.event({ creator_user_id: creator, accepted_at: acceptedAt });
+    w.gate.create(e.canonical_session_id, w.ws);
+    assert.equal((await w.deliver(e)).body.decision, "private", reason);
+    const intent = (await w.intent(w.keyOf(e)))!;
+    assert.equal(intent.state, "private", reason);
+    assert.equal(intent.reason, reason);
+    assert.deepEqual(policyOf(w.gate, e.canonical_session_id), PRIVATE, reason);
+  };
+
+  // (a) A member in no team at accepted_at, removed from the org since.
+  const formerAt = new Date().toISOString();
+  await later();
+  await w.db.query("DELETE FROM organization_memberships WHERE organization_id = $1 AND user_id = $2", [w.org, w.people.solo!]);
+  await expectPrivate(w.people.solo!, formerAt, "creator_not_member");
+
+  // (b) Joined the org (as a member, in no team) only after accepted_at.
+  const beforeJoin = new Date().toISOString();
+  await later();
+  const newcomer = await join("member");
+  await expectPrivate(newcomer, beforeJoin, "creator_not_member_at_accepted_at");
+
+  // (c) A guest at accepted_at, a member (in no team) now.
+  const promoted = await join("guest");
+  await later();
+  const asGuest = new Date().toISOString();
+  await later();
+  await w.db.query("UPDATE organization_memberships SET role = 'member' WHERE organization_id = $1 AND user_id = $2", [w.org, promoted]);
+  await expectPrivate(promoted, asGuest, "guest");
+
+  assert.equal(w.gate.writes.length, 0);
 });
 
 test("single_team with team sync off: an uploader in no team stays private", async (t) => {
