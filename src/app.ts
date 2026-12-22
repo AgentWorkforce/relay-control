@@ -159,6 +159,7 @@ import { isAmpPath } from "./amp/routes.js";
 import { createEventsShimRoutes, isEventsShimPath } from "./events-shim/routes.js";
 import { createAgentWakeHandler, isAgentWakePath } from "./agent-wake/routes.js";
 import { createAssistantRoutes, isAssistantPath } from "./assistants/routes.js";
+import { isAssistantPage, serveAssistantPage } from "./assistants/pages.js";
 import { createHostedAssistants } from "./assistants/setup.js";
 import type { AgentLinkDeps } from "./events-shim/agent-link.js";
 import { PostgresEventsShimStore } from "./events-shim/store.js";
@@ -2527,6 +2528,11 @@ export function createApp(input: {
     // Agent wake webhooks: 404 before any authentication while off.
     if (isAgentWakePath(path)) {
       if (await agentWake(request, response, path, method, { workspaceAccess, bearer, json })) return;
+    }
+    // The customer's own assistant pages: static shells that read the owner routes below.
+    if (isAssistantPage(publicPath)) {
+      if (!assistants || method !== "GET" || !serveAssistantPage(response, publicPath)) throw new HttpError(404, "not_found", "Route not found");
+      return;
     }
     // Personal assistant API: 404 before any authentication while the feature is off.
     if (isAssistantPath(path)) {
