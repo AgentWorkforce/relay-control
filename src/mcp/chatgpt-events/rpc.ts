@@ -281,11 +281,14 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       ] };
     });
     sdk.registerTool("get_recent_events", {
-      description: "Read recent Relay messages for this chat's identity.",
-      inputSchema: { limit: z.number().int().min(1).max(100).default(20) },
+      description: "List recent Agent Relay events with full message text, oldest first. Pass since as an event cursor or ISO timestamp to read newer events. Scheduled routines pass scheduled=true; polling_active=false means the schedule is disconnected and should stop.",
+      inputSchema: { limit: z.number().int().min(1).max(50).default(20),
+        since: z.string().trim().min(1).max(1024).optional(), scheduled: z.boolean().optional(),
+        agent: z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/).optional() },
       annotations: { readOnlyHint: true },
-    }, async ({ limit }) => {
-      return toolResult({ events: await service.recent(oauth, session, relay, limit) });
+    }, async input => {
+      try { return toolResult(await service.recent(oauth, session, relay, input)); }
+      catch (error) { return identityError(error instanceof ChatEventsError ? error.message : "Could not list events."); }
     });
 
     if (oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE)) registerShepherdTools(sdk,context,service,session);

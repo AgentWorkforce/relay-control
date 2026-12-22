@@ -9,10 +9,11 @@ import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { encryptSecret, hashSecret } from "../src/crypto.js";
 import { CHATGPT_CALLBACK_REFUSED } from "../src/mcp/chatgpt-events/callback.js";
-import { deliveryAttemptLimit, deliveryRetryDelay, MAX_DELIVERY_ATTEMPTS, SHEPHERD_DELIVERY_ALERT_MS } from "../src/mcp/chatgpt-events/protocol.js";
+import { chatSessionHash, deliveryAttemptLimit, deliveryRetryDelay, MAX_DELIVERY_ATTEMPTS, SHEPHERD_DELIVERY_ALERT_MS } from "../src/mcp/chatgpt-events/protocol.js";
 import { ChatEventsWorker } from "../src/mcp/chatgpt-events/worker.js";
 import { ShepherdReconciler } from "../src/shepherd/reconcile.js";
-import type { StoredRelayEvent } from "../src/mcp/chatgpt-events/service.js";
+import { ChatEvents, type StoredRelayEvent } from "../src/mcp/chatgpt-events/service.js";
+import { McpOAuthConnection } from "../src/mcp/oauth/admission.js";
 import { acceptProviderEnvelope, PROVIDER_EVENTS_PATH } from "../src/mcp/chatgpt-events/provider-ingest.js";
 import { githubPullRequestEventFrom } from "../src/mcp/chatgpt-events/github-pull-request.js";
 import { slackMessageCreatedEventFrom } from "../src/mcp/chatgpt-events/slack-message.js";
@@ -38,7 +39,7 @@ const BOOTSTRAP_TOKEN = "fake-bootstrap-token-at-least-thirty-two-bytes";
 
 type Subscription = { id: string; agent_name: string; status: string; chat_identity_id: string | null };
 type Check = { id: string; subscription_id: string; check_trigger: string };
-type Callback = { signature?: string; subscriptionHeader: string | null; path: string; eventId: string; name: string; data: { identityCheck?: boolean; messageId: string } };
+type Callback = { cursor?: string; signature?: string; subscriptionHeader: string | null; path: string; eventId: string; name: string; data: { identityCheck?: boolean; messageId: string } };
 
 async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp"], taskGithubFetch?: typeof fetch,
   shepherdReadApp?: SelfhostConfig["shepherdReadApp"]) {
@@ -159,7 +160,12 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
   const dm = async (to: string, text: string, from = "sender") => cast.sendDirectMessage({
     token: (world.agents.get(from) ?? world.addAgent(from, {})).token, to, text, idempotencyKey: randomUUID(),
   });
-  return { signing, shepherds, verification, rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base,
+  const connection = async () => {
+    const access = await sessions.resolveAccessToken(pair.accessToken, protocol.mcpResourceUrl(PATH));
+    assert.ok(access);
+    return new McpOAuthConnection(access, pair.accessToken, { tenancyMode: "multi", requiredScope: "relay:events", now: () => now });
+  };
+  return { signing, shepherds, verification, rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base, connection,
     clock: () => now, advance: (ms = 1_000) => { now = new Date(now.getTime() + ms); } };
 }
 
@@ -1723,6 +1729,61 @@ test("unexpected RPC errors log only a safe method, stage and static error class
   } finally { console.error = original; }
 });
 
+test("event reads expose stable sequence cursors, oldest-first pages and full text", async t => {
+  const f = await fixture(t);
+  await f.subscribe("read-cursors");
+  for (const text of ["first", "second", "third"]) {
+    await f.dm(DEFAULT_AGENT, text);
+    await f.worker.runOnce();
+    f.advance();
+  }
+  await f.database.query(`UPDATE mcp_chat_events SET payload = jsonb_set(payload, '{recordRef}', $1::jsonb)`,
+    [{ path: "/private/provider-record" }]);
+  const latest = await f.tool("get_recent_events", { limit: 2 });
+  assert.ok(latest.events.every((event: Record<string, unknown>) => !Object.hasOwn(event, "recordRef")));
+  assert.deepEqual(latest.events.map((event: { text: string }) => event.text), ["second", "third"]);
+  assert.match(latest.cursor, /^\d+$/);
+  const first = f.callbacks[0]!;
+  assert.match(first.cursor!, /^\d+$/);
+  const firstRead = await f.get(first.eventId);
+  assert.ok(Number(first.cursor) < Number(firstRead.cursor), "webhook cursor is a settled watermark, event read cursor is its own position");
+  const after = await f.tool("get_recent_events", { since: firstRead.cursor });
+  assert.deepEqual(after.events.map((event: { text: string }) => event.text), ["second", "third"]);
+  assert.equal(after.cursor, latest.cursor);
+  const empty = await f.tool("get_recent_events", { since: latest.cursor });
+  assert.deepEqual(empty, { events: [], cursor: latest.cursor });
+  const scheduled = await f.tool("get_recent_events", { scheduled: true, since: latest.cursor });
+  assert.equal(scheduled.polling_active, false);
+  assert.deepEqual(scheduled.events, []);
+  assert.equal(scheduled.cursor, latest.cursor);
+  for (const args of [{ since: "not-a-cursor" }, { agent: "someone-else" }]) {
+    const refused = await f.rpc("tools/call", { name: "get_recent_events", arguments: args });
+    assert.equal(refused.isError, true);
+  }
+
+});
+
+
+test("webhook cursors never pass an older delivery that is still retrying", async t => {
+  const f = await fixture(t);
+  await f.subscribe("safe-cursor");
+  f.callback.status = 503;
+  await f.dm(DEFAULT_AGENT, "first is still owed");
+  await f.worker.runOnce();
+  const first = f.callbacks.at(-1)!;
+  f.callback.status = 202;
+  await f.dm(DEFAULT_AGENT, "second arrives");
+  await f.worker.runOnce();
+  const second = f.callbacks.at(-1)!;
+  assert.equal(second.cursor, first.cursor);
+  const after = await f.tool("get_recent_events", { since: second.cursor });
+  assert.equal(after.events.length, 2);
+  assert.equal(after.events[0].eventId, first.eventId, "resuming at the webhook watermark includes the owed event");
+  f.advance(5_000);
+  await f.worker.deliver();
+  assert.equal(f.callbacks.at(-1)!.eventId, first.eventId);
+});
+
 
 test("callback verification holds no SQL transaction and refuses an in-flight subscription change", async t => {
   const f = await fixture(t);
@@ -1814,6 +1875,27 @@ test("a repeated delivery error during verification still requires a fresh proof
   assert.equal(out.error.code, -32012);
   assert.equal(out.error.data.retryable, true);
   assert.equal(f.callbacks.length, 2);
+});
+
+
+test("cursor event reads retain the assigned repository fence after source narrowing", async t => {
+  const f = await providerFixture(t);
+  await f.name("work", "gpt-repo-example");
+  for (const repo of ["acme/repo", "acme/other"]) {
+    await f.sub("github.pull_request", { repo }, repo.slice(5), "work");
+    assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId, { sourceId: repo,
+      fields: { repo, pullNumber: 7, event: "pull_request", action: "opened", messageId: repo } })), [202, { queued: 1 }]);
+  }
+  const before = await f.tool("get_recent_events", {}, "work");
+  assert.equal(before.events.length, 2);
+  const other = before.events.find((e: { data: { repo: string } }) => e.data.repo === "acme/other");
+  const { enrollment } = await f.tool("relay_events_status", {}, "work");
+  f.shepherds.push(...parseShepherds(JSON.stringify([{ ...enrollment, repo: "acme/repo", repoId: "42" }])));
+  for (const args of [{}, { since: "0" }, { since: "2000-01-01T00:00:00.000Z" }]) {
+    const after = await f.tool("get_recent_events", args, "work");
+    assert.deepEqual(after.events.map((e: { data: { repo: string } }) => e.data.repo), ["acme/repo"]);
+  }
+  assert.equal((await f.rpc("tools/call", { name: "get_event", arguments: { eventId: other.eventId } }, "work")).isError, true);
 });
 
 async function shepherdFixture(t: test.TestContext) {
@@ -2012,4 +2094,23 @@ test("provider connection routing is stored without adding a public payload fiel
   const recent = await f.tool("get_recent_events", {}, "work");
   assert.equal(recent.events.length, 2);
   for (const event of recent.events) assert.ok(!("providerConnectionId" in event) && !("connectionId" in event.data));
+});
+
+test("direct recent reads refuse a changed shepherd assignment without advancing the cursor", async t => {
+  const f = await shepherdFixture(t);
+  await f.sub("github.pull_request", { repo: "acme/repo" }, "direct-recent", "work");
+  assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId, { sourceId: "direct-recent",
+    fields: { repo: "acme/repo", pullNumber: 7, event: "pull_request", action: "opened" } })), [202, { queued: 1 }]);
+  const oauth = await f.connection();
+  const service = new ChatEvents(f.database, KEYRING, f.clock, true, undefined, f.shepherds);
+  const session = chatSessionHash({ _meta: { "openai/session": "work" } }, new Headers());
+  const read = () => service.recent(oauth, session, "fake-workspace", { limit: 50, since: "0" });
+  assert.equal((await read()).events.length, 1);
+  for (const change of [{ agentId: "replacement-agent" }, { agentName: "replacement-name" }, { identityId: randomUUID() },
+    { grantId: randomUUID() }, { userId: randomUUID() }, { workspaceId: randomUUID() }]) {
+    f.shepherds[0] = { ...f.binding, ...change };
+    assert.deepEqual(await read(), { events: [], cursor: "0" }, JSON.stringify(change));
+  }
+  f.shepherds[0] = f.binding;
+  assert.equal((await read()).events.length, 1);
 });

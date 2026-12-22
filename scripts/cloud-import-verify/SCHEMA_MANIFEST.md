@@ -296,6 +296,11 @@ by the documented disposable PostgreSQL15 harness on T7. Its complete diff is
 three added columns and the0153 migration hash; no existing schema object or
 migration hash changed. The focused synthetic verifier passes against it.
 
+0150 adds eleven catalogue entries for the event-position table, its sequence,
+constraints/indexes, function and insert trigger. Its candidate came from the
+isolated PostgreSQL15 harness on T7. No prior schema entry or migration hash
+changed; the focused synthetic verifier passes against the updated manifest.
+
 0156 adds first-known delivery failure age in `mcp_chat_event_failures`: six
 catalogue objects (one table, two columns, two constraints and one index).
 Its event foreign key cascades on journal retention or grant deletion. The

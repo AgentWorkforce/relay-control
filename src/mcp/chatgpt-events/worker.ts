@@ -484,8 +484,13 @@ export class ChatEventsWorker {
 
   private async claim(tx: SqlExecutor, now: Date) {
     return (await tx.query<Claim>(`WITH due AS (
-      SELECT d.event_id, d.subscription_id, e.payload, e.grant_id, e.participant_id, s.destination_ciphertext, s.chat_identity_id
+      SELECT d.event_id, d.subscription_id, e.payload || jsonb_build_object('cursor',
+        coalesce((SELECT (min(owed_position.seq) - 1)::text FROM mcp_chat_event_deliveries owed
+          JOIN mcp_chat_event_positions owed_position ON owed_position.event_id = owed.event_id
+          WHERE owed.subscription_id = s.id AND owed.status IN ('pending', 'sending')), positions.seq::text)) AS payload,
+        e.grant_id, e.participant_id, s.destination_ciphertext, s.chat_identity_id
       FROM mcp_chat_event_deliveries d JOIN mcp_chat_events e ON e.id = d.event_id
+      JOIN mcp_chat_event_positions positions ON positions.event_id = e.id
       JOIN mcp_chat_event_subscriptions s ON s.id = d.subscription_id AND s.grant_id = e.grant_id
       ${AVAILABLE_INBOX}
       AND e.participant_id = p.id AND d.status IN ('pending', 'sending') AND d.next_attempt_at <= $1 AND d.attempts < CASE WHEN e.payload->>'name' = 'relay.message'
