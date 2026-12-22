@@ -32,10 +32,16 @@ accept either field independently. Omit a field to keep the harness default.
 Model IDs start with an ASCII letter or digit and have at most 128 characters.
 Dots, underscores and hyphens are allowed. Except for Codex, IDs may also
 contain colons, slashes and the at sign. Only Claude accepts the `[1m]` suffix.
+On the [native Relay node](https://github.com/AgentWorkforce/relay/pull/2522),
 OpenCode uses `provider/model` and treats effort as a variant. Grok, Muse
 and Antigravity (`agy`) use launch flags. Devin needs a session that offers
-the requested effort. Factory Droid managed launches remain disabled pending
-MCP startup isolation.
+the requested effort. The native node blocks managed Factory Droid launches
+until it can isolate MCP startup. The service follows the target's declarations
+so a node that resolves the isolation issue can offer Droid without a server change.
+
+An empty effort list allows model-only overrides. Duplicate capabilities for
+the same CLI suppress its per-harness declaration. Check for duplicate entries
+in the node's registration if the expected declaration is missing.
 
 Unsupported target selections return `spawn_model_options_unsupported`.
 Actual availability depends on the model and account.

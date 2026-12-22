@@ -418,10 +418,6 @@ export function modelOptionsError(input: { cli: string; model?: string; reasonin
   if (input.cli === "codex" && input.model && !/^[A-Za-z0-9][A-Za-z0-9._-]*$/.test(input.model))
     return "Invalid Codex model ID. Use letters, digits, dots, underscores or hyphens.";
   if (input.cli !== "claude" && input.model?.includes("[")) return "Only Claude accepts the [1m] suffix.";
-  if (input.cli === "codex" && input.reasoning_effort && !["low", "medium", "high", "xhigh", "max", "ultra", "persistent"].includes(input.reasoning_effort))
-    return "Unsupported Codex reasoning_effort.";
-  if (input.cli === "claude" && input.reasoning_effort && !["low", "medium", "high", "xhigh", "max"].includes(input.reasoning_effort))
-    return "Claude reasoning_effort must be low, medium, high, xhigh or max.";
   return undefined;
 }
 
@@ -604,7 +600,10 @@ export function relaySpawnService(context: Pick<McpContext, "authMode" | "role" 
           return !input.reasoning_effort || options[input.cli]!.reasoning_efforts.includes(input.reasoning_effort);
         }
         // The original node-wide v1 flag only covered Claude and Codex.
-        return node?.modelOptionsSupported === true && (input.cli === "claude" || input.cli === "codex");
+        if (!node?.modelOptionsSupported || (input.cli !== "claude" && input.cli !== "codex")) return false;
+        const legacy = input.cli === "claude" ? ["low", "medium", "high", "xhigh", "max"]
+          : ["low", "medium", "high", "xhigh", "max", "ultra", "persistent"];
+        return !input.reasoning_effort || legacy.includes(input.reasoning_effort);
       };
       const supportsOptions = (node?: RelaySpawnTarget) =>
         supportsModel(node) && (!input.approval_profile || node?.approvalProfilesSupported);
