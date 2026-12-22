@@ -51,7 +51,10 @@ const eventEnvelope = z.object({
   truncated: z.boolean().optional(),
   detail: z.record(z.string(), z.unknown()).optional(),
   recordRef: z.object({
-    id: z.string().max(512).optional(), url: z.string().max(EVENT_LIMITS.recordRefUrlChars).optional(), path: z.string().max(4_096).optional(),
+    // The publisher measures UTF-16 units; zod .max() measures Unicode code points.
+    id: z.string().max(512).optional(),
+    url: z.string().refine(url => url.length <= EVENT_LIMITS.recordRefUrlChars).optional(),
+    path: z.string().max(4_096).optional(),
   }).optional(),
 });
 
