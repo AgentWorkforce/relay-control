@@ -1,7 +1,7 @@
 import { parseShepherds, type ShepherdBinding } from "../src/shepherd/bindings.js";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { createHmac, randomUUID } from "node:crypto";
+import { createHmac, generateKeyPairSync, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import test from "node:test";
 import { createApp } from "../src/app.js";
@@ -34,7 +34,8 @@ type Subscription = { id: string; agent_name: string; status: string; chat_ident
 type Check = { id: string; subscription_id: string; check_trigger: string };
 type Callback = { subscriptionHeader: string | null; path: string; eventId: string; name: string; data: { identityCheck?: boolean; messageId: string } };
 
-async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp"], taskGithubFetch?: typeof fetch) {
+async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp"], taskGithubFetch?: typeof fetch,
+  shepherdReadApp?: SelfhostConfig["shepherdReadApp"]) {
   const database = new PGliteDatabase();
   t.after(() => database.close());
   await migrate(database);
@@ -100,6 +101,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
     return new Response(null, { status: 202 });
   } });
   const config: SelfhostConfig = {
+    shepherdReadApp,
     databaseUrl: "unused", publicBaseUrl: ORIGIN, dashboardUrl: ORIGIN,
     relaycastUrl: "http://fake-relay.test", relaycastPublicUrl: "https://cast.example.test",
     relayhistoryUrl: "http://unused-history.test", relayhistoryPublicUrl: "https://history.example.test",
@@ -174,6 +176,42 @@ test("observation chats read scoped GitHub evidence with launch disabled", async
   assert.deepEqual(calls, []);
   assert.equal((await f.tool(request.name, request.arguments, "lead")).evidence.default_branch, "main");
   assert.deepEqual(calls, ["https://api.github.com/repositories/12"]);
+});
+
+test("a configured observation chat uses only its pinned installation token, including on failure", async t => {
+  const allowlist: { workspaceId: string; repoId: string; repo: string }[] = [];
+  const calls: string[] = [];
+  const credentials = "test-installation-credential";
+  const f = await fixture(t, undefined, async (url, init) => {
+    const path = new URL(String(url)).pathname;
+    calls.push(path);
+    const authorization = new Headers(init?.headers).get("authorization");
+    if (path === "/app/installations/42/access_tokens") {
+      const body = JSON.parse(String(init?.body));
+      assert.deepEqual(body.repository_ids, [12]);
+      assert.ok(Object.values(body.permissions).every(permission => permission === "read"));
+      return Response.json({ permissions: body.permissions, token: credentials,
+        expires_at: new Date(Date.now() + 1800000).toISOString() }, { status: 201 });
+    }
+    assert.equal(authorization, "Bearer " + credentials);
+    if (path === "/installation/repositories") return Response.json({ total_count: 1, repositories: [{ id: 12 }] });
+    assert.equal(path, "/repositories/12");
+    return Response.json({ id: 12, full_name: "example/repo" });
+  }, { appId: "24", installationId: "42", allowlist, optionalReads: [],
+    privateKey: generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey });
+  await f.name("lead", "gpt-repo-example");
+  const { enrollment } = await f.tool("relay_events_status", {}, "lead");
+  const repo = { repo: "example/repo", repoId: "12", workspaceId: f.owner.workspaceId };
+  f.shepherds.push(...parseShepherds(JSON.stringify([{ ...enrollment, ...repo }])));
+  const request = { name: "shepherd_github", arguments: { action: "repo" } };
+  const denied = await f.rpc("tools/call", request, "lead");
+  assert.equal(denied.isError, true);
+  assert.equal(denied.structuredContent.error, "shepherd_repo_denied");
+  allowlist.push(repo);
+  assert.equal((await f.rpc("tools/call", request, "other")).isError, true);
+  assert.deepEqual(calls, []);
+  assert.equal((await f.tool(request.name, request.arguments, "lead")).evidence.id, 12);
+  assert.deepEqual(calls, ["/app/installations/42/access_tokens", "/installation/repositories", "/repositories/12"]);
 });
 
 test("shepherd access requires an operator-pinned chat even when two chats have the same grant and Relay name",async t=>{

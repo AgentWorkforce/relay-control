@@ -66,3 +66,23 @@ test("Control parity checks out the Cloud adapter by full commit hash", () => {
   assert.equal(peer.with.repository, "AgentWorkforce/cloud");
   assert.match(peer.with.ref, /^[0-9a-f]{40}$/u);
 });
+
+test("cloud import scope survives deleted base refs and runs on missing history", () => {
+  const scope = workflow.jobs["cloud-import-harness"].steps.find((step: {id?:string}) => step.id === "scope");
+  assert.equal(scope.env.BASE_SHA, "${{ github.event.pull_request.base.sha }}");
+  const sha = "a".repeat(40);
+  function decide(base: string, path: string) {
+    const probe = spawnSync("bash", ["-ec", [
+      'git() { [[ "$*" == "diff --name-only $expected...HEAD" ]] || return 128; echo "$changed_path"; }',
+      'GITHUB_OUTPUT=$(mktemp)',
+      'trap \'cat "$GITHUB_OUTPUT"; rm -f "$GITHUB_OUTPUT"\' EXIT',
+      scope.run,
+    ].join("\n")], { env: { EVENT:"pull_request", BASE_SHA:base, expected:sha, changed_path:path } });
+    assert.equal(probe.status, 0);
+    return probe.stdout.toString().trim().split("\n").at(-1);
+  }
+  assert.equal(decide(sha, "docs/guide.md"), "run=false");
+  assert.equal(decide(sha, "src/config.ts"), "run=true");
+  assert.equal(decide("b".repeat(40), "docs/guide.md"), "run=true");
+  assert.equal(decide("", "docs/guide.md"), "run=true");
+});
