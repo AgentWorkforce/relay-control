@@ -2986,6 +2986,37 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       return;
     }
 
+    // Browser sign-out: ends only the session the /cloud cookie carries (its
+    // access and refresh token), clears the cookie and answers 204. Other
+    // browsers, the CLI and Desktop stay signed in. Idempotent: no cookie, or
+    // a dead one, still answers 204 and clears it.
+    if (method === "POST" && publicPath === "/cloud/api/auth/logout") {
+      if (bearer(request)) {
+        throw new HttpError(401, "unauthorized", "This route takes the browser session cookie, not a bearer token");
+      }
+      if (!cookieRequestAllowed(request, browserOrigins)) {
+        throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
+      }
+      const token = controlSessionToken(request.headers.cookie);
+      // Only a browser session is revoked; a CLI or Desktop token presented
+      // as the cookie is left alone, and its cookie is still cleared.
+      const revoked = token ? await store.revokeBrowserSession(token) : null;
+      response.writeHead(204, {
+        "set-cookie": clearCookie(SESSION_COOKIE, "/cloud"),
+        "cache-control": "no-store",
+      });
+      response.end();
+      if (revoked) {
+        // After the answer, never before it: the sweep's database work has no
+        // deadline of its own. The signal bounds its Relaycast calls; a row
+        // it does not finish stays pending for a later sweep (the next
+        // sign-out, or the organization's next messaging credential request).
+        const signal = AbortSignal.timeout(messagingDeps.signOutRevokeTimeoutMs ?? SIGN_OUT_REVOKE_TIMEOUT_MS);
+        void sweepDeviceRevocations(messagingDeps, undefined, { signal }).catch(() => undefined);
+      }
+      return;
+    }
+
     // Desktop: the workspaces its sign-in may switch to, and a new session
     // bound to one of them (scope desktop:workspaces, bearer).
     if (path === "/api/v1/auth/desktop/workspaces" && (method === "GET" || method === "POST")) {

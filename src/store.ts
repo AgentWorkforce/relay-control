@@ -69,6 +69,25 @@ export const DESKTOP_WORKSPACES_SCOPE = "desktop:workspaces";
 export { DASHBOARD_DEVICE_CLIENT };
 /** Browser sign-in sessions: no rth:acquire, plus "account". */
 const ACCOUNT_SCOPES = [...BROWSER_SESSION_SCOPES, ACCOUNT_SCOPE];
+
+/**
+ * A token_sessions row (unaliased) that a browser sign-in issued, for
+ * browser sign-out ($3 = ACCOUNT_SCOPES). There is no kind column, so this
+ * needs both a first-party browser label and no device marker:
+ * - label: "relay-dashboard" (GET /login, a reserved device client name) or
+ *   "Browser sign-in (...)" (OIDC, Microsoft, password, email link, Cloud
+ *   bridge); a workspace switch keeps the label;
+ * - scopes within the browser set (cli:auth rth:read rth:sync, plus account
+ *   once issued after DG-001), so a pre-account browser session still counts
+ *   but no CLI or Desktop token (rth:acquire, desktop:workspaces), MCP or iOS
+ *   credential does;
+ * - no Desktop handoff, enrollment key or Desktop client telemetry.
+ */
+const BROWSER_SESSION_SQL = `(label = '${DASHBOARD_DEVICE_CLIENT}' OR label LIKE 'Browser sign-in (%')
+            AND scopes <@ $3::text[]
+            AND desktop_exchange_challenge IS NULL
+            AND provisioned_by_token_id IS NULL
+            AND client_version IS NULL AND client_platform IS NULL`;
 /** Desktop sessions: device scopes (with rth:acquire) plus "desktop:workspaces". */
 const DESKTOP_SCOPES = [...DEVICE_SCOPES, DESKTOP_WORKSPACES_SCOPE];
 /**
@@ -2701,6 +2720,65 @@ export class ControlPlaneStore {
       );
       await revokeSessionDeviceCredentials(tx, result.rows.map((row) => row.id));
       return result.rows.length === 1;
+    });
+  }
+
+  /**
+   * POST /cloud/api/auth/logout: ends the one browser session whose access
+   * token the cookie carries. The row holds both the access and the refresh
+   * hash, so both die together; the person's other sessions (other browsers,
+   * CLI, Desktop, MCP grants) are untouched.
+   *
+   * Only a browser session is revoked (BROWSER_SESSION_SQL). A CLI, Desktop,
+   * enrollment or other token presented as the cookie is left alone, so a
+   * page cannot end a person's other devices by planting their token.
+   *
+   * The person's user lock is taken before the revoke, the lock the Cloud
+   * bridge sign-in holds while it reads the signed-out fence: a bridge
+   * sign-in either commits before this sign-out or sees its fence.
+   *
+   * Returns null when the token names no live browser session (already
+   * signed out, unknown, forged, or not a browser session).
+   */
+  async revokeBrowserSession(accessToken: string): Promise<{
+    sessionId: string;
+    userId: string;
+    organizationId: string;
+    workspaceId: string;
+  } | null> {
+    const hash = hashSecret(accessToken);
+    return this.database.transaction(async (tx) => {
+      const owner = await tx.query<{ user_id: string }>(
+        "SELECT user_id FROM token_sessions WHERE access_token_hash = $1 AND revoked_at IS NULL",
+        [hash],
+      );
+      const userId = owner.rows[0]?.user_id;
+      if (!userId) return null;
+      await lockUser(tx, userId);
+      const result = await tx.query<{ id: string; user_id: string; organization_id: string; workspace_id: string }>(
+        `UPDATE token_sessions
+            SET revoked_at = now(), revoked_reason = 'signed_out', updated_at = now()
+          WHERE access_token_hash = $1 AND user_id = $2 AND revoked_at IS NULL
+            AND ${BROWSER_SESSION_SQL}
+          RETURNING id, user_id, organization_id, workspace_id`,
+        [hash, userId, ACCOUNT_SCOPES],
+      );
+      const row = result.rows[0];
+      if (!row) return null;
+      await revokeSessionDeviceCredentials(tx, [row.id]);
+      await recordAudit(tx, {
+        organizationId: row.organization_id,
+        workspaceId: row.workspace_id,
+        actor: { kind: "user", userId: row.user_id },
+        action: "session.signed_out",
+        target: `session=${row.id}`,
+      });
+      return {
+        sessionId: row.id,
+        userId: row.user_id,
+        organizationId: row.organization_id,
+        workspaceId: row.workspace_id,
+      };
     });
   }
 
