@@ -147,7 +147,7 @@
     {"name":"0148_owner_inbox_choices.sql","sha256":"f7402205e3cdfb397c4418f0202f57ff25ce869f4543f8cbd3de0900489569e1"},
     {"name":"0149_assistant_partner_api.sql","sha256":"e89115e646ac8d021c11de7726b511b4e66e2dea866ff44f3219537157ae8872"},
     {"name":"0150_chat_event_positions.sql","sha256":"24e0532c7f330c647d46af29737c291387ecfd6390f1e453c244614f963f6e18"},
-    {"name":"0152_chat_event_pull_positions.sql","sha256":"e7f7db8a532bea7495b371e3d186fa5a3523fe1c3d6989377b2c8e08489f50bc"},
+    {"name":"0152_chat_event_pull_positions.sql","sha256":"5483bb231509e6429a6ca498cdce03324c84629cbb45b185c9a55433ea70e7e9"},
     {"name":"0153_mcp_chat_subscription_health.sql","sha256":"aa9bb526b8da222da9f0c1acf077d9aa15851b2167103ca9e6650cdd72a029c0"},
     {"name":"0154_mcp_chat_event_replay_state.sql","sha256":"0d13ddfc3beddea52a9d80ca471e77573d273f1cf662a8797e36a969278a9baf"}
   ],
@@ -1268,6 +1268,7 @@
     {"kind":"column","name":"public.mcp_chat_events.check_trigger","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":false,"position":9,"type":"text"}},
     {"kind":"column","name":"public.mcp_chat_events.created_at","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":5,"type":"timestamp with time zone"}},
     {"kind":"column","name":"public.mcp_chat_events.grant_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":2,"type":"uuid"}},
+    {"kind":"column","name":"public.mcp_chat_events.history_only","definition":{"collation":null,"default":"false","generated":"","identity":"","not_null":true,"position":10,"type":"boolean"}},
     {"kind":"column","name":"public.mcp_chat_events.id","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":1,"type":"text"}},
     {"kind":"column","name":"public.mcp_chat_events.participant_id","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":3,"type":"uuid"}},
     {"kind":"column","name":"public.mcp_chat_events.payload","definition":{"collation":null,"default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"jsonb"}},
@@ -3940,5 +3941,5 @@
   "optional":{
 
   },
-  "sha256":"31ecab8badaea8b140d72e946866af8e586a1c20596a1f02e3f00c80c97e37ad"
+  "sha256":"e86a624da8b5fdb071f822f906f89d6dc4bcadc13c2bc3fe28b4f406b6bdbbd1"
 }

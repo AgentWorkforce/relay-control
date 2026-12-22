@@ -1244,12 +1244,17 @@ test("manual reads cannot re-wake an already delivered event after journal delet
   await f.dm(DEFAULT_AGENT, "already received");
   await f.worker.runOnce();
   const original = f.callbacks.at(-1)!;
+  const last = await f.get(original.eventId);
   await f.database.query("DELETE FROM mcp_chat_events WHERE id = $1", [original.eventId]);
   const saved = await f.tool("get_recent_events");
   assert.equal(saved.events[0].eventId, original.eventId);
   await f.worker.deliver();
   assert.equal(f.callbacks.length, 1);
   assert.equal((await f.database.query("SELECT count(*)::int AS count FROM mcp_chat_event_deliveries")).rows[0]?.count, 0);
+  await f.rpc("events/subscribe", { name: "relay.message", cursor: last.cursor, delivery: {
+    url: "https://connectors.api.openai.com/read-no-rewake", secret: WEBHOOK_SECRET } });
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, 1, "cursor renewal cannot re-wake manually restored history");
 });
 
 test("manual reads save pre-subscription messages without queueing old wakes", async t => {
@@ -1257,12 +1262,16 @@ test("manual reads save pre-subscription messages without queueing old wakes", a
   await f.tool("relay_events_status");
   await f.dm(DEFAULT_AGENT, "sent before subscription");
   f.advance();
-  await f.subscribe("read-old");
+  const original = await f.subscribe("read-old");
   const saved = await f.tool("get_recent_events");
   assert.equal(saved.events[0].text, "sent before subscription");
   await f.worker.deliver();
   assert.equal(f.callbacks.length, 0);
   assert.equal((await f.database.query("SELECT count(*)::int AS count FROM mcp_chat_event_deliveries")).rows[0]?.count, 0);
+  await f.rpc("events/subscribe", { name: "relay.message", cursor: original.cursor, delivery: {
+    url: "https://connectors.api.openai.com/read-old", secret: WEBHOOK_SECRET } });
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, 0, "cursor renewal cannot wake pre-subscription manual history");
   await f.dm(DEFAULT_AGENT, "sent after subscription");
   f.world.messages.get(f.world.deliveries.at(-1)!.message.id)!.created_at = f.clock().toISOString();
   await f.tool("get_recent_events");
@@ -1359,4 +1368,16 @@ for (const stop of ["receiver", "unsubscribe"] as const) test(`provider replay p
   await f.rpc("events/subscribe", { ...params, cursor: "0" }, "work");
   await f.worker.deliver();
   assert.deepEqual(f.callbacks.slice(sent).map(event => event.eventId), [owed]);
+});
+
+
+test("manual refresh tolerates Cloud's one-minute source clock skew", async t => {
+  const f = await fixture(t);
+  await f.subscribe("read-clock-skew");
+  await f.dm(DEFAULT_AGENT, "new message from a slightly slow messaging clock");
+  f.world.deliveries.at(-1)!.message.created_at = new Date(f.clock().getTime() - 2_000).toISOString();
+  const saved = await f.tool("get_recent_events");
+  assert.equal(saved.events.length, 1);
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, 1, "a two-second clock offset cannot lose a fresh wake");
 });

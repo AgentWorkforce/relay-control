@@ -6,3 +6,6 @@ CREATE TABLE mcp_chat_event_pull_positions (
   last_seq bigint NOT NULL DEFAULT 0,
   PRIMARY KEY (grant_id, participant_id)
 );
+
+-- Manual history remains readable without becoming a new wake on cursor replay.
+ALTER TABLE mcp_chat_events ADD COLUMN history_only boolean NOT NULL DEFAULT false;

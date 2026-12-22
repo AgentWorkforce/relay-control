@@ -61,6 +61,7 @@ const AVAILABLE_INBOX = `
 
 const PAGE = 30;
 const REQUEST_TIMEOUT_MS = 5_000;
+const SOURCE_CLOCK_SKEW_MS = 60_000;
 
 export async function ingestProviderEvent(database: Database, workspaceId: string, now: Date,
   input: { name: typeof GITHUB_PULL_REQUEST_EVENT; event: GitHubPullRequestEvent }
@@ -369,11 +370,13 @@ export class ChatEventsWorker {
             summary: truncateEventText(delivery.text, 200), conversationId: delivery.conversation_id, threadId: delivery.thread_id,
             ...channel,
           }, channel ? RELAY_CHANNEL_MESSAGE_EVENT : undefined);
-          const inserted = await tx.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload)
-            VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING RETURNING id`, [id, sub.grant_id, row.id, remote.name, now, full]);
-          // Pulling retained history journals it for reads, but cannot revive
-          // a wake already passed by the live worker or predating a callback.
-          const freshForWake = !pull || (Number(delivery.seq ?? 0) > liveCursor && occurredAt >= new Date(sub.created_at));
+          // Pulling history cannot revive old wakes through a later cursor
+          // renewal. Persist this property separately from the public payload.
+          const freshForWake = !pull || (Boolean(sub.id) && Number(delivery.seq ?? 0) > liveCursor
+            && occurredAt.getTime() >= new Date(sub.created_at).getTime() - SOURCE_CLOCK_SKEW_MS);
+          const inserted = await tx.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload, history_only)
+            VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING RETURNING id`,
+          [id, sub.grant_id, row.id, remote.name, now, full, !freshForWake]);
           if (freshForWake && sub.id && inserted.rows.length && (!channel || await withinChannelLimit(tx, row.id, channel, now, delivery.message_id))
             && (!hasOtherSenderFilter(sub.sender_filter, remote.name)
             || (delivery.sender && sub.sender_filter && senderFilterKey(delivery.sender) === senderFilterKey(sub.sender_filter)))) {
