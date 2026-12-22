@@ -8,9 +8,9 @@ import { enrolHostedAtGate, freshAtGate } from "../hosted-gate.js";
 import { underOwnerLock } from "../owner-lock-deadline.js";
 import { eventHeaders, hasOtherSenderFilter, senderFilterKey, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_CHANNEL_MESSAGE_EVENT } from "./protocol.js";
 import { ChatEvents, providerAllowed, relayEvent, type RelayEvent } from "./service.js";
-import { GITHUB_PULL_REQUEST_EVENT, matchesGitHubPullRequestFilter, type GitHubPullRequestEvent } from "./github-pull-request.js";
-import { SLACK_MESSAGE_CREATED_EVENT, matchesSlackMessageCreatedFilter, type SlackMessageCreatedEvent } from "./slack-message.js";
-import { truncateEventText } from "./event-text.js";
+import { catalogEvent, exceededFieldLimit, matchesEvent, type EventCatalog } from "./event-catalog.js";
+import { jsonbEventFields, truncateEventText } from "./event-text.js";
+import { SLACK_MESSAGE_CREATED_EVENT, storedBySlackChannelName } from "./slack-message.js";
 import { retireChatCallbacks } from "./retire.js";
 
 type InboxRow = {
@@ -81,12 +81,43 @@ function callbackAllowed(bindings: readonly ShepherdBinding[], sub: CallbackScop
 const PAGE = 30;
 const REQUEST_TIMEOUT_MS = 5_000;
 
-export async function ingestProviderEvent(database: Database, workspaceId: string, now: Date,
-  input: { name: typeof GITHUB_PULL_REQUEST_EVENT; event: GitHubPullRequestEvent }
-    | { name: typeof SLACK_MESSAGE_CREATED_EVENT; event: SlackMessageCreatedEvent },
-  shepherds: readonly ShepherdBinding[] = []) {
-  const { name, event } = input;
-  const matches = name === GITHUB_PULL_REQUEST_EVENT ? matchesGitHubPullRequestFilter : matchesSlackMessageCreatedFilter;
+/** One normalized provider event, before it is addressed to an inbox. */
+export type ProviderEvent = {
+  name: string;
+  /** Stable across retries and ingress routes: with the grant and inbox it decides the event id. */
+  sourceId: string;
+  occurredAt: Date | null;
+  /** The wake payload without `agent`. Subscription filters read it. */
+  data: Record<string, unknown>;
+  detail?: Record<string, unknown>;
+  recordRef?: RelayEvent["recordRef"];
+  /** The provider's own id for the installation, such as a Slack team or GitHub installation. */
+  providerAccountId?: string;
+};
+
+/**
+ * A stored event's data after a repeat, or the same object when nothing changed. A repeat may add fields, or raise an
+ * upgradable one from false to true, as a Slack mention does after its plain message. Nothing else changes, and
+ * additions that would take the event over the field limits are left out.
+ */
+function mergeRepeat(stored: Record<string, unknown>, repeat: Record<string, unknown>, upgradable: readonly string[] = []) {
+  const raised = Object.fromEntries(upgradable.filter(key => stored[key] === false && repeat[key] === true).map(key => [key, true]));
+  const added = Object.fromEntries(Object.entries(repeat).filter(([key]) => !Object.hasOwn(stored, key)));
+  const { agent: _agent, summary: _summary, ...fields } = { ...stored, ...raised, ...added };
+  const changes = Object.keys(added).length && exceededFieldLimit(fields) ? raised : { ...raised, ...added };
+  return Object.keys(changes).length ? { ...stored, ...changes } : stored;
+}
+
+export async function ingestProviderEvent(database: Database, workspaceId: string, now: Date, event: ProviderEvent,
+  shepherds: readonly ShepherdBinding[], catalog: EventCatalog) {
+  const { name } = event;
+  const entry = catalogEvent(name, catalog);
+  if (!entry) return 0;
+  // Subscribers name this server's connection. The publisher's connection id is its own and never compared.
+  const connectionId = event.providerAccountId ? (await database.query<{ id: string }>(`SELECT id FROM integration_connections
+    WHERE workspace_id = $1 AND provider = $2 AND COALESCE(installation_id, account_id) = $3`,
+  [workspaceId, entry.providerId, event.providerAccountId])).rows[0]?.id ?? null : null;
+  const data: Record<string, unknown> = { ...event.data, ...("connectionId" in event.data ? { connectionId } : {}) };
   return database.transaction(async tx => {
     const grants = (await tx.query<{ id: string }>(`SELECT id FROM mcp_oauth_grants WHERE id IN (
       SELECT g.id FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND g.workspace_id = $2 AND s.event_name = $3)
@@ -97,12 +128,32 @@ export async function ingestProviderEvent(database: Database, workspaceId: strin
       AND g.id = ANY($4::uuid[]) AND s.created_at <= $5 ORDER BY s.id`,
     [now, workspaceId, name, grants, event.occurredAt ?? now])).rows;
     let queued = 0;
+    // One stored copy per inbox. The grant locks above keep a concurrent repeat out until this one commits.
+    const copies = new Map<string, { data: Record<string, unknown>; stored: boolean }>();
     for (const sub of subscriptions) {
-      if (!callbackAllowed(shepherds, sub, { name, data: event.data }) || !matches(sub.arguments, event.data)) continue;
+      // Before the merge, so an event outside a shepherd's assignment cannot add to one it already has.
+      if (!callbackAllowed(shepherds, sub, { name, data })) continue;
       const id = `evt_${hashSecret(JSON.stringify([sub.grant_id, sub.participant_id, name, event.sourceId])).slice(0, 32)}`;
-      const payload = relayEvent(id, event.occurredAt ?? now, { ...event.data, agent: sub.agent_name }, name, event.detail);
-      await tx.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload)
-        VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING`, [id, sub.grant_id, sub.participant_id, sub.agent_name, now, payload]);
+      let copy = copies.get(id);
+      if (!copy) {
+        const stored = (await tx.query<{ payload: RelayEvent }>("SELECT payload FROM mcp_chat_events WHERE id = $1", [id])).rows[0]?.payload;
+        copy = { data: stored?.data ?? data, stored: Boolean(stored) };
+        copies.set(id, copy);
+        if (stored) {
+          const merged = mergeRepeat(stored.data, data, entry.upgradable);
+          if (merged !== stored.data) {
+            copy.data = merged;
+            await tx.query("UPDATE mcp_chat_events SET payload = $2 WHERE id = $1", [id, { ...stored, data: jsonbEventFields(merged) }]);
+          }
+        }
+      }
+      if (!matchesEvent(entry, sub.arguments, { ...copy.data, connectionId })) continue;
+      if (!copy.stored) {
+        const payload = relayEvent(id, event.occurredAt ?? now, { ...data, agent: sub.agent_name }, name, event.detail, event.recordRef);
+        await tx.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload)
+          VALUES ($1, $2, $3, $4, $5, $6)`, [id, sub.grant_id, sub.participant_id, sub.agent_name, now, payload]);
+        copy.stored = true;
+      }
       const added = await tx.query(`INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at)
         VALUES ($1, $2, $3) ON CONFLICT DO NOTHING RETURNING event_id`, [id, sub.id, now]);
       queued += added.rows.length;
@@ -130,6 +181,7 @@ export class ChatEventsWorker {
 
   start() {
     if (this.timer || this.active || this.stopping) return;
+    void this.reportNameSubscriptions().catch(() => console.warn("[chatgpt-events] could not check Slack subscriptions stored by name"));
     const cycle = () => {
       this.timer = undefined;
       this.active = this.runOnce().catch(() => console.warn("[chatgpt-events] wake worker deferred")).finally(() => {
@@ -138,6 +190,16 @@ export class ChatEventsWorker {
       });
     };
     cycle();
+  }
+
+  /** One line for each live Slack subscription stored by channel name, which can no longer match. */
+  async reportNameSubscriptions() {
+    const rows = (await this.options.database.query<{ id: string; arguments: Record<string, unknown> }>(`SELECT id, arguments
+      FROM mcp_chat_event_subscriptions WHERE event_name = $1 AND status = 'active' AND refresh_before > $2 ORDER BY id`,
+    [SLACK_MESSAGE_CREATED_EVENT, this.now()])).rows;
+    for (const row of rows) if (storedBySlackChannelName(row.arguments)) {
+      console.warn("[chatgpt-events] Slack subscription stored by channel name needs renewal", { subscription: row.id });
+    }
   }
 
   async stop() {
@@ -470,7 +532,7 @@ export class ChatEventsWorker {
         }
         const destination = JSON.parse(decryptSecret(row.destination_ciphertext, keyring)) as { url: string; secret: string };
         const { text: _text, ...data } = row.payload.data;
-        const { detail: _detail, ...event } = row.payload;
+        const { detail: _detail, recordRef: _recordRef, ...event } = row.payload;
         const body = JSON.stringify({ ...event, data });
         const response = await postCallback(destination.url,
           { ...eventHeaders(destination.secret, row.event_id, Math.floor(now.getTime() / 1000), body),

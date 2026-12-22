@@ -391,10 +391,9 @@ agent's own thread can wake it, subject to channel and thread caps.
 An installation with a verified provider publisher can also deliver
 `github.pull_request` and `slack.message.created`. Keep provider signature
 verification and connected-workspace routing at the producer. The Control
-endpoint consumes envelopes after those checks, using the Control workspace
-UUID resolved by the producer. It accepts GitHub PR activity and new Slack
-message or app-mention records, applies each active subscription's filter,
-and deduplicates retries before sending signed callbacks.
+endpoint consumes envelopes after those checks, applies each active
+subscription's filter, and deduplicates retries before sending signed
+callbacks.
 
 Set a dedicated `SELFHOST_MCP_PROVIDER_EVENTS_TOKEN` (or its `_FILE`) on
 Control and the authorized publisher. Use at least 32 bytes. This requires
@@ -405,14 +404,78 @@ The endpoint remains absent without the credential. This contract requires
 an upstream publisher. Enabling the credential does not create or configure
 GitHub or Slack webhook subscriptions.
 
+##### Version 2: one envelope for every provider
+
+The publisher normalizes the event, and Control matches it against
+subscriptions using the filter rules in its event catalogue
+(`src/mcp/chatgpt-events/event-catalog.ts`). Control has no code for a
+particular provider on this path. A chat assigned as a repo shepherd still
+receives only its assigned sources (docs/repo-shepherds.md). The agreed schema is in
+AgentWorkforce/relay-control#581.
+
+```json
+{
+  "version": 2, "catalogVersion": "…", "name": "github.pull_request", "provider": "github",
+  "workspaceId": "rw_0a1b2c3d", "sourceId": "github:<delivery id>", "occurredAt": "2026-12-22T10:00:00Z",
+  "fields": { "repo": "acme/api", "pullNumber": 12, "event": "pull_request", "action": "opened" },
+  "summary": "octocat opened pull request acme/api#12", "detail": {}, "recordRef": { "path": "/github/…" }
+}
+```
+
+- `workspaceId` follows the rule at the end of this section.
+- `sourceId` is the event's identity. It must be the same for a retry and for
+  every ingress route, or a chat is woken twice. Control uses it as received.
+- A repeat of a `sourceId` adds any new `fields` to the stored event, and can
+  raise a field the catalogue marks as upgradable from `false` to `true`.
+  Subscriptions are then matched again. Each one is woken at most once.
+- `providerAccountId` (optional) is the provider's own id for the
+  installation, such as a GitHub installation id or a Slack team id. Control
+  uses it to find its own connection, which is what a `connectionId` filter
+  names. The envelope's `connectionId` is informational.
+- `fields` is what filters read, and is sent in the wake. `detail` and
+  `recordRef` are returned only by `get_event`.
+- `fields` holds at most 32 keys and 8 KiB. Each value is a string of up to
+  1,024 bytes, a number, a boolean, `null`, or a list of up to 64 strings of
+  256 bytes each. `agent`, `summary` and `text` are reserved. `detail` holds
+  at most 64 KiB. An event over a limit gets `413 event_too_large` naming the
+  limit, and is never cut.
+- `occurredAt` may be `null` when the provider gives no time.
+- `catalogVersion` is logged when it differs from Control's. It is never a
+  reason to refuse an event. A retry may carry a newer version.
+- An event Control's catalogue does not have gets `409 unknown_event`. The
+  publisher must retry it.
+
+Deploy Control before the publisher whenever the catalogue gains an event. A
+change to a filter rule or its normalization needs a compatibility note,
+because subscription ids are derived from the normalized filters.
+
+##### Slack channels
+
+A Slack subscription takes the channel ID in capitals, as Slack shows it, in
+`channelId`, or in `channel` for existing subscriptions. A channel name is refused, because Slack events carry
+only the ID and Control cannot look names up yet (#592). A subscription made
+by name before this change no longer matches. `relay_events_status` lists it
+as `needs_renewal` with the reason, and Control logs one line for each at
+startup. Subscribe again by ID, then cancel the old one. A stored name that
+looks like an ID, such as `general1`, is not reported: subscriptions were
+stored in lower case, so the two cannot be told apart.
+
+A `connectionId` filter must name a Slack connection of this workspace. It
+matches only version 2 events that carry `providerAccountId`.
+
+##### Without a version
+
+These shapes are accepted until the publisher sends version 2.
+
 - GitHub sends `{ workspaceId, name: "github.pull_request", eventType, payload, deliveryId? }`.
 - Slack sends `{ workspaceId, name: "slack.message.created", connectionId, record, deliveryId? }`.
   Supply the verified Slack connection ID and a normalized record with
   `channel` (the Slack conversation ID), `ts` (the message timestamp), and
-  `_webhook.eventType` set to `message.created` or `app_mention`. The
-  publisher must also supply `channelName` for subscriptions by name.
+  `_webhook.eventType` set to `message.created` or `app_mention`.
 
-`workspaceId` is Control's workspace id, `rw_` followed by that id, the
+##### Workspace ids
+
+In every version, `workspaceId` is Control's workspace id, `rw_` followed by that id, the
 imported Cloud id (`rw_…`, `workspaces.cloud_relay_workspace_id`) or the
 Relaycast workspace id. relayfile-control bindings accept only `rw_…` ids, so
 on a self-hosted installation bind a workspace created here as
