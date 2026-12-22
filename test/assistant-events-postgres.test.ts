@@ -38,7 +38,7 @@ test("real Postgres: two replicas share the webhook outbox without duplicates or
         VALUES ($1,$2,'request.expired',$1,$3,now()+make_interval(secs => $4))`, [id, app, JSON.stringify({ id }), index < 60 ? -1 : 3600]);
     }
     const sent: string[] = [];
-    const replica = () => new HostedAssistants({ database, keyring: { active }, publicOrigin: "https://control.test",
+    const replica = () => new HostedAssistants({ database, keyring: { active }, publicOrigin: "https://control.test", pageOrigin: "https://control.test",
       inboxes: {} as AssistantInboxes, webhookOrigins: ["https://hooks.test"],
       fetchImpl: (async (_url: string, init: RequestInit) => {
         sent.push(new Headers(init.headers).get("webhook-id")!);

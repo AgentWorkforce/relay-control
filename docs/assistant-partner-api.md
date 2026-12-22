@@ -6,9 +6,7 @@ ordinary backend and a business agent use the same API.
 
 Off by default. Select `assistants` in `SELFHOST_FEATURES`. While it is off every
 route answers 404 before authentication. This is the hosted backend for the
-request contract in [assistant-client.md](assistant-client.md). The hosted
-connect page, approval page and partner dashboard are not part of it yet: the
-setup URL points at `/assistant-connect/{id}`, which nothing serves today.
+request contract in [assistant-client.md](assistant-client.md).
 
 ## Status
 
@@ -23,6 +21,11 @@ lists, `DELETE .../{appId}` disables. Create accepts `name`, `environment`
 (`test` or `live`), `returnOrigins` and an optional `webhookUrl`. The answer
 shows `apiKey` and `webhookSecret` once. Only a hash of the key is stored.
 Disabling stops the key, new setups, owner access and webhooks at once.
+
+The same person can do this at `/cloud/assistants/apps`, which also shows each
+application's connections, question threads and webhook deliveries. Its data
+comes from `GET .../{appId}/activity`: what the key can already read, plus
+delivery state. Drafts and private decisions never appear there.
 
 `webhookUrl` must be on an https origin the operator lists in
 `SELFHOST_ASSISTANT_WEBHOOK_ORIGINS`. Without that setting, partners poll.
@@ -48,6 +51,9 @@ the partner's signed-in session, never from browser input.
 Give the setup URL only to the signed-in customer it was made for. Whoever opens
 it first with a Relay account becomes that customer's owner.
 
+A copyable client, runnable quickstart and OpenAPI file are in
+[examples/assistant-partner](../examples/assistant-partner/README.md).
+
 ## Customer routes
 
 These need the customer's own full Relay sign-in. Partner keys, agents and
@@ -67,6 +73,27 @@ Grok routine's sender filter.
 
 A different Relay account is refused with 409 `wrong_account`. There is no owner
 transfer.
+
+## Customer pages
+
+Control serves two pages on the dashboard origin, so the customer's sign-in
+cookie reaches them:
+
+- `/cloud/assistants/connect/{id}`: the setup URL. Shows the application, the
+  customer's account there and what can be shared, then connects one assistant
+  after explicit consent. The secret moves from the fragment to this tab's
+  session storage, so it survives sign-in.
+- `/cloud/assistants`: reviews private drafts, shares exact text,
+  keeps a draft private, and disconnects. **Keep private** calls no route. If the
+  draft changed after it was shown, sharing is refused and the new one is shown.
+
+Every page is under `/cloud/assistants`. An edge that sends only listed dashboard
+paths to Control needs that one prefix.
+
+Both are static shells that allow only their own nonced script and load nothing
+external. Data comes from the customer routes above. To run the browser test,
+set `ASSISTANT_PLAYWRIGHT_MODULE` and `ASSISTANT_CHROMIUM` and run
+`test/assistant-pages.test.ts`.
 
 ## Private inbox
 
@@ -96,7 +123,8 @@ the connection is revoked and its pending requests become `cancelled`.
 
 ## Not done
 
-- Hosted connect, approval and dashboard pages, SDK and OpenAPI for these paths.
+- A published SDK package. A copyable client is below.
+- Telling the customer about a new question. They open the connections page.
 - A reconnect that pins the same assistant. Today a partner starts a new setup.
 - Server-side retry of an uncertain send. The partner repeats the same request.
 - Retention limits for questions and answers. Use synthetic data until set.

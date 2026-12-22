@@ -160,6 +160,7 @@ import { isAmpPath } from "./amp/routes.js";
 import { createEventsShimRoutes, isEventsShimPath } from "./events-shim/routes.js";
 import { createAgentWakeHandler, isAgentWakePath } from "./agent-wake/routes.js";
 import { createAssistantRoutes, isAssistantPath } from "./assistants/routes.js";
+import { isAssistantPage, serveAssistantPage } from "./assistants/pages.js";
 import { createHostedAssistants } from "./assistants/setup.js";
 import type { AgentLinkDeps } from "./events-shim/agent-link.js";
 import { PostgresEventsShimStore } from "./events-shim/store.js";
@@ -2535,6 +2536,11 @@ export function createApp(input: {
     if (isAgentWakePath(path)) {
       if (await agentWake(request, response, path, method, { workspaceAccess, bearer, json })) return;
     }
+    // The customer's own assistant pages: static shells that read the owner routes below.
+    if (isAssistantPage(publicPath)) {
+      if (!assistants || method !== "GET" || !serveAssistantPage(response, publicPath)) throw new HttpError(404, "not_found", "Route not found");
+      return;
+    }
     // Personal assistant API: 404 before any authentication while the feature is off.
     if (isAssistantPath(path)) {
       if (!assistants) return json(response, 404, { error: "Not found" }, true);
@@ -2978,6 +2984,37 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
       const maxAge = Math.max(1, Math.floor((Date.parse(issued.accessTokenExpiresAt) - Date.now()) / 1_000));
       response.setHeader("set-cookie", secureCookie(SESSION_COOKIE, issued.accessToken, "/cloud", maxAge));
       json(response, 200, await accountView(next), true);
+      return;
+    }
+
+    // Browser sign-out: ends only the session the /cloud cookie carries (its
+    // access and refresh token), clears the cookie and answers 204. Other
+    // browsers, the CLI and Desktop stay signed in. Idempotent: no cookie, or
+    // a dead one, still answers 204 and clears it.
+    if (method === "POST" && publicPath === "/cloud/api/auth/logout") {
+      if (bearer(request)) {
+        throw new HttpError(401, "unauthorized", "This route takes the browser session cookie, not a bearer token");
+      }
+      if (!cookieRequestAllowed(request, browserOrigins)) {
+        throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
+      }
+      const token = controlSessionToken(request.headers.cookie);
+      // Only a browser session is revoked; a CLI or Desktop token presented
+      // as the cookie is left alone, and its cookie is still cleared.
+      const revoked = token ? await store.revokeBrowserSession(token) : null;
+      response.writeHead(204, {
+        "set-cookie": clearCookie(SESSION_COOKIE, "/cloud"),
+        "cache-control": "no-store",
+      });
+      response.end();
+      if (revoked) {
+        // After the answer, never before it: the sweep's database work has no
+        // deadline of its own. The signal bounds its Relaycast calls; a row
+        // it does not finish stays pending for a later sweep (the next
+        // sign-out, or the organization's next messaging credential request).
+        const signal = AbortSignal.timeout(messagingDeps.signOutRevokeTimeoutMs ?? SIGN_OUT_REVOKE_TIMEOUT_MS);
+        void sweepDeviceRevocations(messagingDeps, undefined, { signal }).catch(() => undefined);
+      }
       return;
     }
 
