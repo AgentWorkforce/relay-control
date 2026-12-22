@@ -2912,6 +2912,76 @@ async function rotatingWakeFixture(t: test.TestContext) {
   return { ...f, consent, deliver, deny, noNewIdentity };
 }
 
+test("rotating shepherd wake permits the exact primary without fencing it or falling back to journal replies", async t => {
+  const f = await rotatingWakeFixture(t);
+  const { alias, canonical, reply } = await f.deliver("primary ping");
+  await f.deny("peer", "get_event", { eventId: alias });
+  await f.deny("work", "send_relay_message", reply);
+  const event = await f.get(alias, "work");
+  assert.notEqual(event.eventId, canonical);
+  assert.equal(event.data.text, "primary ping");
+  assert.equal((await f.get(alias, "work")).eventId, event.eventId);
+  const journal = await f.get(canonical, "work");
+  assert.equal(journal.eventId, canonical);
+  assert.match(journal.nextSteps, /Journal entry only/);
+  assert.equal((await f.database.query("SELECT 1 FROM shepherd_wake_sessions")).rows.length, 0);
+  await f.deny("other", "get_event", { eventId: alias });
+  reply.automatic_event_id = event.eventId;
+  await f.deny("peer", "send_relay_message", reply);
+  await f.deny("other", "send_relay_message", reply);
+  for (const changed of [{ as: undefined }, { as: DEFAULT_AGENT }, { to: DEFAULT_AGENT },
+    { automatic_event_id: canonical }, { automatic_event_id: alias }, { idempotency_key: "extra" }, { owner_approval: {} }]) {
+    await f.deny("work", "send_relay_message", { ...reply, ...changed });
+  }
+  await f.tool("send_relay_message", reply, "work");
+  await f.deny("work", "send_relay_message", reply);
+  await f.tool("shepherd_status", {}, "work");
+  await f.tool("send_relay_message", { to: reply.to, text: "manual" }, "work");
+  assert.deepEqual([...f.world.messages.values()].filter(row => row.agent_name === f.agent).map(row => row.text), ["ack", "manual"]);
+  await f.noNewIdentity();
+});
+
+test("rotating shepherd wake isolates the primary from pooled claims and rechecks consent and pins", async t => {
+  const f = await rotatingWakeFixture(t);
+  const pooled = await f.deliver("pooled");
+  const primary = await f.deliver("primary");
+  pooled.reply.automatic_event_id = (await f.get(pooled.alias, "pool")).eventId;
+  await f.deny("pool", "get_event", { eventId: pooled.canonical });
+  await f.deny("pool", "get_event", { eventId: pooled.reply.automatic_event_id });
+  await f.deny("work", "get_event", { eventId: pooled.alias });
+  await f.deny("work", "send_relay_message", pooled.reply);
+  primary.reply.automatic_event_id = (await f.get(primary.alias, "work")).eventId;
+  await f.deny("pool", "send_relay_message", primary.reply);
+  await f.consent(false);
+  await f.deny("work", "send_relay_message", primary.reply);
+  await f.consent(true);
+  f.binding.wakeSubscriptionIds = ["sub_" + "0".repeat(32)];
+  await f.deny("work", "get_event", { eventId: primary.alias });
+  await f.deny("work", "send_relay_message", primary.reply);
+  f.binding.wakeSubscriptionIds = [f.subscription.id];
+  f.advance(10 * 60_000);
+  await f.deny("work", "send_relay_message", primary.reply);
+  await f.noNewIdentity();
+});
+
+test("rotating shepherd wake rejects a second identity for the same participant and a moved primary session", async t => {
+  const f = await rotatingWakeFixture(t);
+  const { alias, reply } = await f.deliver("session move");
+  const hash = (name: string) => chatSessionHash({ _meta: { "openai/session": name } }, new Headers());
+  await f.database.query(`INSERT INTO mcp_chat_identities (id, grant_id, session_hash, participant_id, created_at, last_seen_at)
+    SELECT gen_random_uuid(), grant_id, $1, participant_id, now(), now() FROM mcp_chat_identities WHERE id=$2`,
+    [hash("lookalike"), f.binding.identityId]);
+  await f.deny("lookalike", "get_event", { eventId: alias });
+  reply.automatic_event_id = (await f.get(alias, "work")).eventId;
+  await f.deny("lookalike", "send_relay_message", reply);
+  await f.database.query("UPDATE mcp_chat_identities SET session_hash=$1 WHERE id=$2", [hash("moved"), f.binding.identityId]);
+  for (const session of ["work", "moved"]) {
+    await f.deny(session, "get_event", { eventId: alias });
+    await f.deny(session, "send_relay_message", reply);
+  }
+  assert.equal((await f.database.query("SELECT 1 FROM shepherd_wake_sessions")).rows.length, 0);
+});
+
 test("rotating shepherd wake diagnostics contain only static outcomes, even for errors and session reuse", async t => {
   const f = await rotatingWakeFixture(t);
   const logs: unknown[][] = [];
@@ -2924,7 +2994,7 @@ test("rotating shepherd wake diagnostics contain only static outcomes, even for 
   expect("callback_attempt", "callback_accepted");
   await f.requestRpc("tools/call", {name:"get_event", arguments:{eventId:alias}});
   expect("read_request", "read_no_session");
-  await f.deny("work", "get_event", {eventId:alias});
+  await f.deny("peer", "get_event", {eventId:alias});
   expect("read_request", "read_named_session");
   await f.deny(session, "get_event", {eventId:"evt_w-private"});
   expect("read_request", "read_fresh_session", "read_invalid");

@@ -19,9 +19,14 @@ automation has been verified independently.
    Never approve a name alone. Treat evt_w callback values as credentials.
    In each wake, call get_event first with that value. Never log,
    quote or save it. The first session to redeem it can read that single
-   delivered event for ten minutes from dispatch. Only a verified DM with
+   delivered event for ten minutes from dispatch. The session can be unbound
+   or the exact primary chat pinned to that subscription. Other named chats
+   cannot redeem it. Only unbound sessions become permanently wake-only.
+   The primary retains interactive tools and manual messaging. Its automatic
+   replies always require a redeemed wake. Only a verified DM with
    replyMode answer allows one threaded send_relay_message attempt. Use
    the returned eventId for automatic_event_id and keep both values private.
+   Include only automatic_event_id, as, to, reply_to and text in the call.
    The wake eventId is specific to this delivery. It differs from the journal
    ID in the interactive chat, which remains the deduplication key. A reused
    host session still needs a fresh callback proof for each new event.
@@ -42,7 +47,7 @@ automation has been verified independently.
    (observe by default). The server rejects overlapping assignments.
    slackChannelIds defaults to empty. Use approved public channel IDs only.
    Audit existing subscriptions for scope before enabling a pilot.
-4. Verify shepherd_status from each interactive chat. Verify rotating wakes deny it. Test the
+4. Verify shepherd_status from each interactive chat. Verify unbound wake sessions deny it. Test the
    other chat, a renamed chat and a session without the binding for denial.
    Use shepherd_github for cited, bounded reads. Check pagination and
    freshness. Treat failed reads as unknown. Use shepherd_memory for
@@ -179,6 +184,8 @@ callbacks and requests cannot be correlated from these logs.
   If absent, check callback handling, tool choice and upstream authentication.
   Invalid envelopes and requests rejected before RPC routing are invisible.
   `read_no_session` and `read_named_session` cannot claim the callback.
+  `read_primary_session` and `reply_primary_session` indicate routing via
+  the pinned primary. The claim and delivery checks still have to succeed.
   `read_fresh_session` and `read_claimed_session` distinguish initial routing
   from a session already restricted to a wake. A repeat read of the same
   alias can succeed. Each additional alias needs its own valid delivery proof.
