@@ -67,6 +67,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
   const world = createRelaycastWorld([]);
   const signing = { key: WEBHOOK_KEY };
   const verification = { count: 0, fail: false, id: "", onChallenge: async () => {} };
+  const messaging = { fail: false, onRequest: async (_path: string) => {} };
   const relayFetch: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
     const headers = new Headers(init?.headers);
@@ -85,6 +86,8 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
       verification.id = headers.get("x-mcp-subscription-id")!;
       return Response.json({ challenge: verification.fail ? "wrong" : challenge });
     }
+    await messaging.onRequest(url.pathname);
+    if (messaging.fail) throw new Error("private-upstream-diagnostic");
     const result = await world.handle(init?.method ?? "GET", url.pathname, url.searchParams,
       (headers.get("authorization") ?? "").replace(/^Bearer /, ""), init?.body ? JSON.parse(String(init.body)) : null, headers.get("idempotency-key"));
     if (url.pathname === "/v1/agent" && result?.status === 200) {
@@ -160,12 +163,21 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
   const dm = async (to: string, text: string, from = "sender") => cast.sendDirectMessage({
     token: (world.agents.get(from) ?? world.addAgent(from, {})).token, to, text, idempotencyKey: randomUUID(),
   });
+  const anotherConnection = async () => {
+    const grantId = randomUUID();
+    const tokenFamilyId = randomUUID();
+    await database.query(`INSERT INTO mcp_oauth_grants (id, client_id, user_id, organization_id, workspace_id, agent_name, scopes, resource, token_family_id, chatgpt_events)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, true)`, [grantId, clientId, owner.userId, owner.organizationId,
+      owner.workspaceId, DEFAULT_AGENT, scopes, protocol.mcpResourceUrl(PATH), tokenFamilyId]);
+    const pair = await database.transaction(tx => sessions.issue(tx, { ...owner, grantId, tokenFamilyId, scopes }));
+    return { grantId, token: pair.accessToken };
+  };
   const connection = async () => {
     const access = await sessions.resolveAccessToken(pair.accessToken, protocol.mcpResourceUrl(PATH));
     assert.ok(access);
     return new McpOAuthConnection(access, pair.accessToken, { tenancyMode: "multi", requiredScope: "relay:events", now: () => now });
   };
-  return { signing, shepherds, verification, rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base, connection,
+  return { messaging, anotherConnection, signing, shepherds, verification, rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base, connection,
     clock: () => now, advance: (ms = 1_000) => { now = new Date(now.getTime() + ms); } };
 }
 
@@ -1751,7 +1763,7 @@ test("event reads expose stable sequence cursors, oldest-first pages and full te
   assert.deepEqual(after.events.map((event: { text: string }) => event.text), ["second", "third"]);
   assert.equal(after.cursor, latest.cursor);
   const empty = await f.tool("get_recent_events", { since: latest.cursor });
-  assert.deepEqual(empty, { events: [], cursor: latest.cursor });
+  assert.deepEqual(empty, { events: [], cursor: latest.cursor, refresh: { status: "ok" } });
   const scheduled = await f.tool("get_recent_events", { scheduled: true, since: latest.cursor });
   assert.equal(scheduled.polling_active, false);
   assert.deepEqual(scheduled.events, []);
@@ -1884,6 +1896,96 @@ test("replay reports retention gaps even after every event has been deleted", as
   assert.deepEqual((await f.database.query("SELECT * FROM mcp_chat_event_retention")).rows, [], "grant revocation/deletion removes retained metadata");
 });
 
+test("manual event reads ingest without a webhook and keep independent connection progress", async t => {
+  const f = await fixture(t);
+  await f.tool("relay_events_status");
+  await f.dm(DEFAULT_AGENT, "first pull");
+  await f.dm(DEFAULT_AGENT, "second pull");
+  const first = await f.tool("get_recent_events");
+  assert.deepEqual(first.events.map((event: { text: string }) => event.text), ["first pull", "second pull"]);
+  assert.equal(f.callbacks.length, 0);
+  assert.equal((await f.database.query("SELECT count(*)::int AS count FROM mcp_chat_event_subscriptions")).rows[0]?.count, 0);
+  const second = await f.anotherConnection();
+  const response = await fetch(f.base + "/cloud" + PATH, { method: "POST", headers: {
+    authorization: `Bearer ${second.token}`, "content-type": "application/json", "mcp-protocol-version": "2026-07-28", "mcp-method": "tools/call",
+  }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "tools/call", params: { name: "get_recent_events", arguments: {} } }) });
+  const result = await response.json();
+  assert.equal(result.error, undefined);
+  assert.equal(result.result.isError, undefined);
+  assert.deepEqual(result.result.structuredContent.events.map((event: { text: string }) => event.text), ["first pull", "second pull"]);
+  assert.equal((await f.database.query("SELECT count(*)::int AS count FROM mcp_chat_event_pull_positions")).rows[0]?.count, 2);
+  const actor = f.world.agents.get(DEFAULT_AGENT)!;
+  assert.equal((await f.cast.readHostedInbox(actor.token)).length, 2, "manual reads leave the shared native inbox unacknowledged");
+});
+
+
+test("manual reads cannot re-wake an already delivered event after journal deletion", async t => {
+  const f = await fixture(t);
+  await f.subscribe("read-no-rewake");
+  await f.dm(DEFAULT_AGENT, "already received");
+  await f.worker.runOnce();
+  const original = f.callbacks.at(-1)!;
+  const last = await f.get(original.eventId);
+  await f.database.query("DELETE FROM mcp_chat_events WHERE id = $1", [original.eventId]);
+  const saved = await f.tool("get_recent_events");
+  assert.equal(saved.events[0].eventId, original.eventId);
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, 1);
+  assert.equal((await f.database.query("SELECT count(*)::int AS count FROM mcp_chat_event_deliveries")).rows[0]?.count, 0);
+  await f.rpc("events/subscribe", { name: "relay.message", cursor: last.cursor, delivery: {
+    url: "https://connectors.api.openai.com/read-no-rewake", secret: WEBHOOK_SECRET } });
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, 1, "cursor renewal cannot re-wake manually restored history");
+});
+
+test("manual reads save pre-subscription messages without queueing old wakes", async t => {
+  const f = await fixture(t);
+  await f.tool("relay_events_status");
+  await f.dm(DEFAULT_AGENT, "sent before subscription");
+  f.advance();
+  const original = await f.subscribe("read-old");
+  const saved = await f.tool("get_recent_events");
+  assert.equal(saved.events[0].text, "sent before subscription");
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, 0);
+  assert.equal((await f.database.query("SELECT count(*)::int AS count FROM mcp_chat_event_deliveries")).rows[0]?.count, 0);
+  await f.rpc("events/subscribe", { name: "relay.message", cursor: original.cursor, delivery: {
+    url: "https://connectors.api.openai.com/read-old", secret: WEBHOOK_SECRET } });
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, 0, "cursor renewal cannot wake pre-subscription manual history");
+  await f.dm(DEFAULT_AGENT, "sent after subscription");
+  f.world.messages.get(f.world.deliveries.at(-1)!.message.id)!.created_at = f.clock().toISOString();
+  await f.tool("get_recent_events");
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, 1, "a fresh read can still wake eligible new messages");
+});
+
+test("upstream refresh outages preserve saved events and explain freshness", async t => {
+  const f = await fixture(t);
+  await f.subscribe("read-outage");
+  await f.dm(DEFAULT_AGENT, "saved before outage");
+  await f.worker.runOnce();
+  f.messaging.fail = true;
+  const saved = await f.tool("get_recent_events");
+  assert.equal(saved.events[0].text, "saved before outage");
+  assert.equal(saved.refresh.status, "failed");
+  assert.match(saved.refresh.message, /do not interpret an empty list as no new messages/);
+  assert.doesNotMatch(JSON.stringify(saved), /private-upstream-diagnostic/);
+});
+
+test("revocation during refresh still refuses saved event reads", async t => {
+  const f = await fixture(t);
+  await f.subscribe("read-revoked");
+  await f.dm(DEFAULT_AGENT, "private saved event");
+  await f.worker.runOnce();
+  f.messaging.onRequest = async path => {
+    if (path === "/v1/deliveries") await f.database.query("UPDATE mcp_oauth_grants SET revoked_at = $2 WHERE id = $1", [f.owner.grantId, f.clock()]);
+  };
+  const out = await f.rpc("tools/call", { name: "get_recent_events", arguments: {} });
+  assert.equal(out.isError, true);
+  assert.doesNotMatch(JSON.stringify(out), /private saved event/);
+});
+
 
 test("callback verification holds no SQL transaction and refuses an in-flight subscription change", async t => {
   const f = await fixture(t);
@@ -1947,6 +2049,18 @@ for (const stop of ["receiver", "unsubscribe"] as const) test(`provider replay p
   await f.rpc("events/subscribe", { ...params, cursor: "0" }, "work");
   await f.worker.deliver();
   assert.deepEqual(f.callbacks.slice(sent).map(event => event.eventId), [owed]);
+});
+
+
+test("manual refresh tolerates Cloud's one-minute source clock skew", async t => {
+  const f = await fixture(t);
+  await f.subscribe("read-clock-skew");
+  await f.dm(DEFAULT_AGENT, "new message from a slightly slow messaging clock");
+  f.world.deliveries.at(-1)!.message.created_at = new Date(f.clock().getTime() - 2_000).toISOString();
+  const saved = await f.tool("get_recent_events");
+  assert.equal(saved.events.length, 1);
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, 1, "a two-second clock offset cannot lose a fresh wake");
 });
 
 test("a successful in-flight delivery does not refuse callback renewal", async t => {
@@ -2293,6 +2407,56 @@ test("replay fences retained provider facts and reconciliation wakes to the assi
   assert.equal(queued.filter(d => d.subscription_id === allowed.id).length, 1);
   await f.worker.deliver();
   assert.ok(f.callbacks.every(e => e.path !== "/seed-other" && e.data.messageId !== "evt_replay_repo_99"));
+});
+
+
+test("manual refresh without a callback keeps provider history and reconciliation wakes inside the assigned repository", async t => {
+  const f = await providerFixture(t);
+  const agent = "gpt-repo-example";
+  await f.name("work", agent);
+  for (const repo of ["acme/repo", "acme/other"]) {
+    await f.sub("github.pull_request", { repo }, `saved-${repo.slice(5)}`, "work");
+    assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId, { sourceId: repo,
+      fields: { repo, pullNumber: 7, event: "pull_request", action: "opened", messageId: repo } })), [202, { queued: 1 }]);
+  }
+  const { enrollment } = await f.tool("relay_events_status", {}, "work");
+  for (const repoId of ["42", "99"]) {
+    const id = `evt_manual_repo_${repoId}`;
+    await f.database.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload)
+      VALUES ($1, $2, $3, $4, $5, $6)`, [id, f.owner.grantId, enrollment.participantId, agent, f.clock(), {
+      eventId: id, name: "relay.message", timestamp: f.clock().toISOString(), cursor: id,
+      data: { agent, from: "reconciler", messageId: id, shepherdWake: true, summary: "Reconcile" }, detail: { repoId },
+    }]);
+  }
+  f.shepherds.push(...parseShepherds(JSON.stringify([{ ...enrollment, repo: "acme/repo", repoId: "42" }])));
+  await f.dm(agent, "fresh manual inbox message");
+  for (const args of [{}, { since: "0" }]) {
+    const read = await f.tool("get_recent_events", args, "work");
+    assert.equal(read.refresh.status, "ok");
+    assert.deepEqual(read.events.map((e: { data: { messageId: string } }) => e.data.messageId).filter((id: string) => id.startsWith("acme/") || id.startsWith("evt_manual")).sort(),
+      ["acme/repo", "evt_manual_repo_42"]);
+    assert.ok(read.events.some((e: { text: string }) => e.text === "fresh manual inbox message"));
+  }
+  assert.equal((await f.database.query(`SELECT count(*)::int AS count FROM mcp_chat_event_deliveries d
+    JOIN mcp_chat_events e ON e.id = d.event_id WHERE e.payload->'data'->>'text' = 'fresh manual inbox message'`)).rows[0]?.count, 0,
+    "the virtual read scope never becomes a callback owner");
+});
+
+test("a changed shepherd assignment during manual refresh refuses journaling and acknowledgements", async t => {
+  const f = await fixture(t);
+  const agent = "gpt-repo-example";
+  await f.name("work", agent);
+  const { enrollment } = await f.tool("relay_events_status", {}, "work");
+  const [binding] = parseShepherds(JSON.stringify([{ ...enrollment, repo: "acme/repo", repoId: "42" }]));
+  f.shepherds.push(binding!);
+  await f.dm(agent, "must remain unread");
+  f.messaging.onRequest = async path => { if (path === "/v1/deliveries") binding!.identityId = randomUUID(); };
+  const out = await f.rpc("tools/call", { name: "get_recent_events", arguments: {} }, "work");
+  assert.equal(out.isError, true);
+  assert.doesNotMatch(JSON.stringify(out), /must remain unread/);
+  assert.equal((await f.database.query("SELECT count(*)::int AS count FROM mcp_chat_events")).rows[0]?.count, 0);
+  assert.equal((await f.cast.readHostedInbox(f.world.agents.get(agent)!.token)).length, 1);
+  assert.deepEqual(f.callbacks, []);
 });
 
 test("cursor replay skips delivered and formerly pending shepherd wakes but keeps ordinary history", async t => {

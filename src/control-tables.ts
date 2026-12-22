@@ -110,6 +110,7 @@ export const CONTROL_TABLES: readonly string[] = [
   "mcp_chat_events",
   "mcp_chat_event_positions",
   "mcp_chat_event_retention",
+  "mcp_chat_event_pull_positions",
   "mcp_chat_identities",
   "mcp_chat_reply_preferences",
   "mcp_oauth_authorization_codes",

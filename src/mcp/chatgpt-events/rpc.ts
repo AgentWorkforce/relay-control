@@ -287,8 +287,27 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         agent: z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/).optional() },
       annotations: { readOnlyHint: true },
     }, async input => {
-      try { return toolResult(await service.recent(oauth, session, relay, input)); }
-      catch (error) { return identityError(error instanceof ChatEventsError ? error.message : "Could not list events."); }
+      try {
+        let refresh: { status: "ok" | "failed"; message?: string } | undefined;
+        if (!input.scheduled) {
+          try {
+            const identity = session ? await service.resolveSession(oauth, session, relay) : null;
+            const inbox = identity ? { id: identity.participant_id, name: identity.agent_name } : await openDefault();
+            if (input.agent !== undefined && input.agent !== inbox.name) throw new ChatEventsError("This connection can read only its own Relay identity.", MCP_EVENTS_ERRORS.forbidden);
+            const worker = new ChatEventsWorker({ database: context.relay.database, keyring: context.relay.keyring, shepherds: service.shepherds,
+              client: context.relay.client, gate: context.relay.gateClient, now: service.clock });
+            await worker.refresh(oauth, session, relay, inbox.id);
+            refresh = { status: "ok" };
+          } catch (error) {
+            if (error instanceof ChatEventsError || error instanceof McpOAuthAccessRefused || error instanceof McpOAuthActorRefused) throw error;
+            refresh = { status: "failed", message: "The upstream inbox could not be fully refreshed. These are saved events; do not interpret an empty list as no new messages." };
+          }
+        }
+        return toolResult({ ...await service.recent(oauth, session, relay, input), ...(refresh ? { refresh } : {}) });
+      } catch (error) {
+        return identityError(error instanceof ChatEventsError || error instanceof McpOAuthAccessRefused || error instanceof McpOAuthActorRefused
+          ? error.message : "Could not list events.");
+      }
     });
 
     if (oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE)) registerShepherdTools(sdk,context,service,session);

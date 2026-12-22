@@ -88,6 +88,13 @@ export function providerAllowed(b: ShepherdBinding, name: string, data: Record<s
   return name.startsWith("relay.");
 }
 
+/** Reconciliation wakes also pin the immutable repository id, including stored history. */
+export function eventAllowed(binding: ShepherdBinding | undefined, event: Pick<RelayEvent, "name" | "data" | "detail">) {
+  return (!binding || providerAllowed(binding, event.name, event.data))
+    && (event.name !== RELAY_MESSAGE_EVENT || event.data.shepherdWake !== true
+      || Boolean(binding && event.detail?.repoId === binding.repoId));
+}
+
 export class ChatEvents {
   constructor(readonly database: Database, readonly keyring: EncryptionKeyring, readonly clock = () => new Date(),
     readonly providerEventsEnabled = false, transport?: typeof fetch, readonly shepherds: readonly ShepherdBinding[] = []) { this.verifier = new CallbackVerifier(transport); }
@@ -294,7 +301,7 @@ export class ChatEvents {
       for (;;) {
         const rows = (await tx.query<{ id: string; seq: string | number; created_at: string | Date; payload: StoredRelayEvent }>(`SELECT e.id, p.seq, e.created_at, e.payload
       FROM mcp_chat_events e JOIN mcp_chat_event_positions p ON p.event_id = e.id
-      WHERE e.grant_id = $1 AND e.participant_id = $2 AND p.seq > $3 AND e.check_subscription_id IS NULL
+      WHERE e.grant_id = $1 AND e.participant_id = $2 AND p.seq > $3 AND e.check_subscription_id IS NULL AND NOT e.history_only
         AND e.created_at >= $7
         AND NOT coalesce(e.payload->>'name' = 'relay.message' AND e.payload->'data'->'shepherdWake' = 'true'::jsonb, false)
       AND (e.payload->>'name' = $4 OR ($4 = 'relay.message' AND e.payload->>'name' = 'relay.channel_message'))
@@ -325,7 +332,7 @@ export class ChatEvents {
     for await (const row of scan()) {
       // Synthetic wakes describe current reconciliation work, not replayable facts.
       if (isShepherdWake(row.payload)) continue;
-      if (protectedInbox && !providerAllowed(protectedInbox, row.payload.name, row.payload.data)) continue;
+      if (!eventAllowed(protectedInbox, row.payload)) continue;
       if (args.name !== RELAY_MESSAGE_EVENT
         ? !entry || !matchesEvent(entry, args.filters, { ...row.payload.data, connectionId: row.payload.providerConnectionId ?? null })
         : hasOtherSenderFilter(args.from, String(row.payload.data.agent))
@@ -606,7 +613,7 @@ export class ChatEvents {
       event.payload = { ...publicPayload, cursor: String(event.seq) };
       const protectedInbox = this.shepherds.find(b => b.participantId === event.participant_id);
       if (protectedInbox && (assigned(this.shepherds, oauth, identity) !== protectedInbox ||
-        !providerAllowed(protectedInbox, event.payload.name, event.payload.data))) return null;
+        !eventAllowed(protectedInbox, event.payload))) return null;
 
       if (event.check_subscription_id) {
         if (forReply) return null;
@@ -684,7 +691,7 @@ export class ChatEvents {
         ORDER BY p.seq ${after === null ? "DESC" : "ASC"} LIMIT $3`,
       after === null ? [grant, participant, input.limit] : [grant, participant, input.limit, after])).rows;
       if (after === null) rows.reverse();
-      return { events: rows.filter(({ payload }) => !protectedInbox || providerAllowed(protectedInbox, payload.name, payload.data)).map(row => {
+      return { events: rows.filter(({ payload }) => eventAllowed(protectedInbox, payload)).map(row => {
         const { detail, recordRef: _recordRef, providerConnectionId: _connection, ...event } = row.payload;
         return { ...event, cursor: String(row.seq), text: detail?.text ?? event.data.text ?? null };
       }), cursor: rows.length ? String(rows.at(-1)!.seq) : input.since ?? null };
