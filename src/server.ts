@@ -200,7 +200,16 @@ const grokRoutines = new GrokRoutines(grokRoutinesOptions(config, {
 }));
 const shepherdReconciler = mcpOAuthActive(config) && config.mcpOAuth?.eventsEnabled &&
   config.mcpOAuth.pumpEnabled && config.mcpOAuth.shepherds?.length
-  ? new ShepherdReconciler(database, config.mcpOAuth.shepherds) : null;
+  ? new ShepherdReconciler(database, config.mcpOAuth.shepherds, {
+    fetchImpl: globalThis.fetch,
+    token: async workspaceId => {
+      if (!admin) return null;
+      try {
+        return (await admin.connections.runtimeToken({workspaceId,provider:"github",
+          actor:{kind:"service",subject:"relay-task-pr-state"}})).accessToken;
+      } catch { return null; }
+    },
+  }) : null;
 const chatEventsWorker = mcpOAuthActive(config) ? new ChatEventsWorker({
   pumpEnabled: config.mcpOAuth?.pumpEnabled === true,
   shepherds: config.mcpOAuth?.shepherds,

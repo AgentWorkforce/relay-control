@@ -12,6 +12,7 @@ const binding = z.strictObject({
   agentId: label, repoId: z.string().regex(/^[1-9]\d{0,19}$/),
   repo: z.string().regex(/^[a-zA-Z0-9-]+\/[a-zA-Z0-9_.-]+$/).max(160),
   slackChannelIds: z.array(z.string().regex(/^C[A-Z0-9]{8,}$/)).max(50).default([]),
+  workflow: z.enum(["pulls","branches"]).optional(),
   mode: z.enum(["observe","lead"]).default("observe"),
   targets: z.array(z.strictObject({ node: label, harness: label,
     cwd: z.string().startsWith("/").max(512).refine(p => !p.split("/").includes("..")) })).max(16).default([]),

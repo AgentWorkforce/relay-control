@@ -48,3 +48,30 @@ automation has been verified independently.
 The relay-control worker does not ingest provider webhooks. Provision
 the authenticated publisher in relayfile-control separately. No staging
 provider credential is included. Never infer full coverage from a working DM.
+
+## Recovering missed GitHub changes
+
+Enable repository discovery on a binding by setting workflow to pulls for a
+PR-based repository or branches for the Relay App review branch workflow.
+Omitting workflow keeps GitHub polling disabled. Grant the workspace GitHub
+connection read access to the selected repository before turning it on.
+A public REST response alone cannot supply authenticated GraphQL results.
+
+The worker checks authorization and the primary subscription, releases its
+transaction, then reads at most 48 pages of 25 entries per cycle with a
+90-second scheduling budget per repository. An unfinished scan resumes at
+the saved cursor. It rechecks the grant and subscription before committing
+a page batch and its alert together. A version check rejects stale results.
+One watch alert lists up to 20 changed keys. Use shepherd_changes with
+since and offset to inspect the rest. A changed base alone does not wake
+the model if the head and review signals stayed unchanged.
+
+lastAttempt tracks read attempts. lastComplete records the last finished
+rotation with no coverage errors. Check both before answering. Partial
+results leave earlier verified facts intact for affected entries. Incomplete
+reads and recoveries produce a single notification per transition. Inspect
+the exact ref, current head, checks, unresolved threads and independent
+review evidence before declaring work ready. Pagination across moving
+refs is not an atomic snapshot. Entries missing from later pages might
+have closed, moved, been deleted or changed visibility. Recheck the source
+directly. No watcher writes task state or authorizes a landing.

@@ -1,3 +1,6 @@
+import { checkpoint, saveBatch, type WatchBatch } from "./watch-state.js";
+import { scanGithub, type WatchScan } from "./watch.js";
+import type { TaskGithub } from "../mcp/relay-task-github.js";
 import { hashSecret } from "../crypto.js";
 import type { Database, SqlExecutor } from "../database.js";
 import { hasOtherSenderFilter, shepherdWakeData } from "../mcp/chatgpt-events/protocol.js";
@@ -9,7 +12,7 @@ const PERIOD = 10 * 60_000;
 type Health = "ok" | "subscription_unavailable" | "delivery_failed" | "sweep_failed";
 type Result = { health: Health; queued: number };
 
-async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date): Promise<Result> {
+async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:WatchBatch): Promise<Result> {
   // Serialize with subscription handover and grant revocation before taking
   // the ledger's workspace lock. Never fall back to the default participant.
   const grant = await tx.query(`SELECT id FROM mcp_oauth_grants WHERE id=$1 AND workspace_id=$2 AND user_id=$3
@@ -55,6 +58,10 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date): Promis
       [id,subscriptionId,now]);
     queued++;
   }
+  if(batch && b.workflow) {
+    const change=await saveBatch(tx,b,now,batch);
+    if(change) await enqueue(["github",b.workflow,batch.prior?.generation??"0"],Math.max(1,change.count),{github:change});
+  }
   if (sweep.items.length) {
     await enqueue([Math.floor(now.getTime()/PERIOD),sweep.items], sweep.items.length, sweep);
   }
@@ -71,7 +78,36 @@ export class ShepherdReconciler {
   private active?: Promise<void>;
   private readonly controller = new AbortController();
 
-  constructor(private readonly database: Database, private readonly bindings: readonly ShepherdBinding[]) {}
+  constructor(private readonly database: Database, private readonly bindings: readonly ShepherdBinding[],
+    private readonly github?:TaskGithub) {}
+
+  private async poll(b:ShepherdBinding, at:Date): Promise<Result | undefined> {
+    const github=this.github;
+    if(!github || !b.workflow) return;
+    const prior=await checkpoint(this.database,b);
+    if(prior?.checked_at && +new Date(prior.checked_at)>+at-PERIOD) return;
+    const scan:WatchScan={items:[],errors:[],wrapped:false,next:prior?.cursor??{}};
+    const start=Date.now();
+    let token:Promise<string|null>|undefined;
+    const client={fetchImpl:github.fetchImpl,token:(workspaceId:string)=>token??=github.token(workspaceId)};
+    try {
+      // Bound cost and time. Compare-and-swap rejects stale replica results.
+      for(let page=0;page<48 && Date.now()-start<90000;page++) {
+        if(this.controller.signal.aborted) return;
+        const part=await scanGithub(client,{workspaceId:b.workspaceId,repo:b.repo,repoId:b.repoId,workflow:b.workflow},scan.next);
+        scan.items.push(...part.items);
+        scan.errors.push(...part.errors);
+        const stationary=part.next.after===scan.next.after;
+        scan.next=part.next;
+        scan.wrapped=part.wrapped;
+        if(part.wrapped || stationary || !part.next.after) break;
+      }
+    } catch { scan.errors.push("provider_unavailable"); }
+    scan.items=Array.from(new Map(scan.items.map(i=>[i.key,i])).values());
+    const signal=AbortSignal.any([this.controller.signal,AbortSignal.timeout(10000)]);
+    // Recheck expiry at commit time. The provider scan may span many pages.
+    return this.database.transaction(tx=>reconcile(tx,b,new Date(Math.max(+at,Date.now())),{prior,scan}),signal);
+  }
 
   async runOnce(now?: Date) {
     const results: Result[] = [];
@@ -79,7 +115,21 @@ export class ShepherdReconciler {
       if (this.controller.signal.aborted) break;
       try {
         const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(10_000)]);
-        results.push(await this.database.transaction(tx => reconcile(tx, binding, now ?? new Date()), signal));
+        const at=now??new Date();
+        const result=await this.database.transaction(tx => reconcile(tx, binding, at), signal);
+        if(result.health!=="subscription_unavailable") {
+          try {
+            const polled=await this.poll(binding,at);
+            if(polled) {
+              result.queued+=polled.queued;
+              if(polled.health!=="ok") result.health=polled.health;
+            }
+          } catch {
+            // The ledger transaction above already committed its deliveries.
+            result.health="sweep_failed";
+          }
+        }
+        results.push(result);
       } catch {
         results.push({health:"sweep_failed",queued:0});
       }
@@ -91,13 +141,14 @@ export class ShepherdReconciler {
     if (this.active || this.timer || this.controller.signal.aborted || !this.bindings.length) return;
     const cycle = () => {
       this.timer = undefined;
+      const started=Date.now();
       this.active = this.runOnce().then(results => {
         results.forEach(({health},index) => {
           if (health !== "ok") console.warn("[shepherd] reconciliation degraded", {binding:index,health});
         });
-      }).finally(() => {
+      }).catch(()=>{console.warn("[shepherd] cycle failed");}).finally(() => {
         this.active = undefined;
-        if (!this.controller.signal.aborted) this.timer = setTimeout(cycle,PERIOD).unref();
+        if (!this.controller.signal.aborted) this.timer = setTimeout(cycle,Math.max(1000,PERIOD-(Date.now()-started))).unref();
       });
     };
     cycle();
