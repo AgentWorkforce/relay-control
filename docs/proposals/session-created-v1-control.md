@@ -385,9 +385,10 @@ reads the current policy and writes over A's result if they differ.
      default.
    - Otherwise check eligibility, then resolve the default as of
      `accepted_at` from the history of the workspace setting and team
-     membership. `single_team` applies only with exactly one team, teams are
-     never unioned, a guest never gets `workspace`, and missing history means
-     private.
+     membership. `single_team` gives the team when the uploader was in
+     exactly one, private when in several (teams are never unioned), and
+     `workspace` when in none, recorded with reason `no_team`. A guest never
+     gets `workspace`, and missing history means private.
    - Store `decision` and `decision_inputs`. A private decision ends here
      with state `private` and no remote write, because `sessionDefaults` are
      already private and nothing was armed.
