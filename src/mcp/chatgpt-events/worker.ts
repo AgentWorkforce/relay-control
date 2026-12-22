@@ -373,7 +373,7 @@ export class ChatEventsWorker {
             VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING RETURNING id`, [id, sub.grant_id, row.id, remote.name, now, full]);
           // Pulling retained history journals it for reads, but cannot revive
           // a wake already passed by the live worker or predating a callback.
-          const freshForWake = !pull || (delivery.seq > liveCursor && occurredAt >= new Date(sub.created_at));
+          const freshForWake = !pull || (Number(delivery.seq ?? 0) > liveCursor && occurredAt >= new Date(sub.created_at));
           if (freshForWake && sub.id && inserted.rows.length && (!channel || await withinChannelLimit(tx, row.id, channel, now, delivery.message_id))
             && (!hasOtherSenderFilter(sub.sender_filter, remote.name)
             || (delivery.sender && sub.sender_filter && senderFilterKey(delivery.sender) === senderFilterKey(sub.sender_filter)))) {
