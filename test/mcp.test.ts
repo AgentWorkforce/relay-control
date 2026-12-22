@@ -8,11 +8,10 @@ import { StreamableHTTPClientTransport } from "@modelcontextprotocol/sdk/client/
 import { ApiTokenStore } from "../src/admin/api-tokens.js";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
-import { migrate } from "../src/migrations.js";
 import { ControlPlaneStore } from "../src/store.js";
 import type { TelemetryModule } from "../src/telemetry/module.js";
 import { createRelaycastWorld, type RelaycastWorld } from "./support/relaycast-world.js";
-import { PGliteDatabase } from "./support/harness.js";
+import { freshMigratedDatabase } from "./support/migrated-database.js";
 import { RECIPIENT_CARD_NOTE } from "../src/mcp/relay-agent-cards.js";
 import { describeCapabilities } from "../src/mcp/catalog.js";
 import { registerCapabilityDiscovery } from "../src/mcp/capabilities.js";
@@ -215,8 +214,7 @@ async function setup(t: TestContext, telemetry?: TelemetryModule, shares = false
   const relay = { agents, presence: [] as unknown[] | "fail", calls: [] as RelaycastCall[], world: createRelaycastWorld(agents),
     namesLookup: undefined as "fail" | "hang" | "roster" | undefined,
     rosterLookup: undefined as "hang" | undefined, rosterSignal: undefined as AbortSignal | undefined };
-  const database = new PGliteDatabase();
-  await migrate(database);
+  const database = await freshMigratedDatabase();
   const config: SelfhostConfig = {
     databaseUrl: "unused-in-test",
     publicBaseUrl: PUBLIC_ORIGIN,
