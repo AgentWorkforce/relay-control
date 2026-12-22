@@ -251,32 +251,38 @@ export class ChatEvents {
 
   private async replay(tx: SqlExecutor, grant: string, id: string, participant: string,
     args: ReturnType<typeof parseSubscription>, now: Date) {
+    const window = new Date(now.getTime() - 7 * DAY_MS);
     const scan = async function* () {
       let after = args.cursor;
       for (;;) {
         const rows = (await tx.query<{ id: string; seq: string | number; created_at: string | Date; payload: RelayEvent }>(`SELECT e.id, p.seq, e.created_at, e.payload
       FROM mcp_chat_events e JOIN mcp_chat_event_positions p ON p.event_id = e.id
       WHERE e.grant_id = $1 AND e.participant_id = $2 AND p.seq > $3 AND e.check_subscription_id IS NULL
+        AND e.created_at >= $7
       AND (e.payload->>'name' = $4 OR ($4 = 'relay.message' AND e.payload->>'name' = 'relay.channel_message'))
       AND NOT EXISTS (SELECT 1 FROM mcp_chat_event_deliveries d WHERE d.event_id = e.id AND d.subscription_id = $5
         AND (d.status <> 'failed' OR d.disposition IS DISTINCT FROM 'handed_over' OR d.attempts >= $6
           OR EXISTS (SELECT 1 FROM mcp_chat_event_deliveries receipt WHERE receipt.event_id = e.id AND receipt.status = 'delivered')))
-      ORDER BY p.seq LIMIT 500`, [grant, participant, after, args.name, id, MAX_DELIVERY_ATTEMPTS])).rows;
+      ORDER BY p.seq LIMIT 500`, [grant, participant, after, args.name, id, MAX_DELIVERY_ATTEMPTS, window])).rows;
         for (const row of rows) { after = Number(row.seq); yield row; }
         if (rows.length < 500) return;
       }
     };
-    const window = now.getTime() - 7 * DAY_MS;
     const deleted = (await tx.query(`SELECT 1 FROM mcp_chat_event_retention
       WHERE grant_id = $1 AND participant_id = $2 AND last_deleted_seq > $3
         AND (event_name = $4 OR ($4 = 'relay.message' AND event_name = 'relay.channel_message')) LIMIT 1`,
     [grant, participant, args.cursor, args.name])).rows.length > 0;
-    let truncated = deleted;
+    const expired = (await tx.query(`SELECT 1 FROM mcp_chat_events e
+      JOIN mcp_chat_event_positions p ON p.event_id = e.id
+      WHERE e.grant_id = $1 AND e.participant_id = $2 AND p.seq > $3
+        AND e.check_subscription_id IS NULL AND e.created_at < $5
+        AND (e.payload->>'name' = $4 OR ($4 = 'relay.message' AND e.payload->>'name' = 'relay.channel_message')) LIMIT 1`,
+    [grant, participant, args.cursor, args.name, window])).rows.length > 0;
+    let truncated = deleted || expired;
     let count = 0;
     let ceiling: number | null = null;
     const entry = catalogEvent(args.name);
     for await (const row of scan()) {
-      if (new Date(row.created_at).getTime() < window) { truncated = true; continue; }
       if (args.name !== RELAY_MESSAGE_EVENT
         ? !entry || !matchesEvent(entry, args.filters, row.payload.data)
         : hasOtherSenderFilter(args.from, String(row.payload.data.agent))
@@ -372,7 +378,10 @@ export class ChatEvents {
   }
 
   private async restorePrevious(tx: SqlExecutor, prior: Subscription, now: Date) {
-    if (prior.event_name !== RELAY_MESSAGE_EVENT) return;
+    if (prior.event_name !== RELAY_MESSAGE_EVENT) {
+      await this.handover(tx, [prior.id], null, now, prior.participant_id);
+      return;
+    }
     const restored = await this.selectNewest(tx, prior.grant_id, prior.participant_id, now);
     await this.handover(tx, [prior.id], restored, now, prior.participant_id);
   }

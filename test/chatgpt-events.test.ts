@@ -1228,3 +1228,42 @@ test("callback verification holds no SQL transaction and refuses an in-flight su
   await f.subscribe("outside-lock");
   assert.equal((await f.status(sub.id)).status, "active");
 });
+
+
+for (const stop of ["receiver", "unsubscribe"] as const) test(`provider replay preserves owed work after ${stop} without implicit old wakes`, async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  const params = { name: "github.pull_request", arguments: { repo: "acme/repo" }, delivery: {
+    url: `https://connectors.api.openai.com/provider-${stop}`, secret: WEBHOOK_SECRET } };
+  const sub = await f.rpc("events/subscribe", params, "work");
+  const publish = async (id: string) => {
+    const response = await fetch(f.base + PROVIDER_EVENTS_PATH, { method: "POST", headers: {
+      "content-type": "application/json", authorization: `Bearer ${PROVIDER_TOKEN}` }, body: JSON.stringify({
+      name: "github.pull_request", workspaceId: f.owner.workspaceId, eventType: "pull_request", deliveryId: id,
+      payload: { action: "opened", repository: { full_name: "acme/repo" }, number: 10,
+        pull_request: { number: 10, title: id } } }) });
+    assert.equal(response.status, 202);
+  };
+  f.callback.status = 503;
+  await publish("still-owed");
+  await f.worker.deliver();
+  const owed = f.callbacks.at(-1)!.eventId;
+  if (stop === "receiver") {
+    f.callback.status = 410;
+    await publish("receiver-gone");
+    await f.worker.deliver();
+  } else await f.rpc("events/unsubscribe", params);
+  assert.equal((await f.status(sub.id)).status, "cancelled");
+  const row = (await f.database.query<{ status: string; disposition: string }>(
+    "SELECT status, disposition FROM mcp_chat_event_deliveries WHERE event_id = $1", [owed])).rows[0]!;
+  assert.deepEqual(row, { status: "failed", disposition: "handed_over" });
+  const sent = f.callbacks.length;
+  f.callback.status = 202;
+  f.advance(5 * 24 * 60 * 60_000);
+  await f.rpc("events/subscribe", params, "work");
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, sent, "no cursor means no implicit old provider wake");
+  await f.rpc("events/subscribe", { ...params, cursor: "0" }, "work");
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.slice(sent).map(event => event.eventId), [owed]);
+});

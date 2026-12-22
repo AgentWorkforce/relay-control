@@ -300,3 +300,8 @@ migration hash changed. The focused synthetic verifier passes against it.
 constraints/indexes, function and insert trigger. Its candidate came from the
 isolated PostgreSQL15 harness on T7. No prior schema entry or migration hash
 changed; the focused synthetic verifier passes against the updated manifest.
+
+0154 adds eleven catalogue entries: the nullable delivery disposition column,
+the retention-watermark table and its columns/constraints/index, plus the
+retention function and delete trigger. The isolated PostgreSQL15 candidate
+changes no prior entry or migration hash. Focused synthetic verification passes.
