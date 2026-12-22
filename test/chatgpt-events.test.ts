@@ -3975,6 +3975,117 @@ test("history requires gate and one body-bound ingest check, rechecks authorizat
   await pump.stop();
 });
 
+test("only an authenticated queued receipt for this batch extends the History retry window", async t => {
+  const { HistoryPump, HISTORY_CHECK } = await import("../src/shepherd/history.js");
+  const { historyReceiptId } = await import("../src/shepherd/history-records.js");
+  const f = await fixture(t);
+  const aud = f.config.relayhistoryPublicUrl;
+  f.config.relayhistoryAudiences = [aud];
+  f.config.introspectSecret = randomUUID();
+  const secrets = { gate: randomUUID(), ingest: randomUUID() };
+  f.config.shepherdHistorySecrets = secrets;
+  await f.name("lead", "gpt-repo-queue");
+  const { enrollment } = await f.tool("relay_events_status", {}, "lead");
+  f.shepherds.push(...parseShepherds(JSON.stringify([{
+    ...enrollment, repo: "example/repo", repoId: "12", historySync: "activity",
+  }])));
+  let mode = "queued";
+  let agedRedemption: boolean | undefined;
+  const requests: string[] = [];
+  const tokens = new Set<string>();
+  const pump = new HistoryPump(f.database, f.config, async (_url, init) => {
+    const token = new Headers(init?.headers).get("authorization")!.slice(7);
+    tokens.add(token);
+    const body = String(init?.body);
+    requests.push(body);
+    const request = JSON.parse(body);
+    const receiptId = historyReceiptId(f.owner, request);
+    for (const stage of ["gate", "ingest"] as const) {
+      if (mode === "gate-only" && stage === "ingest") break;
+      if (mode === "aged-lease" && stage === "ingest") {
+        // A legacy lease may still be live after the capture window closes.
+        await f.database.query("UPDATE shepherd_history_outbox SET created_at=now()-interval '24 hours' WHERE status='pending'");
+      }
+      const response = await fetch(f.base + HISTORY_CHECK, {
+        method: "POST", headers: { authorization: "Bearer " + secrets[stage], "content-type": "application/json" },
+        body: JSON.stringify({ token, aud, ...(stage === "gate" ? { stage } : {}) }),
+      });
+      const active = (await response.json() as { active: boolean }).active;
+      if (mode === "aged-lease" && stage === "ingest") agedRedemption = active;
+      if (!active) throw new Error("inactive");
+    }
+    if (mode === "delivered") return Response.json({
+      protocolVersion: 1, receiptId, batchId: request.batch.batch_id, acceptanceLevel: "durable",
+      acceptedRevisionIds: [request.batch.records[0].revision_id], unsupportedRevisionIds: [],
+    }, { headers: { "x-relay-admission": '{"version":1,"state":"admitted"}' } });
+    const headers = { "x-relay-admission": mode === "bad-header" ? '{"version":2,"state":"queued"}' : '{"version":1,"state":"queued"}' };
+    if (mode === "oversized") return new Response(" ".repeat(65537) + JSON.stringify({ receiptId, state: "queued" }), { status: 202, headers });
+    return Response.json({
+      state: mode === "bad-state" ? "admitted" : "queued",
+      receiptId: mode === "other-batch" ? "rhr_" + "0".repeat(64) : receiptId,
+    }, { status: mode === "unavailable" ? 503 : 202, headers });
+  });
+  t.after(() => pump.stop());
+  const enqueue = async (key: string) => {
+    await f.tool("save_shepherd_history", { kind: "decision", source: "fixture", summary: "Review admission", key }, "lead");
+    await f.database.query("UPDATE shepherd_history_outbox SET attempts=11, due_at=now() WHERE status='pending'");
+  };
+  const forceDue = () => f.database.query("UPDATE shepherd_history_outbox SET due_at=now() WHERE status='pending'");
+  const rows = async () => (await f.database.query(`SELECT status,attempts,token_hash IS NULL AS cleared,
+    payload_ciphertext IS NOT NULL AS retained, settled_at IS NOT NULL AS settled,
+    due_at BETWEEN now()+interval '14 minutes' AND now()+interval '15 minutes' AS backed_off
+    FROM shepherd_history_outbox WHERE status='pending'`)).rows;
+  await enqueue("valid-queued");
+  for (const attempts of [12, 13]) {
+    assert.ok(await pump.runOnce());
+    assert.deepEqual(await rows(), [{ status: "pending", attempts, cleared: true, retained: true, settled: false, backed_off: true }]);
+    assert.equal(await pump.runOnce(), false);
+    await forceDue();
+  }
+  mode = "delivered";
+  assert.ok(await pump.runOnce());
+  assert.equal(tokens.size, 3);
+  assert.equal(new Set(requests).size, 1);
+  assert.equal((await f.database.query("SELECT 1 FROM shepherd_history_outbox WHERE status='delivered' AND payload_ciphertext IS NULL")).rows.length, 1);
+  let failures = 0;
+  for (const invalid of ["gate-only", "bad-state", "other-batch", "bad-header", "unavailable", "oversized"]) {
+    mode = invalid;
+    await enqueue("invalid-" + invalid);
+    if (mode === "gate-only") {
+      await f.database.query("UPDATE shepherd_history_outbox SET attempts=9 WHERE status='pending'");
+      const before = (await f.database.query("SELECT now() AS start_at")).rows[0]!.start_at;
+      assert.ok(await pump.runOnce());
+      const proof = await f.database.query(`SELECT attempts, gate_checked_at IS NOT NULL AS checked,
+        consumed_at IS NULL AS unconsumed, token_hash IS NULL AS cleared,
+        due_at BETWEEN $1::timestamptz + interval '2560 seconds' AND now() + interval '2560 seconds' AS ordinary
+        FROM shepherd_history_outbox WHERE status='pending'`, [before]);
+      assert.deepEqual(proof.rows, [{ attempts: 10, checked: true, unconsumed: true, cleared: true, ordinary: true }]);
+      await f.database.query("UPDATE shepherd_history_outbox SET attempts=11,due_at=now() WHERE status='pending'");
+    }
+    assert.ok(await pump.runOnce());
+    assert.deepEqual(await rows(), [], invalid);
+    assert.equal((await f.database.query(`SELECT 1 FROM shepherd_history_outbox WHERE status='failed' AND attempts=12
+      AND token_hash IS NULL AND payload_ciphertext IS NULL AND settled_at IS NOT NULL`)).rows.length, ++failures);
+  }
+  mode = "aged-lease";
+  await enqueue("expired-during-lease");
+  assert.ok(await pump.runOnce());
+  assert.equal(agedRedemption, false);
+  assert.deepEqual(await rows(), []);
+  mode = "queued";
+  await enqueue("age-limit");
+  await pump.runOnce();
+  assert.equal((await rows()).length, 1);
+  await f.database.query("UPDATE shepherd_history_outbox SET created_at=now()-interval '24 hours',due_at=now() WHERE status='pending'");
+  const sent = requests.length;
+  assert.equal(await pump.runOnce(), false, "no new lease between hourly sweeps");
+  assert.equal(requests.length, sent);
+  const sweep = new HistoryPump(f.database, f.config, async () => { throw new Error("unexpected send"); });
+  assert.equal(await sweep.runOnce(), false);
+  assert.deepEqual(await rows(), []);
+  await sweep.stop();
+});
+
 test("History service credentials must be present and independent", async () => {
   const {loadShepherdHistorySecrets: load}=await import("../src/config.js");
   const general=randomUUID(),gate=randomUUID(),ingest=randomUUID();

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  deliveryRequest, eventRecord, historySessionId, historyText, noteRecord, toolRecords, validReceipt,
+  deliveryRequest, eventRecord, historyReceiptId, historySessionId, historyText, noteRecord, toolRecords, validReceipt,
   type HistoryOwner,
 } from "../src/shepherd/history-records.js";
 
@@ -95,6 +95,13 @@ test("handoffs, decisions and delivery retries preserve first capture and reject
   const note = noteRecord(owner, "handoff", "Follow up password=private-password", "private-note-key", now);
   const retry = noteRecord(owner, "handoff", "changed text", "private-note-key", later);
   const decision = noteRecord(owner, "decision", "Use staging", "separate-key", now);
+  // Frozen synthetic vector from Pipeline prepareDelivery v1, including canonical key ordering.
+  const projected = deliveryRequest(owner, [decision]);
+  const id = historyReceiptId(owner, projected);
+  assert.equal(id, "rhr_258b2def747c78cc4f1199140623d183b128497aa68189f53bbc8e0111dae755");
+  assert.notEqual(historyReceiptId({ ...owner, workspaceId: "other" }, projected), id);
+  assert.notEqual(historyReceiptId({ ...owner, organizationId: "other" }, projected), id);
+  assert.notEqual(historyReceiptId(owner, deliveryRequest(owner, [note])), id);
   assert.equal(note.eventId, retry.eventId);
   assert.notEqual(note.eventId, decision.eventId);
   assert.throws(() => noteRecord(owner, "decision", "hello", "", now));

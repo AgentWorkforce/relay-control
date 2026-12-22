@@ -89,14 +89,35 @@ A 202 response means queued. Only HTTP 200 with an admitted version-1
 x-relay-admission header, exact durable batch and revision receipt, and
 consumed credential counts as delivered. No positive response substitutes
 for proving search visibility. Timeouts and queued results retry the same
-body with fresh authority and exponential backoff, at most twelve attempts
-under ordinary retry conditions. During operation the pump expires pending
-payloads older than 24 hours on its hourly sweep. Terminal settlement clears
+body with fresh authority and exponential backoff. Ordinary failures stop
+at attempt twelve. Only a 202 with the version-1 queued header, queued state,
+the exact tenant and batch receipt ID, and both Gate and ingest checks can
+continue past that attempt. Queued retries wait at most 15 minutes between
+scheduled checks. A later ordinary failure at or beyond attempt twelve is
+terminal. Control stops issuing credentials 24 hours after capture and clears
+expired pending payloads on its hourly sweep. Both verifier stages also
+reject a lease past the capture deadline. Without both credential checks a
+matching queued response uses ordinary backoff, capped at one hour. Terminal settlement clears
 the encrypted text and leaves identifiers for deduplication. Removing all
 bindings stops the pump, including cleanup. Drain before planned disablement.
 For an emergency, stop capture immediately, block the gateway path and
 review outstanding encrypted records with an authorized operator. Never
 resend messages to recover a failed History upload.
+
+## Upgrading the retry policy
+
+Use a non-overlapping rollout for all Control processes sharing this outbox.
+The staging pilot uses one writer and the Recreate strategy. Confirm the
+old pump and its in-flight requests have stopped before starting the new one.
+An older pump can claim the same pending row, erase it after twelve attempts
+or issue a lease past the capture deadline between cleanup sweeps.
+
+Before rollback, pause new capture while keeping the upgraded pump running.
+Verify that the pending count across all affected bindings is zero, including
+leased rows. Then stop upgraded processes before starting older ones.
+If draining is impossible, keep the older History pump disabled and restore a
+compatible version to finish pending work and cleanup. Do not reset attempts
+or replay messages. A terminal row cannot be restored by re-enabling the pump.
 
 ## Service isolation and rollout
 

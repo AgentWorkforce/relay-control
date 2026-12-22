@@ -10,7 +10,7 @@ import type { Database, SqlExecutor } from "../database.js";
 import { canonicalRelayhistoryOrigin } from "../relayhistory-origin.js";
 import { mcpOAuthActive } from "../mcp/oauth/config.js";
 import type { ShepherdBinding } from "./bindings.js";
-import { deliveryRequest, validReceipt, type RelayHistoryRecord } from "./history-records.js";
+import { deliveryRequest, historyReceiptId, validReceipt, type RelayHistoryRecord } from "./history-records.js";
 
 export const HISTORY_CHECK = "/internal/v1/auth/shepherd-history-introspect";
 
@@ -206,7 +206,8 @@ export async function checkHistoryToken(db: Database, config: SelfhostConfig, re
     const row = (
       await tx.query<Row>(
         `SELECT * FROM shepherd_history_outbox WHERE token_hash=$1 AND status='pending'
-    AND consumed_at IS NULL AND expires_at>now() AND audience=$2`,
+    AND consumed_at IS NULL AND expires_at>now() AND audience=$2
+    AND created_at>now()-interval '24 hours'`,
         [hash, input.aud],
       )
     ).rows[0];
@@ -222,7 +223,8 @@ export async function checkHistoryToken(db: Database, config: SelfhostConfig, re
       !(
         await tx.query(
           `UPDATE shepherd_history_outbox ${change}
-    AND token_hash=$1 AND payload_ciphertext=$2 AND status='pending' AND consumed_at IS NULL AND expires_at>clock_timestamp() RETURNING identity_id`,
+    AND token_hash=$1 AND payload_ciphertext=$2 AND status='pending' AND consumed_at IS NULL AND expires_at>clock_timestamp()
+    AND created_at>clock_timestamp()-interval '24 hours' RETURNING identity_id`,
           [hash, row.payload_ciphertext],
         )
       ).rows.length
@@ -251,15 +253,23 @@ export async function checkHistoryToken(db: Database, config: SelfhostConfig, re
 
 type Status = "pending" | "delivered" | "refused" | "failed";
 
-async function accepted(response: Response, request: ReturnType<typeof deliveryRequest>) {
-  if (response.status !== 200) {
+async function admissionResult(response: Response, request: ReturnType<typeof deliveryRequest>,
+  owner: Parameters<typeof historyReceiptId>[0]) {
+  const queued = response.status === 202;
+  if (!queued && response.status !== 200) {
     await response.body?.cancel();
-    return false;
+    return;
   }
-  const admission = JSON.parse(response.headers.get("x-relay-admission") ?? "null");
-  if (admission?.version !== 1 || admission.state !== "admitted" || !response.body) {
+  let admission;
+  try {
+    admission = JSON.parse(response.headers.get("x-relay-admission") ?? "null");
+  } catch {
     await response.body?.cancel();
-    return false;
+    return;
+  }
+  if (admission?.version !== 1 || admission.state !== (queued ? "queued" : "admitted") || !response.body) {
+    await response.body?.cancel();
+    return;
   }
   const reader = response.body.getReader();
   const parts: Buffer[] = [];
@@ -269,11 +279,16 @@ async function accepted(response: Response, request: ReturnType<typeof deliveryR
     if (done) break;
     if ((size += value.byteLength) > 65536) {
       await reader.cancel();
-      return false;
+      return;
     }
     parts.push(Buffer.from(value));
   }
-  return validReceipt(request, JSON.parse(Buffer.concat(parts).toString("utf8")));
+  const receipt = JSON.parse(Buffer.concat(parts).toString("utf8"));
+  if (!queued) return validReceipt(request, receipt) ? "delivered" : undefined;
+  // Queued carries no batch or revision list. Prove the exact tenant and
+  // content from its derived receipt ID before extending the retry window.
+  if (Object.keys(admission).length === 2 && receipt?.state === "queued" &&
+      Object.keys(receipt).length === 2 && receipt.receiptId === historyReceiptId(owner, request)) return "queued";
 }
 
 /** The lease also fences late HTTP results. Only the hash is persisted.
@@ -304,7 +319,7 @@ export class HistoryPump {
       await this.db.query<Row>(
         `WITH candidate AS (
       SELECT identity_id,event_id FROM shepherd_history_outbox
-      WHERE status='pending' AND due_at<=now()
+      WHERE status='pending' AND due_at<=now() AND created_at>now()-interval '24 hours'
         AND (identity_id::text,capture_mode) IN (SELECT * FROM unnest($2::text[], $3::text[]))
       ORDER BY due_at,identity_id,event_id LIMIT 1 FOR UPDATE SKIP LOCKED
     ) UPDATE shepherd_history_outbox o SET attempts=attempts+1,token_hash=$1,
@@ -315,6 +330,7 @@ export class HistoryPump {
     ).rows[0];
     if (!row) return false;
     let status: Status = "pending";
+    let queued = false;
     try {
       // Hold the live realm and authorization locks through lease issuance.
       // Release before network I/O. Gate and ingest each recheck independently.
@@ -326,9 +342,9 @@ export class HistoryPump {
         const digest = createHash("sha256").update(body).digest("hex");
         const lease = await tx.query(
           `UPDATE shepherd_history_outbox SET audience=$2,body_digest=$3,
-            body_bytes=$4,expires_at=clock_timestamp()+interval '30 seconds'
+            body_bytes=$4,expires_at=least(clock_timestamp()+interval '30 seconds',created_at+interval '24 hours')
           WHERE token_hash=$1 AND (body_digest IS NULL OR body_digest=$3) AND due_at>clock_timestamp()
-            AND payload_ciphertext=$5 RETURNING identity_id`,
+            AND created_at>clock_timestamp()-interval '24 hours' AND payload_ciphertext=$5 RETURNING identity_id`,
           [hash, auth.origin, digest, Buffer.byteLength(body), row.payload_ciphertext],
         );
         if (!lease.rows.length) throw new Error("History lease lost");
@@ -349,31 +365,37 @@ export class HistoryPump {
           },
           body,
         });
-        if (await accepted(response, request)) status = "delivered";
+        const result = await admissionResult(response, request, auth.owner);
+        if (result === "delivered") status = "delivered";
+        else if (result === "queued") queued = true;
         else if ([400, 403, 404, 409, 413, 422].includes(response.status)) status = "refused";
       }
     } catch {
       // Never log a payload, credential, upstream response or exception.
     }
-    if (status === "pending" && row.attempts >= 12) status = "failed";
-    const delay = Math.min(3600, 5 * 2 ** Math.min(10, row.attempts - 1));
+    if (!queued && status === "pending" && row.attempts >= 12) status = "failed";
+    const ordinaryDelay = Math.min(3600, 5 * 2 ** Math.min(10, row.attempts - 1));
+    const delay = queued ? Math.min(900, ordinaryDelay) : ordinaryDelay;
     // A successful response alone does not prove the token was consumed.
     const result = await this.db.query(
       `UPDATE shepherd_history_outbox SET status=$2,
       payload_ciphertext=CASE WHEN $2='pending' THEN payload_ciphertext ELSE NULL END,
       settled_at=CASE WHEN $2='pending' THEN NULL ELSE now() END,
       token_hash=NULL,due_at=now()+($3::int * interval '1 second')
-      WHERE token_hash=$1 AND ($2<>'delivered' OR consumed_at IS NOT NULL) RETURNING identity_id`,
-      [hash, status, delay],
+      WHERE token_hash=$1 AND (NOT $4::boolean OR (gate_checked_at IS NOT NULL AND consumed_at IS NOT NULL))
+      RETURNING identity_id`,
+      [hash, status, delay, queued || status === "delivered"],
     );
-    if (!result.rows.length && status === "delivered") {
-      // A forged or premature 200 cannot mark delivery or cause infinite retries.
+    if (!result.rows.length && (queued || status === "delivered")) {
+      // A forged 200 or 202 cannot mark delivery or extend ordinary retries.
       await this.db.query(
         `UPDATE shepherd_history_outbox SET token_hash=NULL,
         status=CASE WHEN attempts>=12 THEN 'failed' ELSE 'pending' END,
-        payload_ciphertext=CASE WHEN attempts>=12 THEN NULL ELSE payload_ciphertext END
-        WHERE token_hash=$1 AND consumed_at IS NULL`,
-        [hash],
+        payload_ciphertext=CASE WHEN attempts>=12 THEN NULL ELSE payload_ciphertext END,
+        settled_at=CASE WHEN attempts>=12 THEN now() ELSE NULL END,
+        due_at=now()+($2::int * interval '1 second')
+        WHERE token_hash=$1 AND (gate_checked_at IS NULL OR consumed_at IS NULL)`,
+        [hash, ordinaryDelay],
       );
     }
     if (!result.rows.length || status === "failed" || status === "refused")
