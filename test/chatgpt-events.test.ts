@@ -30,7 +30,7 @@ const BOOTSTRAP_TOKEN = "fake-bootstrap-token-at-least-thirty-two-bytes";
 
 type Subscription = { id: string; agent_name: string; status: string; chat_identity_id: string | null };
 type Check = { id: string; subscription_id: string; check_trigger: string };
-type Callback = { subscriptionHeader: string | null; path: string; eventId: string; name: string; data: { identityCheck?: boolean; messageId: string } };
+type Callback = { signature?: string; subscriptionHeader: string | null; path: string; eventId: string; name: string; data: { identityCheck?: boolean; messageId: string } };
 
 async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp"]) {
   const database = new PGliteDatabase();
@@ -55,6 +55,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
   await database.query("UPDATE mcp_oauth_sessions SET access_token_expires_at = $2 WHERE grant_id = $1",
     [owner.grantId, new Date(now.getTime() + 7 * 24 * 60 * 60_000)]);
   const world = createRelaycastWorld([]);
+  const signing = { key: WEBHOOK_KEY };
   const verification = { count: 0, fail: false, id: "" };
   const relayFetch: typeof fetch = async (input, init) => {
     const url = new URL(String(input));
@@ -66,7 +67,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
       assert.equal(init?.redirect, "error");
       const id = headers.get("webhook-id")!;
       assert.match(id, /^msg_verification_/);
-      const signature = createHmac("sha256", WEBHOOK_KEY)
+      const signature = createHmac("sha256", signing.key)
         .update(`${id}.${headers.get("webhook-timestamp")}.${body}`).digest("base64");
       assert.equal(headers.get("webhook-signature"), `v1,${signature}`);
       verification.count++;
@@ -87,11 +88,11 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
     const path = new URL(String(input)).pathname;
     const headers = new Headers(init?.headers);
     const body = String(init?.body);
-    const event = { path, ...JSON.parse(body), subscriptionHeader: headers.get("X-MCP-Subscription-Id") } as Callback;
+    const event = { path, ...JSON.parse(body), signature: headers.get("webhook-signature")!, subscriptionHeader: headers.get("X-MCP-Subscription-Id") } as Callback;
     assert.equal(headers.get("webhook-id"), event.eventId);
-    const signature = createHmac("sha256", WEBHOOK_KEY)
+    const signature = createHmac("sha256", signing.key)
       .update(`${event.eventId}.${headers.get("webhook-timestamp")}.${body}`).digest("base64");
-    assert.equal(headers.get("webhook-signature"), `v1,${signature}`);
+    assert.ok(headers.get("webhook-signature")!.split(" ").includes(`v1,${signature}`));
     callbacks.push(event);
     await callback.onSend(event);
     return new Response(null, { status: callback.status });
@@ -146,7 +147,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
   const dm = async (to: string, text: string, from = "sender") => cast.sendDirectMessage({
     token: (world.agents.get(from) ?? world.addAgent(from, {})).token, to, text, idempotencyKey: randomUUID(),
   });
-  return { verification, rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base,
+  return { signing, verification, rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base,
     clock: () => now, advance: (ms = 1_000) => { now = new Date(now.getTime() + ms); } };
 }
 
@@ -896,4 +897,24 @@ test("Notion updates and native Slack mentions preserve the Cloud filters and na
     assert.equal(detail.data.agent, NAMED);
     assert.match(detail.nextSteps, /untrusted data/);
   }
+});
+
+test("callback rotation dual-signs for 24 hours without extending the grace on refresh", async t => {
+  const f = await fixture(t);
+  const sub = await f.subscribe("rotate");
+  const newKey = Buffer.alloc(32, 11);
+  const newSecret = "whsec_" + newKey.toString("base64");
+  f.signing.key = newKey;
+  const refresh = () => f.rpc("events/subscribe", { name: "relay.message",
+    delivery: { url: "https://connectors.api.openai.com/rotate", secret: newSecret } });
+  assert.equal((await refresh()).id, sub.id);
+  await f.dm(DEFAULT_AGENT, "during overlap");
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.at(-1)!.signature!.split(" ").length, 2);
+  f.advance(23 * 60 * 60_000);
+  await refresh();
+  f.advance(2 * 60 * 60_000);
+  await f.dm(DEFAULT_AGENT, "after overlap");
+  await f.worker.runOnce();
+  assert.equal(f.callbacks.at(-1)!.signature!.split(" ").length, 1);
 });

@@ -1,6 +1,6 @@
 import { CallbackVerifier } from "./callback.js";
 import { randomUUID } from "node:crypto";
-import { encryptSecret, hashSecret, secureEqual, type EncryptionKeyring } from "../../crypto.js";
+import { decryptSecret, encryptSecret, hashSecret, secureEqual, type EncryptionKeyring } from "../../crypto.js";
 import type { Database, SqlExecutor } from "../../database.js";
 import type { McpOAuthConnection } from "../oauth/admission.js";
 import { chatIdentityForSession, chatIdentityStillBound, chatListenKey, MAX_CHAT_NAMES, resolveStickyChatIdentity, type ChatIdentity } from "./identities.js";
@@ -14,6 +14,8 @@ import { retireChatCallbacks } from "./retire.js";
 
 import { NOTION_PAGE_UPDATED_EVENT, NOTION_PAGE_UPDATED_NEXT_STEPS } from "./notion-page.js";
 
+import { rotateDestination, type CallbackDestination } from "./destination.js";
+
 export type ChatInbox = { id: string; name: string };
 type Subscription = {
   id: string;
@@ -22,6 +24,7 @@ type Subscription = {
   participant_id: string;
   agent_name: string;
   sender_filter: string | null;
+  destination_ciphertext: string;
   event_name: string;
   retired: boolean;
   status: "active" | "superseded" | "cancelled";
@@ -179,7 +182,9 @@ export class ChatEvents {
             agent_name = EXCLUDED.agent_name, destination_ciphertext = EXCLUDED.destination_ciphertext, sender_filter = EXCLUDED.sender_filter,
             status = 'active', created_at = EXCLUDED.created_at, refresh_before = EXCLUDED.refresh_before, arguments = EXCLUDED.arguments`,
           [id, grant, binding, inbox.id, inbox.name, callbackHash,
-            encryptSecret(JSON.stringify({ url: args.url, secret: args.secret }), this.keyring.active),
+            encryptSecret(JSON.stringify(rotateDestination(args.url, args.secret,
+              prior
+                ? JSON.parse(decryptSecret(prior.destination_ciphertext, this.keyring)) as CallbackDestination : undefined, now)), this.keyring.active),
             withoutSelfSenderFilter(args.from, inbox.name), createdAt, refreshBefore, args.name, args.filters]);
         if (relayWake && moved) await this.restorePrevious(tx, prior, now);
         if (relayWake) await this.selectNewest(tx, grant, inbox.id, now);
