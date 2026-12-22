@@ -108,6 +108,9 @@ export const CONTROL_TABLES: readonly string[] = [
   "mcp_chat_event_failures",
   "mcp_chat_event_subscriptions",
   "mcp_chat_events",
+  "mcp_chat_event_positions",
+  "mcp_chat_event_retention",
+  "mcp_chat_event_pull_positions",
   "mcp_chat_identities",
   "mcp_chat_reply_preferences",
   "mcp_oauth_authorization_codes",
@@ -215,6 +218,7 @@ export const CONTROL_TABLES: readonly string[] = [
 ];
 
 export const CONTROL_SEQUENCES: readonly string[] = [
+  "mcp_chat_event_positions_seq_seq",
   "delegation_audit_events_id_seq",
   "desktop_feed_publish_seq",
   "desktop_feed_publisher_tokens_seq_seq",

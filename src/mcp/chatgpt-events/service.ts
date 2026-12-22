@@ -1,18 +1,21 @@
 import { assigned, type ShepherdBinding } from "../../shepherd/bindings.js";
 import { CallbackVerifier } from "./callback.js";
 import { randomUUID } from "node:crypto";
-import { encryptSecret, hashSecret, secureEqual, type EncryptionKeyring } from "../../crypto.js";
+import { decryptSecret, encryptSecret, hashSecret, secureEqual, type EncryptionKeyring } from "../../crypto.js";
 import type { Database, SqlExecutor } from "../../database.js";
 import type { McpOAuthConnection } from "../oauth/admission.js";
 import { chatIdentityForSession, chatIdentityStillBound, chatListenKey, MAX_CHAT_NAMES, resolveStickyChatIdentity, type ChatIdentity } from "./identities.js";
-import { ChatEventsError, MCP_EVENTS_ERRORS, CHECK_TTL_MS, DAY_MS, deliveryAttemptLimit, RELAY_MESSAGE_EVENT, parseSubscription, senderFilterKey, withoutSelfSenderFilter } from "./protocol.js";
+import { ChatEventsError, MCP_EVENTS_ERRORS, throwAtSubscribeStage, type SubscribeStage, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, deliveryAttemptLimit, isShepherdWake, RELAY_CHANNEL_MESSAGE_EVENT, RELAY_MESSAGE_EVENT, parseSubscription, hasOtherSenderFilter, senderFilterKey, withoutSelfSenderFilter } from "./protocol.js";
 import { GITHUB_PULL_REQUEST_EVENT, GITHUB_PULL_REQUEST_NEXT_STEPS } from "./github-pull-request.js";
 import { SLACK_CHANNEL_NAME_REASON, SLACK_MESSAGE_CREATED_EVENT, SLACK_MESSAGE_CREATED_NEXT_STEPS, storedBySlackChannelName } from "./slack-message.js";
 import { MCP_RELAY_SCOPE } from "../oauth/protocol.js";
 import { messageSteps, replyPreference, type ReplyChoice } from "./replies.js";
-import { catalogEvent } from "./event-catalog.js";
 import { jsonbEventFields } from "./event-text.js";
+import { catalogEvent, matchesEvent } from "./event-catalog.js";
+import { withinChannelLimit } from "./channel-policy.js";
 import { retireChatCallbacks } from "./retire.js";
+
+import { rotateDestination, type CallbackDestination } from "./destination.js";
 
 export type ChatInbox = { id: string; name: string };
 type Subscription = {
@@ -22,6 +25,10 @@ type Subscription = {
   participant_id: string;
   agent_name: string;
   sender_filter: string | null;
+  destination_ciphertext: string;
+  last_error: string | null;
+  delivery_revision: string | number;
+  last_delivery_at: string | Date | null;
   event_name: string;
   arguments: Record<string, unknown>;
   retired: boolean;
@@ -38,6 +45,7 @@ export type RelayEvent = {
   data: Record<string, unknown>;
   detail?: Record<string, unknown>;
   /** Where the full provider record is. Like detail, only get_event returns it. */
+
   recordRef?: { id?: string; url?: string; path?: string };
 };
 
@@ -45,6 +53,7 @@ export type RelayEvent = {
 export type StoredRelayEvent = RelayEvent & { providerConnectionId?: string };
 
 type EventRow = {
+  seq: string | number;
   id: string;
   participant_id: string;
   agent_name: string;
@@ -77,6 +86,13 @@ export function providerAllowed(b: ShepherdBinding, name: string, data: Record<s
   if (name.startsWith("github.")) return typeof data.repo === "string" && b.repo.toLowerCase() === data.repo.toLowerCase();
   if (name.startsWith("slack.")) return typeof data.channel === "string" && b.slackChannelIds.includes(data.channel.toUpperCase());
   return name.startsWith("relay.");
+}
+
+/** Reconciliation wakes also pin the immutable repository id, including stored history. */
+export function eventAllowed(binding: ShepherdBinding | undefined, event: Pick<RelayEvent, "name" | "data" | "detail">) {
+  return (!binding || providerAllowed(binding, event.name, event.data))
+    && (event.name !== RELAY_MESSAGE_EVENT || event.data.shepherdWake !== true
+      || Boolean(binding && event.detail?.repoId === binding.repoId));
 }
 
 export class ChatEvents {
@@ -133,6 +149,8 @@ export class ChatEvents {
 
   async subscribe(oauth: McpOAuthConnection, params: Record<string, unknown>, relay: string, session: string | null,
     openDefault: () => Promise<ChatInbox>) {
+    let stage: SubscribeStage = "arguments";
+    try {
     const args = parseSubscription(params, true);
     if (args.name !== RELAY_MESSAGE_EVENT && !this.providerEventsEnabled) {
       throw new ChatEventsError("No event by that name. events/list returns the events this server offers.", MCP_EVENTS_ERRORS.notFound, { kind: "event", name: args.name });
@@ -144,14 +162,15 @@ export class ChatEvents {
       if (!known.rows.length) throw new ChatEventsError("arguments.connectionId is not a connected account in this workspace.");
     }
     const { id, callbackHash } = subscriptionKey(oauth.access.grantId, args);
-    await this.verifier.verify(oauth.access.grantId, id, args.url, args.secret);
     const relayWake = args.name === RELAY_MESSAGE_EVENT;
     // The callback identifies a ChatGPT automation across refreshes, even
     // when the host drops its chat key or repeats a previously ignored filter.
     // Default enrollment uses the existing owner lock and may call relaygate.
     // Only enroll when the in-transaction resolution actually needs it.
     let defaultInbox: ChatInbox | undefined;
+    let verifiedState: { binding: string; status: string; error: string | null; revision: string } | undefined;
     for (;;) {
+      stage = "identity";
       const result = await this.withGrant(oauth, async (tx, grant, now) => {
         const prior = (await tx.query<Subscription>("SELECT * FROM mcp_chat_event_subscriptions WHERE id = $1 AND grant_id = $2",
           [id, grant])).rows[0];
@@ -165,22 +184,24 @@ export class ChatEvents {
         if (protectedInbox && !providerAllowed(protectedInbox,args.name,args.filters)) {
           throw new ChatEventsError("This source is outside this shepherd assignment.", -32003);
         }
-        if (identity && !await chatIdentityStillBound(tx, grant, identity)) throw new Error("Chat identity changed.");
+        if (identity && !await chatIdentityStillBound(tx, grant, identity)) throw new ChatEventsError("Chat identity changed.", MCP_EVENTS_ERRORS.forbidden, { retryable: true });
+
         const inbox = identity ? { id: identity.participant_id, name: identity.agent_name } : defaultInbox;
         if (!inbox) return null;
         if (!identity) {
           const current = await tx.query(`SELECT 1 FROM hosted_relay_participants p JOIN mcp_oauth_grants g
             ON g.agent_remote_id = p.agent_remote_id AND g.workspace_id = p.workspace_id AND g.user_id = p.user_id
             WHERE g.id = $1 AND p.id = $2 AND p.relaycast_workspace_id = $3 AND p.chat_grant_id IS NULL`, [grant, inbox.id, relay]);
-          if (!current.rows.length) throw new Error("Connection inbox changed.");
+          if (!current.rows.length) throw new ChatEventsError("Connection inbox changed.", MCP_EVENTS_ERRORS.forbidden, { retryable: true });
         }
         const legacy = prior && !prior.chat_identity_id && !requestIdentity && identity
           && prior.agent_name === inbox.name && (!args.chat || !secureEqual(args.chat, chatListenKey(this.keyring, identity.session_hash)));
         const binding = identity && !legacy ? identity.id : null;
+        stage = "quota";
         // Expired callbacks can re-subscribe. Keep a bounded set of live and
         // superseded callbacks and their history on one grant.
-        await tx.query("DELETE FROM mcp_chat_event_subscriptions WHERE grant_id = $1 AND refresh_before < $2 AND NOT retired",
-          [grant, new Date(now.getTime() - DAY_MS)]);
+        await tx.query("DELETE FROM mcp_chat_event_subscriptions WHERE grant_id = $1 AND refresh_before < $2 AND NOT retired AND id <> $3",
+          [grant, new Date(now.getTime() - DAY_MS), id]);
         if (relayWake && binding) {
           const { count } = (await tx.query<{ count: number }>(`SELECT count(DISTINCT participant_id)::int AS count
             FROM mcp_chat_event_subscriptions WHERE grant_id = $1 AND chat_identity_id IS NOT NULL
@@ -194,6 +215,24 @@ export class ChatEvents {
             AND status <> 'cancelled' AND NOT retired AND id <> $2`, [grant, id])).rows[0]!.count;
           if (count >= MAX_CALLBACKS_PER_GRANT) return { full: true, limit: MAX_CALLBACKS_PER_GRANT } as const;
         }
+        const state = {
+          // A concurrent identical first subscribe has the same owner tuple.
+          // Requested URL/key were just challenged; fresh encryption or a
+          // successful delivery cannot make that proof stale.
+          binding: JSON.stringify([prior ? prior.participant_id : inbox.id,
+            prior ? prior.chat_identity_id : binding, binding, inbox.id, inbox.name]),
+          status: prior?.status ?? "active", error: prior?.last_error ?? null,
+          revision: String(prior?.delivery_revision ?? 0),
+        };
+        if (verifiedState === undefined) return { verify: true, state, invalidate: Boolean(prior?.last_error || prior?.status === "cancelled") } as const;
+        const healthWorsened = (state.status === "cancelled" && verifiedState.status !== "cancelled")
+          || (state.error !== null && (state.error !== verifiedState.error || state.revision !== verifiedState.revision));
+        if (verifiedState.binding !== state.binding || healthWorsened) {
+          this.verifier.forget(grant, args.url, args.secret);
+          throw new ChatEventsError("Subscription changed during verification. Try again.", MCP_EVENTS_ERRORS.forbidden,
+            { stage: "identity", retryable: true });
+        }
+        stage = "create";
         const refreshBefore = new Date(now.getTime() + args.ttlMs);
         const moved = prior && prior.participant_id !== inbox.id;
         const wasExpired = prior && new Date(prior.refresh_before) <= now;
@@ -204,28 +243,125 @@ export class ChatEvents {
           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', $9, $10, $11, $12)
           ON CONFLICT (id) DO UPDATE SET chat_identity_id = EXCLUDED.chat_identity_id, participant_id = EXCLUDED.participant_id,
             agent_name = EXCLUDED.agent_name, destination_ciphertext = EXCLUDED.destination_ciphertext, sender_filter = EXCLUDED.sender_filter,
-            status = 'active', created_at = EXCLUDED.created_at, refresh_before = EXCLUDED.refresh_before, arguments = EXCLUDED.arguments`,
+            status = 'active', last_error = NULL, created_at = EXCLUDED.created_at, refresh_before = EXCLUDED.refresh_before, arguments = EXCLUDED.arguments`,
           [id, grant, binding, inbox.id, inbox.name, callbackHash,
-            encryptSecret(JSON.stringify({ url: args.url, secret: args.secret }), this.keyring.active),
+            encryptSecret(JSON.stringify(rotateDestination(args.url, args.secret,
+              prior && prior.status !== "cancelled"
+                ? JSON.parse(decryptSecret(prior.destination_ciphertext, this.keyring)) as CallbackDestination : undefined, now)), this.keyring.active),
             withoutSelfSenderFilter(args.from, inbox.name), createdAt, refreshBefore, args.name, args.filters]);
         if (relayWake && moved) await this.restorePrevious(tx, prior, now);
         if (relayWake) await this.selectNewest(tx, grant, inbox.id, now);
         if (relayWake && !identity && await this.hasUnboundChatIdentity(tx, grant, relay, now)) {
           await this.sendIdentityCheck(tx, grant, id, "subscribe", now);
         }
-        return { id, refreshBefore: refreshBefore.toISOString(), truncated: false, cursor: null };
+        const active = (await tx.query<{ status: string }>("SELECT status FROM mcp_chat_event_subscriptions WHERE id = $1", [id])).rows[0]?.status === "active";
+        const replay = args.cursor !== null && active ? await this.replay(tx, grant, id, inbox.id, args, now) : { truncated: false, ceiling: null };
+        const watermark = await this.watermark(tx, grant, id, inbox.id, args.name);
+        const lastDelivery = prior?.last_delivery_at;
+        return { id, refreshBefore: refreshBefore.toISOString(), truncated: replay.truncated,
+          cursor: replay.ceiling === null ? watermark : String(Math.min(Number(watermark), replay.ceiling)),
+          deliveryStatus: { active, lastDeliveryAt: lastDelivery ? new Date(lastDelivery).toISOString() : null, lastError: active ? null : "replaced by a newer chat on this connector" },
+          _meta: { "io.agentrelay/inbox": { name: inbox.name, address: inbox.name } } };
       });
+      if (result && "verify" in result) {
+        stage = "callback_verification";
+        if (result.invalidate) this.verifier.forget(oauth.access.grantId, args.url, args.secret);
+        // No SQL transaction or tenant locks are held across callback I/O.
+        await this.verifier.verify(oauth.access.grantId, id, args.url, args.secret);
+        verifiedState = result.state;
+        continue;
+      }
       if (result) return result;
+      stage = "inbox";
       defaultInbox = await openDefault();
     }
+    } catch (error) { throwAtSubscribeStage(error, stage); }
+  }
+
+  private async watermark(tx: SqlExecutor, grant: string, id: string, participant: string, name: string) {
+    const owed = (await tx.query<{ seq: string | null }>(`SELECT min(p.seq)::text AS seq
+      FROM mcp_chat_event_deliveries d JOIN mcp_chat_event_positions p ON p.event_id = d.event_id
+      WHERE d.subscription_id = $1 AND d.status IN ('pending', 'sending')`, [id])).rows[0]?.seq;
+    if (owed !== null && owed !== undefined) return String(Number(owed) - 1);
+    const head = (await tx.query<{ seq: string }>(`SELECT coalesce(max(seq), 0)::text AS seq FROM (
+      SELECT p.seq FROM mcp_chat_events e JOIN mcp_chat_event_positions p ON p.event_id = e.id
+        WHERE e.grant_id = $1 AND e.participant_id = $2
+          AND (e.payload->>'name' = $3 OR ($3 = 'relay.message' AND e.payload->>'name' = 'relay.channel_message'))
+      UNION ALL SELECT last_deleted_seq FROM mcp_chat_event_retention WHERE grant_id = $1 AND participant_id = $2
+        AND (event_name = $3 OR ($3 = 'relay.message' AND event_name = 'relay.channel_message'))
+      ) known`, [grant, participant, name])).rows[0];
+    return head?.seq ?? "0";
+  }
+
+  private async replay(tx: SqlExecutor, grant: string, id: string, participant: string,
+    args: ReturnType<typeof parseSubscription>, now: Date) {
+    const window = new Date(now.getTime() - 7 * DAY_MS);
+    const scan = async function* () {
+      let after = args.cursor;
+      for (;;) {
+        const rows = (await tx.query<{ id: string; seq: string | number; created_at: string | Date; payload: StoredRelayEvent }>(`SELECT e.id, p.seq, e.created_at, e.payload
+      FROM mcp_chat_events e JOIN mcp_chat_event_positions p ON p.event_id = e.id
+      WHERE e.grant_id = $1 AND e.participant_id = $2 AND p.seq > $3 AND e.check_subscription_id IS NULL AND NOT e.history_only
+        AND e.created_at >= $7
+        AND NOT coalesce(e.payload->>'name' = 'relay.message' AND e.payload->'data'->'shepherdWake' = 'true'::jsonb, false)
+      AND (e.payload->>'name' = $4 OR ($4 = 'relay.message' AND e.payload->>'name' = 'relay.channel_message'))
+      AND NOT EXISTS (SELECT 1 FROM mcp_chat_event_deliveries d WHERE d.event_id = e.id AND d.subscription_id = $5
+        AND (d.status <> 'failed' OR d.disposition IS DISTINCT FROM 'handed_over' OR d.attempts >= $6
+          OR EXISTS (SELECT 1 FROM mcp_chat_event_deliveries receipt WHERE receipt.event_id = e.id AND receipt.status = 'delivered')))
+      ORDER BY p.seq LIMIT 500`, [grant, participant, after, args.name, id, MAX_DELIVERY_ATTEMPTS, window])).rows;
+        for (const row of rows) { after = Number(row.seq); yield row; }
+        if (rows.length < 500) return;
+      }
+    };
+    const deleted = (await tx.query(`SELECT 1 FROM mcp_chat_event_retention
+      WHERE grant_id = $1 AND participant_id = $2 AND last_deleted_seq > $3
+        AND (event_name = $4 OR ($4 = 'relay.message' AND event_name = 'relay.channel_message')) LIMIT 1`,
+    [grant, participant, args.cursor, args.name])).rows.length > 0;
+    const expired = (await tx.query(`SELECT 1 FROM mcp_chat_events e
+      JOIN mcp_chat_event_positions p ON p.event_id = e.id
+      WHERE e.grant_id = $1 AND e.participant_id = $2 AND p.seq > $3
+        AND e.check_subscription_id IS NULL AND e.created_at < $5
+        AND NOT coalesce(e.payload->>'name' = 'relay.message' AND e.payload->'data'->'shepherdWake' = 'true'::jsonb, false)
+        AND (e.payload->>'name' = $4 OR ($4 = 'relay.message' AND e.payload->>'name' = 'relay.channel_message')) LIMIT 1`,
+    [grant, participant, args.cursor, args.name, window])).rows.length > 0;
+    let truncated = deleted || expired;
+    let count = 0;
+    let ceiling: number | null = null;
+    const entry = catalogEvent(args.name);
+    const protectedInbox = this.shepherds.find(b => b.participantId === participant);
+    for await (const row of scan()) {
+      // Synthetic wakes describe current reconciliation work, not replayable facts.
+      if (isShepherdWake(row.payload)) continue;
+      if (!eventAllowed(protectedInbox, row.payload)) continue;
+      if (args.name !== RELAY_MESSAGE_EVENT
+        ? !entry || !matchesEvent(entry, args.filters, { ...row.payload.data, connectionId: row.payload.providerConnectionId ?? null })
+        : hasOtherSenderFilter(args.from, String(row.payload.data.agent))
+          && senderFilterKey(String(row.payload.data.from ?? "")) !== args.from) continue;
+      // A channel wake's short live window and loop cap still apply on replay.
+      if (row.payload.name === RELAY_CHANNEL_MESSAGE_EVENT) {
+        if (new Date(row.created_at).getTime() < now.getTime() - 10 * 60_000) continue;
+        const channel = row.payload.data;
+        if (!await withinChannelLimit(tx, participant, { channelId: String(channel.channelId),
+          replyThreadId: String(channel.replyThreadId), senderKind: typeof channel.senderKind === "string" ? channel.senderKind : null }, now, String(channel.messageId))) continue;
+      }
+      if (count >= 500) { truncated = true; break; }
+      await tx.query(`INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at)
+        VALUES ($1, $2, $3) ON CONFLICT (event_id, subscription_id) DO UPDATE SET status = 'pending', disposition = NULL,
+          next_attempt_at = GREATEST(mcp_chat_event_deliveries.next_attempt_at, EXCLUDED.next_attempt_at)
+        WHERE mcp_chat_event_deliveries.status = 'failed' AND mcp_chat_event_deliveries.disposition = 'handed_over'
+          AND mcp_chat_event_deliveries.attempts < $4`, [row.id, id, now, MAX_DELIVERY_ATTEMPTS]);
+      count++;
+      ceiling = Number(row.seq);
+    }
+    return { truncated, ceiling: count >= 500 && truncated ? ceiling : null };
   }
 
   async unsubscribe(oauth: McpOAuthConnection, params: Record<string, unknown>) {
     const args = parseSubscription(params, false);
     const { id } = subscriptionKey(oauth.access.grantId, args);
     await this.withGrant(oauth, async (tx, grant, now) => {
-      const old = (await tx.query<Subscription>(`UPDATE mcp_chat_event_subscriptions SET status = 'cancelled'
-        WHERE grant_id = $1 AND id = $2 AND status <> 'cancelled' RETURNING *`, [grant, id])).rows[0];
+      const old = (await tx.query<Subscription>(`UPDATE mcp_chat_event_subscriptions SET status = 'cancelled', last_error = NULL
+        WHERE grant_id = $1 AND id = $2 AND (status <> 'cancelled' OR last_error IS NOT NULL) RETURNING *`, [grant, id])).rows[0];
       if (old) await this.restorePrevious(tx, old, now);
     });
     return {};
@@ -235,7 +371,7 @@ export class ChatEvents {
   // and chat binding that was sent, even if get_event rebound it in flight.
   async stopCallback(tx: SqlExecutor, snapshot: { subscription_id: string; grant_id: string; participant_id: string;
     chat_identity_id: string | null; destination_ciphertext: string }, now: Date) {
-    const stopped = (await tx.query<Subscription>(`UPDATE mcp_chat_event_subscriptions SET status = 'cancelled'
+    const stopped = (await tx.query<Subscription>(`UPDATE mcp_chat_event_subscriptions SET status = 'cancelled', last_error = 'http_410'
       WHERE id = $1 AND grant_id = $2 AND participant_id = $3
         AND chat_identity_id IS NOT DISTINCT FROM $4::uuid AND destination_ciphertext = $5 AND status = 'active'
       RETURNING *`, [snapshot.subscription_id, snapshot.grant_id, snapshot.participant_id,
@@ -264,12 +400,12 @@ export class ChatEvents {
 
   async subscriptions(oauth: McpOAuthConnection, inbox: ChatInbox, identityId?: string) {
     return this.withGrant(oauth, async (tx, grant, now) => (await tx.query<Subscription>(`SELECT * FROM mcp_chat_event_subscriptions
-      WHERE grant_id = $1 AND participant_id = $2 AND status <> 'cancelled' AND refresh_before > $3 ORDER BY created_at DESC, id DESC`,
+      WHERE grant_id = $1 AND participant_id = $2 AND (status <> 'cancelled' OR last_error IS NOT NULL) AND refresh_before > $3 ORDER BY created_at DESC, id DESC`,
       [grant, inbox.id, now])).rows.map(row => ({
         thisChat: Boolean(identityId && row.chat_identity_id === identityId),
         id: row.id, name: row.event_name, agent: row.agent_name, active: row.status === "active",
         arguments: withoutSelfSenderFilter(row.sender_filter, row.agent_name) ? { from: row.sender_filter } : {},
-        refreshBefore: row.refresh_before,
+        refreshBefore: row.refresh_before, deliveryState: row.status, lastError: row.last_error, lastDeliveryAt: row.last_delivery_at,
         ...(row.event_name === SLACK_MESSAGE_CREATED_EVENT && storedBySlackChannelName(row.arguments)
           ? { status: "needs_renewal", reason: SLACK_CHANNEL_NAME_REASON } : {}),
       })));
@@ -294,7 +430,10 @@ export class ChatEvents {
   }
 
   private async restorePrevious(tx: SqlExecutor, prior: Subscription, now: Date) {
-    if (prior.event_name !== RELAY_MESSAGE_EVENT) return;
+    if (prior.event_name !== RELAY_MESSAGE_EVENT) {
+      await this.handover(tx, [prior.id], null, now, prior.participant_id);
+      return;
+    }
     const restored = await this.selectNewest(tx, prior.grant_id, prior.participant_id, now);
     await this.handover(tx, [prior.id], restored, now, prior.participant_id);
   }
@@ -303,7 +442,7 @@ export class ChatEvents {
     // Transition the source rows first. A sender can claim before this
     // statement or after it, but it cannot claim a row we also copy.
     const moved = await tx.query<{ event_id: string; attempts: number; check_subscription_id: string | null; sender: string | null; payload: RelayEvent }>(
-      `UPDATE mcp_chat_event_deliveries d SET status = 'failed' FROM mcp_chat_events e
+      `UPDATE mcp_chat_event_deliveries d SET status = 'failed', disposition = 'handed_over' FROM mcp_chat_events e
         WHERE e.id = d.event_id AND d.subscription_id = ANY($1::text[]) AND d.status = 'pending'
           AND ($2::uuid IS NULL OR e.participant_id = $2)
         RETURNING d.event_id, d.attempts, e.check_subscription_id, e.payload, e.payload->'data'->>'from' AS sender`,
@@ -321,7 +460,7 @@ export class ChatEvents {
       if (!byEvent.size) continue;
       await tx.query(`INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at, attempts)
         SELECT id, $2::text, $3::timestamptz, attempts FROM unnest($1::text[], $4::int[]) AS delivery(id, attempts)
-        ON CONFLICT (event_id, subscription_id) DO UPDATE SET status = 'pending',
+        ON CONFLICT (event_id, subscription_id) DO UPDATE SET status = 'pending', disposition = NULL,
           next_attempt_at = EXCLUDED.next_attempt_at,
           attempts = GREATEST(mcp_chat_event_deliveries.attempts, EXCLUDED.attempts)
         WHERE mcp_chat_event_deliveries.status = 'failed' AND mcp_chat_event_deliveries.attempts < $5`,
@@ -468,13 +607,14 @@ export class ChatEvents {
   async getEvent(oauth: McpOAuthConnection, session: string | null, relay: string, eventId: string, forReply = false) {
     return this.withGrant(oauth, async (tx, grant, now) => {
       const identity = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
-      const event = (await tx.query<EventRow>("SELECT * FROM mcp_chat_events WHERE id = $1 AND grant_id = $2", [eventId, grant])).rows[0];
+      const event = (await tx.query<EventRow>("SELECT e.*, p.seq FROM mcp_chat_events e JOIN mcp_chat_event_positions p ON p.event_id = e.id WHERE e.id = $1 AND e.grant_id = $2", [eventId, grant])).rows[0];
       if (!event) return null;
       const { providerConnectionId: _connection, ...publicPayload } = event.payload;
-      event.payload = publicPayload;
+      event.payload = { ...publicPayload, cursor: String(event.seq) };
       const protectedInbox = this.shepherds.find(b => b.participantId === event.participant_id);
       if (protectedInbox && (assigned(this.shepherds, oauth, identity) !== protectedInbox ||
-        !providerAllowed(protectedInbox, event.payload.name, event.payload.data))) return null;
+        !eventAllowed(protectedInbox, event.payload))) return null;
+
       if (event.check_subscription_id) {
         if (forReply) return null;
         const done = (outcome: string) => ({ eventId, identity_check: outcome, next_steps: ["Do nothing else for this identity check."] });
@@ -519,23 +659,44 @@ export class ChatEvents {
       WHERE p.id = $1 AND g.id = $2 AND p.chat_grant_id IS NULL`, [participant, grant])).rows.length > 0;
   }
 
-  async recent(oauth: McpOAuthConnection, session: string | null, relay: string, limit: number) {
+  async recent(oauth: McpOAuthConnection, session: string | null, relay: string,
+    input: { limit: number; since?: string; scheduled?: boolean; agent?: string }) {
     return this.withGrant(oauth, async (tx, grant, now) => {
       const identity = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
+      const name = identity?.agent_name ?? oauth.access.agentName;
+      if (input.agent !== undefined && input.agent !== name) {
+        throw new ChatEventsError("This connection can read only its own Relay identity.", MCP_EVENTS_ERRORS.forbidden);
+      }
+      if (input.scheduled) return { events: [], cursor: input.since ?? null, polling_active: false, delivery_paused: false,
+        note: "No scheduled polling routine is registered for this connection, so scheduled=true returns nothing. "
+          + "If you are a scheduled routine set up with connect_grok_bot_routine (polling) or connect_muse_polling, it was disconnected or replaced: "
+          + "stop and do not keep reading. Otherwise scheduled=true is not for you: to read this inbox, call get_recent_events without scheduled." };
       const participant = identity?.participant_id ?? (await tx.query<{ id: string }>(`SELECT p.id
         FROM hosted_relay_participants p JOIN mcp_oauth_grants g ON p.agent_remote_id = g.agent_remote_id
           AND p.workspace_id = g.workspace_id AND p.user_id = g.user_id
         WHERE g.id = $1 AND p.relaycast_workspace_id = $2 AND p.chat_grant_id IS NULL`, [grant, relay])).rows[0]?.id;
-      if (!participant) return [];
+      let after: string | Date | null = null;
+      const sequence = input.since !== undefined && /^\d{1,15}$/.test(input.since);
+      if (input.since !== undefined) {
+        after = sequence ? input.since : new Date(input.since);
+        if (after instanceof Date && Number.isNaN(after.getTime())) throw new ChatEventsError("since must be a cursor or an ISO timestamp.");
+      }
+      if (!participant) return { events: [], cursor: input.since ?? null };
       const protectedInbox = this.shepherds.find(b => b.participantId === participant);
-      if (protectedInbox && assigned(this.shepherds,oauth,identity)!==protectedInbox) return [];
-      return (await tx.query<{ payload: StoredRelayEvent }>(`SELECT payload FROM mcp_chat_events
-        WHERE grant_id = $1 AND participant_id = $2 AND check_subscription_id IS NULL
-        ORDER BY created_at DESC, id DESC LIMIT $3`, [grant, participant, limit])).rows.filter(({payload}) =>
-          !protectedInbox || providerAllowed(protectedInbox,payload.name,payload.data)).map(row => {
-        const { detail: _detail, recordRef: _recordRef, providerConnectionId: _connection, ...event } = row.payload;
-        return event;
-      });
+      if (protectedInbox && assigned(this.shepherds, oauth, identity) !== protectedInbox) return { events: [], cursor: input.since ?? null };
+      const rows = (await tx.query<{ payload: StoredRelayEvent; seq: string | number }>(`SELECT e.payload, p.seq FROM mcp_chat_events e
+        JOIN mcp_chat_event_positions p ON p.event_id = e.id
+        WHERE e.grant_id = $1 AND e.participant_id = $2 AND e.check_subscription_id IS NULL
+        ${after === null ? "" : sequence ? "AND p.seq > $4::bigint" : "AND (e.payload->>'timestamp')::timestamptz > $4::timestamptz"}
+        ORDER BY p.seq ${after === null ? "DESC" : "ASC"} LIMIT $3`,
+      after === null ? [grant, participant, input.limit] : [grant, participant, input.limit, after])).rows;
+      if (after === null) rows.reverse();
+      return { events: rows.filter(({ payload }) => eventAllowed(protectedInbox, payload)).map(row => {
+        const { detail, recordRef: _recordRef, providerConnectionId: _connection, ...event } = row.payload;
+        return { ...event, cursor: String(row.seq), text: detail?.text ?? event.data.text ?? null };
+      }), cursor: rows.length ? String(rows.at(-1)!.seq) : input.since ?? null };
+
+
     });
   }
 }

@@ -612,3 +612,16 @@ Before downgrading to an eight-attempt pump, inspect pending deliveries with
 these deliveries or keep an upgraded pump available to resume them. The old
 pump cannot claim them. Downgrade does not undo receiver cancellations or
 terminal failures; do not reset attempt counts to bypass the delivery limit.
+
+Explicit cursor replay excludes repository reconciliation wakes, including
+wakes that were delivered or were pending before a callback was cancelled.
+They describe current work for the reconciler, rather than historical messages.
+Ordinary message and provider-event history remains eligible for replay.
+
+Subscription health records the latest safe delivery error and last successful
+delivery time, independently of journal retention. A failed callback forces a
+fresh signed verification on reconnect, including after process restart or on
+another endpoint replica. A receiver-stopped subscription stays visible with
+`lastError: "http_410"`; explicit unsubscribe hides it. Unexpected MCP failures
+log only the known method, stage and static error class, never callback paths,
+secrets, request bodies or database error messages.

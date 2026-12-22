@@ -15,7 +15,9 @@
         "message": "No event by that name. events/list returns the events this server offers.",
         "data": {
           "kind": "event",
-          "name": "missing.event"
+          "name": "missing.event",
+          "stage": "arguments",
+          "retryable": false
         }
       }
     },
@@ -25,7 +27,10 @@
       "error": {
         "code": -32602,
         "message": "name is required.",
-        "data": {}
+        "data": {
+          "stage": "arguments",
+          "retryable": false
+        }
       }
     },
     {
@@ -36,7 +41,10 @@
       "error": {
         "code": -32602,
         "message": "name is required.",
-        "data": {}
+        "data": {
+          "stage": "arguments",
+          "retryable": false
+        }
       }
     },
     {
@@ -50,7 +58,10 @@
       "error": {
         "code": -32602,
         "message": "Unknown argument: extra.",
-        "data": {}
+        "data": {
+          "stage": "arguments",
+          "retryable": false
+        }
       }
     },
     {
@@ -62,7 +73,10 @@
       "error": {
         "code": -32602,
         "message": "arguments must be an object.",
-        "data": {}
+        "data": {
+          "stage": "arguments",
+          "retryable": false
+        }
       }
     },
     {
@@ -76,7 +90,10 @@
       "error": {
         "code": -32602,
         "message": "arguments.chat must be the listen_key use_relay_identity returned in this chat.",
-        "data": {}
+        "data": {
+          "stage": "arguments",
+          "retryable": false
+        }
       }
     },
     {
@@ -87,7 +104,10 @@
       "error": {
         "code": -32602,
         "message": "delivery is required.",
-        "data": {}
+        "data": {
+          "stage": "delivery",
+          "retryable": false
+        }
       }
     },
     {
@@ -105,7 +125,28 @@
           "mode": "polling",
           "supported": [
             "webhook"
-          ]
+          ],
+          "stage": "delivery",
+          "retryable": false
+        }
+      }
+    },
+    {
+      "label": "invalid cursor",
+      "params": {
+        "name": "relay.message",
+        "delivery": {
+          "url": "https://connectors.api.openai.com/fixture",
+          "secret": "whsec_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+        },
+        "cursor": "evt_not-a-sequence"
+      },
+      "error": {
+        "code": -32602,
+        "message": "cursor is not a cursor issued by this server.",
+        "data": {
+          "stage": "arguments",
+          "retryable": false
         }
       }
     }

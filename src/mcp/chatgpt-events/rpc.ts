@@ -3,7 +3,6 @@ import { enqueueHistory, historyProgress } from "../../shepherd/history.js";
 import { historySessionId, noteRecord, toolRecords, type RelayHistoryRecord } from "../../shepherd/history-records.js";
 import { assigned } from "../../shepherd/bindings.js";
 import { replyStatus, type ReplyChoice } from "./replies.js";
-import { CallbackError } from "./callback.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 import { LATEST_PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS } from "@modelcontextprotocol/sdk/types.js";
@@ -14,7 +13,7 @@ import { MCP_RELAY_SCOPE } from "../oauth/protocol.js";
 import { registerRelayMessaging } from "../relay-messaging.js";
 import { RelayToolError, relayService } from "../relay-participants.js";
 import { chatListenKey, chatIdentityForSession } from "./identities.js";
-import { automationPrompt, ChatEventsError, MCP_EVENTS_ERRORS, chatSessionHash, modernProtocol, MODERN_PROTOCOL, record, RELAY_MESSAGE_EVENT } from "./protocol.js";
+import { automationPrompt, ChatEventsError, MCP_EVENTS_ERRORS, subscribeStageOf, chatSessionHash, modernProtocol, MODERN_PROTOCOL, record, RELAY_MESSAGE_EVENT } from "./protocol.js";
 import type { ChatEvents } from "./service.js";
 import { ChatEventsWorker } from "./worker.js";
 import { GITHUB_PULL_REQUEST_EVENT_DEFINITION } from "./github-pull-request.js";
@@ -102,7 +101,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       case "events/subscribe": {
         const result = await service.subscribe(oauth, params, relay, session, openDefault);
         return "full" in result
-          ? envelope({ error: { code: MCP_EVENTS_ERRORS.resourceExhausted, message: "ResourceExhausted", data: { limit: result.limit } } })
+          ? envelope({ error: { code: MCP_EVENTS_ERRORS.resourceExhausted, message: "ResourceExhausted", data: { limit: result.limit, stage: "quota", retryable: false } } })
           : ok(result);
       }
       case "events/unsubscribe":
@@ -114,10 +113,20 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         return error(-32601, "Method not found.");
     }
   } catch (cause) {
-    if (cause instanceof CallbackError) return envelope({ error: { code: cause.code, message: cause.message, data: { reason: cause.reason } } });
     if (cause instanceof ChatEventsError) return envelope({ error: { code: cause.code, message: cause.message, ...(cause.data ? { data: cause.data } : {}) } });
-    if (cause instanceof McpOAuthAccessRefused || cause instanceof McpOAuthActorRefused) return error(-32003, cause.message, 403);
-    throw cause;
+    if (cause instanceof McpOAuthAccessRefused || cause instanceof McpOAuthActorRefused) {
+      return method.startsWith("events/") ? envelope({ error: { code: MCP_EVENTS_ERRORS.forbidden, message: cause.message,
+        ...(method === "events/subscribe" ? { data: { stage: subscribeStageOf(cause) ?? "identity", retryable: false } } : {}) } })
+        : error(-32003, cause.message, 403);
+    }
+    const stage = method === "events/subscribe" ? subscribeStageOf(cause) : undefined;
+    const knownMethods = ["initialize", "server/discover", "ping", "events/list", "events/subscribe", "events/unsubscribe", "tools/list", "tools/call"];
+    // Error names/messages and request parameters can contain credentials.
+    console.error("[chatgpt-events] RPC failed", {
+      method: knownMethods.includes(method) ? method : "unknown", stage: stage ?? "request",
+      errorClass: cause instanceof TypeError ? "TypeError" : cause instanceof Error ? "Error" : "unknown",
+    });
+    return envelope({ error: { code: -32603, message: "Internal error", ...(stage ? { data: { stage, retryable: true } } : {}) } }, 500);
   }
 
   async function tools(): Promise<Response> {
@@ -310,11 +319,33 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       ] };
     });
     sdk.registerTool("get_recent_events", {
-      description: "Read recent Relay messages for this chat's identity.",
-      inputSchema: { limit: z.number().int().min(1).max(100).default(20) },
+      description: "List recent Agent Relay events with full message text, oldest first. Pass since as an event cursor or ISO timestamp to read newer events. Scheduled routines pass scheduled=true; polling_active=false means the schedule is disconnected and should stop.",
+      inputSchema: { limit: z.number().int().min(1).max(50).default(20),
+        since: z.string().trim().min(1).max(1024).optional(), scheduled: z.boolean().optional(),
+        agent: z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/).optional() },
       annotations: { readOnlyHint: true },
-    }, async ({ limit }) => {
-      return toolResult({ events: await service.recent(oauth, session, relay, limit) });
+    }, async input => {
+      try {
+        let refresh: { status: "ok" | "failed"; message?: string } | undefined;
+        if (!input.scheduled) {
+          try {
+            const identity = session ? await service.resolveSession(oauth, session, relay) : null;
+            const inbox = identity ? { id: identity.participant_id, name: identity.agent_name } : await openDefault();
+            if (input.agent !== undefined && input.agent !== inbox.name) throw new ChatEventsError("This connection can read only its own Relay identity.", MCP_EVENTS_ERRORS.forbidden);
+            const worker = new ChatEventsWorker({ database: context.relay.database, keyring: context.relay.keyring, shepherds: service.shepherds,
+              client: context.relay.client, gate: context.relay.gateClient, now: service.clock });
+            await worker.refresh(oauth, session, relay, inbox.id);
+            refresh = { status: "ok" };
+          } catch (error) {
+            if (error instanceof ChatEventsError || error instanceof McpOAuthAccessRefused || error instanceof McpOAuthActorRefused) throw error;
+            refresh = { status: "failed", message: "The upstream inbox could not be fully refreshed. These are saved events; do not interpret an empty list as no new messages." };
+          }
+        }
+        return toolResult({ ...await service.recent(oauth, session, relay, input), ...(refresh ? { refresh } : {}) });
+      } catch (error) {
+        return identityError(error instanceof ChatEventsError || error instanceof McpOAuthAccessRefused || error instanceof McpOAuthActorRefused
+          ? error.message : "Could not list events.");
+      }
     });
 
     if (oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE)) registerShepherdTools(sdk,context,service,session);

@@ -1,4 +1,5 @@
 import { createHmac } from "node:crypto";
+import { chatGptCallbackHost } from "./callback-policy.js";
 import { hashSecret } from "../../crypto.js";
 import { GITHUB_PULL_REQUEST_EVENT, parseGitHubPullRequestArguments } from "./github-pull-request.js";
 import { SLACK_MESSAGE_CREATED_EVENT, parseSlackMessageCreatedArguments } from "./slack-message.js";
@@ -39,6 +40,21 @@ export class ChatEventsError extends Error {
     readonly data?: Record<string, unknown>) { super(message); }
 }
 
+export type SubscribeStage = "identity" | "arguments" | "delivery" | "quota" | "inbox" | "callback_verification" | "create";
+const internalSubscribeStage = new WeakMap<object, SubscribeStage>();
+export function subscribeStageOf(error: unknown): SubscribeStage | undefined {
+  return error instanceof ChatEventsError ? error.data?.stage as SubscribeStage | undefined
+    : error && typeof error === "object" ? internalSubscribeStage.get(error) : undefined;
+}
+export function throwAtSubscribeStage(error: unknown, stage: SubscribeStage): never {
+  if (error instanceof ChatEventsError) {
+    if (error.data?.stage !== undefined) throw error;
+    throw new ChatEventsError(error.message, error.code, { ...error.data, stage, retryable: error.data?.retryable ?? false });
+  }
+  if (error && typeof error === "object" && !internalSubscribeStage.has(error)) internalSubscribeStage.set(error, stage);
+  throw error;
+}
+
 export function record(value: unknown): Record<string, unknown> {
   return value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : {};
 }
@@ -72,7 +88,15 @@ export function withoutSelfSenderFilter(from: string | null, ownAgentName: strin
   return hasOtherSenderFilter(from, ownAgentName) ? from : null;
 }
 
+export function parseEventCursor(raw: unknown): number | null {
+  if (raw === undefined || raw === null) return null;
+  if (typeof raw !== "string" || !/^\d{1,15}$/.test(raw)) throw new ChatEventsError("cursor is not a cursor issued by this server.");
+  return Number(raw);
+}
+
 export function parseSubscription(params: Record<string, unknown>, requireSecret: boolean) {
+  let stage: SubscribeStage = "arguments";
+  try {
   const name = params.name;
   if (typeof name !== "string") throw new ChatEventsError("name is required.");
   if (name !== RELAY_MESSAGE_EVENT && name !== GITHUB_PULL_REQUEST_EVENT && name !== SLACK_MESSAGE_CREATED_EVENT) {
@@ -100,6 +124,7 @@ export function parseSubscription(params: Record<string, unknown>, requireSecret
   if (from !== null && (!from || from.includes("@") || from.includes("\0") || from.includes("#released-"))) {
     throw new ChatEventsError("arguments.from must be an agent name.");
   }
+  stage = "delivery";
   const delivery = record(params.delivery);
   if (delivery !== params.delivery) throw new ChatEventsError("delivery is required.");
   if (delivery.mode !== undefined && delivery.mode !== "webhook") throw new ChatEventsError(
@@ -113,7 +138,7 @@ export function parseSubscription(params: Record<string, unknown>, requireSecret
     throw new ChatEventsError("delivery.url must be a ChatGPT HTTPS callback.");
   }
   if (url.protocol !== "https:" || url.username || url.password || url.port
-    || !/(^|\.)(chatgpt|openai)\.com$/i.test(url.hostname)) {
+    || !chatGptCallbackHost(url.hostname)) {
     throw new ChatEventsError("delivery.url must be a ChatGPT HTTPS callback.");
   }
   url.hash = "";
@@ -126,9 +151,15 @@ export function parseSubscription(params: Record<string, unknown>, requireSecret
       throw new ChatEventsError("delivery.secret must be whsec_ followed by base64 of 24 to 64 bytes.");
     }
   }
+  stage = "arguments";
+  const cursor = requireSecret ? parseEventCursor(params.cursor) : null;
   const requested = typeof params.ttlMs === "number" && Number.isFinite(params.ttlMs) ? params.ttlMs
     : params.ttlMs === null ? 30 * DAY_MS : 7 * DAY_MS;
-  return { name, filters, url: url.href, secret, from, chat, ttlMs: Math.min(30 * DAY_MS, Math.max(DAY_MS / 24, requested)) };
+  return { name, filters, url: url.href, secret, from, chat, cursor, ttlMs: Math.min(30 * DAY_MS, Math.max(DAY_MS / 24, requested)) };
+  } catch (error) {
+    if (requireSecret) throwAtSubscribeStage(error, stage);
+    throw error;
+  }
 }
 
 export function eventHeaders(secret: string, id: string, timestamp: number, body: string) {

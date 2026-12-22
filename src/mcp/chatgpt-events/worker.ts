@@ -1,4 +1,4 @@
-import type { ShepherdBinding } from "../../shepherd/bindings.js";
+import { assigned, type ShepherdBinding } from "../../shepherd/bindings.js";
 import { enqueueHistory } from "../../shepherd/history.js";
 import { eventRecord } from "../../shepherd/history-records.js";
 import { messageSteps } from "./replies.js";
@@ -9,12 +9,23 @@ import { isChannelDelivery, ownerHash, HOSTED_SOURCE } from "../relay-participan
 import { RelaycastCallError, type RelaycastClient } from "../../messaging/relaycast.js";
 import { enrolHostedAtGate, freshAtGate } from "../hosted-gate.js";
 import { underOwnerLock } from "../owner-lock-deadline.js";
-import { deliveryAttemptLimit, isShepherdWake, SHEPHERD_MAX_DELIVERY_ATTEMPTS, deliveryRetryDelay, MAX_EVENT_BODY_BYTES, eventHeaders, hasOtherSenderFilter, senderFilterKey, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_CHANNEL_MESSAGE_EVENT } from "./protocol.js";
+import { deliveryAttemptLimit, isShepherdWake, SHEPHERD_MAX_DELIVERY_ATTEMPTS, deliveryRetryDelay, MAX_EVENT_BODY_BYTES, hasOtherSenderFilter, senderFilterKey, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_CHANNEL_MESSAGE_EVENT } from "./protocol.js";
 import { ChatEvents, providerAllowed, relayEvent, type RelayEvent, type StoredRelayEvent } from "./service.js";
 import { catalogEvent, exceededFieldLimit, matchesEvent, type EventCatalog } from "./event-catalog.js";
 import { jsonbEventFields, truncateEventText } from "./event-text.js";
 import { SLACK_MESSAGE_CREATED_EVENT, storedBySlackChannelName } from "./slack-message.js";
+
+import { withinChannelLimit } from "./channel-policy.js";
+
 import { retireChatCallbacks } from "./retire.js";
+
+import { destinationHeaders, type CallbackDestination } from "./destination.js";
+
+import type { McpOAuthConnection } from "../oauth/admission.js";
+import { chatIdentityForSession } from "./identities.js";
+import { ChatEventsError, MCP_EVENTS_ERRORS } from "./protocol.js";
+
+type PullScope = { oauth: McpOAuthConnection; session: string | null; relay: string };
 
 type InboxRow = {
   id: string;
@@ -84,6 +95,7 @@ function callbackAllowed(bindings: readonly ShepherdBinding[], sub: CallbackScop
 
 const PAGE = 30;
 const REQUEST_TIMEOUT_MS = 5_000;
+const SOURCE_CLOCK_SKEW_MS = 60_000;
 
 /** One normalized provider event, before it is addressed to an inbox. */
 export type ProviderEvent = {
@@ -253,7 +265,7 @@ export class ChatEventsWorker {
     const { database } = this.options;
     await database.query(`DELETE FROM mcp_chat_events WHERE id IN (
       SELECT id FROM mcp_chat_events WHERE created_at < $1 ORDER BY created_at LIMIT 1000)`,
-    [new Date(now.getTime() - 7 * DAY_MS)]);
+    [new Date(now.getTime() - 30 * DAY_MS)]);
     await database.query(`DELETE FROM mcp_chat_event_subscriptions WHERE id IN (
       SELECT id FROM mcp_chat_event_subscriptions WHERE refresh_before < $1 AND NOT retired ORDER BY refresh_before LIMIT 500)`,
     [new Date(now.getTime() - DAY_MS)]);
@@ -319,7 +331,35 @@ export class ChatEventsWorker {
     } else await this.inBatches(rows, release);
   }
 
-  private async ingest(row: InboxRow) {
+  async refresh(oauth: McpOAuthConnection, session: string | null, relay: string, participant: string) {
+    const pull: PullScope = { oauth, session, relay };
+    const row = await this.options.database.transaction(async tx => {
+      await oauth.lock(tx);
+      const selected = (await tx.query<InboxRow>(`SELECT p.*, g.organization_id FROM hosted_relay_participants p
+        JOIN mcp_oauth_grants g ON g.id = $1 AND p.workspace_id = g.workspace_id AND p.user_id = g.user_id
+        JOIN workspaces w ON w.id = g.workspace_id AND w.organization_id = g.organization_id
+        WHERE p.id = $2 AND p.relaycast_workspace_id = $3 AND w.relaycast_workspace_id = $3
+          AND (p.chat_grant_id = g.id OR (p.chat_grant_id IS NULL AND p.agent_remote_id = g.agent_remote_id))`,
+      [oauth.access.grantId, participant, relay])).rows[0];
+      if (!selected || !await this.pullStillBound(tx, pull, selected)) throw new ChatEventsError("Stream authorization changed. Reconnect.", MCP_EVENTS_ERRORS.forbidden);
+      return selected;
+    });
+    await this.ingest(row, pull);
+  }
+
+  private async pullStillBound(tx: SqlExecutor, pull: PullScope, row: InboxRow) {
+    const identity = pull.session ? await chatIdentityForSession(tx, pull.oauth.access.grantId, pull.session, pull.relay, this.now()) : null;
+    const binding = this.events.shepherds.find(b => b.participantId === row.id ||
+      (b.workspaceId === row.workspace_id && (b.agentId === row.agent_remote_id || b.agentName.toLowerCase() === row.agent_name.toLowerCase())));
+    if (binding && assigned(this.events.shepherds, pull.oauth, identity) !== binding) return false;
+    if (identity) return identity.participant_id === row.id;
+    return row.chat_grant_id === null && (await tx.query(`SELECT 1 FROM mcp_oauth_grants g
+      JOIN hosted_relay_participants p ON p.agent_remote_id = g.agent_remote_id AND p.workspace_id = g.workspace_id AND p.user_id = g.user_id
+      WHERE g.id = $1 AND p.id = $2 AND p.chat_grant_id IS NULL AND p.relaycast_workspace_id = $3`,
+    [pull.oauth.access.grantId, row.id, pull.relay])).rows.length > 0;
+  }
+
+  private async ingest(row: InboxRow, pull?: PullScope) {
     const { client, gate, database, keyring } = this.options;
     const via = row.relaygate_agent_id ? gate : client;
     if (!via) return;
@@ -352,7 +392,9 @@ export class ChatEventsWorker {
       || remote.metadata.cloud_workspace_id !== row.workspace_id
       || (remote.metadata.chat_grant_id ?? null) !== row.chat_grant_id) return;
     if (via === client) await via.heartbeat(token, signal);
-    const cursor = Number(row.chat_event_cursor ?? 0);
+    const cursor = pull && !row.chat_grant_id
+      ? Number((await database.query<{ last_seq: string | number }>("SELECT last_seq FROM mcp_chat_event_pull_positions WHERE grant_id = $1 AND participant_id = $2", [pull.oauth.access.grantId, row.id])).rows[0]?.last_seq ?? 0)
+      : Number(row.chat_event_cursor ?? 0);
     const messages = await via.readHostedInbox(token, signal, cursor);
     if (!messages.length) return;
     const channelData = new Map<string, { channel: string; channelId: string; addressed: "mention" | "bot-thread"; senderKind: string | null; replyThreadId: string }>();
@@ -396,14 +438,30 @@ export class ChatEventsWorker {
       // grant's event before acknowledging the shared Relaycast delivery.
       const grants = (await tx.query<{ id: string }>(`SELECT id FROM mcp_oauth_grants WHERE id IN (
         SELECT g.id FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND p.id = $2 AND p.agent_remote_id = $3 AND s.event_name = 'relay.message')
-        ORDER BY id FOR UPDATE`, [now, row.id, row.agent_remote_id])).rows.map(grant => grant.id);
+        OR id = $4::uuid ORDER BY id FOR UPDATE`, [now, row.id, row.agent_remote_id, pull?.oauth.access.grantId ?? null])).rows.map(grant => grant.id);
+      if (pull) {
+        // All participating grants were locked in sorted order above. Recheck
+        // the exact bearer and chat binding after the upstream read, before
+        // journaling or acknowledging anything.
+        await pull.oauth.lock(tx);
+        if (!await this.pullStillBound(tx, pull, row)) throw new ChatEventsError("Stream authorization changed. Reconnect.", MCP_EVENTS_ERRORS.forbidden);
+      }
       if (!grants.length) return null;
-      const subscriptions = (await tx.query<CallbackScope & { id: string; sender_filter: string | null; can_capture: boolean }>(`SELECT DISTINCT ON (g.id)
-        s.id, ${CALLBACK_SCOPE}, s.sender_filter,
+      const liveCursor = pull ? Number((await tx.query<{ chat_event_cursor: string | number | null }>(
+        "SELECT chat_event_cursor FROM hosted_relay_participants WHERE id = $1", [row.id])).rows[0]?.chat_event_cursor ?? 0)
+        : Number(row.chat_event_cursor ?? 0);
+      const subscriptions: { id: string | null; grant_id: string; sender_filter: string | null;
+        created_at: string | Date; callback?: CallbackScope & { can_capture: boolean } }[] = (await tx.query<CallbackScope & {
+          id: string; sender_filter: string | null; created_at: string | Date; can_capture: boolean }>(`SELECT DISTINCT ON (g.id)
+        s.id, ${CALLBACK_SCOPE}, s.sender_filter, s.created_at,
         (g.scopes @> ARRAY['relay:events','relay:mcp']::text[] AND NOT s.retired) AS can_capture FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND p.id = $2
         AND p.agent_remote_id = $3 AND g.id = ANY($4::uuid[]) AND s.event_name = 'relay.message'
         ORDER BY g.id, s.created_at DESC, s.id DESC`,
-      [now, row.id, row.agent_remote_id, grants])).rows.filter(sub => callbackAllowed(this.events.shepherds, sub));
+      [now, row.id, row.agent_remote_id, grants])).rows.filter(sub => callbackAllowed(this.events.shepherds, sub))
+        .map(sub => ({ ...sub, callback: sub }));
+      if (pull && !subscriptions.some(sub => sub.grant_id === pull.oauth.access.grantId)) {
+        subscriptions.push({ id: null, grant_id: pull.oauth.access.grantId, sender_filter: null, created_at: now });
+      }
       if (!subscriptions.length) return null;
       const acknowledged: string[] = [];
       for (const delivery of messages) {
@@ -413,23 +471,31 @@ export class ChatEventsWorker {
         if (delivery.sender_id === remote.id || (delivery.sender && senderFilterKey(delivery.sender) === senderFilterKey(remote.name))) continue;
         for (const sub of subscriptions) {
           const id = `evt_${hashSecret(JSON.stringify([sub.grant_id, row.id, delivery.message_id])).slice(0, 32)}`;
-          const full = relayEvent(id, now, {
+          const sourceTime = delivery.created_at ? new Date(delivery.created_at) : now;
+          const occurredAt = Number.isNaN(sourceTime.getTime()) ? now : sourceTime;
+          const full = relayEvent(id, occurredAt, {
             messageId: delivery.message_id, from: delivery.sender, senderAgentId: delivery.sender_id, agent: remote.name, text: delivery.text,
             summary: truncateEventText(delivery.text, 200), conversationId: delivery.conversation_id, threadId: delivery.thread_id,
             ...channel,
           }, channel ? RELAY_CHANNEL_MESSAGE_EVENT : undefined);
-          const inserted = await tx.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload)
-            VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING RETURNING id`, [id, sub.grant_id, row.id, remote.name, now, full]);
-          if (inserted.rows.length && (!channel || await this.withinChannelLimit(tx, row.id, channel, now, delivery.message_id))
+          if (sub.callback && !callbackAllowed(this.events.shepherds, sub.callback, full)) continue;
+          // Pulling history cannot revive old wakes through a later cursor
+          // renewal. Persist this property separately from the public payload.
+          const freshForWake = !pull || (Boolean(sub.id) && Number(delivery.seq ?? 0) > liveCursor
+            && occurredAt.getTime() >= new Date(sub.created_at).getTime() - SOURCE_CLOCK_SKEW_MS);
+          const inserted = await tx.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload, history_only)
+            VALUES ($1, $2, $3, $4, $5, $6, $7) ON CONFLICT DO NOTHING RETURNING id`,
+          [id, sub.grant_id, row.id, remote.name, now, full, !freshForWake]);
+          if (freshForWake && sub.id && inserted.rows.length && (!channel || await withinChannelLimit(tx, row.id, channel, now, delivery.message_id))
             && (!hasOtherSenderFilter(sub.sender_filter, remote.name)
             || (delivery.sender && sub.sender_filter && senderFilterKey(delivery.sender) === senderFilterKey(sub.sender_filter)))) {
             // The callback and durable capture become visible together. On
             // failure roll back before either callback or Relay acknowledgement.
-            const binding = !channel && sub.can_capture && this.events.shepherds.find(
-              b => b.historySync === "messages" && b.participantId === sub.participant_id,
+            const binding = !channel && sub.callback?.can_capture && this.events.shepherds.find(
+              b => b.historySync === "messages" && b.grantId === sub.grant_id && b.participantId === row.id,
             );
             if (binding) {
-              const steps = await messageSteps(tx, sub.grant_id, sub.participant_id, {
+              const steps = await messageSteps(tx, sub.grant_id, row.id, {
                 userId: binding.userId, workspaceId: binding.workspaceId, relaycastWorkspaceId: row.relaycast_workspace_id,
               }, full.data, true);
               if (steps.trustedSender) {
@@ -443,28 +509,18 @@ export class ChatEventsWorker {
       }
       // The default participant can have a native inbox reader. Keep its
       // deliveries unread and advance only this worker's independent cursor.
-      if (!row.chat_grant_id) await this.advanceCursor(tx, row, position);
+      if (!row.chat_grant_id) {
+        await this.advanceCursor(tx, row, position);
+        if (pull) await tx.query(`INSERT INTO mcp_chat_event_pull_positions (grant_id, participant_id, last_seq) VALUES ($1, $2, $3)
+          ON CONFLICT (grant_id, participant_id) DO UPDATE SET last_seq = GREATEST(mcp_chat_event_pull_positions.last_seq, EXCLUDED.last_seq)`,
+        [pull.oauth.access.grantId, row.id, position]);
+      }
       return acknowledged;
     });
     if (!stored || !row.chat_grant_id) return;
     const ackSignal = this.requestSignal();
     for (const id of stored) await via.acknowledgeDelivery(token, id, ackSignal);
     await this.advanceCursor(database, row, position);
-  }
-
-  private async withinChannelLimit(tx: SqlExecutor, participant: string,
-    channel: { channelId: string; replyThreadId: string; senderKind: string | null }, now: Date, messageId: string) {
-    const counts = (await tx.query<{ channel: number; thread: number; agents: number }>(`SELECT
-      count(DISTINCT e.payload->'data'->>'messageId')::int AS channel,
-      count(DISTINCT e.payload->'data'->>'messageId') FILTER (WHERE e.payload->'data'->>'replyThreadId' = $4)::int AS thread,
-      count(DISTINCT e.payload->'data'->>'messageId') FILTER (WHERE e.payload->'data'->>'replyThreadId' = $4
-        AND e.payload->'data'->>'senderKind' IS DISTINCT FROM 'human')::int AS agents
-      FROM mcp_chat_events e WHERE e.participant_id = $1 AND e.created_at > $2
-        AND e.payload->>'name' = 'relay.channel_message' AND e.payload->'data'->>'channelId' = $3
-        AND e.payload->'data'->>'messageId' <> $5
-        AND EXISTS (SELECT 1 FROM mcp_chat_event_deliveries d WHERE d.event_id = e.id)`,
-    [participant, new Date(now.getTime() - 10 * 60_000), channel.channelId, channel.replyThreadId, messageId])).rows[0]!;
-    return counts.channel < 20 && counts.thread < 6 && (channel.senderKind === "human" || counts.agents < 2);
   }
 
   private async advanceCursor(tx: SqlExecutor, row: InboxRow, position: number) {
@@ -499,8 +555,13 @@ export class ChatEventsWorker {
 
   private async claim(tx: SqlExecutor, now: Date) {
     return (await tx.query<Claim>(`WITH due AS (
-      SELECT d.event_id, d.subscription_id, e.payload, e.grant_id, e.participant_id, s.destination_ciphertext, s.chat_identity_id
+      SELECT d.event_id, d.subscription_id, e.payload || jsonb_build_object('cursor',
+        coalesce((SELECT (min(owed_position.seq) - 1)::text FROM mcp_chat_event_deliveries owed
+          JOIN mcp_chat_event_positions owed_position ON owed_position.event_id = owed.event_id
+          WHERE owed.subscription_id = s.id AND owed.status IN ('pending', 'sending')), positions.seq::text)) AS payload,
+        e.grant_id, e.participant_id, s.destination_ciphertext, s.chat_identity_id
       FROM mcp_chat_event_deliveries d JOIN mcp_chat_events e ON e.id = d.event_id
+      JOIN mcp_chat_event_positions positions ON positions.event_id = e.id
       JOIN mcp_chat_event_subscriptions s ON s.id = d.subscription_id AND s.grant_id = e.grant_id
       ${AVAILABLE_INBOX}
       AND e.participant_id = p.id AND d.status IN ('pending', 'sending') AND d.next_attempt_at <= $1 AND d.attempts < CASE WHEN e.payload->>'name' = 'relay.message'
@@ -543,6 +604,8 @@ export class ChatEventsWorker {
       let status = row.attempts < deliveryAttemptLimit(row.payload) ? "pending" : "failed";
       const now = this.now();
       let gone = false;
+      let attempted = false;
+      let lastError: string | null = null;
       let deliveryFailed = false;
       try {
         // Release can retire a claimed callback before any network write.
@@ -558,19 +621,24 @@ export class ChatEventsWorker {
           status = "failed";
           return;
         }
-        const destination = JSON.parse(decryptSecret(row.destination_ciphertext, keyring)) as { url: string; secret: string };
+        const destination = JSON.parse(decryptSecret(row.destination_ciphertext, keyring)) as CallbackDestination;
+
         const { text: _text, ...data } = row.payload.data;
         const { detail: _detail, recordRef: _recordRef, providerConnectionId: _connection, ...event } = row.payload;
         const body = JSON.stringify({ ...event, data });
         if (Buffer.byteLength(body, "utf8") > MAX_EVENT_BODY_BYTES) {
           status = "failed";
+          attempted = true;
+          lastError = "event_body_too_large";
           deliveryFailed = true;
           return;
         }
+        attempted = true;
         const response = await postCallback(destination.url,
-          { ...eventHeaders(destination.secret, row.event_id, Math.floor(now.getTime() / 1000), body),
+          { ...destinationHeaders(destination, row.event_id, now, body),
             "X-MCP-Subscription-Id": row.subscription_id },
           body, this.requestSignal(), false, this.options.fetchImpl);
+        lastError = response.ok ? null : `http_${response.status}`;
         deliveryFailed = !response.ok;
         if (response.ok) status = "delivered";
         else if (isShepherdWake(row.payload)) {
@@ -584,6 +652,7 @@ export class ChatEventsWorker {
         }
         await response.body?.cancel();
       } catch (error) {
+        lastError = "connection_refused";
         deliveryFailed = true;
         throw error;
       } finally {
@@ -594,6 +663,13 @@ export class ChatEventsWorker {
           const updated = await tx.query(`UPDATE mcp_chat_event_deliveries SET status = $4, next_attempt_at = $5
             WHERE event_id = $1 AND subscription_id = $2 AND attempts = $3 AND status = 'sending' RETURNING event_id`,
           [row.event_id, row.subscription_id, row.attempts, status, new Date((isShepherdWake(row.payload) ? now : completedAt).getTime() + deliveryRetryDelay(row.attempts, row.payload))]);
+          if (attempted && updated.rows.length) await tx.query(`UPDATE mcp_chat_event_subscriptions
+            SET delivery_revision = delivery_revision + 1, last_error = CASE WHEN status = 'cancelled' THEN last_error ELSE $6 END, last_delivery_at = CASE WHEN $7 THEN $8 ELSE last_delivery_at END
+            WHERE id = $1 AND grant_id = $2 AND participant_id = $3
+              AND chat_identity_id IS NOT DISTINCT FROM $4::uuid AND destination_ciphertext = $5
+              AND (status <> 'cancelled' OR last_error = 'http_410')`,
+          [row.subscription_id, row.grant_id, row.participant_id, row.chat_identity_id, row.destination_ciphertext,
+            lastError, status === "delivered", completedAt]);
           if (deliveryFailed && updated.rows.length) await tx.query(`INSERT INTO mcp_chat_event_failures (event_id, first_failed_at)
             VALUES ($1, $2) ON CONFLICT DO NOTHING`, [row.event_id, completedAt]);
           if (status === "pending" && updated.rows.length) {
