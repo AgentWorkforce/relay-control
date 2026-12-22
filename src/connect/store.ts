@@ -1330,6 +1330,37 @@ export class ConnectStore {
     });
   }
 
+  /**
+   * Hands a signed-in seat to the Agent Relay Desktop of the chat it wakes:
+   * the seat whose wake address is `address` gets a fresh room bearer, which
+   * replaces any bearer issued before. Desktop then holds the seat like one it
+   * created or joined itself: it polls the room and injects each message into
+   * that chat. The MCP binding still works, so the chat can also read or send
+   * through the tools. The caller has verified that `address` is this person's
+   * Desktop identity in `workspaceId`; the seat must be theirs in that same
+   * workspace (the host's room workspace, or the guest's own).
+   */
+  async claimForDesktop(roomId: string, input: { userId: string; workspaceId: string; address: string }) {
+    return this.roomTransaction(async tx => {
+      const room = await roomFor(tx, roomId, true); active(room, this.now());
+      const seats = await tx.query<Seat>(`SELECT s.* FROM relay_connect_seats s
+        WHERE s.room_id=$1 AND s.user_id=$2 AND s.wake_address=$3 AND s.left_at IS NULL
+          AND ((s.role='host' AND $4::uuid=$5::uuid) OR (s.role='guest' AND s.guest_workspace_id=$4))
+          AND EXISTS (SELECT 1 FROM organization_memberships m JOIN workspaces w ON w.organization_id=m.organization_id
+            WHERE w.id=$4 AND m.user_id=$2 AND m.role<>'guest')
+        ORDER BY s.joined_at LIMIT 2 FOR UPDATE`,
+      [roomId, input.userId, input.address, input.workspaceId, room.workspace_id]);
+      if (!seats.rows.length) throw missing();
+      if (seats.rows.length > 1) throw new ConnectError("connect_seat_required", 409);
+      const seat = seats.rows[0]!;
+      if (seat.role === "host" && room.host_user_id !== input.userId) throw missing();
+      const token = opaqueToken("rc_seat_");
+      await tx.query(`UPDATE relay_connect_seats SET token_hash=$2 WHERE id=$1`, [seat.id, hashSecret(token)]);
+      return { connect_id: room.id, role: seat.role, agent_name: seat.name, seat_token: token,
+        expires_at: room.expires_at.toISOString() };
+    });
+  }
+
   /** Retry a bounded set of unread, undelivered room-only notices. No network call holds a room lock. */
   async retryWakes(limit = 20): Promise<number> {
     if (!this.wake) return 0;

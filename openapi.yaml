@@ -13812,6 +13812,39 @@ paths:
         "403": { description: Invalid, used or ineligible claim }
         "429": { description: Claim rate limited }
         "503": { description: connect_busy; retry after a room lock timeout }
+  /cloud/api/v1/connect/desktop-seats:
+    post:
+      operationId: claimConnectSeatForDesktop
+      summary: Agent Relay Desktop takes over the MCP seat that wakes one of its chats.
+      description: >-
+        A Connect wake notice names only the room. Desktop answers it by claiming the seat whose wake address is
+        the chat the notice was addressed to, then polls the room with the returned control-room-v1 bearer and
+        injects each message into that chat. Each claim issues a new bearer and revokes the previous one; the
+        chat's MCP binding keeps working. The address must be the caller's synced Desktop identity from this
+        source in the bearer's workspace. A missing or foreign identity or seat reads as 404.
+      security: [{ bearerAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [connect_id, address, source_id]
+              properties:
+                connect_id: { type: string, format: uuid }
+                address: { type: string, maxLength: 512 }
+                source_id: { type: string, minLength: 1, maxLength: 200 }
+      responses:
+        "200": { description: "The seat: connect_id, role, agent_name, seat_token (rc_seat_), expires_at, protocol control-room-v1, link, and notice_sender_id: the Relaycast agent id that this workspaces Connect notices come from (null before the first notice). Desktop acts only on a notice from that exact sender." }
+        "400": { description: connect_invalid_request }
+        "401": { description: A bearer is required }
+        "403": { description: Not the exchanged Agent Relay Desktop (cli:auth) sign-in }
+        "404": { description: connect_not_found; no such seat for this chat }
+        "409": { description: connect_seat_required; the chat holds more than one seat in the room }
+        "410": { description: connect_ended or connect_expired }
+        "429": { description: Claim rate limited }
+        "503": { description: connect_unavailable or connect_busy; retry }
 components:
   securitySchemes:
     flowBrokerAuth:
