@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import { createHmac, generateKeyPairSync, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import test from "node:test";
+import { MCP_EVENT_REGISTRY } from "@relayfile/mcp-events";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { encryptSecret, hashSecret } from "../src/crypto.js";
@@ -795,6 +796,9 @@ test("version 2 refuses unknown events with their own code, and bad envelopes, b
   assert.deepEqual(await f.post(eventEnvelope(id, { name: "acme.widget", provider: "acme" })), [409, { error: "unknown_event" }]);
   assert.deepEqual(await f.post(eventEnvelope(id, { catalogVersion: "newer", addedLater: true })), [202, { queued: 0 }]);
   assert.deepEqual(await f.post(eventEnvelope(id, { name: "github.branch" })), [202, { queued: 0 }]);
+  assert.equal(MCP_EVENT_REGISTRY.list().length, 10);
+  for (const { name, providerId } of MCP_EVENT_REGISTRY.list())
+    assert.deepEqual(await f.post(eventEnvelope(id, { name, provider: providerId, catalogVersion: MCP_EVENT_REGISTRY.catalogVersion })), [202, { queued: 0 }], name);
   const fields = eventEnvelope(id).fields;
   for (const over of [{ version: 3 }, { version: null }, { provider: "slack" }, { sourceId: "" }, { occurredAt: "yesterday" }, { occurredAt: undefined },
     { catalogVersion: undefined }, { summary: undefined }, { workspaceId: "a\0b" }, { fields: { ...fields, agent: "someone" } },
