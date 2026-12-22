@@ -1,4 +1,5 @@
 #!/usr/bin/env node
+import { shepherdGithub } from "./shepherd/read-app.js";
 import { ownerInbox } from "./human-inbox/requests.js";
 import { ConnectStore } from "./connect/store.js";
 import { connectMaintenanceTasks } from "./connect/maintenance.js";
@@ -200,7 +201,7 @@ const grokRoutines = new GrokRoutines(grokRoutinesOptions(config, {
 }));
 const shepherdReconciler = mcpOAuthActive(config) && config.mcpOAuth?.eventsEnabled &&
   config.mcpOAuth.pumpEnabled && config.mcpOAuth.shepherds?.length
-  ? new ShepherdReconciler(database, config.mcpOAuth.shepherds, {
+  ? new ShepherdReconciler(database, config.mcpOAuth.shepherds, config.shepherdReadApp ? shepherdGithub(config.shepherdReadApp, globalThis.fetch) : {
     fetchImpl: globalThis.fetch,
     token: async workspaceId => {
       if (!admin) return null;
