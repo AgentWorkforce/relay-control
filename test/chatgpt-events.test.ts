@@ -3261,3 +3261,30 @@ test("rotating shepherd wake does not revive an old alias if the event is ingest
   await f.deny("retained", "get_event", { eventId: alias });
   assert.equal((await f.get(newAlias, "new-receiver")).eventId, canonical);
 });
+
+test("rotating shepherd wake waits for a replacement pin without burning attempts and reads mentions only", async t => {
+  const f = await rotatingWakeFixture(t);
+  const named = f.world.agents.get(f.agent)!;
+  const human = f.world.addAgent("human-sender");
+  human.type = "human";
+  await f.cast.createChannel(named.token, "support");
+  await f.cast.joinChannel(human.token, "support");
+  f.binding.wakeSubscriptionIds = ["sub_" + "a".repeat(32)];
+  await f.cast.postChannelMessage({ token: human.token, text: "addressed", channel: "support", idempotencyKey: randomUUID() });
+  f.world.deliveries.at(-1)!.reason = "mention";
+  await f.worker.runOnce();
+  await f.worker.deliver();
+  assert.equal(f.callbacks.filter(c => c.name === "relay.channel_message").length, 0);
+  const pending = await f.database.query(`SELECT d.status,d.attempts FROM mcp_chat_event_deliveries d
+    JOIN mcp_chat_events e ON e.id=d.event_id WHERE d.subscription_id=$1 AND e.payload->>'name'='relay.channel_message'`,[f.subscription.id]);
+  assert.deepEqual(pending.rows, [{ status: "pending", attempts: 0 }]);
+  f.binding.wakeSubscriptionIds = [f.subscription.id];
+  await f.worker.deliver();
+  const callbacks = f.callbacks.filter(c => c.name === "relay.channel_message");
+  assert.equal(callbacks.length, 1);
+  const event = await f.get(callbacks[0]!.eventId, "mention-wake");
+  assert.equal(event.data.addressed, "mention");
+  assert.equal(event.replyMode, "never");
+  await f.deny("mention-wake", "send_relay_message", { as: f.agent, to: human.name, text: "no",
+    reply_to: event.data.messageId, automatic_event_id: event.eventId });
+});

@@ -112,7 +112,8 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
     JOIN workspaces w ON w.id=g.workspace_id AND w.relaycast_workspace_id=p.relaycast_workspace_id
     WHERE g.id=$1 AND g.user_id=$2 AND g.workspace_id=$3 AND p.user_id=g.user_id AND p.workspace_id=w.id
       AND p.relaycast_workspace_id=$4 AND p.id=e.participant_id AND p.id=s.participant_id
-      AND p.agent_name=s.agent_name AND e.agent_name=p.agent_name AND s.event_name=e.payload->>'name'
+      AND p.agent_name=s.agent_name AND e.agent_name=p.agent_name AND (s.event_name=e.payload->>'name'
+        OR (s.event_name='relay.message' AND e.payload->>'name'='relay.channel_message'))
       AND s.status='active' AND NOT s.retired AND s.refresh_before>$5 AND c.expires_at>$5
       AND d.status='delivered' AND d.attempts=c.attempt AND d.send_started_at IS NOT NULL
       AND d.disposition IS DISTINCT FROM 'handed_over' AND NOT e.history_only AND e.check_subscription_id IS NULL
