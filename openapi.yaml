@@ -432,7 +432,7 @@ paths:
                 - type: object
                   required: [workspaceId, name, eventType, payload]
                   properties:
-                    workspaceId: { type: string, minLength: 1, maxLength: 140, description: "Control workspace id, imported Cloud id (rw_...) or Relaycast workspace id. It must match exactly one workspace." }
+                    workspaceId: { type: string, minLength: 1, maxLength: 140, description: "Control workspace id, the same id prefixed with rw_, imported Cloud id (rw_...) or Relaycast workspace id. It must match exactly one workspace." }
                     name: { type: string, enum: [github.pull_request] }
                     eventType: { type: string }
                     payload: { type: object }
@@ -440,7 +440,7 @@ paths:
                 - type: object
                   required: [workspaceId, name, connectionId, record]
                   properties:
-                    workspaceId: { type: string, minLength: 1, maxLength: 140, description: "Control workspace id, imported Cloud id (rw_...) or Relaycast workspace id. It must match exactly one workspace." }
+                    workspaceId: { type: string, minLength: 1, maxLength: 140, description: "Control workspace id, the same id prefixed with rw_, imported Cloud id (rw_...) or Relaycast workspace id. It must match exactly one workspace." }
                     name: { type: string, enum: [slack.message.created] }
                     connectionId: { type: string }
                     record:

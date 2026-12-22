@@ -479,6 +479,8 @@ test("a provider event names its workspace by the publisher's rw_ id and is refu
   assert.deepEqual(await post("rw_0a1b2c3d"), [202, { queued: 1 }]);
   assert.deepEqual(await post("fake-workspace"), [202, { queued: 1 }], "the Relaycast id also names it");
   assert.deepEqual(await post(f.owner.workspaceId), [202, { queued: 1 }]);
+  assert.deepEqual(await post(`rw_${f.owner.workspaceId}`), [202, { queued: 1 }], "a workspace created here has no Cloud id");
+  assert.deepEqual(await post(`rw_${randomUUID()}`), missing);
   assert.deepEqual(await post(""), [400, { error: "invalid_request" }]);
   // Another workspace answering to the same id makes it ambiguous: deliver to neither.
   const other = { workspace: randomUUID(), organization: randomUUID() };
@@ -487,7 +489,7 @@ test("a provider event names its workspace by the publisher's rw_ id and is refu
     VALUES ($1, $2, 'Other', 'rw_0a1b2c3d', 'unused')`, [other.workspace, other.organization]);
   assert.deepEqual(await post("rw_0a1b2c3d"), missing);
   await f.worker.runOnce();
-  assert.equal(f.callbacks.filter(row => row.name === "github.pull_request").length, 3);
+  assert.equal(f.callbacks.filter(row => row.name === "github.pull_request").length, 4);
 });
 
 test("the newest provider subscription cannot intercept Relay identity checks or provider retries", async t => {

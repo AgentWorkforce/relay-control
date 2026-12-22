@@ -412,8 +412,11 @@ GitHub or Slack webhook subscriptions.
   `_webhook.eventType` set to `message.created` or `app_mention`. The
   publisher must also supply `channelName` for subscriptions by name.
 
-`workspaceId` is Control's workspace id, the imported Cloud id (`rw_…`,
-`workspaces.cloud_relay_workspace_id`) or the Relaycast workspace id. An id
+`workspaceId` is Control's workspace id, `rw_` followed by that id, the
+imported Cloud id (`rw_…`, `workspaces.cloud_relay_workspace_id`) or the
+Relaycast workspace id. relayfile-control bindings accept only `rw_…` ids, so
+on a self-hosted installation bind a workspace created here as
+`rw_<Control workspace id>`, and one imported from Cloud by its Cloud id. An id
 that matches no workspace, or more than one, is answered
 `404 {"error":"workspace_not_found"}` and nothing is queued. Without the
 credential the endpoint answers `404 {"error":"not_found"}`.

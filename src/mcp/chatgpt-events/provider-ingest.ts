@@ -6,8 +6,9 @@ import { ingestProviderEvent } from "./worker.js";
 
 export const PROVIDER_EVENTS_PATH = "/internal/v1/mcp/events/provider";
 
-// Control's own id, or the id the publisher knows the workspace by (an imported
-// workspace keeps its rw_ id, the only one relayfile-control stores).
+// Control's own id, or the id the publisher knows the workspace by. relayfile-control
+// stores only rw_ ids: an imported workspace's own, or `rw_` + Control's id for one
+// created here.
 const workspaceId = z.string().min(1).max(140);
 
 const envelope = z.discriminatedUnion("name", [
@@ -27,7 +28,7 @@ const envelope = z.discriminatedUnion("name", [
 /** The one workspace an id names, by the Flows Slack broker's rule. An id that names none, or several, is refused. */
 async function resolveWorkspace(database: Database, id: string): Promise<string | null> {
   const { rows } = await database.query<{ id: string }>(`SELECT id FROM workspaces
-    WHERE id::text = $1 OR cloud_relay_workspace_id = $1 OR relaycast_workspace_id = $1 LIMIT 2`, [id]);
+    WHERE id::text = $1 OR 'rw_' || id::text = $1 OR cloud_relay_workspace_id = $1 OR relaycast_workspace_id = $1 LIMIT 2`, [id]);
   return rows.length === 1 ? rows[0]!.id : null;
 }
 
