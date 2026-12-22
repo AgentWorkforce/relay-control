@@ -6,8 +6,7 @@ ordinary backend and a business agent use the same API.
 
 Off by default. Select `assistants` in `SELFHOST_FEATURES`. While it is off every
 route answers 404 before authentication. This is the hosted backend for the
-request contract in [assistant-client.md](assistant-client.md). The partner
-dashboard is not part of it yet.
+request contract in [assistant-client.md](assistant-client.md).
 
 ## Status
 
@@ -22,6 +21,11 @@ lists, `DELETE .../{appId}` disables. Create accepts `name`, `environment`
 (`test` or `live`), `returnOrigins` and an optional `webhookUrl`. The answer
 shows `apiKey` and `webhookSecret` once. Only a hash of the key is stored.
 Disabling stops the key, new setups, owner access and webhooks at once.
+
+The same person can do this at `/cloud/assistant-apps`, which also shows each
+application's connections, question threads and webhook deliveries. Its data
+comes from `GET .../{appId}/activity`: what the key can already read, plus
+delivery state. Drafts and private decisions never appear there.
 
 `webhookUrl` must be on an https origin the operator lists in
 `SELFHOST_ASSISTANT_WEBHOOK_ORIGINS`. Without that setting, partners poll.
@@ -116,7 +120,7 @@ the connection is revoked and its pending requests become `cancelled`.
 
 ## Not done
 
-- The partner dashboard, and a published SDK package. A copyable client is below.
+- A published SDK package. A copyable client is below.
 - Telling the customer about a new question. They open the connections page.
 - A reconnect that pins the same assistant. Today a partner starts a new setup.
 - Server-side retry of an uncertain send. The partner repeats the same request.
