@@ -43,6 +43,15 @@ type Subscription = {
   created_at: string | Date;
 };
 
+type ProviderBinding = Pick<Subscription, "chat_identity_id" | "participant_id" | "status" | "refresh_before">;
+
+// moveNamedChat follows active subscriptions only. The same identity may
+// renew or cancel its inactive callback after a rename to another inbox.
+function ownsProviderBinding(bound: ProviderBinding, identity: ChatIdentity | null, now: Date) {
+  return identity !== null && identity.id === bound.chat_identity_id &&
+    (identity.participant_id === bound.participant_id || bound.status === "cancelled" || new Date(bound.refresh_before) <= now);
+}
+
 export type RelayEvent = {
   eventId: string;
   name: string;
@@ -187,10 +196,7 @@ export class ChatEvents {
         const identity = !relayWake && args.chat
           ? await providerChatIdentity(tx, grant, relay, requestIdentity, args.chat, this.keyring)
           : await resolveStickyChatIdentity(tx, grant, relay, prior, requestIdentity, session, args.chat, this.keyring);
-        // moveNamedChat follows active subscriptions only. A retained, inactive
-        // callback can follow a rename on renewal, but never a different identity.
-        if (!relayWake && prior?.chat_identity_id && (identity?.id !== prior.chat_identity_id ||
-            (identity.participant_id !== prior.participant_id && prior.status !== "cancelled" && new Date(prior.refresh_before) > now))) {
+        if (!relayWake && prior?.chat_identity_id && !ownsProviderBinding(prior, identity, now)) {
           throw new ChatEventsError("Provider callback belongs to another chat.", MCP_EVENTS_ERRORS.forbidden);
         }
         const protectedInbox = this.shepherds.find(b => b.participantId === identity?.participant_id || b.participantId === prior?.participant_id);
@@ -423,11 +429,11 @@ export class ChatEvents {
       if (args.name !== RELAY_MESSAGE_EVENT && (session || args.chat)) {
         const caller = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
         const identity = args.chat ? await providerChatIdentity(tx, grant, relay, caller, args.chat, this.keyring) : caller;
-        const bound = (await tx.query<Pick<Subscription, "chat_identity_id" | "participant_id">>(
-          "SELECT chat_identity_id,participant_id FROM mcp_chat_event_subscriptions WHERE grant_id=$1 AND id=$2",
+        const bound = (await tx.query<ProviderBinding>(
+          "SELECT chat_identity_id,participant_id,status,refresh_before FROM mcp_chat_event_subscriptions WHERE grant_id=$1 AND id=$2",
           [grant, id])).rows[0];
         const matches = bound && (identity
-          ? bound.chat_identity_id === identity.id && bound.participant_id === identity.participant_id
+          ? ownsProviderBinding(bound, identity, now)
           : bound.chat_identity_id === null && await this.isDefaultEvent(tx, grant, bound.participant_id));
         if (!matches) throw new ChatEventsError("Provider callback does not match this chat.", MCP_EVENTS_ERRORS.forbidden);
       }

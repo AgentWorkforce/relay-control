@@ -220,7 +220,7 @@ export async function ingestProviderEvent(database: Database, workspaceId: strin
     const copies = new Map<string, { data: Record<string, unknown>; stored: boolean; connectionId: string | null }>();
     for (const sub of subscriptions) {
       // Before the merge, so an event outside a shepherd's assignment cannot add to one it already has.
-      if (priorInbox.has(sub.id) || !callbackAllowed(shepherds, sub, { name, data })) continue;
+      if (!callbackAllowed(shepherds, sub, { name, data })) continue;
       const id = providerEventId(sub.grant_id, sub.participant_id, name, event.sourceId);
       let copy = copies.get(id);
       if (!copy) {
@@ -242,6 +242,9 @@ export async function ingestProviderEvent(database: Database, workspaceId: strin
           }
         }
       }
+      // A repeat can enrich a copy already held here. It must never create
+      // a destination copy or a new wake for the moved callback.
+      if (priorInbox.has(sub.id)) continue;
       if (!matchesEvent(entry, sub.arguments, { ...copy.data, connectionId: copy.connectionId })) continue;
       if (!copy.stored) {
         const payload: StoredRelayEvent = { ...relayEvent(id, event.occurredAt ?? now, { ...data, agent: sub.agent_name }, name, event.detail, event.recordRef),

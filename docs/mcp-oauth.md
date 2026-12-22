@@ -458,7 +458,15 @@ delivery records for the callback remain in another inbox. The same upstream
 event may have different IDs in each inbox. If historical replay is essential,
 use a fresh callback URL and independently deduplicate its history.
 
+Before repairing or moving provider callbacks, drain all older Control
+ingesters and route retries only to versions with cross-inbox deduplication.
+For rollback to an older ingester, pause ingress, drain in-flight requests
+and keep moved callbacks and their automatic renewals disabled while the
+older version handles traffic. It can requeue an undated retry into the
+new inbox.
+
 Provider unsubscribe checks the calling chat even if it omits the key.
+The same identity can cancel an inactive callback after a rename.
 A genuinely sessionless host can still unsubscribe by callback and filters
 alone. Verify `thisChat`, active state, filters and expiry before an operator
 pins a callback.

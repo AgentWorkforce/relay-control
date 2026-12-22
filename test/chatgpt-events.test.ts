@@ -4936,3 +4936,56 @@ for (const suffix of ["x", "😀"]) {
     assert.deepEqual((await f.get(f.callbacks[0]!.eventId, "work")).recordRef, kept);
   });
 }
+
+test("provider chat routing lets only the renamed owner unsubscribe retained inactive callbacks", async t => {
+  const f = await providerFixture(t);
+  const name = "github.pull_request";
+  const args = {repo:"acme/repo"};
+  await f.name("work", "review-old");
+  const sibling = await f.name("sibling", "private-review");
+  const cases = [];
+  for (const state of ["expired","cancelled"]) {
+    for (const keyed of [true,false]) {
+      const path = "cancel-" + state + "-" + keyed;
+      const {id} = await f.sub(name,args,path,"work");
+      cases.push({id,state,keyed,delivery:{url:"https://connectors.api.openai.com/"+path}});
+    }
+  }
+  f.advance();
+  for (const row of cases) {
+    await f.database.query(`UPDATE mcp_chat_event_subscriptions SET last_error='http_410',
+      status=CASE WHEN $2='cancelled' THEN 'cancelled' ELSE 'active' END,
+      refresh_before=CASE WHEN $2='expired' THEN $3 ELSE refresh_before END WHERE id=$1`,[row.id,row.state,f.clock()]);
+  }
+  const owner = await f.name("work","review-new");
+  const state = async (id:string) => (await f.database.query(
+    "SELECT agent_name,status,last_error FROM mcp_chat_event_subscriptions WHERE id=$1",[id])).rows[0];
+  for (const {id,keyed,delivery} of cases) {
+    const cancel = (session:string,chat:string) => f.requestRpc("events/unsubscribe",
+      {name,delivery,arguments:keyed ? {...args,chat} : args},keyed ? undefined : session);
+    assert.ok((await cancel("sibling",sibling.listen_key)).error);
+    assert.equal((await state(id))?.last_error,"http_410");
+    assert.deepEqual((await cancel("work",owner.listen_key)).result,{resultType:"complete"});
+    assert.deepEqual(await state(id),{agent_name:"review-old",status:"cancelled",last_error:null});
+  }
+});
+
+test("provider chat routing enriches an existing destination copy without redelivering a moved callback", async t => {
+  const f = await providerFixture(t);
+  const name = "github.pull_request";
+  const args = {repo:"acme/repo"};
+  const {listen_key:chat} = await f.name("work","review");
+  await f.sub(name,args,"moved");
+  const before = eventEnvelope(f.owner.workspaceId,{sourceId:"old-only"});
+  assert.deepEqual(await f.post(before),[202,{queued:1}]);
+  await f.sub(name,{...args,chat},"existing");
+  const shared = {...before,sourceId:"shared"};
+  assert.deepEqual(await f.post(shared),[202,{queued:2}]);
+  await f.rpc("events/unsubscribe",{name,arguments:args,delivery:{url:"https://connectors.api.openai.com/existing"}},"work");
+  await f.sub(name,{...args,chat},"moved");
+  for (const event of [before,shared]) {
+    assert.deepEqual(await f.post({...event,fields:{...event.fields,added:event.sourceId}}),[202,{queued:0}]);
+  }
+  const rows = await f.database.query("SELECT payload->'data'->>'added' AS added FROM mcp_chat_events WHERE agent_name='review'");
+  assert.deepEqual(rows.rows,[{added:"shared"}]);
+});
