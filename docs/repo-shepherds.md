@@ -29,6 +29,13 @@ automation has been verified independently.
    the previous reply identifier will be rejected. Never fall back
    to a manual send. A failed send may already have reached the recipient.
    Reconcile delivery in the interactive chat. Recheck pins after renewal.
+   For migration 0162, drain old Events pumps and in-flight callbacks before
+   any new writer renews a pinned callback. Older workers cannot distinguish
+   a delayed response from a response to the renewed subscription. Apply the
+   additive migration before starting new writers. On rollback, drain new
+   writers and outstanding requests before starting old pumps. Leave the
+   nullable column in place. Identical healthy renewals preserve existing
+   proofs until their original deadline. They cannot restore discarded proofs.
 3. Set SELFHOST_REPO_SHEPHERDS through the operator deployment configuration
    to a JSON array. Each entry combines the seven enrollment fields with
    repo (owner/name), repoId (numeric GitHub ID as a string), and mode

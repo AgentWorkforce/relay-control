@@ -2357,6 +2357,73 @@ test("a healthy shepherd renewal keeps an unclaimed alias and its original deadl
   await f.deny("other-session", "get_event", { eventId: alias });
 });
 
+for (const code of [410, 503, 202, "connection failure"] as const) {
+  test(`a delayed callback (${code}) settles its own DM without changing a renewed shepherd callback`, async t => {
+    const f = await rotatingWakeFixture(t);
+    const unread = await f.deliver("unclaimed before in-flight renewal");
+    if (code === 410) {
+      // Upgrade a populated subscription with an already-issued alias.
+      await f.database.exec(`ALTER TABLE mcp_chat_event_subscriptions DROP COLUMN renewal_id;
+        DELETE FROM control_schema_migrations WHERE name='0162_mcp_chat_callback_renewal.sql'`);
+      assert.deepEqual(await migrate(f.database), ["0162_mcp_chat_callback_renewal.sql"]);
+    }
+    const health = async () => (await f.database.query(
+      "SELECT status,last_error,last_delivery_at,delivery_revision,renewal_id FROM mcp_chat_event_subscriptions WHERE id=$1",
+      [f.subscription.id])).rows[0]!;
+    assert.equal((await health()).renewal_id, null);
+    if (code !== 410) await f.subscribe("shepherd", {}, "work");
+    const initial = await health();
+    const before = await wakeCiphertext(f);
+    // The receiver has the second request, but its response has not returned.
+    // Renew twice at the same clock instant to exercise repeated refresh_before.
+    let renewed: Awaited<ReturnType<typeof health>> | undefined;
+    f.callback.onSend = async () => {
+      const first = await f.subscribe("shepherd", {}, "work");
+      const generation = (await health()).renewal_id;
+      assert.ok(generation);
+      assert.notEqual(initial.renewal_id, generation);
+      assert.equal((await f.subscribe("shepherd", {}, "work")).refreshBefore, first.refreshBefore);
+      const latest = await health();
+      assert.notEqual(latest.renewal_id, generation);
+      renewed = latest;
+      if (code === "connection failure") throw new Error("simulated connection loss");
+    };
+    f.callback.status = typeof code === "number" ? code : 202;
+    const delayed = await f.deliver("in flight across renewal");
+    assert.ok(renewed);
+    assert.equal(renewed.status, "active");
+    assert.equal(renewed.last_error, null);
+    assert.deepEqual(await health(), renewed);
+    assert.equal(await wakeCiphertext(f), before);
+    const outcome = (await f.database.query("SELECT status FROM mcp_chat_event_deliveries WHERE event_id=$1",
+      [delayed.canonical])).rows[0]!;
+    assert.equal(outcome.status, code === 410 ? "failed" : code === 202 ? "delivered" : "pending");
+    assert.equal((await f.get(unread.alias, "undisturbed")).data.text, "unclaimed before in-flight renewal");
+    f.callback.onSend = async () => {};
+    f.callback.status = 410;
+    await f.deliver("current generation refusal");
+    assert.equal((await health()).status, "cancelled");
+    assert.equal((await health()).last_error, "http_410");
+  });
+}
+
+test("a DM claimed before renewal but dispatched afterwards can stop the current subscription", async t => {
+  const f = await rotatingWakeFixture(t);
+  const query = f.database.query.bind(f.database);
+  let renewed = false;
+  t.mock.method(f.database, "query", async (sql: string, params: unknown[] = []) => {
+    if (!renewed && sql.includes("SET send_started_at = COALESCE")) {
+      await f.subscribe("shepherd", {}, "work");
+      renewed = true;
+    }
+    return query(sql, params);
+  });
+  f.callback.status = 410;
+  await f.deliver("queued before renewal");
+  assert.ok(renewed);
+  assert.equal((await f.status(f.subscription.id)).status, "cancelled");
+});
+
 test("a shepherd key change invalidates the alias while equivalent encoding preserves overlap", async t => {
   const f = await rotatingWakeFixture(t);
   const first = await f.deliver("before signing rotation");
