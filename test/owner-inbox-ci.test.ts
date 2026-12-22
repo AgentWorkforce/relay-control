@@ -175,6 +175,7 @@ test("a cancelled main tip run is re-run only when a later stale run superseded 
   assert.deepEqual(requeue.permissions, { contents: "read" });
   const job = requeue.jobs.requeue;
   assert.deepEqual(job.permissions, { actions: "write", contents: "read" });
+  assert.equal(job["runs-on"], "ubuntu-latest");
   for (const condition of ["github.event.workflow_run.conclusion == 'cancelled'", "github.event.workflow_run.event == 'push'",
     "github.event.workflow_run.head_branch == 'main'", "github.event.workflow_run.head_repository.full_name == github.repository"]) {
     assert.ok(job.if.includes(condition), condition);

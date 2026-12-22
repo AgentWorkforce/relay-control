@@ -28,7 +28,8 @@ jobs:
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository
-    runs-on: ${{ vars.CI_LINUX_RUNNER || 'ubuntu-latest' }}
+    # Holds an actions: write token: GitHub-hosted only (CI_LINUX_RUNNER is for test jobs).
+    runs-on: ubuntu-latest
     timeout-minutes: 5
     permissions:
       actions: write
