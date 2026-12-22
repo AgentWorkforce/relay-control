@@ -540,6 +540,8 @@ export function createApp(input: {
   };
   /** Person messaging. Tests pass fetchImpl; the server uses global fetch. */
   messagingFetch?: typeof fetch;
+  /** SMTP is configured, so people can be emailed about assistant questions (src/assistants/notices.ts). */
+  assistantEmail?: boolean;
   /** Test hook: fetch for release-gate OIDC discovery and JWKS (docs/owner-delegates.md). */
   delegationOidcFetch?: typeof fetch;
   /** GitHub's REST API, for resolving a gate's repository ids at registration (tests inject it). */
@@ -1011,7 +1013,7 @@ export function createApp(input: {
     } : null,
   });
   // Personal assistant partner API (docs/assistant-partner-api.md): off unless the assistants feature is selected.
-  const assistants = features.assistants ? createAssistantRoutes({ browserOrigins,
+  const assistants = features.assistants ? createAssistantRoutes({ browserOrigins, database: store.database, email: input.assistantEmail === true,
     hosted: createHostedAssistants(store, config, { relaycast: input.messagingFetch }) }) : null;
   const desktopMcpCredentials = new DesktopMcpCredentials(store.database, tx => store.sharePersonalOriginAvailable(tx), store.tenancy);
   // Events shim (docs/events-shim.md): webhook inboxes that wake an agent.

@@ -344,3 +344,8 @@ object, optional definition and migration hash is unchanged.
 `mcp_chat_event_subscriptions.renewal_id` to distinguish responses to identical
 callback destinations across renewals. The disposable PostgreSQL 15 candidate
 preserves all 3,946 prior catalogue entries and 156 migration hashes.
+
+0163 adds only the `assistant_notices` table (when to email a person about a
+waiting assistant question, and their off switch) with its keys and partial
+index: 12 catalogue objects. The disposable PostgreSQL 15 candidate preserves
+all 3,947 prior catalogue entries and 157 migration hashes.

@@ -19,6 +19,7 @@ export const CONTROL_TABLES: readonly string[] = [
   "assistant_events",
   "assistant_inboxes",
   "assistant_links",
+  "assistant_notices",
   "assistant_requests",
   "capture_policies",
   "capy_bindings",

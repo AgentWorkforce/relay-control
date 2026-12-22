@@ -4,7 +4,7 @@ import { ownerInbox } from "./human-inbox/requests.js";
 import { ConnectStore } from "./connect/store.js";
 import { connectMaintenanceTasks } from "./connect/maintenance.js";
 import { createConnectWake } from "./connect/wake.js";
-import { assistantMaintenance, createHostedAssistants } from "./assistants/setup.js";
+import { assistantMaintenance, assistantNotices, createHostedAssistants } from "./assistants/setup.js";
 import { createInboxAlertJob } from "./human-inbox/alert-job.js";
 import { createInboxMaintenance } from "./human-inbox/maintenance.js";
 import { decryptSecret } from "./crypto.js";
@@ -104,6 +104,7 @@ const identityStore = new IdentityStore(database, config.encryptionKeyring, {
   // SELFHOST_ADMIN_EMAILS; the SELFHOST_BOOTSTRAP_ADMIN_EMAIL alias is the boot-time owner.
   adminEmails: identityConfig.bootstrap?.adminEmails.filter((email) => email !== identityConfig.bootstrap?.adminEmail) ?? [],
 });
+const mailer = identityConfig.smtp ? smtpMailer(identityConfig.smtp) : null;
 const identity = createIdentityModule({
   config: identityConfig,
   identityStore,
@@ -111,7 +112,7 @@ const identity = createIdentityModule({
   database,
   keyring: config.encryptionKeyring,
   dashboardUrl: config.dashboardUrl,
-  mailer: identityConfig.smtp ? smtpMailer(identityConfig.smtp) : null,
+  mailer,
   enrollmentSelfMint: config.enrollmentSelfRenewal !== false,
 });
 const flows = lazyFlowsStore(() => {
@@ -320,6 +321,7 @@ const app = createApp({
   mcpOAuthTeardown,
   launchRetirement,
   grokRoutines,
+  assistantEmail: mailer !== null,
 });
 const server = createServer(app);
 // Gate-only installs: the relay-node socket bridge (GET /relay-node/v1/ws); 404 otherwise.
@@ -388,7 +390,9 @@ async function start(): Promise<void> {
   if (features.assistants) {
     const sweep = assistantMaintenance(createHostedAssistants(store, config), () =>
       console.error("[assistants] webhook sweep failed"));
-    assistantTimer = setInterval(() => void sweep(), 5_000);
+    const notify = mailer ? assistantMaintenance(assistantNotices(store, config, mailer), () =>
+      console.error("[assistants] email sweep failed")) : null;
+    assistantTimer = setInterval(() => { void sweep(); void notify?.(); }, 5_000);
     assistantTimer.unref();
   }
   inboxMaintenance.start();
