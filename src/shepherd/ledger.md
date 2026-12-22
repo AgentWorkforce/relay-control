@@ -39,7 +39,9 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
   their ID has been recorded. These pause dispatch, follow-ups, worker
   reports, reassignment and closure. Recheck each pending item.
   Clearing a terminal request records the observed status and leaves a
-  blocked task. Review independently before a separate status change.
+  blocked task. Reassignment and reopening preserve this hold. Review the
+  decision independently before a separate `check` with an explicit
+  unblocked state. Record what changed in the note.
   Even an approved status grants no authority. Never send
   repeated requests to the human. After two unanswered worker follow-ups
   investigate, unblock, reassign or escalate.
@@ -65,8 +67,11 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
 - During PR reconciliation read current provider evidence. Include
   `review:{pullNumber,head,prState,ciState,unresolvedFeedback,source}`
   in `check` to bind or refresh the PR. A changed head invalidates prior CI
-  and approval references. Recheck on every relevant wake. The service
-  persists the shepherd's observations and does not certify GitHub evidence.
+  and approval references. Recheck on every relevant wake. For a pull
+  watch, Control reads the exact PR from the pinned GitHub repository
+  before committing each review. The PR number, head SHA, state and any
+  linked branch must match. CI and unresolved feedback remain independently
+  sourced observations from the shepherd.
 - When GitHub watch observes a different head (including a first known
   head), it records `github_head_changed`, increments the task revision
   and schedules a check. The change clears prior CI, PR status, feedback,
@@ -77,10 +82,13 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
   pull from a fork by name. Branch watch matches exact `review/` refs.
   A task edited during a scan waits for the next verified read.
 - On `details.watchRefresh`, reload before editing. For `pulls` submit
-  a fresh `check.review` at the observed SHA. For `branches` include
-  that `head` and an explicit `staleBranch` in `check`. A branch task
-  with a PR also requires a fresh PR review. If the provider has advanced
-  again, wait for the next scan. Neither `ready` nor `landed` on an
+  a fresh `check.review` with the current GitHub `head.sha`. If a final
+  push and merge occurred between scans, use `prState:"merged"` and
+  the PR head SHA, excluding the merge commit SHA. A failed read or
+  mismatched review leaves the task unchanged. For `branches` include
+  the observed `head` and an explicit `staleBranch` in `check`. A branch
+  task with a PR also requires a fresh PR review. If the branch advanced,
+  wait for the next scan. Neither `ready` nor `landed` on an
   observation substitutes for independent verification.
 - To delegate to an existing verified worker, `reserve_dispatch` first.
   Send once, including task ID, generation and reporting instructions.

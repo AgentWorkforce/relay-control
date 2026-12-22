@@ -222,7 +222,17 @@ test("ledger transactions, dispatch, review and recovery", async (t) => {
   await db.query("UPDATE delegation_approval_requests SET status='denied',decided_at=$2 WHERE id=$1", [approval, now]);
   assert.equal((await task({ ...guardCheck, revision: 1, ownerRequestId: null })).state, "blocked");
   await assert.rejects(run({ ...reserve, taskId: guarded.id, revision: 2 }), /dispatch_refused/);
-  await run({ ...finish, taskId: guarded.id, outcome: "failed", revision: 2 });
+  const replacement = await task({ action:"reassign", owner:{id:"replacement",name:"second"},
+    taskId:guarded.id, note:"new assignment", revision:2 });
+  assert.equal(replacement.state,"blocked");
+  assert.equal(replacement.details.generation,2);
+  await assert.rejects(run({ ...reserve, taskId: guarded.id, revision: 3 }), /dispatch_refused/);
+  await assert.rejects(run({ ...finish, taskId: guarded.id, revision: 3 }), /verification_blocked/);
+  await run({ ...finish, taskId: guarded.id, outcome: "failed", revision: 3 });
+  assert.equal((await task({ ...reopen, taskId: guarded.id, revision: 4 })).state,"blocked");
+  await assert.rejects(run({ ...reserve, taskId: guarded.id, revision: 5 }), /dispatch_refused/);
+  await run({ ...check, taskId: guarded.id, revision: 5, state:"active", note:"Reviewed decision independently" });
+  await run({ ...finish, taskId: guarded.id, outcome: "failed", revision: 6 });
   await t.test("a requester question during follow-up preparation blocks settlement, automation and stale-link clearing", async () => {
     const candidate = await task({ ...create, workKey: "follow-up", owner });
     const attempt = await task({ ...reserve, taskId: candidate.id });
@@ -262,7 +272,7 @@ test("ledger transactions, dispatch, review and recovery", async (t) => {
   await run({ ...reopen, revision: 11 });
   await run({ ...check, revision: 12, review });
   await assert.rejects(run({ ...accept, revision: 13 }), /verification_blocked/);
-  await run({ ...check, revision: 13, review: { ...review, ciState: "passing", unresolvedFeedback: 0 } });
+  await run({ ...check, revision: 13, state:"active", review: { ...review, ciState: "passing", unresolvedFeedback: 0 } });
   await run({ ...accept, revision: 14 });
   await run({ ...reopen, taskId: patch.id, revision: 2 });
   await db.query("DELETE FROM shepherd_claims WHERE task_id=$1 AND resource='pr:12'", [patch.id]);

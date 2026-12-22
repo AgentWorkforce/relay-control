@@ -1,4 +1,5 @@
 import { runLedger, sweepLedger } from "../src/shepherd/ledger.js";
+import type { PullProof } from "../src/shepherd/github.js";
 import type { WatchScan } from "../src/shepherd/watch.js";
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
@@ -88,7 +89,7 @@ test("verified watch invalidates only the live exact ledger claim and requires n
   const {db,b} = await setup(t);
   let clock = Date.now();
   const now = () => new Date(++clock);
-  const run = (input: unknown) => db.transaction(tx => runLedger(tx,b,input,now()));
+  const run = (input: unknown, proof?: PullProof) => db.transaction(tx => runLedger(tx,b,input,now(),proof));
   const create = {action:"create",title:"Investigate",source:"issue",doneWhen:"verified",nextStep:"check"};
   const branch = "review/Pilot";
   const old = "a".repeat(40);
@@ -108,7 +109,8 @@ test("verified watch invalidates only the live exact ledger claim and requires n
   const review = {head:old,pullNumber:4,ciState:"passing",prState:"open",unresolvedFeedback:2,source:"provider"};
   const check = {action:"check",taskId,note:"fresh",nextStep:"verify"};
   const started = now();
-  await run({...check,revision:0,review,state:"review",approvalRef:"prior",staleBranch:true});
+  const proof = {workspaceId:b.workspaceId,repo:b.repo,repoId:b.repoId,branch,pullNumber:4,head:old,prState:"open" as const};
+  await run({...check,revision:0,review,state:"review",approvalRef:"prior",staleBranch:true},proof);
   await apply({...b,repoId:"13"});
   await apply({...b,agentId:"other"});
   await apply({...b,repo:"org/other"});
@@ -144,8 +146,25 @@ test("verified watch invalidates only the live exact ledger claim and requires n
   await assert.rejects(run({...close,revision:1,head:old}),/revision_conflict/);
   await assert.rejects(run(close),/verification_blocked/);
   await assert.rejects(run({...check,revision:2,review}),/head_mismatch/);
-  await run({...check,revision:2,review:{...review,head,unresolvedFeedback:0}});
-  await run({...close,revision:3});
+  // The final push and merge are absent from open-PR discovery.
+  const final = {...proof,head:"c".repeat(40),prState:"merged" as const};
+  const merged = {...check,revision:2,review:{...review,head:final.head,prState:"merged",unresolvedFeedback:0}};
+  await assert.rejects(run(merged),/head_mismatch/);
+  await assert.rejects(run({...merged,proof:final}),/unrecognized_keys/);
+  await assert.rejects(run({...merged,review:{...merged.review,head}},final),/head_mismatch/);
+  await assert.rejects(run({...merged,revision:1},final),/revision_conflict/);
+  for (const wrong of [{branch:"other"},{repoId:"13"},{repo:"org/two"},{workspaceId:randomUUID()},
+    {pullNumber:5},{head},{prState:"open" as const}])
+    await assert.rejects(run(merged,{...final,...wrong}),/head_mismatch/);
+  assert.deepEqual(await get(),changed);
+  await run(merged,final);
+  const updated = await get();
+  assert.equal(updated.details.head,final.head);
+  assert.equal(updated.details.watchRefresh,undefined);
+  assert.equal(updated.pr_state,"merged");
+  await assert.rejects(run({...check,revision:3,head}),/head_mismatch/);
+  await assert.rejects(run({...close,revision:3}),/verification_required/);
+  await run({...close,revision:3,head:final.head});
   const closed = await get();
   await apply(b,{...scan,items:[{...item,head:old}]});
   assert.deepEqual(await get(),closed);

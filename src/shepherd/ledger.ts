@@ -1,6 +1,7 @@
 import { ownerEvidence } from "./owner-inbox.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import type { PullProof } from "./github.js";
 import type { WatchItem } from "./watch.js";
 import type { SqlExecutor } from "../database.js";
 import { RelayTaskError, TASK_TREE_MAX_DEPTH } from "../mcp/relay-task-input.js";
@@ -12,6 +13,7 @@ export type LedgerScope = {
   userId: string;
   repo: string;
   repoId: string;
+  workflow?: "pulls" | "branches";
   agentId: string;
   agentName: string;
   targets?: readonly { node: string; cwd: string; harness: string }[];
@@ -500,18 +502,33 @@ function freshAssignment(r: Row) {
   delete d.pendingFollowUp;
   delete d.lastHeardAt;
   delete d.blocker;
-  delete d.hold;
   delete d.verifiedAt;
   delete d.approvalRef;
   delete d.evidence;
-  r.state = "open";
+  // Reassigning or reopening work cannot release an owner decision hold.
+  r.state = d.hold ? "blocked" : "open";
   r.result_summary = null;
 }
+
+const watchesPull = (s: LedgerScope, r: Row) => s.workflow === "pulls" || r.details.watchRefresh === "pulls";
+
+// Preflight only. Never hold the task lock during a provider request.
+export async function reviewNeedsProof(tx: SqlExecutor, s: LedgerScope, raw: unknown) {
+  const input = update.parse(raw);
+  const r = await load(tx, s, input.taskId);
+  if (r.revision !== input.revision) fail("revision_conflict");
+  if (closed(r)) fail("invalid_task_state");
+  if (input.review && r.pr_url && !r.details.resources.includes("pr:" + input.review.pullNumber))
+    fail("pull_mismatch");
+  return watchesPull(s, r);
+}
+
 export async function runLedger(
   tx: SqlExecutor,
   s: LedgerScope,
   raw: unknown,
   now: Date,
+  proof?: PullProof,
 ): Promise<Record<string, unknown>> {
   const input = changes.parse(raw);
   if (input.action === "list") {
@@ -618,7 +635,23 @@ export async function runLedger(
     }
     if (input.head && input.review && input.head !== input.review.head) fail("head_mismatch");
     const head = input.review?.head ?? input.head;
-    if (d.watchRefresh && head && head !== d.head) fail("head_mismatch");
+    // Only the server can supply this proof. Check it after reacquiring
+    // the binding, ledger lock and exact task revision. A stale review for
+    // the *previously watched* SHA is just as invalid as a fabricated new one.
+    const watchedPull = watchesPull(s, r);
+    if (watchedPull && input.review) {
+      const {pullNumber,prState} = input.review;
+      if (!proof || proof.workspaceId !== s.workspaceId || proof.repoId !== s.repoId ||
+          proof.repo !== s.repo || proof.pullNumber !== pullNumber || proof.head !== head ||
+          proof.prState !== prState || (d.branch !== undefined && d.branch !== proof.branch))
+        fail("head_mismatch");
+      if (r.pr_url && (r.pr_url !== `https://github.com/${s.repo}/pull/${pullNumber}` ||
+          !(await tx.query(`SELECT 1 FROM shepherd_claims WHERE workspace_id=$1 AND repo_id=$2
+            AND task_id=$3 AND resource=$4`, [s.workspaceId,s.repoId,r.id,"pr:"+pullNumber])).rows.length))
+        fail("pull_mismatch");
+    }
+    if (head && head !== d.head && (d.watchRefresh === "branches" ||
+        (watchedPull && r.pr_url && !input.review))) fail("head_mismatch");
     if (head && head !== d.head) {
       await resetHead(tx, r, head);
       if (r.state !== "blocked") r.state = "active";
