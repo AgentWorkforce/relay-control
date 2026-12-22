@@ -60,7 +60,7 @@ test("two fixed requests per page, cursor fairness and stable PR signals", async
   assert.equal(first.items[0]?.ready, true);
   assert.deepEqual(first.items[1], { key: "pull:10", number: 10, branch: "feature", head, base,
     ci: "failing", failedChecks: ["build", "lint"], requested: ["a", "b", "team:infra"],
-    stale: true, unresolved: 1, ready: false, errors: [] });
+    reviewDecision: null, verdicts: ["APPROVED@" + head], stale: true, unresolved: 1, ready: false, errors: [] });
   const last = await scanGithub(f.github, scope, first.next);
   assert.deepEqual(f.queries[1]?.variables, { id: repo.node_id, after: "cursor1" });
   assert.match(f.queries[1]!.query, /pullRequests\(states:\[OPEN\],first:25/);

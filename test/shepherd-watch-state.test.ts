@@ -21,6 +21,7 @@ test("GitHub watch preserves checkpoints, isolates repositories and rejects stal
     failedChecks:[],requested:[],unresolved:0,stale:false,ready:true,errors:[]};
   const scan={items:[item],next:{},wrapped:true,errors:[]};
   const now=Date.now();
+  assert.equal(await saveBatch(db,{...b,repoId:"13"},new Date(now),{scan:{...scan,items:[]}}),undefined);
   const first=await db.transaction(tx=>saveBatch(tx,b,new Date(now),{scan}));
   assert.deepEqual(first?.changed,["pull:4"]);
   const prior=await checkpoint(db,b);
@@ -47,4 +48,10 @@ test("GitHub watch preserves checkpoints, isolates repositories and rejects stal
   assert.equal((await checkpoint(db,b))?.fault,"incomplete_github_read");
   assert.equal((await batch(10,{},true))?.fault,null);
   assert.equal(+(await checkpoint(db,b))!.completed_at!,now+10);
+  const blocked={...item,ci:"failing" as const,ready:false};
+  const verdictScan=async(n:number,verdicts:string[])=>saveBatch(db,b,new Date(now+n),{
+    scan:{...scan,items:[{...blocked,verdicts}]},prior:await checkpoint(db,b)});
+  await verdictScan(11,[]);
+  assert.deepEqual((await verdictScan(12,["APPROVED@"+item.head]))?.changed,["pull:4"]);
+  assert.equal(await verdictScan(13,["APPROVED@"+item.head]),undefined);
 });

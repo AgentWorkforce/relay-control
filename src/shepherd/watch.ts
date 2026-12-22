@@ -15,6 +15,8 @@ export type WatchItem = {
   ci: "passing" | "failing" | "pending" | "unknown";
   failedChecks: string[];
   requested: string[];
+  reviewDecision?: string | null;
+  verdicts?: string[];
   unresolved: number | null;
   stale: boolean | null;
   /** This exact branch tip is already contained in main. */
@@ -120,6 +122,9 @@ function pullItem(raw: unknown, errors: string[]): WatchItem {
   const stale = p.mergeStateStatus === "UNKNOWN" ? null : ["BEHIND", "DIRTY"].includes(p.mergeStateStatus);
   return {
     key: "pull:" + p.number, number: p.number, branch: p.headRefName, head, base: p.baseRefOid, ...result,
+    reviewDecision: p.reviewDecision,
+    // Keep repeated verdicts (two approvals on one head) but ignore API ordering.
+    verdicts: reviews.map(r => r.state + "@" + (r.commit?.oid ?? "unknown")).sort(),
     requested, unresolved, stale, errors: unique(errors),
     ready: !errors.length && result.ci === "passing" && approved && !requested.length && unresolved === 0
       && !p.isDraft && p.mergeable === "MERGEABLE" && p.mergeStateStatus === "CLEAN",

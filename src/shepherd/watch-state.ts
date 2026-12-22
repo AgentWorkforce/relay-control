@@ -62,6 +62,6 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
   }
   // Do not page the user for each old review branch during initial inventory.
   if(!prior?.completed_at && !fault && !scan.wrapped) return;
-  if(prior?.fault===fault && (!changed.length || (!prior?.completed_at && fault))) return;
+  if((prior?.fault??null)===fault && (!changed.length || (!prior?.completed_at && fault))) return;
   return {fault,changed:changed.slice(0,20),count:changed.length,wrapped:scan.wrapped};
 }
