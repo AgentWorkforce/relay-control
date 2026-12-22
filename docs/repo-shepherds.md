@@ -160,7 +160,8 @@ the saved cursor. It rechecks the grant and subscription before committing
 a page batch and its alert together. A version check rejects stale results.
 One watch alert lists up to 20 changed keys. Use shepherd_changes with
 since and offset to inspect the rest. A changed base alone does not wake
-the model if the head and review signals stayed unchanged.
+the model through the discovery alert if head and review signals stayed
+unchanged. A linked branch task still requires a new check when main moves.
 
 The ten-minute interval is measured from a shared cycle start. Each committed
 checkpoint stores it in cursor metadata, separate from the GitHub page token.
@@ -175,7 +176,8 @@ the exact ref, current head, checks, unresolved threads and independent
 review evidence before declaring work ready. Pagination across moving
 refs is not an atomic snapshot. Entries missing from later pages might
 have closed, moved, been deleted or changed visibility. Recheck the source
-directly. No watcher writes task state or authorizes a landing.
+directly. The watcher can invalidate readiness on linked open tasks and
+schedule a new check. It cannot accept work or authorize a landing.
 
 ## Dedicated GitHub App for shepherd reads
 

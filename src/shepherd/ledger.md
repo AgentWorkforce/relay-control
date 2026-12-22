@@ -81,14 +81,28 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
   linked branch must match exactly. A branch-only claim cannot match a
   pull from a fork by name. Branch watch matches exact `review/` refs.
   A task edited during a scan waits for the next verified read.
+- On an unchanged head, verified pending or failing CI, fresh review
+  requests, changes requested, unresolved threads or a stale review branch
+  invalidate prior readiness. A different main SHA also invalidates a
+  checked review branch even when the comparison still looks clean.
+  `github_readiness_blocked` records the reasons and advances revision
+  once per distinct blocking state. Inspect `details.watchBlock`.
+  Repeated observations preserve the revision and checkpoint. A later
+  green scan alone cannot accept the work. Check the sources independently.
 - On `details.watchRefresh`, reload before editing. For `pulls` submit
   a fresh `check.review` with the current GitHub `head.sha`. If a final
   push and merge occurred between scans, use `prState:"merged"` and
   the PR head SHA, excluding the merge commit SHA. A failed read or
   mismatched review leaves the task unchanged. For `branches` include
   the observed `head` and an explicit `staleBranch` in `check`. If the
-  branch advanced, wait for the next scan. Neither `ready` nor `landed` on an
-  observation substitutes for independent verification.
+  branch advanced, wait for the next scan. For watched `review/` branches,
+  `staleBranch:false` with the exact head and clean comparison binds
+  `reviewedBase` to main. Existing tasks need this check before completion.
+  After a CI failure or pending check, verify passing CI before clearing
+  the watch block. Watched PRs require passing CI and zero unresolved
+  feedback. An open PR's clean review cannot contradict the observed
+  blockers on its head. A verified terminal PR can supersede the open-only
+  watch. Neither `ready` nor `landed` substitutes for independent verification.
 - A task tracks one head. In a `branches` workflow use separate branch
   and PR tasks with a dependency or link. Combining these claims returns
   `separate_branch_and_pull` even when both SHAs currently match. In a

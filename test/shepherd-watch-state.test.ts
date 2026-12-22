@@ -348,3 +348,115 @@ test("readiness rejects a clock rollback through catch-up and accepts real scan 
     assert.equal((await readinessBrief(db, scope, new Date(time + 200))).github.coverage, "unknown");
   }
 });
+
+async function readinessFixture(t: TestContext, workflow: "pulls" | "branches") {
+  const { db, b } = await setup(t);
+  b.workflow = workflow;
+  let clock = Date.now();
+  const now = () => new Date(++clock);
+  const head = "a".repeat(40), branch = "review/Exact";
+  const item: WatchScan["items"][number] = {
+    ...(workflow === "pulls" ? { key: "pull:4", number: 4 } : { key: "branch:" + branch, landed: false }),
+    branch, head, base: "b".repeat(40), ci: "passing", failedChecks: [], requested: [], unresolved: 0,
+    stale: false, ready: true, errors: [],
+  };
+  const apply = (patch: Partial<typeof item> = {}, startedAt = now()) => db.transaction(async tx =>
+    saveBatch(tx, b, now(), { startedAt, prior: await checkpoint(tx, b),
+      scan: { items: [{ ...item, ...patch }], wrapped: true, next: {}, errors: [] } }));
+  const proof: PullProof = { workspaceId: b.workspaceId, repoId: b.repoId, repo: b.repo, pullNumber: 4, head, branch, prState: "open" };
+  const run = (input: unknown, live?: PullProof) => db.transaction(tx => runLedger(tx, b, input, now(), live));
+  const created = await run({ action: "create", title: "Check", source: "issue", doneWhen: "checked",
+    nextStep: "review", workKey: "test", branch, head, pullNumber: item.number, owner: { id: "worker", name: "worker" } });
+  const taskId = (created.task as { id: string }).id;
+  const get = async () => (await run({ action: "get", taskId })).task as {
+    revision: number; state: string; ci_state: string | null;
+    details: { approvalRef?: string; hold?: boolean; watchBlock?: { reasons: string[] }; reviewedBase?: string;
+      reviewRequired?: boolean; dispatch: { id: string; state: string } };
+  };
+  const review = { pullNumber: 4, head, prState: "open", ciState: "passing", unresolvedFeedback: 0, source: "live-checks" };
+  const check = { action: "check", taskId, note: "verified", nextStep: "check", head };
+  const refresh = workflow === "pulls" ? { ...check, review } : { ...check, staleBranch: false };
+  const close = { action: "close", taskId, outcome: "done", head, note: "reviewed", evidence: ["source"] };
+  return { db, b, taskId, now, apply, run, get, proof, review, check, refresh, close };
+}
+
+test("same-head pull regressions fence completion until independent review without revision churn", async t => {
+  const { now, apply, run, get, proof, review, refresh, close, taskId } = await readinessFixture(t, "pulls");
+  const started = now();
+  await run({ ...refresh, revision: 0, state: "review", approvalRef: "old" }, proof);
+  await apply({ ci: "failing", errors: ["checks_invalid"] });
+  await apply({ ci: "failing" }, started);
+  assert.equal((await get()).revision, 1, "a late scan does not overwrite a concurrent edit");
+  await assert.rejects(run({ ...close, revision: 1 }), /verification_blocked/);
+  let revision = 1;
+  for (const [patch, reason] of [
+    [{ ci: "failing" }, "ci_failing"], [{ ci: "pending" }, "ci_pending"],
+    [{ unresolved: 2 }, "unresolved_feedback"], [{ requested: ["reviewer"] }, "review_requested"],
+    [{ reviewDecision: "CHANGES_REQUESTED" }, "changes_requested"],
+    [{ verdicts: ["CHANGES_REQUESTED@" + proof.head] }, "changes_requested"],
+  ] as const) {
+    const negative = { ...patch, ready: false } as Partial<WatchScan["items"][number]>;
+    await apply(negative);
+    const blocked = await get();
+    assert.equal(blocked.revision, ++revision);
+    assert.equal(blocked.state, "active");
+    assert.equal(blocked.details.approvalRef, undefined);
+    assert.equal(blocked.ci_state, null);
+    assert.deepEqual(blocked.details.watchBlock?.reasons, [reason]);
+    await apply(negative);
+    assert.deepEqual(await get(), blocked);
+    await assert.rejects(run({ ...close, revision: revision - 1 }), /revision_conflict/);
+    await assert.rejects(run({ ...close, revision }), /verification_blocked/);
+    await assert.rejects(run({ ...refresh, revision }, proof), /verification_blocked/);
+    await apply();
+    assert.deepEqual(await get(), blocked, "green evidence is not acceptance");
+    await assert.rejects(run({ ...close, revision }), /verification_blocked/);
+    await run({ ...refresh, revision: revision++, state: "review", approvalRef: "new" }, proof);
+  }
+  const history = (await run({ action: "history", taskId })).items as {action: string}[];
+  assert.equal(history.filter(h => h.action === "github_readiness_blocked").length, 6);
+  await apply({ unresolved: 1 });
+  const merged = { ...review, prState: "merged" };
+  await assert.rejects(run({ ...refresh, revision: ++revision, review: merged }, proof), /head_mismatch/);
+  await run({ ...refresh, revision: revision++, review: merged }, { ...proof, prState: "merged" });
+  await run({ ...close, revision });
+  await apply({ ci: "failing" });
+  assert.equal((await get()).state, "done");
+});
+
+test("branch review is bound to main and CI without releasing a hold or an uncertain assignment", async t => {
+  const { apply, run, get, taskId, refresh, check, close } = await readinessFixture(t, "branches");
+  await apply();
+  await run({ action: "reserve_dispatch", taskId, revision: 0 });
+  const dispatchId = (await get()).details.dispatch.id;
+  await run({ action: "receipt", taskId, dispatchId, revision: 1, delivery: "uncertain", note: "lost receipt" });
+  await run({ ...refresh, revision: 2, state: "blocked", approvalRef: "old" });
+  const base = "c".repeat(40);
+  await apply({ base });
+  const held = await get();
+  assert.equal(held.revision, 4);
+  assert.equal(held.state, "blocked");
+  assert.equal(held.details.hold, true);
+  assert.equal(held.details.dispatch.state, "uncertain");
+  assert.deepEqual(held.details.watchBlock?.reasons, ["base_changed"]);
+  await apply({ base });
+  assert.deepEqual(await get(), held);
+  await assert.rejects(run({ ...close, revision: 4 }), /unresolved_dispatch/);
+  await run({ action: "receipt", taskId, dispatchId, revision: 4, delivery: "failed", note: "confirmed absent" });
+  await run({ ...refresh, revision: 5 });
+  assert.equal((await get()).details.reviewedBase, base);
+  await assert.rejects(run({ ...close, revision: 6 }), /verification_blocked/);
+  await run({ ...check, revision: 6, state: "active" });
+  await apply({ base, stale: true, ready: false });
+  assert.deepEqual((await get()).details.watchBlock?.reasons, ["stale_branch"]);
+  await assert.rejects(run({ ...refresh, revision: 8 }), /verification_blocked/);
+  await apply({ base, ci: "failing", ready: false });
+  await assert.rejects(run({ ...refresh, revision: 9 }), /verification_blocked/);
+  await apply({ base, ci: "unknown", ready: false });
+  await assert.rejects(run({ ...refresh, revision: 9 }), /verification_blocked/);
+  await apply({ base });
+  await assert.rejects(run({ ...close, revision: 9 }), /verification_blocked/);
+  await run({ ...refresh, revision: 9 });
+  await run({ ...close, revision: 10 });
+  assert.equal((await get()).state, "done");
+});
