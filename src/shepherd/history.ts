@@ -420,7 +420,9 @@ export class HistoryPump {
           if (!this.controller.signal.aborted) this.timer = setTimeout(cycle, delay).unref();
         });
     };
-    cycle();
+    // Give the Control introspection endpoint time to join service routing
+    // before the first upload spends a pending receipt's retry attempt.
+    this.timer = setTimeout(cycle, 15_000).unref();
   }
   async stop() {
     this.controller.abort();
