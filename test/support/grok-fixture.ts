@@ -49,6 +49,7 @@ export async function grokFixture(t: test.TestContext, cloudCopy = true, extra: 
   const pair = await database.transaction(tx => sessions.issue(tx, { ...owner, scopes: ["relay:mcp"] }));
   const world = createRelaycastWorld([]);
   const relayPaths: string[] = [];
+  const messaging = { relayWorkspaceId: "fake-workspace" };
   const relayFetch: typeof fetch = async (input, init) => {
     const url = new globalThis.URL(input instanceof Request ? input.url : String(input)), headers = new Headers(init?.headers);
     relayPaths.push(`${init?.method ?? "GET"} ${url.pathname}`);
@@ -70,7 +71,7 @@ export async function grokFixture(t: test.TestContext, cloudCopy = true, extra: 
     }
     const result = await world.handle(init?.method ?? "GET", url.pathname, url.searchParams,
       (headers.get("authorization") ?? "").replace(/^Bearer /, ""), init?.body ? JSON.parse(String(init.body)) : null, headers.get("idempotency-key"));
-    if (url.pathname === "/v1/agent" && result?.status === 200) (result.body as any).data.workspace_id = "fake-workspace";
+    if (url.pathname === "/v1/agent" && result?.status === 200) (result.body as any).data.workspace_id = messaging.relayWorkspaceId;
     return Response.json(result?.body ?? { ok: false, error: { code: "not_found" } }, { status: result?.status ?? 404 });
   };
   const cast = createRelaycastClient({ internalOrigin: "http://fake-relay.test", fetchImpl: relayFetch });
@@ -114,7 +115,8 @@ export async function grokFixture(t: test.TestContext, cloudCopy = true, extra: 
     cast.sendDirectMessage({ token: sender(from).token, to: "fake-grok", text, idempotencyKey: randomUUID() });
   const issue = (grantId: string, tokenFamilyId: string) =>
     database.transaction(tx => sessions.issue(tx, { ...owner, grantId, tokenFamilyId, scopes: ["relay:mcp"] }));
-  return { database, owner, addGrant, issue, pair, store, base, browser, routines, world, calls, tool, setup, message, sender, ownAgent, relayPaths, cast,
+  return { messaging, database, owner, addGrant, issue, pair, store, base, browser, routines, world, calls, tool, setup, message, sender, ownAgent, relayPaths, cast,
+    clock: () => now,
     advance: (ms = 301_000) => { now = new Date(now.getTime() + ms); }, fail: (status: number) => { webhookStatus = status; } };
 }
 

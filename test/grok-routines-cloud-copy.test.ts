@@ -626,3 +626,94 @@ test("webhook prompt keeps keyed links out of chat notes", () => {
   assert.doesNotMatch(prompt, /observerUrl/);
   assert.match(prompt, /Never paste links containing keys/);
 });
+
+
+for (const route of ["after send", "queued then refresh", "never refreshed", "same participant moved"] as const) {
+  test(`workspace isolation routine: ${route}`, async t => {
+    const f = await fixture(t);
+    await f.tool("connect_grok_bot_routine");
+    await f.setup("POST", { webhook_url: URL, authorization: KEY });
+    if (route !== "after send") f.fail(503);
+    await f.message("sender", "routine-origin-A");
+    await f.routines.tick();
+    const id = f.calls[0]!.body.eventId;
+    const sent = f.calls.length;
+    assert.ok(await f.routines.event(f.owner.grantId,f.owner,id));
+    f.messaging.relayWorkspaceId="routine-B";
+    await f.database.query("UPDATE workspaces SET relaycast_workspace_id=$2 WHERE id=$1",[f.owner.workspaceId,"routine-B"]);
+    if (route !== "never refreshed") await f.database.query("UPDATE hosted_relay_participants SET relaycast_workspace_id=$2 WHERE workspace_id=$1",[f.owner.workspaceId,"routine-B"]);
+    if (route === "queued then refresh" || route === "after send") await f.setup("POST",{webhook_url:URL,authorization:KEY});
+    assert.equal(await f.routines.event(f.owner.grantId,f.owner,id),null);
+    assert.deepEqual((await f.routines.recent(f.owner.grantId,f.owner,{limit:50,since:"0"})).events,[]);
+    f.advance();f.fail(202);await f.routines.tick();
+    assert.equal(f.calls.length,sent,"no retry crosses a workspace move");
+    if (route !== "after send") assert.ok((await f.database.query("SELECT notified_at FROM grok_bot_events WHERE event_id=$1",[id])).rows[0]!.notified_at,"stale wake settled");
+    f.messaging.relayWorkspaceId="fake-workspace";
+    await f.database.query("UPDATE workspaces SET relaycast_workspace_id='fake-workspace' WHERE id=$1",[f.owner.workspaceId]);
+    await f.database.query("UPDATE hosted_relay_participants SET relaycast_workspace_id='fake-workspace' WHERE workspace_id=$1",[f.owner.workspaceId]);
+    assert.ok(await f.routines.event(f.owner.grantId,f.owner,id),"messages reopen in their original realm");
+    f.advance();await f.routines.tick();
+    assert.equal(f.calls.length,sent,"settled wake does not revive");
+  });
+}
+
+test("workspace isolation routine: unknown binding holds without spending an attempt",async t=>{
+ const f=await fixture(t);await f.tool("connect_grok_bot_routine");await f.setup("POST",{webhook_url:URL,authorization:KEY});
+ await f.message();f.fail(503);await f.routines.tick();
+ const before=(await f.database.query("SELECT event_id,wake_attempts FROM grok_bot_events")).rows[0]!;
+ await f.database.query("UPDATE workspaces SET relaycast_workspace_id='' WHERE id=$1",[f.owner.workspaceId]);
+ f.advance();await f.routines.tick();
+ assert.equal(f.calls.length,1);
+ const after=(await f.database.query("SELECT wake_attempts,notified_at,withheld_after_move_at FROM grok_bot_events")).rows[0]!;
+ assert.equal(after.wake_attempts,before.wake_attempts);assert.equal(after.notified_at,null);assert.equal(after.withheld_after_move_at,null);
+ assert.equal(await f.routines.event(f.owner.grantId,f.owner,String(before.event_id)),null);
+});
+
+
+
+test("workspace isolation routine conversation history excludes a departed realm",async t=>{
+ const f=await fixture(t);await f.tool("connect_grok_bot_routine");await f.setup("POST",{webhook_url:URL,authorization:KEY});
+ await f.message("sender","conversation-origin-A");await f.routines.tick();
+ const old=f.calls[0]!.body.eventId;
+ f.messaging.relayWorkspaceId="conversation-B";await f.database.query("UPDATE workspaces SET relaycast_workspace_id='conversation-B' WHERE id=$1",[f.owner.workspaceId]);
+ await f.database.query("UPDATE hosted_relay_participants SET relaycast_workspace_id='conversation-B' WHERE workspace_id=$1",[f.owner.workspaceId]);
+ const stale=await f.message("sender","while subscription stale in B");f.world.messages.get(stale.message.id)!.created_at=f.clock().toISOString();
+ f.advance(10_000);await f.routines.tick();assert.equal(f.calls.length,1);
+ await f.setup("POST",{webhook_url:URL,authorization:KEY});f.advance(1_000);
+ const sent=await f.message("sender","conversation-current-B");f.world.messages.get(sent.message.id)!.created_at=f.clock().toISOString();
+ await f.routines.tick();assert.equal(f.calls.length,2,"a stale-period message never becomes a new wake");
+ const id=f.calls.at(-1)!.body.eventId;assert.notEqual(id,old);
+ const read=await f.routines.event(f.owner.grantId,f.owner,id);assert.ok(read);
+ assert.deepEqual(read.earlierMessages.map(item=>item.text),["while subscription stale in B"]);
+ assert.doesNotMatch(JSON.stringify(read),/conversation-origin-A/);
+});
+
+
+for (const route of ["after send", "queued then refresh", "never refreshed", "same participant moved"] as const) {
+ test(`workspace isolation inbox-batch routine: ${route}`,async t=>{
+  const f=await fixture(t,false);await f.tool("connect_grok_bot_routine");await f.setup("POST",{webhook_url:URL,authorization:KEY});
+  const msg=await f.message("sender","batch-origin-A");f.world.messages.get(msg.message.id)!.created_at=f.clock().toISOString();
+  if(route==="after send") await f.routines.tick();const count=f.calls.length;
+  f.messaging.relayWorkspaceId="batch-B";await f.database.query("UPDATE workspaces SET relaycast_workspace_id='batch-B' WHERE id=$1",[f.owner.workspaceId]);
+  if(route!=="never refreshed") await f.database.query("UPDATE hosted_relay_participants SET relaycast_workspace_id='batch-B' WHERE workspace_id=$1",[f.owner.workspaceId]);
+  f.advance(10_000);if(route==="queued then refresh" || route==="after send") await f.setup("POST",{webhook_url:URL,authorization:KEY});
+  await f.routines.tick();assert.equal(f.calls.length,count);
+  f.messaging.relayWorkspaceId="fake-workspace";await f.database.query("UPDATE workspaces SET relaycast_workspace_id='fake-workspace' WHERE id=$1",[f.owner.workspaceId]);
+  await f.database.query("UPDATE hosted_relay_participants SET relaycast_workspace_id='fake-workspace' WHERE workspace_id=$1",[f.owner.workspaceId]);
+  f.advance();await f.routines.tick();
+  assert.equal(f.calls.length,count,"withheld inbox batches never revive on move back");
+ });
+}
+
+
+for(const copy of [false,true]) test(`workspace isolation fresh routine messages resume after return, copy=${copy}`,async t=>{
+ const f=await fixture(t,copy);await f.tool("connect_grok_bot_routine");await f.setup("POST",{webhook_url:URL,authorization:KEY});
+ const old=await f.message("sender","old unread routine message in A");f.world.messages.get(old.message.id)!.created_at=f.clock().toISOString();
+ f.messaging.relayWorkspaceId="return-B";await f.database.query("UPDATE workspaces SET relaycast_workspace_id='return-B' WHERE id=$1",[f.owner.workspaceId]);
+ await f.routines.tick();assert.equal(f.calls.length,0);
+ f.advance();f.messaging.relayWorkspaceId="fake-workspace";await f.database.query("UPDATE workspaces SET relaycast_workspace_id='fake-workspace' WHERE id=$1",[f.owner.workspaceId]);
+ await f.routines.tick();assert.equal(f.calls.length,0);
+ f.advance(6_000);const fresh=await f.message("sender","fresh routine message after return");f.world.messages.get(fresh.message.id)!.created_at=f.clock().toISOString();
+ await f.routines.tick();assert.equal(f.calls.length,1);
+ if(copy) assert.equal(f.calls[0]!.body.data.messageId,fresh.message.id);else assert.equal(f.calls[0]!.body.pending_count,1);
+});

@@ -34,8 +34,8 @@ test("reconciliation validates subscription, commits a bounded wake atomically, 
   const unavailable = [{health:"subscription_unavailable",queued:0}];
   assert.deepEqual(await worker.runOnce(now),unavailable);
   await db.query(`INSERT INTO mcp_chat_event_subscriptions (id,grant_id,chat_identity_id,participant_id,agent_name,
-      callback_hash,destination_ciphertext,status,created_at,refresh_before)
-    VALUES ('sub',$1,$2,$3,$4,'hash','unused','active',$5,$6)`,
+      callback_hash,destination_ciphertext,status,created_at,refresh_before,relay_workspace_id)
+    VALUES ('sub',$1,$2,$3,$4,'hash','unused','active',$5,$6,'remote-workspace')`,
   [b.grantId,b.identityId,b.participantId,b.agentName,now,new Date(+now+86400000)]);
   await db.transaction(tx => runLedger(tx,b,{action:"create",workKey:"work",title:"private",
     doneWhen:"verified",nextStep:"check",source:"fixture"},now));
@@ -76,11 +76,11 @@ test("reconciliation validates subscription, commits a bounded wake atomically, 
   await db.query("UPDATE mcp_chat_event_deliveries SET status='failed'");
   assert.deepEqual(await worker.runOnce(later),[{health:"delivery_failed",queued:0}]);
   await db.query(`INSERT INTO mcp_chat_event_subscriptions (id,grant_id,chat_identity_id,participant_id,agent_name,
-      event_name,callback_hash,destination_ciphertext,status,created_at,refresh_before)
-    SELECT 'github',grant_id,chat_identity_id,participant_id,agent_name,'github.pull_request','gh','unused',status,created_at,refresh_before
+      event_name,callback_hash,destination_ciphertext,status,created_at,refresh_before,relay_workspace_id)
+    SELECT 'github',grant_id,chat_identity_id,participant_id,agent_name,'github.pull_request','gh','unused',status,created_at,refresh_before,relay_workspace_id
     FROM mcp_chat_event_subscriptions WHERE id='sub'`);
-  await db.query(`INSERT INTO mcp_chat_events (id,grant_id,participant_id,agent_name,created_at,payload)
-    VALUES ('missed',$1,$2,$3,$4,'{"data":{"repo":"org/repo"}}')`,[b.grantId,b.participantId,b.agentName,later]);
+  await db.query(`INSERT INTO mcp_chat_events (id,grant_id,participant_id,agent_name,created_at,payload,relay_workspace_id)
+    VALUES ('missed',$1,$2,$3,$4,'{"data":{"repo":"org/repo"}}','remote-workspace')`,[b.grantId,b.participantId,b.agentName,later]);
   await db.query("INSERT INTO mcp_chat_event_deliveries VALUES ('missed','github','failed',8,$1)",[later]);
   assert.deepEqual(await worker.runOnce(later),[{health:"delivery_failed",queued:0}]);
   await db.query(`UPDATE mcp_chat_event_subscriptions SET arguments='{"repo":"org/repo"}' WHERE id='github'`);

@@ -1,3 +1,4 @@
+import { READABLE_EVENT_WORKSPACE } from "./workspace.js";
 import { assigned, type ShepherdBinding } from "../../shepherd/bindings.js";
 import { CallbackVerifier } from "./callback.js";
 import { randomUUID } from "node:crypto";
@@ -176,6 +177,8 @@ export class ChatEvents {
         const prior = (await tx.query<Subscription>("SELECT * FROM mcp_chat_event_subscriptions WHERE id = $1 AND grant_id = $2",
           [id, grant])).rows[0];
         if (prior?.retired) throw new ChatEventsError(RELEASED_CALLBACK, MCP_EVENTS_ERRORS.forbidden);
+        if (!(await tx.query(`SELECT 1 FROM workspaces WHERE id=$1 AND nullif(btrim(relaycast_workspace_id),'')=$2`,
+          [oauth.access.principal.workspaceId,relay.trim()])).rows.length) throw new ChatEventsError("Connection Relay workspace changed. Reconnect.",MCP_EVENTS_ERRORS.forbidden,{retryable:true});
         const requestIdentity = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
         const identity = await resolveStickyChatIdentity(tx, grant, relay, prior, requestIdentity, session, args.chat, this.keyring);
         const protectedInbox = this.shepherds.find(b => b.participantId === identity?.participant_id || b.participantId === prior?.participant_id);
@@ -251,14 +254,16 @@ export class ChatEvents {
         }
         await tx.query(`INSERT INTO mcp_chat_event_subscriptions
           (id, grant_id, chat_identity_id, participant_id, agent_name, callback_hash, destination_ciphertext, sender_filter,
-           status, created_at, refresh_before, event_name, arguments)
-          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', $9, $10, $11, $12)
+           status, created_at, refresh_before, event_name, arguments, relay_workspace_id)
+          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', $9, $10, $11, $12, $13)
           ON CONFLICT (id) DO UPDATE SET chat_identity_id = EXCLUDED.chat_identity_id, participant_id = EXCLUDED.participant_id,
             agent_name = EXCLUDED.agent_name, destination_ciphertext = EXCLUDED.destination_ciphertext, sender_filter = EXCLUDED.sender_filter,
-            status = 'active', last_error = NULL, created_at = EXCLUDED.created_at, refresh_before = EXCLUDED.refresh_before, arguments = EXCLUDED.arguments`,
+            status = 'active', last_error = NULL, created_at = EXCLUDED.created_at, refresh_before = EXCLUDED.refresh_before, arguments = EXCLUDED.arguments,
+            relay_rebound_at = CASE WHEN mcp_chat_event_subscriptions.relay_left_at IS NOT NULL OR mcp_chat_event_subscriptions.relay_workspace_id IS DISTINCT FROM EXCLUDED.relay_workspace_id
+              THEN $14 ELSE mcp_chat_event_subscriptions.relay_rebound_at END, relay_workspace_id = EXCLUDED.relay_workspace_id, relay_left_at = NULL`,
           [id, grant, binding, inbox.id, inbox.name, callbackHash,
             encryptSecret(JSON.stringify(rotateDestination(args.url, args.secret, previousDestination, now)), this.keyring.active),
-            withoutSelfSenderFilter(args.from, inbox.name), createdAt, refreshBefore, args.name, args.filters]);
+            withoutSelfSenderFilter(args.from, inbox.name), createdAt, refreshBefore, args.name, args.filters, relay.trim(), now]);
         if (relayWake && moved) await this.restorePrevious(tx, prior, now);
         if (relayWake) await this.selectNewest(tx, grant, inbox.id, now);
         if (relayWake && !identity && await this.hasUnboundChatIdentity(tx, grant, relay, now)) {
@@ -312,7 +317,7 @@ export class ChatEvents {
         const rows = (await tx.query<{ id: string; seq: string | number; created_at: string | Date; payload: StoredRelayEvent }>(`SELECT e.id, p.seq, e.created_at, e.payload
       FROM mcp_chat_events e JOIN mcp_chat_event_positions p ON p.event_id = e.id
       WHERE e.grant_id = $1 AND e.participant_id = $2 AND p.seq > $3 AND e.check_subscription_id IS NULL AND NOT e.history_only
-        AND e.created_at >= $7
+        AND e.created_at >= $7 AND ${READABLE_EVENT_WORKSPACE}
         AND NOT coalesce(e.payload->>'name' = 'relay.message' AND e.payload->'data'->'shepherdWake' = 'true'::jsonb, false)
       AND (e.payload->>'name' = $4 OR ($4 = 'relay.message' AND e.payload->>'name' = 'relay.channel_message'))
       AND NOT EXISTS (SELECT 1 FROM mcp_chat_event_deliveries d WHERE d.event_id = e.id AND d.subscription_id = $5
@@ -547,7 +552,8 @@ export class ChatEvents {
     const candidate = candidates.length === 1 ? candidates[0]!.id : null;
     const eventId = `evt_${randomUUID().replaceAll("-", "")}`;
     await tx.query(`INSERT INTO mcp_chat_events (id, grant_id, participant_id, agent_name, created_at, payload,
-      check_subscription_id, check_trigger, check_identity_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)`,
+      check_subscription_id, check_trigger, check_identity_id, relay_workspace_id) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9,
+      (SELECT nullif(btrim(w.relaycast_workspace_id), '') FROM mcp_oauth_grants g JOIN workspaces w ON w.id = g.workspace_id WHERE g.id = $2))`,
     [eventId, grant, sub.participant_id, sub.agent_name, now, relayEvent(eventId, now, {
       messageId: eventId, from: null, agent: sub.agent_name, summary: CHECK_TEXT, identityCheck: true,
     }), id, trigger, candidate]);
@@ -617,7 +623,7 @@ export class ChatEvents {
   async getEvent(oauth: McpOAuthConnection, session: string | null, relay: string, eventId: string, forReply = false) {
     return this.withGrant(oauth, async (tx, grant, now) => {
       const identity = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
-      const event = (await tx.query<EventRow>("SELECT e.*, p.seq FROM mcp_chat_events e JOIN mcp_chat_event_positions p ON p.event_id = e.id WHERE e.id = $1 AND e.grant_id = $2", [eventId, grant])).rows[0];
+      const event = (await tx.query<EventRow>(`SELECT e.*, p.seq FROM mcp_chat_events e JOIN mcp_chat_event_positions p ON p.event_id = e.id WHERE e.id = $1 AND e.grant_id = $2 AND ${READABLE_EVENT_WORKSPACE}`, [eventId, grant])).rows[0];
       if (!event) return null;
       const { providerConnectionId: _connection, ...publicPayload } = event.payload;
       event.payload = { ...publicPayload, cursor: String(event.seq) };
@@ -702,7 +708,7 @@ export class ChatEvents {
       if (protectedInbox && assigned(this.shepherds, oauth, identity) !== protectedInbox) return { events: [], cursor: input.since ?? null };
       const rows = (await tx.query<{ payload: StoredRelayEvent; seq: string | number }>(`SELECT e.payload, p.seq FROM mcp_chat_events e
         JOIN mcp_chat_event_positions p ON p.event_id = e.id
-        WHERE e.grant_id = $1 AND e.participant_id = $2 AND e.check_subscription_id IS NULL
+        WHERE e.grant_id = $1 AND e.participant_id = $2 AND e.check_subscription_id IS NULL AND ${READABLE_EVENT_WORKSPACE}
         ${after === null ? "" : sequence ? "AND p.seq > $4::bigint" : "AND (e.payload->>'timestamp')::timestamptz > $4::timestamptz"}
         ORDER BY p.seq ${after === null ? "DESC" : "ASC"} LIMIT $3`,
       after === null ? [grant, participant, input.limit] : [grant, participant, input.limit, after])).rows;

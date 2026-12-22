@@ -654,9 +654,11 @@ same-name subscription in another Relay workspace cannot open its older facts
 to a named chat, even if the participant row was rebound in place. The origin
 is a private event-row column, outside callback payloads, and a repeat cannot change it.
 Known-origin queued facts cannot dispatch after the participant moves to a different Relay workspace.
-Older facts without
-this metadata stay readable by their original agent; the named-chat fallback
-refuses them rather than inferring an origin from the current binding.
+Every read now compares the immutable event origin with the connection's live Relay workspace, including the original agent's own reads and recent listings. An unknown or empty live binding opens nothing. Moving back reopens messages and successfully delivered provider facts; a provider fact withheld by a move remains closed unless another subscription successfully delivered it.
+
+Additive migration0161 stores general event origins, setup-time subscription/routine realms and durable withholding/success markers. Existing #596 provider origins remain usable. Historical messages or provider facts with no recorded origin stay closed: Control never infers their origin from a participant that may have moved. Existing subscriptions/routines without a realm snapshot send nothing until refreshed. Refresh them once after upgrading. No subscription or event IDs change.
+
+Known workspace mismatches terminally settle pending wakes so they cannot pin a cursor. An unknown/empty binding defers for a minute without spending an attempt, until subscription expiry. An observed departure is recorded without erasing the setup realm. Returning to that realm resumes fresh messages, with a new history cutoff so older inbox messages do not become new wakes. A stale subscription cannot send old or new events in a new workspace before a refresh; messages that arrived before that refresh are stored as history without a later wake. The same isolation applies to Grok/Cursor routine event reads and delivery. No routine or image rollout is enabled by this change. A mixed-version rollout cannot enforce this rule in older processes; isolation is complete only once every sender/read instance runs the new guards.
 
 The fallback requires this delivery row's own dispatch receipt or a legacy
 `delivered` status; a queued row or an unsent handover copy does not qualify.

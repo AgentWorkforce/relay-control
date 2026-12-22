@@ -1,3 +1,4 @@
+import { READABLE_EVENT_WORKSPACE } from "./workspace.js";
 import type { SqlExecutor } from "../../database.js";
 
 /**
@@ -22,6 +23,7 @@ export async function providerEventDeliveredToGrant(tx: SqlExecutor, eventId: st
       AND d.attempts > 0 AND (d.send_started_at IS NOT NULL OR d.status = 'delivered')
       AND d.disposition IS DISTINCT FROM 'handed_over'
       AND g.revoked_at IS NULL AND g.chatgpt_events
+      AND ${READABLE_EVENT_WORKSPACE}
       AND e.payload->>'name' NOT IN ('relay.message', 'relay.channel_message') LIMIT 1`,
   [eventId, scope.grantId, scope.userId, scope.workspaceId, scope.relayWorkspaceId]);
   const selected = rows.rows.length > 0;

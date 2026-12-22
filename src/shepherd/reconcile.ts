@@ -1,3 +1,4 @@
+import { READABLE_EVENT_WORKSPACE } from "../mcp/chatgpt-events/workspace.js";
 import type { ShepherdGithub } from "./read-app.js";
 import { checkpoint, saveBatch, type WatchBatch } from "./watch-state.js";
 import { scanGithub, type WatchScan } from "./watch.js";
@@ -30,6 +31,7 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
       AND p.relaycast_workspace_id=w.relaycast_workspace_id AND p.agent_name=s.agent_name AND p.chat_grant_id=g.id
     JOIN mcp_chat_identities i ON i.id=s.chat_identity_id AND i.grant_id=g.id AND i.participant_id=p.id
     WHERE g.id=$1 AND p.id=$2 AND i.id=$3 AND p.agent_name=$4 AND p.agent_remote_id=$5
+      AND nullif(btrim(s.relay_workspace_id),'')=nullif(btrim(w.relaycast_workspace_id),'')
       AND s.event_name='relay.message' AND s.status='active' AND NOT s.retired AND s.refresh_before>$6
     FOR SHARE OF s,p,i,m,w`, [b.grantId, b.participantId, b.identityId, b.agentName, b.agentId, now]);
   const sub = subscriptions.rows[0];
@@ -45,6 +47,7 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
     LEFT JOIN mcp_chat_event_failures failure ON failure.event_id=e.id
     JOIN mcp_chat_event_subscriptions s ON s.id=d.subscription_id
     WHERE e.grant_id=$1 AND e.participant_id=$2 AND s.grant_id=$1 AND s.participant_id=$2
+      AND ${READABLE_EVENT_WORKSPACE}
       AND s.chat_identity_id=$3 AND s.status='active' AND NOT s.retired AND s.refresh_before>$4
       AND (d.status='failed' OR (d.status IN ('pending','sending') AND failure.first_failed_at <= $5
         AND NOT coalesce(e.payload->>'name' = 'relay.message' AND e.payload->'data'->'shepherdWake' = 'true'::jsonb, false)))
@@ -58,9 +61,9 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
   async function enqueue(key: unknown, count: number, detail: Record<string, unknown>) {
     const id = wakeId(key);
     const payload = relayEvent(id, now, shepherdWakeData(id, b.agentName, count), "relay.message", {repoId:b.repoId, ...detail});
-    const inserted = await tx.query(`INSERT INTO mcp_chat_events (id,grant_id,participant_id,agent_name,created_at,payload)
-      VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (id) DO NOTHING RETURNING id`,
-    [id,b.grantId,b.participantId,b.agentName,now,payload]);
+    const inserted = await tx.query(`INSERT INTO mcp_chat_events (id,grant_id,participant_id,agent_name,created_at,payload,relay_workspace_id)
+      VALUES ($1,$2,$3,$4,$5,$6,(SELECT nullif(btrim(relaycast_workspace_id), '') FROM workspaces WHERE id = $7)) ON CONFLICT (id) DO NOTHING RETURNING id`,
+    [id,b.grantId,b.participantId,b.agentName,now,payload,b.workspaceId]);
     if (!inserted.rows.length) return;
     await tx.query(`INSERT INTO mcp_chat_event_deliveries (event_id,subscription_id,next_attempt_at) VALUES ($1,$2,$3)`,
       [id,subscriptionId,now]);
