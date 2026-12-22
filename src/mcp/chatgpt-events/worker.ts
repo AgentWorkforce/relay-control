@@ -531,7 +531,7 @@ export class ChatEventsWorker {
               }, full.data, true);
               if (steps.trustedSender) {
                 const record = eventRecord({ ...binding, organizationId: row.organization_id }, { ...full, trustedSender: true, timestamp: delivery.created_at ?? full.timestamp });
-                if (record) await enqueueHistory(tx, binding, [record], now, this.options.keyring, this.options.historyOrigin);
+                if (record) await enqueueHistory(tx, binding, [record], now, this.options.keyring, this.options.historyOrigin, row.relaycast_workspace_id);
               }
             }
             await tx.query("INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at) VALUES ($1, $2, $3)", [id, sub.id, now]);

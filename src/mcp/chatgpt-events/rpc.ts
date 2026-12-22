@@ -173,7 +173,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
         if (live?.id !== current.id || assigned(service.shepherds, oauth, live) !== pinned ||
           pinned.historySync !== history.historySync) return false;
         const note = records.find(r => r.type === "shepherd_decision" || r.type === "shepherd_handoff");
-        await enqueueHistory(tx, pinned, records, note ? new Date(note.ts) : now, service.keyring, service.historyOrigin);
+        await enqueueHistory(tx, pinned, records, note ? new Date(note.ts) : now, service.keyring, service.historyOrigin, current.relaycast_workspace_id);
         if (!note) return true;
         // Return the original day even if a note is retried after midnight.
         const row = (await tx.query<{created_at: Date; status: string}>(
