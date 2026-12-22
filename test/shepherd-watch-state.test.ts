@@ -64,10 +64,15 @@ test("GitHub watch preserves checkpoints, isolates repositories and rejects stal
   assert.deepEqual((await checkpoint(db,b))?.cursor,{});
   assert.equal((await observations(db,b,{})).fault,denied);
   assert.equal((await observations(db,b,{})).items?.length,1);
-  assert.equal(await batch(17,{after:"restarted"},false),undefined);
+  assert.equal(await batch(17,{},false,["github_unavailable"]),undefined);
+  assert.equal((await checkpoint(db,b))?.fault,denied);
+  assert.equal(await batch(18,{after:"partial"},false,["graphql_partial"]),undefined);
+  assert.equal(await batch(19,{},true),undefined);
+  assert.equal((await checkpoint(db,b))?.fault,denied);
+  assert.equal(await batch(20,{after:"restarted"},false),undefined);
   assert.equal((await checkpoint(db,b))?.fault,denied);
   assert.equal(+(await checkpoint(db,b))!.completed_at!,now+13);
-  assert.equal((await batch(18,{},true))?.fault,null);
+  assert.equal((await batch(21,{},true))?.fault,null);
   assert.equal((await observations(db,b,{})).fault,null);
-  assert.equal(+(await checkpoint(db,b))!.completed_at!,now+18);
+  assert.equal(+(await checkpoint(db,b))!.completed_at!,now+21);
 });

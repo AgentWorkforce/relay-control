@@ -41,7 +41,8 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
   // Item errors must not starve subsequent pages. Carry partial coverage
   // through the end of that rotation, and clear only on a clean full pass.
   const incomplete=failed || Boolean(prior?.cursor.after && prior.cursor.partial);
-  const fault=denied?"shepherd_repo_denied":incomplete?"incomplete_github_read":(!scan.wrapped?prior?.fault??null:null);
+  const retainDenial=prior?.fault==="shepherd_repo_denied" && (incomplete || !scan.wrapped);
+  const fault=denied || retainDenial?"shepherd_repo_denied":incomplete?"incomplete_github_read":(!scan.wrapped?prior?.fault??null:null);
   // Discard any pre-denial cursor. Restoring access starts a fresh pass
   // and retains the policy fault through the last successful page.
   const cursor=!denied && scan.next.after ? {after:scan.next.after,partial:incomplete} : {};
