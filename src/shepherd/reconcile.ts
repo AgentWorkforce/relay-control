@@ -1,7 +1,7 @@
 import { hashSecret } from "../crypto.js";
 import type { Database, SqlExecutor } from "../database.js";
 import { hasOtherSenderFilter, shepherdWakeData } from "../mcp/chatgpt-events/protocol.js";
-import { relayEvent } from "../mcp/chatgpt-events/service.js";
+import { providerAllowed, relayEvent } from "../mcp/chatgpt-events/service.js";
 import type { ShepherdBinding } from "./bindings.js";
 import { sweepLedger } from "./ledger.js";
 
@@ -32,8 +32,8 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date): Promis
   if (!sub || subscriptions.rows.length !== 1 || hasOtherSenderFilter(sub.sender_filter, b.agentName)) return unavailable;
 
   const subscriptionId = sub.id;
-  const failed = (await tx.query<{id:string; name:string}>(`
-    SELECT e.id,s.event_name AS name FROM mcp_chat_events e
+  const failed = (await tx.query<{id:string; name:string; data:Record<string,unknown>; arguments:Record<string,unknown>}>(`
+    SELECT e.id,s.event_name AS name,s.arguments,e.payload->'data' AS data FROM mcp_chat_events e
     JOIN mcp_chat_event_deliveries d ON d.event_id=e.id
     JOIN mcp_chat_event_subscriptions s ON s.id=d.subscription_id
     WHERE e.grant_id=$1 AND e.participant_id=$2 AND s.grant_id=$1 AND s.participant_id=$2
@@ -60,7 +60,8 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date): Promis
   }
   // Alert once per set of failed provider deliveries. An exhausted wake
   // callback itself must never create a chain of synthetic alerts.
-  const missed = failed.filter(row => row.name !== "relay.message").map(row => row.id);
+  const missed = failed.filter(row => row.name !== "relay.message" && providerAllowed(b,row.name,row.arguments)
+    && providerAllowed(b,row.name,row.data ?? {})).map(row => row.id);
   if (missed.length) await enqueue(["provider",missed], missed.length, {failedProviderEventIds:missed});
   return {health,queued};
 }

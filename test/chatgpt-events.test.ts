@@ -83,7 +83,8 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
   const cast = createRelaycastClient({ internalOrigin: "http://fake-relay.test", fetchImpl: relayFetch });
   const callbacks: Callback[] = [];
   const callback = { onSend: async (_event: Callback) => {} };
-  const worker = new ChatEventsWorker({ database, keyring: KEYRING, client: cast, now: () => now, fetchImpl: async (input, init) => {
+  const shepherds: ShepherdBinding[] = [];
+  const worker = new ChatEventsWorker({ database, shepherds, keyring: KEYRING, client: cast, now: () => now, fetchImpl: async (input, init) => {
     const path = new URL(String(input)).pathname;
     const headers = new Headers(init?.headers);
     const body = String(init?.body);
@@ -96,7 +97,6 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
     await callback.onSend(event);
     return new Response(null, { status: 202 });
   } });
-  const shepherds:ShepherdBinding[] = [];
   const config: SelfhostConfig = {
     databaseUrl: "unused", publicBaseUrl: ORIGIN, dashboardUrl: ORIGIN,
     relaycastUrl: "http://fake-relay.test", relaycastPublicUrl: "https://cast.example.test",
@@ -528,6 +528,52 @@ test("named chat callbacks receive addressed Relay channel events but not ordina
   assert.deepEqual(channelEvents.map(row => row.path), ["/channel", "/channel"]);
   const summaries = await Promise.all(channelEvents.map(item => f.get(item.eventId, "work")));
   assert.deepEqual(summaries.map(result => result.data.addressed).sort(), ["bot-thread", "mention"]);
+});
+
+test("enrollment and source narrowing fence stored subscriptions at ingest and before callback delivery", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  const {rows: [pin]} = await f.database.query<{identityId:string;participantId:string;agentId:string}>(`SELECT i.id AS "identityId",
+    i.participant_id AS "participantId",p.agent_remote_id AS "agentId" FROM mcp_chat_identities i
+    JOIN hosted_relay_participants p ON p.id=i.participant_id WHERE i.grant_id=$1`,[f.owner.grantId]);
+  const github = "github.pull_request", slack = "slack.message.created", channel = "C0123456789";
+  const delivery = (path: string) => ({url:"https://connectors.api.openai.com/" + path,secret:WEBHOOK_SECRET});
+  await f.rpc("events/subscribe", {name:github, arguments:{repo:"acme/repo"}, delivery:delivery("primary")}, "work");
+  await f.rpc("events/subscribe", {name:slack, arguments:{channel}, delivery:delivery("slack")}, "work");
+  await f.name("other");
+  await f.rpc("events/subscribe", {name:github, arguments:{repo:"acme/repo"}, delivery:delivery("other")}, "other");
+  async function post(body: object) {
+    const response = await fetch(f.base + PROVIDER_EVENTS_PATH, {
+      method:"POST", headers:{"content-type":"application/json", authorization:"Bearer " + PROVIDER_TOKEN},
+      body:JSON.stringify({workspaceId:f.owner.workspaceId,...body}),
+    });
+    assert.equal(response.status,202);
+    return (await response.json()).queued;
+  }
+  const pr = (number: number) => post({name:github, eventType:"pull_request", deliveryId:"pr-" + number,
+    payload:{action:"opened",repository:{full_name:"acme/repo"},number,pull_request:{number,title:"Change"}}});
+  const message = (offset: number) => post({name:slack,connectionId:"slack-A",
+    record:{_webhook:{eventType:"message.created"},channel,text:"private",ts:(f.clock().getTime()/1000+offset).toFixed(6)}});
+  assert.equal(await pr(1),2);
+  assert.equal(await message(1),1);
+  const [binding] = parseShepherds(JSON.stringify([{...pin,grantId:f.owner.grantId,userId:f.owner.userId,
+    workspaceId:f.owner.workspaceId,agentName:NAMED,repo:"acme/repo",repoId:"42"}]));
+  f.shepherds.push(binding!);
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(c=>c.path),["/primary"]);
+  assert.equal(await message(2),0);
+  assert.equal(await pr(2),1);
+  binding!.repo = "acme/other";
+  assert.equal(await pr(3),0);
+  binding!.slackChannelIds.push(channel);
+  assert.equal(await message(3),1);
+  binding!.slackChannelIds.length = 0;
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(c=>c.path),["/primary"]);
+  assert.equal((await f.database.query("SELECT * FROM mcp_chat_event_deliveries WHERE status='failed'")).rows.length,4);
+  binding!.repo = "acme/repo";
+  await f.database.query("UPDATE mcp_chat_event_subscriptions SET chat_identity_id=NULL");
+  assert.equal(await pr(4),0);
 });
 
 test("verified provider envelopes deliver filtered GitHub and Slack events to the named inbox", async t => {

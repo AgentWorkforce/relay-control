@@ -64,7 +64,7 @@ function subscriptionKey(grant: string, args: ReturnType<typeof parseSubscriptio
   return { id: `sub_${hashSecret(JSON.stringify(scope)).slice(0, 32)}`, callbackHash };
 }
 
-function providerAllowed(b: ShepherdBinding, name: string, data: Record<string,unknown>) {
+export function providerAllowed(b: ShepherdBinding, name: string, data: Record<string,unknown>) {
   if (name.startsWith("github.")) return typeof data.repo === "string" && b.repo.toLowerCase() === data.repo.toLowerCase();
   if (name.startsWith("slack.")) return typeof data.channel === "string" && b.slackChannelIds.includes(data.channel.toUpperCase());
   return name.startsWith("relay.");

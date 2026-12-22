@@ -203,6 +203,7 @@ const shepherdReconciler = mcpOAuthActive(config) && config.mcpOAuth?.eventsEnab
   ? new ShepherdReconciler(database, config.mcpOAuth.shepherds) : null;
 const chatEventsWorker = mcpOAuthActive(config) ? new ChatEventsWorker({
   pumpEnabled: config.mcpOAuth?.pumpEnabled === true,
+  shepherds: config.mcpOAuth?.shepherds,
   database, keyring: config.encryptionKeyring,
   client: createRelaycastClient({ internalOrigin: config.relaycastUrl, fetchImpl: ownerLockFetch(mcpOAuthTeardownFetch()) }),
   ...(config.relaygatePublicUrl ? { gate: createRelaycastClient({ internalOrigin: config.relaygatePublicUrl, fetchImpl: ownerLockFetch(mcpOAuthTeardownFetch()) }) } : {}),
