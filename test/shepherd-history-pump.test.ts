@@ -5,45 +5,39 @@ import type { SelfhostConfig } from "../src/config.js";
 import type { Database } from "../src/database.js";
 import { HistoryPump } from "../src/shepherd/history.js";
 
-test("History waits on startup once, then keeps busy and idle polling intervals", async (t) => {
-  t.mock.timers.enable({ apis: ["setTimeout"] });
+test("History prioritizes expiring rows during startup and resumes normal polling once", async t => {
+  t.mock.timers.enable({ apis: ["setTimeout", "Date"] });
   const pump = new HistoryPump({} as Database, {} as SelfhostConfig);
-  let calls = 0;
-  pump.runOnce = async () => ++calls === 1;
+  const calls: boolean[] = [];
+  pump.runOnce = async (urgent = false) => {
+    calls.push(urgent);
+    return calls.length === 6;
+  };
   pump.start();
-  t.mock.timers.tick(5_000);
-  pump.start();
-  t.mock.timers.tick(9_999);
-  assert.equal(calls, 0);
-  t.mock.timers.tick(1);
   pump.start();
   await setImmediate();
-  assert.equal(calls, 1);
-  t.mock.timers.tick(99);
-  assert.equal(calls, 1);
-  t.mock.timers.tick(1);
+  for (let i=0; i<5; i++) {
+    t.mock.timers.tick(3_000);
+    await setImmediate();
+  }
+  assert.deepEqual(calls, [true, true, true, true, true, false]);
+  t.mock.timers.tick(100);
   await setImmediate();
-  assert.equal(calls, 2);
-  t.mock.timers.tick(2_999);
-  assert.equal(calls, 2);
-  t.mock.timers.tick(1);
-  await setImmediate();
-  assert.equal(calls, 3);
-  t.mock.timers.tick(1_900); // A duplicate startup timer would fire here.
-  assert.equal(calls, 3);
+  assert.equal(calls.length, 7);
+  assert.equal(calls[6], false);
   await pump.stop();
   t.mock.timers.tick(30_000);
-  assert.equal(calls, 3);
+  assert.equal(calls.length, 7);
 });
 
-test("History shutdown during startup cancels the first upload", async (t) => {
+test("History shutdown during startup cancels further polling", async t => {
   t.mock.timers.enable({ apis: ["setTimeout"] });
   const pump = new HistoryPump({} as Database, {} as SelfhostConfig);
   const poll = t.mock.method(pump, "runOnce", async () => false);
   pump.start();
-  t.mock.timers.tick(14_999);
+  await setImmediate();
   await pump.stop();
   pump.start();
   t.mock.timers.tick(30_000);
-  assert.equal(poll.mock.callCount(), 0);
+  assert.equal(poll.mock.callCount(), 1);
 });

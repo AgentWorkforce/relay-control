@@ -4620,8 +4620,11 @@ test("only an authenticated queued receipt for this batch extends the History re
     due_at BETWEEN now()+interval '14 minutes' AND now()+interval '15 minutes' AS backed_off
     FROM shepherd_history_outbox WHERE status='pending'`)).rows;
   await enqueue("valid-queued");
+  assert.equal(await pump.runOnce(true), false, "ordinary work deferred during startup");
+  assert.equal(requests.length, 0);
+  await f.database.query("UPDATE shepherd_history_outbox SET created_at=now()-interval '24 hours'+interval '20 seconds' WHERE status='pending'");
   for (const attempts of [12, 13]) {
-    assert.ok(await pump.runOnce());
+    assert.ok(await pump.runOnce(attempts === 12));
     assert.deepEqual(await rows(), [{ status: "pending", attempts, cleared: true, retained: true, settled: false, backed_off: true }]);
     assert.equal(await pump.runOnce(), false);
     await forceDue();
@@ -4667,7 +4670,7 @@ test("only an authenticated queued receipt for this batch extends the History re
   // New leases require age < 24h, but the hourly purge requires age > 24h.
   // Several PGlite queries can share a millisecond. Move this pending row
   // strictly past the cutoff without waiting for the wall clock to tick.
-  const expired = await f.database.query(`UPDATE shepherd_history_outbox SET created_at=created_at-interval '1 second'
+  const expired = await f.database.query(`UPDATE shepherd_history_outbox SET created_at=created_at-interval '1 second',token_hash='expired-fixture',due_at=now()
     WHERE status='pending' AND attempts=12 AND payload_ciphertext IS NOT NULL RETURNING event_id`);
   assert.equal(expired.rows.length, 1);
   const sweep = new HistoryPump(f.database, f.config, async () => { throw new Error("unexpected send"); });
