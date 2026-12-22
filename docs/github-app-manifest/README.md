@@ -1,0 +1,115 @@
+# Recreate Agent Relay Code
+
+Captured through Chrome computer use on 2026-12-22 from:
+https://github.com/organizations/AgentWorkforce/settings/apps/agent-relay-code
+
+The original app is **Agent Relay Code**. Recreation produces a different app
+and new credentials. Original app/client IDs and the environment-specific Nango
+webhook identifier are omitted from this repository. No original secrets or
+private keys were read, exported, or changed.
+
+## Quick recreation
+
+Requires Python 3, with no extra packages. From this folder:
+
+```sh
+python3 recreate.py --name "Agent Relay Code Dev" \
+  --webhook-url https://YOUR-RECEIVER.example/github
+```
+
+1. Open the local URL printed in your terminal in the browser where you are signed into GitHub.
+2. Review the manifest and choose **Continue to GitHub**, then **Create GitHub App** on GitHub. Choose a globally unique name; the original name is already in use.
+3. Leave the terminal running until GitHub returns to the local success page. The helper exchanges the temporary registration code and saves the full response in `generated/github-app-<random>.json`, readable only by your OS user (mode `0600`). The response contains the new app ID, client ID, client secret, webhook secret, and PEM private key. Do not commit that file.
+4. Apply the settings below, then configure Nango/the consuming service with the new credentials and install the new app on the required repositories. Existing installations and user authorizations are not copied.
+
+The helper binds only to `127.0.0.1`, validates a random callback state, does not log callback codes, and exits after conversion. It makes no GitHub request until you create the app and GitHub redirects back. No personal access token is needed. Complete the registration and conversion within one hour.
+
+Optional target overrides:
+
+```sh
+python3 recreate.py --name "Agent Relay Code Staging" --org AgentWorkforce \
+  --webhook-url https://YOUR-RECEIVER.example/github \
+  --callback-url https://YOUR-AUTH.example/oauth/callback
+```
+
+The JSON preserves the shared Nango OAuth callback URL. Its webhook URL is an
+intentionally non-routable placeholder; the helper requires a receiver URL for
+the target environment. Supply a different OAuth callback URL if that environment
+does not use Nango. Nango must be configured with the
+**new** webhook secret and OAuth credentials; reusing a URL alone does not make
+the new app operational. The existing app's secret is not recoverable from its
+settings page.
+
+## Remaining settings to verify in GitHub
+
+These observed settings have no field in GitHub's documented manifest format;
+check them after creation to reproduce the source faithfully:
+
+| Location | Source setting |
+| --- | --- |
+| General → Identifying and authorizing users | **Allow wildcard matching: enabled** for the callback configuration. Enable only when you control all matching destinations. |
+| General → Identifying and authorizing users | **Enable Device Flow: disabled** |
+| General → SSL verification | **Enable SSL verification: selected** |
+| Optional features | **User-to-server token expiration: enabled** (8-hour access tokens with refresh tokens) |
+| General → Display information | A logo is configured; upload the original logo asset separately. Badge background: **#000000**. The logo file was not exported. |
+| General → IP allow list | Empty |
+
+The manifest sets OAuth authorization during installation and redirect on update
+to `true`, as observed. Setup URL is empty/disabled in the source because OAuth
+during installation is enabled. Verify redirect-on-update behavior after creation;
+the UI describes redirection to the OAuth callback in this configuration.
+
+## Permissions and webhook events
+
+The manifest includes all 10 selected repository permissions plus mandatory
+metadata and the one selected organization permission. No account or enterprise
+permissions were selected in the source UI.
+
+| Permission | Access |
+| --- | --- |
+| Actions | Read and write |
+| Checks | Read |
+| Commit statuses | Read |
+| Contents | Read and write |
+| Deployments | Read |
+| Issues | Read and write |
+| Metadata | Read (mandatory) |
+| Packages | Read |
+| Pull requests | Read and write |
+| Repository webhooks | Read and write |
+| Workflows | Read and write |
+| Organization members | Read |
+
+Selected webhook events: `installation_target`, `meta`, `deployment_status`,
+`issue_comment`, `issues`, `pull_request`, `pull_request_review`,
+`pull_request_review_comment`, `pull_request_review_thread`, and `push`.
+Webhook delivery is active. The app is public (installable on other accounts).
+
+## Using just the manifest
+
+`agent-relay-code.manifest.json` is valid JSON using documented manifest
+parameters. Replace `hook_attributes.url` with the target environment's receiver
+before submitting it directly. A manifest is submitted as a JSON-encoded `manifest` field
+in an HTML form POST to
+`https://github.com/organizations/ORGANIZATION/settings/apps/new`.
+For an automated flow, add your registration handler as `redirect_url`, include
+and verify a random `state`, then exchange the returned code with
+`POST https://api.github.com/app-manifests/{code}/conversions`.
+This registration redirect is separate from the app's OAuth `callback_urls`.
+The helper supplies the local registration redirect automatically without
+altering the saved source manifest.
+
+References:
+- [GitHub App manifest parameters and flow](https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest)
+- [Manifest conversion endpoint](https://docs.github.com/en/rest/apps/apps#create-a-github-app-from-a-manifest)
+
+Validation: the captured manifest and helper were checked locally, including a
+mocked conversion and local callback flow. No replacement app was created and
+no live manifest conversion was performed. GitHub acceptance and the new Nango
+integration remain to be verified when actually recreating the app.
+
+Run the local checks from this directory:
+
+```sh
+PYTHONDONTWRITEBYTECODE=1 python3 -m unittest -v test_recreate.py
+```
