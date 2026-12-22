@@ -98,13 +98,14 @@ export type ProviderEvent = {
 /**
  * A stored event's data after a repeat, or the same object when nothing changed. A repeat may add fields, or raise an
  * upgradable one from false to true, as a Slack mention does after its plain message. Nothing else changes, and
- * additions that would take the event over the field limits are left out.
+ * additions that would take the event over the field limits are left out, which sets `truncated`.
  */
 function mergeRepeat(stored: Record<string, unknown>, repeat: Record<string, unknown>, upgradable: readonly string[] = []) {
   const raised = Object.fromEntries(upgradable.filter(key => stored[key] === false && repeat[key] === true).map(key => [key, true]));
   const added = Object.fromEntries(Object.entries(repeat).filter(([key]) => !Object.hasOwn(stored, key)));
-  const { agent: _agent, summary: _summary, ...fields } = { ...stored, ...raised, ...added };
-  const changes = Object.keys(added).length && exceededFieldLimit(fields) ? raised : { ...raised, ...added };
+  const { agent: _agent, summary: _summary, truncated: _truncated, ...fields } = { ...stored, ...raised, ...added };
+  const changes = Object.keys(added).length && exceededFieldLimit(fields)
+    ? { ...raised, ...(stored.truncated ? {} : { truncated: true }) } : { ...raised, ...added };
   return Object.keys(changes).length ? { ...stored, ...changes } : stored;
 }
 
