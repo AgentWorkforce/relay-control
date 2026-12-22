@@ -4849,6 +4849,13 @@ test("provider chat routing follows the same renamed identity on expired and can
   }
   await f.worker.deliver();
   assert.equal(f.callbacks.length,0);
+  // Put the original named participant on the second page of retained IDs.
+  await f.database.query(`INSERT INTO mcp_chat_events (id,grant_id,participant_id,agent_name,created_at,payload)
+    SELECT 'retained-' || n, grant_id, ('00000000-0000-0000-0000-' || lpad(n::text,12,'0'))::uuid,
+      'previous-' || n, created_at, payload
+    FROM (SELECT * FROM mcp_chat_events WHERE agent_name='review-old' LIMIT 1) old_event
+    CROSS JOIN generate_series(1,32) n`);
+  assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId,{sourceId:"old-name",occurredAt:null})),[202,{queued:0}]);
   assert.deepEqual(await f.post(eventEnvelope(f.owner.workspaceId,{sourceId:"new-name"})),[202,{queued:4}]);
   await f.worker.deliver();
   assert.equal(f.callbacks.length,4);

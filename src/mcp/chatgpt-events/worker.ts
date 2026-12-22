@@ -142,6 +142,58 @@ function providerEventId(grant: string, participant: string, name: string, sourc
   return `evt_${hashSecret(JSON.stringify([grant, participant, name, sourceId])).slice(0, 32)}`;
 }
 
+// Repeats can lack an occurrence timestamp. A named callback may have used
+// the default inbox or several prior names, including released participants.
+// Seek one retained ID per inbox via mcp_chat_events_inbox, without scanning
+// payloads. Page both axes to bound each delivery PK lookup to 64 x 32 pairs.
+async function priorProviderDeliveries(tx: SqlExecutor, subscriptions: (CallbackScope & { id: string })[], event: ProviderEvent) {
+  const seen = new Set<string>();
+  const named = subscriptions.filter(s => s.chat_identity_id);
+  const inboxPage = 32;
+  for (let i = 0; i < named.length; i += 64) {
+    const batch = named.slice(i, i + 64);
+    const starts = new Map<string, string | null>(batch.map(s => [s.grant_id, null]));
+    while (starts.size) {
+      const inboxes = (await tx.query<{ grant_id: string; participant_id: string; n: number }>(`
+        WITH RECURSIVE inbox(grant_id,participant_id,n) AS (
+          SELECT g.id,e.participant_id,1 FROM unnest($1::uuid[], $2::uuid[]) g(id,start_id)
+          CROSS JOIN LATERAL (
+            SELECT participant_id FROM mcp_chat_events WHERE grant_id = g.id
+              AND participant_id >= coalesce(g.start_id,'00000000-0000-0000-0000-000000000000'::uuid)
+            ORDER BY participant_id LIMIT 1
+          ) e
+          UNION ALL
+          SELECT p.grant_id,e.participant_id,p.n+1 FROM inbox p
+          CROSS JOIN LATERAL (
+            SELECT participant_id FROM mcp_chat_events WHERE grant_id = p.grant_id
+              AND participant_id > p.participant_id ORDER BY participant_id LIMIT 1
+          ) e WHERE p.n <= $3
+        ) SELECT * FROM inbox`, [[...starts.keys()], [...starts.values()], inboxPage])).rows;
+      starts.clear();
+      const ids: string[] = [];
+      const callbacks: string[] = [];
+      for (const row of inboxes) {
+        if (row.n > inboxPage) {
+          starts.set(row.grant_id, row.participant_id);
+          continue;
+        }
+        const id = providerEventId(row.grant_id, row.participant_id, event.name, event.sourceId);
+        for (const sub of batch) {
+          if (sub.grant_id !== row.grant_id || sub.participant_id === row.participant_id || seen.has(sub.id)) continue;
+          ids.push(id);
+          callbacks.push(sub.id);
+        }
+      }
+      if (!ids.length) continue;
+      const delivered = await tx.query<{ subscription_id: string }>(`
+        SELECT d.subscription_id FROM unnest($1::text[], $2::text[]) AS prior(event_id, subscription_id)
+        JOIN mcp_chat_event_deliveries d USING (event_id, subscription_id)`, [ids, callbacks]);
+      for (const row of delivered.rows) seen.add(row.subscription_id);
+    }
+  }
+  return seen;
+}
+
 export async function ingestProviderEvent(database: Database, workspaceId: string, now: Date, event: ProviderEvent,
   shepherds: readonly ShepherdBinding[], catalog: EventCatalog) {
   const { name } = event;
@@ -157,25 +209,12 @@ export async function ingestProviderEvent(database: Database, workspaceId: strin
       SELECT g.id FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND g.workspace_id = $2 AND s.event_name = $3)
       ORDER BY id FOR UPDATE`, [now, workspaceId, name])).rows.map(row => row.id);
     if (!grants.length) return 0;
-    const subscriptions = (await tx.query<CallbackScope & { id: string; default_participant: string | null }>(`
-      SELECT s.id, ${CALLBACK_SCOPE},
-        (SELECT original.id FROM hosted_relay_participants original
-          WHERE s.chat_identity_id IS NOT NULL AND original.chat_grant_id IS NULL
-            AND original.workspace_id=g.workspace_id AND original.user_id=g.user_id
-            AND original.relaycast_workspace_id=w.relaycast_workspace_id
-            AND original.agent_remote_id=g.agent_remote_id) AS default_participant
+    const subscriptions = (await tx.query<CallbackScope & { id: string }>(`
+      SELECT s.id, ${CALLBACK_SCOPE}
       FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND g.workspace_id = $2 AND s.event_name = $3
       AND g.id = ANY($4::uuid[]) AND s.created_at <= $5 ORDER BY s.id`,
     [now, workspaceId, name, grants, event.occurredAt ?? now])).rows;
-    // A repeat may have no occurrence timestamp. Check the retained delivery
-    // under the grant default's original event ID before addressing it anew.
-    // One indexed pair per candidate, independent of journal depth.
-    const candidates = subscriptions.flatMap(sub => sub.default_participant
-      ? [[providerEventId(sub.grant_id, sub.default_participant, name, event.sourceId), sub.id] as const] : []);
-    const priorInbox = new Set(candidates.length ? (await tx.query<{ subscription_id: string }>(`
-      SELECT d.subscription_id FROM unnest($1::text[], $2::text[]) AS prior(event_id, subscription_id)
-      JOIN mcp_chat_event_deliveries d USING (event_id, subscription_id)`,
-    [candidates.map(([id]) => id), candidates.map(([,id]) => id)])).rows.map(row => row.subscription_id) : []);
+    const priorInbox = await priorProviderDeliveries(tx, subscriptions, event);
     let queued = 0;
     // One stored copy per inbox. The grant locks above keep a concurrent repeat out until this one commits.
     const copies = new Map<string, { data: Record<string, unknown>; stored: boolean; connectionId: string | null }>();
