@@ -1,0 +1,113 @@
+{
+  "reference": {
+    "repository": "AgentWorkforce/cloud",
+    "commit": "24785004568b379154dc680bed9663719c49f326",
+    "file": "packages/web/lib/mcp-events/service.ts"
+  },
+  "cases": [
+    {
+      "label": "unknown event",
+      "params": {
+        "name": "missing.event"
+      },
+      "error": {
+        "code": -32011,
+        "message": "No event by that name. events/list returns the events this server offers.",
+        "data": {
+          "kind": "event",
+          "name": "missing.event"
+        }
+      }
+    },
+    {
+      "label": "missing name",
+      "params": {},
+      "error": {
+        "code": -32602,
+        "message": "name is required.",
+        "data": {}
+      }
+    },
+    {
+      "label": "non-string name",
+      "params": {
+        "name": 42
+      },
+      "error": {
+        "code": -32602,
+        "message": "name is required.",
+        "data": {}
+      }
+    },
+    {
+      "label": "unknown argument",
+      "params": {
+        "name": "relay.message",
+        "arguments": {
+          "extra": true
+        }
+      },
+      "error": {
+        "code": -32602,
+        "message": "Unknown argument: extra.",
+        "data": {}
+      }
+    },
+    {
+      "label": "non-object arguments",
+      "params": {
+        "name": "relay.message",
+        "arguments": []
+      },
+      "error": {
+        "code": -32602,
+        "message": "arguments must be an object.",
+        "data": {}
+      }
+    },
+    {
+      "label": "invalid listen key",
+      "params": {
+        "name": "relay.message",
+        "arguments": {
+          "chat": "not-a-key"
+        }
+      },
+      "error": {
+        "code": -32602,
+        "message": "arguments.chat must be the listen_key use_relay_identity returned in this chat.",
+        "data": {}
+      }
+    },
+    {
+      "label": "missing delivery",
+      "params": {
+        "name": "relay.message"
+      },
+      "error": {
+        "code": -32602,
+        "message": "delivery is required.",
+        "data": {}
+      }
+    },
+    {
+      "label": "unsupported delivery",
+      "params": {
+        "name": "relay.message",
+        "delivery": {
+          "mode": "polling"
+        }
+      },
+      "error": {
+        "code": -32014,
+        "message": "events/subscribe supports only webhook delivery (delivery.mode \"webhook\"). A client that streams events uses events/stream.",
+        "data": {
+          "mode": "polling",
+          "supported": [
+            "webhook"
+          ]
+        }
+      }
+    }
+  ]
+}

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createHmac, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import test from "node:test";
@@ -802,4 +803,20 @@ test("a signed challenge must succeed before subscription and only verified call
   assert.equal(f.verification.count, 2);
   await f.subscribe("different");
   assert.equal(f.verification.count, 3);
+});
+
+// Portable protocol fixtures: the Cloud runner can use the same params and error
+// projection without importing Control's implementation or database schema.
+test("MCP Events subscription errors match the Cloud protocol fixtures", async t => {
+  const f = await fixture(t);
+  const contract = JSON.parse(readFileSync(new URL("./fixtures/mcp-events/subscription-errors.json", import.meta.url), "utf8"));
+  for (const item of contract.cases) {
+    const response = await f.requestRpc("events/subscribe", item.params);
+    assert.equal(response.error?.code, item.error.code, item.label);
+    assert.equal(response.error?.message, item.error.message, item.label);
+    for (const [key, value] of Object.entries(item.error.data)) {
+      assert.deepEqual(response.error?.data?.[key], value, `${item.label}: ${key}`);
+    }
+  }
+  assert.equal(f.verification.count, 0, "invalid subscriptions never contact a callback");
 });

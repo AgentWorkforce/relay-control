@@ -4,7 +4,7 @@ import { encryptSecret, hashSecret, secureEqual, type EncryptionKeyring } from "
 import type { Database, SqlExecutor } from "../../database.js";
 import type { McpOAuthConnection } from "../oauth/admission.js";
 import { chatIdentityForSession, chatIdentityStillBound, chatListenKey, MAX_CHAT_NAMES, resolveStickyChatIdentity, type ChatIdentity } from "./identities.js";
-import { ChatEventsError, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_MESSAGE_EVENT, parseSubscription, senderFilterKey, withoutSelfSenderFilter, type ChatEventName } from "./protocol.js";
+import { ChatEventsError, MCP_EVENTS_ERRORS, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_MESSAGE_EVENT, parseSubscription, senderFilterKey, withoutSelfSenderFilter, type ChatEventName } from "./protocol.js";
 import { GITHUB_PULL_REQUEST_EVENT, GITHUB_PULL_REQUEST_NEXT_STEPS } from "./github-pull-request.js";
 import { SLACK_MESSAGE_CREATED_EVENT, SLACK_MESSAGE_CREATED_NEXT_STEPS } from "./slack-message.js";
 import { MCP_RELAY_SCOPE } from "../oauth/protocol.js";
@@ -119,7 +119,7 @@ export class ChatEvents {
     openDefault: () => Promise<ChatInbox>) {
     const args = parseSubscription(params, true);
     if (args.name !== RELAY_MESSAGE_EVENT && !this.providerEventsEnabled) {
-      throw new ChatEventsError("This event is unavailable on this connection.", -32020);
+      throw new ChatEventsError("No event by that name. events/list returns the events this server offers.", MCP_EVENTS_ERRORS.notFound, { kind: "event", name: args.name });
     }
     const { id, callbackHash } = subscriptionKey(oauth.access.grantId, args);
     await this.verifier.verify(oauth.access.grantId, id, args.url, args.secret);
@@ -133,7 +133,7 @@ export class ChatEvents {
       const result = await this.withGrant(oauth, async (tx, grant, now) => {
         const prior = (await tx.query<Subscription>("SELECT * FROM mcp_chat_event_subscriptions WHERE id = $1 AND grant_id = $2",
           [id, grant])).rows[0];
-        if (prior?.retired) throw new ChatEventsError(RELEASED_CALLBACK, -32003);
+        if (prior?.retired) throw new ChatEventsError(RELEASED_CALLBACK, MCP_EVENTS_ERRORS.forbidden);
         const requestIdentity = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
         const identity = await resolveStickyChatIdentity(tx, grant, relay, prior, requestIdentity, session, args.chat, this.keyring);
         if (identity && !await chatIdentityStillBound(tx, grant, identity)) throw new Error("Chat identity changed.");
