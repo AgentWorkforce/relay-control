@@ -1,3 +1,5 @@
+import { ingestWorkerReport } from "../../shepherd/reports.js";
+import { issueWake } from "./shepherd-wake.js";
 import { assigned, type ShepherdBinding } from "../../shepherd/bindings.js";
 import { enqueueHistory } from "../../shepherd/history.js";
 import { eventRecord } from "../../shepherd/history-records.js";
@@ -15,6 +17,7 @@ import { catalogEvent, exceededFieldLimit, matchesEvent, type EventCatalog } fro
 import { jsonbEventFields, truncateEventText } from "./event-text.js";
 import { SLACK_MESSAGE_CREATED_EVENT, storedBySlackChannelName } from "./slack-message.js";
 
+import { wakeDiagnostic } from "./wake-diagnostic.js";
 import { withinChannelLimit } from "./channel-policy.js";
 
 import { retireChatCallbacks } from "./retire.js";
@@ -43,6 +46,8 @@ type InboxRow = {
   updated_at: string | Date;
 };
 type Claim = {
+  event_seq: string;
+  check_subscription_id: string | null;
   event_id: string;
   subscription_id: string;
   attempts: number;
@@ -503,15 +508,17 @@ export class ChatEventsWorker {
             // The callback and durable capture become visible together. On
             // failure roll back before either callback or Relay acknowledgement.
             const binding = !channel && sub.callback?.can_capture && this.events.shepherds.find(
-              b => b.historySync === "messages" && b.grantId === sub.grant_id && b.participantId === row.id,
+              b => b.grantId === sub.grant_id && b.participantId === row.id,
             );
-            if (binding) {
+            if (binding && sub.callback && sub.callback.relaycast_workspace_id === row.relaycast_workspace_id)
+              await ingestWorkerReport(tx, binding, row.relaycast_workspace_id, sub.id, full, now);
+            if (binding && binding.historySync === "messages") {
               const steps = await messageSteps(tx, sub.grant_id, row.id, {
                 userId: binding.userId, workspaceId: binding.workspaceId, relaycastWorkspaceId: row.relaycast_workspace_id,
               }, full.data, true);
               if (steps.trustedSender) {
                 const record = eventRecord({ ...binding, organizationId: row.organization_id }, { ...full, trustedSender: true, timestamp: delivery.created_at ?? full.timestamp });
-                if (record) await enqueueHistory(tx, binding, [record], now, this.options.keyring, this.options.historyOrigin);
+                if (record) await enqueueHistory(tx, binding, [record], now, this.options.keyring, this.options.historyOrigin, row.relaycast_workspace_id);
               }
             }
             await tx.query("INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at) VALUES ($1, $2, $3)", [id, sub.id, now]);
@@ -565,8 +572,12 @@ export class ChatEventsWorker {
   }
 
   private async claim(tx: SqlExecutor, now: Date) {
+    // Keep replacement callbacks pending until the operator enrolls them.
+    // Filter before LIMIT so they cannot starve other inboxes or spend attempts.
+    const pins = Object.fromEntries(this.events.shepherds.filter(b => b.wakeSubscriptionIds)
+      .map(b => [b.participantId, b.wakeSubscriptionIds]));
     return (await tx.query<Claim>(`WITH due AS (
-      SELECT d.event_id, d.subscription_id, e.payload || jsonb_build_object('cursor',
+      SELECT d.event_id, positions.seq::text AS event_seq, d.subscription_id, e.check_subscription_id, e.payload || jsonb_build_object('cursor',
         coalesce((SELECT (min(owed_position.seq) - 1)::text FROM mcp_chat_event_deliveries owed
           JOIN mcp_chat_event_positions owed_position ON owed_position.event_id = owed.event_id
           WHERE owed.subscription_id = s.id AND owed.status IN ('pending', 'sending')), positions.seq::text)) AS payload,
@@ -578,13 +589,15 @@ export class ChatEventsWorker {
       ${EVENT_ORIGIN_ALLOWED}
       AND e.participant_id = p.id AND d.status IN ('pending', 'sending') AND d.next_attempt_at <= $1 AND d.attempts < CASE WHEN e.payload->>'name' = 'relay.message'
         AND e.payload->'data'->'shepherdWake' = 'true'::jsonb THEN $6::int ELSE $3::int END
+      AND (e.check_subscription_id IS NOT NULL OR NOT ($7::jsonb ? p.id::text)
+        OR ($7::jsonb -> p.id::text) ? s.id::text)
       AND (e.check_subscription_id IS NULL OR (e.check_subscription_id = s.id AND e.created_at >= s.created_at AND e.created_at > $4))
       ORDER BY d.next_attempt_at, d.event_id LIMIT $2 FOR UPDATE OF d SKIP LOCKED
     )
     UPDATE mcp_chat_event_deliveries d SET status = 'sending', attempts = d.attempts + 1, next_attempt_at = $5
     FROM due WHERE d.event_id = due.event_id AND d.subscription_id = due.subscription_id
-    RETURNING d.event_id, d.subscription_id, d.attempts, due.payload, due.grant_id, due.participant_id, due.destination_ciphertext, due.chat_identity_id`,
-    [now, PAGE, MAX_DELIVERY_ATTEMPTS, new Date(now.getTime() - CHECK_TTL_MS), new Date(now.getTime() + 60_000), SHEPHERD_MAX_DELIVERY_ATTEMPTS])).rows;
+    RETURNING d.event_id, d.subscription_id, d.attempts, due.event_seq, due.check_subscription_id, due.payload, due.grant_id, due.participant_id, due.destination_ciphertext, due.chat_identity_id`,
+    [now, PAGE, MAX_DELIVERY_ATTEMPTS, new Date(now.getTime() - CHECK_TTL_MS), new Date(now.getTime() + 60_000), SHEPHERD_MAX_DELIVERY_ATTEMPTS, JSON.stringify(pins)])).rows;
   }
 
   private async recoverMovedClaims() {
@@ -621,6 +634,7 @@ export class ChatEventsWorker {
       let deliveryFailed = false;
       let dispatchAt: Date | undefined;
       let stampedOwnReceipt = false;
+      let postingWake = false;
       const clearUnsentReceipt = async () => {
         if (!stampedOwnReceipt) return;
         await database.query(`UPDATE mcp_chat_event_deliveries SET send_started_at = NULL
@@ -646,7 +660,13 @@ export class ChatEventsWorker {
 
         const { text: _text, ...data } = row.payload.data;
         const { detail: _detail, recordRef: _recordRef, providerConnectionId: _connection, ...event } = row.payload;
-        const body = JSON.stringify({ ...event, data });
+        let body = JSON.stringify({ ...event, data });
+        const pilot = this.events.shepherds.find(b=>b.participantId===sub.participant_id && b.wakeSubscriptionIds);
+        const scoped = pilot && row.check_subscription_id === null;
+        if (scoped && !pilot.wakeSubscriptionIds?.includes(row.subscription_id)) {
+          status = "failed";
+          return;
+        }
         if (Buffer.byteLength(body, "utf8") > MAX_EVENT_BODY_BYTES) {
           status = "failed";
           attempted = true;
@@ -673,11 +693,33 @@ export class ChatEventsWorker {
           await clearUnsentReceipt();
           return;
         }
+        if (scoped) {
+          const alias = await issueWake(database, pilot, sub.relaycast_workspace_id, row, dispatchAt, keyring);
+          if (!alias) {
+            status = "failed";
+            await clearUnsentReceipt();
+            return;
+          }
+          body = JSON.stringify({ ...event, eventId:alias, data });
+          if (Buffer.byteLength(body,"utf8") > MAX_EVENT_BODY_BYTES) {
+            status = "failed";
+            await clearUnsentReceipt();
+            return;
+          }
+        }
         attempted = true;
+        if (scoped) {
+          postingWake = true;
+          wakeDiagnostic("callback_attempt");
+        }
         const response = await postCallback(destination.url,
           { ...destinationHeaders(destination, row.event_id, now, body),
             "X-MCP-Subscription-Id": row.subscription_id },
           body, this.requestSignal(), false, this.options.fetchImpl);
+        if (postingWake) {
+          postingWake = false;
+          wakeDiagnostic(response.ok ? "callback_accepted" : "callback_refused");
+        }
         lastError = response.ok ? null : `http_${response.status}`;
         deliveryFailed = !response.ok;
         if (response.ok) status = "delivered";
@@ -695,6 +737,7 @@ export class ChatEventsWorker {
         if (callbackWasNotSent(error)) await clearUnsentReceipt();
         lastError = "connection_refused";
         deliveryFailed = true;
+        if (postingWake) wakeDiagnostic("callback_error");
         throw error;
       } finally {
         await database.transaction(async tx => {

@@ -654,7 +654,7 @@ export class ChatEvents {
           }
           const steps = await messageSteps(tx, grant, event.participant_id, {
             userId: oauth.access.principal.userId, workspaceId: oauth.access.principal.workspaceId, relaycastWorkspaceId: relay,
-          }, event.payload.data, oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE));
+          }, event.payload.data, oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE), protectedInbox?.mode === "lead");
           return { ...event.payload, ...steps };
         }
         const nextSteps = event.payload.name === GITHUB_PULL_REQUEST_EVENT ? GITHUB_PULL_REQUEST_NEXT_STEPS

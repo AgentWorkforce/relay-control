@@ -1,5 +1,8 @@
+import { ownerEvidence } from "./owner-inbox.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
+import type { PullProof } from "./github.js";
+import type { WatchItem } from "./watch.js";
 import type { SqlExecutor } from "../database.js";
 import { RelayTaskError, TASK_TREE_MAX_DEPTH } from "../mcp/relay-task-input.js";
 
@@ -10,6 +13,7 @@ export type LedgerScope = {
   userId: string;
   repo: string;
   repoId: string;
+  workflow?: "pulls" | "branches";
   agentId: string;
   agentName: string;
   targets?: readonly { node: string; cwd: string; harness: string }[];
@@ -23,7 +27,9 @@ const key = z
   .trim()
   .min(1)
   .max(256)
-  .regex(/^[^\p{Cc}\p{Cf}]+$/u);
+  // JSON Schema patterns cannot carry the JS Unicode flag. Keep this
+  // rule server-side so flagless readers don't reject keys like "repo".
+  .refine(value => /^[^\p{Cc}\p{Cf}]+$/u.test(value), "Invalid ledger key");
 const note = z
   .string()
   .trim()
@@ -171,6 +177,8 @@ type Details = {
   generation: number;
   sequence: number;
   followUps: number;
+  lastContactAt?: string;
+  pendingFollowUp?: string;
   blocker?: string | null;
   ownerRequestId?: string | null;
   lastCheckedAt?: string;
@@ -182,6 +190,7 @@ type Details = {
   approvalRef?: string;
   unresolvedFeedback?: number;
   reviewRequired?: boolean;
+  watchRefresh?: "pulls" | "branches";
   hold?: boolean;
 };
 type Row = {
@@ -315,9 +324,74 @@ async function save(tx: SqlExecutor, s: LedgerScope, r: Row, now: Date) {
   );
   r.revision++;
 }
+async function resetHead(tx: SqlExecutor, r: Row, head: string) {
+  const d = r.details;
+  if (r.pr_url && d.head) d.reviewRequired = true;
+  d.head = head;
+  delete d.approvalRef;
+  delete d.verifiedAt;
+  delete d.evidence;
+  delete d.unresolvedFeedback;
+  r.ci_state = r.pr_state = r.pr_checked_at = null;
+  await tx.query("UPDATE relay_tasks SET ci_state=NULL,pr_state=NULL,pr_checked_at=NULL WHERE id=$1", [r.id]);
+}
+
+// Only call after the verified batch has won the checkpoint CAS. Match live
+// claims, never arbitrary links, text, or a PR's possibly fork-owned ref alone.
+export async function invalidateWatchedHeads(
+  tx: SqlExecutor,
+  s: LedgerScope,
+  workflow: "pulls" | "branches",
+  items: readonly WatchItem[],
+  startedAt: Date,
+  now: Date,
+) {
+  const refs = new Map<string, WatchItem>();
+  for (const item of items) {
+    if (item.errors.length || !sha.safeParse(item.head).success) continue;
+    if (workflow === "pulls") {
+      if (item.number && item.key === "pull:" + item.number) refs.set("pr:" + item.number, item);
+    } else if (!item.number && item.branch.startsWith("review/") && item.key === "branch:" + item.branch) {
+      refs.set(item.key, item);
+    }
+  }
+  if (!refs.size) return;
+  await lock(tx, s);
+  // A manual update can land while the multi-page read is in flight.
+  // Reconsider it on the next verified read, even if the fingerprint repeats.
+  const rows = (await tx.query<Row>(select + `
+    AND t.status<>'done' AND t.completed_at IS NULL AND t.archived_at IS NULL AND s.state NOT IN ('done','failed','dropped')
+    AND s.next_check_at IS NOT NULL AND t.updated_at <= $5
+    AND EXISTS (SELECT 1 FROM shepherd_claims c WHERE c.workspace_id=t.workspace_id
+      AND c.repo_id=s.repo_id AND c.task_id=t.id AND c.resource=ANY($6::text[]))
+    ORDER BY t.id FOR UPDATE OF t,s`, [...params(s), startedAt, [...refs.keys()]])).rows;
+  for (const r of rows) {
+    const d = r.details;
+    const resource = d.resources.find(key => refs.has(key));
+    const item = resource && refs.get(resource);
+    if (!item || d.head === item.head || (d.branch !== undefined && d.branch !== item.branch)) continue;
+    if (workflow === "pulls" && r.pr_url !== `https://github.com/${s.repo}/pull/${item.number}`) continue;
+    // Never overwrite a PR snapshot from an independent branch ref, even
+    // on a legacy task or after an operator changes the workflow.
+    if (workflow === "branches" && (r.pr_url || d.branch !== item.branch)) continue;
+    const previous = d.head ?? null;
+    await resetHead(tx, r, item.head);
+    d.watchRefresh = workflow;
+    // Older writers block completion on reviewRequired but ignore watchRefresh.
+    // Mirror the gate for branch tasks until the exact ref is rechecked.
+    d.reviewRequired = true;
+    delete d.staleBranch;
+    if (r.state === "review") r.state = "active";
+    r.next_check_at = now;
+    await save(tx, s, r, now);
+    await audit(tx, s, r, now, "github_head_changed", {ref: item.key, previous, head: item.head});
+  }
+}
+
 async function createTask(tx: SqlExecutor, s: LedgerScope, input: z.infer<typeof create>, now: Date) {
   const existing = (await tx.query<Row>(select + " AND s.work_key=$5", [...params(s), input.workKey])).rows[0];
   if (existing) return { task: existing, created: false };
+  if (s.workflow === "branches" && input.branch && input.pullNumber) fail("separate_branch_and_pull");
   const id: string = randomUUID();
   let parent = input.parentId,
     group = id,
@@ -431,20 +505,45 @@ function freshAssignment(r: Row) {
   d.sequence = 0;
   d.followUps = 0;
   delete d.dispatch;
+  delete d.lastContactAt;
+  delete d.pendingFollowUp;
   delete d.lastHeardAt;
   delete d.blocker;
-  delete d.hold;
   delete d.verifiedAt;
   delete d.approvalRef;
   delete d.evidence;
-  r.state = "open";
+  // Reassigning or reopening work cannot release an owner decision hold.
+  r.state = d.hold ? "blocked" : "open";
   r.result_summary = null;
 }
+
+// A branch watch and a pull can legitimately point at different commits.
+// The ledger has one head per task, so use separate claims and a dependency.
+function requirePullCompatible(s: LedgerScope, r: Row) {
+  if (r.details.branch && (s.workflow === "branches" || r.details.watchRefresh === "branches"))
+    fail("separate_branch_and_pull");
+}
+
+const watchesPull = (s: LedgerScope, r: Row) => s.workflow === "pulls" || r.details.watchRefresh === "pulls";
+
+// Preflight only. Never hold the task lock during a provider request.
+export async function reviewNeedsProof(tx: SqlExecutor, s: LedgerScope, raw: unknown) {
+  const input = update.parse(raw);
+  const r = await load(tx, s, input.taskId);
+  if (r.revision !== input.revision) fail("revision_conflict");
+  if (closed(r)) fail("invalid_task_state");
+  if (input.review) requirePullCompatible(s, r);
+  if (input.review && r.pr_url && !r.details.resources.includes("pr:" + input.review.pullNumber))
+    fail("pull_mismatch");
+  return watchesPull(s, r);
+}
+
 export async function runLedger(
   tx: SqlExecutor,
   s: LedgerScope,
   raw: unknown,
   now: Date,
+  proof?: PullProof,
 ): Promise<Record<string, unknown>> {
   const input = changes.parse(raw);
   if (input.action === "list") {
@@ -455,9 +554,13 @@ export async function runLedger(
       ORDER BY t.created_at,t.id LIMIT 51 OFFSET $6`,
       [...params(s), input.includeClosed ?? false, offset],
     );
-    return offsetPage(rows.rows, offset);
+    const evidence = await ownerEvidence(tx, s, rows.rows, now);
+    return offsetPage(rows.rows.map(r => ({ ...r, ownerInbox: evidence(r).view })), offset);
   }
-  if (input.action === "get") return { task: await load(tx, s, input.taskId) };
+  if (input.action === "get") {
+    const r = await load(tx, s, input.taskId);
+    return { task: { ...r, ownerInbox: (await ownerEvidence(tx, s, [r], now))(r).view } };
+  }
   if (input.action === "history") {
     const r = await load(tx, s, input.taskId);
     const offset = input.offset ?? 0;
@@ -476,7 +579,11 @@ export async function runLedger(
   const wasClosed = closed(r);
   if (wasClosed !== (input.action === "reopen")) fail("invalid_task_state");
   let receipt: string | undefined;
+  let cleared: { requestId: string; status: string } | undefined;
+  if ((input.action === "close" || input.action === "reassign") &&
+      (await ownerEvidence(tx, s, [r], now))(r).pending) fail("owner_request_pending");
   if (input.action === "reopen") {
+    if (r.pr_url) requirePullCompatible(s, r);
     await requireOpenParent(tx, s, r);
     await claim(tx, s, r);
     freshAssignment(r);
@@ -485,6 +592,7 @@ export async function runLedger(
       fail("unresolved_dispatch");
     await requireNoChildren(tx, r);
     if (input.outcome === "done") {
+      if (r.pr_url) requirePullCompatible(s, r);
       await requireDependencies(tx, s, r);
       if (!input.evidence?.length || ((r.pr_url || d.branch) && !d.head) || input.head !== d.head)
         fail("verification_required");
@@ -493,6 +601,7 @@ export async function runLedger(
         d.blocker ||
         d.unresolvedFeedback ||
         d.reviewRequired ||
+        d.watchRefresh ||
         d.hold ||
         d.staleBranch ||
         r.ci_state === "failing" ||
@@ -529,23 +638,45 @@ export async function runLedger(
     // progress with a receipt or authorize redelivery after a worker replied.
     if (input.delivery === "failed" && d.sequence) fail("worker_already_reported");
     dispatch.state = input.delivery;
+    if (input.delivery === "sent") d.lastContactAt = now.toISOString();
     if (!d.sequence && r.state === "waiting" && input.delivery === "failed") r.state = "open";
   } else {
+    const inbox = (await ownerEvidence(tx, s, [r], now, input.ownerRequestId ?? undefined))(r);
     if (input.followedUp) {
-      if (d.ownerRequestId || input.ownerRequestId || pending(r) || d.followUps >= 2 || !r.owner_agent_id)
+      if (inbox.pending || d.ownerRequestId || input.ownerRequestId || pending(r) || d.followUps >= 2 || !r.owner_agent_id)
         fail("follow_up_refused");
+      delete d.pendingFollowUp;
+      d.lastContactAt = now.toISOString();
       d.followUps++;
       receipt = input.followedUp;
     }
     if (input.head && input.review && input.head !== input.review.head) fail("head_mismatch");
     const head = input.review?.head ?? input.head;
+    // Only the server can supply this proof. Check it after reacquiring
+    // the binding, ledger lock and exact task revision. A stale review for
+    // the *previously watched* SHA is just as invalid as a fabricated new one.
+    if (input.review) requirePullCompatible(s, r);
+    const watchedPull = watchesPull(s, r);
+    if (watchedPull && input.review) {
+      const {pullNumber,prState} = input.review;
+      if (!proof || proof.workspaceId !== s.workspaceId || proof.repoId !== s.repoId ||
+          proof.repo !== s.repo || proof.pullNumber !== pullNumber || proof.head !== head ||
+          proof.prState !== prState || (d.branch !== undefined && d.branch !== proof.branch))
+        fail("head_mismatch");
+      if (r.pr_url && (r.pr_url !== `https://github.com/${s.repo}/pull/${pullNumber}` ||
+          !(await tx.query(`SELECT 1 FROM shepherd_claims WHERE workspace_id=$1 AND repo_id=$2
+            AND task_id=$3 AND resource=$4`, [s.workspaceId,s.repoId,r.id,"pr:"+pullNumber])).rows.length))
+        fail("pull_mismatch");
+    }
+    if (head && head !== d.head && (d.watchRefresh === "branches" ||
+        (watchedPull && r.pr_url && !input.review))) fail("head_mismatch");
     if (head && head !== d.head) {
-      if (r.pr_url && d.head) d.reviewRequired = true;
-      d.head = head;
-      delete d.approvalRef;
+      await resetHead(tx, r, head);
       if (r.state !== "blocked") r.state = "active";
-      r.ci_state = null;
-      await tx.query("UPDATE relay_tasks SET ci_state=NULL,pr_state=NULL,pr_checked_at=NULL WHERE id=$1", [r.id]);
+    }
+    if (d.watchRefresh === "branches" && head && input.staleBranch !== undefined) {
+      delete d.watchRefresh;
+      if (!r.pr_url) delete d.reviewRequired;
     }
     if (input.state) {
       r.state = input.state;
@@ -560,6 +691,7 @@ export async function runLedger(
         await claim(tx, s, r, [resource]);
         d.resources.push(resource);
       }
+      if (d.watchRefresh === "pulls") delete d.watchRefresh;
       delete d.reviewRequired;
       d.unresolvedFeedback = review.unresolvedFeedback;
       await tx.query("UPDATE relay_tasks SET pr_url=$2,pr_state=$3,ci_state=$4,pr_checked_at=$5 WHERE id=$1", [
@@ -575,6 +707,17 @@ export async function runLedger(
     if (input.ownerRequestId !== undefined) {
       if (d.ownerRequestId && input.ownerRequestId && d.ownerRequestId !== input.ownerRequestId)
         fail("owner_request_pending");
+      if (input.ownerRequestId && !inbox.requestedStatus) fail("owner_request_unverified");
+      if (input.ownerRequestId === null && d.ownerRequestId) {
+        const status = inbox.status;
+        if (status === "pending") fail("owner_request_pending");
+        if (!status || !["approved", "denied", "cancelled", "expired", "answered"].includes(status))
+          throw new RelayTaskError(409, "owner_request_unverified");
+        // Resolving the inbox item never resumes work or confers authority.
+        cleared = { requestId: d.ownerRequestId, status };
+        r.state = "blocked";
+        d.hold = true;
+      }
       d.ownerRequestId = input.ownerRequestId;
     }
     if (input.blocker !== undefined) d.blocker = input.blocker;
@@ -591,7 +734,7 @@ export async function runLedger(
     if (input.action === "receipt" && (r.state === "review" || r.state === "blocked")) r.next_check_at = now;
   }
   await save(tx, s, r, now);
-  await audit(tx, s, r, now, input.action, input, receipt);
+  await audit(tx, s, r, now, input.action, cleared ? { ...input, cleared } : input, receipt);
   return { task: await load(tx, s, r.id) };
 }
 
@@ -606,6 +749,7 @@ async function reserve(tx: SqlExecutor, s: LedgerScope, r: Row, now: Date, kind:
     (r.details.dispatch && r.details.dispatch.state !== "failed")
   )
     fail("dispatch_refused");
+  if ((await ownerEvidence(tx, s, [r], now))(r).pending) fail("owner_request_pending");
   await requireOpenParent(tx, s, r);
   await requireDependencies(tx, s, r);
   if (r.details.dispatch?.state === "failed") {
@@ -617,23 +761,25 @@ async function reserve(tx: SqlExecutor, s: LedgerScope, r: Row, now: Date, kind:
   r.details.dispatch = { kind, id: randomUUID(), state: "sending", startedAt: now.toISOString() };
   r.state = "waiting";
 }
-const report = z
+export const workerProgress = z
   .object({
     taskId: uuid,
-    senderId: key,
-    messageId: key,
     generation: z.number().int().positive(),
     sequence: z.number().int().positive(),
     status: z.enum(["active", "blocked", "done", "failed"]),
     note,
   })
   .strict();
+const report = workerProgress.extend({ senderId: key, messageId: key });
 /** Private ingestion only. The router supplies the original message and
  * immutable sender IDs from a verified event, never from report text. */
-export async function recordLedgerReport(tx: SqlExecutor, s: LedgerScope, raw: unknown, now: Date) {
+export async function recordLedgerReport(tx: SqlExecutor, s: LedgerScope, raw: unknown, now: Date,
+  authorize?: (assignment: Readonly<Row>) => Promise<boolean>) {
   const input = report.parse(raw);
   await lock(tx, s);
   const r = await load(tx, s, input.taskId, true);
+  if (r.details.ownerRequestId || (await ownerEvidence(tx, s, [r], now))(r).pending) fail("owner_request_pending");
+  if (authorize && !await authorize(r)) throw new RelayTaskError(403, "unverified_report");
   const d = r.details;
   if (
     closed(r) ||
@@ -645,6 +791,7 @@ export async function recordLedgerReport(tx: SqlExecutor, s: LedgerScope, raw: u
     fail("invalid_report");
   d.sequence = input.sequence;
   d.followUps = 0;
+  delete d.pendingFollowUp;
   d.lastHeardAt = now.toISOString();
   r.state = d.hold ? "blocked" : input.status === "done" ? "review" : input.status === "active" ? "active" : "blocked";
   r.next_check_at = r.state === "active" ? after(now, d.everyMinutes) : now;
@@ -658,9 +805,11 @@ function reason(r: Row, now: Date): string {
   const d = r.details;
   if (pending(r)) return "reconcile_dispatch";
   if (d.ownerRequestId) return "check_owner_inbox";
+  if (d.pendingFollowUp) return "reconcile_follow_up";
   if (r.spawn_state === "failed" && d.dispatch?.kind === "spawn") return "worker_failed";
   if (d.dispatch?.state === "failed") return "dispatch_failed";
   if (r.task_unconfirmed && r.spawn_state === "ready") return "confirm_task";
+  if (d.watchRefresh === "branches") return "check_branch";
   if (d.reviewRequired) return "refresh_pull";
   if (r.ci_state === "failing") return "ci_failed";
   if (d.unresolvedFeedback) return "address_feedback";
@@ -673,12 +822,71 @@ function reason(r: Row, now: Date): string {
   if (d.branch) return "check_branch";
   return r.owner_agent_id ? "follow_up" : "check";
 }
+export type FollowUp = {
+  taskId: string; revision: number; recipient: string; name: string; parent: string;
+};
+
+function nextContact(r: Row) {
+  const d = r.details;
+  const start = d.dispatch?.startedAt ?? "";
+  const last = Math.max(Date.parse(d.lastContactAt ?? start), Date.parse(d.lastHeardAt ?? start));
+  return new Date(last + d.everyMinutes * 60000);
+}
+
+function candidate(r: Row, now: Date): FollowUp | undefined {
+  const d = r.details;
+  const dispatch = d.dispatch;
+  if (dispatch?.kind !== "manual" || dispatch.state !== "sent" || !dispatch.receipt ||
+      !/^[1-9]\d{0,19}$/.test(dispatch.receipt) || !r.owner_agent_id || !r.owner_agent_name ||
+      r.status !== "in_progress" || !["waiting", "active"].includes(r.state) || d.hold ||
+      !r.next_check_at || +r.next_check_at > +now || reason(r, now) !== "follow_up") return;
+  // An early explicit check is not permission to shorten the contact interval.
+  if (!(nextContact(r) <= now)) return;
+  return {taskId:r.id, revision:r.revision, recipient:r.owner_agent_id, name:r.owner_agent_name, parent:dispatch.receipt};
+}
+
+// Commit this reservation BEFORE the network write. A crash at any later
+// point leaves a visible reconciliation item, never a retryable send.
+export async function reserveFollowUp(tx: SqlExecutor, s: LedgerScope, item: FollowUp, now: Date) {
+  await lock(tx, s);
+  const r = await load(tx, s, item.taskId, true);
+  const current = candidate(r, now);
+  if (!current || current.revision !== item.revision || current.recipient !== item.recipient ||
+      current.name !== item.name || current.parent !== item.parent) return;
+  await requireOpenParent(tx, s, r);
+  await requireDependencies(tx, s, r);
+  if ((await ownerEvidence(tx, s, [r], now))(r).pending) return;
+  const id = r.details.pendingFollowUp = randomUUID();
+  r.next_check_at = after(now, 10);
+  await save(tx, s, r, now);
+  const attempt = {id, generation:r.details.generation, sequence:r.details.sequence + 1};
+  await audit(tx, s, r, now, "reserve_follow_up", attempt);
+  return attempt;
+}
+
+export async function completeFollowUp(tx: SqlExecutor, s: LedgerScope, taskId: string,
+  attempt: {id: string; generation: number}, receipt: string, now: Date) {
+  await lock(tx, s);
+  const r = await load(tx, s, taskId, true);
+  // Never overwrite a concurrent report, change of assignment or manual receipt.
+  if (r.details.pendingFollowUp === attempt.id && !closed(r)) {
+    delete r.details.pendingFollowUp;
+    r.details.lastContactAt = now.toISOString();
+    r.details.followUps++;
+    if (reason(r, now) === "follow_up" || reason(r, now) === "escalate")
+      r.next_check_at = after(now, r.details.everyMinutes);
+    await save(tx, s, r, now);
+  }
+  await audit(tx, s, r, now, "follow_up_sent", {attempt}, receipt);
+}
+
 /** Schedule insertion of the wake in the same transaction. Roll back when
  * enqueue fails. A bounded retry makes missed callbacks recoverable. */
 export async function sweepLedger(
   tx: SqlExecutor,
   s: LedgerScope,
   now: Date,
+  followUps?: FollowUp[],
 ): Promise<{ items: Reminder[]; more: boolean }> {
   await lock(tx, s);
   const broken = `(t.status='done' OR s.next_wake_at IS NULL OR EXISTS (
@@ -695,11 +903,17 @@ export async function sweepLedger(
     )
   ).rows;
   const items: Reminder[] = [];
+  const evidence = await ownerEvidence(tx, s, rows, now);
   for (const r of rows.slice(0, 50)) {
-    const action = r.broken ? "integrity" : reason(r, now);
-    const item = { taskId: r.id, reason: action, revision: r.revision };
+    const action = r.broken ? "integrity" : evidence(r).pending ? "check_owner_inbox" : reason(r, now);
+    const target = followUps && action === "follow_up" ? candidate(r, now) : undefined;
+    if (target) followUps?.push(target);
+    const item = { taskId: r.id, reason: target ? "check_follow_up" : action, revision: r.revision };
     items.push(item);
-    await tx.query("UPDATE shepherd_tasks SET next_wake_at=$2 WHERE task_id=$1", [r.id, after(now, 60)]);
+    const contact = nextContact(r);
+    const next = followUps && action === "follow_up" && contact > now && contact < after(now, 60)
+      ? contact : after(now, 60);
+    await tx.query("UPDATE shepherd_tasks SET next_wake_at=$2 WHERE task_id=$1", [r.id, next]);
     await audit(tx, s, r, now, action === "integrity" ? "integrity" : "wake", item);
   }
   return { items, more: rows.length > 50 };
@@ -729,7 +943,7 @@ export async function prepareLaunch(
     // Binding a journal entry requires the exact task revision and dispatch.
     // Changing revision here fences a launcher delayed before the journal.
     dispatch.state = "failed";
-    r.state = "open";
+    r.state = r.details.hold ? "blocked" : "open";
     await save(tx, s, r, now);
     await audit(tx, s, r, now, "expired_reservation", { dispatchId: dispatch.id });
     return { task: await load(tx, s, r.id) };

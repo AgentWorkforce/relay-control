@@ -244,6 +244,41 @@ async function pinnedReader(github: TaskGithub, scope: Repo) {
   return { read, repo, token };
 }
 
+// An open-only watch cannot see a final push followed by a merge. Fetch the
+// exact PR independently of the submitted review, including after closure.
+export type PullProof = Repo & {
+  pullNumber: number; head: string; branch: string; prState: "open" | "draft" | "closed" | "merged";
+};
+const pullSnapshot = z.object({
+  number, state: z.enum(["open", "closed"]), merged: z.boolean(), draft: z.boolean(),
+  head: z.object({ sha: githubInput.shape.sha.unwrap(), ref: z.string().min(1).max(1024) }),
+  base: z.object({ repo: z.object({ id: number, full_name: z.string() }) }),
+});
+
+export async function readLedgerPull(context: McpContext, scope: Repo, pullNumber: number):
+  Promise<{proof: PullProof} | {error: string}> {
+  if (context.workspace.id !== scope.workspaceId || !number.safeParse(pullNumber).success)
+    return {error: "invalid_github_request"};
+  const {workspaceId,repo,repoId} = scope;
+  const pin = {workspaceId,repo,repoId};
+  const scoped = context.shepherdGithub?.(pin);
+  if (scoped && !scoped.allowed) return {error: "shepherd_repo_denied"};
+  const github = scoped ?? context.taskGithub;
+  if (!github) return {error: "github_unavailable"};
+  try {
+    const reader = await pinnedReader(github, pin);
+    if (!reader) return {error: "github_repo_mismatch"};
+    const pr = pullSnapshot.parse(await reader.read("/pulls/" + pullNumber));
+    if (pr.number !== pullNumber || String(pr.base.repo.id) !== repoId ||
+        pr.base.repo.full_name !== reader.repo.full_name || (pr.merged && pr.state !== "closed"))
+      return {error: "github_repo_mismatch"};
+    const prState = pr.merged ? "merged" : pr.state === "closed" ? "closed" : pr.draft ? "draft" : "open";
+    return {proof: {...pin, pullNumber, head:pr.head.sha, branch:pr.head.ref, prState}};
+  } catch (error) {
+    return {error: readFailureCode(error)};
+  }
+}
+
 const pullsQuery = `query($id:ID!,$after:String) {
   node(id:$id) { ... on Repository {
     id nameWithOwner

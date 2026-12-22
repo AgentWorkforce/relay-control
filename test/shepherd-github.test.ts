@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import type { McpContext } from "../src/mcp/context.js";
-import { runShepherdGithub } from "../src/shepherd/github.js";
+import { readLedgerPull, runShepherdGithub } from "../src/shepherd/github.js";
 
 const scope = { repo: "sample/repo", repoId: "123", grantId: "not-for-output" };
 const repo = { id: 123, node_id: "R_123", full_name: "Sample/Repo", private: true };
@@ -24,7 +24,7 @@ function fixture(responses: unknown[], credential: string | null = token) {
     },
   };
   const context = { workspace: { id: "current" }, taskGithub } as unknown as McpContext;
-  return { calls, lookups, run: (input: unknown) => runShepherdGithub(context, scope, input) };
+  return { context, calls, lookups, run: (input: unknown) => runShepherdGithub(context, scope, input) };
 }
 
 test("route validation happens before credential access", async () => {
@@ -106,4 +106,24 @@ test("thread evidence pins GraphQL node, pull, head and opaque cursor", async ()
   assert.deepEqual(await fixture([repo, { data: { node: { ...node, id: "other" } } }]).run(req),
     { error: "github_repo_mismatch" });
   assert.deepEqual(await fixture([repo, { data: { node }, errors: [token] }]).run(req), { error: "github_unavailable" });
+});
+
+test("ledger snapshots pin the exact PR, base repository and source head across merges", async () => {
+  const pin = {workspaceId:"current",repo:scope.repo,repoId:scope.repoId};
+  const merged = {number:4,state:"closed",merged:true,draft:false,head:{sha,ref:"feature"},
+    merge_commit_sha:"c".repeat(40),base:{repo}};
+  const f = fixture([repo,merged]);
+  assert.deepEqual(await readLedgerPull(f.context,pin,4),
+    {proof:{...pin,pullNumber:4,head:sha,branch:"feature",prState:"merged"}});
+  assert.deepEqual(f.calls.map(c=>c.url),[base,base+"/pulls/4"]);
+  for (const patch of [{number:5},{base:{repo:{...repo,id:99}}},{state:"open"},{head:{sha:"bad",ref:"feature"}}]) {
+    const invalid = fixture([repo,{...merged,...patch}]);
+    assert.ok("error" in await readLedgerPull(invalid.context,pin,4));
+  }
+  const missing = fixture([repo,new Response(token,{status:404})]);
+  assert.deepEqual(await readLedgerPull(missing.context,pin,4),{error:"github_unavailable"});
+  const denied = fixture([]);
+  denied.context.shepherdGithub = () => ({...denied.context.taskGithub!,allowed:false,optionalReads:[]});
+  assert.deepEqual(await readLedgerPull(denied.context,pin,4),{error:"shepherd_repo_denied"});
+  assert.deepEqual(denied.lookups,[]);
 });

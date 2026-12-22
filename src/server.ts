@@ -204,6 +204,13 @@ const grokRoutines = new GrokRoutines(grokRoutinesOptions(config, {
 const historyPump = mcpOAuthActive(config) && config.mcpOAuth?.eventsEnabled &&
   config.mcpOAuth.pumpEnabled && config.mcpOAuth.shepherds?.some(b => b.historySync)
   ? new HistoryPump(database, config) : null;
+const chatEventsWorker = mcpOAuthActive(config) ? new ChatEventsWorker({
+  pumpEnabled: config.mcpOAuth?.pumpEnabled === true,
+  shepherds: config.mcpOAuth?.shepherds, historyOrigin: config.relayhistoryPublicUrl,
+  database, keyring: config.encryptionKeyring,
+  client: createRelaycastClient({ internalOrigin: config.relaycastUrl, fetchImpl: ownerLockFetch(mcpOAuthTeardownFetch()) }),
+  ...(config.relaygatePublicUrl ? { gate: createRelaycastClient({ internalOrigin: config.relaygatePublicUrl, fetchImpl: ownerLockFetch(mcpOAuthTeardownFetch()) }) } : {}),
+}) : null;
 const shepherdReconciler = mcpOAuthActive(config) && config.mcpOAuth?.eventsEnabled &&
   config.mcpOAuth.pumpEnabled && config.mcpOAuth.shepherds?.length
   ? new ShepherdReconciler(database, config.mcpOAuth.shepherds, config.shepherdReadApp ? shepherdGithub(config.shepherdReadApp, globalThis.fetch) : {
@@ -215,14 +222,7 @@ const shepherdReconciler = mcpOAuthActive(config) && config.mcpOAuth?.eventsEnab
           actor:{kind:"service",subject:"relay-task-pr-state"}})).accessToken;
       } catch { return null; }
     },
-  }) : null;
-const chatEventsWorker = mcpOAuthActive(config) ? new ChatEventsWorker({
-  pumpEnabled: config.mcpOAuth?.pumpEnabled === true,
-  shepherds: config.mcpOAuth?.shepherds, historyOrigin: config.relayhistoryPublicUrl,
-  database, keyring: config.encryptionKeyring,
-  client: createRelaycastClient({ internalOrigin: config.relaycastUrl, fetchImpl: ownerLockFetch(mcpOAuthTeardownFetch()) }),
-  ...(config.relaygatePublicUrl ? { gate: createRelaycastClient({ internalOrigin: config.relaygatePublicUrl, fetchImpl: ownerLockFetch(mcpOAuthTeardownFetch()) }) } : {}),
-}) : null;
+  }, chatEventsWorker?.options) : null;
 // Factory sessions: routes 404 and the worker stays off unless SELFHOST_FACTORY_ENABLED.
 const factory = createFactoryModule({
   config,

@@ -32,6 +32,7 @@ export class McpOAuthConnection {
   private readonly tokenHash: string;
   chatIdentity?: ChatIdentity;
   requireRelayScope = false;
+  ordinaryChatSession?: string;
   private readonly locked = new WeakSet<SqlExecutor>();
 
   constructor(access: McpOAuthAccess, token: string, readonly options: {
@@ -65,6 +66,10 @@ export class McpOAuthConnection {
     [grantId,clientId,resource,principal.sessionId,this.tokenHash,this.options.now?.() ?? new Date(),
       principal.userId,principal.organizationId,principal.workspaceId,this.options.tenancyMode])).rows[0];
     if (!row) throw new McpOAuthAccessRefused();
+    // Fence a racing redemption under the same grant lock as actor selection.
+    if (this.ordinaryChatSession && (await tx.query(
+      "SELECT 1 FROM shepherd_wake_sessions WHERE grant_id=$1 AND session_hash=$2",
+      [grantId, this.ordinaryChatSession])).rows.length) throw new McpOAuthActorRefused();
     const scopes = principal.scopes.filter(scope => row.scopes.includes(scope) && row.grant_scopes.includes(scope));
     if (!scopes.includes(this.options.requiredScope) || (this.requireRelayScope && !scopes.includes(MCP_RELAY_SCOPE)) || principal.pendingHandoff || principal.handoff) {
       throw new McpOAuthAccessRefused();

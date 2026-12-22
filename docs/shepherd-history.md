@@ -50,6 +50,22 @@ capture. Only the live configured identity can authorize an attempt. Grant
 revocation, loss of membership, a different assigned repository, changed
 mode or History origin stops that delivery. Incoming capture is transactional.
 
+The encrypted outbox envelope also pins the original Relaycast workspace ID.
+Control checks the producer's observed ID against both the workspace and the
+named participant at capture. It repeats that comparison at lease issuance,
+Gate authorization and ingest redemption. Rebinding both rows to another
+Relaycast workspace cannot transfer pending records even when the Control
+workspace, grant, participant and chat are unchanged. The envelope stays
+inside Control. Batch bytes and session IDs are unchanged.
+
+Before moving a workspace, finish upgrading all Control pumps and
+introspection replicas and let existing in-flight leases drain. The new
+pump refuses pending records without the original binding, including older
+bare payloads, and clears their encrypted text. Never infer a missing
+binding from the current workspace or replay refused messages. Review
+failed counts before and after the change. Already admitted History remains
+subject to the normal retention and sharing policy.
+
 Delivery checks the current caller’s effective capture policy. Only organization
 owners and admins whose roles appear in `SELFHOST_SHARING_MODE_OVERRIDE_ROLES`
 omit `sharing_mode` and `sharing_mode_since`, including deployment defaults.

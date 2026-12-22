@@ -138,6 +138,7 @@ export type SelfhostConfig = {
    * relayfile pods only). loadConfig requires it. Unset or null turns the endpoint off (404).
    */
   introspectSecret?: string | null;
+  shepherdHistoryRequiresMTLS?: boolean;
   shepherdHistorySecrets?: { gate: string; ingest: string };
   /**
    * General service origins accepted as the introspection `aud`, from
@@ -671,6 +672,7 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     sessionSearchAgentTokens: loadSessionSearchAgentTokens(env),
     sessionReadMintIncludeRole: loadSessionReadMintIncludeRole(env),
     ...introspection,
+    shepherdHistoryRequiresMTLS: env.RELAYCONTROL_INTROSPECTION_CLIENT_CA_FILE !== undefined,
     shepherdHistorySecrets: mcpOAuth?.shepherds?.some(binding => binding.historySync)
       ? loadShepherdHistorySecrets(env, introspection.introspectSecret) : undefined,
     relayhistoryAudiences,

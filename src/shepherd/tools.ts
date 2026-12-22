@@ -1,6 +1,6 @@
 import {observations,watchInput} from "./watch-state.js";
 import { evidenceInput, runShepherdEvidence } from "./evidence.js";
-import { githubInput, runShepherdGithub } from "./github.js";
+import { githubInput, readLedgerPull, runShepherdGithub, type PullProof } from "./github.js";
 import { dispatchInput, runShepherdDispatch } from "./dispatch.js";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
@@ -9,9 +9,9 @@ import type { McpContext } from "../mcp/context.js";
 import { RelayTaskError } from "../mcp/relay-task-input.js";
 import type { ChatEvents, RelayEvent } from "../mcp/chatgpt-events/service.js";
 import { chatIdentityForSession } from "../mcp/chatgpt-events/identities.js";
-import { verifiedMember } from "../mcp/chatgpt-events/replies.js";
+import { applyWorkerReport } from "./reports.js";
 import { assigned, type ShepherdBinding } from "./bindings.js";
-import { ledgerInput, runLedger, recordLedgerReport } from "./ledger.js";
+import { ledgerInput, reviewNeedsProof, runLedger } from "./ledger.js";
 import { memoryInput, runMemory } from "./memory.js";
 
 type Result = Record<string,unknown>;
@@ -80,8 +80,8 @@ export function registerShepherdTools(server:McpServer, context:McpContext, serv
     inputSchema:memoryInput.shape,annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:false},
   },async input=>result(()=>bound((tx,b,now)=>runMemory(tx,b,input,now))));
   server.registerTool("shepherd_ledger",{
-    description:"Manage durable repo tasks. List or get before editing. Create with stable workKey, source, title, doneWhen and nextStep. Use revision for changes. Check independently before close. Never retry uncertain dispatch.",
-    inputSchema:ledgerInput.shape,annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:false},
+    description:"Manage durable repo tasks. List or get before editing. Create with stable workKey, source, title, doneWhen and nextStep. Use revision for changes. For watched pulls submit check.review with the current GitHub PR head and state, even after merge. For branch watches use separate branch and PR tasks. Refresh with head and staleBranch. Check independently before close. Never retry uncertain dispatch.",
+    inputSchema:ledgerInput.shape,annotations:{readOnlyHint:false,destructiveHint:true,openWorldHint:true},
   },async input=>result(async()=>{
     if (input.owner) {
       const allowed = await bound(async()=>({ok:true}));
@@ -89,9 +89,22 @@ export function registerShepherdTools(server:McpServer, context:McpContext, serv
       const roster = await context.relaycast.listAgents("all",{signal:AbortSignal.timeout(5000)});
       if (!roster.some(a=>a.id===input.owner!.id && a.name===input.owner!.name)) return {error:"unknown_owner"};
     }
+    let proof: PullProof | undefined;
+    if (input.action === "check" && input.review) {
+      // Release the OAuth lock for the network call. The write below
+      // revalidates the assignment and compares the caller's revision.
+      const pin = await bound(async (tx,b) => ({b, verify:await reviewNeedsProof(tx,b,input)}));
+      if (pin.error) return pin;
+      const scope = pin.b as ShepherdBinding;
+      if (pin.verify) {
+        const result = await readLedgerPull(context, scope, input.review.pullNumber);
+        if ("error" in result) return result;
+        proof = result.proof;
+      }
+    }
     return bound(async(tx,b,now)=>{
       if (b.mode !== "lead" && ["reserve_dispatch","reassign"].includes(input.action)) return {error:"observe_only"};
-      return projectTasks(tx,b,await runLedger(tx,b,input,now));
+      return projectTasks(tx,b,await runLedger(tx,b,input,now,proof));
     });
   }));
   server.registerTool("shepherd_report",{
@@ -100,26 +113,7 @@ export function registerShepherdTools(server:McpServer, context:McpContext, serv
   },async ({eventId})=>result(()=>bound(async(tx,b,now)=>{
     const event = (await tx.query<{payload:RelayEvent}>(`SELECT payload FROM mcp_chat_events WHERE id=$1 AND grant_id=$2
       AND participant_id=$3 AND agent_name=$4 AND check_subscription_id IS NULL`,[eventId,b.grantId,b.participantId,b.agentName])).rows[0]?.payload;
-    const data=event?.data;
-    if (event?.name!=="relay.message" || !data || data.agent!==b.agentName || typeof data.senderAgentId!=="string"
-      || typeof data.text!=="string" || data.text.length>4096 || typeof data.messageId!=="string"
-      ) return {error:"unverified_report"};
-    const report=z.record(z.string(),z.unknown()).parse(JSON.parse(data.text));
-    // A launched worker need not have a desktop identity. Its ready journal
-    // is evidence only for this task, never general workspace reply consent.
-    if (!await verifiedMember(tx,b.workspaceId,relay,data.senderAgentId)) {
-      const taskId=z.string().uuid().parse(report.taskId);
-      const ready=await tx.query(`SELECT 1 FROM relay_tasks t
-        JOIN shepherd_tasks st ON st.task_id=t.id
-        JOIN relay_spawns sp ON sp.id=t.spawn_id AND sp.workspace_id=t.workspace_id AND sp.user_id=t.created_by_user_id
-        WHERE t.id=$1 AND t.workspace_id=$2 AND t.created_by_user_id=$3 AND t.orchestrator_agent_id=$4
-          AND st.repo_id=$5 AND sp.relaycast_workspace_id=$6 AND sp.worker_id=$7
-          AND t.owner_agent_id=sp.worker_id AND t.owner_spawn_id=sp.id AND sp.state='ready'
-          AND st.details->'dispatch'->>'kind'='spawn'`,
-        [taskId,b.workspaceId,b.userId,b.agentId,b.repoId,relay,data.senderAgentId]);
-      if(!ready.rows.length) return {error:"unverified_report"};
-    }
-    return recordLedgerReport(tx,b,{...report,senderId:data.senderAgentId,messageId:data.messageId},now);
+    return applyWorkerReport(tx,b,relay,event,now);
   })));
 }
 
