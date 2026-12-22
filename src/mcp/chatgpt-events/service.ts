@@ -5,8 +5,7 @@ import { decryptSecret, encryptSecret, hashSecret, secureEqual, type EncryptionK
 import type { Database, SqlExecutor } from "../../database.js";
 import type { McpOAuthConnection } from "../oauth/admission.js";
 import { chatIdentityForSession, chatIdentityStillBound, chatListenKey, MAX_CHAT_NAMES, resolveStickyChatIdentity, type ChatIdentity } from "./identities.js";
-import { ChatEventsError, MCP_EVENTS_ERRORS, throwAtSubscribeStage, type SubscribeStage, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_MESSAGE_EVENT, parseSubscription, senderFilterKey, withoutSelfSenderFilter } from "./protocol.js";
-
+import { ChatEventsError, MCP_EVENTS_ERRORS, throwAtSubscribeStage, type SubscribeStage, CHECK_TTL_MS, DAY_MS, deliveryAttemptLimit, RELAY_MESSAGE_EVENT, parseSubscription, senderFilterKey, withoutSelfSenderFilter } from "./protocol.js";
 import { GITHUB_PULL_REQUEST_EVENT, GITHUB_PULL_REQUEST_NEXT_STEPS } from "./github-pull-request.js";
 import { SLACK_CHANNEL_NAME_REASON, SLACK_MESSAGE_CREATED_EVENT, SLACK_MESSAGE_CREATED_NEXT_STEPS, storedBySlackChannelName } from "./slack-message.js";
 import { MCP_RELAY_SCOPE } from "../oauth/protocol.js";
@@ -49,13 +48,16 @@ export type RelayEvent = {
   recordRef?: { id?: string; url?: string; path?: string };
 };
 
+/** Storage-only routing metadata. Never included in an MCP result or callback. */
+export type StoredRelayEvent = RelayEvent & { providerConnectionId?: string };
+
 type EventRow = {
   seq: string | number;
   id: string;
   participant_id: string;
   agent_name: string;
   created_at: string | Date;
-  payload: RelayEvent;
+  payload: StoredRelayEvent;
   check_subscription_id: string | null;
   check_identity_id: string | null;
 };
@@ -343,26 +345,31 @@ export class ChatEvents {
   private async handover(tx: SqlExecutor, from: string[], target: Subscription | null, now: Date, participant = target?.participant_id) {
     // Transition the source rows first. A sender can claim before this
     // statement or after it, but it cannot claim a row we also copy.
-    const moved = await tx.query<{ event_id: string; attempts: number; check_subscription_id: string | null; sender: string | null }>(
+    const moved = await tx.query<{ event_id: string; attempts: number; check_subscription_id: string | null; sender: string | null; payload: RelayEvent }>(
       `UPDATE mcp_chat_event_deliveries d SET status = 'failed' FROM mcp_chat_events e
         WHERE e.id = d.event_id AND d.subscription_id = ANY($1::text[]) AND d.status = 'pending'
           AND ($2::uuid IS NULL OR e.participant_id = $2)
-        RETURNING d.event_id, d.attempts, e.check_subscription_id, e.payload->'data'->>'from' AS sender`,
+        RETURNING d.event_id, d.attempts, e.check_subscription_id, e.payload, e.payload->'data'->>'from' AS sender`,
       [from, participant ?? null]);
     if (!target) return;
     const filter = withoutSelfSenderFilter(target.sender_filter, target.agent_name);
     const matching = moved.rows.filter(row => !row.check_subscription_id
       && (!filter || (row.sender && senderFilterKey(row.sender) === senderFilterKey(filter))));
     if (!matching.length) return;
-    const byEvent = new Map<string, number>();
-    for (const row of matching) byEvent.set(row.event_id, Math.max(byEvent.get(row.event_id) ?? 0, row.attempts));
-    await tx.query(`INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at, attempts)
-      SELECT id, $2::text, $3::timestamptz, attempts FROM unnest($1::text[], $4::int[]) AS delivery(id, attempts)
-      ON CONFLICT (event_id, subscription_id) DO UPDATE SET status = 'pending',
-        next_attempt_at = EXCLUDED.next_attempt_at,
-        attempts = GREATEST(mcp_chat_event_deliveries.attempts, EXCLUDED.attempts)
-      WHERE mcp_chat_event_deliveries.status = 'failed' AND mcp_chat_event_deliveries.attempts < $5`,
-    [[...byEvent.keys()], target.id, now, [...byEvent.values()], MAX_DELIVERY_ATTEMPTS]);
+    for (const limit of new Set(matching.map(row => deliveryAttemptLimit(row.payload)))) {
+      const byEvent = new Map<string, number>();
+      for (const row of matching) if (deliveryAttemptLimit(row.payload) === limit && row.attempts < limit) {
+        byEvent.set(row.event_id, Math.max(byEvent.get(row.event_id) ?? 0, row.attempts));
+      }
+      if (!byEvent.size) continue;
+      await tx.query(`INSERT INTO mcp_chat_event_deliveries (event_id, subscription_id, next_attempt_at, attempts)
+        SELECT id, $2::text, $3::timestamptz, attempts FROM unnest($1::text[], $4::int[]) AS delivery(id, attempts)
+        ON CONFLICT (event_id, subscription_id) DO UPDATE SET status = 'pending',
+          next_attempt_at = EXCLUDED.next_attempt_at,
+          attempts = GREATEST(mcp_chat_event_deliveries.attempts, EXCLUDED.attempts)
+        WHERE mcp_chat_event_deliveries.status = 'failed' AND mcp_chat_event_deliveries.attempts < $5`,
+      [[...byEvent.keys()], target.id, now, [...byEvent.values()], limit]);
+    }
   }
 
   async retryReplaced(tx: SqlExecutor, grant: string, subId: string, participant: string, now: Date) {
@@ -506,7 +513,8 @@ export class ChatEvents {
       const identity = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
       const event = (await tx.query<EventRow>("SELECT e.*, p.seq FROM mcp_chat_events e JOIN mcp_chat_event_positions p ON p.event_id = e.id WHERE e.id = $1 AND e.grant_id = $2", [eventId, grant])).rows[0];
       if (!event) return null;
-      event.payload = { ...event.payload, cursor: String(event.seq) };
+      const { providerConnectionId: _connection, ...publicPayload } = event.payload;
+      event.payload = { ...publicPayload, cursor: String(event.seq) };
       const protectedInbox = this.shepherds.find(b => b.participantId === event.participant_id);
       if (protectedInbox && (assigned(this.shepherds, oauth, identity) !== protectedInbox ||
         !providerAllowed(protectedInbox, event.payload.name, event.payload.data))) return null;
@@ -580,7 +588,7 @@ export class ChatEvents {
       if (!participant) return { events: [], cursor: input.since ?? null };
       const protectedInbox = this.shepherds.find(b => b.participantId === participant);
       if (protectedInbox && assigned(this.shepherds, oauth, identity) !== protectedInbox) return { events: [], cursor: input.since ?? null };
-      const rows = (await tx.query<{ payload: RelayEvent; seq: string | number }>(`SELECT e.payload, p.seq FROM mcp_chat_events e
+      const rows = (await tx.query<{ payload: StoredRelayEvent; seq: string | number }>(`SELECT e.payload, p.seq FROM mcp_chat_events e
         JOIN mcp_chat_event_positions p ON p.event_id = e.id
         WHERE e.grant_id = $1 AND e.participant_id = $2 AND e.check_subscription_id IS NULL
         ${after === null ? "" : sequence ? "AND p.seq > $4::bigint" : "AND (e.payload->>'timestamp')::timestamptz > $4::timestamptz"}
@@ -588,7 +596,7 @@ export class ChatEvents {
       after === null ? [grant, participant, input.limit] : [grant, participant, input.limit, after])).rows;
       if (after === null) rows.reverse();
       return { events: rows.filter(({ payload }) => !protectedInbox || providerAllowed(protectedInbox, payload.name, payload.data)).map(row => {
-        const { detail, recordRef: _recordRef, ...event } = row.payload;
+        const { detail, recordRef: _recordRef, providerConnectionId: _connection, ...event } = row.payload;
         return { ...event, cursor: String(row.seq), text: detail?.text ?? event.data.text ?? null };
       }), cursor: rows.length ? String(rows.at(-1)!.seq) : input.since ?? null };
 

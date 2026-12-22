@@ -1,9 +1,10 @@
+import type { ShepherdGithub } from "./read-app.js";
 import { checkpoint, saveBatch, type WatchBatch } from "./watch-state.js";
 import { scanGithub, type WatchScan } from "./watch.js";
 import type { TaskGithub } from "../mcp/relay-task-github.js";
 import { hashSecret } from "../crypto.js";
 import type { Database, SqlExecutor } from "../database.js";
-import { hasOtherSenderFilter, shepherdWakeData } from "../mcp/chatgpt-events/protocol.js";
+import { hasOtherSenderFilter, SHEPHERD_DELIVERY_ALERT_MS, shepherdWakeData } from "../mcp/chatgpt-events/protocol.js";
 import { providerAllowed, relayEvent } from "../mcp/chatgpt-events/service.js";
 import type { ShepherdBinding } from "./bindings.js";
 import { sweepLedger } from "./ledger.js";
@@ -38,12 +39,15 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
   const failed = (await tx.query<{id:string; name:string; data:Record<string,unknown>; arguments:Record<string,unknown>}>(`
     SELECT e.id,s.event_name AS name,s.arguments,e.payload->'data' AS data FROM mcp_chat_events e
     JOIN mcp_chat_event_deliveries d ON d.event_id=e.id
+    LEFT JOIN mcp_chat_event_failures failure ON failure.event_id=e.id
     JOIN mcp_chat_event_subscriptions s ON s.id=d.subscription_id
     WHERE e.grant_id=$1 AND e.participant_id=$2 AND s.grant_id=$1 AND s.participant_id=$2
       AND s.chat_identity_id=$3 AND s.status='active' AND NOT s.retired AND s.refresh_before>$4
-      AND d.status='failed' AND NOT EXISTS (SELECT 1 FROM mcp_chat_event_deliveries other
+      AND (d.status='failed' OR (d.status IN ('pending','sending') AND failure.first_failed_at <= $5
+        AND NOT coalesce(e.payload->>'name' = 'relay.message' AND e.payload->'data'->'shepherdWake' = 'true'::jsonb, false)))
+      AND NOT EXISTS (SELECT 1 FROM mcp_chat_event_deliveries other
         WHERE other.event_id=e.id AND other.status='delivered')
-    ORDER BY e.created_at DESC,e.id LIMIT 50`, [b.grantId, b.participantId, b.identityId, now])).rows;
+    ORDER BY e.created_at DESC,e.id LIMIT 50`, [b.grantId, b.participantId, b.identityId, now, new Date(+now-SHEPHERD_DELIVERY_ALERT_MS)])).rows;
   const health = failed.length ? "delivery_failed" : "ok";
   const sweep = await sweepLedger(tx, b, now);
   let queued = 0;
@@ -79,10 +83,10 @@ export class ShepherdReconciler {
   private readonly controller = new AbortController();
 
   constructor(private readonly database: Database, private readonly bindings: readonly ShepherdBinding[],
-    private readonly github?:TaskGithub) {}
+    private readonly github?:TaskGithub | ShepherdGithub) {}
 
   private async poll(b:ShepherdBinding, at:Date): Promise<Result | undefined> {
-    const github=this.github;
+    const github=typeof this.github === "function" ? this.github(b) : this.github;
     if(!github || !b.workflow) return;
     const prior=await checkpoint(this.database,b);
     if(prior?.checked_at && +new Date(prior.checked_at)>+at-PERIOD) return;

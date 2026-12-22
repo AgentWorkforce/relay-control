@@ -28,6 +28,17 @@ const completeEnv = {
   SELFHOST_ENCRYPTION_KEY: "00".repeat(32),
 };
 
+test("disabled OAuth or Events leaves dormant shepherd signing inputs untouched", () => {
+  const env = {
+    ...completeEnv, SELFHOST_MCP_EVENTS: "on",
+    SELFHOST_SHEPHERD_GITHUB_APP_PRIVATE_KEY_FILE: "/missing-key",
+    SELFHOST_SHEPHERD_GITHUB_APP_ALLOWLIST: "invalid",
+  };
+  assert.equal(loadConfig({ ...env, SELFHOST_MCP_EVENTS: "off" }).shepherdReadApp, null);
+  assert.equal(loadConfig({ ...env, SELFHOST_MCP_OAUTH: "off" }).shepherdReadApp, null);
+  assert.throws(() => loadConfig(env), /SELFHOST_SHEPHERD_GITHUB_APP/);
+});
+
 test("approval environment defaults to production and validates stage names", () => {
   assert.equal(issuingApprovalEnvironment(completeEnv), "production");
   assert.equal(issuingApprovalEnvironment({ ...completeEnv, SELFHOST_ENVIRONMENT: "staging" }), "staging");

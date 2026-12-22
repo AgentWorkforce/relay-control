@@ -105,6 +105,7 @@ export const CONTROL_TABLES: readonly string[] = [
   "mcp_attestation_handoffs",
   "mcp_attestation_tool_uses",
   "mcp_chat_event_deliveries",
+  "mcp_chat_event_failures",
   "mcp_chat_event_subscriptions",
   "mcp_chat_events",
   "mcp_chat_event_positions",
