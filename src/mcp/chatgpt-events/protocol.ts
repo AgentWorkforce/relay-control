@@ -1,16 +1,20 @@
 import { createHmac } from "node:crypto";
 import { chatGptCallbackHost } from "./callback-policy.js";
 import { hashSecret } from "../../crypto.js";
-import { GITHUB_PULL_REQUEST_EVENT, parseGitHubPullRequestArguments } from "./github-pull-request.js";
+import { GITHUB_PULL_REQUEST_EVENT } from "./github-pull-request.js";
 import { SLACK_MESSAGE_CREATED_EVENT, parseSlackMessageCreatedArguments } from "./slack-message.js";
 
 import { NOTION_PAGE_UPDATED_EVENT, parseNotionPageUpdatedArguments } from "./notion-page.js";
+
+import { GITHUB_ISSUE_EVENT } from "./github-issue.js";
+import { GITHUB_BRANCH_EVENT } from "./github-branch.js";
+import { githubEventType } from "./github-events.js";
 
 export const CHATGPT_EVENTS_PATH = "/api/v1/mcp/relay-events";
 export const RELAY_MESSAGE_EVENT = "relay.message";
 export const RELAY_CHANNEL_MESSAGE_EVENT = "relay.channel_message";
 export type ChatEventName = typeof RELAY_MESSAGE_EVENT | typeof RELAY_CHANNEL_MESSAGE_EVENT
-  | typeof GITHUB_PULL_REQUEST_EVENT | typeof SLACK_MESSAGE_CREATED_EVENT | typeof NOTION_PAGE_UPDATED_EVENT;
+  | typeof GITHUB_PULL_REQUEST_EVENT | typeof GITHUB_ISSUE_EVENT | typeof GITHUB_BRANCH_EVENT | typeof SLACK_MESSAGE_CREATED_EVENT | typeof NOTION_PAGE_UPDATED_EVENT;
 // Cloud's durable webhook retry schedule, following each failed attempt.
 export const RETRY_BACKOFF_SECONDS = [5, 30, 120, 600, 1800, 3600, 7200, 14_400, 28_800, 43_200, 86_400] as const;
 export const MAX_DELIVERY_ATTEMPTS = RETRY_BACKOFF_SECONDS.length + 1;
@@ -93,7 +97,7 @@ export function parseSubscription(params: Record<string, unknown>, requireSecret
   try {
   const name = params.name;
   if (typeof name !== "string") throw new ChatEventsError("name is required.");
-  if (name !== RELAY_MESSAGE_EVENT && name !== GITHUB_PULL_REQUEST_EVENT && name !== SLACK_MESSAGE_CREATED_EVENT && name !== NOTION_PAGE_UPDATED_EVENT) {
+  if (name !== RELAY_MESSAGE_EVENT && !githubEventType(name) && name !== SLACK_MESSAGE_CREATED_EVENT && name !== NOTION_PAGE_UPDATED_EVENT) {
     throw new ChatEventsError("No event by that name. events/list returns the events this server offers.",
       MCP_EVENTS_ERRORS.notFound, { kind: "event", name });
   }
@@ -102,7 +106,7 @@ export function parseSubscription(params: Record<string, unknown>, requireSecret
   let filters: Record<string, unknown> = {};
   if (name !== RELAY_MESSAGE_EVENT) {
     try {
-      filters = name === GITHUB_PULL_REQUEST_EVENT ? parseGitHubPullRequestArguments(args)
+      filters = githubEventType(name) ? githubEventType(name)!.parseArguments(args)
         : name === NOTION_PAGE_UPDATED_EVENT ? parseNotionPageUpdatedArguments(args) : parseSlackMessageCreatedArguments(args);
     } catch (error) {
       throw new ChatEventsError(error instanceof Error ? error.message : "Invalid subscription arguments.");

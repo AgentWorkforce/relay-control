@@ -7,7 +7,9 @@ import { enrolHostedAtGate, freshAtGate } from "../hosted-gate.js";
 import { underOwnerLock } from "../owner-lock-deadline.js";
 import { deliveryRetryDelay, MAX_EVENT_BODY_BYTES, hasOtherSenderFilter, senderFilterKey, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_CHANNEL_MESSAGE_EVENT } from "./protocol.js";
 import { ChatEvents, relayEvent, type RelayEvent } from "./service.js";
-import { GITHUB_PULL_REQUEST_EVENT, matchesGitHubPullRequestFilter, type GitHubPullRequestEvent } from "./github-pull-request.js";
+import { githubEventType } from "./github-events.js";
+import type { GitHubEvent } from "./github-event-common.js";
+import type { ChatEventName } from "./protocol.js";
 import { SLACK_MESSAGE_CREATED_EVENT, matchesSlackMessageCreatedFilter, type SlackMessageCreatedEvent } from "./slack-message.js";
 import { truncateEventText } from "./event-text.js";
 import { withinChannelLimit } from "./channel-policy.js";
@@ -58,12 +60,11 @@ const PAGE = 30;
 const REQUEST_TIMEOUT_MS = 5_000;
 
 export async function ingestProviderEvent(database: Database, workspaceId: string, now: Date,
-  input: { name: typeof GITHUB_PULL_REQUEST_EVENT; event: GitHubPullRequestEvent }
+  input: { name: Extract<ChatEventName, `github.${string}`>; event: GitHubEvent }
     | { name: typeof SLACK_MESSAGE_CREATED_EVENT; event: SlackMessageCreatedEvent }
     | { name: typeof NOTION_PAGE_UPDATED_EVENT; event: NonNullable<ReturnType<typeof notionPageUpdatedEventFrom>> }) {
   const { name, event } = input;
-  const matches = name === GITHUB_PULL_REQUEST_EVENT ? matchesGitHubPullRequestFilter
-    : name === NOTION_PAGE_UPDATED_EVENT ? matchesNotionPageUpdatedFilter : matchesSlackMessageCreatedFilter;
+  const matches = githubEventType(name)?.matches ?? (name === NOTION_PAGE_UPDATED_EVENT ? matchesNotionPageUpdatedFilter : matchesSlackMessageCreatedFilter);
   return database.transaction(async tx => {
     const grants = (await tx.query<{ id: string }>(`SELECT id FROM mcp_oauth_grants WHERE id IN (
       SELECT g.id FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND g.workspace_id = $2 AND s.event_name = $3)

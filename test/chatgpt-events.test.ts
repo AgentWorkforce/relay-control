@@ -421,7 +421,7 @@ test("verified provider envelopes deliver filtered GitHub and Slack events to th
   const f = await fixture(t);
   await f.name("work");
   const names = (await f.rpc("events/list")).events.map((event: { name: string }) => event.name);
-  assert.deepEqual(names, ["relay.message", "github.pull_request", "slack.message.created", "notion.page.updated"]);
+  assert.deepEqual(names, ["relay.message", "github.pull_request", "github.issue", "github.branch", "slack.message.created", "notion.page.updated"]);
   const delivery = { url: "https://connectors.api.openai.com/providers", secret: WEBHOOK_SECRET };
   const github = "github.pull_request";
   const slack = "slack.message.created";
@@ -998,4 +998,36 @@ test("subscription replay pages 500 events and reports history outside its seven
   assert.equal(next.truncated, true, "expired retained history remains a gap");
   assert.equal(await count(), 505);
   assert.equal(Number(next.cursor), 1, "the first in-window event remains unsettled");
+});
+
+test("GitHub issue and branch subscriptions match Cloud defaults and reach a named chat", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  const delivery = { url: "https://connectors.api.openai.com/github-more", secret: WEBHOOK_SECRET };
+  await f.rpc("events/subscribe", { name: "github.issue", arguments: { repo: "ACME/Repo", issueNumber: 12 }, delivery }, "work");
+  await f.rpc("events/subscribe", { name: "github.branch", arguments: { repo: "acme/repo", branchPrefix: "feature/*" }, delivery }, "work");
+  const post = async (name: string, eventType: string, payload: object, deliveryId: string) => {
+    const response = await fetch(f.base + PROVIDER_EVENTS_PATH, { method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${PROVIDER_TOKEN}` },
+      body: JSON.stringify({ name, workspaceId: f.owner.workspaceId, eventType, payload, deliveryId }) });
+    assert.equal(response.status, 202);
+    return response.json();
+  };
+  const repository = { full_name: "Acme/Repo" };
+  const issue = { repository, action: "opened", sender: { login: "developer" }, issue: { number: 12, title: "Issue", body: "issue details" } };
+  assert.deepEqual(await post("github.issue", "issues.opened", issue, "issue-1"), { queued: 1 });
+  assert.deepEqual(await post("github.issue", "issues.opened", issue, "issue-1"), { queued: 0 });
+  assert.deepEqual(await post("github.issue", "issues.opened", { ...issue, issue: { ...issue.issue, pull_request: { url: "a pull" } } }, "not-issue"), { queued: 0 });
+  const branch = { repository, created: true, deleted: false, ref: "refs/heads/feature/test", after: "a".repeat(40), before: "0".repeat(40), sender: { login: "developer" } };
+  assert.deepEqual(await post("github.branch", "push", { ...branch, created: false }, "updated"), { queued: 0 });
+  assert.deepEqual(await post("github.branch", "push", { ...branch, ref: "refs/tags/v1" }, "tag"), { queued: 0 });
+  assert.deepEqual(await post("github.branch", "push", branch, "branch-1"), { queued: 1 });
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(wake => wake.name).sort(), ["github.branch", "github.issue"]);
+  for (const wake of f.callbacks) {
+    const event = await f.get(wake.eventId, "work");
+    assert.equal(event.data.agent, NAMED);
+    assert.match(event.nextSteps, /untrusted data/);
+    assert.equal(event.data.repo, "Acme/Repo");
+  }
 });

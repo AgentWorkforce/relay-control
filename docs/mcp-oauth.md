@@ -405,13 +405,18 @@ The endpoint remains absent without the credential. This contract requires
 an upstream publisher. Enabling the credential does not create or configure
 GitHub or Slack webhook subscriptions.
 
-- GitHub sends `{ workspaceId, name: "github.pull_request", eventType, payload, deliveryId? }`.
+- GitHub sends `{ workspaceId, name, eventType, payload, deliveryId? }` with name
+  `github.pull_request`, `github.issue` or `github.branch`. These share the same
+  verified GitHub ingress seam. Issue subscriptions exclude pull requests;
+  branch subscriptions consume push events, ignore tags and default to newly
+  created branches. Request `actions` explicitly for updates/deletions; filter
+  by exact `branch` or `branchPrefix` (including a trailing `*`).
 - Slack sends `{ workspaceId, name: "slack.message.created", connectionId, record, deliveryId? }`.
   The `mention: true` subscription filter matches native `app_mention` / `app.mention`
   events in `record._webhook.eventType`, with optional `connectionId` isolation.
 - Notion sends `{ workspaceId, name: "notion.page.updated", connectionId, eventType, record, deliveryId?, timestamp? }`.
   Supported native event types are page.created, page.content_updated,
-  page.properties_updated, page.moved, page.undeleted, page.locked and page.unlocked.
+  page.properties_updated, page.moved and page.undeleted.
   Subscribe with `page` (UUID or Notion URL), `database` (UUID), or both; optional
   `connectionId` restricts the connected account. Publishers supply a delivery ID
   or a stable last-edited timestamp so retries deduplicate.

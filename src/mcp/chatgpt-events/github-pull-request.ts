@@ -1,7 +1,20 @@
-import { createHash } from "node:crypto";
-import { truncateEventText } from "./event-text.js";
+import {
+  GitHubEventArgumentError, SUMMARY_CHARS, body, id, integer, login, parseActionsArgument, parseNumberArgument, parseRepoArgument,
+  record, refuseUnknownArguments, repoOf, sourceIdOf, summarize, text, timestamp, type GitHubEvent, type GitHubWebhookInput,
+} from "./github-event-common.js";
 
-// Normalization and discovery contract from Cloud at 233ab290.
+// github.pull_request: GitHub pull request activity as an MCP Event.
+//
+//   GitHub ──▶ Nango forward / direct webhook route ──normalize──▶ webhook consumer
+//     registry ("mcp-events-github") ──▶ mcp_events (one row per subscribed inbox)
+//     + mcp_event_deliveries ──pump──▶ signed Standard Webhooks POST
+//
+// Like relay.message, the delivered event is thin (ids, a short summary); the
+// agent reads the normalized pull request, review or comment with get_event.
+// Events are matched only to subscriptions of the workspace whose GitHub
+// connection received the webhook, so a subscription can never see another
+// workspace's repositories.
+
 export const GITHUB_PULL_REQUEST_EVENT = "github.pull_request";
 
 /** Kept short for the same reason as RELAY_MESSAGE_DESCRIPTION: ChatGPT drops long event descriptions. */
@@ -10,12 +23,6 @@ export const GITHUB_PULL_REQUEST_DESCRIPTION =
 
 export const GITHUB_PULL_REQUEST_KINDS = ["pull_request", "pull_request_review", "pull_request_review_comment", "issue_comment"] as const;
 export type GitHubPullRequestKind = typeof GITHUB_PULL_REQUEST_KINDS[number];
-
-const SUMMARY_CHARS = 200;
-/** Bodies kept in an event's detail; a longer one is cut, and GitHub holds the rest. */
-const BODY_CHARS = 16_000;
-const REPO_PATTERN = /^[A-Za-z0-9_.-]{1,100}\/[A-Za-z0-9_.-]{1,100}$/;
-const ACTION_PATTERN = /^[a-z_]{1,40}$/;
 
 export const GITHUB_PULL_REQUEST_EVENT_DEFINITION = {
   name: GITHUB_PULL_REQUEST_EVENT,
@@ -62,45 +69,27 @@ export type GitHubPullRequestArguments = {
   actions?: string[];
 };
 
-export class GitHubPullRequestArgumentError extends Error {}
-
 /**
  * Canonical subscription arguments: the repo lowercased (GitHub names are
  * case-insensitive) and filter lists sorted, so the same request always maps
  * to the same subscription id.
  */
 export function parseGitHubPullRequestArguments(raw: Record<string, unknown>): GitHubPullRequestArguments {
-  const unknown = Object.keys(raw).filter((key) => !["repo", "pullNumber", "events", "actions"].includes(key));
-  if (unknown.length) throw new GitHubPullRequestArgumentError(`Unknown argument: ${unknown[0]}.`);
-  const repo = typeof raw.repo === "string" ? raw.repo.trim().replace(/^https:\/\/github\.com\//i, "").replace(/\/+$/, "") : "";
-  if (!REPO_PATTERN.test(repo)) throw new GitHubPullRequestArgumentError("arguments.repo must be a repository as owner/name.");
-  const args: GitHubPullRequestArguments = { repo: repo.toLowerCase() };
-  if (raw.pullNumber !== undefined && raw.pullNumber !== null) {
-    const pullNumber = typeof raw.pullNumber === "string" && /^\d{1,10}$/.test(raw.pullNumber.trim()) ? Number(raw.pullNumber.trim()) : raw.pullNumber;
-    if (typeof pullNumber !== "number" || !Number.isSafeInteger(pullNumber) || pullNumber < 1) {
-      throw new GitHubPullRequestArgumentError("arguments.pullNumber must be a positive integer.");
-    }
-    args.pullNumber = pullNumber;
-  }
+  refuseUnknownArguments(raw, ["repo", "pullNumber", "events", "actions"]);
+  const args: GitHubPullRequestArguments = { repo: parseRepoArgument(raw.repo) };
+  const pullNumber = parseNumberArgument(raw.pullNumber, "pullNumber");
+  if (pullNumber !== undefined) args.pullNumber = pullNumber;
   if (raw.events !== undefined && raw.events !== null) {
     if (!Array.isArray(raw.events) || !raw.events.length
       || raw.events.some((kind) => !(GITHUB_PULL_REQUEST_KINDS as readonly unknown[]).includes(kind))) {
-      throw new GitHubPullRequestArgumentError(`arguments.events must be a non-empty list of: ${GITHUB_PULL_REQUEST_KINDS.join(", ")}.`);
+      throw new GitHubEventArgumentError(`arguments.events must be a non-empty list of: ${GITHUB_PULL_REQUEST_KINDS.join(", ")}.`);
     }
     args.events = [...new Set(raw.events as GitHubPullRequestKind[])].sort();
   }
-  if (raw.actions !== undefined && raw.actions !== null) {
-    if (!Array.isArray(raw.actions) || !raw.actions.length || raw.actions.length > 20
-      || raw.actions.some((action) => typeof action !== "string" || !ACTION_PATTERN.test(action.trim().toLowerCase()))) {
-      throw new GitHubPullRequestArgumentError("arguments.actions must be a non-empty list of GitHub action names.");
-    }
-    args.actions = [...new Set((raw.actions as string[]).map((action) => action.trim().toLowerCase()))].sort();
-  }
+  const actions = parseActionsArgument(raw.actions);
+  if (actions) args.actions = actions;
   return args;
 }
-
-/** The fields of a stored event's `data` that subscription filters read. */
-export type GitHubPullRequestMatchFields = { repo: string; pullNumber: number; event: string; action: string | null };
 
 function actionMatches(filter: readonly string[], action: string | null) {
   return action !== null && (filter.includes(action) || (action === "merged" && filter.includes("closed")));
@@ -115,52 +104,6 @@ export function matchesGitHubPullRequestFilter(args: Record<string, unknown>, da
 }
 
 /** SQL twin of matchesGitHubPullRequestFilter over mcp_events.data, for replay on subscribe. */
-export type GitHubWebhookInput = {
-  workspaceId: string;
-  /** `<x-github-event>.<action>`, e.g. pull_request.opened. */
-  eventType: string;
-  payload: Record<string, unknown>;
-  deliveryId?: string | null;
-};
-
-export type GitHubPullRequestEvent = {
-  sourceId: string;
-  occurredAt: Date | null;
-  match: GitHubPullRequestMatchFields;
-  /** The thin event payload, without `agent` (added per inbox). */
-  data: Record<string, unknown>;
-  detail: Record<string, unknown>;
-};
-
-const record = (value: unknown): Record<string, unknown> | null =>
-  value && typeof value === "object" && !Array.isArray(value) ? (value as Record<string, unknown>) : null;
-const text = (value: unknown): string | null => typeof value === "string" ? value : null;
-const integer = (value: unknown): number | null => typeof value === "number" && Number.isSafeInteger(value) ? value : null;
-const id = (value: unknown): string | number | null => typeof value === "string" || integer(value) !== null ? value as string | number : null;
-const body = (value: unknown): string | null => typeof value === "string" ? truncateEventText(value, BODY_CHARS, "…") : null;
-const login = (value: unknown) => text(record(value)?.login);
-
-/** JSON with object keys sorted, so equal payloads hash equally whatever their key order. */
-function canonicalJson(value: unknown): string {
-  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
-  const object = record(value);
-  if (object) return `{${Object.keys(object).sort().map((key) => `${JSON.stringify(key)}:${canonicalJson(object[key])}`).join(",")}}`;
-  return JSON.stringify(value) ?? "null";
-}
-
-function summarize(value: string): string {
-  const flat = value.replace(/\s+/g, " ").trim();
-  return truncateEventText(flat, SUMMARY_CHARS, "…");
-}
-
-function timestamp(...values: unknown[]): Date | null {
-  for (const value of values) {
-    if (typeof value !== "string") continue;
-    const at = new Date(value);
-    if (!Number.isNaN(at.getTime())) return at;
-  }
-  return null;
-}
 
 /** True for the webhook kinds github.pull_request carries (an issue_comment only on a pull request). */
 export function isGitHubPullRequestWebhook(eventType: string, payload: Record<string, unknown>): boolean {
@@ -182,16 +125,14 @@ function verb(kind: GitHubPullRequestKind, action: string | null, review: Record
 
 /**
  * The github.pull_request event for one normalized GitHub webhook, or null
- * when the webhook is not pull request activity. `sourceId` is the GitHub
- * delivery id, so the Nango forward and the direct route dedupe one delivery.
+ * when the webhook is not pull request activity.
  */
-export function githubPullRequestEventFrom(input: GitHubWebhookInput): GitHubPullRequestEvent | null {
+export function githubPullRequestEventFrom(input: GitHubWebhookInput): GitHubEvent | null {
   const { payload } = input;
   if (!isGitHubPullRequestWebhook(input.eventType, payload)) return null;
   const kind = input.eventType.split(".")[0] as GitHubPullRequestKind;
-  const repository = record(payload.repository);
-  const repo = text(repository?.full_name);
-  if (!repo || !REPO_PATTERN.test(repo)) return null;
+  const repo = repoOf(payload);
+  if (!repo) return null;
   const issue = record(payload.issue);
   const pullRequest = record(payload.pull_request);
   const review = record(payload.review);
@@ -211,21 +152,15 @@ export function githubPullRequestEventFrom(input: GitHubWebhookInput): GitHubPul
   const mainText = kind === "pull_request" ? body(pull?.body) : body(subject?.body);
   const headline = `${actor ?? "someone"} ${verb(kind, action, review)} ${kind === "pull_request" ? "pull request " : ""}${repo}#${pullNumber}${title ? ` "${title}"` : ""}`;
   const summary = summarize(mainText && kind !== "pull_request" ? `${headline}: ${mainText}` : headline);
-  // Without a delivery id, the whole payload is the key: distinct deliveries
-  // (two labels added in one second) differ somewhere, and the same delivery
-  // through both ingress paths hashes the same.
-  const sourceId = input.deliveryId?.trim()
-    ? `github:${input.deliveryId.trim()}`
-    : `github:${createHash("sha256").update(canonicalJson([input.eventType, payload])).digest("hex").slice(0, 40)}`;
   const head = record(pullRequest?.head);
   const base = record(pullRequest?.base);
   return {
-    sourceId,
-    // A deletion or dismissal does not carry the action timestamp on the
-    // old object. Use the trusted publisher delivery's arrival time instead.
+    sourceId: sourceIdOf(input),
+    // A dismissal/deletion carries the old object's time, not this action's.
+    // Preserve the established publisher-arrival fallback until Cloud's
+    // registry refactor retains the same guard.
     occurredAt: action === "dismissed" || action === "deleted" ? null
       : timestamp(subject?.updated_at, review?.submitted_at, subject?.created_at, pull?.updated_at),
-    match: { repo, pullNumber, event: kind, action },
     data: { repo, pullNumber, event: kind, action, actor, title, url, summary },
     detail: {
       repo, pullNumber, event: kind, action, githubEvent: input.eventType, deliveryId: input.deliveryId ?? null, actor,
