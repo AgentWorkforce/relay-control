@@ -2971,16 +2971,22 @@ setTimeout(poll,${Math.max(1, started.intervalSeconds) * 1_000});
         throw new HttpError(403, "csrf_rejected", "Cross-origin request refused");
       }
       const token = controlSessionToken(request.headers.cookie);
-      if (token && await store.revokeBrowserSession(token)) {
-        // Best effort and bounded, as for POST /api/v1/auth/token/revoke.
-        const signal = AbortSignal.timeout(messagingDeps.signOutRevokeTimeoutMs ?? SIGN_OUT_REVOKE_TIMEOUT_MS);
-        await sweepDeviceRevocations(messagingDeps, undefined, { signal }).catch(() => undefined);
-      }
+      // Only a browser session is revoked; a CLI or Desktop token presented
+      // as the cookie is left alone, and its cookie is still cleared.
+      const revoked = token ? await store.revokeBrowserSession(token) : null;
       response.writeHead(204, {
         "set-cookie": clearCookie(SESSION_COOKIE, "/cloud"),
         "cache-control": "no-store",
       });
       response.end();
+      if (revoked) {
+        // After the answer, never before it: the sweep's database work has no
+        // deadline of its own. The signal bounds its Relaycast calls; a row
+        // it does not finish stays pending for a later sweep (the next
+        // sign-out, or the organization's next messaging credential request).
+        const signal = AbortSignal.timeout(messagingDeps.signOutRevokeTimeoutMs ?? SIGN_OUT_REVOKE_TIMEOUT_MS);
+        void sweepDeviceRevocations(messagingDeps, undefined, { signal }).catch(() => undefined);
+      }
       return;
     }
 

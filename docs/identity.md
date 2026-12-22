@@ -1968,12 +1968,25 @@ ignored) and the browser's own `Origin`, exactly like
   route never signs out the CLI or Desktop (they use
   `POST /api/v1/auth/token/revoke`).
 - The session the `/cloud` cookie carries is revoked
-  (`revoked_reason = signed_out`). Its row holds the access and the refresh
-  token, so both stop working at once and a copied cookie is dead when
-  replayed. Messaging credentials bound to that session are ended as for
-  `/api/v1/auth/token/revoke`. The person's other sessions, other browsers,
-  the CLI, Desktop (including a Desktop sign-in this browser started) and MCP
-  grants are untouched.
+  (`revoked_reason = signed_out`) if it is a browser session. Its row holds
+  the access and the refresh token, so both stop working at once and a copied
+  cookie is dead when replayed. Messaging credentials bound to that session
+  are ended. The person's other sessions, other browsers, the CLI, Desktop
+  (including a Desktop sign-in this browser started) and MCP grants are
+  untouched.
+- Only a browser session is revoked. A session counts as one when its label
+  is `relay-dashboard` (`/login`) or `Browser sign-in (...)` (OIDC,
+  Microsoft, password, email link, Cloud bridge; a workspace switch keeps it),
+  its scopes are within `cli:auth rth:read rth:sync account` (so a browser
+  session from before the `account` scope still counts), and it has no
+  Desktop handoff, enrollment key or Desktop client telemetry. A CLI, Desktop,
+  handoff or enrollment token planted as the cookie is left alone; the answer
+  is still `204` with the cleared cookie, and nothing is audited.
+- The answer does not wait for Relaycast: the upstream revoke of those
+  messaging credentials starts after the `204` is sent, with the same
+  5-second bound on its Relaycast calls as `/api/v1/auth/token/revoke`.
+  Anything it does not finish stays pending for a later sweep (the next
+  sign-out or the organization's next messaging credential request).
 - The answer is `204` with `Cache-Control: no-store` and
   `Set-Cookie: agent_relay_session=; Path=/cloud; Max-Age=0; Secure; HttpOnly; SameSite=Lax`.
   Cloud's own `agent_relay_session` cookie on `Path=/` is not touched.
@@ -1983,6 +1996,9 @@ ignored) and the browser's own `Origin`, exactly like
   target `session=<id>`) in the session's organization and workspace.
 - Because the revocation is not a workspace switch, it also fences the Cloud
   session bridge: a Cloud sign-in older than the sign-out cannot bridge again.
+  The sign-out takes the person's user lock before it revokes, the lock the
+  bridge sign-in holds while it reads that fence, so a bridge sign-in either
+  commits first or sees the fence.
 
 There is no server-rendered `GET /logout` page. Control's own pages are the
 sign-in forms, which have no signed-in state to leave; the dashboard calls the
