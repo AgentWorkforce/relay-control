@@ -1,8 +1,11 @@
 # Team-scoped sessions
 
 Who may read a session, by team. Design sees Design's sessions and Finance
-sees Finance's; one person can be in several teams. Off for every workspace
-until an owner or admin turns on **team sync** for it.
+sees Finance's; one person can be in several teams. **Team sync** is on for
+every workspace created from now on where relaygate serves per-session
+access, and off for a workspace made before it until an operator, owner or
+admin turns it on
+([Team sync is on for new workspaces](#team-sync-is-on-for-new-workspaces)).
 
 - **Roles** (owner, admin, member, guest) decide what a person may do.
   **Directory groups** and explicit grants decide what they may read.
@@ -47,6 +50,86 @@ plus one **internal members** group of every non-guest member.
 - Tables (migration 0140, expand-only): `organization_team_access_members`,
   `workspace_session_audience`, `workspace_team_directory_groups`,
   `workspace_member_directory_groups`.
+
+## Team sync is on for new workspaces
+
+Things should just work without making a team: a new workspace's sessions
+are shared with its internal members, or with the uploader's one team,
+without anyone turning anything on.
+
+- It applies where relaygate serves per-session access
+  (`sessionAccessConfigured`: the session read API mints reader-kind tokens
+  and `SESSION_READ_API_MCP_READS` is on). There, every product path that
+  creates a workspace (`insertWorkspace`, through `ControlPlaneStore` and
+  `IdentityStore`) writes an explicit `workspace_session_audience` row,
+  `team_sync = true` and `default_audience = 'single_team'`, in the creating
+  transaction. Its history trigger records that row as of creation, so the
+  as-of decision for any session accepted in the workspace reads it.
+- Without per-session access nothing reads team groups, and a direct Reader
+  refuses a team-scoped workspace's work groups (501
+  `team_scoped_sessions`), so a new workspace there gets no row, exactly as
+  before. It does not depend on the `teams` feature: with no teams, the
+  internal-members group alone gives the `single_team` default somewhere to
+  share (an uploader in no team gets the whole workspace).
+- What a new workspace's sessions get under `single_team` (see [Defaults for new sessions](#defaults-for-new-sessions)): an uploader in exactly one team, that team; in several,
+  private; in none, the whole workspace (internal members); a guest, private.
+- The directory renewal visits every enabled directory and every workspace
+  with team sync on, at most `DIRECTORY_RENEW_CONCURRENCY` (4) at a time
+  from a first-come queue, so renewal holds at most a few of the database
+  pool's connections however many workspaces there are; a workspace still
+  queued or running is not queued again. A renewal transaction on a
+  connection that died silently is cut off after 30 s
+  (`DIRECTORY_RENEW_HUNG_MS`): the connection is destroyed and its slot
+  freed. A backlog left at a tick is logged as `[directory] renewal backlog`. A new workspace has no directory
+  until its first sync, which runs at its first renewal and creates the
+  directory, the internal-members group and a group per live team. Until
+  then `teams` is 404 `unknown_team` and `workspace` is
+  `group_directory_unavailable`.
+- A workspace made before this has no row. It reads as team sync off
+  (`GET .../session-audience` answers `teamSync: false`), the renewal does not
+  sync it, and the as-of decision gives its sessions private
+  (`no_setting_history`). Nothing is inferred from a missing row and no
+  history is backfilled, so no session accepted before the switch is ever
+  widened. Changing only `defaultAudience` on such a workspace writes its row
+  with team sync still off.
+- The column default stays `false` (migration 0140) and no migration changes
+  it: a row written by anything other than workspace creation, such as an
+  import or a hand-written insert, must say team sync on to get it.
+- Turning team sync off for a new workspace works as before: its groups are
+  retired, and later sessions are private (`team_sync_off`). Its earlier
+  history is not rewritten.
+- What team sync on means for access changes applies to new workspaces from
+  creation: raw access changes by an installation access admin
+  (`sessionAccessAdmins`) can only narrow, and their resets are refused.
+  Owners and narrowers are unaffected. (`self_team_join` is not a team-sync
+  rule: it applies to every workspace.) Relaygate with team-scoped narrowing
+  (relaygate#68) must already be deployed.
+
+### Operators: switching on an existing workspace
+
+Switch each existing workspace on explicitly, with a user bearer token for
+that workspace held by an owner or admin of its organization (a token for
+another workspace answers 404 `workspace_not_found`, a member's 403):
+
+```sh
+curl -sS -X PATCH "$CONTROL_URL/api/v1/workspaces/$WORKSPACE_ID/session-audience" \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"teamSync": true}'
+# {"teamSync":true,"defaultAudience":"single_team"}
+```
+
+- The PATCH writes the row (and its history at that instant) and syncs the
+  directory at once; the renewal publishes it to relaygate within 10 s.
+  Send `"defaultAudience"` as well to choose `private` or `workspace`
+  instead of `single_team`.
+- It affects only sessions accepted after the PATCH, and only when
+  `SESSION_CREATED_INTAKE_ENABLED` (with `SESSION_AUDIENCE_FENCES_ENABLED`) is
+  on. A session accepted before it keeps its audience: private, or whatever
+  its owner set. With the intake off, a new session stays private until a
+  person sets its audience.
+- `GET` the same path first to see the current setting. Undo with
+  `{"teamSync": false}`, which retires the synced groups (fail closed).
 
 ## Audiences
 
@@ -109,7 +192,8 @@ exists:
     `no_team`.
 - `private`, or `workspace` (internal members).
 - A guest's sessions stay private under every setting.
-- Team sync off: private.
+- Team sync off, or no setting recorded as of the session's acceptance (a
+  workspace made before team sync was on by default): private.
 
 `defaultAudienceFor` resolves it for a person today. Applying it at creation
 is designed in [proposals/session-created-v1-control.md](proposals/session-created-v1-control.md).
