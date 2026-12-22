@@ -31,7 +31,7 @@ type Subscription = { id: string; agent_name: string; status: string; chat_ident
 type Check = { id: string; subscription_id: string; check_trigger: string };
 type Callback = { subscriptionHeader: string | null; path: string; eventId: string; name: string; data: { identityCheck?: boolean; messageId: string } };
 
-async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp"]) {
+async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp"], taskGithubFetch?: typeof fetch) {
   const database = new PGliteDatabase();
   t.after(() => database.close());
   await migrate(database);
@@ -106,7 +106,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
     mcpOAuth: { shepherds, enabled: true, unavailable: null, eventsEnabled: true, pumpEnabled: true, providerEventsToken: PROVIDER_TOKEN, oidc: null },
   };
   const store = new ControlPlaneStore(database, KEYRING, 0, { tenancy: "multi" });
-  const server = createServer(createApp({ config, store, messagingFetch: relayFetch, now: () => now }));
+  const server = createServer(createApp({ config, store, messagingFetch: relayFetch, taskGithubFetch, now: () => now }));
   const base = await listen(server);
   t.after(() => close(server));
   const requestRpc = async (method: string, params: Record<string, unknown> = {}, session?: string) => {
@@ -804,6 +804,29 @@ test("a signed challenge must succeed before subscription and only verified call
   assert.equal(f.verification.count, 2);
   await f.subscribe("different");
   assert.equal(f.verification.count, 3);
+});
+
+test("observation chats read scoped GitHub evidence with launch disabled", async t => {
+  const calls: string[] = [];
+  const f = await fixture(t, undefined, async (url, init) => {
+    calls.push(String(url));
+    assert.equal(init?.redirect, "error");
+    assert.equal(new Headers(init?.headers).has("authorization"), false);
+    return Response.json({ id: 12, full_name: "example/repo", default_branch: "main" });
+  });
+  await f.name("lead", "gpt-repo-example");
+  const tools = async () => (await f.rpc("tools/list", {}, "lead")).tools.map((tool: { name: string }) => tool.name);
+  assert.ok(!(await tools()).includes("shepherd_github"));
+  const { enrollment } = await f.tool("relay_events_status", {}, "lead");
+  f.shepherds.push(...parseShepherds(JSON.stringify([{ ...enrollment, repo: "example/repo", repoId: "12" }])));
+  const names = await tools();
+  assert.ok(names.includes("shepherd_github"));
+  for (const name of ["shepherd_worker", "spawn_relay_agent", "list_relay_tasks"]) assert.ok(!names.includes(name));
+  const request = { name: "shepherd_github", arguments: { action: "repo" } };
+  assert.equal((await f.rpc("tools/call", request, "other")).isError, true);
+  assert.deepEqual(calls, []);
+  assert.equal((await f.tool(request.name, request.arguments, "lead")).evidence.default_branch, "main");
+  assert.deepEqual(calls, ["https://api.github.com/repositories/12"]);
 });
 
 test("shepherd access requires an operator-pinned chat even when two chats have the same grant and Relay name",async t=>{

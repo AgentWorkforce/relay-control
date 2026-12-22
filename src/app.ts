@@ -541,7 +541,7 @@ export function createApp(input: {
   delegationOidcFetch?: typeof fetch;
   /** GitHub's REST API, for resolving a gate's repository ids at registration (tests inject it). */
   delegationGithubFetch?: typeof fetch;
-  /** Relay Tasks PR/CI reads (tests inject a simulated GitHub). */
+  /** Relay Tasks PR/CI and shepherd evidence reads (tests inject a simulated GitHub). */
   taskGithubFetch?: typeof fetch;
   /** RELAYCAST_INTERNAL_SECRET: lets webhook inboxes issue temporary Agent Relay workspaces. */
   relaycastInternalSecret?: string | null;
@@ -973,7 +973,8 @@ export function createApp(input: {
     ...(replicas ? { replicas: replicas.deps } : {}),
     ...(factory.enabled ? { factory: factory.mcp } : {}),
     ...(input.capy ? { capy: input.capy } : {}),
-    ...(features.launch ? { launch: true, taskGithub: {
+    ...(features.launch ? { launch: true } : {}),
+    ...(features.launch || config.mcpOAuth?.eventsEnabled ? { taskGithub: {
       fetchImpl: input.taskGithubFetch ?? globalThis.fetch,
       // The workspace's GitHub connection when it has one; otherwise the public API (public repositories only).
       token: async (workspaceId: string) => {

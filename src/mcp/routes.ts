@@ -229,7 +229,7 @@ export function createMcpHandler(input: {
   launch?: boolean;
   /** PR conditions of redeem_owner_approval; absent, they answer condition_unavailable. */
   delegationGithub?: DelegationDeps["github"];
-  /** Relay Tasks PR/CI state reads; only used with launch. */
+  /** Relay Tasks PR/CI reads with launch, or scoped evidence for assigned Events chats. */
   taskGithub?: McpContext["taskGithub"];
   sessionShares?: SessionShareService;
   /** SELFHOST_FEATURES connect: isolated room store. */
@@ -723,6 +723,12 @@ export function createMcpHandler(input: {
         rpcError(response, 403, -32003, "This endpoint is for ChatGPT connections.");
         return true;
       }
+      // Observation does not require launch. The tool resolves the pinned
+      // identity under the live grant lock before touching GitHub.
+      if (personOnly && input.taskGithub && chatEvents.shepherds.some(binding =>
+        binding.workspaceId === workspace.id && binding.userId === principal.userId && binding.grantId === oauth.access.grantId)) {
+        context.taskGithub = input.taskGithub;
+      }
       const result = await handleChatEventsRpc(headers, body, context, chatEvents);
       const out: Record<string, string> = {};
       result.headers.forEach((value, name) => { out[name] = value; });
@@ -815,7 +821,7 @@ export function createMcpHandler(input: {
         principal, workspace, role: workspace.role, authMode: "cli_login", origin: citationOrigin,
         approvalsPageEnabled: false, endpointUrl: config.publicBaseUrl, desktopCall: { required: false },
         launch: input.launch, members: async () => [], providers: async () => [],
-        ...(input.taskGithub ? { taskGithub: input.taskGithub } : {}),
+        ...(input.launch && input.taskGithub ? { taskGithub: input.taskGithub } : {}),
         readHistory: async () => { throw new Error("History unavailable"); },
         relaycast: {
           listAgents: status => relaycast.listAgents(workspace.relaycastApiKey, status),
