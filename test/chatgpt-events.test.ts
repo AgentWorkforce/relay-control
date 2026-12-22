@@ -839,6 +839,56 @@ test("a version 2 event cannot get round a shepherd assignment", async t => {
   assert.ok(!("leaked" in f.callbacks.find(row => row.path === "/repo")!.data), "nor merged into the event it has");
 });
 
+test("an assigned chat in an rw_ workspace gets only its repository and approved Slack channels", async t => {
+  const f = await providerFixture(t);
+  const [listed, unlisted] = ["C0123456789", "C9999999999"];
+  await f.database.query("UPDATE workspaces SET cloud_relay_workspace_id = 'rw_0a1b2c3d' WHERE id = $1", [f.owner.workspaceId]);
+  await f.name("work");
+  // Subscribed before the assignment, so ingest has to refuse them itself.
+  for (const repo of ["acme/repo", "acme/other"]) await f.sub("github.pull_request", { repo }, repo.slice(5), "work");
+  for (const channelId of [listed, unlisted]) await f.sub("slack.message.created", { channelId }, channelId, "work");
+  const { rows: [pin] } = await f.database.query<{ identityId: string; participantId: string; agentId: string }>(`SELECT i.id AS "identityId",
+    i.participant_id AS "participantId", p.agent_remote_id AS "agentId" FROM mcp_chat_identities i
+    JOIN hosted_relay_participants p ON p.id = i.participant_id WHERE i.grant_id = $1`, [f.owner.grantId]);
+  const [binding] = parseShepherds(JSON.stringify([{ ...pin, grantId: f.owner.grantId, userId: f.owner.userId,
+    workspaceId: f.owner.workspaceId, agentName: NAMED, repo: "acme/repo", repoId: "42" }]));
+  f.shepherds.push(binding!);
+
+  const pr = (repo: string, source: string) => f.post(eventEnvelope("rw_0a1b2c3d",
+    { sourceId: source, fields: { repo, pullNumber: 7, event: "pull_request", action: "opened", messageId: source } }));
+  const slack = (channel: string, source: string) => f.post(eventEnvelope("rw_0a1b2c3d", { name: "slack.message.created", provider: "slack",
+    sourceId: source, fields: { channel, messageId: source } }));
+  const subscribe = async (name: string, args: Record<string, unknown>) => (await f.requestRpc("events/subscribe",
+    { name, arguments: args, delivery: { url: "https://connectors.api.openai.com/new", secret: WEBHOOK_SECRET } }, "work")).error?.message;
+  const queued = (count: number) => [202, { queued: count }];
+  const outside = "This source is outside this shepherd assignment.";
+
+  assert.deepEqual([await pr("acme/repo", "repo"), await pr("acme/other", "other-repo")], [queued(1), queued(0)]);
+  assert.deepEqual(await slack(listed, "no-channels"), queued(0), "an empty allowlist allows no channel");
+  assert.equal(await subscribe("slack.message.created", { channelId: listed }), outside);
+  assert.equal(await subscribe("github.pull_request", { repo: "acme/other" }), outside);
+  assert.equal(await subscribe("github.pull_request", { repo: "acme/repo" }), undefined);
+
+  binding!.slackChannelIds.push(listed);
+  assert.deepEqual([await slack(listed, "listed"), await slack(unlisted, "unlisted")], [queued(1), queued(0)]);
+  assert.equal(await subscribe("slack.message.created", { channelId: listed }), undefined);
+  assert.equal(await subscribe("slack.message.created", { channelId: unlisted }), outside);
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(row => row.data.messageId).sort(), ["listed", "repo"]);
+
+  // Narrowing the assignment also stops what is already queued.
+  f.callbacks.length = 0;
+  f.advance();
+  assert.deepEqual([await pr("acme/repo", "repo-late"), await slack(listed, "slack-late")], [queued(2), queued(2)]);
+  binding!.repo = "acme/other";
+  binding!.slackChannelIds.length = 0;
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks, []);
+
+  assert.equal((await f.post({ ...eventEnvelope("rw_0a1b2c3d"), fields: "no" }))[0], 400);
+  assert.deepEqual(await f.post(eventEnvelope("rw_ffffffff")), [404, { error: "workspace_not_found" }]);
+});
+
 test("a repeat merges into the stored event, and a Slack mention wakes each subscription once in either order", async t => {
   const f = await providerFixture(t);
   await f.name("work");
