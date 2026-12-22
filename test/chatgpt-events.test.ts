@@ -6,6 +6,7 @@ import test from "node:test";
 import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { encryptSecret } from "../src/crypto.js";
+import { deliveryRetryDelay, MAX_DELIVERY_ATTEMPTS } from "../src/mcp/chatgpt-events/protocol.js";
 import { ChatEventsWorker } from "../src/mcp/chatgpt-events/worker.js";
 import { PROVIDER_EVENTS_PATH } from "../src/mcp/chatgpt-events/provider-ingest.js";
 import { createMcpOAuthProtocol } from "../src/mcp/oauth/protocol.js";
@@ -81,7 +82,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
   };
   const cast = createRelaycastClient({ internalOrigin: "http://fake-relay.test", fetchImpl: relayFetch });
   const callbacks: Callback[] = [];
-  const callback = { onSend: async (_event: Callback) => {} };
+  const callback = { status: 202, onSend: async (_event: Callback) => {} };
   const worker = new ChatEventsWorker({ database, keyring: KEYRING, client: cast, now: () => now, fetchImpl: async (input, init) => {
     const path = new URL(String(input)).pathname;
     const headers = new Headers(init?.headers);
@@ -93,7 +94,7 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
     assert.equal(headers.get("webhook-signature"), `v1,${signature}`);
     callbacks.push(event);
     await callback.onSend(event);
-    return new Response(null, { status: 202 });
+    return new Response(null, { status: callback.status });
   } });
   const config: SelfhostConfig = {
     databaseUrl: "unused", publicBaseUrl: ORIGIN, dashboardUrl: ORIGIN,
@@ -819,4 +820,47 @@ test("MCP Events subscription errors match the Cloud protocol fixtures", async t
     }
   }
   assert.equal(f.verification.count, 0, "invalid subscriptions never contact a callback");
+});
+
+test("receiver 413 fails one delivery while 410 stops its whole subscription", async t => {
+  const f = await fixture(t);
+  const sub = await f.subscribe("terminal");
+  await f.dm(DEFAULT_AGENT, "first");
+  f.callback.status = 413;
+  await f.worker.runOnce();
+  assert.equal((await f.status(sub.id)).status, "active");
+  assert.equal((await f.database.query("SELECT status FROM mcp_chat_event_deliveries WHERE subscription_id = $1", [sub.id])).rows[0]?.status, "failed");
+  await f.dm(DEFAULT_AGENT, "second");
+  await f.dm(DEFAULT_AGENT, "third");
+  f.callback.status = 410;
+  await f.worker.runOnce();
+  assert.equal((await f.status(sub.id)).status, "cancelled");
+  assert.equal((await f.database.query("SELECT count(*)::int AS count FROM mcp_chat_event_deliveries WHERE subscription_id = $1 AND status <> 'failed'", [sub.id])).rows[0]?.count, 0);
+  const sent = f.callbacks.length;
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, sent);
+  assert.equal((await f.subscribe("terminal")).id, sub.id, "explicit reconnect can reactivate the callback");
+  assert.equal((await f.status(sub.id)).status, "active");
+});
+
+test("delivery retries follow Cloud's twelve-attempt schedule", () => {
+  assert.equal(MAX_DELIVERY_ATTEMPTS, 12);
+  assert.deepEqual(Array.from({ length: 11 }, (_, i) => deliveryRetryDelay(i + 1)),
+    [5, 30, 120, 600, 1800, 3600, 7200, 14400, 28800, 43200, 86400].map(seconds => seconds * 1000));
+});
+
+test("an oversized event fails before network delivery", async t => {
+  const f = await fixture(t);
+  const sub = await f.subscribe("oversized");
+  await f.dm(DEFAULT_AGENT, "small");
+  f.callback.status = 503;
+  await f.worker.runOnce();
+  const row = (await f.database.query<{ event_id: string }>("SELECT event_id FROM mcp_chat_event_deliveries WHERE subscription_id = $1", [sub.id])).rows[0]!;
+  await f.database.query(`UPDATE mcp_chat_events SET payload = jsonb_set(payload, '{data,summary}', to_jsonb($2::text)) WHERE id = $1`, [row.event_id, "x".repeat(256 * 1024)]);
+  await f.database.query("UPDATE mcp_chat_event_deliveries SET next_attempt_at = $2 WHERE event_id = $1", [row.event_id, new Date(0)]);
+  const sent = f.callbacks.length;
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, sent);
+  assert.equal((await f.database.query("SELECT status FROM mcp_chat_event_deliveries WHERE event_id = $1", [row.event_id])).rows[0]?.status, "failed");
+  assert.equal((await f.status(sub.id)).status, "active");
 });
