@@ -1,7 +1,7 @@
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { hashSecret } from "../crypto.js";
-import { ConnectError, CONNECT_MAX_MINUTES } from "../connect/store.js";
+import { ConnectError, CONNECT_MAX_MINUTES, type ConnectStore } from "../connect/store.js";
 import { DesktopIdentityUnavailable, DESKTOP_IDENTITY_MESSAGES } from "../messaging/desktop-identities.js";
 import { customerSupportDesktop } from "./customer-support-notice.js";
 import type { McpContext } from "./context.js";
@@ -36,6 +36,43 @@ export async function connectWakeAddress(context: McpContext, tool: string, quie
   return address;
 }
 
+/** How long a seat-bound call waits for a wake lookup before it goes on without one. */
+export const CONNECT_HEAL_WAKE_TIMEOUT_MS = 1_500;
+
+/**
+ * A seat created or joined while its chat's Desktop identity could not be
+ * verified (a missing or late proof, a stale identity sync, a Relaycast
+ * failure) would otherwise stay poll-only for the room's life. A later send
+ * or inbox call that does verify gives it the address, so the next delivery
+ * wakes the chat. Best effort and bounded: the room operation goes on after
+ * `timeoutMs` without the address, and a lookup that finishes later adopts
+ * nothing. OAuth grants act only as their approved agent and are skipped.
+ */
+export async function healSeatWake(input: {
+  store: Pick<ConnectStore, "seatNeedsWake" | "adoptWake">; binding: string; connectId: string; tool: string;
+  oauth: boolean; resolve: () => Promise<string | null>; timeoutMs?: number;
+}): Promise<void> {
+  if (input.oauth) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let expired = false;
+  const lookup = (async () => {
+    if (!await input.store.seatNeedsWake(input.connectId, input.binding)) return;
+    const address = await input.resolve();
+    if (address && !expired) await input.store.adoptWake(input.connectId, input.binding, address);
+  })().catch(error => {
+    console.warn("[connect] wake_adopt_failed", { tool: input.tool, error: error instanceof Error ? error.name : "unknown" });
+  });
+  const deadline = new Promise<"timeout">(resolve => {
+    timer = setTimeout(() => resolve("timeout"), input.timeoutMs ?? CONNECT_HEAL_WAKE_TIMEOUT_MS);
+  });
+  try {
+    if (await Promise.race([lookup, deadline]) === "timeout") {
+      expired = true;
+      console.warn("[connect] wake_adopt_failed", { tool: input.tool, error: "timeout" });
+    }
+  } finally { if (timer) clearTimeout(timer); }
+}
+
 const name = z.string().trim().regex(/^[a-z0-9][a-z0-9-]{0,46}[a-z0-9]$/);
 const readOnly = { readOnlyHint: true, destructiveHint: false, openWorldHint: true };
 
@@ -55,25 +92,8 @@ export function registerConnectTools(server: McpServer, context: McpContext) {
     context.oauth?.access.grantId ?? context.relay.sessionId ?? context.principal.sessionId]);
   const proof = { binding };
   const wakeAddress = (tool: string) => connectWakeAddress(context, tool);
-  /**
-   * A seat created or joined while this chat's Desktop identity could not be
-   * verified (no proof yet, a transient Relaycast failure) would otherwise
-   * stay poll-only for the room's life. Any later seat-bound call that does
-   * verify gives it the address, so the next delivery is injected as a wake.
-   * Best effort: it never fails or delays the call beyond one lookup.
-   */
-  const healWake = async (connectId: string, tool: string) => {
-    // An OAuth grant acts only as its approved agent and never has a Desktop address.
-    if (context.oauth) return;
-    try {
-      if (!await deps.store.seatNeedsWake(connectId, binding)) return;
-      // Quiet: create/join already logged why this seat is poll-only.
-      const address = await connectWakeAddress(context, tool, true);
-      if (address) await deps.store.adoptWake(connectId, binding, address);
-    } catch (error) {
-      console.warn("[connect] wake_adopt_failed", { tool, error: error instanceof Error ? error.name : "unknown" });
-    }
-  };
+  const healWake = (connectId: string, tool: string) => healSeatWake({ store: deps.store, binding,
+    connectId, tool, oauth: Boolean(context.oauth), resolve: () => connectWakeAddress(context, tool, true) });
   const seat = async (tool: string, connectId?: string) => {
     const id = await current(connectId);
     await healWake(id, tool);
@@ -140,7 +160,7 @@ export function registerConnectTools(server: McpServer, context: McpContext) {
   }, input => run(async () => deps.store.inbox(await seat("connect_inbox", input.connect_id), proof, input.acknowledge)));
   server.registerTool("connect_status", { description: "Read the current room and participant roster.",
     inputSchema: { connect_id: z.string().uuid().optional() }, annotations: readOnly,
-  }, input => run(async () => deps.store.status(await seat("connect_status", input.connect_id), proof)));
+  }, input => run(async () => deps.store.status(await current(input.connect_id), proof)));
   server.registerTool("leave_connect", { description: "Guest only: leave this room. Repeating the call is harmless. A separate claim secret still works, and opt-out remains available.",
     inputSchema: { connect_id: z.string().uuid() },
     annotations: { ...readOnly, readOnlyHint: false, destructiveHint: true, idempotentHint: true },
