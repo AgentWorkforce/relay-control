@@ -275,6 +275,55 @@ test("observation chats read scoped GitHub evidence with launch disabled", async
   assert.deepEqual(calls, ["https://api.github.com/repositories/12"]);
 });
 
+test("watch evidence committed during a GitHub read fences stale terminal states and old heads at settlement", async t => {
+  const { checkpoint, saveBatch } = await import("../src/shepherd/watch-state.js");
+  const head = "a".repeat(40), branch = "feature", repo = { id: 12, full_name: "example/repo" };
+  let state: "open" | "closed" = "closed";
+  let duringRead = async () => {};
+  const f = await fixture(t, undefined, async url => {
+    if (new URL(String(url)).pathname === "/repositories/12") return Response.json(repo);
+    const snapshot = Response.json({ number: 4, state, merged: false, draft: false,
+      head: { sha: head, ref: branch }, base: { repo } });
+    await duringRead();
+    return snapshot;
+  });
+  await f.name("lead", "gpt-repo-example");
+  const { enrollment } = await f.tool("relay_events_status", {}, "lead");
+  const [binding] = parseShepherds(JSON.stringify([{ ...enrollment, repo: repo.full_name, repoId: "12", workflow: "pulls" }]));
+  assert.ok(binding);
+  f.shepherds.push(binding);
+  const startedAt = f.clock();
+  f.advance();
+  const { task } = await f.tool("shepherd_ledger", { action: "create", workKey: "race", title: "Patch",
+    source: "issue", doneWhen: "verified", nextStep: "check", head, branch, pullNumber: 4 }, "lead");
+  const check = () => f.rpc("tools/call", { name: "shepherd_ledger", arguments: {
+    action: "check", note: "reviewed", nextStep: "verify", taskId: task.id, revision: 0,
+    review: { head, pullNumber: 4, prState: state, ciState: "passing", unresolvedFeedback: 0, source: "checks" },
+  } }, "lead");
+  duringRead = async () => {
+    f.advance();
+    // The scan predates task creation, so its observations commit without a revision bump.
+    await f.database.transaction(async tx => saveBatch(tx, binding, f.clock(), {
+      startedAt, prior: await checkpoint(tx, binding), scan: { errors: [], wrapped: true, next: {}, items: [{
+        key: "pull:4", number: 4, branch, head: state === "closed" ? head : "b".repeat(40), base: "c".repeat(40),
+        ci: "failing", failedChecks: [], requested: [], unresolved: 0, stale: false, ready: false, errors: [],
+      }] },
+    }));
+    f.advance();
+  };
+  assert.equal((await check()).structuredContent.error, "verification_blocked");
+  state = "open";
+  assert.equal((await check()).structuredContent.error, "verification_blocked");
+  const unchanged = await f.tool("shepherd_ledger", { action: "get", taskId: task.id }, "lead");
+  assert.equal(unchanged.task.revision, 0);
+  assert.equal(unchanged.task.pr_checked_at, null);
+  const checked = f.clock();
+  duringRead = async () => f.advance();
+  const verified = (await check()).structuredContent.task;
+  assert.equal(verified.revision, 1);
+  assert.equal(verified.pr_checked_at, checked.toISOString());
+});
+
 test("a configured observation chat uses only its pinned installation token, including on failure", async t => {
   const allowlist: { workspaceId: string; repoId: string; repo: string }[] = [];
   const calls: string[] = [];

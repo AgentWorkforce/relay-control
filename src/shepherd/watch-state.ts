@@ -2,7 +2,7 @@ import { z } from "zod";
 import { hashSecret } from "../crypto.js";
 import type { SqlExecutor } from "../database.js";
 import type { ShepherdBinding } from "./bindings.js";
-import { invalidateWatchedHeads } from "./ledger.js";
+import { invalidateWatchedHeads, watchReasons } from "./ledger.js";
 import type { WatchCursor, WatchScan } from "./watch.js";
 
 export const watchInput = z.strictObject({
@@ -69,15 +69,29 @@ export async function saveBatch(tx:SqlExecutor,b:ShepherdBinding,now:Date,{prior
   const changed:string[]=[];
   const valid=denied?[]:scan.items.filter(i=>!i.errors.length);
   if(valid.length){
-    const records=valid.map(({base,...facts})=>({ref_key:facts.key, fingerprint:hashSecret(JSON.stringify(facts)),evidence:{...facts,base}}));
+    // A scan racing a task edit may only update the observation. Keep the
+    // latest regression across green scans, outside the change fingerprint.
+    const records=valid.map(item=>{
+      const {base,...facts}=item;
+      const blocked=b.workflow && watchReasons(item,b.workflow).length;
+      return {ref_key:facts.key, fingerprint:hashSecret(JSON.stringify(facts)),
+        evidence:blocked ? {...item,lastBlockedAt:+now} : item};
+    });
     const rows=await tx.query<{ref_key:string;changed:boolean}>(`INSERT INTO shepherd_observations AS o
       (workspace_id,user_id,repo_id,workflow,ref_key,verified_at,changed_at,fingerprint,evidence)
       SELECT $1,$2,$3,$4,r.ref_key,$5,$5,r.fingerprint,r.evidence
       FROM jsonb_to_recordset($6::jsonb) AS r(ref_key text,fingerprint text,evidence jsonb)
       ON CONFLICT(workspace_id,user_id,repo_id,workflow,ref_key) DO UPDATE SET
         verified_at=EXCLUDED.verified_at, changed_at=CASE WHEN o.fingerprint<>EXCLUDED.fingerprint
-        THEN EXCLUDED.verified_at ELSE o.changed_at END, fingerprint=EXCLUDED.fingerprint,evidence=EXCLUDED.evidence
-      RETURNING ref_key,changed_at=$5 AS changed`,[...keys,now,JSON.stringify(records)]);
+        THEN EXCLUDED.verified_at ELSE o.changed_at END, fingerprint=EXCLUDED.fingerprint,
+        evidence=EXCLUDED.evidence || CASE
+          WHEN EXCLUDED.evidence ? 'lastBlockedAt'
+            OR o.evidence->>'head' IS DISTINCT FROM EXCLUDED.evidence->>'head'
+            OR ($4='branches' AND o.evidence->>'base' IS DISTINCT FROM EXCLUDED.evidence->>'base')
+            THEN jsonb_build_object('lastBlockedAt', GREATEST($7::bigint,(o.evidence->>'lastBlockedAt')::bigint))
+          WHEN o.evidence ? 'lastBlockedAt' THEN jsonb_build_object('lastBlockedAt',o.evidence->'lastBlockedAt')
+          ELSE '{}'::jsonb END
+      RETURNING ref_key,changed_at=$5 AS changed`,[...keys,now,JSON.stringify(records),+now]);
     for(const row of rows.rows) if(row.changed) changed.push(row.ref_key);
     if (b.workflow && fault !== "shepherd_repo_denied")
       await invalidateWatchedHeads(tx,b,b.workflow,valid,startedAt,now);

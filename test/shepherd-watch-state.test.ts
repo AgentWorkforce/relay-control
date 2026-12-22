@@ -90,7 +90,8 @@ test("verified watch invalidates only the live exact ledger claim and requires n
   const {db,b} = await setup(t);
   let clock = Date.now();
   const now = () => new Date(++clock);
-  const run = (input: unknown, proof?: PullProof) => db.transaction(tx => runLedger(tx,b,input,now(),proof));
+  const run = (input: unknown, proof?: PullProof, startedAt = now()) =>
+    db.transaction(tx => runLedger(tx,b,input,now(),proof && { ...proof, startedAt }));
   const create = {action:"create",title:"Investigate",source:"issue",doneWhen:"verified",nextStep:"check"};
   const branch = "review/Pilot";
   const old = "a".repeat(40);
@@ -364,7 +365,8 @@ async function readinessFixture(t: TestContext, workflow: "pulls" | "branches") 
     saveBatch(tx, b, now(), { startedAt, prior: await checkpoint(tx, b),
       scan: { items: [{ ...item, ...patch }], wrapped: true, next: {}, errors: [] } }));
   const proof: PullProof = { workspaceId: b.workspaceId, repoId: b.repoId, repo: b.repo, pullNumber: 4, head, branch, prState: "open" };
-  const run = (input: unknown, live?: PullProof) => db.transaction(tx => runLedger(tx, b, input, now(), live));
+  const run = (input: unknown, live?: PullProof, startedAt = now()) =>
+    db.transaction(tx => runLedger(tx, b, input, now(), live && { ...live, startedAt }));
   const created = await run({ action: "create", title: "Check", source: "issue", doneWhen: "checked",
     nextStep: "review", workKey: "test", branch, head, pullNumber: item.number, owner: { id: "worker", name: "worker" } });
   const taskId = (created.task as { id: string }).id;
@@ -480,4 +482,48 @@ test("a late open-PR observation fences stale heads and reopened terminal review
     await run({ ...close, revision: 3 });
     assert.equal((await get()).state, "done", "new provider proof supersedes older open-only discovery");
   }
+});
+
+test("green scans cannot erase a late readiness regression missed by the task edit fence", async t => {
+  for (const workflow of ["pulls", "branches"] as const) {
+    const { now, apply, run, get, proof, refresh, check, close } = await readinessFixture(t, workflow);
+    const live = workflow === "pulls" ? proof : undefined;
+    await apply();
+    await run({ ...refresh, revision: 0 }, live);
+    let revision = 1;
+    for (const patch of [{ ci: "failing" as const }, workflow === "pulls" ? { unresolved: 1 } : { base: "c".repeat(40) },
+      { head: "d".repeat(40) }]) {
+      const startedAt = now();
+      await run({ ...check, revision: revision++, note: "unrelated edit" });
+      const preflight = now();
+      await apply(patch, startedAt);
+      assert.equal((await get()).revision, revision);
+      await apply();
+      await apply();
+      assert.equal((await get()).revision, revision, "retained regressions do not churn the task");
+      await assert.rejects(run({ ...close, revision }), /verification_blocked/);
+      if (live) await assert.rejects(run({ ...refresh, revision }, live, preflight), /verification_blocked/);
+      await run({ ...refresh, revision: revision++ }, live);
+    }
+    await apply();
+    await run({ ...close, revision });
+    assert.equal((await get()).state, "done");
+  }
+});
+
+test("a landed tip behind main still requires independent verification against the current base", async t => {
+  const { apply, run, get, refresh, close } = await readinessFixture(t, "branches");
+  const landed = { stale: true, landed: true, ready: false };
+  await apply(landed);
+  assert.equal((await get()).revision, 0);
+  await assert.rejects(run({ ...close, revision: 0 }), /verification_blocked/);
+  await run({ ...refresh, revision: 0 });
+  await apply(landed);
+  assert.equal((await get()).revision, 1);
+  await apply({ ...landed, base: "c".repeat(40) });
+  assert.deepEqual((await get()).details.watchBlock?.reasons, ["base_changed"]);
+  await assert.rejects(run({ ...close, revision: 2 }), /verification_blocked/);
+  await run({ ...refresh, revision: 2 });
+  await run({ ...close, revision: 3 });
+  assert.equal((await get()).state, "done");
 });

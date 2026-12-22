@@ -80,7 +80,10 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
   Pulls match a claimed PR in the assigned repository and any explicitly
   linked branch must match exactly. A branch-only claim cannot match a
   pull from a fork by name. Branch watch matches exact `review/` refs.
-  A task edited during a scan waits for the next verified read.
+  A task edited during a scan waits for the next verified read before
+  mutation. The observation retains the latest blocking time across green
+  scans, head changes and branch base changes. A check must be newer than
+  this time, even when the task revision did not change.
 - On an unchanged head, verified pending or failing CI, fresh review
   requests, changes requested, unresolved threads or a stale review branch
   invalidate prior readiness. A different main SHA also invalidates a
@@ -97,13 +100,18 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
   the observed `head` and an explicit `staleBranch` in `check`. If the
   branch advanced, wait for the next scan. For watched `review/` branches,
   `staleBranch:false` with the exact head and clean comparison binds
-  `reviewedBase` to main. Existing tasks need this check before completion.
+  `reviewedBase` to main. Use `staleBranch:false` after independent
+  verification that no rebase is needed, including when the exact tip has
+  landed and main has advanced. A subsequent main change still requires
+  a fresh check. Existing tasks need this check before completion.
   After a CI failure or pending check, verify passing CI before clearing
   the watch block. Watched PRs require passing CI and zero unresolved
   feedback. An open PR's clean review cannot contradict the observed
   blockers on its head. A newer open-PR observation after a terminal
   review or on another head requires a fresh review, including when a
-  concurrent edit prevented a watch update. Ties fail closed. A later
+  concurrent edit prevented a watch update. Control records `pr_checked_at`
+  at preflight before GitHub I/O and checks freshness under lock again at
+  settlement and completion. Ties fail closed. A later
   verified terminal PR can supersede the open-only watch. Neither `ready` nor `landed` substitutes for independent verification.
 - A task tracks one head. In a `branches` workflow use separate branch
   and PR tasks with a dependency or link. Combining these claims returns

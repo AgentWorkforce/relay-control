@@ -97,17 +97,17 @@ export function registerShepherdTools(server:McpServer, context:McpContext, serv
       const roster = await context.relaycast.listAgents("all",{signal:AbortSignal.timeout(5000)});
       if (!roster.some(a=>a.id===input.owner!.id && a.name===input.owner!.name)) return {error:"unknown_owner"};
     }
-    let proof: PullProof | undefined;
+    let proof: (PullProof & { startedAt: Date }) | undefined;
     if (input.action === "check" && input.review) {
       // Release the OAuth lock for the network call. The write below
       // revalidates the assignment and compares the caller's revision.
-      const pin = await bound(async (tx,b) => ({b, verify:await reviewNeedsProof(tx,b,input)}));
+      const pin = await bound(async (tx,b,startedAt) => ({b, startedAt, verify:await reviewNeedsProof(tx,b,input)}));
       if (pin.error) return pin;
       const scope = pin.b as ShepherdBinding;
       if (pin.verify) {
         const result = await readLedgerPull(context, scope, input.review.pullNumber);
         if ("error" in result) return result;
-        proof = result.proof;
+        proof = { ...result.proof, startedAt: pin.startedAt as Date };
       }
     }
     let receipt:FollowUp|undefined;

@@ -198,6 +198,7 @@ type Details = {
   watchRefresh?: "pulls" | "branches";
   watchBlock?: { reasons: string[]; base?: string };
   reviewedBase?: string;
+  branchCheckedAt?: number;
   hold?: boolean;
 };
 type Row = {
@@ -347,11 +348,12 @@ async function resetHead(tx: SqlExecutor, r: Row, head: string) {
 
 // Only independently observed facts may invalidate a review. A candidate,
 // a missing item, and a later green scan never accept work on their own.
-function watchReasons(item: WatchItem, workflow: "pulls" | "branches") {
+export function watchReasons(item: WatchItem, workflow: "pulls" | "branches") {
   const reasons: string[] = [];
   if (item.ci === "failing" || item.ci === "pending") reasons.push("ci_" + item.ci);
   if (workflow === "branches") {
-    if (item.stale === true) reasons.push("stale_branch");
+    // main can be ahead precisely because it contains this exact tip.
+    if (item.stale !== false && !(item.stale === true && item.landed === true)) reasons.push("stale_branch");
   } else {
     if (item.unresolved) reasons.push("unresolved_feedback");
     if (item.requested.length || item.reviewDecision === "REVIEW_REQUIRED") reasons.push("review_requested");
@@ -364,7 +366,7 @@ function watchReasons(item: WatchItem, workflow: "pulls" | "branches") {
 // Recheck under the task lock. A task may have been created or edited
 // during discovery, so its revision alone cannot rule out a negative scan.
 async function observed(tx: SqlExecutor, s: LedgerScope, r: Row, workflow: "pulls" | "branches", key: string) {
-  const [row] = (await tx.query<{ evidence: WatchItem; fault: string | null; verified_at: Date }>(`
+  const [row] = (await tx.query<{ evidence: WatchItem & { lastBlockedAt?: number }; fault: string | null; verified_at: Date }>(`
     SELECT o.evidence,w.fault,o.verified_at FROM shepherd_observations o
     JOIN shepherd_watch w USING (workspace_id,user_id,repo_id,workflow)
     WHERE o.workspace_id=$1 AND o.user_id=$2 AND o.repo_id=$3 AND o.workflow=$4 AND o.ref_key=$5`,
@@ -375,6 +377,15 @@ async function observed(tx: SqlExecutor, s: LedgerScope, r: Row, workflow: "pull
       !sha.safeParse(item.head).success || !sha.safeParse(item.base).success) fail("verification_blocked");
   if (r.details.branch !== undefined && item.branch !== r.details.branch) return;
   return { ...item, verifiedAt: row.verified_at };
+}
+
+// The snapshot may already be stale when the HTTP response arrives. Compare
+// the start of that read (never the write time) both at settlement and close.
+function checkPullFreshness(item: WatchItem & { verifiedAt: Date; lastBlockedAt?: number },
+    state: string | null, head: string | undefined, checkedAt: Date | null) {
+  const conflicts = state === "merged" || state === "closed" || item.head !== head;
+  if (!checkedAt || (conflicts && +item.verifiedAt >= +checkedAt) ||
+      (item.lastBlockedAt !== undefined && item.lastBlockedAt >= +checkedAt)) fail("verification_blocked");
 }
 
 async function verifyWatchedClosure(tx: SqlExecutor, s: LedgerScope, r: Row) {
@@ -389,15 +400,14 @@ async function verifyWatchedClosure(tx: SqlExecutor, s: LedgerScope, r: Row) {
     // A newer open-PR result invalidates an earlier terminal snapshot (the
     // PR may have reopened) or an obsolete head. Ties fail closed. An older
     // observation cannot override a later independently verified final push.
-    if (r.pr_state === "merged" || r.pr_state === "closed" || item.head !== d.head) {
-      if (!r.pr_checked_at || +item.verifiedAt >= +r.pr_checked_at) fail("verification_blocked");
-      return;
-    }
-    if (watchReasons(item, "pulls").length) fail("verification_blocked");
+    checkPullFreshness(item, r.pr_state, d.head, r.pr_checked_at);
+    if (r.pr_state !== "merged" && r.pr_state !== "closed" && item.head === d.head && watchReasons(item, "pulls").length)
+      fail("verification_blocked");
   } else if (s.workflow === "branches" && d.branch?.startsWith("review/")) {
     const item = await observed(tx, s, r, "branches", "branch:" + d.branch);
     if (!item || item.head !== d.head || item.base !== d.reviewedBase ||
-        d.staleBranch !== false || item.stale !== false || watchReasons(item, "branches").length)
+        (item.lastBlockedAt !== undefined && (!d.branchCheckedAt || item.lastBlockedAt >= d.branchCheckedAt)) ||
+        d.staleBranch !== false || watchReasons(item, "branches").length)
       fail("verification_blocked");
   }
 }
@@ -647,7 +657,7 @@ export async function runLedger(
   s: LedgerScope,
   raw: unknown,
   now: Date,
-  proof?: PullProof,
+  proof?: PullProof & { startedAt: Date },
   verifiedReceipt?: FollowUp,
 ): Promise<Record<string, unknown>> {
   const input = changes.parse(raw);
@@ -813,10 +823,12 @@ export async function runLedger(
     if ((s.workflow === "branches" || d.watchRefresh === "branches") && d.branch?.startsWith("review/") &&
         !r.pr_url && head && input.staleBranch === false) {
       const item = await observed(tx, s, r, "branches", "branch:" + d.branch);
-      if (!item || item.head !== head || item.stale !== false || watchReasons(item, "branches").length ||
+      if (!item || item.head !== head || watchReasons(item, "branches").length ||
           (d.watchBlock?.reasons.some(reason => reason.startsWith("ci_")) && item.ci !== "passing"))
         return fail("verification_blocked");
+      if (item.lastBlockedAt !== undefined && item.lastBlockedAt >= +now) fail("verification_blocked");
       d.reviewedBase = item.base;
+      d.branchCheckedAt = +now;
       delete d.watchBlock;
       delete d.watchRefresh;
       delete d.reviewRequired;
@@ -835,11 +847,14 @@ export async function runLedger(
         d.resources.push(resource);
       }
       const cleanReview = review.ciState === "passing" && review.unresolvedFeedback === 0;
-      if (watchedPull && cleanReview && review.prState !== "merged" && review.prState !== "closed") {
+      if (watchedPull && proof) {
         const item = await observed(tx, s, r, "pulls", "pull:" + review.pullNumber);
-        if (d.watchBlock && (!item || item.head !== review.head || item.ci !== "passing" || item.unresolved !== 0))
-          fail("verification_blocked");
-        if (item && item.head === review.head && watchReasons(item, "pulls").length) fail("verification_blocked");
+        if (item) checkPullFreshness(item, review.prState, review.head, proof.startedAt);
+        if (cleanReview && review.prState !== "merged" && review.prState !== "closed") {
+          if (d.watchBlock && (!item || item.head !== review.head || item.ci !== "passing" || item.unresolved !== 0))
+            fail("verification_blocked");
+          if (item && item.head === review.head && watchReasons(item, "pulls").length) fail("verification_blocked");
+        }
       }
       if (!watchedPull || cleanReview) {
         if (d.watchRefresh === "pulls") delete d.watchRefresh;
@@ -852,7 +867,7 @@ export async function runLedger(
         url,
         review.prState,
         review.ciState,
-        now,
+        proof?.startedAt ?? now,
       ]);
     }
     if (input.staleBranch !== undefined) {
