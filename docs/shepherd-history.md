@@ -89,9 +89,13 @@ A 202 response means queued. Only HTTP 200 with an admitted version-1
 x-relay-admission header, exact durable batch and revision receipt, and
 consumed credential counts as delivered. No positive response substitutes
 for proving search visibility. Timeouts and queued results retry the same
-body with fresh authority and exponential backoff, at most twelve attempts
-under ordinary retry conditions. During operation the pump expires pending
-payloads older than 24 hours on its hourly sweep. Terminal settlement clears
+body with fresh authority and exponential backoff. Ordinary failures stop
+at attempt twelve. Only a 202 with the version-1 queued header, queued state,
+the exact tenant and batch receipt ID, and both Gate and ingest checks can
+continue past that attempt. Queued retries wait at most 15 minutes between
+scheduled checks. A later ordinary failure at or beyond attempt twelve is
+terminal. Control stops issuing credentials 24 hours after capture and clears
+expired pending payloads on its hourly sweep. Terminal settlement clears
 the encrypted text and leaves identifiers for deduplication. Removing all
 bindings stops the pump, including cleanup. Drain before planned disablement.
 For an emergency, stop capture immediately, block the gateway path and

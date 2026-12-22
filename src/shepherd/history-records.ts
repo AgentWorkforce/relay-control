@@ -144,6 +144,21 @@ export function deliveryRequest(owner: HistoryOwner, records: readonly RelayHist
   return request;
 }
 
+/** Pipeline delivery v1 canonicalizes sorted object keys and retains array order.
+ * The shepherd projection uses fixed field names and nonempty session IDs.
+ * Hash the wire JSON, never the unsent record or the one-use credential. */
+export function historyReceiptId(owner: Pick<HistoryOwner, "organizationId" | "workspaceId">,
+  request: ReturnType<typeof deliveryRequest>): string {
+  const canonical = JSON.stringify(request, (_key, value: unknown) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+    const fields = value as Record<string, unknown>;
+    return Object.fromEntries(Object.keys(fields).sort().map(key => [key, fields[key]]));
+  });
+  const batchDigest = createHash("sha256").update(canonical).digest("hex");
+  return "rhr_" + hash(["relayhistory-receipt-v1", owner.organizationId, owner.workspaceId,
+    request.batch.origin_id, request.batch.batch_id, batchDigest]);
+}
+
 /** An HTTP success alone never establishes ingestion. Require one exact,
  * duplicate-free accepted revision ID for every record of the same batch. */
 export function validReceipt(request: ReturnType<typeof deliveryRequest>, value: unknown): boolean {
