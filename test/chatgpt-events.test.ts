@@ -8,6 +8,7 @@ import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { encryptSecret, hashSecret } from "../src/crypto.js";
 import { ChatEventsWorker } from "../src/mcp/chatgpt-events/worker.js";
+import type { StoredRelayEvent } from "../src/mcp/chatgpt-events/service.js";
 import { acceptProviderEnvelope, PROVIDER_EVENTS_PATH } from "../src/mcp/chatgpt-events/provider-ingest.js";
 import { githubPullRequestEventFrom } from "../src/mcp/chatgpt-events/github-pull-request.js";
 import { slackMessageCreatedEventFrom } from "../src/mcp/chatgpt-events/slack-message.js";
@@ -1352,4 +1353,39 @@ test("MCP Events subscription errors match the Cloud protocol fixtures", async t
     }
   }
   assert.equal(f.verification.count, 0, "invalid subscriptions never contact a callback");
+});
+
+
+test("provider connection routing is stored without adding a public payload field", async t => {
+  const f = await providerFixture(t);
+  await f.name("work");
+  const [connection, other] = [randomUUID(), randomUUID()];
+  await f.database.query(`INSERT INTO integration_connections
+    (id, workspace_id, provider, auth_mode, status, credentials_ciphertext, account_id)
+    VALUES ($1, $2, 'slack', 'oauth2', 'ready', 'v2.unused', 'T0123456')`, [connection, f.owner.workspaceId]);
+  await f.sub("slack.message.created", { channelId: "C0123456789" }, "stored", "work");
+  const post = (sourceId: string, providerAccountId?: string) => f.post(eventEnvelope(f.owner.workspaceId,
+    { name: "slack.message.created", provider: "slack", sourceId, providerAccountId,
+      fields: { channel: "C0123456789", messageId: sourceId } }));
+  assert.deepEqual(await post("known", "T0123456"), [202, { queued: 1 }]);
+  assert.deepEqual(await post("late"), [202, { queued: 1 }]);
+  const stored = async (source: string) => (await f.database.query<{ id: string; payload: StoredRelayEvent }>(
+    "SELECT id, payload FROM mcp_chat_events WHERE payload->'data'->>'messageId' = $1", [source])).rows[0]!;
+  const known = await stored("known");
+  assert.equal(known.payload.providerConnectionId, connection);
+  assert.ok(!("connectionId" in known.payload.data));
+  assert.equal((await stored("late")).payload.providerConnectionId, undefined);
+  assert.deepEqual(await post("late", "T0123456"), [202, { queued: 0 }]);
+  assert.equal((await stored("late")).payload.providerConnectionId, connection, "a repeat fills unresolved metadata");
+  await f.database.query("UPDATE integration_connections SET id = $2, account_id = 'T9999999' WHERE id = $1", [connection, other]);
+  assert.deepEqual(await post("known", "T9999999"), [202, { queued: 0 }]);
+  assert.equal((await stored("known")).payload.providerConnectionId, connection, "a resolved fact never changes accounts");
+  await f.worker.deliver();
+  assert.equal(f.callbacks.length, 2);
+  for (const wake of f.callbacks) assert.ok(!("providerConnectionId" in wake) && !("connectionId" in wake.data));
+  const full = await f.get(known.id, "work");
+  assert.ok(!("providerConnectionId" in full) && !("connectionId" in full.data));
+  const recent = await f.tool("get_recent_events", {}, "work");
+  assert.equal(recent.events.length, 2);
+  for (const event of recent.events) assert.ok(!("providerConnectionId" in event) && !("connectionId" in event.data));
 });

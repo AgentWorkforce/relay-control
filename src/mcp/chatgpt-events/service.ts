@@ -41,12 +41,15 @@ export type RelayEvent = {
   recordRef?: { id?: string; url?: string; path?: string };
 };
 
+/** Storage-only routing metadata. Never included in an MCP result or callback. */
+export type StoredRelayEvent = RelayEvent & { providerConnectionId?: string };
+
 type EventRow = {
   id: string;
   participant_id: string;
   agent_name: string;
   created_at: string | Date;
-  payload: RelayEvent;
+  payload: StoredRelayEvent;
   check_subscription_id: string | null;
   check_identity_id: string | null;
 };
@@ -446,6 +449,8 @@ export class ChatEvents {
       const identity = session ? await chatIdentityForSession(tx, grant, session, relay, now) : null;
       const event = (await tx.query<EventRow>("SELECT * FROM mcp_chat_events WHERE id = $1 AND grant_id = $2", [eventId, grant])).rows[0];
       if (!event) return null;
+      const { providerConnectionId: _connection, ...publicPayload } = event.payload;
+      event.payload = publicPayload;
       const protectedInbox = this.shepherds.find(b => b.participantId === event.participant_id);
       if (protectedInbox && (assigned(this.shepherds, oauth, identity) !== protectedInbox ||
         !providerAllowed(protectedInbox, event.payload.name, event.payload.data))) return null;
@@ -503,11 +508,11 @@ export class ChatEvents {
       if (!participant) return [];
       const protectedInbox = this.shepherds.find(b => b.participantId === participant);
       if (protectedInbox && assigned(this.shepherds,oauth,identity)!==protectedInbox) return [];
-      return (await tx.query<{ payload: RelayEvent }>(`SELECT payload FROM mcp_chat_events
+      return (await tx.query<{ payload: StoredRelayEvent }>(`SELECT payload FROM mcp_chat_events
         WHERE grant_id = $1 AND participant_id = $2 AND check_subscription_id IS NULL
         ORDER BY created_at DESC, id DESC LIMIT $3`, [grant, participant, limit])).rows.filter(({payload}) =>
           !protectedInbox || providerAllowed(protectedInbox,payload.name,payload.data)).map(row => {
-        const { detail: _detail, recordRef: _recordRef, ...event } = row.payload;
+        const { detail: _detail, recordRef: _recordRef, providerConnectionId: _connection, ...event } = row.payload;
         return event;
       });
     });
