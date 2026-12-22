@@ -81,11 +81,11 @@ export class ShepherdReconciler {
   constructor(private readonly database: Database, private readonly bindings: readonly ShepherdBinding[],
     private readonly github?:TaskGithub) {}
 
-  private async poll(b:ShepherdBinding, at:Date) {
+  private async poll(b:ShepherdBinding, at:Date): Promise<Result | undefined> {
     const github=this.github;
-    if(!github || !b.workflow) return 0;
+    if(!github || !b.workflow) return;
     const prior=await checkpoint(this.database,b);
-    if(prior?.checked_at && +new Date(prior.checked_at)>+at-PERIOD) return 0;
+    if(prior?.checked_at && +new Date(prior.checked_at)>+at-PERIOD) return;
     const scan:WatchScan={items:[],errors:[],wrapped:false,next:prior?.cursor??{}};
     const start=Date.now();
     let token:Promise<string|null>|undefined;
@@ -93,7 +93,7 @@ export class ShepherdReconciler {
     try {
       // Bound cost and time. Compare-and-swap rejects stale replica results.
       for(let page=0;page<48 && Date.now()-start<90000;page++) {
-        if(this.controller.signal.aborted) return 0;
+        if(this.controller.signal.aborted) return;
         const part=await scanGithub(client,{workspaceId:b.workspaceId,repo:b.repo,repoId:b.repoId,workflow:b.workflow},scan.next);
         scan.items.push(...part.items);
         scan.errors.push(...part.errors);
@@ -105,8 +105,8 @@ export class ShepherdReconciler {
     } catch { scan.errors.push("provider_unavailable"); }
     scan.items=Array.from(new Map(scan.items.map(i=>[i.key,i])).values());
     const signal=AbortSignal.any([this.controller.signal,AbortSignal.timeout(10000)]);
-    const result=await this.database.transaction(tx=>reconcile(tx,b,at,{prior,scan}),signal);
-    return result.queued;
+    // Recheck expiry at commit time. The provider scan may span many pages.
+    return this.database.transaction(tx=>reconcile(tx,b,new Date(Math.max(+at,Date.now())),{prior,scan}),signal);
   }
 
   async runOnce(now?: Date) {
@@ -117,7 +117,18 @@ export class ShepherdReconciler {
         const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(10_000)]);
         const at=now??new Date();
         const result=await this.database.transaction(tx => reconcile(tx, binding, at), signal);
-        if(result.health!=="subscription_unavailable") result.queued+=await this.poll(binding,at);
+        if(result.health!=="subscription_unavailable") {
+          try {
+            const polled=await this.poll(binding,at);
+            if(polled) {
+              result.queued+=polled.queued;
+              if(polled.health!=="ok") result.health=polled.health;
+            }
+          } catch {
+            // The ledger transaction above already committed its deliveries.
+            result.health="sweep_failed";
+          }
+        }
         results.push(result);
       } catch {
         results.push({health:"sweep_failed",queued:0});

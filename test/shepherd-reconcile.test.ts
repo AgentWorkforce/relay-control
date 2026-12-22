@@ -51,7 +51,17 @@ test("reconciliation validates subscription, commits a bounded wake atomically, 
   assert.deepEqual(await worker.runOnce(later),[{health:"sweep_failed",queued:0}]);
   assert.equal((await db.query("SELECT * FROM mcp_chat_events")).rows.length,0);
   await db.query("ALTER TABLE mcp_chat_event_deliveries DROP CONSTRAINT test_outage");
-  assert.deepEqual(await worker.runOnce(later),[{health:"ok",queued:1}]);
+  const scanning=new ShepherdReconciler(db,[{...b,workflow:"pulls"}],{
+    token:async()=>null,fetchImpl:async()=>Response.json({id:45,full_name:b.repo}),
+  });
+  await db.query("ALTER TABLE shepherd_watch ADD CONSTRAINT test_watch_outage CHECK(false)");
+  assert.deepEqual(await scanning.runOnce(later),[{health:"sweep_failed",queued:1}]);
+  await db.query("ALTER TABLE shepherd_watch DROP CONSTRAINT test_watch_outage");
+  // A subscription valid at scan start expired before the result could commit.
+  await db.query("UPDATE mcp_chat_event_subscriptions SET refresh_before=$1",[new Date(+now+1)]);
+  assert.deepEqual(await scanning.runOnce(now),unavailable);
+  assert.equal((await db.query("SELECT * FROM shepherd_watch")).rows.length,0);
+  await db.query("UPDATE mcp_chat_event_subscriptions SET refresh_before=$1",[new Date(+now+86400000)]);
   assert.deepEqual(await worker.runOnce(later),[{health:"ok",queued:0}]);
   const events = await db.query<{payload:{eventId:string;name:string;data:unknown;detail:{items:unknown[]}}}>(`
     SELECT payload FROM mcp_chat_events e JOIN mcp_chat_event_deliveries d ON d.event_id=e.id
