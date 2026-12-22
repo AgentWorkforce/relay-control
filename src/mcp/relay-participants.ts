@@ -2954,7 +2954,8 @@ function createRelayService(context: McpContext) {
 
     async send(input: { to: string; text: string; reply_to?: string; as?: string; as_person?: boolean; idempotency_key?: string;
       expected_sender_mode?: "verified_native";
-      owner_approval?: Record<string, unknown> }, serverIdempotencyKey: string = randomUUID()) {
+      owner_approval?: Record<string, unknown> }, serverIdempotencyKey: string = randomUUID(),
+      authorizeWake?: (tx: SqlExecutor, peerId: string) => Promise<void>) {
       if (input.expected_sender_mode === "verified_native") {
         // A Desktop header alone is a routing hint, not native authority.
         if (!managed || !desktopCall.nativeSession || !(desktopCall.provider || desktopCall.nativeSourceId)) {
@@ -3015,6 +3016,10 @@ function createRelayService(context: McpContext) {
         }
         let sent;
         if (input.reply_to) {
+          if (authorizeWake) {
+            if (identity.desktop || identity.name !== input.as) throw new RelayToolError("Wake sender unavailable.");
+            await withOwnerLock(tx => authorizeWake(tx, peer.remoteId));
+          }
           sent = await clientFor(identity).replyToMessage({ token: identity.token, parentId: input.reply_to, text: input.text, idempotencyKey });
           if (sent.conversationId !== conv!.id) {
             throw new RelayToolError("Reply outcome could not be verified. Do not retry with a new idempotency key.");
@@ -3039,7 +3044,7 @@ function createRelayService(context: McpContext) {
             : identity.capy ? { reply_guidance: CAPY_REPLY_GUIDANCE }
             : identity.factory ? { reply_guidance: FACTORY_REPLY_GUIDANCE }
             : { reply_guidance: HOSTED_REPLY_GUIDANCE, desktop_relay_guidance: DESKTOP_RELAY_GUIDANCE }) };
-      }, { factory: true, capy: true, direct: true, reply: Boolean(input.reply_to), spawnedDm: true });
+      }, { factory: true, capy: true, direct: true, reply: Boolean(input.reply_to), spawnedDm: true, ...(authorizeWake ? { create: false } : {}) });
     },
 
     async messageStatus(input: { message_id: string; as?: string; as_person?: boolean }) {

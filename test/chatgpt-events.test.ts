@@ -42,7 +42,7 @@ const BOOTSTRAP_TOKEN = "fake-bootstrap-token-at-least-thirty-two-bytes";
 type Subscription = { id: string; agent_name: string; status: string; chat_identity_id: string | null };
 type Check = { id: string; subscription_id: string; check_trigger: string };
 type Callback = { cursor?: string; signature?: string; subscriptionHeader: string | null; path: string; eventId: string; name: string; data: { identityCheck?: boolean; messageId: string } };
-type CallbackRequest = { body: string; timestamp: string };
+type CallbackRequest = { body: string; timestamp: string; webhookId: string };
 
 function assertCallbackSignatures(event: Callback, request: CallbackRequest, keys: readonly Buffer[]) {
   const expected = keys.map(key => "v1," + createHmac("sha256", key)
@@ -114,12 +114,15 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
     const headers = new Headers(init?.headers);
     const body = String(init?.body);
     const event = { path, ...JSON.parse(body), signature: headers.get("webhook-signature")!, subscriptionHeader: headers.get("X-MCP-Subscription-Id") } as Callback;
-    assert.equal(headers.get("webhook-id"), event.eventId);
+    const webhookId = headers.get("webhook-id")!;
+    if (/^evt_w[a-f0-9]{32}$/.test(event.eventId)) {
+      headers.forEach(value => assert.ok(!value.includes(event.eventId), "wake credentials belong only in the body"));
+    } else assert.equal(webhookId, event.eventId);
     const signature = createHmac("sha256", signing.key)
-      .update(`${event.eventId}.${headers.get("webhook-timestamp")}.${body}`).digest("base64");
+      .update(`${webhookId}.${headers.get("webhook-timestamp")}.${body}`).digest("base64");
     assert.ok(headers.get("webhook-signature")!.split(" ").includes(`v1,${signature}`));
     callbacks.push(event);
-    callbackRequests.push({ body, timestamp: headers.get("webhook-timestamp")! });
+    callbackRequests.push({ body, webhookId, timestamp: headers.get("webhook-timestamp")! });
     await callback.onSend(event);
     return new Response(null, { status: callback.status });
   } });
@@ -2259,6 +2262,123 @@ async function shepherdFixture(t: test.TestContext) {
   return { ...f, agent, binding: binding!, subscription, reconciler: new ShepherdReconciler(f.database, f.shepherds) };
 }
 
+async function rotatingWakeFixture(t: test.TestContext) {
+  const f = await shepherdFixture(t);
+  f.binding.wakeSubscriptionIds = [f.subscription.id];
+  await f.name("peer", "test-peer");
+  const consent = (reply: boolean) => f.tool("answer_reply_question", {
+    inboxId: f.binding.participantId, reply, audience: "workspace",
+  }, "work");
+  await consent(true);
+  const identities = async () => (await f.database.query(
+    "SELECT id, participant_id, session_hash FROM mcp_chat_identities ORDER BY id")).rows;
+  const before = await identities();
+  const deliver = async (text: string, trusted = true) => {
+    f.advance();
+    const start = f.callbacks.length;
+    if (trusted) await f.tool("send_relay_message", { to: f.agent, text }, "peer");
+    else await f.dm(f.agent, text);
+    await f.worker.runOnce();
+    const index = f.callbacks.findIndex((row, i) => i >= start && row.path === "/shepherd" && !!row.data.messageId);
+    assert.ok(index >= start, "expected a new direct message callback");
+    const { eventId: alias, data, subscriptionHeader } = f.callbacks[index]!;
+    const { webhookId: canonical } = f.callbackRequests[index]!;
+    assert.equal(subscriptionHeader, f.subscription.id);
+    assert.match(alias, /^evt_w[a-f0-9]{32}$/);
+    const event = await f.get(canonical, "work");
+    assert.equal(event.eventId, canonical);
+    assert.equal(event.data.text, text);
+    assert.equal(event.data.messageId, data.messageId);
+    assert.ok(!JSON.stringify(event).includes(alias));
+    const reply = { automatic_event_id: canonical, as: f.agent, to: event.data.from, reply_to: data.messageId, text: "ack" };
+    return { alias, canonical, reply };
+  };
+  const deny = async (session: string, name: string, args: Record<string, unknown>) => {
+    const response = await f.requestRpc("tools/call", { name, arguments: args }, session);
+    assert.ok(response.error?.code === -32003 || response.result?.isError === true, name + " should be denied");
+  };
+  const noNewIdentity = async () => assert.deepEqual(await identities(), before);
+  return { ...f, consent, deliver, deny, noNewIdentity };
+}
+
+test("rotating shepherd wake claims a single DM for one session without granting an identity", async t => {
+  const f = await rotatingWakeFixture(t);
+  const { alias, canonical, reply } = await f.deliver("ping");
+  const session = "fresh-wake";
+  await f.deny(session, "get_event", { eventId: canonical });
+  await f.deny(session, "send_relay_message", reply);
+  const event = await f.get(alias, session);
+  assert.equal(event.eventId, canonical);
+  assert.equal(event.data.text, "ping");
+  assert.equal(event.trustedSender, true);
+  assert.ok(!JSON.stringify(event).includes(alias));
+  await f.deny("other", "get_event", { eventId: alias });
+  await f.deny("other", "send_relay_message", reply);
+  await f.deny(session, "get_recent_events", {});
+  await f.deny(session, "send_relay_message", { to: reply.to, text: "no fallback" });
+  await f.deny(session, "use_relay_identity", { name: "unrelated" });
+  await f.deny(session, "shepherd_status", {});
+  await f.deny(session, "shepherd_ledger", { action: "list" });
+  await f.deny(session, "use_relay_identity", { name: f.agent });
+  await f.deny(session, "get_recent_events", { as: f.agent });
+  await f.deny(session, "send_relay_message", { as: f.agent, to: reply.to, text: "manual" });
+  const other = await f.deliver("unrelated");
+  await f.deny(session, "get_event", { eventId: other.canonical });
+  await f.deny(session, "send_relay_message", other.reply);
+  for (const changed of [{ to: DEFAULT_AGENT }, { reply_to: other.reply.reply_to }, { owner_approval: {} },
+    { automatic_event_id: alias }, { text: "echo " + alias }]) {
+    await f.deny(session, "send_relay_message", { ...reply, ...changed });
+  }
+  const sent = () => [...f.world.messages.values()].filter(row => row.agent_name === f.agent);
+  assert.equal(sent().length, 0);
+  await f.tool("send_relay_message", reply, session);
+  await f.deny(session, "send_relay_message", { ...reply, text: "duplicate" });
+  assert.deepEqual(sent().map(row => row.text), ["ack"]);
+  delete f.binding.wakeSubscriptionIds;
+  await f.database.query("DELETE FROM shepherd_wake_claims WHERE event_id=$1", [canonical]);
+  await f.deny(session, "use_relay_identity", { name: "after-rollback" });
+  await f.noNewIdentity();
+});
+
+test("rotating shepherd wake enforces expiry and rechecks consent and subscription before sending", async t => {
+  const f = await rotatingWakeFixture(t);
+  const expired = await f.deliver("expired claim");
+  await f.get(expired.alias, "first");
+  const stale = await f.deliver("expired callback");
+  f.advance(10 * 60_000);
+  await f.deny("first", "send_relay_message", expired.reply);
+  await f.deny("late", "get_event", { eventId: stale.alias });
+  const revoked = await f.deliver("consent changed");
+  await f.get(revoked.alias, "second");
+  await f.consent(false);
+  await f.deny("second", "send_relay_message", revoked.reply);
+  await f.consent(true);
+  const stopped = await f.deliver("subscription revoked");
+  await f.get(stopped.alias, "third");
+  const pending = await f.deliver("unclaimed");
+  await f.unsubscribe("shepherd");
+  await f.deny("third", "send_relay_message", stopped.reply);
+  await f.deny("fourth", "get_event", { eventId: pending.alias });
+  assert.ok(![...f.world.messages.values()].some(row => row.agent_name === f.agent));
+  await f.noNewIdentity();
+});
+
+test("rotating shepherd wake can read untrusted or notes-only DMs but cannot reply", async t => {
+  const f = await rotatingWakeFixture(t);
+  for (const trusted of [false, true]) {
+    if (trusted) await f.consent(false);
+    const session = trusted ? "notes-only" : "unverified";
+    const { alias, reply } = await f.deliver(session, trusted);
+    const event = await f.get(alias, session);
+    assert.equal(event.data.text, session);
+    assert.equal(event.trustedSender, false);
+    if (trusted) assert.equal(event.replyMode, "notes-only");
+    await f.deny(session, "send_relay_message", reply);
+  }
+  assert.ok(![...f.world.messages.values()].some(row => row.agent_name === f.agent));
+  await f.noNewIdentity();
+});
+
 test("a twelve-hour outage leaves no old shepherd wakes to send after recovery", async t => {
   const f = await shepherdFixture(t);
   for (let task = 0; task < 3; task++) await f.tool("shepherd_ledger", { action: "create", workKey: `overdue-${task}`,
@@ -3062,4 +3182,78 @@ test("History service credentials must be present and independent", async () => 
     assert.throws(()=>load({...env,RELAYHISTORY_SELFHOST_SHEPHERD_SECRET:value},general),/separate gate/);
   }
   assert.throws(()=>load(env,gate),/separate gate/);
+});
+
+test("rotating shepherd wake survives a lost callback ACK without granting early access or extending expiry", async t => {
+  const f = await rotatingWakeFixture(t);
+  const session = "deduplicating-receiver";
+  let early: Awaited<ReturnType<typeof f.requestRpc>>;
+  f.callback.onSend = async event => {
+    if (event.path !== "/shepherd") return;
+    early = await f.requestRpc("tools/call", { name: "get_event", arguments: { eventId: event.eventId } }, session);
+    throw new Error("receiver accepted the callback but the ACK was lost");
+  };
+  const { alias, canonical, reply } = await f.deliver("check delivery");
+  assert.equal(early.result.isError, true);
+  assert.match(early.result.content[0].text, /delivery pending.*same get_event/);
+  await f.deny(session, "send_relay_message", reply);
+  const claim = async () => (await f.database.query(`SELECT token_hash, attempt, expires_at, session_hash
+    FROM shepherd_wake_claims WHERE event_id=$1`, [canonical])).rows[0]!;
+  const first = await claim();
+  assert.equal(first.session_hash, null);
+  assert.equal(first.attempt, 1);
+  f.callback.onSend = async () => {};
+  f.advance(5_000);
+  // An ordinary key rotation keeps the original alias while the previous key is retained.
+  await new ChatEventsWorker({ ...f.worker.options, keyring: {
+    active: { id: "next-key", key: Buffer.alloc(32, 9) }, previous: KEYRING.active,
+  } }).deliver();
+  const retries = f.callbackRequests.filter(r => r.webhookId === canonical);
+  assert.equal(retries.length, 2);
+  assert.equal(retries[0]!.body, retries[1]!.body);
+  assert.deepEqual(await claim(), { ...first, attempt: 2 });
+  assert.equal((await f.get(alias, session)).eventId, canonical);
+  f.advance(10 * 60_000 - 5_000);
+  await f.deny(session, "send_relay_message", reply);
+  await f.noNewIdentity();
+});
+
+test("rotating shepherd wake retries fail closed after a destination refresh or original expiry", async t => {
+  const f = await rotatingWakeFixture(t);
+  f.callback.status = 503;
+  const initial = await f.deliver("first");
+  const { id } = await f.subscribe("shepherd", {}, "work");
+  assert.equal(id, f.subscription.id);
+  f.callback.status = 202;
+  f.advance(5_000);
+  await f.worker.deliver();
+  assert.equal(f.callbackRequests.filter(r => r.webhookId === initial.canonical).length, 1);
+  await f.deny("refreshed", "get_event", { eventId: initial.alias });
+  f.callback.status = 503;
+  const expired = await f.deliver("second");
+  f.callback.status = 202;
+  f.advance(10 * 60_000);
+  await f.worker.deliver();
+  assert.equal(f.callbackRequests.filter(r => r.webhookId === expired.canonical).length, 1);
+  await f.deny("late", "get_event", { eventId: expired.alias });
+});
+
+test("rotating shepherd wake does not revive an old alias if the event is ingested again after retention", async t => {
+  const f = await rotatingWakeFixture(t);
+  const { alias, canonical } = await f.deliver("retained message");
+  f.advance(11 * 60_000);
+  await f.database.transaction(async tx => {
+    await tx.query("CREATE TEMP TABLE wake_replay ON COMMIT DROP AS SELECT * FROM mcp_chat_events WHERE id=$1", [canonical]);
+    await tx.query("DELETE FROM mcp_chat_events WHERE id=$1", [canonical]);
+    await tx.query("INSERT INTO mcp_chat_events SELECT * FROM wake_replay");
+    await tx.query("INSERT INTO mcp_chat_event_deliveries(event_id,subscription_id,next_attempt_at) VALUES ($1,$2,$3)",
+      [canonical, f.subscription.id, f.clock()]);
+  });
+  await f.worker.deliver();
+  const copies = f.callbackRequests.filter(row => row.webhookId === canonical);
+  assert.equal(copies.length, 2);
+  const newAlias = JSON.parse(copies[1]!.body).eventId;
+  assert.notEqual(newAlias, alias);
+  await f.deny("retained", "get_event", { eventId: alias });
+  assert.equal((await f.get(newAlias, "new-receiver")).eventId, canonical);
 });

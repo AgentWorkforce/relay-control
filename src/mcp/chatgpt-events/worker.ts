@@ -1,3 +1,4 @@
+import { issueWake } from "./shepherd-wake.js";
 import { assigned, type ShepherdBinding } from "../../shepherd/bindings.js";
 import { enqueueHistory } from "../../shepherd/history.js";
 import { eventRecord } from "../../shepherd/history-records.js";
@@ -43,6 +44,8 @@ type InboxRow = {
   updated_at: string | Date;
 };
 type Claim = {
+  event_seq: string;
+  check_subscription_id: string | null;
   event_id: string;
   subscription_id: string;
   attempts: number;
@@ -566,7 +569,7 @@ export class ChatEventsWorker {
 
   private async claim(tx: SqlExecutor, now: Date) {
     return (await tx.query<Claim>(`WITH due AS (
-      SELECT d.event_id, d.subscription_id, e.payload || jsonb_build_object('cursor',
+      SELECT d.event_id, positions.seq::text AS event_seq, d.subscription_id, e.check_subscription_id, e.payload || jsonb_build_object('cursor',
         coalesce((SELECT (min(owed_position.seq) - 1)::text FROM mcp_chat_event_deliveries owed
           JOIN mcp_chat_event_positions owed_position ON owed_position.event_id = owed.event_id
           WHERE owed.subscription_id = s.id AND owed.status IN ('pending', 'sending')), positions.seq::text)) AS payload,
@@ -583,7 +586,7 @@ export class ChatEventsWorker {
     )
     UPDATE mcp_chat_event_deliveries d SET status = 'sending', attempts = d.attempts + 1, next_attempt_at = $5
     FROM due WHERE d.event_id = due.event_id AND d.subscription_id = due.subscription_id
-    RETURNING d.event_id, d.subscription_id, d.attempts, due.payload, due.grant_id, due.participant_id, due.destination_ciphertext, due.chat_identity_id`,
+    RETURNING d.event_id, d.subscription_id, d.attempts, due.event_seq, due.check_subscription_id, due.payload, due.grant_id, due.participant_id, due.destination_ciphertext, due.chat_identity_id`,
     [now, PAGE, MAX_DELIVERY_ATTEMPTS, new Date(now.getTime() - CHECK_TTL_MS), new Date(now.getTime() + 60_000), SHEPHERD_MAX_DELIVERY_ATTEMPTS])).rows;
   }
 
@@ -646,7 +649,13 @@ export class ChatEventsWorker {
 
         const { text: _text, ...data } = row.payload.data;
         const { detail: _detail, recordRef: _recordRef, providerConnectionId: _connection, ...event } = row.payload;
-        const body = JSON.stringify({ ...event, data });
+        let body = JSON.stringify({ ...event, data });
+        const pilot = this.events.shepherds.find(b=>b.participantId===sub.participant_id && b.wakeSubscriptionIds);
+        const scoped = pilot && row.check_subscription_id === null;
+        if (scoped && !pilot.wakeSubscriptionIds?.includes(row.subscription_id)) {
+          status = "failed";
+          return;
+        }
         if (Buffer.byteLength(body, "utf8") > MAX_EVENT_BODY_BYTES) {
           status = "failed";
           attempted = true;
@@ -672,6 +681,20 @@ export class ChatEventsWorker {
           status = "failed";
           await clearUnsentReceipt();
           return;
+        }
+        if (scoped) {
+          const alias = await issueWake(database, pilot, sub.relaycast_workspace_id, row, dispatchAt, keyring);
+          if (!alias) {
+            status = "failed";
+            await clearUnsentReceipt();
+            return;
+          }
+          body = JSON.stringify({ ...event, eventId:alias, data });
+          if (Buffer.byteLength(body,"utf8") > MAX_EVENT_BODY_BYTES) {
+            status = "failed";
+            await clearUnsentReceipt();
+            return;
+          }
         }
         attempted = true;
         const response = await postCallback(destination.url,
