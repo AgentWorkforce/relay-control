@@ -242,28 +242,131 @@ export class S3FenceAuthorityStore implements FenceAuthorityStore {
   }
 }
 
-const unescapeXml = (value: string) => value.replace(/&(lt|gt|quot|apos|amp);/g, (_, name: string) =>
-  ({ lt: "<", gt: ">", quot: "\"", apos: "'", amp: "&" })[name]!);
+// ---- a strict, minimal XML reader for one ListObjectVersions body ----
+
+type XmlElement = { name: string; attributes: Record<string, string>; children: XmlElement[]; text: string };
+
+const XML_NAME = /^[A-Za-z_][A-Za-z0-9._:-]*/;
+const XML_MAX_DEPTH = 16;
+
+function xmlFail(): never {
+  throw new FenceAuthorityStoreError("list", 200);
+}
+
+/** Character data with only the five predefined entities and numeric references; anything else refuses. */
+function xmlText(raw: string): string {
+  if (raw.includes("<")) xmlFail();
+  return raw.replace(/&([^;]*);?/g, (match, ref: string) => {
+    if (!match.endsWith(";")) xmlFail();
+    const named: Record<string, string> = { lt: "<", gt: ">", amp: "&", quot: "\"", apos: "'" };
+    if (Object.hasOwn(named, ref)) return named[ref]!;
+    const code = /^#x([0-9A-Fa-f]{1,6})$/.exec(ref) ? Number.parseInt(ref.slice(2), 16)
+      : /^#([0-9]{1,7})$/.test(ref) ? Number(ref.slice(1)) : Number.NaN;
+    if (!Number.isInteger(code) || code < 1 || code > 0x10ffff) xmlFail();
+    return String.fromCodePoint(code);
+  });
+}
 
 /**
- * Judge a ListObjectVersions body for `prefix`. Empty (false) ONLY for a
- * complete ListVersionsResult document that echoes exactly the requested
- * prefix, says IsTruncated false and holds no Version or DeleteMarker. Any
- * entry, or IsTruncated true, is history (true). Anything else (a partial
- * or malformed body, another prefix, a missing or repeated field) throws:
- * the caller then sends nothing and the org stays gated.
+ * Parses a whole document or throws: an optional XML declaration, exactly one
+ * root element, only whitespace after it. Elements, attributes, character
+ * data and the predefined entities only: no comments, CDATA, processing
+ * instructions or DOCTYPE. Every element must be closed by its own name.
  */
-export function listingHasHistory(text: string, prefix: string): boolean {
-  const document = /^\s*(?:<\?xml[^>]*\?>\s*)?<ListVersionsResult(?:\s[^>]*)?>([\s\S]*)<\/ListVersionsResult>\s*$/.exec(text);
-  if (!document) throw new FenceAuthorityStoreError("list", 200);
-  const body = document[1]!;
-  if (/<\/?ListVersionsResult[\s>]/.test(body)) throw new FenceAuthorityStoreError("list", 200);
-  const prefixes = [...body.matchAll(/<Prefix>([^<]*)<\/Prefix>|<Prefix\s*\/>/g)];
-  if (prefixes.length !== 1 || unescapeXml(prefixes[0]![1] ?? "") !== prefix) throw new FenceAuthorityStoreError("list", 200);
-  const truncated = [...body.matchAll(/<IsTruncated>\s*(true|false)\s*<\/IsTruncated>/g)];
-  if (truncated.length !== 1 || (body.match(/<IsTruncated[\s>]/g) ?? []).length !== 1) throw new FenceAuthorityStoreError("list", 200);
-  if (/<(Version|DeleteMarker)[\s>]/.test(body)) return true;
-  return truncated[0]![1] === "true";
+export function parseXmlStrict(input: string): XmlElement {
+  let at = 0;
+  const rest = () => input.slice(at);
+  const skipSpace = () => { while (at < input.length && /\s/.test(input[at]!)) at++; };
+  const declaration = /^<\?xml\s[^<>?]*\?>/.exec(input);
+  if (declaration) at = declaration[0].length;
+  else if (input.startsWith("<?")) xmlFail();
+  skipSpace();
+  const element = (depth: number): XmlElement => {
+    if (depth > XML_MAX_DEPTH || input[at] !== "<") xmlFail();
+    at++;
+    const name = XML_NAME.exec(rest())?.[0] ?? xmlFail();
+    at += name.length;
+    const attributes: Record<string, string> = {};
+    for (;;) {
+      const before = at;
+      skipSpace();
+      if (input.startsWith("/>", at)) {
+        at += 2;
+        return { name, attributes, children: [], text: "" };
+      }
+      if (input[at] === ">") {
+        at++;
+        break;
+      }
+      if (at === before) xmlFail(); // an attribute must follow whitespace
+      const attribute = /^([A-Za-z_][A-Za-z0-9._:-]*)\s*=\s*(?:"([^"<]*)"|'([^'<]*)')/.exec(rest()) ?? xmlFail();
+      if (Object.hasOwn(attributes, attribute[1]!)) xmlFail();
+      attributes[attribute[1]!] = xmlText(attribute[2] ?? attribute[3] ?? "");
+      at += attribute[0].length;
+    }
+    const children: XmlElement[] = [];
+    let text = "";
+    for (;;) {
+      if (at >= input.length) xmlFail();
+      if (input.startsWith("</", at)) {
+        at += 2;
+        if (!input.startsWith(name, at)) xmlFail();
+        at += name.length;
+        skipSpace();
+        if (input[at] !== ">") xmlFail();
+        at++;
+        return { name, attributes, children, text };
+      }
+      if (input.startsWith("<!", at) || input.startsWith("<?", at)) xmlFail();
+      if (input[at] === "<") {
+        children.push(element(depth + 1));
+        continue;
+      }
+      const next = input.indexOf("<", at);
+      if (next === -1) xmlFail();
+      text += xmlText(input.slice(at, next));
+      at = next;
+    }
+  };
+  const root = element(0);
+  skipSpace();
+  if (at !== input.length) xmlFail();
+  return root;
+}
+
+/** The direct children a ListVersionsResult for a prefix-only, max-keys=1 request may carry. */
+const LIST_VERSIONS_LEAVES = new Set(["Name", "Prefix", "KeyMarker", "VersionIdMarker", "NextKeyMarker", "NextVersionIdMarker", "MaxKeys", "IsTruncated"]);
+const LIST_VERSIONS_ENTRIES = new Set(["Version", "DeleteMarker"]);
+
+/**
+ * Judge a ListObjectVersions body for `prefix`. The body must be well-formed
+ * XML whose root is ListVersionsResult with only known direct children:
+ * leaves (no attributes, no child elements) and Version or DeleteMarker
+ * entries (self-closing ones included). It must echo exactly the requested
+ * Prefix once and carry exactly one IsTruncated of true or false. Empty
+ * (false) only then, with IsTruncated false and no entry; any entry, or
+ * IsTruncated true, is history (true). Anything else throws: the caller then
+ * sends nothing and the org stays gated.
+ */
+export function listingHasHistory(body: string, prefix: string): boolean {
+  const root = parseXmlStrict(body);
+  if (root.name !== "ListVersionsResult" || root.text.trim() !== "") xmlFail();
+  if (Object.keys(root.attributes).some((name) => name !== "xmlns")) xmlFail();
+  let entries = 0;
+  const leaves = new Map<string, string[]>();
+  for (const child of root.children) {
+    if (LIST_VERSIONS_ENTRIES.has(child.name)) {
+      entries++;
+      continue;
+    }
+    if (!LIST_VERSIONS_LEAVES.has(child.name) || child.children.length > 0 || Object.keys(child.attributes).length > 0) xmlFail();
+    leaves.set(child.name, [...(leaves.get(child.name) ?? []), child.text]);
+  }
+  const prefixes = leaves.get("Prefix") ?? [];
+  if (prefixes.length !== 1 || prefixes[0] !== prefix) xmlFail();
+  const truncated = leaves.get("IsTruncated") ?? [];
+  if (truncated.length !== 1 || !["true", "false"].includes(truncated[0]!.trim())) xmlFail();
+  return entries > 0 || truncated[0]!.trim() === "true";
 }
 
 /**

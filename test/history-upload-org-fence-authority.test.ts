@@ -532,6 +532,9 @@ test("listing: empty only for a complete result for exactly the prefix with IsTr
   assert.equal(listingHasHistory(listing(prefix, "true"), prefix), true, "truncated with no entry shown is history");
   assert.equal(listingHasHistory(listing(prefix, "false", "<Version><Key>k</Key></Version>"), prefix), true);
   assert.equal(listingHasHistory(listing(prefix, "false", "<DeleteMarker><Key>k</Key></DeleteMarker>"), prefix), true);
+  assert.equal(listingHasHistory(listing(prefix, "false", "<DeleteMarker/>"), prefix), true, "a self-closing delete marker is history");
+  assert.equal(listingHasHistory(listing(prefix, "false", "<Version />"), prefix), true, "a self-closing version is history");
+  assert.equal(listingHasHistory(`<ListVersionsResult>\n  <Prefix>${prefix}</Prefix>\n  <IsTruncated> false </IsTruncated>\n</ListVersionsResult>\n`, prefix), false);
   const malformed: [string, string][] = [
     ["only an opening tag", "<ListVersionsResult>"],
     ["opening tag with attributes only", `<?xml version="1.0"?><ListVersionsResult xmlns="x">`],
@@ -550,6 +553,25 @@ test("listing: empty only for a complete result for exactly the prefix with IsTr
     ["two prefixes", emptyListing(prefix).replace("<MaxKeys>", `<Prefix>${prefix}</Prefix><MaxKeys>`)],
     ["empty prefix", emptyListing(prefix).replace(`<Prefix>${prefix}</Prefix>`, "<Prefix/>")],
     ["another root element", emptyListing(prefix).replaceAll("ListVersionsResult", "ListBucketResult")],
+    ["an unclosed element before the close", emptyListing(prefix).replace("</ListVersionsResult>", "<Other></ListVersionsResult>")],
+    ["an unknown well-formed child", emptyListing(prefix).replace("</ListVersionsResult>", "<Other>x</Other></ListVersionsResult>")],
+    ["an unknown self-closing child", emptyListing(prefix).replace("</ListVersionsResult>", "<CommonPrefixes/></ListVersionsResult>")],
+    ["mismatched close tag", emptyListing(prefix).replace("</MaxKeys>", "</MaxKey>")],
+    ["close tag with a longer name", emptyListing(prefix).replace("</MaxKeys>", "</MaxKeysX>")],
+    ["a comment", emptyListing(prefix).replace("<MaxKeys>", "<!-- x --><MaxKeys>")],
+    ["CDATA", emptyListing(prefix).replace("<MaxKeys>1", "<MaxKeys><![CDATA[1]]>")],
+    ["a DOCTYPE", `<!DOCTYPE x>${emptyListing(prefix).replace(/^<\?xml[^>]*>/, "")}`],
+    ["a processing instruction inside", emptyListing(prefix).replace("<MaxKeys>", "<?pi x?><MaxKeys>")],
+    ["an unknown entity", emptyListing(prefix).replace("<Name>", "<Name>&bogus;")],
+    ["a bare ampersand", emptyListing(prefix).replace("<Name>", "<Name>a & b")],
+    ["an attribute on a child", emptyListing(prefix).replace("<IsTruncated>", '<IsTruncated a="1">')],
+    ["an unexpected root attribute", emptyListing(prefix).replace("<ListVersionsResult ", '<ListVersionsResult foo="1" ')],
+    ["a duplicate attribute", emptyListing(prefix).replace("<ListVersionsResult ", '<ListVersionsResult xmlns="a" ')],
+    ["text directly in the root", emptyListing(prefix).replace("<MaxKeys>", "junk<MaxKeys>")],
+    ["an element inside a leaf", emptyListing(prefix).replace("<MaxKeys>1</MaxKeys>", "<MaxKeys><b>1</b></MaxKeys>")],
+    ["Prefix with an element inside", emptyListing(prefix).replace(`<Prefix>${prefix}</Prefix>`, `<Prefix>${prefix}<x/></Prefix>`)],
+    ["an unclosed entry", listing(prefix, "false", "<DeleteMarker><Key>k</Key>")],
+    ["two roots", `${emptyListing(prefix)}${emptyListing(prefix).replace(/^<\?xml[^>]*>/, "")}`],
   ];
   for (const [name, body] of malformed) assert.throws(() => listingHasHistory(body, prefix), FenceAuthorityStoreError, name);
 });
@@ -561,6 +583,9 @@ test("a malformed or truncated 200 listing through the real S3 store fails close
     ["truncated document", emptyListing(prefix).slice(0, 120), "failed"],
     ["no IsTruncated", emptyListing(prefix).replace("<IsTruncated>false</IsTruncated>", ""), "failed"],
     ["truncated listing", listing(prefix, "true"), "skipped_not_empty"],
+    ["an unclosed <Other> before the close", emptyListing(prefix).replace("</ListVersionsResult>", "<Other></ListVersionsResult>"), "failed"],
+    ["an unknown child", emptyListing(prefix).replace("</ListVersionsResult>", "<Other>x</Other></ListVersionsResult>"), "failed"],
+    ["a self-closing <DeleteMarker/>", listing(prefix, "false", "<DeleteMarker/>"), "skipped_not_empty"],
   ] as const) {
     const { requests, store } = await fakeS3(t, (req) => req.method === "GET" && req.url.includes("versions") ? { status: 200, body } : { status: 404 });
     const p = new OrgFenceAuthorityProvisioner({
