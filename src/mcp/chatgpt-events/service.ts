@@ -12,6 +12,7 @@ import { messageSteps, replyPreference, type ReplyChoice } from "./replies.js";
 import { jsonbEventFields } from "./event-text.js";
 import { catalogEvent, matchesEvent } from "./event-catalog.js";
 import { withinChannelLimit } from "./channel-policy.js";
+import { providerEventDeliveredToGrant } from "./provider-read.js";
 import { retireChatCallbacks } from "./retire.js";
 
 import { rotateDestination, type CallbackDestination } from "./destination.js";
@@ -565,7 +566,11 @@ export class ChatEvents {
         return done(await this.bindChatSubscription(tx, grant, event.check_subscription_id, candidate ?? identity, now));
       }
       const own = identity ? event.participant_id === identity.participant_id : await this.isDefaultEvent(tx, grant, event.participant_id);
-      if (own) {
+      const providerDelivery = !own && await providerEventDeliveredToGrant(tx, eventId, {
+        grantId: grant, userId: oauth.access.principal.userId, workspaceId: oauth.access.principal.workspaceId, relayWorkspaceId: relay,
+      });
+      if (providerDelivery) event.payload = { ...event.payload, data: { ...event.payload.data, agent: identity?.agent_name ?? oauth.access.agentName } };
+      if (own || providerDelivery) {
         if (event.payload.name === RELAY_MESSAGE_EVENT) {
           const steps = await messageSteps(tx, grant, event.participant_id, {
             userId: oauth.access.principal.userId, workspaceId: oauth.access.principal.workspaceId, relaycastWorkspaceId: relay,

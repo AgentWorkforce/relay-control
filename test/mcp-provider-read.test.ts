@@ -1,0 +1,34 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { providerEventDeliveredToGrant } from "../src/mcp/chatgpt-events/provider-read.js";
+import { PGliteDatabase } from "./support/harness.js";
+
+test("provider read fallback pins event and subscription to the same grant, user and workspace", async t => {
+  const database = new PGliteDatabase();
+  t.after(() => database.close());
+  await database.exec(`
+    CREATE TABLE mcp_oauth_grants (id text, user_id text, workspace_id text, revoked_at timestamptz, chatgpt_events boolean);
+    CREATE TABLE hosted_relay_participants (id text, user_id text, workspace_id text, relaycast_workspace_id text);
+    CREATE TABLE mcp_chat_events (id text, grant_id text, participant_id text, payload jsonb);
+    CREATE TABLE mcp_chat_event_subscriptions (id text, grant_id text);
+    CREATE TABLE mcp_chat_event_deliveries (event_id text, subscription_id text);
+    INSERT INTO mcp_oauth_grants VALUES ('grant-A','user','workspace',NULL,true), ('grant-B','user','workspace',NULL,true);
+    INSERT INTO hosted_relay_participants VALUES ('actor','user','workspace','relay');
+    INSERT INTO mcp_chat_event_subscriptions VALUES ('sub-A','grant-A'), ('sub-B','grant-B');
+    INSERT INTO mcp_chat_events VALUES ('provider','grant-A','actor','{"name":"github.issue"}'),
+      ('dm','grant-A','actor','{"name":"relay.message"}'), ('channel','grant-A','actor','{"name":"relay.channel_message"}'),
+      ('unselected','grant-A','actor','{"name":"github.branch"}');
+    INSERT INTO mcp_chat_event_deliveries VALUES ('provider','sub-A'), ('dm','sub-A'), ('channel','sub-A');
+  `);
+  const scope = { grantId: "grant-A", userId: "user", workspaceId: "workspace", relayWorkspaceId: "relay" };
+  assert.equal(await providerEventDeliveredToGrant(database, "provider", scope), true);
+  for (const event of ["dm", "channel", "unselected", "missing"]) assert.equal(await providerEventDeliveredToGrant(database, event, scope), false);
+  for (const changed of [{ grantId: "grant-B" }, { userId: "other" }, { workspaceId: "other" }, { relayWorkspaceId: "other" }]) {
+    assert.equal(await providerEventDeliveredToGrant(database, "provider", { ...scope, ...changed }), false);
+  }
+  await database.query("UPDATE mcp_chat_event_deliveries SET subscription_id = 'sub-B' WHERE event_id = 'provider'");
+  assert.equal(await providerEventDeliveredToGrant(database, "provider", scope), false, "a subscription on a second connection never satisfies the join");
+  await database.query("UPDATE mcp_chat_event_deliveries SET subscription_id = 'sub-A' WHERE event_id = 'provider'");
+  await database.query("UPDATE hosted_relay_participants SET workspace_id = 'other' WHERE id = 'actor'");
+  assert.equal(await providerEventDeliveredToGrant(database, "provider", scope), false, "event participant is pinned independently of the subscription");
+});

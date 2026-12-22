@@ -1,0 +1,21 @@
+import type { SqlExecutor } from "../../database.js";
+
+/**
+ * Cloud PR7197's provider-only fallback. A webhook subscription's ended state
+ * does not erase a provider fact it selected. Relay messages always retain
+ * their per-agent boundary. This table is exclusively webhook subscriptions.
+ */
+export async function providerEventDeliveredToGrant(tx: SqlExecutor, eventId: string,
+  scope: { grantId: string; userId: string; workspaceId: string; relayWorkspaceId: string }): Promise<boolean> {
+  const rows = await tx.query(`SELECT 1 FROM mcp_chat_event_deliveries d
+    JOIN mcp_chat_events e ON e.id = d.event_id
+    JOIN mcp_chat_event_subscriptions s ON s.id = d.subscription_id
+    JOIN mcp_oauth_grants g ON g.id = s.grant_id AND g.id = e.grant_id
+    JOIN hosted_relay_participants p ON p.id = e.participant_id
+    WHERE e.id = $1 AND g.id = $2 AND g.user_id = $3 AND g.workspace_id = $4
+      AND p.user_id = g.user_id AND p.workspace_id = g.workspace_id AND p.relaycast_workspace_id = $5
+      AND g.revoked_at IS NULL AND g.chatgpt_events
+      AND e.payload->>'name' NOT IN ('relay.message', 'relay.channel_message') LIMIT 1`,
+  [eventId, scope.grantId, scope.userId, scope.workspaceId, scope.relayWorkspaceId]);
+  return rows.rows.length > 0;
+}

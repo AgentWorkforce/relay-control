@@ -1267,3 +1267,29 @@ for (const stop of ["receiver", "unsubscribe"] as const) test(`provider replay p
   await f.worker.deliver();
   assert.deepEqual(f.callbacks.slice(sent).map(event => event.eventId), [owed]);
 });
+
+test("a named chat reads provider facts selected on its connection without taking Relay messages", async t => {
+  const f = await fixture(t);
+  await f.subscribe("provider-read-relay");
+  const args = { name: "github.pull_request", arguments: { repo: "acme/repo" },
+    delivery: { url: "https://connectors.api.openai.com/default-provider", secret: WEBHOOK_SECRET } };
+  await f.rpc("events/subscribe", args);
+  const posted = await fetch(f.base + PROVIDER_EVENTS_PATH, { method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${PROVIDER_TOKEN}` },
+    body: JSON.stringify({ name: "github.pull_request", workspaceId: f.owner.workspaceId, eventType: "pull_request.opened", deliveryId: "named-provider-read",
+      payload: { action: "opened", repository: { full_name: "acme/repo" }, pull_request: { number: 1, title: "selected", body: "provider text" } } }) });
+  assert.deepEqual(await posted.json(), { queued: 1 });
+  await f.dm(DEFAULT_AGENT, "Relay stays addressed to its own agent");
+  await f.worker.runOnce();
+  const provider = f.callbacks.find(wake => wake.name === "github.pull_request")!;
+  const relay = f.callbacks.find(wake => wake.name === "relay.message" && !wake.data.identityCheck)!;
+  await f.name("work");
+  const read = await f.get(provider.eventId, "work");
+  assert.equal(read.data.agent, NAMED);
+  assert.equal(read.detail.text, "provider text");
+  assert.equal(JSON.stringify(read).includes(DEFAULT_AGENT), false, "the public event view uses the authenticated reader name");
+  assert.equal((await f.get(relay.eventId, "work")).for_agent, DEFAULT_AGENT);
+  await f.rpc("events/unsubscribe", args);
+  assert.equal((await f.get(provider.eventId, "work")).data.agent, NAMED, "ending a subscription does not erase what it selected");
+  assert.equal((await f.tool("get_recent_events", {}, "work")).events.length, 0, "history listings keep their per-agent boundary");
+});
