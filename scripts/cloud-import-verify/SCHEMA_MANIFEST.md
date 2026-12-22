@@ -1,18 +1,113 @@
 # Reviewed target schema and verification scope
 
-`schema-manifest.json` is a committed reference built from all 117 checked-in
+`schema-manifest.json` is a committed reference built from all 144 checked-in
 Control migrations (including Codex sender adoption, Skip task grants, Grok
 routine receipts, the workspace group directory and the device web-session
 binding, operator-approved OP runtime authority, human inbox requests,
 ChatGPT Relay Events, owner question expiry, Skip voice calls and agent wake
-webhooks), in a
+webhooks, and the session audience ledger), in a
 fresh disposable
 local PostgreSQL cluster. It is never generated from the target being qualified.
 Its seal covers
 all expected entries and migration file hashes; verification also checks the
 migration files in the verifier checkout still match those hashes.
 
-The mandatory inventory has 164 tables and 2,974 logical catalogue objects.
+The mandatory inventory has 204 tables and 3,751 logical catalogue objects.
+
+0149 adds the hosted personal assistant partner API (docs/assistant-partner-api.md):
+the `assistant_apps`, `assistant_links`, `assistant_connect_sessions`,
+`assistant_inboxes` and `assistant_events` tables with their constraints and
+indexes, 85 objects in all. The PostgreSQL 15 candidate changes nothing else;
+every prior object and migration hash is unchanged.
+
+0148 adds the structured owner question columns: nullable `choices`, `source`
+and `choice_ids` jsonb, nullable `answer_other` text, and `multi_select` and
+`allow_other` booleans (NOT NULL DEFAULT false) on `human_inbox_questions`, plus
+nullable `choice_ids` jsonb and `answer_other` text on
+`human_inbox_confirmations`: 8 column objects. The PostgreSQL 15 candidate
+changes nothing else; every prior object and migration hash is unchanged.
+
+0145 adds the session audience ledger (docs/proposals/session-created-v1-control.md):
+the `session_audience_init`, `session_audience_obligations` and
+`session_audience_refusals` tables, the history epoch, and the append-only
+`workspace_session_audience_history`, `session_audience_team_history`,
+`session_audience_role_history` and `session_audience_team_archive_history`
+tables. It also adds their trigger functions and AFTER triggers on
+`workspace_session_audience`, `organization_team_assignments`,
+`organization_team_access_members`, `organization_memberships` and
+`organization_teams`: 128 catalogue objects. All 3,521 prior objects and 140
+migration hashes remain unchanged.
+
+0144 adds the `human_inbox_events` and `human_inbox_event_deliveries` tables (the
+Task Ledger transactional outbox), the `human_inbox_task_event()` trigger function
+and its AFTER UPDATE triggers on `delegation_approval_requests` and
+`human_inbox_questions`: 51 catalogue objects. All 3,470 prior objects and 139
+migration hashes remain unchanged.
+
+0143 adds the `human_inbox_task_controllers` and `human_inbox_resolutions` tables
+(the owner's Task Ledger controller registry and recorded auto-resolve/dismiss
+outcomes) and 50 catalogue objects. All 3,420 prior objects and 138 migration
+hashes remain unchanged.
+
+0142 adds the `human_inbox_task_links` table (Task Ledger lineage and open-item
+dedupe for Owner Inbox requests, with its role-specific principal columns and the claimed work-groups session
+pair) and 39 catalogue objects, including its named
+checks and the partial unique open-dedupe index. All 3,381 prior objects and 137
+migration hashes remain unchanged.
+
+0141 adds 79 catalogue objects for Relay Tasks, mirroring Cloud's
+0526_relay_tasks: the `relay_tasks` and `relay_task_policies` tables with
+their columns, ownership/status/PR/CI/reconcile checks, the parent and
+launch foreign keys, keys and indexes, the `relay_task_sync_spawn` function
+and trigger on `relay_spawns`, and two nullable `relay_spawns` columns
+(`orchestrator`, `task_id`) for the spawn answer's owner and task. The
+disposable PostgreSQL 15 candidate preserves all 3,302 prior definitions and
+136 migration hashes.
+
+0140 adds 39 catalogue objects for team-scoped sessions
+(docs/team-scoped-sessions.md): four tables
+(`organization_team_access_members`, `workspace_session_audience`,
+`workspace_team_directory_groups`, `workspace_member_directory_groups`),
+15 columns, 13 constraints and seven indexes. It is expand-only. The
+candidate from the disposable PostgreSQL 15 harness changes no prior
+definition, and the 135 prior migration hashes remain unchanged.
+
+0138 adds 24 catalogue objects for scoped worker identity. The Claude
+binding adds one table, twelve columns, five constraints and four indexes.
+The Codex binding gains a nullable launch ID and its foreign key. The
+disposable PostgreSQL 15 candidate preserves all 3,239 prior definitions
+and 134 migration hashes.
+
+0136 adds 18 catalogue objects for `spawned_desktop_actors`. The addition
+contains one table, ten columns, three constraints and four indexes. The
+prior 3,221 definitions and 133 migration hashes remain unchanged.
+
+0135_delegation_approval_environment.sql adds two nullable environment columns
+on approval requests and approvals. Existing rows resolve to the issuing
+control plane at read time. New requests and approvals store their configured
+environment. The candidate from the disposable PostgreSQL 15 harness adds only
+these two catalogue objects and the 0135 migration hash; all 3,219 prior
+objects and 132 migration hashes remain unchanged.
+
+0134 adds the `relay_spawn_retirements` table and 13 catalogue objects in total,
+including an index on live `relay_spawns` rows.
+
+0133 adds one audit index for self-minted relay-node tokens. The disposable
+PostgreSQL 15 fixture preserves all prior objects and migration hashes.
+
+0132 adds five nullable Relay Connect history columns and one participant-history
+index after 0131. The candidate from the disposable PostgreSQL 15 harness adds
+only these six catalogue objects and the 0132 migration hash; all 3,199 prior
+objects and 129 migration hashes remain unchanged.
+
+0123 precedes 0124 in the combined inventory. Relative to 0123, 0124 adds seven
+isolated Relay Connect tables and 122 catalogue objects. Its room
+host and workspace foreign keys retain a claimed guest copy when the host
+account or workspace is deleted, its binding index permits multiple
+room-scoped seats for one MCP connection, and guest access is bound to the
+workspace used at join or claim. The candidate was captured from the
+disposable PostgreSQL 15 harness; all prior
+required objects and migration hashes remain unchanged.
 
 0114 adds 2 catalogue objects for member own-session erase attribution: the
 `session_erasures.actor_pending` column and the `session_erasures_pending_not_completed`
@@ -67,6 +162,33 @@ PostgreSQL 15 binaries (`CLOUD_VERIFY_PG_BIN` pointing at a 15 `bin` directory,
 for example `/usr/lib/postgresql/15/bin`). A different major reports unexpected
 objects and is not a schema change; 18, for example, records NOT NULL constraints
 in `pg_constraint`. CI's harness job installs PostgreSQL 15 for this reason.
+
+0126 adds the nullable `mcp_oauth_grants.slashy_trust` and
+`mcp_oauth_grants.slashy_trust_pending` jsonb columns (Slashy trusted agents and
+a trust request awaiting the owner, stored on the grant). The candidate
+generated in a disposable PostgreSQL 15 cluster adds exactly those two column
+definitions and the migration hash; all 3,155 prior catalogue entries and 123
+prior migration hashes remain unchanged.
+
+0125 adds the `personal_sign_in` boolean to OAuth authorization codes and sessions,
+`non_personal_sign_in` to native token sessions, and the approval origin to device
+authorizations. The candidate generated in a disposable PostgreSQL 15 cluster adds
+exactly those four column definitions and the migration hash; all 3,151 prior catalogue entries
+and 122 prior migration hashes remain unchanged.
+
+0127 widens the `membership_role` and `invitation_role` CHECK constraints to allow
+`guest`. The candidate generated in a disposable PostgreSQL 15 cluster changes exactly
+those two definitions and adds the migration hash; it adds no catalogue objects, and all
+other entries and the 124 prior migration hashes remain unchanged.
+
+0129 adds the `session_shares.preview` boolean (not null, default false). The candidate
+generated in a disposable PostgreSQL 15 cluster adds exactly that column definition and
+the migration hash; all other entries and the 126 prior migration hashes remain unchanged.
+
+0131 adds the nullable `relay_connect_rooms.joins_closed_at` and
+`relay_connect_seats.removed_at` timestamps. The candidate generated in a disposable
+PostgreSQL 15 cluster adds exactly those two column definitions and the migration hash;
+all 3,197 prior catalogue entries and the 128 prior migration hashes remain unchanged.
 
 Every `verifyImport` report contains normalized `scope` (lowercase, sorted,
 deduplicated UUIDs, or `orgIds:null` for all) and `sourceOrganizationCensus`.
@@ -148,3 +270,21 @@ older writers; they are a contract-step migration under the owner workflow.
 116 prior migration hashes are unchanged. The candidate inventory was generated by
 the PostgreSQL 15 synthetic harness, never from a production or rehearsal target.
 It is expand only (a new table; no existing object changes).
+
+0120 adds three columns and a case-insensitive partial unique index to
+`workspace_directory_groups`. The index uses the group ID when an older group
+has no display name, matching the name shown by the API. It also changes
+`advance_workspace_directory()` to permit name updates without a directory
+version bump while retaining identity
+and retirement checks. The 2,974
+prior catalogue entries and 117 prior migration hashes were compared to the
+candidate generated in a fresh disposable PostgreSQL 15 cluster. No prior
+object was removed; the named function is the sole changed definition.
+
+
+0121 adds the native session retirement guard after main's 0120 directory group
+names migration. The manifest was regenerated in a fresh synthetic PostgreSQL
+15 cluster. All existing migration hashes are preserved; the renamed native
+retirement migration retains its original checksum. Native proof adds eight
+catalogue objects relative to main; desktop column positions reflect the
+preceding 0117 columns. No earlier migration was changed.

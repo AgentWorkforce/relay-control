@@ -130,9 +130,58 @@ export type RelaySpawnTarget = {
   /** The raw node record, for the allowlisted placement reader. */
   raw: Record<string, unknown>;
   approvalProfilesSupported?: boolean;
+  /** True only when the node advertises RELAY_SPAWN_MODEL_OPTIONS_CAPABILITY. */
+  modelOptionsSupported?: boolean;
+  invalidModelOptions?: string[];
+  modelOptionsByHarness?: Record<string, { reasoning_efforts: string[] }>;
+  /** The node resolves an omitted profile as `RELAY_APPROVAL_DEFAULT_CAPABILITY` says. */
+  approvalDefaultSupported?: boolean;
 };
 
+export const RELAY_SPAWN_MODEL_OPTIONS_CAPABILITY = "relay:spawn-model-options:v1";
+export const RELAY_EFFORTS = ["none", "off", "dynamic", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent"] as const;
+
+// Only expose validated effort names. Ignore duplicate harness declarations.
+function modelDeclarations(capabilities: unknown[]) {
+  const declarations = new Map<string, { reasoning_efforts: string[] }>();
+  const seen = new Set<string>();
+  const invalid = new Set<string>();
+  for (const entry of capabilities) {
+    const capability = record(entry);
+    const name = typeof entry === "string" ? entry : capability?.name;
+    if (typeof name !== "string" || !isRelayHarnessCapability(name)) continue;
+    const cli = name.slice("spawn:".length);
+    if (seen.has(cli)) {
+      declarations.delete(cli);
+      invalid.add(cli);
+      continue;
+    }
+    seen.add(cli);
+    const configured = record(record(capability?.metadata)?.configured);
+    if (!configured || !Object.hasOwn(configured, "model_options")) continue;
+    const options = record(configured.model_options);
+    const efforts = options?.reasoning_efforts;
+    if (options?.version !== 1 || !Array.isArray(efforts) || efforts.length > RELAY_EFFORTS.length ||
+        !efforts.every(value => RELAY_EFFORTS.includes(value))) {
+      invalid.add(cli);
+      continue;
+    }
+    declarations.set(cli, { reasoning_efforts: [...new Set<string>(efforts)] });
+  }
+  return {
+    ...(declarations.size ? { modelOptionsByHarness: Object.fromEntries(declarations) } : {}),
+    ...(invalid.size ? { invalidModelOptions: [...invalid] } : {}),
+  };
+}
 export const RELAY_APPROVAL_PROFILE_CAPABILITY = "relay:spawn-approval-profile:v1";
+/**
+ * The node resolves an omitted approval_profile itself: full access where its
+ * owner has it on for the harness, else requester. It reports where a spawned
+ * agent's approvable prompts go (`prompts_to`): the spawning agent, the
+ * machine owner (approvals from spawning agents off) or refused. An omitted
+ * profile is described only for nodes that advertise this.
+ */
+export const RELAY_APPROVAL_DEFAULT_CAPABILITY = "relay:spawn-approval-default:v1";
 export const RELAY_APPROVAL_PROFILES = ["interactive", "requester", "full_access"] as const;
 export type RelayApprovalProfile = typeof RELAY_APPROVAL_PROFILES[number];
 
@@ -149,11 +198,85 @@ export type RelaySpawnInvocation = {
   spawned: boolean;
   ready: boolean;
   taskUnconfirmed: boolean;
+  /**
+   * The approval profile a current node says the spawn runs under, and
+   * whether it chose it (`node_default`), read only when well formed. Its
+   * free-text note is never kept.
+   */
+  applied?: RelaySpawnApplied;
   /** The upstream error code prefix only (never the free-text reason). */
   errorCode: string | null;
   /** A structured spawn refusal code, when Relaycast attached one. */
   errorDetailsCode: string | null;
+  /**
+   * relay#2499 `output.owner`: the orchestrating agent the node recorded for
+   * the spawn (verified against the invoker, or a claim with `verified` unset).
+   * Provenance only; it never grants authority.
+   */
+  orchestrator?: SpawnOrchestrator | null;
+  /** relay#2499 `output.task_id`: the Relay task the spawn works on. */
+  taskId?: string | null;
 };
+
+export type RelaySpawnPromptsTo = "spawning_agent" | "machine_owner" | "refused";
+export type RelaySpawnApplied = { approval_profile: RelayApprovalProfile; approval_profile_source: "requested" | "node_default" | null;
+  /** Without full access: where the node sends the agent's approvable prompts. */
+  prompts_to?: RelaySpawnPromptsTo };
+
+/** The node's own answer about a ready spawn's approval profile, or nothing when absent or malformed. */
+export function spawnApplied(output: Record<string, unknown> | null | undefined): RelaySpawnApplied | undefined {
+  const profile = output?.approval_profile;
+  if (typeof profile !== "string" || !(RELAY_APPROVAL_PROFILES as readonly string[]).includes(profile)) return undefined;
+  const source = output?.approval_profile_source;
+  const promptsTo = output?.prompts_to;
+  return { approval_profile: profile as RelayApprovalProfile,
+    approval_profile_source: source === "requested" || source === "node_default" ? source : null,
+    ...(promptsTo === "spawning_agent" || promptsTo === "machine_owner" || promptsTo === "refused" ? { prompts_to: promptsTo } : {}) };
+}
+
+/** The work-groups agent reference: a session, a registration and a direct address, each optional. */
+export type RelayAgentRef = {
+  session: { source: string | null; sessionId: string } | null;
+  registrationRef: string | null;
+  relayAddress: string | null;
+};
+/**
+ * relay#2499 spawn answer `output.owner`: the agent that spawned the worker.
+ * `verified` is the node's check against Relaycast's invocation record.
+ * Provenance only: it never grants owner input, approval or release.
+ */
+export type SpawnOrchestrator = { name: string | null; agentId: string | null; agentRef: RelayAgentRef | null; verified: boolean };
+
+const SPAWN_PROVENANCE_MAX = 256;
+const bounded = (value: unknown): string | null =>
+  typeof value === "string" && value && value.length <= SPAWN_PROVENANCE_MAX ? value : null;
+const objectOf = (value: unknown): Record<string, unknown> | null =>
+  value && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : null;
+/** Reads relay#2499's `agent_ref`, camelCase or snake_case; anything unreadable is null, never an error. */
+export function agentRefFrom(value: unknown): RelayAgentRef | null {
+  const ref = objectOf(value);
+  if (!ref) return null;
+  const session = objectOf(ref.session);
+  const sessionId = bounded(session?.sessionId ?? session?.session_id);
+  const parsed: RelayAgentRef = {
+    session: sessionId ? { source: bounded(session?.source), sessionId } : null,
+    registrationRef: bounded(ref.registrationRef ?? ref.registration_ref),
+    relayAddress: bounded(ref.relayAddress ?? ref.relay_address),
+  };
+  return parsed.session || parsed.registrationRef || parsed.relayAddress ? parsed : null;
+}
+/** relay#2499 `output.owner`; null when absent or naming nobody. Older nodes never send it. */
+export function spawnOrchestratorFrom(value: unknown): SpawnOrchestrator | null {
+  const owner = objectOf(value);
+  if (!owner) return null;
+  const name = bounded(owner.name ?? owner.agent_name), agentId = bounded(owner.agent_id ?? owner.agentId);
+  if (!name && !agentId) return null;
+  return { name, agentId, agentRef: agentRefFrom(owner.agent_ref ?? owner.agentRef), verified: owner.verified === true };
+}
+/** relay#2499 `output.task_id`: up to 128 letters, digits, `.`, `_`, `:` or `-`. */
+export function spawnTaskIdFrom(value: unknown): string | null {
+  return typeof value === "string" && /^[A-Za-z0-9._:-]{1,128}$/.test(value) ? value : null;
+}
 
 /** `spawn:<harness id>`: lowercase letters, digits and hyphens, at most 32 characters. */
 export const RELAY_HARNESS_ID_PATTERN = /^[a-z0-9][a-z0-9-]{0,31}$/;
@@ -245,8 +368,13 @@ function spawnTargetFrom(value: unknown): RelaySpawnTarget[] {
     maxAgents: node.max_agents as number,
     stale: node.live !== true || node.active_agents_stale === true || !reservedValid,
     raw: node,
+    ...modelDeclarations(node.capabilities),
+    ...(node.capabilities.some(item => (typeof item === "string" ? item : text(record(item)?.name)) === RELAY_SPAWN_MODEL_OPTIONS_CAPABILITY)
+      ? { modelOptionsSupported: true } : {}),
     ...(node.capabilities.some(item => (typeof item === "string" ? item : text(record(item)?.name)) === RELAY_APPROVAL_PROFILE_CAPABILITY)
       ? { approvalProfilesSupported: true } : {}),
+    ...(node.capabilities.some(item => (typeof item === "string" ? item : text(record(item)?.name)) === RELAY_APPROVAL_DEFAULT_CAPABILITY)
+      ? { approvalDefaultSupported: true } : {}),
   }];
 }
 
@@ -377,9 +505,12 @@ export function createRelaycastClient(input: {
       nodeId: text(data?.dispatched_node_id) ?? text(data?.handler_node_id),
       name: text(output?.name), spawned: output?.spawned === true, ready: output?.ready === true,
       taskUnconfirmed: warning === "spawn_task_unconfirmed" || record(warning)?.code === "spawn_task_unconfirmed",
+      ...(spawnApplied(output) ? { applied: spawnApplied(output) } : {}),
       // Free text can echo tokens: keep only a code-shaped prefix.
       errorCode: error ? (/^([a-z_]{1,64})(?::|$)/.exec(error)?.[1] ?? "spawn_failed") : null,
       errorDetailsCode: text(details?.code),
+      orchestrator: spawnOrchestratorFrom(output?.owner),
+      taskId: spawnTaskIdFrom(output?.task_id),
     };
   }
 
@@ -1085,7 +1216,7 @@ export function createRelaycastClient(input: {
      * requester (sent beside `input`, not inside it) is the verified desktop chat behind the
      * launch: Relaycast echoes it next to the caller and the node treats its DMs as native input.
      */
-    async spawnRelayAgent(token: string, input: { name: string; cli: string; task: string; target_node: string; worker_cwd?: string; approval_profile?: RelayApprovalProfile },
+    async spawnRelayAgent(token: string, input: { name: string; cli: string; task: string; target_node: string; worker_cwd?: string; model?: string; reasoning_effort?: string; approval_profile?: RelayApprovalProfile },
       idempotencyKey: string, requester?: { agentId: string; name: string }): Promise<RelaySpawnInvocation> {
       const data = await labeled("spawn_agent", () => call("POST", "/v1/actions/spawn/invoke", token,
         { input: { ...input, verify_ready: true },
@@ -1108,6 +1239,31 @@ export function createRelaycastClient(input: {
       if (data?.status === "completed") return { id: text(data.invocation_id) ?? text(data.id), status: "completed" };
       const invocation = invocationFrom(data, true);
       return { id: invocation.id, status: invocation.status };
+    },
+
+    /** Revokes an agent's tokens with the workspace key, by immutable id. False when the name no longer has that agent. */
+    async revokeAgentToken(workspaceKey: string, name: string, expectedAgentId: string, actor: string, reason: string): Promise<boolean> {
+      const data = await labeled("revoke_agent_token", () =>
+        call("POST", `/v1/agents/${encodeURIComponent(name)}/revoke-token`, workspaceKey, {
+          expected_agent_id: expectedAgentId, actor, reason, session_ref: `selfhost-revoke:${actor}`, node_id: "selfhost-control",
+        }, undefined, true));
+      return data !== null;
+    },
+
+    /**
+     * Releases and deletes one agent with the workspace key. True once
+     * Relaycast confirms it; false while its node still has to act.
+     */
+    async releaseAgentAsWorkspace(workspaceKey: string, name: string, expectedAgentId: string, reason: string, idempotencyKey: string): Promise<boolean> {
+      const data = await labeled("release_agent", () => call("POST", "/v1/agents/release-exact", workspaceKey, {
+        name, expected_agent_id: expectedAgentId, delete_agent: true, reason,
+      }, idempotencyKey, true));
+      return data === null || record(data)?.status === "completed";
+    },
+
+    /** Removes an agent with the workspace key. Relaycast takes only its name: check who holds it just before. */
+    async deleteAgent(workspaceKey: string, name: string): Promise<void> {
+      await labeled("delete_agent", () => call("DELETE", `/v1/agents/${encodeURIComponent(name)}`, workspaceKey, undefined, undefined, true));
     },
 
     /** The roster entry for a name, with its origin node (spawn readiness checks). */

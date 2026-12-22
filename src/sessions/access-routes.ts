@@ -1,9 +1,14 @@
+import { syncedGroupIds, workspaceAudienceSettings } from "../teams/directory-sync.js";
+import { parseAudience, setSessionAudience, type AudienceFailure, type AudienceResult } from "./audience.js";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import type { SelfhostConfig } from "../config.js";
 import { readerKindOf } from "../session-read.js";
 import type { ControlPlaneStore, Principal } from "../store.js";
 import {
+  ACCESS_MESSAGES,
+  accessAdministratorProbe,
   accessHistory,
+  confirmsAccessAdministrator,
   getAccess,
   resetAccess,
   sessionAccessConfigured,
@@ -12,16 +17,29 @@ import {
   type AccessFailure,
   type AccessResult,
 } from "./access.js";
+import {
+  listSessionGroups,
+  publishedDirectoryVersion,
+  publishWorkspaceDirectory,
+  shareSessionWithGroup,
+  unshareSessionFromGroup,
+  workspaceDirectory,
+  type GroupShareResult,
+} from "./group-share.js";
 import { accessViaDashboardReader, type HistoryIdentity } from "./history.js";
+import { fencedTransport } from "./audience-fence.js";
 
 /**
  * Dashboard session access routes (docs/sessions-read-api.md, "Session
  * access"):
  *
- *   GET   /api/v1/workspaces/:ws/sessions/:id/access
- *   PATCH /api/v1/workspaces/:ws/sessions/:id/access
- *   POST  /api/v1/workspaces/:ws/sessions/:id/access/reset
- *   GET   /api/v1/workspaces/:ws/sessions/:id/access/history
+ *   GET    /api/v1/workspaces/:ws/sessions/:id/access
+ *   PATCH  /api/v1/workspaces/:ws/sessions/:id/access
+ *   POST   /api/v1/workspaces/:ws/sessions/:id/access/reset
+ *   GET    /api/v1/workspaces/:ws/sessions/:id/access/history
+ *   GET    /api/v1/workspaces/:ws/sessions/:id/access/groups
+ *   POST   /api/v1/workspaces/:ws/sessions/:id/access/groups
+ *   DELETE /api/v1/workspaces/:ws/sessions/:id/access/groups
  *
  * Same authentication as the dashboard session reads (workspace member, user
  * token or the dashboard cookie), plus the same-origin check on a cookie
@@ -30,7 +48,7 @@ import { accessViaDashboardReader, type HistoryIdentity } from "./history.js";
  * kind `browser` for the cookie, `device` for a bearer). Nothing is stored.
  */
 
-const ACCESS_PATH = /^\/api\/v1\/workspaces\/([^/]+)\/sessions\/([^/]+)\/access(?:\/(reset|history))?$/;
+const ACCESS_PATH = /^\/api\/v1\/workspaces\/([^/]+)\/sessions\/([^/]+)\/access(?:\/(reset|history|groups|audience))?$/;
 const CONTROL = /[\u0000-\u001f\u007f]/u;
 const COUNTER = /^\d{1,10}$/;
 
@@ -67,6 +85,8 @@ export const ACCESS_HTTP: Record<AccessFailure["outcome"], { status: number; err
   not_found: { status: 404, error: "not_found" },
   not_access_admin: { status: 403, error: "not_access_admin" },
   conflict: { status: 409, error: "conflict" },
+  directory_stale: { status: 409, error: "directory_stale" },
+  directory_expired: { status: 409, error: "directory_expired" },
   unknown_members: { status: 400, error: "unknown_members" },
   invalid_request: { status: 400, error: "invalid_request" },
   unavailable: { status: 503, error: "session_access_unavailable" },
@@ -78,8 +98,51 @@ export const ACCESS_HTTP: Record<AccessFailure["outcome"], { status: number; err
 function failureBody(result: AccessFailure): Record<string, unknown> {
   const body: Record<string, unknown> = { error: ACCESS_HTTP[result.outcome].error, message: result.message };
   if (result.outcome === "conflict") body.currentVersion = result.currentVersion;
+  if (result.outcome === "directory_stale" || result.outcome === "directory_expired") body.directoryVersion = result.directoryVersion;
   if (result.outcome === "unknown_members") body.emails = result.emails;
   return body;
+}
+
+function replyAudience(ctx: AccessRouteContext, result: AudienceResult | AudienceFailure): void {
+  if (result.outcome === "ok") {
+    ctx.json(ctx.response, 200, { access: result.value }, true);
+    return;
+  }
+  if (result.outcome === "not_in_team") {
+    ctx.json(ctx.response, 403, { error: "not_in_team", message: result.message, teamIds: result.teamIds }, true);
+    return;
+  }
+  if (result.outcome === "unknown_team") {
+    ctx.json(ctx.response, 404, { error: "unknown_team", message: result.message, teamIds: result.teamIds }, true);
+    return;
+  }
+  if (result.outcome === "team_sync_off") {
+    ctx.json(ctx.response, 409, { error: "team_sync_off", message: result.message }, true);
+    return;
+  }
+  replyGroup(ctx, result);
+}
+
+function replyGroup(ctx: AccessRouteContext, result: GroupShareResult): void {
+  if (result.outcome === "ok") {
+    ctx.json(ctx.response, 200, result.value, true);
+    return;
+  }
+  if (result.outcome === "directory_stale") {
+    ctx.json(ctx.response, 409, {
+      error: "directory_stale", message: result.message, directoryVersion: result.directoryVersion,
+    }, true);
+    return;
+  }
+  if (result.outcome === "unknown_group" || result.outcome === "group_directory_unavailable") {
+    ctx.json(ctx.response, 404, { error: result.outcome, message: result.message }, true);
+    return;
+  }
+  if (result.outcome === "directory_unavailable") {
+    ctx.json(ctx.response, 503, { error: result.outcome, message: result.message }, true);
+    return;
+  }
+  reply(ctx, result, (value) => value);
 }
 
 function reply<T>(ctx: AccessRouteContext, result: AccessResult<T>, render: (value: T) => unknown): void {
@@ -121,8 +184,9 @@ function historyQuery(ctx: AccessRouteContext): { after?: number; limit?: number
 export async function handleSessionAccessRoutes(ctx: AccessRouteContext): Promise<boolean> {
   const match = ACCESS_PATH.exec(ctx.path);
   if (!match) return false;
-  const action = match[3] as "reset" | "history" | undefined;
-  const allowed = action === "reset" ? ["POST"] : action === "history" ? ["GET"] : ["GET", "PATCH"];
+  const action = match[3] as "reset" | "history" | "groups" | "audience" | undefined;
+  const allowed = action === "reset" ? ["POST"] : action === "history" ? ["GET"] : action === "groups" ? ["GET", "POST", "DELETE"]
+    : action === "audience" ? ["PUT"] : ["GET", "PATCH"];
   if (!allowed.includes(ctx.method)) return false;
   let workspaceId: string;
   try {
@@ -159,7 +223,11 @@ export async function handleSessionAccessRoutes(ctx: AccessRouteContext): Promis
   const config = ctx.config;
   const store = ctx.store;
   const deps: AccessDeps = {
-    send: (request) => accessViaDashboardReader(config, identity, request),
+    // With the default-audience ledger on, every write commits its fence first (audience-fence.ts).
+    send: config.sessionAudience
+      ? fencedTransport({ db: store.database, orgId: access.workspace.organizationId, workspaceId: access.workspace.id, userId: access.principal.userId },
+        (request) => accessViaDashboardReader(config, identity, request))
+      : (request) => accessViaDashboardReader(config, identity, request),
     members: async () => (await store.listMemberships(access.workspace.organizationId)).flatMap((row) =>
       typeof row.userId === "string" && typeof row.email === "string"
         ? [{
@@ -170,6 +238,47 @@ export async function handleSessionAccessRoutes(ctx: AccessRouteContext): Promis
         : []),
   };
 
+  if (action === "groups") {
+    const shareDeps = {
+      ...deps,
+      snapshot: () => workspaceDirectory(store.database, access.workspace.id).snapshot(),
+      publish: (snapshot: Parameters<typeof publishWorkspaceDirectory>[1]) => publishWorkspaceDirectory(config, snapshot),
+      groupNames: () => workspaceDirectory(store.database, access.workspace.id).groupNames(),
+    };
+    if (ctx.method === "GET") {
+      replyGroup(ctx, await listSessionGroups(shareDeps, sessionId));
+      return true;
+    }
+    if (!ctx.readBody) throw ctx.httpError(400, "invalid_request", "Body required");
+    const body = await ctx.readBody();
+    // A team's group is shared through the audience call, which checks the caller is in the team.
+    if (ctx.method === "POST" && typeof body.groupId === "string" &&
+        (await syncedGroupIds(store.database, access.workspace.id)).has(body.groupId.toLowerCase())) {
+      ctx.json(ctx.response, 409, { error: "group_managed_by_team", message: "Share with a team by choosing it as the session audience" }, true);
+      return true;
+    }
+    replyGroup(ctx, ctx.method === "POST"
+      ? await shareSessionWithGroup(shareDeps, sessionId, body)
+      : await unshareSessionFromGroup(shareDeps, sessionId, body));
+    return true;
+  }
+  if (action === "audience") {
+    if (!ctx.readBody) throw ctx.httpError(400, "invalid_request", "Body required");
+    const request = parseAudience(await ctx.readBody());
+    if ("outcome" in request) {
+      replyAudience(ctx, request);
+      return true;
+    }
+    replyAudience(ctx, await setSessionAudience({
+      ...deps,
+      snapshot: () => workspaceDirectory(store.database, access.workspace.id).snapshot(),
+      publish: (snapshot: Parameters<typeof publishWorkspaceDirectory>[1]) => publishWorkspaceDirectory(config, snapshot),
+      db: store.database,
+      workspaceId: access.workspace.id,
+      userId: access.principal.userId,
+    }, sessionId, request));
+    return true;
+  }
   if (action === "history") {
     const input = historyQuery(ctx);
     reply(ctx, await accessHistory(deps, sessionId, input), (value) => value);
@@ -178,7 +287,10 @@ export async function handleSessionAccessRoutes(ctx: AccessRouteContext): Promis
   if (action === "reset") {
     if (!ctx.readBody) throw ctx.httpError(400, "invalid_request", "Body required");
     const body = await ctx.readBody();
-    reply(ctx, await resetAccess(deps, sessionId, {
+    reply(ctx, await resetAccess({
+      ...deps,
+      scopedWorkspace: async () => (await workspaceAudienceSettings(store.database, access.workspace.id)).teamSync,
+    }, sessionId, {
       reason: body.reason,
       ...("expectedVersion" in body ? { expectedVersion: body.expectedVersion } : {}),
     }), (policy) => ({ access: policy }));
@@ -190,7 +302,37 @@ export async function handleSessionAccessRoutes(ctx: AccessRouteContext): Promis
     const known = new Set(["mode", "members", "groups", "label", "reason", "expectedVersion"]);
     const unknown = Object.keys(body).find((key) => !known.has(key));
     if (unknown !== undefined) throw ctx.httpError(400, "invalid_request", `Unknown field: ${unknown.slice(0, 64)}`);
-    reply(ctx, await setAccess(deps, sessionId, body), (policy) => ({ access: policy }));
+    // The raw change may only narrow group reads in a team-scoped workspace.
+    // For anyone but a confirmed session access administrator it names the
+    // caller's authenticated workspace and the directory version just
+    // published, never values from the client: relaygate lets the session
+    // owner and a workspace owner or admin (a narrower) write only with both.
+    // An administrator's change names neither, so it binds the session to no
+    // workspace. Like the Private audience, a workspace without a directory
+    // gets an empty one.
+    const directory = workspaceDirectory(store.database, access.workspace.id);
+    reply(ctx, await setAccess({
+      ...deps,
+      scopedWorkspace: async () => (await workspaceAudienceSettings(store.database, access.workspace.id)).teamSync,
+      directory: async (id) => {
+        // An answer that is not a confirmation is not an administrator, so the
+        // change names the workspace. No answer (lost, not sent, 401 or 5xx)
+        // is unavailable: naming it then could bind an administrator's session
+        // during an outage, and that binding does not come undone.
+        const probe = await deps.send(accessAdministratorProbe(id)).catch(() => ({ kind: "lost" as const }));
+        if (probe.kind !== "response" || probe.status === 401 || probe.status >= 500) {
+          return { outcome: "unavailable", message: ACCESS_MESSAGES.unavailable };
+        }
+        if (confirmsAccessAdministrator(probe.status, probe.body, id)) return null;
+        return publishedDirectoryVersion({
+          snapshot: async () => {
+            await directory.enable();
+            return directory.snapshot();
+          },
+          publish: (snapshot) => publishWorkspaceDirectory(config, snapshot),
+        }, access.workspace.id);
+      },
+    }, sessionId, body), (policy) => ({ access: policy }));
     return true;
   }
   reply(ctx, await getAccess(deps, sessionId), (policy) => ({ access: policy }));

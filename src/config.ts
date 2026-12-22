@@ -1,3 +1,4 @@
+import { loadShepherdReadApp, type ShepherdReadApp } from "./shepherd/read-app.js";
 import { MemoryPolicyError, parseMemoryPolicy, type MemoryPolicy } from "@agent-relay/spawn-placement";
 import { loadMcpOAuthConfig, type McpOAuthConfig } from "./mcp/oauth/config.js";
 import { loadCursorCloudConfig, type CursorCloudConfig } from "./mcp/cursor-cloud.js";
@@ -16,11 +17,13 @@ import { loadDesktopReleasesRepo } from "./desktop-releases.js";
 import type { GithubAppConfig } from "./admin/github-app.js";
 import { canonicalRelayhistoryOrigin } from "./relayhistory-origin.js";
 import { privateKeyFromSeed, publicX, type DelegationSigningConfig } from "./delegation/jws.js";
+import { issuingApprovalEnvironment } from "./delegation/scope.js";
 
 /** One extra site: a dashboard origin and an API origin (may be equal). */
 export type ExtraSite = { dashboardOrigin: string; apiOrigin: string };
 
 export type SelfhostConfig = {
+  shepherdReadApp?: ShepherdReadApp | null;
   githubApp?: GithubAppConfig | null;
   databaseUrl: string;
   publicBaseUrl: string;
@@ -94,6 +97,13 @@ export type SelfhostConfig = {
   sessionErasureApi?: { url: string; secret: string } | null;
   /** SESSION_READ_API_MCP_READS: MCP session reads use the read API. Default off. */
   sessionReadMcpReads?: boolean;
+  /**
+   * Default audience at session creation (docs/proposals/session-created-v1-control.md).
+   * Null unless SESSION_AUDIENCE_FENCES_ENABLED=true. Off by default.
+   */
+  sessionAudience?: SessionAudienceConfig | null;
+  /** Opt in to viewer-bound work groups on a direct Reader without reader_kind. */
+  directReaderWorkGroups?: boolean;
   /**
    * SESSION_READ_MINT_INCLUDE_ROLE: send the member's org role in the read API
    * mint/refresh bodies. Default off; enable only after the read API accepts it.
@@ -201,6 +211,12 @@ export type SelfhostConfig = {
    */
   agentWakeCallbackOrigins?: string[] | null;
   /**
+   * SELFHOST_ASSISTANT_WEBHOOK_ORIGINS (docs/assistant-partner-api.md): the
+   * https origins a partner application may receive webhooks on. Null or
+   * absent: webhooks cannot be configured, and partners poll.
+   */
+  assistantWebhookOrigins?: string[] | null;
+  /**
    * SELFHOST_RELAYGATE_PUBLIC_URL: the public https origin of relaygate, the
    * governance gateway that is the only public way into Relaycast on a
    * gate-only install. Set: GET /api/v1/workspaces/{id}/resolve answers
@@ -286,6 +302,13 @@ export type DesktopFeedConfig = {
   storage: DesktopFeedStorageConfig;
   /** sha256 hex of each env-configured publisher token, by profile id. */
   publisherTokenHashes?: Record<string, string[]>;
+  /**
+   * SELFHOST_DESKTOP_FEED_SITE_PROFILES: site-wide profile id to the
+   * organization that must own it. Every workspace on the deployment may read
+   * such a profile, as if bound, and anyone may download it; publishing and
+   * administration stay with that organization.
+   */
+  siteProfiles?: Record<string, string>;
 };
 
 export type Env = Record<string, string | undefined>;
@@ -597,6 +620,7 @@ function boundedPort(value: string | undefined): number {
 }
 
 export function loadConfig(env: Env = process.env): SelfhostConfig {
+  issuingApprovalEnvironment(env);
   const bootstrapToken = required(env, "SELFHOST_BOOTSTRAP_TOKEN", true);
   if (Buffer.byteLength(bootstrapToken) < 32) {
     throw new Error("SELFHOST_BOOTSTRAP_TOKEN must be at least 32 bytes");
@@ -622,6 +646,7 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
   }
   const introspection = { ...loadedIntrospection, introspectAudiences };
   assertHistoryIntrospection(introspection, relayhistoryAudiences, sessionReadApi.publicUrl);
+  const mcpOAuth = loadMcpOAuthConfig(env, name => readSecret(env, name), serviceUrl(env, "SELFHOST_PUBLIC_URL"));
   return {
     databaseUrl: loadDatabaseUrl(env),
     publicBaseUrl: serviceUrl(env, "SELFHOST_PUBLIC_URL"),
@@ -640,6 +665,8 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     customerSupport: loadCustomerSupportConfig(env),
     sessionErasureApi: loadSessionErasureApiConfig(env),
     sessionReadMcpReads: loadSessionReadMcpReads(env),
+    sessionAudience: loadSessionAudienceConfig(env),
+    directReaderWorkGroups: env.SESSION_READ_DIRECT_WORK_GROUPS?.trim() === "true",
     sessionSearchAgentTokens: loadSessionSearchAgentTokens(env),
     sessionReadMintIncludeRole: loadSessionReadMintIncludeRole(env),
     ...introspection,
@@ -649,7 +676,8 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     encryptionKeyring: loadEncryptionKeyring(env),
     ...loadAdminConfig(env, serviceUrl(env, "SELFHOST_PUBLIC_URL")),
     factory: loadFactoryConfig(env, introspection),
-    mcpOAuth: loadMcpOAuthConfig(env, name => readSecret(env, name), serviceUrl(env, "SELFHOST_PUBLIC_URL")),
+    mcpOAuth,
+    shepherdReadApp: mcpOAuth.enabled && mcpOAuth.eventsEnabled ? loadShepherdReadApp(env, mcpOAuth.shepherds) : null,
     cursorCloud: loadCursorCloudConfig(env),
     historyUpload: loadHistoryUploadConfig(env),
     capturePolicyUploads: loadCapturePolicyUploads(env),
@@ -657,6 +685,7 @@ export function loadConfig(env: Env = process.env): SelfhostConfig {
     ...optionalField("sharingModeOverrideRoles", loadSharingModeOverrideRoles(env)),
     eventsShimRelayOrigins: loadEventsShimRelayOrigins(env),
     agentWakeCallbackOrigins: loadHttpsOrigins(env, "SELFHOST_AGENT_WAKE_CALLBACK_ORIGINS"),
+    assistantWebhookOrigins: loadHttpsOrigins(env, "SELFHOST_ASSISTANT_WEBHOOK_ORIGINS"),
     relaygatePublicUrl,
     relayNodeSelfMint: loadRelayNodeSelfMint(env),
     spawnMemoryPolicy: loadSpawnMemoryPolicy(env),
@@ -719,6 +748,53 @@ function loadSessionReadMcpReads(env: Env): boolean {
     throw new Error("SESSION_READ_API_MCP_READS requires the session read API to be configured");
   }
   return true;
+}
+
+export type SessionAudienceConfig = {
+  /** RELAYGATE_SESSION_RECOVERY_SECRET: relaygate's deny-only recovery writer (current only). */
+  recoverySecret: string;
+  /**
+   * SESSION_CREATED_INTAKE_ENABLED=true: POST /internal/v1/events/session-created is served, with
+   * SESSION_CREATED_INTAKE_SECRET and RELAYGATE_SESSION_DEFAULTS_SECRET. Null: the route answers 503.
+   */
+  intake: { secret: string; defaultsSecret: string } | null;
+};
+
+const SESSION_AUDIENCE_SECRETS = [
+  "SESSION_CREATED_INTAKE_SECRET",
+  "RELAYGATE_SESSION_RECOVERY_SECRET",
+  "RELAYGATE_SESSION_DEFAULTS_SECRET",
+] as const;
+
+/**
+ * Fences (manual changes and erasure) come first; the intake needs them on. Each secret is its own:
+ * at least 32 bytes and different from the other two and from SESSION_READ_API_SECRET.
+ */
+export function loadSessionAudienceConfig(env: Env): SessionAudienceConfig | null {
+  const fences = env.SESSION_AUDIENCE_FENCES_ENABLED?.trim();
+  const intake = env.SESSION_CREATED_INTAKE_ENABLED?.trim();
+  if (intake === "true" && fences !== "true") {
+    throw new Error("SESSION_CREATED_INTAKE_ENABLED=true needs SESSION_AUDIENCE_FENCES_ENABLED=true");
+  }
+  if (fences !== "true") return null;
+  const secrets = new Map<string, string>();
+  const needed = intake === "true" ? SESSION_AUDIENCE_SECRETS : (["RELAYGATE_SESSION_RECOVERY_SECRET"] as const);
+  for (const name of needed) {
+    const value = readSecret(env, name);
+    if (!value || Buffer.byteLength(value) < 32) throw new Error(`${name} (or _FILE) must be at least 32 bytes`);
+    secrets.set(name, value);
+  }
+  const others = [readSecret(env, "SESSION_READ_API_SECRET")].filter(Boolean);
+  const values = [...secrets.values()];
+  if (new Set(values).size !== values.length || values.some((value) => others.includes(value))) {
+    throw new Error("The session audience secrets must differ from each other and from SESSION_READ_API_SECRET");
+  }
+  return {
+    recoverySecret: secrets.get("RELAYGATE_SESSION_RECOVERY_SECRET")!,
+    intake: intake === "true"
+      ? { secret: secrets.get("SESSION_CREATED_INTAKE_SECRET")!, defaultsSecret: secrets.get("RELAYGATE_SESSION_DEFAULTS_SECRET")! }
+      : null,
+  };
 }
 
 function loadSessionErasureApiConfig(env: Env): SelfhostConfig["sessionErasureApi"] {
@@ -1414,7 +1490,36 @@ export function loadDesktopFeedConfig(env: Env = process.env): DesktopFeedConfig
       publisherTokenHashes[profile] = hashes as string[];
     }
   }
-  return { signer, storage, publisherTokenHashes };
+  return { signer, storage, publisherTokenHashes, siteProfiles: feedSiteProfiles(env) };
+}
+
+/**
+ * SELFHOST_DESKTOP_FEED_SITE_PROFILES: comma list of `<profileId>:<ownerOrgId>`
+ * entries offered to every workspace on the deployment (docs/desktop-feed.md,
+ * Site-wide profiles). The owner pins who may register and publish the id.
+ * Unset or blank: none. An empty or malformed entry, an id that is not
+ * ^[a-z0-9]{1,32}$, an owner that is not a UUID, or one id pinned to two
+ * owners is a startup error; errors never echo the value.
+ */
+function feedSiteProfiles(env: Env): Record<string, string> {
+  const raw = env.SELFHOST_DESKTOP_FEED_SITE_PROFILES?.trim();
+  if (!raw) return {};
+  const sites: Record<string, string> = {};
+  for (const entry of raw.split(",")) {
+    const match = /^([a-z0-9]{1,32}):([0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$/.exec(entry.trim());
+    if (!match) {
+      throw new Error(
+        "SELFHOST_DESKTOP_FEED_SITE_PROFILES must be a comma list of <profileId>:<ownerOrgId> with ids matching ^[a-z0-9]{1,32}$ and UUID owners",
+      );
+    }
+    const [, id, owner] = match as unknown as [string, string, string];
+    const organizationId = owner.toLowerCase();
+    if (sites[id] !== undefined && sites[id] !== organizationId) {
+      throw new Error("SELFHOST_DESKTOP_FEED_SITE_PROFILES pins one profile id to two organizations");
+    }
+    sites[id] = organizationId;
+  }
+  return sites;
 }
 const UPLOAD_ROLE_ARN = /^arn:aws(-[a-z]+)*:iam::\d{12}:role\/[\w+=,.@/-]{1,512}$/;
 const UPLOAD_KMS_KEY_ARN = /^arn:aws(-[a-z]+)*:kms:[a-z0-9-]+:\d{12}:key\/[0-9a-f-]{36}$/;

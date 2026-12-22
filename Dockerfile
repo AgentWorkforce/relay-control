@@ -12,6 +12,7 @@ COPY src ./src
 COPY migrations ./migrations
 COPY agent-rules ./agent-rules
 COPY openapi.yaml README.md LICENSE NOTICE ./
+COPY docs/directory-groups-openapi.yaml ./docs/
 COPY LICENSES ./LICENSES
 RUN npm run build \
  && npm pack --pack-destination /tmp
@@ -31,9 +32,11 @@ COPY --from=build /tmp/relay-control-*.tgz /tmp/package.tgz
 RUN mkdir -p node_modules/relay-control \
  && tar -xzf /tmp/package.tgz -C node_modules/relay-control --strip-components=1 \
  && rm /tmp/package.tgz
+# --omit=peer leaves out @relayfile/sdk, a peer of @relayfile/mcp-events that
+# brings two native binaries Control never runs.
 COPY --from=build /app/package-lock.json node_modules/relay-control/package-lock.json
 RUN cd node_modules/relay-control \
- && npm ci --omit=dev --ignore-scripts --no-audit --no-fund \
+ && npm ci --omit=dev --omit=peer --ignore-scripts --no-audit --no-fund \
  && chown -R node:node /app
 # npm ci inside the package does not link the package's own bins: put each
 # one (agent-relay-selfhost-migrate, agent-relay-selfhost-relaycast-rekey, ...)

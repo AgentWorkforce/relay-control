@@ -1,3 +1,4 @@
+import {parseShepherds, type ShepherdBinding} from "../../shepherd/bindings.js";
 import { createMcpOidcIssuer, type McpOidcConfiguration } from "./oidc.js";
 import { mcpOAuthPublicOriginAllowed } from "./protocol.js";
 
@@ -12,6 +13,7 @@ export type McpOAuthConfig = {
   pumpEnabled: boolean;
   /** Dedicated credential for the verified provider-to-Events publisher. */
   providerEventsToken?: string;
+  shepherds?: readonly ShepherdBinding[];
   /**
    * SELFHOST_GROK_ROUTINES_CLOUD_COPY (default off): Grok Bot routines use
    * Cloud's copied prompt, polling mode, event log and per-message wakes
@@ -74,6 +76,7 @@ export function loadMcpOAuthConfig(env: Env, readSecret: (name:string)=>string|u
   }
   if(publicBaseUrl!==undefined && !mcpOAuthPublicOriginAllowed(publicBaseUrl)) reason="public_url",detail="SELFHOST_PUBLIC_URL must be an HTTPS origin (or loopback HTTP) to serve OAuth";
   return {enabled,unavailable:enabled && reason?{reason,detail}:null,eventsEnabled,pumpEnabled,grokCloudCopy,grokDynamicPrompt,
+    ...(enabled && eventsEnabled && env.SELFHOST_REPO_SHEPHERDS ? {shepherds:parseShepherds(env.SELFHOST_REPO_SHEPHERDS)} : {}),
     ...(providerEventsToken ? {providerEventsToken} : {}),oidc:reason?null:oidc};
 }
 

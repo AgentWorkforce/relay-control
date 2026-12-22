@@ -6,16 +6,21 @@ import { SLACK_MESSAGE_CREATED_EVENT, parseSlackMessageCreatedArguments } from "
 export const CHATGPT_EVENTS_PATH = "/api/v1/mcp/relay-events";
 export const RELAY_MESSAGE_EVENT = "relay.message";
 export const RELAY_CHANNEL_MESSAGE_EVENT = "relay.channel_message";
-export type ChatEventName = typeof RELAY_MESSAGE_EVENT | typeof RELAY_CHANNEL_MESSAGE_EVENT
-  | typeof GITHUB_PULL_REQUEST_EVENT | typeof SLACK_MESSAGE_CREATED_EVENT;
 export const MAX_DELIVERY_ATTEMPTS = 8;
 export const CHECK_TTL_MS = 10 * 60_000;
 export const DAY_MS = 24 * 60 * 60_000;
 export const LISTEN_KEY_PATTERN = /^rck1_[0-9a-f]{32}$/;
 export const MODERN_PROTOCOL = "2026-07-28";
 
+// Keep the extension's error namespace distinct from MCP transport errors.
+export const MCP_EVENTS_ERRORS = {
+  invalidParams: -32602, notFound: -32011, forbidden: -32012,
+  resourceExhausted: -32013, unsupported: -32014, callbackEndpoint: -32015,
+} as const;
+
 export class ChatEventsError extends Error {
-  constructor(message: string, readonly code = -32602) { super(message); }
+  constructor(message: string, readonly code: number = MCP_EVENTS_ERRORS.invalidParams,
+    readonly data?: Record<string, unknown>) { super(message); }
 }
 
 export function record(value: unknown): Record<string, unknown> {
@@ -53,20 +58,22 @@ export function withoutSelfSenderFilter(from: string | null, ownAgentName: strin
 
 export function parseSubscription(params: Record<string, unknown>, requireSecret: boolean) {
   const name = params.name;
+  if (typeof name !== "string") throw new ChatEventsError("name is required.");
   if (name !== RELAY_MESSAGE_EVENT && name !== GITHUB_PULL_REQUEST_EVENT && name !== SLACK_MESSAGE_CREATED_EVENT) {
-    throw new ChatEventsError("Unknown event.", -32020);
+    throw new ChatEventsError("No event by that name. events/list returns the events this server offers.",
+      MCP_EVENTS_ERRORS.notFound, { kind: "event", name });
   }
   const args = record(params.arguments);
   if (params.arguments != null && args !== params.arguments) throw new ChatEventsError("arguments must be an object.");
   let filters: Record<string, unknown> = {};
   if (name !== RELAY_MESSAGE_EVENT) {
     try {
-      filters = name === GITHUB_PULL_REQUEST_EVENT ? parseGitHubPullRequestArguments(args) : parseSlackMessageCreatedArguments(args);
+      filters = name === GITHUB_PULL_REQUEST_EVENT ? parseGitHubPullRequestArguments(args) : parseSlackMessageCreatedArguments(args, !requireSecret);
     } catch (error) {
       throw new ChatEventsError(error instanceof Error ? error.message : "Invalid subscription arguments.");
     }
   } else if (Object.keys(args).some(key => key !== "from" && key !== "chat")) {
-    throw new ChatEventsError("Unknown subscription argument.");
+    throw new ChatEventsError(`Unknown argument: ${Object.keys(args).find(key => key !== "from" && key !== "chat")}.`);
   }
   const chat = name === RELAY_MESSAGE_EVENT ? args.chat : undefined;
   if (chat !== undefined && (typeof chat !== "string" || !LISTEN_KEY_PATTERN.test(chat))) {
@@ -78,7 +85,10 @@ export function parseSubscription(params: Record<string, unknown>, requireSecret
     throw new ChatEventsError("arguments.from must be an agent name.");
   }
   const delivery = record(params.delivery);
-  if (delivery.mode !== undefined && delivery.mode !== "webhook") throw new ChatEventsError("Only webhook delivery is supported.");
+  if (delivery !== params.delivery) throw new ChatEventsError("delivery is required.");
+  if (delivery.mode !== undefined && delivery.mode !== "webhook") throw new ChatEventsError(
+    'events/subscribe supports only webhook delivery (delivery.mode "webhook"). A client that streams events uses events/stream.',
+    MCP_EVENTS_ERRORS.unsupported, { mode: delivery.mode, supported: ["webhook"] });
   let url: URL;
   try {
     if (typeof delivery.url !== "string" || delivery.url.length > 2048) throw new Error();
@@ -114,4 +124,11 @@ export function eventHeaders(secret: string, id: string, timestamp: number, body
     "webhook-timestamp": String(timestamp),
     "webhook-signature": `v1,${signature}`,
   };
+}
+
+// As for identity checks, use the event ID itself with no sender. Task
+// references stay in the authenticated get_event detail, off the webhook.
+export function shepherdWakeData(messageId: string, agent: string, count: number) {
+  return { messageId, agent, from: null, shepherdWake: true, count,
+    summary: "Repository reconciliation alert. Call get_event and check the ledger. Do not reply." };
 }
