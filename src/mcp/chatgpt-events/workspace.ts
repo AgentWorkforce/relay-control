@@ -14,7 +14,7 @@ export const READABLE_EVENT_WORKSPACE = `EXISTS (SELECT 1 FROM mcp_oauth_grants 
   WHERE scope.id = e.grant_id AND nullif(btrim(live_workspace.relaycast_workspace_id), '') = ${EVENT_WORKSPACE})
   AND NOT ${PROVIDER_WITHHELD}`;
 
-export type WorkspaceState = "current" | "moved" | "unknown";
+export type WorkspaceState = "current" | "moved" | "unknown" | "origin_unknown";
 export async function deliveryWorkspace(tx: SqlExecutor, event: string, subscription: string): Promise<WorkspaceState> {
   const row = (await tx.query<{ bound: string | null; origin: string | null; subscribed: string | null; withheld: boolean }>(`
     SELECT nullif(btrim(w.relaycast_workspace_id), '') AS bound, ${EVENT_WORKSPACE} AS origin,
@@ -24,14 +24,18 @@ export async function deliveryWorkspace(tx: SqlExecutor, event: string, subscrip
     JOIN workspaces w ON w.id = g.workspace_id AND w.organization_id = g.organization_id WHERE e.id = $1`, [event, subscription])).rows[0];
   if (!row?.bound) return "unknown";
   if ((row.origin && row.bound !== row.origin) || (row.subscribed && row.bound !== row.subscribed) || row.withheld) return "moved";
-  return row.origin && row.subscribed ? "current" : "unknown";
+  if (!row.subscribed) return "unknown";
+  return row.origin ? "current" : "origin_unknown";
 }
 
-/** No attempt or send evidence is invented. Event-level withholding survives unsubscribe and blocks replay. */
+/** Withhold this delivery. Only a live connection move can close the shared provider fact. */
 export async function withholdDelivery(tx: SqlExecutor, event: string, subscription: string, now: Date, attempt?: number) {
   const updated = await tx.query(`UPDATE mcp_chat_event_deliveries SET status = 'failed', disposition = 'relay_workspace_moved'
     WHERE event_id = $1 AND subscription_id = $2 AND status IN ('pending', 'sending')
       AND ($3::int IS NULL OR attempts=$3) RETURNING event_id`, [event, subscription, attempt ?? null]);
-  if (updated.rows.length) await tx.query(`UPDATE mcp_chat_events SET withheld_after_move_at = coalesce(withheld_after_move_at, $2)
-    WHERE id = $1 AND payload->>'name' NOT IN ('relay.message', 'relay.channel_message')`, [event, now]);
+  if (updated.rows.length) await tx.query(`UPDATE mcp_chat_events e SET withheld_after_move_at = coalesce(withheld_after_move_at, $2)
+    WHERE e.id = $1 AND e.payload->>'name' NOT IN ('relay.message', 'relay.channel_message')
+      AND EXISTS (SELECT 1 FROM mcp_oauth_grants g JOIN workspaces w ON w.id=g.workspace_id AND w.organization_id=g.organization_id
+        WHERE g.id=e.grant_id AND nullif(btrim(w.relaycast_workspace_id),'') IS NOT NULL
+          AND ${EVENT_WORKSPACE} IS NOT NULL AND ${EVENT_WORKSPACE}<>btrim(w.relaycast_workspace_id))`, [event, now]);
 }

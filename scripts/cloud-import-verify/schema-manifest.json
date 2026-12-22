@@ -157,7 +157,7 @@
     {"name":"0158_shepherd_history_outbox.sql","sha256":"11b1f2dfc05f7d8a9f7391a837e968bd747d6361232740b65d99bb80f3a7b150"},
     {"name":"0159_mcp_chat_provider_origin.sql","sha256":"f04a7aa350fac38bd7a3762280e19251e1d0ac747cfe71df054b969e203fbab1"},
     {"name":"0160_shepherd_wake_claims.sql","sha256":"4fcb84c8b949b5849ba818f5f356b95f68458aeb3183f4d7e94db49aed38d810"},
-    {"name":"0161_mcp_event_workspace_isolation.sql","sha256":"6c231020731f5e8ed95a1831352898f113d5f9e405db71439e4fdd6ab8a38a15"}
+    {"name":"0161_mcp_event_workspace_isolation.sql","sha256":"38991f6a2f89ec2fbd11fc8ae7b9b0162a037515a71604b7408e0cd9f6d78a95"}
   ],
   "required":[
     {"kind":"column","name":"public.admin_audit_events.action","definition":{"collation":"pg_catalog.default","default":null,"generated":"","identity":"","not_null":true,"position":6,"type":"text"}},
@@ -4106,5 +4106,5 @@
   "optional":{
 
   },
-  "sha256":"611bbec0042cdd9e6c2ab6a6d595789ce6afaa511e2ea41c6639c39b18fe3e58"
+  "sha256":"0e64d50a63853af28ce727ebdf3b7124ed221534868cd9fbfa69657f515065a4"
 }

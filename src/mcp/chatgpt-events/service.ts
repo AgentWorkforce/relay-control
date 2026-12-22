@@ -259,7 +259,7 @@ export class ChatEvents {
           ON CONFLICT (id) DO UPDATE SET chat_identity_id = EXCLUDED.chat_identity_id, participant_id = EXCLUDED.participant_id,
             agent_name = EXCLUDED.agent_name, destination_ciphertext = EXCLUDED.destination_ciphertext, sender_filter = EXCLUDED.sender_filter,
             status = 'active', last_error = NULL, created_at = EXCLUDED.created_at, refresh_before = EXCLUDED.refresh_before, arguments = EXCLUDED.arguments,
-            relay_rebound_at = CASE WHEN mcp_chat_event_subscriptions.relay_left_at IS NOT NULL OR mcp_chat_event_subscriptions.relay_workspace_id IS DISTINCT FROM EXCLUDED.relay_workspace_id
+            relay_rebound_at = CASE WHEN mcp_chat_event_subscriptions.relay_left_at IS NOT NULL OR (mcp_chat_event_subscriptions.relay_workspace_id IS NOT NULL AND mcp_chat_event_subscriptions.relay_workspace_id IS DISTINCT FROM EXCLUDED.relay_workspace_id)
               THEN $14 ELSE mcp_chat_event_subscriptions.relay_rebound_at END, relay_workspace_id = EXCLUDED.relay_workspace_id, relay_left_at = NULL`,
           [id, grant, binding, inbox.id, inbox.name, callbackHash,
             encryptSecret(JSON.stringify(rotateDestination(args.url, args.secret, previousDestination, now)), this.keyring.active),

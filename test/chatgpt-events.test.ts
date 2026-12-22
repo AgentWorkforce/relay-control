@@ -25,6 +25,7 @@ import { McpOAuthSessions } from "../src/mcp/oauth/sessions.js";
 import { createRelaycastClient } from "../src/messaging/relaycast.js";
 import type { SqlExecutor } from "../src/database.js";
 import { migrate } from "../src/migrations.js";
+import { beforeWorkspaceIsolation } from "./support/workspace-isolation.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { close, listen, PGliteDatabase } from "./support/harness.js";
 import { createRelaycastWorld } from "./support/relaycast-world.js";
@@ -3771,4 +3772,111 @@ test("lead follow-up refuses observation, missing consent, human or stale assign
   await f.database.query(`INSERT INTO person_identities (id,workspace_id,user_id,relaycast_workspace_id,agent_name,agent_remote_id,token_ciphertext)
     VALUES ($1,$2,$3,'fake-workspace','test-peer',$4,'unused')`, [randomUUID(), f.owner.workspaceId, f.owner.userId, id]);
   await retry();
+});
+
+
+for (const staleFirst of [false, true]) test(`workspace isolation stale subscription cannot poison a valid provider delivery: stale first=${staleFirst}`, async t => {
+  const f = await providerFixture(t), args = {channelId:"D0123456789"};
+  const valid = await f.sub("slack.message.created", args, "valid-realm");
+  const stale = await f.sub("slack.message.created", args, "stale-realm");
+  await f.post(eventEnvelope(f.owner.workspaceId, {name:"slack.message.created",provider:"slack",sourceId:"shared-unsent",fields:{channel:args.channelId}}));
+  // Refresh only the second instruction in B, then return before either delivery is attempted.
+  await f.database.query("UPDATE workspaces SET relaycast_workspace_id='stale-B' WHERE id=$1", [f.owner.workspaceId]);
+  await f.database.query("UPDATE hosted_relay_participants SET relaycast_workspace_id='stale-B' WHERE workspace_id=$1", [f.owner.workspaceId]);
+  f.messaging.relayWorkspaceId="stale-B"; await f.sub("slack.message.created", args, "stale-realm");
+  await f.database.query("UPDATE workspaces SET relaycast_workspace_id='fake-workspace' WHERE id=$1", [f.owner.workspaceId]);
+  await f.database.query("UPDATE hosted_relay_participants SET relaycast_workspace_id='fake-workspace' WHERE workspace_id=$1", [f.owner.workspaceId]);
+  f.messaging.relayWorkspaceId="fake-workspace";
+  await f.database.query("UPDATE mcp_chat_event_deliveries SET next_attempt_at=$2 WHERE subscription_id=$1", [stale.id,new Date(+f.clock()-(staleFirst?2000:1000))]);
+  await f.database.query("UPDATE mcp_chat_event_deliveries SET next_attempt_at=$2 WHERE subscription_id=$1", [valid.id,new Date(+f.clock()-(staleFirst?1000:2000))]);
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(c=>c.subscriptionHeader),[valid.id]);
+  const id=f.callbacks[0]!.eventId;
+  const event=(await f.database.query("SELECT withheld_after_move_at FROM mcp_chat_events WHERE id=$1",[id])).rows[0]!;
+  assert.equal(event.withheld_after_move_at,null,"a stale instruction never closes the shared fact");
+  assert.ok(await new ChatEvents(f.database,KEYRING,f.clock,true).getEvent(await f.connection(),null,"fake-workspace",id));
+  assert.equal((await f.database.query("SELECT disposition FROM mcp_chat_event_deliveries WHERE subscription_id=$1",[stale.id])).rows[0]!.disposition,"relay_workspace_moved");
+});
+
+test("workspace isolation upgrade seeds matching live instructions and sends the next message without refresh", async t => {
+  const f=await fixture(t);const sub=await f.subscribe("upgrade-live");
+  // Existing routine plus callback: real Control grant, participant, tenancy and credential shapes.
+  await f.database.query("INSERT INTO grok_bot_routines(grant_id,credentials_ciphertext) VALUES($1,$2)",[f.owner.grantId,encryptSecret("{}",KEYRING.active)]);
+  await beforeWorkspaceIsolation(f.database);
+  assert.deepEqual(await migrate(f.database),["0161_mcp_event_workspace_isolation.sql"]);
+  assert.equal((await f.database.query("SELECT relay_workspace_id FROM mcp_chat_event_subscriptions WHERE id=$1",[sub.id])).rows[0]!.relay_workspace_id,"fake-workspace");
+  assert.equal((await f.database.query("SELECT relay_workspace_id FROM grok_bot_routines WHERE grant_id=$1",[f.owner.grantId])).rows[0]!.relay_workspace_id,"fake-workspace");
+  const sent=await f.dm(DEFAULT_AGENT,"next message after plain upgrade");f.world.messages.get(sent.message.id)!.created_at=f.clock().toISOString();
+  await f.worker.runOnce();assert.equal(f.callbacks.length,1);assert.equal(f.callbacks[0]!.data.messageId,sent.message.id);
+  assert.deepEqual(await migrate(f.database),[],"a second migration pass changes no rows");
+  const counts=async()=>({subscriptions:(await f.database.query("SELECT count(*)::int AS n FROM mcp_chat_event_subscriptions WHERE relay_workspace_id IS NOT NULL")).rows[0]!.n,
+    routines:(await f.database.query("SELECT count(*)::int AS n FROM grok_bot_routines WHERE relay_workspace_id IS NOT NULL")).rows[0]!.n});
+  assert.deepEqual(await counts(),{subscriptions:1,routines:1});
+  const before=(await f.database.query("SELECT ctid::text,relay_workspace_id,relay_rebound_at FROM mcp_chat_event_subscriptions ORDER BY id")).rows;
+  const routineBefore=(await f.database.query("SELECT ctid::text,relay_workspace_id,relay_rebound_at FROM grok_bot_routines ORDER BY grant_id")).rows;
+  const seed=readFileSync(new URL("../migrations/0161_mcp_event_workspace_isolation.sql",import.meta.url),"utf8").split("-- BEGIN MATCHING INSTRUCTION SEED")[1]!;
+  await f.database.exec(seed);await f.database.exec(seed);
+  assert.deepEqual((await f.database.query("SELECT ctid::text,relay_workspace_id,relay_rebound_at FROM mcp_chat_event_subscriptions ORDER BY id")).rows,before,"repeating seed rewrites zero callback rows");
+  assert.deepEqual((await f.database.query("SELECT ctid::text,relay_workspace_id,relay_rebound_at FROM grok_bot_routines ORDER BY grant_id")).rows,routineBefore,"repeating seed rewrites zero routine rows");
+});
+
+test("workspace isolation first verified refresh of an unknown instruction does not turn intervening messages into history",async t=>{
+  const f=await fixture(t);await f.subscribe("first-refresh");
+  await f.database.query("UPDATE mcp_chat_event_subscriptions SET relay_workspace_id=NULL WHERE grant_id=$1",[f.owner.grantId]);
+  const sent=await f.dm(DEFAULT_AGENT,"before first known snapshot");f.world.messages.get(sent.message.id)!.created_at=f.clock().toISOString();
+  f.advance(10_000);await f.subscribe("first-refresh");await f.worker.runOnce();
+  assert.equal(f.callbacks.length,1);assert.equal(f.callbacks[0]!.data.messageId,sent.message.id);
+  assert.equal((await f.database.query("SELECT relay_rebound_at FROM mcp_chat_event_subscriptions WHERE grant_id=$1",[f.owner.grantId])).rows[0]!.relay_rebound_at,null);
+});
+
+test("workspace isolation legacy originless queued message is closed and settled without inventing provenance",async t=>{
+  const f=await fixture(t);const sub=await f.subscribe("legacy-queued");
+  const sent=await f.dm(DEFAULT_AGENT,"queued before origin metadata");f.world.messages.get(sent.message.id)!.created_at=f.clock().toISOString();
+  await f.tool("get_recent_events");const row=(await f.database.query<{event_id:string}>("SELECT event_id FROM mcp_chat_event_deliveries WHERE subscription_id=$1",[sub.id])).rows[0]!;
+  await beforeWorkspaceIsolation(f.database);await migrate(f.database);
+  await f.database.query("UPDATE mcp_chat_event_deliveries SET next_attempt_at=$2 WHERE event_id=$1",[row.event_id,new Date(+f.clock()+86_400_000)]);
+  await f.worker.deliver();assert.equal(f.callbacks.length,0);await f.getUnavailable(row.event_id);
+  const delivery=(await f.database.query("SELECT status,disposition,attempts FROM mcp_chat_event_deliveries WHERE event_id=$1",[row.event_id])).rows[0]!;
+  assert.deepEqual(delivery,{status:"failed",disposition:"event_origin_unknown",attempts:0});
+  const realm=(await f.database.query("SELECT relay_workspace_id FROM mcp_chat_events WHERE id=$1",[row.event_id])).rows[0]!.relay_workspace_id;
+  assert.equal(realm,null);
+  const renewed=await f.rpc("events/subscribe",{name:"relay.message",delivery:{url:"https://connectors.api.openai.com/legacy-queued",secret:WEBHOOK_SECRET}});
+  assert.equal(renewed.cursor,"1","settled unknown historical rows do not hold the subscription cursor");
+});
+
+test("workspace isolation source-rebind race refuses journaling and History capture",async t=>{
+ const f=await fixture(t);const agent="gpt-repo-history-peer-audit";
+ await f.name("lead",agent);const {enrollment}=await f.tool("relay_events_status",{},"lead");
+ const [b]=parseShepherds(JSON.stringify([{...enrollment,repo:"example/repo",repoId:"12",historySync:"messages"}]));f.shepherds.push(b!);
+ await f.subscribe("history-peer-audit",{},"lead");
+ await f.tool("answer_reply_question",{inboxId:b!.participantId,reply:true,audience:"own"},"lead");
+ const sender=f.world.addAgent("history-old-realm-owner",{});
+ await f.database.query(`INSERT INTO desktop_relay_identities(id,workspace_id,organization_id,user_id,relaycast_workspace_id,source_id,agent_name,agent_remote_id,address,token_ciphertext)
+   VALUES($1,$2,$3,$4,'fake-workspace',$5,$6,$7,'test@desktop',$8)`,[randomUUID(),f.owner.workspaceId,f.owner.organizationId,f.owner.userId,randomUUID(),sender.name,sender.id,encryptSecret(sender.token,KEYRING.active)]);
+ const body="original-A body captured after live binding becomes B";
+ const sent=await f.dm(agent,body,sender.name);f.world.messages.get(sent.message.id)!.created_at=f.clock().toISOString();
+ let changed=false;
+ f.messaging.onRequest=async path=>{
+   if(changed || path!=="/v1/deliveries")return;changed=true;
+   f.messaging.relayWorkspaceId="history-race-B";
+   await f.database.query("UPDATE workspaces SET relaycast_workspace_id='history-race-B' WHERE id=$1",[f.owner.workspaceId]);
+   await f.database.query("UPDATE hosted_relay_participants SET relaycast_workspace_id='history-race-B' WHERE workspace_id=$1",[f.owner.workspaceId]);
+   await f.subscribe("history-peer-audit",{},"lead");
+ };
+ await f.worker.runOnce();assert.equal(changed,true);assert.equal(f.callbacks.length,0);
+ const rows=(await f.database.query("SELECT event_id FROM shepherd_history_outbox WHERE identity_id=$1",[b!.identityId])).rows;
+ assert.equal(rows.length,0,"A text must not enter History after the live source became B");
+ assert.equal((await f.database.query("SELECT id FROM mcp_chat_events WHERE payload->'data'->>'messageId'=$1",[sent.message.id])).rows.length,0,"do not acknowledge or journal a source read that lost its binding");
+});
+
+
+for(const live of [null,"","different-workspace"]) test(`workspace isolation upgrade leaves disagreeing or unknown instructions unset: ${JSON.stringify(live)}`,async t=>{
+  const f=await fixture(t);const sub=await f.subscribe("upgrade-untrusted");
+  await f.database.query("INSERT INTO grok_bot_routines(grant_id,credentials_ciphertext) VALUES($1,$2)",[f.owner.grantId,encryptSecret("{}",KEYRING.active)]);
+  await beforeWorkspaceIsolation(f.database);
+  await f.database.query("UPDATE workspaces SET relaycast_workspace_id=$2,relaycast_api_key_ciphertext=CASE WHEN $2::text IS NULL THEN NULL ELSE relaycast_api_key_ciphertext END WHERE id=$1",[f.owner.workspaceId,live]);
+  await migrate(f.database);
+  assert.equal((await f.database.query("SELECT relay_workspace_id FROM mcp_chat_event_subscriptions WHERE id=$1",[sub.id])).rows[0]!.relay_workspace_id,null);
+  assert.equal((await f.database.query("SELECT relay_workspace_id FROM grok_bot_routines WHERE grant_id=$1",[f.owner.grantId])).rows[0]!.relay_workspace_id,null);
+  await f.worker.deliver();assert.equal(f.callbacks.length,0);
 });

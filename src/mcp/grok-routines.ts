@@ -252,7 +252,7 @@ export class GrokRoutines {
         VALUES ($1,NULL,'polling',$2,$3,$3,$3,true,(SELECT nullif(btrim(w.relaycast_workspace_id), '') FROM mcp_oauth_grants g JOIN workspaces w ON w.id=g.workspace_id WHERE g.id=$1)) ON CONFLICT (grant_id) DO UPDATE SET credentials_ciphertext=NULL,routine_url_hash=NULL,
         delivery_mode='polling',from_filter=$2,polling_since=$3,next_attempt_at=$3,updated_at=$3,failures=0,last_error=NULL,last_delivered_at=NULL,
         notified_delivery_ids='{}',cloud_copy=true,
-        relay_rebound_at=CASE WHEN grok_bot_routines.relay_left_at IS NOT NULL OR grok_bot_routines.relay_workspace_id IS DISTINCT FROM EXCLUDED.relay_workspace_id THEN $3 ELSE grok_bot_routines.relay_rebound_at END,
+        relay_rebound_at=CASE WHEN grok_bot_routines.relay_left_at IS NOT NULL OR (grok_bot_routines.relay_workspace_id IS NOT NULL AND grok_bot_routines.relay_workspace_id IS DISTINCT FROM EXCLUDED.relay_workspace_id) THEN $3 ELSE grok_bot_routines.relay_rebound_at END,
         relay_workspace_id=EXCLUDED.relay_workspace_id,relay_left_at=NULL`, [grantId, from ?? null, now]);
       return { agent: grant.agent_name, since: now.toISOString(),
         routine_prompt: this.pastePrompt(grant.agent_name, { delivery_mode: "polling", polling_since: now, from_filter: from ?? null, cloud_copy: true }) };
@@ -317,7 +317,7 @@ export class GrokRoutines {
               VALUES ($1,$2,$3,$3,'webhook',$4,$5,$6,$7,(SELECT nullif(btrim(w.relaycast_workspace_id), '') FROM mcp_oauth_grants g JOIN workspaces w ON w.id=g.workspace_id WHERE g.id=$1)) ON CONFLICT (grant_id) DO UPDATE SET credentials_ciphertext=$2,
               next_attempt_at=$3,updated_at=$3,failures=0,last_error=NULL,last_delivered_at=NULL,notified_delivery_ids='{}',
               delivery_mode='webhook',reply_mode=$4,from_filter=$5,routine_url_hash=$6,polling_since=NULL,cloud_copy=$7,
-              relay_rebound_at=CASE WHEN grok_bot_routines.relay_left_at IS NOT NULL OR grok_bot_routines.relay_workspace_id IS DISTINCT FROM EXCLUDED.relay_workspace_id THEN $3 ELSE grok_bot_routines.relay_rebound_at END,
+              relay_rebound_at=CASE WHEN grok_bot_routines.relay_left_at IS NOT NULL OR (grok_bot_routines.relay_workspace_id IS NOT NULL AND grok_bot_routines.relay_workspace_id IS DISTINCT FROM EXCLUDED.relay_workspace_id) THEN $3 ELSE grok_bot_routines.relay_rebound_at END,
               relay_workspace_id=EXCLUDED.relay_workspace_id,relay_left_at=NULL`,
             [grantId, encryptSecret(JSON.stringify(credentials), this.options.keyring.active), this.now(), replyMode, rawFrom ?? null, urlHash, this.cloudCopy]);
           });

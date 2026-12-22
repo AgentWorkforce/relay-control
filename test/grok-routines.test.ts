@@ -8,6 +8,7 @@ import { createApp } from "../src/app.js";
 import type { SelfhostConfig } from "../src/config.js";
 import { encryptSecret, decryptSecret } from "../src/crypto.js";
 import { migrate } from "../src/migrations.js";
+import { beforeWorkspaceIsolation } from "./support/workspace-isolation.js";
 import { ControlPlaneStore } from "../src/store.js";
 import { createRelaycastClient, RelaycastCallError } from "../src/messaging/relaycast.js";
 import { GrokRoutines, GROK_SETUP_PATH } from "../src/mcp/grok-routines.js";
@@ -464,4 +465,19 @@ test("a post in a channel the bot subscribed to wakes its routine, and its threa
   assert.equal(reply.thread_id, post.id);
   const thread = (await f.tool("read_relay_channel", { channel: "family", thread_id: post.id })).structuredContent as any;
   assert.deepEqual(thread.replies.map((m: any) => [m.sender, m.text, m.mine]), [["fake-grok", "on it", true]]);
+});
+
+
+test("workspace isolation upgrades an existing webhook routine without setup or a lost next wake",async t=>{
+  const f=await fixture(t);await f.tool("connect_grok_bot_routine");assert.equal((await f.save()).status,200);
+  await beforeWorkspaceIsolation(f.database);await migrate(f.database);
+  await f.message();await f.routines.tick();assert.equal(f.calls.length,1);
+  assert.equal((await f.database.query("SELECT relay_workspace_id,relay_rebound_at FROM grok_bot_routines")).rows[0]!.relay_workspace_id,"fake-workspace");
+});
+
+test("workspace isolation first routine refresh from an unknown binding preserves unread source messages",async t=>{
+  const f=await fixture(t);await f.tool("connect_grok_bot_routine");assert.equal((await f.save()).status,200);
+  await f.database.query("UPDATE grok_bot_routines SET relay_workspace_id=NULL");
+  await f.message();f.advance();assert.equal((await f.save()).status,200);await f.routines.tick();assert.equal(f.calls.length,1);
+  assert.equal((await f.database.query("SELECT relay_rebound_at FROM grok_bot_routines")).rows[0]!.relay_rebound_at,null);
 });

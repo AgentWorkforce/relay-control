@@ -463,6 +463,19 @@ export class ChatEventsWorker {
         if (!await this.pullStillBound(tx, pull, row)) throw new ChatEventsError("Stream authorization changed. Reconnect.", MCP_EVENTS_ERRORS.forbidden);
       }
       if (!grants.length) return null;
+      // The source was authenticated before remote I/O. A same-id rebind or
+      // refresh during that I/O cannot authorize the old source under a new
+      // subscription. Fence both mutable rows through journal/History commit.
+      const sourceStillBound = await tx.query(`SELECT p.id FROM hosted_relay_participants p
+        JOIN workspaces w ON w.id=p.workspace_id AND w.organization_id=$4
+        WHERE p.id=$1 AND p.workspace_id=$2 AND p.user_id=$5 AND p.agent_remote_id=$3
+          AND p.agent_name=$6 AND p.chat_grant_id IS NOT DISTINCT FROM $7::uuid
+          AND p.relaycast_workspace_id=$8 AND w.relaycast_workspace_id=$8 FOR SHARE OF p,w`,
+      [row.id,row.workspace_id,row.agent_remote_id,row.organization_id,row.user_id,row.agent_name,row.chat_grant_id,row.relaycast_workspace_id]);
+      if (!sourceStillBound.rows.length) {
+        if (pull) throw new ChatEventsError("Stream authorization changed. Reconnect.", MCP_EVENTS_ERRORS.forbidden);
+        return null;
+      }
       const liveCursor = pull ? Number((await tx.query<{ chat_event_cursor: string | number | null }>(
         "SELECT chat_event_cursor FROM hosted_relay_participants WHERE id = $1", [row.id])).rows[0]?.chat_event_cursor ?? 0)
         : Number(row.chat_event_cursor ?? 0);
@@ -544,7 +557,7 @@ export class ChatEventsWorker {
   private async advanceCursor(tx: SqlExecutor, row: InboxRow, position: number) {
     if (!Number.isSafeInteger(position) || position <= Number(row.chat_event_cursor ?? 0)) return;
     await tx.query(`UPDATE hosted_relay_participants SET chat_event_cursor = GREATEST(chat_event_cursor, $2)
-      WHERE id = $1 AND agent_remote_id = $3`, [row.id, position, row.agent_remote_id]);
+      WHERE id = $1 AND agent_remote_id = $3 AND relaycast_workspace_id=$4`, [row.id, position, row.agent_remote_id, row.relaycast_workspace_id]);
   }
 
   private async recoverGateInbox(row: InboxRow, gate: RelaycastClient) {
@@ -654,7 +667,7 @@ export class ChatEventsWorker {
         JOIN workspaces w ON w.id=g.workspace_id AND w.organization_id=g.organization_id
         WHERE d.status IN ('pending', 'sending') AND (d.next_attempt_at <= $1 OR
           (d.status='pending' AND (s.refresh_before <= $1 OR (nullif(btrim(w.relaycast_workspace_id),'') IS NOT NULL AND (
-            (${EVENT_WORKSPACE} IS NOT NULL AND ${EVENT_WORKSPACE}<>btrim(w.relaycast_workspace_id))
+            (${EVENT_WORKSPACE} IS NULL OR ${EVENT_WORKSPACE}<>btrim(w.relaycast_workspace_id))
             OR (nullif(btrim(s.relay_workspace_id),'') IS NOT NULL AND btrim(s.relay_workspace_id)<>btrim(w.relaycast_workspace_id))
             OR ${PROVIDER_WITHHELD})))))
           AND s.status = 'active' AND NOT s.retired
@@ -662,7 +675,10 @@ export class ChatEventsWorker {
       for (const row of rows) {
         const state = await deliveryWorkspace(tx, row.event_id, row.subscription_id);
         if (state === "moved") await withholdDelivery(tx, row.event_id, row.subscription_id, now);
-        else if (new Date(row.refresh_before) <= now) {
+        else if (state === "origin_unknown") {
+          await tx.query(`UPDATE mcp_chat_event_deliveries SET status='failed',disposition='event_origin_unknown'
+            WHERE event_id=$1 AND subscription_id=$2 AND status IN ('pending','sending')`,[row.event_id,row.subscription_id]);
+        } else if (new Date(row.refresh_before) <= now) {
           await tx.query(`UPDATE mcp_chat_event_deliveries SET status='failed',disposition='subscription_expired'
             WHERE event_id=$1 AND subscription_id=$2 AND status IN ('pending','sending')`,[row.event_id,row.subscription_id]);
         } else if (state === "unknown") await tx.query(`UPDATE mcp_chat_event_deliveries SET next_attempt_at = $3
@@ -790,6 +806,11 @@ export class ChatEventsWorker {
           const realm = !attempted || definitelyUnsent ? await deliveryWorkspace(tx, row.event_id, row.subscription_id) : "current";
           if (realm === "moved") {
             await withholdDelivery(tx, row.event_id, row.subscription_id, completedAt, row.attempts);
+            return;
+          }
+          if (realm === "origin_unknown") {
+            await tx.query(`UPDATE mcp_chat_event_deliveries SET status='failed',disposition='event_origin_unknown'
+              WHERE event_id=$1 AND subscription_id=$2 AND attempts=$3 AND status='sending'`,[row.event_id,row.subscription_id,row.attempts]);
             return;
           }
           if (realm === "unknown") {

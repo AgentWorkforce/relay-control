@@ -15,3 +15,25 @@ ALTER TABLE mcp_chat_events ADD COLUMN provider_delivered_at timestamptz;
 -- Record an observed departure without erasing the setup realm. A return starts a fresh inbox wake window.
 ALTER TABLE mcp_chat_event_subscriptions ADD COLUMN relay_left_at timestamptz;
 ALTER TABLE grok_bot_routines ADD COLUMN relay_left_at timestamptz;
+
+-- Seed standing instructions only, never immutable event/message origins. This
+-- preserves ordinary upgrades under the existing participant/live-workspace
+-- authorization. Unknown or disagreeing bindings remain unset and fail closed.
+-- These UPDATEs are idempotent; rollback leaves only the new snapshot metadata.
+-- BEGIN MATCHING INSTRUCTION SEED
+UPDATE mcp_chat_event_subscriptions s SET relay_workspace_id=btrim(w.relaycast_workspace_id)
+FROM mcp_oauth_grants g JOIN workspaces w ON w.id=g.workspace_id AND w.organization_id=g.organization_id,
+  hosted_relay_participants p
+WHERE s.grant_id=g.id AND g.revoked_at IS NULL AND s.relay_workspace_id IS NULL
+  AND p.id=s.participant_id AND p.workspace_id=g.workspace_id AND p.user_id=g.user_id AND p.agent_name=s.agent_name
+  AND (p.chat_grant_id=g.id OR (p.chat_grant_id IS NULL AND p.agent_remote_id=g.agent_remote_id))
+  AND nullif(btrim(w.relaycast_workspace_id),'') IS NOT NULL
+  AND btrim(p.relaycast_workspace_id)=btrim(w.relaycast_workspace_id);
+
+UPDATE grok_bot_routines r SET relay_workspace_id=btrim(w.relaycast_workspace_id)
+FROM mcp_oauth_grants g JOIN workspaces w ON w.id=g.workspace_id AND w.organization_id=g.organization_id
+JOIN hosted_relay_participants p ON p.workspace_id=g.workspace_id AND p.user_id=g.user_id
+  AND p.chat_grant_id IS NULL AND p.agent_remote_id=g.agent_remote_id
+WHERE r.grant_id=g.id AND g.revoked_at IS NULL AND r.relay_workspace_id IS NULL
+  AND nullif(btrim(w.relaycast_workspace_id),'') IS NOT NULL
+  AND btrim(p.relaycast_workspace_id)=btrim(w.relaycast_workspace_id);
