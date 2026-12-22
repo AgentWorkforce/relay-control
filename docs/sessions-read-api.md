@@ -572,8 +572,9 @@ a 404, a timeout, an error, an id past the bound) is treated as unreadable.
   `native_session_id`) is shown for the caller's own agents (`is_mine`), and
   for any other agent only when the same check as `list_team_activity` proves
   the caller can read that session. Otherwise `session_id`, `session_kind` and
-  `session_attribution` are null and `session_unavailable_reason` is
-  `not_readable`. Only the returned page is checked: at most 40 ids, 4 at a
+  `session_attribution` are null, as for an agent that declares no session,
+  with nothing saying a claim was hidden (`session_unavailable_reason` stays
+  null). Only the returned page is checked: at most 40 ids, 4 at a
   time, within 5 seconds. A connection that does not read with a person's read
   token gets no session ids for other people's agents, and a failed check
   hides the id.

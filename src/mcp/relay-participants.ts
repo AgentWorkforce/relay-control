@@ -120,8 +120,6 @@ const relayStatusAddressEnrichmentFailed = (error: unknown) => {
     operation: "relay_status", error: error instanceof Error ? error.name : "unknown",
   });
 };
-/** Why a list_relay_agents row has no session: Desktop enrichment failed or was ambiguous, or the caller may not read it. */
-type RosterSessionUnavailableReason = "enrichment_failed" | "ambiguous_sync" | "not_readable";
 /** Total time for list_relay_agents' session readability probes; an id unproven by then is hidden. */
 export const ROSTER_SESSION_PROBE_MS = 5_000;
 const sessionEnrichmentFailed = (error: unknown) => {
@@ -1184,7 +1182,7 @@ function createRelayService(context: McpContext) {
             : synced.ambiguous.has(agent.id) ? "ambiguous_sync" as const : null;
         return { ...row,
           ...(session ? { session_id: session.sessionId, session_kind: session.sessionKind, session_attribution: "synced" as const } : {}),
-          session_unavailable_reason: unavailableReason as RosterSessionUnavailableReason | null,
+          session_unavailable_reason: unavailableReason,
           ...cardSummary(agent.metadata, agent) };
       })
       .filter(agent => status === "all" || (status === "live" ? agent.online : !agent.online));
@@ -1195,7 +1193,9 @@ function createRelayService(context: McpContext) {
    * A roster row's session binding (declared, or synced from Desktop) is
    * shown only for the caller's own agent or a session the caller may read,
    * by list_team_activity's rule (readableSessionBindings): otherwise the
-   * binding is dropped and the row says `not_readable`. The readability
+   * binding is dropped exactly as list_team_activity drops it, with nothing
+   * saying a session was hidden (the row's session_unavailable_reason, null
+   * for a row that had a session, stays null). The readability
    * probes are bounded and run concurrently over the returned page only; a
    * failed or unavailable check hides the binding.
    */
@@ -1206,7 +1206,7 @@ function createRelayService(context: McpContext) {
       .catch(() => new Set<string>());
     if (!readable) return rows;
     return rows.map(row => row.session_id && !row.is_mine && !readable.has(row.session_id)
-      ? { ...withoutBinding(row), session_unavailable_reason: "not_readable" as const } : row);
+      ? withoutBinding(row) : row);
   }
 
   async function addressFor(name: string, bestEffort = false, dir: Directory = directory()): Promise<string | null> {

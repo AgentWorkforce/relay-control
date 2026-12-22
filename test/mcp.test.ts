@@ -1202,9 +1202,14 @@ test("list_relay_agents shows another member's agent session only when the calle
   assert.deepEqual(await list(), {
     mine: [true, "sess-mine", "codex", "declared", null],
     "teammate-open": [false, "sess-open", "codex", "declared", null],
-    "teammate-private": [false, null, null, null, "not_readable"],
+    "teammate-private": [false, null, null, null, null],
   });
   assert.deepEqual(probes(), ["/v1/sessions/sess-open/metadata", "/v1/sessions/sess-private/metadata"]);
+  // As list_team_activity: no field says a session was hidden.
+  const rows = structured(await client.callTool({ name: "list_relay_agents", arguments: { status: "all" } })).agents;
+  const row = (name: string) => rows.find((agent: any) => agent.name === name);
+  assert.deepEqual(Object.keys(row("teammate-private")).sort(), Object.keys(row("teammate-open")).sort());
+  assert.doesNotMatch(JSON.stringify(row("teammate-private")), /sess-private|not_readable|hidden/);
 
   // The readability check failing (History unreachable) hides every other member's session.
   const unreachable = "http://127.0.0.1:9";
@@ -1212,8 +1217,8 @@ test("list_relay_agents shows another member's agent session only when the calle
   env.config.sessionReadApi = { ...env.config.sessionReadApi, url: unreachable };
   assert.deepEqual(await list(), {
     mine: [true, "sess-mine", "codex", "declared", null],
-    "teammate-open": [false, null, null, null, "not_readable"],
-    "teammate-private": [false, null, null, null, "not_readable"],
+    "teammate-open": [false, null, null, null, null],
+    "teammate-private": [false, null, null, null, null],
   });
 });
 
