@@ -1,6 +1,7 @@
+import { readinessBrief } from "../src/shepherd/brief.js";
 import { runLedger, sweepLedger } from "../src/shepherd/ledger.js";
 import type { PullProof } from "../src/shepherd/github.js";
-import type { WatchScan } from "../src/shepherd/watch.js";
+import { scanGithub, type WatchScan } from "../src/shepherd/watch.js";
 import test, { type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
@@ -206,4 +207,144 @@ test("verified watch invalidates only the live exact ledger claim and requires n
   assert.equal((await get(third)).details.reviewRequired,true);
   await assert.rejects(run({...close,taskId:third,revision:1}),/verification_blocked/);
   assert.deepEqual(await get(),closed);
+});
+
+test("readiness counts only this orchestrator's open ledger with projected assignments", async t => {
+  const { db, b } = await setup(t);
+  const now = new Date();
+  const read = (scope = b) => readinessBrief(db, scope, now);
+  const empty = { open: 0, blocked: 0, withoutVisibleAssignee: 0, checkpointsDue: 0 };
+  assert.deepEqual((await read()).ledger, empty);
+  const create = async (workKey: string, assigned = false) => {
+    const result = await db.transaction(tx => runLedger(tx, b, {
+      action: "create", workKey, title: "private title", source: "issue", doneWhen: "check", nextStep: "review",
+      ...(assigned ? { owner: { id: "private-id", name: "private-worker" } } : {}),
+    }, now));
+    return (result.task as { id: string }).id;
+  };
+  const due = await create("due");
+  await create("visible", true);
+  const hidden = await create("hidden", true);
+  const closed = await create("closed");
+  await db.query("UPDATE relay_tasks SET session_id='private-session' WHERE id=$1", [hidden]);
+  await db.query("UPDATE shepherd_tasks SET state='blocked',next_check_at=$2 WHERE task_id=$1", [due, now]);
+  await db.query("UPDATE shepherd_tasks SET state='done',next_check_at=NULL WHERE task_id=$1", [closed]);
+  const result = await read();
+  assert.deepEqual(result.ledger, { open: 3, blocked: 1, withoutVisibleAssignee: 2, checkpointsDue: 1 });
+  assert.doesNotMatch(JSON.stringify(result), /private/);
+  for (const patch of [{ workspaceId: randomUUID() }, { userId: randomUUID() }, { repoId: "99" }, { agentId: "other" }])
+    assert.deepEqual((await read({ ...b, ...patch })).ledger, empty);
+});
+
+test("readiness distinguishes incomplete scans, prior observations, empty scans and unresolved PRs", async t => {
+  const { db, b } = await setup(t);
+  const now = Date.now();
+  const read = async (scope = b) => (await readinessBrief(db, scope, new Date(now + 90_000))).github;
+  const item = (number: number) => ({
+    key: "pull:" + number, number, branch: "private-branch", head: "1".repeat(40), base: "2".repeat(40),
+    ci: "passing" as const, failedChecks: [], requested: [], unresolved: 0, stale: false, ready: true, errors: [],
+  });
+  const batch = (n: number, items: WatchScan["items"], wrapped = true, errors: string[] = []) =>
+    db.transaction(async tx => saveBatch(tx, b, new Date(now + n), {
+      scan: { items, next: wrapped ? {} : { after: "next" }, wrapped, errors }, prior: await checkpoint(tx, b),
+    }));
+  assert.equal((await read()).coverage, "unknown");
+  assert.equal((await read()).verified, null);
+  await batch(0, [item(1), item(2)]);
+  await batch(1, [item(1)], false);
+  const partial = await read();
+  assert.equal(partial.coverage, "partial");
+  assert.equal(partial.verified, null);
+  assert.deepEqual(partial.lastComplete, new Date(now));
+  await batch(2, [{ ...item(3), ci: "failing", ready: false, unresolved: 5 },
+    { ...item(4), ci: "pending", ready: false, unresolved: null }, { ...item(5), ci: "unknown", ready: false }]);
+  const result = await read();
+  assert.equal(result.coverage, "complete");
+  assert.equal(result.historicalRefs, 1);
+  assert.equal(result.ageSeconds, 89);
+  assert.deepEqual(result.verified, { refs: 4, ci: { passing: 1, failing: 1, pending: 1, unknown: 1 },
+    readyCandidates: 1, unresolvedPRs: 1, unknownResolution: 1 });
+  assert.doesNotMatch(JSON.stringify(result), /private-branch/);
+  for (const patch of [{ workspaceId: randomUUID() }, { userId: randomUUID() }, { repoId: "99" }, { workflow: "branches" as const }])
+    assert.equal((await read({ ...b, ...patch })).coverage, "unknown");
+  await batch(3, [item(6)], true, ["graphql_partial"]);
+  assert.equal((await read()).verified, null);
+  assert.deepEqual((await read()).lastComplete, new Date(now + 2));
+  await batch(4, [], false, ["shepherd_repo_denied"]);
+  assert.equal((await read()).coverage, "denied");
+  await batch(5, []);
+  assert.equal((await read()).verified?.refs, 0);
+  assert.equal((await read()).historicalRefs, 6);
+  await db.query("UPDATE shepherd_watch SET cursor=cursor-'firstVerifiedAt'");
+  assert.equal((await read()).coverage, "unknown");
+});
+
+test("readiness summarizes large branch rotations and preserves null and historical evidence", async t => {
+  const { db, b } = await setup(t);
+  b.workflow = "branches";
+  const read = async () => (await readinessBrief(db, b, new Date())).github;
+  const item = (number: number) => ({
+    key: "branch:review/" + number, branch: "review/" + number, head: "1".repeat(40), base: "2".repeat(40),
+    ci: "passing" as const, failedChecks: [], requested: [], unresolved: null, stale: false, landed: false, ready: true, errors: [],
+  });
+  const now = Date.now();
+  const batch = (n: number, items: WatchScan["items"]) => db.transaction(async tx =>
+    saveBatch(tx, b, new Date(now + n), { scan: { items, next: {}, wrapped: true, errors: [] }, prior: await checkpoint(tx, b) }));
+  await batch(-10, Array.from({ length: 1027 }, (_, n) => item(n)));
+  assert.equal((await read()).verified?.refs, 1027);
+  await batch(0, [item(1), { ...item(2), stale: true, ready: false }, { ...item(3), landed: true, ready: false },
+    { ...item(4), landed: undefined, stale: null, ci: "unknown", ready: false }]);
+  const result = await read();
+  assert.equal(result.historicalRefs, 1023);
+  assert.deepEqual(result.verified, { refs: 4, ci: { passing: 3, failing: 0, pending: 0, unknown: 1 },
+    readyCandidates: 1, staleBranches: 1, unknownStaleness: 1, landedBranches: 1, unknownLanding: 1 });
+  await db.query("UPDATE shepherd_observations SET evidence='null' WHERE ref_key='branch:review/1'");
+  assert.equal((await read()).coverage, "unknown");
+});
+
+test("readiness rejects a clock rollback through catch-up and accepts real scan keys only after recovery", async t => {
+  const { db, b } = await setup(t);
+  const time = Date.now();
+  const head = "a".repeat(40), base = "b".repeat(40);
+  const page = (nodes: unknown[]) => ({ nodes, pageInfo: { hasNextPage: false, endCursor: null } });
+  const commit = { oid: head, statusCheckRollup: { state: "SUCCESS", contexts: page([]) } };
+  const pull = {
+    number: 4, state: "OPEN", headRefName: "feature", headRefOid: head, baseRefOid: base,
+    isDraft: false, mergeStateStatus: "CLEAN", mergeable: "MERGEABLE", reviewDecision: null,
+    commits: { nodes: [{ commit }] }, reviewRequests: page([]), reviewThreads: page([]),
+    latestOpinionatedReviews: page([{ state: "APPROVED", commit: { oid: head } }]),
+  };
+  const branch = { name: "review/one", prefix: "refs/heads/", target: commit,
+    compare: { headTarget: { oid: base }, baseTarget: { oid: head }, aheadBy: 0, behindBy: 1 } };
+  for (const workflow of ["pulls", "branches"] as const) {
+    const scope = { ...b, workflow };
+    const scan = await scanGithub({
+      token: async () => "fixture",
+      fetchImpl: async (_url, init) => Response.json(init?.body ?
+        { data: { node: { id: "R_12", nameWithOwner: b.repo, main: { target: { oid: base } },
+          changes: page([workflow === "pulls" ? pull : branch]) } } } :
+        { id: 12, full_name: b.repo, node_id: "R_12" }),
+    }, scope);
+    assert.equal(scan.items[0]?.key, workflow === "pulls" ? "pull:4" : "branch:review/one");
+    assert.equal(scan.items[0]?.base, base);
+    const batch = async (n: number, items: WatchScan["items"] = [], wrapped = true) => {
+      await db.transaction(async tx => saveBatch(tx, scope, new Date(time + n), {
+        scan: { ...scan, items, wrapped, next: wrapped ? {} : { after: "next" } },
+        prior: await checkpoint(tx, scope),
+      }));
+      return (await readinessBrief(db, scope, new Date(time + 200))).github;
+    };
+    assert.equal((await batch(100, scan.items)).verified?.readyCandidates, 1);
+    assert.equal((await batch(90)).coverage, "unknown");
+    assert.equal((await batch(95, [], false)).coverage, "partial");
+    assert.equal((await batch(105)).coverage, "unknown");
+    assert.equal((await batch(96)).coverage, "unknown");
+    assert.equal((await batch(100)).coverage, "unknown"); // equal to a retained timestamp
+    const recovered = await batch(106);
+    assert.equal(recovered.verified?.refs, 0);
+    assert.equal(recovered.historicalRefs, 1);
+    assert.equal((await batch(107, scan.items)).verified?.readyCandidates, 1);
+    await db.query(`UPDATE shepherd_observations SET evidence=evidence-'base' WHERE workflow=$1`, [workflow]);
+    assert.equal((await readinessBrief(db, scope, new Date(time + 200))).github.coverage, "unknown");
+  }
 });
