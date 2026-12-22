@@ -8,7 +8,13 @@ export const RELAY_MESSAGE_EVENT = "relay.message";
 export const RELAY_CHANNEL_MESSAGE_EVENT = "relay.channel_message";
 export type ChatEventName = typeof RELAY_MESSAGE_EVENT | typeof RELAY_CHANNEL_MESSAGE_EVENT
   | typeof GITHUB_PULL_REQUEST_EVENT | typeof SLACK_MESSAGE_CREATED_EVENT;
-export const MAX_DELIVERY_ATTEMPTS = 8;
+// Cloud's durable webhook retry schedule, following each failed attempt.
+export const RETRY_BACKOFF_SECONDS = [5, 30, 120, 600, 1800, 3600, 7200, 14_400, 28_800, 43_200, 86_400] as const;
+export const MAX_DELIVERY_ATTEMPTS = RETRY_BACKOFF_SECONDS.length + 1;
+export const MAX_EVENT_BODY_BYTES = 256 * 1024;
+export function deliveryRetryDelay(attempts: number): number {
+  return (RETRY_BACKOFF_SECONDS[Math.max(0, Math.min(attempts - 1, RETRY_BACKOFF_SECONDS.length - 1))] ?? 86_400) * 1000;
+}
 export const CHECK_TTL_MS = 10 * 60_000;
 export const DAY_MS = 24 * 60 * 60_000;
 export const LISTEN_KEY_PATTERN = /^rck1_[0-9a-f]{32}$/;

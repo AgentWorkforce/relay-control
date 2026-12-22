@@ -5,7 +5,7 @@ import { isChannelDelivery, ownerHash, HOSTED_SOURCE } from "../relay-participan
 import { RelaycastCallError, type RelaycastClient } from "../../messaging/relaycast.js";
 import { enrolHostedAtGate, freshAtGate } from "../hosted-gate.js";
 import { underOwnerLock } from "../owner-lock-deadline.js";
-import { eventHeaders, hasOtherSenderFilter, senderFilterKey, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_CHANNEL_MESSAGE_EVENT } from "./protocol.js";
+import { deliveryRetryDelay, MAX_EVENT_BODY_BYTES, eventHeaders, hasOtherSenderFilter, senderFilterKey, CHECK_TTL_MS, DAY_MS, MAX_DELIVERY_ATTEMPTS, RELAY_CHANNEL_MESSAGE_EVENT } from "./protocol.js";
 import { ChatEvents, relayEvent, type RelayEvent } from "./service.js";
 import { GITHUB_PULL_REQUEST_EVENT, matchesGitHubPullRequestFilter, type GitHubPullRequestEvent } from "./github-pull-request.js";
 import { SLACK_MESSAGE_CREATED_EVENT, matchesSlackMessageCreatedFilter, type SlackMessageCreatedEvent } from "./slack-message.js";
@@ -426,6 +426,7 @@ export class ChatEventsWorker {
     await this.inBatches(rows, async row => {
       let status = row.attempts < MAX_DELIVERY_ATTEMPTS ? "pending" : "failed";
       const now = this.now();
+      let gone = false;
       try {
         // Release can retire a claimed callback before any network write.
         const current = await database.query(`SELECT 1 FROM mcp_chat_event_deliveries d
@@ -438,18 +439,33 @@ export class ChatEventsWorker {
         const { text: _text, ...data } = row.payload.data;
         const { detail: _detail, ...event } = row.payload;
         const body = JSON.stringify({ ...event, data });
+        if (Buffer.byteLength(body, "utf8") > MAX_EVENT_BODY_BYTES) {
+          status = "failed";
+          return;
+        }
         const response = await postCallback(destination.url,
           { ...eventHeaders(destination.secret, row.event_id, Math.floor(now.getTime() / 1000), body),
             "X-MCP-Subscription-Id": row.subscription_id },
           body, this.requestSignal(), false, this.options.fetchImpl);
         if (response.ok) status = "delivered";
+        else if (response.status === 410 || response.status === 413) status = "failed";
+        gone = response.status === 410;
         await response.body?.cancel();
       } finally {
         await database.transaction(async tx => {
           await tx.query("SELECT id FROM mcp_oauth_grants WHERE id = $1 AND revoked_at IS NULL FOR UPDATE", [row.grant_id]);
+          if (gone) {
+            // Reconnect/rotation during the send must not be cancelled by the
+            // old destination's response. The grant lock orders both writes.
+            const stopped = await tx.query(`UPDATE mcp_chat_event_subscriptions SET status = 'cancelled'
+              WHERE id = $1 AND grant_id = $2 AND destination_ciphertext = $3 AND status = 'active' RETURNING id`,
+            [row.subscription_id, row.grant_id, row.destination_ciphertext]);
+            if (stopped.rows.length) await tx.query(`UPDATE mcp_chat_event_deliveries SET status = 'failed'
+              WHERE subscription_id = $1 AND status IN ('pending', 'sending')`, [row.subscription_id]);
+          }
           const updated = await tx.query(`UPDATE mcp_chat_event_deliveries SET status = $4, next_attempt_at = $5
             WHERE event_id = $1 AND subscription_id = $2 AND attempts = $3 AND status = 'sending' RETURNING event_id`,
-          [row.event_id, row.subscription_id, row.attempts, status, new Date(now.getTime() + 2_000 * 2 ** row.attempts)]);
+          [row.event_id, row.subscription_id, row.attempts, status, new Date(now.getTime() + deliveryRetryDelay(row.attempts))]);
           if (status === "pending" && updated.rows.length) {
             await this.events.retryReplaced(tx, row.grant_id, row.subscription_id, row.participant_id, this.now());
           }
