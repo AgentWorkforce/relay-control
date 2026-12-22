@@ -1,3 +1,5 @@
+import { registerShepherdTools } from "../../shepherd/tools.js";
+import { assigned } from "../../shepherd/bindings.js";
 import { replyStatus, type ReplyChoice } from "./replies.js";
 import { CallbackError } from "./callback.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
@@ -91,7 +93,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
             properties: {
               messageId: { type: "string" }, agent: { type: "string" }, summary: { type: "string", maxLength: 200 },
               from: { type: ["string", "null"] }, conversationId: { type: ["string", "null"] }, threadId: { type: ["string", "null"] },
-              identityCheck: { type: "boolean" },
+              identityCheck: { type: "boolean" }, shepherdWake: { type: "boolean" }, count: { type: "integer" },
             },
           },
         }, ...(service.providerEventsEnabled ? [GITHUB_PULL_REQUEST_EVENT_DEFINITION, SLACK_MESSAGE_CREATED_EVENT_DEFINITION] : [])] });
@@ -118,10 +120,23 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
 
   async function tools(): Promise<Response> {
     const sdk = new McpServer(SERVER, { instructions: INSTRUCTIONS });
+    const tool = String(params.name);
+    if (service.shepherds.length && method === "tools/call") {
+      const current = session ? await service.resolveSession(oauth,session,relay) : null;
+      const args = record(params.arguments);
+      const requested = ["use_relay_identity","release_relay_identity"].includes(tool) ? args.name : args.as;
+      const target = service.shepherds.find(b=>b.workspaceId===context.workspace.id &&
+        typeof requested==="string" && b.agentName.toLowerCase()===requested.trim().toLowerCase());
+      const pinned = assigned(service.shepherds,oauth,current);
+      if ((target && (target!==pinned || tool==="release_relay_identity")) ||
+          (current && service.shepherds.some(b=>b.participantId===current.participant_id) && !pinned) ||
+          (pinned && requested!==undefined && requested!==pinned.agentName)) {
+        return error(-32003,"This operation requires the assigned shepherd chat.");
+      }
+    }
     if (oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE)) {
       // Resolving a named chat is mandatory for messaging. Read failures
       // propagate so the request cannot silently act as the default agent.
-      const tool = String(params.name);
       const messaging = method === "tools/call" && !["use_relay_identity", "list_relay_identities", "release_relay_identity", "get_event", "get_recent_events", "relay_events_status", "answer_reply_question"].includes(tool);
       if (messaging) oauth.requireRelayScope = true;
       if (messaging && session) {
@@ -217,6 +232,11 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       const prompt = automationPrompt(identity?.agent_name);
       const active = subscriptions.find(sub => sub.name === RELAY_MESSAGE_EVENT && sub.active);
       return toolResult({
+        // Non-secret enrollment references. Never expose the raw host session, its hash or a credential.
+        ...(identity && identity.agent_name.startsWith("gpt-repo-") && canReply ? { enrollment: {
+          workspaceId:context.workspace.id,userId:oauth.access.principal.userId,grantId:oauth.access.grantId,
+          participantId:identity.participant_id,identityId:identity.id,agentId:identity.agent_remote_id,agentName:identity.agent_name,
+        } } : {}),
         inboxId: inbox.id, agent: inbox.name, inbox_address: inbox.name, subscriptions, ...replyStatus(reply),
         ...(identity && session ? { listen_key: chatListenKey(service.keyring, session) } : {}),
         next_steps: [
@@ -259,6 +279,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
       return toolResult({ events: await service.recent(oauth, session, relay, limit) });
     });
 
+    if (oauth.access.principal.scopes.includes(MCP_RELAY_SCOPE)) registerShepherdTools(sdk,context,service,session);
     const transport = new WebStandardStreamableHTTPServerTransport({ sessionIdGenerator: undefined, enableJsonResponse: true });
     try {
       await sdk.connect(transport);

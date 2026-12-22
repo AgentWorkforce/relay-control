@@ -119,6 +119,36 @@ export class HostedAssistants {
     });
   }
 
+  /** What this application can already read with its key, plus webhook delivery. Never a draft or a private decision. */
+  async activity(actor: Owner, id: string) {
+    return this.deps.database.transaction(async tx => {
+      await this.admin(tx, actor);
+      const app = (await tx.query<App>("SELECT * FROM assistant_apps WHERE id=$1 AND workspace_id=$2", [id, actor.workspaceId])).rows[0];
+      if (!app) throw missing();
+      const connections = (await tx.query<{ id: string; provider: string; organization_id: string; user_id: string; created_at: Date; revoked_at: Date | null }>(
+        `SELECT c.id,c.provider,l.external_organization_id AS organization_id,l.external_user_id AS user_id,c.created_at,c.revoked_at
+           FROM assistant_links l JOIN assistant_connections c ON c.scope=l.scope WHERE l.app_id=$1 ORDER BY c.created_at DESC,c.id LIMIT 100`, [id])).rows;
+      const requests = (await tx.query<{ id: string; thread_id: string; connection_id: string; organization_id: string; user_id: string; question: string;
+        answer: string | null; status: string; created_at: Date; expires_at: Date }>(
+        `SELECT r.id,r.thread_id,r.connection_id,l.external_organization_id AS organization_id,l.external_user_id AS user_id,r.question,r.answer,r.created_at,r.expires_at,
+                CASE WHEN r.approved_at IS NOT NULL THEN 'answered' WHEN r.cancelled_at IS NOT NULL THEN 'cancelled'
+                     WHEN r.expires_at<=now() THEN 'expired' ELSE 'pending' END AS status
+           FROM assistant_links l JOIN assistant_requests r ON r.scope=l.scope WHERE l.app_id=$1 ORDER BY r.created_at DESC,r.id LIMIT 100`, [id])).rows;
+      // An expiry waiting for its deadline is not an event yet.
+      const events = app.webhook_ciphertext ? (await tx.query<{ id: string; type: string; attempts: number; delivered_at: Date | null; failed_at: Date | null; created_at: Date }>(
+        `SELECT id,type,attempts,delivered_at,failed_at,GREATEST(created_at,(payload->>'createdAt')::timestamptz) AS created_at FROM assistant_events
+          WHERE app_id=$1 AND NOT (type='request.expired' AND attempts=0 AND next_attempt_at>now()) ORDER BY 6 DESC,id LIMIT 50`, [id])).rows : [];
+      return { app: this.appView(app),
+        connections: connections.map(row => ({ id: row.id, provider: row.provider, organizationId: row.organization_id, userId: row.user_id,
+          connectedAt: row.created_at.toISOString(), revokedAt: row.revoked_at?.toISOString() ?? null })),
+        requests: requests.map(row => ({ id: row.id, threadId: row.thread_id, connectionId: row.connection_id, organizationId: row.organization_id,
+          userId: row.user_id, status: row.status, question: row.question, ...(row.answer === null ? {} : { answer: row.answer }),
+          createdAt: row.created_at.toISOString(), expiresAt: row.expires_at.toISOString() })),
+        events: events.map(row => ({ id: row.id, type: row.type, attempts: row.attempts, createdAt: row.created_at.toISOString(),
+          status: row.delivered_at ? "delivered" : row.failed_at ? "failed" : row.attempts ? "retrying" : "queued" })) };
+    });
+  }
+
   async appForKey(key: string): Promise<App | null> {
     return (await this.deps.database.query<App>("SELECT * FROM assistant_apps WHERE key_hash=$1 AND disabled_at IS NULL",
       [hashSecret(key)])).rows[0] ?? null;
@@ -144,7 +174,7 @@ export class HostedAssistants {
       VALUES ($1,$2,$3,$4,$5,$6,now()+make_interval(mins => $7)) RETURNING *`,
     [id, app.id, actor.organizationId, actor.userId, hashSecret(secret), input.returnUrl ?? null, CONNECT_MINUTES])).rows[0]!;
     // The secret stays in the fragment, so it reaches no server or access log.
-    return { id, url: `${this.deps.pageOrigin}/cloud/assistant-connect/${id}#${secret}`, expiresAt: row.expires_at.toISOString() };
+    return { id, url: `${this.deps.pageOrigin}/cloud/assistants/connect/${id}#${secret}`, expiresAt: row.expires_at.toISOString() };
   }
 
   async session(app: App, actor: Actor, id: string) {

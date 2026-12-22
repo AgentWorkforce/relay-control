@@ -4,7 +4,7 @@ export type ReplyChoice = false | "own" | "workspace";
 
 // Only authoritative, current membership and immutable sender IDs count.
 // A Relaycast profile, display name or self-reported owner cannot establish trust.
-async function verifiedMember(tx: SqlExecutor, workspace: string, relay: string, sender: string) {
+export async function verifiedMember(tx: SqlExecutor, workspace: string, relay: string, sender: string) {
   const result = await tx.query(`SELECT 1 FROM (
     SELECT user_id FROM person_identities WHERE workspace_id=$1 AND relaycast_workspace_id=$2 AND agent_remote_id=$3
     UNION ALL SELECT user_id FROM hosted_relay_participants WHERE workspace_id=$1 AND relaycast_workspace_id=$2 AND agent_remote_id=$3
