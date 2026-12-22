@@ -24,10 +24,9 @@ on:
 permissions:
   contents: read
 
-# One evaluation at a time, so two completions cannot both re-run the same run.
-concurrency:
-  group: ci-requeue-tip
-  cancel-in-progress: false
+# No concurrency group: a group keeps only one pending run, so a burst of completions
+# would drop evaluations. Every completion is evaluated; if two race to re-run the
+# same run, the loser sees it already re-running and stops.
 
 jobs:
   requeue:
@@ -73,4 +72,8 @@ jobs:
             echo "No run for another commit started while CI run $id was live; leaving it cancelled."; exit 0
           fi
           echo "CI run $id for main tip $tip was superseded by $stale stale run(s); re-running it."
-          gh run rerun "$id" --repo "$REPOSITORY"
+          if ! gh run rerun "$id" --repo "$REPOSITORY"; then
+            now=$(gh api "repos/$REPOSITORY/actions/runs/$id" --jq '"\(.status) \(.conclusion)"')
+            if [ "$now" = "completed cancelled" ]; then echo "::error::Could not re-run CI run $id."; exit 1; fi
+            echo "CI run $id is already $now (another evaluation re-ran it)."
+          fi

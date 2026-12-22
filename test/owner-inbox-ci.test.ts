@@ -171,7 +171,9 @@ test("docs-only classification of a main push compares with the newest successfu
 test("the main tip's cancelled run is re-run only when a stale run superseded it", (t) => {
   const requeue = parse(readFileSync(new URL("../.github/workflows/ci-requeue-tip.yml", import.meta.url), "utf8"));
   assert.deepEqual(requeue.on, { workflow_run: { workflows: [workflow.name], types: ["completed"], branches: ["main"] } });
-  assert.deepEqual(requeue.concurrency, { group: "ci-requeue-tip", "cancel-in-progress": false });
+  // A concurrency group keeps one pending run and would drop evaluations in a burst.
+  assert.equal(requeue.concurrency, undefined);
+  assert.equal(requeue.jobs.requeue.concurrency, undefined);
   assert.deepEqual(requeue.permissions, { contents: "read" });
   const job = requeue.jobs.requeue;
   assert.deepEqual(job.permissions, { actions: "write", contents: "read" });
@@ -199,7 +201,8 @@ case "$*" in
   "${list}&per_page=50 "*) cat "${root}/runs" ;;
   "${list}&per_page=50&status=in_progress "*) cat "${root}/running" ;;
   "${list}&per_page=50&status=queued "*) cat "${root}/queued" ;;
-  "run rerun 9 --repo o/r") ;;
+  "run rerun 9 --repo o/r") [ ! -e "${root}/rerun-fails" ] || exit 1 ;;
+  "api repos/o/r/actions/runs/9 "*) cat "${root}/now" ;;
   *) echo "unexpected gh $*" >&2; exit 1 ;;
 esac
 `, { mode: 0o755 });
@@ -250,6 +253,13 @@ esac
   assert.deepEqual(reruns(" " .repeat(4), [old + " 2026-12-22T07:01:00Z"]), []);
   assert.deepEqual(reruns("9 in_progress  " + started + " " + ended, [old + " 2026-12-22T07:01:00Z"]), []);
   assert.deepEqual(reruns("9 completed success " + started + " " + ended, [old + " 2026-12-22T07:01:00Z"]), []);
+  // Two evaluations race: the loser's re-run fails because the run is already re-running.
+  writeFileSync(join(root, "rerun-fails"), "");
+  writeFileSync(join(root, "now"), "queued null\n");
+  assert.deepEqual(reruns(cancelled, [inside, own]), rerun);
+  writeFileSync(join(root, "now"), "completed cancelled\n");
+  assert.notEqual(run(cancelled, [inside, own]).status, 0);
+  rmSync(join(root, "rerun-fails"));
   // An API failure fails the job rather than passing silently.
   assert.notEqual(run(cancelled, [], "c".repeat(40)).status, 0);
 });
