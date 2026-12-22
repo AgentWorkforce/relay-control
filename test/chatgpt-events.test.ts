@@ -2920,10 +2920,13 @@ test("rotating shepherd wake permits the exact primary without fencing it or fal
   const event = await f.get(alias, "work");
   assert.notEqual(event.eventId, canonical);
   assert.equal(event.data.text, "primary ping");
+  assert.deepEqual(event.wakeReply, { scope: "retained_event", hasPriorAutomaticAttempt: false, manualReplies: "unknown", singleUse: true });
+  assert.match(event.nextSteps, /No prior automatic wake reply attempt/);
   assert.equal((await f.get(alias, "work")).eventId, event.eventId);
   const journal = await f.get(canonical, "work");
   assert.equal(journal.eventId, canonical);
   assert.match(journal.nextSteps, /Journal entry only/);
+  assert.equal(journal.wakeReply, undefined);
   assert.equal((await f.database.query("SELECT 1 FROM shepherd_wake_sessions")).rows.length, 0);
   await f.deny("other", "get_event", { eventId: alias });
   reply.automatic_event_id = event.eventId;
@@ -2935,6 +2938,7 @@ test("rotating shepherd wake permits the exact primary without fencing it or fal
   }
   await f.tool("send_relay_message", reply, "work");
   await f.deny("work", "send_relay_message", reply);
+  await f.deny("work", "get_event", { eventId: alias });
   await f.tool("shepherd_status", {}, "work");
   await f.tool("send_relay_message", { to: reply.to, text: "manual" }, "work");
   assert.deepEqual([...f.world.messages.values()].filter(row => row.agent_name === f.agent).map(row => row.text), ["ack", "manual"]);
@@ -2980,6 +2984,42 @@ test("rotating shepherd wake rejects a second identity for the same participant 
     await f.deny(session, "send_relay_message", reply);
   }
   assert.equal((await f.database.query("SELECT 1 FROM shepherd_wake_sessions")).rows.length, 0);
+});
+
+test("rotating shepherd wake refuses prior automatic reservations across subscriptions for one retained event", async t => {
+  const f = await rotatingWakeFixture(t);
+  const { alias, canonical, reply } = await f.deliver("retained event");
+  const event = await f.get(alias, "pool");
+  assert.equal(event.wakeReply.hasPriorAutomaticAttempt, false);
+  reply.automatic_event_id = event.eventId;
+  const other = await f.sub("github.pull_request", { repo: "Acme/Repo" }, "provider");
+  await f.database.query(`INSERT INTO mcp_chat_event_deliveries (event_id,subscription_id,status,next_attempt_at)
+    VALUES ($1,$2,'delivered',now())`, [canonical, other.id]);
+  await f.database.query(`INSERT INTO shepherd_wake_claims
+    (token_hash,event_id,subscription_id,attempt,audience_hash,expires_at,replied_at)
+    VALUES ('older',$1,$2,1,'old',now()-interval '1 day',now()-interval '2 days')`, [canonical, other.id]);
+  await f.deny("pool", "get_event", { eventId: alias });
+  await f.deny("pool", "send_relay_message", reply);
+  assert.ok(![...f.world.messages.values()].some(row => row.agent_name === f.agent));
+});
+
+test("rotating shepherd wake records the attempt before an uncertain external send", async t => {
+  const f = await rotatingWakeFixture(t);
+  const { alias, canonical, reply } = await f.deliver("timeout");
+  reply.automatic_event_id = (await f.get(alias, "work")).eventId;
+  let attempts = 0;
+  f.messaging.onRequest = async path => {
+    if (path === `/v1/messages/${reply.reply_to}/replies`) {
+      attempts++;
+      throw Error("timeout");
+    }
+  };
+  await f.deny("work", "send_relay_message", reply);
+  assert.equal((await f.database.query("SELECT 1 FROM shepherd_wake_claims WHERE event_id=$1 AND replied_at IS NOT NULL",
+    [canonical])).rows.length, 1);
+  await f.deny("work", "get_event", { eventId: alias });
+  await f.deny("work", "send_relay_message", reply);
+  assert.equal(attempts, 1);
 });
 
 test("rotating shepherd wake diagnostics contain only static outcomes, even for errors and session reuse", async t => {
@@ -3173,6 +3213,7 @@ test("rotating shepherd wake can read untrusted or notes-only DMs but cannot rep
     assert.equal(event.data.text, session);
     reply.automatic_event_id = event.eventId;
     assert.equal(event.trustedSender, false);
+    assert.equal(event.wakeReply, undefined);
     if (trusted) assert.equal(event.replyMode, "notes-only");
     await f.deny(session, "send_relay_message", reply);
   }

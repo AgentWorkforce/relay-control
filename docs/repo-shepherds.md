@@ -27,6 +27,11 @@ automation has been verified independently.
    replyMode answer allows one threaded send_relay_message attempt. Use
    the returned eventId for automatic_event_id and keep both values private.
    Include only automatic_event_id, as, to, reply_to and text in the call.
+   On eligible DM wakes, wakeReply.hasPriorAutomaticAttempt=false means
+   no retained wake claim for this event has reserved a send. Control
+   checks again under the grant lock and records the reservation before
+   the external write. This is single-use even if the send outcome is
+   uncertain. Manual replies and attempts outside retention are unknown.
    The wake eventId is specific to this delivery. It differs from the journal
    ID in the interactive chat, which remains the deduplication key. A reused
    host session still needs a fresh callback proof for each new event.

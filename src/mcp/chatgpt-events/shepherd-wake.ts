@@ -133,7 +133,9 @@ async function lookup(tx: SqlExecutor, service: ChatEvents, context: McpContext,
       AND d.status='delivered' AND d.attempts=c.attempt AND d.send_started_at IS NOT NULL
       AND d.disposition IS DISTINCT FROM 'handed_over' AND NOT e.history_only AND e.check_subscription_id IS NULL
       AND ${READABLE_EVENT_WORKSPACE} AND ${EVENT_WORKSPACE}=nullif(btrim(s.relay_workspace_id),'')
-      AND c.replied_at IS NULL AND ${
+      AND NOT EXISTS (SELECT 1 FROM shepherd_wake_claims prior
+        WHERE prior.event_id=c.event_id AND prior.replied_at IS NOT NULL)
+      AND ${
         claim
           ? "c.token_hash=$6 AND (c.session_hash IS NULL OR c.session_hash=$8)"
           : `${wakeEventId}=$6 AND c.session_hash=$8`
@@ -244,7 +246,15 @@ export async function wakeTool(
           ],
         };
       }
-      const { event } = read;
+      // Grant-locked snapshot, rechecked under the sender lock before the
+      // external write. replied_at records a reservation, not a receipt.
+      // Relay's DM list cannot prove whether someone replied manually.
+      const event = read.event.trustedSender && read.event.replyMode === "answer"
+        ? { ...read.event,
+            wakeReply: { scope: "retained_event", hasPriorAutomaticAttempt: false, manualReplies: "unknown", singleUse: true },
+            nextSteps: "No prior automatic wake reply attempt is recorded for this retained event. " +
+              "The server rechecks and reserves one attempt before sending. Manual replies are unknown. " + read.event.nextSteps }
+        : read.event;
       if (diagnose) wakeDiagnostic("read_success");
       return { structuredContent: event, content: [{ type: "text", text: JSON.stringify(event) }] };
     }
