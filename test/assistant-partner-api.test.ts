@@ -40,14 +40,21 @@ test("hosted connect, private review, approval, webhook and follow-up for Dot an
     const asked = await call(`${base}/connections/${connection.id}/requests`, { token: app.apiKey, body: question });
     assert.deepEqual(await call(`${base}/connections/${connection.id}/requests`, { token: app.apiKey, body: question }), asked);
     // The assistant's own event reader recognizes the message this service really sent.
-    const recognized = async (id: string) => {
+    const recognized = async (id: string, owner: object = {}, reader: object = {}) => {
       const sent = [...env.world.messages.values()].find(message => message.text.includes(id) && message.agent_name !== bot.peer.name)!;
       const participant = (await env.database.query<{ id: string }>("SELECT id FROM hosted_relay_participants WHERE agent_name=$1", [provider])).rows[0]!.id;
-      return draftRequest(env.database, { workspaceId: env.workspaceId, userId: env.ownerId, relaycastWorkspaceId: "rw_primary" },
-        { grantId: bot.grantId, ...(provider === "dot" ? { participantId: participant } : {}) },
+      return draftRequest(env.database, { workspaceId: env.workspaceId, userId: env.ownerId, relaycastWorkspaceId: "rw_primary", ...owner },
+        { grantId: bot.grantId, ...(provider === "dot" ? { participantId: participant } : {}), ...reader },
         { senderAgentId: env.world.agents.get(sent.agent_name)!.id, text: sent.text });
     };
     assert.deepEqual(await recognized(asked.id), { id: asked.id, live: true });
+    // Another person's inbox and an inbox of another Relay workspace are ordinary senders.
+    assert.equal(await recognized(asked.id, { userId: randomUUID() }), null);
+    assert.equal(await recognized(asked.id, { relaycastWorkspaceId: "rw_other" }), null);
+    // The person's own other assistants are never told to draft it.
+    for (const reader of [{ grantId: randomUUID() }, ...(provider === "dot" ? [{ participantId: randomUUID() }] : [])]) {
+      assert.deepEqual(await recognized(asked.id, {}, reader), { id: asked.id, live: false });
+    }
     draft(bot.peer, asked.id, "PRIVATE Thursday 10am");
     const links = `/assistant-links/${claimed.linkId}/v1/me`;
     const shown = (await call(`${links}/requests/${asked.id}/preview`, { cookie })).draft;

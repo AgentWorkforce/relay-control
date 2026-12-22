@@ -260,7 +260,7 @@ export async function wakeTool(
       }
       return found;
     };
-    const { row, binding } = await service.withGrant(oauth, check);
+    const { row, binding, event } = await service.withGrant(oauth, check);
     // Request-local sender only. Never create a named identity for this wake.
     oauth.chatIdentity = {
       id: row.id,
@@ -294,7 +294,8 @@ export async function wakeTool(
             { result: { structuredContent: sent } },
             started,
             now,
-            binding.historySync === "messages",
+            // A private draft is for the person alone: keep the send's metadata, never its text.
+            binding.historySync === "messages" && !("draftRequestId" in event),
           );
           await enqueueHistory(tx, binding, records, now, service.keyring, service.historyOrigin, row.relaycast_workspace_id);
         });

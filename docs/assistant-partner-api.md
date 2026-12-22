@@ -111,8 +111,9 @@ A connected assistant drafts these questions without asking the person first,
 follow-ups in the thread included. Connecting it was that consent, whatever its
 setting for other messages. `get_event` says so only when the sender's immutable
 ID is this person's private inbox and the question is still waiting for this
-exact assistant (`src/assistants/draft-request.ts`). The question text stays
-untrusted data, and only the person sees the draft.
+assistant (`src/assistants/draft-request.ts`). ChatGPT chats that share one Relay
+name count as one assistant. The question text stays untrusted data, and only the
+person sees the draft. Repository shepherd history keeps neither.
 
 ## Webhooks
 

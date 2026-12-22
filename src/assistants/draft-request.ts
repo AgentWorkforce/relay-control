@@ -5,8 +5,8 @@ const ENVELOPE = /^Private draft request\.[^\n]*\n[^\n]*\n\[draft ([0-9a-f]{8}-[
 
 /**
  * The question a direct message carries, when this owner's own private assistant inbox sent it (client.ts
- * writes the envelope). `live` also needs the owner's current connection to be this exact assistant and the
- * question to be waiting still. The sender is matched on its immutable agent ID, never on a name or the text,
+ * writes the envelope). `live` also needs the question to be waiting still and the owner's current connection to
+ * be this assistant: a Grok connection, or a chat identity's Relay name. Chats sharing that name share it. The sender is matched on its immutable agent ID, never on a name or the text,
  * so nobody else can start one. Null for every other message.
  */
 export async function draftRequest(tx: SqlExecutor, owner: { workspaceId: string; userId: string; relaycastWorkspaceId: string },

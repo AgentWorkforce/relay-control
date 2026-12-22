@@ -3007,6 +3007,28 @@ test("rotating shepherd wake isolates simultaneous events on one reused transpor
   await f.noNewIdentity();
 });
 
+for (const path of ["chat", "wake"] as const) test(`repository history keeps neither an app's question nor its private draft (${path})`, async t => {
+  const f = await rotatingWakeFixture(t);
+  if (path === "chat") delete f.binding.wakeSubscriptionIds;
+  f.binding.historySync = "messages";
+  const inbox = f.world.addAgent("assistant-inbox-1", {});
+  const waiting = await waitingQuestion(f.database, f.owner, { provider: "dot", bindingId: f.binding.identityId, agentRemoteId: inbox.id, relaycastWorkspaceId: "fake-workspace" });
+  const question = await waiting.ask();
+  f.advance();
+  await f.dm(f.agent, question.text, "assistant-inbox-1");
+  await f.worker.runOnce();
+  const session = path === "chat" ? "work" : "fresh-wake";
+  const event = await f.get(f.callbacks.filter(row => row.data.messageId).at(-1)!.eventId, session);
+  assert.match(event.nextSteps, /Write one draft now/);
+  await f.tool("send_relay_message", { automatic_event_id: event.eventId, as: f.agent, to: event.data.from,
+    reply_to: event.data.messageId, text: `[draft ${question.id}]\nPRIVATE answer` }, session);
+  assert.ok([...f.world.messages.values()].some(row => row.text.includes("PRIVATE answer")), "the draft was sent");
+  const stored = (await f.database.query<{ payload_ciphertext: string }>("SELECT payload_ciphertext FROM shepherd_history_outbox")).rows
+    .map(row => decryptSecret(row.payload_ciphertext, KEYRING)).join(" ");
+  assert.match(stored, /send_relay_message: ok/);
+  assert.doesNotMatch(stored, /PRIVATE answer|Booked/);
+});
+
 test("rotating shepherd wake claims a single DM for one session without granting an identity", async t => {
   const f = await rotatingWakeFixture(t);
   const { alias, canonical, reply } = await f.deliver("ping");

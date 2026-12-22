@@ -254,7 +254,8 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
           || event.data.messageId !== input.reply_to || event.data.from !== input.to || event.data.agent !== input.as) {
           throw new RelayToolError("Automatic reply refused. Recheck the original event and ask the person before replying.");
         }
-        verifiedReply = true;
+        // A private draft is for the person alone: history keeps the send's metadata, never its text.
+        verifiedReply = !("draftRequestId" in event);
       });
     }
     const identityName = z.string().trim().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$/);
