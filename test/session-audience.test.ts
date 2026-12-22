@@ -355,7 +355,6 @@ test("replay, reconstruction, unknown attribution, two teams, a guest and a non-
     [{ source: "legacy_replay" }, "source_legacy_replay"],
     [{ attribution: "unknown", creator_user_id: null }, "attribution_unknown"],
     [{ creator_user_id: w.people.dual! }, "several_teams"],
-    [{ creator_user_id: w.people.solo! }, "no_team"],
     [{ creator_user_id: w.people.guest! }, "guest"],
     [{ creator_user_id: randomUUID() }, "creator_not_member"],
     [{ accepted_at: "2020-01-01T00:00:00Z" }, "before_history"],
@@ -371,6 +370,93 @@ test("replay, reconstruction, unknown attribution, two teams, a guest and a non-
     assert.equal(intent.reason, reason);
   }
   assert.equal(w.gate.writes.length, 0);
+});
+
+test("single_team: an uploader in no team gets the workspace default, recorded with reason no_team", async (t) => {
+  const w = await world(t);
+  const e = w.event({ creator_user_id: w.people.solo! });
+  w.gate.create(e.canonical_session_id, w.ws);
+  const answer = await w.deliver(e);
+  assert.equal(answer.status, 200);
+  assert.equal(answer.body.decision, "workspace");
+  const intent = (await w.intent(w.keyOf(e)))!;
+  assert.equal(intent.state, "applied");
+  assert.equal(intent.decision, "workspace");
+  assert.equal(intent.reason, null);
+  assert.equal(intent.decision_inputs!.reason, "no_team");
+  assert.deepEqual(intent.decision_inputs!.teamsAt, []);
+  assert.deepEqual(intent.decision_inputs!.setting, { teamSync: true, defaultAudience: "single_team" });
+  // The same members group a `workspace` setting writes, and only that.
+  const member = await w.db.query<{ group_id: string }>("SELECT group_id FROM workspace_member_directory_groups WHERE workspace_id = $1", [w.ws]);
+  assert.ok(member.rows[0]);
+  const acl = policyOf(w.gate, e.canonical_session_id).acl;
+  assert.equal(acl.length, 1);
+  assert.equal(acl[0]!.perm, "r");
+  assert.notEqual(acl[0]!.gid, w.designGid);
+  assert.equal(w.gate.writes.filter((x) => x.kind === "default").length, 1);
+
+  // Same result as default_audience `workspace` for the same uploader.
+  await setWorkspaceAudienceSettings(w.db, w.ws, { defaultAudience: "workspace" });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const viaWorkspace = w.event({ creator_user_id: w.people.solo! });
+  w.gate.create(viaWorkspace.canonical_session_id, w.ws);
+  assert.equal((await w.deliver(viaWorkspace)).body.decision, "workspace");
+  assert.deepEqual(policyOf(w.gate, viaWorkspace.canonical_session_id), policyOf(w.gate, e.canonical_session_id));
+});
+
+test("single_team: one team gives that team, two give private, a guest in no team stays private", async (t) => {
+  const w = await world(t);
+  const cases: Array<[string, string, string | null]> = [
+    [w.people.dana!, "teams", null],
+    [w.people.dual!, "private", "several_teams"],
+    [w.people.guest!, "private", "guest"],
+  ];
+  for (const [creator, decision, reason] of cases) {
+    const e = w.event({ creator_user_id: creator });
+    w.gate.create(e.canonical_session_id, w.ws);
+    assert.equal((await w.deliver(e)).body.decision, decision, reason ?? decision);
+    const intent = (await w.intent(w.keyOf(e)))!;
+    assert.equal(intent.reason, reason);
+    if (decision === "teams") assert.deepEqual(policyOf(w.gate, e.canonical_session_id).acl, [{ gid: w.designGid, perm: "r" }]);
+    else assert.deepEqual(policyOf(w.gate, e.canonical_session_id), PRIVATE);
+  }
+});
+
+test("single_team with team sync off: an uploader in no team stays private", async (t) => {
+  const w = await world(t);
+  await setWorkspaceAudienceSettings(w.db, w.ws, { teamSync: false });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const e = w.event({ creator_user_id: w.people.solo! });
+  w.gate.create(e.canonical_session_id, w.ws);
+  assert.equal((await w.deliver(e)).body.decision, "private");
+  assert.equal((await w.intent(w.keyOf(e)))!.reason, "team_sync_off");
+  assert.equal(w.gate.writes.length, 0);
+});
+
+test("single_team as of accepted_at: left a team before it gives workspace; joined after it gives workspace", async (t) => {
+  const w = await world(t);
+  const actor = { kind: "bootstrap" } as const;
+  // Dana leaves Design, then the session is accepted: in no team at accepted_at.
+  await w.teams.unassign({ organizationId: w.org, teamId: w.design.id, userId: w.people.dana!, actor });
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const left = w.event({ creator_user_id: w.people.dana! });
+  w.gate.create(left.canonical_session_id, w.ws);
+  assert.equal((await w.deliver(left)).body.decision, "workspace");
+  assert.equal((await w.intent(w.keyOf(left)))!.decision_inputs!.reason, "no_team");
+
+  // Solo's session is accepted, then solo joins Design: still in no team at accepted_at.
+  const acceptedAt = new Date().toISOString();
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  await w.teams.assign({ organizationId: w.org, teamId: w.design.id, userId: w.people.solo!, actor });
+  const joined = w.event({ creator_user_id: w.people.solo!, accepted_at: acceptedAt });
+  w.gate.create(joined.canonical_session_id, w.ws);
+  assert.equal((await w.deliver(joined)).body.decision, "workspace");
+  // A session accepted after joining gets the team.
+  await new Promise((resolve) => setTimeout(resolve, 5));
+  const later = w.event({ creator_user_id: w.people.solo! });
+  w.gate.create(later.canonical_session_id, w.ws);
+  assert.equal((await w.deliver(later)).body.decision, "teams");
+  assert.deepEqual(policyOf(w.gate, later.canonical_session_id).acl, [{ gid: w.designGid, perm: "r" }]);
 });
 
 test("the decision uses the accepted_at snapshot of the setting and team membership", async (t) => {
