@@ -23,10 +23,11 @@ jobs:
   # shards and the PostgreSQL jobs; "Typecheck and test" still runs typecheck and the
   # synthetic ledger and still reports, so the required check never goes missing.
   # Documentation means Markdown at the repository root (except README.md, which ships
-  # in the npm package and the image) or under docs/, examples/ or scripts/. Markdown
-  # elsewhere is code or a test input (agent-rules/ is the runtime rules bundle, agent/
-  # the deployed lead prompt), and non-Markdown files under docs/ are served or tested
-  # (OpenAPI, JSON schemas), so they always take the full run.
+  # in the npm package and the image) or under docs/ or scripts/. Markdown elsewhere is
+  # code, a test input or an image input (agent-rules/ is the runtime rules bundle,
+  # agent/ the deployed lead prompt, examples/ is copied into the assistant-pilot
+  # image), and non-Markdown files under docs/ are served or tested (OpenAPI, JSON
+  # schemas), so they always take the full run.
   # A pull request compares against its base. A main push compares against the newest
   # main commit whose CI run succeeded (any ancestor, not just the previous push, since
   # superseded main runs are cancelled): code merged under a cancelled run is still
@@ -70,7 +71,7 @@ jobs:
           changed=$(git diff --name-only --no-renames "$base" HEAD) || full "git diff failed"
           [ -n "$changed" ] || full "no changed files since $base"
           echo "Changed since $base:"; echo "$changed"
-          not_docs=$(printf '%s\n' "$changed" | grep -Ev '^([^/]+|(docs|examples|scripts)/.+)\.md$' || true)
+          not_docs=$(printf '%s\n' "$changed" | grep -Ev '^([^/]+|(docs|scripts)/.+)\.md$' || true)
           # README.md ships in the npm package and the image (package.json files, Dockerfile).
           not_docs="$not_docs$(printf '%s\n' "$changed" | grep -Ex 'README\.md' || true)"
           [ -z "$not_docs" ] || full "not documentation: $not_docs"

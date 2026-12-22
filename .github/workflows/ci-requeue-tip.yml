@@ -1,14 +1,18 @@
 # CI shares one concurrency group on main (ci.yml), and GitHub orders that group by
 # when runs join it, not by push order. A run for an older commit that joins late (a
 # delayed push event, or a re-run of an old main run) cancels the tip's run, and
-# nothing would test the tip until the next push. This re-runs the tip's run once it
-# has finished cancelled, outside that group, so the tip still gets its full run.
+# nothing would test the tip until the next push. This re-runs the tip's run, outside
+# that group, so the tip still gets its full run.
 #
-# It acts only when all of these hold: the cancelled run is a main push run of this
-# repository, its commit is still the main tip, it is still completed and cancelled,
-# and a CI run for another commit started after it (the stale run that superseded
-# it). A tip run cancelled by hand stays cancelled. It only re-runs the current tip,
-# so it cannot loop.
+# It runs whenever a main push CI run completes, whatever its conclusion, and looks
+# at the current main tip rather than at the run that triggered it. That matters:
+# GitHub does not raise workflow_run for a run this workflow re-ran with GITHUB_TOKEN,
+# so if a second stale run cancels that re-run, the repair is triggered by the stale
+# run's own completion instead. It re-runs the tip's latest CI run only when the run
+# is completed and cancelled, and a CI run for another commit started while the tip's
+# run was live (after it started, no later than when it finished cancelling): the
+# stale run that superseded it. A tip run cancelled by hand, with no such run, stays
+# cancelled. It only ever re-runs the current tip, so it cannot loop.
 name: Re-run superseded main tip CI
 
 on:
@@ -20,11 +24,15 @@ on:
 permissions:
   contents: read
 
+# One evaluation at a time, so two completions cannot both re-run the same run.
+concurrency:
+  group: ci-requeue-tip
+  cancel-in-progress: false
+
 jobs:
   requeue:
     name: Re-run main tip CI if a stale run superseded it
     if: >-
-      github.event.workflow_run.conclusion == 'cancelled' &&
       github.event.workflow_run.event == 'push' &&
       github.event.workflow_run.head_branch == 'main' &&
       github.event.workflow_run.head_repository.full_name == github.repository
@@ -35,25 +43,25 @@ jobs:
       actions: write
       contents: read
     steps:
-      - name: Re-run the tip's cancelled CI run
+      - name: Re-run the tip's CI run if a stale run cancelled it
         env:
           GH_TOKEN: ${{ github.token }}
           REPOSITORY: ${{ github.repository }}
-          RUN_ID: ${{ github.event.workflow_run.id }}
-          SHA: ${{ github.event.workflow_run.head_sha }}
         run: |
           tip=$(gh api "repos/$REPOSITORY/commits/main" --jq .sha)
-          if [ "$tip" != "$SHA" ]; then echo "$SHA is no longer the main tip ($tip); its run handles it."; exit 0; fi
-          run=$(gh api "repos/$REPOSITORY/actions/runs/$RUN_ID" --jq '"\(.status) \(.conclusion) \(.run_started_at)"')
-          read -r status conclusion started <<< "$run"
+          latest=$(gh api "repos/$REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&head_sha=$tip&per_page=1" \
+            --jq '.workflow_runs[0] // {} | "\(.id // "") \(.status // "") \(.conclusion // "") \(.run_started_at // "") \(.updated_at // "")"')
+          read -r id status conclusion started ended <<< "$latest"
+          if [ -z "$id" ]; then echo "No CI run for main tip $tip yet."; exit 0; fi
           if [ "$status $conclusion" != "completed cancelled" ]; then
-            echo "CI run $RUN_ID is now $status $conclusion; nothing to do."; exit 0
+            echo "CI run $id for main tip $tip is $status $conclusion; nothing to do."; exit 0
           fi
           runs=$(gh api "repos/$REPOSITORY/actions/workflows/ci.yml/runs?branch=main&event=push&per_page=50" \
             --jq '.workflow_runs[] | "\(.head_sha) \(.run_started_at)"')
-          later=$(printf '%s\n' "$runs" | awk -v tip="$tip" -v started="$started" '$1 != tip && $2 > started { n++ } END { print n + 0 }')
-          if [ "$later" = 0 ]; then
-            echo "No later CI run for another commit superseded run $RUN_ID; leaving it cancelled."; exit 0
+          stale=$(printf '%s\n' "$runs" | awk -v tip="$tip" -v started="$started" -v ended="$ended" \
+            '$1 != tip && $2 > started && $2 <= ended { n++ } END { print n + 0 }')
+          if [ "$stale" = 0 ]; then
+            echo "No run for another commit started while CI run $id was live; leaving it cancelled."; exit 0
           fi
-          echo "CI run $RUN_ID for main tip $tip was superseded by $later later run(s) for older commits; re-running it."
-          gh run rerun "$RUN_ID" --repo "$REPOSITORY"
+          echo "CI run $id for main tip $tip was superseded by $stale stale run(s); re-running it."
+          gh run rerun "$id" --repo "$REPOSITORY"
