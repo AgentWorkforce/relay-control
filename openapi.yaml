@@ -422,7 +422,7 @@ paths:
   /internal/v1/mcp/events/provider:
     post:
       summary: Enqueue a verified GitHub or Slack event for hosted MCP
-      description: The trusted publisher verifies the provider delivery and resolves the Control workspace. Requires the dedicated SELFHOST_MCP_PROVIDER_EVENTS_TOKEN bearer, separate from OAuth credentials.
+      description: The trusted publisher verifies the provider delivery and names the workspace. Requires the dedicated SELFHOST_MCP_PROVIDER_EVENTS_TOKEN bearer, separate from OAuth credentials.
       requestBody:
         required: true
         content:
@@ -432,7 +432,7 @@ paths:
                 - type: object
                   required: [workspaceId, name, eventType, payload]
                   properties:
-                    workspaceId: { type: string, format: uuid }
+                    workspaceId: { type: string, minLength: 1, maxLength: 140, description: "Control workspace id, imported Cloud id (rw_...) or Relaycast workspace id. It must match exactly one workspace." }
                     name: { type: string, enum: [github.pull_request] }
                     eventType: { type: string }
                     payload: { type: object }
@@ -440,7 +440,7 @@ paths:
                 - type: object
                   required: [workspaceId, name, connectionId, record]
                   properties:
-                    workspaceId: { type: string, format: uuid }
+                    workspaceId: { type: string, minLength: 1, maxLength: 140, description: "Control workspace id, imported Cloud id (rw_...) or Relaycast workspace id. It must match exactly one workspace." }
                     name: { type: string, enum: [slack.message.created] }
                     connectionId: { type: string }
                     record:
@@ -463,7 +463,7 @@ paths:
                   queued: { type: integer, minimum: 0 }
         "400": { description: Invalid envelope }
         "401": { description: Publisher authentication failed }
-        "404": { description: Provider events are disabled }
+        "404": { description: "Provider events are disabled (not_found), or workspaceId does not match exactly one workspace (workspace_not_found)" }
         "413": { description: Envelope too large }
   /.well-known/oauth-protected-resource/cloud/api/v1/mcp/relay-events:
     get:

@@ -412,6 +412,12 @@ GitHub or Slack webhook subscriptions.
   `_webhook.eventType` set to `message.created` or `app_mention`. The
   publisher must also supply `channelName` for subscriptions by name.
 
+`workspaceId` is Control's workspace id, the imported Cloud id (`rw_…`,
+`workspaces.cloud_relay_workspace_id`) or the Relaycast workspace id. An id
+that matches no workspace, or more than one, is answered
+`404 {"error":"workspace_not_found"}` and nothing is queued. Without the
+credential the endpoint answers `404 {"error":"not_found"}`.
+
 Existing hosted grants are not carried over. Clients must reconnect unless
 the operator has a separately reviewed import procedure. Legacy hosted tokens
 are not accepted by this issuer or MCP resolver.
