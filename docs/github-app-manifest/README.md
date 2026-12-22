@@ -32,6 +32,14 @@ python3 recreate.py --name "Agent Relay Code Staging" --org AgentWorkforce \
   --callback-url https://YOUR-AUTH.example/oauth/callback
 ```
 
+If the environment has a separate post-installation setup handler, also pass
+`--setup-url https://YOUR-AUTH.example/github/setup`. This selects setup instead
+of install-time OAuth (`request_oauth_on_install: false`), because GitHub makes
+those flows mutually exclusive. `callback_urls` still configures later user
+OAuth authorization. Without `--setup-url`, the captured install-time OAuth
+configuration is preserved. Use the exact receiver, OAuth callback and setup
+routes provided by the owning staging services.
+
 The JSON preserves the shared Nango OAuth callback URL. Its webhook URL is an
 intentionally non-routable placeholder; the helper requires a receiver URL for
 the target environment. Supply a different OAuth callback URL if that environment

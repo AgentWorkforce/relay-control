@@ -70,6 +70,7 @@ def main():
     parser.add_argument("--org", default="AgentWorkforce")
     parser.add_argument("--webhook-url", required=True, help="This environment's GitHub webhook receiver")
     parser.add_argument("--callback-url", help="Override the captured OAuth callback URL")
+    parser.add_argument("--setup-url", help="Post-install setup URL; uses setup instead of install-time OAuth")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--output-dir", type=Path, default=root / "generated")
     args = parser.parse_args()
@@ -80,10 +81,16 @@ def main():
     manifest["hook_attributes"]["url"] = args.webhook_url
     if args.callback_url:
         manifest["callback_urls"] = [args.callback_url]
-    for url in manifest["callback_urls"] + [manifest["hook_attributes"]["url"]]:
+    if args.setup_url:
+        manifest["setup_url"] = args.setup_url
+        manifest["request_oauth_on_install"] = False
+    urls = manifest["callback_urls"] + [manifest["hook_attributes"]["url"]]
+    if args.setup_url:
+        urls.append(args.setup_url)
+    for url in urls:
         if (urlsplit(url).scheme != "https" or not urlsplit(url).netloc
                 or (urlsplit(url).hostname or "").endswith(".invalid")):
-            parser.error("Webhook and OAuth callback URLs must be absolute HTTPS URLs")
+            parser.error("Webhook, OAuth callback and setup URLs must be absolute HTTPS URLs")
     args.output_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
     state = secrets.token_urlsafe(32)
     destination = args.output_dir.resolve() / ("github-app-" + secrets.token_hex(8) + ".json")

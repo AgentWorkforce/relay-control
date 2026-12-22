@@ -67,7 +67,8 @@ class RecreationTests(unittest.TestCase):
             arguments = ["recreate.py", "--name", 'Test App <&"', "--port", "0",
                          "--output-dir", temporary,
                          "--webhook-url", "https://hooks.example.test/github",
-                         "--callback-url", "https://auth.example.test/callback"]
+                         "--callback-url", "https://auth.example.test/callback",
+                         "--setup-url", "https://auth.example.test/setup"]
             fake_credentials = {"id": 123, "client_secret": "test-only", "pem": "test-only"}
             with patch("sys.argv", arguments), \
                  patch.object(recreate, "HTTPServer", server_factory), \
@@ -92,6 +93,8 @@ class RecreationTests(unittest.TestCase):
                     self.assertEqual(manifest["redirect_url"], base + "/callback")
                     self.assertEqual(manifest["hook_attributes"]["url"], "https://hooks.example.test/github")
                     self.assertEqual(manifest["callback_urls"], ["https://auth.example.test/callback"])
+                    self.assertEqual(manifest["setup_url"], "https://auth.example.test/setup")
+                    self.assertFalse(manifest["request_oauth_on_install"])
                     with urlopen(base + "/callback?state=test-state&code=fake-code", timeout=3) as response:
                         self.assertIn(b"App registered", response.read())
                     worker.join(timeout=3)
