@@ -964,6 +964,8 @@ export class ChatEventsWorker {
       AND d.disposition IS DISTINCT FROM 'handed_over'
       AND NOT e.history_only AND e.check_subscription_id IS NULL
       AND e.wake_read_at IS NULL AND e.wake_reply_reserved_at IS NULL
+      AND NOT EXISTS (SELECT 1 FROM shepherd_wake_claims prior
+        WHERE prior.event_id=c.event_id AND prior.replied_at IS NOT NULL)
       AND c.session_hash IS NULL AND c.replied_at IS NULL AND c.expires_at>$1
       AND e.wake_started_at <= $3 AND c.dispatch_cursor IS NOT NULL
       AND c.audience_hash=($4::jsonb -> s.id::text ->> 'audience')
