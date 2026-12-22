@@ -1,3 +1,4 @@
+import { pilotDenied, pilotKeys, pilotOpen, pilotStamp, pilotText, requirePilotWorker, reserved, type PilotScope } from "./worker-pilot.js";
 import { ownerEvidence } from "./owner-inbox.js";
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
@@ -8,7 +9,7 @@ import { RelayTaskError, TASK_TREE_MAX_DEPTH } from "../mcp/relay-task-input.js"
 
 /** Server-derived binding. Only the trusted caller may construct this, after
  * checking membership, configured assignment, named inbox and OAuth grant. */
-export type LedgerScope = {
+export type LedgerScope = PilotScope & {
   workspaceId: string;
   userId: string;
   repo: string;
@@ -172,6 +173,7 @@ type Details = {
   branch?: string;
   head?: string;
   project?: string;
+  pilotStamp?: string;
   priority: z.infer<typeof priority>;
   everyMinutes: number;
   generation: number;
@@ -388,8 +390,31 @@ export async function invalidateWatchedHeads(
   }
 }
 
+function pilotTask(s:LedgerScope,r:Row,now:Date) {
+  const d=r.details;
+  return pilotOpen(s,now) && pilotKeys(s).includes(r.work_key) && d.pilotStamp===pilotStamp(s) &&
+    !r.parent_task_id && r.task_group_id===r.id && !r.pr_url && !r.spawn_id && !d.branch && !d.head &&
+    !d.ownerRequestId && !d.approvalRef && !d.project && !d.dependencies.length && !d.links.length &&
+    d.resources.length===1 && d.resources[0]==="work:"+r.work_key;
+}
+
+async function requirePilotTask(tx:SqlExecutor,s:LedgerScope,r:Row,now:Date) {
+  if (!pilotTask(s,r,now)) pilotDenied();
+  await requirePilotWorker(tx,s,now,r.owner_agent_id,r.owner_agent_name);
+  await requireNoChildren(tx,r);
+}
+
 async function createTask(tx: SqlExecutor, s: LedgerScope, input: z.infer<typeof create>, now: Date) {
   const existing = (await tx.query<Row>(select + " AND s.work_key=$5", [...params(s), input.workKey])).rows[0];
+  const synthetic=reserved(input.workKey) && (!existing || !!existing.details.pilotStamp);
+  if (!synthetic && pilotOpen(s,now)) pilotDenied();
+  if (synthetic) {
+    if (!pilotKeys(s).includes(input.workKey) || !input.owner || input.parentId || input.dependencies.length ||
+        input.links.length || input.project || input.claims.length || input.branch || input.pullNumber || input.head ||
+        input.dueAt || input.slow || input.priority!=="normal" || input.everyMinutes!==15) pilotDenied();
+    await requirePilotWorker(tx,s,now,input.owner.id,input.owner.name);
+    if (existing) await requirePilotTask(tx,s,existing,now);
+  }
   if (existing) return { task: existing, created: false };
   if (s.workflow === "branches" && input.branch && input.pullNumber) fail("separate_branch_and_pull");
   const id: string = randomUUID();
@@ -398,11 +423,12 @@ async function createTask(tx: SqlExecutor, s: LedgerScope, input: z.infer<typeof
     depth = 1;
   while (parent) {
     const ancestor = await load(tx, s, parent);
+    if (ancestor.details.pilotStamp) pilotDenied();
     if (closed(ancestor) || ++depth > TASK_TREE_MAX_DEPTH) fail("invalid_parent");
     group = ancestor.task_group_id;
     parent = ancestor.parent_task_id ?? undefined;
   }
-  for (const dep of input.dependencies) await load(tx, s, dep);
+  for (const dep of input.dependencies) if ((await load(tx,s,dep)).details.pilotStamp) pilotDenied();
   // An existing task may wait for its children or dependencies. A new
   // child must never point back to its parent through either kind of edge.
   if (input.parentId && input.dependencies.length) {
@@ -430,6 +456,7 @@ async function createTask(tx: SqlExecutor, s: LedgerScope, input: z.infer<typeof
     ]),
   ];
   const details: Details = {
+    ...(synthetic ? {pilotStamp:pilotStamp(s)} : {}),
     resources,
     dependencies: input.dependencies,
     links: input.links,
@@ -544,6 +571,7 @@ export async function runLedger(
   raw: unknown,
   now: Date,
   proof?: PullProof,
+  pilotReceipt?: FollowUp,
 ): Promise<Record<string, unknown>> {
   const input = changes.parse(raw);
   if (input.action === "list") {
@@ -576,6 +604,24 @@ export async function runLedger(
   const r = await load(tx, s, input.taskId, true);
   if (r.revision !== input.revision) fail("revision_conflict");
   const d = r.details;
+  const synthetic=!!r.details.pilotStamp;
+  if (synthetic) {
+    await requirePilotTask(tx,s,r,now);
+    if (input.action==="check" || input.action==="reopen" || d.pendingFollowUp) pilotDenied();
+    if (input.action==="close" && (input.head || (input.outcome==="done" && r.state!=="review"))) pilotDenied();
+    if (input.action==="reassign") {
+      if (d.generation!==1 || d.dispatch?.state!=="sent" || input.owner.id===r.owner_agent_id) pilotDenied();
+      await requirePilotWorker(tx,s,now,input.owner.id,input.owner.name);
+    }
+    if (input.action==="receipt") {
+      if (input.delivery==="uncertain") {
+        if (input.messageId) pilotDenied();
+      } else if (input.delivery!=="sent" || !pilotReceipt || !input.messageId ||
+          pilotReceipt.parent!==input.messageId || pilotReceipt.recipient!==r.owner_agent_id ||
+          pilotReceipt.name!==r.owner_agent_name || pilotReceipt.revision!==r.revision ||
+          pilotReceipt.taskId!==r.id || pilotReceipt.pilotRoot!==pilotText(r.id,d.generation,input.dispatchId)) pilotDenied();
+    }
+  } else if (pilotOpen(s,now)) pilotDenied();
   const wasClosed = closed(r);
   if (wasClosed !== (input.action === "reopen")) fail("invalid_task_state");
   let receipt: string | undefined;
@@ -735,7 +781,8 @@ export async function runLedger(
   }
   await save(tx, s, r, now);
   await audit(tx, s, r, now, input.action, cleared ? { ...input, cleared } : input, receipt);
-  return { task: await load(tx, s, r.id) };
+  return { task: await load(tx, s, r.id), ...(synthetic && input.action==="reserve_dispatch" ?
+    {pilotRoot:pilotText(r.id,d.generation,d.dispatch!.id)} : {}) };
 }
 
 async function reserve(tx: SqlExecutor, s: LedgerScope, r: Row, now: Date, kind: Dispatch["kind"]) {
@@ -779,6 +826,11 @@ export async function recordLedgerReport(tx: SqlExecutor, s: LedgerScope, raw: u
   await lock(tx, s);
   const r = await load(tx, s, input.taskId, true);
   if (r.details.ownerRequestId || (await ownerEvidence(tx, s, [r], now))(r).pending) fail("owner_request_pending");
+  if (r.details.pilotStamp) {
+    await requirePilotTask(tx,s,r,now);
+    if (!authorize || r.details.dispatch?.kind!=="manual" || r.details.dispatch.state!=="sent" ||
+        !r.details.dispatch.receipt || r.state==="review" || r.details.hold || r.details.blocker) pilotDenied();
+  } else if (pilotOpen(s,now) || s.workerPilot?.workers.some(w=>w.id===input.senderId)) pilotDenied();
   if (authorize && !await authorize(r)) throw new RelayTaskError(403, "unverified_report");
   const d = r.details;
   if (
@@ -823,7 +875,7 @@ function reason(r: Row, now: Date): string {
   return r.owner_agent_id ? "follow_up" : "check";
 }
 export type FollowUp = {
-  taskId: string; revision: number; recipient: string; name: string; parent: string;
+  taskId: string; revision: number; recipient: string; name: string; parent: string; pilotRoot?: string;
 };
 
 function nextContact(r: Row) {
@@ -831,6 +883,18 @@ function nextContact(r: Row) {
   const start = d.dispatch?.startedAt ?? "";
   const last = Math.max(Date.parse(d.lastContactAt ?? start), Date.parse(d.lastHeardAt ?? start));
   return new Date(last + d.everyMinutes * 60000);
+}
+
+// Snapshot the assigned task before checking the immutable DM outside the
+// transaction. Settlement repeats authorization and checks the revision.
+export async function pilotReceiptCandidate(tx:SqlExecutor,s:LedgerScope,raw:unknown,now:Date): Promise<FollowUp> {
+  const input=changes.parse(raw);
+  if(input.action!=="receipt" || input.delivery!=="sent" || !input.messageId || !/^[1-9]\d{0,19}$/.test(input.messageId)) pilotDenied();
+  const r=await load(tx,s,input.taskId);
+  await requirePilotTask(tx,s,r,now);
+  if (r.revision!==input.revision || !pending(r) || r.details.dispatch?.id!==input.dispatchId) pilotDenied();
+  return {taskId:r.id,revision:r.revision,recipient:r.owner_agent_id!,name:r.owner_agent_name!,parent:input.messageId,
+    pilotRoot:pilotText(r.id,r.details.generation,input.dispatchId)};
 }
 
 function candidate(r: Row, now: Date): FollowUp | undefined {
@@ -842,7 +906,8 @@ function candidate(r: Row, now: Date): FollowUp | undefined {
       !r.next_check_at || +r.next_check_at > +now || reason(r, now) !== "follow_up") return;
   // An early explicit check is not permission to shorten the contact interval.
   if (!(nextContact(r) <= now)) return;
-  return {taskId:r.id, revision:r.revision, recipient:r.owner_agent_id, name:r.owner_agent_name, parent:dispatch.receipt};
+  return {taskId:r.id, revision:r.revision, recipient:r.owner_agent_id, name:r.owner_agent_name, parent:dispatch.receipt,
+    ...(r.details.pilotStamp ? {pilotRoot:pilotText(r.id,d.generation,dispatch.id)}:{})};
 }
 
 // Commit this reservation BEFORE the network write. A crash at any later
@@ -850,9 +915,11 @@ function candidate(r: Row, now: Date): FollowUp | undefined {
 export async function reserveFollowUp(tx: SqlExecutor, s: LedgerScope, item: FollowUp, now: Date) {
   await lock(tx, s);
   const r = await load(tx, s, item.taskId, true);
+  if (r.details.pilotStamp) await requirePilotTask(tx,s,r,now);
+  else if (s.workerPilot) return;
   const current = candidate(r, now);
   if (!current || current.revision !== item.revision || current.recipient !== item.recipient ||
-      current.name !== item.name || current.parent !== item.parent) return;
+      current.name !== item.name || current.parent !== item.parent || current.pilotRoot !== item.pilotRoot) return;
   await requireOpenParent(tx, s, r);
   await requireDependencies(tx, s, r);
   if ((await ownerEvidence(tx, s, [r], now))(r).pending) return;
@@ -896,22 +963,26 @@ export async function sweepLedger(
   const rows = (
     await tx.query<Row & { broken: boolean }>(
       `SELECT ${columns},${broken} AS broken ${from} AND s.next_check_at IS NOT NULL
+    -- Expired or deconfigured pilots remain visible to inspection, without
+    -- displacing real work from the sweep or waking a reclaimed assignment.
+    AND (NOT (s.details ? 'pilotStamp') OR s.details->>'pilotStamp'=$7)
     AND (s.next_wake_at<=$5 OR (${broken} AND NOT EXISTS(
       SELECT 1 FROM shepherd_history h WHERE h.task_id=t.id AND h.action='integrity' AND h.recorded_at>$6)))
     ORDER BY s.next_wake_at,t.id LIMIT 51 FOR UPDATE OF t,s`,
-      [...params(s), now, after(now, -60)],
+      [...params(s), now, after(now, -60),pilotOpen(s,now) ? pilotStamp(s) : null],
     )
   ).rows;
   const items: Reminder[] = [];
   const evidence = await ownerEvidence(tx, s, rows, now);
   for (const r of rows.slice(0, 50)) {
     const action = r.broken ? "integrity" : evidence(r).pending ? "check_owner_inbox" : reason(r, now);
-    const target = followUps && action === "follow_up" ? candidate(r, now) : undefined;
+    const eligible=r.details.pilotStamp ? pilotTask(s,r,now) : !s.workerPilot;
+    const target = eligible && followUps && action === "follow_up" ? candidate(r, now) : undefined;
     if (target) followUps?.push(target);
     const item = { taskId: r.id, reason: target ? "check_follow_up" : action, revision: r.revision };
     items.push(item);
     const contact = nextContact(r);
-    const next = followUps && action === "follow_up" && contact > now && contact < after(now, 60)
+    const next = eligible && followUps && action === "follow_up" && contact > now && contact < after(now, 60)
       ? contact : after(now, 60);
     await tx.query("UPDATE shepherd_tasks SET next_wake_at=$2 WHERE task_id=$1", [r.id, next]);
     await audit(tx, s, r, now, action === "integrity" ? "integrity" : "wake", item);
@@ -929,6 +1000,7 @@ export async function prepareLaunch(
   await lock(tx, s);
   const r = await load(tx, s, input.taskId, true);
   if (r.revision !== input.revision) fail("revision_conflict");
+  if (r.details.pilotStamp || s.workerPilot) pilotDenied();
   if (input.action === "spawn") {
     if (r.owner_agent_name || r.spawn_id) fail("task_not_unassigned");
     await reserve(tx, s, r, now, "spawn");

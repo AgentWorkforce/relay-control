@@ -1,3 +1,4 @@
+import { pilotOpen } from "./worker-pilot.js";
 import { READABLE_EVENT_WORKSPACE, RELAY_WAKE_ALLOWED } from "../mcp/chatgpt-events/workspace.js";
 import { replyPreference } from "../mcp/chatgpt-events/replies.js";
 import type { ShepherdGithub } from "./read-app.js";
@@ -78,7 +79,7 @@ async function reconcile(tx: SqlExecutor, b: ShepherdBinding, now: Date, batch?:
     const change=await saveBatch(tx,b,now,batch);
     if(change) await enqueue(["github",b.workflow,batch.prior?.generation??"0"],Math.max(1,change.count),{github:change});
   }
-  const canContact = targets && b.mode === "lead" && b.wakeSubscriptionIds?.includes(subscriptionId)
+  const canContact = targets && (b.mode === "lead" || pilotOpen(b,now)) && b.wakeSubscriptionIds?.includes(subscriptionId)
     && await replyPreference(tx, b.grantId, b.participantId) === "workspace";
   const sweep = await sweepLedger(tx, b, now, canContact ? targets : undefined);
   if (sweep.items.length) {
@@ -141,9 +142,26 @@ export class ShepherdReconciler {
       }
     } catch { scan.errors.push("provider_unavailable"); }
     scan.items=Array.from(new Map(scan.items.map(i=>[i.key,i])).values());
-    const signal=AbortSignal.any([this.controller.signal,AbortSignal.timeout(10000)]);
-    // Recheck expiry at commit time. The provider scan may span many pages.
-    return this.database.transaction(tx=>reconcile(tx,b,new Date(Math.max(+at,Date.now())),{prior,scan,startedAt:at,cycleStartedAt}),signal);
+    // A reminder may become due while scanning GitHub. Both passes must
+    // collect and deliver due targets before advancing to another cycle.
+    const checkedAt=new Date(Math.max(+at,Date.now()));
+    return this.sweep(b,checkedAt,undefined,{prior,scan,startedAt:at,cycleStartedAt});
+  }
+
+  private async sweep(binding:ShepherdBinding, at:Date, now?:Date, batch?:WatchBatch):Promise<Result> {
+    const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(10_000)]);
+    const targets: FollowUp[] | undefined = this.transport && (binding.mode === "lead" || pilotOpen(binding,at)) &&
+      binding.wakeSubscriptionIds?.length ? [] : undefined;
+    const result=await this.database.transaction(tx => reconcile(tx, binding, at, batch, targets), signal);
+    if (this.transport && targets) for (const item of targets) {
+      if (signal.aborted) { result.health = "sweep_failed"; break; }
+      try {
+        await deliverFollowUp(this.database, this.transport, binding, item, pinnedSubscription, signal, now);
+      } catch {
+        result.health = "sweep_failed";
+      }
+    }
+    return result;
   }
 
   async runOnce(now?: Date) {
@@ -155,19 +173,8 @@ export class ShepherdReconciler {
     for (const binding of this.bindings) {
       if (this.controller.signal.aborted) break;
       try {
-        const signal = AbortSignal.any([this.controller.signal, AbortSignal.timeout(10_000)]);
         const at=now??new Date();
-        const targets: FollowUp[] | undefined = this.transport && binding.mode === "lead" &&
-          binding.wakeSubscriptionIds?.length ? [] : undefined;
-        const result=await this.database.transaction(tx => reconcile(tx, binding, at, undefined, targets), signal);
-        if (this.transport && targets) for (const item of targets) {
-          if (signal.aborted) { result.health = "sweep_failed"; break; }
-          try {
-            await deliverFollowUp(this.database, this.transport, binding, item, pinnedSubscription, signal, now);
-          } catch {
-            result.health = "sweep_failed";
-          }
-        }
+        const result=await this.sweep(binding,at,now);
         if(result.health!=="subscription_unavailable") {
           try {
             const polled=await this.poll(binding,at,cycleStartedAt);

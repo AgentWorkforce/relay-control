@@ -1,3 +1,4 @@
+import { pilotOpen } from "./worker-pilot.js";
 import { ZodError } from "zod";
 import type { SqlExecutor } from "../database.js";
 import type { RelayEvent } from "../mcp/chatgpt-events/service.js";
@@ -21,6 +22,10 @@ export async function applyWorkerReport(
   const sender = data.senderAgentId;
   return recordLedgerReport(tx, b, { ...report, senderId: sender, messageId: data.messageId }, now, async task => {
     const dispatch = task.details.dispatch;
+    if (task.details.pilotStamp) {
+      return !!dispatch?.receipt && data.threadId===dispatch.receipt && data.from===task.owner_agent_name &&
+        await verifiedMember(tx,b.workspaceId,relay,sender);
+    }
     if (automatic) {
       if (b.mode !== "lead" || dispatch?.state !== "sent" || !dispatch.receipt || task.state === "review" ||
           task.details.ownerRequestId || task.details.hold || task.details.blocker) return false;
@@ -48,7 +53,8 @@ export async function applyWorkerReport(
 export async function ingestWorkerReport(
   tx: SqlExecutor, b: ShepherdBinding, relay: string, subscription: string, event: RelayEvent, now: Date,
 ) {
-  if (b.mode !== "lead" || !b.wakeSubscriptionIds?.includes(subscription) ||
+  const pilot=pilotOpen(b,now) && b.workerPilot?.workers.some(w=>w.id===event.data.senderAgentId && w.name===event.data.from);
+  if ((!pilot && b.mode !== "lead") || !b.wakeSubscriptionIds?.includes(subscription) ||
       typeof event.data.text !== "string" || !event.data.text.trimStart().startsWith("{")) return;
   await tx.query("SAVEPOINT shepherd_report");
   try {

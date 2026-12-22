@@ -4,6 +4,16 @@ import type { McpOAuthConnection } from "../mcp/oauth/admission.js";
 
 const id = z.string().uuid();
 const label = z.string().trim().min(1).max(128);
+const instant = z.string().datetime({precision:3}).refine(t=>t.endsWith(".000Z") && new Date(t).toISOString()===t);
+const workerId = z.string().regex(/^[A-Za-z0-9._:-]{1,128}$/);
+const workerPilot = z.strictObject({
+  startsAt: instant, expiresAt: instant,
+  workers: z.tuple([
+    z.strictObject({ id:workerId, name:z.literal("gpt-shepherd-test-a") }),
+    z.strictObject({ id:workerId, name:z.literal("gpt-shepherd-test-b") }),
+  ]),
+}).refine(p => p.workers[0].id !== p.workers[1].id &&
+  Date.parse(p.startsAt) < Date.parse(p.expiresAt) && Date.parse(p.expiresAt)-Date.parse(p.startsAt)<=7200000);
 const binding = z.strictObject({
   workspaceId: id, userId: id, grantId: id, participantId: id, identityId: id,
   // Pinned by the operator after verifying an automation probe in the intended thread.
@@ -15,6 +25,7 @@ const binding = z.strictObject({
   slackChannelIds: z.array(z.string().regex(/^C[A-Z0-9]{8,}$/)).max(50).default([]),
   historySync: z.enum(["activity","messages"]).optional(),
   workflow: z.enum(["pulls","branches"]).optional(),
+  workerPilot: workerPilot.optional(),
   mode: z.enum(["observe","lead"]).default("observe"),
   targets: z.array(z.strictObject({ node: label, harness: label,
     cwd: z.string().startsWith("/").max(512).refine(p => !p.split("/").includes("..")) })).max(16).default([]),
@@ -27,6 +38,14 @@ export function parseShepherds(raw?: string): ShepherdBinding[] {
     const rows = z.array(binding).max(100).parse(JSON.parse(raw));
     const used = new Set<string>();
     for (const row of rows) {
+      if (row.workerPilot) {
+        const pilot = row.repo==="AgentWorkforce/relay-control" ? ["relay-control","pulls"] :
+          row.repo==="AgentWorkforce/relay-app" ? ["relay-app","branches"] : undefined;
+        if (!pilot || row.mode!=="observe" || !row.wakeSubscriptionIds?.length || row.slackChannelIds.length ||
+            row.workflow!==pilot[1] || row.agentName!=="gpt-repo-"+pilot[0]+"-shepherd" ||
+            row.workerPilot.workers.some(worker=>rows.some(other=>other.agentId===worker.id || other.agentName===worker.name)))
+          throw Error();
+      }
       if (row.mode === "observe" && row.targets.length) throw Error();
       if (row.wakeSubscriptionIds && row.automationIdentityIds.length) throw Error();
       for (const key of [...(row.wakeSubscriptionIds ?? []),row.identityId,...row.automationIdentityIds,row.participantId,
