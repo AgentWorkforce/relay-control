@@ -567,6 +567,16 @@ a 404, a timeout, an error, an id past the bound) is treated as unreadable.
   deadline. A connection that does not read with a person's read token gets
   no session ids. This applies to owners and admins too: a claim is the
   agent's own declaration, never verified ownership, so no agent is exempt.
+- MCP `list_relay_agents`: every agent stays listed. An agent's
+  `session_id` (declared in its metadata, or synced from Desktop's
+  `native_session_id`) is shown for the caller's own agents (`is_mine`), and
+  for any other agent only when the same check as `list_team_activity` proves
+  the caller can read that session. Otherwise `session_id`, `session_kind` and
+  `session_attribution` are null and `session_unavailable_reason` is
+  `not_readable`. Only the returned page is checked: at most 40 ids, 4 at a
+  time, within 5 seconds. A connection that does not read with a person's read
+  token gets no session ids for other people's agents, and a failed check
+  hides the id.
 - Read audit export ([shared-session-read-audit.md](shared-session-read-audit.md#per-session-access)):
   an exporter that is not a session access administrator gets session ids and
   owners only for sessions it can read.

@@ -289,13 +289,13 @@ export function activityCandidate(agent: TeamAgent): ActivityCandidate | null {
 }
 
 /** A missing or unparseable last_seen is no evidence of recency: it ranks last. */
-function seenAt(agent: TeamAgent): number {
+function seenAt(agent: Pick<TeamAgent, "last_seen">): number {
   const seen = agent.last_seen === null ? NaN : Date.parse(agent.last_seen);
   return Number.isFinite(seen) ? seen : -Infinity;
 }
 
 /** Corroborated presence first, then live roster status, then recency. */
-export function rankTeamAgents<T extends TeamAgent>(agents: T[]): T[] {
+export function rankTeamAgents<T extends Pick<TeamAgent, "online" | "last_seen"> & { liveness?: AgentLiveness }>(agents: T[]): T[] {
   return [...agents].sort((a, b) =>
     Number(b.liveness === "confirmed-online") - Number(a.liveness === "confirmed-online") ||
     Number(b.online) - Number(a.online) || Math.sign(seenAt(b) - seenAt(a)) || 0);
@@ -327,10 +327,8 @@ export function mergeActivity(agents: TeamAgent[], reads: Map<string, ActivityRe
 /**
  * Session ids the caller has proven readable with its own read token: an
  * activity read that returned a page for exactly that session, then one
- * metadata probe per remaining id in ranking order (bounded, see
- * BINDING_PROBE_MAX). An activity read that failed is not probed again.
- * Anything else (refused, not found, timeout, transport error, a mismatched
- * or unrecognised answer, over the bound or past the deadline) is unproven.
+ * metadata probe per remaining id in ranking order (see probeReadableSessions).
+ * An activity read that failed is not probed again.
  */
 async function readableBindings(
   context: McpContext, agents: TeamAgent[], candidates: ActivityCandidate[], reads: Map<string, ActivityRead>, deadline: number,
@@ -343,8 +341,24 @@ async function readableBindings(
     tried.add(sessionId);
     if (read.status !== "unavailable") readable.add(sessionId);
   }
-  const pending = [...new Set(rankTeamAgents(agents).flatMap(agent => agent.session_id ? [agent.session_id] : []))]
-    .filter(sessionId => !tried.has(sessionId)).slice(0, BINDING_PROBE_MAX);
+  const pending = rankTeamAgents(agents).flatMap(agent => agent.session_id ? [agent.session_id] : [])
+    .filter(sessionId => !tried.has(sessionId));
+  return probeReadableSessions(context, pending, deadline, readable);
+}
+
+/**
+ * One metadata probe per distinct id, in the given order, with the caller's
+ * own read token: at most BINDING_PROBE_MAX ids, BINDING_PROBE_CONCURRENCY at
+ * a time, none started past `deadline`. A probe proves an id readable only
+ * when it answers for exactly that session; anything else (refused, not
+ * found, timeout, transport error, a mismatched or unrecognised answer, over
+ * the bound or past the deadline) leaves it unproven. Proven ids are added to
+ * `readable`, which is returned.
+ */
+async function probeReadableSessions(
+  context: Pick<McpContext, "readHistory">, sessionIds: readonly string[], deadline: number, readable = new Set<string>(),
+): Promise<Set<string>> {
+  const pending = [...new Set(sessionIds)].filter(sessionId => !readable.has(sessionId)).slice(0, BINDING_PROBE_MAX);
   let next = 0;
   const worker = async () => {
     while (next < pending.length) {
@@ -364,8 +378,27 @@ async function readableBindings(
   return readable;
 }
 
+/**
+ * The roster session bindings a caller may be shown, by list_team_activity's
+ * rule, for another tool's roster rows (list_relay_agents). Null when session
+ * reads do not follow per-session access: every binding is shown as declared,
+ * as list_team_activity shows them. Otherwise the ids proven readable by
+ * probeReadableSessions (ids in priority order); none for a caller the
+ * History reader would refuse ("none"). Never throws: any failure proves
+ * nothing, so the bindings stay hidden.
+ */
+export async function readableSessionBindings(
+  context: Pick<McpContext, "readHistory" | "sessionBindings">, sessionIds: readonly string[], deadline: number,
+): Promise<Set<string> | null> {
+  if (!context.sessionBindings) return null;
+  if (context.sessionBindings !== "probe" || !sessionIds.length) return new Set();
+  return probeReadableSessions(context, sessionIds, deadline).catch(() => new Set<string>());
+}
+
 /** The roster entry without its session binding; the agent itself stays listed. */
-function withoutBinding(agent: TeamAgent): TeamAgent {
+export function withoutBinding<T extends { session_id: string | null; session_kind: string | null; session_attribution: string | null }>(
+  agent: T,
+): T {
   return { ...agent, session_id: null, session_kind: null, session_attribution: null };
 }
 

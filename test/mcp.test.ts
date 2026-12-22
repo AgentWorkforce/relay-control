@@ -1170,6 +1170,53 @@ test("list_relay_agents session enrichment fails open and refuses ambiguous Desk
     ambiguousRow.session_unavailable_reason], [null, "claude", null, "ambiguous_sync"]);
 });
 
+test("list_relay_agents shows another member's agent session only when the caller may read it", async (t) => {
+  const env = await setup(t);
+  const declared = (name: string, session: string, owner: string) => env.relay.world.addAgent(name, {
+    source: "relay-desktop", owner_hash: sha256(owner), injectable: "true", session_id: session, session_kind: "codex",
+  });
+  declared("mine", "sess-mine", env.ownerId);
+  declared("teammate-open", "sess-open", "teammate-1");
+  declared("teammate-private", "sess-private", "teammate-2");
+  env.history.hiddenSessions.add("sess-mine");
+  env.history.hiddenSessions.add("sess-private");
+  const client = await relayClient(t, env);
+  const list = async () => {
+    const agents = structured(await client.callTool({ name: "list_relay_agents", arguments: { status: "all" } })).agents;
+    return Object.fromEntries(agents.map((agent: any) => [agent.name,
+      [agent.is_mine, agent.session_id, agent.session_kind, agent.session_attribution, agent.session_unavailable_reason]]));
+  };
+  const probes = () => env.history.reads.filter(read => read.path.endsWith("/metadata")).map(read => read.path).sort();
+
+  // Without per-session access, bindings are shown as declared and nothing is probed (as list_team_activity).
+  assert.deepEqual(await list(), {
+    mine: [true, "sess-mine", "codex", "declared", null],
+    "teammate-open": [false, "sess-open", "codex", "declared", null],
+    "teammate-private": [false, "sess-private", "codex", "declared", null],
+  });
+  assert.deepEqual(probes(), []);
+
+  // Per-session access: the caller's own agent keeps its id unprobed; another
+  // member's agent keeps it only when the caller's read token proves it readable.
+  env.config.sessionReadApi = { ...env.config.sessionReadApi, mintReaderKind: true };
+  assert.deepEqual(await list(), {
+    mine: [true, "sess-mine", "codex", "declared", null],
+    "teammate-open": [false, "sess-open", "codex", "declared", null],
+    "teammate-private": [false, null, null, null, "not_readable"],
+  });
+  assert.deepEqual(probes(), ["/v1/sessions/sess-open/metadata", "/v1/sessions/sess-private/metadata"]);
+
+  // The readability check failing (History unreachable) hides every other member's session.
+  const unreachable = "http://127.0.0.1:9";
+  env.config.relayhistoryUrl = unreachable;
+  env.config.sessionReadApi = { ...env.config.sessionReadApi, url: unreachable };
+  assert.deepEqual(await list(), {
+    mine: [true, "sess-mine", "codex", "declared", null],
+    "teammate-open": [false, null, null, null, "not_readable"],
+    "teammate-private": [false, null, null, null, "not_readable"],
+  });
+});
+
 test("agent card owner enrichment fails open when its journal or membership read fails", async (t) => {
   const env = await setup(t);
   env.relay.world.addAgent("peer-bot", {

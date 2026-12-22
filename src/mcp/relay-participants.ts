@@ -18,7 +18,9 @@ import {
   type DesktopIdentityRow, type LinkedDesktopIdentity,
 } from "../messaging/desktop-identities.js";
 import type { McpContext, McpMember } from "./context.js";
-import { isListedRelayAgent, rosterAgent, ROSTER_TIMEOUT_MS, withinRelayRead } from "./team-activity.js";
+import {
+  isListedRelayAgent, rankTeamAgents, readableSessionBindings, rosterAgent, ROSTER_TIMEOUT_MS, withinRelayRead, withoutBinding,
+} from "./team-activity.js";
 import { buildAgentCard, cardMetadata, cardSummary, recipientCard, type SetCardInput } from "./relay-agent-cards.js";
 import { loadRelayAgentOwners, relayAgentOwnerTarget } from "./relay-agent-owners.js";
 import { McpOAuthAccessRefused, McpOAuthActorRefused } from "./oauth/admission.js";
@@ -118,6 +120,10 @@ const relayStatusAddressEnrichmentFailed = (error: unknown) => {
     operation: "relay_status", error: error instanceof Error ? error.name : "unknown",
   });
 };
+/** Why a list_relay_agents row has no session: Desktop enrichment failed or was ambiguous, or the caller may not read it. */
+type RosterSessionUnavailableReason = "enrichment_failed" | "ambiguous_sync" | "not_readable";
+/** Total time for list_relay_agents' session readability probes; an id unproven by then is hidden. */
+export const ROSTER_SESSION_PROBE_MS = 5_000;
 const sessionEnrichmentFailed = (error: unknown) => {
   console.warn("[selfhost-mcp] session enrichment failed", {
     operation: "list_relay_agents", error: error instanceof Error ? error.name : "unknown",
@@ -1178,10 +1184,29 @@ function createRelayService(context: McpContext) {
             : synced.ambiguous.has(agent.id) ? "ambiguous_sync" as const : null;
         return { ...row,
           ...(session ? { session_id: session.sessionId, session_kind: session.sessionKind, session_attribution: "synced" as const } : {}),
-          session_unavailable_reason: unavailableReason,
+          session_unavailable_reason: unavailableReason as RosterSessionUnavailableReason | null,
           ...cardSummary(agent.metadata, agent) };
       })
       .filter(agent => status === "all" || (status === "live" ? agent.online : !agent.online));
+  }
+
+  type RosterRow = Awaited<ReturnType<typeof roster>>[number];
+  /**
+   * A roster row's session binding (declared, or synced from Desktop) is
+   * shown only for the caller's own agent or a session the caller may read,
+   * by list_team_activity's rule (readableSessionBindings): otherwise the
+   * binding is dropped and the row says `not_readable`. The readability
+   * probes are bounded and run concurrently over the returned page only; a
+   * failed or unavailable check hides the binding.
+   */
+  async function withReadableSessions(rows: RosterRow[]): Promise<RosterRow[]> {
+    const others = rankTeamAgents(rows.filter(row => row.session_id && !row.is_mine)).map(row => row.session_id!);
+    if (!others.length) return rows;
+    const readable = await readableSessionBindings(context, others, Date.now() + ROSTER_SESSION_PROBE_MS)
+      .catch(() => new Set<string>());
+    if (!readable) return rows;
+    return rows.map(row => row.session_id && !row.is_mine && !readable.has(row.session_id)
+      ? { ...withoutBinding(row), session_unavailable_reason: "not_readable" as const } : row);
   }
 
   async function addressFor(name: string, bestEffort = false, dir: Directory = directory()): Promise<string | null> {
@@ -2299,7 +2324,7 @@ function createRelayService(context: McpContext) {
         (!person || (person === "me" ? agent.is_mine
           : agent.owner?.user_id.toLowerCase() === person || agent.owner?.name.toLowerCase().includes(person))) &&
         (!query || [agent.name, agent.address, agent.description, agent.where].some(value => value?.toLowerCase().includes(query))));
-      const listed = matching.slice(0, input.limit ?? 100);
+      const listed = await withReadableSessions(matching.slice(0, input.limit ?? 100));
       return { workspace_id: workspaceId, agents: listed, total_matching: matching.length,
         truncated: matching.length > listed.length };
     },
