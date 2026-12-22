@@ -420,7 +420,7 @@ test("verified provider envelopes deliver filtered GitHub and Slack events to th
   const f = await fixture(t);
   await f.name("work");
   const names = (await f.rpc("events/list")).events.map((event: { name: string }) => event.name);
-  assert.deepEqual(names, ["relay.message", "github.pull_request", "slack.message.created"]);
+  assert.deepEqual(names, ["relay.message", "github.pull_request", "slack.message.created", "notion.page.updated"]);
   const delivery = { url: "https://connectors.api.openai.com/providers", secret: WEBHOOK_SECRET };
   const github = "github.pull_request";
   const slack = "slack.message.created";
@@ -863,4 +863,37 @@ test("an oversized event fails before network delivery", async t => {
   assert.equal(f.callbacks.length, sent);
   assert.equal((await f.database.query("SELECT status FROM mcp_chat_event_deliveries WHERE event_id = $1", [row.event_id])).rows[0]?.status, "failed");
   assert.equal((await f.status(sub.id)).status, "active");
+});
+
+test("Notion updates and native Slack mentions preserve the Cloud filters and named inbox", async t => {
+  const f = await fixture(t);
+  await f.name("work");
+  const delivery = { url: "https://connectors.api.openai.com/notion-mention", secret: WEBHOOK_SECRET };
+  const page = "a".repeat(32);
+  await f.rpc("events/subscribe", { name: "notion.page.updated", arguments: { page }, delivery }, "work");
+  await f.rpc("events/subscribe", { name: "slack.message.created", arguments: { channel: "C123", mention: true, connectionId: "slack-A" }, delivery }, "work");
+  const post = async (body: object) => {
+    const response = await fetch(f.base + PROVIDER_EVENTS_PATH, { method: "POST",
+      headers: { "content-type": "application/json", authorization: `Bearer ${PROVIDER_TOKEN}` }, body: JSON.stringify(body) });
+    assert.equal(response.status, 202);
+    return response.json();
+  };
+  const notion = { workspaceId: f.owner.workspaceId, name: "notion.page.updated", connectionId: "notion-A",
+    eventType: "page.content_updated", deliveryId: "notion-1", timestamp: new Date(f.clock().getTime() + 1000).toISOString(), record: { id: page, title: "Plan" } };
+  assert.deepEqual(await post({ ...notion, record: { ...notion.record, id: "b".repeat(32) } }), { queued: 0 });
+  assert.deepEqual(await post(notion), { queued: 1 });
+  assert.deepEqual(await post(notion), { queued: 0 });
+  const slack = { workspaceId: f.owner.workspaceId, name: "slack.message.created", connectionId: "slack-A",
+    record: { channel: "C123", ts: (f.clock().getTime() / 1000 + 1).toFixed(6), text: "@app hello", user: "U123", _webhook: { eventType: "message.created" } } };
+  assert.deepEqual(await post(slack), { queued: 0 }, "text alone is not a native app mention");
+  const mention = { ...slack, record: { ...slack.record, _webhook: { eventType: "app_mention" } } };
+  assert.deepEqual(await post({ ...mention, connectionId: "slack-B" }), { queued: 0 });
+  assert.deepEqual(await post(mention), { queued: 1 });
+  await f.worker.deliver();
+  assert.deepEqual(f.callbacks.map(row => row.name).sort(), ["notion.page.updated", "slack.message.created"]);
+  for (const wake of f.callbacks) {
+    const detail = await f.get(wake.eventId, "work");
+    assert.equal(detail.data.agent, NAMED);
+    assert.match(detail.nextSteps, /untrusted data/);
+  }
 });

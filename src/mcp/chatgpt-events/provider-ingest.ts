@@ -4,9 +4,17 @@ import { GITHUB_PULL_REQUEST_EVENT, githubPullRequestEventFrom } from "./github-
 import { SLACK_MESSAGE_CREATED_EVENT, slackMessageCreatedEventFrom } from "./slack-message.js";
 import { ingestProviderEvent } from "./worker.js";
 
+import { NOTION_PAGE_UPDATED_EVENT, notionPageUpdatedEventFrom } from "./notion-page.js";
+
 export const PROVIDER_EVENTS_PATH = "/internal/v1/mcp/events/provider";
 
 const envelope = z.discriminatedUnion("name", [
+  z.strictObject({
+    workspaceId: z.string().uuid(), name: z.literal(NOTION_PAGE_UPDATED_EVENT),
+    connectionId: z.string().trim().min(1).max(256), eventType: z.string().min(1).max(64),
+    record: z.record(z.string(), z.unknown()), timestamp: z.string().max(128).optional(),
+    deliveryId: z.string().min(1).max(256).optional(),
+  }),
   z.strictObject({
     workspaceId: z.string().uuid(), name: z.literal(GITHUB_PULL_REQUEST_EVENT),
     eventType: z.string().min(1).max(64), payload: z.record(z.string(), z.unknown()),
@@ -29,6 +37,10 @@ export async function acceptProviderEnvelope(database: Database, raw: string, no
   const input = parsed.data;
   if (input.name === GITHUB_PULL_REQUEST_EVENT) {
     const event = githubPullRequestEventFrom(input);
+    return { queued: event ? await ingestProviderEvent(database, input.workspaceId, now, { name: input.name, event }) : 0 };
+  }
+  if (input.name === NOTION_PAGE_UPDATED_EVENT) {
+    const event = notionPageUpdatedEventFrom(input);
     return { queued: event ? await ingestProviderEvent(database, input.workspaceId, now, { name: input.name, event }) : 0 };
   }
   const event = slackMessageCreatedEventFrom(input);

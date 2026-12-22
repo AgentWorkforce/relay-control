@@ -16,6 +16,8 @@ import { ChatEventsWorker } from "./worker.js";
 import { GITHUB_PULL_REQUEST_EVENT_DEFINITION } from "./github-pull-request.js";
 import { SLACK_MESSAGE_CREATED_EVENT_DEFINITION } from "./slack-message.js";
 
+import { NOTION_PAGE_UPDATED_EVENT_DEFINITION } from "./notion-page.js";
+
 const SERVER = { name: "agent-relay-events", title: "Agent Relay", version: "1.0.0" };
 const INSTRUCTIONS = "Use relay_events_status to set up Agent Relay wake-ups. When Agent Relay wakes you, call get_event and follow its instructions.";
 const CAPABILITIES = { tools: {}, events: { listChanged: false }, extensions: { "io.modelcontextprotocol/events": {} } };
@@ -94,7 +96,7 @@ export async function handleChatEventsRpc(headers: Headers, body: unknown, conte
               identityCheck: { type: "boolean" },
             },
           },
-        }, ...(service.providerEventsEnabled ? [GITHUB_PULL_REQUEST_EVENT_DEFINITION, SLACK_MESSAGE_CREATED_EVENT_DEFINITION] : [])] });
+        }, ...(service.providerEventsEnabled ? [GITHUB_PULL_REQUEST_EVENT_DEFINITION, SLACK_MESSAGE_CREATED_EVENT_DEFINITION, NOTION_PAGE_UPDATED_EVENT_DEFINITION] : [])] });
       case "events/subscribe": {
         const result = await service.subscribe(oauth, params, relay, session, openDefault);
         return "full" in result

@@ -407,6 +407,14 @@ GitHub or Slack webhook subscriptions.
 
 - GitHub sends `{ workspaceId, name: "github.pull_request", eventType, payload, deliveryId? }`.
 - Slack sends `{ workspaceId, name: "slack.message.created", connectionId, record, deliveryId? }`.
+  The `mention: true` subscription filter matches native `app_mention` / `app.mention`
+  events in `record._webhook.eventType`, with optional `connectionId` isolation.
+- Notion sends `{ workspaceId, name: "notion.page.updated", connectionId, eventType, record, deliveryId?, timestamp? }`.
+  Supported native event types are page.created, page.content_updated,
+  page.properties_updated, page.moved, page.undeleted, page.locked and page.unlocked.
+  Subscribe with `page` (UUID or Notion URL), `database` (UUID), or both; optional
+  `connectionId` restricts the connected account. Publishers supply a delivery ID
+  or a stable last-edited timestamp so retries deduplicate.
   Supply the verified Slack connection ID and a normalized record with
   `channel` (the Slack conversation ID), `ts` (the message timestamp), and
   `_webhook.eventType` set to `message.created` or `app_mention`. The

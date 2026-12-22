@@ -12,6 +12,8 @@ import { SLACK_MESSAGE_CREATED_EVENT, matchesSlackMessageCreatedFilter, type Sla
 import { truncateEventText } from "./event-text.js";
 import { retireChatCallbacks } from "./retire.js";
 
+import { NOTION_PAGE_UPDATED_EVENT, matchesNotionPageUpdatedFilter, type notionPageUpdatedEventFrom } from "./notion-page.js";
+
 type InboxRow = {
   id: string;
   grant_id: string;
@@ -54,9 +56,11 @@ const REQUEST_TIMEOUT_MS = 5_000;
 
 export async function ingestProviderEvent(database: Database, workspaceId: string, now: Date,
   input: { name: typeof GITHUB_PULL_REQUEST_EVENT; event: GitHubPullRequestEvent }
-    | { name: typeof SLACK_MESSAGE_CREATED_EVENT; event: SlackMessageCreatedEvent }) {
+    | { name: typeof SLACK_MESSAGE_CREATED_EVENT; event: SlackMessageCreatedEvent }
+    | { name: typeof NOTION_PAGE_UPDATED_EVENT; event: NonNullable<ReturnType<typeof notionPageUpdatedEventFrom>> }) {
   const { name, event } = input;
-  const matches = name === GITHUB_PULL_REQUEST_EVENT ? matchesGitHubPullRequestFilter : matchesSlackMessageCreatedFilter;
+  const matches = name === GITHUB_PULL_REQUEST_EVENT ? matchesGitHubPullRequestFilter
+    : name === NOTION_PAGE_UPDATED_EVENT ? matchesNotionPageUpdatedFilter : matchesSlackMessageCreatedFilter;
   return database.transaction(async tx => {
     const grants = (await tx.query<{ id: string }>(`SELECT id FROM mcp_oauth_grants WHERE id IN (
       SELECT g.id FROM mcp_chat_event_subscriptions s ${AVAILABLE_INBOX} AND g.workspace_id = $2 AND s.event_name = $3)
