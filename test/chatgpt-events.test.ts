@@ -195,6 +195,38 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
     clock: () => now, advance: (ms = 1_000) => { now = new Date(now.getTime() + ms); } };
 }
 
+test("sessionless tools/list exports portable pilot schemas and keeps Unicode key checks on the server", async t => {
+  const { Ajv } = await import("ajv");
+  const { ledgerInput } = await import("../src/shepherd/ledger.js");
+  const f = await fixture(t, undefined, async () => { throw new Error("Unexpected GitHub request"); });
+  await f.name("lead", "gpt-repo-example");
+  const { enrollment } = await f.tool("relay_events_status", {}, "lead");
+  type Tool = {name:string; inputSchema:Record<string,unknown>};
+  const list = async (session?:string):Promise<Tool[]> => (await f.rpc("tools/list", {}, session)).tools;
+  const plain = await list();
+  assert.ok(!plain.some(tool => tool.name.startsWith("shepherd_")));
+  f.shepherds.push(...parseShepherds(JSON.stringify([{...enrollment, repo:"example/repo", repoId:"12",
+    workflow:"pulls", wakeSubscriptionIds:["sub_"+"1".repeat(32)]}])));
+  const pilot = await list();
+  assert.deepEqual(pilot, await list("lead"));
+  assert.deepEqual(pilot.filter(tool => !tool.name.startsWith("shepherd_")), plain);
+  assert.equal(new Set(pilot.map(tool => tool.name)).size, pilot.length);
+  const validator = new Ajv({strict:false, unicodeRegExp:false, validateFormats:false});
+  for (const tool of pilot) {
+    assert.doesNotMatch(JSON.stringify(tool.inputSchema), /\\[pP]\{/, tool.name);
+    validator.compile(tool.inputSchema);
+  }
+  const schema = pilot.find(tool => tool.name === "shepherd_ledger")!.inputSchema;
+  const valid = {action:"create", workKey:"repo-control", title:"Café", nextStep:"Review", doneWhen:"Merged", source:"PR"};
+  assert.equal(validator.validate(schema, valid), true);
+  assert.ok(ledgerInput.safeParse(valid).success);
+  for (const char of ["\u0001", "\u0085", "\u200b", "\u202e"]) {
+    assert.equal(ledgerInput.safeParse({...valid, workKey:"repo"+char+"control"}).success, false);
+  }
+  const denied = await f.rpc("tools/call", {name:"shepherd_ledger", arguments:{action:"list"}});
+  assert.equal(denied.isError, true);
+});
+
 test("observation chats read scoped GitHub evidence with launch disabled", async t => {
   const calls: string[] = [];
   const f = await fixture(t, undefined, async (url, init) => {
