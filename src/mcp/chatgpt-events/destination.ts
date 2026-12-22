@@ -19,6 +19,12 @@ export function rotateDestination(url: string, secret: string, prior: CallbackDe
   return { url, secret, ...(previous ? { previous } : {}) };
 }
 
+/** rotateDestination carries over the same previous-key record only while
+ * its original overlap is valid. An expired record needs a fresh envelope. */
+export function unchangedDestination(prior: CallbackDestination | undefined, next: CallbackDestination): boolean {
+  return prior?.url === next.url && prior.previous === next.previous && sameKey(prior.secret, next.secret);
+}
+
 export function destinationHeaders(destination: CallbackDestination, id: string, now: Date, body: string) {
   const timestamp = Math.floor(now.getTime() / 1000);
   const headers = eventHeaders(destination.secret, id, timestamp, body);

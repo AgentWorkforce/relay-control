@@ -339,3 +339,8 @@ provider origin after checking main and all open PR file lists. The single
 PostgreSQL15 regeneration adds exactly the two nullable columns above and
 the0157/0159 ledger hashes relative to that base; every existing required
 object, optional definition and migration hash is unchanged.
+
+0162 adds only the nullable UUID column
+`mcp_chat_event_subscriptions.renewal_id` to distinguish responses to identical
+callback destinations across renewals. The disposable PostgreSQL 15 candidate
+preserves all 3,946 prior catalogue entries and 156 migration hashes.

@@ -2,7 +2,8 @@ import { READABLE_EVENT_WORKSPACE, RELAY_WAKE_ALLOWED } from "./workspace.js";
 import { assigned, type ShepherdBinding } from "../../shepherd/bindings.js";
 import { CallbackVerifier } from "./callback.js";
 import { randomUUID } from "node:crypto";
-import { decryptSecret, encryptSecret, EncryptedSecretError, hashSecret, secureEqual, type EncryptionKeyring } from "../../crypto.js";
+import { isDeepStrictEqual } from "node:util";
+import { ciphertextKeyReference, decryptSecret, encryptSecret, EncryptedSecretError, hashSecret, secureEqual, type EncryptionKeyring } from "../../crypto.js";
 import type { Database, SqlExecutor } from "../../database.js";
 import type { McpOAuthConnection } from "../oauth/admission.js";
 import { chatIdentityForSession, chatIdentityStillBound, chatListenKey, MAX_CHAT_NAMES, resolveStickyChatIdentity, type ChatIdentity } from "./identities.js";
@@ -17,7 +18,7 @@ import { withinChannelLimit } from "./channel-policy.js";
 import { providerEventDeliveredToGrant } from "./provider-read.js";
 import { retireChatCallbacks } from "./retire.js";
 
-import { rotateDestination, type CallbackDestination } from "./destination.js";
+import { rotateDestination, unchangedDestination, type CallbackDestination } from "./destination.js";
 
 export type ChatInbox = { id: string; name: string };
 type Subscription = {
@@ -28,6 +29,8 @@ type Subscription = {
   agent_name: string;
   sender_filter: string | null;
   destination_ciphertext: string;
+  relay_workspace_id: string | null;
+  relay_left_at: Date | string | null;
   last_error: string | null;
   delivery_revision: string | number;
   last_delivery_at: string | Date | null;
@@ -252,18 +255,32 @@ export class ChatEvents {
           }
           if (decrypted !== undefined) previousDestination = JSON.parse(decrypted) as CallbackDestination;
         }
+        const destination = rotateDestination(args.url, args.secret, previousDestination, now);
+        const sender = withoutSelfSenderFilter(args.from, inbox.name);
+        const ref = prior && ciphertextKeyReference(prior.destination_ciphertext);
+        // Pinned wake audiences include the randomized ciphertext. Preserve it
+        // only for an identical, healthy renewal under the active wrapping key.
+        const keepEnvelope = prior && protectedInbox?.wakeSubscriptionIds?.includes(id)
+          && prior.status === "active" && prior.last_error === null && !wasExpired && !moved
+          && binding === protectedInbox.identityId && prior.chat_identity_id === binding && prior.agent_name === inbox.name
+          && prior.relay_workspace_id === relay.trim() && prior.relay_left_at === null
+          && prior.sender_filter === sender && prior.event_name === args.name && isDeepStrictEqual(prior.arguments, args.filters)
+          && ref?.kind === "key" && ref.keyId === this.keyring.active.id && unchangedDestination(previousDestination, destination);
+        // Re-encryption already fences in-flight responses. When deliberately
+        // preserving the envelope, rotate a separate, non-audience generation.
         await tx.query(`INSERT INTO mcp_chat_event_subscriptions
           (id, grant_id, chat_identity_id, participant_id, agent_name, callback_hash, destination_ciphertext, sender_filter,
            status, created_at, refresh_before, event_name, arguments, relay_workspace_id)
           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'active', $9, $10, $11, $12, $13)
           ON CONFLICT (id) DO UPDATE SET chat_identity_id = EXCLUDED.chat_identity_id, participant_id = EXCLUDED.participant_id,
+            renewal_id = $15::uuid,
             agent_name = EXCLUDED.agent_name, destination_ciphertext = EXCLUDED.destination_ciphertext, sender_filter = EXCLUDED.sender_filter,
             status = 'active', last_error = NULL, created_at = EXCLUDED.created_at, refresh_before = EXCLUDED.refresh_before, arguments = EXCLUDED.arguments,
             relay_rebound_at = CASE WHEN mcp_chat_event_subscriptions.relay_left_at IS NOT NULL OR (mcp_chat_event_subscriptions.relay_workspace_id IS NOT NULL AND mcp_chat_event_subscriptions.relay_workspace_id IS DISTINCT FROM EXCLUDED.relay_workspace_id)
               THEN $14 ELSE mcp_chat_event_subscriptions.relay_rebound_at END, relay_workspace_id = EXCLUDED.relay_workspace_id, relay_left_at = NULL`,
           [id, grant, binding, inbox.id, inbox.name, callbackHash,
-            encryptSecret(JSON.stringify(rotateDestination(args.url, args.secret, previousDestination, now)), this.keyring.active),
-            withoutSelfSenderFilter(args.from, inbox.name), createdAt, refreshBefore, args.name, args.filters, relay.trim(), now]);
+            keepEnvelope ? prior.destination_ciphertext : encryptSecret(JSON.stringify(destination), this.keyring.active),
+            sender, createdAt, refreshBefore, args.name, args.filters, relay.trim(), now, keepEnvelope ? randomUUID() : null]);
         if (relayWake && moved) await this.restorePrevious(tx, prior, now);
         if (relayWake) await this.selectNewest(tx, grant, inbox.id, now);
         if (relayWake && !identity && await this.hasUnboundChatIdentity(tx, grant, relay, now)) {
@@ -385,12 +402,13 @@ export class ChatEvents {
   // Called under the grant lock. A response belongs to the exact destination
   // and chat binding that was sent, even if get_event rebound it in flight.
   async stopCallback(tx: SqlExecutor, snapshot: { subscription_id: string; grant_id: string; participant_id: string;
-    chat_identity_id: string | null; destination_ciphertext: string }, now: Date) {
+    chat_identity_id: string | null; destination_ciphertext: string }, renewalId: string | null, now: Date) {
     const stopped = (await tx.query<Subscription>(`UPDATE mcp_chat_event_subscriptions SET status = 'cancelled', last_error = 'http_410'
       WHERE id = $1 AND grant_id = $2 AND participant_id = $3
         AND chat_identity_id IS NOT DISTINCT FROM $4::uuid AND destination_ciphertext = $5 AND status = 'active'
+        AND renewal_id IS NOT DISTINCT FROM $6::uuid
       RETURNING *`, [snapshot.subscription_id, snapshot.grant_id, snapshot.participant_id,
-      snapshot.chat_identity_id, snapshot.destination_ciphertext])).rows[0];
+      snapshot.chat_identity_id, snapshot.destination_ciphertext, renewalId])).rows[0];
     if (!stopped) return;
     await this.restorePrevious(tx, stopped, now);
     // Other sends already in flight settle their own actual outcomes.
