@@ -5932,9 +5932,9 @@ test("provider chat routing enriches an existing destination copy without redeli
   assert.deepEqual(rows.rows,[{added:"shared"}]);
 });
 
-async function workflowConsumer(t: test.TestContext, args: Record<string, unknown> = { repo: "acme/api" }) {
+async function workflowConsumer(t: test.TestContext, args: Record<string, unknown> = { repo: "acme/api" }, agent = NAMED) {
   const f = await providerFixture(t);
-  await f.name("work");
+  await f.name("work", agent);
   const sub = await f.sub("github.workflow_run", args, "workflow-completed", "work");
   await f.database.query("UPDATE workspaces SET cloud_relay_workspace_id=$2 WHERE id=$1", [f.owner.workspaceId, PUBLISHED_WORKSPACE]);
   await f.database.query(`INSERT INTO integration_connections (id,workspace_id,provider,auth_mode,status,credentials_ciphertext,installation_id)
@@ -6123,4 +6123,42 @@ test("workflow_run named listen-key enrollment binds a sessionless callback with
   const wake = f.callbacks.find(row => row.path === "/workflow-listen-key")!;
   assert.ok(wake);
   assert.equal((await f.get(wake.eventId, "work")).data.agent, NAMED);
+});
+
+test("workflow_run pinned Work shepherd redeems its callback as observation only without unrelated access", async t => {
+  const f = await workflowConsumer(t, { repo: "acme/api" }, "gpt-repo-workflow");
+  const { enrollment } = await f.tool("relay_events_status", {}, "work");
+  const [binding] = parseShepherds(JSON.stringify([{ ...enrollment, repo: "acme/api", repoId: "42",
+    wakeSubscriptionIds: [f.subscription.id] }]));
+  f.shepherds.push(binding!);
+  await f.tool("answer_reply_question", { inboxId: binding!.participantId, reply: true, audience: "workspace" }, "work");
+  await f.name("other", "unrelated-agent");
+  await f.sub("github.workflow_run", { repo: "other/api" }, "workflow-unrelated", "other");
+  const own = await f.wire({}, "pinned-workflow");
+  const unrelated = await f.wire({}, "unrelated-workflow", { repository: { id: 99, full_name: "Other/API" } });
+  assert.deepEqual(await f.post(own), [202, { queued: 1 }]);
+  assert.deepEqual(await f.post(unrelated), [202, { queued: 1 }]);
+  await f.worker.deliver();
+  const callback = f.callbacks.find(row => row.path === "/workflow-completed")!;
+  const otherCallback = f.callbacks.find(row => row.path === "/workflow-unrelated")!;
+  assert.ok(callback && otherCallback);
+  assert.match(callback.eventId, /^evt_w[a-f0-9]{32}$/);
+  assert.equal(callback.subscriptionHeader, f.subscription.id);
+  const read = await f.get(callback.eventId, "work");
+  assert.equal(read.name, "github.workflow_run");
+  assert.equal(read.data.repo, "acme/api");
+  assert.equal(read.data.headSha, PUBLISHED_WORKFLOW_SHA);
+  assert.deepEqual(read.recordRef, own.recordRef);
+  assert.deepEqual(read.detail, own.detail);
+  assert.equal(read.replyMode, "never");
+  assert.equal(read.trustedSender, false);
+  assert.equal(read.wakeReply, undefined);
+  await f.getUnavailable(otherCallback.eventId, "work");
+  const message = await f.dm(binding!.agentName, "A real DM reference does not turn a workflow observation into reply authority");
+  const before = f.world.messages.size;
+  const reply = await f.requestRpc("tools/call", { name: "send_relay_message", arguments: {
+    automatic_event_id: read.eventId, as: binding!.agentName, to: "sender", reply_to: message.message.id, text: "must not send",
+  } }, "work");
+  assert.ok(reply.error?.code === -32003 || reply.result?.isError === true, "workflow callback never grants automatic reply authority");
+  assert.equal(f.world.messages.size, before, "the refused automatic reply sends no message");
 });
