@@ -11,11 +11,11 @@ setting that enables it.
 
 ## Model and reasoning effort
 
-On a target with `model_options_supported: true` in `list_relay_spawn_targets`,
-both `spawn_relay_agent` and `spawn_relay_task_agent` accept optional `model`
-and `reasoning_effort` fields for Claude and Codex. Omit either field to
-keep its harness default. For example, add one of these sets of fields to
-the launch request.
+Use `model_options_by_harness` in `list_relay_spawn_targets` to find the
+available settings. Each listed CLI accepts `model` and its `reasoning_efforts`
+list gives the recognized levels. The older `model_options_supported` flag
+covers only Claude and Codex. Both `spawn_relay_agent` and `spawn_relay_task_agent`
+accept either field independently. Omit a field to keep the harness default.
 
 ```json
 { "cli": "claude", "model": "fable", "reasoning_effort": "high" }
@@ -25,14 +25,21 @@ the launch request.
 { "cli": "codex", "model": "gpt-6.3-astra", "reasoning_effort": "ultra" }
 ```
 
-Use a model ID or alias of up to 128 ASCII letters, digits, dots, underscores
-or hyphens, starting with a letter or digit. Claude also accepts colons,
-slashes, @ and a final `[1m]` suffix. Both harnesses accept `low`,
-`medium`, `high`, `xhigh` and `max`. Codex also accepts `ultra` and
-`persistent`. Actual availability depends on the model and account.
-A target without `relay:spawn-model-options:v1` refuses explicit overrides
-with `spawn_model_options_unsupported`. Invalid selectors and unsupported
-harness or effort combinations are input errors. Relay forwards the selector
+```json
+{ "cli": "opencode", "model": "openai/gpt-5", "reasoning_effort": "high" }
+```
+
+Model IDs start with an ASCII letter or digit and have at most 128 characters.
+Dots, underscores and hyphens are allowed. Except for Codex, IDs may also
+contain colons, slashes and the at sign. Only Claude accepts the `[1m]` suffix.
+OpenCode uses `provider/model` and treats effort as a variant. Grok, Muse
+and Antigravity (`agy`) use launch flags. Devin needs a session that offers
+the requested effort. Factory Droid managed launches remain disabled pending
+MCP startup isolation.
+
+Unsupported target selections return `spawn_model_options_unsupported`.
+Actual availability depends on the model and account.
+Relay forwards the selector
 without checking the provider catalog. Launch receipts and status show
 `requested_model` and `requested_reasoning_effort` when set. Readiness
 confirms the launch only. Check the provider for the actual settings.

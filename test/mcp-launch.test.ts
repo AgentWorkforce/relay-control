@@ -2254,3 +2254,36 @@ test("per-agent model selection requires a capable target and reaches the launch
   assert.equal(calls[0]!.body!.input.model, "fable");
   assert.equal(calls[0]!.body!.input.reasoning_effort, "high");
 });
+
+test("per-harness declarations gate each model and effort before dispatch", async (t) => {
+  const env = await setup(t);
+  const harnesses = ["opencode", "grok", "muse", "agy", "devin", "droid"];
+  const target = node("node-1", "studio-desktop", { harnesses });
+  target.capabilities.push({ name: "relay:spawn-model-options:v1" });
+  env.world.nodes.set(FIRST_KEY, [target]);
+  await env.claim("node-1");
+  const client = await env.connect();
+  env.world.spawnOutcome.mode = "pending";
+  const spawn = (cli: string, effort: string) => client.callTool({ name: "spawn_relay_agent",
+    arguments: launch("node-1", { cli, name: "agent-" + cli, idempotency_key: "launch-key-" + cli,
+      model: cli === "opencode" ? "router/org/m" : "m", reasoning_effort: effort }) });
+  assert.equal((await spawn("grok", "high")).isError, true);
+  for (const cap of target.capabilities) {
+    if ("metadata" in cap) Object.assign(cap.metadata.configured, { model_options: { version: 1, reasoning_efforts: ["high"] } });
+  }
+  const [listed] = data(await client.callTool({ name: "list_relay_spawn_targets", arguments: {} })).targets;
+  for (const cli of harnesses) {
+    assert.deepEqual(listed.model_options_by_harness[cli], { reasoning_efforts: ["high"] });
+    assert.equal((await spawn(cli, "low")).isError, true);
+    const result = data(await spawn(cli, "high"));
+    assert.equal(result.requested_reasoning_effort, "high");
+  }
+  const { task } = data(await client.callTool({ name: "create_relay_task", arguments: { title: "Review" } }));
+  const args = { task_id: task.id, target_node: "node-1", cli: "grok", model: "grok-4.5", reasoning_effort: "high" };
+  const taskResult = data(await client.callTool({ name: "spawn_relay_task_agent", arguments: args }));
+  assert.equal(taskResult.spawn.status, "accepted");
+  const calls = env.world.bodies.filter(body => body.path === "/v1/actions/spawn/invoke");
+  assert.equal(calls.length, harnesses.length + 1);
+  assert.equal(calls.at(-1)!.body!.input.model, args.model);
+  assert.equal(calls.at(-1)!.body!.input.reasoning_effort, args.reasoning_effort);
+});
