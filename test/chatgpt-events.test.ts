@@ -1,5 +1,6 @@
 import { parseShepherds, type ShepherdBinding } from "../src/shepherd/bindings.js";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { createHmac, randomUUID } from "node:crypto";
 import { createServer } from "node:http";
 import test from "node:test";
@@ -149,6 +150,119 @@ async function fixture(t: test.TestContext, scopes = ["relay:events", "relay:mcp
   return { shepherds, verification, rpc, requestRpc, tool, name, get, dm, subscribe, unsubscribe, checks, status, worker, callbacks, callback, database, world, store, owner, cast, base,
     clock: () => now, advance: (ms = 1_000) => { now = new Date(now.getTime() + ms); } };
 }
+
+test("observation chats read scoped GitHub evidence with launch disabled", async t => {
+  const calls: string[] = [];
+  const f = await fixture(t, undefined, async (url, init) => {
+    calls.push(String(url));
+    assert.equal(init?.redirect, "error");
+    assert.equal(new Headers(init?.headers).has("authorization"), false);
+    return Response.json({ id: 12, full_name: "example/repo", default_branch: "main" });
+  });
+  await f.name("lead", "gpt-repo-example");
+  const tools = async () => (await f.rpc("tools/list", {}, "lead")).tools.map((tool: { name: string }) => tool.name);
+  assert.ok(!(await tools()).includes("shepherd_github"));
+  const { enrollment } = await f.tool("relay_events_status", {}, "lead");
+  f.shepherds.push(...parseShepherds(JSON.stringify([{ ...enrollment, repo: "example/repo", repoId: "12" }])));
+  const names = await tools();
+  assert.ok(names.includes("shepherd_github"));
+  for (const name of ["shepherd_worker", "spawn_relay_agent", "list_relay_tasks"]) assert.ok(!names.includes(name));
+  const request = { name: "shepherd_github", arguments: { action: "repo" } };
+  assert.equal((await f.rpc("tools/call", request, "other")).isError, true);
+  assert.deepEqual(calls, []);
+  assert.equal((await f.tool(request.name, request.arguments, "lead")).evidence.default_branch, "main");
+  assert.deepEqual(calls, ["https://api.github.com/repositories/12"]);
+});
+
+test("shepherd access requires an operator-pinned chat even when two chats have the same grant and Relay name",async t=>{
+  const f = await fixture(t);
+  await f.name("control");
+  const {rows:[pin]} = await f.database.query<{identityId:string;participantId:string;agentId:string}>(`SELECT i.id AS "identityId",
+    i.participant_id AS "participantId",p.agent_remote_id AS "agentId" FROM mcp_chat_identities i
+    JOIN hosted_relay_participants p ON p.id=i.participant_id WHERE i.grant_id=$1`,[f.owner.grantId]);
+  await f.name("other");
+  const row={...pin,grantId:f.owner.grantId,userId:f.owner.userId,workspaceId:f.owner.workspaceId,
+    agentName:NAMED,repo:"AgentWorkforce/relay-control",repoId:"1450141592"};
+  assert.throws(()=>parseShepherds(JSON.stringify([row,row])));
+  f.shepherds.push(...parseShepherds(JSON.stringify([row])));
+  const status=await f.tool("shepherd_status",{},"control");
+  assert.equal(status.repo,row.repo);
+  assert.equal(status.mode,"observe");
+  const input={action:"create",workKey:"test-1",source:"test",title:"Verify persistence",doneWhen:"Read by id",nextStep:"Get"};
+  const created=await f.tool("shepherd_ledger",input,"control");
+  assert.equal(created.created,true);
+  assert.equal((await f.tool("shepherd_ledger",input,"control")).created,false);
+  assert.equal((await f.tool("shepherd_ledger",{action:"get",taskId:created.task.id},"control")).task.id,created.task.id);
+  const saved=await f.tool("shepherd_memory",{action:"remember",key:"run",summary:"Check test run",category:"fact",sourceRef:"test"},"control");
+  assert.equal(saved.remembered.key,"run");
+  for(const [name,args,session] of [
+    ["shepherd_memory",{action:"brief"},"other"],["get_recent_events",{},"other"],
+    ["shepherd_ledger",{action:"list"},"other"],["send_relay_message",{as:NAMED},"third"],
+    ["use_relay_identity",{name:NAMED},"third"],["release_relay_identity",{name:NAMED},"control"],
+  ] as const) {
+    const out=await f.requestRpc("tools/call",{name,arguments:args},session);
+    assert.equal(out.error.code,-32003);
+  }
+  assert.equal((await f.rpc("tools/call",{name:"shepherd_status",arguments:{}},"third")).isError,true);
+  f.shepherds[0]!.agentId="replaced";
+  assert.equal((await f.requestRpc("tools/call",{name:"shepherd_status",arguments:{}},"control")).error.code,-32003);
+});
+
+test("shepherd verifies a stored worker DM, rejects duplicate progress and hides private session attribution",async t=>{
+  const f=await fixture(t);
+  const name="gpt-repo-example";
+  await f.name("lead",name);
+  await f.name("worker","test-worker");
+  const {enrollment}=await f.tool("relay_events_status",{},"lead");
+  f.shepherds.push(...parseShepherds(JSON.stringify([{...enrollment,repo:"example/repo",repoId:"12"}])));
+  await f.subscribe("assigned",{},"lead");
+  const id=(await f.database.query<{agent_remote_id:string}>("SELECT agent_remote_id FROM hosted_relay_participants WHERE agent_name='test-worker'")).rows[0]!.agent_remote_id;
+  const {task}=await f.tool("shepherd_ledger",{action:"create",workKey:"receipt",title:"Progress",source:"request",
+    doneWhen:"Evidence",nextStep:"Verify",owner:{id,name:"test-worker"}},"lead");
+  const report={taskId:task.id,generation:1,sequence:1,status:"done",note:"Build done"};
+  await f.tool("send_relay_message",{to:name,text:JSON.stringify(report)},"worker");
+  await f.worker.runOnce();
+  const eventId=f.callbacks.find(c=>c.path==="/assigned" && !c.data.identityCheck)!.eventId;
+  const receipt=await f.tool("shepherd_report",{eventId},"lead");
+  assert.equal(receipt.state,"review");
+  assert.equal((await f.rpc("tools/call",{name:"shepherd_report",arguments:{eventId}},"lead")).isError,true);
+  const evidence=await f.tool("shepherd_evidence",{kind:"report",taskId:task.id},"lead");
+  assert.equal(evidence.items[0].note,report.note);
+  await f.database.query("UPDATE relay_tasks SET session_id='private-session' WHERE id=$1",[task.id]);
+  const read=await f.tool("shepherd_ledger",{action:"get",taskId:task.id},"lead");
+  assert.equal(read.task.owner_agent_id,null);
+  assert.equal(read.task.owner_agent_name,null);
+  assert.ok(!JSON.stringify(read).includes("private-session"));
+});
+
+test("an assigned ready launch can report without gaining workspace reply consent", async t=>{
+  const f=await fixture(t);
+  const name="gpt-repo-launch";
+  await f.name("lead",name);
+  const {enrollment}=await f.tool("relay_events_status",{},"lead");
+  f.shepherds.push(...parseShepherds(JSON.stringify([{...enrollment,repo:"example/repo",repoId:"12"}])));
+  await f.subscribe("launch",{},"lead");
+  const {task}=await f.tool("shepherd_ledger",{action:"create",workKey:"launch",title:"Check worker",source:"test",
+    doneWhen:"Verification",nextStep:"Check"},"lead");
+  const launchId=randomUUID();
+  const worker=f.world.addAgent("native-worker",{});
+  await f.database.query(`INSERT INTO relay_spawns(id,workspace_id,user_id,authority_hash,relaycast_workspace_id,
+    actor_id,idempotency_hash,request_hash,agent_name,cli,node_id,state,audit)
+    VALUES ($1,$2,$3,'test','fake-workspace','leader','once','request','native-worker','codex','node','reserved','[]')`,
+    [launchId,f.owner.workspaceId,f.owner.userId]);
+  await f.database.query("UPDATE relay_tasks SET spawn_id=$1,owner_spawn_id=$1 WHERE id=$2",[launchId,task.id]);
+  await f.database.query(`UPDATE shepherd_tasks SET details=jsonb_set(details,'{dispatch}',$1) WHERE task_id=$2`,
+    [JSON.stringify({kind:"spawn",id:randomUUID(),state:"sent"}),task.id]);
+  const report={taskId:task.id,generation:1,sequence:1,status:"active",note:"Starting"};
+  await f.dm(name,JSON.stringify(report),"native-worker");
+  await f.worker.runOnce();
+  const eventId=f.callbacks.find(c=>c.path==="/launch" && !c.data.identityCheck)!.eventId;
+  const send=()=>f.rpc("tools/call",{name:"shepherd_report",arguments:{eventId}},"lead");
+  assert.equal((await send()).structuredContent.error,"unverified_report");
+  await f.database.query("UPDATE relay_spawns SET state='ready',worker_id=$1 WHERE id=$2",[worker.id,launchId]);
+  assert.equal((await send()).structuredContent.state,"active");
+  assert.equal((await f.get(eventId,"lead")).trustedSender,false);
+});
 
 test("the ChatGPT Events group works with Events consent while messaging still requires its own scope", async t => {
   const f = await fixture(t, ["relay:events"]);
@@ -806,115 +920,18 @@ test("a signed challenge must succeed before subscription and only verified call
   assert.equal(f.verification.count, 3);
 });
 
-test("observation chats read scoped GitHub evidence with launch disabled", async t => {
-  const calls: string[] = [];
-  const f = await fixture(t, undefined, async (url, init) => {
-    calls.push(String(url));
-    assert.equal(init?.redirect, "error");
-    assert.equal(new Headers(init?.headers).has("authorization"), false);
-    return Response.json({ id: 12, full_name: "example/repo", default_branch: "main" });
-  });
-  await f.name("lead", "gpt-repo-example");
-  const tools = async () => (await f.rpc("tools/list", {}, "lead")).tools.map((tool: { name: string }) => tool.name);
-  assert.ok(!(await tools()).includes("shepherd_github"));
-  const { enrollment } = await f.tool("relay_events_status", {}, "lead");
-  f.shepherds.push(...parseShepherds(JSON.stringify([{ ...enrollment, repo: "example/repo", repoId: "12" }])));
-  const names = await tools();
-  assert.ok(names.includes("shepherd_github"));
-  for (const name of ["shepherd_worker", "spawn_relay_agent", "list_relay_tasks"]) assert.ok(!names.includes(name));
-  const request = { name: "shepherd_github", arguments: { action: "repo" } };
-  assert.equal((await f.rpc("tools/call", request, "other")).isError, true);
-  assert.deepEqual(calls, []);
-  assert.equal((await f.tool(request.name, request.arguments, "lead")).evidence.default_branch, "main");
-  assert.deepEqual(calls, ["https://api.github.com/repositories/12"]);
-});
-
-test("shepherd access requires an operator-pinned chat even when two chats have the same grant and Relay name",async t=>{
+// Portable protocol fixtures: the Cloud runner can use the same params and error
+// projection without importing Control's implementation or database schema.
+test("MCP Events subscription errors match the Cloud protocol fixtures", async t => {
   const f = await fixture(t);
-  await f.name("control");
-  const {rows:[pin]} = await f.database.query<{identityId:string;participantId:string;agentId:string}>(`SELECT i.id AS "identityId",
-    i.participant_id AS "participantId",p.agent_remote_id AS "agentId" FROM mcp_chat_identities i
-    JOIN hosted_relay_participants p ON p.id=i.participant_id WHERE i.grant_id=$1`,[f.owner.grantId]);
-  await f.name("other");
-  const row={...pin,grantId:f.owner.grantId,userId:f.owner.userId,workspaceId:f.owner.workspaceId,
-    agentName:NAMED,repo:"AgentWorkforce/relay-control",repoId:"1450141592"};
-  assert.throws(()=>parseShepherds(JSON.stringify([row,row])));
-  f.shepherds.push(...parseShepherds(JSON.stringify([row])));
-  const status=await f.tool("shepherd_status",{},"control");
-  assert.equal(status.repo,row.repo);
-  assert.equal(status.mode,"observe");
-  const input={action:"create",workKey:"test-1",source:"test",title:"Verify persistence",doneWhen:"Read by id",nextStep:"Get"};
-  const created=await f.tool("shepherd_ledger",input,"control");
-  assert.equal(created.created,true);
-  assert.equal((await f.tool("shepherd_ledger",input,"control")).created,false);
-  assert.equal((await f.tool("shepherd_ledger",{action:"get",taskId:created.task.id},"control")).task.id,created.task.id);
-  const saved=await f.tool("shepherd_memory",{action:"remember",key:"run",summary:"Check test run",category:"fact",sourceRef:"test"},"control");
-  assert.equal(saved.remembered.key,"run");
-  for(const [name,args,session] of [
-    ["shepherd_memory",{action:"brief"},"other"],["get_recent_events",{},"other"],
-    ["shepherd_ledger",{action:"list"},"other"],["send_relay_message",{as:NAMED},"third"],
-    ["use_relay_identity",{name:NAMED},"third"],["release_relay_identity",{name:NAMED},"control"],
-  ] as const) {
-    const out=await f.requestRpc("tools/call",{name,arguments:args},session);
-    assert.equal(out.error.code,-32003);
+  const contract = JSON.parse(readFileSync(new URL("./fixtures/mcp-events/subscription-errors.json", import.meta.url), "utf8"));
+  for (const item of contract.cases) {
+    const response = await f.requestRpc("events/subscribe", item.params);
+    assert.equal(response.error?.code, item.error.code, item.label);
+    assert.equal(response.error?.message, item.error.message, item.label);
+    for (const [key, value] of Object.entries(item.error.data)) {
+      assert.deepEqual(response.error?.data?.[key], value, `${item.label}: ${key}`);
+    }
   }
-  assert.equal((await f.rpc("tools/call",{name:"shepherd_status",arguments:{}},"third")).isError,true);
-  f.shepherds[0]!.agentId="replaced";
-  assert.equal((await f.requestRpc("tools/call",{name:"shepherd_status",arguments:{}},"control")).error.code,-32003);
-});
-
-test("shepherd verifies a stored worker DM, rejects duplicate progress and hides private session attribution",async t=>{
-  const f=await fixture(t);
-  const name="gpt-repo-example";
-  await f.name("lead",name);
-  await f.name("worker","test-worker");
-  const {enrollment}=await f.tool("relay_events_status",{},"lead");
-  f.shepherds.push(...parseShepherds(JSON.stringify([{...enrollment,repo:"example/repo",repoId:"12"}])));
-  await f.subscribe("assigned",{},"lead");
-  const id=(await f.database.query<{agent_remote_id:string}>("SELECT agent_remote_id FROM hosted_relay_participants WHERE agent_name='test-worker'")).rows[0]!.agent_remote_id;
-  const {task}=await f.tool("shepherd_ledger",{action:"create",workKey:"receipt",title:"Progress",source:"request",
-    doneWhen:"Evidence",nextStep:"Verify",owner:{id,name:"test-worker"}},"lead");
-  const report={taskId:task.id,generation:1,sequence:1,status:"done",note:"Build done"};
-  await f.tool("send_relay_message",{to:name,text:JSON.stringify(report)},"worker");
-  await f.worker.runOnce();
-  const eventId=f.callbacks.find(c=>c.path==="/assigned" && !c.data.identityCheck)!.eventId;
-  const receipt=await f.tool("shepherd_report",{eventId},"lead");
-  assert.equal(receipt.state,"review");
-  assert.equal((await f.rpc("tools/call",{name:"shepherd_report",arguments:{eventId}},"lead")).isError,true);
-  const evidence=await f.tool("shepherd_evidence",{kind:"report",taskId:task.id},"lead");
-  assert.equal(evidence.items[0].note,report.note);
-  await f.database.query("UPDATE relay_tasks SET session_id='private-session' WHERE id=$1",[task.id]);
-  const read=await f.tool("shepherd_ledger",{action:"get",taskId:task.id},"lead");
-  assert.equal(read.task.owner_agent_id,null);
-  assert.equal(read.task.owner_agent_name,null);
-  assert.ok(!JSON.stringify(read).includes("private-session"));
-});
-
-test("an assigned ready launch can report without gaining workspace reply consent", async t=>{
-  const f=await fixture(t);
-  const name="gpt-repo-launch";
-  await f.name("lead",name);
-  const {enrollment}=await f.tool("relay_events_status",{},"lead");
-  f.shepherds.push(...parseShepherds(JSON.stringify([{...enrollment,repo:"example/repo",repoId:"12"}])));
-  await f.subscribe("launch",{},"lead");
-  const {task}=await f.tool("shepherd_ledger",{action:"create",workKey:"launch",title:"Check worker",source:"test",
-    doneWhen:"Verification",nextStep:"Check"},"lead");
-  const launchId=randomUUID();
-  const worker=f.world.addAgent("native-worker",{});
-  await f.database.query(`INSERT INTO relay_spawns(id,workspace_id,user_id,authority_hash,relaycast_workspace_id,
-    actor_id,idempotency_hash,request_hash,agent_name,cli,node_id,state,audit)
-    VALUES ($1,$2,$3,'test','fake-workspace','leader','once','request','native-worker','codex','node','reserved','[]')`,
-    [launchId,f.owner.workspaceId,f.owner.userId]);
-  await f.database.query("UPDATE relay_tasks SET spawn_id=$1,owner_spawn_id=$1 WHERE id=$2",[launchId,task.id]);
-  await f.database.query(`UPDATE shepherd_tasks SET details=jsonb_set(details,'{dispatch}',$1) WHERE task_id=$2`,
-    [JSON.stringify({kind:"spawn",id:randomUUID(),state:"sent"}),task.id]);
-  const report={taskId:task.id,generation:1,sequence:1,status:"active",note:"Starting"};
-  await f.dm(name,JSON.stringify(report),"native-worker");
-  await f.worker.runOnce();
-  const eventId=f.callbacks.find(c=>c.path==="/launch" && !c.data.identityCheck)!.eventId;
-  const send=()=>f.rpc("tools/call",{name:"shepherd_report",arguments:{eventId}},"lead");
-  assert.equal((await send()).structuredContent.error,"unverified_report");
-  await f.database.query("UPDATE relay_spawns SET state='ready',worker_id=$1 WHERE id=$2",[worker.id,launchId]);
-  assert.equal((await send()).structuredContent.state,"active");
-  assert.equal((await f.get(eventId,"lead")).trustedSender,false);
+  assert.equal(f.verification.count, 0, "invalid subscriptions never contact a callback");
 });
