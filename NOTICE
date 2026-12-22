@@ -1,20 +1,34 @@
 Relay Control
 Copyright 2025-2026 Agent Workforce, Inc.
 
-Licensing: from the first release published after this change, the
-first-party code in this repository is licensed under the Functional Source License,
-Version 1.1, ALv2 Future License (FSL-1.1-ALv2; see LICENSE). Each version
-converts to the Apache License, Version 2.0 two years after it is made
-available. Earlier releases and commits remain available under the Apache
-License, Version 2.0. Contributions made under the Apache License, Version 2.0
-before this change keep that license and their authors' notices, and are
-included in this work as Apache-2.0 licensed material.
+From the first release after this change, BUSL-1.1 applies to first-party
+material in this repository. See LICENSE.
+This excludes ee/ and separately licensed material.
 
-The enterprise features (single sign-on, SCIM provisioning, audit logs, hard
-delete and retention controls) are part of the Software and are licensed under
-the same terms as the rest of it; no separate license applies to them. Agent
-Workforce offers an Agent Relay Enterprise agreement for supported production
-deployments. Contact founders@agentrelay.com.
+Non-production use (development, testing, staging, and evaluation) is free at
+any scale. Internal production use is free for up to five (5) active human
+seats and ten (10) active agents at any time across the organization and its
+affiliates (whichever limit is reached first). Production use exceeding either
+limit, any other production use outside internal business purposes, or any
+competing commercial, managed, or hosted offering in production requires a
+commercial license from Agent Workforce, Inc.
+(founders@agentrelay.com). Each version converts to the Apache License,
+Version 2.0 four years after it is first made available.
+
+Earlier releases and commits remain under the licenses applicable to them
+when published, including FSL-1.1-ALv2 and, where applicable, Apache-2.0.
+Apache-2.0 contributions retain that license and their authors' notices.
+
+Enterprise features located in ee/ are licensed under the Agent Relay
+Enterprise License (ee/LICENSE). Source is visible and free for development
+and evaluation. Production use requires an Agent Relay Enterprise agreement.
+Contact founders@agentrelay.com.
+
+Planned Enterprise features (single sign-on, SCIM provisioning, audit logs,
+hard delete and retention controls, multi-team administration, and
+custom-domain desktop/headless build and release-feed tooling) that remain
+outside ee/ are governed by BUSL-1.1 (including the production limits above)
+until moved into ee/.
 
 This product includes software developed at AgentWorkforce
 (https://github.com/AgentWorkforce/relay-control).

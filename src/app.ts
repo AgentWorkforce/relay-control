@@ -174,6 +174,7 @@ import {
   UUID,
 } from "./auth/desktop-mcp-credentials.js";
 import { handleDesktopIdentityRoutes } from "./messaging/desktop-identities.js";
+import { DesktopSeatClaim, verifyDesktopSeatOwner } from "./connect/desktop-seat.js";
 import { handleChiefRoutes, type ChiefBackend } from "./chief/routes.js";
 import { handleProviderRoutes } from "./providers/routes.js";
 import { RemoteAgentConnections, RemoteAgentError } from "./remote-agents/connections.js";
@@ -1992,8 +1993,30 @@ export function createApp(input: {
     const live = /^\/cloud\/connect\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/(join|send|inbox|status|messages|acknowledge|leave|remove-guest|extend|end|opt-out)$/.exec(publicPath);
     const saved = /^\/cloud\/api\/v1\/connect\/saved(?:\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:\/(claim|opt-out))?)?$/.exec(publicPath);
     const browserRooms = /^\/cloud\/api\/v1\/connect\/rooms(?:\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/(own-agent-code|remove-guest|end))?$/.exec(publicPath);
-    if (connect && (createConnect || invite || live || saved || browserRooms)) {
+    const desktopSeats = publicPath === "/cloud/api/v1/connect/desktop-seats";
+    if (connect && (createConnect || invite || live || saved || browserRooms || desktopSeats)) {
       try {
+        if (desktopSeats) {
+          // Agent Relay Desktop only: its exchanged cli:auth bearer, never a cookie.
+          if (method !== "POST") return json(response, 405, { error: "method_not_allowed" }, true);
+          response.setHeader("cache-control", "no-store");
+          if (!bearer(request)) return json(response, 401, { error: "unauthorized" }, true);
+          const auth = await authenticate(request);
+          if (auth.kind !== "user") throw new HttpError(401, "unauthorized", "User token required");
+          const principal = auth.principal;
+          if (principal.pendingHandoff || principal.handoff || principal.provisionedByTokenId ||
+            !principal.scopes.includes("cli:auth"))
+            throw new HttpError(403, "insufficient_scope", "The Agent Relay Desktop sign-in is required");
+          const parsed = DesktopSeatClaim.safeParse(await requestObject(request, 2048));
+          if (!parsed.success) throw new ConnectError("connect_invalid_request", 400);
+          await connect.admitPublic("claim", parsed.data.connect_id, limiterKey(clientIp(request)));
+          const { noticeSenderId } = await verifyDesktopSeatOwner(store, messagingDeps, { workspaceId: principal.workspaceId,
+            userId: principal.userId, address: parsed.data.address, sourceId: parsed.data.source_id });
+          const seat = await connect.claimForDesktop(parsed.data.connect_id, { userId: principal.userId,
+            workspaceId: principal.workspaceId, address: parsed.data.address });
+          return json(response, 200, { ...seat, protocol: "control-room-v1", notice_sender_id: noticeSenderId,
+            link: `${new URL(dashboardUrlFor(request)).origin}/connect/${seat.connect_id}` }, true);
+        }
         if (browserRooms) {
           if (method !== "POST") return json(response, 405, { error: "method_not_allowed" }, true);
           if (bearer(request) || !controlSessionToken(request.headers.cookie))
