@@ -370,6 +370,18 @@ Surfaces:
 | `get_session_access_history` | `GET .../access/history?after=&limit=` | `GET /v1/sessions/{id}/access/history` |
 |  | `GET`, `POST` and `DELETE .../access/groups` | the current ACL, after publishing the workspace directory |
 
+The card (`get_session_access` and `GET .../access`) also carries `viewer`,
+the caller's own powers on it, from relaygate's card `actor` (relaygate #78):
+`admin` (change, reset and read history), `owner` (narrow, and share by read
+with workspace groups and people) or `narrower` (a workspace owner or admin:
+only remove or reduce grants). It is null when relaygate does not say, or
+names anything else; a client then keeps its earlier behaviour. Write answers
+do not carry it. It is not a history row's `actor`, the person who made a
+change. Over MCP only `admin` can change access: `set_session_access` names no
+workspace directory, so relaygate refuses an owner's change, and relaygate
+grants the narrower power only to a desktop or browser sign-in, never to
+reader kind `mcp`. An owner shares from the dashboard or desktop.
+
 ### Share a session with a workspace group
 
 `GET`, `POST` and `DELETE /api/v1/workspaces/{ws}/sessions/{id}/access/groups`
