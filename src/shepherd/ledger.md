@@ -86,10 +86,14 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
   push and merge occurred between scans, use `prState:"merged"` and
   the PR head SHA, excluding the merge commit SHA. A failed read or
   mismatched review leaves the task unchanged. For `branches` include
-  the observed `head` and an explicit `staleBranch` in `check`. A branch
-  task with a PR also requires a fresh PR review. If the branch advanced,
-  wait for the next scan. Neither `ready` nor `landed` on an
+  the observed `head` and an explicit `staleBranch` in `check`. If the
+  branch advanced, wait for the next scan. Neither `ready` nor `landed` on an
   observation substitutes for independent verification.
+- A task tracks one head. In a `branches` workflow use separate branch
+  and PR tasks with a dependency or link. Combining these claims returns
+  `separate_branch_and_pull` even when both SHAs currently match. In a
+  `pulls` workflow the branch on a PR task constrains the PR head ref name.
+  Only the PR watch supplies that task's head.
 - To delegate to an existing verified worker, `reserve_dispatch` first.
   Send once, including task ID, generation and reporting instructions.
   Record `receipt` with `dispatchId` from `task.details.dispatch.id`,
@@ -135,6 +139,38 @@ orchestrator agent ID and GitHub repository ID. Pass no scope fields.
   nonempty array of references. Include the exact current `head` when
   tracked. Close children first. `reopen` takes a `note`, reacquires
   claims and increments generation. Reopen ancestors first.
+
+## Upgrade and rollback
+
+1. Drain ledger writers and background shepherd jobs across all replicas
+   before switching versions or changing workflows. Keep the chat and
+   grant access controls in place. Observation mode still permits ledger
+   edits. Run [the read-only preflight](../../scripts/preflight-shepherd-ledger.sql)
+   against Control. Expect zero rows on a fresh pilot. For an existing
+   ledger review each affected workspace and repository privately.
+2. Require zero `stored_reference` rows before upgrading from the bare
+   reference format. Resolve real requests with the owner first. If a
+   reference has no verifiable decision, stop and arrange an authorized
+   review. With automation still paused, the assigned shepherd on the old
+   version can record an owner-authorized quarantine in one revision-checked
+   `check` with `ownerRequestId:null`, `state:"blocked"`, a blocker, an
+   audit reference in `note` and the next verification step in `nextStep`.
+   Keep private material out of those fields. Confirm the history entry
+   and held state. Retain the hold through cutover. Missing evidence
+   never authorizes work. If review or quarantine is unavailable, defer
+   the upgrade. Do not manufacture Inbox links or edit task rows directly.
+3. For a `branches` workflow require zero open `branch_and_pull` rows.
+   Settle incompatible claims under their original workflow after review
+   and track independent refs on separate tasks. Finish outstanding refreshes
+   before changing workflows. Drain again and repeat the preflight after
+   repairs. Enable writes only once all replicas use the new version.
+4. Before rollback drain again and repeat the preflight. A branch refresh
+   also sets `reviewRequired`, which blocks direct completion on older
+   versions. Those versions cannot enforce every new hold or refresh
+   rule. Keep old ledger writers and jobs offline for any affected scope
+   with open tasks or stored references. Resume on a compatible version,
+   or finish reconciliation under that version and verify zero preflight
+   rows for the scope before restoring old writers.
 
 ## Hosting
 

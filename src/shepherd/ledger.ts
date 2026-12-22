@@ -369,11 +369,15 @@ export async function invalidateWatchedHeads(
     const item = resource && refs.get(resource);
     if (!item || d.head === item.head || (d.branch !== undefined && d.branch !== item.branch)) continue;
     if (workflow === "pulls" && r.pr_url !== `https://github.com/${s.repo}/pull/${item.number}`) continue;
-    if (workflow === "branches" && d.branch !== item.branch) continue;
+    // Never overwrite a PR snapshot from an independent branch ref, even
+    // on a legacy task or after an operator changes the workflow.
+    if (workflow === "branches" && (r.pr_url || d.branch !== item.branch)) continue;
     const previous = d.head ?? null;
     await resetHead(tx, r, item.head);
     d.watchRefresh = workflow;
-    if (r.pr_url) d.reviewRequired = true;
+    // Older writers block completion on reviewRequired but ignore watchRefresh.
+    // Mirror the gate for branch tasks until the exact ref is rechecked.
+    d.reviewRequired = true;
     delete d.staleBranch;
     if (r.state === "review") r.state = "active";
     r.next_check_at = now;
@@ -385,6 +389,7 @@ export async function invalidateWatchedHeads(
 async function createTask(tx: SqlExecutor, s: LedgerScope, input: z.infer<typeof create>, now: Date) {
   const existing = (await tx.query<Row>(select + " AND s.work_key=$5", [...params(s), input.workKey])).rows[0];
   if (existing) return { task: existing, created: false };
+  if (s.workflow === "branches" && input.branch && input.pullNumber) fail("separate_branch_and_pull");
   const id: string = randomUUID();
   let parent = input.parentId,
     group = id,
@@ -510,6 +515,13 @@ function freshAssignment(r: Row) {
   r.result_summary = null;
 }
 
+// A branch watch and a pull can legitimately point at different commits.
+// The ledger has one head per task, so use separate claims and a dependency.
+function requirePullCompatible(s: LedgerScope, r: Row) {
+  if (r.details.branch && (s.workflow === "branches" || r.details.watchRefresh === "branches"))
+    fail("separate_branch_and_pull");
+}
+
 const watchesPull = (s: LedgerScope, r: Row) => s.workflow === "pulls" || r.details.watchRefresh === "pulls";
 
 // Preflight only. Never hold the task lock during a provider request.
@@ -518,6 +530,7 @@ export async function reviewNeedsProof(tx: SqlExecutor, s: LedgerScope, raw: unk
   const r = await load(tx, s, input.taskId);
   if (r.revision !== input.revision) fail("revision_conflict");
   if (closed(r)) fail("invalid_task_state");
+  if (input.review) requirePullCompatible(s, r);
   if (input.review && r.pr_url && !r.details.resources.includes("pr:" + input.review.pullNumber))
     fail("pull_mismatch");
   return watchesPull(s, r);
@@ -568,6 +581,7 @@ export async function runLedger(
   if ((input.action === "close" || input.action === "reassign") &&
       (await ownerEvidence(tx, s, [r], now))(r).pending) fail("owner_request_pending");
   if (input.action === "reopen") {
+    if (r.pr_url) requirePullCompatible(s, r);
     await requireOpenParent(tx, s, r);
     await claim(tx, s, r);
     freshAssignment(r);
@@ -576,6 +590,7 @@ export async function runLedger(
       fail("unresolved_dispatch");
     await requireNoChildren(tx, r);
     if (input.outcome === "done") {
+      if (r.pr_url) requirePullCompatible(s, r);
       await requireDependencies(tx, s, r);
       if (!input.evidence?.length || ((r.pr_url || d.branch) && !d.head) || input.head !== d.head)
         fail("verification_required");
@@ -638,6 +653,7 @@ export async function runLedger(
     // Only the server can supply this proof. Check it after reacquiring
     // the binding, ledger lock and exact task revision. A stale review for
     // the *previously watched* SHA is just as invalid as a fabricated new one.
+    if (input.review) requirePullCompatible(s, r);
     const watchedPull = watchesPull(s, r);
     if (watchedPull && input.review) {
       const {pullNumber,prState} = input.review;
@@ -656,7 +672,10 @@ export async function runLedger(
       await resetHead(tx, r, head);
       if (r.state !== "blocked") r.state = "active";
     }
-    if (d.watchRefresh === "branches" && head && input.staleBranch !== undefined) delete d.watchRefresh;
+    if (d.watchRefresh === "branches" && head && input.staleBranch !== undefined) {
+      delete d.watchRefresh;
+      if (!r.pr_url) delete d.reviewRequired;
+    }
     if (input.state) {
       r.state = input.state;
       d.hold = input.state === "blocked";
@@ -922,7 +941,7 @@ export async function prepareLaunch(
     // Binding a journal entry requires the exact task revision and dispatch.
     // Changing revision here fences a launcher delayed before the journal.
     dispatch.state = "failed";
-    r.state = "open";
+    r.state = r.details.hold ? "blocked" : "open";
     await save(tx, s, r, now);
     await audit(tx, s, r, now, "expired_reservation", { dispatchId: dispatch.id });
     return { task: await load(tx, s, r.id) };

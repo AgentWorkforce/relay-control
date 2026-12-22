@@ -1,4 +1,5 @@
 import test from "node:test";
+import { readFileSync } from "node:fs";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { openQuestion, answerQuestion } from "../src/human-inbox/questions.js";
@@ -65,6 +66,8 @@ test("ledger transactions, dispatch, review and recovery", async (t) => {
     nextStep: "review",
     doneWhen: "tests pass",
   };
+  const preflight = readFileSync(new URL("../scripts/preflight-shepherd-ledger.sql", import.meta.url), "utf8");
+  assert.deepEqual((await db.query(preflight)).rows, []);
   const parent = await task(create);
   assert.equal((await run(create)).created, false);
   assert.equal((await run({ action: "list" })).nextOffset, null);
@@ -183,6 +186,26 @@ test("ledger transactions, dispatch, review and recovery", async (t) => {
     cli: "codex",
     worker_cwd: "/workspace",
   };
+  await t.test("expired launch retains the decision hold, including in ordinary Relay Tasks", async () => {
+    const candidate = await task({ ...create, workKey: "held-spawn" });
+    const attempt = { ...spawn, taskId: candidate.id, revision: 0 };
+    await db.transaction(tx => prepareLaunch(tx, s, attempt, now));
+    const q = await ask(candidate.id, s.agentId);
+    const update = { ...check, taskId: candidate.id, ownerRequestId: q.request_id, revision: 1 };
+    await run(update);
+    await answerQuestion(db, inboxOwner, q.request_id, "declined", "session", () => now);
+    await run({ ...update, revision: 2, ownerRequestId: null });
+    const expired = await db.transaction(tx => prepareLaunch(tx, s,
+      { action: "status", taskId: candidate.id, revision: 3 }, later(11)));
+    assert.equal(expired.task?.details.dispatch?.state, "failed");
+    assert.equal(expired.task?.details.hold, true);
+    assert.equal(expired.task?.state, "blocked");
+    assert.deepEqual((await db.query("SELECT status,reconcile_state FROM relay_tasks WHERE id=$1", [candidate.id])).rows,
+      [{ status: "in_progress", reconcile_state: "stalled" }]);
+    await assert.rejects(db.transaction(tx => prepareLaunch(tx, s, { ...attempt, revision: 4 }, later(12))),
+      /dispatch_refused/);
+    await run({ ...finish, taskId: candidate.id, outcome: "failed", revision: 4 });
+  });
   await assert.rejects(runShepherdDispatch(ctx, s, spawn, now), /spawn_target_denied/);
   await assert.rejects(
     runShepherdDispatch(ctx, { ...s, grantId: "wrong" }, { action: "status", taskId, revision: 2 }, now),
@@ -359,6 +382,20 @@ test("ledger transactions, dispatch, review and recovery", async (t) => {
     const confirm = { ...send, dispatchId: retry.details.dispatch.id, revision: 4, delivery: "sent" };
     await assert.rejects(run(confirm), /duplicate_receipt/);
     await run({ ...confirm, messageId: "second-attempt" });
+  });
+
+  await t.test("preflight identifies opaque legacy references without exposing them or releasing holds", async () => {
+    const legacy = await task({ ...create, workKey:"legacy" });
+    const opaque = "legacy-private-reference";
+    await db.query("UPDATE shepherd_tasks SET details=jsonb_set(details,'{ownerRequestId}',to_jsonb($2::text)) WHERE task_id=$1",
+      [legacy.id, opaque]);
+    const rows = (await db.query(preflight)).rows;
+    assert.equal(rows.find(r => r.task_id === legacy.id)?.stored_reference, true);
+    assert.doesNotMatch(JSON.stringify(rows), /legacy-private-reference/);
+    const input = { ...check, taskId:legacy.id, revision:0, ownerRequestId:null };
+    await assert.rejects(run(input), /owner_request_unverified/);
+    await assert.rejects(run({ ...input, ownerRequestId:"huq_replacement" }), /owner_request_pending/);
+    assert.equal((await task({action:"get",taskId:legacy.id})).revision,0);
   });
 
   await t.test("a new PR head invalidates old readiness without erasing a hold", async () => {
